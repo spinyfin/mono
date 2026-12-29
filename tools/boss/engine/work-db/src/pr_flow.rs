@@ -479,6 +479,7 @@ impl WorkDb {
         // task out of `blocked`). A major deferred-scope owner hold preserves
         // `awaiting_operator_answer`. Every other target clears the blocked columns.
         let blocked_reason_for_task: Option<&str> = match target {
+            _ if task.status == TaskStatus::Done || task.status == TaskStatus::Archived => None,
             _ if held_by_major_deferred_scope => Some("awaiting_operator_answer"),
             WorkerPrCompletionTarget::BlockedDeletionSignoff => Some(DELETION_SIGNOFF_BLOCKED_REASON),
             _ => None,
@@ -2110,7 +2111,7 @@ impl WorkDb {
                    AND merge_queue_state IS NOT NULL",
                 params![task.id],
             )?;
-            resolve_attention_kind_in_tx(&tx, work_item_id, WORKSPACE_POSITIONING_REFUSED)?;
+            super::pr_terminal_watch::resolve_ended_pr_positioning_attentions_in_tx(&tx, work_item_id)?;
             let mut groups_closed = 0;
             if task.status == TaskStatus::Done && matches!(task.kind, TaskKind::Design | TaskKind::DesignPostmortem) {
                 groups_closed =
@@ -2146,6 +2147,11 @@ impl WorkDb {
                 &now,
             )?;
         }
+        // Capture remaining major deferred-scope before `done` withdraws the
+        // open owner question. After the write, queued `pending-major-deferral:`
+        // rows take the terminal-origin follow-up path.
+        let origin_id = crate::chain_helpers::chain_root(&tx, &task.id)?;
+        crate::deferred_scope_owner_gate::preserve_major_deferred_scope_on_merge_in_tx(&tx, &mut pending, &task.id)?;
         crate::task_status_audit::execute(
             &tx,
             "mark_chore_pr_merged",
@@ -2157,6 +2163,7 @@ impl WorkDb {
                  updated_at         = ?3,
                  last_status_actor  = 'engine',
                  blocked_reason     = NULL,
+                 blocked_detail     = NULL,
                  blocked_attempt_id = NULL,
                  merge_queue_state  = NULL,
                  merge_queue_detail = NULL,
@@ -2164,6 +2171,7 @@ impl WorkDb {
              WHERE id = ?1",
             params![task.id, pr_url, now, merged_head_sha],
         )?;
+        crate::deferred_scope_owner_gate::raise_pending_major_deferrals_in_tx(&tx, &mut pending, &origin_id)?;
         cascade_dependents_after_prereq_status_change(&mut pending, &tx, &task.id, "done", &now)?;
         // merge_order sequencing (direction 2): order the pair. Any in-flight
         // merge_order sibling of this just-merged task is now the "later" side
@@ -2193,7 +2201,12 @@ impl WorkDb {
         // A review-phase positioning hold keeps `in_review` so the merge poller
         // can see the row; once the PR has merged the hold has no remaining
         // purpose and must not stay open on the Done card.
-        resolve_attention_kind_in_tx(&tx, &task.id, WORKSPACE_POSITIONING_REFUSED)?;
+        super::pr_terminal_watch::resolve_ended_pr_positioning_attentions_in_tx(&tx, &task.id)?;
+        resolve_attention_kind_in_tx(
+            &tx,
+            &task.id,
+            boss_engine_storage_values::attention_kinds::MERGED_PARENT_DELETION_SIGNOFF_ATTENTION_KIND,
+        )?;
         // A row held for review can merge before the review was admitted.
         super::pr_terminal_watch::resolve_review_admission_markers_in_tx(&tx, &task.id)?;
         if matches!(task.kind, TaskKind::Design | TaskKind::DesignPostmortem) {
@@ -2310,6 +2323,7 @@ impl WorkDb {
                  updated_at         = ?3,
                  last_status_actor  = 'engine',
                  blocked_reason     = NULL,
+                 blocked_detail     = NULL,
                  blocked_attempt_id = NULL,
                  merge_queue_state  = NULL,
                  merge_queue_detail = NULL,
@@ -2321,7 +2335,7 @@ impl WorkDb {
         cascade_dependents_after_prereq_status_change(&mut pending, &tx, &task.id, "done", &now)?;
         flip_in_review_revisions_to_done(&tx, &task.id, &now)?;
         block_pending_revisions_on_parent_close(&mut pending, &tx, &task.id, &now)?;
-        resolve_attention_kind_in_tx(&tx, &task.id, WORKSPACE_POSITIONING_REFUSED)?;
+        super::pr_terminal_watch::resolve_ended_pr_positioning_attentions_in_tx(&tx, &task.id)?;
         super::pr_terminal_watch::resolve_review_admission_markers_in_tx(&tx, &task.id)?;
         attentions::lifecycle::dismiss_open_question_groups_for_task_in_tx(
             &tx,

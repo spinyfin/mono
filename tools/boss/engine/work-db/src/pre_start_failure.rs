@@ -326,7 +326,11 @@ impl WorkDb {
                     params![execution_id, url],
                 )?;
             }
-            if execution.work_item_id.starts_with("task_") {
+            let hold_allowed = execution.work_item_id.starts_with("task_")
+                && query_task(&tx, &execution.work_item_id)?.is_some_and(|task| {
+                    task.deleted_at.is_none() && !matches!(task.status, TaskStatus::Done | TaskStatus::Archived)
+                });
+            if hold_allowed {
                 let restart = if probe_pr.is_some() {
                     "The item restarts on its own once the reported state is resolved, or launch it manually."
                 } else {

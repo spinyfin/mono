@@ -1273,6 +1273,43 @@ pub(crate) fn raise_pending_major_deferrals_after_question_close(
     raise_pending_major_deferrals_in_tx(conn, pending, &origin_id)
 }
 
+/// File a follow-up for every recorded remaining slice when a merge is about
+/// to finish a card that still has an open major deferred-scope owner
+/// question. Call this **before** the status write that withdraws the
+/// question (`operator_questions_task_override`). After the origin is
+/// terminal, [`raise_pending_major_deferrals_in_tx`] files follow-ups for
+/// queued `pending-major-deferral:` rows via [`MajorDeferralRoute::OriginUnavailable`].
+pub(crate) fn preserve_major_deferred_scope_on_merge_in_tx(
+    tx: &Connection,
+    pending: &mut PendingEvents,
+    work_item_id: &str,
+) -> Result<()> {
+    let origin_id = crate::chain_helpers::chain_root(tx, work_item_id)?;
+    let Some(decision) = open_decision_for_origin(tx, &origin_id)? else {
+        return Ok(());
+    };
+    let mut first_followup_id = None;
+    for scope in decision.all_scopes() {
+        let followup = crate::deferred_scope::create_followup_in_tx(
+            tx,
+            Some(pending),
+            &scope.execution_id,
+            &scope.proposal_id,
+            &scope.marker_line,
+        )?;
+        if first_followup_id.is_none() {
+            first_followup_id = Some(followup.id);
+        }
+    }
+    tx.execute(
+        "UPDATE deferred_scope_owner_decisions
+         SET followup_task_id = COALESCE(followup_task_id, ?2)
+         WHERE question_id = ?1",
+        params![decision.question_id, first_followup_id],
+    )?;
+    Ok(())
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// True when `work_item_id` (or its chain root) currently has an open

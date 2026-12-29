@@ -1325,3 +1325,98 @@ fn queued_major_deferral_reraise_preserves_canonical_marker_with_sanitized_field
         Some("F-42 'scope' check")
     );
 }
+
+const MERGE_PR: &str = "https://github.com/owner/repo/pull/5758";
+
+fn bind_pr_keep_blocked(db: &WorkDb, chore_id: &str, pr_url: &str) {
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET pr_url = ?2 WHERE id = ?1", params![chore_id, pr_url])
+        .unwrap();
+}
+
+#[test]
+fn merging_a_card_blocked_on_an_open_major_deferred_scope_question_files_followups() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let (product_id, chore_id, exec_id) = setup_chore_with_execution(&db, "Publish 102 verified comparisons");
+    submit_deferral(
+        &db,
+        &exec_id,
+        &chore_id,
+        "97 of 102 comparison slots remain unfilled",
+        "batch size limit",
+        "merge-open-major",
+        ProposalApplyFlags::default(),
+    );
+    submit_deferral(
+        &db,
+        &exec_id,
+        &chore_id,
+        "80 of 90 docs remain unwritten",
+        "docs were out of the first batch",
+        "merge-open-major-second",
+        ProposalApplyFlags::default(),
+    );
+    bind_pr_keep_blocked(&db, &chore_id, MERGE_PR);
+
+    let origin = get_chore(&db, &chore_id);
+    assert_eq!(origin.status, TaskStatus::Blocked);
+    assert_eq!(origin.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
+    assert!(
+        db.list_operator_questions(&chore_id)
+            .unwrap()
+            .iter()
+            .any(|q| q.status == OperatorQuestionStatus::Open)
+    );
+    assert!(deferred_scope_followups(&db, &product_id).is_empty());
+
+    let obs = db.observe_chore_pr_merged(&chore_id, MERGE_PR).unwrap();
+    assert!(obs.completed_task.is_some());
+    let finished = get_chore(&db, &chore_id);
+    assert_eq!(finished.status, TaskStatus::Done);
+    let followups = deferred_scope_followups(&db, &product_id);
+    assert_eq!(
+        followups.len(),
+        2,
+        "merging with an open major deferred-scope question must file a follow-up for each recorded slice"
+    );
+    assert!(
+        db.list_operator_questions(&chore_id)
+            .unwrap()
+            .iter()
+            .all(|q| q.status != OperatorQuestionStatus::Open),
+        "the unanswered major deferred-scope question must not stay open on a Done card"
+    );
+}
+
+#[test]
+fn merging_a_card_with_queued_pending_major_deferral_files_a_followup() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let (product_id, chore_id, _exec_id) = open_major_deferral_after_queued_other_question(&db);
+    bind_pr_keep_blocked(&db, &chore_id, MERGE_PR);
+    assert!(deferred_scope_followups(&db, &product_id).is_empty());
+
+    let obs = db.observe_chore_pr_merged(&chore_id, MERGE_PR).unwrap();
+    assert!(obs.completed_task.is_some());
+    assert_eq!(get_chore(&db, &chore_id).status, TaskStatus::Done);
+    let followups = deferred_scope_followups(&db, &product_id);
+    assert_eq!(
+        followups.len(),
+        1,
+        "queued pending-major-deferral rows must take the terminal-origin follow-up path on merge"
+    );
+    let pending_ref = crate::deferred_scope_owner_gate::pending_major_deferral_ref(&chore_id);
+    let applied_ref: String = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT applied_ref FROM worker_proposals WHERE idempotency_key = 'blocked-by-other-question'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_ne!(
+        applied_ref, pending_ref,
+        "queued declaration must leave pending-major-deferral after the origin becomes terminal"
+    );
+}

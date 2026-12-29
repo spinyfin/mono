@@ -81,14 +81,14 @@ pub(super) fn resolve_pr_head(
     deadline: Option<Instant>,
 ) -> Result<PrHead> {
     let sha = gh_pr::head_sha(info)
-        .ok_or_else(|| CubeError::PositioningRefused(format!("PR {number} {NO_PR_HEAD_PHRASE}")))?;
+        .ok_or_else(|| CubeError::PositioningRefused(format!("PR {number} {NO_PR_HEAD_PHRASE}").into()))?;
     // The value is interpolated into a revset, so only a full commit id may
     // reach it; a short or otherwise odd string could resolve to something
     // other than the PR's head. Report the same typed refusal as a missing head.
     if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(CubeError::PositioningRefused(format!(
-            "PR {number} {NO_PR_HEAD_PHRASE}: {sha:?} is not a full 40-character commit id"
-        )));
+        return Err(CubeError::PositioningRefused(
+            format!("PR {number} {NO_PR_HEAD_PHRASE}: {sha:?} is not a full 40-character commit id").into(),
+        ));
     }
     let sha = sha.to_string();
     let head_repo = head_repo_full_name(info);

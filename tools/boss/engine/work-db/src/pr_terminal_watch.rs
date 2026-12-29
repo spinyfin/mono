@@ -96,6 +96,53 @@ pub(crate) fn has_unfinished_writer_in_tx(conn: &Connection, work_item_id: &str)
         .map_err(Into::into)
 }
 
+/// SQL predicate matching an orphaned revision that already delivered its
+/// `revision_implementation` (with no unfinished writer) and is held `active`
+/// for review or stuck in `blocked: workspace_positioning_refused`.
+fn delivered_revision_held_for_review_sql(alias: &str) -> String {
+    let has_writer = unfinished_writer_exists_sql(&format!("{alias}.id"));
+    format!(
+        "({alias}.status = 'active'
+          OR ({alias}.status = 'blocked' AND {alias}.blocked_reason = '{WORKSPACE_POSITIONING_REFUSED}'))
+         AND NOT {has_writer}
+         AND EXISTS (
+             SELECT 1 FROM work_executions impl_we
+             WHERE impl_we.work_item_id = {alias}.id
+               AND impl_we.kind = 'revision_implementation'
+               AND impl_we.status = 'completed'
+               AND impl_we.id = (
+                   SELECT latest_we.id FROM work_executions latest_we
+                   WHERE latest_we.work_item_id = {alias}.id
+                     AND latest_we.kind = 'revision_implementation'
+                   ORDER BY latest_we.created_at DESC, latest_we.id DESC
+                   LIMIT 1
+               )
+         )"
+    )
+}
+
+/// Resolve open `workspace_positioning_refused` attention items on
+/// `work_item_id`, plus any `pr_review_quorum_failed` attention item that was
+/// filed solely because `cube workspace goto --pr` refused a merged or closed
+/// pull request. Genuine open-PR quorum failures remain
+/// `ClearedBy::HumanDecision`.
+pub(crate) fn resolve_ended_pr_positioning_attentions_in_tx(conn: &Connection, work_item_id: &str) -> Result<()> {
+    resolve_attention_kind_in_tx(conn, work_item_id, WORKSPACE_POSITIONING_REFUSED)?;
+    let now = now_string();
+    conn.execute(
+        "UPDATE work_attention_items
+         SET status = 'resolved',
+             resolved_at = COALESCE(resolved_at, ?2)
+         WHERE work_item_id = ?1
+           AND status = 'open'
+           AND kind = 'pr_review_quorum_failed'
+           AND title = 'Automated reviewer: dispatch failed (workspace_positioning_refused)'
+           AND body_markdown LIKE '%cannot position on a non-open PR%'",
+        params![work_item_id, now],
+    )?;
+    Ok(())
+}
+
 /// Resolve the review-admission marker of `chain_root_id` and of every
 /// revision in its chain. The marker says a review of the PR is still to be
 /// admitted; once the PR has merged or closed no review of it will be, so
@@ -137,7 +184,47 @@ impl WorkDb {
         ))
     }
 
-    /// Chains with a revision resting `in_review` whose root is `done`,
+    /// PR-owning rows parked in `blocked: workspace_positioning_refused` with
+    /// no unfinished writer.
+    ///
+    /// Watched for merge or unmerged close only (never given open-PR upkeep,
+    /// so real positioning refusals on open PRs remain blocked and reported).
+    /// This recovers rows already stuck by a late positioning refusal on a
+    /// merged or closed PR and ensures any future positioning-held card still
+    /// completes when its PR merges or closes.
+    pub fn list_chores_blocked_on_positioning_refusal(&self) -> Result<Vec<PendingMergeCheck>> {
+        let has_writer = unfinished_writer_exists_sql("t.id");
+        self.query_pending_merge_checks(&format!(
+            "t.status = 'blocked'
+               AND t.blocked_reason = '{WORKSPACE_POSITIONING_REFUSED}'
+               AND t.human_driven = 0
+               AND NOT {has_writer}"
+        ))
+    }
+
+    /// PR-owning rows in `blocked` for reasons outside the poller's active
+    /// remediation lists (`merge_conflict`, `ci_failure*`, `waiting_main_ci`,
+    /// `dependency`, `review_feedback`) and outside `workspace_positioning_refused`.
+    ///
+    /// Watched solely for a **merge** (`PrLifecycleState::Merged`): open PRs
+    /// and unmerged closes keep their existing handling, while a merged PR
+    /// always finishes its work item regardless of the prior block.
+    pub fn list_chores_blocked_pending_merge_watch(&self) -> Result<Vec<PendingMergeCheck>> {
+        let has_writer = unfinished_writer_exists_sql("t.id");
+        self.query_pending_merge_checks(&format!(
+            "t.status = 'blocked'
+               AND t.human_driven = 0
+               AND COALESCE(t.blocked_reason, '') NOT IN (
+                   'merge_conflict', 'ci_failure', 'ci_failure_exhausted',
+                   'waiting_main_ci', 'dependency', 'review_feedback',
+                   '{WORKSPACE_POSITIONING_REFUSED}'
+               )
+               AND NOT {has_writer}"
+        ))
+    }
+
+    /// Chains with a revision resting `in_review` (or already delivered and
+    /// held for review / positioning-refused) whose root is `done`,
     /// `archived`, deleted or missing, one entry per chain and PR.
     ///
     /// The PR is the one stamped on the revision, or the root's when the
@@ -148,7 +235,13 @@ impl WorkDb {
         // The walk joins parents without a tombstone filter, so a deleted
         // root is still resolved; a missing parent row ends the walk on the
         // deepest revision that exists, which `root.kind = 'revision'` names.
-        let walk = cycle_root_walk_cte("t.status = 'in_review' AND t.kind = 'revision' AND t.deleted_at IS NULL");
+        let delivered_held = delivered_revision_held_for_review_sql("t");
+        let walk = cycle_root_walk_cte(&format!(
+            "t.status IN ('in_review', 'active', 'blocked')
+               AND t.deleted_at IS NULL
+               AND t.kind = 'revision'
+               AND (t.status = 'in_review' OR ({delivered_held}))"
+        ));
         let mut stmt = conn.prepare(&format!(
             "{walk}
              SELECT DISTINCT roots.cycle_root_id,
@@ -235,23 +328,27 @@ impl WorkDb {
             if !bound.is_some_and(|bound| merge_evidence::same_binding(bound, pr_url)) {
                 continue;
             }
+            let delivered_held = delivered_revision_held_for_review_sql("tasks");
             let changed = crate::task_status_audit::execute(
                 &tx,
                 close.orphaned_revision_basis(),
                 "engine",
-                "UPDATE tasks
+                &format!(
+                    "UPDATE tasks
                  SET status             = 'done',
                      updated_at         = ?2,
                      last_status_actor  = 'engine',
                      blocked_reason     = NULL,
+                     blocked_detail     = NULL,
                      blocked_attempt_id = NULL,
                      merge_queue_state  = NULL,
                      merge_queue_detail = NULL,
                      completed_at       = COALESCE(completed_at, ?2)
                  WHERE id = ?1
                    AND kind = 'revision'
-                   AND status = 'in_review'
-                   AND deleted_at IS NULL",
+                   AND (status = 'in_review' OR ({delivered_held}))
+                   AND deleted_at IS NULL"
+                ),
                 params![revision_id, now],
             )?;
             if changed == 0 {
@@ -262,7 +359,7 @@ impl WorkDb {
                 PrClose::ClosedUnmerged => comments::CommentReconcileOutcome::Reopened { include_resolved: true },
             };
             comments::reconcile_comments_for_task(&tx, &revision_id, comments, &now)?;
-            resolve_attention_kind_in_tx(&tx, &revision_id, WORKSPACE_POSITIONING_REFUSED)?;
+            resolve_ended_pr_positioning_attentions_in_tx(&tx, &revision_id)?;
             resolve_attention_kind_in_tx(&tx, &revision_id, PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND)?;
             super::held_revision_release::resolve_unplaceable_attention_in_tx(&tx, &revision_id)?;
             attentions::lifecycle::dismiss_open_question_groups_for_task_in_tx(

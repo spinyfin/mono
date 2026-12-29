@@ -137,12 +137,33 @@ pub struct CubeCliError {
     pub stdout: String,
 }
 
+/// Non-open pull request state reported structurally by `cube workspace goto --pr`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefusedPrState {
+    Merged,
+    Closed,
+}
+
 impl CubeCliError {
     /// Only cube's explicit structured refusal suppresses positioning retries.
     /// Older binaries, transport errors and malformed payloads remain retryable.
     pub fn positioning_refused(&self) -> bool {
         self.structured_envelope()
             .is_some_and(|value| value["error_kind"] == "workspace_positioning_refused" && value["retryable"] == false)
+    }
+
+    /// Non-open PR state carried on a structured positioning refusal (`"MERGED"`
+    /// or `"CLOSED"`), or `None` when the refusal concerns an open PR or came
+    /// from an envelope that omits `pr_state`.
+    pub fn refused_non_open_pr_state(&self) -> Option<RefusedPrState> {
+        if !self.positioning_refused() {
+            return None;
+        }
+        match self.structured_envelope()?["pr_state"].as_str()? {
+            "MERGED" => Some(RefusedPrState::Merged),
+            "CLOSED" => Some(RefusedPrState::Closed),
+            _ => None,
+        }
     }
 
     /// Cube's retry classification.
@@ -334,6 +355,42 @@ mod refusal_message_tests {
             ..error
         };
         assert_eq!(transient.refusal_message(), None);
+    }
+
+    #[test]
+    fn refused_non_open_pr_state_reads_only_structured_pr_state() {
+        use super::RefusedPrState;
+
+        for (payload, expected) in [
+            (
+                r#"{"error":"PR 7 is MERGED","error_kind":"workspace_positioning_refused","retryable":false,"pr_state":"MERGED"}"#,
+                Some(RefusedPrState::Merged),
+            ),
+            (
+                r#"{"error":"PR 7 is CLOSED","error_kind":"workspace_positioning_refused","retryable":false,"pr_state":"CLOSED"}"#,
+                Some(RefusedPrState::Closed),
+            ),
+            (
+                r#"{"error":"PR 7 is MERGED","error_kind":"workspace_positioning_refused","retryable":false}"#,
+                None,
+            ),
+            (
+                r#"{"error":"PR 7 returned no head.ref","error_kind":"workspace_positioning_refused","retryable":false,"pr_state":"OPEN"}"#,
+                None,
+            ),
+            (
+                r#"{"error":"network","error_kind":"command_failed","retryable":true,"pr_state":"MERGED"}"#,
+                None,
+            ),
+        ] {
+            let error = CubeCliError {
+                host: "local".into(),
+                exit_code: Some(2),
+                stderr: payload.into(),
+                stdout: String::new(),
+            };
+            assert_eq!(error.refused_non_open_pr_state(), expected, "{payload}");
+        }
     }
 }
 

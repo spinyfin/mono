@@ -2,6 +2,7 @@
 //! exercises completion, dispatch or sweeps against a fake cube and publisher.
 //! Compiled only with the `test-support` feature.
 
+use std::ops::Deref;
 use std::path::Path;
 
 use anyhow::Result;
@@ -381,7 +382,32 @@ pub struct RecordingPublisher {
     pub pr_reconcile_requests: Mutex<Vec<String>>,
 }
 
+/// [`RecordingPublisher`] that reports one extra feature flag as enabled.
+///
+/// Default recorders keep `feature_flag_enabled` false so a test must opt
+/// into a default-ON production flag when it exercises that path.
+pub struct RecordingPublisherWithFlag {
+    inner: RecordingPublisher,
+    flag: String,
+}
+
+impl Deref for RecordingPublisherWithFlag {
+    type Target = RecordingPublisher;
+
+    fn deref(&self) -> &RecordingPublisher {
+        &self.inner
+    }
+}
+
 impl RecordingPublisher {
+    /// Recorder that reports `flag` as enabled.
+    pub fn with_enabled_flag(flag: impl Into<String>) -> RecordingPublisherWithFlag {
+        RecordingPublisherWithFlag {
+            inner: Self::default(),
+            flag: flag.into(),
+        }
+    }
+
     /// Reasons published as runtime-class invalidations, in order.
     pub async fn runtime_reasons(&self) -> Vec<String> {
         self.runtime_events
@@ -522,6 +548,37 @@ impl ExecutionPublisher for RecordingPublisher {
             }
         }
         self.typed_events.lock().await.push((product_id.to_owned(), event));
+    }
+}
+
+#[async_trait]
+impl ExecutionPublisher for RecordingPublisherWithFlag {
+    fn feature_flag_enabled(&self, flag_name: &str) -> bool {
+        flag_name == self.flag
+    }
+
+    async fn request_pr_reconcile(&self, pr_url: &str) {
+        self.inner.request_pr_reconcile(pr_url).await;
+    }
+
+    async fn publish(&self, execution_id: &str, work_item_id: &str, status: &str, reason: &str) {
+        self.inner.publish(execution_id, work_item_id, status, reason).await;
+    }
+
+    async fn publish_work_item_changed(&self, product_id: &str, work_item_id: &str, reason: &str) {
+        self.inner
+            .publish_work_item_changed(product_id, work_item_id, reason)
+            .await;
+    }
+
+    async fn publish_work_item_runtime_changed(&self, product_id: &str, work_item_id: &str, reason: &str) {
+        self.inner
+            .publish_work_item_runtime_changed(product_id, work_item_id, reason)
+            .await;
+    }
+
+    async fn publish_frontend_event_on_product(&self, product_id: &str, event: FrontendEvent) {
+        self.inner.publish_frontend_event_on_product(product_id, event).await;
     }
 }
 

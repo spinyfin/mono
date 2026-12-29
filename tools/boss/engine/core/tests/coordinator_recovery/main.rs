@@ -12,6 +12,7 @@ mod helpers;
 mod answer_agent_positioning;
 mod blocked_workspace;
 mod conflict_workspace;
+mod ended_pr_review_positioning;
 mod lease_retry;
 mod live_writer_deferral;
 mod positioning_refusal;

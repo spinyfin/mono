@@ -777,3 +777,317 @@ async fn merged_pr_cancels_the_single_reviewer_still_queued_for_a_held_chore() {
 async fn closed_pr_cancels_the_single_reviewer_still_queued_for_a_held_chore() {
     single_reviewer_held_row_ends_with(PrLifecycleState::ClosedUnmerged, "PR closed unmerged").await;
 }
+
+fn recovery_publisher() -> boss_execution_contracts::test_doubles::RecordingPublisherWithFlag {
+    RecordingPublisher::with_enabled_flag(boss_feature_flags::ENDED_PR_REVIEW_RECOVERY_FLAG)
+}
+
+/// Seed a card already stuck in `blocked: workspace_positioning_refused` with
+/// an open `workspace_positioning_refused` attention item (the state left
+/// behind when a late `pr_review` hit `PositioningRefused` on a merged or
+/// closed PR).
+fn seed_already_stuck_positioning_refused_chore(db: &WorkDb, name: &str, pr: &str) -> (String, String) {
+    let (product_id, chore_id, _) = chore_held_for_review(db, name, pr);
+    let review = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(chore_id.clone())
+                .kind(ExecutionKind::PrReview)
+                .status(ExecutionStatus::Claimed)
+                .pr_url(pr)
+                .repo_remote_url(REPO)
+                .build(),
+        )
+        .unwrap();
+    db.record_workspace_positioning_refusal(
+        &review.id,
+        "review-worker-25",
+        None,
+        "Cube command failed: refused",
+        "PR 3907 (acme/widget) is MERGED — cannot position on a non-open PR.",
+    )
+    .unwrap();
+    let stuck = task(db, &chore_id);
+    assert_eq!(stuck.status, TaskStatus::Blocked);
+    assert_eq!(
+        stuck.blocked_reason.as_deref(),
+        Some(crate::work::WORKSPACE_POSITIONING_REFUSED)
+    );
+    assert!(stuck.blocked_detail.is_some());
+    assert!(
+        db.list_attention_items_for_work_item(&chore_id)
+            .unwrap()
+            .iter()
+            .any(|item| item.status == "open" && item.kind == crate::work::WORKSPACE_POSITIONING_REFUSED)
+    );
+    (product_id, chore_id)
+}
+
+#[tokio::test]
+async fn already_stuck_positioning_refused_card_recovers_to_done_and_closes_attention_on_merge() {
+    let (_dir, db) = open_db();
+    let (_product_id, chore_id) = seed_already_stuck_positioning_refused_chore(&db, "stuck-5737", PR);
+    let input = crate::work::ReviewBatchCreateInput::builder()
+        .cycle_root_id(chore_id.clone())
+        .base_sha("base-sha")
+        .classification(
+            boss_protocol::ReviewClassification::builder()
+                .changed_files(vec!["src/lib.rs".to_owned()])
+                .complexity_flags(vec![])
+                .has_production_code(true)
+                .metadata_missing(vec![])
+                .production_languages(vec![boss_protocol::ReviewLanguageBucket::Rust])
+                .profile(boss_protocol::ReviewProfile::Deep)
+                .subsystem_buckets(vec!["src".to_owned()])
+                .build(),
+        )
+        .phase(boss_protocol::ReviewBatchPhase::PreMerge)
+        .pr_number(3907)
+        .pr_url(PR)
+        .target_sha("head-a")
+        .build();
+    let _ = db.create_pre_merge_review_batch(input, REPO).unwrap();
+
+    // While the PR is genuinely open, the merge poller leaves the real block
+    // and its attention item untouched.
+    let probe = StubProbe::new();
+    probe
+        .states
+        .lock()
+        .unwrap()
+        .insert(PR.to_owned(), Ok(probe_ci_failing(PR, "head-a")));
+    let open = run_one_pass(&db, probe.as_ref(), &recovery_publisher(), None, None, None).await;
+    assert_eq!(open.total_transitions(), 0, "{open:?}");
+    let still_blocked = task(&db, &chore_id);
+    assert_eq!(still_blocked.status, TaskStatus::Blocked);
+    assert_eq!(
+        still_blocked.blocked_reason.as_deref(),
+        Some(crate::work::WORKSPACE_POSITIONING_REFUSED)
+    );
+    assert!(
+        db.list_attention_items_for_work_item(&chore_id)
+            .unwrap()
+            .iter()
+            .any(|item| item.status == "open" && item.kind == crate::work::WORKSPACE_POSITIONING_REFUSED)
+    );
+
+    // Once the PR is merged, the next pass moves the stuck card to Done,
+    // clears blocked_reason and blocked_detail, closes the positioning
+    // attention item, and triggers the eligible PostMerge review batch.
+    probe.set_probe(
+        PR,
+        PrLifecycleProbe::builder()
+            .url(PR.to_owned())
+            .state(PrLifecycleState::Merged)
+            .maybe_base_ref_oid(Some("base-sha".to_owned()))
+            .maybe_head_ref_oid(Some("head-a".to_owned()))
+            .maybe_merge_commit_oid(Some("merge-sha-3907".to_owned()))
+            .labels(Vec::new())
+            .review(boss_observation_contracts::PrReviewState::Unknown)
+            .build(),
+    );
+    let merged = run_one_pass(&db, probe.as_ref(), &recovery_publisher(), None, None, None).await;
+    assert_eq!(merged.merged, 1, "{merged:?}");
+
+    let recovered = task(&db, &chore_id);
+    assert_eq!(recovered.status, TaskStatus::Done);
+    assert!(recovered.blocked_reason.is_none());
+    assert!(recovered.blocked_detail.is_none());
+    assert!(recovered.completed_at.is_some());
+    assert_eq!(db.get_merge_evidence(&chore_id).unwrap().unwrap().canonical_pr_url, PR);
+    assert!(
+        db.list_attention_items_for_work_item(&chore_id)
+            .unwrap()
+            .iter()
+            .all(|item| item.status != "open"),
+        "all open positioning/deferred attentions must close on recovery"
+    );
+    assert!(db.list_positioning_holds().unwrap().is_empty());
+    assert!(
+        db.review_batch_for_target(&chore_id, boss_protocol::ReviewBatchPhase::PostMerge, "merge-sha-3907")
+            .unwrap()
+            .is_some(),
+        "post-merge review path must still create the PostMerge batch for a Deep PR"
+    );
+}
+
+#[tokio::test]
+async fn already_stuck_positioning_refused_card_retires_via_closed_unmerged_when_pr_closed() {
+    let (_dir, db) = open_db();
+    let (_product_id, chore_id) = seed_already_stuck_positioning_refused_chore(&db, "stuck-closed", PR);
+    let probe = StubProbe::new();
+    probe.set(PR, PrLifecycleState::ClosedUnmerged);
+
+    let (outcome, _) = reconcile_one(&db, probe.as_ref(), &recovery_publisher(), None, None, None, PR).await;
+
+    assert_eq!(outcome.closed_unmerged, 1, "{outcome:?}");
+    assert_eq!(outcome.merged, 0, "{outcome:?}");
+    let retired = task(&db, &chore_id);
+    assert_eq!(retired.status, TaskStatus::Done);
+    assert!(retired.blocked_reason.is_none());
+    assert!(retired.blocked_detail.is_none());
+    assert!(db.get_merge_evidence(&chore_id).unwrap().is_none());
+    assert!(
+        db.list_attention_items_for_work_item(&chore_id)
+            .unwrap()
+            .iter()
+            .all(|item| item.status != "open")
+    );
+}
+
+#[tokio::test]
+async fn unlisted_blocked_card_finishes_on_merge_and_keeps_existing_handling_on_unmerged_close() {
+    let (_dir, db) = open_db();
+    let (_product_id, chore_id) = make_chore_in_review(&db, "blocked-signoff", PR);
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks
+             SET status = 'blocked',
+                 blocked_reason = 'deletion_signoff',
+                 blocked_detail = 'Removed public helper'
+             WHERE id = ?1",
+            [&chore_id],
+        )
+        .unwrap();
+    db.upsert_work_item_attention(
+        &chore_id,
+        boss_engine_storage_values::attention_kinds::MERGED_PARENT_DELETION_SIGNOFF_ATTENTION_KIND,
+        "Deletion sign-off required",
+        "Removed public helper",
+    )
+    .unwrap();
+
+    // Closed without merging keeps existing handling: unlisted human-gated
+    // blocks are not silently retired as closed-unmerged.
+    let closed_probe = StubProbe::new();
+    closed_probe.set(PR, PrLifecycleState::ClosedUnmerged);
+    let closed = run_one_pass(&db, closed_probe.as_ref(), &recovery_publisher(), None, None, None).await;
+    assert_eq!(closed.closed_unmerged, 0, "{closed:?}");
+    assert_eq!(task(&db, &chore_id).status, TaskStatus::Blocked);
+    assert_eq!(task(&db, &chore_id).blocked_reason.as_deref(), Some("deletion_signoff"));
+
+    // Merging into the default branch always finishes the work item.
+    let merged_probe = StubProbe::new();
+    merged_probe.set(PR, PrLifecycleState::Merged);
+    let merged = run_one_pass(&db, merged_probe.as_ref(), &recovery_publisher(), None, None, None).await;
+    assert_eq!(merged.merged, 1, "{merged:?}");
+    let finished = task(&db, &chore_id);
+    assert_eq!(finished.status, TaskStatus::Done);
+    assert!(finished.blocked_reason.is_none());
+    assert!(finished.blocked_detail.is_none());
+    assert!(
+        db.list_attention_items_for_work_item(&chore_id)
+            .unwrap()
+            .iter()
+            .all(|item| item.status != "open")
+    );
+}
+
+#[tokio::test]
+async fn orphaned_delivered_revision_stuck_on_positioning_refusal_settles_to_done() {
+    let (_dir, db) = open_db();
+    let (_product_id, root_id) = make_chore_in_review(&db, "done-root", CLOSED_PR);
+    let rev_id = revision_in_review(
+        &db,
+        "task_rev_delivered_stuck",
+        &root_id,
+        "PR #3750 review: 1 finding(s)",
+        "pr_review:exec_stuck",
+    );
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'active', pr_url = ?2 WHERE id = ?1",
+            rusqlite::params![rev_id, CLOSED_PR],
+        )
+        .unwrap();
+    let impl_exec = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(rev_id.clone())
+                .kind(ExecutionKind::RevisionImplementation)
+                .status(ExecutionStatus::Ready)
+                .repo_remote_url(REPO)
+                .build(),
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'completed', finished_at = '10' WHERE id = ?1",
+            [&impl_exec.id],
+        )
+        .unwrap();
+    let review_exec = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(rev_id.clone())
+                .kind(ExecutionKind::PrReview)
+                .status(ExecutionStatus::Claimed)
+                .pr_url(CLOSED_PR)
+                .repo_remote_url(REPO)
+                .build(),
+        )
+        .unwrap();
+    db.record_workspace_positioning_refusal(
+        &review_exec.id,
+        "review-worker-1",
+        None,
+        "Cube command failed: refused",
+        "PR 3750 is MERGED",
+    )
+    .unwrap();
+    db.update_work_item(
+        &root_id,
+        WorkItemPatch {
+            status: Some("done".into()),
+            ..WorkItemPatch::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(task(&db, &rev_id).status, TaskStatus::Blocked);
+
+    let probe = StubProbe::new();
+    probe.set(CLOSED_PR, PrLifecycleState::Merged);
+    let outcome = run_one_pass(&db, probe.as_ref(), &RecordingPublisher::default(), None, None, None).await;
+    assert_eq!(outcome.orphaned_revisions_settled, 1, "{outcome:?}");
+
+    let settled = task(&db, &rev_id);
+    assert_eq!(settled.status, TaskStatus::Done);
+    assert!(settled.blocked_reason.is_none());
+    assert!(settled.blocked_detail.is_none());
+    assert!(
+        db.list_attention_items_for_work_item(&rev_id)
+            .unwrap()
+            .iter()
+            .all(|item| item.status != "open")
+    );
+}
+
+#[tokio::test]
+async fn kill_switch_off_skips_extra_blocked_card_merge_probes() {
+    let (_dir, db) = open_db();
+    let (_product_id, stuck_id) = seed_already_stuck_positioning_refused_chore(&db, "stuck-flag-off", PR);
+    let (_product_id2, gated_id) = make_chore_in_review(&db, "blocked-signoff-flag-off", PR);
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks
+             SET status = 'blocked',
+                 blocked_reason = 'deletion_signoff',
+                 blocked_detail = 'Removed public helper',
+                 pr_url = ?2
+             WHERE id = ?1",
+            rusqlite::params![gated_id, format!("{PR}-gated")],
+        )
+        .unwrap();
+
+    let probe = StubProbe::new();
+    probe.set(PR, PrLifecycleState::Merged);
+    probe.set(&format!("{PR}-gated"), PrLifecycleState::Merged);
+    let outcome = run_one_pass(&db, probe.as_ref(), &RecordingPublisher::default(), None, None, None).await;
+    assert_eq!(outcome.total_transitions(), 0, "{outcome:?}");
+    assert_eq!(task(&db, &stuck_id).status, TaskStatus::Blocked);
+    assert_eq!(task(&db, &gated_id).status, TaskStatus::Blocked);
+}

@@ -69,6 +69,13 @@ use crate::work::{
 use boss_engine_gh_invocation::gh_output;
 use boss_engine_utils::iso8601::parse_iso8601_lenient;
 use boss_execution_contracts::{CubeClient, ExecutionPublisher};
+
+/// Whether late pre-merge reviews of ended PRs retire quietly and extra
+/// blocked-card merge watches run. Default ON in production; test doubles
+/// report false unless the test enables the flag.
+pub(crate) fn ended_pr_review_recovery_enabled(publisher: &dyn ExecutionPublisher) -> bool {
+    publisher.feature_flag_enabled(boss_feature_flags::ENDED_PR_REVIEW_RECOVERY_FLAG)
+}
 // GitHub-call attribution. Every path in this module that reaches GitHub
 // runs inside a `gh_scope`, because "the merge poller" is not a fine
 // enough answer: the batched full sweep and the un-batched per-PR

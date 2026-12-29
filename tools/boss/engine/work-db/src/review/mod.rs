@@ -7,6 +7,7 @@ pub(crate) mod non_blocking_finding_routing;
 pub(crate) mod review_badge;
 pub(crate) mod review_batch_member_lookup;
 pub(crate) mod review_batch_quota;
+pub(crate) mod review_batch_reap;
 pub(crate) mod review_batch_solo;
 pub(crate) mod review_batch_supersession;
 pub(crate) mod review_batches;

@@ -129,3 +129,117 @@ pub(crate) async fn settle_orphaned_revision_chain(
     publisher.kick_scheduler();
     outcome.orphaned_revisions_settled += settled.len();
 }
+
+pub(crate) async fn mark_merged(
+    work_db: &WorkDb,
+    publisher: &dyn ExecutionPublisher,
+    host: Option<&dyn SweepHost>,
+    candidate: &PendingMergeCheck,
+    probe: &PrLifecycleProbe,
+) -> bool {
+    // Every merge-completion caller shares this guard: a merge into a branch
+    // other than the default does not land the work.
+    if probe.base_branch_error.is_some() {
+        if let Some(open) = super::open_base_refusals(work_db, candidate) {
+            super::refuse_unlanded_base(work_db, publisher, candidate, probe, &open).await;
+        }
+        return false;
+    }
+    let observation = match work_db.observe_chore_pr_merged_with_plan_gate_at_head(
+        &candidate.work_item_id,
+        &candidate.pr_url,
+        probe.head_ref_oid.as_deref(),
+        publisher.feature_flag_enabled("background_coordinator"),
+    ) {
+        Ok(observation) => observation,
+        Err(err) => {
+            tracing::warn!(
+                work_item_id = %candidate.work_item_id,
+                pr_url = %candidate.pr_url,
+                ?err,
+                "merge poller: failed to mark work item merged",
+            );
+            return false;
+        }
+    };
+    if let Some(prior) = observation.cleared_queue_state.as_deref() {
+        tracing::info!(
+            work_item_id = %candidate.work_item_id,
+            pr_url = %candidate.pr_url,
+            prior_merge_queue_state = prior,
+            new_merge_queue_state = Option::<&str>::None,
+            in_merge_queue = probe.in_merge_queue,
+            auto_merge_enabled = probe.auto_merge_enabled,
+            "merge poller: card Merging lane state changed",
+        );
+    }
+    let Some(updated) = observation.completed_task else {
+        if observation.changed {
+            publisher
+                .publish_work_item_changed(&candidate.product_id, &candidate.work_item_id, "pr_merge_observed")
+                .await;
+        }
+        return false;
+    };
+    publisher
+        .publish_work_item_changed(&candidate.product_id, &updated.id, "pr_merged")
+        .await;
+    publisher.kick_scheduler();
+    tracing::info!(
+        work_item_id = %updated.id,
+        kind = %updated.kind,
+        pr_url = %candidate.pr_url,
+        "merge poller: PR merged; work item moved to done",
+    );
+    // Auto-populate the per-task doc pointer on merge for every kind.
+    // The project-level design-doc pointer is a separate mechanism
+    // (the `kind=design` + project_id arm below). Errors are logged
+    // inside the detector.
+    let Some(host) = host else {
+        return true;
+    };
+    host.on_task_doc_pr_merged(
+        work_db,
+        &updated.id,
+        &candidate.product_id,
+        &candidate.pr_url,
+        probe.base_ref_name.as_deref(),
+    )
+    .await;
+    if matches!(updated.kind, TaskKind::Design | TaskKind::DesignPostmortem)
+        && let Some(ref project_id) = updated.project_id
+    {
+        host.on_design_pr_merged(
+            work_db,
+            &updated.id,
+            &candidate.product_id,
+            project_id,
+            &candidate.pr_url,
+            probe.base_ref_name.as_deref(),
+        )
+        .await;
+
+        // Materialise the worker-submitted plan after recording the merged
+        // design-doc pointer. The background pass validates the stored plan
+        // and stages tasks; missing or invalid plans create no implementation
+        // work. No model or document-fetch call is made here.
+        //
+        // Only the initial `design` task triggers this: a postmortem's PR
+        // updates the *existing* doc to reflect what already shipped, not a
+        // fresh "Proposed implementation task breakdown" the Populator
+        // should materialise into new work — re-running it here would spawn
+        // a duplicate task batch off a doc that was never meant to seed one.
+        if updated.kind == TaskKind::Design {
+            host.enqueue_from_merge(
+                work_db,
+                PopulationRequest {
+                    project_id: project_id.clone(),
+                    product_id: candidate.product_id.clone(),
+                    design_task_id: updated.id.clone(),
+                    pr_url: candidate.pr_url.clone(),
+                },
+            );
+        }
+    }
+    true
+}

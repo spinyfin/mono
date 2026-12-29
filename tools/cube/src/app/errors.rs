@@ -26,13 +26,58 @@ impl RunResult {
     }
 }
 
+/// Non-open GitHub pull request state carried on a structured positioning refusal
+/// so callers distinguish an ended PR from an open-PR refusal without parsing prose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NonOpenPrState {
+    Merged,
+    Closed,
+}
+
+impl NonOpenPrState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Merged => "MERGED",
+            Self::Closed => "CLOSED",
+        }
+    }
+}
+
+/// Structured payload of [`CubeError::PositioningRefused`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PositioningRefusal {
+    pub message: String,
+    pub pr_state: Option<NonOpenPrState>,
+}
+
+impl std::fmt::Display for PositioningRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl From<String> for PositioningRefusal {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            pr_state: None,
+        }
+    }
+}
+
+impl From<&str> for PositioningRefusal {
+    fn from(message: &str) -> Self {
+        Self::from(message.to_owned())
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum CubeError {
     #[error("shared-store maintenance is rewriting the operation log; retry shortly (temporary contention)")]
     MaintenanceBusy,
     /// Repository state must change before positioning can succeed.
     #[error("{0}")]
-    PositioningRefused(String),
+    PositioningRefused(PositioningRefusal),
     #[error(
         "jj maintenance recovery pending for {0}; retry shortly or run `cube repo gc <repo>` for the owning store; an unknown owner requires verified operator recovery"
     )]
@@ -233,6 +278,13 @@ pub(super) const JJ_NO_REMOTE_BOOKMARK_SIGNATURE: &str = "no such remote bookmar
 pub(super) const JJ_REVISION_DOESNT_EXIST_SIGNATURE: &str = "doesn't exist";
 
 impl CubeError {
+    pub fn positioning_refused_non_open_pr(pr_state: NonOpenPrState, message: impl Into<String>) -> Self {
+        Self::PositioningRefused(PositioningRefusal {
+            message: message.into(),
+            pr_state: Some(pr_state),
+        })
+    }
+
     /// Machine-readable classification; callers must never parse the diagnostic.
     pub fn json_error(&self) -> Value {
         let mut payload = serde_json::json!({
@@ -241,8 +293,11 @@ impl CubeError {
         // Only variants that have a stable kind carry `error_kind`. Labelling
         // every other failure `command_failed` would pretend classification
         // that is not actually known.
-        if matches!(self, Self::PositioningRefused(_)) {
+        if let Self::PositioningRefused(refusal) = self {
             payload["error_kind"] = Value::String("workspace_positioning_refused".into());
+            if let Some(pr_state) = refusal.pr_state {
+                payload["pr_state"] = Value::String(pr_state.as_str().into());
+            }
         }
         // Only variants whose retryability is known carry the field; an
         // unclassified error says nothing rather than claiming it is retryable.

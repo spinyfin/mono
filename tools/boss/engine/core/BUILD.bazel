@@ -421,6 +421,7 @@ _COORDINATOR_RECOVERY_DEPS = [
     "//tools/boss/engine/engine-test-support",
     "//tools/boss/engine/execution-contracts:execution_contracts_test_support",
     "//tools/boss/engine/host-execution",
+    "//tools/boss/engine/observation-contracts:observation_contracts_test_support",
     "//tools/boss/engine/recovery",
     "//tools/boss/engine/recovery-fixtures",
     "//tools/boss/engine/review-guide",
