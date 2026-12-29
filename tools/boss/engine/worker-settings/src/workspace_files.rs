@@ -287,8 +287,8 @@ fn settings_value(
     options: &crate::driver::LaunchOptions,
 ) -> serde_json::Value {
     // Rich-tier ProgressObservation (design §1.5): the resolved driver wires
-    // every hook event to the `boss-event` forwarder (or declares a
-    // StdoutJsonl ingress with no hooks), producing the `WorkerEvent` stream
+    // every hook event to the `boss-event` forwarder (or declares an
+    // AgentJsonlFile ingress with no hooks), producing the `WorkerEvent` stream
     // that drives the activity machine. The env-prefix rationale
     // (`BOSS_RUN_ID` correlation, `BOSS_WORKSPACE` buffering) and the shim
     // command live in the driver's `progress_observation_wiring`.
@@ -320,10 +320,10 @@ fn settings_value(
         // ToolUseInterception (design §1.5): delegate guard wiring to the driver.
         // All interception guards are appended to the forwarder hook the driver
         // wired, which stays the first `PreToolUse` entry so the live-status
-        // machine sees every tool call before any guard can block it. A
-        // `StdoutJsonl` driver's ingress carries no hooks at all (`hooks` is
-        // empty — the documented, supported no-hooks case), so `PreToolUse` may
-        // not exist yet; `pre_tool_use_array` inserts it fresh rather than
+        // machine sees every tool call before any guard can block it. An
+        // `AgentJsonlFile` driver's ingress carries no hooks at all (`hooks`
+        // is empty — the documented, supported no-hooks case), so `PreToolUse`
+        // may not exist yet; `pre_tool_use_array` inserts it fresh rather than
         // assuming a `HookCallback` driver already populated it.
         let pre_tool_use_hooks = pre_tool_use_array(&mut hooks);
 

@@ -1,20 +1,18 @@
 //! Generic JSONL progress reader behind
 //! [`boss_engine_driver::ProgressIngress::AgentJsonlFile`].
 //!
-//! Boss has three progress transports (see
+//! Boss has two progress transports (see
 //! `tools/boss/docs/investigations/codex-progress-channel-decision-2026-07-24.md`):
 //!
 //! - **`HookCallback`** — Claude's settings-file hooks fan every lifecycle/tool
 //!   event out to the `boss-event` shim, which forwards each payload to the
 //!   engine's unix events socket. That path is `boss_engine::events_socket`
 //!   and is untouched by this crate.
-//! - **`StdoutJsonl`** — the worker process itself emits one JSON envelope per
-//!   line on stdout. Nothing forwards it; the engine has to read the stream.
 //! - **`AgentJsonlFile`** — a pane-hosted worker writes raw JSONL to a
 //!   run-private file. The engine tails the file because it does not own the
 //!   pane's pty master.
 //!
-//! Both byte-stream transports use this crate. Their provider dialect stays
+//! The file-tail transport uses this crate. Its provider dialect stays
 //! in the driver-owned per-reader session normalizer.
 //!
 //! Without this reader a hookless driver has no progress signal at all: the
@@ -212,7 +210,7 @@ impl<R: AsyncRead + Unpin> StdoutJsonlProgressReader<R> {
     ///
     /// `driver` is whatever the caller resolved out of the registry for this
     /// run — this crate never names a concrete driver, so the same reader
-    /// serves every `StdoutJsonl` backend.
+    /// serves every file-tail (`AgentJsonlFile`) backend.
     pub fn new(stream: R, driver: Arc<dyn AgentDriver>) -> Self {
         Self::with_config_and_session(
             stream,

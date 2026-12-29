@@ -68,10 +68,9 @@ pub trait WorkerEventSink: Send + Sync {
     ///   keeps the first timestamp), so a second call is a no-op.
     ///
     /// Only a [`crate::driver::ProgressIngress::AgentJsonlFile`] driver
-    /// (Codex today) calls it; `HookCallback` and `StdoutJsonl` drivers have
-    /// no equivalent "file discovered but not yet parsed" gap to close, and
-    /// never call this method at all. Default no-op so test doubles don't
-    /// need to implement it.
+    /// (Codex today) calls it; `HookCallback` drivers have no equivalent
+    /// "file discovered but not yet parsed" gap to close, and never call this
+    /// method at all. Default no-op so test doubles don't need to implement it.
     fn record_driver_attach(&self, _run_id: &str) {}
 
     /// Handle one decoded progress event. Called once per envelope, in stream
@@ -158,10 +157,10 @@ where
 /// Follows the repo's `*_in` injection convention (see
 /// `boss_engine_effort::resolve_spawn_config_in`) so a caller that already
 /// has a registry can reuse it, and so tests can exercise a driver — such as
-/// a real `StdoutJsonl` one — that isn't registered by default.
+/// an `AgentJsonlFile` one — that isn't registered by default.
 ///
 /// The normalisation applied to the stream is a property of the run's
-/// driver, not of this call site, which is what lets a second `StdoutJsonl`
+/// driver, not of this call site, which is what lets another file-tail
 /// backend land without touching this function.
 ///
 /// Decoded envelopes are queued onto a bounded channel and dispatched by a
@@ -582,7 +581,7 @@ mod tests {
 
     // ─── `_in` registry injection ───────────────────────────────────────────
 
-    /// A minimal `StdoutJsonl`-flavoured driver, registered only in this
+    /// A minimal `AgentJsonlFile`-flavoured driver, registered only in this
     /// test, that decodes a Codex-shaped `{"type":"turn.completed"}` line
     /// into `WorkerEvent::Stop`. Every method beyond
     /// `normalize_progress_event`/`descriptor`/`capabilities` is
@@ -805,7 +804,7 @@ mod tests {
         }
     }
 
-    /// The `_in` entry point can drive a real `StdoutJsonl`-shaped driver
+    /// The `_in` entry point can drive an `AgentJsonlFile`-shaped driver
     /// end to end through the fan-out — not just `ClaudeDriver`, the only
     /// driver the default registry has today. Proves the registry is
     /// actually a caller-supplied dependency rather than a fixed constant

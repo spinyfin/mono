@@ -1175,11 +1175,11 @@ pub trait ProgressFileBinding: Send + Sync + std::fmt::Debug {
 /// - Codex has no equally robust hook signal for *progress*: its hook trust
 ///   model fails open and silently on an untrusted/misconfigured hook (no
 ///   error, no log line — reproduction 2 in the decision doc), which is
-///   disqualifying for a liveness signal specifically. Engine-spawned
-///   processes can use their raw stdout JSONL. Pane-hosted Codex workers use
-///   the run-private rollout JSONL file instead, because the engine does not
-///   own Ghostty's pty master. Both byte streams feed the same generic JSONL
-///   reader and shared event fan-out; only their driver normalizers differ.
+///   disqualifying for a liveness signal specifically. Pane-hosted Codex
+///   workers use the run-private rollout JSONL file instead, because the
+///   engine does not own Ghostty's pty master. The file-tail stream feeds the
+///   generic JSONL reader and shared event fan-out; provider dialect stays in
+///   the driver normalizer.
 ///
 /// A driver without hook-callback wiring returns the appropriate byte-stream
 /// arm here rather than an empty [`ProgressObservationWiring`] — the absence

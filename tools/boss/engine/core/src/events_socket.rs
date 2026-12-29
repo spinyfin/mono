@@ -494,7 +494,7 @@ pub fn peer_pid(stream: &UnixStream) -> io::Result<libc::pid_t> {
 /// returned with `run_id: None`.
 ///
 /// This socket is inherently a [`crate::driver::ProgressIngress::HookCallback`]
-/// ingress — a `StdoutJsonl` driver never connects to it — but every
+/// ingress — an `AgentJsonlFile` driver never connects to it — but every
 /// connection can carry a different worker's driver (Claude, Codex, Grok, …),
 /// so the driver is resolved per connection rather than fixed once for the
 /// whole accept loop. `registry` and `work_db` are injected rather than a

@@ -1825,16 +1825,6 @@ fn codex_control_verbs_match_existing_engine_paths() {
     assert_eq!(driver.reap(), ReapDelivery::ProcessGroup);
 }
 
-/// The declaration the engine's process-liveness reapers key off. Codex
-/// is now Persistent like Claude and Grok, so its foreground process
-/// exiting is always a death — no exemption for a delivered turn
-/// boundary, unlike the retired `codex exec` shape.
-#[test]
-fn codex_declares_persistent_lifetime() {
-    let driver = CodexDriver::default();
-    assert_eq!(driver.worker_process_lifetime(), WorkerProcessLifetime::Persistent);
-}
-
 /// The exact transcript captured live in
 /// `docs/investigations/codex-review-eligibility-sandbox-and-structured-output-2026-07-31.md`
 /// section 2: a Codex reviewer whose artifact write was denied by

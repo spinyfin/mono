@@ -67,10 +67,10 @@ fn worker_event_kind(event: &boss_protocol::WorkerEvent) -> &'static str {
 }
 
 /// The engine's [`boss_engine_runtime::stdout_progress::WorkerEventSink`]: a
-/// A byte-stream driver's progress (`StdoutJsonl` or `AgentJsonlFile`) lands
-/// here and takes the identical fan-out the events-socket accept loop takes for a
+/// file-tail driver's progress (`AgentJsonlFile`) lands here and takes the
+/// identical fan-out the events-socket accept loop takes for a
 /// `ProgressIngress::HookCallback` driver. This impl is the whole of the
-/// byte-stream arm's engine-side behaviour — everything downstream is shared
+/// file-tail arm's engine-side behaviour — everything downstream is shared
 /// with the hook path, by construction.
 ///
 /// Newtype around `Arc<ServerState>` because the orphan rule forbids

@@ -1922,8 +1922,7 @@ mod tests {
     /// The periodic sweep reads the same evidence as [`reap_driver_exit_at_pane_input`]:
     /// now that Codex is `Persistent`, a dead pid on a Codex run that
     /// delivered its turn boundary is a genuine orphan, not a finished
-    /// one-shot worker — no driver in the registry declares
-    /// `OneTurnPerProcess` any more.
+    /// one-shot worker.
     #[tokio::test]
     async fn periodic_sweep_now_reaps_a_finished_persistent_codex_worker() {
         let (_dir, db) = open_db();
