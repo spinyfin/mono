@@ -1822,6 +1822,7 @@ async fn subagent_fields_and_running_counts_flow_across_live_resume_and_clear() 
     assert_eq!(cleared_state.view_revision, cleared.view_revision);
     assert_eq!(cleared_state.running_background_agent_count, Some(0));
     assert_eq!(cleared_state.running_unknown_agent_count, Some(0));
+    assert!(cleared_state.agent_roster.as_ref().unwrap().items.is_empty());
 
     // A previously finished agent can resume after Clear chat while its original
     // item stays hidden. The independent roster must still explain the count.

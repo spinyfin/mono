@@ -28,6 +28,23 @@ final class ChatScrollPositionTests: XCTestCase {
         XCTAssertFalse(ChatScrollPositionPolicy.prependedHistory(previousFirst: "old", rowIDs: ["replacement"]))
     }
 
+    func testPlaceholderReplacementAnchorsOnFirstSurvivingRow() {
+        XCTAssertTrue(ChatScrollPositionPolicy.prependedHistory(
+            previousRowIDs: ["unloaded-agent/session", "old"],
+            rowIDs: ["real-agent", "old"]))
+        XCTAssertFalse(ChatScrollPositionPolicy.prependedHistory(
+            previousRowIDs: ["unloaded-agent/session", "old"],
+            rowIDs: ["old"]))
+        var policy = ChatScrollPositionPolicy()
+        policy.readerMoved(offset: 137, contentHeight: 2000, viewportHeight: 600)
+        policy.contentChanged(
+            previousRowIDs: ["unloaded-agent/session", "old"],
+            rowIDs: ["real-agent", "old"],
+            previousPendingCount: 0, pendingCount: 0)
+        XCTAssertEqual(policy.offsetAfterLayout(
+            offset: 137, oldHeight: 2000, newHeight: 2400, viewportHeight: 600), 537)
+    }
+
     func testPrependingHistoryPreservesPixelWithinVisibleMessage() {
         var policy = ChatScrollPositionPolicy()
         policy.readerMoved(offset: 137, contentHeight: 2000, viewportHeight: 600)

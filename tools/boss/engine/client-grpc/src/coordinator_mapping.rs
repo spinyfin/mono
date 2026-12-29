@@ -22,9 +22,18 @@ pub struct RunningAgentCounts {
     pub unknown: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RosterSignature {
+    agents:
+        std::collections::HashMap<String, (CoordinatorChatAgentStatus, CoordinatorChatAgentLaunchMode, Option<u64>)>,
+}
+
 #[derive(Debug, Default)]
 pub struct RunningAgentTracker {
     items: std::collections::HashMap<String, CoordinatorChatItem>,
+    /// Finished agents hidden by Clear chat. Running agents stay visible so
+    /// the independent roster can always explain a live count.
+    roster_hidden: std::collections::HashSet<String>,
 }
 
 impl RunningAgentTracker {
@@ -67,6 +76,55 @@ impl RunningAgentTracker {
         changed
     }
 
+    /// Metadata that changes the roster immediately: a count or a listed
+    /// agent's lifecycle status. Activity-only updates are coalesced by the
+    /// stream instead of emitting a full roster frame per tool event.
+    pub fn roster_signature(&self) -> RosterSignature {
+        let agents = self
+            .items
+            .values()
+            .filter_map(|item| {
+                let CoordinatorChatItemKind::Agent(agent) = &item.kind else {
+                    return None;
+                };
+                let listed = agent.launch_mode == CoordinatorChatAgentLaunchMode::Background
+                    || (agent.launch_mode == CoordinatorChatAgentLaunchMode::Unknown
+                        && agent.status == CoordinatorChatAgentStatus::Running);
+                listed.then(|| {
+                    (
+                        agent.session_id.clone(),
+                        (agent.status, agent.launch_mode, agent.ended_ts_ms),
+                    )
+                })
+            })
+            .collect();
+        RosterSignature { agents }
+    }
+
+    /// Clear chat hides finished agents from the roster while counts and
+    /// running agents remain computed over the whole conversation.
+    pub fn hide_finished_from_roster(&mut self, visible_item_ids: &std::collections::HashSet<String>) {
+        self.roster_hidden.retain(|id| !visible_item_ids.contains(id));
+        for item in self.items.values() {
+            let CoordinatorChatItemKind::Agent(agent) = &item.kind else {
+                continue;
+            };
+            if agent.status != CoordinatorChatAgentStatus::Running && !visible_item_ids.contains(&item.id) {
+                self.roster_hidden.insert(item.id.clone());
+            }
+        }
+    }
+
+    /// Remember items the current view hides. A hidden running agent stays in
+    /// the roster; once it finishes it must not reappear as a recent agent.
+    pub fn note_item_visibility(&mut self, item_id: &str, visible: bool) {
+        if visible {
+            self.roster_hidden.remove(item_id);
+        } else {
+            self.roster_hidden.insert(item_id.to_owned());
+        }
+    }
+
     /// Keep roster frames small even for long conversations or oversized activity text.
     /// Counts remain authoritative when entries exceed this metadata budget.
     pub fn stamp(&self, state: &mut ConversationState, roster_enabled: bool) {
@@ -87,6 +145,9 @@ impl RunningAgentTracker {
                 let CoordinatorChatItemKind::Agent(agent) = &item.kind else {
                     return false;
                 };
+                if agent.status != CoordinatorChatAgentStatus::Running && self.roster_hidden.contains(&item.id) {
+                    return false;
+                }
                 (agent.status == CoordinatorChatAgentStatus::Running
                     && agent.launch_mode != CoordinatorChatAgentLaunchMode::Foreground)
                     || (agent.launch_mode == CoordinatorChatAgentLaunchMode::Background
@@ -841,6 +902,120 @@ mod status_mapping_tests {
                 background: 0,
                 unknown: 0
             }
+        );
+    }
+
+    #[test]
+    fn roster_signature_ignores_activity_only_updates() {
+        use boss_protocol::{CoordinatorChatAgentItem, CoordinatorChatAgentLaunchMode, CoordinatorChatAgentStatus};
+
+        let mut item = CoordinatorChatItem {
+            id: "agent-item".into(),
+            seq: 1,
+            updated_seq: 1,
+            ts_ms: 100,
+            kind: CoordinatorChatItemKind::Agent(
+                CoordinatorChatAgentItem::builder()
+                    .session_id("child")
+                    .name("Check build")
+                    .launch_mode(CoordinatorChatAgentLaunchMode::Background)
+                    .status(CoordinatorChatAgentStatus::Running)
+                    .build(),
+            ),
+        };
+        let mut tracker = RunningAgentTracker::from_items(&[item.clone()]);
+        let before = tracker.roster_signature();
+
+        item.updated_seq = 2;
+        let CoordinatorChatItemKind::Agent(agent) = &mut item.kind else {
+            unreachable!()
+        };
+        agent.latest_activity = Some("bazel test · running".into());
+        assert!(tracker.observe_item(&item));
+        assert_eq!(tracker.roster_signature(), before);
+
+        item.updated_seq = 3;
+        let CoordinatorChatItemKind::Agent(agent) = &mut item.kind else {
+            unreachable!()
+        };
+        agent.status = CoordinatorChatAgentStatus::Completed;
+        agent.ended_ts_ms = Some(1_000);
+        assert!(tracker.observe_item(&item));
+        assert_ne!(tracker.roster_signature(), before);
+    }
+
+    #[test]
+    fn clear_hides_finished_agents_but_keeps_running_counts_and_roster() {
+        use boss_protocol::{CoordinatorChatAgentItem, CoordinatorChatAgentLaunchMode, CoordinatorChatAgentStatus};
+
+        let make =
+            |id: &str, session: &str, status: CoordinatorChatAgentStatus, ended: Option<u64>| CoordinatorChatItem {
+                id: id.into(),
+                seq: 1,
+                updated_seq: 1,
+                ts_ms: 100,
+                kind: CoordinatorChatItemKind::Agent(
+                    CoordinatorChatAgentItem::builder()
+                        .session_id(session)
+                        .name(session)
+                        .launch_mode(CoordinatorChatAgentLaunchMode::Background)
+                        .status(status)
+                        .maybe_ended_ts_ms(ended)
+                        .build(),
+                ),
+            };
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let running = make("running-item", "running", CoordinatorChatAgentStatus::Running, None);
+        let finished = make(
+            "finished-item",
+            "finished",
+            CoordinatorChatAgentStatus::Completed,
+            Some(now_ms),
+        );
+
+        let mut tracker = RunningAgentTracker::from_items(&[running.clone(), finished.clone()]);
+        tracker.hide_finished_from_roster(&std::collections::HashSet::new());
+        let mut state = ConversationState::default();
+        tracker.stamp(&mut state, true);
+        assert_eq!(state.running_background_agent_count, Some(1));
+        let roster = state.agent_roster.unwrap();
+        assert_eq!(roster.items.len(), 1);
+        assert_eq!(roster.items[0].id, "running-item");
+
+        // A running agent hidden by Clear chat must not reappear as a recent
+        // finish when it completes after the snapshot.
+        let mut live = RunningAgentTracker::from_items(&[running.clone(), finished.clone()]);
+        live.note_item_visibility("running-item", false);
+        live.note_item_visibility("finished-item", false);
+        let mut completed = running.clone();
+        completed.updated_seq = 2;
+        let CoordinatorChatItemKind::Agent(agent) = &mut completed.kind else {
+            unreachable!()
+        };
+        agent.status = CoordinatorChatAgentStatus::Completed;
+        agent.ended_ts_ms = Some(now_ms);
+        assert!(live.observe_item(&completed));
+        let mut state = ConversationState::default();
+        live.stamp(&mut state, true);
+        assert_eq!(state.running_background_agent_count, Some(0));
+        assert!(state.agent_roster.unwrap().items.is_empty());
+
+        let mut visible = RunningAgentTracker::from_items(&[running, finished]);
+        visible.hide_finished_from_roster(&std::collections::HashSet::from(["finished-item".to_string()]));
+        let mut state = ConversationState::default();
+        visible.stamp(&mut state, true);
+        assert_eq!(
+            state
+                .agent_roster
+                .unwrap()
+                .items
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<std::collections::HashSet<_>>(),
+            std::collections::HashSet::from(["running-item", "finished-item"])
         );
     }
 }
