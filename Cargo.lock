@@ -3483,6 +3483,7 @@ name = "boss-work-db-test-support"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "boss-engine-utils",
  "boss-pr-review-sources",
  "boss-protocol",
  "boss-work-db",

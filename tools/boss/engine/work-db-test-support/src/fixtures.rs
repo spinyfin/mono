@@ -130,10 +130,7 @@ pub fn create_active_chore(db: &WorkDb, product_id: &str, name: &str) -> String 
 
 pub fn create_execution_started_secs_ago(db: &WorkDb, work_item_id: &str, secs_ago: u64) -> String {
     let execution = request_manual_execution(db, work_item_id);
-    let started_at = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+    let started_at = boss_engine_utils::epoch_time::now_epoch_secs()
         .saturating_sub(secs_ago as i64)
         .max(0);
     db.force_started_at_for_test(&execution.id, started_at).unwrap();
@@ -346,5 +343,16 @@ mod tests {
         force_execution_status_for_test(&db, &chore.id, ExecutionStatus::Completed).unwrap();
         let executions = db.list_executions(Some(&chore.id)).unwrap();
         assert!(executions.iter().all(|row| row.status == ExecutionStatus::Completed));
+    }
+
+    #[test]
+    fn create_execution_started_secs_ago_honours_injected_clock() {
+        let _guard = boss_engine_utils::epoch_time::NowGuard::set(1_700_000_000);
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        let chore = create_test_chore(&db, &product.id, "Clock");
+        let id = create_execution_started_secs_ago(&db, &chore.id, 300);
+        let execution = db.get_execution(&id).unwrap();
+        assert_eq!(execution.started_at.as_deref(), Some("1699999700"));
     }
 }
