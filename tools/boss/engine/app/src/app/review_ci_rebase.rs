@@ -261,6 +261,7 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
                         .mechanism(mechanism)
                         .confirmed_revisions(confirmed_revisions)
                         .maybe_consented_design_plan(consented_design_plan)
+                        .pin_caller_head(caller_expected_head_sha.is_some())
                         .publisher(publisher)
                         .build(),
                     after_rebase,
@@ -500,6 +501,7 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
                         .mechanism(mechanism)
                         .confirmed_revisions(confirmed_revisions)
                         .maybe_consented_design_plan(consented_design_plan)
+                        .pin_caller_head(caller_expected_head_sha.is_some())
                         .publisher(publisher)
                         .reply_already_sent(true)
                         .build(),
@@ -704,6 +706,8 @@ async fn wait_for_rebased_head(
 #[derive(bon::Builder)]
 #[builder(on(String, into))]
 struct ArmAfterCiRebaseArgs {
+    #[builder(default)]
+    pin_caller_head: bool,
     server_state: Arc<ServerState>,
     work_db: Arc<WorkDb>,
     sink: Arc<SessionSink>,
@@ -723,6 +727,7 @@ struct ArmAfterCiRebaseArgs {
 
 async fn arm_after_ci_rebase(args: ArmAfterCiRebaseArgs, after_rebase: AfterRebaseRecord) {
     let ArmAfterCiRebaseArgs {
+        pin_caller_head,
         server_state,
         work_db,
         sink,
@@ -822,6 +827,14 @@ async fn arm_after_ci_rebase(args: ArmAfterCiRebaseArgs, after_rebase: AfterReba
         }
     }
     let pinned_design_plan_head_sha = consented.map(|plan| plan.reviewed_head_sha);
+    // The engine's rebase deliberately adopted a new head for this request.
+    // Keep phone queue submissions pinned to that verified head, rather than
+    // treating a repair as permission to submit any later external push.
+    let caller_head = if pin_caller_head {
+        after_rebase.rebased_head_sha.clone()
+    } else {
+        None
+    };
     match mechanism {
         boss_engine_runtime::merge_mechanism::MergeMechanism::Direct => {
             arm_direct_github_merge(
@@ -863,6 +876,7 @@ async fn arm_after_ci_rebase(args: ArmAfterCiRebaseArgs, after_rebase: AfterReba
                     .retire_stale_and_retry(true)
                     .kick_pr_reconciler(true)
                     .publish_reason("ci_merge_rebase_trunk_submitted")
+                    .maybe_caller_expected_head_sha(caller_head)
                     .maybe_pinned_design_plan_head_sha(pinned_design_plan_head_sha)
                     .after_rebase(after_rebase)
                     .reply_already_sent(reply_already_sent)
