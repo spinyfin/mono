@@ -185,16 +185,7 @@ mod tests {
     async fn dispatch_local_request_tails_stored_transcript_and_errors_on_unknown_run() {
         let (state, dir) = test_server_state();
         let product_id = boss_work_db::test_support::create_product(&state.work_db);
-        let task = state
-            .work_db
-            .fixture_task(
-                boss_work_db::CreateTaskInput::builder()
-                    .product_id(product_id)
-                    .name("Transcript test")
-                    .autostart(false)
-                    .build(),
-            )
-            .unwrap();
+        let task = boss_work_db::test_support::create_test_chore(&state.work_db, &product_id, "Transcript test");
         let execution = state
             .work_db
             .create_execution(
@@ -205,6 +196,9 @@ mod tests {
                     .build(),
             )
             .unwrap();
+        let transcript_path = dir.path().join("stored-transcript.jsonl");
+        let line = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"from stored transcript"}]}}"#;
+        std::fs::write(&transcript_path, format!("{line}\n")).unwrap();
         let run = state
             .work_db
             .create_run(
@@ -212,15 +206,9 @@ mod tests {
                     .execution_id(execution.id)
                     .agent_id("worker-1")
                     .status("running")
+                    .transcript_path(transcript_path.to_str().unwrap())
                     .build(),
             )
-            .unwrap();
-        let transcript_path = dir.path().join("stored-transcript.jsonl");
-        let line = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"from stored transcript"}]}}"#;
-        std::fs::write(&transcript_path, format!("{line}\n")).unwrap();
-        state
-            .work_db
-            .set_run_transcript_path(&run.id, transcript_path.to_str().unwrap())
             .unwrap();
 
         let runtime = AppOperatorRuntime { state };

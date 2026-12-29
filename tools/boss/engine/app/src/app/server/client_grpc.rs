@@ -1069,26 +1069,8 @@ mod board_runtime_tests {
     async fn list_attachments_returns_all_scoped_by_short_id_and_rejects_unknown_ref() {
         let (state, _dir) = test_server_state();
         let product_id = boss_work_db::test_support::create_product(&state.work_db);
-        let task_a = state
-            .work_db
-            .fixture_task(
-                boss_work_db::CreateTaskInput::builder()
-                    .product_id(product_id.clone())
-                    .name("Task A")
-                    .autostart(false)
-                    .build(),
-            )
-            .unwrap();
-        let task_b = state
-            .work_db
-            .fixture_task(
-                boss_work_db::CreateTaskInput::builder()
-                    .product_id(product_id)
-                    .name("Task B")
-                    .autostart(false)
-                    .build(),
-            )
-            .unwrap();
+        let task_a = boss_work_db::test_support::create_test_chore(&state.work_db, &product_id, "Task A");
+        let task_b = boss_work_db::test_support::create_test_chore(&state.work_db, &product_id, "Task B");
         let exec_a = state
             .work_db
             .create_execution(
@@ -1130,7 +1112,7 @@ mod board_runtime_tests {
         let all = runtime.list_attachments(None).await.unwrap();
         assert_eq!(all.attachments.len(), 2);
 
-        let short_id = format!("T{}", task_a.short_id);
+        let short_id = format!("T{}", task_a.short_id.expect("fixture chore has a short id"));
         let scoped = runtime.list_attachments(Some(&short_id)).await.unwrap();
         assert_eq!(scoped.attachments.len(), 1);
         assert_eq!(scoped.attachments[0].id, "atc_app_1");
