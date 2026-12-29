@@ -20,6 +20,9 @@ pub(crate) const WORK_ITEM_PROVENANCE_METADATA_KEY: &str = "work_item_provenance
 #[derive(Debug, Clone, Default, PartialEq, Eq, bon::Builder)]
 #[builder(on(String, into))]
 pub struct CreationProvenance {
+    /// Resolved by the engine from transport identity, never from input.author.
+    #[builder(default)]
+    pub instruction_author: crate::design_instructions::InstructionAuthor,
     /// Optional creator actor override when the ledger's coarse write tier
     /// differs from the originating actor (e.g. human batch creates that write
     /// under `"engine"`, or worker peers whose coarse write tier is `"human"`).
@@ -230,6 +233,14 @@ pub(crate) fn record_creation_provenance_in_tx(
     recorded_at: &str,
     extra: Option<&CreationProvenance>,
 ) -> rusqlite::Result<()> {
+    crate::design_instructions::capture_work_item(
+        conn,
+        work_item_id,
+        extra.map(|e| e.instruction_author).unwrap_or_default(),
+        recorded_at,
+    )
+    .map_err(to_rusqlite_error)?;
+    crate::design_instructions::retain_pr_reference(conn, work_item_id, created_via).map_err(to_rusqlite_error)?;
     if !table_exists(conn, "work_item_creation_provenance").map_err(to_rusqlite_error)? {
         return Ok(());
     }

@@ -153,6 +153,15 @@ impl WorkDb {
         input: CreateCommentInput,
         guide_version_id: Option<&str>,
     ) -> Result<WorkComment> {
+        self.create_comment_with_instruction_author(input, guide_version_id, Default::default())
+    }
+
+    pub fn create_comment_with_instruction_author(
+        &self,
+        input: CreateCommentInput,
+        guide_version_id: Option<&str>,
+        author: crate::design_instructions::InstructionAuthor,
+    ) -> Result<WorkComment> {
         if input.body.trim().is_empty() {
             bail!("comment body may not be empty");
         }
@@ -195,6 +204,7 @@ impl WorkDb {
             )?;
         }
         let comment = query_comment(&conn, &id)?.with_context(|| format!("missing comment after insert: {id}"))?;
+        crate::design_instructions::capture_comment(&conn, &comment, author)?;
         conn.commit()?;
         Ok(comment)
     }

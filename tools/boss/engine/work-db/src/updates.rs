@@ -410,6 +410,18 @@ impl WorkDb {
     /// A caller that can name the code path or the socket peer it is acting
     /// for passes that here; `update_task` is the unattributed default.
     pub fn update_task_with_basis(&self, id: &str, patch: WorkItemPatch, actor: &str, basis: &str) -> Result<WorkItem> {
+        self.update_task_with_instruction_author(id, patch, actor, basis, Default::default())
+    }
+
+    pub fn update_task_with_instruction_author(
+        &self,
+        id: &str,
+        patch: WorkItemPatch,
+        actor: &str,
+        basis: &str,
+        instruction_author: crate::design_instructions::InstructionAuthor,
+    ) -> Result<WorkItem> {
+        let description_submitted = patch.description.is_some();
         let mut conn = self.connect()?;
         let was_deletion_signoff: bool = conn
             .query_row(
@@ -432,6 +444,9 @@ impl WorkDb {
                 provenance: Some(basis),
             },
         )?;
+        if description_submitted {
+            crate::design_instructions::capture_work_item(&tx, id, instruction_author, &now_string())?;
+        }
         commit_and_publish(tx, pending, self.event_bus())?;
         drop(conn);
         // Moving a deletion-signoff card back to Review is the person's

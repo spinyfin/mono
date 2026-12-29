@@ -261,17 +261,22 @@ pub(super) async fn handle_operator_question(ctx: Dispatch, req: FrontendRequest
             server_state.pr_state_checker.as_ref(),
             actor,
             Some(&provenance),
-            boss_work_db::AnswerFlags {
-                suppress_start: suppress,
-                candidate_decisions: server_state.feature_flags.is_enabled("candidate_decisions"),
-                classified_routing: server_state
-                    .feature_flags
-                    .is_enabled("deferred_scope_classified_routing"),
-                owner_approved_ci_rerun: owner_approved_ci_rerun_enabled,
-                post_merge_pr_metadata_followup_completion: server_state
-                    .feature_flags
-                    .is_enabled(boss_feature_flags::POST_MERGE_PR_METADATA_FOLLOWUP_COMPLETION_FLAG),
-            },
+            boss_work_db::AnswerFlags::builder()
+                .instruction_author(server_state.instruction_author(peer_pid))
+                .suppress_start(suppress)
+                .candidate_decisions(server_state.feature_flags.is_enabled("candidate_decisions"))
+                .classified_routing(
+                    server_state
+                        .feature_flags
+                        .is_enabled("deferred_scope_classified_routing"),
+                )
+                .owner_approved_ci_rerun(owner_approved_ci_rerun_enabled)
+                .post_merge_pr_metadata_followup_completion(
+                    server_state
+                        .feature_flags
+                        .is_enabled(boss_feature_flags::POST_MERGE_PR_METADATA_FOLLOWUP_COMPLETION_FLAG),
+                )
+                .build(),
         )
     };
     let write_ms = elapsed_ms(write_started);
@@ -696,6 +701,23 @@ async fn finish_create_work_item(
 /// worker execution identity without publishing per-connection socket ids or
 /// inventing message timestamps.
 fn rpc_creation_provenance(
+    server_state: &ServerState,
+    peer_pid: Option<libc::pid_t>,
+    actor: &str,
+) -> Option<boss_work_db::work_provenance::CreationProvenance> {
+    let origin = rpc_creation_origin(server_state, peer_pid, actor);
+    if !server_state
+        .feature_flags
+        .is_enabled(boss_feature_flags::VERIFIED_DESIGN_INSTRUCTIONS_FLAG)
+    {
+        return origin;
+    }
+    let mut provenance = origin.unwrap_or_default();
+    provenance.instruction_author = server_state.instruction_author(peer_pid);
+    Some(provenance)
+}
+
+fn rpc_creation_origin(
     server_state: &ServerState,
     peer_pid: Option<libc::pid_t>,
     actor: &str,
@@ -1553,7 +1575,13 @@ pub(super) async fn apply_work_item_patch_from(
         } else {
             let basis = resolve_write_basis(&server_state, peer_pid, &session_id, &request_id, source).await;
             work_db
-                .update_work_item_with_basis(&id, patch, actor, &basis)
+                .update_work_item_with_instruction_author(
+                    &id,
+                    patch,
+                    actor,
+                    &basis,
+                    server_state.instruction_author(peer_pid),
+                )
                 .map(|item| (item, None))
         };
         match applied {

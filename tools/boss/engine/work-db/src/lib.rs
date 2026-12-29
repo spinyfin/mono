@@ -854,6 +854,7 @@ mod deferred_scope_tracking;
 pub mod deferred_scope_triage;
 mod dep_helpers;
 mod description_guard;
+pub mod design_instructions;
 mod design_postmortem;
 mod dispatch;
 mod doc_only_doc_link;

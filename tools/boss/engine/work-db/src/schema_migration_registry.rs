@@ -1670,6 +1670,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: crate::utility_call_usage::migrate,
         },
         Migration {
+            id: "20261229_0008_verified_design_instructions".into(),
+            legacy_version: None,
+            apply: boss_design_instructions::migrate,
+        },
+        Migration {
             id: "20261110_0730_wait_input_invalidation".into(),
             legacy_version: None,
             apply: board_projection_schema::refine_triggers,
