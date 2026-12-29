@@ -173,7 +173,7 @@ pub(super) fn measurement_usd_cell(m: &CostMeasurement, format_usd: impl Fn(f64)
             } else {
                 let derived_usd: f64 = m.credit_derived_usd.iter().map(|d| d.usd).sum();
                 if (usd - derived_usd).abs() <= 1e-9 {
-                    format!("derived: {}", derived.join("; "))
+                    mark_minimum_usd(format!("derived: {}", derived.join("; ")), m)
                 } else {
                     format!(
                         "{} (includes derived: {})",
@@ -290,5 +290,33 @@ mod tests {
         assert!(line.contains("main=0.089119 (partial 1/2 runs)"), "{line}");
         assert!(line.contains("auxiliary=0.018345"), "{line}");
         assert!(line.contains("delegated=unknown"), "{line}");
+    }
+
+    #[test]
+    fn measurement_usd_cell_marks_minimum_when_entire_amount_is_credit_derived() {
+        use boss_protocol::CreditUsdDerivation;
+        let m = CostMeasurement::builder()
+            .runs_total(2)
+            .runs_measured(1)
+            .runs_unmeasured(0)
+            .runs_zero(0)
+            .runs_excluded_credit_billed(1)
+            .total_tokens(1_000)
+            .tokens_partial(false)
+            .estimated_usd(0.16)
+            .estimated_usd_partial(true)
+            .unpriced_tokens(1_000)
+            .credit_derived_usd(vec![
+                CreditUsdDerivation::builder()
+                    .unit("kiro_credit")
+                    .credits(4.0)
+                    .usd_per_credit(0.04)
+                    .usd(0.16)
+                    .build(),
+            ])
+            .build();
+        let cell = measurement_usd_cell(&m, |usd| format!("${usd:.2}"));
+        assert!(cell.starts_with("≥ derived: "), "expected ≥ marker, got: {cell}");
+        assert!(cell.contains("4 credits at $0.04/credit"), "{cell}");
     }
 }

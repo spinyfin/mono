@@ -473,7 +473,7 @@ fn record_usd(record: &CostRunRecord, want_usd: bool, kiro_usd_per_credit: f64) 
         };
     }
     if !run_tokens(record).is_measured() {
-        return UsdOutcome::NotRequested;
+        return UsdOutcome::Unpriceable(cause::UNMEASURED);
     }
     let usd = price_run_tokens(
         record_driver_slug(record),

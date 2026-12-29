@@ -6,6 +6,7 @@ workspace = "../../../.."
 
 [dependencies]
 boss-client-listen = { path = "../client-listen" }
+boss-cost-pricing = { path = "../cost-pricing" }
 anyhow = { workspace = true }
 bon = { workspace = true }
 boss-engine-host-load = { path = "../host-load" }

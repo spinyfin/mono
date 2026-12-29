@@ -295,7 +295,8 @@ impl RunFold {
                     acc.2 += derivation.usd;
                 }
             }
-            UsdOutcome::Unpriceable(cause) if crate::classify::is_driver_unpriced_cause(cause) => {}
+            UsdOutcome::Unpriceable(cause)
+                if crate::classify::is_driver_unpriced_cause(cause) || cause == crate::cause::UNMEASURED => {}
             UsdOutcome::Unpriceable(_) => {
                 self.usd_partial = true;
                 *self.unpriced_tokens.get_or_insert(0) += run.tokens.known_total();
@@ -793,5 +794,48 @@ mod tests {
         // Never trims everything away.
         assert_eq!(trimmed_mean(&mut [1, 5, 9], 0.9), Some(5.0));
         assert_eq!(trimmed_mean(&mut [1, 2, 3], f64::NAN), Some(2.0));
+    }
+
+    #[test]
+    fn fold_with_one_priced_and_one_unmeasured_run_is_not_partial_usd() {
+        let mut fold = RunFold::default();
+        fold.add(&RunSample {
+            tokens: RunTokens {
+                input: Some(1_000),
+                output: Some(200),
+                cache_creation: Some(0),
+                cache_read: Some(0),
+            },
+            agent_active_ms: Some(1_000),
+            usage_unavailable: None,
+            usd: UsdOutcome::Estimate {
+                usd: 1.5,
+                unsplit_cache_write: false,
+                notes: crate::PricingNotes::default(),
+                credit_derived: None,
+            },
+            convention: InputConvention::Net,
+            credit_billed: false,
+            provider_credits: None,
+        });
+        fold.add(&RunSample {
+            tokens: RunTokens {
+                input: None,
+                output: None,
+                cache_creation: None,
+                cache_read: None,
+            },
+            agent_active_ms: Some(1_000),
+            usage_unavailable: Some("missing"),
+            usd: UsdOutcome::Unpriceable(crate::cause::UNMEASURED),
+            convention: InputConvention::Net,
+            credit_billed: false,
+            provider_credits: None,
+        });
+        let m = fold.finish();
+        assert_eq!(m.estimated_usd, Some(1.5));
+        assert!(!m.estimated_usd_partial);
+        assert_eq!(m.unpriced_tokens, Some(0));
+        assert_eq!(m.runs_unmeasured, 1);
     }
 }

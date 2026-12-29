@@ -139,11 +139,12 @@ pub struct ExperimentOutcomesOptions<'a> {
     /// Kiro credit allowance used by the quota-share Kiro line. When absent
     /// and the arm has Kiro runs, that line reads "allowance not set".
     pub kiro: Option<&'a KiroAllowance>,
+    /// Optional override for the derived per-credit dollar rate.
+    pub kiro_usd_per_credit: Option<f64>,
     /// When false, a family first launched on Kiro is NotApplicable at readout
     /// regardless of declared scope. Matches `kiro_experiment_enrolment`
     /// (default on).
     #[builder(default = true)]
-    pub kiro_usd_per_credit: Option<f64>,
     pub enrol_kiro: bool,
 }
 

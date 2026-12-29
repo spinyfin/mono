@@ -2100,6 +2100,7 @@ dependencies = [
  "anyhow",
  "bon",
  "boss-client-listen",
+ "boss-cost-pricing",
  "boss-engine-host-load",
  "boss-engine-offsite-backup",
  "serde",

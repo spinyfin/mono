@@ -42,6 +42,13 @@ struct UsageCell: Codable, Equatable, Hashable, Sendable {
     var tasksCompleted: UInt32
     var tasksCompletedCost: CostMeasurement
     var shareOfBucketTotalTokens: Double?
+    var workerUsdRuns: UInt32? = nil
+    var executionsCompletedUsd: UInt32? = nil
+    var distinctPrsUsd: UInt32? = nil
+    var tasksCompletedUsd: UInt32? = nil
+    var tasksCompletedUsdCost: CostMeasurement? = nil
+    var activeUsdMs: Int64? = nil
+    var activeUsdCost: CostMeasurement? = nil
 }
 
 struct UsageBucket: Codable, Equatable, Hashable, Sendable {

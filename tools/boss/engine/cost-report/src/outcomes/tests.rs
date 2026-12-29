@@ -2228,3 +2228,19 @@ fn post_merge_review_sonnet_outcomes_report_stage_cost_findings_and_followup_dis
     assert!((stage_deltas.mean_estimated_usd_per_run.unwrap() - -2.0).abs() < 1e-6);
     assert!((stage_deltas.median_estimated_usd_per_run.unwrap() - -2.0).abs() < 1e-6);
 }
+
+#[test]
+fn unmeasured_non_kiro_run_does_not_raise_unpriced_runs_or_cost_gap() {
+    let mut fam = family(&[]);
+    fam.first_driver = Some("claude".into());
+    fam.merged = true;
+    let mut unmeasured = staged_run("r_unm", "filed_work", None);
+    unmeasured.driver = Some("claude".into());
+    fam.runs = vec![unmeasured];
+
+    let report = build_experiment_outcomes(None, &[fam]);
+    let outcomes = &report.arms[0].outcomes;
+    assert_eq!(outcomes.unpriced_runs, 0);
+    assert_eq!(outcomes.merged_families_cost_unpriced, 0);
+    assert_eq!(outcomes.merged_families_tokens_unmeasured, 1);
+}

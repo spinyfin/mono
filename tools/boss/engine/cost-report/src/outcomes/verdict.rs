@@ -193,7 +193,12 @@ impl Sample {
 /// headline stage is a real zero in the per-finished-family mean, not a
 /// missing value. Unmeasured and partial runs in other stages do not count:
 /// they do not contribute to the headline.
-fn add_finished_family(sample: &mut Sample, family: &FamilyOutcomeRecord, stage: Option<&str>) {
+fn add_finished_family(
+    sample: &mut Sample,
+    family: &FamilyOutcomeRecord,
+    stage: Option<&str>,
+    kiro_usd_per_credit: f64,
+) {
     sample.merged_families += 1;
     if !has_launched_run(family) {
         if family_is_kiro_first(family) {
@@ -252,7 +257,9 @@ fn sample(
     metric: HeadlineMetric<'_>,
 ) -> Sample {
     let mut sample = Sample::default();
-    let kiro_usd_per_credit = options.kiro_usd_per_credit.unwrap_or(boss_cost_pricing::KIRO_USD_PER_CREDIT);
+    let kiro_usd_per_credit = options
+        .kiro_usd_per_credit
+        .unwrap_or(boss_cost_pricing::KIRO_USD_PER_CREDIT);
     let run_scope = matches!(metric, HeadlineMetric::StagePerRun(_))
         .then(|| scope.expect("per-run headline metric requires a stage scope"));
     for family in families.iter().copied().filter(|family| {

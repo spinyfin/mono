@@ -1,6 +1,12 @@
 use super::*;
 use boss_usage_report::{RunTokens, UsdOutcome, price_run_tokens};
 
+#[test]
+fn kiro_rate_string_matches_numeric_default() {
+    let parsed: f64 = KIRO_USD_PER_CREDIT_STR.parse().expect("valid decimal string");
+    assert!((parsed - KIRO_USD_PER_CREDIT).abs() < f64::EPSILON);
+}
+
 fn tokens(prompt: Option<i64>) -> PricedTokens {
     PricedTokens::builder()
         .input(1_000_000)

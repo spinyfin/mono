@@ -2132,6 +2132,27 @@ pub struct UsageCell {
     /// `total_tokens` across all groups (`None` when the cell has no measured
     /// runs or the bucket's measured total is zero).
     pub share_of_bucket_total_tokens: Option<f64>,
+    /// Worker runs in the dollar per-run denominator.
+    #[serde(default)]
+    pub worker_usd_runs: Option<u32>,
+    /// Completed executions including credit-billed executions.
+    #[serde(default)]
+    pub executions_completed_usd: Option<u32>,
+    /// Distinct PRs including credit-billed executions.
+    #[serde(default)]
+    pub distinct_prs_usd: Option<u32>,
+    /// Completed tasks including credit-billed tasks.
+    #[serde(default)]
+    pub tasks_completed_usd: Option<u32>,
+    /// Inclusive dollar measurement for completed tasks.
+    #[serde(default)]
+    pub tasks_completed_usd_cost: Option<CostMeasurement>,
+    /// Active milliseconds included in the dollar active-hour denominator.
+    #[serde(default)]
+    pub active_usd_ms: Option<i64>,
+    /// Dollar measurement restricted to runs with active time.
+    #[serde(default)]
+    pub active_usd_cost: Option<CostMeasurement>,
 }
 
 /// One time bucket in [`TokenUsageSeriesReport::buckets`], ascending by

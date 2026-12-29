@@ -269,7 +269,7 @@ pub const CLIENT_API_LISTEN_SETTING: &str = "client_api.listen";
 /// add-on credit price ($0.04, https://kiro.dev/pricing/, retrieved
 /// 2026-12-29); a plan-specific effective rate can override it.
 pub const KIRO_CREDIT_USD_RATE_SETTING: &str = "kiro.credit_usd_rate";
-pub const DEFAULT_KIRO_CREDIT_USD_RATE: &str = "0.04";
+pub const DEFAULT_KIRO_CREDIT_USD_RATE: &str = boss_cost_pricing::KIRO_USD_PER_CREDIT_STR;
 
 /// Validate a client API listen address, accepting an empty value to disable it.
 pub fn validate_client_api_listen(raw: &str) -> Result<()> {

@@ -17,10 +17,14 @@ mod tests;
 /// Model multipliers are already reflected in the credits Kiro charges, so
 /// they are never applied again. This is a derived view of stored credits,
 /// overridable in settings (`kiro.credit_usd_rate`); it is never billing truth.
-pub const KIRO_USD_PER_CREDIT: f64 = 0.04;
-
-/// Date the Kiro per-credit rate was last sourced.
-pub const KIRO_PRICING_AS_OF: &str = "2026-12-29";
+macro_rules! kiro_credit_rate {
+    ($rate:literal) => {
+        pub const KIRO_USD_PER_CREDIT: f64 = $rate;
+        /// Decimal-string form of the same rate for settings defaults.
+        pub const KIRO_USD_PER_CREDIT_STR: &str = stringify!($rate);
+    };
+}
+kiro_credit_rate!(0.04);
 
 pub struct RateTableUsdEstimator;
 
