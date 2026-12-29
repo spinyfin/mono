@@ -241,6 +241,11 @@ pub fn tmux_session_config_for(driver_name: &str) -> Option<&'static str> {
 /// missed by four seconds in production.
 pub const PROMPT_CACHE_CI_WAIT_MARGIN: Duration = Duration::from_secs(60);
 
+/// How long Amazon Bedrock keeps a prompt-cache prefix after a request.
+/// A CI wait that holds past this window makes the next model request rewrite
+/// the whole context.
+pub const BEDROCK_PROMPT_CACHE_RETENTION: Duration = Duration::from_secs(30 * 60);
+
 /// Provider prompt-cache lifetime for `driver_name`. `None` when the provider
 /// does not expire the cache on a timescale that should bound a CI wait.
 ///
@@ -249,7 +254,7 @@ pub const PROMPT_CACHE_CI_WAIT_MARGIN: Duration = Duration::from_secs(60);
 /// literal would otherwise have to name a field.
 pub fn prompt_cache_retention_for(driver_name: &str) -> Option<Duration> {
     match driver_name {
-        boss_protocol::DRIVER_SLUG_BEDROCK => Some(codex::BEDROCK_PROMPT_CACHE_RETENTION),
+        boss_protocol::DRIVER_SLUG_BEDROCK => Some(BEDROCK_PROMPT_CACHE_RETENTION),
         _ => None,
     }
 }
@@ -2835,7 +2840,7 @@ pub use bedrock_credentials::{
 pub use boss_protocol::DriverRuntimeState;
 pub use bounded_command::abandon_in_flight_commands;
 pub use claude::ClaudeDriver;
-pub use codex::{BEDROCK_PROMPT_CACHE_RETENTION, CodexDriver, CodexProvider};
+pub use codex::CodexDriver;
 pub use grok::GrokDriver;
 pub use investigation_routing::InvestigationRouting;
 pub use kiro::KiroDriver;
@@ -2845,8 +2850,8 @@ pub use provider_limit::{
     format_quota_terminal_detail, redact_diagnostic,
 };
 pub use registry::{
-    DriverRegistry, UnknownDriverSlug, agy_helium_default_enabled, bedrock_opencode_acp_enabled,
-    live_agy_review_member_model, set_agy_helium_default_enabled, set_bedrock_opencode_acp_enabled,
+    DriverRegistry, UnknownDriverSlug, agy_helium_default_enabled, live_agy_review_member_model,
+    set_agy_helium_default_enabled,
 };
 pub use worker_posture::{
     restricted_posture_gate_enabled, set_restricted_posture_gate_enabled, worker_kind_for_execution,

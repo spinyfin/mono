@@ -267,20 +267,6 @@ mod tests {
         assert_eq!(db.driver_cli_refusals().unwrap()["kiro"], "signed out");
     }
 
-    #[tokio::test]
-    async fn old_harness_probe_cannot_restore_a_refusal_after_live_rollback() {
-        let _switch = boss_engine_driver::test_support::bedrock_opencode_override(true);
-        let (_dir, db) = open_db();
-        let probe = tokio::task::spawn_blocking(|| {
-            Err(boss_engine_driver::CliAdmissionRefusal("opencode missing".into()).into())
-        });
-        boss_engine_driver::set_bedrock_opencode_acp_enabled(false);
-        db.complete_cli_admission_probe("bedrock", boss_engine_driver::HARNESS_OPENCODE, probe)
-            .await
-            .unwrap();
-        assert!(!db.driver_cli_refusals().unwrap().contains_key("bedrock"));
-    }
-
     #[test]
     fn kas_refusal_survives_probes_and_retries_after_hold_until_verified_launch() {
         let (_dir, db) = open_db();

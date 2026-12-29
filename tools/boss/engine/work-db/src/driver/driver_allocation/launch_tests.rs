@@ -217,8 +217,7 @@ fn dispatch_claim_reallocates_a_driver_disabled_while_queued_even_after_restart(
 
 #[test]
 fn every_dispatch_kind_respects_zero_share_or_its_explicit_pool_policy() {
-    for opencode in [false, true] {
-        let _switch = boss_engine_driver::test_support::bedrock_opencode_override(opencode);
+    {
         for kind in ExecutionKind::ALL {
             let (_dir, db) = open_db();
             let product = create_test_product(&db);

@@ -4,8 +4,7 @@ use crate::test_support::{create_test_chore, create_test_product, open_db};
 
 #[test]
 fn capability_pin_quota_hold_is_visible_on_card_and_recovers_at_zero_share() {
-    for opencode in [false, true] {
-        let _switch = boss_engine_driver::test_support::bedrock_opencode_override(opencode);
+    {
         for kind in [ExecutionKind::ConflictResolution, ExecutionKind::CiRemediation] {
             for claude_share in [0, 100] {
                 for exhausted_before_insert in [true, false] {
@@ -67,7 +66,7 @@ fn capability_pin_quota_hold_is_visible_on_card_and_recovers_at_zero_share() {
                     // With opencode live, Claude is one of two capable drivers;
                     // at 0% the deterministic capability fallback picks it, at
                     // 100% ordinary allocation lands on the only funded one.
-                    let expected_reason = if opencode && claude_share == 100 {
+                    let expected_reason = if claude_share == 100 {
                         REASON_ALLOCATION
                     } else {
                         REASON_CAPABILITY
@@ -83,7 +82,6 @@ fn capability_pin_quota_hold_is_visible_on_card_and_recovers_at_zero_share() {
 
 #[test]
 fn capability_pin_survives_bedrock_traffic_allocation_kill_switch() {
-    let _switch = boss_engine_driver::test_support::bedrock_opencode_override(true);
     let (_dir, db) = open_db();
     db.set_driver_traffic_split(DriverTrafficSplit::new(0, 0, 100, 0))
         .unwrap();
@@ -136,7 +134,6 @@ fn capability_pin_never_overrides_incompatible_model() {
 
 #[test]
 fn zero_share_capability_fallback_kill_switch_restores_strict_zero_means_zero() {
-    let _switch = boss_engine_driver::test_support::bedrock_opencode_override(true);
     for flag in ["true", "false"] {
         let (_dir, db) = open_db();
         db.set_driver_traffic_split(DriverTrafficSplit::new(0, 0, 100, 0))
@@ -169,7 +166,6 @@ fn zero_share_capability_fallback_kill_switch_restores_strict_zero_means_zero() 
 /// that already failed to launch recovers on its next attempt.
 #[test]
 fn progression_after_a_bedrock_run_is_allocated_to_a_launchable_driver() {
-    let _harness = boss_engine_driver::test_support::bedrock_opencode_override(true);
     let (_dir, db) = open_db();
     let mut split = DriverTrafficSplit::new(0, 10, 0, 0);
     split.bedrock = 90;

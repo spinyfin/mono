@@ -725,7 +725,6 @@ mod tests {
 
     #[test]
     fn answer_agent_execution_filters_refused_bedrock_product_default() {
-        let _harness = boss_engine_driver::test_support::bedrock_opencode_override(true);
         let (_dir, db) = open_db();
         let product = create_test_product(&db);
         db.update_work_item(
@@ -762,7 +761,6 @@ mod tests {
             CreateExecutionInput, DRIVER_SLUG_CODEX, DriverTrafficSplit, ExecutionKind, ExecutionStatus,
         };
 
-        let _harness = boss_engine_driver::test_support::bedrock_opencode_override(true);
         let (_dir, db) = open_db();
         // Force the traffic split to pick claude (the third driver).
         db.set_driver_traffic_split(DriverTrafficSplit::new(0, 100, 0, 0))

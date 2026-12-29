@@ -260,13 +260,6 @@ impl ServerState {
     }
 
     fn has_active_route_trial_for_driver(&self, driver: &str) -> bool {
-        if driver == boss_protocol::DRIVER_SLUG_BEDROCK
-            && !self
-                .feature_flags
-                .is_enabled(boss_feature_flags::BEDROCK_OPENCODE_ACP_FLAG)
-        {
-            return false;
-        }
         let flag = |name: &str| self.feature_flags.is_enabled(name);
         boss_feature_flags::ROUTE_TRIAL_REGISTRY.iter().any(|spec| {
             let candidate = match spec.candidate {

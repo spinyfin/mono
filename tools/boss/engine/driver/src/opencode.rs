@@ -301,12 +301,13 @@ impl AgentDriver for OpencodeBedrockDriver {
         _: &str,
         state: Option<&DriverRuntimeState>,
     ) -> anyhow::Result<()> {
-        if let Some(state) = state {
-            home::teardown_with_for(
-                self.profile,
-                &OpencodeRuntimeState::from_driver_runtime_state(state)?,
-                self.options.as_ref(),
-            )?;
+        let Some(state) = state else {
+            return Ok(());
+        };
+        if let Ok(runtime) = OpencodeRuntimeState::from_driver_runtime_state(state) {
+            home::teardown_with_for(self.profile, &runtime, self.options.as_ref())?;
+        } else if let Ok(legacy) = crate::codex::CodexRuntimeState::from_driver_runtime_state(state) {
+            crate::codex::teardown_legacy_bedrock_token(&legacy.codex_home)?;
         }
         Ok(())
     }

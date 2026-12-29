@@ -4,8 +4,7 @@ use boss_work_db_test_support::WorkDbFixtures as _;
 
 #[tokio::test]
 async fn launch_rechecks_shares_changed_after_claim_for_implementations_revisions_and_reviews() {
-    for opencode in [false, true] {
-        let _switch = boss_engine_driver::test_support::bedrock_opencode_override(opencode);
+    {
         let workspace = tempfile::tempdir().unwrap();
         let (_db_dir, db) = crate::test_support::open_db();
         let product = crate::test_support::create_test_product(&db);
@@ -84,7 +83,7 @@ async fn launch_rechecks_shares_changed_after_claim_for_implementations_revision
                     assert_eq!(composed.spawn_config.driver_source.as_str(), "pool_policy");
                 } else {
                     let expected = if needs_outcomes {
-                        let expected_reason = if opencode && split.claude == 100 {
+                        let expected_reason = if split.claude == 100 {
                             REASON_ALLOCATION
                         } else {
                             REASON_CAPABILITY

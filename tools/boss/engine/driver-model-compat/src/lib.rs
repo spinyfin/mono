@@ -27,9 +27,8 @@ use boss_protocol::{
 /// independent of which driver natively owns the model. `None` when the slug
 /// names no driver, so the caller can leave the decision to the engine.
 ///
-/// `bedrock` answers for the OpenCode harness, which is what the engine runs
-/// unless its `bedrock_opencode_acp` switch is off (a process-local switch the
-/// command line never flips).
+/// `bedrock` answers for the OpenCode harness, which is the only Bedrock
+/// driver the engine launches.
 pub fn driver_accepts_model(driver_slug: &str, model: &str) -> Option<bool> {
     Some(match driver_slug {
         DRIVER_SLUG_CLAUDE => claude::accepts_model(model),

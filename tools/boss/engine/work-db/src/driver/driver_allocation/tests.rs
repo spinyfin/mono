@@ -359,11 +359,10 @@ fn pr_review_executions_record_the_pool_driver_over_a_row_pin() {
 }
 
 /// Conflict resolution and CI remediation require command outcomes. Claude
-/// remains the only funded eligible driver with either Bedrock harness.
+/// remains the only funded eligible driver while Bedrock has zero share.
 #[test]
 fn conflict_resolution_and_ci_remediation_stay_on_claude_regardless_of_the_split() {
-    for opencode in [false, true] {
-        let _switch = boss_engine_driver::test_support::bedrock_opencode_override(opencode);
+    {
         let (_dir, db) = open_db();
         // grok=50, claude=30, codex=20 — claude is a minority share, so this
         // proves the restriction is the capability gate, not a split that
@@ -384,8 +383,7 @@ fn conflict_resolution_and_ci_remediation_stay_on_claude_regardless_of_the_split
                 .unwrap();
             let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
             assert_eq!(
-                decision.reason,
-                if opencode { REASON_ALLOCATION } else { REASON_CAPABILITY },
+                decision.reason, REASON_ALLOCATION,
                 "{kind} must record the capability constraint independently of shares",
             );
             assert_eq!(
@@ -401,8 +399,7 @@ fn conflict_resolution_and_ci_remediation_stay_on_claude_regardless_of_the_split
 /// the harness lacks CommandOutcomeObservation, and Bedrock has zero share.
 #[test]
 fn conflict_resolution_and_ci_remediation_stay_on_claude_when_agy_3p_is_funded() {
-    for opencode in [false, true] {
-        let _switch = boss_engine_driver::test_support::bedrock_opencode_override(opencode);
+    {
         let (_dir, db) = open_db();
         db.set_driver_traffic_split(DriverTrafficSplit::with_agy_3p(0, 30, 0, 0, 70))
             .unwrap();
@@ -419,10 +416,7 @@ fn conflict_resolution_and_ci_remediation_stay_on_claude_when_agy_3p_is_funded()
                 )
                 .unwrap();
             let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
-            assert_eq!(
-                decision.reason,
-                if opencode { REASON_ALLOCATION } else { REASON_CAPABILITY }
-            );
+            assert_eq!(decision.reason, REASON_ALLOCATION);
             assert_eq!(decision.driver.as_deref(), Some(DRIVER_SLUG_CLAUDE));
         }
     }
@@ -433,8 +427,7 @@ fn conflict_resolution_and_ci_remediation_stay_on_claude_when_agy_3p_is_funded()
 /// would then hard-fail on.
 #[test]
 fn conflict_resolution_and_ci_remediation_yield_an_agy_3p_task_pin_to_claude() {
-    for opencode in [false, true] {
-        let _switch = boss_engine_driver::test_support::bedrock_opencode_override(opencode);
+    {
         let (_dir, db) = open_db();
         db.set_driver_traffic_split(DriverTrafficSplit::with_agy_3p(0, 20, 0, 0, 80))
             .unwrap();
@@ -459,10 +452,7 @@ fn conflict_resolution_and_ci_remediation_yield_an_agy_3p_task_pin_to_claude() {
                 )
                 .unwrap();
             let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
-            assert_eq!(
-                decision.reason,
-                if opencode { REASON_ALLOCATION } else { REASON_CAPABILITY }
-            );
+            assert_eq!(decision.reason, REASON_ALLOCATION);
             assert_eq!(decision.driver.as_deref(), Some(DRIVER_SLUG_CLAUDE));
             assert_eq!(
                 db.get_execution_driver_slug(&execution.id).unwrap().as_deref(),
@@ -475,11 +465,10 @@ fn conflict_resolution_and_ci_remediation_yield_an_agy_3p_task_pin_to_claude() {
 /// A live `tasks.driver = codex` pin must yield for ConflictResolution /
 /// CiRemediation rather than record an explicit codex decision the spawn
 /// path would then hard-fail on. Allocation places the row among the
-/// eligible set instead, respecting the live Bedrock capability switch.
+/// eligible set instead.
 #[test]
 fn conflict_resolution_and_ci_remediation_yield_a_codex_task_pin_to_claude() {
-    for opencode in [false, true] {
-        let _switch = boss_engine_driver::test_support::bedrock_opencode_override(opencode);
+    {
         let (_dir, db) = open_db();
         // Claude is a minority share so the result cannot be explained by the
         // split alone: the capability gate must reject Codex. Bedrock is
@@ -508,8 +497,7 @@ fn conflict_resolution_and_ci_remediation_yield_a_codex_task_pin_to_claude() {
                 .unwrap();
             let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
             assert_eq!(
-                decision.reason,
-                if opencode { REASON_ALLOCATION } else { REASON_CAPABILITY },
+                decision.reason, REASON_ALLOCATION,
                 "{kind}: codex pin must yield to allocation among eligible drivers, not record explicit",
             );
             assert_eq!(
@@ -532,8 +520,7 @@ fn conflict_resolution_and_ci_remediation_yield_a_codex_task_pin_to_claude() {
 /// documented way to run a whole product on a non-default driver.
 #[test]
 fn conflict_resolution_and_ci_remediation_yield_a_codex_product_pin_to_claude() {
-    for opencode in [false, true] {
-        let _switch = boss_engine_driver::test_support::bedrock_opencode_override(opencode);
+    {
         let (_dir, db) = open_db();
         db.set_driver_traffic_split(DriverTrafficSplit::new(10, 20, 70, 0))
             .unwrap();
@@ -559,8 +546,7 @@ fn conflict_resolution_and_ci_remediation_yield_a_codex_product_pin_to_claude() 
                 .unwrap();
             let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
             assert_eq!(
-                decision.reason,
-                if opencode { REASON_ALLOCATION } else { REASON_CAPABILITY },
+                decision.reason, REASON_ALLOCATION,
                 "{kind}: product codex pin must yield to allocation, not record explicit",
             );
             assert_eq!(

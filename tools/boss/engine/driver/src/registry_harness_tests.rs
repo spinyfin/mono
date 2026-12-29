@@ -21,7 +21,6 @@ fn registry() -> DriverRegistry {
         drivers: HashMap::new(),
         alternate_harnesses: HashMap::new(),
         guard_only_drivers: HashMap::new(),
-        bedrock_opencode_acp: None,
     }
 }
 
@@ -100,6 +99,31 @@ fn alternate_only_entry_does_not_enable_dispatch() {
         &registry.require_for_harness("bedrock", "test-acp").unwrap(),
         &acp
     ));
+}
+
+#[test]
+fn retired_codex_bedrock_rows_use_the_opencode_driver_and_unknown_harnesses_fail_closed() {
+    let registry = DriverRegistry::default();
+    let opencode = registry.require("bedrock").unwrap();
+    assert_eq!(opencode.descriptor().harness, crate::HARNESS_OPENCODE);
+    let legacy = DriverRuntimeState::new(serde_json::json!({"codex_home": "/retained/run"}));
+    assert!(Arc::ptr_eq(
+        &registry.require_for_runtime_state("bedrock", Some(&legacy)).unwrap(),
+        &opencode,
+    ));
+    let stamped = DriverRuntimeState::new(serde_json::json!({"harness": crate::HARNESS_OPENCODE}));
+    assert!(Arc::ptr_eq(
+        &registry.require_for_runtime_state("bedrock", Some(&stamped)).unwrap(),
+        &opencode,
+    ));
+    let unknown = DriverRuntimeState::new(serde_json::json!({"harness": "unregistered"}));
+    assert!(registry.require_for_runtime_state("bedrock", Some(&unknown)).is_err());
+    let unknown_codex = DriverRuntimeState::new(serde_json::json!({"harness": "unregistered"}));
+    assert!(
+        registry
+            .require_for_runtime_state("codex", Some(&unknown_codex))
+            .is_err()
+    );
 }
 
 #[test]

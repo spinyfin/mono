@@ -71,15 +71,10 @@ async fn launch(registry: &DriverRegistry, slug: &'static str, kind: &ExecutionK
             fs::create_dir_all(crate::codex::codex_home_for_run(&run_id)?)?;
             driver.write_permission_config(&input, tmp.path()).await?;
         }
-        slug if slug == "openrouter" || (slug == "bedrock" && crate::bedrock_opencode_acp_enabled()) => {
+        "openrouter" | "bedrock" => {
             let homes = tmp.path().join("homes");
             let _homes = crate::test_support::opencode_homes_override(&homes);
             fs::create_dir_all(crate::opencode::home::home_for_run(&run_id)?)?;
-            driver.write_permission_config(&input, tmp.path()).await?;
-        }
-        "bedrock" => {
-            let _homes = crate::test_support::codex_homes_override(&tmp.path().join("homes"));
-            fs::create_dir_all(crate::codex::codex_home_for_run(&run_id)?)?;
             driver.write_permission_config(&input, tmp.path()).await?;
         }
         "grok" => {
@@ -134,17 +129,10 @@ async fn every_eligible_driver_accepts_the_launch() {
     }
 }
 
-#[tokio::test]
-async fn codex_harness_bedrock_accepts_every_eligible_launch() {
-    let _harness = crate::test_support::bedrock_opencode_override(false);
-    assert_eligible_kinds_launch("bedrock").await;
-}
-
 /// The opencode launcher accepts standard coding workers only, and
 /// eligibility says exactly the same, so it keeps all of its coding work.
 #[tokio::test]
 async fn opencode_bedrock_is_eligible_exactly_where_it_launches() {
-    let _harness = crate::test_support::bedrock_opencode_override(true);
     let registry = DriverRegistry::default();
     for kind in ExecutionKind::ALL {
         let standard = worker_kind_for_execution(kind) == WorkerKind::Standard;
@@ -164,7 +152,6 @@ async fn opencode_bedrock_is_eligible_exactly_where_it_launches() {
 
 #[test]
 fn disabling_the_gate_restores_the_previous_eligibility() {
-    let _harness = crate::test_support::bedrock_opencode_override(true);
     let _gate = crate::test_support::restricted_posture_gate_override(false);
     assert!(is_eligible(
         &DriverRegistry::default(),

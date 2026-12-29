@@ -250,29 +250,6 @@ fn bedrock_opencode_trial_overflow_waits_when_every_fallback_is_blocked() {
 }
 
 #[test]
-fn bedrock_opencode_trial_does_not_enrol_when_the_opencode_harness_is_off() {
-    let (_dir, db) = open_db();
-    enable_bedrock_trial(&db);
-    db.set_metadata(boss_feature_flags::BEDROCK_OPENCODE_ACP_FLAG, "false")
-        .unwrap();
-    let product = create_test_product(&db);
-    let chore = enroll_trial_chore(&db, &product.id, "trial acp off", true);
-    let execution = create_ready_chore_execution(&db, &chore.id);
-    let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
-    assert_ne!(decision.reason, REASON_TRIAL);
-    assert_ne!(decision.driver.as_deref(), Some("bedrock"));
-    if let Ok(snapshot) = db.connect().unwrap().query_row(
-        "SELECT split_at_decision FROM execution_driver_decisions WHERE execution_id=?1",
-        [&execution.id],
-        |row| row.get::<_, Option<String>>(0),
-    ) && let Some(raw) = snapshot
-    {
-        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap_or(serde_json::json!({}));
-        assert_ne!(parsed["trial_arm"], serde_json::json!("treatment"));
-    }
-}
-
-#[test]
 fn bedrock_opencode_trial_pin_skips_enrolment() {
     let (_dir, db) = open_db();
     enable_bedrock_trial(&db);

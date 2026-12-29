@@ -100,15 +100,6 @@ fn every_registered_driver_spawn_exec_matches_lookup() {
     }
 }
 
-#[test]
-fn bedrock_harness_off_follows_codex_path_lookup() {
-    let _guard = test_support::bedrock_opencode_override(false);
-    let registry = registry::DriverRegistry::default();
-    let driver = registry.get("bedrock").expect("bedrock is registered");
-    assert_eq!(driver.descriptor().binary, "codex");
-    assert_eq!(driver.local_binary_lookup(), LocalBinaryLookup::Path("codex"));
-}
-
 /// The trait default must be the *safe* answer. A new driver that says
 /// nothing about mid-turn stdin gets `Rejects`, so the engine never writes
 /// into a pane whose foreground process might leave the bytes in the tty
@@ -1473,15 +1464,11 @@ fn tmux_session_config_is_codex_only_and_session_scoped() {
     );
     assert_eq!(tmux_session_config_for("claude"), None);
     assert_eq!(tmux_session_config_for("grok"), None);
-    let _switch = test_support::bedrock_opencode_override(true);
     assert_eq!(
         tmux_session_config_for("bedrock"),
         None,
         "ACP workers have no TUI mouse configuration"
     );
-    set_bedrock_opencode_acp_enabled(false);
-    let bedrock_config = tmux_session_config_for("bedrock").expect("rollback restores the Codex harness tmux config");
-    assert_eq!(bedrock_config, codex_config);
 }
 
 #[test]

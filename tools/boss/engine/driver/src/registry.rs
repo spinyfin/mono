@@ -5,30 +5,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-static BEDROCK_OPENCODE_ACP_ENABLED: AtomicBool = AtomicBool::new(true);
 static AGY_HELIUM_DEFAULT_ENABLED: AtomicBool = AtomicBool::new(true);
-
-pub fn bedrock_opencode_acp_enabled() -> bool {
-    crate::test_support::BEDROCK_OPENCODE_OVERRIDE
-        .with(|value| value.get())
-        .unwrap_or_else(|| BEDROCK_OPENCODE_ACP_ENABLED.load(Ordering::Acquire))
-}
-
-/// Mirror the live engine flag. Existing launch Arcs and recorded harnesses
-/// remain stable when subsequent lookups select the other implementation.
-pub fn set_bedrock_opencode_acp_enabled(enabled: bool) {
-    let scoped = crate::test_support::BEDROCK_OPENCODE_OVERRIDE.with(|value| {
-        if value.get().is_some() {
-            value.set(Some(enabled));
-            true
-        } else {
-            false
-        }
-    });
-    if !scoped {
-        BEDROCK_OPENCODE_ACP_ENABLED.store(enabled, Ordering::Release);
-    }
-}
 
 /// Whether Antigravity (`agy`) uses Gemini Helium for light, standard, and
 /// review tiers (mirroring the `agy_helium_default` feature flag). When `false`,
@@ -123,10 +100,6 @@ pub struct DriverRegistry {
     /// Entries here are intentionally excluded from `get`, `require`, `slugs`,
     /// and dispatch eligibility, and must be removed once registered in `drivers`.
     guard_only_drivers: HashMap<&'static str, Arc<dyn AgentDriver>>,
-    /// Optional per-registry `bedrock_opencode_acp` override so isolated tests
-    /// and explicit flag-flip probes never depend on or mutate the process-wide
-    /// atomic switch.
-    bedrock_opencode_acp: Option<bool>,
 }
 
 impl Default for DriverRegistry {
@@ -161,9 +134,7 @@ impl Default for DriverRegistry {
             drivers,
             alternate_harnesses: HashMap::new(),
             guard_only_drivers,
-            bedrock_opencode_acp: None,
         }
-        .with_alternate_harness("bedrock", Arc::new(CodexDriver::new(crate::CodexProvider::Bedrock)))
     }
 }
 
@@ -330,36 +301,29 @@ impl DriverRegistry {
 
     /// Resolve an existing run through its launch state. Only unstamped legacy
     /// state falls back to the active (or guard-only) implementation.
+    ///
+    /// Retired Codex-harness Bedrock rows still resolve to the remaining
+    /// OpenCode driver so teardown and transcript reads keep working.
     pub fn require_for_runtime_state(
         &self,
         slug: &str,
         runtime_state: Option<&crate::DriverRuntimeState>,
     ) -> Result<Arc<dyn AgentDriver>, UnknownDriverSlug> {
         match runtime_state.and_then(Self::harness_from_runtime_state) {
-            Some(harness) => self.require_for_harness(slug, harness),
+            Some(harness) => match self.require_for_harness(slug, harness) {
+                Ok(driver) => Ok(driver),
+                Err(_) if slug == boss_protocol::DRIVER_SLUG_BEDROCK && harness == crate::HARNESS_CODEX => {
+                    self.require_for_transcript(slug)
+                }
+                Err(err) => Err(err),
+            },
             None => self.require_for_transcript(slug),
         }
     }
 
-    /// Pin this registry's active `"bedrock"` harness selection (`true` for
-    /// OpenCode ACP, `false` for Codex fallback) without consulting or mutating
-    /// the process-wide switch.
-    pub fn with_bedrock_opencode_acp(mut self, enabled: bool) -> Self {
-        self.bedrock_opencode_acp = Some(enabled);
-        self
-    }
-
     /// Return the driver for `slug`, or `None` if the slug is unrecognised.
     pub fn get(&self, slug: &str) -> Option<&Arc<dyn AgentDriver>> {
-        let driver = self.drivers.get(slug)?;
-        let opencode_enabled = self.bedrock_opencode_acp.unwrap_or_else(bedrock_opencode_acp_enabled);
-        if slug == boss_protocol::DRIVER_SLUG_BEDROCK
-            && driver.descriptor().uses_harness(crate::HARNESS_OPENCODE)
-            && !opencode_enabled
-        {
-            return self.alternate_harnesses.get(slug)?.get(crate::HARNESS_CODEX);
-        }
-        Some(driver)
+        self.drivers.get(slug)
     }
 
     /// Return the driver for `slug` for guard, integrity-recheck, or
@@ -1006,7 +970,7 @@ mod tests {
     /// vocabulary entry there must fail here rather than pass through unchecked.
     #[test]
     fn model_compat_matches_every_registered_driver_menu() {
-        let reg = default_registry().with_bedrock_opencode_acp(true);
+        let reg = default_registry();
         let probes = [
             "opus",
             "sonnet",

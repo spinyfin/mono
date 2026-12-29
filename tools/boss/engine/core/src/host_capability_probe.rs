@@ -544,33 +544,7 @@ mod tests {
     }
 
     #[test]
-    fn harness_off_bedrock_probes_the_codex_binary() {
-        let _guard = crate::driver::test_support::bedrock_opencode_override(false);
-        let registry = crate::driver::DriverRegistry::default();
-        let driver = registry.get("bedrock").expect("bedrock is registered");
-        let lookup = driver.local_binary_lookup();
-        assert_eq!(lookup, crate::driver::LocalBinaryLookup::Path("codex"));
-        assert!(
-            lookup.is_available_with(|name| name == "codex", |_| true),
-            "harness-off Bedrock is available when only Codex is on PATH"
-        );
-        assert!(
-            !lookup.is_available_with(|name| name == "opencode", |_| true),
-            "harness-off Bedrock must not treat a PATH opencode copy as Codex"
-        );
-        let pairs = registered_driver_binaries_in(&registry);
-        assert_eq!(
-            pairs
-                .iter()
-                .find(|(slug, _)| *slug == "bedrock")
-                .map(|(_, binary)| *binary),
-            Some("codex")
-        );
-    }
-
-    #[test]
-    fn harness_on_bedrock_ignores_a_path_copy_of_either_harness() {
-        let _guard = crate::driver::test_support::bedrock_opencode_override(true);
+    fn bedrock_ignores_a_path_copy_of_either_harness() {
         let registry = crate::driver::DriverRegistry::default();
         let lookup = registry
             .get("bedrock")
@@ -579,7 +553,7 @@ mod tests {
         assert!(matches!(lookup, crate::driver::LocalBinaryLookup::Bundled { .. }));
         assert!(
             !lookup.is_available_with(|_| true, |_| false),
-            "harness-on Bedrock must not treat a PATH copy as the bundled runtime"
+            "Bedrock must not treat a PATH copy as the bundled runtime"
         );
     }
 

@@ -1414,7 +1414,7 @@ fn availability_hold(err: &anyhow::Error) -> bool {
 }
 
 /// Enrol an eligible family in the collected route trial, or `None` when the
-/// trial is off, held, the ACP harness is off, or the launch is out of spec.
+/// trial is off, held, or the launch is out of spec.
 fn trial_assignment(
     conn: &Connection,
     work_item_id: &str,
@@ -1422,10 +1422,6 @@ fn trial_assignment(
     task_kind: &TaskKind,
     eligible: &[&'static str],
 ) -> Result<Option<TrialAssignment>> {
-    // Codex-harness Bedrock runs must not enter the OpenCode trial readout.
-    if !metadata_flag_enabled(conn, boss_feature_flags::BEDROCK_OPENCODE_ACP_FLAG)? {
-        return Ok(None);
-    }
     let Some(spec) = boss_feature_flags::route_trial_spec(BEDROCK_OPENCODE_TRIAL_5PCT_FLAG) else {
         return Ok(None);
     };
