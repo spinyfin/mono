@@ -13,7 +13,7 @@ import urllib.request
 from pathlib import Path
 
 
-def configured_paths(worker_plist, bazelrcs):
+def configured_paths(worker_plist, bazelrcs, startup_bazelrcs=()):
     with open(worker_plist, "rb") as source:
         worker = plistlib.load(source)["EnvironmentVariables"]["NL_WORKER_DATA"]
     paths = {worker}
@@ -27,6 +27,24 @@ def configured_paths(worker_plist, bazelrcs):
                     paths.add(word.split("=", 1)[1])
     if len(paths) < 2:
         raise ValueError("No Darwin cache directories found in supplied .ci.bazelrc files")
+    for startup_rc in startup_bazelrcs:
+        for line in Path(startup_rc).read_text().splitlines():
+            words = shlex.split(line, comments=True)
+            if not words or words[0] != "startup":
+                continue
+            for word in words[1:]:
+                if word.startswith("--output_user_root="):
+                    raw_root = word.split("=", 1)[1]
+                    if not raw_root.startswith("/"):
+                        raise ValueError(f"Expected absolute configured path: {raw_root}")
+                    root_path = Path(raw_root)
+                    resolved = (
+                        str(root_path.resolve())
+                        if (root_path.exists() or root_path.is_symlink())
+                        else raw_root
+                    )
+                    if Path(resolved).parts[:2] == ("/", "Volumes"):
+                        paths.add(resolved)
     for path in list(paths):
         if not path.startswith("/"):
             raise ValueError(f"Expected absolute configured path: {path}")
@@ -45,7 +63,14 @@ def install(args):
     if any(str(path.resolve()).startswith("/Volumes/")
            for path in (home, destination, log_dir)):
         raise ValueError("Probe code and logs must resolve to the internal disk")
-    paths = configured_paths(args.worker_plist, args.bazelrc)
+    startup_rcs = list(getattr(args, "startup_bazelrc", None) or [])
+    seen_startup = {Path(p).resolve() for p in startup_rcs}
+    for bazelrc in args.bazelrc:
+        sibling = Path(bazelrc).parent / ".ci.darwin.startup.bazelrc"
+        if sibling.is_file() and sibling.resolve() not in seen_startup:
+            startup_rcs.append(str(sibling))
+            seen_startup.add(sibling.resolve())
+    paths = configured_paths(args.worker_plist, args.bazelrc, startup_bazelrcs=startup_rcs)
     labels = []
     for plist in (home / "Library/LaunchAgents").glob("*buildkite*.plist"):
         with plist.open("rb") as source_file:
@@ -112,6 +137,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--worker-plist", required=True)
     parser.add_argument("--bazelrc", action="append", required=True)
+    parser.add_argument("--startup-bazelrc", action="append", default=[])
     parser.add_argument("--listen-address", required=True, help="Host's Tailscale IPv4")
     parser.add_argument("--hooks-dir", default="/opt/homebrew/etc/buildkite-agent/hooks")
     parser.add_argument("--agent-binary", default="/opt/homebrew/bin/buildkite-agent")

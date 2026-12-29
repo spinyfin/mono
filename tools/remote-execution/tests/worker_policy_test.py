@@ -518,3 +518,132 @@ class WorkerPolicyTests(unittest.TestCase):
         for call in copy.call_args_list:
             self.assertEqual(call.args[2].parent, destination.parent)
         self.assertEqual(command.call_args.args[1][-1], destination)
+
+    def test_canary_pipeline_stages_canary_before_remaining_fleet(self):
+        template = (ROOT / ".buildkite/pipeline-nativelink-release.yml").read_text()
+        hub = template[template.index('  - block: "Roll out NativeLink hub'):]
+        for mode in ("0", "1"):
+            pipeline = policy.render_pipeline(template, mode, canary_hosts=("arbitrary",))
+            self.assertEqual(pipeline[pipeline.index('  - block: "Roll out NativeLink hub'):], hub)
+            self.assertEqual('key: "nativelink-approve"' in pipeline, mode == "0")
+            self.assertIn('key: "nativelink-canary-approve"', pipeline)
+            self.assertIn('key: "nativelink-deploy-canary"', pipeline)
+            self.assertIn('command: "bash .buildkite/steps/nativelink-release.sh deploy --hosts arbitrary"', pipeline)
+            self.assertIn('key: "nativelink-remaining-approve"', pipeline)
+            self.assertLess(
+                pipeline.index('key: "nativelink-canary-approve"'),
+                pipeline.index('key: "nativelink-deploy-canary"'),
+            )
+            self.assertLess(
+                pipeline.index('key: "nativelink-deploy-canary"'),
+                pipeline.index('key: "nativelink-remaining-approve"'),
+            )
+            self.assertLess(
+                pipeline.index('key: "nativelink-remaining-approve"'),
+                pipeline.index('key: "nativelink-deploy"'),
+            )
+            canary_worker = pipeline.split('key: "nativelink-deploy-canary"')[1].split('  - block:')[0]
+            self.assertIn('concurrency: 1', canary_worker)
+            self.assertIn('concurrency_group: "mono-nativelink-workers"', canary_worker)
+            self.assertIn('NATIVELINK_WORKER_AUTO_ROLLOUT: "0"', canary_worker)
+            remaining_worker = pipeline.split('key: "nativelink-deploy"')[1].split('  - label:')[0]
+            self.assertIn('"nativelink-remaining-approve"', remaining_worker)
+            self.assertIn('NATIVELINK_WORKER_AUTO_ROLLOUT: "0"', remaining_worker)
+
+        # Partial --hosts deploy must not clear an existing automatic failure count.
+        self.assertEqual(self.run_job(1), 1)
+        self.assertEqual(self.failures(), 1)
+        self.assertEqual(
+            policy.run(
+                self.root,
+                False,
+                ["fixture", "--hosts", "arbitrary"],
+                runner=lambda cmd, env=None: subprocess.CompletedProcess(cmd, 0),
+            ),
+            0,
+        )
+        self.assertEqual(self.failures(), 1)
+        self.assertEqual(self.run_job(0, automatic=False), 0)
+        self.assertEqual(self.failures(), 0)
+
+    def test_controller_staged_hosts_validates_full_fleet_and_deploys_subset_then_remainder(self):
+        fleet = controller.inventory(Path(controller.__file__).with_name("hosts.json"))
+        artifacts = self.root / version(2)
+        artifacts.mkdir()
+        for platform in {host["platform"] for host in fleet["hosts"]}:
+            (artifacts / f"{platform}.tar.gz.sha256").write_text("fixture-checksum")
+
+        for bad_args, msg in (
+            (["rollback", "--hosts", "arbitrary", "--identity", "f", "--known-hosts", "f", "--team", "AAAAAAAAAA"],
+             "applies only to deploy"),
+            ([*self.deploy_args(), "--hosts", "no-such-host"], "Unknown host"),
+            ([*self.deploy_args(), "--hosts", "arbitrary,arbitrary"], "Invalid --hosts"),
+            ([*self.deploy_args(), "--hosts", "horza"], "Unknown host"),
+        ):
+            with self.assertRaisesRegex(ValueError, msg):
+                controller.main(bad_args)
+
+        installed_versions = {h["name"]: version(1) for h in fleet["hosts"]}
+        transport = Mock(spec=controller.Transport)
+        transport.installed_version.side_effect = lambda h: installed_versions[h["name"]]
+        transport.installed_slots.side_effect = lambda h: h["slots"]
+        transport.stage.side_effect = lambda host, *_args: self.root / host["name"] / version(2)
+        scheduler = Mock(spec=controller.Scheduler)
+        scheduler.workers.return_value = [
+            {"platform_properties": {"worker-host": host["name"]}}
+            for host in fleet["hosts"]
+        ]
+        scheduler.worker.return_value = {"is_paused": False, "is_draining": False}
+
+        # Stage 1: deploy only arbitrary while verifying full fleet readiness.
+        with (patch.object(controller, "controller_state_dir", return_value=self.root),
+              patch.object(controller, "Transport", return_value=transport),
+              patch.object(controller, "inventory", return_value=fleet),
+              patch.object(controller, "unpack"),
+              patch.object(controller, "verify", side_effect=lambda root: {
+                  "version": version(2), "platform": root.name}),
+              patch.object(controller, "Scheduler", return_value=scheduler),
+              patch.dict(os.environ, {"NATIVELINK_WORKER_AUTO_ROLLOUT": "0"})):
+            controller.main([*self.deploy_args(), "--hosts", "arbitrary"])
+
+        self.assertEqual([c.args[0]["name"] for c in transport.stage.call_args_list], ["arbitrary"])
+        self.assertEqual(
+            [(c.args[0]["name"], c.args[1]) for c in transport.install.call_args_list],
+            [("arbitrary", "preflight"), ("arbitrary", "deploy")],
+        )
+        # fleet_ready checked every static host in the fleet, not just arbitrary.
+        checked_hosts = {c.args[0]["name"] for c in scheduler.worker.call_args_list}
+        self.assertEqual(checked_hosts, {h["name"] for h in fleet["hosts"]})
+
+        # Mark arbitrary at version(2): retrying --hosts arbitrary reports already at release 2.
+        installed_versions["arbitrary"] = version(2)
+        transport.stage.reset_mock()
+        transport.install.reset_mock()
+        with (patch.object(controller, "controller_state_dir", return_value=self.root),
+              patch.object(controller, "Transport", return_value=transport),
+              patch.dict(os.environ, {"NATIVELINK_WORKER_AUTO_ROLLOUT": "0"})):
+            with self.assertRaises(SystemExit) as skipped:
+                controller.main([*self.deploy_args(), "--hosts", "arbitrary"])
+        self.assertEqual(skipped.exception.code, policy.SKIPPED)
+        transport.stage.assert_not_called()
+
+        # If another host in the fleet is already at version(3), --hosts determinist refuses downgrade.
+        installed_versions["anaplian"] = version(3)
+        with (patch.object(controller, "controller_state_dir", return_value=self.root),
+              patch.object(controller, "Transport", return_value=transport),
+              patch.dict(os.environ, {"NATIVELINK_WORKER_AUTO_ROLLOUT": "0"})):
+            with self.assertRaisesRegex(RuntimeError, "refusing to downgrade"):
+                controller.main([*self.deploy_args(), "--hosts", "determinist"])
+        installed_versions["anaplian"] = version(1)
+
+        # Stage 2: full deploy (arbitrary at version(2), remaining 12 hosts at version(1)) proceeds.
+        with (patch.object(controller, "controller_state_dir", return_value=self.root),
+              patch.object(controller, "Transport", return_value=transport),
+              patch.object(controller, "inventory", return_value=fleet),
+              patch.object(controller, "unpack"),
+              patch.object(controller, "verify", side_effect=lambda root: {
+                  "version": version(2), "platform": root.name}),
+              patch.object(controller, "Scheduler", return_value=scheduler),
+              patch.dict(os.environ, {"NATIVELINK_WORKER_AUTO_ROLLOUT": "0"})):
+            controller.main(self.deploy_args())
+        self.assertEqual(transport.stage.call_count, len(fleet["hosts"]))

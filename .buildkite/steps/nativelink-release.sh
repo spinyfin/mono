@@ -107,9 +107,11 @@ case "${1:-}" in
     buildkite-agent artifact upload "nativelink-artifacts/${version}/${target}.tar.gz.sha256"
     ;;
   deploy)
-    exec python3 "$release/worker_policy.py" bash "${repo}/.buildkite/steps/nativelink-release.sh" deploy-inner
+    shift
+    exec python3 "$release/worker_policy.py" bash "${repo}/.buildkite/steps/nativelink-release.sh" deploy-inner "$@"
     ;;
   deploy-inner)
+    shift
     [[ "$(hostname -s)" == headcrash ]] || { echo 'Rollout controller must run on headcrash' >&2; exit 1; }
     # A release is selected by this build's immutable artifact path and step.
     for target in darwin-arm64 linux-x86_64; do
@@ -132,7 +134,7 @@ case "${1:-}" in
     printf '%s\n' "$known_hosts" >"${credentials}/known_hosts"
     unset deploy_key known_hosts NATIVELINK_DEPLOY_SSH_KEY NATIVELINK_DEPLOY_KNOWN_HOSTS
     python3 "$release/controller.py" deploy --ci-policy --artifacts "$artifacts" \
-      --identity "${credentials}/identity" --known-hosts "${credentials}/known_hosts" --team "$team"
+      --identity "${credentials}/identity" --known-hosts "${credentials}/known_hosts" --team "$team" "$@"
     ;;
   record-release|deploy-hub)
     [[ "$(hostname -s)" == headcrash ]] || { echo 'Rollout controller must run on headcrash' >&2; exit 1; }

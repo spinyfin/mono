@@ -82,12 +82,16 @@ def run(state_dir, automatic, command, runner=subprocess.run):
                 save(path, previous)
                 return 0 if automatic else result
         if result == 0:
-            save(path, {"failures": 0})
+            if "--hosts" in command:
+                save(path, previous)
+            else:
+                save(path, {"failures": 0})
         return result
 
 
-def render_pipeline(template, automatic):
+def render_pipeline(template, automatic, canary_hosts=()):
     auto = parse_auto_rollout(automatic)
+    canary = tuple(canary_hosts or ())
     if not auto:
         gate = """  - block: "Roll out NativeLink ${NATIVELINK_RELEASE_VERSION}?"
     key: "nativelink-approve"
@@ -104,15 +108,71 @@ def render_pipeline(template, automatic):
         after = after.replace('    depends_on:\n',
                               '    depends_on:\n      - "nativelink-approve"\n', 1)
         template = before + marker + after
+    if canary:
+        csv = ",".join(canary)
+        extra_dep = '      - "nativelink-approve"\n' if not auto else ""
+        canary_steps = f"""  - block: "Roll out NativeLink ${{NATIVELINK_RELEASE_VERSION}} to {csv}?"
+    key: "nativelink-canary-approve"
+    prompt: "Deploy this signed release to canary worker(s) ({csv}) first; verify before unblocking the remaining workers."
+    depends_on:
+{extra_dep}      - "nativelink-record-release"
+      - "nativelink-build-darwin"
+      - "nativelink-build-linux"
+
+  - label: ":rocket: roll out NativeLink canary workers ({csv})"
+    key: "nativelink-deploy-canary"
+    env:
+      NATIVELINK_WORKER_AUTO_ROLLOUT: "0"
+    command: "bash .buildkite/steps/nativelink-release.sh deploy --hosts {csv}"
+    artifact_paths:
+      - "bazel-execlogs/**/*"
+    depends_on:
+      - "nativelink-canary-approve"
+      - "nativelink-record-release"
+      - "nativelink-build-darwin"
+      - "nativelink-build-linux"
+    agents:
+      queue: "nativelink-grafana"
+    concurrency: 1
+    concurrency_group: "mono-nativelink-workers"
+    retry:
+      automatic: false
+
+  - block: "Roll out NativeLink ${{NATIVELINK_RELEASE_VERSION}} to remaining workers?"
+    key: "nativelink-remaining-approve"
+    prompt: "Deploy this signed release to the remaining workers after verifying {csv}; already-updated canary workers are verified without restarting."
+    depends_on:
+      - "nativelink-deploy-canary"
+
+"""
+        template = template.replace('  - label: ":rocket: roll out NativeLink workers"',
+                                    canary_steps + '  - label: ":rocket: roll out NativeLink workers"')
+        marker = '    command: "bash .buildkite/steps/nativelink-release.sh deploy"'
+        before, after = template.split(marker)
+        after = after.replace('    depends_on:\n',
+                              '    depends_on:\n      - "nativelink-remaining-approve"\n', 1)
+        template = before + marker + after
+        deploy_auto = "0"
+    else:
+        deploy_auto = automatic
     return template.replace('    key: "nativelink-deploy"\n',
                             '    key: "nativelink-deploy"\n    env:\n'
-                            f'      NATIVELINK_WORKER_AUTO_ROLLOUT: "{automatic}"\n')
+                            f'      NATIVELINK_WORKER_AUTO_ROLLOUT: "{deploy_auto}"\n')
 
 
 if __name__ == "__main__":
     raw_auto = os.environ.get("NATIVELINK_WORKER_AUTO_ROLLOUT", "1")
     if sys.argv[1] == "pipeline":
-        print(render_pipeline(Path(sys.argv[2]).read_text(), raw_auto), end="")
+        from config import inventory
+        fleet = inventory(Path(__file__).with_name("hosts.json"))
+        print(
+            render_pipeline(
+                Path(sys.argv[2]).read_text(),
+                raw_auto,
+                canary_hosts=fleet.get("canary_hosts", ()),
+            ),
+            end="",
+        )
     else:
         automatic = parse_auto_rollout(raw_auto)
         # Import lazily so pipeline selection never checks the controller account.

@@ -1,6 +1,6 @@
 ---
 title: CI worker host runbook (macOS and Linux)
-reconciled: "2026-12-09"
+reconciled: "2026-12-29"
 # A step's `hosts=` value matches a host name, a class name, or an os
 # (`mac` or `linux`); several may be given comma-separated. No `hosts=`
 # means every host.
@@ -20,10 +20,23 @@ hosts:
   gravitas: { class: mac-studio, os: mac, notes: "28 slots, 4 macos-arm64 + 2 bazel-any agents" }
   killingtime: { class: mac-studio, os: mac, notes: "28 slots, 4 macos-arm64 + 2 bazel-any agents" }
   determinist:
-    { class: m6-mini, os: mac, notes: "12 slots; CI output bases on /Volumes/build-storage" }
-  rascal: { class: m6-mini, os: mac, notes: "10 slots; CI output bases on /Volumes/build-storage" }
+    {
+      class: m6-mini,
+      os: mac,
+      notes: "12 slots; CI output bases, worker data and repobin cache on /Volumes/build-storage",
+    }
+  rascal:
+    {
+      class: m6-mini,
+      os: mac,
+      notes: "10 slots; CI output bases, worker data and repobin cache on /Volumes/build-storage",
+    }
   arbitrary:
-    { class: m6-mini, os: mac, notes: "10 slots; CI output bases on /Volumes/build-storage" }
+    {
+      class: m6-mini,
+      os: mac,
+      notes: "10 slots; CI output bases, worker data and repobin cache on /Volumes/build-storage",
+    }
   anaplian:
     {
       class: m4-mini,
@@ -129,16 +142,16 @@ The step's details follow as indented paragraphs and code blocks. `<host>` in a 
 
 ### macOS hosts
 
-| Host          | Model                 | Cores / RAM | Internal disk | `/Volumes/ssd`                | External build disk                        | Worker slots | Store cap | `NL_WORKER_DATA`                                   | Buildkite agents (`macos-arm64` + `bazel-any`) |
-| ------------- | --------------------- | ----------- | ------------- | ----------------------------- | ------------------------------------------ | ------------ | --------- | -------------------------------------------------- | ---------------------------------------------- |
-| `gravitas`    | Mac17,14 (Mac Studio) | 18 / 64 GB  | 994 GB        | 100 GB quota volume, internal | none                                       | 28           | 40 GB     | `~/nativelink/v1.8`                                | 4 + 2                                          |
-| `killingtime` | Mac17,14 (Mac Studio) | 18 / 64 GB  | 994 GB        | 100 GB quota volume, internal | none                                       | 28           | 40 GB     | `~/nativelink/v1.8`                                | 4 + 2                                          |
-| `determinist` | Mac18,5 (M6 mini)     | 12 / 16 GB  | 228 GB        | 40 GB quota volume, internal  | `/Volumes/build-storage` (CI output bases) | 12           | 40 GB     | `~/nativelink/v1.8`                                | 2 + 2                                          |
-| `rascal`      | Mac18,5 (M6 mini)     | 12 / 16 GB  | 228 GB        | 40 GB quota volume, internal  | `/Volumes/build-storage` (CI output bases) | 10           | 40 GB     | `~/nativelink/v1.8`                                | 2 + 2                                          |
-| `arbitrary`   | Mac18,5 (M6 mini)     | 12 / 16 GB  | 228 GB        | 40 GB quota volume, internal  | `/Volumes/build-storage` (CI output bases) | 10           | 40 GB     | `~/nativelink/v1.8`                                | 2 + 2                                          |
-| `anaplian`    | Mac16,10 (M4 mini)    | 10 / 16 GB  | 460 GB        | external 4 TB USB SSD         | (the SSD)                                  | 12           | 40 GB     | `~/nativelink/v1.8`                                | 2 + 2                                          |
-| `skaffen`     | Mac16,10 (M4 mini)    | 10 / 16 GB  | 460 GB        | external 4 TB USB SSD         | (the SSD)                                  | 12           | 40 GB     | `~/nativelink/v1.8`                                | 2 + 2                                          |
-| `zakalwe`     | Mac16,10 (M4 mini)    | 10 / 16 GB  | 228 GB        | external 2 TB SSD             | `/Volumes/ssd/bazel/ci-output-bases`       | 12           | 25 GB     | `~/nativelink-data/v1.8` (to move back to the SSD) | 2 + 2                                          |
+| Host          | Model                 | Cores / RAM | Internal disk | `/Volumes/ssd`                                  | External build disk                                                   | Worker slots | Store cap | `NL_WORKER_DATA`                                   | Buildkite agents (`macos-arm64` + `bazel-any`) |
+| ------------- | --------------------- | ----------- | ------------- | ----------------------------------------------- | --------------------------------------------------------------------- | ------------ | --------- | -------------------------------------------------- | ---------------------------------------------- |
+| `gravitas`    | Mac17,14 (Mac Studio) | 18 / 64 GB  | 994 GB        | 250 GB quota volume, internal (F1 starts 100 G) | none                                                                  | 28           | 40 GB     | `~/nativelink/v1.8`                                | 4 + 2                                          |
+| `killingtime` | Mac17,14 (Mac Studio) | 18 / 64 GB  | 994 GB        | 250 GB quota volume, internal (F1 starts 100 G) | none                                                                  | 28           | 40 GB     | `~/nativelink/v1.8`                                | 4 + 2                                          |
+| `determinist` | Mac18,5 (M6 mini)     | 12 / 16 GB  | 228 GB        | 40 GB quota volume, internal                    | 2 TB `/Volumes/build-storage` (CI output bases, worker data, repobin) | 12           | 40 GB     | `/Volumes/build-storage/nativelink/v1.8`           | 2 + 2                                          |
+| `rascal`      | Mac18,5 (M6 mini)     | 12 / 16 GB  | 228 GB        | 40 GB quota volume, internal                    | 2 TB `/Volumes/build-storage` (CI output bases, worker data, repobin) | 10           | 40 GB     | `/Volumes/build-storage/nativelink/v1.8`           | 2 + 2                                          |
+| `arbitrary`   | Mac18,5 (M6 mini)     | 12 / 16 GB  | 228 GB        | 40 GB quota volume, internal                    | 2 TB `/Volumes/build-storage` (CI output bases, worker data, repobin) | 10           | 40 GB     | `/Volumes/build-storage/nativelink/v1.8`           | 2 + 2                                          |
+| `anaplian`    | Mac16,10 (M4 mini)    | 10 / 16 GB  | 460 GB        | external 4 TB USB SSD                           | (the SSD)                                                             | 12           | 40 GB     | `~/nativelink/v1.8`                                | 2 + 2                                          |
+| `skaffen`     | Mac16,10 (M4 mini)    | 10 / 16 GB  | 460 GB        | external 4 TB USB SSD                           | (the SSD)                                                             | 12           | 40 GB     | `~/nativelink/v1.8`                                | 2 + 2                                          |
+| `zakalwe`     | Mac16,10 (M4 mini)    | 10 / 16 GB  | 228 GB        | external 2 TB PCIe SSD                          | `/Volumes/ssd/bazel/ci-output-bases`                                  | 12           | 25 GB     | `~/nativelink-data/v1.8` (to move back to the SSD) | 2 + 2                                          |
 
 Common to every Mac:
 
@@ -4680,6 +4693,211 @@ Use this to change a Spot VM's size, for example `horza` from `Standard_D16ads_v
 4. Clear the old VM's ticks (`~/.local/state/ci-runbook/<host>.json`), then create the VM with A16–A20 from the reverted runbook and set it up as for a first VM.
 
 The same applies if a later E10 start fails for lack of capacity: wait, or run N10 and go back.
+
+### N12. Move Mac worker data (`NL_WORKER_DATA`) to `/Volumes/build-storage` (`arbitrary` first, then `determinist` and `rascal`) (macOS)
+
+On the three 245.1 GB M6 minis (`arbitrary`, `determinist`, `rascal`), `/Volumes/ssd` is a 40 GB quota-limited APFS volume inside the internal container `disk3` (not an external drive), while `/Volumes/build-storage` is each machine's 2.0 TB external case-insensitive PCIe APFS SSD. `release/hosts.json` sets `data: "/Volumes/build-storage/nativelink/v1.8"`, `previous_data: "/Users/brianduff/nativelink/v1.8"`, and `canary_hosts: ["arbitrary"]`, so merging uploads two manual Buildkite block gates (`nativelink-canary-approve` for `arbitrary` alone, followed by `nativelink-remaining-approve` for `determinist`, `rascal`, and the rest of the fleet). Do not unblock a host's gate until steps 1–3 below are done on that host.
+
+1. **One-time macOS Full Disk Access grant on the Mac (Screen Sharing + SSH check).**
+   Read-only `TCC.db` inspection on 2026-12-29 showed `/Users/brianduff/nativelink/nativelink` holds `kTCCServiceDeveloperTool` (`auth_value=2`) on all three hosts, **but does not yet hold `kTCCServiceSystemPolicyAllFiles` (Full Disk Access)**. Open Screen Sharing (`open vnc://<host>.local`):
+   1. System Settings › Privacy & Security › **Full Disk Access** › click **+**.
+   2. Press **⌘⇧G** (Go to Folder), enter `/Users/brianduff/nativelink/nativelink`, press Return, select `nativelink`, click **Open**, and ensure its toggle is **On** (remove any stale ad-hoc `nativelink` row if listed; if asked to Quit & Reopen, click **Later** — the rollout drains and restarts the worker cleanly).
+   3. Check System Settings › Privacy & Security › **Files & Folders**: if `nativelink` appears with a **Removable Volumes** toggle, turn it **On** as well. Never grant Full Disk Access to `/bin/bash`, `/bin/sh`, or `python3`.
+   4. Confirm over SSH that both `kTCCServiceDeveloperTool` and `kTCCServiceSystemPolicyAllFiles` show `auth_value=2` (`Allowed`) for `/Users/brianduff/nativelink/nativelink` (requires Remote Login's "Allow full disk access for remote users" from A5):
+
+      ```sh
+      ssh <host> "sqlite3 '/Library/Application Support/com.apple.TCC/TCC.db' \"SELECT service, client, auth_value, auth_reason FROM access WHERE client LIKE '%nativelink%';\""
+      ```
+
+2. **Short read/write and metadata/clone speed check of `/Volumes/build-storage` before switching.**
+   Run this self-cleaning check on `<host>` over SSH before unblocking `<host>`'s rollout. It verifies `/Volumes/build-storage` is mounted on an external APFS container distinct from `/System/Volumes/Data` and case-insensitive APFS, uses macOS `F_NOCACHE` (`fcntl` 48) so the 1 GiB sequential write + `fsync` and 1 GiB sequential read measure the real SSD rather than Unified Buffer Cache RAM, times 500 small-file creations + APFS `clonefile` copies + unlinks (exercising `store/content.exec` and action staging), and removes its temporary directory on exit:
+
+   ```sh
+   ssh <host> 'python3 - <<'\''PY'\''
+   import ctypes, fcntl, os, plistlib, shutil, subprocess, tempfile, time
+   from pathlib import Path
+
+   vol = Path("/Volumes/build-storage")
+   assert vol.is_dir() and os.path.ismount(vol), f"{vol} is not mounted"
+   vinfo = plistlib.loads(subprocess.check_output(["diskutil", "info", "-plist", str(vol)]))
+   dinfo = plistlib.loads(subprocess.check_output(["diskutil", "info", "-plist", "/System/Volumes/Data"]))
+   assert vinfo.get("FilesystemType") == "apfs" and vinfo.get("FilesystemName") == "APFS", vinfo.get("FilesystemName")
+   assert vinfo["APFSContainerReference"] != dinfo["APFSContainerReference"], "shares internal APFS container!"
+
+   libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+   F_NOCACHE = 48
+   size_mib = 1024
+   chunk = os.urandom(4 * 1024 * 1024)
+   work = Path(tempfile.mkdtemp(prefix=".nl-speed-check.", dir=vol))
+   try:
+       blob = work / "seq-1gib.bin"
+       fd = os.open(blob, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+       fcntl.fcntl(fd, F_NOCACHE, 1)
+       t0 = time.monotonic()
+       for _ in range(size_mib // 4):
+           os.write(fd, chunk)
+       os.fsync(fd)
+       os.close(fd)
+       write_s = time.monotonic() - t0
+
+       fd = os.open(blob, os.O_RDONLY)
+       fcntl.fcntl(fd, F_NOCACHE, 1)
+       t1 = time.monotonic()
+       read_bytes = 0
+       while True:
+           buf = os.read(fd, 4 * 1024 * 1024)
+           if not buf:
+               break
+           read_bytes += len(buf)
+       os.close(fd)
+       read_s = time.monotonic() - t1
+       assert read_bytes == size_mib * 1024 * 1024
+
+       t2 = time.monotonic()
+       for i in range(500):
+           src = work / f"f-{i}"
+           dst = work / f"f-{i}.exec"
+           src.write_bytes(b"#!/bin/sh\nexit 0\n")
+           rc = libc.clonefile(os.fsencode(src), os.fsencode(dst), 0)
+           if rc != 0:
+               raise OSError(ctypes.get_errno(), "clonefile failed")
+           dst.chmod(0o555)
+           src.unlink()
+           dst.unlink()
+       meta_s = time.monotonic() - t2
+       print(
+           f"{os.uname().nodename}: container={vinfo[\"APFSContainerReference\"]} "
+           f"seq_write={size_mib / write_s:.1f} MiB/s ({write_s:.2f}s) "
+           f"seq_read={size_mib / read_s:.1f} MiB/s ({read_s:.2f}s) "
+           f"500x_create_clone_unlink={meta_s:.2f}s ({500 / meta_s:.0f} ops/s)"
+       )
+   finally:
+       shutil.rmtree(work, ignore_errors=True)
+   PY'
+   ```
+
+   Expect several hundred MiB/s or higher on sequential write/read (`Protocol: PCI-Express` SSD) and `clonefile` succeeding (`500x_create_clone_unlink` under a couple of seconds). Stop and investigate the enclosure/cable if sequential throughput is USB-2-class (<100 MiB/s) or `clonefile` fails.
+
+3. **Choose between starting with an empty store (recommended) vs copying `store/content`.**
+   - **Option A — Start empty (recommended):** Do nothing before unblocking Buildkite. `install.py` drains the worker, creates `/Volumes/build-storage/nativelink/v1.8`, and starts the worker cold.
+     - _Cost:_ Zero manual downtime and zero copy risk. Each worker's `WORKER_FAST_SLOW_STORE` (`worker-macos.json5`) is a read-through local cache (`fast_direction: "get"`) backed by `SHARED_CAS` on `rbe.local` over the wired LAN (~95–101 MB/s), so starting empty has **no correctness impact** and re-fetches hot inputs from `rbe.local` over the first builds (~40 GB / ~100 MB/s ≈ 7 minutes of cumulative LAN reads spread across early cache-miss actions).
+   - **Option B — Pre-copy `store/content` (optional warm start):**
+     - _Cost:_ Requires manually draining and stopping `<host>` before unblocking the rollout (~5–15 minutes while copying ~40 GB). **Never copy `work` or `store/tmp`, and omit `store/content.exec`:** `rsync`/`ditto` across volumes cannot preserve cross-file APFS clone sharing between `store/content` and `store/content.exec` (turning 40 GB physical into ~80 GB on destination), whereas copying only `store/content` keeps the 40 GB footprint and NativeLink recreates `content.exec` APFS clones lazily on demand. If you choose Option B, drain `<host>` on `headcrash` first, stop the LaunchAgent, copy `store/content`, restart the LaunchAgent so `fleet_ready` sees `<host>` online, and immediately unblock `<host>`'s deploy gate:
+
+       ```sh
+       # Optional Option B only — skip completely for Option A (recommended).
+       ssh headcrash 'python3 - <host> <<'\''PY'\''
+       import json, sys, time, urllib.parse, urllib.request
+       host = sys.argv[1]
+       base = "http://127.0.0.1:50071/admin/scheduler/MAIN_SCHEDULER"
+       opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+       workers = json.loads(opener.open(base + "/workers", timeout=10).read())
+       w, = [x for x in workers if (x.get("platform_properties") or {}).get("worker-host") == host]
+       wid = w["id"]
+       opener.open(urllib.request.Request(f"{base}/set_drain_worker/{urllib.parse.quote(wid, safe=\"\")}/1", data=b"", method="POST"), timeout=10).read()
+       while True:
+           cur, = [x for x in json.loads(opener.open(base + "/workers", timeout=10).read()) if x["id"] == wid]
+           if cur["running_actions"] == 0:
+               print("DRAINED", wid); break
+           time.sleep(2)
+       PY'
+       ssh <host> 'bash -euo pipefail -c '\''
+         mount | grep -q " on /Volumes/build-storage ("
+         launchctl bootout "gui/$(id -u)/com.brianduff.nativelink" || true
+         test ! -e /Volumes/build-storage/nativelink/v1.8
+         mkdir -p /Volumes/build-storage/nativelink/v1.8-seed/store/content
+         rsync -a "$HOME/nativelink/v1.8/store/content/" /Volumes/build-storage/nativelink/v1.8-seed/store/content/
+         mv /Volumes/build-storage/nativelink/v1.8-seed /Volumes/build-storage/nativelink/v1.8
+         launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.brianduff.nativelink.plist"
+       '\'''
+       ```
+
+4. **Roll out and verify `arbitrary` first, then `determinist` and `rascal`.**
+   1. Complete steps 1–2 on **`arbitrary`**, then click **Unblock** on **"Roll out NativeLink `<version>` to arbitrary?"** (`nativelink-canary-approve`) in the `main` Buildkite release build. `nativelink-deploy-canary` deploys only `arbitrary` (`controller.py deploy --hosts arbitrary`), updates `arbitrary`'s `volume-health.json` to monitor `/Volumes/build-storage` and `/Volumes/build-storage/nativelink/v1.8`, verifies `POST http://127.0.0.1:9111/check`, and runs `release-probe` plus the Developer Tools check while leaving `determinist` and `rascal` untouched.
+   2. Also refresh Beszel's `EXTRA_FILESYSTEMS` on `arbitrary` (K1 ran before `/Volumes/build-storage` existed, so Beszel currently charts only `/Volumes/ssd`):
+
+      ```sh
+      ssh arbitrary 'python3 - <<'\''PY'\''
+      import os, plistlib
+      from pathlib import Path
+      p = Path.home() / "Library/LaunchAgents/dev.dubh.beszel-agent.plist"
+      job = plistlib.loads(p.read_bytes())
+      job.setdefault("EnvironmentVariables", {})["EXTRA_FILESYSTEMS"] = ",".join(
+          path + "__" + Path(path).name
+          for path in ("/Volumes/ssd", "/Volumes/build-storage")
+          if os.path.ismount(path)
+      )
+      p.write_bytes(plistlib.dumps(job))
+      print("EXTRA_FILESYSTEMS =", job["EnvironmentVariables"]["EXTRA_FILESYSTEMS"])
+      PY
+      launchctl bootout gui/$(id -u)/dev.dubh.beszel-agent 2>/dev/null || true
+      launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.dubh.beszel-agent.plist'
+      ```
+
+   3. Verify `arbitrary` end-to-end — active plist path, volume probe `/check`, TCC attribution under a pinned remote build from a laptop `mono` checkout, worker logs, and container free space:
+
+      ```sh
+      # 1. Confirm active plist and volume probe health on arbitrary:
+      ssh arbitrary 'plutil -extract EnvironmentVariables.NL_WORKER_DATA raw -o - ~/Library/LaunchAgents/com.brianduff.nativelink.plist; curl --max-time 8 -fsS -X POST http://127.0.0.1:9111/check; echo'
+
+      # 2. In a second terminal, watch TCC logs on arbitrary while running a pinned remote build from your laptop mono checkout:
+      ssh arbitrary '/usr/bin/log stream --level info --predicate '\''subsystem == "com.apple.TCC"'\'''
+      # Laptop mono checkout:
+      bazel test //tools/test-sandbox/... --nocache_test_results --remote_default_exec_properties=worker-host=arbitrary
+      bazel build //tools/boss/engine/core:engine --remote_default_exec_properties=worker-host=arbitrary
+
+      # 3. Confirm external store population, zero space/clone/TCC errors, and container free space:
+      ssh arbitrary 'ls -la /Volumes/build-storage/nativelink/v1.8 /Volumes/build-storage/nativelink/v1.8/store; df -h /System/Volumes/Data /Volumes/build-storage /Volumes/ssd; diskutil apfs list | grep -E "Container disk|Capacity Free"; grep -acE "No space left|executable-variant copy failed|clonefile unavailable|Operation not permitted" ~/Library/Logs/nativelink/nativelink.log || true'
+      ```
+
+      Require `NL_WORKER_DATA` = `/Volumes/build-storage/nativelink/v1.8`, `"ok": true` from `127.0.0.1:9111/check` with `/Volumes/build-storage` and `/Volumes/build-storage/nativelink/v1.8` listed, remote actions succeeding with no TCC prompt on `arbitrary`'s screen, and zero error lines in `nativelink.log`.
+
+   4. Let `arbitrary` soak through normal CI builds. Once proven, repeat steps 1–2 (and the Beszel `EXTRA_FILESYSTEMS` refresh above) on **`determinist`** and **`rascal`**, click **Unblock** on **"Roll out NativeLink `<version>` to remaining workers?"** (`nativelink-remaining-approve`), and repeat step 3's verification on `determinist` and `rascal` (`install.py` verifies `arbitrary` without restarting it again).
+
+5. **How to go back (rollback to `/Users/brianduff/nativelink/v1.8`).**
+   While `/Users/brianduff/nativelink/v1.8` is retained on the internal disk, you can roll back any individual host cleanly from `headcrash` without touching the others. Find the staged release directory on `<host>` (`ls -dt ~/nativelink/releases/* | head -1`), then on `headcrash` using the controller credentials:
+
+   ```sh
+   # On headcrash as nativelink-publisher (drains <host>, restores snapshotted plist with
+   # NL_WORKER_DATA=/Users/brianduff/nativelink/v1.8, restores volume-health.json, and re-probes):
+   sudo -u nativelink-publisher -H python3 -B /absolute/mono/tools/remote-execution/nativelink/release/controller.py \
+     rollback --host <host> --release /Users/brianduff/nativelink/releases/<version> \
+     --identity <deploy-key> --known-hosts <pinned-known-hosts> --team 6ZYE3S7J62
+   ```
+
+   Note that a subsequent `main` NativeLink release would re-apply `hosts.json`; to stay on the internal path across future releases, revert `<host>`'s `data` (and `previous_data`) in `tools/remote-execution/nativelink/release/hosts.json` and merge.
+
+6. **When and how it is safe to delete `/Users/brianduff/nativelink/v1.8` (and old `~/.cache/repobin`).**
+   Delete the old internal directory on `<host>` only after:
+   - `<host>` has run through multiple real multi-slot CI builds on `/Volumes/build-storage/nativelink/v1.8` with zero TCC stalls/prompts, zero `"No space left"` / `clonefile` errors, and `POST http://127.0.0.1:9111/check` healthy; and
+   - you no longer need one-command rollback to the warm internal store (note: `install.py cleanup_store` deliberately retains `previous_data` for as long as `"previous_data"` remains in `hosts.json`).
+
+   Run this fail-closed check-and-delete block on `<host>` (refuses to delete unless the live plist points to `/Volumes/build-storage/nativelink/v1.8` and `lsof` finds zero open files under `~/nativelink/v1.8`):
+
+   ```sh
+   ssh <host> 'bash -euo pipefail -c '\''
+     active=$(plutil -extract EnvironmentVariables.NL_WORKER_DATA raw -o - "$HOME/Library/LaunchAgents/com.brianduff.nativelink.plist")
+     test "$active" = "/Volumes/build-storage/nativelink/v1.8"
+     test -d /Volumes/build-storage/nativelink/v1.8/store/content
+     old="$HOME/nativelink/v1.8"
+     if [ -e "$old" ]; then
+       if lsof +D "$old" >/dev/null 2>&1; then
+         echo "STOP: open files still under $old" >&2
+         exit 1
+       fi
+       rm -rf -- "$old"
+     fi
+     # Optional: while no Buildkite job is actively running repobin on this host, also reclaim ~9-11 GB
+     # from the old internal ~/.cache/repobin (mono CI now uses /Volumes/build-storage/repobin-cache):
+     if [ -d "$HOME/.cache/repobin" ] && ! lsof +D "$HOME/.cache/repobin" >/dev/null 2>&1; then
+       rm -rf -- "$HOME/.cache/repobin"
+     fi
+     df -k /System/Volumes/Data /Volumes/build-storage
+     diskutil apfs list | grep -E "Container disk|Capacity (In Use|Free)"
+   '\'''
+   ```
+
+   Multiply `/System/Volumes/Data` `Available` KiB by `1024` (or read `Capacity Free` on `Container disk3`): expect **at least 40 GB (`40,000,000,000` B) free** (~63–113 GB free across `arbitrary`, `determinist`, and `rascal`, held regardless of how many worker slots are busy). Once all three hosts have soaked and cleaned up their old directories, remove `"canary_hosts"` and `"previous_data"` from `tools/remote-execution/nativelink/release/hosts.json` in a small follow-up PR so routine worker releases return to single-stage automatic rollout.
 
 ## O. Open remediation (current hosts)
 

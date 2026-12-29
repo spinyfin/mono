@@ -101,6 +101,29 @@ class VolumeTests(unittest.TestCase):
                 "/Volumes/custom", "/Volumes/custom/disk cache", "/Volumes/custom/worker",
                 "/Volumes/other", "/Volumes/other/repo"])
 
+            startup_ext = root / ".ci.darwin.startup.bazelrc"
+            startup_ext.write_text(
+                "startup --output_user_root=/Volumes/build-storage/ci-output-bases\n"
+            )
+            startup_internal = root / "internal.startup.bazelrc"
+            startup_internal.write_text(
+                f"startup --output_user_root={root / 'internal-output-base'}\n"
+            )
+            self.assertEqual(
+                installer.configured_paths(
+                    plist, [rc], startup_bazelrcs=[startup_ext, startup_internal]
+                ),
+                [
+                    "/Volumes/build-storage",
+                    "/Volumes/build-storage/ci-output-bases",
+                    "/Volumes/custom",
+                    "/Volumes/custom/disk cache",
+                    "/Volumes/custom/worker",
+                    "/Volumes/other",
+                    "/Volumes/other/repo",
+                ],
+            )
+
     def test_scrape_inventory_reuses_only_mac_hosts_and_is_idempotent(self):
         spec = importlib.util.spec_from_file_location(
             "scrape", ROOT / "nativelink/volume-scrape-config.py")

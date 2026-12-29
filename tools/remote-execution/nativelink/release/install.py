@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 import xml.parsers.expat
 
 import developer_tools
@@ -34,6 +35,7 @@ RESTORED_EXIT_CODE = 75
 # Tools grant. Distinct from RESTORED_EXIT_CODE: nothing is rolled back.
 DEVELOPER_TOOLS_EXIT_CODE = 76
 MACOS_LABEL = "com.brianduff.nativelink"
+VOLUME_PROBE_LABEL = "com.brianduff.nativelink-volume"
 LAUNCHD_POLL_SECONDS = 0.1
 # launchd's default ExitTimeOut before escalating SIGTERM to SIGKILL is 20 s.
 LAUNCHD_STOP_ATTEMPTS = 300
@@ -69,6 +71,28 @@ def save(path, value):
     atomic(path, (json.dumps(value, indent=2) + "\n").encode())
 
 
+def update_volume_probe_paths(existing_paths, old_data, new_data, volumes_root=Path("/Volumes")):
+    """Replace old_data with new_data in volume-health.json paths and refresh /Volumes roots."""
+    vol_parts = volumes_root.parts
+
+    def is_bare_volume_root(path_str):
+        parts = Path(path_str).parts
+        return len(parts) == len(vol_parts) + 1 and parts[:len(vol_parts)] == vol_parts
+
+    leaf_paths = {
+        p for p in existing_paths
+        if not is_bare_volume_root(p) and (not old_data or p != old_data)
+    }
+    if new_data:
+        leaf_paths.add(new_data)
+    result = set(leaf_paths)
+    for p in leaf_paths:
+        parts = Path(p).parts
+        if len(parts) > len(vol_parts) + 1 and parts[:len(vol_parts)] == vol_parts:
+            result.add(str(Path(*parts[:len(vol_parts) + 1])))
+    return sorted(result)
+
+
 class Installation:
     def __init__(self, release, host, team, scheduler, pending_release=None):
         self.release = release
@@ -85,6 +109,8 @@ class Installation:
         self.state_path = self.root / "release-state.json"
         self.state = json.loads(self.state_path.read_text()) if self.state_path.exists() else {}
         self._bootstrap_baseline = False
+        self.volumes_root = Path("/Volumes")
+        self.internal_data_path = Path("/System/Volumes/Data")
 
     def installed_path(self, name):
         if name == "service":
@@ -221,10 +247,115 @@ class Installation:
     def _prior_capacity(self):
         if self.state.get("release"):
             return self._last_deployed_capacity()
-        previous_slots = self.host.get("previous_slots")
-        if previous_slots is None:
+        if "previous_slots" not in self.host and "previous_data" not in self.host:
             return None
-        return (previous_slots, self.host["store_cap"], self.host["data"])
+        return (
+            self.host.get("previous_slots", self.host["slots"]),
+            self.host["store_cap"],
+            self.host.get("previous_data", self.host["data"]),
+        )
+
+    def _is_mount(self, path):
+        return os.path.ismount(path)
+
+    def _stat_dev(self, path):
+        return Path(path).stat().st_dev
+
+    def _diskutil_info(self, path):
+        output = run("diskutil", "info", "-plist", path)
+        return plistlib.loads(output.encode())
+
+    def _probe_directory_writable(self, directory):
+        fd, name = tempfile.mkstemp(prefix=".nl-write-probe.", dir=directory)
+        try:
+            os.write(fd, b"ok\n")
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+            try:
+                os.unlink(name)
+            except FileNotFoundError:
+                pass
+
+    def verify_data_storage(self, data_path, *, prepare=False):
+        """Refuse missing, unmounted, internal-container, case-sensitive or unwritable external volumes."""
+        target = Path(data_path)
+        if not target.is_absolute() or ".." in target.parts:
+            raise RuntimeError(f"Invalid worker data path: {target}")
+        if target.is_symlink():
+            raise RuntimeError(f"Worker data path must not be a symlink: {target}")
+        if not self.mac:
+            return
+        vol_parts = self.volumes_root.parts
+        if target.parts[:len(vol_parts)] != vol_parts:
+            return
+        if len(target.parts) < len(vol_parts) + 2:
+            raise RuntimeError(
+                f"External worker data path must be a subdirectory inside a mounted volume: {target}"
+            )
+        volume = Path(*target.parts[:len(vol_parts) + 1])
+        if volume.is_symlink() or not volume.exists() or not volume.is_dir():
+            raise RuntimeError(
+                f"External worker volume is missing or not a directory (refusing internal fallback): {volume}"
+            )
+        cur = volume
+        for part in target.parts[len(vol_parts) + 1:]:
+            cur = cur / part
+            if cur.is_symlink():
+                raise RuntimeError(f"External worker data path must not traverse symlinks: {cur}")
+            if not cur.exists():
+                break
+        internal_devs = {self._stat_dev(self.volumes_root)}
+        if self.volumes_root == Path("/Volumes"):
+            internal_devs.add(self._stat_dev(Path("/")))
+            if self.internal_data_path.exists():
+                internal_devs.add(self._stat_dev(self.internal_data_path))
+        if not self._is_mount(volume) or self._stat_dev(volume) in internal_devs:
+            raise RuntimeError(
+                f"External worker volume is not mounted (refusing internal fallback): {volume}"
+            )
+        vol_info = self._diskutil_info(volume)
+        int_ref = self.internal_data_path if self.internal_data_path.exists() else self.volumes_root
+        int_info = self._diskutil_info(int_ref)
+        if vol_info.get("MountPoint") != str(volume):
+            raise RuntimeError(
+                f"External worker volume mount point mismatch for {volume}: {vol_info.get('MountPoint')!r}"
+            )
+        fs_name = str(vol_info.get("FilesystemName", ""))
+        fs_visible = str(vol_info.get("FilesystemUserVisibleName", ""))
+        if (vol_info.get("FilesystemType") != "apfs"
+                or fs_name != "APFS"
+                or vol_info.get("CaseSensitive") is True
+                or "case-sensitive" in fs_name.lower()
+                or "case-sensitive" in fs_visible.lower()):
+            raise RuntimeError(
+                f"External worker volume must be case-insensitive APFS: {volume} "
+                f"(type={vol_info.get('FilesystemType')!r}, name={fs_name!r})"
+            )
+        vol_container = vol_info.get("APFSContainerReference")
+        int_container = int_info.get("APFSContainerReference")
+        if not vol_container or not int_container or vol_container == int_container:
+            raise RuntimeError(
+                f"External worker volume {volume} shares internal APFS container "
+                f"{int_container!r}; refusing internal container volume"
+            )
+        if vol_info.get("WritableVolume") is False:
+            raise RuntimeError(f"External worker volume is read-only: {volume}")
+        probe_dir = target
+        while not probe_dir.exists():
+            probe_dir = probe_dir.parent
+        if not probe_dir.is_dir():
+            raise RuntimeError(f"External worker data ancestor is not a directory: {probe_dir}")
+        st_ro = getattr(os, "ST_RDONLY", 1)
+        if os.statvfs(probe_dir).f_flag & st_ro:
+            raise RuntimeError(f"External worker volume is mounted read-only: {probe_dir}")
+        if not os.access(probe_dir, os.W_OK | os.X_OK):
+            raise RuntimeError(f"External worker data path is not writable: {probe_dir}")
+        if prepare:
+            if not volume.is_dir() or not self._is_mount(volume):
+                raise RuntimeError(f"External worker volume unmounted before directory setup: {volume}")
+            target.mkdir(parents=True, exist_ok=True)
+            self._probe_directory_writable(target)
 
     def print_config_diff(self):
         files = self.release / "hosts" / self.host["name"]
@@ -262,23 +393,30 @@ class Installation:
             last = self._prior_capacity()
             # A hosts.json slot/cap change is a planned config update when the
             # live worker still matches the last deployed declaration (or, when
-            # no release is recorded yet, an explicit previous_slots entry with
-            # the same cap and path). A mismatched store path, or a live config
-            # edited away from that prior declaration, is unexplained drift.
-            planned = (
+            # no release is recorded yet, an explicit previous_slots/previous_data
+            # baseline). A store-path migration additionally requires explicit
+            # previous_data matching the live path; otherwise a path mismatch or
+            # hand-edited live config is rejected as drift.
+            path_ok = (
                 actual_path == expected_path
+                or self.host.get("previous_data") == actual_path
+            )
+            planned = (
+                path_ok
                 and last is not None
                 and last == actual
-                and (actual_slots, actual_cap) != (expected_slots, expected_cap)
+                and actual != expected
             )
             if not planned:
                 raise RuntimeError(
                     f"Capacity/path drift: installed={actual}, declared={expected}")
+            kind = "capacity" if actual_path == expected_path else "data path"
             print(
-                f"preflight planned capacity update on {self.host['name']}: "
+                f"preflight planned {kind} update on {self.host['name']}: "
                 f"installed={actual} -> declared={expected}",
                 flush=True,
             )
+        self.verify_data_storage(self.host["data"], prepare=False)
         binary = self.active_binary()
         if self.mac and binary != self.root / "nativelink":
             raise RuntimeError("Install the Mac baseline at its stable nativelink path first")
@@ -472,8 +610,12 @@ class Installation:
 
     def start(self, expected_binary=None):
         if self.mac:
-            log_service.start(self)
             plist = plistlib.loads(self.service.read_bytes())
+            live_data = (plist.get("EnvironmentVariables") or {}).get(
+                "NL_WORKER_DATA", self.host["data"]
+            )
+            self.verify_data_storage(live_data, prepare=True)
+            log_service.start(self)
             for key in ("StandardOutPath", "StandardErrorPath"):
                 log_path = plist.get(key)
                 if isinstance(log_path, str) and log_path.startswith("/"):
@@ -485,10 +627,53 @@ class Installation:
         if self.active_binary() != (expected_binary or self.root / "nativelink"):
             raise RuntimeError("Service override prevented activating the installed worker")
 
+    def _check_volume_probe(self, port=9111):
+        request = urllib.request.Request(f"http://127.0.0.1:{port}/check", data=b"")
+        for attempt in range(LAUNCHD_BOOTSTRAP_ATTEMPTS):
+            try:
+                with urllib.request.urlopen(request, timeout=7) as response:
+                    health = json.load(response)
+                break
+            except OSError as error:
+                if attempt == LAUNCHD_BOOTSTRAP_ATTEMPTS - 1:
+                    raise RuntimeError(
+                        f"Volume probe on {self.host['name']} did not answer /check: {error}"
+                    ) from error
+                time.sleep(LAUNCHD_POLL_SECONDS)
+        if not health.get("ok"):
+            raise RuntimeError(
+                f"Volume probe reported unhealthy paths on {self.host['name']}: {health}"
+            )
+
+    def _sync_volume_probe(self, old_data, new_data):
+        if not self.mac:
+            return
+        home = Path(self.host["home"])
+        config_path = home / ".local/lib/nativelink-volume/volume-health.json"
+        plist_path = home / f"Library/LaunchAgents/{VOLUME_PROBE_LABEL}.plist"
+        if not config_path.is_file() or config_path.is_symlink():
+            return
+        if not plist_path.is_file() or plist_path.is_symlink():
+            return
+        probe_cfg = json.loads(config_path.read_text())
+        current_paths = list(probe_cfg.get("paths") or [])
+        updated_paths = update_volume_probe_paths(
+            current_paths, old_data, new_data, volumes_root=self.volumes_root
+        )
+        if updated_paths == current_paths:
+            return
+        probe_cfg["paths"] = updated_paths
+        save(config_path, probe_cfg)
+        target = f"{self._macos_domain()}/{VOLUME_PROBE_LABEL}"
+        self._stop_macos_service(target)
+        self._start_macos_service(target, plist_path)
+        self._check_volume_probe(int(probe_cfg.get("port", 9111)))
+
     def snapshot(self, bootstrap=False):
         directory = self.root / "release-snapshots" / str(time.time_ns())
         directory.mkdir(parents=True)
         binary = self.active_binary()
+        live_data = self._live_capacity()[2]
         shutil.copy2(binary, directory / "nativelink")
         shutil.copy2(self.root / self.config, directory / self.config)
         if self.mac:
@@ -503,7 +688,7 @@ class Installation:
             home = self.host["home"]
             (directory / "service").write_text(
                 f"[Service]\nExecStart=\nExecStart={home}/nativelink/nativelink {home}/nativelink/{self.config}\n")
-        record = {"directory": str(directory), "data": self.host["data"],
+        record = {"directory": str(directory), "data": live_data,
                   "version": self.state.get("version", "imported"),
                   "files": {p.name: digest(p) for p in directory.iterdir()}}
         if bootstrap:
@@ -589,14 +774,20 @@ class Installation:
                 pass
         return self.release / "release-probe"
 
-    def _snapshot_slots(self, snapshot):
+    def _snapshot_capacity(self, snapshot):
         directory = Path(snapshot["directory"])
         service = (directory / "service").read_bytes() if self.mac else b""
-        return capacity(self.host, (directory / self.config).read_bytes(), service)[0]
+        return capacity(self.host, (directory / self.config).read_bytes(), service)
+
+    def _snapshot_slots(self, snapshot):
+        return self._snapshot_capacity(snapshot)[0]
+
+    def _live_capacity(self):
+        return capacity(self.host, (self.root / self.config).read_bytes(),
+                        self.service.read_bytes() if self.mac else b"")
 
     def _live_slots(self):
-        return capacity(self.host, (self.root / self.config).read_bytes(),
-                        self.service.read_bytes() if self.mac else b"")[0]
+        return self._live_capacity()[0]
 
     def recover(self, snapshot, probe_release=None):
         is_bootstrap = bool(snapshot.get("bootstrap")) and self._can_bootstrap()
@@ -608,13 +799,15 @@ class Installation:
                 f"(sha256={snapshot['files']['nativelink']}) without signature verification",
                 file=sys.stderr, flush=True,
             )
-        restored_slots = self._snapshot_slots(snapshot)
+        restored_slots, _restored_cap, restored_data = self._snapshot_capacity(snapshot)
         # Drain the candidate if it registered. Under `rollback --release
         # <known-good>`, both self.host and the snapshot carry the older count
         # while the running candidate may report its live installed count.
         pending_slots = {self.host["slots"], restored_slots}
+        prior_live_data = self.host["data"]
         try:
-            pending_slots.add(self._live_slots())
+            live_slots, _live_cap, prior_live_data = self._live_capacity()
+            pending_slots.add(live_slots)
         except (OSError, ValueError, KeyError, xml.parsers.expat.ExpatError):
             pass
         pending_slots = tuple(sorted(pending_slots))
@@ -629,6 +822,7 @@ class Installation:
         self.stop()
         self.write_installation(directory, verify_signature=not is_bootstrap)
         self.start()
+        self._sync_volume_probe(prior_live_data, restored_data)
         self.scheduler.healthy(
             self.host, self.recovery_probe(probe_release), old_id,
             expected_slots=restored_slots)
@@ -645,6 +839,7 @@ class Installation:
                 and all(path.exists() and digest(path) == digest(files / name)
                         for name, path in installed.items())):
             self._ensure_logger_started()
+            self._sync_volume_probe(self.host.get("previous_data"), self.host["data"])
             self.scheduler.healthy(self.host, self.release / "release-probe", "")
             return
         previous, binary = self.snapshot(bootstrap=self._bootstrap_baseline)
@@ -676,6 +871,7 @@ class Installation:
                 shutil.copy2(self.release / "nativelink", staged / "nativelink")
                 self.write_installation(staged)
             self.start()
+            self._sync_volume_probe(previous["data"], self.host["data"])
             self.scheduler.healthy(self.host, self.release / "release-probe", old_id)
         except BaseException as error:
             self.recover(previous, probe_release=old_state.get("release"))
@@ -838,15 +1034,25 @@ class Installation:
 
     def cleanup_store(self, name):
         # Only paths captured from an installation this deploy replaced are
-        # eligible. Current and rollback stores are always retained.
+        # eligible. Current, rollback and declared previous_data stores are retained.
         prev_data = (self.state.get("previous") or {}).get("data")
-        if name in {self.host["data"], prev_data}:
+        if name in {self.host["data"], prev_data, self.host.get("previous_data")}:
             return
         path = Path(name)
-        allowed = {self.root, Path(self.host["home"]) / "nativelink-data",
-                   Path("/mnt/ssd/nativelink-linux-worker")}
+        allowed = {
+            self.root,
+            Path(self.host["home"]) / "nativelink-data",
+            Path("/mnt/ssd/nativelink-linux-worker"),
+            self.volumes_root / "build-storage/nativelink",
+            self.volumes_root / "ssd/nativelink",
+        }
         if path.parent not in allowed or path.resolve() != path or not path.name.startswith(("v", "worker-v")):
             raise RuntimeError(f"Unsafe retired store path: {path}")
+        vol_parts = self.volumes_root.parts
+        if self.mac and path.parts[:len(vol_parts)] == vol_parts:
+            volume = Path(*path.parts[:len(vol_parts) + 1])
+            if not volume.is_dir() or not self._is_mount(volume):
+                return
         if path.exists():
             shutil.rmtree(path)
 

@@ -88,10 +88,31 @@ def inventory(path):
             prev = host["previous_slots"]
             if isinstance(prev, bool) or not isinstance(prev, int) or prev <= 0:
                 raise ValueError(f"Invalid previous_slots: {name}")
-        for key in ("home", "data"):
-            path_obj = Path(host[key])
+        for key in ("home", "data", *(["previous_data"] if "previous_data" in host else [])):
+            raw_path = host[key]
+            if not isinstance(raw_path, str) or not raw_path:
+                raise ValueError(f"Invalid {key}: {raw_path!r}")
+            path_obj = Path(raw_path)
             if not path_obj.is_absolute() or ".." in path_obj.parts:
                 raise ValueError(f"Invalid {key}: {path_obj}")
+            if key in ("data", "previous_data") and path_obj.parts[:2] == ("/", "Volumes"):
+                if len(path_obj.parts) < 4:
+                    raise ValueError(
+                        f"Invalid {key}: {path_obj} (must be a subdirectory inside /Volumes/<volume>)"
+                    )
+        if "previous_data" in host and host["previous_data"] == host["data"]:
+            raise ValueError(f"Invalid previous_data for {name}: matches data")
+    if "canary_hosts" in value:
+        canary_hosts = value["canary_hosts"]
+        if not isinstance(canary_hosts, list) or not canary_hosts:
+            raise ValueError("canary_hosts must be a non-empty list")
+        seen_canary = set()
+        for item in canary_hosts:
+            if not isinstance(item, str) or item not in names or item in seen_canary:
+                raise ValueError(f"Invalid or duplicate canary_hosts entry: {item!r}")
+            seen_canary.add(item)
+        if len(seen_canary) >= len(names):
+            raise ValueError("canary_hosts must be a strict subset of static hosts")
     if "ephemeral_hosts" in value:
         ephemeral_hosts = value["ephemeral_hosts"]
         if not isinstance(ephemeral_hosts, list):

@@ -551,6 +551,65 @@ else
 fi
 PATH="$original_path"
 
+# ---------------------------------------------------------------------------
+# ci_repobin_cache_configure: moves repobin cache to mounted /Volumes/build-storage
+# on Darwin hosts that have it, never creates an unmounted volume, and preserves
+# caller overrides and hosts without /Volumes/build-storage.
+# ---------------------------------------------------------------------------
+
+repobin_volumes="$(mktemp -d "${TEST_TMPDIR:?}/repobin-vols.XXXXXX")"
+CI_DISK_CACHE_VOLUMES_ROOT="$repobin_volumes"
+PATH="${stub_bin}:${original_path}"
+unset REPOBIN_CACHE_DIR
+
+# Absent /Volumes/build-storage: leaves REPOBIN_CACHE_DIR unset and creates nothing.
+ci_repobin_cache_configure darwin
+if [[ -n "${REPOBIN_CACHE_DIR:-}" || -e "${repobin_volumes}/build-storage" ]]; then
+  fail "absent build-storage must leave REPOBIN_CACHE_DIR unset and create nothing"
+fi
+
+# Unmounted leftover directory: leaves REPOBIN_CACHE_DIR unset and creates no repobin-cache.
+mkdir -p "${repobin_volumes}/build-storage"
+install_df \
+  'echo "Filesystem 1024-blocks Used Available Capacity Mounted on"' \
+  "echo \"/dev/disk1 2097152 0 2097152 0% ${repobin_volumes}\""
+ci_repobin_cache_configure darwin
+if [[ -n "${REPOBIN_CACHE_DIR:-}" || -e "${repobin_volumes}/build-storage/repobin-cache" ]]; then
+  fail "unmounted build-storage directory must not receive repobin-cache"
+fi
+
+# Mounted /Volumes/build-storage on Linux: ignored (Darwin only).
+install_df \
+  'echo "Filesystem 1024-blocks Used Available Capacity Mounted on"' \
+  "echo \"/dev/disk7s1 1953309744 0 1953309744 0% ${repobin_volumes}/build-storage\""
+ci_repobin_cache_configure linux
+if [[ -n "${REPOBIN_CACHE_DIR:-}" ]]; then
+  fail "linux must leave REPOBIN_CACHE_DIR unset"
+fi
+
+# Mounted, writable /Volumes/build-storage on Darwin: exports REPOBIN_CACHE_DIR.
+expect_output \
+  "--- [ci-env] repobin cache ${repobin_volumes}/build-storage/repobin-cache" \
+  "darwin mounted build-storage repobin cache" \
+  ci_repobin_cache_configure darwin
+ci_repobin_cache_configure darwin > /dev/null
+if [[ "${REPOBIN_CACHE_DIR:-}" != "${repobin_volumes}/build-storage/repobin-cache" ]]; then
+  fail "expected REPOBIN_CACHE_DIR under build-storage, got '${REPOBIN_CACHE_DIR:-}'"
+fi
+if [[ ! -d "${repobin_volumes}/build-storage/repobin-cache" ]]; then
+  fail "expected repobin-cache directory to be created on mounted build-storage"
+fi
+
+# Explicit caller REPOBIN_CACHE_DIR wins.
+REPOBIN_CACHE_DIR="/custom/repobin"
+ci_repobin_cache_configure darwin
+if [[ "$REPOBIN_CACHE_DIR" != "/custom/repobin" ]]; then
+  fail "caller REPOBIN_CACHE_DIR must be preserved"
+fi
+unset REPOBIN_CACHE_DIR
+CI_DISK_CACHE_VOLUMES_ROOT="/Volumes"
+PATH="$original_path"
+
 if [[ "$failures" -ne 0 ]]; then
   echo "${failures} assertion(s) failed" >&2
   exit 1
