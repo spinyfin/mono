@@ -548,10 +548,11 @@ pub struct CiRemediation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_reason: Option<String>,
 
-    /// JSON snapshot of failing jobs, Bazel targets and capped error excerpts
-    /// (retained for existing rows, older clients and `review_fix_evidence_v1`).
-    /// `{"ok":false,"reason":...}` when gathering fell back.
-    /// `None` on rows written before the column existed.
+    /// JSON snapshot of failing jobs and Bazel targets, read by
+    /// `review_fix_evidence_v1`. No new snapshots are collected: new rows hold
+    /// `{"ok":false,"reason":"not_gathered_on_path"}` unless a granted attempt
+    /// copies an earlier value. `None` on rows written before the column
+    /// existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_detail: Option<String>,
 

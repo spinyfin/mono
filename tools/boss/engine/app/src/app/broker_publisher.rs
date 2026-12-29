@@ -34,7 +34,7 @@ pub struct BrokerExecutionPublisher {
     queue_changed: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>,
     /// Late-bound shared feature-flags store, set once it has been loaded.
     /// `None` until [`BrokerExecutionPublisher::set_feature_flags`] is called;
-    /// `experiment_treated` reports control until then.
+    /// `feature_flag_enabled` reports `false` until then.
     #[builder(default)]
     feature_flags: std::sync::OnceLock<Arc<boss_feature_flags::FeatureFlagsStore>>,
 }
@@ -165,14 +165,6 @@ impl ExecutionPublisher for BrokerExecutionPublisher {
         if let Some(f) = self.kick.get() {
             f();
         }
-    }
-
-    fn experiment_treated(&self, experiment_key: &str, family_root_id: &str) -> bool {
-        self.feature_flags.get().is_some_and(|flags| {
-            flags
-                .resolve_experiment_arms(|key| boss_work_db::experiment_bucket(family_root_id, key))
-                .is_treated(experiment_key)
-        })
     }
 
     fn feature_flag_enabled(&self, flag_name: &str) -> bool {
