@@ -6,8 +6,8 @@ This page documents the built-in check implementations currently registered in t
 
 Purpose:
 
-- Enforces transitive Bazel compile-input dependency boundaries with a single
-  `bazel query` per check run.
+- Enforces transitive Bazel compile-input dependency boundaries with batched
+  queries that load only the compile graph.
 
 Why not Bazel `visibility`?
 
@@ -51,9 +51,13 @@ Matcher forms for `forbid` and `require`:
 
 Traversal and failure semantics:
 
-- Runs one `bazel query` (`--output=streamed_jsonproto`, `--keep_going` off)
-  covering all rules, including exact `forbid`/`require` labels and `//pkg:*`
-  packages so renamed or mistyped targets fail the query loudly.
+- Queries all configured roots and exact `forbid`/`require` labels and `//pkg:*`
+  packages, expanding only compile attributes with Bazel’s `labels()` function
+  in `--output=streamed_jsonproto` queries with `--keep_going` off. Each query
+  expands eight levels; remaining inputs start another batch, so depth never
+  limits coverage. Renamed or mistyped targets fail loudly. All batches share
+  one five-minute deadline. Runfiles-only archives and implicit toolchains are
+  not fetched for the graph walk.
 - Follows compile inputs only: `deps`, `proc_macro_deps`, `srcs`,
   `compile_data`, `crate`, `crate_root`, and alias `actual`, across every
   `select()` branch and through external aliases. `data` edges are ignored.
@@ -69,8 +73,7 @@ Traversal and failure semantics:
   the `CHECKS.yaml` / `CHECKS.toml` entry that configures the rules still runs
   it: `checkleft run` expands coverage below a changed configuration file, then
   `include` keeps the graph-affecting files. Under `checkleft run --all`, every
-  tracked graph-affecting file is in scope and the check runs one query for the
-  whole repository. Push, pull-request CI, and the merge queue all use
+  tracked graph-affecting file is in scope and the check evaluates all rules. Push, pull-request CI, and the merge queue all use
   `checkleft run` with this same configuration.
 
 Example:

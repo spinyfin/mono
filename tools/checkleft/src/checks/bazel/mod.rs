@@ -3,6 +3,7 @@ mod bazelrc_policies;
 mod bazelversion_policies;
 mod dep_graph;
 mod forbidden_deps;
+mod query_graph;
 mod rc_parser;
 mod starlark;
 

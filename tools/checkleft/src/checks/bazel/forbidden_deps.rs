@@ -1,14 +1,13 @@
 //! Built-in `bazel-forbidden-deps` check.
 //!
-//! Enforces transitive compile-input dependency boundaries using a single
-//! `bazel query` per check run. Unlike Bazel `visibility`, this catches
-//! indirect paths (`a -> helper -> forbidden`), distinguishes individual
+//! Enforces transitive compile-input dependency boundaries using batched
+//! queries that follow only compile-input attributes. Unlike Bazel
+//! `visibility`, this catches indirect paths (`a -> helper -> forbidden`), distinguishes individual
 //! targets inside the same package (e.g. binary vs test), ignores runfiles
 //! `data` edges, and ties every boundary to an explicit rule name and reason.
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
-use std::process::Command;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
@@ -17,13 +16,11 @@ use serde::Deserialize;
 
 use crate::check::{Check, ConfiguredCheck};
 use crate::checks::config_normalize::normalize_optional_string;
-use crate::external::declarative::ci_bazel_startup_flags;
-use crate::external::environment;
-use crate::external::timeout::{DECLARATIVE_HOST_CEILING_TIMEOUT_MS, output_with_timeout};
 use crate::input::{ChangeSet, SourceTree};
 use crate::output::{CheckResult, Finding, Severity};
 
-use super::dep_graph::{COMPILE_ATTRS, CompileGraph, canonical_label, is_external_label};
+use super::dep_graph::{CompileGraph, canonical_label, is_external_label};
+use super::query_graph::{collect_compile_graph, run_bazel_query};
 
 const CHECK_ID: &str = "bazel-forbidden-deps";
 const CONFIG_CONTEXT: &str = "bazel-forbidden-deps check config";
@@ -51,7 +48,7 @@ impl Check for BazelForbiddenDepsCheck {
     }
 
     fn description(&self) -> &str {
-        "enforces transitive Bazel compile-input dependency boundaries via a single bazel query"
+        "enforces transitive Bazel compile-input dependency boundaries via compile-input queries"
     }
 
     fn configure(&self, config: &toml::Value) -> Result<Arc<dyn ConfiguredCheck>> {
@@ -97,8 +94,10 @@ impl ConfiguredCheck for CompiledForbiddenDepsConfig {
         let bazel_bin = self.bazel_override.as_deref().unwrap_or_else(|| Path::new("bazel"));
         #[cfg(not(test))]
         let bazel_bin = Path::new("bazel");
-        let stdout = run_bazel_query(repo_root, bazel_bin, &query_expr, DEFAULT_QUERY_TIMEOUT_MS)?;
-        let graph = CompileGraph::parse_streamed_jsonproto(&stdout)?;
+        let roots: Vec<_> = self.rules.iter().flat_map(|rule| rule.from.iter().cloned()).collect();
+        let graph = collect_compile_graph(&roots, &query_expr, DEFAULT_QUERY_TIMEOUT_MS, |query, remaining_ms| {
+            run_bazel_query(repo_root, bazel_bin, query, remaining_ms)
+        })?;
         let findings = evaluate_rules(&self.rules, &graph, self.default_severity)?;
 
         on_file_processed(1);
@@ -348,10 +347,10 @@ fn quote_query_label(label: &str) -> String {
     format!("'{label}'")
 }
 
-/// Build the single Bazel query covering all configured rules.
+/// Build the initial query validating all configured roots and matchers.
 ///
 /// The query collects:
-/// - every rule node in `deps(set(<all from targets>))`, with all compile attributes,
+/// - every root target, without traversing runfiles or implicit dependencies,
 /// - every exact `forbid` / `require` target (so Bazel fails loudly on a mistyped
 ///   or renamed target, and source/generated files appear in the universe), and
 /// - every `//pkg:*` package selector referenced in `forbid` / `require` (so Bazel
@@ -383,7 +382,7 @@ fn build_query_expression(rules: &[CompiledRule]) -> String {
         .map(|label| quote_query_label(label))
         .collect::<Vec<_>>()
         .join(" ");
-    let mut parts = vec![format!("kind(\"rule\", deps(set({roots_expr})))")];
+    let mut parts = vec![format!("set({roots_expr})")];
 
     if !exact_checks.is_empty() {
         let checks_expr = exact_checks
@@ -394,46 +393,12 @@ fn build_query_expression(rules: &[CompiledRule]) -> String {
         parts.push(format!("set({checks_expr})"));
     }
     for pkg in packages {
-        // `//pkg:*` is a Bazel target pattern. Quoting it would make `*` a
-        // literal target name, so a missing package would not fail the query.
-        parts.push(pkg);
+        // Quote target patterns too: external repository and package names
+        // can contain query operators such as `+`.
+        parts.push(quote_query_label(&pkg));
     }
 
     parts.join(" + ")
-}
-
-fn run_bazel_query(repo_root: &Path, bazel: &Path, query_expr: &str, timeout_ms: u64) -> Result<String> {
-    let program = environment::locate(bazel);
-    let mut command = Command::new(&program);
-    command.current_dir(repo_root);
-    command.args(ci_bazel_startup_flags());
-    // `--keep_going` stays off (Bazel default) so a missing `from`, forbid, or
-    // require target fails the check instead of returning a partial graph.
-    command.args([
-        "query",
-        "--output=streamed_jsonproto",
-        "--proto:locations=false",
-        "--proto:rule_inputs_and_outputs=false",
-        "--proto:default_values=false",
-        "--proto:include_starlark_rule_env=false",
-        "--proto:flatten_selects=false",
-        &format!("--proto:output_rule_attrs={}", COMPILE_ATTRS.join(",")),
-        query_expr,
-    ]);
-
-    let clamped_timeout = timeout_ms.min(DECLARATIVE_HOST_CEILING_TIMEOUT_MS);
-    let output = output_with_timeout(&mut command, CHECK_ID, "bazel query", clamped_timeout)
-        .with_context(|| format!("{CHECK_ID}: failed to run `bazel query`"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let code = output
-            .status
-            .code()
-            .map(|c| c.to_string())
-            .unwrap_or_else(|| "signal".to_owned());
-        bail!("{CHECK_ID}: `bazel query` failed (exit {code}): {}", stderr.trim());
-    }
-    String::from_utf8(output.stdout).context("bazel query stdout is not valid UTF-8")
 }
 
 /// Validate the queried graph and evaluate every configured rule.
@@ -658,10 +623,10 @@ rules:
         assert_eq!(parsed.rules[0].forbid.len(), 3);
         assert_eq!(parsed.rules[0].require.len(), 1);
         let expr = build_query_expression(&parsed.rules);
-        assert!(expr.contains("kind(\"rule\", deps(set('//a:lib')))"), "{expr}");
+        assert!(expr.contains("set('//a:lib')"), "{expr}");
         assert!(expr.contains("set('//a:src/lib.rs' '//b:secret')"), "{expr}");
         assert!(expr.contains("//c:*"), "{expr}");
-        assert!(!expr.contains("'//c:*'"), "{expr}");
+        assert!(expr.contains("'//c:*'"), "{expr}");
     }
 
     #[test]
@@ -714,6 +679,49 @@ rules:
         assert!(msg.contains("CLI speaks over RPC."), "{msg}");
         // Even though `//engine:aaa` sorts before `//engine:zzz`, `//engine:zzz` is closer.
         assert!(msg.contains("//cli:bin -> //engine:zzz"), "{msg}");
+    }
+
+    #[test]
+    fn batched_queries_find_direct_and_indirect_forbidden_dependencies() {
+        for indirect in [false, true] {
+            let config: toml::Value = serde_yaml::from_str(
+                r#"rules: [{name: boundary, reason: Keep layering clean., from: ["//cli:bin"], forbid: ["//engine:core"]}]"#,
+            ).unwrap();
+            let parsed = parse_config(&config).unwrap();
+            let initial = build_query_expression(&parsed.rules);
+            let mut calls = 0;
+            let graph = collect_compile_graph(&["//cli:bin".to_owned()], &initial, 10_000, |expression, _| {
+                calls += 1;
+                if calls == 1 {
+                    assert!(!expression.contains("deps("));
+                    let dependency = if indirect { "//helper:lib" } else { "//engine:core" };
+                    Ok([
+                        rule_record("//cli:bin", &[dependency], &["//runfiles:expensive"]),
+                        rule_record("//engine:core", &[], &[]),
+                    ]
+                    .join("\n"))
+                } else {
+                    assert!(indirect);
+                    assert!(expression.contains("'//helper:lib'"));
+                    assert!(!expression.contains("//runfiles"));
+                    Ok([
+                        rule_record("//helper:lib", &["//engine:core"], &[]),
+                        // Unrelated rules in the result must not become roots.
+                        rule_record("//helper:unrelated", &["//runfiles:expensive"], &[]),
+                    ]
+                    .join("\n"))
+                }
+            })
+            .unwrap();
+            let findings = evaluate_rules(&parsed.rules, &graph, parsed.default_severity).unwrap();
+            assert_eq!(findings.len(), 1, "{findings:?}");
+            let expected = if indirect {
+                "//cli:bin -> //helper:lib -> //engine:core"
+            } else {
+                "//cli:bin -> //engine:core"
+            };
+            assert!(findings[0].message.contains(expected), "{findings:?}");
+        }
     }
 
     #[test]
