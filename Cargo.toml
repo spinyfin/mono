@@ -270,6 +270,7 @@ jaq-core = "1"
 jaq-interpret = "1"
 jaq-parse = "1"
 hashbrown = { version = "0.15.5", features = ["default-hasher", "serde"] }
+hashlink = "0.10.0"
 hmac = "0.12.1"
 indicatif = "0.17.11"
 jsonwebtoken = "10.4.0"
@@ -317,6 +318,7 @@ thiserror = "1.0"
 tar = "0.4.45"
 tokio = "1.45.0"
 tokio-stream = "0.1.17"
+tokio-util = "0.7.18"
 tonic = { version = "0.12.3", default-features = false, features = [
   "codegen",
   "prost",

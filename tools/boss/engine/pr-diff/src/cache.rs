@@ -5,7 +5,7 @@
 //! when `head_sha` is unchanged. Storing a new snapshot for a PR evicts any
 //! older head for the same PR. Nothing is ever written to disk.
 
-use std::collections::HashMap;
+use hashlink::LruCache;
 
 use boss_protocol::{PrDiffFile, PrDiffView};
 
@@ -25,15 +25,13 @@ struct CacheKey {
 struct CacheEntry {
     diff: PrDiffView,
     approx_bytes: usize,
-    last_used: u64,
 }
 
 pub(crate) struct PrDiffCache {
     max_entries: usize,
     max_bytes: usize,
     total_bytes: usize,
-    clock: u64,
-    entries: HashMap<CacheKey, CacheEntry>,
+    entries: LruCache<CacheKey, CacheEntry>,
 }
 
 impl PrDiffCache {
@@ -41,7 +39,7 @@ impl PrDiffCache {
     /// snapshot when an older viewer asks for contents.
     pub(crate) fn file(&self, pr_url: &str, base: &str, head: &str, path: &str) -> Option<PrDiffFile> {
         self.entries
-            .get(&CacheKey {
+            .peek(&CacheKey {
                 pr_url: pr_url.to_owned(),
                 head_sha: head.to_owned(),
             })
@@ -58,8 +56,7 @@ impl PrDiffCache {
             max_entries,
             max_bytes,
             total_bytes: 0,
-            clock: 0,
-            entries: HashMap::new(),
+            entries: LruCache::new_unbounded(),
         }
     }
 
@@ -71,24 +68,26 @@ impl PrDiffCache {
             pr_url: pr_url.to_owned(),
             head_sha: head_sha.to_owned(),
         };
-        let matches_base = self.entries.get(&key).map(|entry| entry.diff.base_sha == base_sha)?;
+        let matches_base = self.entries.peek(&key).map(|entry| entry.diff.base_sha == base_sha)?;
         if !matches_base {
             if let Some(removed) = self.entries.remove(&key) {
                 self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
             }
             return None;
         }
-        self.clock = self.clock.wrapping_add(1);
-        let tick = self.clock;
-        let entry = self.entries.get_mut(&key)?;
-        entry.last_used = tick;
+        let entry = self.entries.get(&key)?;
         Some(entry.diff.clone())
     }
 
     /// Evict all cached entries for `pr_url` (e.g. when its head or base moves
     /// or on explicit refresh).
     pub(crate) fn invalidate_pr(&mut self, pr_url: &str) {
-        let keys: Vec<CacheKey> = self.entries.keys().filter(|k| k.pr_url == pr_url).cloned().collect();
+        let keys: Vec<CacheKey> = self
+            .entries
+            .iter()
+            .filter(|(k, _)| k.pr_url == pr_url)
+            .map(|(k, _)| k.clone())
+            .collect();
         for key in keys {
             if let Some(removed) = self.entries.remove(&key) {
                 self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
@@ -108,32 +107,16 @@ impl PrDiffCache {
             && (self.entries.len() >= self.max_entries
                 || self.total_bytes.saturating_add(approx_bytes) > self.max_bytes)
         {
-            let Some(oldest_key) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.last_used)
-                .map(|(k, _)| k.clone())
-            else {
-                break;
-            };
-            if let Some(removed) = self.entries.remove(&oldest_key) {
+            if let Some((_, removed)) = self.entries.remove_lru() {
                 self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
             }
         }
-        self.clock = self.clock.wrapping_add(1);
         let key = CacheKey {
             pr_url: diff.pr_url.clone(),
             head_sha: diff.head_sha.clone(),
         };
         self.total_bytes = self.total_bytes.saturating_add(approx_bytes);
-        self.entries.insert(
-            key,
-            CacheEntry {
-                diff,
-                approx_bytes,
-                last_used: self.clock,
-            },
-        );
+        self.entries.insert(key, CacheEntry { diff, approx_bytes });
     }
 
     #[cfg(test)]
