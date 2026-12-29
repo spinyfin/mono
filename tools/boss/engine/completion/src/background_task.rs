@@ -113,9 +113,17 @@ impl BackgroundTaskScanCache {
                     .insert(execution_id.to_owned(), (now_epoch, live));
                 live
             }
-            // Unreadable transcript or a path outside the containment root is
-            // not a fresh negative: recovery must stay indeterminate.
-            None => false,
+            // Unreadable transcript, path outside the containment root, or an
+            // untracked Claude background launch is not a fresh negative:
+            // clear any prior observation so recovery stays indeterminate.
+            None => {
+                self.verdicts
+                    .lock()
+                    .expect("background verdicts poisoned")
+                    .observed
+                    .remove(execution_id);
+                false
+            }
         }
     }
 
@@ -233,6 +241,9 @@ where
     // revokes the suppression owed to a task launched since.
     let cutoff = now_epoch.saturating_sub(DEFAULT_BUILD_WAIT_HORIZON_SECS);
     if !scan.correlation.has_blocking_task_since(cutoff) {
+        if scan.correlation.has_untracked_launch() {
+            return None;
+        }
         return Some(false);
     }
     match probe() {
