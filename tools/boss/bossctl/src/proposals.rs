@@ -14,6 +14,7 @@ use boss_protocol::{ProjectPlanRecord, ProposalKind, ProposalState, WorkerPropos
 use boss_protocol_client_convert::project_plan_record_from_proto;
 use boss_protocol_client_operator::v1::GetProjectPlanRequest;
 use boss_protocol_client_operator::v1::work_catalog_service_client::WorkCatalogServiceClient;
+use tonic::Code;
 
 use crate::api_client::{ApiCallOutcome, ApiClient, PermissionHint, request};
 use crate::open_state_db_read_only;
@@ -103,8 +104,8 @@ pub(crate) fn work_proposals_show(json: bool, state_root: Option<PathBuf>, id: &
 
 /// `bossctl work project-plan <design-task>` — the latest validated plan
 /// stored against a design task. Uses `WorkCatalogService.GetProjectPlan` over
-/// the engine's client API; falls back to the previous direct `state.db` read
-/// **only** when the engine reports `client_operator_api` disabled.
+/// the engine's client API; reads `state.db` directly **only** when the engine
+/// reports `client_operator_api` disabled.
 pub(crate) async fn work_project_plan(
     socket_path: &Option<String>,
     json: bool,
@@ -115,14 +116,21 @@ pub(crate) async fn work_project_plan(
         ApiClient::connect_for_state(socket_path, state_root.as_deref(), PermissionHint::CoordinatorAllowed).await?;
     let client = WorkCatalogServiceClient::new(api.channel());
     let outcome = api
-        .call_outcome(GET_PROJECT_PLAN_PATH, || {
+        .call_outcome_with_status(GET_PROJECT_PLAN_PATH, || {
             let mut client = client.clone();
             let body = GetProjectPlanRequest {
                 design_task_id: design_task_id.to_owned(),
             };
             async move { client.get_project_plan(request(body)).await }
         })
-        .await?;
+        .await
+        .map_err(|status| {
+            if matches!(status.code(), Code::NotFound | Code::InvalidArgument) {
+                anyhow::anyhow!(status.message().to_owned())
+            } else {
+                api.explain_call_status(GET_PROJECT_PLAN_PATH, *status)
+            }
+        })?;
     match outcome {
         ApiCallOutcome::Ok(response) => {
             let response = response.into_inner();
@@ -141,6 +149,9 @@ pub(crate) async fn work_project_plan(
 /// Direct `state.db` read of `work project-plan`, used only while the
 /// `client_operator_api` kill switch is off.
 fn work_project_plan_from_db(json: bool, state_root: Option<PathBuf>, design_task_id: &str) -> Result<()> {
+    if design_task_id.trim().is_empty() || design_task_id.chars().any(char::is_control) {
+        anyhow::bail!("invalid design_task_id");
+    }
     let db = open_state_db_read_only(state_root)?;
     let design_task_id = db
         .resolve_work_item_ref_strict(design_task_id)

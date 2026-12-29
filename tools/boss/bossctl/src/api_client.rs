@@ -30,16 +30,16 @@ const NO_RETRY_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Outcome of an operator gRPC call.
 ///
-/// `DisabledByFlag` is the **only** signal that selects a command's previous
-/// code path while that code still exists. Missing sockets, `UNIMPLEMENTED`,
-/// unreachable engines, and all other errors return `Err`.
+/// `DisabledByFlag` is the **only** signal that selects a command's direct
+/// `state.db` path. Missing sockets, `UNIMPLEMENTED`, unreachable engines, and
+/// all other errors return `Err`.
 #[derive(Debug)]
 pub(crate) enum ApiCallOutcome<T> {
     Ok(T),
     DisabledByFlag { flag: String, message: String },
 }
 
-/// Tailored `PermissionDenied` hint matching existing per-command text.
+/// Selects the `PermissionDenied` hint appended for a command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PermissionHint {
     OperatorOnly,
@@ -210,6 +210,35 @@ impl ApiClient {
         Fut: Future<Output = Result<T, Status>>,
     {
         let level = method_idempotency(method_path);
+        self.invoke_outcome(level, call)
+            .await
+            .map_err(|status| self.explain_for_method(method_path, level, *status))
+    }
+
+    /// Like [`Self::call_outcome`], but returns a non-disabled engine status
+    /// unchanged so a caller can preserve its message.
+    pub(crate) async fn call_outcome_with_status<T, F, Fut>(
+        &self,
+        method_path: &str,
+        call: F,
+    ) -> Result<ApiCallOutcome<T>, Box<Status>>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<T, Status>>,
+    {
+        let level = method_idempotency(method_path);
+        self.invoke_outcome(level, call).await
+    }
+
+    async fn invoke_outcome<T, F, Fut>(
+        &self,
+        level: IdempotencyLevel,
+        call: F,
+    ) -> Result<ApiCallOutcome<T>, Box<Status>>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<T, Status>>,
+    {
         match invoke_with_policy(&self.retry, &self.socket, level, call).await {
             Ok(value) => Ok(ApiCallOutcome::Ok(value)),
             Err(status) => match disabled_flag_from_status(&status) {
@@ -217,9 +246,16 @@ impl ApiClient {
                     flag,
                     message: status.message().to_owned(),
                 }),
-                None => Err(self.explain_for_method(method_path, level, *status)),
+                None => Err(status),
             },
         }
+    }
+
+    /// Standard error rendering for a status returned by
+    /// [`Self::call_outcome_with_status`].
+    pub(crate) fn explain_call_status(&self, method_path: &str, status: Status) -> anyhow::Error {
+        let level = method_idempotency(method_path);
+        self.explain_for_method(method_path, level, status)
     }
 
     /// Convenience wrapper for operations with no fallback path.
@@ -322,6 +358,17 @@ fn engine_target(
         None => None,
     };
     let Some((socket, socket_name)) = socket else {
+        if state_root.is_none()
+            && let Some(db) = env_db
+            && db.file_name() != Some(std::ffi::OsStr::new("state.db"))
+        {
+            bail!(
+                "BOSS_DB_PATH names {}, not state.db. The client API would answer from the engine in \
+                 that directory instead of this file; pass --socket-path for the engine that owns \
+                 that file, or point BOSS_DB_PATH at its state.db.",
+                db.display()
+            );
+        }
         return Ok(EngineTarget::InStateDir(state_dir.join("engine.sock")));
     };
     let resolved = |dir: &Path| std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
@@ -648,6 +695,18 @@ mod tests {
         assert_eq!(
             target(None, None, None, Some(&db)).unwrap(),
             EngineTarget::InStateDir(a.join("engine.sock"))
+        );
+        let backup_db = a.join("backup.db");
+        let error = target(None, None, None, Some(&backup_db)).unwrap_err().to_string();
+        assert!(error.contains("BOSS_DB_PATH"), "{error}");
+        assert!(error.contains("--socket-path"), "{error}");
+        assert_eq!(
+            target(None, Some(a), None, Some(&backup_db)).unwrap(),
+            EngineTarget::InStateDir(a.join("engine.sock"))
+        );
+        assert_eq!(
+            target(Some("/nonexistent/a/engine.sock"), None, None, Some(&backup_db)).unwrap(),
+            EngineTarget::Discover
         );
         assert_eq!(
             target(Some("/nonexistent/a/engine.sock"), Some(a), None, None).unwrap(),

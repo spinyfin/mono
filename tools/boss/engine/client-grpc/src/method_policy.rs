@@ -17,7 +17,7 @@ use boss_protocol::CoordinatorAccess;
 use tonic::body::BoxBody;
 use tonic::codegen::http::{Request as HttpRequest, Response as HttpResponse};
 use tonic::metadata::MetadataValue;
-use tonic::{Code, Request, Status};
+use tonic::{Code, Status};
 use tower::{Layer, Service};
 
 use crate::auth_interceptor::{CallerIdentity, ClientAuthInterceptor, LocalPeerClass, TransportIdentity};
@@ -45,12 +45,10 @@ pub enum LocalAccess {
     /// other local callers (remote paired devices are governed separately by
     /// `MethodPolicy::device_allowed`).
     OperatorOnly(&'static str),
-    /// Any non-worker local caller (existing `Handshake` / `WatchEngineStatus`).
+    /// Any non-worker local caller (used by `Handshake` and `WatchEngineStatus`).
     AnyNonWorker,
     /// Delegated to [`LocalOperationAdmission`] using the caller's kernel pid.
     CoordinatorPolicy { access: CoordinatorAccess, is_read: bool },
-    /// Delegated to the handler's own `FrontendRequest` admission check.
-    HandlerAdmitsRequest,
     /// Refused on local Unix sockets (pairing redemption requires TLS).
     Denied,
 }
@@ -188,7 +186,6 @@ pub fn enforce_policy(
                     return Err(Status::permission_denied(reason).into());
                 }
             }
-            LocalAccess::HandlerAdmitsRequest => {}
             LocalAccess::Denied => {
                 return Err(Status::permission_denied("pairing redemption requires TLS").into());
             }
@@ -282,19 +279,6 @@ where
         let mut inner = self.inner.clone();
         Box::pin(async move { inner.call(req).await })
     }
-}
-
-/// Helper for tests that check `enforce_policy` directly via `tonic::Request`.
-pub fn authorize_request_with_policy<T>(
-    auth: &ClientAuthInterceptor,
-    policy: &MethodPolicy,
-    request: &mut Request<T>,
-) -> Result<CallerIdentity, Box<Status>> {
-    let headers = request.metadata().clone().into_headers();
-    let transport = request.extensions().get::<TransportIdentity>();
-    let caller = enforce_policy(auth, policy, &headers, transport)?;
-    request.extensions_mut().insert(caller.clone());
-    Ok(caller)
 }
 
 #[cfg(test)]
