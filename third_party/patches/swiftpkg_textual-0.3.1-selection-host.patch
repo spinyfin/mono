@@ -1,6 +1,6 @@
 --- a/Sources/Textual/Internal/TextInteraction/AppKit/NSTextInteractionView.swift	2026-12-17 01:23:11
 +++ b/Sources/Textual/Internal/TextInteraction/AppKit/NSTextInteractionView.swift	2026-12-17 01:23:11
-@@ -10,7 +10,35 @@
+@@ -10,7 +10,90 @@
    // so embedded scrollable regions continue to receive input events. Link taps are forwarded to
    // `openURL`.
  
@@ -9,9 +9,19 @@
 +  public protocol TextualSelectionHost: NSView {
 +    /// The selected rendered text, as Copy would write it.
 +    var selectedPlainText: String? { get }
++    /// The selected rendered HTML, as Copy would write it.
++    var selectedHTML: String? { get }
++    /// The selected attributed text used for Copy and style inspection.
++    var selectedAttributedText: NSAttributedString? { get }
++    /// Link destinations in the current selection, in document order.
++    var selectedLinkURLs: [URL] { get }
 +    /// Larger for the view the user selected in more recently.
 +    var selectionOrder: UInt64 { get }
 +    func clearSelection()
++    /// Copies the selection using the same types as Copy, onto `pasteboard`.
++    func copySelection(to pasteboard: NSPasteboard)
++    /// Hit-tests the same path as mouseDown for a link at `point` in view coordinates.
++    func linkURL(at point: NSPoint) -> URL?
 +  }
 +
 +  final class NSTextInteractionView: NSView, TextualSelectionHost {
@@ -19,14 +29,59 @@
 +    private(set) var selectionOrder: UInt64 = 0
 +
 +    var selectedPlainText: String? {
++      formatterForSelection()?.plainText()
++    }
++
++    var selectedHTML: String? {
++      formatterForSelection()?.html()
++    }
++
++    var selectedAttributedText: NSAttributedString? {
 +      guard let selectedRange = model.selectedRange, !selectedRange.isCollapsed else {
 +        return nil
 +      }
-+      return Formatter(model.attributedText(in: selectedRange)).plainText()
++      return model.attributedText(in: selectedRange)
++    }
++
++    var selectedLinkURLs: [URL] {
++      guard let selectedRange = model.selectedRange, !selectedRange.isCollapsed else {
++        return []
++      }
++      let attributed = model.attributedText(in: selectedRange)
++      var urls: [URL] = []
++      attributed.enumerateAttribute(
++        .link,
++        in: NSRange(location: 0, length: attributed.length)
++      ) { value, _, _ in
++        if let url = value as? URL {
++          urls.append(url)
++        }
++      }
++      return urls
 +    }
 +
 +    func clearSelection() {
 +      resetSelection()
++    }
++
++    func copySelection(to pasteboard: NSPasteboard) {
++      guard let formatter = formatterForSelection() else {
++        return
++      }
++      pasteboard.clearContents()
++      pasteboard.setString(formatter.plainText(), forType: .string)
++      pasteboard.setString(formatter.html(), forType: .html)
++    }
++
++    func linkURL(at point: NSPoint) -> URL? {
++      model.url(for: point)
++    }
++
++    private func formatterForSelection() -> Formatter? {
++      guard let selectedRange = model.selectedRange, !selectedRange.isCollapsed else {
++        return nil
++      }
++      return Formatter(model.attributedText(in: selectedRange))
 +    }
 +
 +    private func noteSelection() {
@@ -37,7 +92,7 @@
      var model: TextSelectionModel
      var exclusionRects: [CGRect]
      var openURL: OpenURLAction
-@@ -53,6 +81,7 @@
+@@ -53,6 +127,7 @@
  
      override func mouseDown(with event: NSEvent) {
        window?.makeFirstResponder(self)
@@ -45,7 +100,7 @@
        let location = convert(event.locationInWindow, from: nil)
  
        switch event.clickCount {
-@@ -112,6 +141,7 @@
+@@ -112,6 +186,7 @@
      }
  
      override func selectAll(_ sender: Any?) {
@@ -53,11 +108,31 @@
        model.selectedRange = TextRange(start: model.startPosition, end: model.endPosition)
      }
  
-@@ -178,6 +208,7 @@
+@@ -178,6 +252,7 @@
          return
        }
  
 +      noteSelection()
        model.selectedRange = model.wordRange(for: position)
      }
+ 
+@@ -274,18 +348,7 @@
+     }
+ 
+     @objc private func copy(_ sender: Any?) {
+-      guard let selectedRange = model.selectedRange else {
+-        return
+-      }
+-
+-      let attributedText = model.attributedText(in: selectedRange)
+-
+-      let pasteboard = NSPasteboard.general
+-      pasteboard.clearContents()
+-
+-      let formatter = Formatter(attributedText)
+-      pasteboard.setString(formatter.plainText(), forType: .string)
+-      pasteboard.setString(formatter.html(), forType: .html)
++      copySelection(to: .general)
+     }
+   }
  
