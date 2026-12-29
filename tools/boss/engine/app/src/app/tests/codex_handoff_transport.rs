@@ -80,10 +80,16 @@ async fn qualified_codex_persists_handoff_and_rejects_invalid_credential() {
                 assert_eq!(shown["exit_code"], 0, "{shown}");
                 let from_codex: serde_json::Value =
                     serde_json::from_str(shown["aggregated_output"].as_str().unwrap()).unwrap();
-                assert_eq!(from_codex["handoff"]["body"], body.trim());
-                assert_eq!(after["handoff"]["body"], body.trim());
-                assert_eq!(after["handoff"]["writer_spawn_token"], "test-token");
-                assert_eq!(after["handoff"]["written_by_current_session"], true);
+                // The accepted text is the caller's own session notes; the legacy
+                // `handoff` body is the rollback mirror that wraps them.
+                let notes = body.trim();
+                let mirror = format!("## Session notes (main)\n{notes}");
+                assert_eq!(from_codex["structured"]["working_notes"]["body"], notes);
+                assert_eq!(after["structured"]["working_notes"]["body"], notes);
+                assert_eq!(after["structured"]["working_notes"]["writer_spawn_token"], "test-token");
+                assert_eq!(after["structured"]["working_notes"]["written_by_current_session"], true);
+                assert_eq!(from_codex["handoff"]["body"], mirror);
+                assert_eq!(after["handoff"]["body"], mirror);
                 let reopened =
                     boss_work_db::test_support::open_with_cached_schema(dir.path().join("state.db")).unwrap();
                 let stored: serde_json::Value = serde_json::from_str(
@@ -93,7 +99,7 @@ async fn qualified_codex_persists_handoff_and_rejects_invalid_credential() {
                         .unwrap(),
                 )
                 .unwrap();
-                assert_eq!(stored["body"], body.trim());
+                assert_eq!(stored["body"], mirror);
             } else {
                 assert_eq!(
                     state.work_db.get_metadata(boss_work_db::HANDOFF_METADATA_KEY).unwrap(),
@@ -101,6 +107,12 @@ async fn qualified_codex_persists_handoff_and_rejects_invalid_credential() {
                 );
                 assert_eq!(after["handoff"]["body"], before["handoff"]["body"]);
                 assert_eq!(after["handoff"]["written_at"], before["handoff"]["written_at"]);
+                for field in ["body", "written_at"] {
+                    assert_eq!(
+                        after["structured"]["working_notes"][field],
+                        before["structured"]["working_notes"][field]
+                    );
+                }
             }
         }
     }
