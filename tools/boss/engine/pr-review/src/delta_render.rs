@@ -972,7 +972,7 @@ pub fn render_supervisor_remediation_scope_block(rem: &RemediationReviewContext)
     )
 }
 
-/// What happened to the findings outside the automatic remediation diff.
+/// What happened to the findings in parts of the PR that the automatic fix didn't change.
 #[derive(Debug, Clone, Copy)]
 pub struct OutOfRemediationDisposition {
     /// A standalone follow-up work item carries the ordinary findings.
@@ -983,8 +983,8 @@ pub struct OutOfRemediationDisposition {
     pub in_diff_blocking: bool,
 }
 
-/// Render the PR comment surfacing findings raised outside the automatic
-/// remediation diff while an owner's merge request was active.
+/// Render the PR comment surfacing findings raised in parts of the PR that the
+/// automatic fix didn't change while an owner's merge request was active.
 pub fn render_out_of_remediation_diff_comment(
     findings: &[&ReviewFinding],
     approved_head: &str,
@@ -1013,9 +1013,9 @@ pub fn render_out_of_remediation_diff_comment(
         ""
     };
     let mut out = format!(
-        "Automated review{reviewed} noted {} finding(s) outside the automatic remediation diff \
-         while a merge request{approved_note} was active. Because they are outside the \
-         remediation's own diff, {effect_note}{followup_note}{decision_note}\n\n",
+        "Automated review{reviewed} noted {} finding(s) in parts of the PR that the automatic fix didn't change \
+         while a merge request{approved_note} was active. Because they are in parts of the PR that the \
+         automatic fix didn't change, {effect_note}{followup_note}{decision_note}\n\n",
         findings.len()
     );
     for f in findings {

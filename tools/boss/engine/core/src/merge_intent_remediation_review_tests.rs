@@ -562,7 +562,10 @@ async fn unrelated_full_review_findings_after_conflict_fix_do_not_end_merge_inte
             .description
             .contains("Design-completion gate has no runtime kill switch")
     );
-    assert!(followup.name.starts_with("Out-of-remediation review findings:"));
+    assert_eq!(
+        followup.name,
+        "Follow-up from PR #4785's review: 2 findings that didn't block the merge"
+    );
     assert!(followup.description.contains("during pre-merge review"));
     assert!(!followup.description.contains("post-merge review"));
     assert!(
@@ -614,7 +617,11 @@ async fn unrelated_full_review_findings_after_conflict_fix_do_not_end_merge_inte
         let comments = posted_comments.lock().unwrap();
         assert_eq!(comments.len(), 1);
         assert_eq!(comments[0].0, PR_URL);
-        assert!(comments[0].1.contains("outside the automatic remediation diff"));
+        assert!(
+            comments[0]
+                .1
+                .contains("in parts of the PR that the automatic fix didn't change")
+        );
         assert!(
             comments[0]
                 .1
