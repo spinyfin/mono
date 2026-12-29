@@ -12,9 +12,21 @@ struct ActivityFeedWindow: View {
     /// Reports each row's top edge in the list's visible area, for hosted tests.
     var rowPositionProbe: ((String, CGFloat) -> Void)?
     /// The row at the top of the list. The scroll view holds it in place when
-    /// rows above it are dropped.
-    @State private var topRowID: String?
+    /// rows above it are dropped. Follow-head uses a top-edge target, not the
+    /// first row, so the day header stays in view and the offset stays at 0.
+    @State private var scrollPosition = ScrollPosition(idType: String.self)
+    @State private var viewportHeight: CGFloat = 640
     @AppStorage(SecondaryWindowMenu.activity.defaultsKey, store: BossDefaults.store) private var isOpen = false
+
+    private static let topEdgePrefix = "activity-feed-top-"
+
+    private func topEdgeID(_ generation: Int) -> String {
+        Self.topEdgePrefix + String(generation)
+    }
+
+    private func isFeedRowID(_ id: String) -> Bool {
+        !id.hasPrefix(Self.topEdgePrefix)
+    }
 
     var body: some View {
         let state = model.activityFeed
@@ -137,6 +149,9 @@ struct ActivityFeedWindow: View {
         let firstSectionID = state.sections.first?.id
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: 0, pinnedViews: []) {
+                Color.clear
+                    .frame(height: 16)
+                    .id(topEdgeID(state.followHeadGeneration))
                 ForEach(state.sections) { section in
                     Section {
                         ForEach(section.rows) { row in
@@ -145,10 +160,18 @@ struct ActivityFeedWindow: View {
                                 openLink: { link, _ in open(link, row: row) },
                                 reveal: { reveal(row.event.event.workItemId, row: row) }
                             )
-                            .onGeometryChange(for: CGFloat.self) { proxy in
-                                proxy.frame(in: .scrollView).minY
-                            } action: { minY in
-                                rowPositionProbe?(row.id, minY)
+                            .onGeometryChange(for: CGRect.self) { proxy in
+                                proxy.frame(in: .scrollView)
+                            } action: { frame in
+                                rowPositionProbe?(row.id, frame.minY)
+                                let visible = frame.maxY > 0 && frame.minY < viewportHeight
+                                if visible {
+                                    if !model.activityFeed.visibleRowIDs.contains(row.id) {
+                                        model.activityFeed.visibleRowIDs.insert(row.id)
+                                    }
+                                } else if model.activityFeed.visibleRowIDs.contains(row.id) {
+                                    model.activityFeed.visibleRowIDs.remove(row.id)
+                                }
                             }
                         }
                     } header: {
@@ -161,29 +184,35 @@ struct ActivityFeedWindow: View {
                 footer(state)
             }
             .scrollTargetLayout()
-            .padding(16)
+            .padding(.horizontal, 16)
+            .padding(.bottom, 16)
         }
-        .scrollPosition(id: $topRowID, anchor: .top)
+        .scrollPosition($scrollPosition)
         .id(state.headRevision)
         .accessibilityIdentifier("activity-feed-list")
-        .onScrollGeometryChange(for: CGFloat.self) { geo in
-            geo.contentOffset.y
-        } action: { _, offset in
-            updatePin(atTop: offset <= 8)
+        .onScrollGeometryChange(for: ActivityFeedScrollMetrics.self) { geo in
+            ActivityFeedScrollMetrics(offset: geo.contentOffset.y, height: geo.containerSize.height)
+        } action: { _, metrics in
+            viewportHeight = metrics.height
+            updatePin(atTop: metrics.offset <= 8)
         }
         .onChange(of: state.headRevision) { _, _ in
-            topRowID = nil
+            scrollPosition.scrollTo(edge: .top)
         }
-        .onChange(of: state.followHeadGeneration) { _, _ in
-            topRowID = state.events.first?.id
+        .onChange(of: state.followHeadGeneration) { _, generation in
+            // Unique top-edge id so equal `.top` targets are not dropped, then
+            // the content edge so padding and the first day header stay in view.
+            scrollPosition.scrollTo(id: topEdgeID(generation), anchor: .top)
+            scrollPosition.scrollTo(edge: .top)
         }
-        .onChange(of: topRowID) { _, id in
-            if let id { model.activityFeed.anchorRowID = id }
-            if let id, id != state.events.first?.id {
+        .onChange(of: scrollPosition) { _, position in
+            guard let id = position.viewID(type: String.self), isFeedRowID(id) else { return }
+            model.activityFeed.anchorRowID = id
+            if id != state.events.first?.id {
                 updatePin(atTop: false)
             }
         }
-        .onDisappear { topRowID = nil }
+        .onDisappear { scrollPosition = ScrollPosition(idType: String.self) }
     }
 
     @ViewBuilder private func footer(_ state: ActivityFeedState) -> some View {
@@ -223,7 +252,7 @@ struct ActivityFeedWindow: View {
 
     private func jumpToNewButton(_ count: Int) -> some View {
         Button {
-            topRowID = nil
+            scrollPosition.scrollTo(edge: .top)
             model.jumpToNewActivity()
         } label: {
             Label(count == 1 ? "1 new event" : "\(count) new events", systemImage: "arrow.up")
@@ -354,6 +383,11 @@ private struct ActivityFeedFilterBar: View {
             set: { on in set { if on { $0.types.insert(type) } else { $0.types.remove(type) } } }
         )
     }
+}
+
+private struct ActivityFeedScrollMetrics: Equatable {
+    var offset: CGFloat
+    var height: CGFloat
 }
 
 /// One feed row: the history row (time, sentence, links) with the item it is

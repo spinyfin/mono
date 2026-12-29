@@ -198,6 +198,9 @@ struct ActivityFeedState {
     /// The row at the top of the viewport, used so a pinned trim cannot
     /// drop the range being read.
     var anchorRowID: String?
+    /// Rows currently intersecting the viewport. A pinned trim cannot drop
+    /// these, including rows below the topmost visible one.
+    var visibleRowIDs: Set<String> = []
     /// How many newly inserted events sit above the pinned row. Zero when
     /// the list is following the head.
     private(set) var newAboveCount = 0
@@ -208,7 +211,7 @@ struct ActivityFeedState {
     /// view starts again at the top instead of holding its place.
     private(set) var headRevision = 0
     /// Counts contiguous prepends while following the head, so the view can
-    /// scroll to the new first row without recreating the list.
+    /// scroll to the content's top edge without recreating the list.
     private(set) var followHeadGeneration = 0
     /// Newer-head pages waiting to meet the shown rows while the list is pinned.
     private var bridging: [ActivityFeedEvent] = []
@@ -262,6 +265,7 @@ struct ActivityFeedState {
             newAboveCount = 0
             pinVisibleRow = false
             anchorRowID = nil
+            visibleRowIDs = []
             bridging = []
             bridgingCursor = nil
             olderError = nil
@@ -348,6 +352,7 @@ struct ActivityFeedState {
         pinVisibleRow = false
         newAboveCount = 0
         anchorRowID = nil
+        visibleRowIDs = []
     }
 
     private mutating func report(_ message: String, purpose: ActivityFeedPurpose) {
@@ -358,7 +363,9 @@ struct ActivityFeedState {
         guard purpose == .bridge else { return }
         bridging = []
         bridgingCursor = nil
-        if droppedNewerCount == 0 { droppedNewerCount = 1 }
+        // Leave newestSeenLedgerID and droppedNewerCount alone so the next
+        // refresh still sees the gap and restarts the fill. Marking the head
+        // seen or dropped here made Retry and catch-up return with nothing.
     }
 
     private mutating func refreshed(_ page: ActivityFeedPage) {
@@ -393,7 +400,6 @@ struct ActivityFeedState {
         } else if pinVisibleRow, page.nextCursor != nil, !page.events.isEmpty {
             bridging = page.events
             bridgingCursor = page.nextCursor
-            rememberUnseenHead(page)
         } else if pinVisibleRow {
             rememberUnseenHead(page)
             if droppedNewerCount == 0 { droppedNewerCount = 1 }
@@ -402,6 +408,7 @@ struct ActivityFeedState {
             newAboveCount = 0
             pinVisibleRow = false
             anchorRowID = nil
+            visibleRowIDs = []
             bridging = []
             bridgingCursor = nil
             headRevision += 1
@@ -480,9 +487,8 @@ struct ActivityFeedState {
         var next = cursor
         if kept.count > Self.displayLimit {
             let overflow = kept.count - Self.displayLimit
-            if pinVisibleRow, let anchor = anchorRowID,
-               let anchorIndex = kept.firstIndex(where: { $0.id == anchor }) {
-                let trimmableFromEnd = max(0, kept.count - 1 - anchorIndex)
+            if pinVisibleRow, let spareIndex = spareTrimIndex(in: kept) {
+                let trimmableFromEnd = max(0, kept.count - 1 - spareIndex)
                 let dropEnd = min(overflow, trimmableFromEnd)
                 let dropFront = overflow - dropEnd
                 if dropEnd > 0 {
@@ -503,8 +509,17 @@ struct ActivityFeedState {
             }
         }
         events = kept
+        visibleRowIDs = visibleRowIDs.intersection(Set(kept.map(\.id)))
         sections = Self.sections(kept)
         nextCursor = next
+    }
+
+    /// The lowest row that must stay: the last visible row, else the topmost
+    /// visible (anchor). Rows above this in the newest-first list are newer.
+    private func spareTrimIndex(in kept: [ActivityFeedEvent]) -> Int? {
+        let visible = visibleRowIDs.compactMap { id in kept.firstIndex { $0.id == id } }.max()
+        let anchor = anchorRowID.flatMap { id in kept.firstIndex { $0.id == id } }
+        return [visible, anchor].compactMap { $0 }.max()
     }
 
     /// The per-item history's day grouping, applied to the newest-first feed.

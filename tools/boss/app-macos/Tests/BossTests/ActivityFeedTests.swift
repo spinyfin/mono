@@ -97,7 +97,7 @@ final class ActivityFeedTests: XCTestCase {
         XCTAssertEqual(state.events.map(\.id), busy.map(\.id))
         XCTAssertEqual(state.newAboveCount, 0)
         XCTAssertEqual(state.headRevision, revision, "the scroll view keeps its identity")
-        XCTAssertEqual(state.followHeadGeneration, follow + 1, "the view scrolls to the new first row")
+        XCTAssertEqual(state.followHeadGeneration, follow + 1, "the view scrolls to the content's top edge")
     }
 
     func testRefreshInsertsWithoutMovingRowsWhenPinned() {
@@ -265,6 +265,38 @@ final class ActivityFeedTests: XCTestCase {
         XCTAssertGreaterThan(state.newAboveCount, 0)
     }
 
+    func testAbandonedBridgeRestartsOnTheNextRefresh() {
+        let many = ActivityFeedFixtures.many(120)
+        let shown = Array(many.suffix(50))
+        var state = ActivityFeedFixtures.loaded(shown)
+        state.pinVisibleRow = true
+        state.anchorRowID = shown.last!.id
+        let headCursor = ActivityFeedCursor(epochId: "task_status_audit_v1", seq: many[49].ledgerId)
+        state.begin(requestID: "r", purpose: .refresh, key: state.key!)
+        state.receive(
+            ActivityFeedPage(events: Array(many.prefix(50)), nextCursor: headCursor), requestID: "r")
+        XCTAssertTrue(state.needsBridgePage)
+
+        state.begin(requestID: "b", purpose: .bridge, key: state.key!)
+        XCTAssertTrue(state.fail(message: "boom", requestID: "b"))
+        XCTAssertFalse(state.needsBridgePage)
+        XCTAssertFalse(state.hasDroppedNewer)
+
+        state.begin(requestID: "r2", purpose: .refresh, key: state.key!)
+        state.receive(
+            ActivityFeedPage(events: Array(many.prefix(50)), nextCursor: headCursor), requestID: "r2")
+        XCTAssertTrue(state.needsBridgePage, "the same head page must start the fill again")
+
+        state.begin(requestID: "b2", purpose: .bridge, key: state.key!)
+        state.receive(
+            ActivityFeedPage(
+                events: Array(many[50..<100]),
+                nextCursor: ActivityFeedCursor(epochId: "task_status_audit_v1", seq: many[99].ledgerId)),
+            requestID: "b2")
+        XCTAssertEqual(state.events.map(\.id), many.map(\.id))
+        XCTAssertFalse(state.needsBridgePage)
+    }
+
     func testPinnedTrimSparesTheRowBeingRead() {
         let all = ActivityFeedFixtures.many(1_005)
         let shown = Array(all.dropFirst(5))
@@ -279,6 +311,28 @@ final class ActivityFeedTests: XCTestCase {
         XCTAssertEqual(state.events.last?.id, reading, "the tail row being read is not trimmed")
         XCTAssertEqual(state.headRevision, revision)
         XCTAssertTrue(state.events.contains { $0.id == reading })
+    }
+
+    func testPinnedTrimSparesVisibleRowsBelowTheAnchor() {
+        let all = ActivityFeedFixtures.many(1_005)
+        let shown = Array(all.dropFirst(5))
+        var state = ActivityFeedFixtures.loaded(shown)
+        XCTAssertEqual(state.events.count, ActivityFeedState.displayLimit)
+        let visible = Array(shown.suffix(8))
+        let reading = visible.first!.id
+        let revision = state.headRevision
+        state.pinVisibleRow = true
+        state.anchorRowID = reading
+        state.visibleRowIDs = Set(visible.map(\.id))
+        state.begin(requestID: "r", purpose: .refresh, key: state.key!)
+        state.receive(ActivityFeedPage(events: all), requestID: "r")
+        for event in visible {
+            XCTAssertTrue(
+                state.events.contains { $0.id == event.id },
+                "visible row \(event.id) below the anchor must stay")
+        }
+        XCTAssertEqual(state.events.last?.id, visible.last?.id)
+        XCTAssertEqual(state.headRevision, revision)
     }
 
     func testAttentionEventTypeIncludesQuestionsDecisionsAndCIResult() {
@@ -870,8 +924,8 @@ final class ActivityFeedTests: XCTestCase {
 
     func testHostedRefreshAtTheTopKeepsARowExpanded() throws {
         try AccessibilityTestHelpers.withAccessibilityTree {
-            let busy = ActivityFeedFixtures.busyDay()
-            let shown = Array(busy.dropFirst(3))
+            let all = ActivityFeedFixtures.many(40)
+            let shown = Array(all.dropFirst(3))
             let (model, _) = connectedModel()
             model.activityFeedAppeared()
             reply(model, shown)
@@ -888,7 +942,6 @@ final class ActivityFeedTests: XCTestCase {
             defer { window.close() }
             settleHostedFeed(host)
 
-
             let expandID = shown[0].id
             let header = try XCTUnwrap(
                 AccessibilityTestHelpers.findIdentifier("history-disclosure-\(expandID)", in: host))
@@ -898,16 +951,31 @@ final class ActivityFeedTests: XCTestCase {
 
             let revision = model.activityFeed.headRevision
             model.refreshActivityFeedNow()
-            reply(model, busy)
+            reply(model, all)
             settleHostedFeed(host)
 
             XCTAssertEqual(model.activityFeed.headRevision, revision, "the list is not recreated")
-            XCTAssertEqual(model.activityFeed.events.first?.id, busy.first?.id)
+            XCTAssertFalse(model.activityFeed.pinVisibleRow, "following the head must not pin")
+            XCTAssertEqual(model.activityFeed.events.first?.id, all.first?.id)
             let headerAfter = try XCTUnwrap(
                 AccessibilityTestHelpers.findIdentifier("history-disclosure-\(expandID)", in: host))
             XCTAssertEqual(AccessibilityTestHelpers.value(of: headerAfter) as? String, "expanded")
-            let headY = try XCTUnwrap(positions[busy[0].id])
+            let headY = try XCTUnwrap(positions[all[0].id])
             XCTAssertTrue((-8..<640).contains(headY), "the new head is shown, at \(headY)")
+            let scroll = try XCTUnwrap(Self.scrollView(in: host))
+            XCTAssertLessThanOrEqual(
+                contentOffsetFromTop(scroll), 8, "refresh at the top stays at offset 0")
+
+            let follow = model.activityFeed.followHeadGeneration
+            let newer = ActivityFeedFixtures.many(43)
+            model.refreshActivityFeedNow()
+            reply(model, Array(newer.prefix(50)))
+            settleHostedFeed(host)
+            XCTAssertEqual(model.activityFeed.followHeadGeneration, follow + 1)
+            XCTAssertFalse(model.activityFeed.pinVisibleRow, "a second refresh still follows the head")
+            XCTAssertEqual(model.activityFeed.events.first?.id, newer.first?.id)
+            XCTAssertLessThanOrEqual(
+                contentOffsetFromTop(scroll), 8, "a second follow-head refresh stays at the top")
             withExtendedLifetime(window) {}
         }
     }
@@ -936,6 +1004,39 @@ final class ActivityFeedTests: XCTestCase {
         XCTAssertNil(model.activityFeed.pending)
     }
 
+    func testFailedBridgeRetriesOnRefreshAndFillsTheGap() {
+        let many = ActivityFeedFixtures.many(120)
+        let (model, sent) = connectedModel()
+        model.activityFeedAppeared()
+        reply(model, Array(many.suffix(50)))
+        model.activityFeed.pinVisibleRow = true
+        model.activityFeed.anchorRowID = many.last!.id
+        let reading = many.last!.id
+        model.refreshActivityFeedNow()
+        reply(
+            model, Array(many.prefix(50)),
+            cursor: ActivityFeedCursor(epochId: "task_status_audit_v1", seq: many[49].ledgerId))
+        XCTAssertEqual(model.activityFeed.pending?.purpose, .bridge)
+        model.disconnectActivityFeed()
+        XCTAssertFalse(model.activityFeed.needsBridgePage)
+        XCTAssertFalse(model.activityFeed.hasDroppedNewer, "an abandoned fill must not look like a dropped head")
+        XCTAssertEqual(model.activityFeed.events.last?.id, reading)
+
+        let afterFail = sent().count
+        model.retryActivityFeed()
+        reply(
+            model, Array(many.prefix(50)),
+            cursor: ActivityFeedCursor(epochId: "task_status_audit_v1", seq: many[49].ledgerId))
+        XCTAssertEqual(model.activityFeed.pending?.purpose, .bridge, "retry must restart the gap fill")
+        XCTAssertGreaterThan(sent().count, afterFail)
+        reply(
+            model, Array(many[50..<100]),
+            cursor: ActivityFeedCursor(epochId: "task_status_audit_v1", seq: many[99].ledgerId))
+        XCTAssertEqual(model.activityFeed.events.map(\.id), many.map(\.id))
+        XCTAssertEqual(model.activityFeed.events.last?.id, reading)
+        XCTAssertFalse(model.activityFeed.needsBridgePage)
+    }
+
     private func settleHostedFeed(_ host: NSView) {
         for _ in 0..<5 {
             host.layoutSubtreeIfNeeded()
@@ -944,6 +1045,15 @@ final class ActivityFeedTests: XCTestCase {
         if let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
             host.cacheDisplay(in: host.bounds, to: bitmap)
         }
+    }
+
+    private func contentOffsetFromTop(_ scroll: NSScrollView) -> CGFloat {
+        let clip = scroll.contentView
+        guard let document = scroll.documentView else { return clip.bounds.origin.y }
+        if document.isFlipped {
+            return clip.bounds.origin.y
+        }
+        return max(0, document.frame.height - clip.bounds.height - clip.bounds.origin.y)
     }
 
     private func sendScrollWheel(delta: Int32, to scroll: NSScrollView) throws {
