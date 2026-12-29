@@ -4,18 +4,20 @@ load("@build_bazel_rules_apple//apple:macos.bzl", "macos_unit_test")
 load("@build_bazel_rules_swift//swift:swift.bzl", "swift_library")
 load("//tools/test-sandbox:defs.bzl", "XCODE_TEST_ENV")
 
-def app_test_shards(srcs, principal_srcs, linkopts):
+def app_test_shards(srcs, principal_srcs, linkopts, standalone_srcs = []):
     """Includes every catch-all source exactly once, with shared bundle setup.
 
     Args:
         srcs: Catch-all test sources, excluding the shared principal.
         principal_srcs: Bundle initialization sources compiled into every shard.
         linkopts: Linker options, including the caller's coverage configuration.
+        standalone_srcs: Sources built in dedicated test bundles; keep their slots
+            when partitioning so extracting one suite does not reshuffle the others.
     """
     for index in range(4):
         name = "BossTestsShard%d" % (index + 3)
         library = "boss_mac_app_tests_shard%d_lib" % (index + 3)
-        sources = sorted(srcs)[index::4]
+        sources = [src for src in sorted(srcs)[index::4] if src not in standalone_srcs]
         diff_deps = []
         if ("Tests/BossTests/PRDiffNativeViewTests.swift" in sources or
             "Tests/BossTests/PRFileContentsProviderTests.swift" in sources):

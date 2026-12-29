@@ -5,7 +5,7 @@ import XCTest
 @testable import Boss
 #if canImport(DiffViewer)
 import DiffModel
-import DiffViewer
+@testable import DiffViewer
 #endif
 
 @MainActor
@@ -141,22 +141,87 @@ final class PRDiffNativeViewTests: XCTestCase {
     /// Opens batches of concurrent diff views to exercise font warm-up alongside
     /// SwiftUI updates (`DiffMetrics.init(fontSize:)` → CoreText `TAttributes::ApplyFont`).
     func testRepeatedConcurrentDiffSurfacesDoNotCrashDuringFontWarmUp() async throws {
+        let progress = WarmUpProgress()
+        let previousObserver = FontWarmUpTrace.observer
+        FontWarmUpTrace.observer = { surface, size, phase in
+            progress.warmUp(surface: surface, fontSize: size, phase: phase)
+        }
+        defer { FontWarmUpTrace.observer = previousObserver }
+        progress.record("snapshot.begin")
         let diff = snapshot([tallFile("tools/boss/app-macos/Sources/Greeting.swift")])
-        for _ in 0..<40 {
-            let windows = (0..<6).map { _ in
+        for iteration in 0..<40 {
+            progress.iteration = iteration
+            progress.record("iteration.begin")
+            let windows = (0..<6).map { surface in
+                progress.record("window.begin", surface: "window-\(surface)")
                 let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 760),
                                       styleMask: [.titled], backing: .buffered, defer: false)
                 window.isReleasedWhenClosed = false
-                window.contentView = NSHostingView(rootView: PRDiffContent(
+                progress.record("hosting.begin", surface: "window-\(surface)")
+                let host = NSHostingView(rootView: PRDiffContent(
                     url: diff.prUrl, state: .loaded(diff), nativeViewerEnabled: true, refresh: {}
                 ))
+                progress.record("attach.begin", surface: "window-\(surface)")
+                window.contentView = host
+                progress.record("window.ready", surface: "window-\(surface)")
                 return window
             }
-            defer { windows.forEach { $0.close() } }
-            try await waitUntil { windows.allSatisfy { self.nativeView($0.contentView) != nil } }
-            for window in windows {
-                window.contentView?.layoutSubtreeIfNeeded()
+            defer {
+                for (surface, window) in windows.enumerated() {
+                    progress.record("close.begin", surface: "window-\(surface)")
+                    window.close()
+                    progress.record("close.end", surface: "window-\(surface)")
+                }
+                progress.record("iteration.end")
             }
+            progress.record("native-views.wait.begin")
+            try await waitUntil { windows.allSatisfy { self.nativeView($0.contentView) != nil } }
+            progress.record("native-views.wait.end")
+            for (surface, window) in windows.enumerated() {
+                let native = try XCTUnwrap(nativeView(window.contentView))
+                progress.record("native-view.found", surface: progress.name(ObjectIdentifier(native)),
+                                detail: "window=\(surface)")
+                progress.record("layout.begin", surface: "window-\(surface)")
+                window.contentView?.layoutSubtreeIfNeeded()
+                progress.record("layout.end", surface: "window-\(surface)")
+            }
+            // Finding an NSView does not mean its queued warm-up has run.
+            progress.record("warm-up.wait.begin")
+            try await waitUntil { progress.pending.isEmpty }
+            progress.record("warm-up.wait.end")
+        }
+        progress.record("test.completed")
+    }
+
+    /// Direct stderr writes survive a killed runner without stdout buffering or
+    /// unified-log collection. Native ids remain correlated with their window.
+    private final class WarmUpProgress {
+        var iteration = -1
+        var pending: Set<ObjectIdentifier> = []
+        private var names: [ObjectIdentifier: String] = [:]
+        private var nextSurface = 0
+
+        func name(_ surface: ObjectIdentifier) -> String { names[surface] ?? "unknown" }
+
+        func warmUp(surface: ObjectIdentifier?, fontSize: CGFloat, phase: String) {
+            MainActor.assertIsolated()
+            if let surface {
+                if phase == "surface.metrics.begin" {
+                    names[surface] = "native-\(nextSurface)"
+                    nextSurface += 1
+                }
+                if phase == "warm-up.scheduled" { pending.insert(surface) }
+                if phase == "warm-up.completed" || phase == "warm-up.cached" {
+                    pending.remove(surface)
+                }
+            }
+            record(phase, surface: surface.map(name) ?? "shared", detail: "font=\(fontSize)")
+            if phase == "context.unavailable" { XCTFail("Font warm-up could not create a bitmap context") }
+        }
+
+        func record(_ phase: String, surface: String = "batch", detail: String = "") {
+            let line = "DIFF_FONT_WARMUP iteration=\(iteration) surface=\(surface) phase=\(phase) \(detail)\n"
+            FileHandle.standardError.write(Data(line.utf8))
         }
     }
 

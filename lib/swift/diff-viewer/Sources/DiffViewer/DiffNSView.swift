@@ -178,11 +178,17 @@ public final class DiffNSView: NSView {
         for name in [NSView.boundsDidChangeNotification, NSView.frameDidChangeNotification] {
             NotificationCenter.default.addObserver(self, selector: #selector(clipDidChange), name: name, object: clip)
         }
-        applyTheme()
-
+        let surface = ObjectIdentifier(self)
         let fontSize = theme.fontSize
+        FontWarmUpTrace.observer?(surface, fontSize, "surface.metrics.begin")
+        applyTheme()
+        FontWarmUpTrace.observer?(surface, fontSize, "surface.metrics.end")
+
         if !LineText.warmedFontSizes.contains(fontSize) {
-            Task { @MainActor in LineText.warmUp(fontSize: fontSize) }
+            FontWarmUpTrace.observer?(surface, fontSize, "warm-up.scheduled")
+            Task { @MainActor in LineText.warmUp(fontSize: fontSize, surface: surface) }
+        } else {
+            FontWarmUpTrace.observer?(surface, fontSize, "surface.cached")
         }
     }
 

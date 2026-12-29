@@ -77,20 +77,36 @@ package struct LineText {
     /// `TAttributes::ApplyFont` when invoked off the main thread concurrently
     /// with main-thread layout.
     @MainActor
-    package static func warmUp(fontSize: CGFloat) {
-        guard warmedFontSizes.insert(fontSize).inserted else { return }
+    package static func warmUp(fontSize: CGFloat, surface: ObjectIdentifier? = nil) {
+        func record(_ phase: String) { FontWarmUpTrace.observer?(surface, fontSize, phase) }
+        record("warm-up.enter")
+        guard warmedFontSizes.insert(fontSize).inserted else {
+            record("warm-up.cached")
+            return
+        }
+        record("context.begin")
         guard let space = CGColorSpace(name: CGColorSpace.sRGB),
               let context = CGContext(data: nil, width: 1600, height: 80, bitsPerComponent: 8, bytesPerRow: 0,
                                       space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
-        else { return }
+        else {
+            record("context.unavailable")
+            return
+        }
         context.scaleBy(x: 2, y: 2)
+        record("metrics.begin")
         let metrics = DiffMetrics(fontSize: fontSize)
+        record("metrics.end")
         let printable = String(decoding: UInt8(32)...126, as: UTF8.self)
         for (row, font) in [metrics.font, metrics.boldFont].enumerated() {
             context.textPosition = CGPoint(x: 0, y: 10 + CGFloat(row) * 20)
-            CTLineDraw(layOut(printable, font: font, tabInterval: metrics.tabInterval), context)
+            record(row == 0 ? "regular.layout.begin" : "bold.layout.begin")
+            let line = layOut(printable, font: font, tabInterval: metrics.tabInterval)
+            record(row == 0 ? "regular.draw.begin" : "bold.draw.begin")
+            CTLineDraw(line, context)
+            record(row == 0 ? "regular.draw.end" : "bold.draw.end")
         }
         onWarmUpCompleted?(fontSize)
+        record("warm-up.completed")
     }
 
     /// A line that takes its colour from the context, so a cached line survives
@@ -308,4 +324,11 @@ final class LineCache {
     func removeAll() {
         lines.removeAll()
     }
+}
+
+/// Opt-in test diagnostics. Nil in normal use; no logging, locks or actor hops.
+/// Emit before synchronous framework calls so a killed test retains its last phase.
+@MainActor
+enum FontWarmUpTrace {
+    static var observer: ((_ surface: ObjectIdentifier?, _ fontSize: CGFloat, _ phase: String) -> Void)?
 }
