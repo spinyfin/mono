@@ -26,3 +26,9 @@ fn a_repeated_time_means_its_first_occurrence() {
     // 25 October 2026: 02:00 to 03:00 happens twice.
     assert_eq!(utc("2026-10-25 02:30"), "2026-10-25T00:30:00Z");
 }
+
+#[test]
+fn the_end_of_a_repeat_happens_once() {
+    // 25 October 2026: 03:00 is CET (UTC+1), not the repeated 02:00 CEST.
+    assert_eq!(utc("2026-10-25 03:00"), "2026-10-25T02:00:00Z");
+}

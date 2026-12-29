@@ -13,13 +13,29 @@ fn local_dt(epoch_s: i64) -> Option<DateTime<Local>> {
 }
 
 fn earliest_local_epoch(wall: NaiveDateTime) -> Option<i64> {
+    let matches = |dt: DateTime<Local>| {
+        let ts = dt.timestamp();
+        local_dt(ts).is_some_and(|d| d.naive_local() == wall).then_some(ts)
+    };
     match Local.from_local_datetime(&wall) {
-        MappedLocalTime::Single(dt) => Some(dt.timestamp()),
+        MappedLocalTime::Single(dt) => matches(dt),
         // chrono 0.4's Unix `Local` orders `Ambiguous` by ascending UTC offset
-        // instead of ascending instant, so take the smaller epoch timestamp.
-        MappedLocalTime::Ambiguous(a, b) => Some(a.timestamp().min(b.timestamp())),
+        // instead of ascending instant, and treats the end of a fall-back
+        // repeat as inclusive, so round-trip each candidate and take the
+        // smallest matching epoch timestamp.
+        MappedLocalTime::Ambiguous(a, b) => [a, b].into_iter().filter_map(matches).min(),
         MappedLocalTime::None => None,
     }
+}
+
+/// Format a UTC offset in seconds with truncation to whole minutes, matching
+/// the previous `offset_suffix` helper and macOS `strftime("%z")`.
+/// chrono's `%z` / `%:z` round sub-minute offsets instead of truncating.
+fn offset_suffix(offset_s: i32, colon: bool) -> String {
+    let sign = if offset_s < 0 { '-' } else { '+' };
+    let abs = offset_s.unsigned_abs();
+    let sep = if colon { ":" } else { "" };
+    format!("{sign}{:02}{sep}{:02}", abs / 3_600, (abs % 3_600) / 60)
 }
 
 /// `2026-10-09 14:03:07 -0700` for an epoch-millisecond timestamp, in the
@@ -27,7 +43,10 @@ fn earliest_local_epoch(wall: NaiveDateTime) -> Option<i64> {
 /// be converted.
 pub fn format_local_ms(ts_ms: i64) -> String {
     match local_dt(ts_ms.div_euclid(1000)) {
-        Some(dt) => dt.format("%Y-%m-%d %H:%M:%S %z").to_string(),
+        Some(dt) => {
+            let off = offset_suffix(dt.offset().local_minus_utc(), false);
+            format!("{} {off}", dt.format("%Y-%m-%d %H:%M:%S"))
+        }
         None => format!("{ts_ms}ms"),
     }
 }
@@ -37,7 +56,10 @@ pub fn format_local_ms(ts_ms: i64) -> String {
 /// be converted.
 pub fn format_local_epoch(epoch_s: i64) -> String {
     match local_dt(epoch_s) {
-        Some(dt) => dt.format("%Y-%m-%dT%H:%M:%S%:z").to_string(),
+        Some(dt) => {
+            let off = offset_suffix(dt.offset().local_minus_utc(), true);
+            format!("{}{off}", dt.format("%Y-%m-%dT%H:%M:%S"))
+        }
         None => crate::iso8601::format_epoch_iso8601(epoch_s),
     }
 }
@@ -95,7 +117,10 @@ pub fn format_local_friendly(epoch_s: i64, now_s: i64) -> String {
 /// hover text behind [`format_local_friendly`].
 pub fn format_local_exact(epoch_s: i64) -> String {
     local_dt(epoch_s)
-        .map(|dt| dt.format("%b %-d, %Y at %-I:%M:%S %p GMT%:z").to_string())
+        .map(|dt| {
+            let off = offset_suffix(dt.offset().local_minus_utc(), true);
+            format!("{} GMT{off}", dt.format("%b %-d, %Y at %-I:%M:%S %p"))
+        })
         .unwrap_or_else(|| "unknown time".to_owned())
 }
 
@@ -130,6 +155,17 @@ pub fn local_month_window(epoch_s: i64) -> Option<(String, i64, i64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offset_suffix_truncates_subminute_offsets() {
+        assert_eq!(offset_suffix(-2_670, false), "-0044");
+        assert_eq!(offset_suffix(-2_670, true), "-00:44");
+        assert_eq!(offset_suffix(2_670, false), "+0044");
+        assert_eq!(offset_suffix(2_670, true), "+00:44");
+        assert_eq!(offset_suffix(-19_800, true), "-05:30");
+        assert_eq!(offset_suffix(0, true), "+00:00");
+        assert_eq!(offset_suffix(3_600, true), "+01:00");
+    }
 
     #[test]
     fn format_local_ms_renders_a_date_time_and_numeric_offset() {
