@@ -1,11 +1,9 @@
 use std::time::Duration;
 
 use crate::altool::extract_jwt_from_altool_stderr;
-use crate::asc::{
-    FinishRequest, en_us_localization_id_from_json, finish, parse_resource_list_for_test, write_curl_config,
-};
+use crate::asc::{FinishRequest, en_us_localization_id, finish, parse_resource_list_for_test, write_curl_config};
 use crate::credentials::AppStoreConnectCredentials;
-use crate::fake_runner::{FAKE_ALTOOL_JWT, FakeRunner};
+use crate::fake_runner::{FAKE_ALTOOL_JWT, FakeRunner, GetFailure};
 use crate::runner::CommandRunner;
 
 fn credentials() -> AppStoreConnectCredentials {
@@ -32,7 +30,7 @@ fn parses_app_store_connect_resource_lists() {
 
 #[test]
 fn finds_only_the_en_us_beta_build_localization() {
-    let localization_id = en_us_localization_id_from_json(
+    let localization_id = en_us_localization_id(
         r#"{"data":[{"id":"fr","attributes":{"locale":"fr-FR"}},{"id":"en","attributes":{"locale":"en-US"}}]}"#,
     )
     .expect("parse");
@@ -44,10 +42,71 @@ fn curl_requests_keep_response_bodies_when_the_server_returns_an_error() {
     let runner = FakeRunner::default();
     finish(&runner, &credentials(), request("Improve iOS sign-in", false)).expect("finish");
     assert!(
-        runner.has_call_prefix("curl --config") && runner.has_call_containing("--fail-with-body"),
+        runner.has_call_prefix("curl -q --config") && runner.has_call_containing("--fail-with-body"),
         "calls={:?}",
         runner.calls.borrow()
     );
+}
+
+#[test]
+fn every_curl_request_disables_the_users_curlrc_first() {
+    for runner in [FakeRunner::default(), FakeRunner::default().existing_en_us("loc-en")] {
+        finish(&runner, &credentials(), request("notes", true)).expect("finish");
+        let calls = runner.calls.borrow();
+        let curl: Vec<&String> = calls.iter().filter(|call| call.starts_with("curl ")).collect();
+        assert!(curl.iter().any(|call| call.contains(" -X ")), "no mutate: {curl:?}");
+        assert!(curl.iter().any(|call| !call.contains(" -X ")), "no GET: {curl:?}");
+        assert!(curl.iter().all(|call| call.starts_with("curl -q ")), "{curl:?}");
+    }
+}
+
+#[test]
+fn polling_survives_transient_failures() {
+    for failure in [
+        GetFailure::Status(0),
+        GetFailure::Status(429),
+        GetFailure::Status(503),
+        GetFailure::Timeout,
+    ] {
+        for path in ["/builds", "/builds/build-id"] {
+            let runner = FakeRunner::default().fail_get(path, failure);
+            finish(&runner, &credentials(), request("notes", true)).expect("recovers");
+            assert_eq!(runner.sleeps.borrow().len(), 1, "{path}");
+        }
+    }
+}
+
+#[test]
+fn polling_fails_at_once_on_a_permanent_error() {
+    for status in [401, 403, 404] {
+        for path in ["/builds", "/builds/build-id"] {
+            let runner = FakeRunner::default().fail_get(path, GetFailure::Status(status));
+            let err = finish(&runner, &credentials(), request("notes", true)).expect_err("permanent");
+            assert!(format!("{err:#}").contains(&format!("HTTP status {status}")), "{err:#}");
+            assert!(runner.sleeps.borrow().is_empty(), "{path}");
+        }
+    }
+}
+
+#[test]
+fn polling_returns_the_last_error_when_attempts_run_out() {
+    for path in ["/builds", "/builds/build-id"] {
+        let runner = FakeRunner::default()
+            .fail_get(path, GetFailure::Status(500))
+            .fail_get(path, GetFailure::Status(502));
+        let mut req = request("notes", true);
+        req.poll_attempts = 2;
+        let err = finish(&runner, &credentials(), req).expect_err("exhausted");
+        assert!(format!("{err:#}").contains("HTTP status 502"), "{err:#}");
+        assert_eq!(runner.sleeps.borrow().len(), 1, "{path}");
+    }
+}
+
+#[test]
+fn app_lookup_ignores_a_sibling_bundle_id() {
+    let runner = FakeRunner::default().sibling_app_listed_first();
+    finish(&runner, &credentials(), request("notes", false)).expect("finish");
+    assert!(runner.has_call_containing("filter[app]=app-id&"));
 }
 
 #[test]
@@ -86,7 +145,7 @@ fn publish_reads_jwt_from_stderr_not_stdout() {
 fn generate_jwt_failure_error_does_not_contain_token_material() {
     let runner = FakeRunner::default().jwt_fail();
     let err = finish(&runner, &credentials(), request("notes", false)).expect_err("jwt fail");
-    let message = err.to_string();
+    let message = format!("{err:#}");
     assert!(
         !message.contains(FAKE_ALTOOL_JWT),
         "error must not contain JWT material: {message}"

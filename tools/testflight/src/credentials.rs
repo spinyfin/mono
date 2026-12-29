@@ -4,7 +4,8 @@ const KEY_ID: &str = "APP_STORE_CONNECT_KEY_ID";
 const ISSUER_ID: &str = "APP_STORE_CONNECT_ISSUER_ID";
 const PRIVATE_KEY: &str = "APP_STORE_CONNECT_PRIVATE_KEY";
 
-/// App Store Connect API key loaded from the environment both repositories use.
+/// App Store Connect API key loaded from the `APP_STORE_CONNECT_*` environment
+/// variables.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppStoreConnectCredentials {
     pub key_id: String,

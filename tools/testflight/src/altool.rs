@@ -78,16 +78,10 @@ fn run_altool<R: CommandRunner>(
             &key_file,
         ],
     );
-    let output = runner
-        .run_with_timeout(&command, ALTOOL_UPLOAD_TIMEOUT)
+    let success = runner
+        .run_streaming(&command, ALTOOL_UPLOAD_TIMEOUT)
         .with_context(|| format!("failed to run {}", command.line()))?;
-    if !output.stdout.is_empty() {
-        print!("{}", output.stdout);
-    }
-    if !output.stderr.is_empty() {
-        eprint!("{}", output.stderr);
-    }
-    if !output.success {
+    if !success {
         bail!("{label} failed: `{}`", command.line());
     }
     Ok(())

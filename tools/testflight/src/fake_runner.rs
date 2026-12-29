@@ -29,6 +29,17 @@ pub(crate) struct FakeRunner {
     build_get: RefCell<VecDeque<String>>,
     localizations_json: RefCell<String>,
     mutations: RefCell<Vec<(String, String, String)>>,
+    get_failures: RefCell<VecDeque<(&'static str, GetFailure)>>,
+    pub streamed: RefCell<Vec<String>>,
+}
+
+/// One scripted failure of a GET request.
+#[derive(Clone, Copy)]
+pub(crate) enum GetFailure {
+    /// curl exits non-zero reporting this HTTP status (0: no response).
+    Status(u16),
+    /// The process runner gives up on curl.
+    Timeout,
 }
 
 impl Default for FakeRunner {
@@ -43,13 +54,17 @@ impl Default for FakeRunner {
             jwt_calls: Cell::new(0),
             validate_fail: Cell::new(false),
             upload_fail: Cell::new(false),
-            apps_json: RefCell::new(r#"{"data":[{"id":"app-id"}]}"#.to_owned()),
+            apps_json: RefCell::new(
+                r#"{"data":[{"id":"app-id","attributes":{"bundleId":"org.example.App"}}]}"#.to_owned(),
+            ),
             build_list: RefCell::new(VecDeque::from([r#"{"data":[{"id":"build-id"}]}"#.to_owned()])),
             build_get: RefCell::new(VecDeque::from([
                 r#"{"data":{"id":"build-id","attributes":{"processingState":"VALID"}}}"#.to_owned(),
             ])),
             localizations_json: RefCell::new(r#"{"data":[]}"#.to_owned()),
             mutations: RefCell::new(Vec::new()),
+            get_failures: RefCell::new(VecDeque::new()),
+            streamed: RefCell::new(Vec::new()),
         }
     }
 }
@@ -82,6 +97,18 @@ impl FakeRunner {
 
     pub(crate) fn no_app(self) -> Self {
         *self.apps_json.borrow_mut() = r#"{"data":[]}"#.to_owned();
+        self
+    }
+
+    pub(crate) fn sibling_app_listed_first(self) -> Self {
+        *self.apps_json.borrow_mut() = r#"{"data":[{"id":"beta-id","attributes":{"bundleId":"org.example.App.beta"}},{"id":"app-id","attributes":{"bundleId":"org.example.App"}}]}"#.to_owned();
+        self
+    }
+
+    /// Fail the next GET whose path ends with `path`. Failures for one path
+    /// are used in the order they were added.
+    pub(crate) fn fail_get(self, path: &'static str, failure: GetFailure) -> Self {
+        self.get_failures.borrow_mut().push_back((path, failure));
         self
     }
 
@@ -157,7 +184,11 @@ impl FakeRunner {
         if command.args.iter().any(|arg| arg == "--generate-jwt") {
             self.jwt_calls.set(self.jwt_calls.get() + 1);
             if self.jwt_fail.get() {
-                return Some(Ok(CommandOutput::failed()));
+                return Some(Ok(CommandOutput {
+                    success: false,
+                    stdout: FAKE_ALTOOL_JWT.to_owned(),
+                    stderr: FAKE_ALTOOL_JWT_STDERR.to_owned(),
+                }));
             }
             return Some(Ok(CommandOutput::ok_stderr(FAKE_ALTOOL_JWT_STDERR)));
         }
@@ -206,6 +237,23 @@ impl FakeRunner {
             }
             return Some(Err(RunnerError::new(format!("unexpected mutate URL: {url}"))));
         }
+        let path = url.split('?').next().unwrap_or(url);
+        let failure = {
+            let mut failures = self.get_failures.borrow_mut();
+            let index = failures.iter().position(|(suffix, _)| path.ends_with(suffix));
+            index.and_then(|index| failures.remove(index))
+        };
+        match failure {
+            Some((_, GetFailure::Status(status))) => {
+                return Some(Ok(CommandOutput {
+                    success: false,
+                    stdout: format!("\n{status:03}"),
+                    stderr: "curl: scripted failure\n".to_owned(),
+                }));
+            }
+            Some((_, GetFailure::Timeout)) => return Some(Err(RunnerError::new("curl timed out"))),
+            None => {}
+        }
         if url.contains("/apps?") {
             return Some(Ok(CommandOutput::ok(self.apps_json.borrow().clone())));
         }
@@ -237,6 +285,11 @@ impl FakeRunner {
 }
 
 impl CommandRunner for FakeRunner {
+    fn run_streaming(&self, command: &Command, _timeout: Duration) -> Result<bool, RunnerError> {
+        self.streamed.borrow_mut().push(command.line());
+        Ok(self.run(command)?.success)
+    }
+
     fn run(&self, command: &Command) -> Result<CommandOutput, RunnerError> {
         self.calls.borrow_mut().push(command.line());
         if let Some(result) = self.handle_git(command) {
@@ -246,7 +299,13 @@ impl CommandRunner for FakeRunner {
             return result;
         }
         if let Some(result) = self.handle_curl(command) {
-            return result;
+            // Stand in for curl's `-w` status line on successful requests.
+            return result.map(|mut output| {
+                if output.success {
+                    output.stdout.push_str("\n200");
+                }
+                output
+            });
         }
         Err(RunnerError::new(format!("unexpected command: {}", command.line())))
     }

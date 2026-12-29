@@ -99,6 +99,11 @@ pub trait CommandRunner {
         self.run(command)
     }
 
+    /// Run a command whose output goes live to this process's stdout and
+    /// stderr instead of being captured, and report whether it succeeded.
+    /// Never use it for a command that prints secrets.
+    fn run_streaming(&self, command: &Command, timeout: Duration) -> Result<bool, RunnerError>;
+
     fn sleep(&self, duration: Duration) {
         std::thread::sleep(duration);
     }
@@ -113,6 +118,14 @@ pub trait CommandRunner {
 pub struct ProcessCommandRunner;
 
 impl CommandRunner for ProcessCommandRunner {
+    fn run_streaming(&self, command: &Command, timeout: Duration) -> Result<bool, RunnerError> {
+        let mut cmd = std::process::Command::new(&command.program);
+        cmd.args(&command.args);
+        process_runner::status_blocking_timeout_in_group(&mut cmd, timeout, Some(process_runner::TERM_GRACE))
+            .map(|status| status.success())
+            .map_err(|error| RunnerError::new(format!("failed to run {}: {error}", command.program)))
+    }
+
     fn run(&self, command: &Command) -> Result<CommandOutput, RunnerError> {
         self.run_with_timeout(command, Duration::from_secs(60))
     }

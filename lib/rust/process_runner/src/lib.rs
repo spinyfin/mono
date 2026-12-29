@@ -1,6 +1,6 @@
 //! Bounded synchronous process execution shared by command-line tools.
 use std::io::Read;
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -176,6 +176,50 @@ pub fn output_blocking_timeout_in_group_with_partial_stdout_and_expire(
         Some(partial_stdout),
         expire,
     )
+}
+
+/// Run a command that writes straight to this process's stdout and stderr, so
+/// its output appears as it is produced and is still there after a timeout.
+/// Stdin is closed. On Unix the child leads its own process group and a timeout
+/// kills the whole group, waiting `term_grace` after SIGTERM when it is set.
+pub fn status_blocking_timeout_in_group(
+    command: &mut Command,
+    timeout: Duration,
+    term_grace: Option<Duration>,
+) -> std::io::Result<ExitStatus> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    let program = command.get_program().to_string_lossy().into_owned();
+    let mut child = retry_on_etxtbsy(|| command.spawn())?;
+    let deadline = Instant::now() + timeout;
+    let mut poll_delay = Duration::from_millis(1);
+    loop {
+        match exited_without_reaping(&mut child) {
+            Ok(true) => return child.wait(),
+            Ok(false) if Instant::now() < deadline => {
+                std::thread::sleep(poll_delay.min(deadline.saturating_duration_since(Instant::now())));
+                poll_delay = (poll_delay * 2).min(Duration::from_millis(20));
+            }
+            Ok(false) => {
+                reap_with_term_then_kill(&mut child, true, term_grace);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("{program} exceeded {timeout:?} timeout"),
+                ));
+            }
+            Err(err) => {
+                reap_with_term_then_kill(&mut child, true, term_grace);
+                return Err(err);
+            }
+        }
+    }
 }
 
 /// SIGKILL every process in the group led by `pgid`. Best-effort: a group that
@@ -466,6 +510,23 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
         assert!(!running.unwrap());
+    }
+
+    #[test]
+    fn inherited_stdio_runner_reports_the_exit_status() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "exit 3"]);
+        let status = status_blocking_timeout_in_group(&mut command, Duration::from_secs(30), None).expect("run");
+        assert_eq!(status.code(), Some(3));
+    }
+
+    #[test]
+    fn inherited_stdio_runner_kills_a_child_that_exceeds_the_timeout() {
+        let mut command = Command::new("sleep");
+        command.arg("60");
+        let err =
+            status_blocking_timeout_in_group(&mut command, Duration::from_millis(100), None).expect_err("timeout");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
     }
 
     #[test]

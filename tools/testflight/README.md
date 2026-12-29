@@ -29,7 +29,7 @@ matching commits (the changelog library's `No changes.` placeholder). Repeat
 
 Uploads a finished `.ipa` with `xcrun altool --upload-app`. With `--validate`
 it runs Apple's `--validate-app` first and skips the upload if validation
-fails.
+fails. `altool`'s output is shown as it arrives.
 
 ```
 testflight upload --ipa app.ipa [--validate]
@@ -42,7 +42,8 @@ Waits for the build to appear in App Store Connect and writes its `en-US`
 and exits non-zero unless Apple marks the build `VALID`. A second run on the
 same build updates the existing `en-US` localization instead of adding
 another. Apple's JWTs last 20 minutes; `finish` mints a replacement during a
-long wait.
+long wait. While waiting, a timeout, network failure, HTTP 408, 429 or 5xx
+uses up one attempt and is retried; other errors end the command at once.
 
 ```
 testflight finish --bundle-id org.example.App --build-number 42 \
@@ -51,8 +52,7 @@ testflight finish --bundle-id org.example.App --build-number 42 \
 
 ## Credentials
 
-All commands that talk to Apple read the same three environment variables both
-repositories already use for App Store Connect:
+All commands that talk to Apple read these three environment variables:
 
 - `APP_STORE_CONNECT_KEY_ID`
 - `APP_STORE_CONNECT_ISSUER_ID`
@@ -61,7 +61,8 @@ repositories already use for App Store Connect:
 The private key is written to a per-invocation `0600` file and deleted on
 exit. `altool --generate-jwt` prints the token on stderr; that stream is never
 logged. Curl settings, including the `Authorization` header, go in a `0600`
-file passed with `--config`.
+file passed with `--config`, and curl is run with `-q` so your own `curlrc` is
+not loaded.
 
 ## Build
 

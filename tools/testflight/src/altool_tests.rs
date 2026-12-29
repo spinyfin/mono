@@ -77,6 +77,34 @@ fn upload_runs_apples_upload_for_an_ipa() {
 }
 
 #[test]
+fn upload_streams_apples_output_but_never_the_token() {
+    let (_dir, ipa) = temp_ipa();
+    let runner = FakeRunner::default();
+    upload_ipa(
+        &runner,
+        &credentials(),
+        UploadRequest {
+            ipa: &ipa,
+            validate: true,
+        },
+    )
+    .expect("upload");
+    let streamed = runner.streamed.borrow();
+    assert!(
+        streamed.iter().any(|call| call.contains("--validate-app")),
+        "{streamed:?}"
+    );
+    assert!(
+        streamed.iter().any(|call| call.contains("--upload-app")),
+        "{streamed:?}"
+    );
+    assert!(
+        !streamed.iter().any(|call| call.contains("--generate-jwt")),
+        "{streamed:?}"
+    );
+}
+
+#[test]
 fn upload_with_validate_runs_apples_validation_first() {
     let (_dir, ipa) = temp_ipa();
     let runner = FakeRunner::default();
