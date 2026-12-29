@@ -53,6 +53,7 @@ rust_test(
     size = "small",
     crate = ":repobin_lib",
     deps = [
+        "//lib/rust/test_git",
         "//tools/repobin/defaults",
     ] + all_crate_deps(
         cargo_only = True,

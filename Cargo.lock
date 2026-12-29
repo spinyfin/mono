@@ -2162,6 +2162,7 @@ version = "0.1.0"
 dependencies = [
  "git-utils",
  "tempfile",
+ "test-git",
 ]
 
 [[package]]
@@ -3844,6 +3845,7 @@ dependencies = [
  "sha2",
  "syn 2.0.117",
  "tempfile",
+ "test-git",
  "tokio",
  "toml",
  "tracing",
@@ -7213,6 +7215,7 @@ dependencies = [
  "sha2",
  "shell-words",
  "tempfile",
+ "test-git",
  "thiserror 1.0.69",
  "toml",
 ]
@@ -8082,6 +8085,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "06794f8f6c5c898b3275aebefa6b8a1cb24cd2c6c79397ab15774837a0bc5755"
 dependencies = [
  "winapi-util",
+]
+
+[[package]]
+name = "test-git"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
 ]
 
 [[package]]

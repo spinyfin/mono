@@ -1,0 +1,28 @@
+load("@mono_crates_rs//test-git:data.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "test_git",
+    srcs = ["src/lib.rs"],
+    crate_name = "test_git",
+    edition = "2024",
+    visibility = [
+        "//tools/boss/engine/test-git:__pkg__",
+        "//tools/checkleft:__pkg__",
+        "//tools/repobin:__pkg__",
+    ],
+)
+
+rust_test(
+    name = "test_git_test",
+    size = "small",
+    crate = ":test_git",
+    edition = "2024",
+    deps = all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)

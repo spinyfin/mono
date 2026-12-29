@@ -6,7 +6,7 @@ use checkleft::output::{CheckResult, FileEdit, Finding, Location, Severity, Sugg
 
 use checkleft::change_detection::environment::{CiEnvironment, resolve_head_sha};
 use checkleft::change_detection::merge_queue::{pr_number_from_branch, pr_numbers_from_branch};
-use checkleft::vcs::{GithubApiContext, Vcs};
+use checkleft::vcs::{GithubApiContext, GithubRetryPolicy, Vcs};
 
 use checkleft::external::FixInvocationOutcome;
 use wiremock::matchers::{method, path};
@@ -719,7 +719,7 @@ fn resolve_ref_for_upload_uses_synthetic_merge_queue_branch() {
     // Still need a real (empty) repo on disk since `Vcs` has no other public
     // constructor.
     let temp = tempfile::tempdir().expect("temp dir");
-    checkleft::test_git::init_repo_with_branch(temp.path(), "main");
+    test_git::init_repo_with_branch(temp.path(), "main");
     let vcs = Vcs::detect(temp.path()).expect("detect vcs");
 
     assert_eq!(
@@ -741,7 +741,7 @@ fn resolve_ref_for_upload_uses_synthetic_trunk_queue_branch() {
         ..Default::default()
     };
     let temp = tempfile::tempdir().expect("temp dir");
-    checkleft::test_git::init_repo_with_branch(temp.path(), "main");
+    test_git::init_repo_with_branch(temp.path(), "main");
     let vcs = Vcs::detect(temp.path()).expect("detect vcs");
 
     assert_eq!(
@@ -1139,9 +1139,19 @@ fn pr_description_resolution_into_changeset_fields_three_states() {
 
 fn vcs_for_pr_description_resolution_test() -> (tempfile::TempDir, Vcs) {
     let temp = tempfile::tempdir().expect("temp dir");
-    checkleft::test_git::init_repo_with_branch(temp.path(), "main");
+    test_git::init_repo_with_branch(temp.path(), "main");
     let vcs = Vcs::detect(temp.path()).expect("detect vcs");
     (temp, vcs)
+}
+
+fn github_api_context_for_test(base_url: &str, timeout: Duration) -> GithubApiContext<'_> {
+    GithubApiContext::new(base_url, timeout).with_retry(GithubRetryPolicy {
+        max_attempts: 3,
+        base_delay: Duration::from_millis(5),
+        max_delay: Duration::from_millis(20),
+        budget: Duration::from_secs(2),
+        jitter: false,
+    })
 }
 
 #[tokio::test]
@@ -1159,7 +1169,7 @@ async fn resolve_pr_description_marks_known_pr_body_failure_unavailable() {
         Some("42"),
         &CiEnvironment::default(),
         &vcs,
-        GithubApiContext::testing(&server.uri(), Duration::from_secs(1)),
+        github_api_context_for_test(&server.uri(), Duration::from_secs(1)),
         Some("token"),
     )
     .await
@@ -1177,7 +1187,7 @@ async fn resolve_pr_description_without_github_token_is_not_applicable() {
         Some("42"),
         &CiEnvironment::default(),
         &vcs,
-        GithubApiContext::testing("http://127.0.0.1:9", Duration::from_secs(1)),
+        github_api_context_for_test("http://127.0.0.1:9", Duration::from_secs(1)),
         None,
     )
     .await
@@ -1205,7 +1215,7 @@ async fn resolve_pr_description_marks_empty_branch_lookup_not_applicable() {
         None,
         &env,
         &vcs,
-        GithubApiContext::testing(&server.uri(), Duration::from_secs(1)),
+        github_api_context_for_test(&server.uri(), Duration::from_secs(1)),
         Some("token"),
     )
     .await
@@ -1234,7 +1244,7 @@ async fn resolve_pr_description_marks_failed_branch_lookup_unavailable() {
             None,
             &env,
             &vcs,
-            GithubApiContext::testing(&server.uri(), Duration::from_secs(1)),
+            github_api_context_for_test(&server.uri(), Duration::from_secs(1)),
             Some("token"),
         )
         .await
@@ -1271,7 +1281,7 @@ async fn resolve_pr_description_marks_partial_merge_queue_fetch_unavailable() {
         None,
         &env,
         &vcs,
-        GithubApiContext::testing(&server.uri(), Duration::from_secs(1)),
+        github_api_context_for_test(&server.uri(), Duration::from_secs(1)),
         Some("token"),
     )
     .await
@@ -1305,7 +1315,7 @@ async fn resolve_pr_description_fetches_pr_body_for_trunk_queue_branch() {
         None,
         &env,
         &vcs,
-        GithubApiContext::testing(&server.uri(), Duration::from_secs(1)),
+        github_api_context_for_test(&server.uri(), Duration::from_secs(1)),
         Some("token"),
     )
     .await
@@ -1332,7 +1342,7 @@ async fn resolve_pr_description_treats_empty_pr_body_as_resolved() {
         Some("42"),
         &CiEnvironment::default(),
         &vcs,
-        GithubApiContext::testing(&server.uri(), Duration::from_secs(1)),
+        github_api_context_for_test(&server.uri(), Duration::from_secs(1)),
         Some("token"),
     )
     .await
@@ -2192,7 +2202,7 @@ async fn attach_description_context_splits_tip_leakage_from_range_bypass() {
     }
 
     let temp = tempdir().expect("temp dir");
-    checkleft::test_git::init_repo_with_branch(temp.path(), "main");
+    test_git::init_repo_with_branch(temp.path(), "main");
     run_git(temp.path(), &["config", "user.email", "test@checkleft.example"]);
     run_git(temp.path(), &["config", "user.name", "Checkleft Test"]);
 
@@ -2312,7 +2322,7 @@ mod changeset_undetermined {
 
     fn init_repo(default_branch: &str) -> tempfile::TempDir {
         let dir = tempdir().expect("tempdir");
-        checkleft::test_git::init_repo_with_branch(dir.path(), default_branch);
+        test_git::init_repo_with_branch(dir.path(), default_branch);
         git(dir.path(), &["config", "user.email", "test@checkleft.example"]);
         git(dir.path(), &["config", "user.name", "Checkleft Test"]);
         dir

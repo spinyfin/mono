@@ -36,3 +36,4 @@ toml = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+test-git = { path = "../../lib/rust/test_git" }

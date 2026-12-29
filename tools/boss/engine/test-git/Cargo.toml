@@ -6,6 +6,7 @@ workspace = "../../../.."
 
 [dependencies]
 git-utils = { path = "../../../../lib/rust/git_utils" }
+test-git = { path = "../../../../lib/rust/test_git" }
 
 [dev-dependencies]
 tempfile = { workspace = true }
