@@ -192,6 +192,34 @@ struct RunProviderCredits: Codable, Equatable, Hashable, Sendable {
     var basis: String?
 }
 
+/// A USD figure derived from provider credits at a configured per-credit
+/// rate (for example Kiro credits at the published overage price). Derived,
+/// labelled view only: credits stay the stored unit and this is not billing
+/// truth or token list pricing.
+struct CreditUsdDerivation: Codable, Equatable, Hashable, Sendable {
+    var unit: String
+    var credits: Double
+    var usdPerCredit: Double
+    var usd: Double
+
+    /// Human-readable label, e.g. `≈ $0.16 (4 credits at $0.04/credit)`.
+    var label: String {
+        let amount = (usd > 0 && usd < 0.01)
+            ? String(format: "$%.4f", usd)
+            : String(format: "$%.2f", usd)
+        return "≈ \(amount) (\(Self.compact(credits)) credits at $\(Self.compact(usdPerCredit))/credit)"
+    }
+
+    private static func compact(_ value: Double) -> String {
+        guard value.isFinite else { return "unknown" }
+        if value == 0 { return "0" }
+        var formatted = String(format: "%.6f", value)
+        while formatted.hasSuffix("0") { formatted.removeLast() }
+        if formatted.hasSuffix(".") { formatted.removeLast() }
+        return formatted.isEmpty || formatted == "-0" ? "0" : formatted
+    }
+}
+
 /// Credit-only aggregate in one provider unit across a set of runs.
 /// Portions are never combined with each other, with tokens, or with dollars.
 struct ProviderCreditTotals: Codable, Equatable, Hashable, Sendable {
@@ -269,8 +297,11 @@ struct CostMeasurement: Codable, Equatable, Hashable, Sendable {
     /// Credit-billed runs left out of every token total (never counted as zero).
     /// Included in `runsTotal` (`runsTotal == runsMeasured + runsUnmeasured + runsExcludedCreditBilled`).
     var runsExcludedCreditBilled: UInt32
-    /// Credit-only totals grouped by unit; never mixed with tokens or dollars.
+    /// Credit-only totals grouped by unit; never mixed with tokens.
     var providerCredits: [ProviderCreditTotals]
+    /// Portion of `estimatedUsd` derived from provider credits at a configured
+    /// per-credit rate. Derived view only.
+    var creditDerivedUsd: [CreditUsdDerivation] = []
     /// Named unpriced causes when a USD estimate was requested.
     var unpricedCauses: [UnpricedCauseCount]
     /// Tokens the USD estimate leaves out for lack of a price; nil when no
@@ -315,6 +346,7 @@ struct CostMeasurement: Codable, Equatable, Hashable, Sendable {
         estimatedUsd: Double?,
         runsExcludedCreditBilled: UInt32 = 0,
         providerCredits: [ProviderCreditTotals] = [],
+        creditDerivedUsd: [CreditUsdDerivation] = [],
         unpricedCauses: [UnpricedCauseCount] = []
     ) {
         self.usageUnavailable = usageUnavailable
@@ -336,6 +368,7 @@ struct CostMeasurement: Codable, Equatable, Hashable, Sendable {
         self.subscriptionEstimatedUsd = subscriptionEstimatedUsd
         self.runsExcludedCreditBilled = runsExcludedCreditBilled
         self.providerCredits = providerCredits
+        self.creditDerivedUsd = creditDerivedUsd
         self.unpricedCauses = unpricedCauses
     }
 
@@ -360,6 +393,7 @@ struct CostMeasurement: Codable, Equatable, Hashable, Sendable {
         subscriptionEstimatedUsd = try c.decodeIfPresent(Double.self, forKey: .subscriptionEstimatedUsd)
         runsExcludedCreditBilled = try c.decodeIfPresent(UInt32.self, forKey: .runsExcludedCreditBilled) ?? 0
         providerCredits = try c.decodeIfPresent([ProviderCreditTotals].self, forKey: .providerCredits) ?? []
+        creditDerivedUsd = try c.decodeIfPresent([CreditUsdDerivation].self, forKey: .creditDerivedUsd) ?? []
         unpricedCauses = try c.decodeIfPresent([UnpricedCauseCount].self, forKey: .unpricedCauses) ?? []
         unpricedTokens = try c.decodeIfPresent(Int64.self, forKey: .unpricedTokens)
     }
@@ -421,6 +455,9 @@ struct RunUsageRow: Codable, Equatable, Hashable, Sendable, Identifiable {
     /// Provider credits for this run, in their own unit. Absent when the run
     /// recorded none; never mixed with token classes.
     var providerCredits: RunProviderCredits? = nil
+    /// USD derived from this run's recorded credits at the configured rate.
+    /// Derived view only, never billing truth.
+    var creditDerivedUsd: CreditUsdDerivation? = nil
 
     var id: String { runId }
 

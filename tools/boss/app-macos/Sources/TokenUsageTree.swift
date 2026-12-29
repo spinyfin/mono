@@ -80,6 +80,7 @@ struct TokenUsageTableNode: Identifiable, Hashable {
     var toolCalls: ToolCallStats? = nil
     var runToolCalls: RunToolCalls? = nil
     var providerCredits: [ProviderCreditTotals] = []
+    var creditDerivedUsd: [CreditUsdDerivation] = []
     var runsExcludedCreditBilled: UInt32 = 0
     var runProviderCredits: RunProviderCredits? = nil
     var unpricedCauses: [UnpricedCauseCount] = []
@@ -713,6 +714,7 @@ enum TokenUsageTree {
         var node = baseRunNode(run, execution: execution, path: path)
         node.runToolCalls = run.toolCalls
         node.runProviderCredits = run.providerCredits
+        node.creditDerivedUsd = run.creditDerivedUsd.map { [$0] } ?? []
         if run.isCreditBilled {
             node.runsExcludedCreditBilled = 1
         }
@@ -1155,6 +1157,7 @@ enum TokenUsageTree {
 
     private static func applyMeasurementCredits(_ node: inout TokenUsageTableNode, _ measurement: CostMeasurement) {
         node.providerCredits = measurement.providerCredits
+        node.creditDerivedUsd = measurement.creditDerivedUsd
         node.runsExcludedCreditBilled = measurement.runsExcludedCreditBilled
         node.unpricedCauses = measurement.unpricedCauses
         node.unpricedTokenShare = measurement.unpricedTokenShare

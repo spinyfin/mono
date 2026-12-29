@@ -959,4 +959,66 @@ final class TokenUsageSeriesMapperTests: XCTestCase {
             XCTAssertFalse(label.contains("2026"), "bucketLabel(\(width)) must omit current year: \(label)")
         }
     }
+
+    func testKiroDerivedSeriesNormalizesHoverAndSwitchesCaption() {
+        // Without creditDerivedUsd, today's wording is preserved.
+        let absent = makeMapper(report(buckets: [(day0, [cell(measurement: measurement(usd: 2.0))])]))
+        XCTAssertFalse(absent.hasCreditDerivedUsd)
+        XCTAssertTrue(absent.usdCaption(.total).contains("Unpriceable and credit-billed runs are not priced."))
+        XCTAssertEqual(absent.hoverUsd(0, normalizer: .total).rows.first?.value, "est. $2.00")
+
+        // Kiro-only bucket (4 runs, 16 credits at $0.04/credit = $0.64 total, $0.16/run).
+        var kiroOnly = measurement(measured: 0, total: 4, tokens: 0, input: nil, output: nil, cacheWrite: nil, cacheRead: nil, usd: 0.64)
+        kiroOnly.runsExcludedCreditBilled = 4
+        kiroOnly.creditDerivedUsd = [
+            CreditUsdDerivation(unit: "kiro_credit", credits: 16, usdPerCredit: 0.04, usd: 0.64),
+        ]
+        let kiroMapper = makeMapper(report(buckets: [(day0, [
+            cell("kiro", measurement: kiroOnly, ratios: UsageRatios(usdPerPr: 0.32, usdPerRun: 0.16, usdPerActiveHour: 0.64)),
+        ])]))
+        XCTAssertTrue(kiroMapper.hasCreditDerivedUsd)
+        XCTAssertTrue(kiroMapper.usdCaption(.total).contains("Kiro is excluded from tokens but included in dollars as a derived value"))
+        XCTAssertFalse(kiroMapper.usdCaption(.total).contains("credit-billed runs are not priced"))
+        XCTAssertEqual(
+            kiroMapper.hoverUsd(0, normalizer: .total).rows.first?.value,
+            "≈ $0.64 (16 credits at $0.04/credit)"
+        )
+        XCTAssertEqual(
+            kiroMapper.hoverUsd(0, normalizer: .perRun).rows.first?.value,
+            "≈ $0.16 (4 credits at $0.04/credit) / run"
+        )
+        XCTAssertEqual(
+            kiroMapper.hoverUsd(0, normalizer: .perPr).rows.first?.value,
+            "≈ $0.32 (8 credits at $0.04/credit) / PR"
+        )
+
+        // Kiro-only + partial keeps ≥ marker on normalized hover.
+        var kiroPartial = kiroOnly
+        kiroPartial.estimatedUsdPartial = true
+        let partialMapper = makeMapper(report(buckets: [(day0, [
+            cell("kiro", measurement: kiroPartial, ratios: UsageRatios(usdPerRun: 0.16)),
+        ])]))
+        XCTAssertEqual(
+            partialMapper.hoverUsd(0, normalizer: .perRun).rows.first?.value,
+            "≥ ≈ $0.16 (4 credits at $0.04/credit) / run (some usage not priced)"
+        )
+
+        // Mixed bucket scales derived portion proportionally for normalized hover.
+        var mixed = measurement(measured: 2, total: 4, tokens: 10_000, usd: 4.0)
+        mixed.runsExcludedCreditBilled = 2
+        mixed.creditDerivedUsd = [
+            CreditUsdDerivation(unit: "kiro_credit", credits: 25, usdPerCredit: 0.04, usd: 1.0),
+        ]
+        let mixedMapper = makeMapper(report(buckets: [(day0, [
+            cell("(all)", measurement: mixed, ratios: UsageRatios(usdPerRun: 1.0)),
+        ])]))
+        XCTAssertEqual(
+            mixedMapper.hoverUsd(0, normalizer: .total).rows.first?.value,
+            "est. $4.00 (includes derived: ≈ $1.00 (25 credits at $0.04/credit))"
+        )
+        XCTAssertEqual(
+            mixedMapper.hoverUsd(0, normalizer: .perRun).rows.first?.value,
+            "est. $1.00 / run (includes derived: ≈ $0.25 (6.25 credits at $0.04/credit))"
+        )
+    }
 }

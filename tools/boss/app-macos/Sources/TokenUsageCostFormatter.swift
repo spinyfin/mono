@@ -143,6 +143,9 @@ extension TokenUsageFormatter {
 
     static func topCreditRunUsd(_ row: CostCreditTopRow, requested: Bool) -> Figure? {
         guard requested else { return nil }
+        if let derived = row.creditDerivedUsd {
+            return .known(derived.label)
+        }
         return usd(
             estimated: nil,
             partial: false,
@@ -257,7 +260,8 @@ extension TokenUsageFormatter {
                 unpriceableCause: nil,
                 unpricedCauses: creditBilledUnpricedCauses(overall.unpricedCauses),
                 unpricedShare: overall.unpricedTokenShare,
-                subscriptionEstimated: overall.subscriptionEstimatedUsd
+                subscriptionEstimated: overall.subscriptionEstimatedUsd,
+                creditDerived: overall.creditDerivedUsd
             ) ?? .unknown("no estimate")
             usdNote = onlyErgo
                 ? "Metered Bedrock estimate from token list rates, not billing."
@@ -278,6 +282,9 @@ extension TokenUsageFormatter {
             notes.append(contentsOf: creditTotalsSummary(overall.providerCredits))
         } else if overall.runsExcludedCreditBilled > 0 {
             notes.append("Provider credits unknown — none of the \(overall.runsExcludedCreditBilled) credit-billed run(s) recorded credit data.")
+        }
+        if !overall.creditDerivedUsd.isEmpty {
+            notes.append("Kiro credits are valued at a configured per-credit rate as a derived view, not billing truth or token list pricing.")
         }
         if let reason = overall.usageUnavailable.first(where: { !$0.isEmpty }), overall.runsMeasured == 0 {
             notes.append(reason)

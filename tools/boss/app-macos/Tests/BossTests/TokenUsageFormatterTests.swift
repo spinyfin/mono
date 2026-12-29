@@ -929,4 +929,68 @@ final class TokenUsageFormatterTests: XCTestCase {
             "Resolved questions"
         )
     }
+
+    func testCreditUsdDerivationDecodesAndFormatsKiroOnlyMixedPartialAndAbsent() throws {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+
+        // Field absent decodes cleanly to empty / nil with existing display.
+        let absentMeasurement = try decoder.decode(CostMeasurement.self, from: Data("""
+        {"runs_measured": 1, "runs_total": 1, "runs_unmeasured": 0, "runs_zero": 0,
+         "total_tokens": 1000, "estimated_usd": 1.25}
+        """.utf8))
+        XCTAssertTrue(absentMeasurement.creditDerivedUsd.isEmpty)
+        XCTAssertEqual(TokenUsageFormatter.usd(measurement: absentMeasurement)?.display, "est. $1.25")
+
+        let absentRun = try decoder.decode(RunUsageRow.self, from: Data("""
+        {"run_id": "r1", "coverage": "unmeasured", "created_at_epoch_s": 1, "host_id": "h",
+         "input_convention": "unknown", "status": "completed", "caveats": [], "models": []}
+        """.utf8))
+        XCTAssertNil(absentRun.creditDerivedUsd)
+
+        // Wire decoding of credit_derived_usd with snake_case keys.
+        let decoded = try decoder.decode(CostMeasurement.self, from: Data("""
+        {"runs_measured": 0, "runs_total": 1, "runs_unmeasured": 0, "runs_zero": 0,
+         "total_tokens": 0, "runs_excluded_credit_billed": 1, "estimated_usd": 0.16,
+         "credit_derived_usd": [{"unit": "kiro_credit", "credits": 4.0, "usd_per_credit": 0.04, "usd": 0.16}]}
+        """.utf8))
+        XCTAssertEqual(decoded.creditDerivedUsd.count, 1)
+        XCTAssertEqual(decoded.creditDerivedUsd[0].label, "≈ $0.16 (4 credits at $0.04/credit)")
+        // Kiro-only figure replaces est. $0.16 with the derived label.
+        XCTAssertEqual(
+            TokenUsageFormatter.usd(measurement: decoded)?.display,
+            "≈ $0.16 (4 credits at $0.04/credit)"
+        )
+
+        // Sub-cent derived figure uses 4 decimals.
+        let tiny = CreditUsdDerivation(unit: "kiro_credit", credits: 0.125, usdPerCredit: 0.04, usd: 0.005)
+        XCTAssertEqual(tiny.label, "≈ $0.0050 (0.125 credits at $0.04/credit)")
+
+        // Kiro-only with partial flag keeps the ≥ prefix.
+        var kiroPartial = decoded
+        kiroPartial.estimatedUsdPartial = true
+        XCTAssertEqual(
+            TokenUsageFormatter.usd(measurement: kiroPartial)?.display,
+            "≥ ≈ $0.16 (4 credits at $0.04/credit) (some usage not priced)"
+        )
+
+        // Mixed figure appends (includes derived: ...).
+        var mixed = decoded
+        mixed.runsMeasured = 1
+        mixed.runsTotal = 2
+        mixed.totalTokens = 5_000
+        mixed.estimatedUsd = 2.16
+        XCTAssertEqual(
+            TokenUsageFormatter.usd(measurement: mixed)?.display,
+            "est. $2.16 (includes derived: ≈ $0.16 (4 credits at $0.04/credit))"
+        )
+
+        // Mixed + partial keeps ≥ and excluded token share.
+        mixed.estimatedUsdPartial = true
+        mixed.unpricedTokens = 250
+        XCTAssertEqual(
+            TokenUsageFormatter.usd(measurement: mixed)?.display,
+            "≥ est. $2.16 (includes derived: ≈ $0.16 (4 credits at $0.04/credit)) (excl. 5.0% of tokens)"
+        )
+    }
 }

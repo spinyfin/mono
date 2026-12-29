@@ -1547,9 +1547,13 @@ struct TokenUsageWindow: View {
         )
     }
 
-    /// Wider when a row has to show the "≥" mark and its excluded share.
+    /// Wider when a row has to show the "≥" mark, its excluded share, or a
+    /// derived Kiro credit-to-dollar label.
     private var usdColumnWidth: (min: CGFloat, ideal: CGFloat) {
-        roots.contains(where: \.estimatedUsdPartial) ? (240, 270) : (90, 110)
+        if TokenUsageTree.firstNode(in: roots, where: { !$0.creditDerivedUsd.isEmpty }) != nil {
+            return (280, 340)
+        }
+        return roots.contains(where: \.estimatedUsdPartial) ? (240, 270) : (90, 110)
     }
 
     private var spansCaptureBoundary: Bool {
@@ -2326,13 +2330,7 @@ struct TokenUsageInspector: View {
                         .font(.caption.monospacedDigit())
                 }
             }
-            if let usd = TokenUsageFormatter.usd(
-                estimated: measurement.estimatedUsd,
-                partial: measurement.estimatedUsdPartial,
-                unpriceableCause: nil,
-                unpricedCauses: measurement.unpricedCauses,
-                unpricedShare: measurement.unpricedTokenShare
-            ) {
+            if let usd = TokenUsageFormatter.usd(measurement: measurement) {
                 Text(usd.display)
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(usd.isUnknown ? .secondary : .primary)

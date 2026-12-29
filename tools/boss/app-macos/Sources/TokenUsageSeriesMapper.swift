@@ -83,7 +83,13 @@ enum UsageUsdNormalizer: String, CaseIterable, Identifiable, Sendable {
     }
 
     var caption: String {
-        let estimate = "ESTIMATE, not billing truth. Includes API-equivalent estimates for subscription drivers. Unpriceable and credit-billed runs are not priced."
+        caption(creditDerived: false)
+    }
+
+    func caption(creditDerived: Bool) -> String {
+        let estimate = creditDerived
+            ? "ESTIMATE, not billing truth. Includes API-equivalent estimates for subscription drivers. Kiro is excluded from tokens but included in dollars as a derived value (credits × configured rate); other unpriceable runs are not priced."
+            : "ESTIMATE, not billing truth. Includes API-equivalent estimates for subscription drivers. Unpriceable and credit-billed runs are not priced."
         let rule: String
         switch self {
         case .total: rule = "All-in bucket spend, including coordinator slices."
@@ -719,11 +725,20 @@ struct UsageSeriesMapper {
 
     // MARK: - USD card
 
+    var hasCreditDerivedUsd: Bool {
+        report.buckets.contains { bucket in
+            bucket.cells.contains {
+                !$0.measurement.creditDerivedUsd.isEmpty
+                    || !$0.tasksCompletedCost.creditDerivedUsd.isEmpty
+            }
+        }
+    }
+
     func usdCaption(_ normalizer: UsageUsdNormalizer) -> String {
         let hasBedrock = report.groupBy == .driver && report.groups.contains("bedrock")
             || report.groupBy == .model && report.groups.contains(where: TokenUsageFormatter.isErgoModel)
         let note = hasBedrock ? " Bedrock uses metered token rates; Ergo cache writes have 30-minute retention." : ""
-        return normalizer.caption + note
+        return normalizer.caption(creditDerived: hasCreditDerivedUsd) + note
     }
 
     func usdBars(_ normalizer: UsageUsdNormalizer = .total) -> [UsageBarPoint] {
@@ -865,14 +880,39 @@ struct UsageSeriesMapper {
             } else {
                 fallbackCause = nil
             }
+            let normalizedValue = normalizer.value(cell)
+            let derived: [CreditUsdDerivation]
+            if normalizer == .total {
+                derived = measurement.creditDerivedUsd
+            } else if let normalizedValue,
+                      let total = measurement.estimatedUsd,
+                      total > 0,
+                      (normalizedValue / total).isFinite
+            {
+                // The engine does not send a separate normalized credit-derived
+                // breakdown, so scale the cell's derived portion by the same
+                // ratio as the normalized dollar figure beside it.
+                let scale = normalizedValue / total
+                derived = measurement.creditDerivedUsd.map { entry in
+                    CreditUsdDerivation(
+                        unit: entry.unit,
+                        credits: entry.credits * scale,
+                        usdPerCredit: entry.usdPerCredit,
+                        usd: entry.usd * scale
+                    )
+                }
+            } else {
+                derived = []
+            }
             let value: String
             if let figure = TokenUsageFormatter.usd(
-                estimated: normalizer.value(cell),
+                estimated: normalizedValue,
                 partial: measurement.estimatedUsdPartial,
                 unpriceableCause: fallbackCause,
                 unpricedCauses: measurement.unpricedCauses,
                 unpricedShare: measurement.unpricedTokenShare,
                 subscriptionEstimated: measurement.subscriptionEstimatedUsd,
+                creditDerived: derived,
                 unit: normalizer.unitLabel
             ) {
                 value = figure.isUnknown ? (figure.annotation ?? "not priced") : figure.display

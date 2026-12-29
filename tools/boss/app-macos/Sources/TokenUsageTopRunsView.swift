@@ -178,7 +178,7 @@ struct TokenUsageTopRunsView: View {
                 EmptyView()
             }
         }
-        .width(min: estimateUsd ? 90 : 1, ideal: estimateUsd ? 160 : 1)
+        .width(min: estimateUsd ? 220 : 1, ideal: estimateUsd ? 280 : 1)
     }
 
     // The columns that answer "what was it and what did it cost" come first, so
@@ -386,8 +386,14 @@ struct TokenUsageTopRunsView: View {
                     .font(.caption)
                     .foregroundStyle(.orange)
             }
-            if estimateUsd, report.rows.contains(where: { $0.estimatedUsd != nil }) {
+            let hasDerivedCredits = report.creditRows.contains { $0.creditDerivedUsd != nil }
+            if estimateUsd, report.rows.contains(where: { $0.estimatedUsd != nil }) || hasDerivedCredits {
                 Text("USD figures are estimates from a rate table, not billing.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if estimateUsd, hasDerivedCredits {
+                Text("Kiro credits are valued at a configured per-credit rate as a derived view, not billing truth or token list pricing.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
