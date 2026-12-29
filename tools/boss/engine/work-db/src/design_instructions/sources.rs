@@ -70,6 +70,7 @@ pub(super) fn answer(conn: &Connection, id: &str, author: InstructionAuthor) -> 
         InstructionSnapshot::builder()
             .reference(InstructionRef::QuestionAnswer {
                 question_id: id.to_owned(),
+                answer_id: Some(next_id("ans")),
             })
             .maybe_design_id(design_for_item(conn, &item_id)?)
             .text(answer)
@@ -112,6 +113,7 @@ fn attention_answer(conn: &Connection, id: &str, author: InstructionAuthor) -> R
         InstructionSnapshot::builder()
             .reference(InstructionRef::QuestionAnswer {
                 question_id: id.to_owned(),
+                answer_id: Some(next_id("ans")),
             })
             .maybe_design_id(design)
             .text(answer)
@@ -150,7 +152,18 @@ pub(super) fn work_item(
 pub(super) fn local(conn: &Connection, reference: &InstructionRef) -> Result<Option<InstructionSnapshot>> {
     match reference {
         InstructionRef::DesignComment { comment_id } => comment(conn, comment_id, InstructionAuthor::Unverifiable),
-        InstructionRef::QuestionAnswer { question_id } => answer(conn, question_id, InstructionAuthor::Unverifiable),
+        InstructionRef::QuestionAnswer { question_id, answer_id } => {
+            let current = answer(conn, question_id, InstructionAuthor::Unverifiable)?;
+            if answer_id.is_some() {
+                // Event snapshots retain their own text; source triggers mark replacements.
+                Ok(current.and(evidence::read(conn, reference)?.map(|record| record.snapshot)))
+            } else {
+                Ok(current.map(|mut snapshot| {
+                    snapshot.reference = reference.clone();
+                    snapshot
+                }))
+            }
+        }
         InstructionRef::WorkItemInstruction { .. } => match evidence::read(conn, reference)? {
             Some(record) => work_item(
                 conn,
@@ -160,12 +173,12 @@ pub(super) fn local(conn: &Connection, reference: &InstructionRef) -> Result<Opt
             ),
             None => Ok(None),
         },
-        InstructionRef::PullRequestComment { .. } => bail!("PR comments require a provider read"),
+        InstructionRef::PullRequestConversationComment { .. } => bail!("PR comments require a provider read"),
     }
 }
 
 pub(super) fn bind_pull_request(conn: &Connection, snapshot: &mut InstructionSnapshot) -> Result<()> {
-    let InstructionRef::PullRequestComment {
+    let InstructionRef::PullRequestConversationComment {
         repository, pr_number, ..
     } = &snapshot.reference
     else {

@@ -7,7 +7,7 @@ use serde_json::Value;
 use crate::{InstructionAuthor, InstructionRef, InstructionSnapshot};
 
 pub async fn fetch(reference: &InstructionRef) -> Result<Option<InstructionSnapshot>> {
-    let InstructionRef::PullRequestComment {
+    let InstructionRef::PullRequestConversationComment {
         repository, comment_id, ..
     } = reference
     else {
@@ -39,7 +39,7 @@ fn valid_repository(repository: &str) -> bool {
 
 /// The provider's issue URL binds the comment to the PR; caller claims do not.
 pub fn parse(reference: &InstructionRef, json: &Value) -> Result<Option<InstructionSnapshot>> {
-    let InstructionRef::PullRequestComment {
+    let InstructionRef::PullRequestConversationComment {
         repository,
         pr_number,
         comment_id,
@@ -87,7 +87,7 @@ pub fn parse(reference: &InstructionRef, json: &Value) -> Result<Option<Instruct
 pub fn reference_from_created_via(via: &str) -> Option<InstructionRef> {
     let (pr, comment) = via.strip_prefix("pr-comment:")?.rsplit_once(':')?;
     let (repository, number) = pr.rsplit_once('#')?;
-    valid_repository(repository).then_some(InstructionRef::PullRequestComment {
+    valid_repository(repository).then_some(InstructionRef::PullRequestConversationComment {
         repository: repository.to_owned(),
         pr_number: number.parse().ok()?,
         comment_id: comment.parse().ok()?,

@@ -996,6 +996,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: host_timing::migrate,
         },
         Migration {
+            id: "20261228_2220_instruction_tracking_boundaries".into(),
+            legacy_version: None,
+            apply: boss_design_instructions::migrate,
+        },
+        Migration {
             id: "20261206_0620_launch_evidence_instruction_channels".into(),
             legacy_version: None,
             apply: launch_evidence::migrate_instruction_channels,

@@ -92,7 +92,8 @@ impl ServerState {
         let class = self.classify_peer(peer_pid);
         boss_work_db::design_instructions::InstructionAuthor::from_local_peer(
             peer_pid,
-            self.current_app_pid(),
+            self.verified_instruction_app_pid
+                .filter(|pid| process_signals::pid_is_alive(*pid)),
             class.is_agent() || class.is_coordinator(),
         )
     }

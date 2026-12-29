@@ -4,6 +4,14 @@ use boss_protocol::{
     CommentAnchor, OperatorAnswer, OperatorAnswerType, OperatorQuestion, ReviseDocInput, ReviseDocOutcome,
 };
 
+fn answer_reference(db: &WorkDb, id: &str) -> InstructionRef {
+    let json: String = db.connect().unwrap().query_row(
+        "SELECT reference FROM design_instruction_snapshots WHERE json_extract(reference, '$.question_id') = ?1 ORDER BY sequence DESC LIMIT 1",
+        [id], |r| r.get(0),
+    ).unwrap();
+    serde_json::from_str(&json).unwrap()
+}
+
 fn author() -> InstructionAuthor {
     InstructionAuthor::from_local_peer(Some(17), Some(17), false)
 }
@@ -223,9 +231,13 @@ async fn revision_carries_the_original_comment_reference_and_later_list_excludes
 }
 
 #[tokio::test]
-async fn direct_description_edits_create_distinct_durable_instructions() {
+async fn description_replacements_preserve_evidence_without_certifying_inherited_text() {
     let db = mem_db();
     let (design, _) = seed_design_owned_artifact(&db);
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET description = '' WHERE id = ?1", [&design.id])
+        .unwrap();
     db.update_work_item_with_instruction_author(
         &design.id,
         WorkItemPatch {
@@ -247,6 +259,7 @@ async fn direct_description_edits_create_distinct_durable_instructions() {
                 .is_some_and(|s| s.snapshot.author == author())
         })
         .unwrap();
+    let previous_refs = db.instruction_references(&design.id).unwrap();
     db.update_work_item_with_instruction_author(
         &design.id,
         WorkItemPatch {
@@ -266,9 +279,25 @@ async fn direct_description_edits_create_distinct_durable_instructions() {
     assert_eq!(resolved.snapshot.text, "Keep the handoff internal.");
     assert!(resolved.source_edited);
     let later = db.later_design_instructions(&design.id, &first).await.unwrap().unwrap();
-    assert_eq!(later.len(), 1);
-    assert_eq!(later[0].snapshot.text, "Also preserve the coordinator history.");
-    assert!(!later[0].source_edited);
+    assert!(later.is_empty());
+    let unverified = db
+        .instruction_references(&design.id)
+        .unwrap()
+        .into_iter()
+        .find(|r| !previous_refs.contains(r))
+        .unwrap();
+    assert_eq!(
+        evidence::read(&db.connect().unwrap(), &unverified)
+            .unwrap()
+            .unwrap()
+            .snapshot
+            .text,
+        "Also preserve the coordinator history."
+    );
+    assert_eq!(
+        db.resolve_design_instruction(&design.id, &unverified).await.unwrap(),
+        Err(InstructionRefusal::AuthorNotVerifiable)
+    );
 }
 
 #[tokio::test]
@@ -312,7 +341,7 @@ async fn question_answer_records_the_choice_and_question_in_the_answer_transacti
             .build(),
     )
     .unwrap();
-    let reference = InstructionRef::QuestionAnswer { question_id };
+    let reference = answer_reference(&db, &question_id);
     let resolved = db
         .resolve_design_instruction(&design.id, &reference)
         .await
@@ -345,9 +374,7 @@ async fn design_attention_answers_keep_exact_free_text_and_detect_replacement() 
     let text = "No. The handoff is internal.\nNobody will edit shared facts.";
     db.answer_attention_with_instruction_author(&member.id, Some(text.into()), false, false, "human", author())
         .unwrap();
-    let reference = InstructionRef::QuestionAnswer {
-        question_id: member.id.clone(),
-    };
+    let reference = answer_reference(&db, &member.id);
     let resolved = db
         .resolve_design_instruction(&design.id, &reference)
         .await
@@ -371,6 +398,28 @@ async fn design_attention_answers_keep_exact_free_text_and_detect_replacement() 
         .unwrap();
     assert_eq!(edited.snapshot.text, text);
     assert!(edited.source_edited);
+    for text in ["Keep it private", "Actually, expose it"] {
+        db.answer_attention_with_instruction_author(&member.id, Some(text.into()), false, false, "human", author())
+            .unwrap();
+        let replacement = answer_reference(&db, &member.id);
+        assert_ne!(replacement, reference);
+        let resolved = db
+            .resolve_design_instruction(&design.id, &replacement)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved.snapshot.text, text);
+        assert!(!resolved.source_edited);
+    }
+    let later = db
+        .later_design_instructions(&design.id, &reference)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        later.iter().map(|r| r.snapshot.text.as_str()).collect::<Vec<_>>(),
+        vec!["Keep it private", "Actually, expose it"]
+    );
 }
 
 #[tokio::test]
@@ -423,4 +472,57 @@ async fn creation_records_a_direct_instruction_and_failed_update_records_nothing
             .unwrap()
             .source_edited
     );
+}
+
+#[tokio::test]
+async fn app_saves_do_not_certify_an_agent_description() {
+    let db = mem_db();
+    let (design, _) = seed_design_owned_artifact(&db);
+    let original = "Agent brief: keep the handoff internal and preserve all history.";
+    db.update_work_item_with_instruction_author(
+        &design.id,
+        WorkItemPatch {
+            description: Some(original.into()),
+            ..Default::default()
+        },
+        "boss",
+        "rpc:update",
+        InstructionAuthor::Agent,
+    )
+    .unwrap();
+    let before = db.instruction_references(&design.id).unwrap();
+    db.update_work_item_with_instruction_author(
+        &design.id,
+        WorkItemPatch {
+            description: Some(original.into()),
+            name: Some("Renamed design".into()),
+            ..Default::default()
+        },
+        "human",
+        "rpc:update",
+        author(),
+    )
+    .unwrap();
+    assert_eq!(db.instruction_references(&design.id).unwrap(), before);
+    assert_eq!(
+        db.get_task_including_deleted(&design.id).unwrap().unwrap().name,
+        "Renamed design"
+    );
+    db.update_work_item_with_instruction_author(
+        &design.id,
+        WorkItemPatch {
+            description: Some(original.replace("all history", "recent history")),
+            ..Default::default()
+        },
+        "human",
+        "rpc:update",
+        author(),
+    )
+    .unwrap();
+    for reference in db.instruction_references(&design.id).unwrap() {
+        assert!(matches!(
+            db.resolve_design_instruction(&design.id, &reference).await.unwrap(),
+            Err(InstructionRefusal::AuthorNotVerifiable | InstructionRefusal::NotWrittenByUser)
+        ));
+    }
 }

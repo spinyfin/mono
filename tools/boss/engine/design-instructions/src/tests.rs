@@ -134,6 +134,7 @@ fn local_edit_then_revert_is_detected_for_each_mutable_source() {
         (
             InstructionRef::QuestionAnswer {
                 question_id: "question".into(),
+                answer_id: None,
             },
             "INSERT INTO operator_questions VALUES ('question', 'question text', 'original')",
             "UPDATE operator_questions SET answer_json = 'edited'",
@@ -222,7 +223,7 @@ fn revision_reference_survives_source_reassignment() {
 
 #[test]
 fn provider_author_and_pr_membership_are_checked_without_trusting_user_accounts() {
-    let reference = InstructionRef::PullRequestComment {
+    let reference = InstructionRef::PullRequestConversationComment {
         repository: "acme/widget".into(),
         pr_number: 7,
         comment_id: 99,
@@ -261,4 +262,97 @@ fn provider_author_and_pr_membership_are_checked_without_trusting_user_accounts(
         .unwrap(),
         1
     );
+}
+
+#[test]
+fn disabled_source_writes_skip_tracking_and_reenable_keeps_the_gap_visible() {
+    let db = database();
+    let mut references = Vec::new();
+    for (reference, insert) in [
+        (
+            InstructionRef::DesignComment { comment_id: "c".into() },
+            "INSERT INTO work_comments VALUES ('c', 'original')",
+        ),
+        (
+            InstructionRef::QuestionAnswer {
+                question_id: "q".into(),
+                answer_id: Some("a".into()),
+            },
+            "INSERT INTO operator_questions VALUES ('q', 'prompt', 'original')",
+        ),
+        (
+            InstructionRef::QuestionAnswer {
+                question_id: "atn_a".into(),
+                answer_id: Some("b".into()),
+            },
+            "INSERT INTO attentions VALUES ('atn_a', 'prompt', 'choices', 'original')",
+        ),
+        (
+            InstructionRef::WorkItemInstruction {
+                work_item_id: "t".into(),
+                instruction_id: "i".into(),
+            },
+            "INSERT INTO tasks VALUES ('t', 'original')",
+        ),
+    ] {
+        db.execute(insert, []).unwrap();
+        let mut record = snapshot("unused", user(), 1);
+        record.reference = reference.clone();
+        capture(&db, &record).unwrap();
+        references.push(reference);
+    }
+    db.execute("INSERT INTO metadata VALUES (?1, 'false')", [FLAG]).unwrap();
+    for reference in &references {
+        assert!(read(&db, reference).unwrap().unwrap().source_edited);
+    }
+    db.execute_batch(
+        "CREATE TRIGGER reject_disabled_tracking BEFORE INSERT ON design_instruction_edits
+        BEGIN SELECT RAISE(ABORT, 'source write attempted tracking while disabled'); END;",
+    )
+    .unwrap();
+    let before = db.total_changes();
+    db.execute_batch(
+        "UPDATE work_comments SET body = 'edited'; UPDATE work_comments SET body = 'original';
+        UPDATE operator_questions SET answer_json = 'edited'; UPDATE operator_questions SET answer_json = 'original';
+        UPDATE attentions SET answer = 'edited'; UPDATE attentions SET answer = 'original';
+        UPDATE tasks SET description = 'edited'; UPDATE tasks SET description = 'original';",
+    )
+    .unwrap();
+    // Only the eight requested source writes ran; tracking performed no writes.
+    assert_eq!(db.total_changes() - before, 8);
+    db.execute("UPDATE metadata SET value = 'true' WHERE key = ?1", [FLAG])
+        .unwrap();
+    for reference in references {
+        assert!(resolve(&db, "design", &reference).unwrap().unwrap().source_edited);
+    }
+}
+
+#[test]
+fn upgrade_replaces_old_tracking_and_restores_indexed_lookups() {
+    let db = database();
+    let record = snapshot("before_upgrade", user(), 1);
+    db.execute("INSERT INTO work_comments VALUES ('before_upgrade', 'original')", [])
+        .unwrap();
+    capture(&db, &record).unwrap();
+    db.execute_batch(
+        "DROP TRIGGER design_instruction_comment_edit;
+        DROP INDEX design_instruction_comment_id_source;
+        CREATE TRIGGER design_instruction_comment_edit AFTER UPDATE OF body ON work_comments
+        BEGIN SELECT RAISE(ABORT, 'old tracking ran'); END;",
+    )
+    .unwrap();
+    migrate(&db).unwrap();
+    let plan: String = db
+        .query_row(
+            "EXPLAIN QUERY PLAN SELECT reference FROM design_instruction_snapshots
+        WHERE json_extract(reference, '$.kind') = 'design_comment'
+        AND json_extract(reference, '$.comment_id') = 'before_upgrade'",
+            [],
+            |r| r.get(3),
+        )
+        .unwrap();
+    assert!(plan.contains("SEARCH"), "expected indexed lookup: {plan}");
+    db.execute("INSERT INTO metadata VALUES (?1, 'false')", [FLAG]).unwrap();
+    db.execute("UPDATE work_comments SET body = 'edited'", []).unwrap();
+    assert_eq!(read(&db, &record.reference).unwrap().unwrap().snapshot, record);
 }

@@ -7,13 +7,17 @@ pub enum InstructionRef {
     DesignComment {
         comment_id: String,
     },
-    PullRequestComment {
+    /// A PR conversation comment (issue comment API), excluding inline reviews.
+    #[serde(rename = "pull_request_comment")]
+    PullRequestConversationComment {
         repository: String,
         pr_number: u64,
         comment_id: u64,
     },
     QuestionAnswer {
         question_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answer_id: Option<String>,
     },
     WorkItemInstruction {
         work_item_id: String,
@@ -36,11 +40,11 @@ pub enum InstructionAuthor {
 
 impl InstructionAuthor {
     /// Unknown terminals, absent credentials, and app descendants do not
-    /// establish that the operator wrote the text. Known agents take priority.
-    pub fn from_local_peer(peer_pid: Option<i32>, app_pid: Option<i32>, is_agent: bool) -> Self {
+    /// establish that the user wrote the text. Known agents take priority.
+    pub fn from_local_peer(peer_pid: Option<i32>, verified_app_pid: Option<i32>, is_agent: bool) -> Self {
         if is_agent {
             Self::Agent
-        } else if let Some(pid) = peer_pid.filter(|pid| *pid > 0 && Some(*pid) == app_pid) {
+        } else if let Some(pid) = peer_pid.filter(|pid| *pid > 0 && Some(*pid) == verified_app_pid) {
             Self::RegisteredApp { peer_pid: pid }
         } else {
             Self::Unverifiable

@@ -142,6 +142,8 @@ mod handoff;
 mod hook_derived_events;
 mod hosts;
 mod hung_wait_probe;
+#[cfg(test)]
+mod instruction_tests;
 /// Public so `tests/isolation_guard.rs` can drive `IsolationPaths::derive*`
 /// directly.
 pub mod isolation;
@@ -1081,6 +1083,9 @@ struct ServerState {
     /// (`AttachWorkerPane`, reveal) die. See `register_app_session`'s
     /// caller and `current_app_pid`/`set_app_pid`.
     app_pid: StdMutex<Option<libc::pid_t>>,
+    /// Startup app identity; permissive session registration cannot replace it.
+    #[builder(default)]
+    verified_instruction_app_pid: Option<libc::pid_t>,
     /// Pid of the engine-owned coordinator tmux pane. Used as the second
     /// trust root: a peer whose process tree
     /// includes this pid as an ancestor is treated as the Boss tier
@@ -2401,6 +2406,7 @@ impl ServerState {
                 .work_revision(work_revision)
                 .live_worker_board_projection(live_worker_board_projection)
                 .app_pid(StdMutex::new(app_pid))
+                .maybe_verified_instruction_app_pid(app_pid)
                 .boss_pid(StdMutex::new(None))
                 .app_session(Arc::new(Mutex::new(None)))
                 .ipc_logger(ipc_logger)

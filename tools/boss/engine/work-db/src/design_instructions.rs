@@ -24,6 +24,12 @@ pub(crate) fn capture_answer(conn: &Connection, question_id: &str, author: Instr
         return Ok(());
     }
     if let Some(snapshot) = sources::answer(conn, question_id, author)? {
+        conn.execute(
+            "INSERT OR IGNORE INTO design_instruction_edits SELECT reference FROM design_instruction_snapshots
+             WHERE json_extract(reference, '$.kind') = 'question_answer'
+               AND json_extract(reference, '$.question_id') = ?1",
+            [question_id],
+        )?;
         evidence::capture(conn, &snapshot)?;
     }
     Ok(())
@@ -85,7 +91,7 @@ impl WorkDb {
         if !evidence::is_enabled(&*self.connect()?)? {
             return Ok(Err(InstructionRefusal::AuthorNotVerifiable));
         }
-        let github = if matches!(reference, InstructionRef::PullRequestComment { .. }) {
+        let github = if matches!(reference, InstructionRef::PullRequestConversationComment { .. }) {
             Some(evidence::github::fetch(reference).await?)
         } else {
             None
@@ -97,7 +103,7 @@ impl WorkDb {
             None => sources::local(&tx, reference)?,
         };
         if let Some(snapshot) = current.as_mut()
-            && matches!(reference, InstructionRef::PullRequestComment { .. })
+            && matches!(reference, InstructionRef::PullRequestConversationComment { .. })
         {
             sources::bind_pull_request(&tx, snapshot)?;
         }
