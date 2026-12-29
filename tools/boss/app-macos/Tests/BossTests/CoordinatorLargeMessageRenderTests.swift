@@ -392,7 +392,7 @@ final class CoordinatorLargeMessageRenderTests: XCTestCase {
         let limit = CoordinatorChatTimelineSegment.mountedRunLimit
         let longRun = (0...limit).map { message(id: "run-\($0)", seq: UInt64($0), text: "short") }
         XCTAssertEqual(CoordinatorChatTimelineSegment.segments(of: entries(longRun + [items[1]])).map(\.id),
-                       ["lazy-end-run-\(limit)", "mounted-2"])
+                       ["lazy-start-run-0", "mounted-2"])
     }
 
     private func message(id: String, seq: UInt64, text: String) -> CoordinatorChatItem {

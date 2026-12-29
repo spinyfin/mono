@@ -115,6 +115,13 @@ struct CoordinatorChatPanel: View {
         } else {
             nil
         }
+        let measuredTailSegmentIDs = Set(zip(segments, segments.dropFirst()).compactMap { segment, next -> String? in
+            guard case .lazy = segment,
+                  case let .mounted(.item(entry)) = next,
+                  case let .message(message) = entry.item.kind,
+                  CoordinatorChatTimelineSegment.oversizedPlacement(of: message) == .withShortNeighbours else { return nil }
+            return segment.id
+        })
         let tailState = currentLiveTailState
         let actions = segmentActions
         return ZStack(alignment: .bottomTrailing) {
@@ -144,6 +151,7 @@ struct CoordinatorChatPanel: View {
                                     rowSpacing: Self.rowSpacing,
                                     rows: entries.map { renderedRow(for: $0, waitingAgentIds: waitingAgentIds) },
                                     liveTail: segment.id == lazyTailID ? tailState : nil,
+                                    measuresTrailingRows: measuredTailSegmentIDs.contains(segment.id),
                                     actions: actions
                                 )
                                 .equatable()

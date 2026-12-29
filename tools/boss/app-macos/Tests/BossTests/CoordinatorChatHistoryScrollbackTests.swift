@@ -1386,7 +1386,7 @@ final class CoordinatorChatHistoryScrollbackTests: XCTestCase {
         XCTAssertEqual(
             segments.map(\.id),
             [
-                "lazy-end-mid-20",
+                "lazy-start-mid-1",
                 "mounted-tall-md",
                 "lazy-start-tail-1",
             ],
