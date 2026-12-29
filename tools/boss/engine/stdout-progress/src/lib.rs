@@ -1,5 +1,4 @@
 //! Generic JSONL progress reader behind
-//! [`boss_engine_driver::ProgressIngress::StdoutJsonl`] and
 //! [`boss_engine_driver::ProgressIngress::AgentJsonlFile`].
 //!
 //! Boss has three progress transports (see

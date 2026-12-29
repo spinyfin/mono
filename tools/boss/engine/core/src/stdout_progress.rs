@@ -4,8 +4,7 @@
 //! [`crate::driver::ProgressIngress::HookCallback`] driver: its worker's hooks
 //! fire the `boss-event` shim, which forwards each payload over the unix
 //! events socket. Byte-stream drivers have no progress shim or progress hooks:
-//! engine-owned processes use [`crate::driver::ProgressIngress::StdoutJsonl`],
-//! while pane-hosted Codex uses
+//! pane-hosted drivers use
 //! [`crate::driver::ProgressIngress::AgentJsonlFile`] because Ghostty owns the
 //! pty master. Without something reading the selected stream such a worker
 //! emits no progress at all: it never leaves `Spawning`, the staleness sweep
@@ -733,7 +732,7 @@ mod tests {
             unimplemented!()
         }
         fn progress_ingress_kind(&self) -> boss_engine_driver::ProgressIngressKind {
-            boss_engine_driver::ProgressIngressKind::StdoutJsonl
+            boss_engine_driver::ProgressIngressKind::AgentJsonlFile
         }
         fn progress_observation_wiring(
             &self,

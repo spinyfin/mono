@@ -1821,12 +1821,11 @@ mod tests {
     }
 
     /// Unwrap a [`ProgressIngress`] as the [`ProgressIngress::HookCallback`]
-    /// wiring it must be for `ClaudeDriver`, panicking with a clear message
-    /// if the driver ever regresses to `StdoutJsonl`.
+    /// wiring it must be for `ClaudeDriver`.
     fn expect_hook_callback(ingress: ProgressIngress) -> ProgressObservationWiring {
         match ingress {
             ProgressIngress::HookCallback(wiring) => wiring,
-            ProgressIngress::StdoutJsonl | ProgressIngress::AgentJsonlFile(_) => {
+            ProgressIngress::AgentJsonlFile(_) => {
                 panic!("ClaudeDriver must produce HookCallback wiring")
             }
         }

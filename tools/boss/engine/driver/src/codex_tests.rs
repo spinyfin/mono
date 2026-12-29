@@ -912,8 +912,8 @@ fn codex_progress_ingress_is_run_correlated_rollout_jsonl() {
             assert_eq!(file.filename_prefix, "rollout-");
             assert_eq!(file.filename_suffix, ".jsonl");
         }
-        ProgressIngress::StdoutJsonl | ProgressIngress::HookCallback(_) => {
-            panic!("Codex progress must use the rollout file, not pane stdout or hooks")
+        ProgressIngress::HookCallback(_) => {
+            panic!("Codex progress must use the rollout file, not hooks")
         }
     }
     assert_eq!(driver.progress_fidelity(), ProgressFidelity::Rich);
@@ -938,8 +938,8 @@ fn bedrock_progress_ingress_watches_the_codex_harness_transcript_leaf() {
                 durable_sessions_dir(&transcript_store_root().unwrap(), crate::HARNESS_CODEX, "run-bedrock").unwrap()
             );
         }
-        ProgressIngress::StdoutJsonl | ProgressIngress::HookCallback(_) => {
-            panic!("Bedrock progress must use the rollout file, not pane stdout or hooks")
+        ProgressIngress::HookCallback(_) => {
+            panic!("Bedrock progress must use the rollout file, not hooks")
         }
     }
 }

@@ -110,10 +110,8 @@
 //! `docs/investigations/codex-tui-pivot-pricing-2026-07-30.md`), and the
 //! classification/drain machinery that distinguished a one-shot driver's
 //! expected exit from a death was removed along with the last driver that
-//! needed it — [`crate::driver::DriverRegistry`] now refuses to register a
-//! driver that declares `WorkerProcessLifetime::OneTurnPerProcess` at all. A
-//! future one-shot driver must rebuild that machinery, not rely on anything
-//! left here.
+//! needed it. A future one-shot driver must rebuild that machinery, not rely
+//! on anything left here.
 
 use std::sync::Arc;
 use std::time::Duration;

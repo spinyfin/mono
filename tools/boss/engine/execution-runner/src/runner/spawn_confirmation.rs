@@ -155,7 +155,7 @@ pub fn prompt_confirm_timeout_for_driver(driver: &dyn AgentDriver, discovery_tim
 fn hook_or_discovery_timeout(driver: &dyn AgentDriver, hook: Duration, discovery: Duration) -> Duration {
     match driver.progress_ingress_kind() {
         ProgressIngressKind::AgentJsonlFile => discovery,
-        ProgressIngressKind::HookCallback | ProgressIngressKind::StdoutJsonl => hook,
+        ProgressIngressKind::HookCallback => hook,
     }
 }
 

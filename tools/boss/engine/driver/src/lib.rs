@@ -956,30 +956,20 @@ impl MidTurnPaneInput {
 /// gap (see `docs/investigations/codex-tui-pivot-pricing-2026-07-30.md`),
 /// and the classification/drain machinery that used to pair a one-shot
 /// exit with terminal-result evidence — so a driver could legitimately
-/// declare [`Self::OneTurnPerProcess`] — was removed along with the last
+/// declare a one-turn-per-process lifetime — was removed along with the last
 /// driver that needed it.
 ///
-/// No registered driver may declare [`Self::OneTurnPerProcess`] today:
-/// [`crate::registry::DriverRegistry`] refuses to register one that does
-/// (mirroring its `refuse_stdout_jsonl_ingress` guard for a different
-/// discontinued topology). A future one-shot driver must rebuild that
-/// classification/drain machinery before it can declare this variant — not
-/// just flip the enum.
+/// No registered driver may declare a one-turn-per-process lifetime today:
+/// a future one-shot driver must rebuild that classification/drain machinery
+/// before adding a variant for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WorkerProcessLifetime {
     /// The foreground process is expected to outlive every turn it serves and
     /// to stay attached until Boss tears it down (Claude Code's interactive
     /// TUI). Its exit is therefore always unexpected: a crash, an OOM, a
     /// kill-9, or the host app dying and taking the pane with it.
-    ///
-    /// The only variant any registered driver may declare today — see the
-    /// type doc above.
     #[default]
     Persistent,
-    /// The foreground process serves exactly one turn and then exits.
-    /// [`crate::registry::DriverRegistry`] refuses to register a driver that
-    /// declares this — see the type doc above for why.
-    OneTurnPerProcess,
 }
 
 /// Fidelity tier of the [`WorkerEvent`] stream a driver's
@@ -1201,11 +1191,8 @@ pub enum ProgressIngress {
     /// into the worker settings file only when that is
     /// [`HookWiringDestination::WorkerSettingsFile`].
     HookCallback(ProgressObservationWiring),
-    /// Engine-owned process: parse the worker's stdout JSONL stream; no
-    /// settings-file wiring is produced.
-    StdoutJsonl,
     /// Pane-hosted agent: the engine tails one run-correlated JSONL file and
-    /// feeds its raw bytes to the same reader used for stdout JSONL.
+    /// feeds its raw bytes to the generic JSONL reader.
     AgentJsonlFile(AgentJsonlFileIngress),
 }
 
@@ -1214,7 +1201,6 @@ impl ProgressIngress {
     pub fn kind(&self) -> ProgressIngressKind {
         match self {
             Self::HookCallback(_) => ProgressIngressKind::HookCallback,
-            Self::StdoutJsonl => ProgressIngressKind::StdoutJsonl,
             Self::AgentJsonlFile(_) => ProgressIngressKind::AgentJsonlFile,
         }
     }
@@ -1226,7 +1212,6 @@ impl ProgressIngress {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProgressIngressKind {
     HookCallback,
-    StdoutJsonl,
     AgentJsonlFile,
 }
 
@@ -2234,8 +2219,7 @@ pub trait AgentDriver: Send + Sync {
     /// [`ProgressIngress::HookCallback`] carrying the `hooks` block routing
     /// every hook event to the `boss-event` shim, which the spawn flow merges
     /// into the worker settings; a driver with no hook-callback wiring
-    /// returns the byte-stream ingress appropriate to its topology
-    /// (`StdoutJsonl` or `AgentJsonlFile`) instead.
+    /// returns [`ProgressIngress::AgentJsonlFile`] instead.
     fn progress_observation_wiring(&self, config: &ProgressObservationConfig) -> ProgressIngress;
 
     /// Which [`ProgressIngress`] variant [`Self::progress_observation_wiring`]
@@ -2735,9 +2719,7 @@ pub trait AgentDriver: Send + Sync {
     /// liveness before it concludes a vanished process means a dead worker.
     ///
     /// Defaults to [`WorkerProcessLifetime::Persistent`], which reproduces the
-    /// pre-existing behaviour exactly: any exit is a death and is reaped. See
-    /// [`WorkerProcessLifetime::OneTurnPerProcess`] for why no driver may
-    /// declare otherwise today.
+    /// pre-existing behaviour exactly: any exit is a death and is reaped.
     fn worker_process_lifetime(&self) -> WorkerProcessLifetime {
         WorkerProcessLifetime::Persistent
     }

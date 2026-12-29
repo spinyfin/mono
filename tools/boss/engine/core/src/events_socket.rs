@@ -1527,13 +1527,16 @@ mod tests {
             crate::driver::ProgressFidelity::Minimal
         }
         fn progress_ingress_kind(&self) -> boss_engine_driver::ProgressIngressKind {
-            boss_engine_driver::ProgressIngressKind::StdoutJsonl
+            boss_engine_driver::ProgressIngressKind::HookCallback
         }
         fn progress_observation_wiring(
             &self,
             _config: &crate::driver::ProgressObservationConfig,
         ) -> crate::driver::ProgressIngress {
-            crate::driver::ProgressIngress::StdoutJsonl
+            crate::driver::ProgressIngress::HookCallback(crate::driver::ProgressObservationWiring {
+                hooks: serde_json::Map::new(),
+                destination: crate::driver::HookWiringDestination::DriverOwned,
+            })
         }
         fn normalize_progress_event(&self, raw: &serde_json::Value) -> Result<WorkerEvent, NormalizeError> {
             let obj = raw

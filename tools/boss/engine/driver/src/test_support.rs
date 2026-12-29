@@ -610,9 +610,7 @@ impl StubDriver {
     }
 
     /// Chainable: override the fixture's declared [`WorkerProcessLifetime`]
-    /// (defaults to `Persistent`, same as the trait default) — e.g. to
-    /// exercise [`crate::registry::DriverRegistry`]'s admission guard against
-    /// a driver that declares `OneTurnPerProcess`.
+    /// (defaults to `Persistent`, same as the trait default).
     pub fn with_worker_process_lifetime(mut self, lifetime: WorkerProcessLifetime) -> Self {
         self.worker_process_lifetime = lifetime;
         self
@@ -681,23 +679,18 @@ impl AgentDriver for StubDriver {
         self.progress_fidelity
     }
     fn progress_ingress_kind(&self) -> crate::ProgressIngressKind {
-        if self.hooks_in_worker_settings {
-            ProgressIngressKind::HookCallback
-        } else {
-            ProgressIngressKind::StdoutJsonl
-        }
+        ProgressIngressKind::HookCallback
     }
     fn progress_observation_wiring(&self, _: &ProgressObservationConfig) -> ProgressIngress {
-        if self.hooks_in_worker_settings {
-            ProgressIngress::HookCallback(ProgressObservationWiring {
-                hooks: serde_json::Map::new(),
-                destination: HookWiringDestination::WorkerSettingsFile,
-            })
+        let destination = if self.hooks_in_worker_settings {
+            HookWiringDestination::WorkerSettingsFile
         } else {
-            // No hooks: a StdoutJsonl-shaped ingress. `write_workspace_files`
-            // / settings rendering tolerate an empty hooks map.
-            ProgressIngress::StdoutJsonl
-        }
+            HookWiringDestination::DriverOwned
+        };
+        ProgressIngress::HookCallback(ProgressObservationWiring {
+            hooks: serde_json::Map::new(),
+            destination,
+        })
     }
     fn remote_spawn_host_independent(&self) -> bool {
         self.remote_spawn_host_independent

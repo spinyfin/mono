@@ -989,10 +989,6 @@ impl WorkerSpawner for LiveStateSpawner {
                 self.record(SpawnStep::Prepared("HookCallback"));
                 return Ok(());
             }
-            ProgressIngress::StdoutJsonl => {
-                self.record(SpawnStep::Prepared("StdoutJsonl"));
-                return Ok(());
-            }
         };
         self.jsonl.prepare_run(
             run_id,

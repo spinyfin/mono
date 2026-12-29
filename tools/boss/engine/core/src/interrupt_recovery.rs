@@ -241,10 +241,13 @@ mod tests {
             ProgressFidelity::Minimal
         }
         fn progress_ingress_kind(&self) -> boss_engine_driver::ProgressIngressKind {
-            boss_engine_driver::ProgressIngressKind::StdoutJsonl
+            boss_engine_driver::ProgressIngressKind::HookCallback
         }
         fn progress_observation_wiring(&self, _config: &ProgressObservationConfig) -> ProgressIngress {
-            ProgressIngress::StdoutJsonl
+            ProgressIngress::HookCallback(boss_engine_driver::ProgressObservationWiring {
+                hooks: serde_json::Map::new(),
+                destination: boss_engine_driver::HookWiringDestination::DriverOwned,
+            })
         }
         fn normalize_progress_event(&self, raw: &serde_json::Value) -> Result<WorkerEvent, NormalizeError> {
             boss_protocol::normalize_hook_event(raw)
