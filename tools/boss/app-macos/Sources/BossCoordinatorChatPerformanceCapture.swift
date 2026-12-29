@@ -280,7 +280,7 @@ enum BossCoordinatorChatPerformanceCapture {
         return latencies
     }
 
-    private static func sample(path: String, seconds: Int = 10) throws -> Process {
+    static func sample(path: String, seconds: Int = 10) throws -> Process {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/sample")
         process.arguments = [

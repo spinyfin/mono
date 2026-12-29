@@ -817,6 +817,13 @@ final class ChatViewModel: ObservableObject {
     /// in this session.
     @Published var featureFlags: [FeatureFlag] = [] {
         didSet {
+            let statusClock = featureFlags.first { $0.name == CoordinatorChatClockPolicy.featureFlag }?.enabled ?? true
+            if coordinatorChat.usesAgentStatusClock != statusClock {
+                coordinatorChat.usesAgentStatusClock = statusClock
+            }
+            if workerConversations.usesAgentStatusClock != statusClock {
+                workerConversations.usesAgentStatusClock = statusClock
+            }
             let enabled = featureFlags.first { $0.name == CoordinatorChatFollowState.bottomVisibilityFlag }?.enabled ?? true
             if coordinatorChat.reconcilesBottomVisibility != enabled {
                 coordinatorChat.reconcilesBottomVisibility = enabled
