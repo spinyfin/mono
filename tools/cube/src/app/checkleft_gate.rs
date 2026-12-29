@@ -78,9 +78,9 @@ const CHECKLEFT_RUN_TIMEOUT: Duration = Duration::from_secs(7200);
 /// `tools/checkleft/src/main.rs`) — without it, `changeset`-scope checks
 /// that read the PR description have nothing to scan at `pr create` time,
 /// because the PR does not exist yet and no CI env vars are set locally.
-/// Pass `None` when there is no PR body to check (e.g. `cube pr update` /
-/// `cube pr push`, where the PR already exists and checkleft's own
-/// branch→PR lookup resolves the real description).
+/// Pass `None` when there is no PR body to check (e.g. `cube pr update`,
+/// where the PR already exists and checkleft's own branch→PR lookup
+/// resolves the real description).
 pub(super) fn run_checkleft_gate(cwd: &Path, pr_description: Option<&str>) -> Result<()> {
     run_checkleft_gate_with_mode(
         cwd,

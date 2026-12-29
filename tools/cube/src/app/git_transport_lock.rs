@@ -15,7 +15,7 @@
 //! Acquiring `<shared_repo_dir>/cube-git-transport.lock` around the actual
 //! remote-transport subprocess (inside `coalesced_fetch`'s leader callback,
 //! inside `run_jj_push`, and around the `git push` / `jj git push` calls in
-//! `cube pr push`, `cube workspace rebase`, and `cube workspace push`) lets
+//! `cube workspace rebase` and `cube workspace push`) lets
 //! identical fetches still coalesce into one leader run while guaranteeing
 //! that distinct fetches and branch pushes on the same shared store never
 //! overlap their Git ref transactions.
@@ -95,9 +95,8 @@ pub(super) fn acquire_if_needed_with(
 }
 
 /// Run `invocation` while holding the shared-store Git transport lock for the
-/// subprocess only. Used by `cube pr push`, `cube workspace rebase`, and
-/// `cube workspace push`, which do not retry through
-/// [`super::jj::run_jj_push`]. Does not retry: a
+/// subprocess only. Used by `cube workspace rebase` and `cube workspace push`,
+/// which do not retry through [`super::jj::run_jj_push`]. Does not retry: a
 /// `--force-with-lease` push is not safe to replay through `run_jj_push`.
 pub(super) fn run_locked(runner: &dyn CommandRunner, invocation: &CommandInvocation) -> Result<String> {
     let _transport_lock = acquire_if_needed(invocation, None)?;

@@ -3,12 +3,12 @@
 
 use std::path::Path;
 
-use crate::cli::{Cli, Command, DoctorArgs, GraphArgs};
+use crate::cli::{Cli, Command};
 use crate::command_runner::{CommandRunner, RealCommandRunner};
 use crate::config;
 
-use crate::app::change::{run_change, run_pr, run_stack};
-use crate::app::errors::{CubeError, Result, RunResult};
+use crate::app::change::{run_change, run_pr};
+use crate::app::errors::{Result, RunResult};
 use crate::app::repo::{RepoEnsureDefaults, run_repo};
 use crate::app::workspace::run_workspace;
 
@@ -41,21 +41,6 @@ pub(super) fn run_with_context(
         Command::Repo { command } => run_repo(command, database_path, runner, repo_ensure_defaults, cube_config),
         Command::Workspace { command } => run_workspace(command, database_path, runner),
         Command::Change { command } => run_change(command, database_path, runner),
-        Command::Stack { command } => run_stack(command),
         Command::Pr { command } => run_pr(command, runner),
-        Command::Graph(args) => run_graph(args),
-        Command::Doctor(args) => run_doctor(args),
     }
-}
-
-fn run_graph(_args: GraphArgs) -> Result<RunResult> {
-    Err(CubeError::NotImplemented(
-        "graph command is not implemented yet".to_string(),
-    ))
-}
-
-fn run_doctor(_args: DoctorArgs) -> Result<RunResult> {
-    Err(CubeError::NotImplemented(
-        "doctor command is not implemented yet".to_string(),
-    ))
 }

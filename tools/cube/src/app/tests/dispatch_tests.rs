@@ -1,23 +1,11 @@
 use super::support::with_database_path;
 use clap::Parser;
 
-use crate::cli::{Cli, Command};
+use crate::cli::Cli;
 
 use crate::app::dispatch::run_with_context;
 use crate::app::errors::CubeError;
 use crate::app::repo::RepoEnsureDefaults;
-
-#[test]
-fn graph_arguments_parse_from_docs_shape() {
-    let cli = Cli::parse_from(["cube", "graph", "--workspace", "/tmp/mono-agent-004"]);
-
-    match cli.command {
-        Command::Graph(graph) => {
-            assert_eq!(graph.workspace.as_deref(), Some("/tmp/mono-agent-004"))
-        }
-        _ => panic!("expected graph command"),
-    }
-}
 
 #[test]
 fn workspace_dir_create_error_has_specific_variant() {

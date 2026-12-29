@@ -44,16 +44,10 @@ pub enum Command {
         #[command(subcommand)]
         command: ChangeCommand,
     },
-    Stack {
-        #[command(subcommand)]
-        command: StackCommand,
-    },
     Pr {
         #[command(subcommand)]
         command: PrCommand,
     },
-    Graph(GraphArgs),
-    Doctor(DoctorArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -482,7 +476,7 @@ pub enum WorkspaceCommand {
     /// remote-bookmark state as its compare-and-swap token — no
     /// destructive `--force` needed as long as nothing else has pushed to
     /// the branch since the workspace's last fetch. Runs the same
-    /// checkleft push gate as `cube pr push` before landing the diff. In a
+    /// checkleft push gate as `cube pr update` before landing the diff. In a
     /// Bazel repository, then builds every Rust target, including manual
     /// targets, while skipping platform-incompatible targets. A failed
     /// query or build prevents the push.
@@ -598,50 +592,16 @@ pub enum WorkspaceCommand {
 pub enum ChangeCommand {
     /// Create a new change node.
     Create(ChangeCreateArgs),
-    /// Move the working copy to a change.
-    Checkout {
-        /// Local cube change id.
-        #[arg(long)]
-        change: String,
-    },
-    /// Show local change metadata.
-    Info {
-        /// Local cube change id.
-        #[arg(long)]
-        change: String,
-    },
 }
 
 #[derive(Debug, Args)]
 pub struct ChangeCreateArgs {
     /// Absolute workspace path.
     #[arg(long)]
-    pub workspace: Option<String>,
-    /// Optional parent change id.
-    #[arg(long)]
-    pub parent: Option<String>,
+    pub workspace: String,
     /// Change title.
     #[arg(long)]
     pub title: String,
-}
-
-#[derive(Debug, Subcommand)]
-pub enum StackCommand {
-    /// Rebase a stack root or subtree.
-    Rebase(StackRebaseArgs),
-}
-
-#[derive(Debug, Args)]
-pub struct StackRebaseArgs {
-    /// Root change id for a linear stack rebase.
-    #[arg(long, conflicts_with = "subtree")]
-    pub root: Option<String>,
-    /// Root change id for a subtree rebase.
-    #[arg(long, conflicts_with = "root")]
-    pub subtree: Option<String>,
-    /// Target change id or integration branch.
-    #[arg(long)]
-    pub onto: String,
 }
 
 #[derive(Debug, Subcommand)]
@@ -677,43 +637,6 @@ pub enum PrCommand {
     /// reads. `--body-file` sets the PR body in the same call;
     /// `--body-section`/`--section-file` replace one `## <heading>` section.
     Update(PrUpdateArgs),
-    /// Deprecated alias for `cube pr create` / `cube pr update`.
-    ///
-    /// Creates a PR if none exists, otherwise reuses the existing one. This
-    /// create-or-update behavior is being retired: use `cube pr create` to
-    /// open a new PR and `cube pr update` to push commits to an existing one.
-    /// Prints a deprecation pointer on stderr and will be removed in a future
-    /// release.
-    Ensure(PrCreateArgs),
-    /// Advance an existing PR by pushing the current commit to its head branch.
-    ///
-    /// Advances the local and remote head branch to
-    /// `@` (fast-forward only by default) and pushes to GitHub. Idempotent: a
-    /// re-run with nothing new to land is a no-op. Refuses non-descendants,
-    /// merged/closed PRs, and empty commits (unless already pushed).
-    Push(PrPushArgs),
-    /// Sync local change state to GitHub pull requests.
-    Sync(PrSyncArgs),
-    /// Merge one PR or a ready sub-stack.
-    Merge(PrMergeArgs),
-}
-
-#[derive(Debug, Args)]
-pub struct PrPushArgs {
-    /// PR number to advance. If omitted, looked up on GitHub using the supplied
-    /// branch or the nearest local branch bookmark in `@`'s ancestry.
-    #[arg(long)]
-    pub pr: Option<u64>,
-    /// Head branch name to push. If omitted with --pr, uses GitHub's head.ref;
-    /// otherwise uses the nearest local branch bookmark in `@`'s ancestry.
-    #[arg(long)]
-    pub branch: Option<String>,
-    /// Force-push with lease semantics: verifies that GitHub's head has not
-    /// advanced beyond the last-fetched state before force-pushing. Required
-    /// for rewrite scenarios (amend, rebase). The default push is
-    /// fast-forward only.
-    #[arg(long)]
-    pub force_with_lease: bool,
 }
 
 #[derive(Debug, Args)]
@@ -771,47 +694,11 @@ pub struct PrUpdateArgs {
     pub section_file: Option<String>,
 }
 
-#[derive(Debug, Args)]
-pub struct PrSyncArgs {
-    /// Sync an entire stack from its root.
-    #[arg(long, conflicts_with = "change")]
-    pub root: Option<String>,
-    /// Sync a single change.
-    #[arg(long, conflicts_with = "root")]
-    pub change: Option<String>,
-}
-
-#[derive(Debug, Args)]
-pub struct PrMergeArgs {
-    /// Merge a single change PR.
-    #[arg(long, conflicts_with = "stack")]
-    pub change: Option<String>,
-    /// Merge a ready stack from its root.
-    #[arg(long, conflicts_with = "change")]
-    pub stack: Option<String>,
-}
-
-#[derive(Debug, Args)]
-pub struct GraphArgs {
-    /// Absolute workspace path to inspect.
-    #[arg(long)]
-    pub workspace: Option<String>,
-}
-
-#[derive(Debug, Args)]
-pub struct DoctorArgs {
-    /// Absolute workspace path to inspect.
-    #[arg(long)]
-    pub workspace: Option<String>,
-}
-
 #[cfg(test)]
 mod tests {
     use clap::Parser;
 
-    use super::{
-        ChangeCommand, Cli, Command, PrCommand, PrCreateArgs, PrPushArgs, PrUpdateArgs, RepoCommand, WorkspaceCommand,
-    };
+    use super::{ChangeCommand, Cli, Command, PrCommand, PrCreateArgs, PrUpdateArgs, RepoCommand, WorkspaceCommand};
 
     #[test]
     fn repo_ensure_matches_phase_a_shape() {
@@ -1494,7 +1381,7 @@ mod tests {
     }
 
     #[test]
-    fn change_create_accepts_workspace_or_parent() {
+    fn change_create_accepts_workspace_and_title() {
         let cli = Cli::parse_from([
             "cube",
             "change",
@@ -1509,26 +1396,10 @@ mod tests {
             Command::Change {
                 command: ChangeCommand::Create(args),
             } => {
-                assert_eq!(args.workspace.as_deref(), Some("/ws/mono-agent-007"));
-                assert_eq!(args.parent, None);
+                assert_eq!(args.workspace, "/ws/mono-agent-007");
                 assert_eq!(args.title, "Add parser model");
             }
             _ => panic!("expected change create command"),
-        }
-    }
-
-    #[test]
-    fn pr_merge_requires_one_selector() {
-        let cli = Cli::parse_from(["cube", "pr", "merge", "--change", "chg_a"]);
-
-        match cli.command {
-            Command::Pr {
-                command: PrCommand::Merge(args),
-            } => {
-                assert_eq!(args.change.as_deref(), Some("chg_a"));
-                assert_eq!(args.stack, None);
-            }
-            _ => panic!("expected pr merge command"),
         }
     }
 
@@ -1663,99 +1534,6 @@ mod tests {
                 assert!(branch.is_none());
             }
             _ => panic!("expected pr update command"),
-        }
-    }
-
-    #[test]
-    fn pr_ensure_still_parses_as_deprecated_alias() {
-        // `cube pr ensure` remains a transitional alias for one release.
-        let cli = Cli::parse_from([
-            "cube",
-            "pr",
-            "ensure",
-            "--branch",
-            "boss/exec_abc123_01",
-            "--title",
-            "My PR",
-        ]);
-
-        match cli.command {
-            Command::Pr {
-                command: PrCommand::Ensure(PrCreateArgs { branch, title, .. }),
-            } => {
-                assert_eq!(branch.as_deref(), Some("boss/exec_abc123_01"));
-                assert_eq!(title.as_deref(), Some("My PR"));
-            }
-            _ => panic!("expected pr ensure command"),
-        }
-    }
-
-    #[test]
-    fn pr_push_parses_explicit_pr_and_branch() {
-        let cli = Cli::parse_from(["cube", "pr", "push", "--pr", "42", "--branch", "boss/exec_abc123_01"]);
-        match cli.command {
-            Command::Pr {
-                command:
-                    PrCommand::Push(PrPushArgs {
-                        pr,
-                        branch,
-                        force_with_lease,
-                    }),
-            } => {
-                assert_eq!(pr, Some(42));
-                assert_eq!(branch.as_deref(), Some("boss/exec_abc123_01"));
-                assert!(!force_with_lease);
-            }
-            _ => panic!("expected pr push command"),
-        }
-    }
-
-    #[test]
-    fn pr_push_accepts_force_with_lease() {
-        let cli = Cli::parse_from([
-            "cube",
-            "pr",
-            "push",
-            "--pr",
-            "42",
-            "--branch",
-            "boss/exec_abc",
-            "--force-with-lease",
-        ]);
-        match cli.command {
-            Command::Pr {
-                command:
-                    PrCommand::Push(PrPushArgs {
-                        pr,
-                        branch,
-                        force_with_lease,
-                    }),
-            } => {
-                assert_eq!(pr, Some(42));
-                assert_eq!(branch.as_deref(), Some("boss/exec_abc"));
-                assert!(force_with_lease);
-            }
-            _ => panic!("expected pr push command"),
-        }
-    }
-
-    #[test]
-    fn pr_push_all_args_optional() {
-        let cli = Cli::parse_from(["cube", "pr", "push"]);
-        match cli.command {
-            Command::Pr {
-                command:
-                    PrCommand::Push(PrPushArgs {
-                        pr,
-                        branch,
-                        force_with_lease,
-                    }),
-            } => {
-                assert!(pr.is_none());
-                assert!(branch.is_none());
-                assert!(!force_with_lease);
-            }
-            _ => panic!("expected pr push command"),
         }
     }
 }

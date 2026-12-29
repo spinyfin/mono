@@ -1325,7 +1325,7 @@ pub(super) fn workspace_push_at(
         ),
     )?;
 
-    // Same push gate `cube pr push` runs before landing an agent/engine-
+    // Same push gate `cube pr update` runs before landing an agent/engine-
     // authored diff on a PR branch. No PR body to pass: the PR for
     // `boss_branch` already exists at this point, so checkleft resolves the
     // real description itself via its branch/PR-number lookup — see

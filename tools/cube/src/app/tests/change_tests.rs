@@ -85,205 +85,24 @@ fn change_create_records_named_workspace_head() {
         result.payload["change"]["workspace_path"],
         workspace_path.display().to_string()
     );
+    assert!(result.payload["change"]["parent_change_id"].is_null());
     assert_eq!(result.payload["change"]["title"], "Implement parser");
     assert_eq!(result.payload["change"]["jj_change_id"], "zxy123");
     assert_eq!(result.payload["change"]["head_commit"], "abc1234");
     change_runner.assert_exhausted();
-}
 
-#[test]
-fn change_create_from_parent_uses_parent_jj_change_id() {
-    let (tempdir, database_path) = with_database_path();
-    let workspace_root = tempdir.path().join("workspaces");
-    std::fs::create_dir_all(workspace_root.join("mono-agent-004").join(".jj")).expect("workspace dir");
-
-    seed_mono_repo(&workspace_root, &database_path);
-
-    let workspace_path = workspace_root.join("mono-agent-004");
-    let lease_runner = FakeRunner::new(vec![
-        ExpectedCommand::ok(
-            workspace_path.clone(),
-            "jj",
-            &["status", "--no-pager"],
-            "The working copy is clean",
-        ),
-        ExpectedCommand::ok(workspace_path.clone(), "jj", &["git", "fetch"], ""),
-        ExpectedCommand::ok(
-            workspace_path.clone(),
-            "jj",
-            &["git", "remote", "list"],
-            "origin\tgit@github.com:spinyfin/mono.git\n",
-        ),
-        ExpectedCommand::ok(
-            workspace_path.clone(),
-            "jj",
-            &["bookmark", "set", "main", "-r", "main@origin", "--allow-backwards"],
-            "",
-        ),
-        ExpectedCommand::ok(workspace_path.clone(), "jj", &["new", "main@origin"], ""),
-        ExpectedCommand::ok(
-            workspace_path.clone(),
-            "jj",
-            &["log", "--no-graph", "-r", "@", "-T", "commit_id.short()"],
-            "abc1234",
-        ),
-    ]);
-    let lease = Cli::parse_from(["cube", "workspace", "lease", "mono", "--task", "implement cube"]);
-    run_with_dependencies(lease, Some(&database_path), &lease_runner).expect("lease");
-    lease_runner.assert_exhausted();
-
-    let root_runner = FakeRunner::new(vec![
-        ExpectedCommand::ok(
-            workspace_path.clone(),
-            "jj",
-            &["describe", "-m", "Implement parser"],
-            "",
-        ),
-        ExpectedCommand::ok(
-            workspace_path.clone(),
-            "jj",
-            &[
-                "log",
-                "--no-graph",
-                "-r",
-                "@",
-                "-T",
-                "change_id ++ \"\\n\" ++ commit_id.short()",
-            ],
-            "root123\nabc1234",
-        ),
-    ]);
-    let root = Cli::parse_from([
-        "cube",
-        "change",
-        "create",
-        "--workspace",
-        &workspace_path.display().to_string(),
-        "--title",
-        "Implement parser",
-    ]);
-    let root_result = run_with_dependencies(root, Some(&database_path), &root_runner).expect("root change");
-    root_runner.assert_exhausted();
-    let parent_change_id = root_result.payload["change"]["change_id"]
-        .as_str()
-        .expect("parent change id")
-        .to_string();
-
-    let child_runner = FakeRunner::new(vec![
-        ExpectedCommand::ok(workspace_path.clone(), "jj", &["new", "root123", "-m", "Add tests"], ""),
-        ExpectedCommand::ok(
-            workspace_path.clone(),
-            "jj",
-            &[
-                "log",
-                "--no-graph",
-                "-r",
-                "@",
-                "-T",
-                "change_id ++ \"\\n\" ++ commit_id.short()",
-            ],
-            "child456\nbcd2345",
-        ),
-    ]);
-    let child = Cli::parse_from([
-        "cube",
-        "change",
-        "create",
-        "--parent",
-        &parent_change_id,
-        "--title",
-        "Add tests",
-    ]);
-    let child_result = run_with_dependencies(child, Some(&database_path), &child_runner).expect("child");
-
-    assert_eq!(child_result.payload["change"]["parent_change_id"], parent_change_id);
-    assert_eq!(child_result.payload["change"]["jj_change_id"], "child456");
-    child_runner.assert_exhausted();
-}
-
-#[test]
-fn change_info_round_trips_record() {
-    let (tempdir, database_path) = with_database_path();
-    let workspace_root = tempdir.path().join("workspaces");
-    std::fs::create_dir_all(workspace_root.join("mono-agent-004").join(".jj")).expect("workspace dir");
-
-    seed_mono_repo(&workspace_root, &database_path);
-
-    let workspace_path = workspace_root.join("mono-agent-004");
-    let lease_runner = FakeRunner::new(vec![
-        ExpectedCommand::ok(
-            workspace_path.clone(),
-            "jj",
-            &["status", "--no-pager"],
-            "The working copy is clean",
-        ),
-        ExpectedCommand::ok(workspace_path.clone(), "jj", &["git", "fetch"], ""),
-        ExpectedCommand::ok(
-            workspace_path.clone(),
-            "jj",
-            &["git", "remote", "list"],
-            "origin\tgit@github.com:spinyfin/mono.git\n",
-        ),
-        ExpectedCommand::ok(
-            workspace_path.clone(),
-            "jj",
-            &["bookmark", "set", "main", "-r", "main@origin", "--allow-backwards"],
-            "",
-        ),
-        ExpectedCommand::ok(workspace_path.clone(), "jj", &["new", "main@origin"], ""),
-        ExpectedCommand::ok(
-            workspace_path.clone(),
-            "jj",
-            &["log", "--no-graph", "-r", "@", "-T", "commit_id.short()"],
-            "abc1234",
-        ),
-    ]);
-    let lease = Cli::parse_from(["cube", "workspace", "lease", "mono", "--task", "implement cube"]);
-    run_with_dependencies(lease, Some(&database_path), &lease_runner).expect("lease");
-    lease_runner.assert_exhausted();
-
-    let change_runner = FakeRunner::new(vec![
-        ExpectedCommand::ok(
-            workspace_path.clone(),
-            "jj",
-            &["describe", "-m", "Implement parser"],
-            "",
-        ),
-        ExpectedCommand::ok(
-            workspace_path.clone(),
-            "jj",
-            &[
-                "log",
-                "--no-graph",
-                "-r",
-                "@",
-                "-T",
-                "change_id ++ \"\\n\" ++ commit_id.short()",
-            ],
-            "zxy123\nabc1234",
-        ),
-    ]);
-    let create = Cli::parse_from([
-        "cube",
-        "change",
-        "create",
-        "--workspace",
-        &workspace_path.display().to_string(),
-        "--title",
-        "Implement parser",
-    ]);
-    let create_result = run_with_dependencies(create, Some(&database_path), &change_runner).expect("change");
-    change_runner.assert_exhausted();
-
-    let change_id = create_result.payload["change"]["change_id"]
-        .as_str()
-        .expect("change id")
-        .to_string();
-    let info = Cli::parse_from(["cube", "change", "info", "--change", &change_id]);
-    let info_result = run_with_dependencies(info, Some(&database_path), &FakeRunner::default()).expect("info");
-
-    assert_eq!(info_result.payload["change"]["change_id"], change_id);
-    assert_eq!(info_result.payload["change"]["title"], "Implement parser");
+    let conn = rusqlite::Connection::open(&database_path).expect("open db");
+    let has_changes_table: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'changes'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("query sqlite_master");
+    assert_eq!(
+        has_changes_table, 0,
+        "cube change create must not create or write to changes table"
+    );
 }
 
 #[test]

@@ -9,10 +9,9 @@ use crate::app::dispatch::run_with_dependencies;
 use crate::app::errors::{CubeError, Result};
 use crate::app::git_transport_lock::{acquire_for_cwd, acquire_if_needed_with, run_locked};
 use crate::app::jj::run_jj_within;
-use crate::app::pr::pr_push_at;
 use crate::app::reset::reset_workspace_guarded;
 use crate::app::workspace_ops::{RebaseOpts, rebase_workspace_branch, workspace_push_at};
-use crate::cli::{Cli, PrPushArgs};
+use crate::cli::Cli;
 use crate::command_runner::{CommandInvocation, CommandRunner, RealCommandRunner};
 use crate::config::ScopedTestConfigEnv;
 use crate::lock::RepoLock;
@@ -118,7 +117,7 @@ fn actual_push_handlers_wait_for_transport_lock() {
     let _env_lock = ENV_MUTEX.lock().unwrap();
     let _gate = CheckleftEnvGuard::with_gate_disabled();
     let _wait = ScopedTestConfigEnv::set("CUBE_GIT_TRANSPORT_LOCK_WAIT_SECS", "1");
-    for path in ["force", "pr", "rebase", "workspace"] {
+    for path in ["rebase", "workspace"] {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join(".jj/repo")).unwrap();
         let runner = FixtureRunner {
@@ -126,15 +125,6 @@ fn actual_push_handlers_wait_for_transport_lock() {
             ..Default::default()
         };
         let result = match path {
-            "force" | "pr" => pr_push_at(
-                PrPushArgs {
-                    pr: Some(42),
-                    branch: Some("boss/exec_test".into()),
-                    force_with_lease: path == "force",
-                },
-                &runner,
-                dir.path().to_path_buf(),
-            ),
             "rebase" => rebase_workspace_branch(
                 &runner,
                 None,

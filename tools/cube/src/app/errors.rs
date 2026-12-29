@@ -49,8 +49,6 @@ pub enum CubeError {
     WorkspaceNotFound(String),
     #[error("lease `{0}` is not tracked")]
     LeaseNotFound(String),
-    #[error("change `{0}` is not tracked")]
-    ChangeNotFound(String),
     #[error("setup step `{step}` failed: {error}")]
     SetupStepFailed { step: String, error: String },
     #[error("failed to access Cube metadata: {0}")]
@@ -267,7 +265,7 @@ impl CubeError {
             Self::RepoNotFound(_) => ExitCode::from(3),
             Self::NoAvailableWorkspace(_) => ExitCode::from(4),
             Self::MaintenanceBusy | Self::MaintenanceQuarantined(_) => ExitCode::from(75),
-            Self::WorkspaceNotFound(_) | Self::LeaseNotFound(_) | Self::ChangeNotFound(_) => ExitCode::from(5),
+            Self::WorkspaceNotFound(_) | Self::LeaseNotFound(_) => ExitCode::from(5),
             Self::SetupStepFailed { .. } => ExitCode::from(6),
             Self::Storage(_)
             | Self::Io(_)

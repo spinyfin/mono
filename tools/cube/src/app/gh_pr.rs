@@ -3,7 +3,7 @@
 //! `gh pr view` and `gh pr list` are implemented over GitHub's GraphQL API,
 //! which draws from a quota entirely separate from REST. Every lookup in
 //! `cube` that resolves a PR's head branch or lifecycle state (`workspace
-//! goto`, `workspace rebase`, `pr push`) does so through `gh api` against the
+//! goto`, `workspace rebase`) does so through `gh api` against the
 //! REST `pulls` endpoints instead, so a fleet of workers exhausting the
 //! GraphQL budget never blocks these lookups — the separate, far-less-
 //! contended REST (`core`) quota serves them.
@@ -113,18 +113,6 @@ fn list_prs_for_branch(
     }
     .map_err(|e| enrich_rate_limit_error(runner, cwd, e, RATE_LIMIT_HINT_TIMEOUT))?;
     Ok(serde_json::from_str(&json)?)
-}
-
-/// Find the number of the (single) open PR whose head is `branch`. `Ok(None)`
-/// means the lookup succeeded but no open PR has that head.
-pub(super) fn find_open_pr_for_branch(
-    runner: &dyn CommandRunner,
-    cwd: &Path,
-    owner_repo: &str,
-    branch: &str,
-) -> Result<Option<u64>> {
-    let prs = list_open_prs_for_branch(runner, cwd, owner_repo, branch)?;
-    Ok(prs.first().and_then(|pr| pr["number"].as_u64()))
 }
 
 /// GitHub's REST (`core`) quota — the only one anything in this module draws
