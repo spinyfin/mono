@@ -902,6 +902,36 @@ macos_unit_test(
     deps = [":pr_diff_reopen_tests_lib"],
 )
 
+# The repeated six-window warm-up exercise needs its own action: the catch-all
+# shard can spend most of its 60 seconds before reaching this suite.
+_PR_DIFF_NATIVE_TEST_SRCS = ["Tests/BossTests/PRDiffNativeViewTests.swift"]
+
+swift_library(
+    name = "pr_diff_native_tests_lib",
+    testonly = True,
+    srcs = _PR_DIFF_NATIVE_TEST_SRCS + _BOSS_TESTS_PRINCIPAL_SRCS,
+    copts = ["-DTEXTUAL_ENABLE_TEXT_SELECTION"],
+    linkopts = _COVERAGE_LINKOPTS,
+    module_name = "PRDiffNativeViewTests",
+    visibility = ["//visibility:private"],
+    deps = [
+        ":boss_mac_app_lib",
+        "//lib/swift/diff-viewer/Sources/DiffModel",
+        "//lib/swift/diff-viewer/Sources/DiffViewer",
+    ],
+)
+
+macos_unit_test(
+    name = "PRDiffNativeViewTests",
+    size = "small",
+    env = XCODE_TEST_ENV,
+    infoplists = _BOSS_TESTS_INFOPLISTS,
+    minimum_os_version = "15.0",
+    runner = "//tools/test-sandbox:macos_direct_test_runner",
+    visibility = ["//visibility:private"],
+    deps = [":pr_diff_native_tests_lib"],
+)
+
 app_test_shards(
     srcs = glob(
         ["Tests/BossTests/**/*.swift"],
@@ -909,6 +939,7 @@ app_test_shards(
     ),
     linkopts = _COVERAGE_LINKOPTS,
     principal_srcs = _BOSS_TESTS_PRINCIPAL_SRCS,
+    standalone_srcs = _PR_DIFF_NATIVE_TEST_SRCS,
 )
 
 # Version keys for Info.plist. Unstamped (mac-app-build, developer builds)
