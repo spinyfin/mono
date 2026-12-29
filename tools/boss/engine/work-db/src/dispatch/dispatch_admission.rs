@@ -714,7 +714,7 @@ pub(crate) fn primary_pr_awaits_review(conn: &Connection, work_item_id: &str) ->
 }
 
 /// The row-level rule behind [`primary_pr_awaits_review`].
-fn owns_delivered_pr(kind: &TaskKind, pr_url: Option<&str>) -> bool {
+pub(crate) fn owns_delivered_pr(kind: &TaskKind, pr_url: Option<&str>) -> bool {
     *kind != TaskKind::Revision && pr_url.is_some_and(|url| !url.trim().is_empty())
 }
 

@@ -28,7 +28,7 @@ extension WorkCardLiveStatus {
         let marker = "Worker could not finish:\n"
         let summary: String?
         if let question = task.operatorQuestion, question.isDeclaredIncomplete {
-            summary = question.runSummary
+            summary = question.recordedRunSummary
         } else if ["awaiting_gatekeeper", "awaiting_operator_answer", "awaiting_brief_edit"].contains(task.blockedReason ?? ""),
                   let detail = task.blockedDetail, detail.hasPrefix(marker) {
             summary = String(detail.dropFirst(marker.count))
@@ -36,7 +36,7 @@ extension WorkCardLiveStatus {
             return nil
         }
         let reason = summary?.split(whereSeparator: \.isNewline).first.map(String.init)
-        let lead = task.blockedReason == "awaiting_brief_edit" ? "Edit brief to re-run" : "Worker could not finish"
+        let lead = task.blockedReason == "awaiting_brief_edit" ? "Add instructions to continue" : "Worker could not finish"
         return reason.map { "\(lead) — \($0)" } ?? lead
     }
 

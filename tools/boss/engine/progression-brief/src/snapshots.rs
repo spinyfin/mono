@@ -1497,3 +1497,39 @@ fn an_answered_question_is_rendered_with_its_answer_and_a_directive_to_act_on_it
     assert!(text.contains("answer: Keep trying"), "{text}");
     assert!(!text.contains("This run exists to act on that answer"), "{text}");
 }
+
+#[test]
+fn stranded_stop_packet_keeps_the_recorded_explanation_after_the_hold_is_cleared() {
+    let f = fixture();
+    let id = start_then_fail(
+        &f,
+        "Stranded stop",
+        WorkerFailureBasis::DeclaredBlocked,
+        "Use the service fixture before retrying",
+    );
+    let execution = first_execution(&f, &id);
+    f.db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET run_done_outcome = 'blocked' WHERE id = ?1",
+            [&execution],
+        )
+        .unwrap();
+    f.db.connect().unwrap().execute(
+        "INSERT INTO worker_proposals (id, execution_id, work_item_id, kind, payload_json, idempotency_key, state, created_at)
+         VALUES ('stop-evidence', ?1, ?2, 'run_done', ?3, 'stop-evidence', 'applied', '100')",
+        [&execution, &id, r#"{"outcome":"blocked","summary":"Use the service fixture before retrying"}"#]).unwrap();
+    f.sql(&format!(
+        "UPDATE operator_questions SET status = 'withdrawn' WHERE work_item_id = '{id}'"
+    ));
+    f.stick(
+        &id,
+        "status = 'todo', blocked_reason = NULL, blocked_detail = NULL, autostart = 1",
+    );
+    let packet = gather_progression_brief(&f.db, &id).unwrap();
+    assert_eq!(packet.stuck_kind, "S24_missing_continuation");
+    assert_eq!(
+        packet.declared_blocker.unwrap().verbatim,
+        "Use the service fixture before retrying"
+    );
+}

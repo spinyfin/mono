@@ -499,20 +499,28 @@ pub(super) fn classification(conn: &Connection, task: &Task, wait: Option<&str>)
         };
         return Ok(format!("{kind}:{reason}"));
     }
+    let missing: bool = conn.query_row(
+        &format!(
+            "SELECT {} FROM tasks t WHERE t.id = ?1",
+            crate::stopped_work_continuation::missing_continuation_sql("t")
+        ),
+        [&task.id],
+        |row| row.get(0),
+    )?;
     // A queued execution means a start was already requested, so the item is
     // waiting on dispatch even when autostart is off.
-    if let Some(wait) = wait {
-        let kind = if matches!(
-            wait,
+    if let Some(wait) = wait.filter(|wait| {
+        matches!(
+            *wait,
             DISPATCH_WAIT_REASON_DISPATCH_PAUSED
                 | DISPATCH_WAIT_REASON_AUTOMATION_PAUSED
                 | DISPATCH_WAIT_REASON_FOCUS_MODE
-        ) {
-            "S23_global_hold"
-        } else {
-            "S20_dispatch_wait"
-        };
-        return Ok(format!("{kind}:{wait}"));
+        )
+    }) {
+        return Ok(format!("S23_global_hold:{wait}"));
+    }
+    if !missing && let Some(wait) = wait {
+        return Ok(format!("S20_dispatch_wait:{wait}"));
     }
     if task.deferred || (task.status == TaskStatus::Todo && !task.autostart) {
         return Ok("S21_manual_start".into());
@@ -537,6 +545,9 @@ pub(super) fn classification(conn: &Connection, task: &Task, wait: Option<&str>)
         )
     }) {
         return Ok("S14_worker_recovery".into());
+    }
+    if missing {
+        return Ok("S24_missing_continuation".into());
     }
     if task.status == TaskStatus::InReview {
         if task.pr_mergeable_state.as_deref() == Some("conflicting")

@@ -1530,6 +1530,35 @@ fn no_changes_needed_is_refused_for_a_declared_blocker_item() {
 }
 
 #[test]
+fn no_changes_needed_after_an_unaddressed_blocked_stop_is_refused_only_with_continuation_on() {
+    let fx = fx();
+    let item = fx.chore("Worker stopped blocked");
+    let stopped = fx
+        .db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&item)
+                .kind(ExecutionKind::TaskImplementation)
+                .status(ExecutionStatus::Failed)
+                .build(),
+        )
+        .unwrap();
+    fx.sql(&format!(
+        "UPDATE work_executions SET run_done_outcome = 'blocked' WHERE id = '{}'",
+        stopped.id
+    ));
+    let run = fx.run(&item, FINGERPRINT, STUCK);
+    let claim = json!({"outcome": "no_changes_needed", "summary": "Fine as is"});
+
+    let refused = done(&fx, &run, claim.clone(), "on");
+    assert_eq!(refused.proposal.state, ProposalState::Rejected);
+    assert!(refused.proposal.decision_reason.unwrap().contains("declared a blocker"));
+
+    fx.db.set_metadata("stopped_work_continuation", "false").unwrap();
+    assert_eq!(done(&fx, &run, claim, "off").proposal.state, ProposalState::Applied);
+}
+
+#[test]
 fn asking_parks_the_item_on_the_question_and_completes_the_run_as_asked() {
     let fx = fx();
     let item = fx.pr_item("Needs a merge", "success");
