@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use boss_client_grpc::{LocalOperationAdmission, Status};
 use boss_client_operator::OperatorRuntime;
-use boss_protocol::{CoordinatorAccess, FrontendRequest, WorkerTierDenial, WorkerTierDenialReason};
+use boss_protocol::{CoordinatorAccess, WorkerTierDenial, WorkerTierDenialReason};
 use boss_work_db::WorkDb;
 
 use super::ServerState;
@@ -27,8 +27,8 @@ impl LocalOperationAdmission for AppOperatorRuntime {
 }
 
 /// Admission check for local callers on operator gRPC operations that do not
-/// carry a [`FrontendRequest`]. Agents are refused outright; the coordinator
-/// decision is the one the frontend socket uses.
+/// carry a [`boss_protocol::FrontendRequest`]. Agents are refused outright; the
+/// coordinator decision is the one the frontend socket uses.
 fn admit_local_operation(
     state: &ServerState,
     peer_pid: Option<libc::pid_t>,
@@ -59,13 +59,5 @@ impl OperatorRuntime for AppOperatorRuntime {
             tracing::error!(%error, "failed to open read connection for operator gRPC");
             Box::new(Status::internal("work database is unavailable"))
         })
-    }
-
-    fn admit_local_request(&self, peer_pid: Option<i32>, request: &FrontendRequest) -> Result<(), Box<Status>> {
-        let peer_class = self.state.classify_peer(peer_pid);
-        match self.state.admit_local_request(&peer_class, peer_pid, request) {
-            None => Ok(()),
-            Some(denial) => Err(Box::new(Status::permission_denied(denial.message))),
-        }
     }
 }

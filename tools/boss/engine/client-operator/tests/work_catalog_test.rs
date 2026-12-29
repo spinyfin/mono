@@ -14,7 +14,7 @@ use boss_client_grpc::{
 use boss_client_operator::{OperatorRuntime, OperatorServices};
 use boss_feature_flags::{CLIENT_OPERATOR_API_FLAG, FeatureFlagsStore};
 use boss_protocol::{
-    Confidence, CoordinatorAccess, CreateProjectInput, EffortLevel, FrontendRequest, ProjectPlan, ProjectPlanEntry,
+    Confidence, CoordinatorAccess, CreateProjectInput, EffortLevel, ProjectPlan, ProjectPlanEntry,
     ProjectPlanProposalPayload, ProposalKind, ProposalState, TaskKind,
 };
 use boss_protocol_client::negotiate::{WIRE_EPOCH, WIRE_EPOCH_METADATA};
@@ -41,10 +41,6 @@ impl OperatorRuntime for TestRuntime {
         self.db
             .query_connection()
             .map_err(|error| Box::new(Status::internal(error.to_string())))
-    }
-
-    fn admit_local_request(&self, _peer_pid: Option<i32>, _request: &FrontendRequest) -> Result<(), Box<Status>> {
-        Ok(())
     }
 }
 

@@ -7,7 +7,6 @@ pub mod work_catalog_service;
 use std::sync::Arc;
 
 use boss_client_grpc::{ExtraServices, MethodPolicy};
-use boss_protocol::FrontendRequest;
 use boss_protocol_client_operator::v1::work_catalog_service_server::WorkCatalogServiceServer;
 use boss_work_db::WorkDb;
 use tonic::Status;
@@ -22,10 +21,6 @@ pub trait OperatorRuntime: Send + Sync {
     /// Open a read connection for database-backed queries that do not queue
     /// behind the ordered request lane.
     fn read_db(&self) -> Result<WorkDb, Box<Status>>;
-
-    /// Apply the legacy frontend socket's admission decision for an operator
-    /// RPC carrying an internal [`FrontendRequest`].
-    fn admit_local_request(&self, peer_pid: Option<i32>, request: &FrontendRequest) -> Result<(), Box<Status>>;
 }
 
 /// Operator services and their composed caller policies.

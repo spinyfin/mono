@@ -17,7 +17,7 @@ use boss_engine::work::{
 };
 use boss_feature_flags::{CLIENT_OPERATOR_API_FLAG, FeatureFlagsStore};
 use boss_protocol::{
-    Confidence, CoordinatorAccess, CreateProjectInput, EffortLevel, FrontendRequest, ProjectPlan, ProjectPlanEntry,
+    Confidence, CoordinatorAccess, CreateProjectInput, EffortLevel, ProjectPlan, ProjectPlanEntry,
     ProjectPlanProposalPayload, ProposalKind, ProposalState, TaskKind,
 };
 use boss_work_db_fixtures::WorkDbFixtures;
@@ -36,10 +36,6 @@ impl OperatorRuntime for TestRuntime {
         self.db
             .query_connection()
             .map_err(|error| Box::new(Status::internal(error.to_string())))
-    }
-
-    fn admit_local_request(&self, _peer_pid: Option<i32>, _request: &FrontendRequest) -> Result<(), Box<Status>> {
-        Ok(())
     }
 }
 
@@ -316,6 +312,48 @@ async fn project_plan_output_matches_with_switch_on_and_off() {
 }
 
 #[tokio::test]
+async fn project_plan_unresolvable_id_matches_with_switch_on_and_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _with_plan, _without_plan) = seed_fixture(dir.path());
+    let engine = Engine::start(dir.path(), db).await;
+
+    for (id, expected) in [
+        ("T-999999", "could not resolve id T-999999"),
+        ("", "invalid design_task_id"),
+    ] {
+        for json in [false, true] {
+            engine.set_switch(true);
+            let on = run_bossctl(&engine.frontend, dir.path(), id, json).await;
+            assert!(
+                !on.status.success(),
+                "on stderr: {}",
+                String::from_utf8_lossy(&on.stderr)
+            );
+            assert!(on.stdout.is_empty());
+            assert!(
+                String::from_utf8_lossy(&on.stderr).contains(expected),
+                "on stderr: {}",
+                String::from_utf8_lossy(&on.stderr)
+            );
+
+            engine.set_switch(false);
+            let off = run_bossctl(&engine.frontend, dir.path(), id, json).await;
+            assert!(
+                !off.status.success(),
+                "off stderr: {}",
+                String::from_utf8_lossy(&off.stderr)
+            );
+            assert!(off.stdout.is_empty());
+
+            assert_eq!(on.status.code(), off.status.code());
+            assert_eq!(on.stderr, off.stderr, "stderr mismatch for id={id:?} json={json}");
+        }
+    }
+
+    engine.stop().await;
+}
+
+#[tokio::test]
 async fn socket_and_state_overrides_select_one_engine_or_are_refused() {
     let engine_dir = tempfile::tempdir().unwrap();
     let (db, with_plan, _without_plan) = seed_fixture(engine_dir.path());
@@ -342,6 +380,19 @@ async fn socket_and_state_overrides_select_one_engine_or_are_refused() {
     assert!(root_only.status.success(), "{}", stderr(&root_only));
     assert_eq!(engine.reads(), 2);
     assert_eq!(root_only.stdout, socket_only.stdout);
+
+    // BOSS_DB_PATH must not silently answer from the live state.db when it
+    // names a different file beside the engine's socket.
+    let backup_db = engine_dir.path().join("backup.db");
+    drop(WorkDb::open(backup_db.clone()).unwrap());
+    let backup_only = bossctl(&command, &[("BOSS_DB_PATH", backup_db.as_path())]).await;
+    assert!(!backup_only.status.success() && backup_only.stdout.is_empty());
+    assert!(
+        stderr(&backup_only).contains("--socket-path"),
+        "{}",
+        stderr(&backup_only)
+    );
+    assert_eq!(engine.reads(), 2, "a refused command must not reach the engine");
 
     let no_engine = bossctl(&[command.as_slice(), &["--state-root", other_root]].concat(), &[]).await;
     assert!(!no_engine.status.success() && no_engine.stdout.is_empty());
