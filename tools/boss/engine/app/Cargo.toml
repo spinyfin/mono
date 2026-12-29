@@ -109,6 +109,7 @@ test-support = [
 ]
 
 [dev-dependencies]
+boss-engine-app-test-fakes = { path = "../app-test-fakes" }
 boss-engine-app-test-support = { path = "../app-test-support" }
 boss-engine-test-support = { path = "../engine-test-support" }
 boss-engine-capture = { path = "../capture", features = ["test-support"] }

@@ -15,12 +15,7 @@ use std::sync::Arc;
 /// Register `run_id` → `slot_id` and seed live state at
 /// [`boss_protocol::WorkerActivity::Idle`] so typed-input helpers accept text.
 pub(in crate::app) fn register_idle_worker_state(server_state: &ServerState, run_id: &str, slot_id: u8) {
-    super::register_idle_worker_handles(
-        &server_state.worker_registry,
-        &server_state.live_worker_states,
-        run_id,
-        slot_id,
-    );
+    worker_helpers::register_idle_worker(server_state, run_id, slot_id);
 }
 
 /// Register `run_id` → `slot_id` and seed live state at Idle.

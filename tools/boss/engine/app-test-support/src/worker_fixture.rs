@@ -18,7 +18,6 @@ pub trait WorkerFixture: Send + Sync {
     fn apply_worker_event(&self, slot: u8, event: &boss_protocol::WorkerEvent);
     fn worker_event_sender(&self) -> WorkerEventSender;
     fn preserve_workspace(&self, execution: &str);
-    fn escalation_attention_kind(&self) -> &'static str;
     fn set_tmux_override_for_test(&self, tmux: boss_tmux::Tmux);
     fn set_delivery_tmux(&self, tmux: boss_tmux::Tmux);
     async fn deliver_app_response(&self, session: &str, request: &str, response: EngineToAppResponse);
@@ -52,9 +51,6 @@ impl<T: WorkerFixture + ?Sized> WorkerFixture for Arc<T> {
     }
     fn worker_event_sender(&self) -> WorkerEventSender {
         self.as_ref().worker_event_sender()
-    }
-    fn escalation_attention_kind(&self) -> &'static str {
-        self.as_ref().escalation_attention_kind()
     }
     fn preserve_workspace(&self, execution: &str) {
         self.as_ref().preserve_workspace(execution)

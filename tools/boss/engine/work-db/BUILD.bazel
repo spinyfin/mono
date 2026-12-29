@@ -104,6 +104,7 @@ alias(
     visibility = [
         "//tools/boss/engine/app:__pkg__",
         "//tools/boss/engine/app-fixtures:__pkg__",
+        "//tools/boss/engine/app-test-fakes:__pkg__",
         "//tools/boss/engine/app-test-support:__pkg__",
         "//tools/boss/engine/completion:__pkg__",
         "//tools/boss/engine/coordinator-fixtures:__pkg__",

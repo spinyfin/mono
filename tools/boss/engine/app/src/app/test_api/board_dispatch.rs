@@ -63,20 +63,3 @@ pub fn test_server_state_with_pr_state_checker(
 pub fn restore_persisted_dispatch_pause(db: &WorkDb, coordinator: &ExecutionCoordinator) -> bool {
     super::super::handler_helpers::restore_persisted_dispatch_pause(db, coordinator)
 }
-
-#[cfg(test)]
-pub fn register_idle_worker_handles(
-    registry: &boss_engine_runtime::worker_registry::WorkerRegistry,
-    states: &boss_engine_live_worker_state::LiveWorkerStateRegistry,
-    run: &str,
-    slot: u8,
-) {
-    registry.register_run_slot(run, slot);
-    states.register_spawn(slot, run.to_owned(), "claude-opus-4-7", 0, None);
-    states.set_activity_for_test(slot, boss_protocol::WorkerActivity::Idle);
-    assert_eq!(
-        states.get(slot).unwrap().activity,
-        boss_protocol::WorkerActivity::Idle,
-        "register_idle_worker precondition: slot must be Idle"
-    );
-}
