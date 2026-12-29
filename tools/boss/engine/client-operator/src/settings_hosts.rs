@@ -94,19 +94,23 @@ impl SettingsServiceImpl {
         Self { runtime }
     }
 
-    fn admit<T>(&self, request: &Request<T>, legacy: FrontendRequest) -> Result<(), Status> {
+    fn admit<T>(&self, request: &Request<T>, legacy: FrontendRequest) -> Result<(), Box<Status>> {
         let pid = match request.extensions().get::<CallerIdentity>() {
             Some(CallerIdentity::LocalUnix { credentials, .. }) => credentials.pid,
-            _ => return Err(Status::permission_denied("local operator connection required")),
+            _ => {
+                return Err(Box::new(Status::permission_denied(
+                    "local operator connection required",
+                )));
+            }
         };
-        self.runtime.admit_local_request(pid, &legacy).map_err(|error| *error)
+        self.runtime.admit_local_request(pid, &legacy)
     }
 
-    fn require_provisioning(&self) -> Result<(), Status> {
+    fn require_provisioning(&self) -> Result<(), Box<Status>> {
         if self.runtime.host_provisioning_enabled() {
             Ok(())
         } else {
-            Err(disabled_by_flag_status(OPERATOR_HOST_PROVISIONING_FLAG))
+            Err(Box::new(disabled_by_flag_status(OPERATOR_HOST_PROVISIONING_FLAG)))
         }
     }
 }
@@ -117,7 +121,8 @@ impl SettingsService for SettingsServiceImpl {
         &self,
         request: Request<proto::ListHostsRequest>,
     ) -> Result<Response<proto::ListHostsResponse>, Status> {
-        self.admit(&request, FrontendRequest::ListHosts)?;
+        self.admit(&request, FrontendRequest::ListHosts)
+            .map_err(|error| *error)?;
         let db = self.runtime.read_db().map_err(|e| *e)?;
         let hosts = crate::host_lifecycle::list_hosts(&db, request.get_ref().only_enabled)
             .map_err(|e| *e)?
@@ -136,7 +141,8 @@ impl SettingsService for SettingsServiceImpl {
             FrontendRequest::GetHost {
                 id: request.get_ref().id.clone(),
             },
-        )?;
+        )
+        .map_err(|error| *error)?;
         let db = self.runtime.read_db().map_err(|e| *e)?;
         let host = get_host(&db, &request.get_ref().id).map_err(|e| *e)?;
         Ok(Response::new(proto::GetHostResponse {
@@ -157,8 +163,9 @@ impl SettingsService for SettingsServiceImpl {
                 pool_size: body.pool_size,
                 tags: body.tags.clone(),
             },
-        )?;
-        self.require_provisioning()?;
+        )
+        .map_err(|error| *error)?;
+        self.require_provisioning().map_err(|error| *error)?;
         let body = request.into_inner();
         let runtime = self.runtime.clone();
         // Once accepted, finish recording the provisioning result even if the caller disconnects.
@@ -194,7 +201,7 @@ impl SettingsService for SettingsServiceImpl {
         &self,
         request: Request<proto::ProbeHostRequest>,
     ) -> Result<Response<proto::ProbeHostResponse>, Status> {
-        self.require_provisioning()?;
+        self.require_provisioning().map_err(|error| *error)?;
         let id = request.into_inner().id;
         let runtime = self.runtime.clone();
         let result = tokio::spawn(async move {
@@ -231,7 +238,8 @@ impl SettingsService for SettingsServiceImpl {
             FrontendRequest::RemoveHost {
                 id: request.get_ref().id.clone(),
             },
-        )?;
+        )
+        .map_err(|error| *error)?;
         let id = request.into_inner().id;
         self.runtime.host_db().remove_host(&id).map_err(|e| *host_error(e))?;
         Ok(Response::new(proto::RemoveHostResponse { id }))
@@ -248,7 +256,8 @@ impl SettingsService for SettingsServiceImpl {
                 id: body.id.clone(),
                 enabled: body.enabled,
             },
-        )?;
+        )
+        .map_err(|error| *error)?;
         let db = self.runtime.host_db();
         db.set_host_enabled(&body.id, body.enabled)
             .map_err(|e| *host_error(e))?;
@@ -271,7 +280,8 @@ impl SettingsService for SettingsServiceImpl {
                     host_id: body.id.clone(),
                     tag: tag.clone(),
                 },
-            )?;
+            )
+            .map_err(|error| *error)?;
         }
         for tag in &body.remove {
             self.admit(
@@ -280,7 +290,8 @@ impl SettingsService for SettingsServiceImpl {
                     host_id: body.id.clone(),
                     tag: tag.clone(),
                 },
-            )?;
+            )
+            .map_err(|error| *error)?;
         }
         let db = self.runtime.host_db();
         for tag in &body.add {
