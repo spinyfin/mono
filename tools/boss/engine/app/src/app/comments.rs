@@ -1639,7 +1639,6 @@ mod tests {
 
     use boss_protocol::{ANSWER_AGENT_RUN_STATUS_SUPERSEDED, COMMENT_STATUS_IN_REVISION, THREAD_ENTRY_KIND_ANSWER};
     use boss_work_db::WorkDbTestCreators;
-    pub(in crate::app) use revision_dispatch::flag_interrupted_on_startup as flag_interrupted_comment_revisions_on_startup;
 
     pub(super) fn test_server_state() -> (Arc<ServerState>, tempfile::TempDir) {
         let temp = tempfile::tempdir().unwrap();

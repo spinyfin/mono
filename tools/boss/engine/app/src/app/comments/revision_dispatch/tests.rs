@@ -164,7 +164,7 @@ async fn captured_selection_fixture_creates_persisted_exact_revision() {
     }
 
     let fixture: SelectionFixture = serde_json::from_str(include_str!(
-        "../../../../../comment_anchor/testdata/selection_revision_fixture.json"
+        "../../../../../../comment_anchor/testdata/selection_revision_fixture.json"
     ))
     .expect("parse selection fixture");
     let plain_text = "Merge ManagerKeep merge poller authoritative while dark-launching queue shadows.Gate cutover per product behind an explicit merge mechanism setting.Stage daemon topology and placement carefully:Keep spoke workers stateless across queue handoffs.Decision S2 (ship local Unix-socket daemon placement first, proven alongside remote spoke execution) so local restarts stay sub-second.";
