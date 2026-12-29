@@ -2,6 +2,7 @@
 
 load("@mono_crates_rs//boss-engine-runtime:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_library")
+load("//tools/boss/engine/service-fixture-adapters:fixture_control_consumers.bzl", "CORE_RUNTIME_VISIBILITY")
 load(":codex_cli_version.bzl", "CODEX_CLI_VERSION")
 load(":engine_binary.bzl", "ENGINE_BINARY_BAZEL_RUN_COMMAND", "ENGINE_BINARY_TARGET")
 
@@ -330,11 +331,7 @@ def runtime_libraries():
             # driver's test binaries are fetched from.
             "CODEX_CLI_VERSION": CODEX_CLI_VERSION,
         },
-        visibility = [
-            "//tools/boss/engine/app:__pkg__",
-            "//tools/boss/engine/service-fixture-adapters:__pkg__",
-            "//tools/boss/engine/spoke-adapter:__pkg__",
-        ],
+        visibility = CORE_RUNTIME_VISIBILITY,
         deps = [
             "//lib/rust/bazel_support",
             "//tools/boss/engine/execution-runner",

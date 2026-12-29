@@ -333,3 +333,35 @@ impl $contracts::ExecutionRunner for AlwaysSucceedsRunner {
 pub use successful_execution_doubles::{AlwaysSucceedsCube, AlwaysSucceedsRunner};
 };
 }
+
+/// Define `make_session_sink` and a `FixtureSession` wrapper for a
+/// `boss_rpc_session_queue` variant (production or `test_support`).
+#[macro_export]
+macro_rules! session_sink_adapter {
+    ($queue_crate:ident, $session_ty:ident, $metrics:expr) => {
+        pub fn make_session_sink() -> ::std::sync::Arc<$queue_crate::session_queue::SessionSink> {
+            let (shutdown_tx, _shutdown_rx) = ::tokio::sync::oneshot::channel::<()>();
+            ::std::sync::Arc::new($queue_crate::session_queue::SessionSink::new(
+                shutdown_tx,
+                $metrics,
+            ))
+        }
+
+        pub struct $session_ty<S = ::std::sync::Arc<$queue_crate::session_queue::SessionSink>>(pub S);
+
+        #[::async_trait::async_trait]
+        impl<S: ::std::ops::Deref<Target = $queue_crate::session_queue::SessionSink> + Send + Sync>
+            ::boss_engine_app_test_support::session_fixtures::FixtureSession for $session_ty<S>
+        {
+            async fn next(&self) -> Option<::boss_protocol::FrontendEventEnvelope> {
+                self.0.next_laned().await.map(|(_, envelope)| envelope)
+            }
+            fn close(&self) {
+                self.0.close();
+            }
+            fn complete_response_delivery(&self, request: Option<&str>, delivered: bool) {
+                self.0.complete_response_delivery(request, delivered);
+            }
+        }
+    };
+}

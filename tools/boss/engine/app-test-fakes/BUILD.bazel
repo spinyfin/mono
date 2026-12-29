@@ -7,6 +7,7 @@ exports_files(["Cargo.toml"])
 _FIXTURE_DEPS = [
     "//tools/boss/engine/app-test-support",
     "//tools/boss/engine/completion:completion_test_support",
+    "//tools/boss/engine/execution-fixture-recipes",
     "//tools/boss/engine/metrics",
     "//tools/boss/engine/rpc-session-queue:test_support",
     "//tools/boss/engine/work-db:work_db_test_support",

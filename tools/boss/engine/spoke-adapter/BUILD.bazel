@@ -3,6 +3,12 @@ load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 
 exports_files(["Cargo.toml"])
 
+filegroup(
+    name = "fixture_boundary_srcs",
+    srcs = glob(["src/**/*.rs"]),
+    visibility = ["//tools/boss/engine/service-fixture-adapters:__pkg__"],
+)
+
 # Hub-side adapter installed by the application's optional spoke listener.
 rust_library(
     name = "spoke-adapter",

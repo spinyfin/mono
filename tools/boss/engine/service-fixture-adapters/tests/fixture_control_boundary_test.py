@@ -16,14 +16,13 @@ PROVIDERS = {
     "dispatch/src/coordinator.rs": "CoordinatorFixtureControl",
     "worker-settings/src/build_info.rs": "BuildInfoFixtureControl",
 }
-PACKAGES = (
-    "app", "core", "completion", "live-status-runtime", "execution-runner",
-    "live-worker-state", "dispatch", "worker-settings",
-)
 # Preserve offsets while removing comments and literals so braces inside them
 # cannot extend an approved item's range into a following production function.
+# Match char and byte-char literals before strings so `'"'` cannot start a
+# bogus string span; the single-char/escape body leaves lifetimes alone.
 LEXEMES = re.compile(
-    r'//[^\n]*|/\*.*?\*/|r(?P<hashes>\#*)".*?"(?P=hashes)|"(?:\\.|[^"\\])*"',
+    r'//[^\n]*|/\*.*?\*/|r(?P<hashes>\#*)".*?"(?P=hashes)|'
+    r"b?'(?:\\.[^'\n]*|[^'\\\n])'|\"(?:\\.|[^\"\\])*\"",
     re.DOTALL,
 )
 ITEM = re.compile(
@@ -100,8 +99,22 @@ class BoundaryRegressionTests(unittest.TestCase):
         fn ordinary() { capture.__fixture_control(); }
         ''', 'core/src/other.rs'), [3])
 
+    def test_char_literals_do_not_hide_production_calls(self):
+        self.assertEqual(violations('''fn before() { let _ = '"'; }
+        fn ordinary() { capture.__fixture_control(); }
+        fn after() { let _ = "x"; }
+        ''', 'core/src/other.rs'), [2])
+        self.assertEqual(violations('''#[cfg(test)]
+        fn wrapper() { let _ = '{'; let _ = b'{'; }
+        fn ordinary() { capture.__fixture_control(); }
+        ''', 'core/src/other.rs'), [3])
+
 
 def main() -> int:
+    packages = sys.argv[1:]
+    if not packages:
+        print("ERROR: expected package names as arguments", file=sys.stderr)
+        return 1
     result = unittest.TextTestRunner().run(
         unittest.defaultTestLoader.loadTestsFromTestCase(BoundaryRegressionTests)
     )
@@ -111,7 +124,7 @@ def main() -> int:
     engine = root / "tools/boss/engine"
     failures = []
     scanned = 0
-    for package in PACKAGES:
+    for package in packages:
         paths = sorted((engine / package / "src").rglob("*.rs"))
         if not paths:
             print(f"ERROR: missing sources for {package}", file=sys.stderr)

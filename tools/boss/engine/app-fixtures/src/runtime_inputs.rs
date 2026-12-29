@@ -3,8 +3,6 @@
 //! Suites reach the runtime's and the live-state registry's test-only
 //! entry points through here, so only this crate names the linked variants.
 
-use boss_engine_driver::DriverRegistry;
-use boss_engine_effort::ENGINE_DEFAULT_DRIVER;
 use boss_engine_live_worker_state::LiveWorkerStateRegistry;
 pub use boss_engine_runtime::events_socket::IncomingHookEvent;
 use boss_protocol::WorkerEvent;
@@ -12,10 +10,7 @@ use boss_protocol::WorkerEvent;
 /// A hook event as the engine's default hook-callback driver resolves it,
 /// with no peer pid.
 pub fn hook_event(event: WorkerEvent, run_id: Option<String>, transcript_path: Option<String>) -> IncomingHookEvent {
-    let driver = DriverRegistry::default()
-        .require(ENGINE_DEFAULT_DRIVER)
-        .expect("engine default driver is always registered");
-    IncomingHookEvent::resolve(driver.as_ref(), event, run_id, transcript_path, None)
+    IncomingHookEvent::for_test(event, run_id, transcript_path)
 }
 
 /// Backdate (or postdate) the spawn time of the worker in `slot_id`.

@@ -9,6 +9,7 @@ anyhow = { workspace = true }
 async-trait = { workspace = true }
 boss-engine-app-test-support = { path = "../app-test-support" }
 boss-engine-completion = { path = "../completion", features = ["test-support"] }
+boss-execution-fixture-recipes = { path = "../execution-fixture-recipes" }
 boss-github = { path = "../../github" }
 boss-metrics = { path = "../metrics" }
 boss-protocol = { path = "../../protocol" }
