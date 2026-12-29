@@ -4,7 +4,8 @@ package boss.client.v1;
 import "boss/client/v1/common.proto";
 
 // Board projections for Ready and Working, plus capability-gated review-guide
-// reads and Merge When Ready requests. No screenshot blob or thread mutation RPCs.
+// reads, Merge When Ready requests, and task screenshot evidence. No thread
+// mutation RPCs.
 service BoardService {
   rpc WatchNavigator(WatchNavigatorRequest) returns (stream NavigatorFrame);
   rpc GetWorkItem(GetWorkItemRequest) returns (WorkItem);
@@ -42,6 +43,13 @@ service BoardService {
   // without creating another request. `NOT_FOUND` is only for an unknown or
   // non-task work item.
   rpc MergeWhenReady(MergeWhenReadyRequest) returns (MergeWhenReadyResponse);
+  // List screenshot evidence for a task's whole revision family. Advertised as
+  // handshake capability "work-item-screenshots/1". Metadata only; fetch the
+  // image bytes with GetWorkItemScreenshot.
+  rpc ListWorkItemScreenshots(ListWorkItemScreenshotsRequest) returns (ListWorkItemScreenshotsResponse);
+  // Stream one screenshot's bytes in 64 KiB chunks, metadata first. The
+  // screenshot must belong to the requested work item's revision family.
+  rpc GetWorkItemScreenshot(GetWorkItemScreenshotRequest) returns (stream WorkItemScreenshotChunk);
 }
 enum NavigatorSection {
   NAVIGATOR_SECTION_UNSPECIFIED = 0;
@@ -110,6 +118,9 @@ message WorkItem {
   // Present when the engine advertises "review-guide/1" and this item has a
   // guide series. Omits the markdown body; fetch that with GetReviewGuide.
   optional ReviewGuideSummary review_guide = 9;
+  // Present when the engine advertises "work-item-screenshots/1" and this
+  // item's revision family has screenshot evidence.
+  bool screenshots_available = 10;
 }
 // Stored series lifecycle. `UNSPECIFIED` is the protobuf zero value and
 // also the mapping for an unrecognised stored string. `NONE` means the
@@ -267,4 +278,46 @@ message MergeWhenReadyResponse {
   MergeRefusalReason refusal_reason = 4;
   // Plain-language explanation when `outcome` is `REFUSED` (or status detail).
   string detail = 5;
+}
+
+// Request for `BoardService.ListWorkItemScreenshots`. The id may name any
+// member of a revision family; the engine resolves the chain root.
+message ListWorkItemScreenshotsRequest {
+  string work_item_id = 1;
+}
+// One screenshot row, as listed by the engine. Never carries a filesystem
+// path or content digest: bytes are fetched by screenshot id.
+message WorkItemScreenshot {
+  string screenshot_id = 1;
+  string execution_id = 2;
+  // The task/chore that owned the run. A revision id means the image came
+  // from an earlier revision of the family.
+  string work_item_id = 3;
+  string caption = 4;
+  string media_type = 5; // "png" or "jpeg"
+  uint32 pixel_width = 6;
+  uint32 pixel_height = 7;
+  uint64 byte_len = 8;
+  string source_name = 9;
+  string created_at = 10; // Unix epoch seconds, as a decimal string.
+  // Set when retention reclaimed the bytes. The row is a tombstone.
+  optional string reclaimed_at = 11;
+  // Engine-computed R-number for revision-owned images.
+  optional uint64 revision_seq = 12;
+}
+message ListWorkItemScreenshotsResponse {
+  string root_id = 1;
+  repeated WorkItemScreenshot screenshots = 2;
+}
+message GetWorkItemScreenshotRequest {
+  string work_item_id = 1;
+  string screenshot_id = 2;
+}
+// One fragment of `GetWorkItemScreenshot`. Metadata is on the first chunk;
+// bytes are contiguous from offset zero through eof.
+message WorkItemScreenshotChunk {
+  optional WorkItemScreenshot screenshot = 1;
+  uint64 offset = 2;
+  bytes data = 3;
+  bool eof = 4;
 }

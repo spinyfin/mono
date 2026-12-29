@@ -17,6 +17,8 @@ struct SimulatorCaptureFlags: Equatable, Sendable {
     var expandedAgentSessionIDs: Set<String> = []
     var triggerMergeSubmission = false
     var initialScrollPosition: CaptureScrollPosition?
+    var presentScreenshotViewer = false
+    var scrollScreenshots = false
     var selectedTab: ShellTab = .chat
     var colorScheme: ColorScheme?
     var dynamicTypeSize: DynamicTypeSize?

@@ -15,6 +15,10 @@ struct WorkItemDetailSheet: View {
     @State private var isLoading = true
     @State private var errorMessage: String?
     @State private var hasCapability = false
+    @State private var screenshotCapability = false
+    @State private var screenshots: [WorkScreenshot]?
+    @State private var screenshotsError: String?
+    @State private var screenshotViewer: ScreenshotViewerPresentation?
     @State private var guideLoader: ReviewGuideLoader
     @State private var mergeController: MergeWhenReadyController
     @State private var secondaryGuideExpanded = false
@@ -50,6 +54,7 @@ struct WorkItemDetailSheet: View {
                     } else if leadsWithGuide {
                         compactHeaderSection
                         mergeDetailSection
+                        screenshotsSection
                         if WorkPresentation.isGuideWriting(summary) {
                             generatingSection
                         }
@@ -68,6 +73,7 @@ struct WorkItemDetailSheet: View {
                         if WorkPresentation.isGuideFailedWithoutVersion(summary) {
                             failedSection
                         }
+                        screenshotsSection
                         briefSection
                         if offersSecondaryGuide {
                             secondaryGuideSection
@@ -148,6 +154,12 @@ struct WorkItemDetailSheet: View {
         .task(id: card.rootID) {
             await load()
         }
+        .screenshotViewer(
+            item: $screenshotViewer,
+            rootID: workItem?.rootID ?? card.rootID,
+            screenshots: screenshots ?? [],
+            board: board
+        )
     }
 
     private var displayCard: Boss_Client_V1_NavigatorCard {
@@ -331,6 +343,44 @@ struct WorkItemDetailSheet: View {
         }
     }
 
+    @ViewBuilder private var screenshotsSection: some View {
+        if screenshotCapability, workItem?.screenshotsAvailable == true {
+            if let screenshots {
+                if !screenshots.isEmpty {
+                    WorkScreenshotsSection(
+                        rootID: workItem?.rootID ?? card.rootID,
+                        screenshots: screenshots,
+                        board: board
+                    ) { index in
+                        screenshotViewer = ScreenshotViewerPresentation(startIndex: index)
+                    }
+                }
+            } else if let screenshotsError {
+                Section("Screenshots") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(screenshotsError)
+                            .font(.subheadline)
+                            .foregroundStyle(.red)
+                        Button("Retry") {
+                            Task { await loadScreenshots() }
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+            } else {
+                Section("Screenshots") {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("Loading screenshots…")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 4)
+                }
+            }
+        }
+    }
+
     private var briefSection: some View {
         Section("Brief") {
             briefContent
@@ -493,6 +543,21 @@ struct WorkItemDetailSheet: View {
         }
     }
 
+    private func loadScreenshots() async {
+        screenshotsError = nil
+        do {
+            let loaded = try await board.loadWorkItemScreenshots(workItemID: card.rootID)
+            let ordered = WorkScreenshotOrdering.arrange(loaded)
+            screenshots = ordered
+            if captureFlags.presentScreenshotViewer, !ordered.isEmpty {
+                screenshotViewer = ScreenshotViewerPresentation(startIndex: 0)
+            }
+        } catch {
+            screenshots = nil
+            screenshotsError = WorkPresentation.describe(error)
+        }
+    }
+
     private func load() async {
         isLoading = true
         errorMessage = nil
@@ -503,7 +568,13 @@ struct WorkItemDetailSheet: View {
             let fetched = try await board.loadWorkItem(workItemID: card.rootID)
             workItem = fetched
             hasCapability = await board.hasReviewGuideCapability()
+            screenshotCapability = await board.hasWorkItemScreenshotsCapability()
             mergeController.applyLoaded(workItem: fetched, hasCapability: mergeCapable)
+            if fetched.screenshotsAvailable && screenshotCapability {
+                await loadScreenshots()
+            } else {
+                screenshots = []
+            }
             if WorkPresentation.guideFetchMoment(
                 section: displayCard.section,
                 hasCapability: hasCapability,

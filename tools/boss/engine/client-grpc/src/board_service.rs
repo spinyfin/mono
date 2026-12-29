@@ -2,6 +2,7 @@
 //! Navigator delta ring (`N_ring`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::Read;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -19,7 +20,7 @@ use crate::limits::ClientApiLimits;
 use crate::method_policy::MethodPolicy;
 use crate::review_guide::{chunks_from_response, refuse_unary_oversize};
 use crate::stream_gate::{RemoteStreamGate, gated_replay};
-use boss_feature_flags::{CLIENT_MERGE_WHEN_READY_FLAG, CLIENT_REVIEW_GUIDE_FLAG};
+use boss_feature_flags::{CLIENT_MERGE_WHEN_READY_FLAG, CLIENT_REVIEW_GUIDE_FLAG, CLIENT_WORK_ITEM_SCREENSHOTS_FLAG};
 use boss_protocol_client::Validate;
 
 /// Per-operation caller policies for `BoardService`.
@@ -29,7 +30,58 @@ pub(crate) const POLICIES: &[MethodPolicy] = &[
     MethodPolicy::operator_device_rpc("/boss.client.v1.BoardService/GetReviewGuide"),
     MethodPolicy::operator_device_rpc("/boss.client.v1.BoardService/GetReviewGuideStream"),
     MethodPolicy::operator_device_rpc("/boss.client.v1.BoardService/MergeWhenReady"),
+    MethodPolicy {
+        path: "/boss.client.v1.BoardService/ListWorkItemScreenshots",
+        auth_mode: crate::method_policy::AuthMode::Standard,
+        device_allowed: true,
+        local_access: crate::method_policy::LocalAccess::OperatorOnly("operator access required"),
+        kill_switch: Some(CLIENT_WORK_ITEM_SCREENSHOTS_FLAG),
+    },
+    MethodPolicy {
+        path: "/boss.client.v1.BoardService/GetWorkItemScreenshot",
+        auth_mode: crate::method_policy::AuthMode::Standard,
+        device_allowed: true,
+        local_access: crate::method_policy::LocalAccess::OperatorOnly("operator access required"),
+        kill_switch: Some(CLIENT_WORK_ITEM_SCREENSHOTS_FLAG),
+    },
 ];
+
+/// One screenshot row, projected from `work_attachments` by the engine
+/// runtime. Never carries a filesystem path or digest-based location.
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct ScreenshotMetadata {
+    pub screenshot_id: String,
+    pub execution_id: String,
+    pub work_item_id: String,
+    pub caption: String,
+    pub media_type: String,
+    pub pixel_width: u32,
+    pub pixel_height: u32,
+    pub byte_len: u64,
+    pub source_name: String,
+    pub created_at: String,
+    pub reclaimed_at: Option<String>,
+    pub revision_seq: Option<u64>,
+}
+
+/// Metadata plus a reader over the stored bytes. The reader is consumed by
+/// the gRPC handler one chunk at a time so a slow phone never pins a whole
+/// image in memory.
+pub struct ScreenshotContent {
+    pub screenshot: ScreenshotMetadata,
+    pub reader: Box<dyn Read + Send>,
+}
+
+impl std::fmt::Debug for ScreenshotContent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScreenshotContent")
+            .field("screenshot", &self.screenshot)
+            .finish_non_exhaustive()
+    }
+}
+
+const SCREENSHOT_CHUNK: usize = 64 * 1024;
 
 /// Outbound broadcast capacity for per-product board updates inside the gRPC
 /// hub: one message per applied ring revision, none of them coalesced. (The
@@ -86,6 +138,27 @@ pub trait BoardRuntime: Send + Sync {
     ) -> Result<MergeWhenReadyResponse, Box<Status>> {
         let _ = (caller, request);
         Err(Status::unimplemented("merge-when-ready/1 is not available").into())
+    }
+
+    /// List every screenshot for `work_item_id`'s revision family, newest
+    /// first, returning the family root and rows in engine order.
+    async fn list_work_item_screenshots(
+        &self,
+        work_item_id: &str,
+    ) -> Result<(String, Vec<ScreenshotMetadata>), Box<Status>> {
+        let _ = work_item_id;
+        Err(Status::unimplemented("work-item-screenshots/1 is not available").into())
+    }
+
+    /// Open one screenshot's bytes after checking it belongs to
+    /// `work_item_id`'s revision family.
+    async fn get_work_item_screenshot(
+        &self,
+        work_item_id: &str,
+        screenshot_id: &str,
+    ) -> Result<ScreenshotContent, Box<Status>> {
+        let _ = (work_item_id, screenshot_id);
+        Err(Status::unimplemented("work-item-screenshots/1 is not available").into())
     }
 
     /// Subscribe to board invalidation events emitted as products change.
@@ -718,6 +791,9 @@ impl board_service_server::BoardService for Boards {
         {
             card.merge = None;
         }
+        if !self.auth.flags.is_enabled(CLIENT_WORK_ITEM_SCREENSHOTS_FLAG) {
+            item.screenshots_available = false;
+        }
         Ok(Response::new(item))
     }
 
@@ -741,6 +817,109 @@ impl board_service_server::BoardService for Boards {
         let stream = async_stream::try_stream! {
             for chunk in chunks {
                 yield chunk;
+            }
+        };
+        Ok(Response::new(Box::pin(stream)))
+    }
+
+    async fn list_work_item_screenshots(
+        &self,
+        mut request: Request<ListWorkItemScreenshotsRequest>,
+    ) -> Result<Response<ListWorkItemScreenshotsResponse>, Status> {
+        let _caller = self.auth.authorize_operator(&mut request).map_err(|error| *error)?;
+        if !self.auth.flags.is_enabled(CLIENT_WORK_ITEM_SCREENSHOTS_FLAG) {
+            return Err(Status::unimplemented("work-item-screenshots/1 is not available"));
+        }
+        request
+            .get_ref()
+            .validate()
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        let work_item_id = request.into_inner().work_item_id;
+        let (root_id, screenshots) = self
+            .hub()
+            .map_err(|error| *error)?
+            .runtime()
+            .list_work_item_screenshots(&work_item_id)
+            .await
+            .map_err(|error| *error)?;
+        Ok(Response::new(ListWorkItemScreenshotsResponse {
+            root_id,
+            screenshots: screenshots.iter().map(screenshot_to_proto).collect(),
+        }))
+    }
+
+    type GetWorkItemScreenshotStream = BoxStream<'static, Result<WorkItemScreenshotChunk, Status>>;
+
+    async fn get_work_item_screenshot(
+        &self,
+        mut request: Request<GetWorkItemScreenshotRequest>,
+    ) -> Result<Response<Self::GetWorkItemScreenshotStream>, Status> {
+        let _caller = self.auth.authorize_operator(&mut request).map_err(|error| *error)?;
+        if !self.auth.flags.is_enabled(CLIENT_WORK_ITEM_SCREENSHOTS_FLAG) {
+            return Err(Status::unimplemented("work-item-screenshots/1 is not available"));
+        }
+        request
+            .get_ref()
+            .validate()
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        let input = request.into_inner();
+        let content = self
+            .hub()
+            .map_err(|error| *error)?
+            .runtime()
+            .get_work_item_screenshot(&input.work_item_id, &input.screenshot_id)
+            .await
+            .map_err(|error| *error)?;
+        let metadata = screenshot_to_proto(&content.screenshot);
+        let total = content.screenshot.byte_len;
+        let reader = Arc::new(std::sync::Mutex::new(content.reader));
+        let stream = async_stream::try_stream! {
+            if total == 0 {
+                yield WorkItemScreenshotChunk {
+                    screenshot: Some(metadata),
+                    offset: 0,
+                    data: Vec::new(),
+                    eof: true,
+                };
+            } else {
+                let mut offset = 0u64;
+                while offset < total {
+                    let reader = Arc::clone(&reader);
+                    let (data, read) = tokio::task::spawn_blocking(move || {
+                        let mut reader = reader
+                            .lock()
+                            .map_err(|_| Box::new(Status::internal("screenshot reader is unavailable")))?;
+                        let mut buffer = vec![0u8; SCREENSHOT_CHUNK];
+                        let read = reader
+                            .read(&mut buffer)
+                            .map_err(|error| Box::new(Status::internal(format!("failed to read screenshot: {error}"))))?;
+                        buffer.truncate(read);
+                        Ok::<_, Box<Status>>((buffer, read))
+                    })
+                    .await
+                    .map_err(|error| Status::internal(format!("screenshot read task failed: {error}")))?
+                    .map_err(|error| *error)?;
+                    if read == 0 {
+                        Err(Status::data_loss("screenshot ended before its declared size"))?;
+                    }
+                    let mut data = data;
+                    let remaining = (total - offset) as usize;
+                    if data.len() > remaining {
+                        data.truncate(remaining);
+                    }
+                    let starts_at = offset;
+                    offset += data.len() as u64;
+                    let eof = offset >= total;
+                    yield WorkItemScreenshotChunk {
+                        screenshot: if starts_at == 0 { Some(metadata.clone()) } else { None },
+                        offset: starts_at,
+                        data,
+                        eof,
+                    };
+                    if eof {
+                        break;
+                    }
+                }
             }
         };
         Ok(Response::new(Box::pin(stream)))
@@ -1076,6 +1255,24 @@ pub fn work_item_from_task(task: &boss_protocol::Task, root_card: Option<Navigat
         card: root_card,
         short_id: task.short_id.and_then(|id| u64::try_from(id).ok()),
         review_guide: None,
+        screenshots_available: task.has_attachments,
+    }
+}
+
+fn screenshot_to_proto(screenshot: &ScreenshotMetadata) -> WorkItemScreenshot {
+    WorkItemScreenshot {
+        screenshot_id: screenshot.screenshot_id.clone(),
+        execution_id: screenshot.execution_id.clone(),
+        work_item_id: screenshot.work_item_id.clone(),
+        caption: screenshot.caption.clone(),
+        media_type: screenshot.media_type.clone(),
+        pixel_width: screenshot.pixel_width,
+        pixel_height: screenshot.pixel_height,
+        byte_len: screenshot.byte_len,
+        source_name: screenshot.source_name.clone(),
+        created_at: screenshot.created_at.clone(),
+        reclaimed_at: screenshot.reclaimed_at.clone(),
+        revision_seq: screenshot.revision_seq,
     }
 }
 

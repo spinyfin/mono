@@ -68,6 +68,15 @@ final class SimulatorCapture {
         case workDetailMergeInProgress = "work-detail-merge-in-progress"
         case workDetailMergeBlocked = "work-detail-merge-blocked"
         case workDetailMergeDroppedOut = "work-detail-merge-dropped-out"
+        case workDetailNoScreenshots = "work-detail-no-screenshots"
+        case workDetailOneScreenshot = "work-detail-one-screenshot"
+        case workDetailManyScreenshots = "work-detail-many-screenshots"
+        case workDetailScreenshotPair = "work-detail-screenshot-pair"
+        case workDetailScreenshotViewer = "work-detail-screenshot-viewer"
+        case workDetailScreenshotLoading = "work-detail-screenshot-loading"
+        case workDetailScreenshotFailed = "work-detail-screenshot-failed"
+        case workDetailScreenshotRemoved = "work-detail-screenshot-removed"
+        case workDetailFullSizeScroll = "work-detail-full-size-scroll"
     }
 
     let scene: Scene
@@ -83,7 +92,12 @@ final class SimulatorCapture {
             .workDetailReadyNoMergeCapability, .workDetailOutdatedGuide, .workDetailNoGuide,
             .workDetailMergeConfirmation, .workDetailMergeSending, .workDetailMergeRefused,
             .workDetailMergeConnectionLost, .workDetailMergeInProgress,
-            .workDetailMergeBlocked, .workDetailMergeDroppedOut:
+            .workDetailMergeBlocked, .workDetailMergeDroppedOut,
+            .workDetailNoScreenshots, .workDetailOneScreenshot,
+            .workDetailManyScreenshots, .workDetailScreenshotPair,
+            .workDetailScreenshotViewer, .workDetailScreenshotLoading,
+            .workDetailScreenshotFailed, .workDetailScreenshotRemoved,
+            .workDetailFullSizeScroll:
             tab = .ready
         default: tab = .chat
         }
@@ -92,7 +106,12 @@ final class SimulatorCapture {
         case .workDetailDetailsGuideEnd: presentedRoot = FixtureBoardTransport.detailsGuideRootID
         case .workDetailReadyGuide, .workDetailReadyGuideMiddle, .workDetailReadyGuideEnd,
             .workDetailReadyNoMergeCapability, .workDetailMergeConfirmation,
-            .workDetailMergeSending, .workDetailMergeRefused, .workDetailMergeConnectionLost:
+            .workDetailMergeSending, .workDetailMergeRefused, .workDetailMergeConnectionLost,
+            .workDetailNoScreenshots, .workDetailOneScreenshot,
+            .workDetailManyScreenshots, .workDetailScreenshotPair,
+            .workDetailScreenshotViewer, .workDetailScreenshotLoading,
+            .workDetailScreenshotFailed, .workDetailScreenshotRemoved,
+            .workDetailFullSizeScroll:
             presentedRoot = FixtureBoardTransport.readyGuideRootID
         case .workDetailOutdatedGuide: presentedRoot = FixtureBoardTransport.outdatedRootID
         case .workDetailNoGuide: presentedRoot = FixtureBoardTransport.noGuideRootID
@@ -117,6 +136,8 @@ final class SimulatorCapture {
             expandedAgentSessionIDs: scene == .chatAgentsExpanded ? ["sess-ci", "sess-nested"] : [],
             triggerMergeSubmission: [.workDetailMergeSending, .workDetailMergeRefused, .workDetailMergeConnectionLost].contains(scene),
             initialScrollPosition: scrollPosition,
+            presentScreenshotViewer: scene == .workDetailScreenshotViewer,
+            scrollScreenshots: scene == .workDetailFullSizeScroll,
             selectedTab: tab,
             colorScheme: appearance,
             dynamicTypeSize: dynamicTypeSize,
@@ -157,14 +178,29 @@ final class SimulatorCapture {
             store.loadError = .keychain(-25308)
         }
         let boardCapabilities: [String] = [.workDetailReadyNoMergeCapability, .mergingUnavailable].contains(scene)
-            ? [BoardCapabilities.reviewGuide]
-            : [BoardCapabilities.reviewGuide, BoardCapabilities.mergeWhenReady]
+            ? [BoardCapabilities.reviewGuide, BoardCapabilities.workItemScreenshots]
+            : [
+                BoardCapabilities.reviewGuide,
+                BoardCapabilities.mergeWhenReady,
+                BoardCapabilities.workItemScreenshots,
+            ]
         let mergeBehavior: FixtureBoardTransport.MergeBehavior
         switch scene {
         case .workDetailMergeSending: mergeBehavior = .hold
         case .workDetailMergeRefused: mergeBehavior = .refused
         case .workDetailMergeConnectionLost: mergeBehavior = .connectionLost
         default: mergeBehavior = .unimplemented
+        }
+        let screenshotMode: FixtureScreenshotMode
+        switch scene {
+        case .workDetailOneScreenshot: screenshotMode = .one
+        case .workDetailManyScreenshots, .workDetailScreenshotViewer: screenshotMode = .many
+        case .workDetailScreenshotPair: screenshotMode = .pair
+        case .workDetailScreenshotLoading: screenshotMode = .loading
+        case .workDetailScreenshotFailed: screenshotMode = .failed
+        case .workDetailScreenshotRemoved: screenshotMode = .removed
+        case .workDetailFullSizeScroll: screenshotMode = .scrolling
+        default: screenshotMode = .none
         }
         return AppModel(
             store: store,
@@ -176,7 +212,11 @@ final class SimulatorCapture {
             watch: needsWatch ? watch : nil,
             chatTransport: chatTransport,
             boardTransport: FixtureBoardTransport(
-                capabilities: boardCapabilities, mergeBehavior: mergeBehavior, scene: scene),
+                capabilities: boardCapabilities,
+                mergeBehavior: mergeBehavior,
+                screenshotMode: screenshotMode,
+                scene: scene
+            ),
             productSelectionStore: MemoryProductSelectionStore()
         )
     }
@@ -277,7 +317,12 @@ final class SimulatorCapture {
             .workDetailReadyNoMergeCapability, .workDetailOutdatedGuide, .workDetailNoGuide,
             .workDetailMergeConfirmation, .workDetailMergeSending, .workDetailMergeRefused,
             .workDetailMergeConnectionLost, .workDetailMergeInProgress,
-            .workDetailMergeBlocked, .workDetailMergeDroppedOut:
+            .workDetailMergeBlocked, .workDetailMergeDroppedOut,
+            .workDetailNoScreenshots, .workDetailOneScreenshot,
+            .workDetailManyScreenshots, .workDetailScreenshotPair,
+            .workDetailScreenshotViewer, .workDetailScreenshotLoading,
+            .workDetailScreenshotFailed, .workDetailScreenshotRemoved,
+            .workDetailFullSizeScroll:
             true
         default:
             false
@@ -295,7 +340,12 @@ final class SimulatorCapture {
             .workDetailReadyNoMergeCapability, .workDetailOutdatedGuide, .workDetailNoGuide,
             .workDetailMergeConfirmation, .workDetailMergeSending, .workDetailMergeRefused,
             .workDetailMergeConnectionLost, .workDetailMergeInProgress,
-            .workDetailMergeBlocked, .workDetailMergeDroppedOut:
+            .workDetailMergeBlocked, .workDetailMergeDroppedOut,
+            .workDetailNoScreenshots, .workDetailOneScreenshot,
+            .workDetailManyScreenshots, .workDetailScreenshotPair,
+            .workDetailScreenshotViewer, .workDetailScreenshotLoading,
+            .workDetailScreenshotFailed, .workDetailScreenshotRemoved,
+            .workDetailFullSizeScroll:
             true
         case .pairingFresh, .pairingExpired, .qrScanner:
             false
@@ -313,7 +363,12 @@ final class SimulatorCapture {
             .workDetailReadyNoMergeCapability, .workDetailOutdatedGuide, .workDetailNoGuide,
             .workDetailMergeConfirmation, .workDetailMergeSending, .workDetailMergeRefused,
             .workDetailMergeConnectionLost, .workDetailMergeInProgress,
-            .workDetailMergeBlocked, .workDetailMergeDroppedOut:
+            .workDetailMergeBlocked, .workDetailMergeDroppedOut,
+            .workDetailNoScreenshots, .workDetailOneScreenshot,
+            .workDetailManyScreenshots, .workDetailScreenshotPair,
+            .workDetailScreenshotViewer, .workDetailScreenshotLoading,
+            .workDetailScreenshotFailed, .workDetailScreenshotRemoved,
+            .workDetailFullSizeScroll:
             true
         case .pairingFresh, .pairingExpired, .pairingLoadFailed, .qrScanner:
             false
@@ -369,7 +424,12 @@ final class SimulatorCapture {
             .workDetailReadyNoMergeCapability, .workDetailOutdatedGuide, .workDetailNoGuide,
             .workDetailMergeConfirmation, .workDetailMergeSending, .workDetailMergeRefused,
             .workDetailMergeConnectionLost, .workDetailMergeInProgress,
-            .workDetailMergeBlocked, .workDetailMergeDroppedOut:
+            .workDetailMergeBlocked, .workDetailMergeDroppedOut,
+            .workDetailNoScreenshots, .workDetailOneScreenshot,
+            .workDetailManyScreenshots, .workDetailScreenshotPair,
+            .workDetailScreenshotViewer, .workDetailScreenshotLoading,
+            .workDetailScreenshotFailed, .workDetailScreenshotRemoved,
+            .workDetailFullSizeScroll:
             model.connectionStatus == .live
         default:
             true

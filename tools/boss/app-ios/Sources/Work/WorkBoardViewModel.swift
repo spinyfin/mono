@@ -19,14 +19,20 @@ final class WorkBoardViewModel {
 
     @ObservationIgnored private let transport: any BoardTransport
     @ObservationIgnored private let selectionStore: any ProductSelectionStore
+    @ObservationIgnored private let screenshotCache: ScreenshotImageCache
     @ObservationIgnored private var preferredProductID: String?
     @ObservationIgnored private var streamTask: Task<Void, Never>?
     @ObservationIgnored private var isActive = false
 
-    init(selectionStore: any ProductSelectionStore, transport: any BoardTransport) {
+    init(
+        selectionStore: any ProductSelectionStore,
+        transport: any BoardTransport,
+        screenshotCache: ScreenshotImageCache = .shared
+    ) {
         self.selectionStore = selectionStore
-        preferredProductID = selectionStore.load()
         self.transport = transport
+        self.screenshotCache = screenshotCache
+        preferredProductID = selectionStore.load()
     }
 
     /// Working cards without an active merge, preserving engine sort order.
@@ -148,6 +154,34 @@ final class WorkBoardViewModel {
     /// Does not start generation.
     func loadReviewGuide(workItemID: String, onOpen: Bool) async throws -> Boss_Client_V1_GetReviewGuideResponse {
         try await transport.getReviewGuide(workItemID: workItemID, onOpen: onOpen)
+    }
+
+    /// Whether the current engine advertised `work-item-screenshots/1`.
+    func hasWorkItemScreenshotsCapability() async -> Bool {
+        await transport.hasCapability(BoardCapabilities.workItemScreenshots)
+    }
+
+    /// Lists screenshot metadata for a task's whole revision family.
+    func loadWorkItemScreenshots(workItemID: String) async throws -> [WorkScreenshot] {
+        let response = try await transport.listWorkItemScreenshots(workItemID: workItemID)
+        return response.screenshots.map(WorkScreenshot.init)
+    }
+
+    /// Fetches one image, reusing the bounded session cache.
+    func loadScreenshotData(for screenshot: WorkScreenshot) async throws -> Data {
+        if let cached = screenshotCache.data(for: screenshot.cacheKey) {
+            return cached
+        }
+        let data = try await transport.workItemScreenshotData(
+            workItemID: screenshot.workItemID,
+            screenshotID: screenshot.id
+        )
+        screenshotCache.insert(data, for: screenshot.cacheKey)
+        return data
+    }
+
+    func clearScreenshotCache() {
+        screenshotCache.removeAll()
     }
 
     /// Whether the current engine advertised `merge-when-ready/1` in Handshake.
