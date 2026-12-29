@@ -19,4 +19,5 @@ mod worker_pane_reattach;
 mod worker_process_reaping;
 mod worker_readoption;
 mod worker_readoption_confinement;
+mod worker_stop;
 mod worker_tier;

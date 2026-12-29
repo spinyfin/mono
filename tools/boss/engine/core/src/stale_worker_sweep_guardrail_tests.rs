@@ -357,13 +357,16 @@ async fn aborted_auto_reap_persists_zero_stale_reap_events() {
 }
 
 #[tokio::test]
-async fn physical_cleanup_failures_report_separately_without_multiplying_stale_reap_count() {
+async fn failed_pane_teardown_preserves_lease_and_allows_readoption() {
     let (_dir, db) = open_db();
     let product_id = create_product(&db);
     let work_item_id = create_active_chore(&db, &product_id, "cleanup failure guardrail");
     let db = Arc::new(db);
     let execution_id = create_old_execution(&db, &work_item_id);
     db.start_execution_run(&execution_id, "worker-1", "repo-1", "lease-1", "ws-1", "/tmp/ws")
+        .unwrap();
+
+    db.set_run_shell_pid_for_execution(&execution_id, i64::from(std::process::id()))
         .unwrap();
 
     let live_states = Arc::new(LiveWorkerStateRegistry::new());
@@ -399,6 +402,93 @@ async fn physical_cleanup_failures_report_separately_without_multiplying_stale_r
         },
     )
     .await;
+    assert_eq!(outcome.reaped, 0);
+    assert_eq!(
+        db.get_execution(&execution_id).unwrap().cube_lease_id.as_deref(),
+        Some("lease-1")
+    );
+    assert!(!db.worker_stop_recorded(&execution_id).unwrap());
+    assert!(
+        db.readopt_inferred_terminal_execution(&execution_id, "surviving worker", None)
+            .is_ok()
+    );
+
+    let events = db.list_execution_guardrail_events(&execution_id).unwrap();
+    let stale_reaps: Vec<_> = events
+        .iter()
+        .filter(|e| e.event_kind == ExecutionGuardrailEventKind::StaleReap)
+        .collect();
+    let cleanup_failures: Vec<_> = events
+        .iter()
+        .filter(|e| e.event_kind == ExecutionGuardrailEventKind::StaleReapCleanupFailed)
+        .collect();
+
+    assert_eq!(stale_reaps.len(), 1, "reap decision must count exactly once");
+    assert_eq!(
+        cleanup_failures.len(),
+        1,
+        "failed teardown must not attempt lease release: {cleanup_failures:?}"
+    );
+    assert!(
+        cleanup_failures
+            .iter()
+            .any(|e| e.cleanup_stage == Some(StaleReapCleanupStage::PaneTeardown))
+    );
+    assert!(
+        cleanup_failures
+            .iter()
+            .all(|e| e.cleanup_stage != Some(StaleReapCleanupStage::LeaseRelease))
+    );
+
+    let summary = db
+        .summarize_guardrail_events_for_executions(std::slice::from_ref(&execution_id))
+        .unwrap();
+    assert_eq!(summary.stale_reap_events, 1);
+    assert_eq!(summary.stale_reap_executions, 1);
+    assert_eq!(summary.stale_reap_cleanup_failure_events, 1);
+}
+
+#[tokio::test]
+async fn lease_cleanup_failure_after_confirmed_teardown_is_reported() {
+    let (_dir, db) = open_db();
+    let product_id = create_product(&db);
+    let work_item_id = create_active_chore(&db, &product_id, "cleanup failure guardrail");
+    let db = Arc::new(db);
+    let execution_id = create_old_execution(&db, &work_item_id);
+    db.start_execution_run(&execution_id, "worker-1", "repo-1", "lease-1", "ws-1", "/tmp/ws")
+        .unwrap();
+
+    let live_states = Arc::new(LiveWorkerStateRegistry::new());
+    register_slot(&live_states, 1, &execution_id, &work_item_id);
+    drive_to_working_idle(&live_states, 1);
+
+    let coordinator = make_coordinator(db.clone(), 1);
+    let inspector = StaticInspector(TerminalLiveness::Alive {
+        session_name: "boss-worker-fail-cleanup".to_owned(),
+        window_activity_epoch_secs: Some(0),
+        pane_current_command: None,
+    });
+    let reaper = CleanReaper::new();
+    let hold_registry = HoldRegistry::new();
+    let sink = RecordingDispatchEventSink::new();
+
+    let outcome = run_one_pass_with_terminal(
+        db.as_ref(),
+        &live_states,
+        Some(&inspector),
+        coordinator,
+        &sink,
+        StaleWorkerSweepControls {
+            reaper: &reaper,
+            hold_registry: &hold_registry,
+            cube_client: &FailingCube,
+        },
+        StaleWorkerThresholds {
+            stale_threshold_secs: ALWAYS_STALE,
+            auto_reap_threshold_secs: ALWAYS_STALE,
+        },
+    )
+    .await;
     assert_eq!(outcome.reaped, 1);
 
     let events = db.list_execution_guardrail_events(&execution_id).unwrap();
@@ -414,13 +504,13 @@ async fn physical_cleanup_failures_report_separately_without_multiplying_stale_r
     assert_eq!(stale_reaps.len(), 1, "reap decision must count exactly once");
     assert_eq!(
         cleanup_failures.len(),
-        2,
-        "pane teardown and lease release failures must be reported separately: {cleanup_failures:?}"
+        1,
+        "lease release failure must be recorded: {cleanup_failures:?}"
     );
     assert!(
         cleanup_failures
             .iter()
-            .any(|e| e.cleanup_stage == Some(StaleReapCleanupStage::PaneTeardown))
+            .all(|e| e.cleanup_stage != Some(StaleReapCleanupStage::PaneTeardown))
     );
     assert!(
         cleanup_failures
@@ -433,5 +523,5 @@ async fn physical_cleanup_failures_report_separately_without_multiplying_stale_r
         .unwrap();
     assert_eq!(summary.stale_reap_events, 1);
     assert_eq!(summary.stale_reap_executions, 1);
-    assert_eq!(summary.stale_reap_cleanup_failure_events, 2);
+    assert_eq!(summary.stale_reap_cleanup_failure_events, 1);
 }

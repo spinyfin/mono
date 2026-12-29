@@ -1555,8 +1555,9 @@ impl WorkDb {
     /// meantime; both are benign and callers must treat this as a no-op,
     /// not an error.
     pub fn clear_tmux_identity_for_execution(&self, execution_id: &str, spawn_token: &str) -> Result<bool> {
-        let conn = self.connect()?;
-        let updated = conn.execute(
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let updated = tx.execute(
             "UPDATE work_runs
              SET tmux_server_label = NULL,
                  tmux_session_name = NULL,
@@ -1566,6 +1567,16 @@ impl WorkDb {
              WHERE execution_id = ?1 AND tmux_spawn_token = ?2",
             params![execution_id, spawn_token],
         )?;
+        if updated > 0 {
+            // Teardown has confirmed the token-owned processes are gone. Keep
+            // that proof atomic with clearing identity so a restart cannot
+            // mistake a completed stop for an unconfirmed, retryable failure.
+            tx.execute(
+                "UPDATE execution_worker_stops SET completed = 1 WHERE execution_id = ?1",
+                [execution_id],
+            )?;
+        }
+        tx.commit()?;
         Ok(updated > 0)
     }
 

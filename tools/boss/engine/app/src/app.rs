@@ -387,6 +387,10 @@ impl LiveStatusBroadcaster for ServerState {
 
 #[async_trait]
 impl boss_engine_runtime::stale_worker_sweep::StaleWorkerReaper for ServerState {
+    fn record_worker_stop(&self) -> bool {
+        self.feature_flags.is_enabled("worker_stop_provenance")
+    }
+
     /// Route the stale-worker reconcile through the exact teardown
     /// `bossctl agents stop` performs: `release_worker_pane` tears down
     /// the token-verified tmux session, detaches the app viewer, and fires
