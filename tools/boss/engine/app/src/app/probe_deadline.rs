@@ -55,6 +55,7 @@ impl ServerState {
         }
     }
 
+    #[doc(alias = "fixture_control")]
     pub(super) async fn expire_probe_delivery(&self, run_id: &str, probe_id: &str) -> bool {
         matches!(
             self.expire_probe_delivery_inner(run_id, probe_id, false).await,

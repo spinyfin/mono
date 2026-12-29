@@ -144,7 +144,7 @@ impl CoordinatorSpawn<'_> {
     /// (`main_working_directory` differs from `working_directory`), always
     /// link Claude project memory to the canonical `main` memory directory and
     /// point Codex `AGENTS.md` there.
-    pub(crate) fn ensure_session_directory(&self) -> Result<()> {
+    pub fn ensure_session_directory(&self) -> Result<()> {
         let secondary_main = self
             .main_working_directory
             .filter(|main_dir| *main_dir != self.working_directory);

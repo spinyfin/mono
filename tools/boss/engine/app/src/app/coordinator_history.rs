@@ -142,6 +142,7 @@ pub(super) fn coordinator_chat_media_root(server_state: &ServerState) -> Option<
 /// Snapshot current session provenance (`driver`, `spawn_token`,
 /// `CoordinatorStartReason`, `handoff_write_id`, `started_at_ms`) when a live
 /// `ChatService` is installed or adopted.
+#[doc(alias = "fixture_control")]
 pub(super) fn live_session_metadata(server_state: &ServerState, generation_id: &str) -> CoordinatorHistorySessionInput {
     live_session_metadata_for_instance(server_state, boss_work_db::MAIN_COORDINATOR_INSTANCE_ID, generation_id)
 }
@@ -753,6 +754,7 @@ fn load_known_secrets_fail_closed(work_db: &WorkDb) -> Result<CredentialRedactor
     }
 }
 
+#[doc(alias = "fixture_control")]
 pub fn archive_live_items_blocking(
     work_db: &WorkDb,
     redactor: &dyn ConversationRedactor,
@@ -839,6 +841,7 @@ pub(super) async fn spawn_startup_history_import(
 
 /// Execute one idempotent import pass across surviving chat generations,
 /// Claude Code transcripts, and Codex rollouts.
+#[doc(alias = "fixture_control")]
 pub(super) async fn run_startup_history_import(
     server_state: &ServerState,
     is_test_fixture: bool,
@@ -1060,6 +1063,7 @@ fn capture_history_inventory(sources: &HistoryImportSources<'_>) -> HistoryInven
 }
 
 /// Capture and import in one step.
+#[doc(alias = "fixture_control")]
 pub fn import_sources_blocking(
     work_db: &WorkDb,
     redactor: &dyn ConversationRedactor,

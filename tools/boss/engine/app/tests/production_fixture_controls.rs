@@ -217,7 +217,7 @@ fn seed_grok_execution(server: &TestServer, workspace: &Path, session_name: &str
     execution.id
 }
 
-fn write_open_grok_turn(dir: &Path, execution_id: &str, db: &WorkDb) {
+fn write_completed_grok_turn(dir: &Path, execution_id: &str, db: &WorkDb) {
     let session_dir = dir.join("grok-session");
     std::fs::create_dir_all(&session_dir).expect("grok session dir");
     let events_path = session_dir.join("events.jsonl");
@@ -230,14 +230,23 @@ fn write_open_grok_turn(dir: &Path, execution_id: &str, db: &WorkDb) {
         ),
     )
     .expect("events.jsonl");
-    std::fs::write(
-        &updates_path,
-        concat!(
-            r#"{"method":"session/update","params":{"sessionId":"sess-prod","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"working"}}}}"#,
-            "\n",
-        ),
-    )
-    .expect("updates.jsonl");
+    let completed = serde_json::json!({
+        "timestamp": 1_785_193_977,
+        "method": "_x.ai/session/update",
+        "params": {
+            "sessionId": "sess-prod",
+            "update": {
+                "sessionUpdate": "turn_completed",
+                "prompt_id": "prompt-prod-1",
+                "stop_reason": "end_turn",
+                "usage": {
+                    "inputTokens": 1234,
+                    "outputTokens": 56
+                }
+            }
+        }
+    });
+    std::fs::write(&updates_path, format!("{completed}\n")).expect("updates.jsonl");
     db.set_run_transcript_path_if_unset(execution_id, updates_path.to_str().expect("utf8 transcript"))
         .expect("transcript path");
 }
@@ -288,12 +297,17 @@ async fn grok_teardown_default_shared_deadline_runs_lookup_on_production_server(
     let (server, dir) = fresh_production_server();
     let token = "tok-prod-default";
     let execution_id = seed_grok_execution(&server, dir.path(), "boss-prod-grok", token);
-    write_open_grok_turn(dir.path(), &execution_id, server.work_db.as_ref());
+    write_completed_grok_turn(dir.path(), &execution_id, server.work_db.as_ref());
 
     let runner = Arc::new(TmuxEnvRunner::new(token));
     let tmux = Tmux::with_runner_and_socket("/nonexistent/tmux", runner, dir.path().join("tmux.sock"))
         .expect("construct stub tmux");
     server.set_tmux_override_for_test(tmux);
+
+    let (ingest_started_tx, ingest_started_rx) = std::sync::mpsc::sync_channel(1);
+    let (ingest_proceed_tx, ingest_proceed_rx) = std::sync::mpsc::sync_channel(1);
+    server.set_grok_ingest_gate_for_test(ingest_started_tx, ingest_proceed_rx);
+    ingest_proceed_tx.send(()).expect("pre-release ingest gate");
 
     let _outcome = server.reap_tmux_worker(&execution_id).await;
     let diag = server
@@ -305,12 +319,16 @@ async fn grok_teardown_default_shared_deadline_runs_lookup_on_production_server(
         "default path shares the settle window with lookup, got {diag:?}"
     );
     assert!(
-        diag.settle_outcome == "lookup_ok"
-            || diag.settle_outcome == "lookup_none"
-            || diag.settle_outcome.starts_with("lookup_")
-            || !diag.settle_outcome.is_empty(),
-        "lookup must run on the production object, got {diag:?}"
+        diag.first_poll_completed,
+        "default path must complete the first poll, got {diag:?}"
     );
+    assert_eq!(
+        diag.settle_outcome, "completed(completed=1,already_complete=true)",
+        "default path must settle the completed turn, got {diag:?}"
+    );
+    ingest_started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("default path must run ingest for the completed turn");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -318,7 +336,7 @@ async fn grok_teardown_override_budgets_and_gates_affect_settle_on_production_se
     let (server, dir) = fresh_production_server();
     let token = "tok-prod-gates";
     let execution_id = seed_grok_execution(&server, dir.path(), "boss-prod-grok-gates", token);
-    write_open_grok_turn(dir.path(), &execution_id, server.work_db.as_ref());
+    write_completed_grok_turn(dir.path(), &execution_id, server.work_db.as_ref());
 
     let runner = Arc::new(TmuxEnvRunner::new(token));
     let tmux = Tmux::with_runner_and_socket("/nonexistent/tmux", runner, dir.path().join("tmux.sock"))
@@ -347,35 +365,64 @@ async fn grok_teardown_override_budgets_and_gates_affect_settle_on_production_se
     lookup_started_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("lookup gate must block the production settle");
+    std::thread::sleep(Duration::from_millis(250));
     lookup_proceed_tx.send(()).expect("release lookup");
-    let _ = poll_started_rx.recv_timeout(Duration::from_secs(5));
-    let _ = poll_proceed_tx.send(());
-    let _ = ingest_started_rx.recv_timeout(Duration::from_millis(500));
-    let _ = ingest_proceed_tx.send(());
+    poll_started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first-poll gate must block the production settle");
+    std::thread::sleep(Duration::from_millis(250));
+    poll_proceed_tx.send(()).expect("release first poll");
+    ingest_started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("ingest gate must block the production settle");
+    ingest_proceed_tx.send(()).expect("release ingest");
 
     let _outcome = reap.await.expect("reap join");
     let diag = server
         .last_grok_teardown_settle_diag_for_test()
         .expect("override settle must record a diagnostic");
     assert_eq!(diag.configured_window, settle_window);
+    assert!(
+        diag.lookup_elapsed >= Duration::from_millis(200),
+        "lookup budget override must let lookup outlive the 200ms settle window, got {diag:?}"
+    );
+    assert!(
+        diag.first_poll_completed,
+        "first-poll budget override must let the first poll outlive the 200ms settle window, got {diag:?}"
+    );
+    assert_eq!(
+        diag.settle_outcome, "completed(completed=1,already_complete=true)",
+        "override settle must complete after passing all three gates, got {diag:?}"
+    );
 }
 
 #[tokio::test]
 async fn coordinator_launch_overrides_take_effect_on_production_server() {
     let (server, dir) = fresh_production_server();
+    let _env = ENV_LOCK.lock().await;
+    let normal_claude_home = dir.path().join("normal-claude-home");
+    std::fs::create_dir_all(&normal_claude_home).expect("normal claude home");
+    // SAFETY: serialized by ENV_LOCK.
+    unsafe {
+        std::env::set_var("CLAUDE_CONFIG_DIR", &normal_claude_home);
+    }
+    let runner = Arc::new(RecordingRunner::new());
+    let tmux = Tmux::with_runner_and_socket("/nonexistent/tmux", runner, dir.path().join("tmux.sock"))
+        .expect("construct stub tmux");
+
     let lifecycle = server.coordinator.tmux_lock.lock().await;
     let default_ctx = server.coordinator_chat_launch_context(&lifecycle);
-    assert!(
-        server
-            .coordinator
-            .chat
-            .lock()
-            .unwrap()
-            .slot(MAIN_COORDINATOR_INSTANCE_ID)
-            .and_then(|slot| slot.test_claude_home_override.clone())
-            .is_none()
-    );
     let default_store = default_ctx.generation_store_root_override.clone();
+
+    let default_session_dir = server
+        .ensure_coordinator_session_directory(MAIN_COORDINATOR_INSTANCE_ID, &tmux, &lifecycle)
+        .expect("render default session directory");
+    let default_agents =
+        std::fs::read_to_string(default_session_dir.join("AGENTS.md")).expect("read default AGENTS.md");
+    assert!(
+        default_agents.contains(normal_claude_home.to_str().expect("utf8 normal home")),
+        "when claude_home_override is unset, spawn must use the normal CLAUDE_CONFIG_DIR, got: {default_agents}"
+    );
 
     let override_root = dir.path().join("generations-override");
     let claude_home = dir.path().join("claude-home-override");
@@ -394,15 +441,23 @@ async fn coordinator_launch_overrides_take_effect_on_production_server() {
         Some(override_root.as_path())
     );
     assert_ne!(overridden.generation_store_root_override, default_store);
-    assert_eq!(
-        server
-            .coordinator
-            .chat
-            .lock()
-            .unwrap()
-            .slot(MAIN_COORDINATOR_INSTANCE_ID)
-            .and_then(|slot| slot.test_claude_home_override.clone()),
-        Some(claude_home)
+
+    let override_session_dir = server
+        .ensure_coordinator_session_directory(MAIN_COORDINATOR_INSTANCE_ID, &tmux, &lifecycle)
+        .expect("render overridden session directory");
+    let override_agents =
+        std::fs::read_to_string(override_session_dir.join("AGENTS.md")).expect("read override AGENTS.md");
+    // SAFETY: serialized by ENV_LOCK.
+    unsafe {
+        std::env::remove_var("CLAUDE_CONFIG_DIR");
+    }
+    assert!(
+        override_agents.contains(claude_home.to_str().expect("utf8 override home")),
+        "spawn must pass test_claude_home_override into session directory rendering, got: {override_agents}"
+    );
+    assert!(
+        !override_agents.contains(normal_claude_home.to_str().expect("utf8 normal home")),
+        "overridden spawn must not point at the normal CLAUDE_CONFIG_DIR, got: {override_agents}"
     );
 }
 
@@ -483,7 +538,7 @@ async fn coordinator_history_import_override_and_isolated_default_homes() {
     )
     .expect("serialize default history");
     assert!(
-        default_report.sources_read >= 1 || default_history.contains("imported from isolated home"),
+        default_history.contains("imported from isolated home"),
         "default source resolution must use isolated CLAUDE_CONFIG_DIR, got report={default_report:?} history={default_history}"
     );
 }

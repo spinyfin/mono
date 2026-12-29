@@ -52,9 +52,11 @@ ITEM = re.compile(
 )
 CFG_TEST_MOD = re.compile(
     r'\#\[cfg\((?:test|any\(test,\s*feature\s*=\s*"test-support"\))\)\]\s*'
+    r'(?:\#\[path\s*=\s*"(?P<path>[^"]+)"\]\s*)?'
     r'(?:pub(?:\([^)]*\))?\s+)?mod\s+(?P<name>\w+)\s*(?P<delim>[;{])'
 )
 INNER_MOD_DECL = re.compile(r"\bmod\s+(?P<inner>\w+)\s*;")
+PATH_ATTR_MOD = re.compile(r'\#\[path\s*=\s*"(?P<path>[^"]+)"\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*;')
 FIXTURE_CONTROL_ATTR = re.compile(r'#\[doc\(alias\s*=\s*"fixture_control"\)\]')
 
 
@@ -228,7 +230,13 @@ def _collect_cfg_test_files(engine: Path, packages: list[str]) -> frozenset[str]
                         if path.name in ("lib.rs", "main.rs", "mod.rs")
                         else path.with_suffix("")
                     )
-                    for candidate in (stem_dir / f"{name}.rs", stem_dir / name / "mod.rs"):
+                    explicit_path = match["path"]
+                    candidates = (
+                        (path.parent / explicit_path, stem_dir / explicit_path)
+                        if explicit_path
+                        else (stem_dir / f"{name}.rs", stem_dir / name / "mod.rs")
+                    )
+                    for candidate in candidates:
                         if candidate.is_file():
                             rel = candidate.relative_to(engine).as_posix()
                             if rel not in allowed:
@@ -252,8 +260,12 @@ def _collect_cfg_test_files(engine: Path, packages: list[str]) -> frozenset[str]
                                     allowed.add(rel)
                                     queue.append(candidate)
     # Any `.rs` file inside a cfg(test)-gated submodule directory (e.g.
-    # `app/src/app/tests/**`) inherits the parent module's cfg(test) gate.
-    for path in list(queue):
+    # `app/src/app/tests/**`) inherits the parent module's cfg(test) gate,
+    # as does any sibling file linked via `#[path = "..."]` from a cfg(test) file.
+    idx = 0
+    while idx < len(queue):
+        path = queue[idx]
+        idx += 1
         if path.name == "mod.rs":
             for child in path.parent.rglob("*.rs"):
                 allowed.add(child.relative_to(engine).as_posix())
@@ -262,6 +274,18 @@ def _collect_cfg_test_files(engine: Path, packages: list[str]) -> frozenset[str]
             if sub_dir.is_dir():
                 for child in sub_dir.rglob("*.rs"):
                     allowed.add(child.relative_to(engine).as_posix())
+        text = path.read_text()
+        if "#[path" in text:
+            code = _blank_lexemes(text)
+            for pmatch in PATH_ATTR_MOD.finditer(text):
+                if "mod" not in code[pmatch.start():pmatch.end()]:
+                    continue
+                candidate = path.parent / pmatch["path"]
+                if candidate.is_file():
+                    rel = candidate.relative_to(engine).as_posix()
+                    if rel not in allowed:
+                        allowed.add(rel)
+                        queue.append(candidate)
     return frozenset(allowed)
 
 

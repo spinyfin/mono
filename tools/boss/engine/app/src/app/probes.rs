@@ -2732,6 +2732,7 @@ impl ServerState {
     /// Take and return the in-flight probe for `run_id`, restoring any
     /// earlier reply contract. Production teardown walks the chain itself in
     /// [`Self::orphan_in_flight_probe_for_terminated_run`].
+    #[doc(alias = "fixture_control")]
     pub(super) fn take_in_flight_probe(&self, run_id: &str) -> Option<InFlightProbe> {
         let mut claims = self
             .pane

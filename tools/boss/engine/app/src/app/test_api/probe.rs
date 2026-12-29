@@ -47,8 +47,8 @@ impl TestServer {
         self.inner.mark_probe_for_worker_signal_resolution(probe_id, run_id)
     }
 
-    /// Fixture-only forwarder of the production `worker_probe_record` operation. Shipped binaries
-    /// must not call this.
+    /// Fixture-only forwarder of the production `probe_record` operation. Shipped binaries must
+    /// not call this.
     pub fn worker_probe_record(&self, probe_id: &str) -> Option<ProbeRecord> {
         self.inner.probe_record(probe_id)
     }
@@ -84,8 +84,8 @@ impl TestServer {
         self.inner.mark_in_flight_probe_interrupting(run_id, probe_id)
     }
 
-    /// Fixture-only forwarder of the production `queue_interrupting_hung_wait_probe` operation.
-    /// Shipped binaries must not call this.
+    /// Fixture-only forwarder of `queue_probe_inner` configured as an interrupting hung-wait
+    /// probe. Shipped binaries must not call this.
     pub fn queue_interrupting_hung_wait_probe(&self, run_id: &str, text: &str) -> String {
         self.inner.queue_probe_inner(
             run_id.to_owned(),
@@ -138,20 +138,20 @@ impl TestServer {
             .consume_pre_probe_interrupt_boundary(run_id, fanout_seq, stale_boundary, boundary_ingress_seq)
     }
 
-    /// Fixture-only forwarder of the production `worker_requeue_probe_front` operation. Shipped
-    /// binaries must not call this.
+    /// Fixture-only forwarder of the production `requeue_probe_front` operation. Shipped binaries
+    /// must not call this.
     pub fn worker_requeue_probe_front(&self, run_id: String, probe: PendingProbe) -> ProbeRequeueOutcome {
         self.inner.requeue_probe_front(run_id, probe)
     }
 
-    /// Fixture-only forwarder of the production `worker_pop_pending_probe` operation. Shipped
-    /// binaries must not call this.
+    /// Fixture-only forwarder of the production `pop_pending_probe` operation. Shipped binaries
+    /// must not call this.
     pub fn worker_pop_pending_probe(&self, run_id: &str) -> Option<PendingProbe> {
         self.inner.pop_pending_probe(run_id)
     }
 
-    /// Fixture-only forwarder of the production `worker_try_reserve_probe_for_delivery` operation.
-    /// Shipped binaries must not call this.
+    /// Fixture-only forwarder of the production `try_reserve_probe_for_delivery` operation. Shipped
+    /// binaries must not call this.
     pub fn worker_try_reserve_probe_for_delivery(
         &self,
         run_id: &str,
@@ -162,7 +162,7 @@ impl TestServer {
             .try_reserve_probe_for_delivery(run_id, transcript_path, offset_bytes)
     }
 
-    /// Fixture-only forwarder of the production `worker_try_reserve_specific_probe_for_delivery`
+    /// Fixture-only forwarder of the production `try_reserve_specific_probe_for_delivery`
     /// operation. Shipped binaries must not call this.
     pub fn worker_try_reserve_specific_probe_for_delivery(
         &self,

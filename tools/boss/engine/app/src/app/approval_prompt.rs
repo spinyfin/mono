@@ -281,6 +281,7 @@ impl ServerState {
         self.lock_approval_watches().remove(run_id);
     }
 
+    #[doc(alias = "fixture_control")]
     pub(super) fn has_approval_watch(&self, run_id: &str) -> bool {
         self.lock_approval_watches().contains_key(run_id)
     }

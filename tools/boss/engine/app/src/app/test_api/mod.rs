@@ -628,10 +628,10 @@ impl TestServer {
         self.inner.restore_spoke_turns()
     }
 
-    /// Fixture-only forwarder of the production `clear_spoke_turns` operation. Shipped binaries
-    /// must not call this.
+    /// Clear in-memory spoke turn state via `SpokeTurns::clear_spoke_turns_for_test`. Shipped
+    /// binaries must not call this.
     pub fn clear_spoke_turns(&self) {
-        self.inner.spoke_turns.clear();
+        self.inner.spoke_turns.clear_spoke_turns_for_test();
     }
 
     /// Fixture-only forwarder of the production `list_hosted_pane_statuses` operation. Shipped
@@ -646,10 +646,10 @@ impl TestServer {
         self.inner.probe_lifecycle_state(probe_id)
     }
 
-    /// Fixture-only forwarder of the production `spoke_slot_resolver` operation. Shipped binaries
-    /// must not call this.
+    /// Construct a `SpokeSlotResolver` via `SpokeSlotResolver::new_spoke_slot_resolver_for_test`.
+    /// Shipped binaries must not call this.
     pub fn spoke_slot_resolver(&self) -> super::spoke_projection::SpokeSlotResolver {
-        super::spoke_projection::SpokeSlotResolver::new(self.inner.clone())
+        super::spoke_projection::SpokeSlotResolver::new_spoke_slot_resolver_for_test(self.inner.clone())
     }
 
     /// Fixture-only forwarder of the production `spoke_parked_for_delivery` operation. Shipped

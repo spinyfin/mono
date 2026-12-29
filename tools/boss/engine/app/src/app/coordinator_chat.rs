@@ -359,6 +359,78 @@ impl ServerState {
         }
     }
 
+    #[doc(alias = "fixture_control")]
+    pub(super) fn ensure_coordinator_session_directory_for_instance(
+        self: &Arc<Self>,
+        instance_id: &CoordinatorInstanceId,
+        tmux: &boss_tmux::Tmux,
+        guard: &tokio::sync::MutexGuard<'_, ()>,
+    ) -> anyhow::Result<PathBuf> {
+        let id_str = instance_id.as_id_string().to_owned();
+        let paths = self.coordinator_instance_paths(instance_id)?;
+        let chat_ctx = self.coordinator_chat_launch_context_for_instance(&id_str, guard, &paths);
+        let claude_home_override = self.coordinator_claude_home_override(&id_str);
+        let launch_experiments = crate::app::sessions::coordinator_launch_experiments(&self.feature_flags);
+        let desired_model = self.effective_coordinator_model();
+        let desired_effort = self.effective_coordinator_effort();
+        let backend = self.coordinator_backend_for_instance(instance_id);
+        let engine_prompt_render = self.coordinator_engine_prompt_render(instance_id);
+        let spawn = boss_engine_runtime::coordinator_tmux::CoordinatorSpawn::builder()
+            .work_db(self.work_db.as_ref())
+            .tmux(tmux)
+            .create_tmux(tmux)
+            .instance_id(&id_str)
+            .session_name(&paths.session_name)
+            .model(&desired_model)
+            .effort(&desired_effort)
+            .working_directory(&paths.working_directory)
+            .main_working_directory(&paths.main_working_directory)
+            .maybe_claude_home_override(claude_home_override.as_deref())
+            .version_probe(&boss_engine_runtime::coordinator_tmux::RealClaudeVersionProbe)
+            .design_docs(&self.design_docs)
+            .maybe_engine_socket_path(self.coordinator_engine_socket())
+            .maybe_app_pid(self.current_app_pid())
+            .experiment_arms(launch_experiments.experiment_arms.as_str())
+            .maybe_auto_compact_window(launch_experiments.auto_compact_window)
+            .backend(backend)
+            .chat(&chat_ctx)
+            .engine_prompt_render(engine_prompt_render)
+            .direct_developer_mode(self.settings.is_enabled("coordinator.direct_developer_mode"))
+            .structured_handoff_enabled(
+                self.feature_flags
+                    .is_enabled(boss_feature_flags::COORDINATOR_STRUCTURED_HANDOFF_FLAG),
+            )
+            .build();
+        spawn.ensure_session_directory()?;
+        Ok(paths.working_directory)
+    }
+
+    fn coordinator_claude_home_override(&self, id_str: &str) -> Option<PathBuf> {
+        self.coordinator
+            .chat
+            .lock()
+            .expect("coordinator_chat lock")
+            .slot(id_str)
+            .and_then(|slot| slot.test_claude_home_override.clone())
+    }
+
+    fn coordinator_backend_for_instance(&self, instance_id: &CoordinatorInstanceId) -> CoordinatorBackend {
+        if instance_id.is_main() {
+            self.coordinator_desired_backend()
+        } else {
+            CoordinatorBackend::Chat
+        }
+    }
+
+    fn coordinator_engine_prompt_render(&self, instance_id: &CoordinatorInstanceId) -> bool {
+        if instance_id.is_main() {
+            self.feature_flags
+                .is_enabled(boss_feature_flags::ENGINE_COORDINATOR_PROMPT_RENDER_FLAG)
+        } else {
+            true
+        }
+    }
+
     async fn run_coordinator_instance_lifecycle(
         self: &Arc<Self>,
         instance_id: &CoordinatorInstanceId,
@@ -370,27 +442,12 @@ impl ServerState {
     ) -> anyhow::Result<boss_engine_runtime::coordinator_tmux::CoordinatorLifecycleOutcome> {
         self.require_active_paired_device(instance_id)?;
         let chat_ctx = self.coordinator_chat_launch_context_for_instance(id_str, guard, paths);
-        let claude_home_override = self
-            .coordinator
-            .chat
-            .lock()
-            .expect("coordinator_chat lock")
-            .slot(id_str)
-            .and_then(|slot| slot.test_claude_home_override.clone());
+        let claude_home_override = self.coordinator_claude_home_override(id_str);
         let launch_experiments = crate::app::sessions::coordinator_launch_experiments(&self.feature_flags);
         let desired_model = self.effective_coordinator_model();
         let desired_effort = self.effective_coordinator_effort();
-        let backend = if instance_id.is_main() {
-            self.coordinator_desired_backend()
-        } else {
-            CoordinatorBackend::Chat
-        };
-        let engine_prompt_render = if instance_id.is_main() {
-            self.feature_flags
-                .is_enabled(boss_feature_flags::ENGINE_COORDINATOR_PROMPT_RENDER_FLAG)
-        } else {
-            true
-        };
+        let backend = self.coordinator_backend_for_instance(instance_id);
+        let engine_prompt_render = self.coordinator_engine_prompt_render(instance_id);
         let spawn = boss_engine_runtime::coordinator_tmux::CoordinatorSpawn::builder()
             .work_db(self.work_db.as_ref())
             .tmux(tmux)
@@ -1194,6 +1251,7 @@ impl ServerState {
     }
 }
 
+#[doc(alias = "fixture_control")]
 pub(super) async fn forward_chat_service_events(
     server_state: Arc<ServerState>,
     service: ChatService,

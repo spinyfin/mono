@@ -155,7 +155,8 @@ impl SpokeTurns {
         self.1.store(true, std::sync::atomic::Ordering::Release);
     }
 
-    pub(super) fn clear(&self) {
+    #[doc(alias = "fixture_control")]
+    pub(super) fn clear_spoke_turns_for_test(&self) {
         if let Ok(mut turns) = self.0.lock() {
             turns.clear();
         }

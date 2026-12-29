@@ -243,6 +243,20 @@ impl TestServer {
         ServerState::coordinator_chat_launch_context(&self.inner, lifecycle_guard)
     }
 
+    /// Build a production `CoordinatorSpawn` for `instance_id` and run its
+    /// `ensure_session_directory` step, returning the rendered session directory path.
+    pub fn ensure_coordinator_session_directory(
+        &self,
+        instance_id: &str,
+        tmux: &boss_tmux::Tmux,
+        lifecycle_guard: &tokio::sync::MutexGuard<'_, ()>,
+    ) -> anyhow::Result<std::path::PathBuf> {
+        let id = boss_engine_runtime::coordinator_tmux::CoordinatorInstanceId::parse(instance_id)
+            .map_err(|e| anyhow::anyhow!("invalid coordinator instance id: {e}"))?;
+        self.inner
+            .ensure_coordinator_session_directory_for_instance(&id, tmux, lifecycle_guard)
+    }
+
     /// Fixture-only forwarder of the production `coordinator_has_draft` operation. Shipped binaries
     /// must not call this.
     pub fn coordinator_has_draft(&self) -> Option<bool> {
