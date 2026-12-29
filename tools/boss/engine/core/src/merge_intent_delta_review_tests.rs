@@ -2145,3 +2145,6 @@ mod snapshot_tests;
 
 #[path = "merge_intent_bounce_tests.rs"]
 mod bounce_tests;
+
+#[path = "merge_intent_background_review_tests.rs"]
+mod background_review_tests;

@@ -500,6 +500,35 @@ impl WorkDb {
         Ok(count)
     }
 
+    /// The attempt already claimed for `head`, without claiming another. Used
+    /// to apply a background result, which belongs to that attempt.
+    pub fn merge_repair_review_attempt(
+        &self,
+        intent_id: &str,
+        head: &str,
+        recover: bool,
+    ) -> Result<Option<(i64, bool)>> {
+        self.connect()?
+            .query_row(
+                "SELECT attempts, coalesce(error_class = 'main_snapshot' AND ?3, 0)
+                   FROM merge_intent_review_attempts WHERE intent_id = ?1 AND head_sha = ?2",
+                params![intent_id, head, recover],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Count a review execution that started without going through the claim.
+    pub fn count_merge_repair_review_attempt(&self, intent_id: &str, head: &str) -> Result<()> {
+        self.connect()?.execute(
+            "UPDATE merge_intent_review_attempts SET attempts = attempts + 1, last_attempt = unixepoch()
+              WHERE intent_id = ?1 AND head_sha = ?2",
+            params![intent_id, head],
+        )?;
+        Ok(())
+    }
+
     pub fn record_merge_repair_review_failure(
         &self,
         intent_id: &str,

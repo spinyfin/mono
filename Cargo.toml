@@ -83,6 +83,7 @@ members = [
   "tools/boss/engine/merge-click-history",
   "tools/boss/engine/merge-freshness",
   "tools/boss/engine/merge-intent-review",
+  "tools/boss/engine/merge-intent-review-runner",
   "tools/boss/engine/merge-poller",
   "tools/boss/engine/pr-publication",
   "tools/boss/engine/shell-guard",

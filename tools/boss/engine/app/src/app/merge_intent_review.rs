@@ -19,14 +19,16 @@ use super::*;
 /// How long one review run may take before it counts as unavailable.
 /// Replaying 39 recorded repairs, the median accepted answer took about 18
 /// seconds and the slowest 63.5 seconds; 4 of the 39 first runs and 8 of 91
-/// runs overall exceeded the old 35-second limit. The 708 KB input, the
-/// largest, went over both times. A run that passes this deadline is
-/// unavailable, never a pass.
+/// runs overall took more than 35 seconds, including both runs on the largest
+/// (708 KB) input. A run that passes this deadline is unavailable, never a
+/// pass.
 ///
-/// The reconcile waiting for it allows 115 seconds
-/// (`RECONCILE_ONE_TIMEOUT`): this 90-second deadline, the 5-second teardown
-/// margin, and the same 20 seconds the old budget left for the source fetch
-/// and everything else before the review.
+/// The review normally runs on a bounded background task, which gives the
+/// whole review, source fetches included,
+/// `boss_engine_merge_intent_review_runner::RUN_DEADLINE`; this deadline covers
+/// the agent run inside it. With the `merge_intent_background_review` flag off
+/// the review is awaited on a poller pass and cut off at that crate's
+/// `INLINE_DEADLINE`.
 pub(crate) const DEADLINE: Duration = Duration::from_secs(90);
 
 /// The [`RepairReviewAgent`] of a running engine. It is handed to the merge
@@ -130,19 +132,4 @@ impl RepairReviewAgent for EngineRepairReviewAgent {
 
 fn not_accepted(message: String) -> ProposalSubmissionError {
     ProposalSubmissionError::new(ProposalErrorCode::NotAccepted, message)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_reconcile_budget_outlasts_the_review_deadline() {
-        assert!(DEADLINE >= Duration::from_secs(90));
-        assert!(
-            boss_engine_merge_poller::RECONCILE_ONE_TIMEOUT
-                >= DEADLINE + boss_engine_propose_agent::SUBPROCESS_TEARDOWN_MARGIN + Duration::from_secs(20),
-            "the outer reconcile budget must include the deadline, teardown, and the source fetch"
-        );
-    }
 }

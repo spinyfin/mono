@@ -1,0 +1,21 @@
+[package]
+name = "boss-engine-merge-intent-review-runner"
+version.workspace = true
+edition.workspace = true
+workspace = "../../../.."
+
+[dependencies]
+async-trait = { workspace = true }
+boss-engine-merge-intent-review = { path = "../merge-intent-review" }
+boss-engine-utils = { path = "../utils" }
+boss-protocol = { path = "../../protocol" }
+boss-task-scope = { path = "../task-scope" }
+boss-work-db = { path = "../work-db" }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true, features = ["sync", "time"] }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "test-util"] }

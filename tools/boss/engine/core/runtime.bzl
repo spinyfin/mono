@@ -361,6 +361,7 @@ def runtime_libraries():
             "//tools/boss/engine/codex-rollout",
             "//tools/boss/engine/comment-classifier",
             "//tools/boss/engine/merge-intent-review",
+            "//tools/boss/engine/merge-intent-review-runner",
             "//tools/boss/engine/completion",
             "//tools/boss/engine/conflict-diagnosis",
             "//tools/boss/engine/shell-guard",

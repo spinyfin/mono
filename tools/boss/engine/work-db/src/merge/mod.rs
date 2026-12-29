@@ -14,6 +14,7 @@ pub(crate) mod merge_intent_board;
 pub(crate) mod merge_intent_continuation;
 pub mod merge_intent_decision;
 pub(crate) mod merge_intent_repair_evidence;
+pub(crate) mod merge_intent_review_runs;
 pub(crate) mod merge_popover;
 pub mod merge_request_ended;
 pub(crate) mod merge_retry;
@@ -36,6 +37,7 @@ pub use merge_intent_continuation::{
     MergeIntentReviewFixContext,
 };
 pub use merge_intent_repair_evidence::MergeIntentRepairEvidenceGap;
+pub use merge_intent_review_runs::{MergeIntentReviewRun, MergeIntentReviewRunKey};
 
 #[cfg(test)]
 mod merge_intent_board_tests;

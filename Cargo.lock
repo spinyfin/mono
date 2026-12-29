@@ -1745,6 +1745,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "boss-engine-merge-intent-review-runner"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "boss-engine-merge-intent-review",
+ "boss-engine-utils",
+ "boss-protocol",
+ "boss-task-scope",
+ "boss-work-db",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "boss-engine-merge-poller"
 version = "0.1.0"
 dependencies = [
@@ -2024,6 +2041,7 @@ dependencies = [
  "boss-engine-live-worker-state",
  "boss-engine-merge-freshness",
  "boss-engine-merge-intent-review",
+ "boss-engine-merge-intent-review-runner",
  "boss-engine-merge-poller",
  "boss-engine-network-verification",
  "boss-engine-offsite-backup",

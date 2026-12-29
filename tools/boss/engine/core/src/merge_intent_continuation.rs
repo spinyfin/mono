@@ -1,6 +1,6 @@
 use super::*;
 use boss_engine_merge_intent_review::{
-    Decision, RepairReview, RepairReviewContext, ReviewFixContext, TransientFailure,
+    AssessmentKind, Decision, RepairReview, RepairReviewContext, ReviewFixContext, ReviewRunState, TransientFailure,
 };
 use boss_protocol::{
     MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW, MERGE_INTENT_REASON_AWAITING_OWNER_DECISION,
@@ -179,18 +179,42 @@ async fn assess_comparison(
         return Ok(Assessment::Unchanged);
     }
     let workspace_snapshots = review.workspace_snapshots_enabled();
-    let Some((mut attempt, snapshot_retry)) = db.claim_merge_repair_review_with_snapshot_recovery(
-        &intent.id,
-        head,
-        kind == ReviewKind::Repair && (review.main_snapshot_recovery_enabled() || workspace_snapshots),
-    )?
-    else {
+    let approved = intent.approved_head_sha.as_deref().expect("approved head checked");
+    // The review fix is judged from its own baseline, which is also what a
+    // background run is recorded under.
+    let review_fix_baseline = match kind {
+        ReviewKind::Repair => None,
+        ReviewKind::ReviewFix => db.merge_intent_review_fix_baseline(intent)?,
+    };
+    let compare_base = review_fix_baseline.as_deref().unwrap_or(approved);
+    let assessment_kind = match kind {
+        ReviewKind::Repair if options.settle.repair_return_to_ready => AssessmentKind::Ready,
+        ReviewKind::Repair => AssessmentKind::Repair,
+        ReviewKind::ReviewFix => AssessmentKind::ReviewFix,
+    };
+    let run_state = review.review_state(&intent.pr_url, compare_base, head, assessment_kind);
+    if run_state == ReviewRunState::Pending {
+        return Ok(Assessment::Unchanged);
+    }
+    let recover_snapshot =
+        kind == ReviewKind::Repair && (review.main_snapshot_recovery_enabled() || workspace_snapshots);
+    // A finished result belongs to the attempt that started it, so it is read
+    // without claiming another, even once the allowance is used up.
+    let finished = match run_state {
+        ReviewRunState::Ready => db.merge_repair_review_attempt(&intent.id, head, recover_snapshot)?,
+        ReviewRunState::Idle | ReviewRunState::Pending => None,
+    };
+    let claimed = match finished {
+        Some(attempt) => Some(attempt),
+        None => db.claim_merge_repair_review_with_snapshot_recovery(&intent.id, head, recover_snapshot)?,
+    };
+    let Some((mut attempt, snapshot_retry)) = claimed else {
         if workspace_snapshots && intent.reason.as_deref() == Some("waiting_for_main_snapshot") {
             observe_wait(db, &intent.work_item_id, "waiting_for_main_snapshot");
         }
         return Ok(Assessment::Unchanged);
     };
-    if attempt > 3 && !snapshot_retry {
+    if finished.is_none() && attempt > 3 && !snapshot_retry {
         return stop_without_decision(
             db,
             intent,
@@ -202,7 +226,6 @@ async fn assess_comparison(
         )
         .await;
     }
-    let approved = intent.approved_head_sha.as_deref().expect("approved head checked");
     let (result, revision_count) = match kind {
         ReviewKind::Repair => {
             let owner_decisions = db.recorded_owner_decisions_for_work_item(&intent.work_item_id)?;
@@ -220,8 +243,6 @@ async fn assess_comparison(
         }
         ReviewKind::ReviewFix => {
             let revision_count = db.merge_intent_revision_generation(&intent.work_item_id)?;
-            let baseline = db.merge_intent_review_fix_baseline(intent)?;
-            let compare_base = baseline.as_deref().unwrap_or(approved);
             let stored_ctx = db.merge_intent_review_fix_context(intent)?;
             let context = ReviewFixContext {
                 finding_files: stored_ctx.finding_files,
@@ -230,14 +251,25 @@ async fn assess_comparison(
             let result = review
                 .assess_review_fix(&intent.pr_url, compare_base, head, &context)
                 .await;
-            if db.merge_intent_revision_generation(&intent.work_item_id)? != revision_count
-                || db.merge_intent_repair_pending(intent)?
+            if !matches!(result, Ok(Decision::ReviewPending))
+                && (db.merge_intent_revision_generation(&intent.work_item_id)? != revision_count
+                    || db.merge_intent_repair_pending(intent)?)
             {
                 return Ok(Assessment::Progress);
             }
             (result, Some(revision_count))
         }
     };
+    // Nothing has been decided yet, so nothing below may change: in particular
+    // an outstanding main-snapshot requirement stays.
+    if matches!(result, Ok(Decision::ReviewPending)) {
+        // The recorded result answered a different request and a new execution
+        // replaced it; count that one.
+        if finished.is_some() {
+            db.count_merge_repair_review_attempt(&intent.id, head)?;
+        }
+        return Ok(Assessment::Unchanged);
+    }
     let result = match result {
         Ok(Decision::ComparisonUnavailable {
             detail,
@@ -266,6 +298,7 @@ async fn assess_comparison(
         }
     }
     match result {
+        Ok(Decision::ReviewPending) => unreachable!("returned above"),
         Ok(Decision::CannotVerifyRebase(detail)) => {
             db.hold_merge_intent_for_owner_judgement(
                 &intent.id,

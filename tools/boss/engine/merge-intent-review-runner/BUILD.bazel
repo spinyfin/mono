@@ -1,0 +1,35 @@
+load("@mono_crates_rs//boss-engine-merge-intent-review-runner:data.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "merge-intent-review-runner",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "boss_engine_merge_intent_review_runner",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//tools/boss/engine/core:__pkg__"],
+    deps = [
+        "//tools/boss/engine/merge-intent-review",
+        "//tools/boss/engine/task-scope",
+        "//tools/boss/engine/utils",
+        "//tools/boss/engine/work-db",
+        "//tools/boss/protocol",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)
+
+rust_test(
+    name = "merge-intent-review-runner_test",
+    size = "small",
+    crate = ":merge-intent-review-runner",
+    edition = "2024",
+    deps = all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)

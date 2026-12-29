@@ -13,6 +13,7 @@ rust_library(
         "//tools/boss/engine/app:__pkg__",
         "//tools/boss/engine/core:__pkg__",
         "//tools/boss/engine/execution-runner:__pkg__",
+        "//tools/boss/engine/merge-intent-review-runner:__pkg__",
     ],
     deps = [
         "//tools/boss/claude_client",
