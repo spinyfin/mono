@@ -8,6 +8,11 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::time::DelayQueue;
 
+/// Longest wait the loop will queue. `DelayQueue` panics on deadlines more than
+/// 2^36 ms (about 795 days) past its elapsed time, and callers pass through
+/// times parsed from provider messages.
+const MAX_DELAY: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+
 enum Command {
     Schedule(String, Instant),
     Cancel(String),
@@ -35,7 +40,8 @@ impl TimerWheel {
         Self { commands, loop_handle }
     }
 
-    /// Schedule (or reschedule) `deadline_id` to fire at `deadline`.
+    /// Schedule (or reschedule) `deadline_id` to fire at `deadline`. A deadline
+    /// more than 365 days out is brought forward to 365 days from now.
     pub fn schedule_at(&self, deadline_id: impl Into<String>, deadline: Instant) {
         let _ = self.commands.send(Command::Schedule(deadline_id.into(), deadline));
     }
@@ -70,10 +76,12 @@ async fn run_loop(mut commands: mpsc::UnboundedReceiver<Command>, bus: Arc<Event
             biased;
             command = commands.recv() => match command {
                 Some(Command::Schedule(id, deadline)) => {
+                    let deadline = tokio::time::Instant::from_std(deadline)
+                        .min(tokio::time::Instant::now() + MAX_DELAY);
                     if let Some(key) = keys.get(&id) {
-                        deadlines.reset_at(key, deadline.into());
+                        deadlines.reset_at(key, deadline);
                     } else {
-                        let key = deadlines.insert_at(id.clone(), deadline.into());
+                        let key = deadlines.insert_at(id.clone(), deadline);
                         keys.insert(id, key);
                     }
                 }

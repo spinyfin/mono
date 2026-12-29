@@ -198,3 +198,28 @@ async fn active_queue_resets_deadlines_in_both_directions() {
         })
     );
 }
+
+// `DelayQueue` panics on deadlines more than about two years out, which would
+// end the loop task and silently drop every later timer. The first call covers
+// insertion, the second the reset of a pending id.
+#[tokio::test(start_paused = true)]
+async fn far_future_deadlines_do_not_stop_later_timers() {
+    const YEAR: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+    let bus = Arc::new(EventBus::new());
+    let mut sub = bus.subscribe(TopicFilter::kind(EventKind::Timer));
+    let wheel = TimerWheel::spawn(Arc::clone(&bus));
+
+    wheel.schedule_after("far", 5 * YEAR);
+    wheel.schedule_after("far", 6 * YEAR);
+    wheel.schedule_after("soon", Duration::from_secs(10));
+
+    let event = tokio::time::timeout(Duration::from_secs(60), sub.recv())
+        .await
+        .expect("the timer loop must survive far-future deadlines");
+    assert_eq!(
+        event,
+        Some(Event::Timer {
+            deadline_id: "soon".into()
+        })
+    );
+}

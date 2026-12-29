@@ -517,8 +517,8 @@ async fn reconcile_on_blocking_pool(
 /// deadline for every currently-live `Working` slot whose work item has an
 /// envelope and that isn't already in `scheduled_ids` (its remaining time is
 /// recomputed from `started_epoch` each pass, so an already-scheduled slot's
-/// deadline hasn't meaningfully changed — skipping it avoids pushing a
-/// redundant entry onto the timer wheel's heap every interval), timed to
+/// deadline hasn't meaningfully changed — skipping it avoids a redundant
+/// reschedule every interval), timed to
 /// elapse when that execution's envelope does, and cancel the deadline for
 /// any id in `scheduled_ids` that is no longer a candidate (finished, reaped,
 /// or its slot otherwise left `Working`) so the wheel never accumulates
