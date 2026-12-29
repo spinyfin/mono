@@ -147,134 +147,21 @@ pub async fn answer_list_hosted_panes(server: &TestServer, sink: &SessionSink, h
     answer_list_hosted_panes_state(&server.inner, sink, hosted).await;
 }
 
-/// [`boss_engine_completion::PrDetector`] stub returning one canned status.
-pub struct FixedPrDetector(pub boss_engine_completion::PrStatus);
+pub use boss_engine_app_test_support::proposal_fakes::{FixedPrDetector, SettableHeadRefVerifier};
 
-#[async_trait::async_trait]
-impl boss_engine_completion::PrDetector for FixedPrDetector {
-    async fn detect_pr(
-        &self,
-        _repo_remote_url: &str,
-        _expected_branch: &str,
-    ) -> anyhow::Result<boss_engine_completion::PrStatus> {
-        Ok(self.0.clone())
-    }
-}
-
-/// [`boss_engine_completion::BranchVerifier`] stub whose `fetch_pr_head_ref`
-/// answers a branch the test sets after it knows the execution id.
-#[derive(Default)]
-pub struct SettableHeadRefVerifier {
-    head_ref: std::sync::Mutex<Option<String>>,
-}
-
-impl SettableHeadRefVerifier {
-    pub fn set_head_ref(&self, branch: &str) {
-        *self.head_ref.lock().unwrap() = Some(branch.to_owned());
-    }
-}
-
-#[async_trait::async_trait]
-impl boss_engine_completion::BranchVerifier for SettableHeadRefVerifier {
-    async fn fetch_pr_head_ref(&self, _repo_slug: &str, _pr_number: u64) -> anyhow::Result<String> {
-        self.head_ref
-            .lock()
-            .unwrap()
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("head ref not configured"))
-    }
-    async fn fetch_pr_head_oid(&self, _: &str, _: u64) -> anyhow::Result<String> {
-        Ok("oid".into())
-    }
-    async fn fetch_pr_head_oid_fresh(&self, _: &str, _: u64) -> anyhow::Result<String> {
-        Ok("oid".into())
-    }
-    async fn fetch_diff_line_count(&self, _: &str, _: &str, _: &str) -> anyhow::Result<u64> {
-        Ok(999)
-    }
-    async fn fetch_pr_base_ref(&self, _: &str, _: u64) -> anyhow::Result<String> {
-        Ok("main".into())
-    }
-    async fn fetch_diff_signature(&self, _: &str, _: &str, _: &str) -> anyhow::Result<String> {
-        Ok("sig".into())
-    }
-    async fn fetch_pr_title_and_body(&self, _: &str, _: u64) -> anyhow::Result<(String, String)> {
-        Ok((String::new(), String::new()))
-    }
-}
-
-pub struct EmptyProposalWorkspace;
-
-#[async_trait::async_trait]
-impl boss_engine_completion::WorkspaceDiffVerifier for EmptyProposalWorkspace {
-    async fn is_workspace_contribution_empty(&self, _path: &std::path::Path) -> anyhow::Result<bool> {
-        Ok(true)
-    }
-}
-
-pub(in crate::app) fn new_execution_state(server_state: &ServerState, chore_name: &str) -> (String, String) {
-    new_execution_with_repo_state(
-        server_state,
-        chore_name,
-        boss_engine_runtime::test_support::TEST_REPO_REMOTE_URL,
-    )
-}
+pub use boss_engine_app_test_support::database_fixtures::{
+    EmptyProposalWorkspace, review_classification, review_report_payload,
+};
+pub(in crate::app) use boss_engine_app_test_support::database_fixtures::{
+    new_execution_state, new_execution_with_repo_state, task_status_state,
+};
 
 pub fn new_execution(server: &TestServer, chore_name: &str) -> (String, String) {
-    new_execution_state(&server.inner, chore_name)
+    new_execution_state(server, chore_name)
 }
-
-pub(in crate::app) fn new_execution_with_repo_state(
-    server_state: &ServerState,
-    chore_name: &str,
-    repo: &str,
-) -> (String, String) {
-    let db = &server_state.work_db;
-    let product = boss_engine_runtime::test_support::create_test_product_with_repo(db, "Boss", Some(repo));
-    let chore = boss_engine_runtime::test_support::create_test_chore(db, product.id, chore_name);
-    let execution = boss_engine_runtime::test_support::create_ready_chore_execution(db, chore.id.clone());
-    (execution.id, chore.id)
-}
-
 pub fn new_execution_with_repo(server: &TestServer, chore_name: &str, repo: &str) -> (String, String) {
-    new_execution_with_repo_state(&server.inner, chore_name, repo)
+    new_execution_with_repo_state(server, chore_name, repo)
 }
-
-pub(in crate::app) fn task_status_state(server_state: &ServerState, work_item_id: &str) -> boss_protocol::TaskStatus {
-    match server_state.work_db.get_work_item(work_item_id).unwrap() {
-        boss_work_db::WorkItem::Task(task) | boss_work_db::WorkItem::Chore(task) => task.status,
-        other => panic!("expected a task/chore, got {other:?}"),
-    }
-}
-
 pub fn task_status(server: &TestServer, work_item_id: &str) -> boss_protocol::TaskStatus {
-    task_status_state(&server.inner, work_item_id)
-}
-
-pub fn review_classification() -> boss_protocol::ReviewClassification {
-    boss_protocol::ReviewClassification::builder()
-        .changed_files(vec!["src/lib.rs".to_owned()])
-        .complexity_flags(vec![])
-        .has_production_code(true)
-        .metadata_missing(vec![])
-        .production_languages(vec![boss_protocol::ReviewLanguageBucket::Rust])
-        .profile(boss_protocol::ReviewProfile::Light)
-        .subsystem_buckets(vec!["src".to_owned()])
-        .build()
-}
-
-pub fn review_report_payload(batch_id: &str, target_sha: &str) -> serde_json::Value {
-    serde_json::json!({
-        "batch_id": batch_id,
-        "target_sha": target_sha,
-        "report": {
-            "batch_id": batch_id,
-            "pr_url": "https://github.com/example/repo/pull/42",
-            "target_sha": target_sha,
-            "phase": "pre_merge",
-            "summary": "Clean.",
-            "coverage": {"files_inspected": [], "files_omitted": [], "limitations": []},
-            "findings": []
-        }
-    })
+    task_status_state(server, work_item_id)
 }

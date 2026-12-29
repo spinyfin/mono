@@ -14,6 +14,7 @@
 //!   re-exported with `pub use` from `test_api`.
 
 mod conversation;
+mod proposal_adapter;
 pub use conversation::*;
 mod board_dispatch;
 mod probe;
@@ -47,13 +48,10 @@ pub use boss_engine_runtime::worker_registry::WorkerRegistry;
 use boss_event_bus::EventBus;
 use boss_execution_contracts::ExecutionPublisher;
 use boss_observation_contracts::ci_observations::CiObservations;
-use boss_protocol::{
-    EngineToAppRequest, EngineToAppResponse, FrontendEvent, FrontendEventEnvelope, FrontendRequest, TopicEventPayload,
-};
+use boss_protocol::{EngineToAppRequest, EngineToAppResponse, FrontendRequest};
 use boss_rpc_session_queue::session_queue::{SessionSink, TopicBroker};
 use boss_work_db::WorkDb;
 use tokio::net::UnixStream;
-use tokio::sync::oneshot;
 
 use super::ServerState;
 
@@ -195,23 +193,7 @@ pub struct TestServer {
     pub(in crate::app) inner: Arc<ServerState>,
 }
 
-/// Every app unit test owns fresh storage; no native backend is in this crate.
-#[derive(Default)]
-pub struct MemoryCredentialStore(std::sync::Mutex<Option<String>>);
-
-impl boss_credential_store::CredentialStore for MemoryCredentialStore {
-    fn get_raw(&self) -> Result<Option<String>, boss_credential_store::CredentialStoreError> {
-        Ok(self.0.lock().unwrap().clone())
-    }
-    fn set_raw(&self, value: &str) -> Result<(), boss_credential_store::CredentialStoreError> {
-        *self.0.lock().unwrap() = Some(value.to_owned());
-        Ok(())
-    }
-    fn delete_raw(&self) -> Result<(), boss_credential_store::CredentialStoreError> {
-        *self.0.lock().unwrap() = None;
-        Ok(())
-    }
-}
+pub use boss_engine_app_test_support::credentials::MemoryCredentialStore;
 
 pub fn test_credentials() -> Credentials {
     Credentials {
@@ -225,28 +207,10 @@ pub(in crate::app) fn build_server_state(
     mut overrides: ServerStateOverrides,
     credentials: Credentials,
 ) -> (Arc<ServerState>, tempfile::TempDir) {
-    overrides
-        .run_cost_capture
-        .get_or_insert_with(|| Arc::new(boss_engine_runtime::run_cost::RunCostCapture::new()));
-    // Copy the storage fixture's immutable, fully migrated schema instead of
-    // replaying every migration for every server (480 times in the question
-    // matrix alone). Each fixture still owns its own on-disk WAL database.
-    // An injected `work_db` is kept so a restart can rebuild ServerState over
-    // the same file.
-    let temp = if overrides.work_db.is_none() {
-        let (temp, db) = boss_work_db::test_support::open_db();
-        overrides.work_db = Some(db);
-        temp
-    } else {
-        tempfile::tempdir().unwrap()
-    };
-    let cfg = Arc::new(RuntimeConfig::from_parts(
-        boss_engine_runtime::config::WorkConfig::builder()
-            .cwd(temp.path().to_path_buf())
-            .db_path(temp.path().join("state.db"))
-            .build(),
-        None,
-    ));
+    let (cfg, temp) = boss_engine_app_test_support::server_config::prepare_server(
+        &mut overrides.work_db,
+        &mut overrides.run_cost_capture,
+    );
     let state = ServerState::new_arc_with_credentials(cfg, None, None, overrides, credentials).unwrap();
     (state, temp)
 }
@@ -338,11 +302,7 @@ impl TestServer {
     }
 
     pub fn with_fakes() -> (Self, tempfile::TempDir) {
-        Self::with_overrides(ServerStateOverrides {
-            cube_client: Some(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsCube)),
-            execution_runner: Some(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsRunner)),
-            ..Default::default()
-        })
+        Self::with_overrides(boss_engine_app_test_support::server_services::with_fakes().into())
     }
 
     /// Build over an already-configured [`RuntimeConfig`]. The caller keeps
@@ -806,13 +766,7 @@ pub(crate) fn source_collector_overrides(
     collector: boss_engine_completion::review_guide_capture::SourcePacketCollector,
     branch_verifier: Arc<dyn boss_engine_completion::BranchVerifier>,
 ) -> ServerStateOverrides {
-    ServerStateOverrides {
-        cube_client: Some(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsCube)),
-        execution_runner: Some(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsRunner)),
-        source_packet_collector: Some(collector),
-        branch_verifier: Some(branch_verifier),
-        ..Default::default()
-    }
+    boss_engine_app_test_support::server_services::with_source_collector(collector, branch_verifier).into()
 }
 
 pub fn test_server_state_with_source_collector(
@@ -827,18 +781,12 @@ pub(crate) fn fakes_pr_detector_overrides(
     workspace_diff_verifier: Option<Arc<dyn boss_engine_completion::WorkspaceDiffVerifier>>,
     branch_verifier: Option<Arc<dyn boss_engine_completion::BranchVerifier>>,
 ) -> ServerStateOverrides {
-    ServerStateOverrides {
-        cube_client: Some(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsCube)),
-        execution_runner: Some(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsRunner)),
-        pr_detector: Some(pr_detector),
-        branch_verifier,
-        pr_state_checker: Some(Arc::new(
-            boss_work_db::FakePrStateChecker::always(boss_work_db::PrOpenState::Open)
-                .with_base(boss_work_db::PrBaseVerdict::DefaultBranch),
-        )),
+    boss_engine_app_test_support::server_services::with_pr_detector(
+        pr_detector,
         workspace_diff_verifier,
-        ..Default::default()
-    }
+        branch_verifier,
+    )
+    .into()
 }
 
 pub fn test_server_state_with_fakes_and_pr_detector(
@@ -860,42 +808,7 @@ pub fn test_server_state_with_fakes_pr_detector_and_verifier(
     ))
 }
 
-pub fn make_session_sink() -> Arc<SessionSink> {
-    let (shutdown_tx, _shutdown_rx) = oneshot::channel::<()>();
-    Arc::new(SessionSink::new(shutdown_tx, frontend_metrics::test_registry()))
-}
-
-pub fn topic_envelope(topic: &str, revision: u64) -> FrontendEventEnvelope {
-    FrontendEventEnvelope::push_with_revision(
-        revision,
-        FrontendEvent::TopicEvent {
-            topic: topic.to_owned(),
-            revision,
-            origin_session_id: "test".to_owned(),
-            origin_request_id: None,
-            event: TopicEventPayload::WorkInvalidated {
-                reason: "test".to_owned(),
-                product_id: None,
-                item_ids: vec![],
-                class: boss_protocol::InvalidationClass::Structural,
-            },
-        },
-    )
-}
-
-pub fn response_envelope(request_id: &str) -> FrontendEventEnvelope {
-    FrontendEventEnvelope::response(request_id.to_owned(), FrontendEvent::ProductsList { products: vec![] })
-}
-
-pub fn engine_request_envelope(request_id: &str) -> FrontendEventEnvelope {
-    FrontendEventEnvelope::push(FrontendEvent::EngineRequest {
-        request_id: request_id.to_owned(),
-        request: EngineToAppRequest::DetachWorkerPane(boss_protocol::DetachWorkerPaneInput {
-            run_id: "run-test".into(),
-            slot_id: 1,
-        }),
-    })
-}
+pub use boss_engine_app_test_support::session_fixtures::*;
 
 pub async fn handle_frontend_connection(
     stream: UnixStream,

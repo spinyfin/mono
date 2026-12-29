@@ -5,6 +5,9 @@ load("//tools/boss/engine/core:runtime.bzl", "app_fixture_aliases")
 exports_files(["Cargo.toml"])
 
 _FIXTURE_DEPS = [
+    "//tools/boss/github",
+    "//tools/boss/credential-store",
+    "//tools/boss/engine/execution-contracts:execution_contracts_test_support",
     "//tools/boss/engine/completion:completion_test_support",
     "//tools/boss/engine/effort",
     "//tools/boss/engine/live-worker-state:live_worker_state_test_support",

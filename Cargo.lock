@@ -1155,6 +1155,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "bon",
+ "boss-credential-store",
  "boss-engine-completion",
  "boss-engine-dispatch",
  "boss-engine-effort",
@@ -1162,6 +1164,8 @@ dependencies = [
  "boss-engine-runtime",
  "boss-engine-test-support",
  "boss-event-bus",
+ "boss-execution-contracts",
+ "boss-github",
  "boss-protocol",
  "boss-rpc-session-queue",
  "boss-rpc-work-catalog",

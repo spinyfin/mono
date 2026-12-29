@@ -233,3 +233,20 @@ impl boss_engine_completion::PrDetector for FixedPrDetector {
         Ok(self.0.clone())
     }
 }
+
+pub fn register_idle_worker_handles(
+    worker_registry: &boss_engine_runtime::worker_registry::WorkerRegistry,
+    live_worker_states: &boss_engine_live_worker_state::LiveWorkerStateRegistry,
+    run_id: &str,
+    slot_id: u8,
+) {
+    use boss_protocol::WorkerActivity;
+    worker_registry.register_run_slot(run_id, slot_id);
+    live_worker_states.register_spawn(slot_id, run_id.to_owned(), "claude-opus-4-7", 0, None);
+    live_worker_states.set_activity_for_test(slot_id, WorkerActivity::Idle);
+    assert_eq!(
+        live_worker_states.get(slot_id).unwrap().activity,
+        WorkerActivity::Idle,
+        "register_idle_worker precondition: slot must be Idle",
+    );
+}

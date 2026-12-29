@@ -25,3 +25,7 @@ boss-engine-effort = { path = "../effort" }
 boss-engine-live-worker-state = { path = "../live-worker-state", features = ["test-support"] }
 boss-tmux = { path = "../../tmux" }
 boss-worker-processes = { path = "../../worker-processes" }
+boss-credential-store = { path = "../../credential-store" }
+bon = { workspace = true }
+boss-execution-contracts = { path = "../execution-contracts", features = ["test-support"] }
+boss-github = { path = "../../github" }

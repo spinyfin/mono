@@ -55,31 +55,11 @@ impl TestServer {
 pub fn test_server_state_with_pr_state_checker(
     checker: Arc<dyn boss_work_db::PrStateChecker>,
 ) -> (TestServer, tempfile::TempDir) {
-    TestServer::with_overrides(ServerStateOverrides {
-        cube_client: Some(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsCube)),
-        execution_runner: Some(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsRunner)),
-        pr_state_checker: Some(checker),
-        ..Default::default()
-    })
+    TestServer::with_overrides(boss_engine_app_test_support::server_services::with_pr_state_checker(checker).into())
 }
 
 pub fn restore_persisted_dispatch_pause(db: &WorkDb, coordinator: &ExecutionCoordinator) -> bool {
     super::super::handler_helpers::restore_persisted_dispatch_pause(db, coordinator)
 }
 
-pub fn register_idle_worker_handles(
-    worker_registry: &boss_engine_runtime::worker_registry::WorkerRegistry,
-    live_worker_states: &LiveWorkerStateRegistry,
-    run_id: &str,
-    slot_id: u8,
-) {
-    use boss_protocol::WorkerActivity;
-    worker_registry.register_run_slot(run_id, slot_id);
-    live_worker_states.register_spawn(slot_id, run_id.to_owned(), "claude-opus-4-7", 0, None);
-    live_worker_states.set_activity_for_test(slot_id, WorkerActivity::Idle);
-    assert_eq!(
-        live_worker_states.get(slot_id).unwrap().activity,
-        WorkerActivity::Idle,
-        "register_idle_worker precondition: slot must be Idle",
-    );
-}
+pub use boss_engine_app_test_support::worker_helpers::register_idle_worker_handles;
