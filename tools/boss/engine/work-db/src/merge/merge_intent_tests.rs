@@ -1,6 +1,9 @@
 use super::*;
 use boss_protocol::{
-    MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_CI_FIX_DECLINED, MERGE_INTENT_REASON_OWNER_DECLINED, ProposalKind,
+    MERGE_INTENT_INVALIDATED, MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_BLOCKED,
+    MERGE_INTENT_REASON_CHANGES_REQUESTED, MERGE_INTENT_REASON_CI_FIX_DECLINED,
+    MERGE_INTENT_REASON_MOVED_OUT_OF_REVIEW, MERGE_INTENT_REASON_NON_REMEDIATION_REVISION,
+    MERGE_INTENT_REASON_OWNER_DECLINED, MERGE_INTENT_REASON_PARKED, MERGE_INTENT_REASON_PR_REBOUND, ProposalKind,
     ProposalState, QueueCiEvidence, QueueCiRun, RunDoneOutcome, RunDoneProposalPayload,
 };
 
@@ -607,25 +610,6 @@ fn dequeue_replays_cannot_replace_a_newer_obligation_or_request() {
 }
 
 #[test]
-fn upgrading_revision_triggers_keeps_the_new_ending_on_the_card() {
-    let f = fixture();
-    let intent = f.request();
-    let conn = f.db.connect().unwrap();
-    // Recreate the shipped trigger pair, then apply the new migration.
-    migrate(&conn).unwrap();
-    migrate_dequeue_tracking(&conn).unwrap();
-    let clear_triggers: i64 = conn.query_row(
-        "SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name = 'merge_intents_clear_ended_on_revision'",
-        [], |row| row.get(0)
-    ).unwrap();
-    assert_eq!(clear_triggers, 0);
-    drop(conn);
-    f.revision("operator");
-    assert_eq!(f.on_card().unwrap().id, intent.id);
-    assert_eq!(f.stored(&intent.id).status, MERGE_INTENT_INVALIDATED);
-}
-
-#[test]
 fn a_revision_that_is_not_an_automatic_fix_ends_the_request() {
     for created_via in [
         "pr_review:exec_1",
@@ -849,96 +833,6 @@ fn writes_to_the_table_are_journaled_as_board_input_changes() {
     )
     .unwrap();
     assert!(journaled(&f.db.connect().unwrap()) > after_request);
-}
-
-#[test]
-fn upgrading_to_lasting_endings_keeps_sentences_and_marks_history_traced() {
-    let f = fixture();
-    let old = f.request();
-    f.db.end_merge_intent(
-        &old.id,
-        &MergeIntentEnd {
-            status: MERGE_INTENT_LAPSED,
-            reason: MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE,
-            detail: Some("Merge again when ready.".into()),
-            decided_head_sha: Some("head-1".into()),
-        },
-    )
-    .unwrap();
-    let standing = f.request();
-    let conn = f.db.connect().unwrap();
-    // Rebuild the schema as shipped before this migration, with one
-    // request that ended long ago and one still standing.
-    migrate(&conn).unwrap();
-    migrate_dequeue_tracking(&conn).unwrap();
-    conn.execute_batch(
-        "DROP INDEX merge_intents_untraced_idx;
-         ALTER TABLE merge_intents DROP COLUMN traced_at;",
-    )
-    .unwrap();
-    let journaled_before: i64 = conn
-        .query_row("SELECT COUNT(*) FROM board_changes", [], |row| row.get(0))
-        .unwrap();
-
-    migrate_rearm(&conn).unwrap();
-
-    let triggers: Vec<String> = conn
-        .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name IN ('tasks', 'merge_intents') AND name LIKE '%merge_intents%' ORDER BY name")
-        .unwrap()
-        .query_map([], |row| row.get(0))
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap();
-    assert_eq!(
-        triggers,
-        [
-            "board_changes_merge_intents_DELETE",
-            "board_changes_merge_intents_INSERT",
-            "board_changes_merge_intents_UPDATE",
-            "merge_intents_clear_dequeue_on_end",
-            "merge_intents_end_automatic_on_head_move",
-            "merge_intents_end_on_revision",
-            "merge_intents_follow_task",
-            "merge_intents_withdraw_submission_on_end",
-        ],
-        "the card-clearing head-move trigger is gone, dequeue-clear remains, and the board journal is whole"
-    );
-    let journaled_after: i64 = conn
-        .query_row("SELECT COUNT(*) FROM board_changes", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(
-        journaled_after, journaled_before,
-        "marking history traced is not a board change"
-    );
-    let traced = |id: &str| -> Option<String> {
-        conn.query_row("SELECT traced_at FROM merge_intents WHERE id = ?1", [id], |row| {
-            row.get(0)
-        })
-        .unwrap()
-    };
-    assert!(
-        traced(&old.id).is_some(),
-        "a request that ended before the upgrade is history"
-    );
-    assert!(
-        traced(&standing.id).is_none(),
-        "a standing request has nothing to trace yet"
-    );
-    drop(conn);
-    assert_eq!(
-        f.db.trace_ended_merge_intents().unwrap(),
-        0,
-        "history is not logged as news"
-    );
-
-    // The upgraded trigger ends the standing request and later fixes
-    // leave its sentence alone.
-    f.revision("pr_review:exec_1");
-    f.revision(&format!("{CREATED_VIA_CI_FIX_PREFIX}later"));
-    let shown = f.on_card().unwrap();
-    assert_eq!(shown.id, standing.id);
-    assert_eq!(shown.status, MERGE_INTENT_INVALIDATED);
-    assert_eq!(f.db.trace_ended_merge_intents().unwrap(), 1);
 }
 
 #[test]

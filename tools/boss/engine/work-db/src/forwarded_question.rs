@@ -8,12 +8,7 @@ use serde_json::Value;
 
 use crate::WorkDb;
 
-pub(crate) const MIGRATION_ID: &str = "20261218_1400_forwarded_question_rewrites";
 pub(crate) const METADATA_KEY: &str = "forwarded_question_rewrites";
-
-pub(crate) fn migrate(conn: &Connection) -> Result<()> {
-    crate::schema_gatekeeper::wrap_open_operator_questions_forward_projection(conn)
-}
 
 /// Default-on kill switch mirrored in `metadata`. Missing rows keep rewrites on.
 pub(crate) fn rewrites_enabled(conn: &Connection) -> Result<bool> {

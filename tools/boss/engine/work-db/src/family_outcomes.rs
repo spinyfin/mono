@@ -32,7 +32,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::*;
 use crate::cost_report_db::{COST_RECORD_COLUMNS, map_staged_cost_run_record};
-use crate::schema_init::table_has_column;
 use boss_engine_storage_values::{
     CostRunRecord, ExperimentEventRecord, FamilyEnrolmentRecord, FamilyOutcomeRecord, FollowupSignals,
     RecordedLaunchArm,
@@ -40,39 +39,6 @@ use boss_engine_storage_values::{
 use boss_protocol::CREATED_VIA_CI_FIX_PREFIX;
 
 mod escape_signals;
-
-pub(crate) const MIGRATION_ID: &str = "20261127_2200_pr_family_outcomes";
-pub(crate) const FIRST_GREEN_MIGRATION_ID: &str = "20261203_0100_family_outcomes_first_green_at";
-
-pub(crate) fn migrate(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS pr_family_outcomes (
-            work_item_id  TEXT PRIMARY KEY,
-            opened_at     TEXT NOT NULL,
-            first_driver  TEXT,
-            baseline_head TEXT,
-            first_head    TEXT,
-            first_ci      TEXT,
-            merged_at     TEXT
-         )",
-    )?;
-    Ok(())
-}
-
-/// Add `first_green_at` (when the family first became ready for review) and
-/// `green_tracked` (whether the family was opened late enough to be measured).
-/// Families opened before these columns existed keep `green_tracked = 0`: their
-/// start is not comparable, so they are left out of the start-to-ready
-/// comparison, not back-filled by the next poll.
-pub(crate) fn migrate_first_green_at(conn: &Connection) -> Result<()> {
-    if !table_has_column(conn, "pr_family_outcomes", "first_green_at")? {
-        conn.execute_batch("ALTER TABLE pr_family_outcomes ADD COLUMN first_green_at TEXT")?;
-    }
-    if !table_has_column(conn, "pr_family_outcomes", "green_tracked")? {
-        conn.execute_batch("ALTER TABLE pr_family_outcomes ADD COLUMN green_tracked INTEGER NOT NULL DEFAULT 0")?;
-    }
-    Ok(())
-}
 
 /// A launched execution, as the launch record itself defines one: a model was
 /// recorded at the first successful spawn. Driver may already be set from

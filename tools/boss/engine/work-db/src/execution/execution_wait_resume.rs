@@ -1,21 +1,6 @@
 //! Durable wake ownership, separate from expiry and from observed resumption.
 use crate::*;
 
-pub(crate) const MIGRATION_ID: &str = "20261218_0700_execution_wait_resume";
-
-pub(crate) fn migrate(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS execution_wait_resumes (
-            wait_id TEXT PRIMARY KEY REFERENCES execution_declared_waits(id) ON DELETE CASCADE,
-            probe_id TEXT,
-            state TEXT NOT NULL CHECK (state IN ('queued', 'writing', 'written', 'resumed', 'failed')),
-            observed_at INTEGER NOT NULL,
-            detail TEXT NOT NULL
-        );",
-    )?;
-    Ok(())
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WaitResumeRecord {
     pub probe_id: Option<String>,

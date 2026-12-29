@@ -11,33 +11,6 @@
 use super::*;
 use boss_engine_recovery::execution_bookmark::LegacyCleanupReport;
 
-pub(crate) const MIGRATION_ID: &str = "20261110_0755_legacy_store_cleanup";
-
-pub(crate) fn migrate(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS legacy_store_cleanups (
-            host_id TEXT NOT NULL,
-            repo_path TEXT NOT NULL,
-            cube_repo_id TEXT,
-            attempts INTEGER NOT NULL DEFAULT 0,
-            last_attempt_at TEXT,
-            last_error TEXT,
-            completed_at TEXT,
-            archived_count INTEGER NOT NULL DEFAULT 0,
-            forgotten_count INTEGER NOT NULL DEFAULT 0,
-            kept_count INTEGER NOT NULL DEFAULT 0,
-            gc_error TEXT,
-            PRIMARY KEY (host_id, repo_path)
-         );
-         INSERT OR IGNORE INTO legacy_store_cleanups (host_id, repo_path, cube_repo_id)
-            SELECT eb.host_id, eb.repo_path, MAX(we.cube_repo_id)
-            FROM execution_bookmarks eb
-            LEFT JOIN work_executions we ON we.id = eb.execution_id
-            GROUP BY eb.host_id, eb.repo_path;",
-    )?;
-    Ok(())
-}
-
 /// A store whose cleanup has not completed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LegacyStoreCleanup {

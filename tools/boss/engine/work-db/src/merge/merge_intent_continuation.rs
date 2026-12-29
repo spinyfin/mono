@@ -134,16 +134,6 @@ pub enum MergeIntentDeltaFindingsWait {
     AllNonBlocking,
 }
 
-pub(crate) fn migrate_review_attempts(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS merge_intent_review_attempts (
-        intent_id TEXT NOT NULL, head_sha TEXT NOT NULL, attempts INTEGER NOT NULL,
-        last_attempt INTEGER NOT NULL, error_class TEXT, detail TEXT,
-        PRIMARY KEY(intent_id, head_sha))",
-    )?;
-    Ok(())
-}
-
 /// Preserve authorization from a legacy queue entry without reviving any ended request.
 pub(crate) fn adopt_queue_request(conn: &Connection, id: &str, pr: &str, head: &str) -> Result<()> {
     let exists: bool = conn.query_row(

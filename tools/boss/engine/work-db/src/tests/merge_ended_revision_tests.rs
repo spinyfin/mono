@@ -120,15 +120,6 @@ fn work_tree_names_running_review_revision_and_keeps_conflict_case() {
 
 fn exercise_ended_revision_card(legacy_ending: bool) {
     let db = test_db();
-    if legacy_ending {
-        crate::merge_intent::migrate_rearm(&db.connect().unwrap()).unwrap();
-    } else {
-        // Upgrading a shipped trigger and replaying the new migration are safe.
-        let conn = db.connect().unwrap();
-        crate::merge_intent::migrate_rearm(&conn).unwrap();
-        crate::merge_intent::migrate_revision_cause(&conn).unwrap();
-        crate::merge_intent::migrate_revision_cause(&conn).unwrap();
-    }
     let product = create_test_product_named(&db, "Ended-revision-card");
     let chore = create_test_chore_manual(&db, product.id.clone(), "Fix board");
     db.update_work_item(
@@ -160,6 +151,16 @@ fn exercise_ended_revision_card(legacy_ending: bool) {
             &FakePrStateChecker::always(PrOpenState::Open),
         )
         .unwrap();
+    if legacy_ending {
+        // A request ended before the sentence named the revision.
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE merge_intents SET detail = ?2 WHERE work_item_id = ?1",
+                rusqlite::params![chore.id, REVIEW_ENDED],
+            )
+            .unwrap();
+    }
     db.connect()
         .unwrap()
         .execute("UPDATE tasks SET status = 'active' WHERE id = ?1", [&revision.id])
@@ -390,8 +391,6 @@ fn cleared_blocker_ends_failure_presentation_but_keeps_request_again_action() {
 #[test]
 fn legacy_ending_attribution_survives_second_boundary_without_misattributing_neighbours() {
     let db = test_db();
-    crate::merge_intent::migrate_rearm(&db.connect().unwrap()).unwrap();
-
     let product = create_test_product_named(&db, "Second-boundary-legacy-ending");
     let chore = create_test_chore_manual(&db, product.id.clone(), "Fix board");
     db.update_work_item(
@@ -454,9 +453,11 @@ fn legacy_ending_attribution_survives_second_boundary_without_misattributing_nei
     // revisions before `merge_intents.created_at` and after `ended_at`.
     {
         let conn = db.connect().unwrap();
+        // The nameless sentence makes attribution come from the lookup.
         conn.execute(
-            "UPDATE merge_intents SET created_at = '1700000100', ended_at = '1700000106' WHERE work_item_id = ?1",
-            [&chore.id],
+            "UPDATE merge_intents SET created_at = '1700000100', ended_at = '1700000106', detail = ?2
+             WHERE work_item_id = ?1",
+            rusqlite::params![chore.id, REVIEW_ENDED],
         )
         .unwrap();
         conn.execute(

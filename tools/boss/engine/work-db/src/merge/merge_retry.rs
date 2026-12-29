@@ -5,18 +5,6 @@ use boss_backoff::exponential_delay;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::time::Duration;
 
-pub(crate) const MIGRATION_ID: &str = "20261213_2200_merge_github_retries";
-
-pub(crate) fn migrate(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS merge_github_retries (
-        intent_id TEXT PRIMARY KEY REFERENCES merge_intents(id) ON DELETE CASCADE,
-        failures INTEGER NOT NULL, next_retry_at INTEGER NOT NULL
-    )",
-    )?;
-    Ok(())
-}
-
 impl WorkDb {
     /// The caller's ordinary merge sweep resumes only once this deadline passes.
     pub fn merge_retry_due(&self, intent_id: &str, now: i64) -> Result<bool> {

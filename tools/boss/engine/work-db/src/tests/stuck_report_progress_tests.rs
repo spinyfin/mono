@@ -337,33 +337,11 @@ fn behind_does_not_outrank_a_dead_review() {
 }
 
 #[test]
-fn execution_wait_migration_preserves_ages_and_removes_ledger_coupling() {
+fn execution_wait_history_writes_survive_without_audit_tables() {
     let db = crate::test_support::open_with_cached_schema(temp_db_path("stuck-execution-history")).unwrap();
     let (_, id, execution) = make_waiting_human_chore(&db, "Wait");
     let conn = db.connect().unwrap();
-    conn.execute_batch("DROP TRIGGER execution_wait_history_insert; DROP TRIGGER execution_wait_history_update; DROP TABLE execution_wait_history;").unwrap();
-    crate::stuck_report::migrate_wait_history(&conn).unwrap();
-    conn.execute("UPDATE task_status_audit SET changed_at = 12345, age_is_lower_bound = 0 WHERE property = 'execution_waiting_human'", []).unwrap();
-    crate::execution_wait_history::migrate(&conn).unwrap();
-    let timestamp: i64 = conn
-        .query_row(
-            "SELECT changed_at FROM execution_wait_history WHERE execution_id = ?1",
-            [&execution],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(timestamp, 12345);
-    let count: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM task_status_audit WHERE property = 'execution_waiting_human'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(count, 0);
-    // Abandonment recording depends on the ledger; wait-history writes must
-    // still work when the audit tables are absent.
-    // Remove observers of the table this fixture intentionally deletes, including
+    // Remove observers of the audit table this fixture deletes, including
     // merge-intent observers reached by execution lifecycle guards.
     crate::merge_intent_audit::drop_lifecycle_triggers(&conn).unwrap();
     let audit_observers: Vec<String> = conn

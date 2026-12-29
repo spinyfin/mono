@@ -312,50 +312,8 @@ fn trigger_ended_merge_request_clears_conflict_dequeue_without_new_head() {
 }
 
 #[test]
-fn clear_dequeue_migration_backfills_ended_rows_and_reconcile_clears_orphan_intent_reason() {
-    // Pre-existing row already in ended state before migration runs.
-    let db = test_db();
-    let (product, id) = seed_review_chore(&db, "backfill-ended-dequeue");
-    rejected(&db, &id, Some("original"));
-    let conn = db.connect().unwrap();
-    conn.execute_batch("DROP TRIGGER IF EXISTS merge_intents_clear_dequeue_on_end;")
-        .unwrap();
-    conn.execute(
-        "UPDATE merge_intents SET status = 'invalidated', ended_at = '5' WHERE work_item_id = ?1",
-        [&id],
-    )
-    .unwrap();
-    let before_reason: Option<String> = conn
-        .query_row("SELECT github_dequeue_reason FROM tasks WHERE id = ?1", [&id], |r| {
-            r.get(0)
-        })
-        .unwrap();
-    assert_eq!(before_reason.as_deref(), Some("merge_conflict"));
-
-    crate::merge_intent::migrate_clear_dequeue_on_end(&conn).unwrap();
-    let (after_reason, watermark): (Option<String>, Option<i64>) = conn
-        .query_row(
-            "SELECT t.github_dequeue_reason, mi.last_dequeue_at
-             FROM tasks t JOIN merge_intents mi ON mi.work_item_id = t.id WHERE t.id = ?1",
-            [&id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .unwrap();
-    assert_eq!(after_reason, None);
-    assert_eq!(watermark, Some(2));
-    drop(conn);
-    assert_conflict_dequeue_stays_cleared_after_replay(&db, &product, &id, Some("original"));
-
-    db.connect()
-        .unwrap()
-        .execute(
-            "UPDATE merge_intents SET last_dequeue_at = NULL WHERE work_item_id = ?1",
-            [&id],
-        )
-        .unwrap();
-    assert_conflict_dequeue_stays_cleared_after_replay(&db, &product, &id, Some("original"));
-
-    // Orphan intent.last_dequeue_reason when tasks.github_dequeue_reason is already NULL.
+fn reconcile_clears_orphan_intent_dequeue_reason() {
+    // The intent still names a conflict that the task no longer records.
     let db = test_db();
     let (product, id) = seed_review_chore(&db, "orphan-intent-reason");
     rejected(&db, &id, Some("original"));

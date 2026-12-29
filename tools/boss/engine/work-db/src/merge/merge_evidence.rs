@@ -3,20 +3,6 @@ use crate::*;
 use boss_github::pr_url::canonical_pr_url;
 pub(crate) use boss_github::pr_url::same_pr as same_binding;
 
-pub(crate) const MIGRATION_ID: &str = "20261115_0110_merge_evidence";
-
-pub(crate) fn migrate(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS pr_merge_evidence (
-            root_task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-            canonical_pr_url TEXT NOT NULL,
-            observed_at TEXT NOT NULL,
-            PRIMARY KEY (root_task_id, canonical_pr_url)
-         );",
-    )?;
-    install_journal_triggers(conn)
-}
-
 pub(crate) fn install_journal_triggers(conn: &Connection) -> Result<()> {
     // Older migrations rebuild board triggers before this table exists.
     if !table_exists(conn, "pr_merge_evidence")? {

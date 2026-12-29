@@ -1,42 +1,11 @@
 //! Durable per-finding dispositions recorded when a revision worker rejects an
 //! automated-review finding with checkable evidence.
 
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
+use rusqlite::{OptionalExtension, Row, Transaction, params};
 
 use super::proposal_apply::{ApplyDecision, ApplyOutcome};
 use super::*;
 use boss_protocol::{FindingDisposition, FindingDispositionProposalPayload};
-
-pub(crate) const MIGRATION_ID: &str = "20261130_1510_pr_review_finding_dispositions";
-
-pub(crate) fn migrate(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS pr_review_finding_dispositions (
-             id                     TEXT PRIMARY KEY,
-             proposal_id            TEXT NOT NULL,
-             work_item_id           TEXT NOT NULL,
-             pr_url                 TEXT,
-             review_round           INTEGER NOT NULL DEFAULT 0,
-             finding_id             TEXT NOT NULL,
-             severity               TEXT NOT NULL,
-             reviewer_sources_json  TEXT NOT NULL DEFAULT '[]',
-             disposition            TEXT NOT NULL,
-             evidence               TEXT NOT NULL,
-             triggered_confirmation INTEGER NOT NULL DEFAULT 0,
-             owner_answer           TEXT,
-             owner_answered_at      TEXT,
-             created_at             TEXT NOT NULL,
-             updated_at             TEXT NOT NULL
-         );
-         CREATE INDEX IF NOT EXISTS pr_review_finding_dispositions_work_item_idx
-             ON pr_review_finding_dispositions(work_item_id, created_at);
-         CREATE INDEX IF NOT EXISTS pr_review_finding_dispositions_pr_round_idx
-             ON pr_review_finding_dispositions(pr_url, review_round, finding_id);
-         CREATE UNIQUE INDEX IF NOT EXISTS pr_review_finding_dispositions_proposal_uidx
-             ON pr_review_finding_dispositions(proposal_id);",
-    )?;
-    Ok(())
-}
 
 /// One stored row from `pr_review_finding_dispositions`.
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]

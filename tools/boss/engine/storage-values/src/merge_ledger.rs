@@ -2,8 +2,9 @@
 //!
 //! Writers take [`MergeLedgerEvent`] rather than a string and the history
 //! mapper matches it exhaustively, so a new name cannot be written without a
-//! mapping. The few names written by SQL triggers are checked against
-//! [`MergeLedgerEvent::parse`] beside the trigger specs.
+//! mapping. Names written by the `merge_lifecycle_*` SQL triggers are read
+//! back from the installed schema and checked against
+//! [`MergeLedgerEvent::parse`] in the work-db audit tests.
 
 macro_rules! merge_ledger_events {
     ($($variant:ident => $name:literal),+ $(,)?) => {

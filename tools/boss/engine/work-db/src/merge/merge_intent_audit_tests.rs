@@ -850,3 +850,41 @@ async fn terminal_member_of_already_closed_review_batch_does_not_publish_standal
         "members of an already-terminal review batch must not publish review_ended_without_verdict"
     );
 }
+
+/// Names written by SQL never pass through the typed writers, so every value
+/// an installed trigger's `event` expression can produce must parse.
+#[test]
+fn every_installed_trigger_event_name_has_a_history_mapping() {
+    let (_dir, db, _task) = fixture();
+    let conn = db.connect().unwrap();
+    let triggers: Vec<(String, String)> = conn
+        .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'merge_lifecycle_%'")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert!(!triggers.is_empty(), "no merge lifecycle triggers installed");
+    for (trigger, sql) in triggers {
+        let (expression, _) = sql
+            .split_once("json_object('event', ")
+            .and_then(|(_, rest)| rest.split_once(", 'intent_id'"))
+            .unwrap_or_else(|| panic!("{trigger}: no event expression"));
+        // A literal, or a CASE whose names follow each THEN and ELSE.
+        let names: Vec<&str> = if expression.starts_with("CASE ") {
+            expression
+                .split("THEN ")
+                .flat_map(|part| part.split("ELSE "))
+                .skip(1)
+                .filter_map(|part| part.split_whitespace().next())
+                .collect()
+        } else {
+            vec![expression]
+        };
+        assert!(!names.is_empty(), "{trigger}: no event names found");
+        for name in names {
+            let name = name.trim_matches('\'');
+            assert!(MergeLedgerEvent::parse(name).is_some(), "{trigger}: unmapped {name}");
+        }
+    }
+}

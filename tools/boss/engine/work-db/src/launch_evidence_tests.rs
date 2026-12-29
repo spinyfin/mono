@@ -102,8 +102,6 @@ fn evidence_preserves_each_launch_and_bounds_prompt_reads() {
         )
         .unwrap();
     assert!(second > first);
-    // Legacy-ledger bootstrap can encounter already materialized tables.
-    migrate(&db.connect().unwrap()).unwrap();
     assert_eq!(
         db.launch_prompt(&execution.id, first, 1024).unwrap(),
         LaunchPrompt::Text("first prompt\nλ".into())

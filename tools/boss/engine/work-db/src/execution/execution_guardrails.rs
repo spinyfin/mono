@@ -21,67 +21,10 @@ use std::str::FromStr;
 
 use crate::*;
 
-pub(crate) const MIGRATION_ID: &str = "20261204_1729_execution_guardrails";
-
 /// `metadata.key` stamped once when the guardrail tables are created.
 /// Executions created before this unix-seconds timestamp predate guardrail
 /// instrumentation and must not be counted as having zero events.
 pub const EXECUTION_GUARDRAILS_SINCE_METADATA_KEY: &str = "execution_guardrails_since";
-
-pub(crate) fn migrate(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS execution_declared_waits (
-            id TEXT PRIMARY KEY NOT NULL,
-            execution_id TEXT NOT NULL REFERENCES work_executions(id) ON DELETE CASCADE,
-            generation INTEGER NOT NULL CHECK (generation >= 1),
-            proposal_id TEXT,
-            reason TEXT NOT NULL,
-            waiting_on TEXT,
-            declared_at INTEGER NOT NULL,
-            expires_at INTEGER NOT NULL,
-            granted_secs INTEGER NOT NULL CHECK (granted_secs > 0),
-            declared_after_seq INTEGER,
-            state TEXT NOT NULL CHECK (state IN ('active', 'renewed', 'cancelled', 'expired')),
-            superseded_by_generation INTEGER,
-            ended_at INTEGER,
-            observed_expired_at INTEGER,
-            end_reason TEXT,
-            UNIQUE (execution_id, generation)
-        );
-        CREATE UNIQUE INDEX IF NOT EXISTS execution_declared_waits_one_active_per_exec_idx
-            ON execution_declared_waits(execution_id)
-            WHERE state = 'active';
-        CREATE INDEX IF NOT EXISTS execution_declared_waits_active_expiry_idx
-            ON execution_declared_waits(state, expires_at)
-            WHERE state = 'active';
-        CREATE INDEX IF NOT EXISTS execution_declared_waits_execution_state_idx
-            ON execution_declared_waits(execution_id, state, generation);
-
-        CREATE TABLE IF NOT EXISTS execution_guardrail_events (
-            id TEXT PRIMARY KEY NOT NULL,
-            event_key TEXT NOT NULL UNIQUE,
-            execution_id TEXT NOT NULL REFERENCES work_executions(id) ON DELETE CASCADE,
-            event_kind TEXT NOT NULL CHECK (event_kind IN ('stale_reap', 'stale_reap_cleanup_failed', 'wait_expired')),
-            occurred_at INTEGER NOT NULL,
-            observed_at INTEGER NOT NULL,
-            wait_id TEXT REFERENCES execution_declared_waits(id) ON DELETE SET NULL,
-            wait_generation INTEGER,
-            reap_path TEXT,
-            cleanup_stage TEXT,
-            detail TEXT,
-            details_json TEXT
-        );
-        CREATE INDEX IF NOT EXISTS execution_guardrail_events_execution_kind_idx
-            ON execution_guardrail_events(execution_id, event_kind);
-        CREATE INDEX IF NOT EXISTS execution_guardrail_events_kind_occurred_idx
-            ON execution_guardrail_events(event_kind, occurred_at);",
-    )?;
-    conn.execute(
-        "INSERT OR IGNORE INTO metadata (key, value) VALUES (?1, CAST(strftime('%s', 'now') AS INTEGER))",
-        params![EXECUTION_GUARDRAILS_SINCE_METADATA_KEY],
-    )?;
-    Ok(())
-}
 
 /// Typed guardrail event kinds persisted in `execution_guardrail_events`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

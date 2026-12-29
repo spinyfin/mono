@@ -1,35 +1,5 @@
-use crate::schema_init::table_has_column;
 use crate::*;
 use boss_engine_recovery::execution_bookmark::ExecutionBookmark;
-use rusqlite::Connection;
-
-pub(crate) const HAS_RECOVERY_HEAD_MIGRATION_ID: &str = "20261107_0815_execution_bookmark_has_recovery_head";
-
-pub(crate) fn migrate_has_recovery_head(conn: &Connection) -> Result<()> {
-    if !table_has_column(conn, "execution_bookmarks", "has_recovery_head")? {
-        conn.execute_batch("ALTER TABLE execution_bookmarks ADD COLUMN has_recovery_head INTEGER")?;
-    }
-    Ok(())
-}
-
-/// The prune sweep and the `boss-recovery/` head are gone, so the state they
-/// kept on the record is too. Open `execution_bookmark_prune_unproven` items
-/// described a sweep that no longer runs and nothing would ever resolve them.
-pub(crate) const RETIRE_PRUNE_STATE_MIGRATION_ID: &str = "20261109_1500_execution_bookmark_retire_prune_state";
-
-pub(crate) fn migrate_retire_prune_state(conn: &Connection) -> Result<()> {
-    for column in ["prune_checked_at", "prune_outcome", "has_recovery_head"] {
-        if table_has_column(conn, "execution_bookmarks", column)? {
-            conn.execute_batch(&format!("ALTER TABLE execution_bookmarks DROP COLUMN {column}"))?;
-        }
-    }
-    conn.execute(
-        "UPDATE work_attention_items SET status = 'resolved', resolved_at = CAST(unixepoch('now') AS TEXT)
-         WHERE kind = 'execution_bookmark_prune_unproven' AND status = 'open'",
-        [],
-    )?;
-    Ok(())
-}
 
 #[work_db_boundary::instrument]
 impl WorkDb {
@@ -398,36 +368,6 @@ mod test_support {
                 .optional()?
                 .flatten())
         }
-    }
-}
-
-#[cfg(test)]
-mod has_recovery_head_migration_tests {
-    use super::*;
-    use rusqlite::Connection;
-
-    #[test]
-    fn upgrade_leaves_existing_rows_unknown() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE execution_bookmarks (
-                execution_id TEXT PRIMARY KEY,
-                repo_path TEXT NOT NULL,
-                host_id TEXT NOT NULL
-            );
-            INSERT INTO execution_bookmarks VALUES ('old', '/repo', 'local');",
-        )
-        .unwrap();
-        migrate_has_recovery_head(&conn).unwrap();
-        migrate_has_recovery_head(&conn).unwrap();
-        let flag: Option<i64> = conn
-            .query_row(
-                "SELECT has_recovery_head FROM execution_bookmarks WHERE execution_id = 'old'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(flag, None);
     }
 }
 

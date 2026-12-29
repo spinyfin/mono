@@ -8,50 +8,100 @@ use migrations::Migration;
 /// they stay known so a database that applied them still opens.
 pub(super) const SQUASHED: &[&str] = &[
     "00000000_0000_v051_ci_failure_identity",
+    "20261009_1445_host_load_samples",
+    "20261029_0420_sol_selection",
+    "20261029_1430_critical_requests",
+    "20261030_0900_sol_default_full_share",
+    "20261102_1500_conflict_architectural_mismatch",
+    "20261102_2105_recovery_fresh_start",
+    "20261103_1800_execution_wait_history",
+    "20261103_1800_operator_forced_admission",
+    "20261107_0815_execution_bookmark_has_recovery_head",
+    "20261109_0451_explicit_launch_focus",
+    "20261109_1500_conflict_workspace_recovery",
+    "20261109_1500_execution_bookmark_retire_prune_state",
+    "20261110_0755_legacy_store_cleanup",
+    "20261111_1900_conflict_resolution_deferral",
+    "20261111_2350_four_way_driver_split",
+    "20261112_0001_conflict_ladder_outcomes",
+    "20261115_0110_merge_evidence",
     "20261118_1030_answer_proposed_edits",
-    "20261202_1300_attention_answer_actor",
+    "20261118_1200_merge_confirmed_revisions",
+    "20261118_1700_task_auto_stop_ack",
+    "20261118_2035_merge_intents",
+    "20261120_0657_merge_intent_dequeues",
+    "20261121_2000_fold_launch_flags_into_shares",
+    "20261123_1625_ci_merge_rebases",
+    "20261123_1830_work_runs_created_at_epoch_idx",
+    "20261127_2035_coordinator_usage_slices",
+    "20261127_2052_driver_quota_snapshots",
+    "20261127_2130_execution_owner_task",
+    "20261127_2200_pr_family_outcomes",
+    "20261127_2215_coordinator_usage_facts",
+    "20261127_2305_coordinator_usage_capture_state",
+    "20261128_0235_coordinator_usage_facts_typed_and_indexes",
+    "20261130_1500_coordinator_usage_context_events",
+    "20261130_1510_pr_review_finding_dispositions",
+    "20261130_1900_finding_disposition_confirmation_question",
+    "20261201_0520_merge_intent_rearm",
+    "20261201_2300_explicit_start_queue",
     "20261202_0725_attention_group_lifecycle_cleanup",
+    "20261202_1300_attention_answer_actor",
+    "20261202_1600_ci_repair_outcomes",
+    "20261202_1800_merge_blocking_board_journal",
+    "20261202_2200_github_queue_departures",
+    "20261203_0100_family_outcomes_first_green_at",
+    "20261203_0643_execution_launch_evidence",
+    "20261203_0653_run_experiment_matches",
+    "20261203_1135_merge_repair_reviews",
+    "20261203_1757_merge_intent_audit",
+    "20261203_1945_conflict_declared_blocker",
+    "20261204_0007_github_dequeue_identity",
+    "20261204_0355_revision_ci_fix_target",
+    "20261204_1729_execution_guardrails",
+    "20261204_1815_launch_evidence_instructions_and_options",
+    "20261204_1824_background_coordinator_session_index",
+    "20261204_1845_ci_remediations_board_journal",
+    "20261204_2100_finding_decision_explanations",
+    "20261205_1800_coordinator_usage_kind",
+    "20261205_2230_five_way_driver_split",
+    "20261206_0051_finding_identity",
+    "20261206_0408_host_timing",
+    "20261206_0415_work_executions_duration_window_idx",
+    "20261206_0515_ci_failure_classifications",
+    "20261206_0620_launch_evidence_instruction_channels",
+    "20261206_1730_file_count_small_overage_allowances",
+    "20261207_0015_migrate_deferred_scope_attentions",
+    "20261207_0045_ci_coordinator_judgement",
     "20261209_0022_auto_merge",
     "20261209_0145_auto_merge_decision_guards",
+    "20261209_0251_merge_intent_revision_cause",
+    "20261209_2358_execution_and_coordinator_effort",
+    "20261210_0240_driver_quota_snapshot_windows",
+    "20261210_0545_merge_intent_review_fix_hold",
     "20261211_0410_auto_merge_revision_hold",
-    "20261204_1824_background_coordinator_session_index",
-    "20261211_2345_candidate_review",
-    "20261207_0045_ci_coordinator_judgement",
-    "20261206_0515_ci_failure_classifications",
-    "20261214_0730_ci_main_red_waits",
-    "20261123_1625_ci_merge_rebases",
-    "20261214_0417_ci_remediations_revision_task_idx",
-    "20261202_1600_ci_repair_outcomes",
-    "20261102_1500_conflict_architectural_mismatch",
-    "20261203_1945_conflict_declared_blocker",
-    "20261112_0001_conflict_ladder_outcomes",
-    "20261111_1900_conflict_resolution_deferral",
-    "20261109_1500_conflict_workspace_recovery",
-    "20261216_2110_coordinator_thread_reconciliation",
-    "20261127_2305_coordinator_usage_capture_state",
-    "20261130_1500_coordinator_usage_context_events",
-    "20261127_2215_coordinator_usage_facts",
-    "20261128_0235_coordinator_usage_facts_typed_and_indexes",
-    "20261205_1800_coordinator_usage_kind",
-    "20261127_2035_coordinator_usage_slices",
-    "20261029_1430_critical_requests",
     "20261211_2100_deferred_scope_triage",
-    "20261127_2130_execution_owner_task",
-    "20261109_0451_explicit_launch_focus",
-    "20261205_2230_five_way_driver_split",
-    "20261121_2000_fold_launch_flags_into_shares",
-    "20261111_2350_four_way_driver_split",
+    "20261211_2345_candidate_review",
+    "20261212_0236_driver_quota_window_summary",
+    "20261212_0503_driver_quota_window_model_scope",
     "20261213_0340_major_deferred_scope_owner_gate",
-    "20261207_0015_migrate_deferred_scope_attentions",
-    "20261103_1800_operator_forced_admission",
-    "20261030_0900_sol_default_full_share",
-    "20261029_0420_sol_selection",
-    "20261118_1700_task_auto_stop_ack",
-    "20261206_0415_work_executions_duration_window_idx",
+    "20261213_0345_merge_intent_clear_dequeue_on_end",
+    "20261213_2100_merge_intent_delta_review_hold",
+    "20261213_2200_merge_github_retries",
     "20261214_0125_work_executions_experiment_duration_indexes",
+    "20261214_0417_ci_remediations_revision_task_idx",
+    "20261214_0730_ci_main_red_waits",
+    "20261214_1200_merge_intent_clear_conflict_dequeue_on_end",
+    "20261214_2120_merge_request_ended",
+    "20261215_0200_friendly_merge_retry",
+    "20261215_0930_merge_conflict_owed_fixes",
+    "20261215_1827_driver_quota_credit_state",
+    "20261216_2110_coordinator_thread_reconciliation",
     "20261217_1200_work_item_creation_triggers",
+    "20261218_0700_execution_wait_resume",
+    "20261218_1400_forwarded_question_rewrites",
+    "20261218_1800_merge_head_bounce",
     "20261219_1400_work_item_target_repo",
-    "20261123_1830_work_runs_created_at_epoch_idx",
 ];
 
 pub(super) fn all() -> Vec<Migration> {
@@ -435,10 +485,6 @@ pub(super) fn all() -> Vec<Migration> {
             },
         },
         Migration {
-            id: merge_blocking::CI_REMEDIATIONS_BOARD_JOURNAL_MIGRATION_ID.into(),
-            apply: merge_blocking::migrate_ci_remediations_board_journal,
-        },
-        Migration {
             id: unverified_local_workers::CLEAR_LEGACY_HOLD_MIGRATION_ID.into(),
             apply: unverified_local_workers::migrate_clear_legacy_dispatch_hold,
         },
@@ -495,28 +541,8 @@ pub(super) fn all() -> Vec<Migration> {
             apply: pre_start_failure::migrate_dispatch_failure_history,
         },
         Migration {
-            id: driver_quota_history::CREDITS_MIGRATION_ID.into(),
-            apply: driver_quota_history::migrate_credits,
-        },
-        Migration {
-            id: driver_quota_history::WINDOWS_MIGRATION_ID.into(),
-            apply: driver_quota_history::migrate_windows,
-        },
-        Migration {
-            id: driver_quota_history::MIGRATION_ID.into(),
-            apply: driver_quota_history::migrate,
-        },
-        Migration {
             id: driver_quota_history::WINDOW_AMOUNTS_MIGRATION_ID.into(),
             apply: driver_quota_history::migrate_window_amounts,
-        },
-        Migration {
-            id: "20261212_0503_driver_quota_window_model_scope".into(),
-            apply: driver_quota_history::migrate_window_model_scope,
-        },
-        Migration {
-            id: driver_quota_history::SUMMARY_MIGRATION_ID.into(),
-            apply: driver_quota_history::migrate_window_summary,
         },
         Migration {
             id: "20261229_0455_drop_boothby_and_magic_wand_tables".into(),
@@ -543,18 +569,6 @@ pub(super) fn all() -> Vec<Migration> {
                 }
                 Ok(())
             },
-        },
-        Migration {
-            id: execution_launch_config::EXECUTION_AND_COORDINATOR_EFFORT_MIGRATION_ID.into(),
-            apply: execution_launch_config::migrate_execution_and_coordinator_effort,
-        },
-        Migration {
-            id: execution_bookmarks::HAS_RECOVERY_HEAD_MIGRATION_ID.into(),
-            apply: execution_bookmarks::migrate_has_recovery_head,
-        },
-        Migration {
-            id: execution_bookmarks::RETIRE_PRUNE_STATE_MIGRATION_ID.into(),
-            apply: execution_bookmarks::migrate_retire_prune_state,
         },
         Migration {
             id: "20261216_2322_execution_completion_source".into(),
@@ -602,14 +616,6 @@ pub(super) fn all() -> Vec<Migration> {
                 }
                 Ok(())
             },
-        },
-        Migration {
-            id: execution_guardrails::MIGRATION_ID.into(),
-            apply: execution_guardrails::migrate,
-        },
-        Migration {
-            id: "20261203_0643_execution_launch_evidence".into(),
-            apply: launch_evidence::migrate,
         },
         Migration {
             id: "20261118_0258_execution_launch_failed".into(),
@@ -661,40 +667,8 @@ pub(super) fn all() -> Vec<Migration> {
             },
         },
         Migration {
-            id: execution_wait_history::MIGRATION_ID.into(),
-            apply: execution_wait_history::migrate,
-        },
-        Migration {
-            id: execution_wait_resume::MIGRATION_ID.into(),
-            apply: execution_wait_resume::migrate,
-        },
-        Migration {
             id: "20261029_1900_execution_waiting_human_history".into(),
             apply: stuck_report::migrate_wait_history,
-        },
-        Migration {
-            id: explicit_start_queue::MIGRATION_ID.into(),
-            apply: explicit_start_queue::migrate,
-        },
-        Migration {
-            id: family_outcomes::FIRST_GREEN_MIGRATION_ID.into(),
-            apply: family_outcomes::migrate_first_green_at,
-        },
-        Migration {
-            id: file_count_allowance::MIGRATION_ID.into(),
-            apply: file_count_allowance::migrate,
-        },
-        Migration {
-            id: "20261204_2100_finding_decision_explanations".into(),
-            apply: finding_decision::migrate,
-        },
-        Migration {
-            id: finding_confirmation::MIGRATION_ID.into(),
-            apply: finding_confirmation::migrate,
-        },
-        Migration {
-            id: finding_identity::MIGRATION_ID.into(),
-            apply: finding_identity::migrate,
         },
         Migration {
             id: schema_fleet_episodes::MIGRATION_ID.into(),
@@ -703,14 +677,6 @@ pub(super) fn all() -> Vec<Migration> {
         Migration {
             id: schema_gatekeeper::FOLLOWUP_MATERIALIZATIONS_MIGRATION_ID.into(),
             apply: schema_gatekeeper::migrate_followup_materializations,
-        },
-        Migration {
-            id: crate::forwarded_question::MIGRATION_ID.into(),
-            apply: crate::forwarded_question::migrate,
-        },
-        Migration {
-            id: "20261215_0200_friendly_merge_retry".into(),
-            apply: merge_intent::migrate_retry_display,
         },
         Migration {
             id: schema_gatekeeper::EVALUATION_ATTEMPTS_MIGRATION_ID.into(),
@@ -756,14 +722,6 @@ pub(super) fn all() -> Vec<Migration> {
             },
         },
         Migration {
-            id: crate::github_dequeue_identity::MIGRATION_ID.into(),
-            apply: crate::github_dequeue_identity::migrate,
-        },
-        Migration {
-            id: merge_blocking::QUEUE_DEPARTURES_MIGRATION_ID.into(),
-            apply: merge_blocking::migrate_github_queue_departures,
-        },
-        Migration {
             id: review_verdicts::HELD_BACK_FINDING_IDS_MIGRATION_ID.into(),
             apply: review_verdicts::migrate_held_back_finding_ids,
         },
@@ -772,112 +730,24 @@ pub(super) fn all() -> Vec<Migration> {
             apply: spoke_hub::migrate_host_commands_run_idx,
         },
         Migration {
-            id: host_load_db::MIGRATION_ID.into(),
-            apply: host_load_db::migrate,
-        },
-        Migration {
-            id: host_timing::MIGRATION_ID.into(),
-            apply: host_timing::migrate,
-        },
-        Migration {
             id: host_timing::BRACKET_END_INDEX_MIGRATION_ID.into(),
             apply: host_timing::migrate_bracket_end_idx,
-        },
-        Migration {
-            id: "20261206_0620_launch_evidence_instruction_channels".into(),
-            apply: launch_evidence::migrate_instruction_channels,
-        },
-        Migration {
-            id: "20261204_1815_launch_evidence_instructions_and_options".into(),
-            apply: launch_evidence::migrate_instructions_and_options,
         },
         Migration {
             id: spoke_hub::LEGACY_DESTINATION_MIGRATION_ID.into(),
             apply: spoke_hub::migrate_legacy_destinations,
         },
         Migration {
-            id: legacy_store_cleanup::MIGRATION_ID.into(),
-            apply: legacy_store_cleanup::migrate,
-        },
-        Migration {
-            id: merge_blocking::MIGRATION_ID.into(),
-            apply: merge_blocking::migrate,
-        },
-        Migration {
-            id: merge_conflict_merging::CONFIRMED_REVISIONS_MIGRATION_ID.into(),
-            apply: merge_conflict_merging::migrate_confirmed_revisions,
-        },
-        Migration {
-            id: merge_conflict_handoff::OWED_FIX_MIGRATION_ID.into(),
-            apply: merge_conflict_handoff::migrate_owed_fixes,
-        },
-        Migration {
-            id: merge_evidence::MIGRATION_ID.into(),
-            apply: merge_evidence::migrate,
-        },
-        Migration {
             id: merge_freshness::MIGRATION_ID.into(),
             apply: merge_freshness::migrate,
-        },
-        Migration {
-            id: crate::merge_retry::MIGRATION_ID.into(),
-            apply: crate::merge_retry::migrate,
-        },
-        Migration {
-            id: "20261218_1800_merge_head_bounce".into(),
-            apply: crate::merge_head_bounce::migrate,
-        },
-        Migration {
-            id: merge_intent_audit::MIGRATION_ID.into(),
-            apply: merge_intent_audit::migrate,
-        },
-        Migration {
-            id: merge_intent::CLEAR_CONFLICT_DEQUEUE_ON_END_MIGRATION_ID.into(),
-            apply: merge_intent::migrate_clear_conflict_dequeue_on_end,
-        },
-        Migration {
-            id: merge_intent::CLEAR_DEQUEUE_ON_END_MIGRATION_ID.into(),
-            apply: merge_intent::migrate_clear_dequeue_on_end,
-        },
-        Migration {
-            id: merge_intent::DELTA_REVIEW_HOLD_MIGRATION_ID.into(),
-            apply: merge_intent::migrate_delta_review_hold,
-        },
-        Migration {
-            id: "20261120_0657_merge_intent_dequeues".into(),
-            apply: merge_intent::migrate_dequeue_tracking,
-        },
-        Migration {
-            id: merge_intent::REARM_MIGRATION_ID.into(),
-            apply: merge_intent::migrate_rearm,
-        },
-        Migration {
-            id: merge_intent::REVIEW_FIX_HOLD_MIGRATION_ID.into(),
-            apply: merge_intent::migrate_review_fix_hold,
         },
         Migration {
             id: "20261229_0000_merge_intent_review_runs".into(),
             apply: crate::merge::merge_intent_review_runs::migrate,
         },
         Migration {
-            id: "20261209_0251_merge_intent_revision_cause".into(),
-            apply: merge_intent::migrate_revision_cause,
-        },
-        Migration {
-            id: merge_intent::MIGRATION_ID.into(),
-            apply: merge_intent::migrate,
-        },
-        Migration {
-            id: "20261203_1135_merge_repair_reviews".into(),
-            apply: crate::merge_intent_continuation::migrate_review_attempts,
-        },
-        Migration {
             id: crate::merge_end_withdrawal::MIGRATION_ID.into(),
             apply: crate::merge_end_withdrawal::migrate,
-        },
-        Migration {
-            id: crate::merge_request_ended::MIGRATION_ID.into(),
-            apply: crate::merge_request_ended::migrate,
         },
         Migration {
             id: "20261117_0212_no_op_completion_ready".into(),
@@ -995,10 +865,6 @@ pub(super) fn all() -> Vec<Migration> {
             apply: crate::pr_draft_state::migrate,
         },
         Migration {
-            id: family_outcomes::MIGRATION_ID.into(),
-            apply: family_outcomes::migrate,
-        },
-        Migration {
             id: "20261203_0721_pr_head_observation_generation".into(),
             apply: |conn| {
                 if !table_has_column(conn, "tasks", "pr_head_observation_generation")? {
@@ -1016,10 +882,6 @@ pub(super) fn all() -> Vec<Migration> {
         Migration {
             id: pr_metadata_followup_baseline::MIGRATION_ID.into(),
             apply: pr_metadata_followup_baseline::migrate,
-        },
-        Migration {
-            id: finding_dispositions::MIGRATION_ID.into(),
-            apply: finding_dispositions::migrate,
         },
         Migration {
             id: "20261209_2320_prerequisite_decision_state".into(),
@@ -1109,10 +971,6 @@ pub(super) fn all() -> Vec<Migration> {
         Migration {
             id: reconcile_history::MIGRATION_ID.into(),
             apply: reconcile_history::migrate,
-        },
-        Migration {
-            id: "20261102_2105_recovery_fresh_start".into(),
-            apply: execution_recovery_rearm::migrate_fresh_start,
         },
         Migration {
             id: recurring_read_indexes::MIGRATION_ID.into(),
@@ -1211,20 +1069,12 @@ pub(super) fn all() -> Vec<Migration> {
             apply: crate::review_skip_policy::migrate_verdict_skip_reason,
         },
         Migration {
-            id: crate::github_dequeue_identity::REVISION_CI_FIX_TARGET_MIGRATION_ID.into(),
-            apply: crate::github_dequeue_identity::migrate_revision_ci_fix_target,
-        },
-        Migration {
             id: route_decisions::MIGRATION_ID.into(),
             apply: route_decisions::migrate,
         },
         Migration {
             id: run_rows::RUN_CONTEXT_SHAPE_MIGRATION_ID.into(),
             apply: run_rows::migrate_run_context_shape,
-        },
-        Migration {
-            id: execution_launch_config::RUN_EXPERIMENT_MATCHES_MIGRATION_ID.into(),
-            apply: execution_launch_config::migrate_run_experiment_matches,
         },
         Migration {
             id: crate::schema_provider_requests::MIGRATION_ID.into(),

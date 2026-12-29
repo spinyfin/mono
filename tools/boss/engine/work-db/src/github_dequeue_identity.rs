@@ -7,36 +7,6 @@ use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use crate::schema_init::{table_exists, table_has_column};
 use crate::{Result, collect_rows};
 
-pub(crate) const MIGRATION_ID: &str = "20261204_0007_github_dequeue_identity";
-pub(crate) const REVISION_CI_FIX_TARGET_MIGRATION_ID: &str = "20261204_0355_revision_ci_fix_target";
-
-pub(crate) fn migrate(conn: &Connection) -> Result<()> {
-    if crate::schema_init::table_has_column(conn, "tasks", "github_dequeue_head_sha")? {
-        return Ok(());
-    }
-    // No backfill: a merge intent's approved head is the head a person approved
-    // (refreshable on rearm), not provably the head GitHub dequeued. Existing
-    // events keep a NULL head and stay visible until a replay supplies one.
-    conn.execute_batch("ALTER TABLE tasks ADD COLUMN github_dequeue_head_sha TEXT;")?;
-    Ok(())
-}
-
-/// Structured CI-fix intent and targeted head/attempt columns on revision rows.
-/// Pre-existing `ci-fix:<attempt_id>` rows keep `ci_fix_intent = 0` and fall
-/// back to resolving their target head and status from `ci_remediations`.
-pub(crate) fn migrate_revision_ci_fix_target(conn: &Connection) -> Result<()> {
-    if !crate::schema_init::table_has_column(conn, "tasks", "ci_fix_intent")? {
-        conn.execute_batch("ALTER TABLE tasks ADD COLUMN ci_fix_intent INTEGER NOT NULL DEFAULT 0;")?;
-    }
-    if !crate::schema_init::table_has_column(conn, "tasks", "ci_fix_target_head_sha")? {
-        conn.execute_batch("ALTER TABLE tasks ADD COLUMN ci_fix_target_head_sha TEXT;")?;
-    }
-    if !crate::schema_init::table_has_column(conn, "tasks", "ci_fix_target_attempt_id")? {
-        conn.execute_batch("ALTER TABLE tasks ADD COLUMN ci_fix_target_attempt_id TEXT;")?;
-    }
-    Ok(())
-}
-
 /// Structured CI-fix target persisted on a revision row.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct RevisionCiFixTarget {
@@ -502,22 +472,6 @@ impl crate::WorkDb {
 mod tests {
     use crate::WorkItemPatch;
     use crate::test_support::{create_test_chore_manual, create_test_product_named};
-
-    #[test]
-    fn upgrade_leaves_existing_dequeue_head_unknown() {
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE tasks (id TEXT, github_dequeue_pr_url TEXT, github_dequeue_at INTEGER, github_dequeue_reason TEXT);
-             CREATE TABLE merge_intents (work_item_id TEXT, pr_url TEXT, last_dequeue_at INTEGER, approved_head_sha TEXT, automatic_merges INTEGER);
-             INSERT INTO tasks VALUES ('item', 'pr', 100, 'failed_checks');
-             INSERT INTO merge_intents VALUES ('item', 'pr', 100, 'approved-but-not-dequeued', 0);",
-        ).unwrap();
-        super::migrate(&conn).unwrap();
-        let head: Option<String> = conn
-            .query_row("SELECT github_dequeue_head_sha FROM tasks", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(head, None);
-    }
 
     #[test]
     fn queue_failure_is_bound_to_its_head_and_attempt() {

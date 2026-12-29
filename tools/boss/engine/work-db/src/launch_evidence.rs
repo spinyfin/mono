@@ -109,51 +109,6 @@ pub enum StoredLaunchEvidence {
     Recorded(Vec<LaunchEvidenceSummary>),
 }
 
-pub(super) fn migrate(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS worker_launch_evidence (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            execution_id TEXT NOT NULL REFERENCES work_executions(id) ON DELETE CASCADE,
-            run_id TEXT,
-            driver TEXT NOT NULL,
-            model TEXT NOT NULL,
-            transport TEXT NOT NULL,
-            created_at TEXT NOT NULL,
-            prompt TEXT,
-            prompt_bytes INTEGER NOT NULL,
-            arms TEXT,
-            applications TEXT NOT NULL,
-            prompt_pruned_at TEXT,
-            instruction_payload TEXT,
-            instruction_payloads TEXT,
-            experiment_directives TEXT,
-            launch_options TEXT
-        );
-        CREATE INDEX IF NOT EXISTS worker_launch_evidence_execution ON worker_launch_evidence(execution_id, id);",
-    )?;
-    Ok(())
-}
-
-pub(super) fn migrate_instructions_and_options(conn: &Connection) -> Result<()> {
-    if !crate::schema_init::table_has_column(conn, "worker_launch_evidence", "instruction_payload")? {
-        conn.execute_batch("ALTER TABLE worker_launch_evidence ADD COLUMN instruction_payload TEXT")?;
-    }
-    if !crate::schema_init::table_has_column(conn, "worker_launch_evidence", "launch_options")? {
-        conn.execute_batch("ALTER TABLE worker_launch_evidence ADD COLUMN launch_options TEXT")?;
-    }
-    Ok(())
-}
-
-pub(super) fn migrate_instruction_channels(conn: &Connection) -> Result<()> {
-    if !crate::schema_init::table_has_column(conn, "worker_launch_evidence", "instruction_payloads")? {
-        conn.execute_batch("ALTER TABLE worker_launch_evidence ADD COLUMN instruction_payloads TEXT")?;
-    }
-    if !crate::schema_init::table_has_column(conn, "worker_launch_evidence", "experiment_directives")? {
-        conn.execute_batch("ALTER TABLE worker_launch_evidence ADD COLUMN experiment_directives TEXT")?;
-    }
-    Ok(())
-}
-
 fn parse_launch_json<T: serde::de::DeserializeOwned>(
     execution_id: &str,
     launch_id: i64,
