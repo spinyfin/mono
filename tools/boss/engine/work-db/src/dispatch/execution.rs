@@ -956,6 +956,16 @@ impl WorkDb {
         reason: &str,
         error_text: &str,
     ) -> Result<ReviewBatchDispatchFailure> {
+        self.fail_review_batch_for_dispatch_failure_with_pr_state(execution_id, reason, error_text, None)
+    }
+
+    pub fn fail_review_batch_for_dispatch_failure_with_pr_state(
+        &self,
+        execution_id: &str,
+        reason: &str,
+        error_text: &str,
+        ended_pr_state: Option<PrOpenState>,
+    ) -> Result<ReviewBatchDispatchFailure> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let member = crate::review_batches::member_for_execution_in(&tx, execution_id)?;
@@ -1034,16 +1044,26 @@ impl WorkDb {
             batch.status,
             boss_protocol::ReviewBatchStatus::Completed | boss_protocol::ReviewBatchStatus::Failed
         ) {
+            let title = crate::pr_terminal_watch::review_batch_dispatch_failed_title(reason);
+            let mut body = format!(
+                "Review batch `{}` for {} failed to dispatch (`{reason}`): {error_text}",
+                batch.id, batch.pr_url,
+            );
+            if reason == WORKSPACE_POSITIONING_REFUSED
+                && let Some(state @ (PrOpenState::Merged | PrOpenState::ClosedUnmerged)) = ended_pr_state
+            {
+                body.push_str(&format!(
+                    "\n\n{}",
+                    crate::pr_terminal_watch::ended_pr_positioning_refusal_marker(state)
+                ));
+            }
             crate::review_batches::fail_review_batch_with_attention(
                 &mut pending,
                 &tx,
                 &batch,
                 &now,
-                &format!("Automated reviewer: dispatch failed ({reason})"),
-                format!(
-                    "Review batch `{}` for {} failed to dispatch (`{reason}`): {error_text}",
-                    batch.id, batch.pr_url,
-                ),
+                &title,
+                body,
                 boss_activity_ledger::ReviewFailure::Genuine,
             )?;
         }

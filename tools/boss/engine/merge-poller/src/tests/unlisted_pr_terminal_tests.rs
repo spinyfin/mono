@@ -967,7 +967,8 @@ async fn unlisted_blocked_card_finishes_on_merge_and_keeps_existing_handling_on_
     assert_eq!(task(&db, &chore_id).status, TaskStatus::Blocked);
     assert_eq!(task(&db, &chore_id).blocked_reason.as_deref(), Some("deletion_signoff"));
 
-    // Merging into the default branch always finishes the work item.
+    // Merging into the default branch finishes the work item, while keeping the
+    // HumanDecision deletion sign-off attention open until a human acknowledges it.
     let merged_probe = StubProbe::new();
     merged_probe.set(PR, PrLifecycleState::Merged);
     let merged = run_one_pass(&db, merged_probe.as_ref(), &recovery_publisher(), None, None, None).await;
@@ -976,11 +977,16 @@ async fn unlisted_blocked_card_finishes_on_merge_and_keeps_existing_handling_on_
     assert_eq!(finished.status, TaskStatus::Done);
     assert!(finished.blocked_reason.is_none());
     assert!(finished.blocked_detail.is_none());
-    assert!(
-        db.list_attention_items_for_work_item(&chore_id)
-            .unwrap()
-            .iter()
-            .all(|item| item.status != "open")
+    let open_signoff: Vec<_> = db
+        .list_attention_items_for_work_item(&chore_id)
+        .unwrap()
+        .into_iter()
+        .filter(|item| item.status == "open")
+        .collect();
+    assert_eq!(open_signoff.len(), 1, "{open_signoff:?}");
+    assert_eq!(
+        open_signoff[0].kind,
+        boss_engine_storage_values::attention_kinds::MERGED_PARENT_DELETION_SIGNOFF_ATTENTION_KIND
     );
 }
 

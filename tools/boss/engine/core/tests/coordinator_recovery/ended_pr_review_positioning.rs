@@ -936,8 +936,13 @@ async fn already_stuck_card_recovers_without_manual_repair_and_closes_attention(
     let error_text = format!("Cube command failed: {refusal_msg}");
     db.record_workspace_positioning_refusal(&review_exec.id, "review-worker-25", None, &error_text, refusal_msg)
         .unwrap();
-    db.fail_review_batch_for_dispatch_failure(&review_exec.id, "workspace_positioning_refused", &error_text)
-        .unwrap();
+    db.fail_review_batch_for_dispatch_failure_with_pr_state(
+        &review_exec.id,
+        "workspace_positioning_refused",
+        &error_text,
+        Some(PrOpenState::Merged),
+    )
+    .unwrap();
     let stuck = task_row(&db, &chore_id);
     assert_eq!(stuck.status, TaskStatus::Blocked);
     assert_eq!(stuck.blocked_reason.as_deref(), Some("workspace_positioning_refused"));

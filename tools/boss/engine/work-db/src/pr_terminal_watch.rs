@@ -121,6 +121,25 @@ fn delivered_revision_held_for_review_sql(alias: &str) -> String {
     )
 }
 
+/// Shared title for `pr_review_quorum_failed` attention items emitted when a
+/// review batch fails to dispatch.
+pub(crate) fn review_batch_dispatch_failed_title(reason: &str) -> String {
+    format!("Automated reviewer: dispatch failed ({reason})")
+}
+
+/// Shared prefix written by `work-db` into `pr_review_quorum_failed` bodies
+/// when cube's structured refusal reports that the target PR is no longer open.
+pub(crate) const ENDED_PR_POSITIONING_REFUSAL_MARKER_PREFIX: &str = "refused_pr_state: ";
+
+pub(crate) fn ended_pr_positioning_refusal_marker(state: PrOpenState) -> String {
+    let label = match state {
+        PrOpenState::Merged => "MERGED",
+        PrOpenState::ClosedUnmerged => "CLOSED",
+        PrOpenState::Open => "OPEN",
+    };
+    format!("{ENDED_PR_POSITIONING_REFUSAL_MARKER_PREFIX}{label}")
+}
+
 /// Resolve open `workspace_positioning_refused` attention items on
 /// `work_item_id`, plus any `pr_review_quorum_failed` attention item that was
 /// filed solely because `cube workspace goto --pr` refused a merged or closed
@@ -129,16 +148,26 @@ fn delivered_revision_held_for_review_sql(alias: &str) -> String {
 pub(crate) fn resolve_ended_pr_positioning_attentions_in_tx(conn: &Connection, work_item_id: &str) -> Result<()> {
     resolve_attention_kind_in_tx(conn, work_item_id, WORKSPACE_POSITIONING_REFUSED)?;
     let now = now_string();
+    let title = review_batch_dispatch_failed_title(WORKSPACE_POSITIONING_REFUSED);
+    let merged_marker = format!("%{}%", ended_pr_positioning_refusal_marker(PrOpenState::Merged));
+    let closed_marker = format!("%{}%", ended_pr_positioning_refusal_marker(PrOpenState::ClosedUnmerged));
     conn.execute(
         "UPDATE work_attention_items
          SET status = 'resolved',
              resolved_at = COALESCE(resolved_at, ?2)
          WHERE work_item_id = ?1
            AND status = 'open'
-           AND kind = 'pr_review_quorum_failed'
-           AND title = 'Automated reviewer: dispatch failed (workspace_positioning_refused)'
-           AND body_markdown LIKE '%cannot position on a non-open PR%'",
-        params![work_item_id, now],
+           AND kind = ?3
+           AND title = ?4
+           AND (body_markdown LIKE ?5 OR body_markdown LIKE ?6)",
+        params![
+            work_item_id,
+            now,
+            boss_engine_storage_values::attention_kinds::PR_REVIEW_QUORUM_FAILED_ATTENTION_KIND,
+            title,
+            merged_marker,
+            closed_marker,
+        ],
     )?;
     Ok(())
 }
