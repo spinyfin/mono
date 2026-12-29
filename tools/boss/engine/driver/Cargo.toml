@@ -5,7 +5,6 @@ edition.workspace = true
 workspace = "../../../.."
 
 [dependencies]
-boss-feature-flags = { path = "../feature-flags" }
 bazel-support = { path = "../../../../lib/rust/bazel_support" }
 anstyle-parse = { workspace = true }
 anyhow = { workspace = true }
@@ -20,6 +19,7 @@ boss-engine-codex-hook-trust = { path = "../codex-hook-trust" }
 boss-engine-codex-rollout = { path = "../codex-rollout" }
 boss-driver-model-compat = { path = "../driver-model-compat" }
 boss-engine-driver-quota = { path = "../driver-quota" }
+boss-feature-flags = { path = "../feature-flags" }
 boss-log-files = { path = "../../log-files" }
 boss-engine-structured-output = { path = "../structured-output" }
 boss-engine-live-status-redact = { path = "../live-status-redact" }

@@ -165,6 +165,11 @@ pub struct StartWorkerInput {
     pub slot_id: u8,
     pub workspace_path: PathBuf,
     pub events_socket_path: PathBuf,
+    /// Resolved path to the engine's `feature-flags.toml` file, sourced from
+    /// `FeatureFlagsStore::path()`. Forwarded to `WorkerSetupInput` so local
+    /// worker hooks honor runtime flag toggles without re-deriving the path
+    /// from `events_socket_path`. `None` skips `BOSS_FEATURE_FLAGS_PATH`.
+    pub feature_flags_path: Option<PathBuf>,
     /// Frontend (control) socket this engine bound. Exported as
     /// `BOSS_SOCKET_PATH` so `boss` CLI verbs reach this engine even when a
     /// driver has scoped `$HOME` (Grok's process-home sandbox). `None` skips
