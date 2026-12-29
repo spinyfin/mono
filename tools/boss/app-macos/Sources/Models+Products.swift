@@ -151,85 +151,6 @@ private struct AnyEncodable: Encodable {
     }
 }
 
-/// Swift mirror of `boss_protocol::SetProductExternalTrackerInput`.
-struct SetProductExternalTrackerInput: Codable, Hashable {
-    var productID: String
-    var kind: String?
-    var config: String?
-    var unset: Bool = false
-
-    enum CodingKeys: String, CodingKey {
-        case productID = "product_id"
-        case kind
-        case config
-        case unset
-    }
-
-    func encode(to encoder: Encoder) throws {
-        var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encode(productID, forKey: .productID)
-        try container.encodeIfPresent(kind, forKey: .kind)
-        if let config, let data = config.data(using: .utf8),
-           let obj = try? JSONSerialization.jsonObject(with: data) {
-            try container.encode(AnyEncodable(obj), forKey: .config)
-        }
-        try container.encode(unset, forKey: .unset)
-    }
-
-    init(productID: String, kind: String? = nil, config: String? = nil, unset: Bool = false) {
-        self.productID = productID
-        self.kind = kind
-        self.config = config
-        self.unset = unset
-    }
-
-    init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        productID = try container.decode(String.self, forKey: .productID)
-        kind = try container.decodeIfPresent(String.self, forKey: .kind)
-        unset = (try? container.decodeIfPresent(Bool.self, forKey: .unset)) ?? false
-        if let rawValue = try? container.decodeIfPresent(AnyDecodable.self, forKey: .config) {
-            let data = try JSONSerialization.data(withJSONObject: rawValue.value)
-            config = String(data: data, encoding: .utf8)
-        } else {
-            config = nil
-        }
-    }
-}
-
-/// Swift mirror of `boss_protocol::LinkExternalRefInput`.
-struct LinkExternalRefInput: Codable, Hashable, Equatable {
-    var workItemID: String
-    var kind: String
-    var canonicalID: String
-
-    init(workItemID: String, kind: String, canonicalID: String) {
-        self.workItemID = workItemID
-        self.kind = kind
-        self.canonicalID = canonicalID
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        workItemID = try c.decode(String.self, forKey: .workItemID)
-        kind = try c.decode(String.self, forKey: .kind)
-        canonicalID = try c.decode(String.self, forKey: .canonicalID)
-    }
-
-    func encode(to encoder: Encoder) throws {
-        var c = encoder.container(keyedBy: CodingKeys.self)
-        try c.encode(workItemID, forKey: .workItemID)
-        try c.encode(kind, forKey: .kind)
-        try c.encode(canonicalID, forKey: .canonicalID)
-    }
-
-    private enum CodingKeys: String, CodingKey {
-        case workItemID = "work_item_id"
-        case kind
-        case canonicalID = "canonical_id"
-    }
-}
-
 struct WorkProject: Identifiable, Hashable {
     let id: String
     let productID: String
@@ -304,26 +225,6 @@ extension WorkProject {
         case "done": "checkmark.circle"
         default: isParked ? "pause.circle" : "folder"
         }
-    }
-}
-
-/// Swift mirror of `boss_protocol::SetProjectDesignDocInput`.
-/// Three optional override fields plus an `unset` switch the engine
-/// uses to clear the pointer. `nil` paths are skipped on encode so
-/// the wire form matches serde's `skip_serializing_if`.
-struct SetProjectDesignDocInput: Codable, Hashable {
-    var projectID: String
-    var designDocRepoRemoteURL: String?
-    var designDocBranch: String?
-    var designDocPath: String?
-    var unset: Bool = false
-
-    enum CodingKeys: String, CodingKey {
-        case projectID = "project_id"
-        case designDocRepoRemoteURL = "design_doc_repo_remote_url"
-        case designDocBranch = "design_doc_branch"
-        case designDocPath = "design_doc_path"
-        case unset
     }
 }
 

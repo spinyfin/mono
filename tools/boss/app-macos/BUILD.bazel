@@ -447,7 +447,6 @@ _SHARD2_SRCS = [
     "Tests/BossTests/ExternalTrackerAttentionTests.swift",
     "Tests/BossTests/ExternalTrackerTests.swift",
     "Tests/BossTests/GitHubAuthTests.swift",
-    "Tests/BossTests/GitHubContentFetcherTests.swift",
     "Tests/BossTests/InvestigationKanbanTests.swift",
     "Tests/BossTests/KanbanFilterBannerTests.swift",
     "Tests/BossTests/KanbanInRevisionWarningTests.swift",

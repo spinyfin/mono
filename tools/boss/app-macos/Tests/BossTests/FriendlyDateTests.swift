@@ -90,13 +90,6 @@ final class FriendlyDateTests: XCTestCase {
         XCTAssertFalse(row.tooltip.contains(instant))
         XCTAssertTrue(row.tooltip.contains(FriendlyDate.absolute(dateFrom(instant))))
 
-        let badge = AIReviewStateBadge(state: "reviewed_all_clear", presentation: AIReviewBadgePresentation(
-            label: "AI review: clean", systemImage: "checkmark.seal",
-            tooltip: "Last reviewed abc1234, \(instant): clean."
-        ))
-        XCTAssertFalse(badge.tooltip.contains(instant))
-        XCTAssertTrue(badge.tooltip.contains(FriendlyDate.absolute(dateFrom(instant))))
-
         let guide = try XCTUnwrap(ReviewGuideCardPresentation.from(
             lifecycle: "failed", readableVersionId: nil, error: "quota exhausted until \(instant)"
         ))
@@ -126,9 +119,6 @@ final class FriendlyDateTests: XCTestCase {
             presentation.composedTooltip,
             "AI review passed.\nLast reviewed abc1234, \(instant): 1 non-blocking finding.\n"
                 + "Current head 9f8e7d6 differs from the reviewed commit.")
-        let badge = AIReviewStateBadge(state: "reviewed_all_clear", presentation: presentation)
-        XCTAssertFalse(badge.tooltip.contains(instant))
-        XCTAssertTrue(badge.tooltip.contains(FriendlyDate.absolute(dateFrom(instant))))
 
         XCTAssertEqual(
             AIReviewLastReview(reviewedSha: "abc1234def").line,

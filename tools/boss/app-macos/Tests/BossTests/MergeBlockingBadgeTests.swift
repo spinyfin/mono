@@ -60,38 +60,6 @@ final class MergeBlockingBadgeTests: XCTestCase {
         XCTAssertNil(clearedSnapshot.liveStatus)
     }
 
-    func testBadgeViewPropertiesAndHostingForEachKind() {
-        let cases: [(kind: String, label: String, expectedResolving: Bool, expectedIcon: String, expectedTint: Color)] = [
-            (MergeBlockingKind.resolvingConflict, "Resolving conflict", true, "arrow.triangle.2.circlepath", .orange),
-            (MergeBlockingKind.conflict, "Conflict", false, "exclamationmark.triangle.fill", .red),
-            (MergeBlockingKind.queueRejectedConflict, "Queue rejected: conflict", false, "exclamationmark.triangle.fill", .red),
-            (MergeBlockingKind.queueRejectedCi, "Queue rejected: CI", false, "exclamationmark.triangle.fill", .red),
-            (MergeBlockingKind.queueRejected, "Queue rejected", false, "exclamationmark.triangle.fill", .red),
-            (MergeBlockingKind.mergeBlocked, "Merge blocked", false, "exclamationmark.triangle.fill", .red),
-            (MergeBlockingKind.mergePaused, "Merge paused", false, "clock", .accentColor),
-            // The engine sends this one with Boss as the next actor.
-            (MergeBlockingKind.repairingChecks, "Fixing checks", false, "clock", .accentColor),
-        ]
-
-        for entry in cases {
-            let state = WorkMergeBlockingState(
-                kind: entry.kind,
-                badgeLabel: entry.label,
-                statusLine: "Status for \(entry.kind)",
-                tooltip: "Tooltip for \(entry.kind)",
-                nextActor: entry.kind == MergeBlockingKind.repairingChecks ? "boss" : nil
-            )
-            let badge = MergeBlockingBadge(state: state)
-            XCTAssertEqual(badge.isResolving, entry.expectedResolving, "kind=\(entry.kind)")
-            XCTAssertEqual(badge.systemImage, entry.expectedIcon, "kind=\(entry.kind)")
-            XCTAssertEqual(badge.tint, entry.expectedTint, "kind=\(entry.kind)")
-
-            let host = NSHostingView(rootView: badge)
-            XCTAssertGreaterThan(host.fittingSize.width, 0, "kind=\(entry.kind) should render non-zero width")
-            XCTAssertGreaterThan(host.fittingSize.height, 0, "kind=\(entry.kind) should render non-zero height")
-        }
-    }
-
     func testStatusRowRendersWhenMergeBlockingStateIsPresent() throws {
         var task = try makeReviewTask(mergeBlockingPayload: [
             "kind": "queue_rejected_ci",

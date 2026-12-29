@@ -12,11 +12,6 @@ final class ExternalTrackerCodableTests: XCTestCase {
     }()
     private let decoder = JSONDecoder()
 
-    private func roundtrip<T: Codable & Equatable>(_ value: T) throws -> T {
-        let data = try encoder.encode(value)
-        return try decoder.decode(T.self, from: data)
-    }
-
     // MARK: WorkItemExternalRef
 
     func testWorkItemExternalRefRoundtripsAllFields() throws {
@@ -84,91 +79,5 @@ final class ExternalTrackerCodableTests: XCTestCase {
         XCTAssertEqual(back.webURL, ref.webURL)
         XCTAssertEqual(back.syncedAt, ref.syncedAt)
         XCTAssertEqual(back.unboundAt, ref.unboundAt)
-    }
-
-    // MARK: SetProductExternalTrackerInput
-
-    func testSetProductExternalTrackerInputRoundtrips() throws {
-        let input = SetProductExternalTrackerInput(
-            productID: "prod_1",
-            kind: "github",
-            config: "{\"org\":\"spinyfin\",\"repo\":\"mono\",\"project_number\":1}",
-            unset: false
-        )
-        let data = try encoder.encode(input)
-        let json = String(data: data, encoding: .utf8) ?? ""
-        XCTAssertTrue(json.contains("\"product_id\":\"prod_1\""))
-        XCTAssertTrue(json.contains("\"kind\":\"github\""))
-        XCTAssertTrue(json.contains("\"config\""))
-        XCTAssertTrue(json.contains("\"unset\":false"))
-
-        let back = try decoder.decode(SetProductExternalTrackerInput.self, from: data)
-        XCTAssertEqual(back.productID, "prod_1")
-        XCTAssertEqual(back.kind, "github")
-        XCTAssertFalse(back.unset)
-        XCTAssertNotNil(back.config)
-    }
-
-    func testSetProductExternalTrackerInputUnsetOmitsKindAndConfig() throws {
-        let input = SetProductExternalTrackerInput(
-            productID: "prod_1",
-            kind: nil,
-            config: nil,
-            unset: true
-        )
-        let data = try encoder.encode(input)
-        let json = String(data: data, encoding: .utf8) ?? ""
-        XCTAssertFalse(json.contains("\"kind\""), "nil kind must be omitted")
-        XCTAssertFalse(json.contains("\"config\""), "nil config must be omitted")
-        XCTAssertTrue(json.contains("\"unset\":true"))
-    }
-
-    func testSetProductExternalTrackerInputDecodesFromRustWire() throws {
-        let wire = """
-        {
-          "product_id": "prod_1",
-          "kind": "github",
-          "config": {"org": "spinyfin", "repo": "mono", "project_number": 1},
-          "unset": false
-        }
-        """
-        let input = try decoder.decode(SetProductExternalTrackerInput.self, from: Data(wire.utf8))
-        XCTAssertEqual(input.productID, "prod_1")
-        XCTAssertEqual(input.kind, "github")
-        XCTAssertFalse(input.unset)
-        XCTAssertNotNil(input.config)
-        XCTAssertTrue(input.config?.contains("spinyfin") ?? false)
-    }
-
-    // MARK: LinkExternalRefInput
-
-    func testLinkExternalRefInputRoundtrips() throws {
-        let input = LinkExternalRefInput(
-            workItemID: "task_1",
-            kind: "github",
-            canonicalID: "spinyfin/mono#560"
-        )
-        let data = try encoder.encode(input)
-        let json = String(data: data, encoding: .utf8) ?? ""
-        XCTAssertTrue(json.contains("\"work_item_id\":\"task_1\""))
-        XCTAssertTrue(json.contains("\"kind\":\"github\""))
-        XCTAssertTrue(json.contains("\"canonical_id\":\"spinyfin/mono#560\""))
-
-        let back = try decoder.decode(LinkExternalRefInput.self, from: data)
-        XCTAssertEqual(back, input)
-    }
-
-    func testLinkExternalRefInputDecodesFromRustWire() throws {
-        let wire = """
-        {
-          "work_item_id": "task_1",
-          "kind": "github",
-          "canonical_id": "spinyfin/mono#560"
-        }
-        """
-        let input = try decoder.decode(LinkExternalRefInput.self, from: Data(wire.utf8))
-        XCTAssertEqual(input.workItemID, "task_1")
-        XCTAssertEqual(input.kind, "github")
-        XCTAssertEqual(input.canonicalID, "spinyfin/mono#560")
     }
 }

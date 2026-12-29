@@ -51,11 +51,9 @@ final class BadgeFlowLayoutTests: XCTestCase {
             measured(ExternalRefLinkView(presentation: ExternalRefLinkPresentation(
                 label: longLabel, url: "https://example.com/issue", tooltip: longLabel, isStale: false
             )), id: 5)
-            measured(AIReviewStateBadge(state: "reviewing", presentation: AIReviewBadgePresentation(
-                label: longLabel, systemImage: "checkmark", tooltip: longLabel
-            )), id: 6)
-            measured(CIFailureChip(badge: CiFailureBadge(state: .inFlight, attemptsUsed: 1, budget: 3)), id: 7)
-            measured(PrInRevisionIndicator(isBlocked: true), id: 8)
+            measured(WorkStatusBadge(text: longLabel), id: 6)
+            measured(WorkStatusBadge(text: "CI failing"), id: 7)
+            measured(WorkStatusBadge(text: "Revision blocked"), id: 8)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .coordinateSpace(name: "flow")
