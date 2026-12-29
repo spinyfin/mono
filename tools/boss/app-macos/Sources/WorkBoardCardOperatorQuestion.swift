@@ -1,3 +1,4 @@
+import BossQuestionExplanation
 import SwiftUI
 
 // ===========================================================================
@@ -183,9 +184,10 @@ struct OperatorQuestionContent: View {
 
     /// The option the question's own recommendation points at, for marking.
     private var recommendedChoice: String? {
-        FindingDecisionExplanation(question.explanation, choices: question.choices)?.choice
-            ?? OperatorQuestionExplanation(question.explanation, optionLabels: question.optionLabels, choices: question.choices)?
-                .recommendedOption(among: question.choices)
+        OwnerQuestionPresentation.recommendedChoice(
+            explanation: question.explanation, choices: question.choices,
+            yes: question.optionLabels?.yes, no: question.optionLabels?.no
+        )
     }
 
     private var yesHelp: String {
@@ -196,28 +198,19 @@ struct OperatorQuestionContent: View {
         question.personConfirmation.map { "Wait until a person confirms: \($0.name)" } ?? yesNoLabels.no
     }
 
-    /// The names the explanation's sections and recommendation use.
-    private var yesNoHeadings: (yes: String, no: String) {
-        (question.optionLabels?.yes ?? "Yes", question.optionLabels?.no ?? "No")
-    }
-
-    /// The button names. A "not yet" question's No says that it waits for a
-    /// person rather than sending the work back.
     private var yesNoLabels: (yes: String, no: String) {
-        guard question.optionLabels == nil, question.personConfirmation != nil else { return yesNoHeadings }
-        return ("Yes", "No, wait")
+        OwnerQuestionPresentation.yesNoLabels(
+            yes: question.optionLabels?.yes, no: question.optionLabels?.no,
+            waitsForPerson: question.personConfirmation != nil
+        )
     }
 
-    /// The recommendation names a section heading; mark the button it stands for.
     private var recommendedYesNo: String? {
-        let headings = yesNoHeadings
-        let recommended = OperatorQuestionExplanation(question.explanation, optionLabels: question.optionLabels, choices: question.choices)?
-            .recommendedOption(among: [headings.yes, headings.no])
-        switch recommended {
-        case headings.yes?: return yesNoLabels.yes
-        case headings.no?: return yesNoLabels.no
-        default: return nil
-        }
+        OwnerQuestionPresentation.recommendedYesNo(
+            explanation: question.explanation,
+            yes: question.optionLabels?.yes, no: question.optionLabels?.no,
+            waitsForPerson: question.personConfirmation != nil
+        )
     }
 
     @ViewBuilder

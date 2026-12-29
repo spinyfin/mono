@@ -145,6 +145,9 @@ struct WorkItemDetailSheet: View {
         .onChange(of: board.ownerQuestionsSignature(rootID: card.rootID)) { _, _ in
             detailModel.observeOwnerQuestionsUpdate()
         }
+        .onChange(of: board.isStreamLiveAndCaughtUp) { _, _ in
+            detailModel.reconcileWithLiveStream()
+        }
         .onChange(of: board.hasOwnerQuestions) { _, enabled in
             hasOwnerQuestionsCapability = enabled
             if !enabled {

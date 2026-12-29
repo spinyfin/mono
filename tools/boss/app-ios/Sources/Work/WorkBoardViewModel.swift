@@ -277,9 +277,9 @@ final class WorkBoardViewModel {
         return liveCard(rootID: rootID)?.ownerQuestions ?? []
     }
 
-    /// True once the current navigator stream has received a `caughtUp` frame.
-    var isStreamCaughtUp: Bool {
-        store?.projection.hasCaughtUp == true
+    /// Only a live stream that has caught up can authoritatively remove questions.
+    var isStreamLiveAndCaughtUp: Bool {
+        store?.status == .live && store?.projection.hasCaughtUp == true
     }
 
     /// Changes whenever an open question arrives, resolves, finishes preparing,

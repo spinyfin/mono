@@ -348,6 +348,41 @@ final class OwnerQuestionsTests: XCTestCase {
         XCTAssertEqual(transport.recordedSections, sectionsBeforeResume)
     }
 
+    func testDetailFetchAheadOfStreamStaysOpenUntilLiveDisappearance() async {
+        let question = Boss_Client_V1_OwnerQuestion.with {
+            $0.questionID = "new-question"
+            $0.text = "New question?"
+        }
+        let item = Boss_Client_V1_WorkItem.with { $0.ownerQuestions = [question] }
+        let live = Mutex<[Boss_Client_V1_OwnerQuestionSummary]>([])
+        let connected = Mutex(true)
+        let model = WorkItemDetailOwnerQuestionsModel(
+            fetchWorkItem: { item },
+            liveSummaries: { live.withLock { $0 } },
+            isStreamLiveAndCaughtUp: { connected.withLock { $0 } },
+            isOwnerQuestionsEnabled: { true }
+        )
+        XCTAssertTrue(model.isLoading)
+        await model.load()
+        XCTAssertFalse(model.isLoading)
+        XCTAssertEqual(model.displayedOwnerQuestions(capabilityConfirmed: true).map(\.questionID), ["new-question"])
+        XCTAssertTrue(model.displayedResolvedTitles(capabilityConfirmed: true).isEmpty)
+        live.withLock { $0 = [questionSummary(id: "new-question", text: "New question?")] }
+        model.reconcileWithLiveStream()
+        connected.withLock { $0 = false }
+        live.withLock { $0 = [] }
+        model.reconcileWithLiveStream()
+        XCTAssertEqual(model.displayedOwnerQuestions(capabilityConfirmed: true).count, 1)
+        XCTAssertTrue(model.displayedResolvedTitles(capabilityConfirmed: true).isEmpty)
+        connected.withLock { $0 = true }
+        model.reconcileWithLiveStream()
+        XCTAssertTrue(model.displayedOwnerQuestions(capabilityConfirmed: true).isEmpty)
+        XCTAssertEqual(model.displayedResolvedTitles(capabilityConfirmed: true), ["New question?"])
+        await model.load()
+        XCTAssertEqual(model.displayedOwnerQuestions(capabilityConfirmed: true).count, 1)
+        XCTAssertTrue(model.displayedResolvedTitles(capabilityConfirmed: true).isEmpty)
+    }
+
     func testDetailModelRewordsResolvesAndRequeuesChangesDuringFetch() async throws {
         func makeItem(questions: [Boss_Client_V1_OwnerQuestion]) -> Boss_Client_V1_WorkItem {
             var item = Boss_Client_V1_WorkItem()
@@ -397,7 +432,7 @@ final class OwnerQuestionsTests: XCTestCase {
                 return try nextResult.withLock { $0 }.get()
             },
             liveSummaries: { liveSummaries.withLock { $0 } },
-            isStreamCaughtUp: { caughtUp.withLock { $0 } },
+            isStreamLiveAndCaughtUp: { caughtUp.withLock { $0 } },
             isOwnerQuestionsEnabled: { true }
         )
 

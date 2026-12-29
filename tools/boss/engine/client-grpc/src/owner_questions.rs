@@ -63,12 +63,6 @@ pub fn for_family<'a>(members: impl IntoIterator<Item = &'a Task>) -> FamilyOwne
     FamilyOwnerQuestions { full, summaries }
 }
 
-/// Compact stream summaries for one family (same filtering, deduplication, and
-/// ordering as [`for_family`]).
-pub fn summaries_for_family<'a>(members: impl IntoIterator<Item = &'a Task>) -> Vec<OwnerQuestionSummary> {
-    for_family(members).summaries
-}
-
 /// Group open owner questions across a product tree by family root id.
 ///
 /// Archived tasks and tasks without `operator_question` are skipped. Each
@@ -77,9 +71,18 @@ pub fn summaries_for_family<'a>(members: impl IntoIterator<Item = &'a Task>) -> 
 pub fn group_by_root<'a>(
     tasks: impl IntoIterator<Item = &'a Task>,
 ) -> std::collections::HashMap<&'a str, FamilyOwnerQuestions> {
+    // Prefer the held PR card over its scope-decision chore. Stable task ids
+    // break all remaining ties, independently of tree iteration order.
+    let mut candidates: Vec<&Task> = tasks
+        .into_iter()
+        .filter(|task| task.status != TaskStatus::Archived && task.operator_question.is_some())
+        .collect();
+    candidates.sort_by_key(|task| (task.created_via.starts_with("pr_review:scope:"), &task.id));
+    let mut seen_ids = BTreeSet::new();
     let mut grouped: std::collections::HashMap<&'a str, Vec<&'a Task>> = std::collections::HashMap::new();
-    for task in tasks {
-        if task.status == TaskStatus::Archived || task.operator_question.is_none() {
+    for task in candidates {
+        let question = task.operator_question.as_ref().expect("filtered open question");
+        if !seen_ids.insert(&question.id) {
             continue;
         }
         let root_id = task
@@ -498,6 +501,56 @@ mod tests {
         assert_eq!(result.full.len(), 4);
         assert_eq!(result.summaries[0].work_item_id, "rev-a");
         assert!(result.full[0].explanation.contains("Details about the decision"));
+    }
+
+    #[test]
+    fn projected_scope_question_has_one_owner_across_separate_families() {
+        let shared = question("q-scope", "Keep the finding in scope?", "100");
+        let mut held = task_with_question("held-pr", TaskStatus::InReview, TaskKind::Task, Some(shared.clone()));
+        held.pr_url = Some("https://github.com/spinyfin/mono/pull/5790".into());
+        let mut decision = task_with_question("decision", TaskStatus::Blocked, TaskKind::Chore, Some(shared));
+        decision.created_via = "pr_review:scope:held-pr:proposal".into();
+        for task in [&mut held, &mut decision] {
+            task.navigator = Some(Box::new(NavigatorProjection {
+                version: boss_protocol::NAVIGATOR_PROJECTION_VERSION,
+                root_task_id: task.id.clone(),
+                root: Some(
+                    NavigatorRoot::builder()
+                        .default_detail(boss_protocol::NavigatorDetail::Attention)
+                        .reason(NavigatorReason::Human {
+                            action: boss_protocol::NavigatorHumanAction::Intervention,
+                        })
+                        .reason_label("Question")
+                        .revisions(NavigatorRevisionSummary::default())
+                        .section(boss_protocol::NavigatorSection::NeedsAttention)
+                        .sort_key("0")
+                        .build(),
+                ),
+            }));
+        }
+        for tasks in [[&decision, &held], [&held, &decision]] {
+            let grouped = group_by_root(tasks);
+            assert_eq!(grouped.keys().copied().collect::<Vec<_>>(), vec!["held-pr"]);
+            assert_eq!(grouped["held-pr"].summaries[0].question_id, "q-scope");
+            assert_eq!(grouped["held-pr"].full[0].work_item_id, "held-pr");
+            let rows: Vec<_> = tasks
+                .into_iter()
+                .filter_map(|task| {
+                    let summaries = grouped
+                        .get(task.id.as_str())
+                        .map(|q| q.summaries.as_slice())
+                        .unwrap_or(&[]);
+                    crate::board_service::navigator_card_from_task_with_facts(task, true, None, summaries)
+                })
+                .collect();
+            assert_eq!(
+                rows.iter().map(|row| row.root_id.as_str()).collect::<Vec<_>>(),
+                vec!["held-pr"]
+            );
+            assert_eq!(rows[0].section, NavigatorSection::NeedsAttention as i32);
+        }
+        // Without a projected PR card, the decision chore still owns its question.
+        assert!(group_by_root([&decision]).contains_key("decision"));
     }
 
     #[test]
