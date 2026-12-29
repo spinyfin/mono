@@ -64,7 +64,11 @@ fn finished_design_card_does_not_promise_to_resume_a_merged_design() {
     assert!(card.answer_type.choice_option(SIMPLIFY).is_none());
     assert!(card.text.contains("Approve as-is or send back?"));
     assert!(!card.text.contains("Simpler approach:"));
-    assert!(!card.explanation.contains("Requirement to drop:"));
+    let assessment = assessment();
+    let approach = assessment.simpler_approach.unwrap();
+    assert!(card.explanation.contains(&approach.description));
+    assert!(card.explanation.contains(&approach.gives_up));
+    assert!(card.explanation.contains(&approach.dropped_requirement));
     assert!(
         card.explanation
             .contains("cannot be applied from this card because the design is finished")

@@ -72,19 +72,19 @@ fn short(text: &str, limit: usize) -> String {
 pub fn convergence_card(assessment: &ProjectPlanConvergence, findings: &[String], closed: bool) -> OperatorQuestion {
     let mut options = Vec::new();
     let alternative = if let Some(approach) = &assessment.simpler_approach {
+        let mut proposal = format!(
+            "Simpler approach: {}\nTradeoff: {}\nRequirement to drop: {}",
+            approach.description, approach.gives_up, approach.dropped_requirement
+        );
         if closed {
-            "A simpler approach was proposed, but it cannot be applied from this card because the design is finished."
-                .to_owned()
+            proposal.push_str("\nThis cannot be applied from this card because the design is finished.");
         } else {
             options.push(OperatorChoiceOption::resume_with_addendum(
                 SIMPLIFY,
                 owner_direction(assessment).unwrap(),
             ));
-            format!(
-                "Simpler approach: {}\nTradeoff: {}\nRequirement to drop: {}",
-                approach.description, approach.gives_up, approach.dropped_requirement
-            )
         }
+        proposal
     } else {
         format!(
             "No better approach proposed: {}",

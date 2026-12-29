@@ -262,19 +262,7 @@ pub(super) fn build_validated_disclosures(
         ));
     };
 
-    let mut in_scope_entry_count = 0usize;
-    let mut deferred_entry_count = 0usize;
-    let mut estimated_changed_files = 0usize;
-    let mut estimated_changed_lines = 0usize;
-    for entry in &plan.entries {
-        if entry.deferred {
-            deferred_entry_count += 1;
-        } else {
-            in_scope_entry_count += 1;
-            estimated_changed_files = estimated_changed_files.saturating_add(entry.estimated_changed_files);
-            estimated_changed_lines = estimated_changed_lines.saturating_add(entry.estimated_changed_lines);
-        }
-    }
+    let size = boss_plan_review::plan_size(plan);
 
     Ok(ProjectPlanMergeDisclosures {
         proposal_id: proposal_id.to_owned(),
@@ -282,10 +270,10 @@ pub(super) fn build_validated_disclosures(
         reviewed_pr_head_sha: pr_head_sha.to_owned(),
         size_signoff_required: size_signoff,
         size_note: cleaned_size_note,
-        in_scope_entry_count,
-        deferred_entry_count,
-        estimated_changed_files,
-        estimated_changed_lines,
+        in_scope_entry_count: size.rows,
+        deferred_entry_count: size.deferred_rows,
+        estimated_changed_files: size.estimated_changed_files,
+        estimated_changed_lines: size.estimated_changed_lines,
         scope_decisions: cleaned_decisions,
     })
 }
