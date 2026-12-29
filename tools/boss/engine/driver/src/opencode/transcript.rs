@@ -120,7 +120,7 @@ impl TranscriptSessionNormalizer for OpencodeTranscriptSession {
             // in the window still decode and separate surrounding prose.
             self.state.root = Some(session_id.to_owned());
         }
-        let events = self.state.decode(&raw, None).unwrap_or_default();
+        let events = self.state.decode(&raw).unwrap_or_default();
         let update = &frame["params"]["update"];
         let call_id = format!("{session_id}:{}", update["toolCallId"].as_str().unwrap_or_default());
         let mut entry_ts_ms = record.ts_ms;

@@ -585,7 +585,6 @@ mod latest_local_execution_tests;
 mod list_runs_filters;
 mod metrics_store_tests;
 mod predecessor_lease_hold_tests;
-mod progress_identity_tests;
 mod queued_display_tests;
 mod queued_wait_tests;
 mod review_head_wait_tests;

@@ -1309,15 +1309,6 @@ pub trait ProgressIdentityStore: Send + Sync {
     /// rejected permanently. A store failure is `Err` so the caller can
     /// retry the lookup.
     fn progress_run_is_non_terminal(&self, run_id: &str) -> Result<bool, String>;
-
-    /// Model recorded on `run_id`'s launch or execution row.
-    ///
-    /// `Ok(None)` means the row is missing or has no stored model. `Err` is a
-    /// store failure. Defaults to `Ok(None)` so test stores that do not keep
-    /// launch data stay valid.
-    fn launched_model(&self, _run_id: &str) -> Result<Option<String>, String> {
-        Ok(None)
-    }
 }
 
 /// Wrap a PreToolUse guard so a deny/block still forwards a call-scoped close.
