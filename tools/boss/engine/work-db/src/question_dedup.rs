@@ -962,14 +962,16 @@ pub(super) fn apply_item_answer_in_tx(
                         true
                     }
                     crate::candidate_review::RaiseAnswerOutcome::NotCandidateRaise => {
-                        let plan = crate::project_plans::PlanCardAnswer {
-                            question: &question.question,
-                            yes: *value,
-                            timestamp: &timestamp,
-                            options: RestartOptions::new(ctx.now, suppress_start)
-                                .with_background_admission(ctx.background_admission),
-                            attribution,
-                        };
+                        let plan = crate::project_plans::PlanCardAnswer::builder()
+                            .question(&question.question)
+                            .yes(*value)
+                            .timestamp(&timestamp)
+                            .options(
+                                RestartOptions::new(ctx.now, suppress_start)
+                                    .with_background_admission(ctx.background_admission),
+                            )
+                            .attribution(attribution)
+                            .build();
                         match crate::project_plans::answer_escalation_in_tx(pending, tx, plan)? {
                             Some(restart) => {
                                 effect.minted_execution = restart.minted;
@@ -980,6 +982,26 @@ pub(super) fn apply_item_answer_in_tx(
                         }
                     }
                 }
+            }
+        }
+        OperatorAnswer::MultipleChoice { value } if ctx.is_canonical => {
+            let plan = crate::project_plans::PlanCardAnswer::builder()
+                .question(&question.question)
+                .yes(value == boss_plan_review::APPROVE)
+                .choice(value)
+                .timestamp(&timestamp)
+                .options(
+                    RestartOptions::new(ctx.now, suppress_start).with_background_admission(ctx.background_admission),
+                )
+                .attribution(attribution)
+                .build();
+            match crate::project_plans::answer_escalation_in_tx(pending, tx, plan)? {
+                Some(restart) => {
+                    effect.minted_execution = restart.minted;
+                    effect.dispatch_work_item_id = restart.dispatch_work_item_id;
+                    true
+                }
+                None => false,
             }
         }
         _ => false,

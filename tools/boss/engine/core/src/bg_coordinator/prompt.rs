@@ -392,7 +392,7 @@ pub fn compose_turn_prompt(
         serde_json::json!({
             "task_brief": item.description,
             "origin_task_brief": origin_brief,
-            "worker_payload": event.original_payload_json,
+            "worker_payload": db.project_plan_review_evidence(event)?,
             "execution": execution,
         })
         .to_string(),
@@ -408,11 +408,16 @@ pub fn compose_turn_prompt(
     let workspace_retry_enabled = db.bg_coordinator_workspace_retry_enabled().unwrap_or(true);
     let resume_question_repair_enabled = db.bg_coordinator_resume_question_repair_enabled().unwrap_or(true);
     let forwarded_question_rewrites = db.forwarded_question_rewrites_enabled().unwrap_or(true);
-    let plan_review_guidance = boss_work_db::project_plans::editorial_review_guidance_with_flags(
+    let detailed_plan_review_guidance = boss_work_db::project_plans::editorial_review_guidance_with_flags(
         db.project_plan_value_review_enabled().unwrap_or(true),
         db.project_plan_scope_review_enabled().unwrap_or(true),
         db.project_plan_merge_approval_enabled().unwrap_or(true),
         db.project_plan_unrequested_scope_review_enabled().unwrap_or(true),
+    );
+    let plan_review_guidance = format!(
+        "{}{}",
+        db.project_plan_convergence_guidance(event)?,
+        detailed_plan_review_guidance
     );
     let base_instruction = if event.trigger_kind == boss_protocol::GatekeeperTriggerKind::DeferredScope {
         boss_work_db::deferred_scope_triage::GUIDANCE
@@ -802,6 +807,33 @@ mod followup_prompt_tests {
             .created_at("0")
             .build();
         let prompt = compose_turn_prompt(&db, &event, None, None).unwrap();
+        assert!(!prompt.contains("Before detailed checks, assess convergence"));
+        let mut later = event.clone();
+        later.original_payload_json = serde_json::json!({
+            "review_round": 1,
+            "prior_rounds": [boss_protocol::ProjectPlanReviewRound::builder()
+                .round(3).verdict(boss_protocol::ProjectPlanReviewVerdict::RequestChanges)
+                .findings(vec!["Execution proof still requires rare-path machinery.".into()])
+                .summary("Third review before owner reset")
+                .reviewed_at("0").reviewed_by("bg_coordinator").event_id("earlier-review")
+                .plan_size(boss_protocol::ProjectPlanSize { rows: 17, deferred_rows: 0, estimated_changed_files: 51, estimated_changed_lines: 6800 })
+                .build()],
+        }).to_string();
+        let later_prompt = compose_turn_prompt(&db, &later, None, None).unwrap();
+        assert!(
+            later_prompt.find("Before detailed checks, assess convergence").unwrap()
+                < later_prompt.find("Judge what mechanical validation cannot").unwrap()
+        );
+        assert!(later_prompt.contains("Execution proof still requires rare-path machinery."));
+        assert!(later_prompt.contains("6800"));
+        assert!(later_prompt.contains("Third review before owner reset"));
+        db.set_project_plan_convergence_review(false).unwrap();
+        assert!(
+            !compose_turn_prompt(&db, &later, None, None)
+                .unwrap()
+                .contains("Before detailed checks, assess convergence")
+        );
+        db.set_project_plan_convergence_review(true).unwrap();
         use boss_work_db::project_plans::{
             EDITORIAL_REVIEW_MERGE_SIGNOFF_VERDICT_CLAUSE, EDITORIAL_REVIEW_SCOPE_APPROVE_CLAUSE,
             EDITORIAL_REVIEW_UNREQUESTED_SCOPE_APPROVE_CLAUSE, EDITORIAL_REVIEW_VALUE_APPROVE_CLAUSE,

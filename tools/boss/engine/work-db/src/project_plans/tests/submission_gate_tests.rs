@@ -151,6 +151,7 @@ fn switching_the_gate_off_restores_review_of_both_submissions() {
 const AWKWARD_FINDING: &str = "Row T12 and the new-repo row both own BUILD.bazel.\nNo:\nrepo exists for it yet.";
 
 fn drive_to_round_limit(db: &WorkDb, design: &str, execution: &str, before_last: impl FnOnce()) {
+    db.set_project_plan_convergence_review(false).unwrap();
     let findings = [AWKWARD_FINDING, "One row targets a repository that does not exist."];
     for round in 1..=2 {
         submit_flagged(

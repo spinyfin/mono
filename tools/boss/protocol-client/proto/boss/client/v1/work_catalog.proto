@@ -128,6 +128,27 @@ message ProjectPlanMergeApproval {
   optional string surface = 6;
 }
 
+message ProjectPlanSize {
+  uint64 rows = 1;
+  uint64 deferred_rows = 2;
+  uint64 estimated_changed_files = 3;
+  uint64 estimated_changed_lines = 4;
+}
+
+message ProjectPlanSimplerApproach {
+  string description = 1;
+  string gives_up = 2;
+  string dropped_requirement = 3;
+}
+
+message ProjectPlanConvergence {
+  string trend = 1;
+  string cause = 2;
+  string cost_assessment = 3;
+  optional ProjectPlanSimplerApproach simpler_approach = 4;
+  optional string no_simpler_approach = 5;
+}
+
 message ProjectPlanReviewRound {
   uint32 round = 1;
   ProjectPlanReviewVerdict verdict = 2;
@@ -138,6 +159,8 @@ message ProjectPlanReviewRound {
   optional string event_id = 7;
   optional string proposal_id = 8;
   bool escalated = 9;
+  optional ProjectPlanSize plan_size = 10;
+  optional ProjectPlanConvergence convergence = 11;
 }
 
 message ProjectPlanEditorialReview {

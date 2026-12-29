@@ -1107,6 +1107,7 @@ fn unchanged_resubmission_on_same_head_after_round_three_approval_does_not_open_
 #[test]
 fn changed_plan_or_new_head_after_approval_preserves_round_cap_and_kill_switch_restores_reset() {
     let (_dir, db, design, execution) = fixture();
+    db.set_project_plan_convergence_review(false).unwrap();
     // Re-reviewing an identical plan on a new head is the behaviour with
     // `project_plan_keep_approved_entries` off; with it on, the approval is
     // kept (see `keep_approved_tests`).
@@ -2169,8 +2170,9 @@ fn delivery_refusals_state_real_reason_and_end_turn_instruction() {
         replacement.decision_reason
     );
 
-    // Case 2: round cap reached on round 3 of 3.
+    // Case 2: legacy round-limit card with convergence review disabled.
     let (_dir2, db2, design2, execution2) = fixture();
+    db2.set_project_plan_convergence_review(false).unwrap();
     for round in 1..=DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS {
         submit_with_bg(
             &db2,

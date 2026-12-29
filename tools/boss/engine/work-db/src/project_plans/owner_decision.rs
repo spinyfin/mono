@@ -80,9 +80,12 @@ impl WorkDb {
 }
 
 /// The owner's answer to a plan card, as it reaches the item holding the card.
+#[derive(bon::Builder)]
+#[builder(on(String, into))]
 pub(crate) struct PlanCardAnswer<'a> {
     pub question: &'a OperatorQuestionView,
     pub yes: bool,
+    pub choice: Option<&'a str>,
     /// ISO-8601 time of the answer, for the brief.
     pub timestamp: &'a str,
     pub options: RestartOptions<'a>,

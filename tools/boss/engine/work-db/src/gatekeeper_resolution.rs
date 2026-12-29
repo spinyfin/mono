@@ -2009,6 +2009,7 @@ impl WorkDb {
                 GatekeeperResolution::DeferredScope { .. }
                 | GatekeeperResolution::CandidateReview { .. }
                 | GatekeeperResolution::ProjectPlanReview { .. }
+                | GatekeeperResolution::ProjectPlanConvergenceEscalation { .. }
                 | GatekeeperResolution::ProjectPlanMergeSignoff { .. }
                 | GatekeeperResolution::CiClassify { .. }
                 | GatekeeperResolution::FleetEpisode { .. }

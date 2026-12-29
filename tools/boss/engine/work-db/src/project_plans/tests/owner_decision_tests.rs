@@ -38,7 +38,7 @@ fn escalated() -> (tempfile::TempDir, WorkDb, String, String, String) {
 }
 
 /// The run declares itself blocked and ends.
-fn stop(db: &WorkDb, work_item_id: &str, execution_id: &str) {
+pub(super) fn stop(db: &WorkDb, work_item_id: &str, execution_id: &str) {
     let payload = serde_json::to_string(&RunDoneProposalPayload {
         outcome: RunDoneOutcome::Blocked,
         summary: "Waited for the owner's decision.".into(),
@@ -69,7 +69,7 @@ fn stop(db: &WorkDb, work_item_id: &str, execution_id: &str) {
     .unwrap();
 }
 
-fn set_status(db: &WorkDb, execution_id: &str, status: &str) {
+pub(super) fn set_status(db: &WorkDb, execution_id: &str, status: &str) {
     db.connect()
         .unwrap()
         .execute(
@@ -91,7 +91,7 @@ fn answer(db: &WorkDb, card: &str, value: bool) {
     .unwrap();
 }
 
-fn pending_runs(db: &WorkDb, work_item_id: &str) -> Vec<String> {
+pub(super) fn pending_runs(db: &WorkDb, work_item_id: &str) -> Vec<String> {
     db.list_executions(Some(work_item_id))
         .unwrap()
         .into_iter()

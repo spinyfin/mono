@@ -49,9 +49,10 @@ pub use live_worker_state::*;
 pub use metrics_wire::*;
 pub use planner::{
     ApplyResult, Confidence, DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS, PlannerOutput, ProjectPlan,
-    ProjectPlanEditorialReview, ProjectPlanEntry, ProjectPlanExistingTask, ProjectPlanGeneratedDeletions,
-    ProjectPlanProposalPayload, ProjectPlanRecord, ProjectPlanReviewRound, ProjectPlanReviewStatus,
-    ProjectPlanReviewVerdict, ProjectPlanValidationContext, ProposedEdge, ProposedMergeOrderHint, ProposedTask,
+    ProjectPlanConvergence, ProjectPlanEditorialReview, ProjectPlanEntry, ProjectPlanExistingTask,
+    ProjectPlanGeneratedDeletions, ProjectPlanProposalPayload, ProjectPlanRecord, ProjectPlanReviewRound,
+    ProjectPlanReviewStatus, ProjectPlanReviewVerdict, ProjectPlanSimplerApproach, ProjectPlanSize,
+    ProjectPlanValidationContext, ProposedEdge, ProposedMergeOrderHint, ProposedTask,
 };
 pub use queued_dispatch::*;
 pub use request_contract::{

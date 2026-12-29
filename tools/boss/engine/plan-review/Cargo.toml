@@ -1,0 +1,13 @@
+[package]
+name = "boss-plan-review"
+version.workspace = true
+edition.workspace = true
+workspace = "../../../.."
+
+[dependencies]
+boss-protocol = { path = "../../protocol" }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+boss-claude-client = { path = "../../claude_client" }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

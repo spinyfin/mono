@@ -7,12 +7,14 @@
 use std::fmt;
 
 mod hosts;
+mod plan_review;
 pub use hosts::*;
+use plan_review::{round_from_proto, round_to_proto};
 
 use boss_protocol::{
     Confidence, EffortLevel, ProjectPlan, ProjectPlanEditorialReview, ProjectPlanEntry, ProjectPlanGeneratedDeletions,
-    ProjectPlanMergeApproval, ProjectPlanMergeDisclosures, ProjectPlanRecord, ProjectPlanReviewRound,
-    ProjectPlanReviewStatus, ProjectPlanReviewVerdict, ProposedEdge, ProposedMergeOrderHint, TaskKind,
+    ProjectPlanMergeApproval, ProjectPlanMergeDisclosures, ProjectPlanRecord, ProjectPlanReviewStatus,
+    ProjectPlanReviewVerdict, ProposedEdge, ProposedMergeOrderHint, TaskKind,
 };
 use boss_protocol_client_operator::v1 as proto;
 
@@ -397,37 +399,10 @@ fn approval_from_proto(approval: proto::ProjectPlanMergeApproval) -> ProjectPlan
     }
 }
 
-fn round_to_proto(round: &ProjectPlanReviewRound) -> proto::ProjectPlanReviewRound {
-    proto::ProjectPlanReviewRound {
-        round: round.round,
-        verdict: review_verdict_to_proto(round.verdict) as i32,
-        findings: round.findings.clone(),
-        summary: round.summary.clone(),
-        reviewed_at: round.reviewed_at.clone(),
-        reviewed_by: round.reviewed_by.clone(),
-        event_id: round.event_id.clone(),
-        proposal_id: round.proposal_id.clone(),
-        escalated: round.escalated,
-    }
-}
-
-fn round_from_proto(round: proto::ProjectPlanReviewRound) -> Result<ProjectPlanReviewRound, ConvertError> {
-    Ok(ProjectPlanReviewRound {
-        round: round.round,
-        verdict: review_verdict_from_proto(round.verdict)?,
-        findings: round.findings,
-        summary: round.summary,
-        reviewed_at: round.reviewed_at,
-        reviewed_by: round.reviewed_by,
-        event_id: round.event_id,
-        proposal_id: round.proposal_id,
-        escalated: round.escalated,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use boss_protocol::{ProjectPlanConvergence, ProjectPlanReviewRound, ProjectPlanSimplerApproach, ProjectPlanSize};
 
     fn sample_record() -> ProjectPlanRecord {
         ProjectPlanRecord::builder()
@@ -507,6 +482,23 @@ mod tests {
                     event_id: Some("evt_0".into()),
                     proposal_id: Some("prp_0".into()),
                     escalated: true,
+                    plan_size: Some(ProjectPlanSize {
+                        rows: 19,
+                        deferred_rows: 2,
+                        estimated_changed_files: 90,
+                        estimated_changed_lines: 3200,
+                    }),
+                    convergence: Some(ProjectPlanConvergence {
+                        trend: "The plan keeps growing.".into(),
+                        cause: "Execution proof requires counters.".into(),
+                        cost_assessment: "Existing duration data is sufficient.".into(),
+                        simpler_approach: Some(ProjectPlanSimplerApproach {
+                            description: "Use enabled-duration history.".into(),
+                            gives_up: "Per-path execution proof.".into(),
+                            dropped_requirement: "Prove execution before removing each flag.".into(),
+                        }),
+                        no_simpler_approach: None,
+                    }),
                 }],
             })
             .created_at("2026-12-28T08:00:00Z")
@@ -520,6 +512,27 @@ mod tests {
         let encoded = project_plan_record_to_proto(&original);
         let decoded = project_plan_record_from_proto(encoded).unwrap();
         assert_eq!(decoded, original);
+    }
+
+    #[test]
+    fn review_rounds_round_trip_no_alternative_and_legacy_absent_evidence() {
+        let mut original = sample_record();
+        let round = &mut original.review.history[0];
+        let assessment = round.convergence.as_mut().unwrap();
+        assessment.simpler_approach = None;
+        assessment.no_simpler_approach = Some("No simpler approach retains the audit guarantee.".into());
+        assert_eq!(
+            project_plan_record_from_proto(project_plan_record_to_proto(&original)).unwrap(),
+            original
+        );
+
+        let round = &mut original.review.history[0];
+        round.convergence = None;
+        round.plan_size = None;
+        assert_eq!(
+            project_plan_record_from_proto(project_plan_record_to_proto(&original)).unwrap(),
+            original
+        );
     }
 
     #[test]
