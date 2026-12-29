@@ -826,6 +826,7 @@ use_p12
 tampered_dir="${case_dir}/tampered-signer"
 mkdir -p "${tampered_dir}/certs" "${tampered_dir}/entitlements"
 cp "${signer}" "${tampered_dir}/sign-boss-app.sh"
+cp "${installer}/signing-keychain.sh" "${tampered_dir}/"
 cp "${installer}/entitlements/"*.entitlements "${tampered_dir}/entitlements/"
 cp "${g1_cer}" "${tampered_dir}/certs/DeveloperIDCA.cer"
 printf 'tampered-bytes' >"${tampered_dir}/certs/DeveloperIDG2CA.cer"
@@ -842,6 +843,7 @@ use_p12
 missing_dir="${case_dir}/missing-cert-signer"
 mkdir -p "${missing_dir}/certs" "${missing_dir}/entitlements"
 cp "${signer}" "${missing_dir}/sign-boss-app.sh"
+cp "${installer}/signing-keychain.sh" "${missing_dir}/"
 cp "${installer}/entitlements/"*.entitlements "${missing_dir}/entitlements/"
 rc=0
 bash "${missing_dir}/sign-boss-app.sh" preflight >"${out}" 2>&1 || rc=$?
