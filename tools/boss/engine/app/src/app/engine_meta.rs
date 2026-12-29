@@ -1305,6 +1305,7 @@ async fn apply_driver_flags(server_state: &Arc<ServerState>, name: &str, enabled
         server_state.work_db.set_metadata(name, &enabled.to_string())?;
     }
     if name == boss_feature_flags::BEDROCK_TRAFFIC_ALLOCATION_FLAG
+        || name == boss_feature_flags::OPENROUTER_TRAFFIC_ALLOCATION_FLAG
         || name == boss_feature_flags::BEDROCK_OPENCODE_TRIAL_5PCT_FLAG
         || name == boss_feature_flags::UNPIN_AUTOMATION_TRIAGE_FLAG
         || name == boss_feature_flags::REVIEW_CURRENT_PAIR_FALLBACK_FLAG
@@ -1990,17 +1991,32 @@ pub(super) async fn handle_set_bedrock_max_workers(ctx: Dispatch, req: FrontendR
     let FrontendRequest::SetBedrockMaxWorkers { max_workers } = req else {
         unreachable!()
     };
+    let stored = ctx.work_db.set_bedrock_max_workers(max_workers);
+    finish_max_workers_change(ctx, "bedrock_max_workers", max_workers, stored).await;
+}
+
+pub(super) async fn handle_set_openrouter_max_workers(ctx: Dispatch, req: FrontendRequest) {
+    let FrontendRequest::SetOpenRouterMaxWorkers { max_workers } = req else {
+        unreachable!()
+    };
+    let stored = ctx.work_db.set_openrouter_max_workers(max_workers);
+    finish_max_workers_change(ctx, "openrouter_max_workers", max_workers, stored).await;
+}
+
+/// Audit and publish a stored worker-maximum change, or report its refusal.
+/// `stored` carries the previous value.
+async fn finish_max_workers_change(ctx: Dispatch, setting: &str, max_workers: u32, stored: anyhow::Result<u32>) {
     let caller_class = ctx
         .server_state
         .flag_change_caller_class(ctx.peer_pid, DEFAULT_FLAG_CHANGE_SOURCE);
-    match ctx.work_db.set_bedrock_max_workers(max_workers) {
+    match stored {
         Ok(previous) => {
             boss_engine_runtime::audit::record_event(
-                "bedrock_max_workers_changed",
+                &format!("{setting}_changed"),
                 &serde_json::json!({
                     "action": "set",
                     "caller_class": caller_class,
-                    "setting": "bedrock_max_workers",
+                    "setting": setting,
                     "old_value": previous,
                     "new_value": max_workers,
                     "request_id": ctx.request_id,
@@ -2011,7 +2027,7 @@ pub(super) async fn handle_set_bedrock_max_workers(ctx: Dispatch, req: FrontendR
             send_response(&ctx.sink, &ctx.request_id, event);
         }
         Err(err) => {
-            tracing::warn!(max_workers, error = ?err, "engine: set Bedrock max workers refused");
+            tracing::warn!(setting, max_workers, error = ?err, "engine: set max workers refused");
             send_work_error(&ctx.sink, &ctx.request_id, err);
         }
     }

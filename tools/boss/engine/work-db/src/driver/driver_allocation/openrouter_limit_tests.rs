@@ -31,7 +31,7 @@ fn openrouter_allocation_serializes_pins_and_releases_the_wait_without_affecting
     let product = create_test_product(&db);
     let bedrock = db.bedrock_concurrency_status().unwrap();
     let split = db.get_driver_traffic_split().unwrap();
-    assert_eq!(split.share_for("openrouter"), None);
+    assert_eq!(split.share_for("openrouter"), Some(0));
     let first = pinned(&db, &product.id, "first trial worker");
     let second = pinned(&db, &product.id, "second trial worker");
     assert_eq!(first.driver.as_deref(), Some("openrouter"));
@@ -255,4 +255,116 @@ fn openrouter_budget_holds_pinned_runs_and_releases_on_raise_or_kill_switch() {
         db.claim_execution_for_dispatch(&second.id).unwrap(),
         DispatchClaimOutcome::Won
     ));
+}
+
+#[test]
+fn the_worker_maximum_admits_up_to_the_stored_number_and_lowering_it_stops_nothing() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let setting = db.openrouter_max_workers().unwrap();
+    assert_eq!((setting.max_workers, setting.upper_bound), (1, 8));
+    for refused in [0, 9] {
+        assert!(db.set_openrouter_max_workers(refused).is_err(), "{refused}");
+    }
+    let claims = |execution: &WorkExecution| {
+        matches!(
+            db.claim_execution_for_dispatch(&execution.id).unwrap(),
+            DispatchClaimOutcome::Won
+        )
+    };
+    let finish = |execution: &WorkExecution| {
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_executions SET status='completed' WHERE id=?1",
+                [&execution.id],
+            )
+            .unwrap();
+    };
+    let first = pinned(&db, &product.id, "first");
+    let second = pinned(&db, &product.id, "second");
+    let third = pinned(&db, &product.id, "third");
+    assert!(claims(&first));
+    assert!(!claims(&second));
+
+    assert_eq!(db.set_openrouter_max_workers(2).unwrap(), 1);
+    // The raise releases the parked row without another trigger.
+    assert!(wait_source(&db, &second.id).is_none());
+    assert!(claims(&second));
+    assert!(!claims(&third));
+
+    let live = |execution: &WorkExecution| db.get_execution(&execution.id).unwrap().status;
+    let before = [live(&first), live(&second)];
+    assert_eq!(db.set_openrouter_max_workers(1).unwrap(), 2);
+    assert_eq!([live(&first), live(&second)], before);
+    finish(&first);
+    assert!(!claims(&third), "one live worker already fills the lowered maximum");
+    assert_eq!(live(&third), ExecutionStatus::Ready);
+    assert_eq!(
+        wait_source(&db, &third.id).as_deref(),
+        Some(DISPATCH_WAIT_REASON_OPENROUTER_CONCURRENCY)
+    );
+    finish(&second);
+    db.refresh_execution_driver_decision(&third.id).unwrap();
+    assert!(claims(&third));
+}
+
+#[test]
+fn allocated_work_over_the_maximum_waits_instead_of_moving_to_another_driver() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let split = DriverTrafficSplit {
+        openrouter: 50,
+        ..DriverTrafficSplit::new(0, 50, 0, 0)
+    };
+    db.set_driver_traffic_split(split).unwrap();
+    // Bucketing hashes a random id, so create until two rows land on OpenRouter.
+    let allocated: Vec<WorkExecution> = (0..200)
+        .map(|index| {
+            let task = create_test_chore_manual(&db, &product.id, format!("small {index}"));
+            db.connect()
+                .unwrap()
+                .execute(
+                    "UPDATE tasks SET reasoning='standard', effort_level='small' WHERE id=?1",
+                    [&task.id],
+                )
+                .unwrap();
+            create_ready_chore_execution(&db, &task.id)
+        })
+        .filter(|execution| execution.driver.as_deref() == Some("openrouter"))
+        .take(2)
+        .collect();
+    let [first, second] = allocated.as_slice() else {
+        panic!("two rows should land on a 50% share");
+    };
+    assert!(matches!(
+        db.claim_execution_for_dispatch(&first.id).unwrap(),
+        DispatchClaimOutcome::Won
+    ));
+    assert!(!matches!(
+        db.claim_execution_for_dispatch(&second.id).unwrap(),
+        DispatchClaimOutcome::Won
+    ));
+    let waiting = db.get_execution(&second.id).unwrap();
+    assert_eq!(waiting.status, ExecutionStatus::Ready);
+    // A waiting row carries no driver: it was not handed to another one.
+    assert_eq!(waiting.driver, None);
+    assert_eq!(
+        wait_source(&db, &second.id).as_deref(),
+        Some(DISPATCH_WAIT_REASON_OPENROUTER_CONCURRENCY)
+    );
+
+    db.connect()
+        .unwrap()
+        .execute("UPDATE work_executions SET status='completed' WHERE id=?1", [&first.id])
+        .unwrap();
+    db.refresh_execution_driver_decision(&second.id).unwrap();
+    assert!(matches!(
+        db.claim_execution_for_dispatch(&second.id).unwrap(),
+        DispatchClaimOutcome::Won
+    ));
+    assert_eq!(
+        db.get_execution(&second.id).unwrap().driver.as_deref(),
+        Some("openrouter")
+    );
 }

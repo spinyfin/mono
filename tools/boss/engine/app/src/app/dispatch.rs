@@ -517,6 +517,9 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
             on_heap(|| live_status::handle_set_live_status_enabled(ctx, r))
         }
         r @ FrontendRequest::SetOffsiteBackup { .. } => on_heap(|| engine_meta::handle_set_offsite_backup(ctx, r)),
+        r @ FrontendRequest::SetOpenRouterMaxWorkers { .. } => {
+            on_heap(|| engine_meta::handle_set_openrouter_max_workers(ctx, r))
+        }
         r @ FrontendRequest::SetOpenRouterWeeklyBudget { .. } => {
             on_heap(|| engine_meta::handle_set_openrouter_weekly_budget(ctx, r))
         }

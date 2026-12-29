@@ -259,7 +259,7 @@ Stored `input_tokens` already includes cache reads on both drivers, so the share
 
 ## Possible later work
 
-Left out of the four-PR plan per the repo owner's 2026-12-24 decision, with no plan entries here:
+Left out of the four-PR plan per the repo owner's 2026-12-24 decision, with no plan entries here. A traffic share for small coding tasks and an owner-set worker maximum have since been added; see the [driver traffic reference](../driver-traffic-and-api-key-settings.md#openrouter-traffic-share).
 
 - **Automatic 5% trial share** (`openrouter_deepseek_trial_5pct` route trial, generalised `trial_assignment`, or an eighth share in the traffic split).
 - **Token Usage window and CLI cost-report display** of provider-reported cost, the 5.5% card fee, 429 share and serving providers (`provider_reported_cost`).

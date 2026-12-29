@@ -39,6 +39,7 @@ mod hosts;
 mod hosts_api;
 mod live_status_display;
 mod merge_clicks;
+mod openrouter_concurrency;
 mod pause;
 mod probe;
 mod proposals;
@@ -465,10 +466,13 @@ enum LiveStatusAction {
 
 #[derive(Subcommand, Debug)]
 enum DispatchAction {
-    /// Show or set the seven-way driver traffic split. 0% is off for allocated work.
+    /// Show or set the eight-way driver traffic split. 0% is off for allocated work.
+    /// The OpenRouter share applies among small coding tasks only (implementing
+    /// or revising code at trivial or small effort with standard reasoning), so
+    /// 5% means about 5% of those, not of all work.
     TrafficSplit {
-        /// Set the seven-way split, e.g. `--set grok=10,claude=60,codex=30,agy=0,agy-3p=0`.
-        #[arg(long, value_name = "DRIVER=PCT,...", conflicts_with_all = ["grok", "claude", "codex", "agy", "agy_3p", "kiro", "bedrock"])]
+        /// Set the eight-way split, e.g. `--set grok=10,claude=60,codex=30,agy=0,agy-3p=0`.
+        #[arg(long, value_name = "DRIVER=PCT,...", conflicts_with_all = ["grok", "claude", "codex", "agy", "agy_3p", "kiro", "bedrock", "openrouter"])]
         set: Option<String>,
         /// Set the Grok share percentage (omitted drivers default to 0).
         #[arg(long)]
@@ -490,8 +494,11 @@ enum DispatchAction {
         /// Set the Bedrock share percentage (omitted drivers default to 0).
         #[arg(long)]
         bedrock: Option<u8>,
+        /// Set the OpenRouter share percentage, of small coding tasks only (omitted drivers default to 0).
+        #[arg(long)]
+        openrouter: Option<u8>,
         /// Set one driver's level (`off`, `a_little`, `normal`, `a_lot`), e.g. `--level grok=a_lot`.
-        #[arg(long, value_name = "DRIVER=LEVEL", conflicts_with_all = ["set", "grok", "claude", "codex", "agy", "agy_3p", "kiro", "bedrock"])]
+        #[arg(long, value_name = "DRIVER=LEVEL", conflicts_with_all = ["set", "grok", "claude", "codex", "agy", "agy_3p", "kiro", "bedrock", "openrouter"])]
         level: Option<String>,
     },
     /// Show or override per-driver short-window concurrency pacing caps.
@@ -639,6 +646,14 @@ enum DispatchAction {
     /// only after sustained unthrottled use. Lowering it stops no running
     /// worker. With no `--set`, prints the maximum and the live state.
     BedrockConcurrency {
+        /// Set the maximum; the engine refuses values outside its bounds.
+        #[arg(long)]
+        set: Option<u32>,
+    },
+    /// Get or set the largest number of concurrent OpenRouter workers (1-8,
+    /// default 1). Work over the maximum waits. Lowering it stops no running
+    /// worker. With no `--set`, prints the maximum.
+    OpenrouterConcurrency {
         /// Set the maximum; the engine refuses values outside its bounds.
         #[arg(long)]
         set: Option<u32>,
@@ -1530,6 +1545,9 @@ async fn dispatch(cli: Cli) -> Result<()> {
             action: DispatchAction::BedrockConcurrency { set },
         } => bedrock_concurrency::run(&cli.socket_path, cli.json, set).await,
         Command::Dispatch {
+            action: DispatchAction::OpenrouterConcurrency { set },
+        } => openrouter_concurrency::run(&cli.socket_path, cli.json, set).await,
+        Command::Dispatch {
             action:
                 DispatchAction::TrafficSplit {
                     set,
@@ -1540,6 +1558,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     agy_3p,
                     kiro,
                     bedrock,
+                    openrouter,
                     level,
                 },
         } => {
@@ -1555,6 +1574,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     .maybe_agy_3p(agy_3p)
                     .maybe_kiro(kiro)
                     .maybe_bedrock(bedrock)
+                    .maybe_openrouter(openrouter)
                     .maybe_level(level)
                     .build(),
             )

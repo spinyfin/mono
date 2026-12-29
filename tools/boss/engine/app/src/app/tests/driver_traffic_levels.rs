@@ -34,6 +34,7 @@ fn todays_custom_split() -> DriverTrafficSplit {
         claude: 0,
         kiro: 0,
         bedrock: 0,
+        openrouter: 0,
     }
 }
 
@@ -46,6 +47,7 @@ fn example_split() -> DriverTrafficSplit {
         bedrock: 5,
         claude: 0,
         kiro: 0,
+        openrouter: 0,
     }
 }
 
