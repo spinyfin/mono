@@ -12,7 +12,8 @@ use std::time::Duration;
 
 use super::review::{
     AfterRebaseRecord, DirectMergeArmRequest, TrunkQueueMergeRequest, arm_direct_github_merge,
-    handle_trunk_queue_merge, merge_error, merge_status, refuse_merge_when_ready, remember_merge_request,
+    handle_trunk_queue_merge, merge_accepted, merge_already_requested, merge_error, merge_storage_error,
+    refuse_merge_when_ready_typed, remember_merge_request,
 };
 use super::*;
 
@@ -106,6 +107,7 @@ pub(super) struct CiFailureMergeRebaseContext {
     pub mechanism: boss_engine_runtime::merge_mechanism::MergeMechanism,
     pub confirmed_revisions: Vec<boss_protocol::OpenMergeRevision>,
     pub consented_design_plan: Option<ConsentedDesignPlan>,
+    pub caller_expected_head_sha: Option<String>,
 }
 
 /// The design plan a person consented to with this Merge click. The rebase
@@ -132,6 +134,7 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
         mechanism,
         confirmed_revisions,
         consented_design_plan,
+        caller_expected_head_sha,
     } = ctx;
     let merge_probe = server_state.merge_probe.clone();
     let cube_client = server_state.cube_client.clone();
@@ -147,10 +150,11 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
         let probe = match merge_probe.probe(&pr_url).await {
             Ok(probe) => probe,
             Err(err) => {
-                refuse_merge_when_ready(
+                refuse_merge_when_ready_typed(
                     &sink,
                     &request_id,
                     &work_item_id,
+                    boss_client_grpc::ClientMergeRefusalReason::GithubRefused,
                     merge_error(
                         &work_item_id,
                         Some(&pr_url),
@@ -162,10 +166,11 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
             }
         };
         if !matches!(probe.state, boss_engine_merge_poller::PrLifecycleState::Open(_)) {
-            refuse_merge_when_ready(
+            refuse_merge_when_ready_typed(
                 &sink,
                 &request_id,
                 &work_item_id,
+                boss_client_grpc::ClientMergeRefusalReason::PrClosed,
                 merge_error(
                     &work_item_id,
                     Some(&pr_url),
@@ -175,13 +180,41 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
             );
             return;
         }
+        if let Some(ref expected) = caller_expected_head_sha {
+            match probe.head_ref_oid.as_deref().filter(|s| !s.is_empty()) {
+                None => {
+                    refuse_merge_when_ready_typed(
+                        &sink,
+                        &request_id,
+                        &work_item_id,
+                        boss_client_grpc::ClientMergeRefusalReason::HeadUnknown,
+                        "Boss has not observed this pull request’s current commit yet; wait a moment and try again."
+                            .to_owned(),
+                    );
+                    return;
+                }
+                Some(live_head) if live_head != expected.as_str() => {
+                    refuse_merge_when_ready_typed(
+                        &sink,
+                        &request_id,
+                        &work_item_id,
+                        boss_client_grpc::ClientMergeRefusalReason::HeadChanged,
+                        "This pull request changed since you opened it; review the latest commit and try again."
+                            .to_owned(),
+                    );
+                    return;
+                }
+                Some(_) => {}
+            }
+        }
         let behind = match merge_probe.is_pr_behind_base(&pr_url, &probe).await {
             Ok(behind) => behind,
             Err(err) => {
-                refuse_merge_when_ready(
+                refuse_merge_when_ready_typed(
                     &sink,
                     &request_id,
                     &work_item_id,
+                    boss_client_grpc::ClientMergeRefusalReason::GithubRefused,
                     merge_error(
                         &work_item_id,
                         Some(&pr_url),
@@ -235,10 +268,11 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
                 .await;
                 return;
             }
-            refuse_merge_when_ready(
+            refuse_merge_when_ready_typed(
                 &sink,
                 &request_id,
                 &work_item_id,
+                boss_client_grpc::ClientMergeRefusalReason::ChecksFailing,
                 merge_error(
                     &work_item_id,
                     Some(&pr_url),
@@ -249,10 +283,11 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
             return;
         }
         if !mechanical_rebase_enabled {
-            refuse_merge_when_ready(
+            refuse_merge_when_ready_typed(
                 &sink,
                 &request_id,
                 &work_item_id,
+                boss_client_grpc::ClientMergeRefusalReason::ConflictMaintenanceDisabled,
                 "This PR needs an update before merging, and automatic rebasing is disabled; enable automatic rebasing or push an updated branch, then request merge again.".to_owned(),
             );
             return;
@@ -263,12 +298,12 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
             && probe.head_ref_oid.is_some()
             && existing.head_sha_before == probe.head_ref_oid
         {
-            merge_status(
+            merge_already_requested(
                 &sink,
                 &request_id,
                 work_item_id,
                 pr_url,
-                merge_when_ready::MergeAction::RebaseWaitingForChecks.as_str(),
+                merge_when_ready::MergeAction::RebaseWaitingForChecks,
             );
             return;
         }
@@ -303,12 +338,12 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
             match busy {
                 boss_engine_runtime::conflict_watch::CiMergeRebaseBusy::MergeInProgress => {
                     tracing::info!(%work_item_id, %reason, "Merge preparation already in progress");
-                    merge_status(
+                    merge_already_requested(
                         &sink,
                         &request_id,
                         work_item_id,
                         pr_url,
-                        merge_when_ready::MergeAction::InProgress.as_str(),
+                        merge_when_ready::MergeAction::InProgress,
                     );
                 }
                 // The conflict is already being resolved, so the request only
@@ -330,10 +365,11 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
                 }
                 boss_engine_runtime::conflict_watch::CiMergeRebaseBusy::UnrelatedConflictResolution => {
                     tracing::info!(%work_item_id, %reason, "Merge click refused; unrelated conflict resolution is active");
-                    refuse_merge_when_ready(
+                    refuse_merge_when_ready_typed(
                         &sink,
                         &request_id,
                         &work_item_id,
+                        boss_client_grpc::ClientMergeRefusalReason::ConflictMaintenanceDisabled,
                         "Boss is resolving conflicts on this PR; click Merge again once it finishes.".to_owned(),
                     );
                 }
@@ -370,14 +406,12 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
             "ci_merge_rebase_started",
         )
         .await;
-        send_response(
+        merge_accepted(
             &sink,
             &request_id,
-            FrontendEvent::MergeWhenReadyAccepted {
-                work_item_id: work_item_id.clone(),
-                pr_url: pr_url.clone(),
-                action: merge_when_ready::MergeAction::RebasingOntoBase.as_str().to_owned(),
-            },
+            work_item_id.clone(),
+            pr_url.clone(),
+            merge_when_ready::MergeAction::RebasingOntoBase,
         );
 
         let outcome = boss_engine_runtime::conflict_watch::rebase_for_ci_failure_merge(
@@ -747,7 +781,13 @@ async fn arm_after_ci_rebase(args: ArmAfterCiRebaseArgs, after_rebase: AfterReba
                 )
                 .await;
             } else {
-                refuse_merge_when_ready(&sink, &request_id, &work_item_id, message);
+                refuse_merge_when_ready_typed(
+                    &sink,
+                    &request_id,
+                    &work_item_id,
+                    boss_client_grpc::ClientMergeRefusalReason::PlanApprovalRequired,
+                    message,
+                );
             }
             return;
         }
@@ -776,7 +816,7 @@ async fn arm_after_ci_rebase(args: ArmAfterCiRebaseArgs, after_rebase: AfterReba
                 )
                 .await;
             } else {
-                refuse_merge_when_ready(&sink, &request_id, &work_item_id, message);
+                merge_storage_error(&sink, &request_id, &work_item_id, message);
             }
             return;
         }

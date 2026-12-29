@@ -60,6 +60,7 @@ required_fields! {
     SetConversationClearedRequest { instance_id },
     GetWorkItemRequest { work_item_id },
     GetReviewGuideRequest { work_item_id },
+    MergeWhenReadyRequest { work_item_id, client_request_id, expected_head_sha },
     Cursor { epoch_id },
     ListInstancesRequest {},
     ListPairedDevicesRequest {},

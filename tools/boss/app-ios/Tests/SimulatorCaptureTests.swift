@@ -55,6 +55,45 @@ final class SimulatorCaptureTests: XCTestCase {
 
         let none = SimulatorCapture(scene: .workDetailNoGuide)
         XCTAssertEqual(none.flags.presentWorkItemRootID, FixtureBoardTransport.noGuideRootID)
+
+        let confirm = SimulatorCapture.parse([
+            "Boss", "--capture-scene", "work-detail-merge-confirmation",
+        ])
+        XCTAssertEqual(confirm?.scene, .workDetailMergeConfirmation)
+        XCTAssertEqual(confirm?.flags.selectedTab, .ready)
+        XCTAssertEqual(confirm?.flags.presentMergeConfirmation, true)
+        XCTAssertEqual(confirm?.flags.presentWorkItemRootID, FixtureBoardTransport.readyGuideRootID)
+
+        let inProgress = SimulatorCapture.parse([
+            "Boss", "--capture-scene", "work-detail-merge-in-progress",
+        ])
+        XCTAssertEqual(inProgress?.flags.presentWorkItemRootID, FixtureBoardTransport.mergeInProgressRootID)
+
+        let blocked = SimulatorCapture.parse([
+            "Boss", "--capture-scene", "work-detail-merge-blocked",
+        ])
+        XCTAssertEqual(blocked?.flags.presentWorkItemRootID, FixtureBoardTransport.mergeBlockedRootID)
+
+        let dropped = SimulatorCapture.parse([
+            "Boss", "--capture-scene", "work-detail-merge-dropped-out",
+        ])
+        XCTAssertEqual(dropped?.flags.presentWorkItemRootID, FixtureBoardTransport.mergeDroppedOutRootID)
+    }
+
+    func testNoMergeCapabilitySceneOmitsMergeCapabilityFromFixtureTransport() async {
+        let withoutCap = SimulatorCapture(scene: .workDetailReadyNoMergeCapability).makeModel()
+        withoutCap.start()
+        let boardWithout = withoutCap.board
+        let capableWithout = await boardWithout?.hasMergeWhenReadyCapability()
+        XCTAssertEqual(capableWithout, false)
+        withoutCap.unpair()
+
+        let withCap = SimulatorCapture(scene: .workDetailReadyGuide).makeModel()
+        withCap.start()
+        let boardWith = withCap.board
+        let capableWith = await boardWith?.hasMergeWhenReadyCapability()
+        XCTAssertEqual(capableWith, true)
+        withCap.unpair()
     }
 
     func testAttachmentSceneLeavesOneSendableAndOneRefusedImage() async throws {

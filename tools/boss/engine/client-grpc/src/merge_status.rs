@@ -1,0 +1,803 @@
+//! Map a projected [`boss_protocol::Task`] and batch-loaded [`BoardMergeFacts`]
+//! onto phone `BoardService` merge types (`WorkItemMerge`).
+//!
+//! All merge-eligibility and merge-progress classification happens here in the
+//! engine so phone clients never infer readiness from CI, review, or PR strings.
+
+use boss_protocol::{
+    DesignPlanMergeSignoffState, MERGE_INTENT_INVALIDATED, MERGE_INTENT_LAPSED, MERGE_INTENT_MERGED,
+    MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_ATTEMPT_ENDED, MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW,
+    MERGE_INTENT_REASON_AWAITING_OWNER_DECISION, MERGE_INTENT_REASON_BLOCKED,
+    MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION, MERGE_INTENT_REASON_CHANGES_REQUESTED,
+    MERGE_INTENT_REASON_CI_FIX_DECLINED, MERGE_INTENT_REASON_GITHUB_RETRY_EXHAUSTED,
+    MERGE_INTENT_REASON_NON_REMEDIATION_REVISION, MERGE_INTENT_REASON_PARKED, MERGE_INTENT_REASON_REMERGE_LIMIT,
+    MERGE_INTENT_REASON_REMERGE_REFUSED, MERGE_INTENT_REASON_REMERGE_UNANSWERED,
+    MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE, MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX,
+    MERGE_POPOVER_ACTION_REQUEST_MERGE, NEXT_ACTOR_HUMAN, Task, TaskStatus,
+};
+use boss_protocol_client::v1::{MergeDropReason, MergeRefusalReason, MergeState, MergeWaitReason, WorkItemMerge};
+use boss_work_db::BoardMergeFacts;
+
+/// Shown when automatic PR repairs are off on a conflicting pull request.
+pub const AUTO_PR_MAINTENANCE_DISABLED_MESSAGE: &str =
+    "Automatic PR repairs are turned off for this product; resolve the PR conflicts on GitHub before merging.";
+
+/// Whether `task` has an active or dropped-out merge state that should remain
+/// visible on the phone's `Ready` stream when no live worker places it in
+/// `Working`.
+pub fn retain_in_ready_section(task: &Task) -> bool {
+    if task.status.is_terminal() {
+        return false;
+    }
+    if !task.pr_url.as_deref().is_some_and(|url| !url.trim().is_empty()) {
+        return false;
+    }
+    if is_merged(task) {
+        // Keep a task whose queue state already flipped to `merged` before
+        // `status` reaches `Done` visible long enough to deliver `MERGED`.
+        return true;
+    }
+    has_active_merge(task) || has_dropped_out_merge(task)
+}
+
+/// Compute the typed [`WorkItemMerge`] summary for `task`.
+pub fn work_item_merge_from_task(task: &Task, facts: &BoardMergeFacts) -> WorkItemMerge {
+    let pr_head_sha = facts.pr_head_shas.get(&task.id).cloned();
+
+    if is_merged(task) {
+        return WorkItemMerge {
+            state: MergeState::Merged.into(),
+            waiting_on: MergeWaitReason::Unspecified.into(),
+            drop_reason: MergeDropReason::Unspecified.into(),
+            detail: clean_popover_text(task, "The pull request has been merged."),
+            can_merge: false,
+            pr_head_sha,
+            refusal_reason: MergeRefusalReason::Unspecified.into(),
+            refusal_detail: String::new(),
+        };
+    }
+
+    let withdrawing_or_mismatched =
+        facts.withdrawing_trunk_roots.contains(&task.id) || facts.mismatched_trunk_pr_roots.contains(&task.id);
+
+    if !withdrawing_or_mismatched && has_active_merge(task) {
+        let (state, waiting_on, fallback_detail) = classify_active_merge(task);
+        let detail = clean_popover_text(task, fallback_detail);
+        let retry_allowed = task
+            .merge_popover_status
+            .as_ref()
+            .and_then(|status| status.action.as_deref())
+            == Some(MERGE_POPOVER_ACTION_REQUEST_MERGE);
+        let (can_merge, refusal_reason, refusal_detail) = if retry_allowed {
+            match evaluate_eligibility(task, facts, pr_head_sha.as_deref()) {
+                Ok(()) => (true, MergeRefusalReason::Unspecified, String::new()),
+                Err((reason, msg)) => (false, reason, msg),
+            }
+        } else {
+            (false, MergeRefusalReason::Unspecified, String::new())
+        };
+        return WorkItemMerge {
+            state: state.into(),
+            waiting_on: waiting_on.into(),
+            drop_reason: MergeDropReason::Unspecified.into(),
+            detail,
+            can_merge,
+            pr_head_sha,
+            refusal_reason: refusal_reason.into(),
+            refusal_detail,
+        };
+    }
+
+    let eligibility = evaluate_eligibility(task, facts, pr_head_sha.as_deref());
+    let (can_merge, refusal_reason, refusal_detail) = match eligibility {
+        Ok(()) => (true, MergeRefusalReason::Unspecified, String::new()),
+        Err((reason, msg)) => (false, reason, msg),
+    };
+
+    if has_dropped_out_merge(task) {
+        let drop_reason = classify_drop_reason(task);
+        let detail = clean_popover_text(task, "The previous merge request ended before merging.");
+        return WorkItemMerge {
+            state: MergeState::DroppedOut.into(),
+            waiting_on: MergeWaitReason::Unspecified.into(),
+            drop_reason: drop_reason.into(),
+            detail,
+            can_merge,
+            pr_head_sha,
+            refusal_reason: refusal_reason.into(),
+            refusal_detail,
+        };
+    }
+
+    WorkItemMerge {
+        state: MergeState::None.into(),
+        waiting_on: MergeWaitReason::Unspecified.into(),
+        drop_reason: MergeDropReason::Unspecified.into(),
+        detail: String::new(),
+        can_merge,
+        pr_head_sha,
+        refusal_reason: refusal_reason.into(),
+        refusal_detail,
+    }
+}
+
+fn is_merged(task: &Task) -> bool {
+    if task
+        .navigator
+        .as_deref()
+        .and_then(|nav| nav.root.as_ref())
+        .and_then(|root| root.merge_evidence.as_ref())
+        .is_some()
+    {
+        return true;
+    }
+    if task.merge_queue_state.as_deref() == Some("merged") {
+        return true;
+    }
+    if task
+        .merge_intent
+        .as_ref()
+        .is_some_and(|intent| intent.status == MERGE_INTENT_MERGED)
+    {
+        return true;
+    }
+    if task
+        .merge_popover_status
+        .as_ref()
+        .is_some_and(|popover| matches!(popover.summary.as_str(), "Merge: merged" | "Merge: merged before pause"))
+    {
+        return true;
+    }
+    false
+}
+
+fn has_active_merge(task: &Task) -> bool {
+    task.merge_intent.as_ref().is_some_and(|intent| intent.is_active())
+        || matches!(
+            task.merge_queue_state.as_deref(),
+            Some("queued" | "auto_merge_enabled" | "merge_requested" | "resolving_conflicts")
+        )
+}
+
+fn has_dropped_out_merge(task: &Task) -> bool {
+    if has_active_merge(task) || is_merged(task) {
+        return false;
+    }
+    if task.merge_intent.as_ref().is_some_and(|intent| {
+        matches!(
+            intent.status.as_str(),
+            MERGE_INTENT_NEEDS_REVIEW | MERGE_INTENT_INVALIDATED | MERGE_INTENT_LAPSED
+        )
+    }) {
+        return true;
+    }
+    task.merge_blocking_state.as_ref().is_some_and(|blocking| {
+        matches!(
+            blocking.kind.as_str(),
+            "queue_rejected" | "queue_rejected_ci" | "queue_rejected_conflict" | "merge_paused" | "merge_blocked"
+        )
+    })
+}
+
+fn classify_active_merge(task: &Task) -> (MergeState, MergeWaitReason, &'static str) {
+    let queue_state = task.merge_queue_state.as_deref();
+    let blocking_kind = task.merge_blocking_state.as_deref().map(|b| b.kind.as_str());
+    let popover_summary = task.merge_popover_status.as_ref().map(|p| p.summary.as_str());
+    let intent = task.merge_intent.as_ref().filter(|i| i.is_active());
+    let intent_reason = intent.and_then(|i| i.reason.as_deref());
+
+    if queue_state == Some("resolving_conflicts")
+        || blocking_kind == Some("resolving_conflict")
+        || popover_summary == Some("Merge: resolving conflicts")
+    {
+        return (
+            MergeState::Waiting,
+            MergeWaitReason::ConflictResolution,
+            "Boss is resolving merge conflicts.",
+        );
+    }
+    if blocking_kind == Some("repairing_checks")
+        || matches!(
+            popover_summary,
+            Some("Merge: repairing checks" | "Merge: retrying checks")
+        )
+    {
+        return (
+            MergeState::Waiting,
+            MergeWaitReason::CiRepair,
+            "Boss is repairing failing checks.",
+        );
+    }
+    if queue_state == Some("queued") {
+        return (
+            MergeState::InQueue,
+            MergeWaitReason::Unspecified,
+            "The pull request is in the merge queue.",
+        );
+    }
+    if task.has_in_progress_revision || intent_reason == Some(MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX) {
+        return (
+            MergeState::Waiting,
+            MergeWaitReason::Revision,
+            "Waiting for an in-progress revision to finish.",
+        );
+    }
+    if task.ai_reviewing
+        || matches!(task.ai_review_state.as_deref(), Some("reviewing" | "review_queued"))
+        || intent_reason == Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW)
+        || matches!(
+            popover_summary,
+            Some("Merge: waiting for AI review" | "Merge: reviewing automatic fix")
+        )
+    {
+        return (
+            MergeState::Waiting,
+            MergeWaitReason::AiReview,
+            "Waiting for AI review to finish.",
+        );
+    }
+    if intent.is_some_and(|i| i.retry_at.is_some())
+        || matches!(
+            popover_summary,
+            Some("Merge: GitHub rate limit" | "Merge: GitHub unavailable")
+        )
+    {
+        return (
+            MergeState::Waiting,
+            MergeWaitReason::GithubRetry,
+            "GitHub was temporarily unavailable; Boss will retry automatically.",
+        );
+    }
+    if popover_summary == Some("Merge: updating the pull request")
+        || intent
+            .and_then(|i| i.detail.as_deref())
+            .is_some_and(|d| d.starts_with("Updating to the latest "))
+    {
+        return (
+            MergeState::Waiting,
+            MergeWaitReason::BaseUpdate,
+            "Updating the pull request onto the latest base branch.",
+        );
+    }
+    if task.ci_required_state.as_deref() == Some("in_progress")
+        || intent_reason == Some("waiting_for_checks")
+        || popover_summary == Some("Merge: waiting for checks")
+        || queue_state == Some("auto_merge_enabled")
+    {
+        return (
+            MergeState::Waiting,
+            MergeWaitReason::Checks,
+            "Waiting for required checks to pass.",
+        );
+    }
+    if intent_reason == Some(MERGE_INTENT_REASON_AWAITING_OWNER_DECISION)
+        || task.merge_popover_status.as_ref().and_then(|p| p.next_actor.as_deref()) == Some(NEXT_ACTOR_HUMAN)
+    {
+        return (
+            MergeState::Waiting,
+            MergeWaitReason::HumanReview,
+            "Waiting on human review before merging can continue.",
+        );
+    }
+    (
+        MergeState::Requested,
+        MergeWaitReason::Unspecified,
+        "Merge requested; Boss is checking merge readiness.",
+    )
+}
+
+fn classify_drop_reason(task: &Task) -> MergeDropReason {
+    let blocking_kind = task.merge_blocking_state.as_deref().map(|b| b.kind.as_str());
+    if let Some(intent) = task.merge_intent.as_ref().filter(|i| !i.is_active()) {
+        if intent.is_ci_budget_exhausted() {
+            return MergeDropReason::ChecksFailed;
+        }
+        match intent.reason.as_deref() {
+            Some(MERGE_INTENT_REASON_CI_FIX_DECLINED) => return MergeDropReason::ChecksFailed,
+            Some("resolution_stopped") => return MergeDropReason::Conflict,
+            Some(MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION | MERGE_INTENT_REASON_NON_REMEDIATION_REVISION) => {
+                return MergeDropReason::PrChanged;
+            }
+            Some(MERGE_INTENT_REASON_CHANGES_REQUESTED) => return MergeDropReason::ChangesRequested,
+            Some(MERGE_INTENT_REASON_PARKED) => return MergeDropReason::Parked,
+            Some(MERGE_INTENT_REASON_BLOCKED | "owner_declined") => return MergeDropReason::Blocked,
+            Some(
+                MERGE_INTENT_REASON_REMERGE_REFUSED
+                | MERGE_INTENT_REASON_REMERGE_UNANSWERED
+                | MERGE_INTENT_REASON_REMERGE_LIMIT
+                | MERGE_INTENT_REASON_GITHUB_RETRY_EXHAUSTED,
+            ) => return MergeDropReason::GithubRefused,
+            Some(MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE | MERGE_INTENT_REASON_ATTEMPT_ENDED) => {
+                return MergeDropReason::RemovedFromQueue;
+            }
+            _ => {}
+        }
+        if task
+            .merge_popover_status
+            .as_ref()
+            .is_some_and(|p| p.ended_request.is_some() || p.repair_review.is_some())
+        {
+            return MergeDropReason::PrChanged;
+        }
+        let detail = intent.detail.as_deref().unwrap_or("").to_ascii_lowercase();
+        if detail.contains("conflict") {
+            return MergeDropReason::Conflict;
+        }
+        if detail.contains("check") || detail.contains("ci") {
+            return MergeDropReason::ChecksFailed;
+        }
+        if detail.contains("changed") {
+            return MergeDropReason::PrChanged;
+        }
+    }
+    match blocking_kind {
+        Some("queue_rejected_ci") => MergeDropReason::ChecksFailed,
+        Some("queue_rejected_conflict") => MergeDropReason::Conflict,
+        _ => MergeDropReason::RemovedFromQueue,
+    }
+}
+
+/// Evaluate whether the engine can accept a new phone `MergeWhenReady` request
+/// for `task` right now, returning the typed refusal reason and plain-words
+/// explanation when it cannot.
+pub fn evaluate_eligibility(
+    task: &Task,
+    facts: &BoardMergeFacts,
+    pr_head_sha: Option<&str>,
+) -> Result<(), (MergeRefusalReason, String)> {
+    if task.is_parked() {
+        return Err((
+            MergeRefusalReason::Parked,
+            "Unpark this item before merging.".to_owned(),
+        ));
+    }
+    let Some(pr_url) = task.pr_url.as_deref().map(str::trim).filter(|url| !url.is_empty()) else {
+        return Err((
+            MergeRefusalReason::NoPullRequest,
+            "This item has no pull request to merge; wait for a pull request to be created.".to_owned(),
+        ));
+    };
+    if task.review_required_state.as_deref() == Some("changes_requested")
+        || (task.status == TaskStatus::Blocked && task.blocked_reason.as_deref() == Some("changes_requested"))
+    {
+        return Err((
+            MergeRefusalReason::ChangesRequested,
+            "Address the requested review changes before merging.".to_owned(),
+        ));
+    }
+    if task.status == TaskStatus::Blocked
+        && matches!(
+            task.blocked_reason.as_deref(),
+            Some("awaiting_operator_answer" | "question_dismissed")
+        )
+    {
+        return Err((
+            MergeRefusalReason::OpenQuestion,
+            "Answer the open question on this item before merging.".to_owned(),
+        ));
+    }
+    let is_conflict_blocked = task.status == TaskStatus::Blocked
+        && task.blocked_reason.as_deref() == Some("merge_conflict")
+        && task.pr_mergeable_state.as_deref() != Some("mergeable");
+    let is_ci_blocked = task.status == TaskStatus::Blocked
+        && matches!(
+            task.blocked_reason.as_deref(),
+            Some("ci_failure" | "ci_failure_exhausted")
+        );
+    if task.status != TaskStatus::InReview && !is_conflict_blocked && !is_ci_blocked {
+        let (reason, message) = match (task.status == TaskStatus::Blocked, task.blocked_reason.as_deref()) {
+            (true, Some("review_feedback")) => (
+                MergeRefusalReason::ReviewFindings,
+                "Address the open review findings before merging.",
+            ),
+            (true, Some("deletion_signoff")) => (
+                MergeRefusalReason::DeletionSignoff,
+                "Sign off on the flagged file deletions before merging.",
+            ),
+            (true, Some("dependency")) => (
+                MergeRefusalReason::PrerequisitePending,
+                "Wait for this item’s prerequisite work to finish before merging.",
+            ),
+            _ => (
+                MergeRefusalReason::NotInReview,
+                "This pull request is not ready for review; wait until it returns to Review before merging.",
+            ),
+        };
+        return Err((reason, message.to_owned()));
+    }
+    if let Some(signoff) = task.design_plan_signoff.as_deref() {
+        if signoff.blocks_merge {
+            let msg = signoff
+                .merge_blocked_reason
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("Wait for this design’s implementation plan review to finish before merging.");
+            return Err((MergeRefusalReason::PlanApprovalRequired, msg.to_owned()));
+        }
+        if matches!(
+            signoff.state,
+            DesignPlanMergeSignoffState::PendingMerge | DesignPlanMergeSignoffState::StaleHead
+        ) {
+            return Err((
+                MergeRefusalReason::PlanApprovalRequired,
+                "Review and approve this design’s plan disclosures on Mac before merging.".to_owned(),
+            ));
+        }
+    }
+    let open_revisions = task
+        .navigator
+        .as_deref()
+        .and_then(|nav| nav.root.as_ref())
+        .map_or(0, |root| root.revisions.open);
+    if task.has_in_progress_revision || open_revisions > 0 {
+        return Err((
+            MergeRefusalReason::OpenRevisions,
+            "Wait for open revisions on this item to finish before merging.".to_owned(),
+        ));
+    }
+    if let Some(raw_mech) = facts
+        .merge_mechanism
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !matches!(raw_mech, "direct" | "trunk_queue") && !raw_mech.starts_with("trunk_queue:") {
+            return Err((
+                MergeRefusalReason::MergeMechanismUnavailable,
+                "This pull request could not be prepared for merging; check the product’s merge settings.".to_owned(),
+            ));
+        }
+        if raw_mech.starts_with("trunk_queue") && !looks_like_github_pr_url(pr_url) {
+            return Err((
+                MergeRefusalReason::NoPullRequest,
+                "This item has an invalid pull request link; correct it before merging.".to_owned(),
+            ));
+        }
+    }
+    if facts.mismatched_trunk_pr_roots.contains(&task.id) {
+        return Err((
+            MergeRefusalReason::QueueWithdrawalPending,
+            "Another pull request still has a merge request on this item; wait for it to clear before merging."
+                .to_owned(),
+        ));
+    }
+    if facts.withdrawing_trunk_roots.contains(&task.id) {
+        return Err((
+            MergeRefusalReason::QueueWithdrawalPending,
+            "This pull request is still leaving the merge queue; try again shortly.".to_owned(),
+        ));
+    }
+    let is_known_conflict =
+        task.status == TaskStatus::InReview && task.pr_mergeable_state.as_deref() == Some("conflicting");
+    if (is_conflict_blocked || is_known_conflict) && !facts.auto_pr_maintenance_enabled {
+        return Err((
+            MergeRefusalReason::ConflictMaintenanceDisabled,
+            AUTO_PR_MAINTENANCE_DISABLED_MESSAGE.to_owned(),
+        ));
+    }
+    if task.status == TaskStatus::InReview
+        && task.ci_required_state.as_deref() == Some("fail")
+        && task
+            .merge_intent
+            .as_ref()
+            .is_some_and(|intent| !intent.is_active() && intent.is_ci_budget_exhausted())
+    {
+        return Err((
+            MergeRefusalReason::ChecksFailing,
+            "Automatic CI repairs reached their limit and required checks still fail; fix the failing checks before merging."
+                .to_owned(),
+        ));
+    }
+    if pr_head_sha.is_none_or(|sha| sha.trim().is_empty()) {
+        return Err((
+            MergeRefusalReason::HeadUnknown,
+            "Boss has not observed this pull request’s current commit yet; wait a moment and try again.".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn looks_like_github_pr_url(url: &str) -> bool {
+    let Some(rest) = url
+        .strip_prefix("https://github.com/")
+        .or_else(|| url.strip_prefix("http://github.com/"))
+    else {
+        return false;
+    };
+    let mut parts = rest.split('/').filter(|part| !part.is_empty());
+    let (Some(_owner), Some(_repo), Some(pull), Some(num)) = (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    pull == "pull" && num.chars().all(|c| c.is_ascii_digit())
+}
+
+fn clean_popover_text(task: &Task, fallback: &str) -> String {
+    let Some(popover) = task.merge_popover_status.as_ref() else {
+        return fallback.to_owned();
+    };
+    let first_line = popover
+        .detail
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    if !first_line.is_empty() {
+        return first_line.to_owned();
+    }
+    let summary = popover.summary.trim();
+    if !summary.is_empty() {
+        return summary.to_owned();
+    }
+    fallback.to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use boss_protocol::{
+        MERGE_INTENT_ACTIVE, MergeIntent, MergePopoverStatus, NavigatorMergeEvidence, NavigatorProjection,
+        NavigatorRevisionSummary, NavigatorRoot, NavigatorSection as DomainSection, TaskKind,
+    };
+
+    fn base_ready_task() -> Task {
+        let mut task = Task::builder()
+            .id("task_1")
+            .product_id("prod_1")
+            .name("Ship merge button")
+            .description("Brief")
+            .created_at("1")
+            .updated_at("1")
+            .kind(TaskKind::Task)
+            .status(TaskStatus::InReview)
+            .pr_url("https://github.com/spinyfin/mono/pull/42")
+            .pr_mergeable_state("mergeable")
+            .ci_required_state("success")
+            .build();
+        task.navigator = Some(Box::new(NavigatorProjection {
+            version: boss_protocol::NAVIGATOR_PROJECTION_VERSION,
+            root_task_id: "task_1".into(),
+            root: Some(
+                NavigatorRoot::builder()
+                    .activities(vec![])
+                    .default_detail(boss_protocol::NavigatorDetail::Review)
+                    .reason(boss_protocol::NavigatorReason::Human {
+                        action: boss_protocol::NavigatorHumanAction::Merge,
+                    })
+                    .reason_label("Merge")
+                    .revisions(NavigatorRevisionSummary::default())
+                    .section(DomainSection::Ready)
+                    .sort_key("0|1")
+                    .build(),
+            ),
+        }));
+        task
+    }
+
+    fn facts_with_head(head: &str) -> BoardMergeFacts {
+        let mut facts = BoardMergeFacts::default();
+        facts.pr_head_shas.insert("task_1".into(), head.into());
+        facts
+    }
+
+    #[test]
+    fn clean_ready_task_is_eligible_with_observed_head() {
+        let task = base_ready_task();
+        let merge = work_item_merge_from_task(&task, &facts_with_head("sha-123"));
+        assert_eq!(merge.state, i32::from(MergeState::None));
+        assert!(merge.can_merge);
+        assert_eq!(merge.pr_head_sha.as_deref(), Some("sha-123"));
+        assert_eq!(merge.refusal_reason, i32::from(MergeRefusalReason::Unspecified));
+    }
+
+    #[test]
+    fn missing_head_disables_merge_with_head_unknown() {
+        let task = base_ready_task();
+        let merge = work_item_merge_from_task(&task, &BoardMergeFacts::default());
+        assert!(!merge.can_merge);
+        assert_eq!(merge.refusal_reason, i32::from(MergeRefusalReason::HeadUnknown));
+        assert!(!merge.refusal_detail.is_empty());
+    }
+
+    #[test]
+    fn active_waiting_queued_merged_and_dropped_out_states_map_cleanly() {
+        let facts = facts_with_head("sha-123");
+
+        // Waiting on checks
+        let mut waiting = base_ready_task();
+        waiting.ci_required_state = Some("in_progress".into());
+        waiting.merge_intent = Some(
+            MergeIntent::builder()
+                .id("mi_1")
+                .work_item_id("task_1")
+                .pr_url("https://github.com/spinyfin/mono/pull/42")
+                .status(MERGE_INTENT_ACTIVE)
+                .reason("waiting_for_checks")
+                .requested_at("1")
+                .build(),
+        );
+        let merge = work_item_merge_from_task(&waiting, &facts);
+        assert_eq!(merge.state, i32::from(MergeState::Waiting));
+        assert_eq!(merge.waiting_on, i32::from(MergeWaitReason::Checks));
+        assert!(!merge.can_merge);
+        assert!(retain_in_ready_section(&waiting));
+
+        // In queue
+        let mut queued = base_ready_task();
+        queued.merge_queue_state = Some("queued".into());
+        queued.merge_popover_status = Some(
+            MergePopoverStatus::builder()
+                .request_merge(false)
+                .summary("Merge: in queue")
+                .detail("The pull request has been added to the merge queue.")
+                .tone("progress")
+                .build(),
+        );
+        let merge = work_item_merge_from_task(&queued, &facts);
+        assert_eq!(merge.state, i32::from(MergeState::InQueue));
+        assert!(!merge.can_merge);
+        assert!(retain_in_ready_section(&queued));
+
+        // Dropped out (removed from queue, re-mergeable)
+        let mut dropped = base_ready_task();
+        dropped.merge_intent = Some(
+            MergeIntent::builder()
+                .id("mi_2")
+                .work_item_id("task_1")
+                .pr_url("https://github.com/spinyfin/mono/pull/42")
+                .status(MERGE_INTENT_LAPSED)
+                .reason(MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE)
+                .requested_at("1")
+                .ended_at("2")
+                .build(),
+        );
+        let merge = work_item_merge_from_task(&dropped, &facts);
+        assert_eq!(merge.state, i32::from(MergeState::DroppedOut));
+        assert_eq!(merge.drop_reason, i32::from(MergeDropReason::RemovedFromQueue));
+        assert!(merge.can_merge);
+        assert!(retain_in_ready_section(&dropped));
+
+        // Merged
+        let mut merged = base_ready_task();
+        merged.navigator.as_mut().unwrap().root.as_mut().unwrap().merge_evidence = Some(NavigatorMergeEvidence {
+            pr_url: "https://github.com/spinyfin/mono/pull/42".into(),
+            observed_at: "10".into(),
+            merged_at: Some("10".into()),
+        });
+        let merge = work_item_merge_from_task(&merged, &facts);
+        assert_eq!(merge.state, i32::from(MergeState::Merged));
+        assert!(!merge.can_merge);
+    }
+
+    #[test]
+    fn refusal_reasons_cover_parked_changes_requested_open_question_and_revisions() {
+        let facts = facts_with_head("sha-123");
+
+        let mut parked = base_ready_task();
+        parked.parked_at = Some("1".into());
+        assert_eq!(
+            work_item_merge_from_task(&parked, &facts).refusal_reason,
+            i32::from(MergeRefusalReason::Parked)
+        );
+
+        let mut changes = base_ready_task();
+        changes.review_required_state = Some("changes_requested".into());
+        assert_eq!(
+            work_item_merge_from_task(&changes, &facts).refusal_reason,
+            i32::from(MergeRefusalReason::ChangesRequested)
+        );
+
+        let mut revisions = base_ready_task();
+        revisions.has_in_progress_revision = true;
+        assert_eq!(
+            work_item_merge_from_task(&revisions, &facts).refusal_reason,
+            i32::from(MergeRefusalReason::OpenRevisions)
+        );
+
+        let mut no_pr = base_ready_task();
+        no_pr.pr_url = None;
+        assert_eq!(
+            work_item_merge_from_task(&no_pr, &facts).refusal_reason,
+            i32::from(MergeRefusalReason::NoPullRequest)
+        );
+
+        let mut not_in_review = base_ready_task();
+        not_in_review.status = TaskStatus::Active;
+        assert_eq!(
+            work_item_merge_from_task(&not_in_review, &facts).refusal_reason,
+            i32::from(MergeRefusalReason::NotInReview)
+        );
+
+        let mut findings = base_ready_task();
+        findings.status = TaskStatus::Blocked;
+        findings.blocked_reason = Some("review_feedback".into());
+        assert_eq!(
+            work_item_merge_from_task(&findings, &facts).refusal_reason,
+            i32::from(MergeRefusalReason::ReviewFindings)
+        );
+
+        let mut question = base_ready_task();
+        question.status = TaskStatus::Blocked;
+        question.blocked_reason = Some("awaiting_operator_answer".into());
+        assert_eq!(
+            work_item_merge_from_task(&question, &facts).refusal_reason,
+            i32::from(MergeRefusalReason::OpenQuestion)
+        );
+
+        let mut deletion = base_ready_task();
+        deletion.status = TaskStatus::Blocked;
+        deletion.blocked_reason = Some("deletion_signoff".into());
+        assert_eq!(
+            work_item_merge_from_task(&deletion, &facts).refusal_reason,
+            i32::from(MergeRefusalReason::DeletionSignoff)
+        );
+
+        let mut dep = base_ready_task();
+        dep.status = TaskStatus::Blocked;
+        dep.blocked_reason = Some("dependency".into());
+        assert_eq!(
+            work_item_merge_from_task(&dep, &facts).refusal_reason,
+            i32::from(MergeRefusalReason::PrerequisitePending)
+        );
+
+        let mut plan = base_ready_task();
+        plan.design_plan_signoff = Some(Box::new(
+            boss_protocol::DesignPlanMergeSignoff::builder()
+                .proposal_id("prp_1")
+                .reviewed_pr_url("https://github.com/spinyfin/mono/pull/42")
+                .reviewed_pr_head_sha("sha-123")
+                .in_scope_entry_count(1)
+                .estimated_changed_files(5)
+                .estimated_changed_lines(100)
+                .state(DesignPlanMergeSignoffState::PendingMerge)
+                .approval_statement("Approve plan")
+                .size_summary("1 PR")
+                .build(),
+        ));
+        assert_eq!(
+            work_item_merge_from_task(&plan, &facts).refusal_reason,
+            i32::from(MergeRefusalReason::PlanApprovalRequired)
+        );
+
+        let mut conflict_no_maint = base_ready_task();
+        conflict_no_maint.pr_mergeable_state = Some("conflicting".into());
+        let mut maint_off_facts = facts.clone();
+        maint_off_facts.auto_pr_maintenance_enabled = false;
+        assert_eq!(
+            work_item_merge_from_task(&conflict_no_maint, &maint_off_facts).refusal_reason,
+            i32::from(MergeRefusalReason::ConflictMaintenanceDisabled)
+        );
+
+        let mut withdrawing_facts = facts.clone();
+        withdrawing_facts.withdrawing_trunk_roots.insert("task_1".into());
+        assert_eq!(
+            work_item_merge_from_task(&base_ready_task(), &withdrawing_facts).refusal_reason,
+            i32::from(MergeRefusalReason::QueueWithdrawalPending)
+        );
+
+        let mut bad_mech_facts = facts.clone();
+        bad_mech_facts.merge_mechanism = Some("unsupported_mech".into());
+        assert_eq!(
+            work_item_merge_from_task(&base_ready_task(), &bad_mech_facts).refusal_reason,
+            i32::from(MergeRefusalReason::MergeMechanismUnavailable)
+        );
+
+        let mut ci_exhausted = base_ready_task();
+        ci_exhausted.ci_required_state = Some("fail".into());
+        ci_exhausted.merge_intent = Some(
+            MergeIntent::builder()
+                .id("mi_ci")
+                .work_item_id("task_1")
+                .pr_url("https://github.com/spinyfin/mono/pull/42")
+                .status(MERGE_INTENT_NEEDS_REVIEW)
+                .reason("ci_failure_exhausted")
+                .requested_at("1")
+                .ended_at("2")
+                .build(),
+        );
+        assert_eq!(
+            work_item_merge_from_task(&ci_exhausted, &facts).refusal_reason,
+            i32::from(MergeRefusalReason::ChecksFailing)
+        );
+    }
+}

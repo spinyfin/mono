@@ -274,4 +274,149 @@ enum WorkPresentation {
             return rpc.message.isEmpty ? "Could not load work item details." : rpc.message
         }
     }
+
+    struct MergeConfirmationCopy: Equatable, Sendable {
+        let dialogTitle: String
+        let itemSummary: String
+        let prSummary: String
+        let message: String
+    }
+
+    /// Deliberate confirmation copy naming both the work item and its pull request.
+    static func mergeConfirmationCopy(
+        title: String,
+        shortID: UInt64?,
+        prURL: String?
+    ) -> MergeConfirmationCopy {
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayTitle = cleanTitle.isEmpty ? "Untitled" : cleanTitle
+        let itemSummary: String
+        if let shortLabel = shortIDLabel(shortID) {
+            itemSummary = "\(shortLabel) \"\(displayTitle)\""
+        } else {
+            itemSummary = "\"\(displayTitle)\""
+        }
+        let linkLabel = prLinkLabel(prURL)
+        let prSummary = linkLabel == "View PR" ? "its pull request" : linkLabel
+        let dialogTitle = linkLabel == "View PR"
+            ? "Merge pull request when ready?"
+            : "Merge \(linkLabel) when ready?"
+        let message = "Queue \(itemSummary) (\(prSummary)) to merge once required checks pass."
+        return MergeConfirmationCopy(
+            dialogTitle: dialogTitle,
+            itemSummary: itemSummary,
+            prSummary: prSummary,
+            message: message
+        )
+    }
+
+    /// Plain-language headline for an active `WAITING` merge state.
+    static func mergeWaitHeadline(_ reason: Boss_Client_V1_MergeWaitReason) -> String {
+        switch reason {
+        case .checks: "Waiting for checks"
+        case .conflictResolution: "Resolving merge conflicts"
+        case .ciRepair: "Repairing failing checks"
+        case .aiReview: "Waiting for AI review"
+        case .revision: "Waiting for revision"
+        case .baseUpdate: "Updating base branch"
+        case .githubRetry: "Retrying GitHub"
+        case .humanReview: "Waiting on review"
+        case .unspecified, .UNRECOGNIZED: "Waiting to merge"
+        }
+    }
+
+    /// Plain-language headline for a `DROPPED_OUT` merge state.
+    static func mergeDropHeadline(_ reason: Boss_Client_V1_MergeDropReason) -> String {
+        switch reason {
+        case .removedFromQueue: "Removed from merge queue"
+        case .checksFailed: "Left merge queue: checks failed"
+        case .conflict: "Left merge queue: merge conflict"
+        case .prChanged: "Merge paused: pull request changed"
+        case .changesRequested: "Merge stopped: changes requested"
+        case .parked: "Merge stopped: item parked"
+        case .blocked: "Merge paused"
+        case .githubRefused: "GitHub refused the merge"
+        case .unspecified, .UNRECOGNIZED: "Previous merge ended"
+        }
+    }
+
+    /// Fallback plain-language explanation when `refusal_detail` is empty.
+    static func mergeRefusalFallback(_ reason: Boss_Client_V1_MergeRefusalReason) -> String {
+        switch reason {
+        case .headChanged:
+            "This pull request changed since you opened it; review the latest commit and try again."
+        case .headUnknown:
+            "Boss has not observed this pull request’s current commit yet; wait a moment and try again."
+        case .noPullRequest:
+            "This item has no pull request to merge."
+        case .notInReview:
+            "This pull request is not ready for review yet."
+        case .parked:
+            "Unpark this item before merging."
+        case .changesRequested:
+            "Address the requested review changes before merging."
+        case .reviewFindings:
+            "Address the open review findings before merging."
+        case .openQuestion:
+            "Answer the open question on this item before merging."
+        case .deletionSignoff:
+            "Sign off on the flagged file deletions before merging."
+        case .prerequisitePending:
+            "Wait for prerequisite work to finish before merging."
+        case .checksFailing:
+            "Required checks are failing; fix them before merging."
+        case .openRevisions:
+            "Wait for open revisions on this item to finish before merging."
+        case .planApprovalRequired:
+            "Review and approve this design’s plan disclosures on Mac before merging."
+        case .conflictMaintenanceDisabled:
+            "Automatic PR repairs are turned off; resolve conflicts on GitHub before merging."
+        case .prClosed:
+            "This pull request is closed and cannot be merged."
+        case .queueWithdrawalPending:
+            "This pull request is still leaving the merge queue; try again shortly."
+        case .mergeMechanismUnavailable:
+            "Check this product’s merge settings before merging."
+        case .githubRefused:
+            "GitHub refused the merge request; check the pull request on GitHub."
+        case .unspecified, .UNRECOGNIZED:
+            "This item cannot be merged right now."
+        }
+    }
+
+    /// True when a `MergeWhenReady` transport failure leaves the request outcome
+    /// unknown (the engine may or may not have received and executed it).
+    static func isUnknownMergeOutcomeError(_ error: any Error) -> Bool {
+        guard let rpc = error as? RPCError else {
+            return true
+        }
+        switch rpc.code {
+        case .unavailable, .deadlineExceeded, .unknown, .cancelled, .aborted, .dataLoss, .resourceExhausted:
+            return true
+        case .unauthenticated, .permissionDenied, .unimplemented, .notFound, .invalidArgument,
+            .alreadyExists, .failedPrecondition, .outOfRange:
+            return false
+        default:
+            return true
+        }
+    }
+
+    /// Plain-language error message for definite (non-ambiguous) `MergeWhenReady` errors.
+    static func describeDefiniteMergeError(_ error: any Error) -> String {
+        guard let rpc = error as? RPCError else {
+            return "Could not request the merge."
+        }
+        switch rpc.code {
+        case .unauthenticated, .permissionDenied:
+            return "This iPhone is no longer authorized to request merges."
+        case .unimplemented:
+            return "Merge When Ready is not enabled on this engine."
+        case .notFound:
+            return "This work item is no longer available."
+        case .alreadyExists:
+            return "A merge request with this retry key is already recorded; refreshing status."
+        default:
+            return rpc.message.isEmpty ? "Could not request the merge." : rpc.message
+        }
+    }
 }

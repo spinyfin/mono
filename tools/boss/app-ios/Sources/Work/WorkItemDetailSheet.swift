@@ -10,11 +10,13 @@ struct WorkItemDetailSheet: View {
     let onAskCoordinator: (String) -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.simulatorCaptureFlags) private var captureFlags
     @State private var workItem: Boss_Client_V1_WorkItem?
     @State private var isLoading = true
     @State private var errorMessage: String?
     @State private var hasCapability = false
     @State private var guideLoader: ReviewGuideLoader
+    @State private var mergeController: MergeWhenReadyController
     @State private var secondaryGuideExpanded = false
 
     init(
@@ -26,6 +28,7 @@ struct WorkItemDetailSheet: View {
         self.board = board
         self.onAskCoordinator = onAskCoordinator
         _guideLoader = State(initialValue: ReviewGuideLoader(board: board, workItemID: card.rootID))
+        _mergeController = State(initialValue: MergeWhenReadyController(card: card, board: board))
     }
 
     var body: some View {
@@ -44,6 +47,7 @@ struct WorkItemDetailSheet: View {
                     }
                 } else if leadsWithGuide {
                     compactHeaderSection
+                    mergeSection
                     if WorkPresentation.isGuideWriting(summary) {
                         generatingSection
                     }
@@ -51,6 +55,7 @@ struct WorkItemDetailSheet: View {
                     collapsedBriefSection
                 } else {
                     headerSection
+                    mergeSection
                     statusSection
                     if !displayActivities.isEmpty {
                         activitiesSection
@@ -80,6 +85,27 @@ struct WorkItemDetailSheet: View {
                     Button("Done") { dismiss() }
                 }
             }
+            .confirmationDialog(
+                mergeController.confirmationTitle,
+                isPresented: $mergeController.isShowingConfirmation,
+                titleVisibility: .visible,
+                presenting: mergeController.pendingConfirmation
+            ) { confirmation in
+                Button("Merge When Ready") {
+                    Task { await mergeController.confirmMerge(confirmation) }
+                }
+                Button("Cancel", role: .cancel) {
+                    mergeController.cancelConfirmation()
+                }
+            } message: { confirmation in
+                Text(confirmation.message)
+            }
+        }
+        .onChange(of: board.liveCard(rootID: card.rootID)) { _, _ in
+            mergeController.observeStreamState()
+        }
+        .onChange(of: board.status) { _, _ in
+            mergeController.observeStreamState()
         }
         .task(id: card.rootID) {
             await load()
@@ -87,10 +113,21 @@ struct WorkItemDetailSheet: View {
     }
 
     private var displayCard: Boss_Client_V1_NavigatorCard {
-        if let workItem, workItem.hasCard {
-            return workItem.card
+        if let live = board.liveCard(rootID: card.rootID) {
+            return live
+        }
+        if let liveItem = mergeController.loadedWorkItem ?? workItem, liveItem.hasCard {
+            return liveItem.card
         }
         return card
+    }
+
+    @ViewBuilder private var mergeSection: some View {
+        if case let .visible(viewState) = mergeController.presentation {
+            MergeWhenReadySectionView(viewState: viewState) {
+                mergeController.requestConfirmation()
+            }
+        }
     }
 
     private var displayTitle: String {
@@ -420,9 +457,14 @@ struct WorkItemDetailSheet: View {
     private func load() async {
         isLoading = true
         errorMessage = nil
+        let mergeCapable = await board.hasMergeWhenReadyCapability()
+        mergeController.applyLoaded(workItem: workItem, hasCapability: mergeCapable)
+        mergeController.observeStreamState()
         do {
-            workItem = try await board.loadWorkItem(workItemID: card.rootID)
+            let fetched = try await board.loadWorkItem(workItemID: card.rootID)
+            workItem = fetched
             hasCapability = await board.hasReviewGuideCapability()
+            mergeController.applyLoaded(workItem: fetched, hasCapability: mergeCapable)
             if WorkPresentation.guideFetchMoment(
                 section: displayCard.section,
                 hasCapability: hasCapability,
@@ -434,5 +476,9 @@ struct WorkItemDetailSheet: View {
             errorMessage = WorkPresentation.describe(error)
         }
         isLoading = false
+        if captureFlags.presentMergeConfirmation {
+            try? await Task.sleep(for: .milliseconds(150))
+            mergeController.requestConfirmation()
+        }
     }
 }

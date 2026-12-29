@@ -2,8 +2,10 @@ use boss_client_auth::{ClientApiConfig, ClientAuthStore};
 use boss_client_grpc::auth_interceptor::LocalPeerClass;
 use boss_client_grpc::session_service::now_epoch_s;
 use boss_client_grpc::{ClientServer, EngineHealth, EngineStatus, RunningServer};
-use boss_feature_flags::{CLIENT_NETWORK_API_FLAG, CLIENT_REVIEW_GUIDE_FLAG, FeatureFlagsStore};
-use boss_protocol_client::negotiate::REVIEW_GUIDE_CAPABILITY;
+use boss_feature_flags::{
+    CLIENT_MERGE_WHEN_READY_FLAG, CLIENT_NETWORK_API_FLAG, CLIENT_REVIEW_GUIDE_FLAG, FeatureFlagsStore,
+};
+use boss_protocol_client::negotiate::{MERGE_WHEN_READY_CAPABILITY, REVIEW_GUIDE_CAPABILITY};
 use boss_protocol_client::v1::{session_service_client::SessionServiceClient, *};
 use hyper_util::rt::TokioIo;
 use std::sync::Arc;
@@ -160,7 +162,15 @@ async fn tls_pairing_authentication_status_updates_and_revocation() {
         "default-on review-guide capability must be advertised, got {:?}",
         accepted.server_capabilities
     );
+    assert!(
+        accepted
+            .server_capabilities
+            .contains(&MERGE_WHEN_READY_CAPABILITY.to_owned()),
+        "default-on merge-when-ready capability must be advertised, got {:?}",
+        accepted.server_capabilities
+    );
     fixture.flags.set(CLIENT_REVIEW_GUIDE_FLAG, false).unwrap();
+    fixture.flags.set(CLIENT_MERGE_WHEN_READY_FLAG, false).unwrap();
     let disabled = fixture
         .remote
         .handshake(request(handshake(), Some(&paired.bearer_token)))
@@ -175,6 +185,13 @@ async fn tls_pairing_authentication_status_updates_and_revocation() {
             .server_capabilities
             .contains(&REVIEW_GUIDE_CAPABILITY.to_owned()),
         "kill switch must omit review-guide/1, got {:?}",
+        disabled_accepted.server_capabilities
+    );
+    assert!(
+        !disabled_accepted
+            .server_capabilities
+            .contains(&MERGE_WHEN_READY_CAPABILITY.to_owned()),
+        "kill switch must omit merge-when-ready/1, got {:?}",
         disabled_accepted.server_capabilities
     );
 

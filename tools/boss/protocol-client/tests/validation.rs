@@ -128,6 +128,41 @@ fn review_guide_fetch_requires_a_work_item_id() {
 }
 
 #[test]
+fn merge_when_ready_requires_work_item_retry_key_and_expected_head() {
+    let valid = v1::MergeWhenReadyRequest {
+        work_item_id: "task_1".into(),
+        client_request_id: "merge-req-1".into(),
+        expected_head_sha: "abc123def456".into(),
+    };
+    valid.validate().unwrap();
+
+    let mut missing_item = valid.clone();
+    missing_item.work_item_id = "  ".into();
+    assert_eq!(missing_item.validate(), Err(ValidationError::Missing("work_item_id")));
+
+    let mut missing_key = valid.clone();
+    missing_key.client_request_id.clear();
+    assert_eq!(
+        missing_key.validate(),
+        Err(ValidationError::Missing("client_request_id"))
+    );
+
+    let mut missing_head = valid.clone();
+    missing_head.expected_head_sha.clear();
+    assert_eq!(
+        missing_head.validate(),
+        Err(ValidationError::Missing("expected_head_sha"))
+    );
+
+    let mut control_char = valid;
+    control_char.expected_head_sha = "abc\n123".into();
+    assert_eq!(
+        control_char.validate(),
+        Err(ValidationError::Invalid("expected_head_sha"))
+    );
+}
+
+#[test]
 fn stop_requires_a_generation_guard() {
     let mut stop = v1::StopTurnRequest {
         instance_id: "main".into(),

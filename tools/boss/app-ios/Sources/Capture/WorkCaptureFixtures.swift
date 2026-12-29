@@ -7,7 +7,7 @@ import GRPCCore
 
 /// Canned read-only board data for Simulator screenshots: no network calls.
 struct FixtureBoardTransport: BoardTransport {
-    var capabilities: [String] = [BoardCapabilities.reviewGuide]
+    var capabilities: [String] = [BoardCapabilities.reviewGuide, BoardCapabilities.mergeWhenReady]
 
     static var fixtureProducts: [Boss_Client_V1_ProductSummary] {
         var mono = Boss_Client_V1_ProductSummary()
@@ -120,6 +120,7 @@ struct FixtureBoardTransport: BoardTransport {
             ciStatus: String = "",
             mergeReadiness: String = "",
             mergeTone: String = "",
+            merge: Boss_Client_V1_WorkItemMerge? = nil,
             activities: [Boss_Client_V1_NavigatorActivity] = []
         ) -> Boss_Client_V1_NavigatorCard {
             var card = Boss_Client_V1_NavigatorCard()
@@ -136,8 +137,32 @@ struct FixtureBoardTransport: BoardTransport {
             card.ciStatus = ciStatus
             card.mergeReadiness = mergeReadiness
             card.mergeReadinessTone = mergeTone
+            if let merge {
+                card.merge = merge
+            }
             card.activities = activities
             return card
+        }
+        func makeReadyMerge(
+            sha: String = "9f8e7d6c5b4a",
+            canMerge: Bool = true,
+            state: Boss_Client_V1_MergeState = .none,
+            waitingOn: Boss_Client_V1_MergeWaitReason = .unspecified,
+            dropReason: Boss_Client_V1_MergeDropReason = .unspecified,
+            detail: String = "",
+            refusalReason: Boss_Client_V1_MergeRefusalReason = .unspecified,
+            refusalDetail: String = ""
+        ) -> Boss_Client_V1_WorkItemMerge {
+            var merge = Boss_Client_V1_WorkItemMerge()
+            merge.state = state
+            merge.waitingOn = waitingOn
+            merge.dropReason = dropReason
+            merge.detail = detail
+            merge.canMerge = canMerge
+            merge.prHeadSha = sha
+            merge.refusalReason = refusalReason
+            merge.refusalDetail = refusalDetail
+            return merge
         }
 
         let working: [Boss_Client_V1_NavigatorCard] = [
@@ -262,7 +287,8 @@ struct FixtureBoardTransport: BoardTransport {
                 prNumber: 1470,
                 ciStatus: "passing",
                 mergeReadiness: "Merge: no conflicts",
-                mergeTone: "good"
+                mergeTone: "good",
+                merge: makeReadyMerge(sha: "a1b2c3d4e5f6")
             ),
             makeCard(
                 id: "task-long-title",
@@ -274,43 +300,63 @@ struct FixtureBoardTransport: BoardTransport {
                 prNumber: 1468,
                 ciStatus: "passing",
                 mergeReadiness: "Merge: no conflicts",
-                mergeTone: "good"
+                mergeTone: "good",
+                merge: makeReadyMerge(sha: "b2c3d4e5f6a1")
             ),
             makeCard(
-                id: "task-ready-failing-ci",
+                id: Self.mergeBlockedRootID,
                 shortID: 1604,
                 title: "Update client protocol version banner",
                 section: .ready,
                 sortKey: "0-0003",
-                reason: "Needs CI fix",
+                reason: "Changes requested",
                 prNumber: 1465,
                 ciStatus: "failing",
-                mergeReadiness: "Merge: no conflicts",
-                mergeTone: "good"
+                mergeReadiness: "Merge: changes requested",
+                mergeTone: "attention",
+                merge: makeReadyMerge(
+                    sha: "c3d4e5f6a1b2",
+                    canMerge: false,
+                    refusalReason: .changesRequested,
+                    refusalDetail: "Address the requested review changes before merging."
+                )
             ),
             makeCard(
-                id: "task-ready-conflict",
+                id: Self.mergeDroppedOutRootID,
                 shortID: 1601,
                 title: "Compact device session sheet layout",
                 section: .ready,
                 sortKey: "0-0004",
-                reason: "Needs rebase",
+                reason: "Queue check failed",
                 prNumber: 1462,
                 ciStatus: "passing",
-                mergeReadiness: "Merge: automatic repair review needs attention",
-                mergeTone: "attention"
+                mergeReadiness: "Merge: left queue",
+                mergeTone: "attention",
+                merge: makeReadyMerge(
+                    sha: "d4e5f6a1b2c3",
+                    canMerge: true,
+                    state: .droppedOut,
+                    dropReason: .checksFailed,
+                    detail: "Removed from the merge queue after Buildkite check bazel-build-test failed; rebased and ready to retry."
+                )
             ),
             makeCard(
-                id: "task-ready-running",
+                id: Self.mergeInProgressRootID,
                 shortID: 1597,
                 title: "Show elapsed timer on active cards",
                 section: .ready,
                 sortKey: "0-0005",
-                reason: "Review",
+                reason: "Merging",
                 prNumber: 1459,
                 ciStatus: "running",
-                mergeReadiness: "Merge: waiting",
-                mergeTone: "pending"
+                mergeReadiness: "Merge: in queue",
+                mergeTone: "progress",
+                merge: makeReadyMerge(
+                    sha: "e5f6a1b2c3d4",
+                    canMerge: false,
+                    state: .inQueue,
+                    detail: "Queued at position 2 on main; waiting for merge queue checks to pass."
+                )
             ),
             makeCard(
                 id: "task-ready-unknown",
@@ -322,7 +368,8 @@ struct FixtureBoardTransport: BoardTransport {
                 prNumber: 1455,
                 ciStatus: "mystery",
                 mergeReadiness: "Merge: unknown",
-                mergeTone: ""
+                mergeTone: "",
+                merge: makeReadyMerge(sha: "f6a1b2c3d4e5")
             ),
             makeCard(
                 id: "task-ready-clean-1",
@@ -334,7 +381,8 @@ struct FixtureBoardTransport: BoardTransport {
                 prNumber: 1451,
                 ciStatus: "passing",
                 mergeReadiness: "Merge: no conflicts",
-                mergeTone: "good"
+                mergeTone: "good",
+                merge: makeReadyMerge(sha: "112233445566")
             ),
             makeCard(
                 id: "task-ready-clean-2",
@@ -346,7 +394,8 @@ struct FixtureBoardTransport: BoardTransport {
                 prNumber: 1449,
                 ciStatus: "passing",
                 mergeReadiness: "Merge: no conflicts",
-                mergeTone: "good"
+                mergeTone: "good",
+                merge: makeReadyMerge(sha: "223344556677")
             ),
             makeCard(
                 id: Self.outdatedRootID,
@@ -358,7 +407,8 @@ struct FixtureBoardTransport: BoardTransport {
                 prNumber: 5556,
                 ciStatus: "passing",
                 mergeReadiness: "Merge: no conflicts",
-                mergeTone: "good"
+                mergeTone: "good",
+                merge: makeReadyMerge(sha: "334455667788")
             ),
             makeCard(
                 id: Self.noGuideRootID,
@@ -370,7 +420,8 @@ struct FixtureBoardTransport: BoardTransport {
                 prNumber: 5557,
                 ciStatus: "passing",
                 mergeReadiness: "Merge: no conflicts",
-                mergeTone: "good"
+                mergeTone: "good",
+                merge: makeReadyMerge(sha: "445566778899")
             ),
         ]
 
@@ -380,10 +431,13 @@ struct FixtureBoardTransport: BoardTransport {
     static let readyGuideRootID = "task-nav-stream"
     static let outdatedRootID = "task-outdated-guide"
     static let noGuideRootID = "task-no-guide"
+    static let mergeInProgressRootID = "task-ready-running"
+    static let mergeBlockedRootID = "task-ready-failing-ci"
+    static let mergeDroppedOutRootID = "task-ready-conflict"
 
     static func summary(for workItemID: String) -> Boss_Client_V1_ReviewGuideSummary? {
         switch workItemID {
-        case readyGuideRootID:
+        case readyGuideRootID, mergeInProgressRootID, mergeBlockedRootID, mergeDroppedOutRootID:
             var summary = Boss_Client_V1_ReviewGuideSummary()
             summary.state = .ready
             summary.readableVersionID = "ver-ready"
@@ -402,7 +456,7 @@ struct FixtureBoardTransport: BoardTransport {
 
     static func guide(for workItemID: String) -> Boss_Client_V1_ReviewGuide? {
         switch workItemID {
-        case readyGuideRootID:
+        case readyGuideRootID, mergeInProgressRootID, mergeBlockedRootID, mergeDroppedOutRootID:
             var guide = Boss_Client_V1_ReviewGuide()
             guide.versionID = "ver-ready"
             guide.markdown = longGuideMarkdown

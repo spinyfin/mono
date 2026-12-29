@@ -97,6 +97,7 @@ fn synthetic_navigator_card(idx: u64, section: NavigatorSection, title_len: usiz
         merge_readiness: "READY".into(),
         merge_readiness_tone: "good".into(),
         short_id: Some(idx),
+        merge: None,
     }
 }
 

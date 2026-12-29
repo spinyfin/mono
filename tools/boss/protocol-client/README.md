@@ -2,8 +2,9 @@
 
 This crate owns the `boss.client.v1` protobuf contract for network clients.
 It depends on neither the engine nor the hub/spoke protocol. The schemas define
-three focused services: session/pairing, coordinator chat, and read-only board
-projections for Ready and Working. Every RPC is unary or server-streaming so
+three focused services: session/pairing, coordinator chat, and board
+projections for Ready and Working (plus capability-gated review-guide reads and
+Merge When Ready requests). Every RPC is unary or server-streaming so
 future gRPC-Web clients can use the same contract.
 
 Bazel's `proto_library` and `rust_prost_library` generate messages and tonic
@@ -37,6 +38,21 @@ guide is never truncated. Phone clients call `GetReviewGuideStream`, which
 delivers the same envelope in chunks so a guide above that bound arrives whole.
 Older engines that lack the stream still serve unary `GetReviewGuide`. Live
 findings travel on the response, not on the summary.
+
+`BoardService.MergeWhenReady` and `NavigatorCard.merge` (`WorkItemMerge`) are
+advertised as handshake capability `merge-when-ready/1`. Without the capability
+clients hide the Merge When Ready control. `NavigatorCard.merge` carries typed
+`MergeState` (`NONE`, `REQUESTED`, `WAITING` with `MergeWaitReason`,
+`IN_QUEUE`, `MERGED`, `DROPPED_OUT` with `MergeDropReason`), `can_merge`,
+`pr_head_sha`, `MergeRefusalReason`, and plain-language detail so clients never
+derive eligibility from CI, review, or PR fields. `MergeWhenReady` requires
+`work_item_id`, caller-scoped `client_request_id`, and `expected_head_sha`,
+resolves revisions to their chain root, and returns distinct typed
+`MergeOutcome` values (`ACCEPTED`, `ALREADY_REQUESTED`, `ALREADY_MERGED`, or
+`REFUSED` with `MergeRefusalReason`). Identical retries with the same
+`client_request_id` return the original result, reusing a key for a different
+item or head returns `ALREADY_EXISTS`, and `NOT_FOUND` is reserved for an
+unknown or non-task work item.
 
 Call `Validate::validate` before using decoded requests. Validation checks
 required identities, epoch ranges, cursors, supported board filters, retry keys

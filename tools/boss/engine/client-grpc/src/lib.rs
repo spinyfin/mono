@@ -5,6 +5,7 @@ pub mod board_service;
 mod coordinator_mapping;
 pub mod coordinator_service;
 pub mod limits;
+pub mod merge_status;
 pub mod method_policy;
 mod pairing_invite;
 pub mod review_guide;
@@ -39,10 +40,12 @@ use tokio::{
 };
 use tonic::transport::Server;
 
-pub use board_service::{BoardChange, BoardRuntime, NavigatorHub, NavigatorProductSnapshot};
+pub use board_service::{BoardChange, BoardRuntime, BoardWriteCaller, NavigatorHub, NavigatorProductSnapshot};
 pub use boss_client_auth::ClientApiConfig as ApiConfig;
 pub use boss_protocol_client::v1::{
-    EngineHealth, EngineStatus, GetReviewGuideResponse as ClientReviewGuide, ProductSummary, WorkItem as ClientWorkItem,
+    EngineHealth, EngineStatus, GetReviewGuideResponse as ClientReviewGuide, MergeOutcome as ClientMergeOutcome,
+    MergeRefusalReason as ClientMergeRefusalReason, MergeWhenReadyRequest as ClientMergeWhenReadyRequest,
+    MergeWhenReadyResponse as ClientMergeWhenReadyResponse, ProductSummary, WorkItem as ClientWorkItem,
 };
 pub use coordinator_service::{CoordinatorRuntime, InstanceSnapshot};
 pub use method_policy::{

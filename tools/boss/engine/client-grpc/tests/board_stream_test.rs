@@ -3,11 +3,13 @@ use boss_client_grpc::auth_interceptor::LocalPeerClass;
 use boss_client_grpc::limits::{ClientApiLimits, NAVIGATOR_DELTA_RING_CAPACITY};
 use boss_client_grpc::session_service::now_epoch_s;
 use boss_client_grpc::{
-    BoardChange, BoardRuntime, ClientServer, ClientServerStart, EngineHealth, EngineStatus, NavigatorHub,
-    NavigatorProductSnapshot, RunningServer,
+    BoardChange, BoardRuntime, BoardWriteCaller, ClientServer, ClientServerStart, EngineHealth, EngineStatus,
+    NavigatorHub, NavigatorProductSnapshot, RunningServer,
 };
 use boss_client_grpc_test_support::connect_unix;
-use boss_feature_flags::{CLIENT_NETWORK_API_FLAG, CLIENT_REVIEW_GUIDE_FLAG, FeatureFlagsStore};
+use boss_feature_flags::{
+    CLIENT_MERGE_WHEN_READY_FLAG, CLIENT_NETWORK_API_FLAG, CLIENT_REVIEW_GUIDE_FLAG, FeatureFlagsStore,
+};
 use boss_protocol_client::v1::{
     board_service_client::BoardServiceClient, session_service_client::SessionServiceClient, *,
 };
@@ -33,15 +35,21 @@ struct WatchState {
     events: Vec<(String, bool)>,
 }
 
-/// Fault injection and observation for snapshot loads and review-guide fetches.
+#[derive(Default)]
+struct GuideProbeState {
+    responses: HashMap<String, GetReviewGuideResponse>,
+    opens: Vec<(String, bool)>,
+}
+
+/// Fault injection and observation for snapshot loads, review-guide fetches, and merge requests.
 #[derive(Default)]
 struct LoadProbe {
     fail_next: AtomicBool,
     /// Hold to stall snapshot loads.
     hold: tokio::sync::Mutex<()>,
     counts: Mutex<HashMap<String, usize>>,
-    guides: Mutex<HashMap<String, GetReviewGuideResponse>>,
-    opens: Mutex<Vec<(String, bool)>>,
+    guides: Mutex<GuideProbeState>,
+    merges: Mutex<Vec<(BoardWriteCaller, MergeWhenReadyRequest)>>,
 }
 
 struct TestBoardRuntime {
@@ -100,11 +108,16 @@ impl TestBoardRuntime {
             .guides
             .lock()
             .unwrap()
+            .responses
             .insert(work_item_id.to_owned(), guide);
     }
 
     fn opens(&self) -> Vec<(String, bool)> {
-        self.loading.opens.lock().unwrap().clone()
+        self.loading.guides.lock().unwrap().opens.clone()
+    }
+
+    fn merges(&self) -> Vec<(BoardWriteCaller, MergeWhenReadyRequest)> {
+        self.loading.merges.lock().unwrap().clone()
     }
 
     fn watched_events(&self) -> Vec<(String, bool)> {
@@ -146,18 +159,31 @@ impl BoardRuntime for TestBoardRuntime {
     }
 
     async fn get_review_guide(&self, work_item_id: &str, on_open: bool) -> Result<GetReviewGuideResponse, Box<Status>> {
-        self.loading
-            .opens
-            .lock()
-            .unwrap()
-            .push((work_item_id.to_owned(), on_open));
-        self.loading
-            .guides
-            .lock()
-            .unwrap()
+        let mut guides = self.loading.guides.lock().unwrap();
+        guides.opens.push((work_item_id.to_owned(), on_open));
+        guides
+            .responses
             .get(work_item_id)
             .cloned()
             .ok_or_else(|| Status::not_found(format!("unknown review guide: {work_item_id}")).into())
+    }
+
+    async fn merge_when_ready(
+        &self,
+        caller: BoardWriteCaller,
+        request: MergeWhenReadyRequest,
+    ) -> Result<MergeWhenReadyResponse, Box<Status>> {
+        self.loading.merges.lock().unwrap().push((caller, request.clone()));
+        if !self.items.lock().unwrap().contains_key(&request.work_item_id) {
+            return Err(Status::not_found(format!("unknown work item: {}", request.work_item_id)).into());
+        }
+        Ok(MergeWhenReadyResponse {
+            root_id: request.work_item_id,
+            client_request_id: request.client_request_id,
+            outcome: MergeOutcome::Accepted.into(),
+            refusal_reason: MergeRefusalReason::Unspecified.into(),
+            detail: "Merge requested.".into(),
+        })
     }
 
     fn subscribe_board_changes(&self) -> broadcast::Receiver<BoardChange> {
@@ -286,6 +312,7 @@ fn card(root_id: &str, section: NavigatorSection, sort_key: &str, title: &str) -
         merge_readiness: "ready".into(),
         merge_readiness_tone: "good".into(),
         short_id: Some(7),
+        merge: None,
     }
 }
 
@@ -1218,4 +1245,246 @@ async fn unknown_product_returns_not_found() {
         .await
         .unwrap_err();
     assert_eq!(err.code(), Code::NotFound);
+}
+
+#[tokio::test]
+async fn merge_when_ready_validates_authorizes_and_honors_kill_switch() {
+    let mut fixture = Fixture::start(None).await;
+    let mut card_with_merge = NavigatorCard {
+        root_id: "task-1".into(),
+        product_id: "prod-1".into(),
+        title: "Merge test".into(),
+        section: NavigatorSection::Ready.into(),
+        sort_key: "0".into(),
+        reason_label: "Review".into(),
+        activities: vec![],
+        pr_url: Some("https://github.com/spinyfin/mono/pull/1".into()),
+        ci_status: "passing".into(),
+        merge_readiness: "Merge: no conflicts".into(),
+        short_id: Some(1),
+        merge_readiness_tone: "good".into(),
+        merge: Some(WorkItemMerge {
+            state: MergeState::None.into(),
+            waiting_on: MergeWaitReason::Unspecified.into(),
+            drop_reason: MergeDropReason::Unspecified.into(),
+            detail: String::new(),
+            can_merge: true,
+            pr_head_sha: Some("sha-1".into()),
+            refusal_reason: MergeRefusalReason::Unspecified.into(),
+            refusal_detail: String::new(),
+        }),
+    };
+    fixture.runtime.set_board("prod-1", 1, vec![card_with_merge.clone()]);
+    fixture.runtime.set_item(WorkItem {
+        work_item_id: "task-1".into(),
+        root_id: "task-1".into(),
+        product_id: "prod-1".into(),
+        title: "Merge test".into(),
+        description_markdown: "brief".into(),
+        status: "in_review".into(),
+        card: Some(card_with_merge.clone()),
+        short_id: Some(1),
+        review_guide: None,
+    });
+
+    // Unauthenticated remote device is rejected.
+    let unauth = fixture
+        .remote_board
+        .merge_when_ready(request(
+            MergeWhenReadyRequest {
+                work_item_id: "task-1".into(),
+                client_request_id: "req-unauth".into(),
+                expected_head_sha: "sha-1".into(),
+            },
+            None,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(unauth.code(), Code::Unauthenticated);
+
+    // Malformed request (missing expected_head_sha) returns INVALID_ARGUMENT.
+    let invalid = fixture
+        .board
+        .merge_when_ready(request(
+            MergeWhenReadyRequest {
+                work_item_id: "task-1".into(),
+                client_request_id: "req-invalid".into(),
+                expected_head_sha: String::new(),
+            },
+            None,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(invalid.code(), Code::InvalidArgument);
+
+    // Paired remote device passes attribution through to BoardRuntime.
+    let paired = fixture.pair().await;
+    let accepted = fixture
+        .remote_board
+        .merge_when_ready(request(
+            MergeWhenReadyRequest {
+                work_item_id: "task-1".into(),
+                client_request_id: "req-1".into(),
+                expected_head_sha: "sha-1".into(),
+            },
+            Some(&paired.bearer_token),
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(accepted.outcome, i32::from(MergeOutcome::Accepted));
+    assert_eq!(
+        fixture.runtime.merges(),
+        vec![(
+            BoardWriteCaller::PairedDevice {
+                device_id: paired.device_id.clone(),
+            },
+            MergeWhenReadyRequest {
+                work_item_id: "task-1".into(),
+                client_request_id: "req-1".into(),
+                expected_head_sha: "sha-1".into(),
+            }
+        )]
+    );
+
+    // Turning off the kill switch returns UNIMPLEMENTED and strips card.merge
+    // from GetWorkItem and WatchNavigator.
+    fixture.flags.set(CLIENT_MERGE_WHEN_READY_FLAG, false).unwrap();
+    let disabled = fixture
+        .remote_board
+        .merge_when_ready(request(
+            MergeWhenReadyRequest {
+                work_item_id: "task-1".into(),
+                client_request_id: "req-2".into(),
+                expected_head_sha: "sha-1".into(),
+            },
+            Some(&paired.bearer_token),
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(disabled.code(), Code::Unimplemented);
+
+    let item = fixture
+        .remote_board
+        .get_work_item(request(
+            GetWorkItemRequest {
+                work_item_id: "task-1".into(),
+            },
+            Some(&paired.bearer_token),
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(item.card.unwrap().merge.is_none());
+
+    let mut stream = fixture
+        .remote_board
+        .watch_navigator(request(
+            WatchNavigatorRequest {
+                product_id: "prod-1".into(),
+                sections: vec![],
+                resume_cursor: None,
+            },
+            Some(&paired.bearer_token),
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let first = stream.next().await.unwrap().unwrap();
+    let Some(navigator_frame::Body::Snapshot(snap)) = first.body else {
+        panic!("expected snapshot");
+    };
+    assert!(snap.cards[0].merge.is_none());
+
+    card_with_merge.title = "Updated".into();
+    fixture.runtime.set_board("prod-1", 2, vec![card_with_merge]);
+    let _caught_up = stream.next().await.unwrap().unwrap();
+    let delta = stream.next().await.unwrap().unwrap();
+    let Some(navigator_frame::Body::Delta(d)) = delta.body else {
+        panic!("expected delta");
+    };
+    assert!(d.upserted_cards[0].merge.is_none());
+}
+
+#[tokio::test]
+async fn merge_when_ready_denies_local_worker_peer_and_revoked_device() {
+    let (directory, db) = boss_work_db::test_support::open_db();
+    let store = ClientAuthStore::open(db).unwrap();
+    let flags = Arc::new(FeatureFlagsStore::new(directory.path().join("flags.toml")));
+    let (_status, receiver) = watch::channel(EngineStatus {
+        health: EngineHealth::Healthy as i32,
+        engine_version: "test-engine".into(),
+        ..Default::default()
+    });
+    let runtime = TestBoardRuntime::new();
+    let tls = directory.path().join("tls");
+    let server = ClientServer::start_with_coordinator(
+        ClientServerStart::builder()
+            .path(directory.path().join("engine.grpc.sock"))
+            .config(
+                ClientApiConfig::builder()
+                    .listen("127.0.0.1:0")
+                    .tls_dir(tls.clone())
+                    .build(),
+            )
+            .fixture(true)
+            .auth(store.clone())
+            .flags(flags)
+            .classify(Arc::new(|_| LocalPeerClass::Worker))
+            .status(receiver)
+            .board(runtime.clone())
+            .build(),
+    )
+    .await
+    .unwrap();
+    let mut worker_board = BoardServiceClient::new(connect_unix(&server.local_path).await);
+    let denied = worker_board
+        .merge_when_ready(request(
+            MergeWhenReadyRequest {
+                work_item_id: "task-1".into(),
+                client_request_id: "req-worker".into(),
+                expected_head_sha: "sha-1".into(),
+            },
+            None,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(denied.code(), Code::PermissionDenied);
+    assert!(runtime.merges().is_empty());
+
+    let ca = std::fs::read(tls.join("ca.pem")).unwrap();
+    let remote = Endpoint::from_shared(format!("https://{}", server.remote_address.unwrap()))
+        .unwrap()
+        .tls_config(ClientTlsConfig::new().ca_certificate(Certificate::from_pem(ca)))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut remote_session = SessionServiceClient::new(remote.clone());
+    let mut remote_board = BoardServiceClient::new(remote);
+    let invite = store.create_invite("Phone", now_epoch_s()).unwrap();
+    let paired = remote_session
+        .redeem_pairing_token(RedeemPairingTokenRequest {
+            pairing_token: invite.secret.encode(),
+            device_name: "Phone".into(),
+            client_platform: "ios".into(),
+            client_version: "1".into(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    store.revoke_device(&paired.device_id, now_epoch_s()).unwrap();
+    let revoked = remote_board
+        .merge_when_ready(request(
+            MergeWhenReadyRequest {
+                work_item_id: "task-1".into(),
+                client_request_id: "req-revoked".into(),
+                expected_head_sha: "sha-1".into(),
+            },
+            Some(&paired.bearer_token),
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(revoked.code(), Code::Unauthenticated);
+    assert!(runtime.merges().is_empty());
 }
