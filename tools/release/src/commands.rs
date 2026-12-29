@@ -41,7 +41,6 @@ use crate::{
 pub const BUILDKITE_TAG_KEY: &str = "release-tag";
 
 const GIT_FETCH_TIMEOUT: Duration = Duration::from_secs(120);
-const GIT_UNSHALLOW_TIMEOUT: Duration = Duration::from_secs(180);
 const GIT_PUSH_TIMEOUT: Duration = Duration::from_secs(60);
 const BUILDKITE_TIMEOUT: Duration = Duration::from_secs(30);
 const BUILDKITE_BACKOFF: Duration = Duration::from_secs(2);
@@ -664,29 +663,7 @@ pub(crate) fn resolve_tag_name_sha(
 }
 
 fn ensure_unshallowed(runner: &impl CommandRunner, context_message: &str) -> Result<()> {
-    let shallow_cmd = Command::new("git", ["rev-parse", "--is-shallow-repository"]);
-    let unshallow_cmd = Command::new("git", ["fetch", "--unshallow", "origin"]);
-    let mut last_error = String::new();
-    for attempt in 1..=NETWORK_ATTEMPTS {
-        let shallow = run_checked(runner, shallow_cmd.clone())?;
-        if shallow.stdout.trim() != "true" {
-            return Ok(());
-        }
-        match runner.run_with_timeout(&unshallow_cmd, GIT_UNSHALLOW_TIMEOUT) {
-            Ok(output) if output.success => return Ok(()),
-            Ok(output) => last_error = command_failure(&unshallow_cmd, &output),
-            Err(error) => last_error = error.to_string(),
-        }
-        if attempt < NETWORK_ATTEMPTS {
-            let delay = DEFAULT_BACKOFF.saturating_mul(attempt as u32);
-            eprintln!(
-                "git fetch --unshallow attempt {attempt}/{NETWORK_ATTEMPTS} failed: {last_error}; retrying in {} seconds",
-                delay.as_secs()
-            );
-            runner.sleep(delay);
-        }
-    }
-    bail!("{context_message} after {NETWORK_ATTEMPTS} attempts: {last_error}")
+    release_process::history::ensure_full_history(runner, None).context(context_message.to_owned())
 }
 
 /// Fetches the rest of the history when the checkout is shallow, so that
@@ -1201,7 +1178,9 @@ project = "tool/PROJECT.yaml"
         }
     }
 
-    impl CommandRunner for FixtureRunner {
+    impl CommandRunner for FixtureRunner {}
+
+    impl release_process::CommandRunner for FixtureRunner {
         fn run(&self, command: &Command) -> std::result::Result<CommandOutput, RunnerError> {
             self.calls.borrow_mut().push(command.clone());
             if let Some(path) = command

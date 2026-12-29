@@ -24,7 +24,7 @@ rust_library(
     deps = [
         "//lib/rust/git_utils",
         "//lib/rust/http_upload",
-        "//lib/rust/process_runner",
+        "//lib/rust/release_process",
         "//tools/changelog:git_changelog_lib",
         "//tools/r2-client:r2_client",
     ] + all_crate_deps(

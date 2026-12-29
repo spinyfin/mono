@@ -360,7 +360,9 @@ mod tests {
     #[test]
     fn missing_null_and_empty_targets_are_rejected_before_any_patch() {
         struct ReadOnly(serde_json::Value);
-        impl CommandRunner for ReadOnly {
+        impl CommandRunner for ReadOnly {}
+
+        impl release_process::CommandRunner for ReadOnly {
             fn run(&self, command: &Command) -> std::result::Result<crate::CommandOutput, crate::RunnerError> {
                 assert_eq!(command.args, ["api", "repos/example/project/releases/5"]);
                 Ok(crate::CommandOutput {

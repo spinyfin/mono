@@ -1219,6 +1219,12 @@ source = "github-generated"
     }
 
     impl CommandRunner for FakeForge {
+        fn upload_file(&self, request: &crate::http_upload::UploadRequest) -> std::result::Result<(), RunnerError> {
+            self.github.upload_file(request)
+        }
+    }
+
+    impl release_process::CommandRunner for FakeForge {
         fn run(&self, command: &Command) -> std::result::Result<CommandOutput, RunnerError> {
             let line = std::iter::once(command.program.as_str())
                 .chain(command.args.iter().map(String::as_str))
@@ -1282,10 +1288,6 @@ source = "github-generated"
                 ("buildkite-agent", _) => ok(""),
                 _ => panic!("the fake forge was asked something it has no answer for: {line}"),
             }
-        }
-
-        fn upload_file(&self, request: &crate::http_upload::UploadRequest) -> std::result::Result<(), RunnerError> {
-            self.github.upload_file(request)
         }
 
         fn sleep(&self, _duration: Duration) {}
@@ -2158,7 +2160,7 @@ source = "github-generated"
             ],
         );
 
-        let _ = github.run(&body_only);
+        let _ = release_process::CommandRunner::run(&github, &body_only);
 
         let release = github.release_by_id(5).expect("release");
         assert!(release.tag_name.starts_with("untagged-"), "{}", release.tag_name);

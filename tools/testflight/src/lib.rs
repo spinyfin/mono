@@ -27,3 +27,5 @@ pub use runner::{Command, CommandOutput, CommandRunner, ProcessCommandRunner, Ru
 
 pub use altool::UploadRequest;
 pub use asc::FinishRequest;
+
+mod secret_file;

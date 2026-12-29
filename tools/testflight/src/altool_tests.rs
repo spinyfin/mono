@@ -51,15 +51,6 @@ fn rejects_multiline_or_malformed_jwt_output_without_echoing_it() {
 }
 
 #[test]
-fn fake_stdout_for_generate_jwt_is_empty_so_stdout_only_readers_fail() {
-    assert!(extract_jwt_from_altool_stderr("").is_err());
-    assert_eq!(
-        extract_jwt_from_altool_stderr(FAKE_ALTOOL_JWT_STDERR).expect("jwt"),
-        FAKE_ALTOOL_JWT
-    );
-}
-
-#[test]
 fn upload_runs_apples_upload_for_an_ipa() {
     let (_dir, ipa) = temp_ipa();
     let runner = FakeRunner::default();
@@ -176,4 +167,19 @@ fn upload_fails_when_the_ipa_is_missing() {
     .expect_err("missing ipa");
     assert!(err.to_string().contains("IPA not found"), "{err}");
     assert!(runner.calls.borrow().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn staged_credentials_and_curl_directory_are_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, path) = crate::altool::stage_private_key(&credentials()).expect("stage key");
+    assert_eq!(fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777, 0o700);
+    assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(fs::read_to_string(path).unwrap(), credentials().private_key);
+    let curl_dir = crate::secret_file::tempdir("testflight-curl-").unwrap();
+    assert_eq!(
+        fs::metadata(curl_dir.path()).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
 }

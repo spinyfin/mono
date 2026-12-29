@@ -22,7 +22,7 @@ anyhow = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
 git-utils = { path = "../../lib/rust/git_utils" }
 git_changelog = { path = "../changelog" }
-process-runner = { path = "../../lib/rust/process_runner" }
+release-process = { path = "../../lib/rust/release_process" }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 tempfile = { workspace = true }

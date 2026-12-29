@@ -1,0 +1,29 @@
+load("@mono_crates_rs//release-process:data.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "release_process",
+    srcs = glob(["src/**/*.rs"]),
+    edition = "2024",
+    visibility = [
+        "//tools/release:__pkg__",
+        "//tools/testflight:__pkg__",
+    ],
+    deps = ["//lib/rust/process_runner"] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)
+
+rust_test(
+    name = "release_process_test",
+    size = "small",
+    crate = ":release_process",
+    deps = all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)

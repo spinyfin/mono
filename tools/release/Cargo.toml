@@ -24,7 +24,7 @@ chrono = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
 git-utils = { path = "../../lib/rust/git_utils" }
 git_changelog = { path = "../changelog" }
-process-runner = { path = "../../lib/rust/process_runner" }
+release-process = { path = "../../lib/rust/release_process" }
 r2-client = { path = "../r2-client" }
 reqwest = { workspace = true, features = ["stream"] }
 rustls = { workspace = true }

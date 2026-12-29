@@ -33,9 +33,6 @@ impl AppStoreConnectCredentials {
         if !key_id.chars().all(|c| c.is_ascii_alphanumeric()) {
             bail!("{KEY_ID} must be letters and digits only.");
         }
-        if issuer_id.is_empty() {
-            bail!("{ISSUER_ID} must not be empty.");
-        }
         Ok(Self {
             key_id,
             issuer_id,

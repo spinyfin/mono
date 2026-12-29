@@ -452,7 +452,9 @@ mod tests {
         commits: HashMap<String, String>,
     }
 
-    impl CommandRunner for ShipRunner {
+    impl CommandRunner for ShipRunner {}
+
+    impl release_process::CommandRunner for ShipRunner {
         fn run(&self, command: &Command) -> std::result::Result<CommandOutput, RunnerError> {
             if command.program == "git" && command.args.first().map(String::as_str) == Some("rev-list") {
                 let tag = command.args.last().map(String::as_str).unwrap_or_default();

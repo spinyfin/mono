@@ -4,7 +4,9 @@ use crate::r2::{manifest::Manifest, test_store::FakeStore};
 use crate::{Command, CommandOutput, RunnerError};
 
 struct GitHub(FakeGitHub);
-impl CommandRunner for GitHub {
+impl CommandRunner for GitHub {}
+
+impl release_process::CommandRunner for GitHub {
     fn run(&self, command: &Command) -> std::result::Result<CommandOutput, RunnerError> {
         if command.program == "git" {
             return ok(&"a".repeat(40));

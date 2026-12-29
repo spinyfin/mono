@@ -4,6 +4,7 @@ title_prefix = "release"
 change_paths = [
   "tools/release/",
   "tools/testflight/",
+  "lib/rust/release_process/",
   "REPOBIN.toml",
   ".buildkite/steps/release-release.sh",
   ".buildkite/pipeline-release.yml",

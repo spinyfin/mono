@@ -1,4 +1,3 @@
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -119,23 +118,11 @@ pub(crate) fn generate_jwt<R: CommandRunner>(
 }
 
 pub(crate) fn stage_private_key(credentials: &AppStoreConnectCredentials) -> Result<(TempDir, PathBuf)> {
-    let dir = tempfile::Builder::new()
-        .prefix("testflight-key-")
-        .tempdir()
+    let dir = crate::secret_file::tempdir("testflight-key-")
         .context("failed to create a temporary directory for the App Store Connect key")?;
     let path = dir.path().join(format!("AuthKey_{}.p8", credentials.key_id));
-    fs::write(&path, &credentials.private_key)
+    crate::secret_file::write(&path, &credentials.private_key)
         .with_context(|| format!("failed to write App Store Connect private key `{}`", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).with_context(|| {
-            format!(
-                "failed to set permissions on App Store Connect private key `{}`",
-                path.display()
-            )
-        })?;
-    }
     Ok((dir, path))
 }
 

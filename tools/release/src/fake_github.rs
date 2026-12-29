@@ -582,29 +582,6 @@ pub(crate) fn fails(stderr: &str) -> Reply {
 }
 
 impl CommandRunner for FakeGitHub {
-    fn run(&self, command: &Command) -> Reply {
-        let line = std::iter::once(command.program.as_str())
-            .chain(command.args.iter().map(String::as_str))
-            .collect::<Vec<_>>()
-            .join(" ");
-        if !self.record(line.clone()) {
-            return fails("scripted failure (HTTP 502)");
-        }
-        if command.program == "buildkite-agent" {
-            let args: Vec<&str> = command.args.iter().map(String::as_str).collect();
-            if let ["annotate", message, "--style", style, "--context", context] = args.as_slice() {
-                self.annotations
-                    .borrow_mut()
-                    .push(((*style).to_owned(), (*context).to_owned(), (*message).to_owned()));
-                return ok("");
-            }
-            return ok("");
-        }
-        assert_eq!(command.program, "gh", "the fake GitHub only answers gh: {line}");
-        let args = command.args.iter().map(String::as_str).collect::<Vec<_>>();
-        self.handle(&args)
-    }
-
     fn upload_file(&self, request: &crate::http_upload::UploadRequest) -> Result<(), RunnerError> {
         if !self.record(format!("HTTP POST {}", request.url)) {
             return Err(RunnerError::new("scripted upload failure (HTTP 502)"));
@@ -644,6 +621,31 @@ impl CommandRunner for FakeGitHub {
             )));
         }
         std::fs::write(dest, &bytes).map_err(|error| RunnerError::new(format!("write download: {error}")))
+    }
+}
+
+impl release_process::CommandRunner for FakeGitHub {
+    fn run(&self, command: &Command) -> Reply {
+        let line = std::iter::once(command.program.as_str())
+            .chain(command.args.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !self.record(line.clone()) {
+            return fails("scripted failure (HTTP 502)");
+        }
+        if command.program == "buildkite-agent" {
+            let args: Vec<&str> = command.args.iter().map(String::as_str).collect();
+            if let ["annotate", message, "--style", style, "--context", context] = args.as_slice() {
+                self.annotations
+                    .borrow_mut()
+                    .push(((*style).to_owned(), (*context).to_owned(), (*message).to_owned()));
+                return ok("");
+            }
+            return ok("");
+        }
+        assert_eq!(command.program, "gh", "the fake GitHub only answers gh: {line}");
+        let args = command.args.iter().map(String::as_str).collect::<Vec<_>>();
+        self.handle(&args)
     }
 
     fn sleep(&self, duration: Duration) {

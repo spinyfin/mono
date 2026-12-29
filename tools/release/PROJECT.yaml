@@ -2,3 +2,4 @@ name: release
 paths:
   - tools/release/
   - tools/testflight/
+  - lib/rust/release_process/

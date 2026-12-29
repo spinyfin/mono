@@ -30,6 +30,7 @@ pub(crate) struct FakeRunner {
     localizations_json: RefCell<String>,
     mutations: RefCell<Vec<(String, String, String)>>,
     get_failures: RefCell<VecDeque<(&'static str, GetFailure)>>,
+    mutation_failures: RefCell<VecDeque<u16>>,
     pub streamed: RefCell<Vec<String>>,
 }
 
@@ -64,6 +65,7 @@ impl Default for FakeRunner {
             localizations_json: RefCell::new(r#"{"data":[]}"#.to_owned()),
             mutations: RefCell::new(Vec::new()),
             get_failures: RefCell::new(VecDeque::new()),
+            mutation_failures: RefCell::new(VecDeque::new()),
             streamed: RefCell::new(Vec::new()),
         }
     }
@@ -109,6 +111,11 @@ impl FakeRunner {
     /// are used in the order they were added.
     pub(crate) fn fail_get(self, path: &'static str, failure: GetFailure) -> Self {
         self.get_failures.borrow_mut().push_back((path, failure));
+        self
+    }
+
+    pub(crate) fn fail_mutation(self, status: u16) -> Self {
+        self.mutation_failures.borrow_mut().push_back(status);
         self
     }
 
@@ -233,6 +240,13 @@ impl FakeRunner {
                         r#"{"data":[{"id":"loc-new","attributes":{"locale":"en-US"}}]}"#.to_owned();
                 }
                 self.mutations.borrow_mut().push((method, url.to_owned(), payload));
+                if let Some(status) = self.mutation_failures.borrow_mut().pop_front() {
+                    return Some(Ok(CommandOutput {
+                        success: false,
+                        stdout: format!("\n{status:03}"),
+                        stderr: "response lost after write".to_owned(),
+                    }));
+                }
                 return Some(Ok(CommandOutput::ok("")));
             }
             return Some(Err(RunnerError::new(format!("unexpected mutate URL: {url}"))));
