@@ -71,10 +71,18 @@ impl AppBoardRuntime {
             .work_db
             .get_revision_chain_root_task_id(work_item_id)
             .unwrap_or_else(|| work_item_id.to_owned());
-        self.state
-            .work_db
-            .list_work_attachments_for_chain(&root_id)
-            .is_ok_and(|attachments| !attachments.is_empty())
+        match self.state.work_db.has_work_attachments_for_live_family(&root_id) {
+            Ok(has_attachments) => has_attachments,
+            Err(error) => {
+                tracing::warn!(
+                    root_task_id = %root_id,
+                    work_item_id,
+                    %error,
+                    "screenshot availability unavailable for phone client"
+                );
+                false
+            }
+        }
     }
 
     pub(super) async fn list_screenshots(
@@ -96,7 +104,7 @@ impl AppBoardRuntime {
             let attachments = runtime
                 .state
                 .work_db
-                .list_work_attachments_for_chain(&root_id)
+                .list_work_attachments_for_live_family(&root_id)
                 .map_err(|error| {
                     tracing::error!(%error, work_item_id, "failed to list screenshots for client gRPC");
                     Box::new(boss_client_grpc::Status::internal("screenshot storage is unavailable"))
@@ -136,7 +144,7 @@ impl AppBoardRuntime {
             let attachments = runtime
                 .state
                 .work_db
-                .list_work_attachments_for_chain(&root_id)
+                .list_work_attachments_for_live_family(&root_id)
                 .map_err(|error| {
                     tracing::error!(%error, work_item_id, "failed to look up screenshot for client gRPC");
                     Box::new(boss_client_grpc::Status::internal("screenshot storage is unavailable"))

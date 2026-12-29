@@ -20,13 +20,26 @@ impl RevisionFamilyProjection {
     }
 }
 
+/// A chain root (`?1`, depth 0) and every revision under it that takes an
+/// R-number. Deleted and archived revisions, and anything nested beneath them,
+/// are outside the family.
+pub(crate) const LIVE_FAMILY_CTE: &str = "WITH RECURSIVE family(id, depth) AS (
+       SELECT ?1, 0
+       UNION ALL
+       SELECT t.id, family.depth + 1
+         FROM tasks t
+         JOIN family ON t.parent_task_id = family.id
+        WHERE t.kind = 'revision' AND t.deleted_at IS NULL
+          AND t.status != 'archived' AND family.depth < 64
+     )";
+
 /// The one R-numbering rule, shared by board projection and phone
-/// screenshots. `rows` are `(work_item_id, created_at)`. Callers provide a
-/// deterministic creation order for equal timestamps; the stable sort keeps
-/// it.
+/// screenshots. `rows` are `(work_item_id, created_at)`. `created_at` has
+/// one-second resolution, so ties break on the id: the numbers never depend
+/// on the order a caller passes rows in.
 fn number_revisions<'a>(rows: impl IntoIterator<Item = (&'a str, &'a str)>) -> Vec<(String, u64)> {
     let mut rows: Vec<(&str, &str)> = rows.into_iter().collect();
-    rows.sort_by(|a, b| a.1.cmp(b.1));
+    rows.sort_by_key(|&(id, created_at)| (created_at, id));
     rows.into_iter()
         .enumerate()
         .map(|(index, (id, _))| (id.to_owned(), (index + 1) as u64))
@@ -40,30 +53,20 @@ impl WorkDb {
     /// projection: deleted and archived revisions do not consume an R-number.
     pub fn revision_family_projection(&self, chain_root_id: &str) -> Result<RevisionFamilyProjection> {
         let conn = self.connect()?;
-        let mut stmt = conn.prepare(
-            "WITH RECURSIVE revision_family(id, created_at, row_id, depth) AS (
-               SELECT id, created_at, rowid, 0
-                 FROM tasks
-                WHERE parent_task_id = ?1 AND kind = 'revision'
-                  AND deleted_at IS NULL AND status != 'archived'
-               UNION ALL
-               SELECT t.id, t.created_at, t.rowid, rf.depth + 1
-                 FROM tasks t
-                 JOIN revision_family rf ON t.parent_task_id = rf.id
-                WHERE t.kind = 'revision' AND t.deleted_at IS NULL
-                  AND t.status != 'archived' AND rf.depth < 20
-             )
-             SELECT rf.id, rf.created_at,
+        let mut stmt = conn.prepare(&format!(
+            "{LIVE_FAMILY_CTE}
+             SELECT t.id, t.created_at,
                     EXISTS(
                         SELECT 1 FROM work_executions we
-                         WHERE we.work_item_id = rf.id
+                         WHERE we.work_item_id = t.id
                            AND we.kind = 'revision_implementation'
                            AND we.started_at IS NOT NULL
                            AND we.status NOT IN ('queued', 'ready', 'waiting_dependency', 'claimed')
                     ) AS has_run
-               FROM revision_family rf
-              ORDER BY rf.created_at ASC, rf.row_id ASC",
-        )?;
+               FROM family
+               JOIN tasks t ON t.id = family.id
+              WHERE family.depth > 0"
+        ))?;
         let rows = stmt.query_map(params![chain_root_id], |row| {
             Ok((
                 row.get::<_, String>(0)?,

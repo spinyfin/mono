@@ -65,8 +65,8 @@ final class WorkScreenshotImageModel {
     }
 
     /// A failed precondition can mean retention removed this image after the
-    /// list loaded, or that a kill switch disabled the RPC. Refresh the list
-    /// and only show the removed state when the row actually has a tombstone.
+    /// list loaded. Re-read the list to confirm a tombstone before showing the
+    /// removed state.
     private func refreshRemovedState(_ startGeneration: UInt64, originalError: RPCError) async {
         let refreshed = try? await board.loadWorkItemScreenshots(workItemID: screenshot.workItemID)
         let reclaimedAt = refreshed?.screenshots

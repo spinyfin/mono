@@ -426,16 +426,16 @@ final class WorkScreenshotTests: XCTestCase {
     func testFailedPreconditionWithoutTombstoneStaysRetryableFailure() async throws {
         let transport = ScreenshotTrackingTransport()
         transport.listResponse = Boss_Client_V1_ListWorkItemScreenshotsResponse()
-        transport.dataErrors["disabled"] = RPCError(
+        transport.dataErrors["unconfirmed"] = RPCError(
             code: .failedPrecondition,
-            message: "work-item-screenshots/1 is not available"
+            message: "the board runtime is not configured"
         )
         let board = WorkBoardViewModel(
             selectionStore: MemoryProductSelectionStore(),
             transport: transport
         )
         let model = WorkScreenshotImageModel(
-            screenshot: screenshot("disabled", caption: "Disabled"),
+            screenshot: screenshot("unconfirmed", caption: "Unconfirmed"),
             board: board
         )
 
