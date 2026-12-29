@@ -5,5 +5,5 @@ edition.workspace = true
 workspace = "../../.."
 
 [dependencies]
-http-retry = { path = "../../../lib/rust/http_retry" }
 reqwest = { workspace = true, features = ["json"] }
+spinyfin-http-retry = { path = "../../../lib/rust/http_retry", version = "0.1.0" }

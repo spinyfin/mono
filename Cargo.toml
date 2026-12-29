@@ -7,6 +7,7 @@ members = [
   "tools/capture-service/protocol",
   "tools/capture-service/runner",
   "tools/remote-execution/nativelink/release-probe",
+  "lib/rust/backoff",
   "lib/rust/bazel_support",
   "lib/rust/broker-robinhood",
   "lib/rust/git_utils",

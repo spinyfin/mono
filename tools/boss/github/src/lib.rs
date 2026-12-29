@@ -39,7 +39,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-pub use github_app_auth::{JWT_TTL_SECS, build_jwt, build_jwt_at};
+pub use github_app_auth::build_jwt;
 use serde::{Deserialize, Serialize};
 
 /// Default base URL for the GitHub REST API. Overridable via
@@ -431,7 +431,6 @@ pub async fn add_issue_to_project_with_embedded_token(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode};
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -449,41 +448,6 @@ mod tests {
     // (human or scanner) who encounters this key later.
     const TEST_ONLY_RSA_KEY_NOT_A_SECRET_PRIVATE_PEM: &str =
         include_str!("test_fixtures/test_only_rsa_key_not_a_secret.pem");
-    const TEST_ONLY_RSA_KEY_NOT_A_SECRET_PUBLIC_PEM: &str =
-        include_str!("test_fixtures/test_only_rsa_key_not_a_secret.pub.pem");
-
-    #[test]
-    fn build_jwt_produces_decodable_rs256_token() {
-        let private_pem = TEST_ONLY_RSA_KEY_NOT_A_SECRET_PRIVATE_PEM;
-        let public_pem = TEST_ONLY_RSA_KEY_NOT_A_SECRET_PUBLIC_PEM;
-        let token = build_jwt_at("42", private_pem.as_bytes(), 1_700_000_000).unwrap();
-
-        let mut validation = Validation::new(Algorithm::RS256);
-        validation.set_issuer(&["42"]);
-        validation.validate_exp = false;
-        let key = DecodingKey::from_rsa_pem(public_pem.as_bytes()).unwrap();
-
-        #[derive(Deserialize)]
-        struct Claims {
-            iat: u64,
-            exp: u64,
-            iss: String,
-        }
-        let decoded = decode::<Claims>(&token, &key, &validation).unwrap();
-        assert_eq!(decoded.claims.iss, "42");
-        // iat is clamped 60s into the past for clock-skew tolerance.
-        assert_eq!(decoded.claims.iat, 1_700_000_000 - 60);
-        assert_eq!(decoded.claims.exp, 1_700_000_000 + JWT_TTL_SECS);
-    }
-
-    #[test]
-    fn build_jwt_rejects_garbage_pem() {
-        let err = build_jwt("42", b"not a pem").unwrap_err();
-        assert!(
-            err.to_string().contains("private key"),
-            "error should mention private key: {err}"
-        );
-    }
 
     #[test]
     fn build_labels_always_includes_via_shake() {

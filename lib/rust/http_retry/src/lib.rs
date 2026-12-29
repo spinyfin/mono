@@ -1,10 +1,11 @@
 //! Shared HTTP retry loop, exponential backoff, `Retry-After` parsing, and
 //! process-wide `rustls` crypto provider initialization.
 //!
-//! Used by `boss-http-retry`, `boss-github`, `checkleft`, `github-app-auth`,
-//! and `release` so the retry loop (backed by [`backon`]), `Retry-After`
-//! parsing, deterministic jitter helper, and `rustls` `OnceLock` setup live in
-//! one place.
+//! Used by `boss-http-retry`, `boss-github`, `checkleft`,
+//! `spinyfin-github-app-auth`, and `release` so the retry loop (backed by
+//! [`backon`]), `Retry-After` parsing, and `rustls` `OnceLock` setup live in
+//! one place. Backoff and jitter math live in `spinyfin_backoff` and are
+//! re-exported here.
 
 use std::cell::{Cell, RefCell};
 use std::future::Future;
@@ -14,6 +15,7 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Result, bail};
 use backon::{ExponentialBuilder, Retryable};
 use reqwest::StatusCode;
+pub use spinyfin_backoff::{exponential_delay, jitter_at};
 use tracing::info;
 
 /// Install the process-wide `rustls` ring crypto provider exactly once.
@@ -75,14 +77,6 @@ impl RetryPolicy {
     }
 }
 
-/// `initial * 2^doublings`, capped at `max`. Uses exact integer arithmetic
-/// so delays match callers' exact durations (avoiding `f32` rounding such as
-/// `200.000003ms` from `backon::ExponentialBuilder`).
-pub fn exponential_delay(initial: Duration, max: Duration, doublings: u32) -> Duration {
-    let factor = 1u32.checked_shl(doublings).unwrap_or(u32::MAX).max(1);
-    initial.saturating_mul(factor).min(max)
-}
-
 /// Backoff before the `attempt + 1`th try (1-based `attempt`), exponential
 /// and capped at `policy.max_backoff`. Not jittered — callers that want jitter
 /// apply [`jitter`] on top.
@@ -90,20 +84,10 @@ pub fn backoff_delay(policy: &RetryPolicy, attempt: u32) -> Duration {
     exponential_delay(policy.base_backoff, policy.max_backoff, attempt.saturating_sub(1))
 }
 
-/// Scale `delay` by a factor between `low` and `high` selected by `unit`
-/// (`0.0..=1.0`, clamped). A zero delay stays zero. Deterministic for tests
-/// when `unit` is supplied explicitly.
-pub fn jitter_at(delay: Duration, low: f64, high: f64, unit: f64) -> Duration {
-    if delay.is_zero() {
-        return delay;
-    }
-    delay.mul_f64(low + (high - low) * unit.clamp(0.0, 1.0))
-}
-
 /// Jitter `delay` by +/-25%. A zero delay is never jittered into a nonzero
 /// wait, so [`RetryPolicy::NONE`] stays instant.
 pub fn jitter(delay: Duration) -> Duration {
-    jitter_at(delay, 0.75, 1.25, fastrand::f64())
+    spinyfin_backoff::jitter(delay, 0.75, 1.25)
 }
 
 /// Retry policy for [`get_bytes_with_retry`].
@@ -310,6 +294,59 @@ struct AttemptMeta {
     not_found: bool,
     cause: String,
     budget_stopped: bool,
+}
+
+/// Run `attempt_fn` (1-based attempt index) up to `max_attempts` using
+/// [`backon::ExponentialBuilder`] for loop control, letting typed callers
+/// supply their own retry predicate, delay schedule, and retry callback.
+pub async fn retry_typed<T, E, F, Fut>(
+    max_attempts: u32,
+    attempt_fn: F,
+    should_retry: impl FnMut(&E) -> bool,
+    delay_for: impl FnMut(&E, u32) -> Duration,
+    on_retry: impl FnMut(u32, u32, &E, Duration),
+) -> std::result::Result<T, E>
+where
+    F: FnMut(u32) -> Fut,
+    Fut: Future<Output = std::result::Result<T, E>>,
+{
+    let max_attempts = max_attempts.max(1);
+    let backoff = ExponentialBuilder::new()
+        .with_min_delay(Duration::from_millis(1))
+        .with_max_delay(Duration::from_secs(60))
+        .with_max_times(max_attempts.saturating_sub(1) as usize);
+
+    let attempt_fn = RefCell::new(attempt_fn);
+    let attempts = Cell::new(0u32);
+    let should_retry = RefCell::new(should_retry);
+    let delay_for = RefCell::new(delay_for);
+    let on_retry = RefCell::new(on_retry);
+
+    (|| {
+        let attempt_fn = &attempt_fn;
+        let attempts = &attempts;
+        async move {
+            let attempt = attempts.get() + 1;
+            attempts.set(attempt);
+            let fut = (attempt_fn.borrow_mut())(attempt);
+            fut.await
+        }
+    })
+    .retry(backoff)
+    .when(|err: &E| (should_retry.borrow_mut())(err))
+    .adjust(|err: &E, candidate: Option<Duration>| {
+        let _ = candidate?;
+        Some((delay_for.borrow_mut())(err, attempts.get()))
+    })
+    .notify(|err: &E, delay: Duration| {
+        (on_retry.borrow_mut())(attempts.get(), max_attempts, err, delay);
+    })
+    .sleep(|delay: Duration| async move {
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+    })
+    .await
 }
 
 /// Run `send_once` up to `max_attempts`, honouring budget, `Retry-After`, and
@@ -625,17 +662,8 @@ mod tests {
     }
 
     #[test]
-    fn jitter_at_is_deterministic_and_clamped() {
-        let d = Duration::from_millis(100);
-        assert_eq!(jitter_at(d, 0.75, 1.25, 0.0), Duration::from_millis(75));
-        assert_eq!(jitter_at(d, 0.75, 1.25, 1.0), Duration::from_millis(125));
-        assert_eq!(jitter_at(d, 0.75, 1.25, 9.0), Duration::from_millis(125));
-        assert_eq!(jitter_at(d, 0.75, 1.25, -9.0), Duration::from_millis(75));
-        assert_eq!(jitter(Duration::ZERO), Duration::ZERO);
-    }
-
-    #[test]
     fn jitter_stays_within_plus_minus_25_percent() {
+        assert_eq!(jitter(Duration::ZERO), Duration::ZERO);
         let base = Duration::from_millis(100);
         for _ in 0..100 {
             let jittered = jitter(base);

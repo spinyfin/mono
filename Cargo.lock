@@ -579,7 +579,7 @@ dependencies = [
 name = "boss-backoff"
 version = "0.1.0"
 dependencies = [
- "fastrand 2.4.1",
+ "spinyfin-backoff",
 ]
 
 [[package]]
@@ -2492,12 +2492,11 @@ dependencies = [
  "boss-gh-telemetry",
  "boss-pr-reference",
  "git-utils",
- "github-app-auth",
- "http-retry",
- "jsonwebtoken",
  "reqwest",
  "serde",
  "serde_json",
+ "spinyfin-github-app-auth",
+ "spinyfin-http-retry",
  "thiserror 1.0.69",
  "tokio",
  "tracing",
@@ -2598,8 +2597,8 @@ dependencies = [
 name = "boss-http-retry"
 version = "0.1.0"
 dependencies = [
- "http-retry",
  "reqwest",
+ "spinyfin-http-retry",
 ]
 
 [[package]]
@@ -3924,23 +3923,21 @@ dependencies = [
  "directories",
  "filetime",
  "flate2",
- "github-app-auth",
  "globset",
  "hashbrown 0.15.5",
- "http-retry",
  "ignore",
  "jaq-core",
  "jaq-interpret",
  "jaq-parse",
- "rand 0.8.6",
  "rayon",
  "regex",
  "reqwest",
- "rsa",
  "serde",
  "serde_json",
  "serde_yaml",
  "sha2",
+ "spinyfin-github-app-auth",
+ "spinyfin-http-retry",
  "syn 2.0.117",
  "tempfile",
  "test-git",
@@ -5295,21 +5292,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "github-app-auth"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "http-retry",
- "jsonwebtoken",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "wiremock",
-]
-
-[[package]]
 name = "globset"
 version = "0.4.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5544,21 +5526,6 @@ dependencies = [
  "http 1.4.2",
  "http-body 1.0.1",
  "pin-project-lite",
-]
-
-[[package]]
-name = "http-retry"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "backon",
- "fastrand 2.4.1",
- "httpdate",
- "reqwest",
- "rustls",
- "tokio",
- "tracing",
- "wiremock",
 ]
 
 [[package]]
@@ -7328,7 +7295,6 @@ dependencies = [
  "clap",
  "git-utils",
  "git_changelog",
- "http-retry",
  "http-upload",
  "r2-client",
  "release-process",
@@ -7336,6 +7302,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "spinyfin-http-retry",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
@@ -8064,6 +8031,43 @@ name = "spin"
 version = "0.9.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6980e8d7511241f8acf4aebddbb1ff938df5eebe98691418c4468d0b72a96a67"
+
+[[package]]
+name = "spinyfin-backoff"
+version = "0.1.0"
+dependencies = [
+ "fastrand 2.4.1",
+]
+
+[[package]]
+name = "spinyfin-github-app-auth"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "jsonwebtoken",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "spinyfin-http-retry",
+ "tokio",
+ "tracing",
+ "wiremock",
+]
+
+[[package]]
+name = "spinyfin-http-retry"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "backon",
+ "httpdate",
+ "reqwest",
+ "rustls",
+ "spinyfin-backoff",
+ "tokio",
+ "tracing",
+ "wiremock",
+]
 
 [[package]]
 name = "spki"

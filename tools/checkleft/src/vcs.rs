@@ -832,13 +832,14 @@ fn parse_jj_remote_list_url(output: &str, remote_name: &str) -> Option<String> {
 /// already solves this exact problem (and is itself the consolidation of
 /// three prior copies of this logic). It is not reused here because
 /// `tools/checkleft` is a published crate (see its `Cargo.toml` — docs.rs
-/// metadata, a curated `include` list, no first-party path deps at all)
-/// while `lib/rust/git_utils` is not published to crates.io; adding a path
-/// dependency on it would break `cargo publish` for checkleft. If
-/// `git_utils` becomes publishable (or checkleft stops being published),
-/// this function and `parse_repo_slug_from_remote_url` below should be
-/// deleted in favor of `git_utils::repo_slug::{parse_github_remote,
-/// parse_github_slug}`.
+/// metadata and a curated `include` list) while `lib/rust/git_utils` is not
+/// published to crates.io; adding a path dependency on it without publishing
+/// it would break `cargo publish` for checkleft. The shared
+/// `spinyfin-backoff`, `spinyfin-http-retry`, and `spinyfin-github-app-auth`
+/// crates are versioned for publishing; if `git_utils` becomes publishable
+/// (or checkleft stops being published), this function and
+/// `parse_repo_slug_from_remote_url` below should be deleted in favor of
+/// `git_utils::repo_slug::{parse_github_remote, parse_github_slug}`.
 fn resolve_jj_repo_slug_from_remote_list(output: &str, preferred_remote: &str) -> Option<String> {
     if let Some(slug) =
         parse_jj_remote_list_url(output, preferred_remote).and_then(|url| parse_repo_slug_from_remote_url(&url))

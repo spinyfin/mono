@@ -41,9 +41,9 @@ base64 = { workspace = true }
 console = { workspace = true }
 directories = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
-github-app-auth = { path = "../../lib/rust/github_app_auth" }
 globset = { workspace = true }
-http-retry = { path = "../../lib/rust/http_retry" }
+spinyfin-github-app-auth = { path = "../../lib/rust/github_app_auth", version = "0.1.0" }
+spinyfin-http-retry = { path = "../../lib/rust/http_retry", version = "0.1.0" }
 jaq-core = { workspace = true }
 jaq-interpret = { workspace = true }
 jaq-parse = { workspace = true }
@@ -82,8 +82,6 @@ wasmtime-wasi = { workspace = true }
 
 [dev-dependencies]
 filetime = "0.2"
-rand = { workspace = true }
-rsa = { workspace = true }
 test-git = { path = "../../lib/rust/test_git" }
 wat = { workspace = true }
 wiremock = { workspace = true }

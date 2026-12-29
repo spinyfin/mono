@@ -1,4 +1,4 @@
-load("@mono_crates_rs//http-retry:data.bzl", "all_crate_deps")
+load("@mono_crates_rs//spinyfin-http-retry:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 
 package(default_visibility = ["//visibility:private"])
@@ -18,7 +18,9 @@ rust_library(
         "//tools/checkleft:__pkg__",
         "//tools/release:__pkg__",
     ],
-    deps = all_crate_deps(
+    deps = [
+        "//lib/rust/backoff",
+    ] + all_crate_deps(
         cargo_only = True,
         normal = True,
     ),
@@ -28,7 +30,9 @@ rust_test(
     name = "http_retry_test",
     size = "small",
     crate = ":http_retry",
-    deps = all_crate_deps(
+    deps = [
+        "//lib/rust/backoff",
+    ] + all_crate_deps(
         cargo_only = True,
         normal = True,
         normal_dev = True,

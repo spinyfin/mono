@@ -97,6 +97,15 @@ pub fn parse_installation_token(bytes: &[u8]) -> Result<String> {
     Ok(parsed.token)
 }
 
+/// Shared context for GitHub App API requests made with the same JWT and
+/// retry policy.
+struct GithubJsonContext<'a> {
+    client: &'a reqwest::Client,
+    jwt: &'a str,
+    user_agent: &'a str,
+    settings: &'a RetrySettings<'a>,
+}
+
 /// Discover the GitHub App installation for `owner_repo` via the GitHub API.
 pub async fn discover_installation_id(
     owner_repo: &str,
@@ -108,15 +117,18 @@ pub async fn discover_installation_id(
 ) -> Result<String> {
     let url = installation_url(base_url, owner_repo);
     let what = format!("GET /repos/{owner_repo}/installation");
-    let bytes = send_github_json(
+    let ctx = GithubJsonContext {
         client,
-        Method::GET,
-        &url,
         jwt,
         user_agent,
+        settings,
+    };
+    let bytes = send_github_json(
+        &ctx,
+        Method::GET,
+        &url,
         "discovering the GitHub App installation",
         &what,
-        settings,
     )
     .await?;
     parse_installation_id(&bytes).with_context(|| format!("parsing {what} response"))
@@ -133,15 +145,18 @@ pub async fn exchange_for_installation_token(
 ) -> Result<String> {
     let url = access_tokens_url(base_url, installation_id);
     let what = format!("POST /app/installations/{installation_id}/access_tokens");
-    let bytes = send_github_json(
+    let ctx = GithubJsonContext {
         client,
-        Method::POST,
-        &url,
         jwt,
         user_agent,
+        settings,
+    };
+    let bytes = send_github_json(
+        &ctx,
+        Method::POST,
+        &url,
         "exchanging a GitHub App JWT for an installation token",
         &what,
-        settings,
     )
     .await?;
     parse_installation_token(&bytes).context("parsing installation token response")
@@ -166,28 +181,25 @@ pub async fn acquire_installation_token(
     exchange_for_installation_token(&installation_id, &jwt, base_url, &client, user_agent, settings).await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn send_github_json(
-    client: &reqwest::Client,
+    ctx: &GithubJsonContext<'_>,
     method: Method,
     url: &str,
-    jwt: &str,
-    user_agent: &str,
     operation: &'static str,
     what: &str,
-    settings: &RetrySettings<'_>,
 ) -> Result<Vec<u8>> {
     let is_write = method != Method::GET;
     let outcome = retry_loop(
-        settings,
+        ctx.settings,
         |_attempt, timeout| {
-            let request = client
+            let request = ctx
+                .client
                 .request(method.clone(), url)
                 .timeout(timeout)
                 .header(reqwest::header::ACCEPT, "application/vnd.github+json")
                 .header("X-GitHub-Api-Version", "2022-11-28")
-                .header(reqwest::header::USER_AGENT, user_agent)
-                .bearer_auth(jwt);
+                .header(reqwest::header::USER_AGENT, ctx.user_agent)
+                .bearer_auth(ctx.jwt);
             send_attempt(request, is_write)
         },
         |notice| {

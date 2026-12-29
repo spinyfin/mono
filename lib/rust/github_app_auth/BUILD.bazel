@@ -1,4 +1,4 @@
-load("@mono_crates_rs//github-app-auth:data.bzl", "all_crate_deps")
+load("@mono_crates_rs//spinyfin-github-app-auth:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 
 package(default_visibility = ["//visibility:private"])
