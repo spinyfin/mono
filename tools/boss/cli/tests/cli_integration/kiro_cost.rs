@@ -127,7 +127,8 @@ async fn kiro_credits_capture_replay_and_report_across_boss_cost_commands() -> R
     )?;
 
     // 3. Claude run on the same model name (`claude-sonnet-5-5`), enrolled in the
-    //    same experiment to verify Kiro is left out as `not_applicable`.
+    //    same experiment so the readout can show Kiro enrols while staying out of
+    //    token means.
     let claude_exec = db.request_execution(
         RequestExecutionInput::builder()
             .work_item_id(&claude_task.id)
@@ -366,10 +367,22 @@ async fn kiro_credits_capture_replay_and_report_across_boss_cost_commands() -> R
     // ── `boss cost experiment` ─────────────────────────────────────────
     let exp_envelope = run_boss(engine.socket_str(), &["cost", "experiment", "kiro_test_exp"])?;
     let exp_json = &exp_envelope["report"];
-    assert_eq!(exp_json["outcomes"]["not_applicable_families"], 1, "{exp_json}");
-    assert_eq!(exp_json["outcomes"]["arms"][0]["outcomes"]["families"], 1, "{exp_json}");
+    assert_eq!(exp_json["outcomes"]["not_applicable_families"], 0, "{exp_json}");
+    assert_eq!(exp_json["outcomes"]["arms"][0]["outcomes"]["families"], 2, "{exp_json}");
+    assert_eq!(
+        exp_json["outcomes"]["arms"][0]["outcomes"]["credit_billed_runs"], 1,
+        "{exp_json}"
+    );
+    assert!(
+        exp_json["outcomes"]["arms"][0]["by_driver"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|driver| driver["driver"] == DRIVER_SLUG_KIRO),
+        "{exp_json}"
+    );
     let exp_human = run_boss_human(engine.socket_str(), &["cost", "experiment", "kiro_test_exp"])?;
-    assert!(exp_human.contains("1 not applicable"), "{exp_human}");
+    assert!(exp_human.contains("0 not applicable"), "{exp_human}");
 
     Ok(())
 }

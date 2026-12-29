@@ -175,7 +175,10 @@ impl WorkDb {
                 .map(|key| {
                     let arms: Vec<_> = launches.iter().map(|l| l.arm(&key)).collect();
                     let scope = applicable_drivers(&key);
-                    let value = match experiment_enrolment(&arms, first_driver, scope) {
+                    // This path cannot look up live flags; it uses the default-on
+                    // enrolment behaviour. Launch recording and cost readouts
+                    // honour `kiro_experiment_enrolment` themselves.
+                    let value = match experiment_enrolment(&arms, first_driver, scope, true) {
                         Enrolment::Arm(arm) => FamilyExperiment {
                             status: FamilyEnrolmentStatus::Enrolled,
                             counted_arm: report_eligible.then(|| arm.to_owned()),

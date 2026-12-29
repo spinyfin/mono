@@ -778,7 +778,7 @@ Experiment outcome notes also count ledger families excluded because they have n
 
 ## Kiro credit accounting
 
-Kiro is not applicable to any token experiment, including experiments otherwise scoped to all drivers. Driver-scoped enrollment records `not_applicable` for a family first launched on Kiro without drawing a treatment/control bucket. The existing left-out count includes those families; credits are never treated as zero tokens, converted to tokens or dollars, or added to token totals.
+When `kiro_experiment_enrolment` is on (the default), Kiro families enrol according to each experiment's declared applicable drivers, the same as any other driver. Turning the flag off restores the previous hard exclusion at launch and at readout (`not_applicable` for a family first launched on Kiro, without drawing a treatment/control bucket), with no restart. Token means, token ratios, and token verdicts still leave Kiro out: credit-billed runs and Kiro-only families are not counted as unmeasured coverage, a mixed Kiro-and-token family is left out of the token mean without making coverage incomplete, and credits are never treated as zero tokens, converted to tokens, or added to token totals.
 
 Registration ships at 0% and preserves all saved shares. Kiro requires an entitled account authenticated with `kiro-cli login` on the local Mac, compatible CLI 3.x >= 3.8.1 / KAS 0.x >= 0.66.145, and owner enablement after acceptance. See [Kiro setup](driver-traffic-and-api-key-settings.md#kiro-setup-and-zero-allocation-rollout) for installation, the qualified model menu and effort behavior.
 

@@ -88,7 +88,12 @@ pub(super) fn build(
     let start = options.since_epoch_s.or_else(|| {
         let starts: Option<Vec<_>> = families
             .iter()
-            .filter(|f| matches!(enrolment(f, options.applicable_drivers), Enrolment::Arm(_)))
+            .filter(|f| {
+                matches!(
+                    enrolment(f, options.applicable_drivers, options.enrol_kiro),
+                    Enrolment::Arm(_)
+                )
+            })
             .map(|f| f.opened_at_epoch_s)
             .collect();
         starts?.into_iter().min()
@@ -177,7 +182,7 @@ fn cohort(
         let enrolled: Vec<_> = families
             .iter()
             .copied()
-            .filter(|f| enrolment(f, options.applicable_drivers) == Enrolment::Arm(arm))
+            .filter(|f| enrolment(f, options.applicable_drivers, options.enrol_kiro) == Enrolment::Arm(arm))
             .collect();
         counts.push(enrolled.len() as u64);
         let in_window = |run: &&super::CostRunRecord| {
@@ -387,7 +392,7 @@ fn cohort(
     }
     let mut excluded = BTreeMap::new();
     for family in families {
-        let reason = match enrolment(family, options.applicable_drivers) {
+        let reason = match enrolment(family, options.applicable_drivers, options.enrol_kiro) {
             Enrolment::Arm(TREATMENT | CONTROL) => continue,
             Enrolment::Arm(_) | Enrolment::Mixed => "mixed",
             Enrolment::Stopped => "stopped",

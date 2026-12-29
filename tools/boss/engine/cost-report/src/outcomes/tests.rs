@@ -1496,8 +1496,48 @@ fn investigation_health_counts_launch_eligibility_not_every_filed_work_run() {
     assert_eq!(legacy.overall.arms[0].comparison_projection.days_remaining, Some(14.0));
 }
 
+fn kiro_run(id: &str, stage: &str) -> CostRunRecord {
+    let mut run = staged_run(id, stage, None);
+    run.driver = Some(boss_protocol::DRIVER_SLUG_KIRO.into());
+    run
+}
+
+fn kiro_family(arm: &str) -> FamilyOutcomeRecord {
+    let mut family = family(&[arm_val(arm)]);
+    family.first_driver = Some(boss_protocol::DRIVER_SLUG_KIRO.into());
+    family.merged = true;
+    family.runs = vec![kiro_run("r_kiro", "filed_work")];
+    family
+}
+
+fn comparable_claude_families() -> Vec<FamilyOutcomeRecord> {
+    let mut families = Vec::new();
+    for _ in 0..MIN_COMPARABLE_FAMILIES_PER_ARM {
+        let mut t = family(&[arm_val(TREATMENT)]);
+        t.first_driver = Some("claude".into());
+        t.merged = true;
+        t.runs = vec![priced_staged_run("filed_work", "claude-sonnet-5-5", 500_000, 0, 0, 0)];
+        families.push(t);
+
+        let mut c = family(&[arm_val(CONTROL)]);
+        c.first_driver = Some("claude".into());
+        c.merged = true;
+        c.runs = vec![priced_staged_run("filed_work", "claude-sonnet-5-5", 1_000_000, 0, 0, 0)];
+        families.push(c);
+    }
+    families
+}
+
+fn verdict_state(report: &ExperimentOutcomes) -> Option<boss_protocol::ExperimentVerdictState> {
+    report
+        .health
+        .as_ref()
+        .and_then(|health| health.overall.verdict.as_ref())
+        .map(|verdict| verdict.state)
+}
+
 #[test]
-fn kiro_families_are_excluded_as_not_applicable_even_for_all_driver_experiments() {
+fn kiro_enrols_when_the_flag_is_on_and_stays_out_of_token_means() {
     let mut claude_t = family(&[arm_val("treatment")]);
     claude_t.first_driver = Some("claude".into());
     claude_t.merged = true;
@@ -1508,31 +1548,23 @@ fn kiro_families_are_excluded_as_not_applicable_even_for_all_driver_experiments(
     claude_c.merged = true;
     claude_c.runs = vec![staged_run("r_c_c", "filed_work", Some(2_000))];
 
-    let mut kiro_t = family(&[arm_val("treatment")]);
-    kiro_t.first_driver = Some(boss_protocol::DRIVER_SLUG_KIRO.into());
-    kiro_t.merged = true;
-    let mut kiro_run = staged_run("r_k_t", "filed_work", None);
-    kiro_run.driver = Some(boss_protocol::DRIVER_SLUG_KIRO.into());
-    kiro_t.runs = vec![kiro_run];
-
-    // Even with `applicable_drivers: None` (ApplicableDrivers::All), Kiro
-    // is left out on the existing `not_applicable` count and never enters
-    // either arm or dilutes tokens per merged family.
+    let kiro_t = kiro_family("treatment");
     let report = build_experiment_outcomes(Some("any_token_experiment"), &[claude_t, claude_c, kiro_t.clone()]);
-    assert_eq!(report.not_applicable_families, 1);
-    assert_eq!(report.arms[0].outcomes.families, 1);
+    assert_eq!(report.not_applicable_families, 0);
+    assert_eq!(report.arms[0].outcomes.families, 2);
     assert_eq!(report.arms[1].outcomes.families, 1);
     assert_eq!(report.arms[0].outcomes.tokens_per_merged_family, Some(1_000.0));
     assert_eq!(report.arms[1].outcomes.tokens_per_merged_family, Some(2_000.0));
+    assert_eq!(report.arms[0].outcomes.merged_families_tokens_credit_billed, 1);
     assert!(
         report.arms[0]
             .by_driver
             .iter()
-            .all(|driver| driver.driver != boss_protocol::DRIVER_SLUG_KIRO)
+            .any(|driver| driver.driver == boss_protocol::DRIVER_SLUG_KIRO)
     );
 
-    // And in the unexperimented all-families view, Kiro is never counted as
-    // a 0-token merged family: it is credit-billed, not a token gap.
+    // Unexperimented all-families view: Kiro is never counted as a 0-token
+    // merged family. It is credit-billed, not a token gap.
     let all = build_experiment_outcomes(None, &[kiro_t]);
     let outcomes = &all.arms[0].outcomes;
     assert_eq!(outcomes.tokens_per_merged_family, None);
@@ -1548,6 +1580,155 @@ fn kiro_families_are_excluded_as_not_applicable_even_for_all_driver_experiments(
         "left out of the priced share, so it is stated: {:?}",
         all.notes
     );
+}
+
+#[test]
+fn kiro_readout_enrolment_follows_the_kill_switch_and_declared_scope() {
+    let mut claude = family(&[arm_val("treatment")]);
+    claude.first_driver = Some("claude".into());
+    let kiro = kiro_family("treatment");
+
+    let off = build_experiment_outcomes_with_options(
+        &[claude.clone(), kiro.clone()],
+        &ExperimentOutcomesOptions {
+            experiment: Some("any_token_experiment"),
+            enrol_kiro: false,
+            ..Default::default()
+        },
+    );
+    assert_eq!(off.not_applicable_families, 1);
+    assert_eq!(off.arms[0].outcomes.families, 1);
+    assert!(
+        off.arms[0]
+            .by_driver
+            .iter()
+            .all(|driver| driver.driver != boss_protocol::DRIVER_SLUG_KIRO)
+    );
+
+    let scoped = build_experiment_outcomes_with_options(
+        &[claude, kiro],
+        &ExperimentOutcomesOptions {
+            experiment: Some("any_token_experiment"),
+            applicable_drivers: Some(&["claude"]),
+            enrol_kiro: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(scoped.not_applicable_families, 1);
+    assert_eq!(scoped.arms[0].outcomes.families, 1);
+}
+
+#[test]
+fn adding_a_kiro_only_family_leaves_the_token_verdict_unchanged() {
+    let base = comparable_claude_families();
+    let mut with_kiro = base.clone();
+    with_kiro.push(kiro_family(TREATMENT));
+    let options = ExperimentOutcomesOptions {
+        experiment: Some("any_cost_experiment"),
+        ..Default::default()
+    };
+    let base_report = build_experiment_outcomes_with_options(&base, &options);
+    let kiro_report = build_experiment_outcomes_with_options(&with_kiro, &options);
+    assert_eq!(verdict_state(&base_report), verdict_state(&kiro_report));
+    let base_verdict = base_report.health.as_ref().unwrap().overall.verdict.as_ref().unwrap();
+    let kiro_verdict = kiro_report.health.as_ref().unwrap().overall.verdict.as_ref().unwrap();
+    assert_eq!(base_verdict.treatment, kiro_verdict.treatment);
+    assert_eq!(base_verdict.control, kiro_verdict.control);
+    assert!(!kiro_verdict.detail.contains("Incomplete token coverage"));
+    assert_eq!(
+        arm(&kiro_report, TREATMENT).outcomes.tokens_per_merged_family,
+        arm(&base_report, TREATMENT).outcomes.tokens_per_merged_family
+    );
+}
+
+#[test]
+fn mixed_kiro_and_token_family_is_left_out_of_the_token_mean_without_incomplete_coverage() {
+    let base = comparable_claude_families();
+    let mut mixed = kiro_family(TREATMENT);
+    mixed
+        .runs
+        .push(priced_staged_run("filed_work", "claude-sonnet-5-5", 9_000_000, 0, 0, 0));
+    let mut with_mixed = base.clone();
+    with_mixed.push(mixed);
+    let options = ExperimentOutcomesOptions {
+        experiment: Some("any_cost_experiment"),
+        ..Default::default()
+    };
+    let base_report = build_experiment_outcomes_with_options(&base, &options);
+    let mixed_report = build_experiment_outcomes_with_options(&with_mixed, &options);
+    assert_eq!(verdict_state(&base_report), verdict_state(&mixed_report));
+    assert_eq!(
+        arm(&mixed_report, TREATMENT).outcomes.tokens_per_merged_family,
+        arm(&base_report, TREATMENT).outcomes.tokens_per_merged_family
+    );
+    assert_eq!(
+        arm(&mixed_report, TREATMENT).outcomes.merged_families_tokens_unmeasured,
+        0
+    );
+    let mixed_verdict = mixed_report.health.as_ref().unwrap().overall.verdict.as_ref().unwrap();
+    assert!(!mixed_verdict.detail.contains("Incomplete token coverage"));
+    assert_eq!(
+        arm(&mixed_report, TREATMENT)
+            .outcomes
+            .merged_families_tokens_credit_billed,
+        1
+    );
+}
+
+#[test]
+fn adding_a_kiro_only_family_leaves_the_per_run_token_verdict_unchanged() {
+    let post_merge = |id: &str, tokens: i64| {
+        CostRunRecord::builder()
+            .run_id(id)
+            .execution_id(format!("exec-{id}"))
+            .work_item_id("item")
+            .execution_kind("pr_review")
+            .execution_status("completed")
+            .run_status("completed")
+            .created_at_epoch_s(1)
+            .driver("claude")
+            .pipeline_stage("post_merge_review")
+            .input_tokens(tokens)
+            .output_tokens(0)
+            .cache_read_tokens(0)
+            .cache_creation_tokens(0)
+            .build()
+    };
+    let claude_family = |arm: &str, tokens: i64| {
+        FamilyOutcomeRecord::builder()
+            .family_root(format!("{arm}-{tokens}"))
+            .first_driver("claude")
+            .launch_arms(vec![arm_val(arm)])
+            .merged(true)
+            .revisions(0)
+            .review_batches(0)
+            .findings(0)
+            .followups(0)
+            .runs(Vec::new())
+            .post_merge_runs(vec![post_merge(&format!("{arm}-pm"), tokens)])
+            .build()
+    };
+    let mut kiro = kiro_family(TREATMENT);
+    kiro.runs.clear();
+    kiro.post_merge_runs = vec![kiro_run("r_kiro_pm", "post_merge_review")];
+    let base = vec![claude_family(TREATMENT, 100), claude_family(CONTROL, 200)];
+    let mut with_kiro = base.clone();
+    with_kiro.push(kiro);
+    let options = ExperimentOutcomesOptions {
+        experiment: Some("post_merge_review_sonnet"),
+        primary_stage: Some("post_merge_review"),
+        ..Default::default()
+    };
+    let base_report = build_experiment_outcomes_with_options(&base, &options);
+    let kiro_report = build_experiment_outcomes_with_options(&with_kiro, &options);
+    assert_eq!(verdict_state(&base_report), verdict_state(&kiro_report));
+    let base_verdict = base_report.health.as_ref().unwrap().overall.verdict.as_ref().unwrap();
+    let kiro_verdict = kiro_report.health.as_ref().unwrap().overall.verdict.as_ref().unwrap();
+    assert_eq!(base_verdict.treatment, Some(100.0));
+    assert_eq!(kiro_verdict.treatment, Some(100.0));
+    assert_eq!(kiro_verdict.control, Some(200.0));
+    assert!(!kiro_verdict.detail.contains("Incomplete token coverage"));
+    assert!(!kiro_verdict.detail.contains("unmeasured"));
 }
 
 #[test]

@@ -201,17 +201,25 @@ fn add_finished_family(sample: &mut Sample, family: &FamilyOutcomeRecord, stage:
         .iter()
         .filter(|run| stage.is_none_or(|stage| run_stage(run) == stage) && !crate::is_never_launched(run))
         .collect();
-    let (tokens, unmeasured) = measure_family_runs(stage_runs.iter().copied(), &mut sample.classes);
+    let (credit_runs, token_runs): (Vec<_>, Vec<_>) =
+        stage_runs.iter().copied().partition(|run| crate::is_credit_billed(run));
+    let (tokens, unmeasured) = measure_family_runs(token_runs.iter().copied(), &mut sample.classes);
     // A measured family with no runs in this stage contributes a real zero.
     let tokens = if stage_runs.is_empty() { Some(0) } else { tokens };
     let family_cost = fold_family_cost(true, stage_runs.iter().copied());
     sample.priced_runs += family_cost.priced_runs;
     sample.unpriced_runs += family_cost.unpriced_runs;
     sample.unmeasured_runs += unmeasured;
-    if let Some(tokens) = tokens {
-        sample.families.push((tokens as f64, 1.0));
-    } else {
-        sample.unmeasured_families += 1;
+    // Credit-billed (Kiro) families and mixed Kiro+token families stay out of
+    // the token mean and out of unmeasured_families so Kiro never blocks the
+    // token verdict and a mixed family's partial token total is never treated
+    // as complete.
+    if credit_runs.is_empty() {
+        if let Some(tokens) = tokens {
+            sample.families.push((tokens as f64, 1.0));
+        } else {
+            sample.unmeasured_families += 1;
+        }
     }
     if let Some(usd) = family_cost.total_usd {
         sample.priced_usd.push((usd, 1.0));
@@ -234,7 +242,7 @@ fn sample(
         .then(|| scope.expect("per-run headline metric requires a stage scope"));
     for family in families.iter().copied().filter(|family| {
         family.exclusion.is_none()
-            && enrolment(family, options.applicable_drivers) == Enrolment::Arm(arm)
+            && enrolment(family, options.applicable_drivers, options.enrol_kiro) == Enrolment::Arm(arm)
             && (!options.reached_stage || scope.is_none_or(|s| s.family_qualifies(family)))
     }) {
         // A run row can be marked completed as soon as its worker is spawned.
@@ -278,6 +286,9 @@ fn sample(
                     .filter(|run| (options.legacy_live_verdict || settled(run)) && !crate::is_never_launched(run))
                     .collect();
                 for run in &settled_runs {
+                    if crate::is_credit_billed(run) {
+                        continue;
+                    }
                     match measure_run(run) {
                         Some(measured) => {
                             tokens += measured.tokens;
@@ -348,7 +359,7 @@ pub(super) fn build(
             .iter()
             .copied()
             .filter(|family| {
-                enrolment(family, options.applicable_drivers) == Enrolment::Arm(arm)
+                enrolment(family, options.applicable_drivers, options.enrol_kiro) == Enrolment::Arm(arm)
                     && family_has_settled_execution(family)
             })
             .count() as u64

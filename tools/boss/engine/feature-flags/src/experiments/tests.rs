@@ -1,4 +1,5 @@
 use super::*;
+use crate::KIRO_EXPERIMENT_ENROLMENT_FLAG;
 use crate::REGISTRY;
 use crate::ROUTE_TRIAL_REGISTRY;
 use crate::assign_trial_arm;
@@ -1258,25 +1259,60 @@ fn stopping_an_experiment_keeps_not_applicable_instead_of_marking_stopped() {
     assert_eq!(arms.get(BATCHED_SEARCH_EXPERIMENT), Some(ExperimentArm::Stopped));
 }
 
+fn kiro_launch_flag(enrol_kiro: bool, spec: ExperimentSpec, split: bool) -> impl Fn(&str) -> bool {
+    move |name| {
+        if name == KIRO_EXPERIMENT_ENROLMENT_FLAG {
+            return enrol_kiro;
+        }
+        split || name != ab_split_flag_name(spec.key)
+    }
+}
+
 #[test]
-fn every_token_experiment_records_kiro_as_not_applicable() {
+fn kiro_launch_enrolment_follows_the_kill_switch_and_declared_scope() {
+    assert!(ApplicableDrivers::All.includes("kiro"));
+    assert!(ApplicableDrivers::All.includes_with_kiro_enrolment("kiro", true));
+    assert!(!ApplicableDrivers::All.includes_with_kiro_enrolment("kiro", false));
+    assert!(ApplicableDrivers::Only(&["kiro"]).includes_with_kiro_enrolment("kiro", true));
+    assert!(!ApplicableDrivers::Only(&["kiro"]).includes_with_kiro_enrolment("kiro", false));
+    assert!(!ApplicableDrivers::Only(&["claude"]).includes_with_kiro_enrolment("kiro", true));
+    assert!(!ApplicableDrivers::Only(&["claude"]).includes_with_kiro_enrolment("kiro", false));
+    assert!(ApplicableDrivers::All.includes_with_kiro_enrolment("claude", false));
+    assert!(ApplicableDrivers::Only(&["claude"]).includes_with_kiro_enrolment("claude", false));
+
     for spec in EXPERIMENT_REGISTRY.iter().copied() {
-        assert!(!spec.focus.applicable_drivers.includes("kiro"), "{}", spec.key);
-        // A single-entry registry removes lane contention; all prerequisites
-        // and both split modes are exercised without drawing any bucket.
+        if spec.lane == Some(ExperimentLane::CoordinatorContext) {
+            continue;
+        }
         for split in [true, false] {
-            let arms = resolve_arms_for_driver(
-                &[spec],
-                Some("kiro"),
-                &|name| split || name != ab_split_flag_name(spec.key),
-                &|_| panic!("Kiro must not draw a token-experiment arm"),
+            let off = resolve_arms_for_driver(&[spec], Some("kiro"), &kiro_launch_flag(false, spec, split), &|_| {
+                panic!("{} must not draw an arm for Kiro while enrolment is off", spec.key)
+            });
+            assert_eq!(
+                off.get(spec.key),
+                Some(ExperimentArm::NotApplicable),
+                "{} with enrolment off",
+                spec.key
             );
-            if spec.lane == Some(ExperimentLane::CoordinatorContext) {
-                assert!(arms.is_empty(), "coordinator experiments never enroll worker families");
+
+            let on = resolve_arms_for_driver(&[spec], Some("kiro"), &kiro_launch_flag(true, spec, split), &|_| 0);
+            if spec.focus.applicable_drivers.includes("kiro") {
+                assert!(
+                    matches!(
+                        on.get(spec.key),
+                        Some(ExperimentArm::Treatment | ExperimentArm::Control)
+                    ),
+                    "{} should enrol Kiro when the flag is on",
+                    spec.key
+                );
             } else {
-                assert_eq!(arms.get(spec.key), Some(ExperimentArm::NotApplicable), "{}", spec.key);
+                assert_eq!(
+                    on.get(spec.key),
+                    Some(ExperimentArm::NotApplicable),
+                    "{} is scoped away from Kiro even with the flag on",
+                    spec.key
+                );
             }
-            assert_eq!(ExperimentArmSet::decode(&arms.encode()).unwrap(), arms);
         }
     }
 }

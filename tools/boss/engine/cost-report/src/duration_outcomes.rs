@@ -47,6 +47,9 @@ pub struct ExperimentExecutionCohort<'a> {
     /// Counted here so the SQL load can stay on the selected stage without
     /// losing the named exclusion.
     pub off_stage_executions: u64,
+    /// When false, restore the previous hard Kiro exclusion at enrolment.
+    /// Matches `kiro_experiment_enrolment` (default on).
+    pub enrol_kiro: bool,
 }
 
 #[derive(Default)]
@@ -208,7 +211,12 @@ pub fn build_experiment_execution_outcomes(
         .map(|family| {
             (
                 family.family_root.as_str(),
-                experiment_enrolment(&family.launch_arms, family.first_driver.as_deref(), applicable_drivers),
+                experiment_enrolment(
+                    &family.launch_arms,
+                    family.first_driver.as_deref(),
+                    applicable_drivers,
+                    cohort.enrol_kiro,
+                ),
             )
         })
         .collect();
@@ -608,6 +616,7 @@ mod tests {
                 focus: None,
                 family_enrolments: &family_enrolments,
                 off_stage_executions: 0,
+                enrol_kiro: true,
             },
         )
     }
@@ -761,6 +770,7 @@ mod tests {
             focus: None,
             family_enrolments: &family_enrolments,
             off_stage_executions: 0,
+            enrol_kiro: true,
         };
         let r = build_experiment_execution_outcomes(&q, &records, Some(100), &events, cohort);
         let g = &r
@@ -930,6 +940,7 @@ mod tests {
                 focus: None,
                 family_enrolments: &enrolments,
                 off_stage_executions: 0,
+                enrol_kiro: true,
             },
         );
         assert!(r.groups.is_empty());
@@ -1000,6 +1011,7 @@ mod tests {
                 focus: Some(focus),
                 family_enrolments: &family_enrolments,
                 off_stage_executions: 0,
+                enrol_kiro: true,
             },
         );
         assert_eq!(r.groups.len(), 2);
@@ -1030,6 +1042,7 @@ mod tests {
                 focus: None,
                 family_enrolments: &family_enrolments,
                 off_stage_executions: 4,
+                enrol_kiro: true,
             },
         );
         assert_eq!(exclusion_counts(&r)[STAGE_NOT_AFFECTED], (0, 4));
@@ -1052,6 +1065,7 @@ mod tests {
                 focus: None,
                 family_enrolments: &enrolments,
                 off_stage_executions: 0,
+                enrol_kiro: true,
             },
         );
         assert_eq!(exclusion_counts(&r)[FAMILY_NOT_ENROLLED], (1, 0));

@@ -363,6 +363,9 @@ pub async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendRequest)
         until_epoch_s,
         quota_calibration: quota_calibration.as_ref(),
         kiro: Some(&kiro),
+        enrol_kiro: services
+            .feature_flags()
+            .is_enabled(boss_feature_flags::KIRO_EXPERIMENT_ENROLMENT_FLAG),
     };
     let mut outcomes = boss_cost_report::outcomes::build_experiment_outcomes_with_options(&records, &options);
     if let Some(key) = experiment.as_deref() {
@@ -462,6 +465,9 @@ pub async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendRequest)
                     focus,
                     family_enrolments: &family_enrolments,
                     off_stage_executions,
+                    enrol_kiro: services
+                        .feature_flags()
+                        .is_enabled(boss_feature_flags::KIRO_EXPERIMENT_ENROLMENT_FLAG),
                 },
             ),
         );

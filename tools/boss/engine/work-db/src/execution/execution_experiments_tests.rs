@@ -305,7 +305,8 @@ fn family_first_driver_follows_outcome_ledger_when_launch_sort_order_differs() {
         experiment_enrolment(
             &ledger[0].launch_arms,
             ledger[0].first_driver.as_deref(),
-            scope("exp_codex")
+            scope("exp_codex"),
+            true
         ),
         Enrolment::Arm("treatment")
     );

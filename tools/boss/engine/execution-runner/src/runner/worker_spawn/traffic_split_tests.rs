@@ -338,7 +338,7 @@ async fn agy_uses_row_effort_and_execution_role_at_composition() {
 }
 
 #[tokio::test]
-async fn kiro_composition_uses_qualified_models_and_excludes_token_experiments() {
+async fn kiro_composition_uses_qualified_models_and_follows_experiment_scope() {
     use crate::feature_flags::{
         EXPERIMENT_REGISTRY, ExperimentArm, ExperimentArmSet, ExperimentLane, FeatureFlagsStore,
     };
@@ -418,9 +418,69 @@ async fn kiro_composition_uses_qualified_models_and_excludes_token_experiments()
                     "{} must be omitted from worker arm sets",
                     spec.key
                 );
+            } else if spec.focus.applicable_drivers.includes("kiro") {
+                assert!(
+                    matches!(
+                        arms.get(spec.key),
+                        Some(ExperimentArm::Treatment | ExperimentArm::Control)
+                    ),
+                    "{} should enrol Kiro when the flag is on",
+                    spec.key
+                );
             } else {
                 assert_eq!(arms.get(spec.key), Some(ExperimentArm::NotApplicable), "{}", spec.key);
             }
         }
+    }
+
+    flags
+        .set(crate::feature_flags::KIRO_EXPERIMENT_ENROLMENT_FLAG, false)
+        .unwrap();
+    let chore = db
+        .fixture_chore(
+            CreateChoreInput::builder()
+                .product_id(&product.id)
+                .name("Kiro enrolment off")
+                .driver("kiro")
+                .effort_level(EffortLevel::Large)
+                .reasoning(ReasoningMode::Standard)
+                .autostart(false)
+                .build(),
+        )
+        .unwrap();
+    let execution = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&chore.id)
+                .kind(ExecutionKind::ChoreImplementation)
+                .status(ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap();
+    let composed = compose_worker_spawn(
+        &db,
+        "worker-1",
+        &execution,
+        &db.get_work_item(&chore.id).unwrap(),
+        workspace.path(),
+        None,
+        WorkerSpawnOpts::builder()
+            .review_signal_checks(|_| &[])
+            .feature_flags(flags.clone())
+            .build(),
+    )
+    .await
+    .unwrap();
+    let arms = ExperimentArmSet::decode(composed.spawn_config.experiment_arms.as_deref().unwrap()).unwrap();
+    for spec in EXPERIMENT_REGISTRY.iter() {
+        if spec.lane == Some(ExperimentLane::CoordinatorContext) {
+            continue;
+        }
+        assert_eq!(
+            arms.get(spec.key),
+            Some(ExperimentArm::NotApplicable),
+            "{} with enrolment off",
+            spec.key
+        );
     }
 }

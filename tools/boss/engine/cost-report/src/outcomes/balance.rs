@@ -9,7 +9,7 @@ pub(super) fn build_products(
 ) -> Vec<ExperimentBalanceGroup> {
     let mut products = BTreeMap::new();
     for family in families {
-        let index = match enrolment(family, options.applicable_drivers) {
+        let index = match enrolment(family, options.applicable_drivers, options.enrol_kiro) {
             Enrolment::Arm(TREATMENT) => 0,
             Enrolment::Arm(CONTROL) => 1,
             _ => continue,

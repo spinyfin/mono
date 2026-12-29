@@ -48,7 +48,7 @@ pub fn attach_readout(
 
     let mut arms: [Vec<&FamilyOutcomeRecord>; 2] = [Vec::new(), Vec::new()];
     for family in families.iter().filter(|family| family.exclusion.is_none()) {
-        match enrolment(family, options.applicable_drivers) {
+        match enrolment(family, options.applicable_drivers, options.enrol_kiro) {
             Enrolment::Arm(TREATMENT) => arms[0].push(family),
             Enrolment::Arm(CONTROL) => arms[1].push(family),
             _ => {}
