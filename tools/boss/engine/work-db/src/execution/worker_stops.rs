@@ -8,14 +8,14 @@ fn owner() -> &'static str {
 
 pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(
-        "CREATE TABLE execution_worker_stops (
+        "CREATE TABLE IF NOT EXISTS execution_worker_stops (
             execution_id TEXT PRIMARY KEY REFERENCES work_executions(id) ON DELETE CASCADE,
             reason TEXT NOT NULL,
             owner TEXT NOT NULL,
             completed INTEGER NOT NULL DEFAULT 0,
             retry_requested INTEGER NOT NULL DEFAULT 0
         );
-        CREATE INDEX execution_worker_stops_pending ON execution_worker_stops(execution_id)
+        CREATE INDEX IF NOT EXISTS execution_worker_stops_pending ON execution_worker_stops(execution_id)
             WHERE completed = 0;",
     )?;
     Ok(())

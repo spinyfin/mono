@@ -1145,6 +1145,7 @@ mod tests {
     async fn repeated_probe_failures_escalate_and_record_reasons() {
         let (state, _dir) = test_server_state();
         let (run_id, item) = seed_hung_worker(&state, "grok");
+        super::super::tests::tmux_stub::install_teardown(state.as_ref(), &run_id, 4_194_303);
         state
             .execution_coordinator
             .worker_pool()
@@ -1357,6 +1358,7 @@ mod tests {
         use boss_protocol::WorkerEvent;
         let (state, _dir) = test_server_state();
         let (run_id, _item) = seed_hung_worker(&state, "codex");
+        super::super::tests::tmux_stub::install_teardown(state.as_ref(), &run_id, 4_194_303);
         for event in [
             WorkerEvent::PreToolUse {
                 session_id: "s".into(),
