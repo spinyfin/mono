@@ -137,6 +137,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
+use boss_host_suspension::HostClock;
 use boss_protocol::WorkerActivity;
 use boss_tmux::Tmux;
 
@@ -686,6 +687,7 @@ impl crate::sweep_loop::SweepOutcome for StaleWorkerSweepOutcome {
 #[derive(bon::Builder)]
 #[builder(on(String, into))]
 pub struct StaleWorkerSweepDeps {
+    pub idle_clock: Arc<dyn HostClock>,
     pub work_db: Arc<WorkDb>,
     pub live_states: Arc<LiveWorkerStateRegistry>,
     /// `None` only when tmux could not be resolved at startup. Runs with no
@@ -759,6 +761,7 @@ pub fn spawn_loop(
     auto_reap_threshold_secs: i64,
 ) -> tokio::task::JoinHandle<()> {
     let StaleWorkerSweepDeps {
+        idle_clock: clock,
         work_db,
         live_states,
         terminal_inspector,
@@ -781,6 +784,7 @@ pub fn spawn_loop(
         let cube_client = Arc::clone(&cube_client);
         let broadcaster = Arc::clone(&broadcaster);
         let feature_flags = feature_flags.clone();
+        let clock = Arc::clone(&clock);
         async move {
             let effective_auto_reap_threshold_secs =
                 effective_auto_reap_threshold_secs(auto_reap_threshold_secs, feature_flags.as_deref());
@@ -797,6 +801,10 @@ pub fn spawn_loop(
                     cube_client: cube_client.as_ref(),
                 },
                 StaleWorkerSweepPolicy {
+                    idle_clock: feature_flags
+                        .as_deref()
+                        .is_none_or(|flags| flags.is_enabled("stale_worker_awake_idle"))
+                        .then_some(clock.as_ref()),
                     timing: StaleWorkerSweepTiming {
                         thresholds: StaleWorkerThresholds {
                             stale_threshold_secs,
@@ -884,8 +892,9 @@ pub async fn run_one_pass_with_terminal(
 }
 
 /// Run one terminal-aware stale-worker pass with an explicit startup grace
-/// window. Production callers use [`run_one_pass_with_terminal`], which
-/// supplies [`STALE_GRACE_SECS`]. The explicit form keeps the real recovery
+/// window and legacy wall-clock accounting for recovery harnesses. The
+/// production [`spawn_loop`] supplies the runtime awake-clock policy instead.
+/// The explicit form keeps the real recovery
 /// sequence testable with a short-lived fixture instead of teaching a test to
 /// wait through the production minute-long spawn allowance.
 pub async fn run_one_pass_with_terminal_and_grace(
@@ -905,6 +914,7 @@ pub async fn run_one_pass_with_terminal_and_grace(
         dispatch_events,
         controls,
         StaleWorkerSweepPolicy {
+            idle_clock: None,
             timing,
             preserve_undeclared: true,
         },
@@ -914,7 +924,8 @@ pub async fn run_one_pass_with_terminal_and_grace(
 
 /// Per-pass policy keeps the emergency switch live without changing callers
 /// that use the default protection for parked undeclared workers.
-struct StaleWorkerSweepPolicy {
+struct StaleWorkerSweepPolicy<'a> {
+    idle_clock: Option<&'a dyn HostClock>,
     timing: StaleWorkerSweepTiming,
     preserve_undeclared: bool,
 }
@@ -926,7 +937,7 @@ async fn run_one_pass_with_policy(
     coordinator: Arc<ExecutionCoordinator>,
     dispatch_events: &dyn DispatchEventSink,
     controls: StaleWorkerSweepControls<'_>,
-    policy: StaleWorkerSweepPolicy,
+    policy: StaleWorkerSweepPolicy<'_>,
 ) -> StaleWorkerSweepOutcome {
     let StaleWorkerSweepControls {
         reaper,
@@ -1077,13 +1088,14 @@ async fn run_one_pass_with_policy(
             // conservative cadence-only fallback below remains this
             // population's liveness backstop.
             run_cadence_fallback(
-                CadenceFallbackContext {
-                    work_db,
-                    live_states,
-                    coordinator: coordinator.clone(),
-                    dispatch_events,
-                    reaper,
-                },
+                CadenceFallbackContext::builder()
+                    .maybe_idle_clock(policy.idle_clock)
+                    .work_db(work_db)
+                    .live_states(live_states)
+                    .coordinator(coordinator.clone())
+                    .dispatch_events(dispatch_events)
+                    .reaper(reaper)
+                    .build(),
                 SweepClocks {
                     grace_cutoff,
                     now_epoch_secs,
@@ -1114,12 +1126,20 @@ async fn run_one_pass_with_policy(
         let fidelity = live_states.progress_fidelity_for_slot(state.slot_id);
         let started_at = iso8601_utc(started_epoch);
 
+        let idle = idle_clock::read(
+            work_db,
+            policy.idle_clock,
+            &state.run_id,
+            progress_at.unwrap_or(&started_at),
+            now_epoch_secs,
+        );
+        let classification_epoch = idle_clock::classification_epoch(progress_at.unwrap_or(&started_at), &idle);
         let verdict = classify_semantic_staleness(
             tool_condition,
             progress_at,
             &started_at,
             fidelity,
-            now_epoch_secs,
+            classification_epoch,
             stale_threshold_secs,
         );
 
@@ -1185,7 +1205,7 @@ async fn run_one_pass_with_policy(
                         Some(progress_at.as_str()),
                         &started_at,
                         fidelity,
-                        now_epoch_secs,
+                        classification_epoch,
                         auto_reap_threshold_secs,
                     ),
                     SemanticStaleness::Stale { .. }
@@ -1193,6 +1213,7 @@ async fn run_one_pass_with_policy(
                 if cleared_auto_reap_bar {
                     let decision = attempt_auto_reap(
                         AutoReapContext::builder()
+                            .maybe_idle_clock(policy.idle_clock)
                             .work_db(work_db)
                             .live_states(live_states)
                             .hold_registry(hold_registry)
@@ -1267,7 +1288,9 @@ struct SweepClocks {
 /// stays under clippy's argument-count lint (same convention as
 /// [`StaleWorkerSweepDeps`]). Pass-level clocks stay positional via
 /// [`SweepClocks`].
+#[derive(bon::Builder)]
 struct CadenceFallbackContext<'a> {
+    idle_clock: Option<&'a dyn HostClock>,
     work_db: &'a WorkDb,
     live_states: &'a LiveWorkerStateRegistry,
     coordinator: Arc<ExecutionCoordinator>,
@@ -1464,6 +1487,7 @@ enum AutoReapDecision {
 /// stays under clippy's argument-count lint.
 #[derive(bon::Builder)]
 struct AutoReapContext<'a> {
+    idle_clock: Option<&'a dyn HostClock>,
     work_db: &'a WorkDb,
     live_states: &'a LiveWorkerStateRegistry,
     hold_registry: &'a HoldRegistry,
@@ -1530,12 +1554,24 @@ async fn attempt_auto_reap(
         None => (SemanticToolCondition::Unknown, None),
     };
     let fidelity = ctx.live_states.progress_fidelity_for_slot(state.slot_id);
+    let now_epoch_secs = if ctx.idle_clock.is_some() {
+        boss_engine_utils::epoch_time::now_epoch_secs()
+    } else {
+        now_epoch_secs
+    };
+    let idle = idle_clock::read(
+        ctx.work_db,
+        ctx.idle_clock,
+        execution_id,
+        progress_at.unwrap_or(started_at),
+        now_epoch_secs,
+    );
     let verdict = classify_semantic_staleness(
         tool_condition,
         progress_at,
         started_at,
         fidelity,
-        now_epoch_secs,
+        idle_clock::classification_epoch(progress_at.unwrap_or(started_at), &idle),
         auto_reap_threshold_secs,
     );
     let SemanticStaleness::Stale { progress_at } = verdict else {
@@ -1737,7 +1773,13 @@ async fn execute_auto_reap(
     auto_reap_threshold_secs: i64,
     now_epoch_secs: i64,
 ) -> bool {
+    let idle = idle_clock::read(ctx.work_db, ctx.idle_clock, &state.run_id, progress_at, now_epoch_secs);
+    if idle.wake_grace || idle.awake_idle_secs <= auto_reap_threshold_secs {
+        return false;
+    }
+    let awake_idle_secs = ctx.idle_clock.map(|_| idle.awake_idle_secs);
     let AutoReapContext {
+        idle_clock: _,
         work_db,
         live_states,
         hold_registry: _,
@@ -1756,6 +1798,8 @@ async fn execute_auto_reap(
         session_name,
         progress_at,
         auto_reap_threshold_secs,
+        wall_idle_secs = idle.wall_idle_secs,
+        awake_idle_secs,
         "stale-worker sweep: token-verified auto-reap firing",
     );
 
@@ -1832,6 +1876,7 @@ async fn run_cadence_fallback(
     outcome: &mut StaleWorkerSweepOutcome,
 ) {
     let CadenceFallbackContext {
+        idle_clock,
         work_db,
         live_states,
         coordinator,
@@ -1935,10 +1980,17 @@ async fn run_cadence_fallback(
         return;
     }
 
+    let idle = idle_clock::read(work_db, idle_clock, execution_id, last_event_at, now_epoch_secs);
+    if idle.wake_grace || idle.awake_idle_secs <= effective_threshold_secs {
+        outcome.fresh_skipped += 1;
+        return;
+    }
     tracing::info!(
         execution_id,
         work_item_id = %execution.work_item_id,
         slot_id = state.slot_id,
+        wall_idle_secs = idle.wall_idle_secs,
+        awake_idle_secs = idle_clock.map(|_| idle.awake_idle_secs),
         last_event_at,
         stale_threshold_secs,
         "stale-worker sweep: worker alive but no progress past threshold; reaping execution and releasing slot",
@@ -2102,6 +2154,7 @@ fn record_stale_reap_cleanup_failure(
     }
 }
 
+mod idle_clock;
 mod silent_healthy_log;
 
 #[cfg(test)]

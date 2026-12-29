@@ -86,6 +86,7 @@ async fn completed_tool_without_stop_is_asked_parked_and_survives_the_stale_swee
                 cube_client: &cube,
             },
             StaleWorkerSweepPolicy {
+                idle_clock: None,
                 timing: StaleWorkerSweepTiming {
                     thresholds: StaleWorkerThresholds {
                         stale_threshold_secs: DEFAULT_STALE_THRESHOLD_SECS,

@@ -1087,9 +1087,9 @@ pub use host_storage::{HOST_HEALTH_FAILURE_THRESHOLD, Host, HostCapability, Host
 pub use host_timing::{
     BeginEngineHostSessionOutcome, EngineAvailabilityInterval, EngineAvailabilityKind, EngineHostSession,
     EngineHostSessionExitKind, HOST_TIMING_SINCE_METADATA_KEY, HOST_TIMING_WINDOW_QUERY_MAX, HostClockSampleTrigger,
-    HostTimingWindowQuery, OpenEngineHostSession, PersistHostTimingStep, PersistedHostTimingStep,
-    RecordOrderlyEngineShutdown, RecoveredEngineGap, StoredHostClockSample, StoredHostTimingBracket,
-    StoredHostTimingBracketOutcome,
+    HostTimingWindowQuery, ObservedHostIdle, OpenEngineHostSession, PersistHostTimingStep, PersistedHostTimingStep,
+    RecordOrderlyEngineShutdown, RecoveredEngineGap, STALE_WORKER_WAKE_GRACE_SECS, StoredHostClockSample,
+    StoredHostTimingBracket, StoredHostTimingBracketOutcome,
 };
 pub use insert_helpers::*;
 pub use kiro_concurrency::{

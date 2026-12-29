@@ -20,8 +20,11 @@ use boss_host_suspension::{
 
 use super::*;
 
+#[path = "host_timing_idle.rs"]
+mod idle;
 #[path = "host_timing_projection.rs"]
 mod projection;
+pub use idle::{ObservedHostIdle, STALE_WORKER_WAKE_GRACE_SECS};
 pub(crate) use projection::{
     ExecutionTimingWindow, HostBracketWindows, WindowOverlap, classify_window_overlap, project_execution_timings,
 };
