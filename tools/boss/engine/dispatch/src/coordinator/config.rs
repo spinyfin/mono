@@ -105,7 +105,6 @@ impl ExecutionCoordinator {
             spoke_pass_completions: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             heartbeat_beats: AtomicU64::new(0),
-            #[cfg(any(test, feature = "test-support"))]
             forced_execution_lookup_error: Default::default(),
         }
     }
@@ -256,7 +255,7 @@ impl ExecutionCoordinator {
 
     #[cfg(any(test, feature = "test-support"))]
     pub async fn drain_ready_queue_for_test(self: &Arc<Self>) -> DrainOutcome {
-        self.drain_ready_queue().await
+        self.__fixture_control().drain_ready_queue().await
     }
 
     #[cfg(any(test, feature = "test-support"))]

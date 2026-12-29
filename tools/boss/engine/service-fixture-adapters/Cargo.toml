@@ -1,0 +1,28 @@
+[package]
+name = "boss-service-fixture-adapters"
+version.workspace = true
+edition.workspace = true
+workspace = "../../../.."
+
+[dependencies]
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+boss-engine-dispatch = { path = "../dispatch" }
+boss-engine-driver = { path = "../driver" }
+boss-engine-effort = { path = "../effort" }
+boss-engine-live-worker-state = { path = "../live-worker-state" }
+boss-engine-recovery = { path = "../recovery" }
+boss-engine-runtime = { path = "../core/runtime" }
+boss-execution-contracts = { path = "../execution-contracts" }
+boss-host-execution = { path = "../host-execution" }
+boss-metrics = { path = "../metrics" }
+boss-protocol = { path = "../../protocol" }
+boss-rpc-session-queue = { path = "../rpc-session-queue" }
+boss-work-db = { path = "../work-db" }
+boss-worker-settings = { path = "../worker-settings" }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
+
+[dev-dependencies]
+boss-work-db-test-support = { path = "../work-db-test-support" }
+tempfile = { workspace = true }

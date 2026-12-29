@@ -493,7 +493,6 @@ impl ExecutionCoordinator {
     /// `claimed` (for example because the card was dragged back to Backlog
     /// while waiting). A database read failure is `Err`, not cancellation.
     fn execution_left_claimed_status(&self, execution_id: &str) -> Result<Option<ExecutionStatus>> {
-        #[cfg(any(test, feature = "test-support"))]
         if let Some(error) = self
             .forced_execution_lookup_error
             .lock()
@@ -652,7 +651,7 @@ impl ExecutionCoordinator {
     /// On error before spawn is detached, releases the worker slot (if taken)
     /// and leaves the durable claim owned by the caller's [`BoardClaimGuard`]
     /// so refusal cleanup or Drop rolls it back from `claimed`.
-    async fn force_dispatch_at_claim(
+    pub(super) async fn force_dispatch_at_claim(
         self: &Arc<Self>,
         execution_id: &str,
         mut input: RequestExecutionInput,
@@ -736,7 +735,9 @@ impl ExecutionCoordinator {
         input: RequestExecutionInput,
         admission: DispatchAdmission,
     ) -> Result<()> {
-        self.force_dispatch_at_claim(execution_id, input, admission).await
+        self.__fixture_control()
+            .force_dispatch_at_claim(execution_id, input, admission)
+            .await
     }
 
     /// Start `input.work_item_id` now for a card the owner moved to Doing,

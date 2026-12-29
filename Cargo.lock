@@ -1183,12 +1183,14 @@ dependencies = [
  "boss-engine-completion",
  "boss-engine-coordinator-chat",
  "boss-engine-driver",
+ "boss-engine-effort",
  "boss-engine-live-worker-state",
  "boss-engine-runtime",
  "boss-engine-test-support",
  "boss-event-bus",
  "boss-execution-contracts",
  "boss-feature-flags",
+ "boss-metrics",
  "boss-protocol",
  "boss-rpc-session-queue",
  "boss-tmux",
@@ -2958,6 +2960,31 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "boss-service-fixture-adapters"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "boss-engine-dispatch",
+ "boss-engine-driver",
+ "boss-engine-effort",
+ "boss-engine-live-worker-state",
+ "boss-engine-recovery",
+ "boss-engine-runtime",
+ "boss-execution-contracts",
+ "boss-host-execution",
+ "boss-metrics",
+ "boss-protocol",
+ "boss-rpc-session-queue",
+ "boss-work-db",
+ "boss-work-db-test-support",
+ "boss-worker-settings",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

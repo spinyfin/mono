@@ -1368,10 +1368,7 @@ impl LiveWorkerStateRegistry {
     /// time stamped by `register_spawn`.
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_spawn_time_for_test(&self, slot_id: u8, epoch_secs: i64) {
-        let mut guard = self.inner.lock().expect("registry mutex poisoned");
-        if let Some(entry) = guard.get_mut(&slot_id) {
-            entry.meta.spawned_at = epoch_secs;
-        }
+        self.__fixture_control().set_spawn_time(slot_id, epoch_secs);
     }
 
     /// Override `last_event_at` for `slot_id` to an arbitrary ISO-8601
@@ -1404,10 +1401,7 @@ impl LiveWorkerStateRegistry {
     /// (no Pre/PostToolUse has ever established idle/in-flight).
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_activity_for_test(&self, slot_id: u8, activity: WorkerActivity) {
-        let mut guard = self.inner.lock().expect("registry mutex poisoned");
-        if let Some(entry) = guard.get_mut(&slot_id) {
-            entry.state.activity = activity;
-        }
+        self.__fixture_control().set_activity(slot_id, activity);
     }
 
     /// Override the checkpoint's `tool_condition` for `slot_id` directly,
@@ -1421,6 +1415,42 @@ impl LiveWorkerStateRegistry {
         let mut guard = self.inner.lock().expect("registry mutex poisoned");
         if let Some(entry) = guard.get_mut(&slot_id) {
             entry.meta.semantic_tool_condition = tool_condition;
+        }
+    }
+
+    /// Narrow, test-only control handle over this registry.
+    ///
+    /// Production callers must never call this; repository boundary checks
+    /// restrict access to `testonly` fixture adapters.
+    #[doc(hidden)]
+    pub fn __fixture_control(&self) -> LiveWorkerFixtureControl<'_> {
+        LiveWorkerFixtureControl { registry: self }
+    }
+}
+
+/// Narrow, test-only control handle over a [`LiveWorkerStateRegistry`].
+///
+/// Production callers must never construct or use this handle; repository
+/// boundary checks restrict access to `testonly` fixture adapters.
+#[doc(hidden)]
+pub struct LiveWorkerFixtureControl<'a> {
+    registry: &'a LiveWorkerStateRegistry,
+}
+
+impl LiveWorkerFixtureControl<'_> {
+    /// Override `activity` for `slot_id`.
+    pub fn set_activity(&self, slot_id: u8, activity: WorkerActivity) {
+        let mut guard = self.registry.inner.lock().expect("registry mutex poisoned");
+        if let Some(entry) = guard.get_mut(&slot_id) {
+            entry.state.activity = activity;
+        }
+    }
+
+    /// Override the recorded spawn timestamp for `slot_id`.
+    pub fn set_spawn_time(&self, slot_id: u8, epoch_secs: i64) {
+        let mut guard = self.registry.inner.lock().expect("registry mutex poisoned");
+        if let Some(entry) = guard.get_mut(&slot_id) {
+            entry.meta.spawned_at = epoch_secs;
         }
     }
 }

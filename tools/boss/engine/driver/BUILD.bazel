@@ -65,6 +65,7 @@ rust_library(
         "//tools/boss/engine/router:__pkg__",
         "//tools/boss/engine/router-fleet:__pkg__",
         "//tools/boss/engine/run-cost-capture:__pkg__",
+        "//tools/boss/engine/service-fixture-adapters:__pkg__",
         "//tools/boss/engine/spoke:__pkg__",
         "//tools/boss/engine/stdout-progress:__pkg__",
         "//tools/boss/engine/storage-values:__pkg__",

@@ -129,24 +129,34 @@ impl TestServer {
 /// Scheduler, live-state and fault-injection controls.
 impl TestServer {
     pub fn set_worker_activity(&self, slot_id: u8, activity: boss_protocol::WorkerActivity) {
-        self.0.live_worker_states.set_activity_for_test(slot_id, activity);
+        self.0
+            .live_worker_states
+            .__fixture_control()
+            .set_activity(slot_id, activity);
     }
 
     /// Hold run-cost persistence in its transient-failure path while `blocked`.
     pub fn set_run_cost_persist_blocked(&self, blocked: bool) {
-        self.0.run_cost_capture.set_persist_blocked_for_test(blocked);
+        self.0.run_cost_capture.__fixture_control().set_persist_blocked(blocked);
     }
 
     /// Run one pass over the ready queue. The result is the scheduler's
     /// reason for stopping.
     pub async fn drain_ready_queue(&self) -> impl Copy + Eq + std::fmt::Debug + use<> {
-        self.0.execution_coordinator.drain_ready_queue_for_test().await
+        self.0
+            .execution_coordinator
+            .__fixture_control()
+            .drain_ready_queue()
+            .await
     }
 
     /// Hold an in-flight dispatch for `execution` until the result is dropped.
     #[must_use = "dropping the reservation releases it"]
     pub fn reserve_board_dispatch(&self, execution: &boss_protocol::WorkExecution) -> impl Sized + use<> {
-        self.0.execution_coordinator.reserve_board_dispatch_for_test(execution)
+        self.0
+            .execution_coordinator
+            .__fixture_control()
+            .reserve_board_dispatch(execution)
     }
 
     /// Enter forced dispatch at the claim step, after the caller's preparation.
@@ -158,14 +168,16 @@ impl TestServer {
     ) -> Result<()> {
         self.0
             .execution_coordinator
-            .force_dispatch_at_claim_for_test(execution_id, input, admission)
+            .__fixture_control()
+            .force_dispatch_at_claim(execution_id, input, admission)
             .await
     }
 
     pub fn fail_next_claimed_status_lookup(&self, error: impl Into<String>) {
         self.0
             .execution_coordinator
-            .fail_next_claimed_status_lookup_for_test(error);
+            .__fixture_control()
+            .fail_next_claimed_status_lookup(error);
     }
 }
 
@@ -351,7 +363,10 @@ impl boss_engine_app_test_support::worker_fixture::WorkerFixture for TestServer 
         self.0.live_worker_states.register_spawn(slot, run, model, pid, None);
     }
     fn set_worker_activity(&self, slot: u8, activity: boss_protocol::WorkerActivity) {
-        self.0.live_worker_states.set_activity_for_test(slot, activity);
+        self.0
+            .live_worker_states
+            .__fixture_control()
+            .set_activity(slot, activity);
     }
     fn worker_activity(&self, slot: u8) -> Option<boss_protocol::WorkerActivity> {
         self.0.live_worker_states.get(slot).map(|state| state.activity)
@@ -424,7 +439,24 @@ impl boss_engine_app_test_support::proposal_contract::ProposalServer for TestSer
         (state, dir, verifier.0.clone())
     }
     fn report_pr_created(&self, execution: &str, url: &str) {
-        boss_engine_completion::tests::report_pr_created(&self.work_db, execution, url);
+        let row = self.work_db.get_execution(execution).unwrap();
+        let report = self
+            .work_db
+            .submit_worker_proposal(boss_work_db::SubmitWorkerProposalInput {
+                execution_id: execution,
+                work_item_id: &row.work_item_id,
+                kind: boss_protocol::ProposalKind::PrCreated,
+                payload_json: &serde_json::json!({"pr_url": url}).to_string(),
+                idempotency_key: "published-pr",
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            report.proposal.state,
+            boss_protocol::ProposalState::Applied,
+            "{:?}",
+            report.proposal.decision_reason
+        );
     }
 
     fn set_fixture_flag(&self, name: &str, enabled: bool) -> anyhow::Result<()> {

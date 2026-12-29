@@ -12,6 +12,7 @@ _FIXTURE_DEPS = [
     "//tools/boss/engine/coordinator-chat",
     "//tools/boss/engine/core:runtime_test_support",
     "//tools/boss/engine/driver",
+    "//tools/boss/engine/effort",
     "//tools/boss/engine/engine-test-support",
     "//tools/boss/engine/event-bus",
     "//tools/boss/engine/execution-contracts:execution_contracts_test_support",

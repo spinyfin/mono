@@ -917,9 +917,65 @@ pub struct ExecutionCoordinator {
     heartbeat_beats: AtomicU64,
     /// Consumed by the next claimed-status lookup in a forced-dispatch wait.
     /// Tests inject a read failure while the row is still `claimed`.
-    #[cfg(any(test, feature = "test-support"))]
     #[builder(skip = Default::default())]
     forced_execution_lookup_error: std::sync::Mutex<Option<String>>,
+}
+
+/// Narrow, test-only control handle over an [`ExecutionCoordinator`].
+///
+/// Production callers must never construct or use this handle; repository
+/// boundary checks restrict access to `testonly` fixture adapters.
+#[doc(hidden)]
+pub struct CoordinatorFixtureControl<'a> {
+    coordinator: &'a Arc<ExecutionCoordinator>,
+}
+
+impl CoordinatorFixtureControl<'_> {
+    /// Run one pass over the ready queue.
+    pub async fn drain_ready_queue(&self) -> DrainOutcome {
+        self.coordinator.drain_ready_queue().await
+    }
+
+    /// Hold a dispatch at the handoff boundary until the reservation is dropped.
+    pub fn reserve_board_dispatch(&self, execution: &WorkExecution) -> crate::dispatch_inflight::DispatchReservation {
+        self.coordinator
+            .inflight_dispatches
+            .try_reserve(execution, &self.coordinator.work_db)
+            .expect("reserve fixture dispatch")
+    }
+
+    /// Enter forced dispatch at the claim step, after caller preparation.
+    pub async fn force_dispatch_at_claim(
+        &self,
+        execution_id: &str,
+        input: boss_protocol::RequestExecutionInput,
+        admission: DispatchAdmission,
+    ) -> Result<()> {
+        self.coordinator
+            .force_dispatch_at_claim(execution_id, input, admission)
+            .await
+    }
+
+    /// Make the next claimed-status lookup in a forced-dispatch wait fail with
+    /// `error` while the execution row is still `claimed`.
+    pub fn fail_next_claimed_status_lookup(&self, error: impl Into<String>) {
+        *self
+            .coordinator
+            .forced_execution_lookup_error
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(error.into());
+    }
+}
+
+impl ExecutionCoordinator {
+    /// Narrow, test-only control handle over this coordinator.
+    ///
+    /// Production callers must never call this; repository boundary checks
+    /// restrict access to `testonly` fixture adapters.
+    #[doc(hidden)]
+    pub fn __fixture_control(self: &Arc<Self>) -> CoordinatorFixtureControl<'_> {
+        CoordinatorFixtureControl { coordinator: self }
+    }
 }
 
 /// Build the `pane_spawned.details.spawn_config` object for one resolved

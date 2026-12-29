@@ -264,14 +264,40 @@ pub fn init() {
 /// actually called [`init`]. Production code should not read this.
 static EAGER_INIT_CALLED: AtomicBool = AtomicBool::new(false);
 
+/// Narrow, test-only observation handle over build-info initialization state.
+///
+/// Production callers must never construct or use this handle; repository
+/// boundary checks restrict access to `testonly` fixture adapters.
+#[doc(hidden)]
+pub struct BuildInfoFixtureControl;
+
+impl BuildInfoFixtureControl {
+    pub fn eager_init_called(&self) -> bool {
+        EAGER_INIT_CALLED.load(Ordering::SeqCst)
+    }
+
+    pub fn reset_eager_init(&self) {
+        EAGER_INIT_CALLED.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Narrow, test-only observation handle over build-info initialization state.
+///
+/// Production callers must never call this; repository boundary checks
+/// restrict access to `testonly` fixture adapters.
+#[doc(hidden)]
+pub fn __fixture_control() -> BuildInfoFixtureControl {
+    BuildInfoFixtureControl
+}
+
 #[cfg(any(test, feature = "test-support"))]
 pub fn eager_init_called_for_test() -> bool {
-    EAGER_INIT_CALLED.load(Ordering::SeqCst)
+    __fixture_control().eager_init_called()
 }
 
 #[cfg(any(test, feature = "test-support"))]
 pub fn reset_eager_init_for_test() {
-    EAGER_INIT_CALLED.store(false, Ordering::SeqCst);
+    __fixture_control().reset_eager_init();
 }
 
 /// Cap on the number of bytes the fingerprinter reads from the

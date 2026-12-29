@@ -329,7 +329,11 @@ def runtime_libraries():
             # driver's test binaries are fetched from.
             "CODEX_CLI_VERSION": CODEX_CLI_VERSION,
         },
-        visibility = ["//tools/boss/engine/app:__pkg__", "//tools/boss/engine/spoke-adapter:__pkg__"],
+        visibility = [
+            "//tools/boss/engine/app:__pkg__",
+            "//tools/boss/engine/service-fixture-adapters:__pkg__",
+            "//tools/boss/engine/spoke-adapter:__pkg__",
+        ],
         deps = [
             "//lib/rust/bazel_support",
             "//tools/boss/engine/execution-runner",

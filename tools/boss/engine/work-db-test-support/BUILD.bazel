@@ -23,6 +23,7 @@ rust_library(
         "//tools/boss/engine/review-fix-brief:__pkg__",
         "//tools/boss/engine/rpc-reporting:__pkg__",
         "//tools/boss/engine/rpc-work-catalog:__pkg__",
+        "//tools/boss/engine/service-fixture-adapters:__pkg__",
     ],
     deps = [
         "//tools/boss/engine/pr-review-sources",

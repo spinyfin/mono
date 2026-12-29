@@ -105,6 +105,7 @@ members = [
   "tools/boss/engine/app-test-fakes",
   "tools/boss/engine/app-test-support",
   "tools/boss/engine/app-fixtures",
+  "tools/boss/engine/service-fixture-adapters",
   "tools/boss/engine/app",
   "tools/boss/engine/execution-runner",
   "tools/boss/engine/worker-settings",
