@@ -22,6 +22,11 @@ async fn cli_chat_bottom_visibility_switch_reaches_open_chat_without_reconnect()
 }
 
 #[tokio::test]
+async fn cli_agent_status_clock_switch_reaches_open_surfaces_without_reconnect() {
+    assert_cli_switch_reaches_app(boss_feature_flags::COORDINATOR_CHAT_AGENT_STATUS_CLOCK_FLAG).await;
+}
+
+#[tokio::test]
 async fn cli_coalesce_rejected_work_tree_refetch_switch_reaches_the_registered_app() {
     assert_cli_switch_reaches_app(boss_feature_flags::COALESCE_REJECTED_WORK_TREE_REFETCH_FLAG).await;
 }
