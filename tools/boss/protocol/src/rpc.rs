@@ -258,7 +258,7 @@ GetConflictResolution { attempt_id: String },
 
 #[rpc(reply = ConflictRulesResult, contract = bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow), background = true)]
 /// Worker → engine, read-only: configured conflict recipes and keep-both rules.
-/// Attribution matches [`Self::GetPrBody`]. Replies with [`FrontendEvent::ConflictRulesResult`].
+/// Attribution matches [`FrontendRequest::GetPrBody`]. Replies with [`FrontendEvent::ConflictRulesResult`].
 GetConflictRules {
     run_id: String,
     /// Bypass spoke caches; required before acting on deletion permission.
@@ -454,7 +454,7 @@ GetOffsiteBackup,
 /// snapshotted it at the start of this execution's run (see
 /// `WorkDb::get_execution_pr_body_before`) — never a live GitHub read.
 ///
-/// Attribution matches [`Self::GetWorkerContext`] exactly (same
+/// Attribution matches [`FrontendRequest::GetWorkerContext`] exactly (same
 /// `run_id` cross-check, same peer-pid resolution, same
 /// `ProposalRejected` failure shape).
 ///
@@ -466,7 +466,7 @@ GetPrBody { run_id: String },
 /// Read-only: fetch one markdown document's body from GitHub.
 ///
 /// Identified by the `(repo, path, ref)` triple
-/// [`Self::ListProductDesignDocs`] handed out — `git_ref` is the
+/// [`FrontendRequest::ListProductDesignDocs`] handed out — `git_ref` is the
 /// commit SHA that listing was read at, so the body returned is the
 /// version returned by the listing even if the branch has moved since.
 /// The engine serves a cached copy immediately when it has one,
@@ -497,7 +497,7 @@ GetReviewDrivers,
 #[rpc(reply = ReviewGuideContent, contract = bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny), background = true)]
 /// One immutable review-guide version's full Markdown content, by id.
 /// Fetched only when a viewer actually opens the guide — board/task
-/// detail replies use [`Self::GetReviewGuideSummary`] alone. Replies with [`FrontendEvent::ReviewGuideContent`] (`content: None` when the version id is unknown).
+/// detail replies use [`FrontendRequest::GetReviewGuideSummary`] alone. Replies with [`FrontendEvent::ReviewGuideContent`] (`content: None` when the version id is unknown).
 GetReviewGuideContent {
     version_id: String,
     /// True when this fetch is from opening the guide, not a refresh.
@@ -508,7 +508,7 @@ GetReviewGuideContent {
 #[rpc(reply = ReviewGuideSummary, contract = bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny), background = true)]
 /// Series identity and current lifecycle for a PR's review guide, keyed
 /// by the PR's revision-chain root task id. Includes the live findings
-/// supplement; fetch the immutable guide with [`Self::GetReviewGuideContent`]. Replies with
+/// supplement; fetch the immutable guide with [`FrontendRequest::GetReviewGuideContent`]. Replies with
 /// [`FrontendEvent::ReviewGuideSummary`] (`summary: None` when no
 /// comparison has been captured for this root task yet).
 ///
@@ -612,7 +612,7 @@ GetTokenUsageSeries(crate::TokenUsageSeriesRequest),
 #[rpc(reply = TokenUsageStageBreakdown, contract = bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny), background = true)]
 /// Token spend by pipeline stage, each stage split by driver, over a
 /// window. Read-only; backs the Token Usage window's By stage tab. It
-/// folds the same facts as [`Self::GetTokenUsageRows`] but applies no
+/// folds the same facts as [`FrontendRequest::GetTokenUsageRows`] but applies no
 /// run cap.
 ///
 /// The fields sit flat beside `type`; see
@@ -641,7 +641,7 @@ GetTopCostConsumers {
 /// across executions with dispositions.
 ///
 /// No work-item argument, deliberately — exactly like
-/// [`Self::ListProposals`], scope is derived from the socket peer's
+/// [`FrontendRequest::ListProposals`], scope is derived from the socket peer's
 /// attributed execution, never from a caller-supplied id. `run_id` is
 /// the caller's own `BOSS_RUN_ID`, a cross-check rather than a
 /// credential.
@@ -769,7 +769,7 @@ ListAnswerAgentRuns { comment_id: String },
 /// first.
 ///
 /// Scope is the work item, not the execution, for the same reason
-/// [`Self::ListProposals`] is: a revision chain produces several runs
+/// [`FrontendRequest::ListProposals`] is: a revision chain produces several runs
 /// against one work item, and the local-inspection question is "what
 /// evidence exists for this work item", not "what did this one run
 /// render". The caller
@@ -777,20 +777,20 @@ ListAnswerAgentRuns { comment_id: String },
 /// peer's attributed execution, never from a field on this request.
 ///
 /// `run_id` is the caller's own `BOSS_RUN_ID` and is a **cross-check,
-/// not a credential** — see [`Self::SubmitProposal`]. Replies with
+/// not a credential** — see [`FrontendRequest::SubmitProposal`]. Replies with
 /// [`FrontendEvent::AttachmentsList`], or
 /// [`FrontendEvent::ProposalRejected`] when attribution fails.
 ListAttachments { run_id: String },
 
 #[rpc(reply = AttachmentsList, contract = bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny), background = true)]
-/// App-facing, read-only counterpart of [`Self::ListAttachments`]: every
+/// App-facing, read-only counterpart of [`FrontendRequest::ListAttachments`]: every
 /// `work_attachments` row for `work_item_id`, newest first, including
 /// reclaimed tombstones.
 ///
 /// `ListAttachments` resolves its caller from the socket peer, which
 /// only works for a worker's own run — the app is not a registered
 /// worker run, so it needs a verb that names the work item explicitly,
-/// exactly as [`Self::ListExecutions`] does for execution history.
+/// exactly as [`FrontendRequest::ListExecutions`] does for execution history.
 ///
 /// When `include_revision_chain` is `true` and `work_item_id` names a
 /// chain root, the response also includes every revision task's own
@@ -867,10 +867,10 @@ ListCandidates { product_id: String },
 #[rpc(reply = ChoresList, contract = bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow), background = true)]
 ListChores {
     product_id: String,
-    /// Dependency filter. See [`Self::ListProjects`].
+    /// Dependency filter. See [`FrontendRequest::ListProjects`].
     #[serde(default)]
     dep_filter: Option<DependencyFilter>,
-    /// See [`Self::ListTasks::include_deleted`].
+    /// See [`FrontendRequest::ListTasks::include_deleted`].
     #[serde(default)]
     include_deleted: bool,
 },
@@ -947,7 +947,7 @@ ListDependencies {
 },
 
 #[rpc(reply = DependencyDetail, contract = bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow), background = true)]
-/// Resolved counterpart of [`Self::ListDependencies`]: returns
+/// Resolved counterpart of [`FrontendRequest::ListDependencies`]: returns
 /// the same incoming / outgoing split, but each entry carries the
 /// peer's status and name already joined in. Used by `boss
 /// <kind> show` so the human / JSON renderer needs one round-trip
@@ -1112,7 +1112,7 @@ ListProjects {
 /// request.
 ///
 /// `run_id` is the caller's own `BOSS_RUN_ID` (i.e. `work_executions.id`)
-/// and is a **cross-check, not a credential** — see [`Self::SubmitProposal`].
+/// and is a **cross-check, not a credential** — see [`FrontendRequest::SubmitProposal`].
 /// Replies with [`FrontendEvent::ProposalsList`], or
 /// [`FrontendEvent::ProposalRejected`] when attribution fails.
 ListProposals {
@@ -1129,12 +1129,12 @@ ListProposals {
 
 #[rpc(reply = RevisionsList, contract = bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow), background = true)]
 /// Read-only: enumerate `kind = 'revision'` rows for a product.
-/// Revisions are also returned by [`Self::ListTasks`]; this request
+/// Revisions are also returned by [`FrontendRequest::ListTasks`]; this request
 /// remains the dedicated bulk path that can scope to a single parent
 /// via `parent_id`. Replies with [`FrontendEvent::RevisionsList`].
 ListRevisions {
     product_id: String,
-    /// Dependency filter. See [`Self::ListProjects`].
+    /// Dependency filter. See [`FrontendRequest::ListProjects`].
     #[serde(default)]
     dep_filter: Option<DependencyFilter>,
     /// Restrict results to revisions whose `parent_task_id` matches this
@@ -1142,7 +1142,7 @@ ListRevisions {
     /// returned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     parent_id: Option<String>,
-    /// See [`Self::ListTasks::include_deleted`].
+    /// See [`FrontendRequest::ListTasks::include_deleted`].
     #[serde(default)]
     include_deleted: bool,
 },
@@ -1163,7 +1163,7 @@ ListTasks {
     query: TaskListQuery,
     product_id: String,
     project_id: Option<String>,
-    /// Dependency filter. See [`Self::ListProjects`].
+    /// Dependency filter. See [`FrontendRequest::ListProjects`].
     #[serde(default)]
     dep_filter: Option<DependencyFilter>,
     /// When `true`, soft-deleted rows (`deleted_at IS NOT NULL`) are
@@ -1354,7 +1354,7 @@ AnswerAgentRunsList { comment_id: String, answer_agent_runs: Vec<AnswerAgentRun>
 /// newest first, including reclaimed tombstones (so a stale local
 /// gallery link has an explanation rather than a mystery).
 /// `evidence_base_url` carries the same meaning as on
-/// [`Self::AttachmentStored`], but is only ever populated on the
+/// [`FrontendEvent::AttachmentStored`], but is only ever populated on the
 /// worker-tier reply — the app tier reads attachment bytes directly off
 /// disk and always sends `None` here, deliberately never minting a
 /// loopback URL for the app to follow.
@@ -1563,7 +1563,7 @@ DeferredScopeAttentionsList { product_id: String, items: Vec<DeferredScopeAttent
 #[worker(passthrough)]
 DependencyAdded { edge: WorkItemDependency },
 /// Resolved edge listing — same shape as
-/// [`Self::DependencyList`] but each side carries the peer's
+/// [`FrontendEvent::DependencyList`] but each side carries the peer's
 /// status and name already joined in.
 #[worker(passthrough)]
 DependencyDetail { detail: WorkItemDependencyDetail },

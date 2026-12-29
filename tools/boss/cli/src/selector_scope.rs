@@ -41,11 +41,11 @@ pub(crate) async fn report_implicit_resolution(client: &mut BossClient, id: &str
     let WorkItemSelector::ShortId(n) = parse_work_item_selector(id) else {
         return;
     };
-    let Ok(FrontendEvent::SelectedProductResult {
+    let Ok(rpc::replies::SelectedProductResult {
         state: boss_protocol::SelectedProductState::Selected {
             product_id, name, slug, ..
         },
-    }) = client.send_request(&FrontendRequest::GetSelectedProduct).await
+    }) = client.call(rpc::GetSelectedProduct).await
     else {
         return;
     };
