@@ -37,11 +37,7 @@ pub fn test_server_state_with_pr_state_checker(
     checker: Arc<dyn boss_work_db::PrStateChecker>,
 ) -> (Arc<ServerState>, tempfile::TempDir) {
     test_server_state_with_overrides(
-        ServerStateOverrides::builder()
-            .cube_client(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsCube))
-            .execution_runner(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsRunner))
-            .pr_state_checker(checker)
-            .build(),
+        boss_engine_app_test_support::server_services::with_pr_state_checker(checker).into(),
     )
 }
 
@@ -63,16 +59,8 @@ pub fn test_server_state_with_fakes_and_pr_detector(
     workspace_diff_verifier: Option<Arc<dyn boss_engine_completion::WorkspaceDiffVerifier>>,
 ) -> (Arc<ServerState>, tempfile::TempDir) {
     test_server_state_with_overrides(
-        ServerStateOverrides::builder()
-            .cube_client(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsCube))
-            .execution_runner(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsRunner))
-            .pr_detector(pr_detector)
-            .pr_state_checker(Arc::new(
-                boss_work_db::FakePrStateChecker::always(boss_work_db::PrOpenState::Open)
-                    .with_base(boss_work_db::PrBaseVerdict::DefaultBranch),
-            ))
-            .maybe_workspace_diff_verifier(workspace_diff_verifier)
-            .build(),
+        boss_engine_app_test_support::server_services::with_pr_detector(pr_detector, workspace_diff_verifier, None)
+            .into(),
     )
 }
 

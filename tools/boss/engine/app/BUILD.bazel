@@ -120,6 +120,8 @@ rust_library(
     ),
 )
 
+# Retain the fixture app variant until the shared-library consolidation.
+# High-level recipes live in app-test-support; test_api keeps private-state adapters.
 rust_library(
     name = "app_test_support",
     testonly = True,
