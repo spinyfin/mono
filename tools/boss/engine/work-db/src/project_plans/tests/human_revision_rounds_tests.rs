@@ -353,7 +353,7 @@ fn unchanged_moved_head_in_awaiting_merge_cannot_reach_merge_on_an_unread_commit
     assert_eq!(resub.state, ProposalState::Applied);
     let stored = db.project_plan_for_design_task(&design).unwrap().unwrap();
     assert_eq!(stored.review.status, ProjectPlanReviewStatus::Pending);
-    assert_eq!(stored.review.round, before.review.round + 1);
+    assert_eq!(stored.review.round, 1);
     assert_eq!(stored.pr_head_sha.as_deref(), Some("head-2"));
     assert!(stored.review.merge_disclosures.is_none());
     let event = db
@@ -546,6 +546,64 @@ fn person_requested_revision_starts_at_round_one_when_the_stored_plan_is_escalat
     assert_eq!(open_owner_question_count(&db, &design), 0);
 
     request_changes(&db, &design, "Split the owner-requested slice.");
+    let after = db.project_plan_for_design_task(&design).unwrap().unwrap();
+    assert_eq!(after.review.status, ProjectPlanReviewStatus::ChangesRequested);
+    assert_eq!(after.review.round, 1);
+    assert!(after.review.escalation_question_id.is_none());
+    assert_eq!(open_owner_question_count(&db, &design), 0);
+}
+
+#[test]
+fn person_requested_doc_only_change_after_round_three_awaiting_merge_starts_at_round_one() {
+    let (_dir, db, design, execution) = fixture();
+    for round in 1..DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS {
+        submit_with_bg(
+            &db,
+            &design,
+            &execution,
+            &plan(&format!("Draft {round}")),
+            &format!("orig-{round}"),
+        );
+        request_changes(&db, &design, &format!("Fix round {round}"));
+    }
+    let reviewed_plan = plan("Awaiting merge at cap");
+    submit_with_bg(&db, &design, &execution, &reviewed_plan, "orig-3");
+    let binding = claim_review_event(&db, &design);
+    db.resolve_structured_gatekeeper_event(
+        &binding,
+        &review_outcome("Disclose S1."),
+        GatekeeperResolution::ProjectPlanMergeSignoff {
+            size_signoff: false,
+            size_note: None,
+            scope_decisions: vec!["Decision S1: Keep v1 local.".into()],
+        },
+    )
+    .unwrap();
+    let before = db.project_plan_for_design_task(&design).unwrap().unwrap();
+    assert_eq!(before.review.status, ProjectPlanReviewStatus::AwaitingMergeApproval);
+    assert_eq!(before.review.round, DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS);
+    assert_eq!(
+        before
+            .review
+            .merge_disclosures
+            .as_ref()
+            .expect("merge disclosures")
+            .reviewed_pr_head_sha,
+        "head-1"
+    );
+
+    let (_revision, rev_exec) = design_revision_with_origin(&db, &design, CREATED_VIA_MAC_APP);
+    move_pr_head(&db, &design, "head-2");
+    let resub = submit_with_bg(&db, &design, &rev_exec, &reviewed_plan, "human-doc-only");
+    assert_eq!(resub.state, ProposalState::Applied);
+    let stored = db.project_plan_for_design_task(&design).unwrap().unwrap();
+    assert_eq!(stored.review.status, ProjectPlanReviewStatus::Pending);
+    assert_eq!(stored.review.round, 1);
+    assert_eq!(stored.pr_head_sha.as_deref(), Some("head-2"));
+    assert!(stored.review.merge_disclosures.is_none());
+    assert_eq!(open_owner_question_count(&db, &design), 0);
+
+    request_changes(&db, &design, "Clarify the updated doc section.");
     let after = db.project_plan_for_design_task(&design).unwrap().unwrap();
     assert_eq!(after.review.status, ProjectPlanReviewStatus::ChangesRequested);
     assert_eq!(after.review.round, 1);

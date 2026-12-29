@@ -191,9 +191,9 @@ fn kill_switch_off_restores_re_review_of_an_identical_plan_on_a_new_head() {
     let stored = db.project_plan_for_design_task(&design).unwrap().unwrap();
     assert_eq!(stored.review.status, ProjectPlanReviewStatus::Pending);
     assert_eq!(
-        stored.review.round, 2,
+        stored.review.round, 1,
         "keep-approved off still re-reviews an identical plan on a new head, \
-         but the unchanged entries do not start a new series"
+         and the moved head starts a new series for this person-requested revision"
     );
     assert!(db.get_active_gatekeeper_event_for_item(&design).unwrap().is_some());
 }

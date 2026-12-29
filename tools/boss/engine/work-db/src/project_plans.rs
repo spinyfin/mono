@@ -1706,13 +1706,16 @@ pub(super) fn apply_project_plan(
     let delivery_fix_enabled = project_plan_review_delivery_enabled(tx)?;
     let series_work_item_id = review_rounds::review_series_work_item_id_in_tx(tx, &context.design_task_id)?;
     let series_opener_ids = review_rounds::review_series_opener_ids_in_tx(tx, &context.design_task_id)?;
+    let submission_changed = previous.as_ref().is_some_and(|prev| {
+        !keep_approved::same_plan_entries(&prev.plan, &payload.plan) || prev.pr_head_sha != context.pr_head_sha
+    });
     if flags.background_coordinator
         && let Some(ref prev) = previous
         && prev.review.status == ProjectPlanReviewStatus::Escalated
     {
         let accept_person_requested_revision = delivery_fix_enabled
             && review_rounds::human_revision_review_rounds_enabled(tx)?
-            && !keep_approved::same_plan_entries(&prev.plan, &payload.plan)
+            && submission_changed
             && review_rounds::person_requested_revision_starts_new_series(tx, execution_id, &series_opener_ids)?;
         if !accept_person_requested_revision {
             let instruction = plan_wait_instruction(execution_receives_plan_decision_in_tx(tx, execution_id, prev)?);
@@ -1737,11 +1740,12 @@ pub(super) fn apply_project_plan(
         return Ok(proposal_apply::ApplyDecision::Rejected(reason));
     }
 
-    // Same entries, edges and merge-order hints are not a changed plan and
-    // must not spend a person-requested revision's reset. An Approved plan
-    // keeps its approval even when the PR head moved. Pending,
+    // Same entries, edges and merge-order hints on the same head are not a
+    // changed plan and must not spend a person-requested revision's reset. An
+    // Approved plan keeps its approval even when the PR head moved. Pending,
     // AwaitingMergeApproval, and ChangesRequested rebind only on the same
-    // PR head; a moved head is a new editorial review in the current series.
+    // PR head; a moved head triggers a new editorial review (and starts a new
+    // series for a person-requested revision that has not opened one).
     if flags.background_coordinator
         && let Some(ref prev) = previous
         && let Some(decision) = keep_approved::rebind_if_unchanged_plan_in_tx(
@@ -1766,7 +1770,7 @@ pub(super) fn apply_project_plan(
             let person_requested_reset = flags.background_coordinator
                 && delivery_fix_enabled
                 && review_rounds::human_revision_review_rounds_enabled(tx)?
-                && !keep_approved::same_plan_entries(&prev.plan, &payload.plan)
+                && submission_changed
                 && review_rounds::person_requested_revision_starts_new_series(tx, execution_id, &series_opener_ids)?;
             let round = if !flags.background_coordinator {
                 0
