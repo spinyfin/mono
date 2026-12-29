@@ -808,9 +808,12 @@ mod tests {
 
     #[test]
     fn working_claude_run_with_background_command_is_still_flagged_hung() {
+        use boss_engine_live_worker_state::semantic_progress::{
+            SemanticProgressCheckpoint, SemanticToolCondition, SemanticTurnCondition,
+        };
         let (state, _tmp) = super::super::tests::test_server_state();
         let now = boss_engine_utils::epoch_time::now_epoch_secs();
-        let stale = boss_engine_utils::iso8601::epoch_secs_to_iso8601(now - 3600);
+        let stale = boss_engine_live_worker_state::iso8601_utc(now - 3600);
         state
             .live_worker_states
             .register_spawn(1, "claude-run", "opus", 4242, None);
@@ -824,11 +827,10 @@ mod tests {
         );
         state.live_worker_states.seed_semantic_progress(
             1,
-            &boss_engine_live_worker_state::SemanticProgress {
+            &SemanticProgressCheckpoint {
                 progress_at: stale,
-                tool_condition: boss_engine_live_worker_state::SemanticToolCondition::InFlight,
-                turn_condition: boss_engine_live_worker_state::SemanticTurnCondition::InTurn,
-                backgrounded_call: false,
+                tool_condition: SemanticToolCondition::InFlight,
+                turn_condition: SemanticTurnCondition::InTurn,
             },
         );
         // Simulate a live Claude background command: present in `live_runs`,
