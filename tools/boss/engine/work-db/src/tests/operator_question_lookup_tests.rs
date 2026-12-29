@@ -1216,3 +1216,152 @@ fn stale_create_prerequisite_card_on_live_execution_allows_plain_decline() {
         .unwrap();
     assert_eq!(exec_count_after, exec_count_before);
 }
+
+#[test]
+fn stale_ci_rerun_on_yes_card_on_live_execution_refuses_yes_when_flag_enabled() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let chore = create_test_chore(&db, product.id, "Active item with stale CI rerun card");
+    let earlier = start_chore_execution(&db, &chore.id);
+    let q = yes_no_question("Re-run the flaky CI job?");
+    let ci_rerun = boss_protocol::CiRerunOnYes {
+        pr_url: "https://github.com/spinyfin/mono/pull/4319".to_owned(),
+        head_sha: "deadbeef".to_owned(),
+        job: "bazel-build-test".to_owned(),
+        reason: Some("transient remote failure".to_owned()),
+    };
+    let question_id = "oq_stale_ci_rerun";
+    {
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "INSERT INTO operator_questions (id, work_item_id, execution_id, question_json, status, created_at, ci_rerun_json)
+             VALUES (?1, ?2, ?3, ?4, 'open', '1700000000', ?5)",
+            params![
+                question_id,
+                chore.id,
+                earlier,
+                serde_json::to_string(&q).unwrap(),
+                serde_json::to_string(&ci_rerun).unwrap(),
+            ],
+        )
+        .unwrap();
+        conn.execute("UPDATE work_executions SET status = 'failed' WHERE id = ?1", [&earlier])
+            .unwrap();
+    }
+    let running = start_chore_execution(&db, &chore.id);
+    assert_eq!(load_task(&db, &chore.id).status, TaskStatus::Active);
+
+    // With owner_approved_ci_rerun enabled, Yes would trigger a CI rerun and
+    // return the item to in_review, so the live-execution guard must refuse.
+    let err = db
+        .answer_operator_question_with_flags(
+            question_id,
+            OperatorAnswer::YesNo { value: true },
+            &crate::GhPrStateChecker,
+            boss_protocol::LAST_STATUS_ACTOR_HUMAN,
+            None,
+            crate::AnswerFlags {
+                suppress_start: false,
+                candidate_decisions: true,
+                classified_routing: true,
+                owner_approved_ci_rerun: true,
+                post_merge_pr_metadata_followup_completion: true,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<OperatorQuestionError>(),
+        Some(&OperatorQuestionError::LiveExecution {
+            execution_id: running,
+            status: "running".to_owned(),
+        })
+    );
+    assert_eq!(
+        db.list_operator_questions(&chore.id).unwrap()[0].status,
+        OperatorQuestionStatus::Open,
+        "ci_rerun_on_yes card must remain open when refused"
+    );
+
+    // Answering No carries no CI-rerun action, so it is accepted as a plain resume.
+    let no_outcome = db
+        .answer_operator_question_with_flags(
+            question_id,
+            OperatorAnswer::YesNo { value: false },
+            &crate::GhPrStateChecker,
+            boss_protocol::LAST_STATUS_ACTOR_HUMAN,
+            None,
+            crate::AnswerFlags {
+                suppress_start: false,
+                candidate_decisions: true,
+                classified_routing: true,
+                owner_approved_ci_rerun: true,
+                post_merge_pr_metadata_followup_completion: true,
+            },
+        )
+        .unwrap();
+    assert!(!no_outcome.minted_execution);
+    assert_eq!(
+        db.list_operator_questions(&chore.id).unwrap()[0].status,
+        OperatorQuestionStatus::Answered
+    );
+}
+
+#[test]
+fn find_open_operator_question_for_answer_returns_none_when_ambiguous() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let canonical = create_test_chore(&db, product.id.clone(), "Canonical item");
+    let dual = create_test_chore(&db, product.id, "Item with direct and linked questions");
+    let exec_canonical = start_chore_execution(&db, &canonical.id);
+    let q_canonical = yes_no_question("Approve shared schema change?");
+    submit_run_done_question(&db, &exec_canonical, &canonical.id, &q_canonical, false, "ambig-canon");
+    db.record_worker_awaiting_operator_answer(&exec_canonical, "blocked", &q_canonical)
+        .unwrap()
+        .unwrap();
+    let canonical_qid = db.list_operator_questions(&canonical.id).unwrap()[0]
+        .question
+        .id
+        .clone();
+
+    let exec_dual_1 = start_chore_execution(&db, &dual.id);
+    let q_direct = yes_no_question("Keep local fallback?");
+    submit_run_done_question(&db, &exec_dual_1, &dual.id, &q_direct, false, "ambig-direct");
+    db.record_worker_awaiting_operator_answer(&exec_dual_1, "blocked", &q_direct)
+        .unwrap()
+        .unwrap();
+
+    let exec_dual_2 = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&dual.id)
+                .kind(ExecutionKind::ChoreImplementation)
+                .status(ExecutionStatus::Failed)
+                .build(),
+        )
+        .unwrap()
+        .id;
+    {
+        let conn = db.connect().unwrap();
+        crate::question_dedup::link_to_existing_question(
+            &conn,
+            &canonical_qid,
+            &dual.id,
+            &exec_dual_2,
+            "prop_ambig_link",
+            &q_canonical,
+        )
+        .unwrap();
+    }
+
+    assert!(
+        db.find_open_operator_question_for_answer(&dual.id).unwrap().is_none(),
+        "pre-check must return Ok(None) on ambiguity so the write path emits OperatorQuestionError::Ambiguous"
+    );
+    let err = db
+        .answer_operator_question(&dual.id, OperatorAnswer::YesNo { value: true })
+        .unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<OperatorQuestionError>(),
+        Some(OperatorQuestionError::Ambiguous { questions, .. }) if questions.len() == 2
+    ));
+}

@@ -218,6 +218,7 @@ fn answer_mutates_item_beyond_resume(
     proposal_id: &str,
     answer: &OperatorAnswer,
     disposition: Option<boss_protocol::ChoiceDisposition>,
+    owner_approved_ci_rerun: bool,
 ) -> Result<bool> {
     use boss_protocol::{ChoiceDisposition, OperatorAnswerType};
     if disposition.is_some_and(|disposition| disposition != ChoiceDisposition::Resume) {
@@ -269,7 +270,12 @@ fn answer_mutates_item_beyond_resume(
                 _ => true,
             }
         }
-        OperatorAnswerType::YesNo if question.complete_item_on_yes => {
+        OperatorAnswerType::YesNo
+            if question.complete_item_on_yes || (owner_approved_ci_rerun && question.ci_rerun_on_yes.is_some()) =>
+        {
+            matches!(answer, OperatorAnswer::YesNo { value: true })
+        }
+        OperatorAnswerType::YesNoWait { .. } if owner_approved_ci_rerun && question.ci_rerun_on_yes.is_some() => {
             matches!(answer, OperatorAnswer::YesNo { value: true })
         }
         OperatorAnswerType::PerItemChoice { .. } => true,
@@ -568,7 +574,9 @@ pub(crate) fn resolve_target_operator_question(
 }
 
 /// The open question `id` (question id or work item id) names, without the
-/// drift repair [`resolve_target_operator_question`] performs.
+/// drift repair [`resolve_target_operator_question`] performs. Returns
+/// `Ok(None)` when `id` is a work item with several open questions so the write
+/// path reports [`OperatorQuestionError::Ambiguous`].
 fn find_open_question(conn: &Connection, id: &str) -> Result<Option<OperatorQuestionRecord>> {
     let by_id = conn
         .query_row(
@@ -582,7 +590,7 @@ fn find_open_question(conn: &Connection, id: &str) -> Result<Option<OperatorQues
     }
     let mut open = open_questions_for_item(conn, id)?;
     if open.len() > 1 {
-        return Err(ambiguous_error(id, open).into());
+        return Ok(None);
     }
     Ok(open.pop())
 }
@@ -680,7 +688,9 @@ impl WorkDb {
 
     /// Look up the open operator question that `answer_operator_question*` would
     /// target for `id` (question id or work item id), without mutating state.
-    /// Errors when `id` is a work item with several open questions.
+    /// Returns `Ok(None)` when `id` is a work item with several open questions
+    /// so callers fall through to the write path's typed
+    /// [`OperatorQuestionError::Ambiguous`].
     pub fn find_open_operator_question_for_answer(&self, id: &str) -> Result<Option<(OperatorQuestionRecord, Task)>> {
         let conn = self.connect()?;
         let Some(question) = find_open_question(&conn, id)? else {
@@ -913,15 +923,6 @@ impl WorkDb {
             .answer_type
             .check_answer(&answer)
             .map_err(|message| OperatorQuestionError::ValidationFailed { message })?;
-        let resolved_json = serde_json::to_string(&OperatorQuestion {
-            text: question.question.text.clone(),
-            answer_type: question.question.answer_type.clone(),
-            explanation: question.question.explanation.clone(),
-        })?;
-        tx.execute(
-            "UPDATE operator_questions SET question_json = ?2 WHERE id = ?1",
-            params![question.question.id, resolved_json],
-        )?;
         let canonical_proposal_id: String = tx
             .query_row(
                 "SELECT proposal_id FROM operator_questions WHERE id = ?1",
@@ -957,7 +958,14 @@ impl WorkDb {
             _ => None,
         };
         if let Some((execution_id, status)) = live_execution.as_ref()
-            && answer_mutates_item_beyond_resume(&tx, &question, &canonical_proposal_id, &answer, disposition)?
+            && answer_mutates_item_beyond_resume(
+                &tx,
+                &question,
+                &canonical_proposal_id,
+                &answer,
+                disposition,
+                owner_approved_ci_rerun,
+            )?
         {
             // The card belongs to an earlier run; a live execution already owns
             // the item. Refuse rather than mark the card answered and drop
