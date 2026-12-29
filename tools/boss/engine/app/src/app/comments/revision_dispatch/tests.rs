@@ -1,5 +1,6 @@
 use super::super::tests::{dispatch_ctx, make_session_sink, test_server_state};
 use super::*;
+use boss_work_db::WorkDbTestCreators;
 
 fn seed_design_doc_artifact(work_db: &WorkDb) -> (boss_protocol::Task, String, String) {
     const REPO: &str = "git@github.com:spinyfin/mono.git";
