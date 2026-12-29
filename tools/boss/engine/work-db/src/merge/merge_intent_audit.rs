@@ -226,16 +226,6 @@ pub(crate) fn drop_lifecycle_triggers(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Fixtures that reconstruct the pre-ledger schema must remove its observers too.
-#[cfg(test)]
-pub(crate) fn drop_for_upgrade_test(conn: &Connection) {
-    drop_lifecycle_triggers(conn).unwrap();
-    conn.execute_batch("DROP TABLE merge_intent_audit_cursor; DROP INDEX merge_intent_audit_pending;")
-        .unwrap();
-    conn.execute("DELETE FROM schema_migrations WHERE id = ?1", [MIGRATION_ID])
-        .unwrap();
-}
-
 impl WorkDb {
     /// Best-effort observation: failures must not alter merge handling.
     #[track_caller]

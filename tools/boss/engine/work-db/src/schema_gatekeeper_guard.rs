@@ -156,22 +156,6 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Fixtures rebuilding the audit ledger must also remove later triggers that
-/// consume it. Mark this migration pending so reopen reinstalls them.
-#[cfg(test)]
-pub(crate) fn drop_for_upgrade_test(conn: &Connection) {
-    conn.execute_batch(
-        "DROP TRIGGER IF EXISTS gatekeeper_operator_edit;
-        DROP TRIGGER IF EXISTS gatekeeper_operator_question_edit;
-        DROP TRIGGER IF EXISTS gatekeeper_operator_dep_insert;
-        DROP TRIGGER IF EXISTS gatekeeper_operator_dep_delete;
-        DROP TRIGGER IF EXISTS gatekeeper_superseded_pending_question;",
-    )
-    .unwrap();
-    conn.execute("DELETE FROM schema_migrations WHERE id = ?1", [MIGRATION_ID])
-        .unwrap();
-}
-
 #[cfg(test)]
 mod tests {
     #[test]

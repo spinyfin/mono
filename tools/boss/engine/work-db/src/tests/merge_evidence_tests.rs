@@ -175,63 +175,6 @@ fn binding_change_and_projection_invalidation_share_the_transaction() {
     assert!(db.get_merge_evidence(&root).unwrap().is_some());
 }
 
-#[test]
-fn upgrade_installs_empty_evidence_without_guessing_terminal_history() {
-    let (dir, path) = disk_db_path("merge-evidence-upgrade");
-    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
-    let root = fixture(&db);
-    db.mark_chore_pr_merged(&root, PR).unwrap();
-    {
-        let conn = db.connect().unwrap();
-        conn.execute_batch("DROP TABLE pr_merge_evidence;").unwrap();
-        conn.execute(
-            "DELETE FROM schema_migrations WHERE id = ?1",
-            [merge_evidence::MIGRATION_ID],
-        )
-        .unwrap();
-    }
-    drop(db);
-    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
-    assert!(db.get_merge_evidence(&root).unwrap().is_none());
-    assert_eq!(task_status(&db, &root), "done");
-    db.mark_chore_pr_merged(&root, PR).unwrap();
-    // A later trigger refresh must retain evidence's invalidation coverage.
-    board_projection_schema::refine_triggers(&db.connect().unwrap()).unwrap();
-    {
-        let conn = db.connect().unwrap();
-        let mut names: Vec<String> = conn
-            .prepare(
-                "SELECT name FROM sqlite_master
-                 WHERE type = 'trigger' AND name LIKE 'board_changes_pr_merge_evidence_%'
-                 ORDER BY name",
-            )
-            .unwrap()
-            .query_map([], |row| row.get(0))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        names.sort();
-        assert_eq!(
-            names,
-            [
-                "board_changes_pr_merge_evidence_DELETE",
-                "board_changes_pr_merge_evidence_INSERT",
-                "board_changes_pr_merge_evidence_UPDATE",
-            ]
-        );
-        conn.execute("DELETE FROM pr_merge_evidence WHERE root_task_id = ?1", [&root])
-            .unwrap();
-    }
-    assert_eq!(journal_count(&db, &root), 3);
-    db.mark_chore_pr_merged(&root, PR).unwrap();
-    assert_eq!(journal_count(&db, &root), 4);
-    let observed = db.get_merge_evidence(&root).unwrap().unwrap();
-    drop(db);
-    let reopened = crate::test_support::open_with_cached_schema(path).unwrap();
-    assert_eq!(reopened.get_merge_evidence(&root).unwrap(), Some(observed));
-    drop(dir);
-}
-
 #[tokio::test]
 async fn worker_merge_observation_records_root_even_after_execution_is_terminal() {
     let db = crate::test_support::open_with_cached_schema(temp_db_path("worker-merge")).unwrap();

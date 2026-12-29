@@ -421,37 +421,6 @@ fn waiting_human_age_tracks_execution_transition_and_live_work_is_excluded() {
 }
 
 #[test]
-fn waiting_human_migration_backfills_lower_bound_and_survives_reopen() {
-    let (_dir, path) = disk_db_path("stuck-wait-upgrade");
-    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
-    let (_, id, _) = make_waiting_human_chore(&db, "Historical wait");
-    let conn = db.connect().unwrap();
-    conn.execute_batch(
-        "DROP TRIGGER execution_wait_history_insert;
-        DROP TRIGGER execution_wait_history_update;
-        DROP TABLE execution_wait_history;
-        DELETE FROM schema_migrations WHERE id IN ('20261029_1900_execution_waiting_human_history', '20261103_1800_execution_wait_history');",
-    )
-    .unwrap();
-    drop(conn);
-    drop(db);
-    for _ in 0..2 {
-        let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
-        let entry = row(&db, &id);
-        assert_eq!(entry.classification, "S19_waiting_human");
-        assert!(entry.age_is_lower_bound);
-        assert_eq!(
-            db.connect()
-                .unwrap()
-                .query_row("SELECT COUNT(*) FROM execution_wait_history", [], |r| r
-                    .get::<_, i64>(0))
-                .unwrap(),
-            1
-        );
-    }
-}
-
-#[test]
 fn liveness_observer_runs_after_the_connection_lock_is_released() {
     let db = crate::test_support::open_with_cached_schema(temp_db_path("stuck-observer-lock")).unwrap();
     let (_, id, execution) = make_waiting_human_chore(&db, "Observer lock");

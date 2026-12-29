@@ -125,53 +125,6 @@ async fn question_finalize_preserves_workspace_and_never_auto_dispatches() {
 }
 
 #[tokio::test]
-async fn question_summary_survives_upgrade_of_existing_projection() {
-    let (state, dir, _, task_id) = parked_question_task().await;
-    let expected = question_task(&state, &task_id).operator_question.unwrap();
-    state
-        .work_db
-        .connect()
-        .unwrap()
-        .execute_batch(
-            "DROP INDEX work_runs_live_persona;
-         DROP INDEX work_runs_execution_persona_lease;
-         ALTER TABLE work_runs DROP COLUMN persona;
-         ALTER TABLE work_runs DROP COLUMN persona_lease_active;
-         ALTER TABLE work_executions DROP COLUMN dispatch_wait_blocker_id;
-         DROP INDEX work_executions_in_flight_idx; ALTER TABLE ci_remediations DROP COLUMN requeue_enqueued_at;
-         ALTER TABLE ci_remediations DROP COLUMN queue_base_sha;
-         ALTER TABLE execution_bookmarks DROP COLUMN base_commit;
-         ALTER TABLE execution_bookmarks DROP COLUMN reconciliation_note;
-         ALTER TABLE execution_bookmarks DROP COLUMN retired_at;
-         ALTER TABLE execution_bookmarks DROP COLUMN retired_reason;
-         ALTER TABLE tasks DROP COLUMN pr_updated_at;
-         DROP VIEW open_operator_questions;
-         CREATE VIEW open_operator_questions AS
-         SELECT work_item_id, json_patch(question_json,
-             json_object('id', id, 'asked_at', created_at, 'execution_id', execution_id)) AS view_json
-         FROM operator_questions WHERE status = 'open';
-         DROP TABLE dispatch_start_failures;
-         DROP TRIGGER review_driver_execution_wait_epoch;
-         ALTER TABLE work_executions DROP COLUMN dispatch_not_before_source;
-         DROP TABLE schema_migrations;
-         INSERT OR REPLACE INTO metadata VALUES ('schema_version', '35');",
-        )
-        .unwrap();
-    assert!(
-        question_task(&state, &task_id)
-            .operator_question
-            .unwrap()
-            .run_summary
-            .is_none()
-    );
-    let reopened = boss_work_db::test_support::open_with_cached_schema(dir.path().join("state.db")).unwrap();
-    let boss_work_db::WorkItem::Task(task) = reopened.get_work_item(&task_id).unwrap() else {
-        panic!("expected task");
-    };
-    assert_eq!(task.operator_question, Some(expected));
-}
-
-#[tokio::test]
 async fn question_yes_appends_exact_authorization_and_mints_one_preserved_execution() {
     let (state, _dir, old_execution, task_id) = parked_question_task().await;
     let original = question_task(&state, &task_id);

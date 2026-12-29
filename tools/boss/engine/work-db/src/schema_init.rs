@@ -8,11 +8,10 @@ use super::*;
 #[path = "schema_baseline.rs"]
 mod baseline;
 
-/// Databases older than the schema shipped by this release are unsupported.
-/// This integer floor is frozen with the legacy migration history.
-/// The historical version marker was coarse; 32 is the value stamped by
-/// boss-v1.0.707 (cc72dac8), including its final last_error migration.
-const SCHEMA_COMPATIBILITY_FLOOR: (&str, u32) = ("1.0.707", 32);
+// Databases older than Boss 1.0.1250 are unsupported. Fresh databases
+// still install the 1.0.707 baseline and run every later migration.
+#[path = "schema_floor.rs"]
+mod floor;
 
 #[path = "schema_legacy_sql.rs"]
 mod legacy_sql;
@@ -36,33 +35,29 @@ pub(super) mod schema_coordinator_history_instance;
 #[path = "schema_coordinator_threads.rs"]
 pub(super) mod schema_coordinator_threads;
 
-// Derive requirements once from the fresh-database SQL, but check every DB.
-static BASELINE_OBJECTS: std::sync::LazyLock<Result<std::collections::BTreeSet<String>>> =
-    std::sync::LazyLock::new(|| {
-        let conn = Connection::open_in_memory()?;
-        conn.execute_batch(baseline::SQL)?;
-        schema_objects(&conn)
-    });
+fn below_floor_error() -> anyhow::Error {
+    anyhow::anyhow!(
+        "database is below the compatibility floor: Boss {} ({}); install that release first",
+        floor::FLOOR_RELEASE,
+        floor::FLOOR_COMMIT
+    )
+}
 
-fn schema_objects(conn: &Connection) -> Result<std::collections::BTreeSet<String>> {
-    let mut stmt = conn.prepare(
-        "SELECT type || ' ' || name FROM sqlite_master
-         WHERE type IN ('table', 'index', 'trigger') AND name NOT LIKE 'sqlite_%'
-         UNION ALL
-         SELECT 'column ' || m.name || '.' || p.name
-         FROM sqlite_master m JOIN pragma_table_info(m.name) p
-         WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite_%'",
-    )?;
-    Ok(stmt
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<_>>()?)
+fn check_floor_ids(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    let applied = migrations::applied(tx)?;
+    anyhow::ensure!(
+        floor::MIGRATION_IDS.iter().all(|id| applied.contains(*id)),
+        "{}",
+        below_floor_error()
+    );
+    Ok(())
 }
 
 #[work_db_boundary::instrument]
 impl WorkDb {
-    /// Install the floor directly on empty databases. Existing databases
-    /// must meet the floor before any data or schema changes are attempted.
-    /// Bootstrap integer history once, then apply missing named migrations.
+    /// Install the 1.0.707 baseline on empty databases, then run every later
+    /// migration. Existing databases must already contain every 1.0.1250
+    /// migration id before any data or schema changes are attempted.
     /// Schema changes and their ledger entries commit atomically.
     pub fn init(&self) -> Result<()> {
         let mut conn = self.connect()?;
@@ -72,22 +67,18 @@ impl WorkDb {
             [],
             |row| row.get(0),
         )?;
-        let version = if table_exists(&tx, "schema_migrations")? {
-            None
+        if table_exists(&tx, "schema_migrations")? {
+            check_floor_ids(&tx)?;
         } else if has_schema {
-            Some(Self::check_schema_floor(&tx)?)
+            return Err(below_floor_error());
         } else {
             tx.execute_batch(baseline::SQL)?;
-            tx.execute(
-                "INSERT INTO metadata (key, value) VALUES ('schema_version', ?1)",
-                [SCHEMA_COMPATIBILITY_FLOOR.1.to_string()],
-            )?;
+            tx.execute_batch(migrations::CREATE_LEDGER)?;
             tx.execute(
                 "INSERT INTO metadata (key, value) VALUES (?1, CAST(strftime('%s','now') AS INTEGER))",
                 [review_verdicts::PR_REVIEW_VERDICTS_SINCE_METADATA_KEY],
             )?;
-            Some(SCHEMA_COMPATIBILITY_FLOOR.1)
-        };
+        }
         // SQLite re-parses every view when a table is altered, dropped or
         // renamed, so a migration that rebuilds a table the candidate views
         // read would fail with "error in view progression_...". Drop them
@@ -96,7 +87,7 @@ impl WorkDb {
         // migrations, on every open.
         super::progression_candidates::drop_views(&tx)?;
         let known = registry::all();
-        migrations::apply(&tx, &known, version)?;
+        migrations::apply(&tx, &known)?;
         super::work_dependencies::cycle::rebuild_members(&tx)?;
         super::post_start_streak::refresh_triggers(&tx)?;
         // Required runtime data, not a historical migration. Capability
@@ -110,44 +101,6 @@ impl WorkDb {
         refresh_query_planner_stats(&tx)?;
         tx.commit()?;
         Ok(())
-    }
-
-    fn check_schema_floor(conn: &Connection) -> Result<u32> {
-        let has_metadata: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'metadata')",
-            [],
-            |row| row.get(0),
-        )?;
-        let version: Option<String> = if has_metadata {
-            conn.query_row("SELECT value FROM metadata WHERE key = 'schema_version'", [], |row| {
-                row.get(0)
-            })
-            .optional()?
-        } else {
-            None
-        };
-        let (release, floor) = SCHEMA_COMPATIBILITY_FLOOR;
-        let observed = version.as_deref().unwrap_or("0 (unversioned)");
-        let parsed = version.as_deref().unwrap_or("0").parse::<u32>().with_context(|| {
-            format!(
-                "invalid database schema version {observed:?}; compatibility floor is Boss {release} (schema {floor})"
-            )
-        })?;
-        anyhow::ensure!(
-            parsed >= floor,
-            "database schema version {observed} is below the compatibility floor: Boss {release} (schema {floor}); this database is unsupported"
-        );
-        if parsed == floor {
-            let required = BASELINE_OBJECTS.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
-            let actual = schema_objects(conn)?;
-            let missing: Vec<_> = required.difference(&actual).cloned().collect();
-            anyhow::ensure!(
-                missing.is_empty(),
-                "database schema version {observed} is below the compatibility floor: Boss {release} (schema {floor}); missing baseline objects: {}; this database is unsupported",
-                missing.join(", ")
-            );
-        }
-        Ok(parsed)
     }
 
     /// The one place per-connection settings live, shared by the engine's
@@ -343,15 +296,15 @@ mod tests {
     fn candidate_views_do_not_exist_while_migrations_run() {
         let mut conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(baseline::SQL).unwrap();
+        conn.execute_batch(migrations::CREATE_LEDGER).unwrap();
         let tx = conn.transaction().unwrap();
         let mut known = registry::all();
         let after_views = format!("{}~probe", crate::progression_candidates::VIEWS_MIGRATION_ID);
         known.push(migrations::Migration {
             id: after_views,
-            legacy_version: None,
             apply: record_view_count_probe,
         });
-        migrations::apply(&tx, &known, Some(SCHEMA_COMPATIBILITY_FLOOR.1)).unwrap();
+        migrations::apply(&tx, &known).unwrap();
         let seen: i64 = tx.query_row("SELECT n FROM view_probe", [], |row| row.get(0)).unwrap();
         assert_eq!(seen, 0, "a migration ran while progression_* views existed");
         assert_eq!(view_count(&tx), 0, "no registry entry may create the views");
@@ -936,8 +889,32 @@ mod floor_tests {
     }
 
     #[test]
-    fn below_floor_and_unversioned_databases_are_rejected_without_changes() {
-        for version in [None, Some("0"), Some("31"), Some("invalid")] {
+    fn floor_ids_are_registered() {
+        let known: std::collections::BTreeSet<_> = registry::all().into_iter().map(|m| m.id).collect();
+        for id in floor::MIGRATION_IDS {
+            assert!(known.contains(*id), "{id} is a floor id but is not in the registry");
+        }
+    }
+
+    fn assert_refused_unchanged(path: &std::path::Path, conn: &Connection, before: Vec<SchemaObject>) {
+        let error = crate::test_support::open_with_cached_schema(path.to_path_buf())
+            .err()
+            .expect("unsupported database must fail");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(floor::FLOOR_RELEASE) && message.contains("install that release first"),
+            "{message}"
+        );
+        assert_eq!(capture(conn), before);
+        let value: String = conn
+            .query_row("SELECT value FROM sentinel", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(value, "keep me");
+    }
+
+    #[test]
+    fn below_floor_databases_without_a_ledger_are_rejected_without_changes() {
+        for version in [None, Some("0"), Some("32"), Some("60"), Some("invalid")] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("legacy.db");
             let conn = Connection::open(&path).unwrap();
@@ -950,28 +927,45 @@ mod floor_tests {
                     .unwrap();
             }
             let before = capture(&conn);
-            let error = crate::test_support::open_with_cached_schema(path)
-                .err()
-                .expect("unsupported database must fail");
-            let message = format!("{error:#}");
-            assert!(
-                message.contains("1.0.707") && message.contains("schema 32"),
-                "{message}"
-            );
-            assert!(message.contains(version.unwrap_or("unversioned")), "{message}");
-            assert_eq!(capture(&conn), before);
-            let value: String = conn
-                .query_row("SELECT value FROM sentinel", [], |row| row.get(0))
-                .unwrap();
-            assert_eq!(value, "keep me");
+            assert_refused_unchanged(&path, &conn, before);
         }
     }
 
     #[test]
+    fn below_floor_ledgers_missing_a_floor_id_are_rejected_without_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("partial.db");
+        copy_floor_schema(&path);
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE sentinel (value TEXT); INSERT INTO sentinel VALUES ('keep me');")
+            .unwrap();
+        conn.execute(
+            "DELETE FROM schema_migrations WHERE id = ?1",
+            [floor::MIGRATION_IDS[floor::MIGRATION_IDS.len() - 1]],
+        )
+        .unwrap();
+        let before = capture(&conn);
+        assert_refused_unchanged(&path, &conn, before);
+
+        let empty = dir.path().join("empty-ledger.db");
+        let conn = Connection::open(&empty).unwrap();
+        conn.execute_batch("CREATE TABLE sentinel (value TEXT); INSERT INTO sentinel VALUES ('keep me');")
+            .unwrap();
+        conn.execute_batch(migrations::CREATE_LEDGER).unwrap();
+        conn.execute(
+            "INSERT INTO schema_migrations (id, applied_at) VALUES ('20990101_0000_not_a_floor', 'x')",
+            [],
+        )
+        .unwrap();
+        let before = capture(&conn);
+        assert_refused_unchanged(&empty, &conn, before);
+    }
+
+    #[test]
     fn supported_databases_apply_post_floor_migrations_without_losing_data() {
-        // Expected schema comes from a freshly created database: the floor
-        // baseline plus every registered migration, applied in registry order.
-        // The sentinel table is only a data-preservation marker.
+        // Expected schema comes from a freshly created database: the 1.0.707
+        // baseline plus every registered migration. The sentinel table is only
+        // a data-preservation marker.
         let expected_db = WorkDb::open_in_memory().unwrap();
         let expected_conn = expected_db.connect().unwrap();
         expected_conn
@@ -981,156 +975,39 @@ mod floor_tests {
         drop(expected_conn);
         drop(expected_db);
 
-        let floor = SCHEMA_COMPATIBILITY_FLOOR.1;
-        let known = registry::all();
-        let last_legacy = known
-            .iter()
-            .filter_map(|migration| migration.legacy_version)
-            .max()
-            .expect("legacy integer history is registered");
-
-        let upgrade = |version: u32| {
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("supported.db");
-            copy_floor_schema(&path);
-            let conn = Connection::open(&path).unwrap();
-            // Preparing historical input is fixture work, not the upgrade under test.
-            conn.execute_batch("BEGIN").unwrap();
-            let mut pending: Vec<_> = known
-                .iter()
-                .filter(|migration| {
-                    migration
-                        .legacy_version
-                        .is_some_and(|legacy| legacy > floor && legacy <= version)
-                })
-                .collect();
-            pending.sort_by(|left, right| left.id.cmp(&right.id));
-            for migration in &pending {
-                (migration.apply)(&conn).unwrap_or_else(|error| {
-                    panic!("applying {} onto integer schema {version}: {error:#}", migration.id)
-                });
-            }
-            let has_restore_reports = table_exists(&conn, "execution_restore_reports").unwrap();
-            if has_restore_reports {
-                conn.execute_batch(
-                    "INSERT INTO work_executions (id, work_item_id, kind, status, repo_remote_url, created_at)
-                     VALUES ('restored-execution', 'work', 'chore_implementation', 'completed', 'repo', '2026-01-01');
-                     INSERT INTO execution_restore_reports VALUES ('restored-execution', 'retained report');",
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("supported.db");
+        copy_floor_schema(&path);
+        let conn = Connection::open(&path).unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO metadata VALUES (?1, '1700000000')",
+            [review_verdicts::PR_REVIEW_VERDICTS_SINCE_METADATA_KEY],
+        )
+        .unwrap();
+        conn.execute_batch("CREATE TABLE sentinel (value TEXT); INSERT INTO sentinel VALUES ('keep me');")
+            .unwrap();
+        drop(conn);
+        for _ in 0..2 {
+            let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
+            let conn = db.connect().unwrap();
+            assert_eq!(
+                capture(&conn),
+                expected,
+                "upgrading from the 1.0.1250 floor must match a freshly created database"
+            );
+            assert_all_migrations_applied(&conn);
+            let stamp: String = conn
+                .query_row(
+                    "SELECT value FROM metadata WHERE key = ?1",
+                    [review_verdicts::PR_REVIEW_VERDICTS_SINCE_METADATA_KEY],
+                    |row| row.get(0),
                 )
                 .unwrap();
-            }
-            conn.execute(
-                "INSERT INTO metadata VALUES ('schema_version', ?1)",
-                [version.to_string()],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO metadata VALUES (?1, '1700000000')",
-                [review_verdicts::PR_REVIEW_VERDICTS_SINCE_METADATA_KEY],
-            )
-            .unwrap();
-            conn.execute_batch("CREATE TABLE sentinel (value TEXT); INSERT INTO sentinel VALUES ('keep me');")
-                .unwrap();
-            conn.execute_batch("COMMIT").unwrap();
-            drop(conn);
-            for _ in 0..2 {
-                let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
-                let conn = db.connect().unwrap();
-                assert_eq!(
-                    capture(&conn),
-                    expected,
-                    "upgrading integer schema {version} must match a freshly created database"
-                );
-                if has_restore_reports {
-                    let report: String = conn
-                        .query_row(
-                            "SELECT report FROM execution_restore_reports WHERE execution_id = 'restored-execution'",
-                            [],
-                            |row| row.get(0),
-                        )
-                        .unwrap();
-                    assert_eq!(report, "retained report");
-                }
-                assert_all_migrations_applied(&conn);
-                let stamp: String = conn
-                    .query_row(
-                        "SELECT value FROM metadata WHERE key = ?1",
-                        [review_verdicts::PR_REVIEW_VERDICTS_SINCE_METADATA_KEY],
-                        |row| row.get(0),
-                    )
-                    .unwrap();
-                assert_eq!(stamp, "1700000000");
-                let value: String = conn
-                    .query_row("SELECT value FROM sentinel", [], |row| row.get(0))
-                    .unwrap();
-                assert_eq!(value, "keep me");
-            }
-        };
-        let upgrade = &upgrade;
-        std::thread::scope(|scope| {
-            for version in floor..=last_legacy {
-                scope.spawn(move || upgrade(version));
-            }
-        });
-    }
-
-    #[test]
-    fn incomplete_version_32_is_rejected_without_changes() {
-        for (remove, missing) in [
-            (
-                "ALTER TABLE work_executions DROP COLUMN last_error",
-                "column work_executions.last_error",
-            ),
-            ("DROP TABLE execution_bookmarks", "table execution_bookmarks"),
-            (
-                "DROP INDEX answer_agent_runs_by_comment",
-                "index answer_agent_runs_by_comment",
-            ),
-            (
-                "DROP TRIGGER immutable_guide_comment_context",
-                "trigger immutable_guide_comment_context",
-            ),
-        ] {
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("incomplete.db");
-            let conn = Connection::open(&path).unwrap();
-            seed_released_schema(&conn);
-            conn.execute_batch(
-                "INSERT INTO metadata VALUES ('schema_version', '32');
-                 CREATE TABLE sentinel (value TEXT);
-                 INSERT INTO sentinel VALUES ('keep me');",
-            )
-            .unwrap();
-            conn.execute_batch(remove).unwrap();
-            let before = capture(&conn);
-            let error = crate::test_support::open_with_cached_schema(path)
-                .err()
-                .expect("incomplete floor must fail");
-            let message = format!("{error:#}");
-            for expected in [
-                "database schema version 32",
-                "compatibility floor",
-                "Boss 1.0.707",
-                "schema 32",
-                missing,
-            ] {
-                assert!(message.contains(expected), "{message}");
-            }
-            assert_eq!(capture(&conn), before);
+            assert_eq!(stamp, "1700000000");
             let value: String = conn
                 .query_row("SELECT value FROM sentinel", [], |row| row.get(0))
                 .unwrap();
             assert_eq!(value, "keep me");
-            let version: String = conn
-                .query_row("SELECT value FROM metadata WHERE key = 'schema_version'", [], |row| {
-                    row.get(0)
-                })
-                .unwrap();
-            assert_eq!(version, "32");
-            let hosts: i64 = conn
-                .query_row("SELECT COUNT(*) FROM hosts", [], |row| row.get(0))
-                .unwrap();
-            assert_eq!(hosts, 0, "rejection must precede local-host initialization");
         }
     }
 
@@ -1138,25 +1015,21 @@ mod floor_tests {
         static TEMPLATE: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
         let dir = TEMPLATE.get_or_init(|| {
             let dir = tempfile::tempdir().unwrap();
-            let conn = Connection::open(dir.path().join("floor.db")).unwrap();
-            seed_released_schema(&conn);
-            drop(conn);
+            let mut conn = Connection::open(dir.path().join("floor.db")).unwrap();
+            conn.execute_batch(baseline::SQL).unwrap();
+            conn.execute_batch(migrations::CREATE_LEDGER).unwrap();
+            crate::progression_candidates::drop_views(&conn).unwrap();
+            let floor_ids: std::collections::HashSet<&str> = floor::MIGRATION_IDS.iter().copied().collect();
+            let known: Vec<_> = registry::all()
+                .into_iter()
+                .filter(|migration| floor_ids.contains(migration.id.as_str()))
+                .collect();
+            let tx = conn.transaction().unwrap();
+            migrations::apply(&tx, &known).unwrap();
+            tx.commit().unwrap();
             dir
         });
         std::fs::copy(dir.path().join("floor.db"), path).unwrap();
-    }
-
-    fn seed_released_schema(conn: &Connection) {
-        let mut objects: Vec<SchemaObject> = RELEASED_SCHEMA
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        objects.sort_by_key(|row| if row.0 == "table" { 0 } else { 1 });
-        for (_, _, _, sql) in objects {
-            if let Some(sql) = sql {
-                conn.execute_batch(&sql).unwrap();
-            }
-        }
     }
 
     // Captured from the released chain, never from baseline::SQL.

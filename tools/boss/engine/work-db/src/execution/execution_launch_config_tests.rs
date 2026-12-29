@@ -73,34 +73,6 @@ fn agy_selected_model_is_recorded_on_execution_run_and_allocation() {
 }
 
 #[test]
-fn allocation_model_migration_preserves_older_decisions() {
-    let (dir, db) = open_db();
-    let product = create_test_product(&db);
-    let task = db
-        .create_chore(
-            CreateChoreInput::builder()
-                .product_id(&product.id)
-                .name("Older allocation")
-                .driver("agy")
-                .build(),
-        )
-        .unwrap();
-    let execution = create_ready_chore_execution(&db, &task.id);
-    let conn = db.connect().unwrap();
-    conn.execute_batch(
-        "ALTER TABLE execution_driver_decisions DROP COLUMN model;
-        DELETE FROM schema_migrations WHERE id = '20261122_0432_execution_allocation_model';",
-    )
-    .unwrap();
-    drop(conn);
-    // Reopening exercises the real registry upgrade path rather than a duplicate SQL copy.
-    let upgraded = crate::test_support::open_with_cached_schema(dir.path().join("state.db")).unwrap();
-    let decision = upgraded.get_execution_driver_decision(&execution.id).unwrap().unwrap();
-    assert_eq!(decision.driver.as_deref(), Some("agy"));
-    assert_eq!(decision.model, None);
-}
-
-#[test]
 fn launch_recording_preserves_observed_or_mixed_model_usage() {
     for observed in [Some("gemini-4-neon-high"), None] {
         let (_dir, db) = open_db();
@@ -392,41 +364,6 @@ fn arms_are_stored_in_canonical_text_whatever_the_caller_wrote() {
 fn stored_arms_for_a_missing_execution_is_an_error() {
     let (_dir, db) = open_db();
     assert!(db.stored_experiment_arms("exec_missing").is_err());
-}
-
-#[test]
-fn experiment_arms_migration_upgrades_a_database_without_the_column() {
-    let (dir, db) = open_db();
-    let execution = new_execution(&db);
-    record(&db, &execution.id, Some(TREATED));
-    let conn = db.connect().unwrap();
-    conn.execute_batch(
-        "DROP INDEX IF EXISTS work_executions_experiment_arms_window_idx;
-        DROP INDEX IF EXISTS work_executions_null_arms_work_item_idx;
-        DROP INDEX IF EXISTS work_executions_null_arms_owner_task_idx;
-        DROP INDEX IF EXISTS work_runs_duration_covering_idx;
-        ALTER TABLE work_executions DROP COLUMN experiment_arms;
-        DELETE FROM schema_migrations WHERE id IN (
-            '20261127_2050_execution_experiment_arms',
-            '20261214_0125_work_executions_experiment_duration_indexes'
-        );",
-    )
-    .unwrap();
-    drop(conn);
-    drop(db);
-    // Reopening runs the real registry upgrade, not a copy of its SQL.
-    let upgraded = crate::test_support::open_with_cached_schema(dir.path().join("state.db")).unwrap();
-    assert_eq!(
-        stored_arms_column(&upgraded, &execution.id),
-        None,
-        "rows from before the column read as not recorded"
-    );
-    // The launch the dropped column had recorded is still a launch, so a later
-    // run of this execution is not treated as a first one.
-    assert_eq!(
-        upgraded.stored_experiment_arms(&execution.id).unwrap(),
-        StoredExperimentArms::Unrecorded
-    );
 }
 
 // ── PR family and bucket ────────────────────────────────────────────────────

@@ -1439,41 +1439,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn no_op_validation_upgrade_preserves_applied_proposals_without_authorizing_completion() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("work.db");
-        let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
-        let (execution_id, work_item_id) = execution_for_new_chore(&db, "No-op upgrade");
-        let proposal = submit(
-            &db,
-            &execution_id,
-            &work_item_id,
-            ProposalKind::RunDone,
-            r#"{"outcome":"no_changes_needed","summary":"Already fixed"}"#,
-            "no-op-upgrade",
-        )
-        .unwrap()
-        .proposal;
-        db.connect()
-            .unwrap()
-            .execute_batch(
-                "ALTER TABLE worker_proposals DROP COLUMN no_op_completion_ready;
-             DELETE FROM schema_migrations WHERE id = '20261117_0212_no_op_completion_ready';",
-            )
-            .unwrap();
-        drop(db);
-        let upgraded = crate::test_support::open_with_cached_schema(path).unwrap();
-        assert_eq!(upgraded.get_worker_proposal(&proposal.id).unwrap(), proposal);
-        assert!(upgraded.ready_no_op_declaration_id(&execution_id).unwrap().is_none());
-        assert!(
-            upgraded
-                .live_executions_with_pending_run_done(i64::MAX)
-                .unwrap()
-                .is_empty()
-        );
-    }
-
     /// A product, chore, and `ready` execution — the minimum context a
     /// proposal needs, since `execution_id` is a hard FK.
     fn execution_for_new_chore(db: &WorkDb, chore_name: &str) -> (String, String) {

@@ -221,22 +221,3 @@ fn evidence_requires_all_assigned_outcomes() {
         .is_err()
     );
 }
-
-#[test]
-fn migration_upgrades_existing_database_without_inventing_history() {
-    let (_dir, db) = open_db();
-    let product = create_test_product(&db);
-    let task = create_test_chore(&db, &product.id, "Legacy launch");
-    let execution = create_ready_chore_execution(&db, &task.id);
-    db.record_execution_launch_config(&execution.id, "codex", "model", None)
-        .unwrap();
-    db.connect().unwrap().execute_batch("DROP TABLE worker_launch_evidence; DELETE FROM schema_migrations WHERE id = '20261203_0643_execution_launch_evidence';").unwrap();
-    // Reopen the same fixture database, invoking the registered upgrade.
-    let db_path = db.connect().unwrap().path().unwrap().to_owned();
-    drop(db);
-    let reopened = crate::test_support::open_with_cached_schema(std::path::PathBuf::from(db_path)).unwrap();
-    assert_eq!(
-        reopened.launch_evidence(&execution.id, None, 10).unwrap(),
-        StoredLaunchEvidence::Missing
-    );
-}

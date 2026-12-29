@@ -245,63 +245,6 @@ fn open_test_db() -> (tempfile::TempDir, WorkDb) {
     (dir, db)
 }
 
-#[test]
-fn promotion_notifications_upgrade_and_rollback_are_transactional() {
-    let (_dir, db) = open_test_db();
-    let path = db.path().to_path_buf();
-    db.connect()
-        .unwrap()
-        .execute_batch(
-            "DROP TRIGGER question_promotion_insert;
-         DROP TRIGGER question_link_repoint;
-         DROP TABLE question_promotion_notifications;
-         DELETE FROM schema_migrations WHERE id = '20261203_0516_operator_question_promotion_notifications';",
-        )
-        .unwrap();
-    drop(db);
-    let db = crate::test_support::open_with_cached_schema(path).unwrap();
-    let product = db
-        .create_product(
-            CreateProductInput::builder()
-                .name("mono")
-                .repo_remote_url("https://github.com/spinyfin/mono")
-                .build(),
-        )
-        .unwrap();
-    let parent = create_parent_chore(&db, &product.id, "PR", "https://github.com/spinyfin/mono/pull/4034");
-    let (first, first_run) = seed_revision_with_exec(&db, &product.id, &parent.id, "First");
-    let (second, second_run) = seed_revision_with_exec(&db, &product.id, &parent.id, "Second");
-    let q = yes_no_question("Install the host script?");
-    for (item, run) in [(&first, &first_run), (&second, &second_run)] {
-        submit_run_done_proposal(
-            &db,
-            item,
-            run,
-            boss_protocol::RunDoneOutcome::Blocked,
-            Some(q.clone()),
-            run,
-        );
-        db.record_worker_awaiting_operator_answer(run, "blocked", &q).unwrap();
-    }
-    let mut conn = db.connect().unwrap();
-    {
-        let tx = conn.transaction().unwrap();
-        crate::pr_flow::withdraw_questions(&tx, &first, "test_withdrawal").unwrap();
-        assert_eq!(
-            drain_promotion_board_events(&tx).unwrap(),
-            vec![boss_event_bus::Event::WorkItemChanged {
-                product_id: product.id.clone(),
-                task_id: second.clone(),
-            }]
-        );
-        tx.rollback().unwrap();
-    }
-    assert!(drain_promotion_board_events(&conn).unwrap().is_empty());
-    drop(conn);
-    assert!(task_row(&db, &first).operator_question.is_some());
-    assert!(task_row(&db, &second).operator_question.is_none());
-}
-
 fn create_parent_chore(db: &WorkDb, product_id: &str, name: &str, pr_url: &str) -> Task {
     let task = db
         .create_chore(

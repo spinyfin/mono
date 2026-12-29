@@ -9,7 +9,7 @@ use boss_protocol::{
     OperatorQuestionProvenanceOrigin, OperatorQuestionStatus, ProposalKind, ProposalState, RunDoneOutcome,
     RunDoneProposalPayload, Task, TaskStatus, WorkItem, WorkerFailureBasis,
 };
-use rusqlite::{Connection, params};
+use rusqlite::params;
 
 use crate::exec_status_helpers::task_accepts_execution;
 use crate::gatekeeper::{
@@ -599,121 +599,6 @@ fn coordinator_raised_card_supports_null_execution_and_proposal_ids() {
         .unwrap();
     assert_eq!(canonical_executions, 0, "the prerequisite completes without a worker");
     assert_ne!(load_task(&db, &linked.id).status, TaskStatus::Done);
-}
-
-#[test]
-fn migration_preserves_existing_operator_questions_and_foreign_key_links() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("upgrade_with_links.db");
-    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
-    let product = create_test_product(&db);
-    let chore_a = create_test_chore(&db, product.id.clone(), "Canonical item");
-    let chore_b = create_test_chore(&db, product.id, "Linked item");
-    let exec_a = start_chore_execution(&db, &chore_a.id);
-    let exec_b = start_chore_execution(&db, &chore_b.id);
-    let q = sample_question("Shared build gate?");
-    let q_json = serde_json::to_string(&q).unwrap();
-
-    // The upgrade fixture retains questions and foreign-key links from the pre-gatekeeper schema.
-    {
-        let conn = db.connect().unwrap();
-        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
-        crate::progression_candidates::drop_views(&conn).unwrap();
-        // Remove the later review schema before reconstructing the pre-gatekeeper database.
-        conn.execute_batch(
-            "DROP TRIGGER deferred_scope_task_hold;
-             DROP TRIGGER deferred_scope_execution_hold;
-             DROP TABLE deferred_scope_reviews;",
-        )
-        .unwrap();
-        conn.execute(
-            "DELETE FROM schema_migrations WHERE id = ?1",
-            [crate::deferred_scope_triage::MIGRATION_ID],
-        )
-        .unwrap();
-        conn.execute_batch(
-            "DROP TRIGGER IF EXISTS gatekeeper_events_task_override;
-             DROP TRIGGER IF EXISTS gatekeeper_operator_dep_insert;
-             DROP VIEW IF EXISTS open_operator_questions;
-             DROP TABLE IF EXISTS operator_questions;
-             DROP TABLE IF EXISTS gatekeeper_actions;
-             DROP TABLE IF EXISTS gatekeeper_events;
-             DELETE FROM schema_migrations WHERE id IN ('20261203_2105_background_coordinator_gatekeeper', '20261204_2310_preserve_gatekeeper_questions', '20261207_0028_gatekeeper_question_withdrawal');",
-        )
-        .unwrap();
-        crate::pr_flow::migrate_operator_questions(&conn).unwrap();
-        crate::pr_flow::migrate_operator_question_stuck_classification(&conn).unwrap();
-        conn.execute_batch(
-            "ALTER TABLE operator_questions ADD COLUMN conflict_resolution_id TEXT;
-             ALTER TABLE operator_questions ADD COLUMN dismissal_json TEXT;
-             ALTER TABLE operator_questions ADD COLUMN supersede_close_json TEXT;",
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO operator_questions
-             (id, work_item_id, execution_id, proposal_id, question_json, status, created_at)
-             VALUES ('oq_legacy', ?1, ?2, 'prp_a', ?3, 'open', '1700000000')",
-            params![chore_a.id, exec_a, q_json],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO operator_question_links
-             (id, canonical_question_id, work_item_id, execution_id, proposal_id, question_json, status, created_at)
-             VALUES ('oql_legacy', 'oq_legacy', ?1, ?2, 'prp_b', ?3, 'open', '1700000001')",
-            params![chore_b.id, exec_b, q_json],
-        )
-        .unwrap();
-        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
-    }
-    drop(db);
-
-    // Opening the database applies the migration in an immediate transaction with foreign keys enabled.
-    let reopened = crate::test_support::open_with_cached_schema(path).unwrap();
-    let conn = reopened.connect().unwrap();
-    let dependency_trigger_restored: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'gatekeeper_operator_dep_insert')",
-        [],
-        |row| row.get(0),
-    ).unwrap();
-    assert!(dependency_trigger_restored);
-    let (preserved_q, orig_json): (String, Option<String>) = conn
-        .query_row(
-            "SELECT question_json, original_question_json FROM operator_questions WHERE id = 'oq_legacy'",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .unwrap();
-    assert_eq!(orig_json.as_deref(), Some(preserved_q.as_str()));
-
-    let link_count: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM operator_question_links WHERE id = 'oql_legacy' AND canonical_question_id = 'oq_legacy'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(link_count, 1, "FK links must survive operator_questions rebuild intact");
-
-    // Verify foreign_key_check is clean on the migrated database.
-    let fk_errors: i64 = conn
-        .prepare("PRAGMA foreign_key_check")
-        .unwrap()
-        .query_map([], |_| Ok(1_i64))
-        .unwrap()
-        .count() as i64;
-    assert_eq!(fk_errors, 0, "migrated DB must have zero FK violations");
-    drop(conn);
-
-    // Confirm raw connection also sees the applied migration.
-    let raw = Connection::open(dir.path().join("upgrade_with_links.db")).unwrap();
-    let applied: i64 = raw
-        .query_row(
-            "SELECT COUNT(*) FROM schema_migrations WHERE id = '20261203_2105_background_coordinator_gatekeeper'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(applied, 1);
 }
 
 #[test]

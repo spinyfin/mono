@@ -228,59 +228,6 @@ pub(crate) fn apply_with_stat1_guard(conn: &Connection, indexes_sql: &str, analy
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn stat_less_upgrade_populates_stat1_for_preexisting_indexes() {
-        let (dir, db) = crate::test_support::open_db();
-        let path = db.path().to_path_buf();
-        let product_id = crate::test_support::create_product(&db);
-        let chore_id = crate::test_support::create_active_chore(&db, &product_id, "t");
-        let _exec = crate::test_support::create_ready_chore_execution(&db, &chore_id);
-        {
-            let conn = db.connect().unwrap();
-            let created: Vec<String> = super::INDEXES_SQL
-                .split("CREATE INDEX IF NOT EXISTS ")
-                .skip(1)
-                .map(|statement| statement.split_whitespace().next().unwrap().to_owned())
-                .collect();
-            for index in &created {
-                conn.execute_batch(&format!("DROP INDEX IF EXISTS {index}")).unwrap();
-            }
-            conn.execute_batch("DROP INDEX IF EXISTS tasks_merge_queue_live_idx")
-                .unwrap();
-            for index in super::PERIODIC_SWEEP_INDEXES_SQL
-                .split("CREATE INDEX IF NOT EXISTS ")
-                .skip(1)
-                .map(|statement| statement.split_whitespace().next().unwrap().to_owned())
-            {
-                conn.execute_batch(&format!("DROP INDEX IF EXISTS {index}")).unwrap();
-            }
-            conn.execute_batch("DROP TABLE IF EXISTS sqlite_stat1; DROP TABLE IF EXISTS sqlite_stat4;")
-                .unwrap();
-            for id in [
-                super::MIGRATION_ID,
-                super::PERIODIC_SWEEP_MIGRATION_ID,
-                super::MERGE_QUEUE_INDEX_MIGRATION_ID,
-            ] {
-                conn.execute("DELETE FROM schema_migrations WHERE id = ?1", [id])
-                    .unwrap();
-            }
-        }
-        drop(db);
-        let upgraded = crate::test_support::open_with_cached_schema(path).unwrap();
-        let conn = upgraded.connect().unwrap();
-        let ready_stats: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_stat1 WHERE idx = 'work_executions_ready_idx'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert!(
-            ready_stats > 0,
-            "upgrading a never-analyzed database must still populate sqlite_stat1 for pre-existing indexes"
-        );
-        drop(dir);
-    }
 
     #[test]
     fn board_runtime_indexes_upgrade_and_eliminate_temp_btrees() {

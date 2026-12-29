@@ -52,42 +52,4 @@ mod tests {
             .unwrap();
         assert!(absent);
     }
-
-    #[test]
-    fn current_database_upgrades_without_changing_existing_cancellations() {
-        let (_dir, db) = crate::test_support::open_db();
-        let path = db.path().to_path_buf();
-        {
-            let conn = db.connect().unwrap();
-            for column in COLUMNS {
-                assert!(table_has_column(&conn, "work_executions", column).unwrap());
-                conn.execute_batch(&format!("ALTER TABLE work_executions DROP COLUMN {column}"))
-                    .unwrap();
-            }
-            conn.execute("DELETE FROM schema_migrations WHERE id = ?1", [MIGRATION_ID])
-                .unwrap();
-        }
-        drop(db);
-        let upgraded = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
-        let conn = upgraded.connect().unwrap();
-        for column in COLUMNS {
-            assert!(table_has_column(&conn, "work_executions", column).unwrap());
-        }
-        let count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM schema_migrations WHERE id = ?1",
-                [MIGRATION_ID],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(count, 1);
-        let migration = super::super::registry::all()
-            .into_iter()
-            .find(|entry| entry.id == MIGRATION_ID)
-            .unwrap();
-        assert_eq!(migration.legacy_version, None);
-        drop(conn);
-        drop(upgraded);
-        crate::test_support::open_with_cached_schema(path).unwrap();
-    }
 }

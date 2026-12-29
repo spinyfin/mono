@@ -115,68 +115,6 @@ mod tests {
     use crate::{CreateChoreInput, RequestExecutionInput};
 
     #[test]
-    fn upgrade_clears_a_stored_hold_and_its_attention_so_dispatch_works() {
-        let (dir, db) = crate::test_support::open_db();
-        let path = db.path().to_path_buf();
-        let product_id = crate::test_support::create_product(&db);
-        let held = db
-            .create_chore(
-                CreateChoreInput::builder()
-                    .product_id(product_id.clone())
-                    .name("held")
-                    .build(),
-            )
-            .unwrap();
-        db.set_metadata(
-            LEGACY_HOLD_METADATA_KEY,
-            &serde_json::json!({"executions": {"exec_historical": held.id}, "scan_error": null}).to_string(),
-        )
-        .unwrap();
-        db.connect()
-            .unwrap()
-            .execute(
-                "INSERT INTO work_attention_items
-                     (id, execution_id, work_item_id, kind, status, title, body_markdown, created_at)
-                 VALUES ('attn_hold', NULL, ?1, ?2, 'open', 'held', 'held', '2026-01-01T00:00:00Z')",
-                rusqlite::params![held.id, LEGACY_HOLD_ATTENTION_KIND],
-            )
-            .unwrap();
-        db.connect()
-            .unwrap()
-            .execute(
-                "DELETE FROM schema_migrations WHERE id = ?1",
-                [CLEAR_LEGACY_HOLD_MIGRATION_ID],
-            )
-            .unwrap();
-        drop(db);
-
-        let upgraded = crate::test_support::open_with_cached_schema(path).unwrap();
-
-        assert_eq!(upgraded.get_metadata(LEGACY_HOLD_METADATA_KEY).unwrap(), None);
-        let status: String = upgraded
-            .connect()
-            .unwrap()
-            .query_row(
-                "SELECT status FROM work_attention_items WHERE id = 'attn_hold'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(status, "resolved");
-        // Dispatch needs no manual step: both the previously held task and an
-        // unrelated one can be requested straight away.
-        let other = upgraded
-            .create_chore(CreateChoreInput::builder().product_id(product_id).name("other").build())
-            .unwrap();
-        for id in [held.id, other.id] {
-            upgraded
-                .request_execution(RequestExecutionInput::builder().work_item_id(id).build())
-                .unwrap();
-        }
-        drop(dir);
-    }
-
-    #[test]
     fn upgrade_is_a_no_op_on_a_database_that_never_held_dispatch() {
         let (_dir, db) = crate::test_support::open_db();
         {
