@@ -10,7 +10,7 @@ pub const RANK: u32 = 236;
 
 pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
     name: CLAUDE_NONINTERACTIVE_WORKERS_FLAG,
-    description: "Disable Claude worker plan/content panels, interactive prompts, surveys, and automatic updates. DEFAULT ON. \
+    description: "Disable Claude worker plan/content panels, official language server plugins, interactive prompts, surveys, and automatic updates. DEFAULT ON. \
          Kill switch: set false with `bossctl flags set claude_noninteractive_workers false` to disable \
          suppression for subsequent launches; running workers keep their launch configuration.",
     category: "worker-isolation",

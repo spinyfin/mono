@@ -196,7 +196,20 @@
     "cc-plugin-diff@builtin": false,
     "cc-plugin-easel@builtin": false,
     "cc-plugin-you-should-know@builtin": false,
-    "cc-plugin-btw@builtin": false
+    "cc-plugin-btw@builtin": false,
+    "swift-lsp@claude-plugins-official": false,
+    "rust-analyzer-lsp@claude-plugins-official": false,
+    "clangd-lsp@claude-plugins-official": false,
+    "csharp-lsp@claude-plugins-official": false,
+    "gopls-lsp@claude-plugins-official": false,
+    "jdtls-lsp@claude-plugins-official": false,
+    "kotlin-lsp@claude-plugins-official": false,
+    "liquid-lsp@claude-plugins-official": false,
+    "lua-lsp@claude-plugins-official": false,
+    "php-lsp@claude-plugins-official": false,
+    "pyright-lsp@claude-plugins-official": false,
+    "ruby-lsp@claude-plugins-official": false,
+    "typescript-lsp@claude-plugins-official": false
   },
   "env": {
     "DISABLE_AUTOUPDATER": "1",
