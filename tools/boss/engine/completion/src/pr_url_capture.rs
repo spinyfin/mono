@@ -368,6 +368,8 @@ pub struct StagedPrUrlEntry {
     /// Input channel that first staged each candidate URL.
     candidate_origins: HashMap<String, StagedPrUrlOrigin>,
     pub staged_at: Instant,
+    /// Wall-clock publication observation for ordering against durable blockers.
+    pub staged_epoch: i64,
     /// Whether the command that bound this URL also demonstrated that the
     /// worker published or pushed it. Binding alone is not permission for the
     /// merge-poller recheck or Stop staged arm to finalize and reap.
@@ -400,6 +402,7 @@ impl StagedPrUrlEntry {
             pr_url: first,
             candidate_origins,
             staged_at: Instant::now(),
+            staged_epoch: boss_engine_utils::epoch_time::now_epoch_secs(),
             finalization_armed,
             branch_verified: false,
         })

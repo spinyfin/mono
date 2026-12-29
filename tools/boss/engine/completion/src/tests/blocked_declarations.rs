@@ -3,7 +3,7 @@
 //! event that already happened.
 
 use super::*;
-use boss_protocol::{ProposalKind, ProposalState};
+use boss_protocol::{ProposalKind, ProposalState, StopReason, WorkerEvent};
 
 const PR: &str = "https://github.com/spinyfin/mono/pull/5642";
 const BLOCKER_PR: &str = "https://github.com/spinyfin/mono/pull/5675";
@@ -356,6 +356,134 @@ async fn a_timed_out_escalation_says_what_was_asked_for() {
     assert!(handoff.original_payload_json.contains(expected), "{handoff:?}");
 }
 
+/// A published PR takes precedence over an open blocker from the same primary run.
+#[tokio::test]
+async fn a_stale_blocker_does_not_override_a_branch_verified_pr() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _, chore_id, execution_id) = fixture(workspace.path());
+    propose(
+        &db,
+        &execution_id,
+        &chore_id,
+        ProposalKind::Blocked,
+        r#"{"reason":"the fix this needs is in another open PR"}"#,
+        "blocked",
+    );
+    propose(
+        &db,
+        &execution_id,
+        &chore_id,
+        ProposalKind::PrCreated,
+        &serde_json::json!({"pr_url": PR}).to_string(),
+        "pr-created",
+    );
+    age_blocker(&db, &execution_id);
+    let staged = Arc::new(crate::pr_url_capture::StagedPrUrlCache::new());
+    staged.record_if_unset(&execution_id, PR);
+    staged.mark_branch_verified(&execution_id, PR);
+    let live = Arc::new(crate::live_worker_state::LiveWorkerStateRegistry::new());
+    live.register_spawn(1, &execution_id, "agy", 0, None);
+    live.apply_event(
+        1,
+        &WorkerEvent::Stop {
+            session_id: "s".into(),
+            stop_reason: StopReason::Completed,
+            stop_hook_active: false,
+        },
+    );
+    let TestHarness { handler, cube, .. } = shipped_harness(&db, workspace.path());
+    let handler = handler
+        .with_staged_pr_urls(staged)
+        .with_live_worker_states(live)
+        .with_max_review_cycles(0)
+        .with_branch_verifier(StubBranchVerifier::ok(&expected_branch_name(
+            &execution_id,
+            &BranchNaming::BossExecPrefix,
+            None,
+        )));
+
+    let stop = handler.on_stop(&execution_id).await;
+    assert!(
+        matches!(stop, StopOutcome::AwaitingRunDoneDeclaration { .. }),
+        "Stop must keep the published PR on the declaration backstop rather than settling the stale blocker; got {stop:?}"
+    );
+    let recheck = handler.recheck_background_nudge(&execution_id).await;
+    assert!(
+        !matches!(recheck, Some(StopOutcome::RunDoneDeclaredWithoutDelivery { .. })),
+        "recheck at a turn boundary must not settle the leftover blocker; got {recheck:?}"
+    );
+    assert_ne!(db.get_execution(&execution_id).unwrap().status, ExecutionStatus::Failed);
+    assert_ne!(chore(&db, &chore_id).status, TaskStatus::Blocked);
+
+    propose(
+        &db,
+        &execution_id,
+        &chore_id,
+        ProposalKind::RunDone,
+        r#"{"outcome":"delivered","summary":"Published."}"#,
+        "done",
+    );
+    let outcome = handler.on_stop(&execution_id).await;
+    assert!(
+        matches!(
+            outcome,
+            StopOutcome::ReviewerEnqueued { ref pr_url } | StopOutcome::PrDetected { ref pr_url } if pr_url == PR
+        ),
+        "a delivered declaration must still finalize the published PR; got {outcome:?}"
+    );
+    let execution = db.get_execution(&execution_id).unwrap();
+    assert_ne!(execution.status, ExecutionStatus::Failed);
+    let task = chore(&db, &chore_id);
+    assert_ne!(task.status, TaskStatus::Blocked);
+    assert_eq!(task.pr_url.as_deref(), Some(PR));
+    assert_eq!(cube.release_calls.lock().await.as_slice(), ["lease-1"]);
+}
+
+#[tokio::test]
+async fn an_unassociated_pr_created_url_does_not_override_a_blocker() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _, chore_id, execution_id) = fixture(workspace.path());
+    propose(
+        &db,
+        &execution_id,
+        &chore_id,
+        ProposalKind::Blocked,
+        r#"{"reason":"cannot continue"}"#,
+        "blocked",
+    );
+    propose(
+        &db,
+        &execution_id,
+        &chore_id,
+        ProposalKind::PrCreated,
+        &serde_json::json!({"pr_url": PR}).to_string(),
+        "pr-created",
+    );
+    age_blocker(&db, &execution_id);
+    let live = Arc::new(crate::live_worker_state::LiveWorkerStateRegistry::new());
+    live.register_spawn(1, &execution_id, "agy", 0, None);
+    live.apply_event(
+        1,
+        &WorkerEvent::Stop {
+            session_id: "s".into(),
+            stop_reason: StopReason::Completed,
+            stop_hook_active: false,
+        },
+    );
+    let TestHarness { handler, .. } = shipped_harness(&db, workspace.path());
+    let handler = handler
+        .with_live_worker_states(live)
+        .with_branch_verifier(StubBranchVerifier::ok("someone-elses-branch"));
+
+    let outcome = handler.on_stop(&execution_id).await;
+    assert!(
+        matches!(outcome, StopOutcome::RunDoneDeclaredWithoutDelivery { .. }),
+        "a URL the finalizer would reject must not suppress blocker settlement; got {outcome:?}"
+    );
+    assert_eq!(db.get_execution(&execution_id).unwrap().status, ExecutionStatus::Failed);
+    assert_eq!(chore(&db, &chore_id).status, TaskStatus::Blocked);
+}
+
 #[tokio::test]
 async fn an_open_blocker_never_completes_a_run_as_delivered() {
     let workspace = tempdir().unwrap();
@@ -388,6 +516,15 @@ async fn the_kill_switch_restores_the_unbounded_hold() {
         r#"{"reason":"cannot continue"}"#,
         "blocked",
     );
+    propose(
+        &db,
+        &execution_id,
+        &chore_id,
+        ProposalKind::PrCreated,
+        &serde_json::json!({"pr_url": PR}).to_string(),
+        "pr-created",
+    );
+    age_blocker(&db, &execution_id);
     let TestHarness { handler, .. } = shipped_harness(&db, workspace.path());
     let handler = handler.with_worker_signal_hold_limit_secs(0);
     handler
@@ -403,4 +540,199 @@ async fn the_kill_switch_restores_the_unbounded_hold() {
     );
     assert!(handler.pending_background_nudge_execution_ids().is_empty());
     assert!(db.get_execution(&execution_id).unwrap().status.is_live());
+}
+
+// Separate timestamps make ordering deterministic without sleeping or racing
+// the epoch-second clock used by durable proposals and attention items.
+fn age_blocker(db: &WorkDb, execution_id: &str) {
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "UPDATE work_attention_items SET created_at = '1' WHERE execution_id = ?1 AND kind = ?2",
+        rusqlite::params![execution_id, worker_escalation::WORKER_BLOCKED_ATTENTION_KIND],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE worker_proposals SET created_at = '1' WHERE execution_id = ?1 AND kind = 'blocked'",
+        [execution_id],
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_blocker_reported_after_publication_still_settles_as_blocked() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _, chore_id, execution_id) = fixture(workspace.path());
+    propose(
+        &db,
+        &execution_id,
+        &chore_id,
+        ProposalKind::PrCreated,
+        &serde_json::json!({"pr_url": PR}).to_string(),
+        "pr-created",
+    );
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE worker_proposals SET created_at = '1' WHERE execution_id = ?1",
+            [&execution_id],
+        )
+        .unwrap();
+    propose(
+        &db,
+        &execution_id,
+        &chore_id,
+        ProposalKind::Blocked,
+        r#"{"reason":"CI cannot be repaired"}"#,
+        "blocked",
+    );
+    let TestHarness { handler, .. } = shipped_harness(&db, workspace.path());
+    let handler = handler.with_branch_verifier(StubBranchVerifier::ok(&expected_branch_name(
+        &execution_id,
+        &BranchNaming::BossExecPrefix,
+        None,
+    )));
+    assert!(
+        handler
+            .unresolved_worker_signal_reason(&db.get_execution(&execution_id).unwrap())
+            .is_some()
+    );
+    assert!(matches!(
+        handler.on_stop(&execution_id).await,
+        StopOutcome::RunDoneDeclaredWithoutDelivery { .. }
+    ));
+    assert_eq!(db.get_execution(&execution_id).unwrap().status, ExecutionStatus::Failed);
+    assert_eq!(chore(&db, &chore_id).status, TaskStatus::Blocked);
+}
+
+#[tokio::test]
+async fn verified_delivery_drops_only_the_old_blocker_while_escalation_holds() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _, chore_id, execution_id) = fixture(workspace.path());
+    propose(
+        &db,
+        &execution_id,
+        &chore_id,
+        ProposalKind::Blocked,
+        r#"{"reason":"old problem"}"#,
+        "blocked",
+    );
+    age_blocker(&db, &execution_id);
+    propose(
+        &db,
+        &execution_id,
+        &chore_id,
+        ProposalKind::PrCreated,
+        &serde_json::json!({"pr_url": PR}).to_string(),
+        "pr-created",
+    );
+    propose(
+        &db,
+        &execution_id,
+        &chore_id,
+        ProposalKind::EffortEscalation,
+        r#"{"requested_level":"large","reason":"needs attention"}"#,
+        "escalation",
+    );
+    let TestHarness { handler, .. } = shipped_harness(&db, workspace.path());
+    let handler = handler.with_branch_verifier(StubBranchVerifier::ok(&expected_branch_name(
+        &execution_id,
+        &BranchNaming::BossExecPrefix,
+        None,
+    )));
+    assert!(matches!(
+        handler.on_stop(&execution_id).await,
+        StopOutcome::EscalationPending { .. }
+    ));
+    assert!(db.get_execution(&execution_id).unwrap().status.is_live());
+    let handler = handler.with_worker_signal_hold_limit_secs(0);
+    assert!(
+        handler
+            .settle_worker_signal(&db.get_execution(&execution_id).unwrap(), true)
+            .await
+            .is_some(),
+        "the escalation still has its bounded hold"
+    );
+}
+
+#[tokio::test]
+async fn association_verdict_controls_the_sync_blocker_veto() {
+    for verdict in ["associated", "unassociated", "error"] {
+        let workspace = tempdir().unwrap();
+        let (_dir, db, _, chore_id, execution_id) = fixture(workspace.path());
+        propose(
+            &db,
+            &execution_id,
+            &chore_id,
+            ProposalKind::Blocked,
+            r#"{"reason":"old problem"}"#,
+            "blocked",
+        );
+        age_blocker(&db, &execution_id);
+        propose(
+            &db,
+            &execution_id,
+            &chore_id,
+            ProposalKind::PrCreated,
+            &serde_json::json!({"pr_url": PR}).to_string(),
+            "pr-created",
+        );
+        let verifier = match verdict {
+            "associated" => StubBranchVerifier::ok(&expected_branch_name(
+                &execution_id,
+                &BranchNaming::BossExecPrefix,
+                None,
+            )),
+            "unassociated" => StubBranchVerifier::ok("someone-elses-branch"),
+            _ => StubBranchVerifier::err("GitHub temporarily unavailable"),
+        };
+        let TestHarness { handler, .. } = shipped_harness(&db, workspace.path());
+        let handler = handler
+            .with_branch_verifier(verifier)
+            .with_worker_signal_hold_limit_secs(i64::MAX);
+        let execution = db.get_execution(&execution_id).unwrap();
+        assert!(
+            handler.unresolved_worker_signal_reason(&execution).is_some(),
+            "unverified reports cannot lift a veto"
+        );
+        assert!(handler.settle_worker_signal(&execution, false).await.is_none());
+        assert_eq!(
+            handler.unresolved_worker_signal_reason(&execution).is_none(),
+            verdict == "associated"
+        );
+        if verdict == "associated" {
+            handler
+                .feature_flags
+                .set(boss_feature_flags::HONOR_BLOCKED_DECLARATIONS_FLAG, false)
+                .unwrap();
+            assert!(
+                handler.unresolved_worker_signal_reason(&execution).is_some(),
+                "flag off restores the hold even with cached verification"
+            );
+            handler
+                .feature_flags
+                .set(boss_feature_flags::HONOR_BLOCKED_DECLARATIONS_FLAG, true)
+                .unwrap();
+            propose(
+                &db,
+                &execution_id,
+                &chore_id,
+                ProposalKind::Blocked,
+                r#"{"reason":"new problem after publication"}"#,
+                "new-blocker",
+            );
+            assert!(
+                handler.unresolved_worker_signal_reason(&execution).is_some(),
+                "cached verification must not override a newer blocker"
+            );
+        }
+        if verdict == "error" {
+            assert!(handler.settle_worker_signal(&execution, true).await.is_none());
+            assert!(matches!(
+                handler.on_stop(&execution_id).await,
+                StopOutcome::EscalationPending { .. }
+            ));
+            assert!(db.get_execution(&execution_id).unwrap().status.is_live());
+            assert_ne!(chore(&db, &chore_id).status, TaskStatus::Blocked);
+        }
+    }
 }

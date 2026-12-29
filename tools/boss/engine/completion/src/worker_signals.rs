@@ -562,14 +562,19 @@ impl WorkerCompletionHandler {
     }
 
     /// `Some(reason)` when `execution` has at least one *unresolved*
-    /// (`status != "resolved"`) worker-escalation/blocker attention item —
-    /// the condition [`Self::nudge_or_park`] uses to suppress the
-    /// "produce a PR" auto-nudge loop. `None` when there is none (never
-    /// filed, or filed-and-resolved).
+    /// (`status != "resolved"`) worker-escalation, blocker, or
+    /// PR-metadata-baseline-missing attention item — the condition
+    /// [`Self::nudge_or_park`] uses to suppress the "produce a PR"
+    /// auto-nudge loop. `None` when there is none (never filed, or
+    /// filed-and-resolved).
     ///
     /// Kind and unresolved status are the only predicates: the nudge breaker
     /// is never allowed to close this hold. [`Self::settle_worker_signal`]
-    /// bounds it instead.
+    /// bounds only the worker-blocker and escalation holds. The
+    /// baseline-missing hold lasts until a person resolves its attention item.
+    /// A leftover worker blocker on a primary run that already has delivery
+    /// the PR finalizer would accept is not this hold: it must not veto
+    /// completion authority, the declaration ask, or unanswered-ask close.
     pub(super) fn unresolved_worker_signal_reason(&self, execution: &crate::work::WorkExecution) -> Option<String> {
         self.try_unresolved_worker_signal_reason(execution).ok().flatten()
     }
@@ -585,6 +590,16 @@ impl WorkerCompletionHandler {
             .map(|i| i.kind.as_str())
             .collect();
         if open.is_empty() {
+            return Ok(None);
+        }
+        if self
+            .feature_flags
+            .is_enabled(boss_feature_flags::HONOR_BLOCKED_DECLARATIONS_FLAG)
+            && open
+                .iter()
+                .all(|kind| *kind == worker_escalation::WORKER_BLOCKED_ATTENTION_KIND)
+            && self.stale_blocker_yields_to_primary_delivery(execution)
+        {
             return Ok(None);
         }
         Ok(Some(format!(
