@@ -808,29 +808,23 @@ mod tests {
 
     #[test]
     fn working_claude_run_with_background_command_is_still_flagged_hung() {
-        use boss_engine_live_worker_state::semantic_progress::{
-            SemanticProgressCheckpoint, SemanticToolCondition, SemanticTurnCondition,
-        };
         let (state, _tmp) = super::super::tests::test_server_state();
+        state.feature_flags.set("bounded_tool_hang_probe", true).unwrap();
         let now = boss_engine_utils::epoch_time::now_epoch_secs();
-        let stale = boss_engine_live_worker_state::iso8601_utc(now - 3600);
+        let stale_secs = now - boss_engine_runtime::hung_worker::OPEN_TOOL_HANG_LIMIT_SECS - 1;
         state
             .live_worker_states
             .register_spawn(1, "claude-run", "opus", 4242, None);
-        state.live_worker_states.apply_event(
+        state.live_worker_states.apply_hook_event(
             1,
+            boss_engine_live_worker_state::HookOrigin {
+                observed_at_ms: Some(stale_secs * 1000),
+                ..Default::default()
+            },
             &boss_protocol::WorkerEvent::PreToolUse {
                 session_id: "s".into(),
                 tool_name: "Bash".into(),
                 tool_input: serde_json::json!({"command": "sleep 9999"}),
-            },
-        );
-        state.live_worker_states.seed_semantic_progress(
-            1,
-            &SemanticProgressCheckpoint {
-                progress_at: stale,
-                tool_condition: SemanticToolCondition::InFlight,
-                turn_condition: SemanticTurnCondition::InTurn,
             },
         );
         // Simulate a live Claude background command: present in `live_runs`,
