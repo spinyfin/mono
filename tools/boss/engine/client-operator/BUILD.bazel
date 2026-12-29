@@ -5,8 +5,10 @@ exports_files(["Cargo.toml"])
 
 DEPS = [
     "//tools/boss/engine/client-grpc",
+    "//tools/boss/engine/driver",
     "//tools/boss/engine/feature-flags",
     "//tools/boss/engine/storage-values",
+    "//tools/boss/engine/transcript-markdown:transcript_markdown",
     "//tools/boss/engine/work-db",
     "//tools/boss/protocol",
     "//tools/boss/protocol-client:protocol-client-operator",
@@ -99,3 +101,33 @@ rust_test(
         "merge_review_reads",
     ]
 ]
+
+rust_test(
+    name = "runs_reads_test",
+    size = "small",
+    srcs = ["tests/runs_reads.rs"],
+    edition = "2024",
+    deps = [
+        ":client-operator",
+        "//tools/boss/engine/client-auth",
+        "//tools/boss/protocol-client",
+    ] + DEPS + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+rust_test(
+    name = "transcript_test",
+    size = "small",
+    srcs = ["tests/transcript.rs"],
+    edition = "2024",
+    deps = [
+        ":client-operator",
+    ] + DEPS + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)

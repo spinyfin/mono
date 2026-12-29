@@ -20,6 +20,9 @@ use boss_protocol::{
 };
 use boss_protocol_client_operator::v1 as proto;
 
+mod runs;
+pub use runs::*;
+
 /// Error returned when a protobuf message cannot be converted back to the
 /// corresponding `boss_protocol` domain value.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +30,7 @@ pub enum ConvertError {
     MissingField(&'static str),
     UnknownEnum { name: &'static str, value: i32 },
     OutOfRange { field: &'static str, value: u64 },
+    InvalidJson { field: &'static str, message: String },
 }
 
 impl fmt::Display for ConvertError {
@@ -35,6 +39,7 @@ impl fmt::Display for ConvertError {
             Self::MissingField(field) => write!(f, "missing required field `{field}`"),
             Self::UnknownEnum { name, value } => write!(f, "unknown `{name}` enum value {value}"),
             Self::OutOfRange { field, value } => write!(f, "field `{field}` value {value} is out of range"),
+            Self::InvalidJson { field, message } => write!(f, "invalid JSON in `{field}`: {message}"),
         }
     }
 }
@@ -138,7 +143,7 @@ fn task_kind_from_proto(value: i32) -> Result<TaskKind, ConvertError> {
     }
 }
 
-fn effort_to_proto(value: EffortLevel) -> proto::PlanEffortLevel {
+pub(crate) fn effort_to_proto(value: EffortLevel) -> proto::PlanEffortLevel {
     match value {
         EffortLevel::Trivial => proto::PlanEffortLevel::Trivial,
         EffortLevel::Small => proto::PlanEffortLevel::Small,
@@ -148,7 +153,7 @@ fn effort_to_proto(value: EffortLevel) -> proto::PlanEffortLevel {
     }
 }
 
-fn effort_from_proto(value: i32) -> Result<EffortLevel, ConvertError> {
+pub(crate) fn effort_from_proto(value: i32) -> Result<EffortLevel, ConvertError> {
     match proto::PlanEffortLevel::try_from(value) {
         Ok(proto::PlanEffortLevel::Trivial) => Ok(EffortLevel::Trivial),
         Ok(proto::PlanEffortLevel::Small) => Ok(EffortLevel::Small),

@@ -1128,7 +1128,6 @@ fn dispatch_concurrency_help_uses_current_pool_layout() {
     assert!(!help.contains("Deck 4"), "{help}");
     assert!(!help.contains("main workers 9-32"), "{help}");
 }
-
 #[test]
 fn retention_help_prints_the_shared_default_policies() {
     use boss_engine_storage_values::retention_defaults as defaults;
@@ -1161,4 +1160,60 @@ fn retention_help_prints_the_shared_default_policies() {
             assert!(help.contains(value), "{command:?} help missing {value}: {help}");
         }
     }
+}
+
+#[test]
+fn work_executions_json_matches_recorded_snapshot() {
+    let exec = WorkExecution::builder()
+        .id("exec_1")
+        .work_item_id("task_1")
+        .kind(boss_protocol::ExecutionKind::TaskImplementation)
+        .status(boss_protocol::ExecutionStatus::Failed)
+        .repo_remote_url("git@github.com:spinyfin/mono.git")
+        .cube_workspace_id("ws_1")
+        .host_id("local")
+        .created_at("1700000000")
+        .build();
+    let run = WorkRun::builder()
+        .id("run_1")
+        .agent_id("worker-1")
+        .execution_id("exec_1")
+        .created_at("1700000001")
+        .status("failed")
+        .error_text("pre-start failure")
+        .build();
+    let audit = boss_protocol::TaskFieldAuditRow::builder()
+        .property("reconciliation")
+        .old_value("running")
+        .new_value("orphaned")
+        .actor("engine")
+        .basis("reconcile")
+        .changed_at("1700000060")
+        .detail("Reconciled execution exec_1")
+        .build();
+    let rows = [work_executions::ExecutionRow { exec, runs: vec![run] }];
+    let json = work_executions::format_work_executions(true, "task_1", &rows, &[audit]);
+    assert_eq!(json, include_str!("../tests/snapshots/work_executions.txt"));
+
+    let text = work_executions::format_work_executions(
+        false,
+        "task_1",
+        &rows,
+        &[boss_protocol::TaskFieldAuditRow::builder()
+            .property("reconciliation")
+            .actor("engine")
+            .basis("reconcile")
+            .changed_at("1700000060")
+            .detail("Reconciled execution exec_1")
+            .build()],
+    );
+    assert!(
+        text.contains("exec_1  [failed]  kind=task_implementation  host=local  workspace=ws_1"),
+        "{text}"
+    );
+    assert!(text.contains("  error: pre-start failure"), "{text}");
+    assert!(
+        text.contains("Reconciliation history:\n  Reconciled execution exec_1\n"),
+        "{text}"
+    );
 }

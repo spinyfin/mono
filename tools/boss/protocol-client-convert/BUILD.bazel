@@ -16,6 +16,7 @@ rust_library(
         "//tools/boss/engine/host-load",
         "//tools/boss/protocol",
         "//tools/boss/protocol-client:protocol-client-operator",
+        "@mono_crates_rs//serde_json",
     ],
 )
 
@@ -28,5 +29,6 @@ rust_test(
         "//tools/boss/engine/host-load",
         "//tools/boss/protocol",
         "//tools/boss/protocol-client:protocol-client-operator",
+        "@mono_crates_rs//serde_json",
     ],
 )

@@ -1416,7 +1416,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 work_item_id,
                 state_root,
             },
-        } => work_executions::work_executions(cli.json, state_root, &work_item_id),
+        } => work_executions::work_executions(&cli.socket_path, cli.json, state_root, &work_item_id).await,
         Command::Work {
             action: WorkAction::ProjectPlan {
                 design_task_id,
@@ -1436,7 +1436,19 @@ async fn dispatch(cli: Cli) -> Result<()> {
                             state_root,
                         },
                 },
-        } => proposals::work_proposals_list(cli.json, state_root, execution_id, work_item_id, kind, state, limit),
+        } => {
+            proposals::work_proposals_list(
+                &cli.socket_path,
+                cli.json,
+                state_root,
+                execution_id,
+                work_item_id,
+                kind,
+                state,
+                limit,
+            )
+            .await
+        }
         Command::Work {
             action:
                 WorkAction::Proposals {
@@ -1446,7 +1458,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                             state_root,
                         },
                 },
-        } => proposals::work_proposals_show(cli.json, state_root, &proposal_id),
+        } => proposals::work_proposals_show(&cli.socket_path, cli.json, state_root, &proposal_id).await,
         Command::Workspace { action } => workspace::run(&cli.socket_path, cli.json, action).await,
         Command::Review {
             action: review::ReviewAction::Start { pr_number, repo },
@@ -1771,7 +1783,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
         }
         Command::Attachments {
             action: AttachmentsAction::List { work_item, state_root },
-        } => attachments_list(cli.json, state_root, work_item),
+        } => attachments_list(&cli.socket_path, cli.json, state_root, work_item).await,
         Command::Attachments {
             action:
                 AttachmentsAction::Sweep {
@@ -2020,12 +2032,76 @@ async fn executions_prune(
     executions_prune_from_db(json, state_root, older_than_days, keep_per_work_item, dry_run)
 }
 
+const LIST_ATTACHMENTS_PATH: &str = "/boss.client.v1.BoardService/ListAttachments";
 /// `bossctl attachments list` — stored screenshot evidence, newest first.
 ///
-/// Reads `state.db` directly like every other direct-DB verb, so it answers
-/// "what evidence exists" even when the engine (and therefore the loopback
-/// gallery) is not running.
-fn attachments_list(json: bool, state_root: Option<PathBuf>, work_item: Option<String>) -> Result<()> {
+/// Uses `BoardService.ListAttachments` over the engine's client API; falls back
+/// to the previous direct `state.db` read **only** when the engine reports
+/// `client_operator_api` disabled.
+async fn attachments_list(
+    socket_path: &Option<String>,
+    json: bool,
+    state_root: Option<PathBuf>,
+    work_item: Option<String>,
+) -> Result<()> {
+    let api = api_client::ApiClient::connect_for_state(
+        socket_path,
+        state_root.as_deref(),
+        api_client::PermissionHint::CoordinatorAllowed,
+    )
+    .await?;
+    let client = boss_protocol_client::v1::board_service_client::BoardServiceClient::new(api.channel());
+    let outcome = api
+        .call_outcome(LIST_ATTACHMENTS_PATH, || {
+            let mut client = client.clone();
+            let body = boss_protocol_client::v1::ListAttachmentsRequest {
+                work_item_id: work_item.clone(),
+            };
+            async move { client.list_attachments(api_client::request(body)).await }
+        })
+        .await?;
+    match outcome {
+        api_client::ApiCallOutcome::Ok(response) => {
+            let attachments: Vec<boss_protocol::WorkAttachment> = response
+                .into_inner()
+                .attachments
+                .into_iter()
+                .map(attachment_from_proto)
+                .collect::<Result<_>>()?;
+            render_attachments_list(json, &attachments)
+        }
+        api_client::ApiCallOutcome::DisabledByFlag { .. } => attachments_list_from_db(json, state_root, work_item),
+    }
+}
+
+fn attachment_from_proto(attachment: boss_protocol_client::v1::Attachment) -> Result<boss_protocol::WorkAttachment> {
+    use boss_protocol_client::v1::AttachmentMediaType as ProtoMedia;
+    let media_type = match ProtoMedia::try_from(attachment.media_type) {
+        Ok(ProtoMedia::Png) => boss_protocol::AttachmentMediaType::Png,
+        Ok(ProtoMedia::Jpeg) => boss_protocol::AttachmentMediaType::Jpeg,
+        Ok(ProtoMedia::Unspecified) | Err(_) => {
+            bail!("unknown attachment media type value {}", attachment.media_type)
+        }
+    };
+    Ok(boss_protocol::WorkAttachment {
+        id: attachment.id,
+        execution_id: attachment.execution_id,
+        work_item_id: attachment.work_item_id,
+        caption: attachment.caption,
+        content_digest: attachment.content_digest,
+        created_at: attachment.created_at,
+        media_type,
+        pixel_height: attachment.pixel_height,
+        pixel_width: attachment.pixel_width,
+        size_bytes: attachment.size_bytes,
+        source_name: attachment.source_name,
+        reclaimed_at: attachment.reclaimed_at,
+    })
+}
+
+/// Direct `state.db` read for `attachments list`, kept only while the
+/// `client_operator_api` kill switch is off.
+fn attachments_list_from_db(json: bool, state_root: Option<PathBuf>, work_item: Option<String>) -> Result<()> {
     let db = open_state_db(state_root)?;
     let attachments = match work_item {
         Some(id) => {
@@ -2037,16 +2113,19 @@ fn attachments_list(json: bool, state_root: Option<PathBuf>, work_item: Option<S
         }
         None => db.list_all_work_attachments().context("listing attachments")?,
     };
+    render_attachments_list(json, &attachments)
+}
 
+fn render_attachments_list(json: bool, attachments: &[boss_protocol::WorkAttachment]) -> Result<()> {
     if json {
-        println!("{}", serde_json::to_string_pretty(&attachments)?);
+        println!("{}", serde_json::to_string_pretty(attachments)?);
         return Ok(());
     }
     if attachments.is_empty() {
         println!("no stored attachments");
         return Ok(());
     }
-    for attachment in &attachments {
+    for attachment in attachments {
         let state = if attachment.is_reclaimed() {
             "reclaimed"
         } else {

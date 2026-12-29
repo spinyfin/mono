@@ -18,14 +18,12 @@ use crate::auth_interceptor::{CallerIdentity, ClientAuthInterceptor, LocalPeerCl
 use crate::coordinator_service::buffered_stream_with_shutdown;
 use crate::document::chunks_from_markdown;
 use crate::limits::ClientApiLimits;
-use crate::method_policy::MethodPolicy;
+use crate::method_policy::{AuthMode, LocalAccess, MethodPolicy};
 use crate::owner_questions;
 use crate::review_guide::{chunks_from_response, refuse_unary_oversize};
 use crate::stream_gate::{RemoteStreamGate, gated_replay};
-use boss_feature_flags::{
-    CLIENT_ANSWER_OWNER_QUESTIONS_FLAG, CLIENT_MERGE_WHEN_READY_FLAG, CLIENT_OWNER_QUESTIONS_FLAG,
-    CLIENT_REVIEW_GUIDE_FLAG, CLIENT_WORK_ITEM_DOCUMENT_FLAG, CLIENT_WORK_ITEM_SCREENSHOTS_FLAG,
-};
+use boss_feature_flags::{CLIENT_ANSWER_OWNER_QUESTIONS_FLAG, CLIENT_MERGE_WHEN_READY_FLAG, CLIENT_OPERATOR_API_FLAG, CLIENT_OWNER_QUESTIONS_FLAG, CLIENT_REVIEW_GUIDE_FLAG, CLIENT_WORK_ITEM_DOCUMENT_FLAG, CLIENT_WORK_ITEM_SCREENSHOTS_FLAG};
+use boss_protocol::CoordinatorAccess;
 use boss_protocol_client::Validate;
 
 /// Per-operation caller policies for `BoardService`.
@@ -51,6 +49,16 @@ pub(crate) const POLICIES: &[MethodPolicy] = &[
         kill_switch: Some(CLIENT_WORK_ITEM_SCREENSHOTS_FLAG),
     },
     MethodPolicy::operator_device_rpc("/boss.client.v1.BoardService/GetWorkItemDocumentStream"),
+    MethodPolicy {
+        path: "/boss.client.v1.BoardService/ListAttachments",
+        auth_mode: AuthMode::Standard,
+        device_allowed: false,
+        local_access: LocalAccess::CoordinatorPolicy {
+            access: CoordinatorAccess::Allow,
+            is_read: true,
+        },
+        kill_switch: Some(CLIENT_OPERATOR_API_FLAG),
+    },
 ];
 
 /// One screenshot row, projected from `work_attachments` by the engine
@@ -191,6 +199,12 @@ pub trait BoardRuntime: Send + Sync {
         Err(Status::unimplemented("work-item-screenshots/1 is not available").into())
     }
 
+    /// List stored screenshot evidence across all work items, or scoped to one
+    /// work item (canonical or friendly reference), newest first.
+    async fn list_attachments(&self, work_item_id: Option<&str>) -> Result<ListAttachmentsResponse, Box<Status>> {
+        let _ = work_item_id;
+        Err(Status::unimplemented("list_attachments is not available").into())
+    }
     /// Subscribe to board invalidation events emitted as products change.
     fn subscribe_board_changes(&self) -> broadcast::Receiver<BoardChange>;
 
@@ -1092,6 +1106,25 @@ impl board_service_server::BoardService for Boards {
             .map_err(|error| *error)?;
         Ok(Response::new(response))
     }
+
+    async fn list_attachments(
+        &self,
+        request: Request<ListAttachmentsRequest>,
+    ) -> Result<Response<ListAttachmentsResponse>, Status> {
+        request
+            .get_ref()
+            .validate()
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        let work_item_id = request.into_inner().work_item_id;
+        let response = self
+            .hub()
+            .map_err(|error| *error)?
+            .runtime()
+            .list_attachments(work_item_id.as_deref())
+            .await
+            .map_err(|error| *error)?;
+        Ok(Response::new(response))
+    }
 }
 
 fn strip_merge_from_frame(frame: &mut NavigatorFrame) {
@@ -1434,6 +1467,28 @@ fn screenshot_to_proto(screenshot: &ScreenshotMetadata) -> WorkItemScreenshot {
         created_at: screenshot.created_at.clone(),
         reclaimed_at: screenshot.reclaimed_at.clone(),
         revision_seq: screenshot.revision_seq,
+    }
+}
+
+/// Map a domain [`boss_protocol::WorkAttachment`] onto the v1 gRPC message.
+pub fn attachment_to_proto(attachment: &boss_protocol::WorkAttachment) -> Attachment {
+    let media_type = match attachment.media_type {
+        boss_protocol::AttachmentMediaType::Png => AttachmentMediaType::Png,
+        boss_protocol::AttachmentMediaType::Jpeg => AttachmentMediaType::Jpeg,
+    };
+    Attachment {
+        id: attachment.id.clone(),
+        execution_id: attachment.execution_id.clone(),
+        work_item_id: attachment.work_item_id.clone(),
+        caption: attachment.caption.clone(),
+        content_digest: attachment.content_digest.clone(),
+        created_at: attachment.created_at.clone(),
+        media_type: media_type as i32,
+        pixel_height: attachment.pixel_height,
+        pixel_width: attachment.pixel_width,
+        size_bytes: attachment.size_bytes,
+        source_name: attachment.source_name.clone(),
+        reclaimed_at: attachment.reclaimed_at.clone(),
     }
 }
 

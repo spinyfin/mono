@@ -7,13 +7,10 @@ use std::time::Duration;
 use boss_client_grpc::{LocalOperationAdmission, Status};
 use boss_client_operator::{OperatorRuntime, RetentionPassPolicy, RetentionPassReport, RetentionPassTarget};
 use boss_execution_contracts::SendToAppError;
-use boss_protocol::{
-    CoordinatorAccess, EngineToAppRequest, EngineToAppResponse, FrontendRequest, WorkerTierDenial,
-    WorkerTierDenialReason,
-};
+use boss_protocol::{CoordinatorAccess, EngineToAppRequest, EngineToAppResponse, FrontendEvent, FrontendRequest, WorkerTierDenial, WorkerTierDenialReason};
 use boss_work_db::WorkDb;
 
-use super::ServerState;
+use super::{Dispatch, ServerState, SessionSink};
 
 /// Engine-side implementation of [`OperatorRuntime`] and
 /// [`LocalOperationAdmission`].
@@ -81,7 +78,6 @@ impl OperatorRuntime for AppOperatorRuntime {
             Box::new(Status::internal("work database is unavailable"))
         })
     }
-
     fn admit_local_request(&self, peer_pid: Option<i32>, request: &FrontendRequest) -> Result<(), Box<Status>> {
         let peer_class = self.state.classify_peer(peer_pid);
         match self.state.admit_local_request(&peer_class, peer_pid, request) {
@@ -119,7 +115,6 @@ impl OperatorRuntime for AppOperatorRuntime {
     fn engine_version(&self) -> String {
         boss_engine_runtime::build_info::version().to_owned()
     }
-
     fn live_metrics(&self) -> Vec<boss_protocol::MetricLiveEntry> {
         super::metrics::live_metric_entries(&self.state.metrics)
     }
@@ -149,5 +144,35 @@ impl OperatorRuntime for AppOperatorRuntime {
         )
         .await
         .map_err(|error| Box::new(Status::internal(format!("{error:#}"))))
+    }
+
+    async fn dispatch_local_request(
+        &self,
+        peer_pid: Option<i32>,
+        request: FrontendRequest,
+    ) -> Result<FrontendEvent, Box<Status>> {
+        self.admit_local_request(peer_pid, &request)?;
+        let (closed_tx, _closed_rx) = tokio::sync::oneshot::channel();
+        let sink = Arc::new(SessionSink::new(closed_tx, self.state.metrics.clone()));
+        let session_id = self.state.allocate_session_id();
+        let request_id = format!("grpc-{session_id}");
+        let ctx = Dispatch::builder()
+            .server_state(self.state.clone())
+            .work_db(self.state.work_db.clone())
+            .sink(sink.clone())
+            .session_id(session_id)
+            .request_id(request_id)
+            .maybe_peer_pid(peer_pid)
+            .recv_instant(std::time::Instant::now())
+            .decode_ms(0.0)
+            .build();
+        boss_engine_utils::heap_future::on_heap(|| super::dispatch::dispatch_request(ctx, request, false)).await;
+        sink.close();
+        sink.next_laned()
+            .await
+            .map(|(_, envelope)| envelope.payload)
+            .ok_or_else(|| Box::new(Status::internal("engine handler returned no response")))
+    }
+}
     }
 }

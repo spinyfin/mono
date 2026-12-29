@@ -94,6 +94,15 @@ impl Validate for v1::AnswerOwnerQuestionRequest {
     }
 }
 
+impl Validate for v1::ListAttachmentsRequest {
+    fn validate(&self) -> Result<(), ValidationError> {
+        if let Some(work_item_id) = &self.work_item_id {
+            required(work_item_id, "work_item_id")?;
+        }
+        Ok(())
+    }
+}
+
 impl Validate for v1::HandshakeRequest {
     fn validate(&self) -> Result<(), ValidationError> {
         crate::negotiate::validate_range(self)?;

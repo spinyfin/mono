@@ -9,11 +9,13 @@ anyhow = { workspace = true }
 async-trait = { workspace = true }
 bon = { workspace = true }
 boss-client-grpc = { path = "../client-grpc" }
+boss-engine-driver = { path = "../driver" }
 boss-engine-storage-values = { path = "../storage-values" }
 boss-feature-flags = { path = "../feature-flags" }
 boss-protocol = { path = "../../protocol" }
 boss-protocol-client = { path = "../../protocol-client" }
 boss-protocol-client-convert = { path = "../../protocol-client-convert" }
+boss-transcript-markdown = { path = "../transcript-markdown" }
 boss-work-db = { path = "../work-db" }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["rt", "sync"] }

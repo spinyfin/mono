@@ -94,6 +94,7 @@ rust_binary(
 rust_test(
     name = "bossctl_test",
     size = "small",
+    compile_data = ["tests/snapshots/work_executions.txt"],
     crate = ":bossctl_lib",
     edition = "2024",
     visibility = ["//tools/boss/engine/core:__pkg__"],
@@ -136,6 +137,7 @@ rust_library(
         "//tools/boss/engine/feature-flags",
         "//tools/boss/engine/work-db-fixtures",
         "//tools/boss/protocol",
+        "//tools/boss/protocol-client",
     ] + all_crate_deps(
         cargo_only = True,
         normal = True,
@@ -164,6 +166,7 @@ rust_test(
         "//tools/boss/engine/feature-flags",
         "//tools/boss/engine/work-db-fixtures",
         "//tools/boss/protocol",
+        "//tools/boss/protocol-client",
         "//tools/boss/protocol-client:protocol-client-operator",
         "//tools/boss/protocol-client-convert",
     ] + all_crate_deps(

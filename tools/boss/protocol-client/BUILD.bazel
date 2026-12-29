@@ -26,6 +26,7 @@ proto_library(
     srcs = [
         "proto/boss/client/v1/attention.proto",
         "proto/boss/client/v1/merge_review.proto",
+        "proto/boss/client/v1/runs.proto",
         "proto/boss/client/v1/settings.proto",
         "proto/boss/client/v1/work_catalog.proto",
     ],

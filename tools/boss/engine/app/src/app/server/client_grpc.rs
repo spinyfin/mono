@@ -403,6 +403,44 @@ impl BoardRuntime for AppBoardRuntime {
         crate::app::review::execute_phone_answer_owner_question(&self.state, caller, request).await
     }
 
+    async fn list_attachments(
+        &self,
+        work_item_id: Option<&str>,
+    ) -> Result<boss_client_grpc::ClientAttachments, Box<boss_client_grpc::Status>> {
+        let runtime = self.clone();
+        let work_item_id = work_item_id.map(str::to_owned);
+        tokio::task::spawn_blocking(move || {
+            let db = runtime.state.work_db.query_connection().map_err(|error| {
+                tracing::error!(%error, "failed to open read connection for list_attachments");
+                Box::new(boss_client_grpc::Status::internal("work database is unavailable"))
+            })?;
+            let attachments = match work_item_id {
+                Some(ref_id) => {
+                    let resolved_id = db.resolve_work_item_ref_strict(&ref_id).map_err(|error| {
+                        let message = error.to_string();
+                        if message.contains(boss_protocol::WORK_ITEM_ID_NOT_FOUND_MARKER) {
+                            Box::new(boss_client_grpc::Status::not_found(message))
+                        } else {
+                            Box::new(boss_client_grpc::Status::invalid_argument(message))
+                        }
+                    })?;
+                    db.list_work_attachments_for_work_item(&resolved_id).map_err(|error| {
+                        tracing::error!(%error, work_item_id = %resolved_id, "failed to list attachments");
+                        Box::new(boss_client_grpc::Status::internal("listing attachments failed"))
+                    })?
+                }
+                None => db.list_all_work_attachments().map_err(|error| {
+                    tracing::error!(%error, "failed to list all attachments");
+                    Box::new(boss_client_grpc::Status::internal("listing attachments failed"))
+                })?,
+            };
+            Ok(boss_client_grpc::ClientAttachments {
+                attachments: attachments.iter().map(board_service::attachment_to_proto).collect(),
+            })
+        })
+        .await
+        .map_err(|error| Box::new(boss_client_grpc::Status::internal(error.to_string())))?
+    }
     fn subscribe_board_changes(&self) -> tokio::sync::broadcast::Receiver<BoardChange> {
         self.changes_tx.subscribe()
     }
