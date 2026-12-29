@@ -20,6 +20,9 @@ pub(super) fn format_measurement_usd_summary(m: &CostMeasurement) -> Option<Stri
         amount = format!("{amount} (of which ${subscription:.2} API-equivalent for subscription drivers)");
     }
     let mut notes = m.pricing_notes.clone();
+    for derivation in &m.credit_derived_usd {
+        notes.push(format!("derived: {}", derivation.label()));
+    }
     if m.unsplit_cache_write_runs > 0 {
         notes.push(format!(
             "unsplit_cache_write ×{} — priced at short-retention cache-write rate (Claude 5m / OpenAI 30m)",

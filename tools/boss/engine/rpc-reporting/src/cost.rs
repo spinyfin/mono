@@ -9,7 +9,7 @@
 
 use super::*;
 
-use boss_cost_pricing::RateTableUsdEstimator;
+use boss_cost_pricing::{ConfiguredRateTableUsdEstimator, KIRO_USD_PER_CREDIT};
 use boss_usage_report::{
     UsageRowsQuery, UsageSeriesQuery, build_usage_rows_report_with_coverage, build_usage_series_report,
 };
@@ -101,13 +101,14 @@ pub async fn handle_get_work_item_cost_report(ctx: Dispatch, req: FrontendReques
             }
         };
         let generated_at_epoch_s = boss_engine_utils::epoch_time::now_epoch_secs();
-        let mut report = boss_cost_report::build_task_cost_report(
+        let mut report = boss_cost_report::build_task_cost_report_with_kiro_rate(
             &task.id,
             task.short_id,
             &task.name,
             &records,
             estimate_usd,
             generated_at_epoch_s,
+            services.kiro_credit_usd_rate().unwrap_or(KIRO_USD_PER_CREDIT),
         );
         report.revisions_included = revisions_included;
         send_response(&sink, &request_id, FrontendEvent::WorkItemCostReport { report });
@@ -138,12 +139,13 @@ pub async fn handle_get_cost_window_report(ctx: Dispatch, req: FrontendRequest) 
         };
         work_db.resolve_cost_record_drivers(&mut records);
         let generated_at_epoch_s = boss_engine_utils::epoch_time::now_epoch_secs();
-        let report = boss_cost_report::build_window_cost_report(
+        let report = boss_cost_report::build_window_cost_report_with_kiro_rate(
             since_epoch_s,
             until_epoch_s,
             &records,
             estimate_usd,
             generated_at_epoch_s,
+            services.kiro_credit_usd_rate().unwrap_or(KIRO_USD_PER_CREDIT),
         );
         send_response(&sink, &request_id, FrontendEvent::CostWindowReport { report });
     }
@@ -174,13 +176,14 @@ pub async fn handle_get_top_cost_consumers(ctx: Dispatch, req: FrontendRequest) 
         };
         work_db.resolve_cost_record_drivers(&mut records);
         let generated_at_epoch_s = boss_engine_utils::epoch_time::now_epoch_secs();
-        let report = boss_cost_report::build_top_cost_report(
+        let report = boss_cost_report::build_top_cost_report_with_kiro_rate(
             since_epoch_s,
             until_epoch_s,
             limit,
             &records,
             estimate_usd,
             generated_at_epoch_s,
+            services.kiro_credit_usd_rate().unwrap_or(KIRO_USD_PER_CREDIT),
         );
         send_response(&sink, &request_id, FrontendEvent::TopCostConsumers { report });
     }
@@ -366,6 +369,7 @@ pub async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendRequest)
         enrol_kiro: services
             .feature_flags()
             .is_enabled(boss_feature_flags::KIRO_EXPERIMENT_ENROLMENT_FLAG),
+        kiro_usd_per_credit: Some(services.kiro_credit_usd_rate().unwrap_or(KIRO_USD_PER_CREDIT)),
     };
     let mut outcomes = boss_cost_report::outcomes::build_experiment_outcomes_with_options(&records, &options);
     if let Some(key) = experiment.as_deref() {
@@ -567,6 +571,9 @@ pub async fn handle_get_token_usage_rows(ctx: Dispatch, req: FrontendRequest) {
         return send_work_error(&sink, &request_id, message);
     }
     services.clone().spawn_coordinator_usage_refresh();
+    let estimator =
+        ConfiguredRateTableUsdEstimator::new(services.kiro_credit_usd_rate().unwrap_or(KIRO_USD_PER_CREDIT));
+    let estimator: &dyn boss_usage_report::UsdEstimator = &estimator;
     let build = || {
         work_db
             .usage_records_for_window(since_epoch_s, until_epoch_s)
@@ -574,8 +581,8 @@ pub async fn handle_get_token_usage_rows(ctx: Dispatch, req: FrontendRequest) {
                 build_usage_rows_report_with_coverage(
                     &query,
                     &records,
-                    estimate_usd.then_some(&RateTableUsdEstimator),
-                    Some(&RateTableUsdEstimator),
+                    estimate_usd.then_some(estimator),
+                    Some(estimator),
                 )
             })
     };
@@ -638,11 +645,11 @@ pub async fn handle_get_token_usage_stage_breakdown(ctx: Dispatch, req: Frontend
     if let Err(err) = work_db.fill_usage_chain_executions(&mut records) {
         return send_work_error(&sink, &request_id, &err);
     }
-    let report = boss_usage_report::build_usage_stage_breakdown_report(
-        &query,
-        &records,
-        estimate_usd.then_some(&RateTableUsdEstimator),
-    );
+    let estimator =
+        ConfiguredRateTableUsdEstimator::new(services.kiro_credit_usd_rate().unwrap_or(KIRO_USD_PER_CREDIT));
+    let estimator: &dyn boss_usage_report::UsdEstimator = &estimator;
+    let report =
+        boss_usage_report::build_usage_stage_breakdown_report(&query, &records, estimate_usd.then_some(estimator));
     send_response(&sink, &request_id, FrontendEvent::TokenUsageStageBreakdown { report });
 }
 
@@ -690,7 +697,10 @@ pub async fn handle_get_token_usage_series(ctx: Dispatch, req: FrontendRequest) 
         Ok(records) => records,
         Err(err) => return send_work_error(&sink, &request_id, &err),
     };
-    let mut report = build_usage_series_report(&query, &records, estimate_usd.then_some(&RateTableUsdEstimator));
+    let estimator =
+        ConfiguredRateTableUsdEstimator::new(services.kiro_credit_usd_rate().unwrap_or(KIRO_USD_PER_CREDIT));
+    let estimator: &dyn boss_usage_report::UsdEstimator = &estimator;
+    let mut report = build_usage_series_report(&query, &records, estimate_usd.then_some(estimator));
     attach_quota_history(
         &mut report,
         load_quota_history(&work_db, Some(since_epoch_s), Some(until_epoch_s)).await,
@@ -764,6 +774,7 @@ pub(crate) fn truncate_run_history_rows<T>(rows: &mut Vec<T>, limit: Option<u32>
 /// with the classifier it shares its definitions with.
 pub async fn handle_get_review_yield_report(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
+        services,
         work_db,
         sink,
         request_id,
@@ -785,7 +796,10 @@ pub async fn handle_get_review_yield_report(ctx: Dispatch, req: FrontendRequest)
         );
     }
     let generated_at_epoch_s = boss_engine_utils::epoch_time::now_epoch_secs();
-    match work_db.review_yield_report_with_pricing(&request, generated_at_epoch_s, Some(&RateTableUsdEstimator)) {
+    let estimator =
+        ConfiguredRateTableUsdEstimator::new(services.kiro_credit_usd_rate().unwrap_or(KIRO_USD_PER_CREDIT));
+    let estimator: &dyn boss_usage_report::UsdEstimator = &estimator;
+    match work_db.review_yield_report_with_pricing(&request, generated_at_epoch_s, Some(estimator)) {
         Ok(report) => send_response(&sink, &request_id, FrontendEvent::ReviewYieldReport { report }),
         Err(err) => send_work_error(&sink, &request_id, &err),
     }

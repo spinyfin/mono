@@ -83,8 +83,8 @@ async fn kiro_credits_capture_replay_and_report_across_boss_cost_commands() -> R
 
     let exp_arms = r#"{"kiro_test_exp":"treatment"}"#;
 
-    // 1. Full Kiro run (uses `claude-sonnet-5-5` to verify USD is NEVER priced
-    //    with Anthropic API rates even when the model name matches).
+    // 1. Full Kiro run (uses `claude-sonnet-5-5` to verify USD is derived from
+    //    credits at the per-credit rate, never from Anthropic API token rates).
     let kiro_exec = db.request_execution(
         RequestExecutionInput::builder()
             .work_item_id(&kiro_task.id)
@@ -237,17 +237,24 @@ async fn kiro_credits_capture_replay_and_report_across_boss_cost_commands() -> R
     }
 
     // ── `boss cost task` ───────────────────────────────────────────────
+    let kiro_full_credits = 0.0891193294527363 + 0.0058450264013267;
+    let kiro_full_usd = kiro_full_credits * 0.04;
     let task_envelope = run_boss(engine.socket_str(), &["cost", "task", &kiro_task.id, "--usd"])?;
     let task_json = &task_envelope["report"];
     assert_eq!(task_json["overall"]["runs_measured"], 0, "{task_json}");
     assert_eq!(task_json["overall"]["runs_excluded_credit_billed"], 1, "{task_json}");
     assert!(task_json["overall"]["input_tokens"].is_null(), "{task_json}");
-    assert!(task_json["overall"]["estimated_usd"].is_null(), "{task_json}");
-    assert_eq!(task_json["pricing_gaps"], json!([]), "{task_json}");
-    assert_eq!(
-        task_json["overall"]["unpriced_causes"][0]["cause"],
-        "credit_billed_unpriced"
+    assert!(
+        (task_json["overall"]["estimated_usd"].as_f64().unwrap() - kiro_full_usd).abs() < 1e-12,
+        "{task_json}"
     );
+    assert_eq!(task_json["pricing_gaps"], json!([]), "{task_json}");
+    assert!(task_json["overall"]["unpriced_causes"].is_null(), "{task_json}");
+    let task_derived = &task_json["overall"]["credit_derived_usd"][0];
+    assert_eq!(task_derived["unit"], PROVIDER_CREDIT_UNIT_KIRO);
+    assert!((task_derived["credits"].as_f64().unwrap() - kiro_full_credits).abs() < 1e-12);
+    assert!((task_derived["usd_per_credit"].as_f64().unwrap() - 0.04).abs() < 1e-12);
+    assert!((task_derived["usd"].as_f64().unwrap() - kiro_full_usd).abs() < 1e-12);
     let task_credits = &task_json["overall"]["provider_credits"][0];
     assert_eq!(task_credits["unit"], PROVIDER_CREDIT_UNIT_KIRO);
     assert!((task_credits["main"].as_f64().unwrap() - 0.0891193294527363).abs() < 1e-12);
@@ -256,7 +263,9 @@ async fn kiro_credits_capture_replay_and_report_across_boss_cost_commands() -> R
 
     let task_human = run_boss_human(engine.socket_str(), &["cost", "task", &kiro_task.id, "--usd"])?;
     assert!(task_human.contains("kiro_credit"), "{task_human}");
-    assert!(task_human.contains("credit_billed_unpriced"), "{task_human}");
+    assert!(task_human.contains("credits at $0.04/credit"), "{task_human}");
+    assert!(task_human.contains("derived:"), "{task_human}");
+    assert!(!task_human.contains("credit_billed_unpriced"), "{task_human}");
     assert!(task_human.contains("not counted as zero tokens"), "{task_human}");
     assert!(!task_human.contains("Total tokens: 0"), "{task_human}");
 
@@ -271,9 +280,17 @@ async fn kiro_credits_capture_replay_and_report_across_boss_cost_commands() -> R
         "{window_json}"
     );
     assert_eq!(window_json["overall"]["total_tokens"], 1_000_000, "{window_json}");
-    assert!((window_json["overall"]["estimated_usd"].as_f64().unwrap() - 2.0).abs() < 1e-9);
+    let window_kiro_credits = kiro_full_credits + 0.0125;
+    let window_kiro_usd = window_kiro_credits * 0.04;
+    assert!(
+        (window_json["overall"]["estimated_usd"].as_f64().unwrap() - (2.0 + window_kiro_usd)).abs() < 1e-9,
+        "{window_json}"
+    );
     assert_eq!(window_json["overall"]["estimated_usd_partial"], false);
     assert_eq!(window_json["pricing_gaps"], json!([]));
+    let window_derived = &window_json["overall"]["credit_derived_usd"][0];
+    assert!((window_derived["credits"].as_f64().unwrap() - window_kiro_credits).abs() < 1e-12);
+    assert!((window_derived["usd_per_credit"].as_f64().unwrap() - 0.04).abs() < 1e-12);
     let window_credits = &window_json["overall"]["provider_credits"][0];
     assert_eq!(window_credits["runs_with_credits"], 2);
     assert_eq!(window_credits["runs_with_main"], 1);
@@ -284,7 +301,8 @@ async fn kiro_credits_capture_replay_and_report_across_boss_cost_commands() -> R
     assert!(window_human.contains("CREDITS"), "{window_human}");
     assert!(window_human.contains("kiro_credit"), "{window_human}");
     assert!(window_human.contains("partial 1/2 runs"), "{window_human}");
-    assert!(window_human.contains("credit_billed_unpriced"), "{window_human}");
+    assert!(window_human.contains("credits at $0.04/credit"), "{window_human}");
+    assert!(!window_human.contains("credit_billed_unpriced"), "{window_human}");
 
     // ── `boss cost top` ────────────────────────────────────────────────
     let top_envelope = run_boss(engine.socket_str(), &["cost", "top", "--since", "1d", "--usd"])?;
@@ -293,9 +311,15 @@ async fn kiro_credits_capture_replay_and_report_across_boss_cost_commands() -> R
     assert_eq!(top_json["rows"][0]["driver"], "claude");
     assert_eq!(top_json["excluded_credit_billed_count"], 2);
     assert_eq!(top_json["credit_rows"].as_array().unwrap().len(), 2);
-    assert_eq!(
-        top_json["credit_rows"][0]["unpriceable_cause"],
-        "credit_billed_unpriced"
+    assert!(top_json["credit_rows"][0]["unpriceable_cause"].is_null(), "{top_json}");
+    assert!(
+        (top_json["credit_rows"][0]["credit_derived_usd"]["credits"]
+            .as_f64()
+            .unwrap()
+            - kiro_full_credits)
+            .abs()
+            < 1e-12,
+        "{top_json}"
     );
     assert_eq!(top_json["pricing_gaps"], json!([]));
 
@@ -305,7 +329,8 @@ async fn kiro_credits_capture_replay_and_report_across_boss_cost_commands() -> R
         "{top_human}"
     );
     assert!(top_human.contains("Top credit-billed runs"), "{top_human}");
-    assert!(top_human.contains("credit_billed_unpriced"), "{top_human}");
+    assert!(top_human.contains("credits at $0.04/credit"), "{top_human}");
+    assert!(!top_human.contains("credit_billed_unpriced"), "{top_human}");
 
     // ── `boss cost rows` ───────────────────────────────────────────────
     let rows_envelope = run_boss(
@@ -320,8 +345,9 @@ async fn kiro_credits_capture_replay_and_report_across_boss_cost_commands() -> R
         &["cost", "rows", "--since", "1d", "--depth", "run", "--usd"],
     )?;
     assert!(rows_human.contains("CREDITS"), "{rows_human}");
-    assert!(rows_human.contains("credit_billed_unpriced"), "{rows_human}");
+    assert!(!rows_human.contains("credit_billed_unpriced"), "{rows_human}");
     assert!(rows_human.contains("kiro_credit"), "{rows_human}");
+    assert!(rows_human.contains("credits at $0.04/credit"), "{rows_human}");
 
     // ── `boss cost series` ─────────────────────────────────────────────
     let series_envelope = run_boss(
@@ -331,8 +357,14 @@ async fn kiro_credits_capture_replay_and_report_across_boss_cost_commands() -> R
     let series_json = &series_envelope["report"];
     assert_eq!(series_json["buckets"].as_array().unwrap().len(), 1, "{series_json}");
     let cell = &series_json["buckets"][0]["cells"][0];
-    assert_eq!(cell["measurement"]["runs_total"], 1, "{series_json}");
+    assert_eq!(cell["measurement"]["runs_total"], 3, "{series_json}");
+    assert_eq!(cell["measurement"]["runs_measured"], 1, "{series_json}");
+    assert_eq!(cell["measurement"]["runs_excluded_credit_billed"], 2, "{series_json}");
     assert_eq!(cell["measurement"]["total_tokens"], 1_000_000, "{series_json}");
+    assert!(
+        (cell["measurement"]["estimated_usd"].as_f64().unwrap() - (2.0 + window_kiro_usd)).abs() < 1e-9,
+        "{series_json}"
+    );
     assert_eq!(cell["executions_completed"], 1, "{series_json}");
     assert_eq!(cell["tasks_completed"], 1, "{series_json}");
     assert_eq!(cell["distinct_prs"], 1, "{series_json}");
@@ -363,6 +395,7 @@ async fn kiro_credits_capture_replay_and_report_across_boss_cost_commands() -> R
         "{series_human}"
     );
     assert!(series_human.contains("kiro_credit"), "{series_human}");
+    assert!(series_human.contains("credits at $0.04/credit"), "{series_human}");
 
     // ── `boss cost experiment` ─────────────────────────────────────────
     let exp_envelope = run_boss(engine.socket_str(), &["cost", "experiment", "kiro_test_exp"])?;
@@ -370,19 +403,24 @@ async fn kiro_credits_capture_replay_and_report_across_boss_cost_commands() -> R
     assert_eq!(exp_json["outcomes"]["not_applicable_families"], 0, "{exp_json}");
     assert_eq!(exp_json["outcomes"]["arms"][0]["outcomes"]["families"], 2, "{exp_json}");
     assert_eq!(
-        exp_json["outcomes"]["arms"][0]["outcomes"]["credit_billed_runs"], 1,
+        exp_json["outcomes"]["arms"][0]["outcomes"]["priced_runs"], 2,
         "{exp_json}"
     );
-    assert!(
-        exp_json["outcomes"]["arms"][0]["by_driver"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|driver| driver["driver"] == DRIVER_SLUG_KIRO),
+    assert_eq!(
+        exp_json["outcomes"]["arms"][0]["outcomes"]["credit_billed_runs"], 0,
+        "{exp_json}"
+    );
+    assert_eq!(
+        exp_json["outcomes"]["arms"][0]["by_driver"][1]["driver"], "kiro",
+        "{exp_json}"
+    );
+    assert_eq!(
+        exp_json["outcomes"]["arms"][0]["by_driver"][1]["outcomes"]["priced_runs"], 1,
         "{exp_json}"
     );
     let exp_human = run_boss_human(engine.socket_str(), &["cost", "experiment", "kiro_test_exp"])?;
     assert!(exp_human.contains("0 not applicable"), "{exp_human}");
+    assert!(exp_human.contains("credits at $0.04/credit"), "{exp_human}");
 
     Ok(())
 }

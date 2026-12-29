@@ -165,8 +165,24 @@ pub(super) fn measurement_has_credits(m: &CostMeasurement) -> bool {
 }
 
 pub(super) fn measurement_usd_cell(m: &CostMeasurement, format_usd: impl Fn(f64) -> String) -> String {
+    let derived: Vec<String> = m.credit_derived_usd.iter().map(|d| d.label()).collect();
     match m.estimated_usd {
-        Some(usd) => mark_minimum_usd(format_usd(usd), m),
+        Some(usd) => {
+            if derived.is_empty() {
+                mark_minimum_usd(format_usd(usd), m)
+            } else {
+                let derived_usd: f64 = m.credit_derived_usd.iter().map(|d| d.usd).sum();
+                if (usd - derived_usd).abs() <= 1e-9 {
+                    mark_minimum_usd(format!("derived: {}", derived.join("; ")), m)
+                } else {
+                    format!(
+                        "{} (includes derived: {})",
+                        mark_minimum_usd(format_usd(usd), m),
+                        derived.join("; ")
+                    )
+                }
+            }
+        }
         None => match format_unpriced_causes(&m.unpriced_causes) {
             Some(causes) => format!("— ({causes})"),
             None => "—".to_owned(),
@@ -188,7 +204,10 @@ pub(super) fn print_credit_top_section(report: &TopCostReport, tz: &DisplayTz) {
         return;
     }
     println!();
-    let include_usd = report.credit_rows.iter().any(|row| row.unpriceable_cause.is_some());
+    let include_usd = report
+        .credit_rows
+        .iter()
+        .any(|row| row.unpriceable_cause.is_some() || row.credit_derived_usd.is_some());
     let mut headers = vec![
         "WORK ITEM",
         "KIND",
@@ -237,9 +256,10 @@ fn credit_top_row_cells(row: &CostCreditTopRow, include_usd: bool, tz: &DisplayT
         row.status.clone(),
     ];
     if include_usd {
-        let usd = match row.unpriceable_cause.as_deref() {
-            Some(cause) => format!("— ({cause})"),
-            None => "—".to_owned(),
+        let usd = match (&row.credit_derived_usd, row.unpriceable_cause.as_deref()) {
+            (Some(derived), _) => format!("derived: {}", derived.label()),
+            (None, Some(cause)) => format!("— ({cause})"),
+            (None, None) => "—".to_owned(),
         };
         cells.push(usd);
     }
@@ -270,5 +290,33 @@ mod tests {
         assert!(line.contains("main=0.089119 (partial 1/2 runs)"), "{line}");
         assert!(line.contains("auxiliary=0.018345"), "{line}");
         assert!(line.contains("delegated=unknown"), "{line}");
+    }
+
+    #[test]
+    fn measurement_usd_cell_marks_minimum_when_entire_amount_is_credit_derived() {
+        use boss_protocol::CreditUsdDerivation;
+        let m = CostMeasurement::builder()
+            .runs_total(2)
+            .runs_measured(1)
+            .runs_unmeasured(0)
+            .runs_zero(0)
+            .runs_excluded_credit_billed(1)
+            .total_tokens(1_000)
+            .tokens_partial(false)
+            .estimated_usd(0.16)
+            .estimated_usd_partial(true)
+            .unpriced_tokens(1_000)
+            .credit_derived_usd(vec![
+                CreditUsdDerivation::builder()
+                    .unit("kiro_credit")
+                    .credits(4.0)
+                    .usd_per_credit(0.04)
+                    .usd(0.16)
+                    .build(),
+            ])
+            .build();
+        let cell = measurement_usd_cell(&m, |usd| format!("${usd:.2}"));
+        assert!(cell.starts_with("≥ derived: "), "expected ≥ marker, got: {cell}");
+        assert!(cell.contains("4 credits at $0.04/credit"), "{cell}");
     }
 }

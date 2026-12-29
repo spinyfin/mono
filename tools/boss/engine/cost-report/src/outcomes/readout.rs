@@ -34,6 +34,9 @@ pub fn attach_readout(
     let Some(experiment) = options.experiment else {
         return;
     };
+    let kiro_usd_per_credit = options
+        .kiro_usd_per_credit
+        .unwrap_or(boss_cost_pricing::KIRO_USD_PER_CREDIT);
     let scope = options.primary_stage.map(|primary_stage| StageScope {
         experiment,
         primary_stage,
@@ -64,6 +67,7 @@ pub fn attach_readout(
             0,
             sample_ratio_warning,
             options.legacy_live_verdict,
+            kiro_usd_per_credit,
         ));
         outcomes.whole_family_readout = None;
         return;
@@ -94,6 +98,7 @@ pub fn attach_readout(
         unknown,
         sample_ratio_warning,
         options.legacy_live_verdict,
+        kiro_usd_per_credit,
     ));
     outcomes.whole_family_readout = Some(build(
         ExperimentReadoutPopulation::AllFamilies,
@@ -102,6 +107,7 @@ pub fn attach_readout(
         0,
         sample_ratio_warning,
         options.legacy_live_verdict,
+        kiro_usd_per_credit,
     ));
 }
 
@@ -181,7 +187,7 @@ struct ArmSamples {
 }
 
 impl ArmSamples {
-    fn new(cohort: &[&FamilyOutcomeRecord], measurable: &[&FamilyOutcomeRecord]) -> Self {
+    fn new(cohort: &[&FamilyOutcomeRecord], measurable: &[&FamilyOutcomeRecord], kiro_usd_per_credit: f64) -> Self {
         let merged: Vec<&FamilyOutcomeRecord> = cohort.iter().copied().filter(|family| family.merged).collect();
         let mut tokens = Vec::with_capacity(measurable.len());
         let mut tokens_unmeasured = 0u64;
@@ -212,7 +218,7 @@ impl ArmSamples {
             tokens_unmeasured,
             token_classes,
             tokens,
-            usd: cost::fold_arm_cost(measurable, measurable).family_usd,
+            usd: cost::fold_arm_cost(measurable, measurable, kiro_usd_per_credit).family_usd,
             revisions: cohort.iter().map(|family| family.revisions as f64).collect(),
             findings: cohort.iter().map(|family| family.findings as f64).collect(),
             followups: merged.iter().map(|family| family.followups as f64).collect(),
@@ -255,13 +261,15 @@ fn build(
     unknown_qualification_families: u64,
     sample_ratio_warning: bool,
     legacy_live_verdict: bool,
+    kiro_usd_per_credit: f64,
 ) -> ExperimentReadout {
     let treatment_measurable = measurable(treatment, legacy_live_verdict);
     let control_measurable = measurable(control, legacy_live_verdict);
-    let t = ArmSamples::new(treatment, &treatment_measurable);
-    let c = ArmSamples::new(control, &control_measurable);
-    let treatment_metrics: FamilyOutcomeMetrics = super::metrics(&treatment_measurable);
-    let control_metrics = super::metrics(&control_measurable);
+    let t = ArmSamples::new(treatment, &treatment_measurable, kiro_usd_per_credit);
+    let c = ArmSamples::new(control, &control_measurable, kiro_usd_per_credit);
+    let treatment_metrics: FamilyOutcomeMetrics =
+        super::metrics_with_kiro_rate(&treatment_measurable, kiro_usd_per_credit);
+    let control_metrics = super::metrics_with_kiro_rate(&control_measurable, kiro_usd_per_credit);
     let cost_withheld = cost::cost_delta_shortfall(&treatment_metrics, &control_metrics);
 
     use ExperimentMetricUnit::{Count, Proportion, Seconds, Tokens, Usd};

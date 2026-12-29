@@ -10,6 +10,22 @@ use table::model_pricing;
 #[cfg(test)]
 mod tests;
 
+/// Kiro's published per-credit overage price in USD. Add-on credits are listed
+/// at $0.04 per credit on every paid plan (Pro, Pro+, Pro Max, Power and teams).
+/// Source: https://kiro.dev/pricing/ — retrieved 2026-12-29.
+///
+/// Model multipliers are already reflected in the credits Kiro charges, so
+/// they are never applied again. This is a derived view of stored credits,
+/// overridable in settings (`kiro.credit_usd_rate`); it is never billing truth.
+macro_rules! kiro_credit_rate {
+    ($rate:literal) => {
+        pub const KIRO_USD_PER_CREDIT: f64 = $rate;
+        /// Decimal-string form of the same rate for settings defaults.
+        pub const KIRO_USD_PER_CREDIT_STR: &str = stringify!($rate);
+    };
+}
+kiro_credit_rate!(0.04);
+
 pub struct RateTableUsdEstimator;
 
 impl UsdEstimator for RateTableUsdEstimator {
@@ -18,53 +34,89 @@ impl UsdEstimator for RateTableUsdEstimator {
     }
 
     fn estimate_usd_detailed(&self, model: &str, tokens: PricedTokens) -> Option<UsdEstimateResult> {
-        let entry = model_pricing(model)?;
-        let mut price = entry.base;
-        let mut notes = PricingNotes::default();
-        if let Some((threshold, long)) = entry.long {
-            notes.context = Some(match tokens.prompt_tokens.filter(|&n| n >= 0) {
-                Some(n) if n >= threshold => {
-                    price = long;
-                    "long-context tier from recorded peak/first prompt (run-wide approximation)"
-                }
-                Some(_) => "base tier from recorded peak/first prompt (run-wide approximation)",
-                None => "base tier assumed: per-request prompt size not recorded",
-            });
-        }
-        if entry.proxy {
-            notes.proxy = Some("grok-4.6 list-price proxy for grok-4.6-build (no published Build price)");
-        }
-        if tokens.cache_creation_unreported {
-            notes.unreported_cache_write = Some(if price.cache_write.is_some() {
-                "cache writes were not reported; estimate may undercount billed cache writes"
-            } else {
-                "cache writes were not reported by the provider"
-            });
-        }
-        // Recorded 5m/1h splits are Anthropic lifetimes, not OpenAI 30m/12h.
-        // Until those lifetimes are captured, use the 30m fallback explicitly.
-        let bedrock = matches!(entry.model, "global.amazon.ergo-1.0" | "us.amazon.ergo-1.0");
-        let split = if entry.openai_cache || bedrock {
-            (None, None)
-        } else {
-            (tokens.cache_creation_5m, tokens.cache_creation_1h)
-        };
-        let est = estimate_usd_detailed(
-            price,
-            tokens.input,
-            tokens.output,
-            tokens.cache_creation,
-            split.0,
-            split.1,
-            tokens.cache_read,
-        )?;
-        Some(UsdEstimateResult {
-            usd: est.usd,
-            // Ergo has one known 30m write rate, not an unknown lifetime split.
-            unsplit_cache_write: !bedrock && est.used_unsplit_cache_write_rate,
-            notes,
-        })
+        estimate_model_usd_detailed(model, tokens)
     }
+
+    fn credit_usd_per_unit(&self, unit: &str) -> Option<f64> {
+        (unit == boss_usage_report::PROVIDER_CREDIT_UNIT_KIRO).then_some(KIRO_USD_PER_CREDIT)
+    }
+}
+
+/// Rate table estimator with a plan-specific Kiro per-credit rate override
+/// (`kiro.credit_usd_rate`). Token pricing is identical to
+/// [`RateTableUsdEstimator`]; only credit valuation changes.
+#[derive(Debug, Clone, Copy)]
+pub struct ConfiguredRateTableUsdEstimator {
+    pub kiro_usd_per_credit: f64,
+}
+
+impl ConfiguredRateTableUsdEstimator {
+    pub fn new(kiro_usd_per_credit: f64) -> Self {
+        Self { kiro_usd_per_credit }
+    }
+}
+
+impl UsdEstimator for ConfiguredRateTableUsdEstimator {
+    fn estimate_usd(&self, model: &str, tokens: PricedTokens) -> Option<f64> {
+        self.estimate_usd_detailed(model, tokens).map(|est| est.usd)
+    }
+
+    fn estimate_usd_detailed(&self, model: &str, tokens: PricedTokens) -> Option<UsdEstimateResult> {
+        estimate_model_usd_detailed(model, tokens)
+    }
+
+    fn credit_usd_per_unit(&self, unit: &str) -> Option<f64> {
+        (unit == boss_usage_report::PROVIDER_CREDIT_UNIT_KIRO).then_some(self.kiro_usd_per_credit)
+    }
+}
+
+fn estimate_model_usd_detailed(model: &str, tokens: PricedTokens) -> Option<UsdEstimateResult> {
+    let entry = model_pricing(model)?;
+    let mut price = entry.base;
+    let mut notes = PricingNotes::default();
+    if let Some((threshold, long)) = entry.long {
+        notes.context = Some(match tokens.prompt_tokens.filter(|&n| n >= 0) {
+            Some(n) if n >= threshold => {
+                price = long;
+                "long-context tier from recorded peak/first prompt (run-wide approximation)"
+            }
+            Some(_) => "base tier from recorded peak/first prompt (run-wide approximation)",
+            None => "base tier assumed: per-request prompt size not recorded",
+        });
+    }
+    if entry.proxy {
+        notes.proxy = Some("grok-4.6 list-price proxy for grok-4.6-build (no published Build price)");
+    }
+    if tokens.cache_creation_unreported {
+        notes.unreported_cache_write = Some(if price.cache_write.is_some() {
+            "cache writes were not reported; estimate may undercount billed cache writes"
+        } else {
+            "cache writes were not reported by the provider"
+        });
+    }
+    // Recorded 5m/1h splits are Anthropic lifetimes, not OpenAI 30m/12h.
+    // Until those lifetimes are captured, use the 30m fallback explicitly.
+    let bedrock = matches!(entry.model, "global.amazon.ergo-1.0" | "us.amazon.ergo-1.0");
+    let split = if entry.openai_cache || bedrock {
+        (None, None)
+    } else {
+        (tokens.cache_creation_5m, tokens.cache_creation_1h)
+    };
+    let est = estimate_usd_detailed(
+        price,
+        tokens.input,
+        tokens.output,
+        tokens.cache_creation,
+        split.0,
+        split.1,
+        tokens.cache_read,
+    )?;
+    Some(UsdEstimateResult {
+        usd: est.usd,
+        // Ergo has one known 30m write rate, not an unknown lifetime split.
+        unsplit_cache_write: !bedrock && est.used_unsplit_cache_write_rate,
+        notes,
+    })
 }
 
 /// USD per million tokens. Short/long writes mean Claude 5m/1h or OpenAI

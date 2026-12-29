@@ -105,6 +105,60 @@ impl ProviderCreditTotals {
     }
 }
 
+/// A USD figure derived from provider credits at a configured per-credit rate
+/// (for example Kiro credits at the published overage price). This is a
+/// derived, labelled view only: credits stay the stored unit, and the figure
+/// is never treated as token list pricing or as billing truth.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct CreditUsdDerivation {
+    /// Canonical credit unit identifier (e.g. `"kiro_credit"`).
+    pub unit: String,
+    /// Total recorded credits converted (all recorded portions summed).
+    pub credits: f64,
+    /// The USD per-credit rate applied.
+    pub usd_per_credit: f64,
+    /// `credits * usd_per_credit`.
+    pub usd: f64,
+}
+
+impl CreditUsdDerivation {
+    /// Human-readable label for derived views, e.g.
+    /// `≈ $0.16 (4 credits at $0.04/credit)`.
+    pub fn label(&self) -> String {
+        format!(
+            "≈ {} ({} credits at ${}/credit)",
+            format_derived_usd(self.usd),
+            format_compact_amount(self.credits),
+            format_compact_amount(self.usd_per_credit),
+        )
+    }
+}
+
+fn format_compact_amount(value: f64) -> String {
+    if !value.is_finite() {
+        return "unknown".to_owned();
+    }
+    if value == 0.0 {
+        return "0".to_owned();
+    }
+    let formatted = format!("{value:.6}");
+    let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
+    if trimmed.is_empty() || trimmed == "-0" {
+        "0".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn format_derived_usd(usd: f64) -> String {
+    if usd > 0.0 && usd < 0.01 {
+        format!("${usd:.4}")
+    } else {
+        format!("${usd:.2}")
+    }
+}
+
 /// How many runs folded into a measurement were intentionally unpriced under
 /// a named cause when a USD estimate was requested (for example
 /// `credit_billed_unpriced`).
@@ -201,10 +255,18 @@ pub struct CostMeasurement {
     pub runs_excluded_credit_billed: u32,
     /// Credit-only totals grouped by provider credit unit (e.g. `kiro_credit`).
     /// Distinct units are never summed together, and credits are never combined
-    /// with tokens or dollars.
+    /// with tokens. When USD was requested, credit-derived dollars are also
+    /// included in [`Self::estimated_usd`] and broken out here as a labelled,
+    /// derived portion.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[builder(default)]
     pub provider_credits: Vec<ProviderCreditTotals>,
+    /// Portion of `estimated_usd` derived from provider credits at a configured
+    /// per-credit rate. Derived view only, never billing truth. Empty when USD
+    /// was not requested or no recorded credits were valued.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub credit_derived_usd: Vec<CreditUsdDerivation>,
     /// Named causes explaining runs deliberately left unpriced when a USD
     /// estimate was requested (e.g. `credit_billed_unpriced`). Empty when USD
     /// was not requested.
@@ -454,9 +516,14 @@ pub struct CostCreditTopRow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_credits: Option<RunProviderCredits>,
     /// Named cause explaining why no USD estimate is reported when USD was
-    /// requested (e.g. `credit_billed_unpriced`).
+    /// requested (e.g. `credit_billed_unpriced`, when no credit amount was
+    /// recorded to value).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unpriceable_cause: Option<String>,
+    /// USD derived from this run's recorded credits at the configured rate.
+    /// Derived view only, never billing truth.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credit_derived_usd: Option<CreditUsdDerivation>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[builder(default)]
     pub caveats: Vec<crate::UsageCaveat>,

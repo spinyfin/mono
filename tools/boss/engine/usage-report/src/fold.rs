@@ -14,6 +14,26 @@ use boss_protocol::{
     ToolCallClass, ToolCallClassAverage, ToolCallStats, ToolClassBreakdown, UnpricedCauseCount,
 };
 
+/// Copyable core of a credit-derived USD figure. The unit comes from the run's
+/// recorded provider credits when the protocol shape is built.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CreditUsd {
+    pub credits: f64,
+    pub usd_per_credit: f64,
+    pub usd: f64,
+}
+
+impl CreditUsd {
+    pub fn to_derivation(self, unit: &str) -> boss_protocol::CreditUsdDerivation {
+        boss_protocol::CreditUsdDerivation {
+            unit: unit.to_owned(),
+            credits: self.credits,
+            usd_per_credit: self.usd_per_credit,
+            usd: self.usd,
+        }
+    }
+}
+
 /// The USD outcome for one run.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum UsdOutcome {
@@ -22,8 +42,65 @@ pub enum UsdOutcome {
         usd: f64,
         unsplit_cache_write: bool,
         notes: crate::PricingNotes,
+        /// Set when this figure was derived from provider credits at a
+        /// configured per-credit rate rather than from token list prices.
+        credit_derived: Option<CreditUsd>,
     },
     Unpriceable(&'static str),
+}
+
+/// Total recorded credits across main, auxiliary and delegated portions.
+/// `None` when no portion was recorded (unknown, never zero).
+pub fn recorded_credit_total(credits: &RunProviderCredits) -> Option<f64> {
+    let portions = [credits.main, credits.auxiliary, credits.delegated];
+    let mut total = 0.0;
+    let mut any = false;
+    for portion in portions.into_iter().flatten() {
+        if portion.is_finite() {
+            total += portion;
+            any = true;
+        }
+    }
+    any.then_some(total)
+}
+
+/// The one conversion from provider credits to a derived USD figure. The
+/// model's multiplier is already reflected in the recorded credits, so it is
+/// never applied again. Returns `None` when no credit amount was recorded or
+/// the rate is not a finite non-negative number.
+pub fn credit_usd_derivation(
+    credits: &RunProviderCredits,
+    usd_per_credit: f64,
+) -> Option<boss_protocol::CreditUsdDerivation> {
+    if !usd_per_credit.is_finite() || usd_per_credit < 0.0 {
+        return None;
+    }
+    let total = recorded_credit_total(credits)?;
+    Some(boss_protocol::CreditUsdDerivation {
+        unit: credits.unit.clone(),
+        credits: total,
+        usd_per_credit,
+        usd: total * usd_per_credit,
+    })
+}
+
+/// Map recorded credits and a per-credit rate onto a [`UsdOutcome`]. The
+/// usage series and `boss cost` both call this so a missing amount or invalid
+/// rate cannot be `$0` in one view and unpriced in the other.
+pub fn credit_usd_outcome(credits: Option<&RunProviderCredits>, usd_per_credit: f64) -> UsdOutcome {
+    match credits.and_then(|credits| credit_usd_derivation(credits, usd_per_credit)) {
+        Some(derived) => UsdOutcome::Estimate {
+            usd: derived.usd,
+            unsplit_cache_write: false,
+            notes: crate::PricingNotes::default(),
+            credit_derived: Some(CreditUsd {
+                credits: derived.credits,
+                usd_per_credit: derived.usd_per_credit,
+                usd: derived.usd,
+            }),
+        },
+        None => UsdOutcome::Unpriceable(crate::cause::CREDIT_BILLED_UNPRICED),
+    }
 }
 
 /// The four token classes that decide a run's measurement state. Cache-creation
@@ -170,6 +247,8 @@ pub struct RunFold {
     priced_runs: u32,
     priced_usd: f64,
     usd_partial: bool,
+    /// (unit, rate bits) -> (credits, usd_per_credit, usd).
+    credit_derived: BTreeMap<(String, u64), (f64, f64, f64)>,
     unsplit_cache_write_runs: u32,
     unpriced_tokens: Option<i64>,
     pricing_notes: BTreeSet<String>,
@@ -198,6 +277,49 @@ impl RunFold {
             && crate::classify::is_driver_unpriced_cause(cause)
         {
             *self.unpriced_causes.entry(cause).or_default() += 1;
+        }
+        // Price credit-derived estimates before the token-coverage early
+        // returns: credit-billed runs carry no token classes but still
+        // contribute their derived USD view when one is requested.
+        match run.usd {
+            UsdOutcome::NotRequested => {}
+            UsdOutcome::Estimate {
+                usd,
+                unsplit_cache_write,
+                notes,
+                credit_derived,
+            } => {
+                self.priced_runs += 1;
+                self.priced_usd += usd;
+                self.pricing_notes
+                    .extend(notes.iter().map(|(_, detail)| detail.to_owned()));
+                if notes.subscription {
+                    self.subscription_priced_runs += 1;
+                    self.subscription_priced_usd += usd;
+                }
+                if unsplit_cache_write {
+                    self.unsplit_cache_write_runs += 1;
+                }
+                if let Some(derivation) = credit_derived {
+                    let unit = run
+                        .provider_credits
+                        .map(|credits| credits.unit.clone())
+                        .unwrap_or_default();
+                    let key = (unit, derivation.usd_per_credit.to_bits());
+                    let acc = self
+                        .credit_derived
+                        .entry(key)
+                        .or_insert((0.0, derivation.usd_per_credit, 0.0));
+                    acc.0 += derivation.credits;
+                    acc.2 += derivation.usd;
+                }
+            }
+            UsdOutcome::Unpriceable(cause)
+                if crate::classify::is_driver_unpriced_cause(cause) || cause == crate::cause::UNMEASURED => {}
+            UsdOutcome::Unpriceable(_) => {
+                self.usd_partial = true;
+                *self.unpriced_tokens.get_or_insert(0) += run.tokens.known_total();
+            }
         }
         let coverage = run.tokens.coverage();
         if run.credit_billed && coverage == RunCoverage::Unmeasured {
@@ -229,31 +351,6 @@ impl RunFold {
                 }
             }
         }
-        match run.usd {
-            UsdOutcome::NotRequested => {}
-            UsdOutcome::Estimate {
-                usd,
-                unsplit_cache_write,
-                notes,
-            } => {
-                self.priced_runs += 1;
-                self.priced_usd += usd;
-                self.pricing_notes
-                    .extend(notes.iter().map(|(_, detail)| detail.to_owned()));
-                if notes.subscription {
-                    self.subscription_priced_runs += 1;
-                    self.subscription_priced_usd += usd;
-                }
-                if unsplit_cache_write {
-                    self.unsplit_cache_write_runs += 1;
-                }
-            }
-            UsdOutcome::Unpriceable(cause) if crate::classify::is_driver_unpriced_cause(cause) => {}
-            UsdOutcome::Unpriceable(_) => {
-                self.usd_partial = true;
-                *self.unpriced_tokens.get_or_insert(0) += tokens.known_total();
-            }
-        }
     }
 
     /// A class is known only when a run was measured and no measured run lacks it.
@@ -278,6 +375,19 @@ impl RunFold {
             .runs_zero(self.zero)
             .runs_excluded_credit_billed(self.excluded_credit_billed)
             .provider_credits(self.credits.finish())
+            .credit_derived_usd(
+                self.credit_derived
+                    .iter()
+                    .map(
+                        |((unit, _), &(credits, usd_per_credit, usd))| boss_protocol::CreditUsdDerivation {
+                            unit: unit.clone(),
+                            credits,
+                            usd_per_credit,
+                            usd,
+                        },
+                    )
+                    .collect(),
+            )
             .unpriced_causes(
                 self.unpriced_causes
                     .iter()
@@ -523,6 +633,35 @@ impl ToolCallFold {
 mod tests {
     use super::*;
 
+    #[test]
+    fn credit_usd_outcome_maps_recorded_credits_and_falls_back_unpriced() {
+        let credits = RunProviderCredits::builder().unit("kiro_credit").main(4.0).build();
+        let UsdOutcome::Estimate {
+            usd,
+            unsplit_cache_write,
+            notes,
+            credit_derived,
+        } = credit_usd_outcome(Some(&credits), 0.04)
+        else {
+            panic!("expected estimate");
+        };
+        assert!((usd - 0.16).abs() < 1e-12);
+        assert!(!unsplit_cache_write);
+        assert_eq!(notes, crate::PricingNotes::default());
+        let derived = credit_derived.expect("credit derived");
+        assert_eq!(derived.credits, 4.0);
+        assert_eq!(derived.usd_per_credit, 0.04);
+        assert!((derived.usd - 0.16).abs() < 1e-12);
+        assert_eq!(
+            credit_usd_outcome(None, 0.04),
+            UsdOutcome::Unpriceable(crate::cause::CREDIT_BILLED_UNPRICED)
+        );
+        assert_eq!(
+            credit_usd_outcome(Some(&credits), f64::NAN),
+            UsdOutcome::Unpriceable(crate::cause::CREDIT_BILLED_UNPRICED)
+        );
+    }
+
     fn sample(tokens: RunTokens, usd: UsdOutcome) -> RunSample<'static> {
         RunSample {
             tokens,
@@ -612,6 +751,7 @@ mod tests {
                 usd: 1.5,
                 unsplit_cache_write: false,
                 notes: crate::PricingNotes::default(),
+                credit_derived: None,
             },
         ));
         fold.add(&sample(all(1), UsdOutcome::Unpriceable("x")));
@@ -633,6 +773,7 @@ mod tests {
                     subscription: true,
                     ..Default::default()
                 },
+                credit_derived: None,
             },
         ));
         fold.add(&sample(
@@ -701,5 +842,48 @@ mod tests {
         // Never trims everything away.
         assert_eq!(trimmed_mean(&mut [1, 5, 9], 0.9), Some(5.0));
         assert_eq!(trimmed_mean(&mut [1, 2, 3], f64::NAN), Some(2.0));
+    }
+
+    #[test]
+    fn fold_with_one_priced_and_one_unmeasured_run_is_not_partial_usd() {
+        let mut fold = RunFold::default();
+        fold.add(&RunSample {
+            tokens: RunTokens {
+                input: Some(1_000),
+                output: Some(200),
+                cache_creation: Some(0),
+                cache_read: Some(0),
+            },
+            agent_active_ms: Some(1_000),
+            usage_unavailable: None,
+            usd: UsdOutcome::Estimate {
+                usd: 1.5,
+                unsplit_cache_write: false,
+                notes: crate::PricingNotes::default(),
+                credit_derived: None,
+            },
+            convention: InputConvention::Net,
+            credit_billed: false,
+            provider_credits: None,
+        });
+        fold.add(&RunSample {
+            tokens: RunTokens {
+                input: None,
+                output: None,
+                cache_creation: None,
+                cache_read: None,
+            },
+            agent_active_ms: Some(1_000),
+            usage_unavailable: Some("missing"),
+            usd: UsdOutcome::Unpriceable(crate::cause::UNMEASURED),
+            convention: InputConvention::Net,
+            credit_billed: false,
+            provider_credits: None,
+        });
+        let m = fold.finish();
+        assert_eq!(m.estimated_usd, Some(1.5));
+        assert!(!m.estimated_usd_partial);
+        assert_eq!(m.unpriced_tokens, Some(0));
+        assert_eq!(m.runs_unmeasured, 1);
     }
 }

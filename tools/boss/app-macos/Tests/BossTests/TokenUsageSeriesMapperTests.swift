@@ -1003,8 +1003,12 @@ final class TokenUsageSeriesMapperTests: XCTestCase {
         XCTAssertEqual(mapper.hoverUsd(0, normalizer: .perCompletedExecution).rows.first?.value, "est. $2.50 / execution (includes derived: ≈ $0.50 (12.5 credits at $0.04/credit))")
         XCTAssertEqual(mapper.hoverUsd(0, normalizer: .perRun).rows.first?.value, "est. $5.00 / run (includes derived Kiro dollars)")
         XCTAssertEqual(mapper.hoverUsd(0, normalizer: .perActiveHour).rows.first?.value, "est. $4.00 / active hour")
-        XCTAssertFalse(mapper.usdCaption(.perActiveHour).contains("included in dollars"))
-        XCTAssertTrue(mapper.usdCaption(.perActiveHour).contains("Kiro runs are excluded"))
+        XCTAssertTrue(mapper.usdCaption(.perActiveHour).contains("included in dollars"))
+        XCTAssertTrue(mapper.usdCaption(.perRun).contains("Kiro runs with recorded credits"))
+        XCTAssertFalse(mapper.usdCaption(.perRun).contains("measured or credit-billed"))
+        XCTAssertTrue(mapper.usdCaption(.perActiveHour).contains("Kiro runs with recorded credits"))
+        XCTAssertFalse(mapper.usdCaption(.perActiveHour).contains("measured or credit-billed"))
+        XCTAssertTrue(mapper.usdCaption(.perActiveHour).contains("runs without active time are excluded from both sides"))
     }
 
     func testCompletedTaskDerivedHoverUsesCompletedChainCost() {
@@ -1015,4 +1019,46 @@ final class TokenUsageSeriesMapperTests: XCTestCase {
         let mapper = makeMapper(report(buckets: [(day0, [completed])]))
         XCTAssertEqual(mapper.hoverUsd(0, normalizer: .perCompletedTask).rows.first?.value, "est. $3.00 / task (includes derived: ≈ $1.00 (25 credits at $0.04/credit))")
     }
+    func testDollarDenominatorsIncludeKiroWithoutChangingTokenCounts() throws {
+        for tokenUsd in [0.0, 4.0] {
+            var spend = measurement(measured: tokenUsd == 0 ? 0 : 1, total: 2, usd: tokenUsd + 1)
+            spend.creditDerivedUsd = [CreditUsdDerivation(unit: "kiro_credit", credits: 25, usdPerCredit: 0.04, usd: 1)]
+            var value = cell(measurement: spend, ratios: UsageRatios(
+                usdPerPr: (tokenUsd + 1) / 2, usdPerRun: (tokenUsd + 1) / 2,
+                usdPerCompletedExecution: (tokenUsd + 1) / 2,
+                usdPerActiveHour: (tokenUsd + 1) / 2, usdPerCompletedTask: (tokenUsd + 1) / 2
+            ), executions: 0, tasks: 0, prs: 0)
+            value.workerUsdRuns = 2
+            value.executionsCompletedUsd = 2
+            value.distinctPrsUsd = 2
+            value.tasksCompletedUsd = 2
+            value.tasksCompletedUsdCost = spend
+            value.activeUsdMs = 7_200_000
+            value.activeUsdCost = spend
+            let encoder = JSONEncoder()
+            encoder.keyEncodingStrategy = .convertToSnakeCase
+            let decoder = JSONDecoder()
+            decoder.keyDecodingStrategy = .convertFromSnakeCase
+            let decoded = try decoder.decode(UsageCell.self, from: encoder.encode(value))
+            XCTAssertEqual(decoded, value)
+            XCTAssertEqual(decoded.executionsCompleted, 0)
+            let mapper = makeMapper(report(buckets: [(day0, [decoded])]))
+            for normalizer in [UsageUsdNormalizer.perPr, .perRun, .perCompletedExecution, .perCompletedTask, .perActiveHour] {
+                let text = try XCTUnwrap(mapper.hoverUsd(0, normalizer: normalizer).rows.first?.value)
+                XCTAssertTrue(text.contains("≈ $0.50 (12.5 credits at $0.04/credit)"), text)
+                XCTAssertFalse(text.contains("includes derived Kiro dollars"), text)
+                XCTAssertTrue(mapper.usdFlags(normalizer).isEmpty)
+            }
+            var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: encoder.encode(value)) as? [String: Any])
+            for key in ["worker_usd_runs", "executions_completed_usd", "distinct_prs_usd", "tasks_completed_usd", "tasks_completed_usd_cost", "active_usd_ms", "active_usd_cost"] {
+                legacy.removeValue(forKey: key)
+            }
+            let old = try decoder.decode(UsageCell.self, from: JSONSerialization.data(withJSONObject: legacy))
+            XCTAssertNil(old.executionsCompletedUsd)
+            XCTAssertNil(old.activeUsdCost)
+            let oldMapper = makeMapper(report(buckets: [(day0, [old])]))
+            XCTAssertTrue(try XCTUnwrap(oldMapper.hoverUsd(0, normalizer: .perRun).rows.first?.value).contains("includes derived Kiro dollars"))
+        }
+    }
+
 }

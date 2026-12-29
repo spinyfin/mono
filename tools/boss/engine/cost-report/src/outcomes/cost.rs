@@ -8,10 +8,13 @@
 //! [`MAX_UNPRICED_SHARE_FOR_COST_DELTA`], the cost delta is withheld as not
 //! comparable.
 //!
-//! Runs billed in provider credits (Kiro) have no dollar price by design:
-//! credits are never converted. They are counted on their own, their families
-//! stay out of the cost mean, and neither is in the priced share. A family
-//! that also has an unpriced run still counts as unpriced.
+//! Runs billed in provider credits (Kiro) have no per-token price. In dollar
+//! views they are valued at a configured per-credit rate (derived, never
+//! billing truth) and enter the cost mean like any other priced run; their
+//! tokens stay excluded from every token figure. A credit-billed run with no
+//! recorded credit amount has no dollar price: it is counted on its own, its
+//! family stays out of the cost mean, and neither is in the priced share. A
+//! family that also has an unpriced run still counts as unpriced.
 
 use std::collections::BTreeMap;
 
@@ -32,7 +35,7 @@ pub const MAX_UNPRICED_SHARE_FOR_COST_DELTA: f64 = 0.05;
 pub(super) enum RunPrice {
     Priced(f64),
     Unpriced,
-    /// Billed in provider credits, which are never converted to dollars.
+    /// Billed in provider credits with no recorded credit amount to value.
     CreditBilled,
     Unmeasured,
     /// Ended before an agent launched: it called no model.
@@ -117,11 +120,11 @@ pub(super) struct FamilyCostFold {
     pub gap: Option<CostGap>,
 }
 
-pub(super) fn price_run(run: &CostRunRecord) -> RunPrice {
+pub(super) fn price_run(run: &CostRunRecord, kiro_usd_per_credit: f64) -> RunPrice {
     if crate::is_never_launched(run) {
         return RunPrice::NeverLaunched;
     }
-    match crate::price_cost_run(run) {
+    match crate::price_cost_run_with_kiro_rate(run, kiro_usd_per_credit) {
         UsdOutcome::Estimate { usd, .. } => RunPrice::Priced(usd),
         UsdOutcome::Unpriceable(why) if why == cause::UNMEASURED => RunPrice::Unmeasured,
         UsdOutcome::Unpriceable(why) if why == cause::CREDIT_BILLED_UNPRICED => RunPrice::CreditBilled,
@@ -135,6 +138,7 @@ pub(super) fn price_run(run: &CostRunRecord) -> RunPrice {
 pub(super) fn fold_family_cost<'a>(
     has_runs: bool,
     runs: impl IntoIterator<Item = &'a CostRunRecord>,
+    kiro_usd_per_credit: f64,
 ) -> FamilyCostFold {
     if !has_runs {
         return FamilyCostFold::default();
@@ -145,7 +149,7 @@ pub(super) fn fold_family_cost<'a>(
     let mut by_stage: BTreeMap<&'static str, f64> = BTreeMap::new();
     let (mut saw_credit_billed, mut saw_unmeasured) = (false, false);
     for run in runs {
-        match price_run(run) {
+        match price_run(run, kiro_usd_per_credit) {
             RunPrice::Priced(value) => {
                 priced_runs += 1;
                 usd += value;
@@ -173,13 +177,17 @@ pub(super) fn fold_family_cost<'a>(
     }
 }
 
-pub(super) fn fold_arm_cost(cohort: &[&FamilyOutcomeRecord], merged: &[&FamilyOutcomeRecord]) -> ArmCostFold {
+pub(super) fn fold_arm_cost(
+    cohort: &[&FamilyOutcomeRecord],
+    merged: &[&FamilyOutcomeRecord],
+    kiro_usd_per_credit: f64,
+) -> ArmCostFold {
     let mut fold = ArmCostFold {
-        runs: fold_run_costs(cohort.iter().flat_map(|family| family.runs.iter())),
+        runs: fold_run_costs(cohort.iter().flat_map(|family| family.runs.iter()), kiro_usd_per_credit),
         ..Default::default()
     };
     for family in merged {
-        let family_cost = fold_family_cost(has_launched_run(family), &family.runs);
+        let family_cost = fold_family_cost(has_launched_run(family), &family.runs, kiro_usd_per_credit);
         if let Some(usd) = family_cost.total_usd {
             fold.family_usd.push(usd);
             fold.family_stage_usd.push(family_cost.by_stage);
@@ -191,10 +199,13 @@ pub(super) fn fold_arm_cost(cohort: &[&FamilyOutcomeRecord], merged: &[&FamilyOu
     fold
 }
 
-pub(super) fn fold_run_costs<'a>(runs: impl IntoIterator<Item = &'a CostRunRecord>) -> RunCostFold {
+pub(super) fn fold_run_costs<'a>(
+    runs: impl IntoIterator<Item = &'a CostRunRecord>,
+    kiro_usd_per_credit: f64,
+) -> RunCostFold {
     let mut fold = RunCostFold::default();
     for run in runs {
-        match price_run(run) {
+        match price_run(run, kiro_usd_per_credit) {
             RunPrice::Priced(usd) => fold.priced.push(usd),
             RunPrice::Unpriced => fold.unpriced += 1,
             RunPrice::CreditBilled => fold.credit_billed += 1,
@@ -212,6 +223,7 @@ pub(super) fn fold_run_costs<'a>(runs: impl IntoIterator<Item = &'a CostRunRecor
 pub(super) fn affected_stage_run_stats(
     qualifying: &[&FamilyOutcomeRecord],
     scope: StageScope<'_>,
+    kiro_usd_per_credit: f64,
 ) -> AffectedStageRunStats {
     let mut runs = 0u64;
     let mut measured_tokens: Vec<i64> = Vec::new();
@@ -230,7 +242,10 @@ pub(super) fn affected_stage_run_stats(
         .sum();
     let mean_tokens_per_run = ratio(total_measured_tokens, runs_measured);
     let median_tokens_per_run = median(&mut measured_tokens);
-    let run_costs = fold_run_costs(qualifying.iter().flat_map(|family| scope.matching_runs(family)));
+    let run_costs = fold_run_costs(
+        qualifying.iter().flat_map(|family| scope.matching_runs(family)),
+        kiro_usd_per_credit,
+    );
     let priced_usd = run_costs.priced;
     let runs_per_qualifying_family = ratio(runs, qualifying.len() as u64);
     AffectedStageRunStats::builder()
@@ -255,7 +270,7 @@ pub(super) fn affected_stage_run_stats(
 pub(super) fn left_out_note(arm: &str, outcomes: &FamilyOutcomeMetrics) -> Option<String> {
     (outcomes.credit_billed_runs + outcomes.never_launched_runs > 0).then(|| {
         format!(
-            "{arm}: {} credit-billed runs ({} merged families) have no dollar price and {} runs never launched; \
+            "{arm}: {} credit-billed runs ({} merged families) have no recorded credit amount to value and {} runs never launched; \
              neither counts as unpriced.",
             outcomes.credit_billed_runs, outcomes.merged_families_credit_billed, outcomes.never_launched_runs
         )
@@ -547,7 +562,7 @@ mod tests {
     fn per_class_pricing_uses_the_run_model_and_four_token_classes() {
         // Sonnet: $2 input, $10 output, $2.50 cache write, $0.10 cache read per million.
         let run = priced_run(1_000_000, 1_000_000, 1_000_000, 1_000_000);
-        match price_run(&run) {
+        match price_run(&run, crate::cost_pricing::KIRO_USD_PER_CREDIT) {
             RunPrice::Priced(usd) => {
                 let expected = 2.0 + 10.0 + 2.50 + 0.10;
                 assert!((usd - expected).abs() < 1e-9, "usd={usd} expected={expected}");
@@ -558,9 +573,12 @@ mod tests {
 
     #[test]
     fn unknown_model_is_unpriced_never_zero() {
-        assert_eq!(price_run(&unpriced_run()), RunPrice::Unpriced);
+        assert_eq!(
+            price_run(&unpriced_run(), crate::cost_pricing::KIRO_USD_PER_CREDIT),
+            RunPrice::Unpriced
+        );
         let family = family_with(vec![unpriced_run()]);
-        let fold = fold_arm_cost(&[&family], &[&family]);
+        let fold = fold_arm_cost(&[&family], &[&family], crate::cost_pricing::KIRO_USD_PER_CREDIT);
         assert_eq!(fold.runs.priced.len(), 0);
         assert_eq!(fold.runs.unpriced, 1);
         assert!(fold.family_usd.is_empty());
@@ -570,7 +588,7 @@ mod tests {
     #[test]
     fn mixed_priced_and_unpriced_runs_exclude_the_family_from_the_mean() {
         let family = family_with(vec![priced_run(1_000_000, 0, 0, 0), unpriced_run()]);
-        let fold = fold_arm_cost(&[&family], &[&family]);
+        let fold = fold_arm_cost(&[&family], &[&family], crate::cost_pricing::KIRO_USD_PER_CREDIT);
         assert_eq!(fold.runs.priced.len(), 1);
         assert_eq!(fold.runs.unpriced, 1);
         assert!(fold.family_usd.is_empty());
@@ -580,7 +598,7 @@ mod tests {
     #[test]
     fn fully_priced_family_enters_the_mean() {
         let family = family_with(vec![priced_run(1_000_000, 0, 0, 0), priced_run(0, 1_000_000, 0, 0)]);
-        let fold = fold_arm_cost(&[&family], &[&family]);
+        let fold = fold_arm_cost(&[&family], &[&family], crate::cost_pricing::KIRO_USD_PER_CREDIT);
         assert_eq!(fold.runs.priced.len(), 2);
         assert_eq!(fold.runs.unpriced, 0);
         assert_eq!(fold.family_usd.len(), 1);
@@ -593,7 +611,7 @@ mod tests {
         let token_billed = family_with(vec![priced_run(1_000_000, 0, 0, 0)]);
         let credits = family_with(vec![priced_run(1_000_000, 0, 0, 0), credit_billed_run()]);
         let both = [&token_billed, &credits];
-        let fold = fold_arm_cost(&both, &both);
+        let fold = fold_arm_cost(&both, &both, crate::cost_pricing::KIRO_USD_PER_CREDIT);
         assert_eq!(
             (
                 fold.runs.priced.len() as u64,
@@ -622,7 +640,7 @@ mod tests {
     fn credit_billing_never_hides_an_unpriced_or_unpriceable_arm() {
         // An unpriced run in the same family keeps it in the gate.
         let family = family_with(vec![unpriced_run(), credit_billed_run()]);
-        let fold = fold_arm_cost(&[&family], &[&family]);
+        let fold = fold_arm_cost(&[&family], &[&family], crate::cost_pricing::KIRO_USD_PER_CREDIT);
         assert_eq!(
             (fold.merged_families_cost_unpriced, fold.merged_families_credit_billed),
             (1, 0)
@@ -630,7 +648,7 @@ mod tests {
 
         // An arm with nothing but credits has no dollar figure to compare.
         let family = family_with(vec![credit_billed_run()]);
-        let fold = fold_arm_cost(&[&family], &[&family]);
+        let fold = fold_arm_cost(&[&family], &[&family], crate::cost_pricing::KIRO_USD_PER_CREDIT);
         let mut credits_only = metrics_with(
             fold.runs.priced.len() as u64,
             fold.runs.unpriced,
@@ -644,7 +662,7 @@ mod tests {
     #[test]
     fn a_run_that_never_launched_does_not_block_its_familys_cost() {
         let family = family_with(vec![never_launched_run(), priced_run(1_000_000, 0, 0, 0)]);
-        let fold = fold_arm_cost(&[&family], &[&family]);
+        let fold = fold_arm_cost(&[&family], &[&family], crate::cost_pricing::KIRO_USD_PER_CREDIT);
         assert_eq!(fold.family_usd, [2.0]);
         assert_eq!(fold.runs.never_launched, 1);
 
@@ -653,9 +671,17 @@ mod tests {
         let mut unmeasured = never_launched_run();
         unmeasured.execution_model = Some("claude-sonnet-5-5".into());
         let family = family_with(vec![unmeasured, priced_run(1_000_000, 0, 0, 0)]);
-        assert!(fold_arm_cost(&[&family], &[&family]).family_usd.is_empty());
+        assert!(
+            fold_arm_cost(&[&family], &[&family], crate::cost_pricing::KIRO_USD_PER_CREDIT)
+                .family_usd
+                .is_empty()
+        );
         let family = family_with(vec![never_launched_run()]);
-        assert!(fold_arm_cost(&[&family], &[&family]).family_usd.is_empty());
+        assert!(
+            fold_arm_cost(&[&family], &[&family], crate::cost_pricing::KIRO_USD_PER_CREDIT)
+                .family_usd
+                .is_empty()
+        );
     }
 
     #[test]
@@ -684,8 +710,8 @@ mod tests {
     fn treatment_minus_control_delta_is_the_difference_of_priced_means() {
         let treat = family_with(vec![priced_run(1_000_000, 0, 0, 0)]); // $2
         let control = family_with(vec![priced_run(0, 1_000_000, 0, 0)]); // $10
-        let treat_fold = fold_arm_cost(&[&treat], &[&treat]);
-        let control_fold = fold_arm_cost(&[&control], &[&control]);
+        let treat_fold = fold_arm_cost(&[&treat], &[&treat], crate::cost_pricing::KIRO_USD_PER_CREDIT);
+        let control_fold = fold_arm_cost(&[&control], &[&control], crate::cost_pricing::KIRO_USD_PER_CREDIT);
         let delta = mean(&treat_fold.family_usd).unwrap() - mean(&control_fold.family_usd).unwrap();
         assert!((delta - -8.0).abs() < 1e-9, "delta={delta}");
     }
@@ -702,7 +728,7 @@ mod tests {
             })
             .collect();
         let refs: Vec<&FamilyOutcomeRecord> = families.iter().collect();
-        let fold = fold_arm_cost(&refs, &refs);
+        let fold = fold_arm_cost(&refs, &refs, crate::cost_pricing::KIRO_USD_PER_CREDIT);
         assert_eq!(fold.runs.priced.len(), 240);
         assert_eq!(fold.runs.unpriced, 10);
         assert_eq!(fold.merged_families_cost_unpriced, 10);

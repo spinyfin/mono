@@ -93,8 +93,14 @@ pub(super) fn measure_family_or_gap(family: &FamilyOutcomeRecord) -> Result<Meas
             run.cache_creation_tokens,
         ) != ClassState::Missing;
         let mut one_run = RunFold::default();
-        fold_record(&mut all, run, false, &mut gaps);
-        fold_record(&mut one_run, run, false, &mut gaps);
+        fold_record(&mut all, run, false, boss_cost_pricing::KIRO_USD_PER_CREDIT, &mut gaps);
+        fold_record(
+            &mut one_run,
+            run,
+            false,
+            boss_cost_pricing::KIRO_USD_PER_CREDIT,
+            &mut gaps,
+        );
         *by_stage.entry(run_stage(run)).or_default() += one_run.finish().total_tokens;
     }
     let measurement = all.finish();
@@ -120,7 +126,13 @@ pub(super) fn measure_family(family: &FamilyOutcomeRecord) -> Option<MeasuredFam
 /// or credit-billed runs, which never count as zero tokens.
 pub(super) fn measure_run(run: &CostRunRecord) -> Option<MeasuredRun> {
     let mut one = RunFold::default();
-    fold_record(&mut one, run, false, &mut BTreeSet::new());
+    fold_record(
+        &mut one,
+        run,
+        false,
+        boss_cost_pricing::KIRO_USD_PER_CREDIT,
+        &mut BTreeSet::new(),
+    );
     let measured = one.finish();
     (measured.runs_measured > 0 && measured.runs_unmeasured == 0 && measured.runs_excluded_credit_billed == 0).then(
         || {

@@ -1362,10 +1362,10 @@ fn usage_series_records_pull_out_of_window_chain_runs_for_tasks_completed_in_win
         .flat_map(|b| b.cells.iter())
         .map(|c| c.measurement.runs_total)
         .sum();
-    // Window has 30 runs (26 worker runs minus pre-capture h1 and 40d-old
-    // c0, plus 4 coordinator slices in the last 48h).
+    // Window has 31 runs (26 worker runs minus pre-capture h1 and 40d-old
+    // c0, plus 4 coordinator slices in the last 48h, plus the Kiro credit run).
     // Completed tasks in 7d include ghost_root (which pulls in c0!).
-    assert_eq!(total_window_runs, 30);
+    assert_eq!(total_window_runs, 31);
     assert!(
         total_completed_task_runs > 0,
         "completed tasks in 7d must carry attributed chain runs"

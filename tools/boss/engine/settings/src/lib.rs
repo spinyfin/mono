@@ -193,6 +193,8 @@ pub enum StringSettingValidation {
     CodexCoordinatorModel,
     /// Value must be empty (disabled), `tailscale:<port>`, or `<tailscale-ip>:<port>`.
     ClientApiListen,
+    /// Value must be a finite non-negative decimal number (for example `0.04`).
+    NonNegativeDecimal,
 }
 
 /// One registered string/selection setting.
@@ -228,6 +230,20 @@ impl StringSettingSpec {
             StringSettingValidation::ClientApiListen => {
                 validate_client_api_listen(value).with_context(|| format!("invalid value for setting {:?}", self.key))
             }
+            StringSettingValidation::NonNegativeDecimal => {
+                let parsed = value
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|number| number.is_finite() && *number >= 0.0);
+                if parsed.is_none() {
+                    anyhow::bail!(
+                        "setting {:?} must be a finite non-negative decimal number, got {value:?}",
+                        self.key
+                    );
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -249,6 +265,11 @@ pub const COORDINATOR_EFFORT_SETTING: &str = "coordinator.effort";
 pub const BG_COORDINATOR_MODEL_SETTING: &str = "bg_coordinator.model";
 pub const BG_COORDINATOR_EFFORT_SETTING: &str = "bg_coordinator.effort";
 pub const CLIENT_API_LISTEN_SETTING: &str = "client_api.listen";
+/// USD per Kiro credit for derived dollar views. Matches Kiro's published
+/// add-on credit price ($0.04, https://kiro.dev/pricing/, retrieved
+/// 2026-12-29); a plan-specific effective rate can override it.
+pub const KIRO_CREDIT_USD_RATE_SETTING: &str = "kiro.credit_usd_rate";
+pub const DEFAULT_KIRO_CREDIT_USD_RATE: &str = boss_cost_pricing::KIRO_USD_PER_CREDIT_STR;
 
 /// Validate a client API listen address, accepting an empty value to disable it.
 pub fn validate_client_api_listen(raw: &str) -> Result<()> {
@@ -370,6 +391,14 @@ pub const STRING_REGISTRY: &[StringSettingSpec] = &[
         allowed_values: CODEX_COORDINATOR_EFFORT_OPTIONS,
         allows_custom: false,
         validation: StringSettingValidation::AllowedOptionsOnly,
+    },
+    StringSettingSpec {
+        key: KIRO_CREDIT_USD_RATE_SETTING,
+        description: "USD per Kiro provider credit used only for derived dollar views (default 0.04, Kiro's published add-on credit price at https://kiro.dev/pricing/ retrieved 2026-12-29). Override for a plan-specific effective rate. Credits stay the stored unit and are never converted into tokens.",
+        default_value: DEFAULT_KIRO_CREDIT_USD_RATE,
+        allowed_values: &[],
+        allows_custom: true,
+        validation: StringSettingValidation::NonNegativeDecimal,
     },
     StringSettingSpec {
         key: CLIENT_API_LISTEN_SETTING,
@@ -737,6 +766,14 @@ impl SettingsStore {
                 .cloned()
                 .unwrap_or_else(|| spec.default_value.to_owned()),
         )
+    }
+
+    /// Parse a registered decimal string setting as a finite non-negative
+    /// number, returning `None` when unset or not a valid decimal.
+    pub fn get_non_negative_decimal(&self, key: &str) -> Option<f64> {
+        self.get_string(key)
+            .and_then(|raw| raw.trim().parse::<f64>().ok())
+            .filter(|value| value.is_finite() && *value >= 0.0)
     }
 
     /// Return the explicitly persisted override for a registered string
@@ -1368,6 +1405,29 @@ mod tests {
                 "expected {invalid:?} to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn kiro_credit_usd_rate_defaults_and_accepts_non_negative_overrides() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("settings.toml");
+        let store = SettingsStore::new(path.clone());
+        store.load().unwrap();
+        assert_eq!(store.get_string(KIRO_CREDIT_USD_RATE_SETTING).as_deref(), Some("0.04"));
+        assert_eq!(store.get_non_negative_decimal(KIRO_CREDIT_USD_RATE_SETTING), Some(0.04));
+        store.set_string(KIRO_CREDIT_USD_RATE_SETTING, "0.025").unwrap();
+        assert_eq!(
+            store.get_non_negative_decimal(KIRO_CREDIT_USD_RATE_SETTING),
+            Some(0.025)
+        );
+        assert!(store.set_string(KIRO_CREDIT_USD_RATE_SETTING, "-0.01").is_err());
+        assert!(store.set_string(KIRO_CREDIT_USD_RATE_SETTING, "not-a-number").is_err());
+        let reloaded = SettingsStore::new(path);
+        reloaded.load().unwrap();
+        assert_eq!(
+            reloaded.get_non_negative_decimal(KIRO_CREDIT_USD_RATE_SETTING),
+            Some(0.025)
+        );
     }
 
     #[test]

@@ -445,6 +445,7 @@ impl WorkDb {
         )?;
         attach_ci_repair_and_fallbacks(&tx, &mut records)?;
         attach_experiment_facts(&tx, &mut records)?;
+        crate::provider_credits::attach_family_record_credits(&tx, &mut records, &mut events)?;
         drop_temp_family_roots(&tx)?;
         tx.commit()?;
         drop(conn);
@@ -540,6 +541,7 @@ impl WorkDb {
         if experiment.is_some() {
             attach_experiment_facts(&tx, &mut records)?;
         }
+        crate::provider_credits::attach_family_record_credits(&tx, &mut records, &mut [])?;
         drop_temp_family_roots(&tx)?;
         tx.commit()?;
         drop(conn);

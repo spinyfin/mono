@@ -24,7 +24,7 @@ use boss_protocol::{
 use boss_usage_report::{
     CaveatInput, DriverCoverageFold, DriverRun, LaunchEvidence, RunFold, RunSample, RunTokens, UsdOutcome, cause,
     classify::{effective_usage_unavailable, is_credit_billed_run, is_driver_unpriced_cause},
-    effective_run_model,
+    credit_usd_outcome, effective_run_model,
     fold::CreditFold,
     input_convention, never_launched, normalise_run_tokens, price_run_tokens, priceable_run_model, pricing_gap_label,
     refine_model_cause, run_caveats, tool_class_breakdown,
@@ -64,8 +64,14 @@ pub mod sol {
                 for pr in cohort.iter().filter(|pr| pr.merged) {
                     let mut family = RunFold::default();
                     for run in &pr.runs {
-                        fold_record(&mut cost, run, false, &mut gaps);
-                        fold_record(&mut family, run, false, &mut gaps);
+                        fold_record(&mut cost, run, false, boss_cost_pricing::KIRO_USD_PER_CREDIT, &mut gaps);
+                        fold_record(
+                            &mut family,
+                            run,
+                            false,
+                            boss_cost_pricing::KIRO_USD_PER_CREDIT,
+                            &mut gaps,
+                        );
                     }
                     let family = family.finish();
                     if !pr.runs.is_empty() && family.runs_unmeasured == 0 && family.runs_excluded_credit_billed == 0 {
@@ -406,23 +412,19 @@ pub(crate) fn is_never_launched(record: &CostRunRecord) -> bool {
 /// can surface them once at the report level. Pricing is attempted only for a
 /// measured run (plus credit-billed runs, which report their named unpriced
 /// cause without becoming pricing gaps).
-fn fold_record(fold: &mut RunFold, record: &CostRunRecord, want_usd: bool, gaps: &mut BTreeSet<String>) {
+fn fold_record(
+    fold: &mut RunFold,
+    record: &CostRunRecord,
+    want_usd: bool,
+    kiro_usd_per_credit: f64,
+    gaps: &mut BTreeSet<String>,
+) {
     if is_event_only_coordinator_record(record) {
         return;
     }
     let tokens = run_tokens(record);
     let credit_billed = is_credit_billed(record);
-    let usd = if credit_billed {
-        if want_usd {
-            UsdOutcome::Unpriceable(cause::CREDIT_BILLED_UNPRICED)
-        } else {
-            UsdOutcome::NotRequested
-        }
-    } else if !tokens.is_measured() {
-        UsdOutcome::NotRequested
-    } else {
-        record_usd(record, want_usd)
-    };
+    let usd = record_usd(record, want_usd, kiro_usd_per_credit);
     note_pricing_gap(record, usd, gaps);
     let credits = wire_credits(record);
     fold.add(&RunSample {
@@ -444,9 +446,20 @@ fn record_priceable_model(record: &CostRunRecord) -> Option<&str> {
     priceable_run_model(record.model.as_deref(), record.execution_model.as_deref())
 }
 
-fn record_usd(record: &CostRunRecord, want_usd: bool) -> UsdOutcome {
-    if want_usd && is_credit_billed(record) {
-        return UsdOutcome::Unpriceable(cause::CREDIT_BILLED_UNPRICED);
+fn record_usd(record: &CostRunRecord, want_usd: bool, kiro_usd_per_credit: f64) -> UsdOutcome {
+    if !want_usd {
+        return UsdOutcome::NotRequested;
+    }
+    if is_credit_billed(record) {
+        // Kiro has no per-token price: value its stored credits at the
+        // configured per-credit rate as a labelled derived view. A run with no
+        // recorded credit amount (or an invalid rate) stays unpriced, never $0.
+        let credits =
+            wire_credits(record).filter(|credits| credits.unit == boss_usage_report::PROVIDER_CREDIT_UNIT_KIRO);
+        return credit_usd_outcome(credits.as_ref(), kiro_usd_per_credit);
+    }
+    if !run_tokens(record).is_measured() {
+        return UsdOutcome::Unpriceable(cause::UNMEASURED);
     }
     let usd = price_run_tokens(
         record_driver_slug(record),
@@ -455,16 +468,17 @@ fn record_usd(record: &CostRunRecord, want_usd: bool) -> UsdOutcome {
         record.cache_creation_5m_tokens,
         record.cache_creation_1h_tokens,
         record.peak_context_tokens.or(record.first_call_context_tokens),
-        want_usd.then_some(&cost_pricing::RateTableUsdEstimator),
+        Some(&cost_pricing::RateTableUsdEstimator),
     );
     refine_model_cause(usd, record.model.as_deref(), record.execution_model.as_deref())
 }
 
-/// Price one run against the engine rate table. Unmeasured runs come back
-/// [`UsdOutcome::Unpriceable`] with cause `unmeasured`; a run with no single
-/// priceable model carries the cause that says why. Callers must never treat either as zero.
-pub(crate) fn price_cost_run(record: &CostRunRecord) -> UsdOutcome {
-    record_usd(record, true)
+/// Price one run with a configured Kiro per-credit dollar rate. Unmeasured
+/// runs come back [`UsdOutcome::Unpriceable`] with cause `unmeasured`; a run
+/// with no single priceable model carries the cause that says why. Callers
+/// must never treat either as zero.
+pub(crate) fn price_cost_run_with_kiro_rate(record: &CostRunRecord, kiro_usd_per_credit: f64) -> UsdOutcome {
+    record_usd(record, true, kiro_usd_per_credit)
 }
 
 fn note_pricing_gap(record: &CostRunRecord, usd: UsdOutcome, gaps: &mut BTreeSet<String>) {
@@ -637,6 +651,27 @@ pub fn build_task_cost_report(
     want_usd: bool,
     generated_at_epoch_s: i64,
 ) -> TaskCostReport {
+    build_task_cost_report_with_kiro_rate(
+        work_item_id,
+        short_id,
+        name,
+        records,
+        want_usd,
+        generated_at_epoch_s,
+        cost_pricing::KIRO_USD_PER_CREDIT,
+    )
+}
+
+/// [`build_task_cost_report`] with a configured Kiro per-credit USD rate.
+pub fn build_task_cost_report_with_kiro_rate(
+    work_item_id: &str,
+    short_id: Option<i64>,
+    name: &str,
+    records: &[CostRunRecord],
+    want_usd: bool,
+    generated_at_epoch_s: i64,
+    kiro_usd_per_credit: f64,
+) -> TaskCostReport {
     struct ExecutionAcc {
         kind: String,
         status: String,
@@ -650,7 +685,7 @@ pub fn build_task_cost_report(
     let mut exec_map: HashMap<String, ExecutionAcc> = HashMap::new();
 
     for record in records {
-        fold_record(&mut overall, record, want_usd, &mut gaps);
+        fold_record(&mut overall, record, want_usd, kiro_usd_per_credit, &mut gaps);
         let entry = exec_map.entry(record.execution_id.clone()).or_insert_with(|| {
             exec_order.push(record.execution_id.clone());
             ExecutionAcc {
@@ -660,7 +695,7 @@ pub fn build_task_cost_report(
                 acc: RunFold::default(),
             }
         });
-        fold_record(&mut entry.acc, record, want_usd, &mut gaps);
+        fold_record(&mut entry.acc, record, want_usd, kiro_usd_per_credit, &mut gaps);
         if let Some(model) = record_model(record) {
             entry.models.insert(model.to_owned());
         }
@@ -709,6 +744,25 @@ pub fn build_window_cost_report(
     want_usd: bool,
     generated_at_epoch_s: i64,
 ) -> WindowCostReport {
+    build_window_cost_report_with_kiro_rate(
+        since_epoch_s,
+        until_epoch_s,
+        records,
+        want_usd,
+        generated_at_epoch_s,
+        cost_pricing::KIRO_USD_PER_CREDIT,
+    )
+}
+
+/// [`build_window_cost_report`] with a configured Kiro per-credit USD rate.
+pub fn build_window_cost_report_with_kiro_rate(
+    since_epoch_s: i64,
+    until_epoch_s: i64,
+    records: &[CostRunRecord],
+    want_usd: bool,
+    generated_at_epoch_s: i64,
+    kiro_usd_per_credit: f64,
+) -> WindowCostReport {
     let mut overall = RunFold::default();
     let mut gaps: BTreeSet<String> = BTreeSet::new();
     let mut by_kind: BTreeMap<String, RunFold> = BTreeMap::new();
@@ -733,17 +787,18 @@ pub fn build_window_cost_report(
                 .tokens(run_tokens(record))
                 .credit_billed(is_credit_billed(record))
                 .never_launched(is_never_launched(record))
-                .usd(price_cost_run(record))
+                .usd(price_cost_run_with_kiro_rate(record, kiro_usd_per_credit))
                 .build(),
         );
         if let Some(breakdown) = record_tool_class(record) {
             by_tool_class.add(&breakdown);
         }
-        fold_record(&mut overall, record, want_usd, &mut gaps);
+        fold_record(&mut overall, record, want_usd, kiro_usd_per_credit, &mut gaps);
         fold_record(
             by_driver.entry(label_or_none(record.driver.as_deref())).or_default(),
             record,
             want_usd,
+            kiro_usd_per_credit,
             &mut gaps,
         );
         fold_record(
@@ -752,18 +807,21 @@ pub fn build_window_cost_report(
                 .or_default(),
             record,
             want_usd,
+            kiro_usd_per_credit,
             &mut gaps,
         );
         fold_record(
             by_kind.entry(record.execution_kind.clone()).or_default(),
             record,
             want_usd,
+            kiro_usd_per_credit,
             &mut gaps,
         );
         fold_record(
             by_model.entry(label_or_none(record_model(record))).or_default(),
             record,
             want_usd,
+            kiro_usd_per_credit,
             &mut gaps,
         );
         fold_record(
@@ -772,6 +830,7 @@ pub fn build_window_cost_report(
                 .or_default(),
             record,
             want_usd,
+            kiro_usd_per_credit,
             &mut gaps,
         );
         fold_record(
@@ -780,18 +839,21 @@ pub fn build_window_cost_report(
                 .or_default(),
             record,
             want_usd,
+            kiro_usd_per_credit,
             &mut gaps,
         );
         fold_record(
             by_effort_value.entry(effort_value_label(record)).or_default(),
             record,
             want_usd,
+            kiro_usd_per_credit,
             &mut gaps,
         );
         fold_record(
             by_effort_source.entry(effort_source_label(record)).or_default(),
             record,
             want_usd,
+            kiro_usd_per_credit,
             &mut gaps,
         );
     }
@@ -831,6 +893,27 @@ pub fn build_top_cost_report(
     want_usd: bool,
     generated_at_epoch_s: i64,
 ) -> TopCostReport {
+    build_top_cost_report_with_kiro_rate(
+        since_epoch_s,
+        until_epoch_s,
+        limit,
+        records,
+        want_usd,
+        generated_at_epoch_s,
+        cost_pricing::KIRO_USD_PER_CREDIT,
+    )
+}
+
+/// [`build_top_cost_report`] with a configured Kiro per-credit USD rate.
+pub fn build_top_cost_report_with_kiro_rate(
+    since_epoch_s: i64,
+    until_epoch_s: i64,
+    limit: u32,
+    records: &[CostRunRecord],
+    want_usd: bool,
+    generated_at_epoch_s: i64,
+    kiro_usd_per_credit: f64,
+) -> TopCostReport {
     let mut gaps: BTreeSet<String> = BTreeSet::new();
     let mut driver_coverage = DriverCoverageFold::default();
     let mut excluded_unmeasured_count = 0u32;
@@ -856,7 +939,7 @@ pub fn build_top_cost_report(
                 .tokens(run_tokens(record))
                 .credit_billed(is_credit_billed(record))
                 .never_launched(is_never_launched(record))
-                .usd(price_cost_run(record))
+                .usd(price_cost_run_with_kiro_rate(record, kiro_usd_per_credit))
                 .build(),
         );
         if is_credit_billed(record) {
@@ -868,7 +951,7 @@ pub fn build_top_cost_report(
         }
         if run_tokens(record).is_measured() {
             measured_count += 1;
-            note_pricing_gap(record, record_usd(record, want_usd), &mut gaps);
+            note_pricing_gap(record, record_usd(record, want_usd, kiro_usd_per_credit), &mut gaps);
             continue;
         }
         excluded_unmeasured_count += 1;
@@ -902,9 +985,21 @@ pub fn build_top_cost_report(
         .into_iter()
         .map(|index| {
             let record = &records[index];
-            let usd = record_usd(record, want_usd);
+            let usd = record_usd(record, want_usd, kiro_usd_per_credit);
             let unpriceable_cause = match usd {
                 UsdOutcome::Unpriceable(cause) => Some(cause.to_owned()),
+                _ => None,
+            };
+            let credit_derived_usd = match usd {
+                UsdOutcome::Estimate { credit_derived, .. } => credit_derived.map(|derived| {
+                    derived.to_derivation(
+                        record
+                            .provider_credits
+                            .as_ref()
+                            .map(|credits| credits.unit.as_str())
+                            .unwrap_or_default(),
+                    )
+                }),
                 _ => None,
             };
             CostCreditTopRow::builder()
@@ -926,6 +1021,7 @@ pub fn build_top_cost_report(
                 .maybe_started_at_epoch_s(record.started_at_epoch_s)
                 .maybe_provider_credits(wire_credits(record))
                 .maybe_unpriceable_cause(unpriceable_cause)
+                .maybe_credit_derived_usd(credit_derived_usd)
                 .caveats(record_caveats(record, usd))
                 .build()
         })
@@ -936,7 +1032,7 @@ pub fn build_top_cost_report(
         let tokens = run_tokens(record);
         let total_tokens = tokens.known_total();
 
-        let usd = record_usd(record, want_usd);
+        let usd = record_usd(record, want_usd, kiro_usd_per_credit);
         let (estimated_usd, unsplit_cache_write) = usd_row_fields(usd);
 
         rows.push(
@@ -1966,7 +2062,7 @@ mod tests {
     }
 
     #[test]
-    fn kiro_credits_stay_separate_from_tokens_and_usd_even_with_claude_model_names() {
+    fn kiro_credits_appear_in_dollar_totals_at_the_configured_rate_and_stay_out_of_tokens() {
         use boss_engine_storage_values::provider_credits::{
             ProviderCreditBasis, ProviderCreditUnit, RunProviderCredits as StoredCredits,
         };
@@ -1997,7 +2093,10 @@ mod tests {
             basis: None,
         });
 
-        let records = vec![claude, kiro_full, kiro_aux_only];
+        let records = vec![claude.clone(), kiro_full, kiro_aux_only];
+        let kiro_credits = 0.0891193294527363 + 0.0058450264013267 + 0.01;
+        let default_rate = boss_cost_pricing::KIRO_USD_PER_CREDIT;
+        let derived_usd = kiro_credits * default_rate;
 
         let window = build_window_cost_report(0, i64::MAX, &records, true, 0);
         assert_eq!(window.overall.runs_total, 3);
@@ -2005,18 +2104,35 @@ mod tests {
         assert_eq!(window.overall.runs_unmeasured, 0);
         assert_eq!(window.overall.runs_zero, 0);
         assert_eq!(window.overall.runs_excluded_credit_billed, 2);
+        // Token totals are unchanged by Kiro runs: only the Claude tokens count.
         assert_eq!(window.overall.total_tokens, 1_000_000);
-        // Only the Claude run is priced; Kiro is never priced with Anthropic API rates.
-        assert!((window.overall.estimated_usd.unwrap() - 2.0).abs() < 1e-9);
+        assert_eq!(window.overall.input_tokens, Some(1_000_000));
+        // Dollar total includes both Claude token pricing and Kiro credits x rate.
+        assert!((window.overall.estimated_usd.unwrap() - (2.0 + derived_usd)).abs() < 1e-9);
         assert!(!window.overall.estimated_usd_partial);
         assert!(window.pricing_gaps.is_empty());
-        assert_eq!(
-            window.overall.unpriced_causes,
-            vec![boss_protocol::UnpricedCauseCount {
-                cause: cause::CREDIT_BILLED_UNPRICED.to_owned(),
-                runs: 2,
-            }]
+        assert!(window.overall.unpriced_causes.is_empty());
+        assert_eq!(window.overall.credit_derived_usd.len(), 1);
+        let derived = &window.overall.credit_derived_usd[0];
+        assert_eq!(derived.unit, PROVIDER_CREDIT_UNIT_KIRO);
+        assert!((derived.credits - kiro_credits).abs() < 1e-12);
+        assert!((derived.usd_per_credit - default_rate).abs() < 1e-12);
+        assert!((derived.usd - derived_usd).abs() < 1e-12);
+        assert!(
+            derived.label().contains("credits at $0.04/credit"),
+            "{}",
+            derived.label()
         );
+
+        // Overriding the configured rate changes the derived dollars without
+        // touching stored credits or token totals.
+        let overridden = build_window_cost_report_with_kiro_rate(0, i64::MAX, &records, true, 0, 0.10);
+        let overridden_usd = kiro_credits * 0.10;
+        assert!((overridden.overall.estimated_usd.unwrap() - (2.0 + overridden_usd)).abs() < 1e-9);
+        assert_eq!(overridden.overall.total_tokens, 1_000_000);
+        assert!((overridden.overall.credit_derived_usd[0].usd - overridden_usd).abs() < 1e-12);
+        assert!((overridden.overall.credit_derived_usd[0].credits - kiro_credits).abs() < 1e-12);
+
         assert_eq!(window.overall.provider_credits.len(), 1);
         let totals = &window.overall.provider_credits[0];
         assert_eq!(totals.unit, PROVIDER_CREDIT_UNIT_KIRO);
@@ -2030,7 +2146,8 @@ mod tests {
         assert!(totals.delegated_partial());
         assert_eq!(totals.delegated, Some(0.0));
 
-        // Top report leaves Kiro out of token ranking and ranks credits separately.
+        // Top report leaves Kiro out of token ranking and gives credit rows a
+        // labelled derived dollar figure instead of an unpriced cause.
         let top = build_top_cost_report(0, i64::MAX, 10, &records, true, 0);
         assert_eq!(top.rows.len(), 1);
         assert_eq!(top.rows[0].run_id, "run_claude");
@@ -2039,11 +2156,31 @@ mod tests {
         assert_eq!(top.credit_rows.len(), 2);
         assert_eq!(top.credit_rows[0].run_id, "run_kiro_full");
         assert_eq!(top.credit_rows[1].run_id, "run_kiro_aux");
-        assert_eq!(
-            top.credit_rows[0].unpriceable_cause.as_deref(),
-            Some(cause::CREDIT_BILLED_UNPRICED)
-        );
+        assert!(top.credit_rows[0].unpriceable_cause.is_none());
+        let row_derived = top.credit_rows[0].credit_derived_usd.as_ref().unwrap();
+        assert!((row_derived.credits - (0.0891193294527363 + 0.0058450264013267)).abs() < 1e-12);
+        assert!((row_derived.usd - row_derived.credits * default_rate).abs() < 1e-12);
         assert!(top.pricing_gaps.is_empty());
+    }
+
+    #[test]
+    fn kiro_run_without_recorded_credits_stays_unpriced() {
+        use boss_protocol::DRIVER_SLUG_KIRO;
+
+        let mut kiro = record("run_kiro_unknown", "exec_kiro");
+        kiro.driver = Some(DRIVER_SLUG_KIRO.to_owned());
+        kiro.model = Some("claude-sonnet-5-5".to_owned());
+        let window = build_window_cost_report(0, i64::MAX, &[kiro], true, 0);
+        assert!(window.overall.estimated_usd.is_none());
+        assert_eq!(window.overall.total_tokens, 0);
+        assert_eq!(
+            window.overall.unpriced_causes,
+            vec![boss_protocol::UnpricedCauseCount {
+                cause: cause::CREDIT_BILLED_UNPRICED.to_owned(),
+                runs: 1,
+            }]
+        );
+        assert!(window.overall.credit_derived_usd.is_empty());
     }
 
     #[test]

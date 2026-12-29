@@ -87,17 +87,15 @@ enum UsageUsdNormalizer: String, CaseIterable, Identifiable, Sendable {
     }
 
     func caption(creditDerived: Bool) -> String {
-        let estimate = creditDerived && self == .perActiveHour
-            ? "ESTIMATE, not billing truth. Includes API-equivalent estimates for subscription drivers. Kiro runs are excluded from this active-hour figure because they have no measured tokens and active time."
-            : creditDerived
+        let estimate = creditDerived
             ? "ESTIMATE, not billing truth. Includes API-equivalent estimates for subscription drivers. Kiro is excluded from tokens. Kiro runs with recorded credits are included in dollars as a derived value (credits × configured rate); runs without recorded credits are not priced. Other unpriceable runs are not priced."
             : "ESTIMATE, not billing truth. Includes API-equivalent estimates for subscription drivers. Unpriceable and credit-billed runs are not priced."
         let rule: String
         switch self {
         case .total: rule = "All-in bucket spend, including coordinator slices."
-        case .perRun: rule = "Worker estimated USD divided by measured worker runs; coordinator slices are excluded."
+        case .perRun: rule = "Worker estimated USD divided by measured worker runs and Kiro runs with recorded credits; coordinator slices are excluded."
         case .perCompletedExecution: rule = "Worker estimated USD divided by executions completed in the bucket."
-        case .perActiveHour: rule = "Estimated USD of measured runs with recorded active time divided by those active hours; runs without active time are excluded from both sides."
+        case .perActiveHour: rule = "Estimated USD of measured runs and Kiro runs with recorded credits that have recorded active time divided by those active hours; runs without active time are excluded from both sides."
         case .perCompletedTask: rule = "Full inclusive chain USD of tasks finished in the bucket, including earlier runs, divided by those tasks."
         case .perPr: rule = "All-in bucket estimated USD, including Coordinator and Background Coordinator spend, divided by distinct PRs of executions that finished in it. Unlike tokens per PR, coordinator spend is included."
         }
@@ -755,6 +753,14 @@ struct UsageSeriesMapper {
         return points
     }
 
+    private func usdMeasurement(_ cell: UsageCell, _ normalizer: UsageUsdNormalizer) -> CostMeasurement {
+        switch normalizer {
+        case .perCompletedTask: return cell.tasksCompletedUsdCost ?? cell.tasksCompletedCost
+        case .perActiveHour: return cell.activeUsdCost ?? cell.measurement
+        default: return cell.measurement
+        }
+    }
+
     private func usdValue(_ cell: UsageCell, _ normalizer: UsageUsdNormalizer) -> Double? {
         normalizer.value(cell)
     }
@@ -763,9 +769,9 @@ struct UsageSeriesMapper {
         flags { cell in
             // A known zero denominator is a gap, never unknown pricing or a floor.
             switch normalizer {
-            case .perPr where cell.distinctPrs == 0,
-                 .perCompletedExecution where cell.executionsCompleted == 0,
-                 .perCompletedTask where cell.tasksCompleted == 0:
+            case .perPr where (cell.distinctPrsUsd ?? cell.distinctPrs) == 0,
+                 .perCompletedExecution where (cell.executionsCompletedUsd ?? cell.executionsCompleted) == 0,
+                 .perCompletedTask where (cell.tasksCompletedUsd ?? cell.tasksCompleted) == 0:
                 return .excluded
             case .perRun, .perActiveHour:
                 if normalizer.value(cell) == nil && cell.measurement.estimatedUsd != nil {
@@ -773,7 +779,7 @@ struct UsageSeriesMapper {
                 }
             default: break
             }
-            let measurement = normalizer == .perCompletedTask ? cell.tasksCompletedCost : cell.measurement
+            let measurement = usdMeasurement(cell, normalizer)
             if normalizer.value(cell) == nil {
                 return .noData(unmeasured: measurement, noun: "priced runs")
             }
@@ -873,7 +879,7 @@ struct UsageSeriesMapper {
             if normalizer != .total && normalizer.value(cell) == nil {
                 return UsageHoverRow(label: label, value: "no value (zero denominator or not priced)", seriesKey: cell.group)
             }
-            let measurement = normalizer == .perCompletedTask ? cell.tasksCompletedCost : cell.measurement
+            let measurement = usdMeasurement(cell, normalizer)
             let fallbackCause: String?
             if measurement.runsExcludedCreditBilled > 0 {
                 fallbackCause = "credit_billed_unpriced"
@@ -887,19 +893,19 @@ struct UsageSeriesMapper {
             switch normalizer {
             case .total:
                 scale = 1
-            case .perPr, .perCompletedTask:
-                if let normalizedValue, let total = measurement.estimatedUsd, total > 0 {
-                    scale = normalizedValue / total
-                } else {
-                    scale = nil
-                }
+            case .perPr:
+                scale = cell.distinctPrsUsd.map(Double.init).flatMap { $0 > 0 ? 1 / $0 : nil }
+                    ?? normalizedValue.flatMap { value in measurement.estimatedUsd.flatMap { $0 > 0 ? value / $0 : nil } }
+            case .perCompletedTask:
+                scale = cell.tasksCompletedUsd.map(Double.init).flatMap { $0 > 0 ? 1 / $0 : nil }
+                    ?? normalizedValue.flatMap { value in measurement.estimatedUsd.flatMap { $0 > 0 ? value / $0 : nil } }
             case .perCompletedExecution:
-                // This numerator excludes coordinator spend, unlike the cell total.
-                scale = cell.executionsCompleted > 0 ? 1 / Double(cell.executionsCompleted) : nil
-            case .perRun, .perActiveHour:
-                // The worker-run divisor is absent from the wire. Active-hour
-                // spend excludes credit-only runs entirely.
-                scale = nil
+                let count = cell.executionsCompletedUsd ?? cell.executionsCompleted
+                scale = count > 0 ? 1 / Double(count) : nil
+            case .perRun:
+                scale = cell.workerUsdRuns.flatMap { $0 > 0 ? 1 / Double($0) : nil }
+            case .perActiveHour:
+                scale = cell.activeUsdMs.flatMap { $0 > 0 ? 3_600_000 / Double($0) : nil }
             }
             let derived: [CreditUsdDerivation]
             if let scale, scale.isFinite {
@@ -923,7 +929,7 @@ struct UsageSeriesMapper {
                 creditDerived: derived,
                 unit: normalizer.unitLabel
             ) {
-                let disclosure = normalizer == .perRun && !measurement.creditDerivedUsd.isEmpty && !figure.isUnknown
+                let disclosure = normalizer == .perRun && scale == nil && !measurement.creditDerivedUsd.isEmpty && !figure.isUnknown
                     ? " (includes derived Kiro dollars)" : ""
                 value = (figure.isUnknown ? (figure.annotation ?? "not priced") : figure.display) + disclosure
             } else {

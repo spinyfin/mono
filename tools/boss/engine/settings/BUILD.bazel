@@ -22,6 +22,7 @@ rust_library(
     ],
     deps = [
         "//tools/boss/engine/client-listen",
+        "//tools/boss/engine/cost-pricing",
         "//tools/boss/engine/host-load",
         "//tools/boss/engine/offsite-backup",
     ] + all_crate_deps(
@@ -37,6 +38,7 @@ rust_test(
     edition = "2024",
     deps = [
         "//tools/boss/engine/client-listen",
+        "//tools/boss/engine/cost-pricing",
         "//tools/boss/engine/host-load",
         "//tools/boss/engine/offsite-backup",
     ] + all_crate_deps(

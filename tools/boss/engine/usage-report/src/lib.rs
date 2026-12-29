@@ -33,6 +33,7 @@ pub mod stage_breakdown;
 mod tool_class;
 mod waste;
 
+pub use boss_protocol::PROVIDER_CREDIT_UNIT_KIRO;
 pub use classify::{
     CaveatInput, PricedTokens, PricingNotes, UsdEstimateResult, UsdEstimator, cause, caveat, effective_run_model,
     input_convention, normalise_run_tokens, price_run_tokens, priceable_run_model, run_caveats, run_coverage,
@@ -44,7 +45,10 @@ pub use dimensions::{
 pub use driver_coverage::{DriverCoverageFold, DriverRun};
 pub use duration::build_execution_duration_report;
 pub use end_reason::{EndReason, EndReasonInput, classify_end_reason, code as end_reason_code};
-pub use fold::{CallFold, RunCalls, RunFold, RunSample, RunTokens, ToolCallFold, UsdOutcome, median, trimmed_mean};
+pub use fold::{
+    CallFold, CreditUsd, RunCalls, RunFold, RunSample, RunTokens, ToolCallFold, UsdOutcome, credit_usd_derivation,
+    credit_usd_outcome, median, recorded_credit_total, trimmed_mean,
+};
 pub use measurement::{
     ClassState, LaunchEvidence, TOKEN_CAPTURE_START_EPOCH_S, class_state, driver_provides_class, never_launched,
     pricing_gap_label, refine_model_cause,

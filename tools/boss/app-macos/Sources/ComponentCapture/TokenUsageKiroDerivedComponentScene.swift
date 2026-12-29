@@ -16,6 +16,7 @@ enum TokenUsageKiroDerivedComponentScene {
             "top-runs",
             "work-item-cost",
             "over-time",
+            "over-time-run", "over-time-pr", "over-time-task", "over-time-hour",
             "by-stage",
             "waste",
         ],
@@ -84,7 +85,7 @@ enum TokenUsageKiroDerivedComponentScene {
                     .background(Color(nsColor: .windowBackgroundColor))
             )
 
-        case "over-time":
+        case "over-time", "over-time-run", "over-time-pr", "over-time-task", "over-time-hour":
             return AnyView(
                 TokenUsageOverTimeView(
                     report: seriesReport(),
@@ -93,7 +94,7 @@ enum TokenUsageKiroDerivedComponentScene {
                     connected: true,
                     requestedGroupBy: .driver,
                     initial: TokenUsageOverTimeInitial(
-                        usdNormalizer: .perCompletedExecution,
+                        usdNormalizer: ["over-time-run": .perRun, "over-time-pr": .perPr, "over-time-task": .perCompletedTask, "over-time-hour": .perActiveHour][state] ?? .perCompletedExecution,
                         tokensByClass: false,
                         hover: TokenUsageHover(bucketIndex: 2, card: .usd)
                     )
@@ -401,17 +402,17 @@ enum TokenUsageKiroDerivedComponentScene {
             let kiroDerived = CreditUsdDerivation(
                 unit: "kiro_credit", credits: kiroCredits, usdPerCredit: 0.04, usd: kiroUsd
             )
-            let kiroCell = UsageCell(
+            var kiroCell = UsageCell(
                 distinctPrs: 2,
                 executionsCompleted: 2,
                 group: "kiro",
                 measurement: kiroOnlyMeasurement(runs: 4, derived: kiroDerived),
-                ratios: UsageRatios(usdPerPr: kiroUsd / 2.0, usdPerCompletedExecution: kiroUsd / 2.0),
+                ratios: UsageRatios(usdPerPr: kiroUsd / 2.0, usdPerRun: kiroUsd / 4.0, usdPerCompletedExecution: kiroUsd / 2.0, usdPerActiveHour: kiroUsd / 2.0, usdPerCompletedTask: kiroUsd),
                 tasksCompleted: 1,
                 tasksCompletedCost: .empty,
                 shareOfBucketTotalTokens: nil
             )
-            let claudeCell = UsageCell(
+            var claudeCell = UsageCell(
                 distinctPrs: 2,
                 executionsCompleted: 2,
                 group: "claude",
@@ -427,6 +428,19 @@ enum TokenUsageKiroDerivedComponentScene {
                 tasksCompletedCost: .empty,
                 shareOfBucketTotalTokens: 1.0
             )
+            kiroCell.distinctPrs = 0
+            kiroCell.executionsCompleted = 0
+            kiroCell.tasksCompleted = 0
+            kiroCell.workerUsdRuns = 4
+            kiroCell.executionsCompletedUsd = 2
+            kiroCell.distinctPrsUsd = 2
+            kiroCell.tasksCompletedUsd = 1
+            kiroCell.tasksCompletedUsdCost = kiroCell.measurement
+            kiroCell.activeUsdMs = 7_200_000
+            kiroCell.activeUsdCost = kiroCell.measurement
+            claudeCell.ratios.usdPerPr = claudeUsd / 2
+            claudeCell.ratios.usdPerCompletedTask = claudeUsd
+            claudeCell.tasksCompletedCost = claudeCell.measurement
             return UsageBucket(startEpochS: ts, cells: [claudeCell, kiroCell])
         }
         return TokenUsageSeriesReport(

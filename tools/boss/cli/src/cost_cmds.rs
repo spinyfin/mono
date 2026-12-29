@@ -1611,11 +1611,18 @@ fn usage_tree_rows(
                     ));
                 }
                 if usd {
-                    row.push(match (run.estimated_usd, run.unpriceable_cause.as_deref()) {
-                        (Some(value), _) => with_pricing_caveats(format_usd_estimate(value), &run.caveats),
-                        (None, Some(cause)) => format!("— ({cause})"),
-                        (None, None) => "—".to_owned(),
-                    });
+                    row.push(
+                        match (
+                            run.estimated_usd,
+                            run.unpriceable_cause.as_deref(),
+                            run.credit_derived_usd.as_ref(),
+                        ) {
+                            (Some(_), _, Some(derived)) => derived.label(),
+                            (Some(value), _, None) => with_pricing_caveats(format_usd_estimate(value), &run.caveats),
+                            (None, Some(cause), _) => format!("— ({cause})"),
+                            (None, None, _) => "—".to_owned(),
+                        },
+                    );
                 }
                 rows.push(row);
             }
@@ -2070,11 +2077,7 @@ fn series_table_rows(report: &boss_protocol::TokenUsageSeriesReport, usd: bool, 
                 row.push(format_optional_share(cell.share_of_bucket_total_tokens));
             }
             if usd {
-                let cell_usd = cell.measurement.estimated_usd.map_or_else(
-                    || "—".to_owned(),
-                    |v| driver_coverage::mark_minimum_usd(format_usd_estimate(v), &cell.measurement),
-                );
-                row.push(cell_usd);
+                row.push(credits::measurement_usd_cell(&cell.measurement, format_usd_estimate));
             }
             rows.push(row);
         }
@@ -2181,6 +2184,14 @@ fn print_usage_series_report(report: &boss_protocol::TokenUsageSeriesReport, usd
         for note in notes {
             println!("  USD: {note}");
         }
+        let derived: std::collections::BTreeSet<String> = measurements
+            .iter()
+            .flat_map(|m| &m.credit_derived_usd)
+            .map(|derivation| derivation.label())
+            .collect();
+        for label in derived {
+            println!("  USD derived from credits: {label}");
+        }
     }
     println!();
     if rows.is_empty() {
@@ -2225,7 +2236,7 @@ mod experiment_tests;
 mod duration_tests;
 
 #[path = "cost_credits.rs"]
-mod credits;
+pub(crate) mod credits;
 
 #[path = "cost_driver_coverage.rs"]
 mod driver_coverage;

@@ -8,6 +8,7 @@ load(
     "APP_TEST_SWAPS",
     "app_fixture_aliases",
 )
+load("//tools/test-sandbox:defs.bzl", "twin_test")
 
 exports_files(["Cargo.toml"])
 
@@ -459,6 +460,13 @@ rust_test(
         "//tools/boss/engine/capture": "boss_engine_capture_production",
         "//tools/boss/engine/capture:test_support": "boss_engine_capture",
     },
+    # The read-admission latency case asserts a two-second bound, so it runs
+    # alone in :app_read_admission_latency_test rather than against a shard's
+    # concurrent tests.
+    args = [
+        "--skip",
+        "app::read_admission::burst_tests::eight_and_thirty_two_readers_preserve_worker_write_and_agents_latency",
+    ],
     compile_data = [
         "//tools/boss/engine/driver:kiro_throttle_turn_end_credits",
         "//tools/boss/engine/driver:kiro_throttle_turn_end_requests",
@@ -507,6 +515,25 @@ rust_test(
         normal = True,
         normal_dev = True,
     ),
+)
+
+# The burst case's two-second bound is a serialization check, not a CPU
+# scheduling budget. Running it inside a shard full of concurrent tests makes
+# that bound flaky on loaded CI hosts, so run it alone in its own process.
+# `twin_test` reuses :app_test's binary, so this adds no rustc or Clippy pass.
+# Like the other wall-clock latency tests, charge scheduler capacity for the
+# measured window; this reduces, but does not eliminate, host contention.
+twin_test(
+    name = "app_read_admission_latency_test",
+    size = "small",
+    timeout = "moderate",
+    args = [
+        "app::read_admission::burst_tests::eight_and_thirty_two_readers_preserve_worker_write_and_agents_latency",
+        "--exact",
+    ],
+    binary = ":app_test",
+    exec_properties = {"cpu_count": "4"},
+    tags = ["cpu:4"],
 )
 
 rust_binary(
