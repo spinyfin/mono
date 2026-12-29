@@ -68,6 +68,34 @@ pub fn read(conn: &Connection, reference: &InstructionRef) -> Result<Option<Reso
         .transpose()
 }
 
+/// Captured answer events for this operator question or attention, oldest first.
+pub fn answer_references_for_question(conn: &Connection, question_id: &str) -> Result<Vec<InstructionRef>> {
+    let mut stmt = conn.prepare(
+        "SELECT reference FROM design_instruction_snapshots
+         WHERE json_extract(reference, '$.kind') = 'question_answer'
+           AND json_extract(reference, '$.question_id') = ?1
+         ORDER BY sequence",
+    )?;
+    stmt.query_map([question_id], |r| r.get::<_, String>(0))?
+        .map(|row| Ok(serde_json::from_str(&row?)?))
+        .collect()
+}
+
+fn latest_answer_reference(conn: &Connection, question_id: &str) -> Result<Option<InstructionRef>> {
+    Ok(answer_references_for_question(conn, question_id)?.pop())
+}
+
+/// An omitted `answer_id` names the latest captured event for that question.
+fn stored_reference(conn: &Connection, reference: &InstructionRef) -> Result<InstructionRef> {
+    Ok(match reference {
+        InstructionRef::QuestionAnswer {
+            question_id,
+            answer_id: None,
+        } => latest_answer_reference(conn, question_id)?.unwrap_or_else(|| reference.clone()),
+        _ => reference.clone(),
+    })
+}
+
 /// Resolve captured evidence. The adapter must first check source existence
 /// and observe its current contents. Storage/provider failures stay errors.
 pub fn resolve(
@@ -78,7 +106,8 @@ pub fn resolve(
     if !is_enabled(conn)? {
         return Ok(Err(InstructionRefusal::AuthorNotVerifiable));
     }
-    let Some(record) = read(conn, reference)? else {
+    let reference = stored_reference(conn, reference)?;
+    let Some(record) = read(conn, &reference)? else {
         return Ok(Err(InstructionRefusal::Missing));
     };
     if record.snapshot.design_id.as_deref() != Some(design_id) {
@@ -98,7 +127,8 @@ pub fn later(
     design_id: &str,
     after: &InstructionRef,
 ) -> Result<Result<Vec<InstructionRef>, InstructionRefusal>> {
-    if let Err(reason) = resolve(conn, design_id, after)? {
+    let after = stored_reference(conn, after)?;
+    if let Err(reason) = resolve(conn, design_id, &after)? {
         return Ok(Err(reason));
     }
     let mut stmt = conn.prepare(
@@ -108,7 +138,7 @@ pub fn later(
            AND json_extract(s.snapshot, '$.author.kind') = 'registered_app'
          ORDER BY s.written_at, s.sequence",
     )?;
-    let rows = stmt.query_map(params![design_id, serde_json::to_string(after)?], |r| {
+    let rows = stmt.query_map(params![design_id, serde_json::to_string(&after)?], |r| {
         r.get::<_, String>(0)
     })?;
     Ok(Ok(rows

@@ -5,11 +5,30 @@ use boss_protocol::{
 };
 
 fn answer_reference(db: &WorkDb, id: &str) -> InstructionRef {
-    let json: String = db.connect().unwrap().query_row(
-        "SELECT reference FROM design_instruction_snapshots WHERE json_extract(reference, '$.question_id') = ?1 ORDER BY sequence DESC LIMIT 1",
-        [id], |r| r.get(0),
-    ).unwrap();
-    serde_json::from_str(&json).unwrap()
+    db.captured_answer_references(id)
+        .unwrap()
+        .pop()
+        .expect("captured answer")
+}
+
+fn question_only(id: &str) -> InstructionRef {
+    InstructionRef::QuestionAnswer {
+        question_id: id.to_owned(),
+        answer_id: None,
+    }
+}
+
+fn answer_snapshot_count(db: &WorkDb, question_id: &str) -> i64 {
+    db.connect()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM design_instruction_snapshots
+             WHERE json_extract(reference, '$.kind') = 'question_answer'
+               AND json_extract(reference, '$.question_id') = ?1",
+            [question_id],
+            |r| r.get(0),
+        )
+        .unwrap()
 }
 
 fn author() -> InstructionAuthor {
@@ -353,6 +372,13 @@ async fn question_answer_records_the_choice_and_question_in_the_answer_transacti
     );
     assert!(resolved.snapshot.context.contains(&question.text));
     assert!(!resolved.source_edited);
+    let from_question = db
+        .resolve_design_instruction(&design.id, &question_only(&question_id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(from_question.snapshot.reference, reference);
+    assert_eq!(from_question.snapshot.text, resolved.snapshot.text);
 }
 
 #[tokio::test]
@@ -420,6 +446,13 @@ async fn design_attention_answers_keep_exact_free_text_and_detect_replacement() 
         later.iter().map(|r| r.snapshot.text.as_str()).collect::<Vec<_>>(),
         vec!["Keep it private", "Actually, expose it"]
     );
+    let latest = db
+        .resolve_design_instruction(&design.id, &question_only(&member.id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(latest.snapshot.text, "Actually, expose it");
+    assert!(!latest.source_edited);
 }
 
 #[tokio::test]
@@ -525,4 +558,75 @@ async fn app_saves_do_not_certify_an_agent_description() {
             Err(InstructionRefusal::AuthorNotVerifiable | InstructionRefusal::NotWrittenByUser)
         ));
     }
+}
+
+#[tokio::test]
+async fn omitted_answer_id_resolves_the_latest_captured_user_answer() {
+    let db = mem_db();
+    let (design, _) = seed_design_owned_artifact(&db);
+    let (member, _) = db
+        .create_attention(
+            boss_protocol::CreateAttentionInput::builder()
+                .kind("question")
+                .group_key("id-less-answer-resolve")
+                .association_task_id(&design.id)
+                .source_kind("manual")
+                .question_type("prompt")
+                .prompt_text("Who uses the handoff?")
+                .build(),
+        )
+        .unwrap();
+    assert_eq!(
+        db.resolve_design_instruction(&design.id, &question_only(&member.id))
+            .await
+            .unwrap(),
+        Err(InstructionRefusal::Missing)
+    );
+    assert_eq!(answer_snapshot_count(&db, &member.id), 0);
+    db.answer_attention_with_instruction_author(
+        &member.id,
+        Some("The coordinator, internally.".into()),
+        false,
+        false,
+        "human",
+        author(),
+    )
+    .unwrap();
+    let first = answer_reference(&db, &member.id);
+    let captured = answer_snapshot_count(&db, &member.id);
+    let resolved = db
+        .resolve_design_instruction(&design.id, &question_only(&member.id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(resolved.snapshot.reference, first);
+    assert_eq!(resolved.snapshot.text, "The coordinator, internally.");
+    assert!(!resolved.source_edited);
+    assert_eq!(answer_snapshot_count(&db, &member.id), captured);
+    db.answer_attention_with_instruction_author(
+        &member.id,
+        Some("Nobody. Keep it private.".into()),
+        false,
+        false,
+        "human",
+        author(),
+    )
+    .unwrap();
+    let replacement = answer_reference(&db, &member.id);
+    assert_ne!(replacement, first);
+    let after_replace = answer_snapshot_count(&db, &member.id);
+    let latest = db
+        .resolve_design_instruction(&design.id, &question_only(&member.id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(latest.snapshot.reference, replacement);
+    assert_eq!(latest.snapshot.text, "Nobody. Keep it private.");
+    assert!(!latest.source_edited);
+    assert_eq!(answer_snapshot_count(&db, &member.id), after_replace);
+    let later = db.later_design_instructions(&design.id, &first).await.unwrap().unwrap();
+    assert_eq!(
+        later.iter().map(|r| r.snapshot.reference.clone()).collect::<Vec<_>>(),
+        vec![replacement]
+    );
 }

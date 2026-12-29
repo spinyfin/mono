@@ -81,6 +81,11 @@ impl WorkDb {
         evidence::references_for_work_item(&*self.connect()?, work_item_id)
     }
 
+    /// Captured answer events for this operator question or attention, oldest first.
+    pub fn captured_answer_references(&self, question_id: &str) -> Result<Vec<InstructionRef>> {
+        evidence::answer_references_for_question(&*self.connect()?, question_id)
+    }
+
     /// The only resolution entry point. Local source existence and contents
     /// are checked in a transaction; PR evidence is read on demand, never polled.
     pub async fn resolve_design_instruction(
@@ -110,7 +115,11 @@ impl WorkDb {
         let Some(current) = current else {
             return Ok(Err(InstructionRefusal::Missing));
         };
-        evidence::capture(&tx, &current)?;
+        // An id-less question reference names the latest captured event. Capturing
+        // it would insert a new unverifiable snapshot under that exact reference.
+        if !matches!(reference, InstructionRef::QuestionAnswer { answer_id: None, .. }) {
+            evidence::capture(&tx, &current)?;
+        }
         let result = evidence::resolve(&tx, design_id, reference)?;
         tx.commit()?;
         Ok(result)

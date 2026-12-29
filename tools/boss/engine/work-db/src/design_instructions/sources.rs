@@ -153,15 +153,16 @@ pub(super) fn local(conn: &Connection, reference: &InstructionRef) -> Result<Opt
     match reference {
         InstructionRef::DesignComment { comment_id } => comment(conn, comment_id, InstructionAuthor::Unverifiable),
         InstructionRef::QuestionAnswer { question_id, answer_id } => {
-            let current = answer(conn, question_id, InstructionAuthor::Unverifiable)?;
             if answer_id.is_some() {
+                let current = answer(conn, question_id, InstructionAuthor::Unverifiable)?;
                 // Event snapshots retain their own text; source triggers mark replacements.
                 Ok(current.and(evidence::read(conn, reference)?.map(|record| record.snapshot)))
             } else {
-                Ok(current.map(|mut snapshot| {
-                    snapshot.reference = reference.clone();
-                    snapshot
-                }))
+                // An omitted answer_id is the latest captured event, never a new snapshot.
+                match evidence::answer_references_for_question(conn, question_id)?.pop() {
+                    Some(captured) => Ok(evidence::read(conn, &captured)?.map(|record| record.snapshot)),
+                    None => Ok(None),
+                }
             }
         }
         InstructionRef::WorkItemInstruction { .. } => match evidence::read(conn, reference)? {

@@ -164,6 +164,62 @@ fn local_edit_then_revert_is_detected_for_each_mutable_source() {
 }
 
 #[test]
+fn omitted_answer_id_resolves_the_latest_captured_event() {
+    let db = database();
+    let first = InstructionSnapshot::builder()
+        .reference(InstructionRef::QuestionAnswer {
+            question_id: "question".into(),
+            answer_id: Some("a".into()),
+        })
+        .design_id("design")
+        .text("yes")
+        .written_at(1)
+        .author(user())
+        .build();
+    let second = InstructionSnapshot::builder()
+        .reference(InstructionRef::QuestionAnswer {
+            question_id: "question".into(),
+            answer_id: Some("b".into()),
+        })
+        .design_id("design")
+        .text("no")
+        .written_at(2)
+        .author(user())
+        .build();
+    capture(&db, &first).unwrap();
+    capture(&db, &second).unwrap();
+    let omitted = InstructionRef::QuestionAnswer {
+        question_id: "question".into(),
+        answer_id: None,
+    };
+    assert_eq!(
+        answer_references_for_question(&db, "question").unwrap(),
+        vec![first.reference.clone(), second.reference.clone()]
+    );
+    assert_eq!(
+        resolve(&db, "design", &omitted).unwrap().unwrap().snapshot.reference,
+        second.reference
+    );
+    assert!(later(&db, "design", &omitted).unwrap().unwrap().is_empty());
+    assert_eq!(
+        later(&db, "design", &first.reference).unwrap().unwrap(),
+        vec![second.reference]
+    );
+    assert_eq!(
+        resolve(
+            &db,
+            "design",
+            &InstructionRef::QuestionAnswer {
+                question_id: "missing".into(),
+                answer_id: None,
+            }
+        )
+        .unwrap(),
+        Err(InstructionRefusal::Missing)
+    );
+}
+
+#[test]
 fn later_instructions_use_source_time_then_sequence_and_exclude_nonusers() {
     let db = database();
     let anchor = snapshot("anchor", user(), 20);
