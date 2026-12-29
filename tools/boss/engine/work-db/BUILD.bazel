@@ -19,6 +19,10 @@ rust_library(
             "src/test_support/**",
         ],
     ),
+    compile_data = [
+        "src/schema_baseline_sql_a.sql",
+        "src/schema_baseline_sql_b.sql",
+    ],
     crate_name = "boss_work_db",
     crate_root = "src/lib.rs",
     edition = "2024",
@@ -157,6 +161,8 @@ rust_test(
     timeout = "long",
     srcs = glob(["src/**/*.rs"]),
     compile_data = glob(["calibration/*.sql"]) + [
+        "src/schema_baseline_sql_a.sql",
+        "src/schema_baseline_sql_b.sql",
         "fixtures/experiment-comparison-scale.sql",
         "//tools/boss/docs:bedrock_trial_manual_checks",
         "//tools/boss/app-macos:work_board_banners_swift",

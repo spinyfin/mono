@@ -273,8 +273,9 @@ fn progression_sweep_statements_seek_history_instead_of_walking_it() {
     assert_no_history_walks("grown history, statistics", &grown_db);
 }
 
-/// The guard above must catch a walk: an OR attention lookup across item and
-/// execution ids walks the attention table instead of seeking it.
+/// The guard above must catch a walk hidden inside a correlated attention
+/// lookup, matching the shape of the sweep statements. Unary `+` prevents index
+/// use on the attention predicates so the subquery must walk the table.
 #[test]
 #[ignore = "production-cardinality scale measurement; run by //tools/boss/engine/work-db:work_db_scale_test"]
 fn history_walk_guard_rejects_or_attention_lookup() {
@@ -283,9 +284,9 @@ fn history_walk_guard_rejects_or_attention_lookup() {
     let walks = history_walks(
         &conn,
         "SELECT t.id FROM tasks t WHERE t.id = 'task_ws03600' AND EXISTS (
-             SELECT 1 FROM work_attention_items wa WHERE wa.status = 'open'
-               AND (wa.work_item_id = t.id
-                    OR wa.execution_id IN (SELECT wx.id FROM work_executions wx WHERE wx.work_item_id = t.id)))",
+             SELECT 1 FROM work_attention_items wa WHERE +wa.status = 'open'
+               AND (+wa.work_item_id = t.id
+                    OR +wa.execution_id IN (SELECT wx.id FROM work_executions wx WHERE wx.work_item_id = t.id)))",
         &[],
     );
     assert!(!walks.is_empty(), "an OR attention lookup should walk attention rows");

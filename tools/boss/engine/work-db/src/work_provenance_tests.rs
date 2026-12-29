@@ -881,55 +881,8 @@ fn imported_chore_and_project_seed_return_final_provenance() {
 }
 
 #[test]
-fn upgrade_replaces_old_metadata_triggers_and_uses_indexed_history_lookups() {
+fn provenance_metadata_triggers_journal_changes_and_lookups_use_indexes() {
     let (_dir, db) = open_db();
-    let path = db.path().to_path_buf();
-    {
-        let conn = db.connect().unwrap();
-        for operation in ["INSERT", "UPDATE", "DELETE"] {
-            let name = format!("board_changes_metadata_{operation}");
-            let sql: String = conn
-                .query_row("SELECT sql FROM sqlite_master WHERE name = ?1", [&name], |r| r.get(0))
-                .unwrap();
-            conn.execute_batch(&format!(
-                "DROP TRIGGER {name}; {}",
-                sql.replace("'work_item_provenance', ", "")
-            ))
-            .unwrap();
-        }
-        conn.execute("DELETE FROM board_changes", []).unwrap();
-        conn.execute(
-            "INSERT INTO metadata(key, value) VALUES ('work_item_provenance', 'false')",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "UPDATE metadata SET value = 'true' WHERE key = 'work_item_provenance'",
-            [],
-        )
-        .unwrap();
-        conn.execute("DELETE FROM metadata WHERE key = 'work_item_provenance'", [])
-            .unwrap();
-        let before: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM board_changes WHERE source = 'metadata'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(
-            before, 0,
-            "old metadata triggers must reproduce the missing invalidation"
-        );
-        conn.execute_batch("DROP INDEX idx_pr_review_batches_provenance_final_verdict_proposal_id; DROP INDEX idx_pr_review_verdicts_provenance_revision_task_id; DROP INDEX idx_followup_materializations_provenance_task_id; DROP INDEX idx_task_status_audit_creation_provenance;").unwrap();
-        conn.execute(
-            "DELETE FROM schema_migrations WHERE id = ?1",
-            [crate::work_provenance::MIGRATION_ID],
-        )
-        .unwrap();
-    }
-    drop(db);
-    let db = crate::test_support::open_with_cached_schema(path).unwrap();
     let conn = db.connect().unwrap();
     for sql in [
         "INSERT INTO metadata(key, value) VALUES ('work_item_provenance', 'false')",
@@ -1754,19 +1707,6 @@ fn incremental_provenance_tracks_non_parent_sources_and_gatekeeper_events() {
         );
         dependents.push(task.id);
     }
-    // Reopen an existing database whose gatekeeper journal migration has not
-    // run, so the mutations below also verify upgrade installation.
-    db.connect()
-        .unwrap()
-        .execute_batch(
-            "DROP TRIGGER board_changes_gatekeeper_events_provenance_INSERT;
-         DROP TRIGGER board_changes_gatekeeper_events_provenance_UPDATE;
-         DROP TRIGGER board_changes_gatekeeper_events_provenance_DELETE;
-         DELETE FROM schema_migrations WHERE id = '20261215_0439_gatekeeper_provenance_journal';",
-        )
-        .unwrap();
-    drop(db);
-    let db = crate::test_support::open_with_cached_schema(_dir.path().join("state.db")).unwrap();
     let mut model = None;
     for sql in [
         "UPDATE tasks SET name = name WHERE id = ?1",

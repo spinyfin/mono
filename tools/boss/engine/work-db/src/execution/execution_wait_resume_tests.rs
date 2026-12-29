@@ -79,25 +79,3 @@ fn a_preexpiry_status_turn_does_not_consume_the_fallback() {
     assert!(db.record_expired_wait_resumed(&run, 1180).unwrap());
     assert!(!db.queue_wait_resume(&wait, "unneeded", 1180).unwrap());
 }
-
-#[test]
-fn migration_upgrades_existing_waits_without_inventing_delivery_evidence() {
-    let (_dir, db, run) = fixture();
-    let wait = declare(&db, &run, 1000, 60);
-    db.connect()
-        .unwrap()
-        .execute_batch(
-            "DROP TABLE execution_wait_resumes;
-         DELETE FROM schema_migrations WHERE id = '20261218_0700_execution_wait_resume';",
-        )
-        .unwrap();
-    let path = db.path().to_path_buf();
-    drop(db);
-    let upgraded = crate::test_support::open_with_cached_schema(path).unwrap();
-    assert!(upgraded.wait_resume_record(&wait).unwrap().is_none());
-    assert_eq!(upgraded.latest_declared_wait(&run).unwrap().unwrap().expires_at, 1060);
-    assert!(upgraded.queue_wait_resume(&wait, "recovered", 1060).unwrap());
-    let evidence = upgraded.wait_resume_record(&wait).unwrap();
-    super::execution_wait_resume::migrate(&upgraded.connect().unwrap()).unwrap();
-    assert_eq!(upgraded.wait_resume_record(&wait).unwrap(), evidence);
-}

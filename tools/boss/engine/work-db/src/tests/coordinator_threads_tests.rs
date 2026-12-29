@@ -474,49 +474,6 @@ fn coordinator_threads_status_projects_work_items_and_human_questions() {
 }
 
 #[test]
-fn coordinator_threads_upgrade_preserves_history_and_reopens_idempotently() {
-    let (_dir, db) = open_db();
-    let a = create_test_product(&db);
-    let ids = history(&db, "existing");
-    let path = db.path().to_path_buf();
-    let conn = db.connect().unwrap();
-    conn.execute_batch(
-        "DROP TABLE coordinator_thread_items; DROP TABLE coordinator_thread_links;
-        DROP TABLE coordinator_thread_products; DROP TABLE coordinator_threads;
-        DELETE FROM schema_migrations WHERE id IN
-            ('20261215_0639_coordinator_threads', '20261223_1800_coordinator_thread_overrides');",
-    )
-    .unwrap();
-    drop(conn);
-    drop(db);
-    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
-    let t = db.save_coordinator_thread(&thread("thr_upgrade", &a.id)).unwrap();
-    db.tag_coordinator_thread_turn(&t.id, "existing:turn", "engine_backfill", 200)
-        .unwrap();
-    db.connect()
-        .unwrap()
-        .execute(
-            "DELETE FROM schema_migrations WHERE id=?1",
-            [crate::schema_init::schema_coordinator_threads::MIGRATION_ID],
-        )
-        .unwrap();
-    drop(db);
-    let db = crate::test_support::open_with_cached_schema(path).unwrap();
-    assert_eq!(db.get_coordinator_thread(&t.id).unwrap(), Some(t));
-    assert_eq!(db.coordinator_chat_item_thread_tags(&ids).unwrap().len(), 2);
-    let conn = db.connect().unwrap();
-    assert!(!conn.prepare("PRAGMA foreign_key_check").unwrap().exists([]).unwrap());
-    let mode: (String, Option<String>) = conn
-        .query_row(
-            "SELECT session_mode,fork_generation_id FROM coordinator_threads WHERE id='thr_upgrade'",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .unwrap();
-    assert_eq!(mode, ("tagged".into(), None));
-}
-
-#[test]
 fn coordinator_thread_history_filters_before_pagination_and_keeps_all_badges() {
     let (_dir, db) = open_db();
     let product = create_test_product(&db);

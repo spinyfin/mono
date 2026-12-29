@@ -133,30 +133,3 @@ impl WorkDb {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn merge_head_bounce_upgrade_restores_projection_and_is_idempotent() {
-        let (_dir, db) = crate::test_support::open_db();
-        let path = db.path().to_path_buf();
-        {
-            let conn = db.connect().unwrap();
-            conn.execute_batch(
-                "DROP VIEW card_merge_intents;
-                ALTER TABLE merge_intents DROP COLUMN head_bounce;
-                DELETE FROM schema_migrations WHERE id = '20261218_1800_merge_head_bounce';",
-            )
-            .unwrap();
-            crate::merge_intent::migrate_retry_display(&conn).unwrap();
-        }
-        drop(db);
-        for _ in 0..2 {
-            let upgraded = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
-            let conn = upgraded.connect().unwrap();
-            assert!(crate::schema_init::table_has_column(&conn, "merge_intents", "head_bounce").unwrap());
-            conn.prepare("SELECT json_extract(view_json, '$.head_bounce') FROM card_merge_intents")
-                .unwrap();
-        }
-    }
-}

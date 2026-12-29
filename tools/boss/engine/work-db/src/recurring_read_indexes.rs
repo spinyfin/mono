@@ -228,28 +228,10 @@ pub(crate) fn apply_with_stat1_guard(conn: &Connection, indexes_sql: &str, analy
 
 #[cfg(test)]
 mod tests {
-
     #[test]
-    fn board_runtime_indexes_upgrade_and_eliminate_temp_btrees() {
+    fn board_runtime_indexes_eliminate_temp_btrees() {
         let (dir, db) = crate::test_support::open_db();
-        let path = db.path().to_path_buf();
-        {
-            let conn = db.connect().unwrap();
-            conn.execute_batch(
-                "DROP INDEX IF EXISTS work_executions_live_work_item_idx;
-                 DROP INDEX IF EXISTS work_runs_execution_latest_idx;",
-            )
-            .unwrap();
-            conn.execute(
-                "DELETE FROM schema_migrations WHERE id = ?1",
-                [super::BOARD_RUNTIME_INDEXES_MIGRATION_ID],
-            )
-            .unwrap();
-        }
-        drop(db);
-
-        let upgraded = crate::test_support::open_with_cached_schema(path).unwrap();
-        let conn = upgraded.connect().unwrap();
+        let conn = db.connect().unwrap();
         let plan_of = |sql: &str| -> Vec<String> {
             conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
                 .unwrap()

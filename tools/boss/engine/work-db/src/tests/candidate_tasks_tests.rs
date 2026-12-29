@@ -619,30 +619,6 @@ fn candidate_proposal_flag_preserves_legacy_intake_when_off() {
 }
 
 #[test]
-fn candidate_schema_upgrades_existing_database_without_changing_tasks() {
-    let (_dir, path) = disk_db_path("candidate-upgrade");
-    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
-    let product = create_test_product(&db);
-    let origin = create_test_chore_manual(&db, product.id.clone(), "Investigate records");
-    db.connect()
-        .unwrap()
-        .execute_batch(&format!(
-            "DROP TRIGGER candidate_origin_deleted; DROP TRIGGER candidate_product_archived;
-             DROP TABLE candidate_origins; DROP TABLE candidate_tasks;
-             DELETE FROM schema_migrations WHERE id IN ('{}', '{}', '20261215_0335_candidate_owner_final');",
-            schema_init::candidate_tasks::MIGRATION_ID,
-            schema_init::candidate_closures::MIGRATION_ID
-        ))
-        .unwrap();
-    drop(db);
-    let db = crate::test_support::open_with_cached_schema(path).unwrap();
-    let id = created(db.intake_candidate(&input(&origin, "upgraded")).unwrap());
-    db.init().unwrap();
-    assert!(!db.get_candidate(&id).unwrap().unwrap().owner_final);
-    assert_eq!(db.list_tasks(&product.id, None, None, false).unwrap().len(), 1);
-}
-
-#[test]
 fn candidate_intake_and_acceptance_rollback_with_the_callers_transaction() {
     let db = crate::test_support::open_with_cached_schema(temp_db_path("candidate-atomic")).unwrap();
     let product = create_test_product(&db);
@@ -794,36 +770,6 @@ fn candidate_closes_when_product_is_archived_without_changing_rejections() {
     assert_eq!(rejected.state, "rejected");
     assert!(rejected.closure_reason.is_none());
     assert_eq!(rejected.rejection_reason.as_deref(), Some("Unnecessary"));
-}
-
-#[test]
-fn candidate_closure_migration_preserves_existing_candidates() {
-    let (_dir, path) = disk_db_path("candidate-closure-upgrade");
-    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
-    let product = create_test_product(&db);
-    let origin = create_test_chore_manual(&db, product.id.clone(), "Investigate records");
-    let id = created(db.intake_candidate(&input(&origin, "existing")).unwrap());
-    let conn = db.connect().unwrap();
-    conn.execute_batch(
-        "DROP TRIGGER candidate_origin_deleted; DROP TRIGGER candidate_product_archived;
-        ALTER TABLE candidate_tasks DROP COLUMN duplicate_task_id;
-        ALTER TABLE candidate_tasks DROP COLUMN closure_reason;",
-    )
-    .unwrap();
-    conn.execute(
-        "DELETE FROM schema_migrations WHERE id = ?1",
-        [schema_init::candidate_closures::MIGRATION_ID],
-    )
-    .unwrap();
-    drop(conn);
-    drop(db);
-    let db = crate::test_support::open_with_cached_schema(path).unwrap();
-    assert_eq!(db.get_candidate(&id).unwrap().unwrap().state, "unreviewed");
-    db.delete_work_item(&origin.id).unwrap();
-    assert_eq!(
-        db.get_candidate(&id).unwrap().unwrap().closure_reason.as_deref(),
-        Some("origins_deleted")
-    );
 }
 
 #[test]

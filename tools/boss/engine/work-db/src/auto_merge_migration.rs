@@ -267,62 +267,6 @@ fn automatic_intent_lifecycle_trigger() -> String {
     )
 }
 
-/// Fixtures that reconstruct the pre-auto-merge schema must remove its
-/// observers and columns too.
-#[cfg(test)]
-pub(crate) fn drop_for_upgrade_test(conn: &Connection) {
-    conn.execute_batch(
-        "DROP TRIGGER IF EXISTS auto_merge_decision_guard_task;
-         DROP TRIGGER IF EXISTS auto_merge_decision_guard_revision;
-         DROP TRIGGER IF EXISTS auto_merge_decision_guard_writer;
-         DROP TRIGGER IF EXISTS auto_merge_decision_guard_writer_state;
-         DROP TRIGGER IF EXISTS auto_merge_decision_guard_revision_state;
-         DROP TRIGGER IF EXISTS merge_intents_end_on_revision;
-         DROP TRIGGER IF EXISTS merge_intents_end_automatic_on_head_move;
-         DROP TRIGGER IF EXISTS merge_intents_withdraw_submission_on_end;
-         DROP TRIGGER IF EXISTS auto_merge_intent_lifecycle;",
-    )
-    .unwrap();
-    crate::merge_intent_audit::drop_lifecycle_triggers(conn).unwrap();
-    conn.execute_batch(
-        "DROP INDEX IF EXISTS merge_intents_automatic_active_idx;
-         DROP INDEX IF EXISTS merge_intents_by_decision;",
-    )
-    .unwrap();
-    if crate::schema_init::table_has_column(conn, "merge_intents", "decision_id").unwrap() {
-        conn.execute_batch("ALTER TABLE merge_intents DROP COLUMN decision_id")
-            .unwrap();
-    }
-    if crate::schema_init::table_has_column(conn, "merge_intents", "origin").unwrap() {
-        conn.execute_batch("ALTER TABLE merge_intents DROP COLUMN origin")
-            .unwrap();
-    }
-    conn.execute_batch(
-        "DROP TABLE IF EXISTS auto_merge_current;
-         DROP TABLE IF EXISTS auto_merge_decision_lifecycle;
-         DROP TABLE IF EXISTS auto_merge_controls;
-         DROP TABLE IF EXISTS auto_merge_control_epoch;
-         DROP TABLE IF EXISTS auto_merge_decisions;",
-    )
-    .unwrap();
-    conn.execute_batch(&format!(
-        "DROP TRIGGER IF EXISTS merge_intents_end_on_revision;
-         {}",
-        crate::merge_intent::lasting_revision_trigger()
-    ))
-    .unwrap();
-    crate::merge_intent_audit::migrate(conn).unwrap();
-    conn.execute(
-        "DELETE FROM schema_migrations WHERE id IN (?1, '20261209_0145_auto_merge_decision_guards', ?2, ?3)",
-        [
-            MIGRATION_ID,
-            REVISION_HOLD_MIGRATION_ID,
-            crate::merge_end_withdrawal::MIGRATION_ID,
-        ],
-    )
-    .unwrap();
-}
-
 /// Install triggers that invalidate current decisions and automatic intents
 /// when the task, a revision, or a writer execution changes.
 pub(super) fn migrate_decision_guards(conn: &Connection) -> Result<()> {

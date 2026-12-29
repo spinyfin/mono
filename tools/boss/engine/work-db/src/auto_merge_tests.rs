@@ -2,10 +2,9 @@ use super::*;
 use crate::test_support::{create_test_chore_manual, create_test_product_named, open_db};
 use crate::{
     CreateRevisionInput, FakePrStateChecker, GithubMergeIntentInsertInput, MERGE_INTENT_ORIGIN_AUTOMATIC,
-    MERGE_INTENT_ORIGIN_HUMAN, MERGE_INTENT_ORIGIN_UNKNOWN, PrOpenState, TrunkMergeIntentInsertInput, WorkDb,
-    WorkItemPatch,
+    MERGE_INTENT_ORIGIN_HUMAN, PrOpenState, TrunkMergeIntentInsertInput, WorkDb, WorkItemPatch,
 };
-use boss_protocol::{CREATED_VIA_CI_FIX_PREFIX, CREATED_VIA_MERGE_CONFLICT_PREFIX, MERGE_INTENT_ACTIVE, MergeIntent};
+use boss_protocol::{CREATED_VIA_CI_FIX_PREFIX, CREATED_VIA_MERGE_CONFLICT_PREFIX, MergeIntent};
 
 const PR: &str = "https://github.com/example/repo/pull/42";
 const OTHER_PR: &str = "https://github.com/example/repo/pull/43";
@@ -183,50 +182,6 @@ fn bootstrap_installs_indexed_tables_origin_and_zero_epoch() {
         )
         .unwrap();
     assert_eq!(indexed, 5);
-    drop(f.dir);
-}
-
-#[test]
-fn upgrade_backfills_unknown_origin_and_keeps_legacy_repair_continuation() {
-    let f = fixture();
-    let path = f.db.path().to_path_buf();
-    {
-        let conn = f.db.connect().unwrap();
-        crate::auto_merge_migration::drop_for_upgrade_test(&conn);
-        conn.execute(
-            "INSERT INTO merge_intents (id, work_item_id, pr_url, status, approved_head_sha, created_at)
-             VALUES ('mi_legacy', ?1, ?2, 'active', ?3, '1')",
-            rusqlite::params![f.task, PR, HEAD],
-        )
-        .unwrap();
-    }
-    drop(f.db);
-    let db = crate::test_support::open_with_cached_schema(path).unwrap();
-    let origin: String = db
-        .connect()
-        .unwrap()
-        .query_row("SELECT origin FROM merge_intents WHERE id = 'mi_legacy'", [], |row| {
-            row.get(0)
-        })
-        .unwrap();
-    assert_eq!(origin, MERGE_INTENT_ORIGIN_UNKNOWN);
-    db.create_revision(
-        CreateRevisionInput::builder()
-            .parent_task_id(&f.task)
-            .description("CI repair")
-            .created_via(format!("{CREATED_VIA_CI_FIX_PREFIX}attempt-1"))
-            .build(),
-        &FakePrStateChecker::always(PrOpenState::Open),
-    )
-    .unwrap();
-    let status: String = db
-        .connect()
-        .unwrap()
-        .query_row("SELECT status FROM merge_intents WHERE id = 'mi_legacy'", [], |row| {
-            row.get(0)
-        })
-        .unwrap();
-    assert_eq!(status, MERGE_INTENT_ACTIVE);
     drop(f.dir);
 }
 

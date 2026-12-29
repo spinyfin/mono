@@ -1,44 +1,5 @@
-use super::super::{WorkDb, registry};
+use super::super::registry;
 use super::*;
-
-#[test]
-fn fleet_episode_upgrade_preserves_existing_data_and_reopens_idempotently() {
-    let db = WorkDb::open_in_memory().unwrap();
-    let id = super::super::schema_fleet_episodes::MIGRATION_ID;
-    {
-        let conn = db.connect().unwrap();
-        conn.execute_batch(
-            "DROP TABLE fleet_episode_actions; DROP TABLE fleet_episodes;
-            INSERT INTO metadata(key, value) VALUES ('fleet_upgrade_sentinel', 'keep')",
-        )
-        .unwrap();
-        conn.execute("DELETE FROM schema_migrations WHERE id = ?1", [id])
-            .unwrap();
-    }
-    db.init().unwrap();
-    db.init().unwrap();
-    let conn = db.connect().unwrap();
-    assert_eq!(
-        conn.query_row(
-            "SELECT value FROM metadata WHERE key = 'fleet_upgrade_sentinel'",
-            [],
-            |row| row.get::<_, String>(0)
-        )
-        .unwrap(),
-        "keep"
-    );
-    assert!(super::super::table_exists(&conn, "fleet_episodes").unwrap());
-    assert!(super::super::table_exists(&conn, "fleet_episode_actions").unwrap());
-    assert!(applied(&conn).unwrap().contains(id));
-    assert!(
-        conn.execute(
-            "INSERT INTO fleet_episodes (id, condition_kind, scope_json, condition_json, opened_at, review_state)
-        VALUES ('invalid', 'ci_stalled', '{}', '{}', 0, 'invalid')",
-            []
-        )
-        .is_err()
-    );
-}
 
 fn independent() -> [Migration; 2] {
     [
@@ -117,9 +78,8 @@ fn unknown_id_refuses_engine_startup_before_applying_pending_migrations() {
     let conn = db.connect().unwrap();
     conn.execute_batch(
         "INSERT INTO schema_migrations VALUES ('20990101_0000_future', 'future');
-         DELETE FROM schema_migrations WHERE id = '20261204_1729_execution_guardrails';
-         DROP TABLE execution_guardrail_events;
-         DROP TABLE execution_declared_waits;",
+         DELETE FROM schema_migrations WHERE id = '20261226_1232_run_readable_text_arrived';
+         ALTER TABLE work_runs DROP COLUMN readable_text_arrived;",
     )
     .unwrap();
     let before = applied(&conn).unwrap();
@@ -135,7 +95,7 @@ fn unknown_id_refuses_engine_startup_before_applying_pending_migrations() {
     );
     let conn = Connection::open(path).unwrap();
     assert_eq!(applied(&conn).unwrap(), before);
-    assert!(!super::super::table_exists(&conn, "execution_declared_waits").unwrap());
+    assert!(!super::super::table_has_column(&conn, "work_runs", "readable_text_arrived").unwrap());
 }
 
 #[test]
@@ -256,132 +216,6 @@ fn launch_failure_migration_preserves_started_runs_and_is_applied_once() {
 }
 
 #[test]
-fn execution_guardrails_migration_upgrades_older_database_without_backfilling_events() {
-    let (dir, db) = crate::test_support::open_db();
-    let path = db.path().to_path_buf();
-    let product = crate::test_support::create_test_product(&db);
-    let task = crate::test_support::create_test_chore_manual(&db, product.id, "Pre-migration chore");
-    let pre_existing_exec = crate::test_support::create_ready_chore_execution(&db, &task.id);
-    db.mark_execution_orphaned(&pre_existing_exec.id, "historical orphan")
-        .unwrap();
-    {
-        let conn = db.connect().unwrap();
-        conn.execute_batch(
-            "DROP TABLE execution_guardrail_events;
-             DROP TABLE execution_declared_waits;
-             DELETE FROM metadata WHERE key = 'execution_guardrails_since';
-             DELETE FROM schema_migrations WHERE id = '20261204_1729_execution_guardrails';",
-        )
-        .unwrap();
-        assert!(!super::super::table_exists(&conn, "execution_declared_waits").unwrap());
-        assert!(!super::super::table_exists(&conn, "execution_guardrail_events").unwrap());
-    }
-    drop(db);
-
-    let upgraded = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
-    let since_first = upgraded
-        .execution_guardrails_since()
-        .unwrap()
-        .expect("upgrade must stamp execution_guardrails_since");
-    assert!(since_first > 0);
-    assert!(
-        upgraded
-            .list_execution_guardrail_events(&pre_existing_exec.id)
-            .unwrap()
-            .is_empty(),
-        "upgrade must not backfill guardrail events for historical executions"
-    );
-    assert!(
-        upgraded
-            .list_durable_waits_for_execution(&pre_existing_exec.id)
-            .unwrap()
-            .is_empty()
-    );
-    {
-        let conn = upgraded.connect().unwrap();
-        assert!(super::super::table_exists(&conn, "execution_declared_waits").unwrap());
-        assert!(super::super::table_exists(&conn, "execution_guardrail_events").unwrap());
-        let applied: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM schema_migrations WHERE id = '20261204_1729_execution_guardrails'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(applied, 1);
-    }
-    drop(upgraded);
-
-    // Re-opening must preserve the original coverage-start timestamp and apply nothing again.
-    let reopened = crate::test_support::open_with_cached_schema(path).unwrap();
-    assert_eq!(reopened.execution_guardrails_since().unwrap(), Some(since_first));
-    drop(dir);
-}
-
-#[test]
-fn host_timing_migration_upgrades_older_database_without_backfilling() {
-    let (dir, db) = crate::test_support::open_db();
-    let path = db.path().to_path_buf();
-    {
-        let conn = db.connect().unwrap();
-        conn.execute_batch(
-            "DROP TABLE engine_availability_intervals;
-             DROP TABLE host_suspension_brackets;
-             DROP TABLE host_clock_samples;
-             DROP TABLE engine_host_sessions;
-             DELETE FROM metadata WHERE key = 'host_timing_since';
-             DELETE FROM schema_migrations WHERE id = '20261206_0408_host_timing';",
-        )
-        .unwrap();
-        assert!(!super::super::table_exists(&conn, "engine_host_sessions").unwrap());
-        assert!(!super::super::table_exists(&conn, "host_clock_samples").unwrap());
-        assert!(!super::super::table_exists(&conn, "host_suspension_brackets").unwrap());
-        assert!(!super::super::table_exists(&conn, "engine_availability_intervals").unwrap());
-    }
-    drop(db);
-
-    let upgraded = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
-    let since_first = upgraded
-        .host_timing_since()
-        .unwrap()
-        .expect("upgrade must stamp host_timing_since");
-    assert!(since_first > 0);
-    assert!(
-        upgraded
-            .list_host_clock_samples(
-                crate::HostTimingWindowQuery::builder()
-                    .host_id("local")
-                    .start_wall_unix_ms(0)
-                    .end_wall_unix_ms(i64::MAX)
-                    .build(),
-            )
-            .unwrap()
-            .is_empty(),
-        "upgrade must not backfill host-timing samples"
-    );
-    {
-        let conn = upgraded.connect().unwrap();
-        assert!(super::super::table_exists(&conn, "engine_host_sessions").unwrap());
-        assert!(super::super::table_exists(&conn, "host_clock_samples").unwrap());
-        assert!(super::super::table_exists(&conn, "host_suspension_brackets").unwrap());
-        assert!(super::super::table_exists(&conn, "engine_availability_intervals").unwrap());
-        let applied: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM schema_migrations WHERE id = '20261206_0408_host_timing'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(applied, 1);
-    }
-    drop(upgraded);
-
-    let reopened = crate::test_support::open_with_cached_schema(path).unwrap();
-    assert_eq!(reopened.host_timing_since().unwrap(), Some(since_first));
-    drop(dir);
-}
-
-#[test]
 fn launch_failed_backfill_marks_old_unstarted_progression_failures() {
     let mut conn = Connection::open_in_memory().unwrap();
     conn.execute_batch(CREATE_LEDGER).unwrap();
@@ -415,124 +249,11 @@ fn launch_failed_backfill_marks_old_unstarted_progression_failures() {
 }
 
 #[test]
-fn run_turn_timing_migration_upgrades_older_database_without_backfilling() {
-    let (dir, db) = crate::test_support::open_db();
-    let path = db.path().to_path_buf();
-    let product = crate::test_support::create_test_product(&db);
-    let task = crate::test_support::create_test_chore_manual(&db, product.id, "Pre-migration turn run");
-    let execution = crate::test_support::request_manual_execution(&db, &task.id);
-    let (_exec, run) = db
-        .start_execution_run(&execution.id, "worker", "repo-1", "lease-1", "ws-1", "/tmp/ws-1")
-        .unwrap();
-    {
-        let conn = db.connect().unwrap();
-        conn.execute("UPDATE work_runs SET agent_active_ms = 5000 WHERE id = ?1", [&run.id])
-            .unwrap();
-        conn.execute_batch(
-            "DROP TABLE run_turn_timings;
-             DROP TABLE run_turn_timing_captures;
-             DELETE FROM metadata WHERE key = 'turn_timing_since';
-             DELETE FROM schema_migrations WHERE id = '20261210_0025_run_turn_timing';",
-        )
-        .unwrap();
-        assert!(!super::super::table_exists(&conn, "run_turn_timings").unwrap());
-        assert!(!super::super::table_exists(&conn, "run_turn_timing_captures").unwrap());
-    }
-    drop(db);
-
-    let upgraded = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
-    let since_first = upgraded
-        .turn_timing_since()
-        .unwrap()
-        .expect("upgrade must stamp turn_timing_since");
-    assert!(since_first > 0);
-    assert!(
-        upgraded.run_turn_timing_capture(&run.id).unwrap().is_none(),
-        "upgrade must not backfill turn-timing captures for historical runs"
-    );
-    assert!(
-        upgraded.run_turn_timings(&run.id).unwrap().is_empty(),
-        "upgrade must not fabricate turn rows for historical runs"
-    );
-    {
-        let conn = upgraded.connect().unwrap();
-        assert!(super::super::table_exists(&conn, "run_turn_timing_captures").unwrap());
-        assert!(super::super::table_exists(&conn, "run_turn_timings").unwrap());
-        let applied: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM schema_migrations WHERE id = '20261210_0025_run_turn_timing'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(applied, 1);
-    }
-    drop(upgraded);
-
-    let reopened = crate::test_support::open_with_cached_schema(path).unwrap();
-    assert_eq!(reopened.turn_timing_since().unwrap(), Some(since_first));
-    drop(dir);
-}
-
-#[test]
-fn coordinator_history_migration_creates_tables_indexes_and_fts_on_upgrade() {
+fn coordinator_history_instance_id_backfills_existing_rows_on_upgrade() {
     let (dir, db) = crate::test_support::open_db();
     let path = db.path().to_path_buf();
     {
         let conn = db.connect().unwrap();
-        conn.execute_batch(
-            "DROP TABLE coordinator_thread_items;
-             DROP TABLE coordinator_thread_links;
-             DROP TABLE coordinator_thread_products;
-             DROP TABLE coordinator_threads;
-             DELETE FROM schema_migrations WHERE id = '20261215_0639_coordinator_threads';
-             DROP TABLE coordinator_history_fts;
-             DROP TABLE coordinator_history_items;
-             DROP TABLE coordinator_history_turn_products;
-             DROP TABLE coordinator_history_turns;
-             DROP TABLE coordinator_history_sessions;
-             DELETE FROM schema_migrations WHERE id = '20261223_1015_coordinator_history_instance_id';
-             DELETE FROM schema_migrations WHERE id = '20261215_0403_coordinator_history';",
-        )
-        .unwrap();
-        assert!(!super::super::table_exists(&conn, "coordinator_history_sessions").unwrap());
-    }
-    drop(db);
-
-    let upgraded = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
-    {
-        let conn = upgraded.connect().unwrap();
-        for table in [
-            "coordinator_history_sessions",
-            "coordinator_history_turns",
-            "coordinator_history_turn_products",
-            "coordinator_history_items",
-            "coordinator_history_fts",
-        ] {
-            assert!(
-                super::super::table_exists(&conn, table).unwrap(),
-                "expected table {table} after upgrade"
-            );
-        }
-        let applied: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM schema_migrations WHERE id = '20261215_0403_coordinator_history'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(applied, 1);
-        assert!(
-            super::super::table_has_column(&conn, "coordinator_history_sessions", "instance_id").unwrap(),
-            "upgraded coordinator_history_sessions must gain instance_id"
-        );
-    }
-    drop(upgraded);
-
-    // Also verify an existing pre-instance_id database backfills rows to 'main'.
-    let pre_instance = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
-    {
-        let conn = pre_instance.connect().unwrap();
         conn.execute_batch(
             "DELETE FROM schema_migrations WHERE id = '20261223_1015_coordinator_history_instance_id';
              DROP INDEX IF EXISTS idx_coord_hist_sessions_instance;
@@ -560,7 +281,7 @@ fn coordinator_history_migration_creates_tables_indexes_and_fts_on_upgrade() {
         .unwrap();
         assert!(!super::super::table_has_column(&conn, "coordinator_history_sessions", "instance_id").unwrap());
     }
-    drop(pre_instance);
+    drop(db);
 
     let migrated = crate::test_support::open_with_cached_schema(path).unwrap();
     let conn = migrated.connect().unwrap();

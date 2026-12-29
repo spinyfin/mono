@@ -513,36 +513,6 @@ fn aggregation_groups_current_gaps_by_blocker_kind() {
 }
 
 #[test]
-fn origin_gaps_migration_creates_the_table_on_upgrade() {
-    let (dir, db) = open_db();
-    let path = db.path().to_path_buf();
-    {
-        let conn = db.connect().unwrap();
-        assert!(crate::schema_init::table_exists(&conn, "origin_gaps").unwrap());
-        conn.execute_batch(
-            "DROP TABLE origin_gaps;
-             DELETE FROM schema_migrations WHERE id = '20261213_0500_origin_gaps';",
-        )
-        .unwrap();
-        assert!(!crate::schema_init::table_exists(&conn, "origin_gaps").unwrap());
-    }
-    drop(db);
-
-    let upgraded = crate::test_support::open_with_cached_schema(path).unwrap();
-    let conn = upgraded.connect().unwrap();
-    assert!(crate::schema_init::table_exists(&conn, "origin_gaps").unwrap());
-    let applied: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM schema_migrations WHERE id = '20261213_0500_origin_gaps'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(applied, 1);
-    drop(dir);
-}
-
-#[test]
 fn projected_open_question_view_includes_origin_gap_question_kind() {
     let (_dir, db) = open_db();
     let product = create_product(&db);

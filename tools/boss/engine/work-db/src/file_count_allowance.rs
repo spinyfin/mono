@@ -256,26 +256,8 @@ mod tests {
 
     #[test]
     fn migration_creates_table_index_and_triggers_and_survives_refine() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("upgrade.db");
-        let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
+        let (_dir, db) = crate::test_support::open_db();
         let conn = db.connect().unwrap();
-
-        // Undo only this named migration to simulate upgrading from a DB before it.
-        conn.execute_batch(
-            "DROP TRIGGER IF EXISTS board_changes_work_item_file_count_allowances_INSERT;
-             DROP TRIGGER IF EXISTS board_changes_work_item_file_count_allowances_UPDATE;
-             DROP TRIGGER IF EXISTS board_changes_work_item_file_count_allowances_DELETE;
-             DROP TABLE IF EXISTS work_item_file_count_allowances;",
-        )
-        .unwrap();
-        conn.execute("DELETE FROM schema_migrations WHERE id = ?1", [MIGRATION_ID])
-            .unwrap();
-        drop(conn);
-        drop(db);
-
-        let reopened = crate::test_support::open_with_cached_schema(path).unwrap();
-        let conn = reopened.connect().unwrap();
         assert!(table_exists(&conn, "work_item_file_count_allowances").unwrap());
 
         let index_exists: bool = conn

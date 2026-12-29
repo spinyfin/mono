@@ -468,16 +468,6 @@ mod tests {
     }
 
     #[test]
-    fn upgrade_adds_explanation_queue_without_rewriting_old_questions() {
-        let (_dir, db) = crate::test_support::open_db();
-        let original = fixture(&db);
-        db.connect().unwrap().execute_batch("DROP TABLE finding_decision_explanations; DELETE FROM schema_migrations WHERE id = '20261204_2100_finding_decision_explanations';").unwrap();
-        let upgraded = crate::test_support::open_with_cached_schema(db.path().to_path_buf()).unwrap();
-        assert_eq!(upgraded.prepare_finding_decisions().unwrap().len(), 1);
-        assert_eq!(stored_question(&upgraded), original);
-    }
-
-    #[test]
     fn gatekeeper_rewritten_confirmation_is_still_explained() {
         let (_dir, db) = crate::test_support::open_db();
         let original = fixture(&db);
