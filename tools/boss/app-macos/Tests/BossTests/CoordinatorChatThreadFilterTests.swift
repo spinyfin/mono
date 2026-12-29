@@ -575,7 +575,16 @@ final class CoordinatorChatThreadFilterTests: XCTestCase {
             }
             reflow()
         }
-        settle(host)
+        var restoreSamples: [String] = []
+        let restoreStarted = Date()
+        for _ in 0..<20 {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+            host.layoutSubtreeIfNeeded()
+            restoreSamples.append("t=\(Date().timeIntervalSince(restoreStarted)) "
+                + "visible=\(scroll.documentVisibleRect) height=\(scroll.documentView?.frame.height ?? -1) "
+                + "anchor=\(Self.formatRect(probe.rowFrames[anchor])) "
+                + "pending=\(model.pendingScrollJump != nil)")
+        }
         let waitReason = "fixed(passes=20,tickMs=20,reflow=\(reflowPhase?.rawValue ?? "none"))"
         let checkedDocHeight = scroll.documentView?.frame.height ?? -1
         let checkedOffsetY = scroll.documentVisibleRect.minY
@@ -586,7 +595,7 @@ final class CoordinatorChatThreadFilterTests: XCTestCase {
         let emitDiag: (CGFloat?, String) -> Void = { expectedOffset, failureKind in
             let expected = expectedOffset.map { String(format: "%.2f", $0) } ?? "nil"
             let delta = expectedOffset.map { String(format: "%.2f", checkedOffsetY - $0) } ?? "nil"
-            print(
+            fputs(
                 "CHAT_FILTER_RESTORE_DIAG kind=\(failureKind) anchor=\(anchor) "
                     + "snapshotAnchor=\(snapshotAnchor ?? "nil") "
                     + "expectedOffset=\(expected) actualOffset=\(String(format: "%.2f", checkedOffsetY)) "
@@ -598,7 +607,9 @@ final class CoordinatorChatThreadFilterTests: XCTestCase {
                     + "checkedDocH=\(String(format: "%.2f", checkedDocHeight)) "
                     + "restorePending=\(restorePending) "
                     + "cmds=\(scrollCommandsBeforeClear)->\(scrollCommandsAfterClear) "
-                    + "wait=\(waitReason)"
+                    + "following=\(model.followState.isFollowing) "
+                    + "pendingTail=\(model.followState.pendingTailRealizationID ?? "nil") "
+                    + "wait=\(waitReason) samples=[\(restoreSamples.joined(separator: "; "))]\n", stderr
             )
         }
 

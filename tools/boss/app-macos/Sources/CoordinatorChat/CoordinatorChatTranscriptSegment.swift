@@ -4,7 +4,8 @@ import Foundation
 ///
 /// Splits at oversized messages and session dividers, naming historical lazy
 /// runs by their last entry (`anchorAtEnd = true`) so prepending older history
-/// pages preserves `LazyVStack` identity, and naming live trailing runs by
+/// pages preserves `LazyVStack` identity. Live runs closed by an oversized reply
+/// also anchor at the end, measuring the rows reached on scrollback. Live trailing runs use
 /// their first entry (`anchorAtEnd = false`) so appending new live messages
 /// preserves `LazyVStack` identity.
 ///
@@ -72,7 +73,10 @@ enum CoordinatorChatTimelineSegment: Identifiable {
             if beforeOversizedMessage && run.count <= mountedRunLimit {
                 segments += run.map(Self.mounted)
             } else {
-                segments.append(.lazy(run, anchorAtEnd: isHistoricalRun))
+                // An oversized reply closes a live run just like a historical
+                // boundary. Measure its trailing rows so scrolling back from
+                // that reply cannot jump over unrealized, estimated slots.
+                segments.append(.lazy(run, anchorAtEnd: isHistoricalRun || beforeOversizedMessage))
             }
             run = []
         }

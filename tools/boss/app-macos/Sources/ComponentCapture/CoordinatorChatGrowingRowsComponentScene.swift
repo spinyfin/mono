@@ -10,12 +10,24 @@ enum CoordinatorChatGrowingRowsComponentScene {
         name: "coordinator-chat-growing-rows",
         summary: "Working session with long markdown replies arriving at the tail",
         defaultSize: CGSize(width: 460, height: 640),
-        states: ["history", "streaming", "failure"],
+        states: ["history", "streaming", "failure", "grown-tail", "grown-scrollback"],
         prepareCapture: { host, context in
-            guard context.state == "streaming" else { return }
+            guard context.state == "streaming" || context.state?.hasPrefix("grown-") == true else { return }
             guard let driver = GrowingRowsDriver.find(in: host), let model = driver.model else {
                 throw NSError(domain: "CoordinatorChatGrowingRows", code: 1,
                               userInfo: [NSLocalizedDescriptionKey: "Streaming fixture is not mounted"])
+            }
+            if context.state?.hasPrefix("grown-") == true {
+                CoordinatorChatGrowingRowsFixture.growTail(model)
+                for _ in 0..<25 { RunLoop.current.run(until: Date().addingTimeInterval(0.02)) }
+                if context.state == "grown-scrollback",
+                   let scroll = CoordinatorChatFollowFixture.findScroll(in: host) {
+                    for _ in 0..<10 {
+                        try CoordinatorChatPerformanceFixture.scroll(scroll, delta: 200)
+                        for _ in 0..<15 { RunLoop.current.run(until: Date().addingTimeInterval(0.02)) }
+                    }
+                }
+                return
             }
             // Match the regression test: grow the real rows without forcing
             // every view dirty between deltas, which hides stale lazy heights.
@@ -41,11 +53,11 @@ enum CoordinatorChatGrowingRowsComponentScene {
         }
     ) { context in
         let model = CoordinatorChatGrowingRowsFixture.model(
-            historyItems: context.state == "failure" ? 4 : 120,
+            historyItems: context.state == "failure" ? 4 : (context.state?.hasPrefix("grown-") == true ? 40 : 120),
             failureReason: context.state == "failure" ? "Coordinator connection interrupted" : nil
         )
         let probe = CoordinatorChatRenderProbe()
-        guard context.state == "streaming" else {
+        guard context.state == "streaming" || context.state?.hasPrefix("grown-") == true else {
             return AnyView(HostedCoordinatorChatPanel(model: model))
         }
         return AnyView(
@@ -54,12 +66,22 @@ enum CoordinatorChatGrowingRowsComponentScene {
                 .background(GrowingRowsDriver(model: model, probe: probe))
         )
     }
+
+
 }
 
 /// Fixture shared by the component scene and the row-layout regression test.
 @MainActor
 enum CoordinatorChatGrowingRowsFixture {
     static let generation = "fixture-gen-1"
+
+    static func growTail(_ model: CoordinatorChatModel) {
+        model.apply(CoordinatorChatTopicEvent(generation: "fixture-gen-1", update: .item(
+            CoordinatorChatItem(id: "row-39", seq: 40, updatedSeq: 41, tsMs: 0,
+                kind: .message(CoordinatorChatMessageItem(role: .coordinator,
+                    text: CoordinatorChatGrowingRowsFixture.reply(39, sections: 5),
+                    clientMessageId: nil, messageId: nil, sender: nil))))))
+    }
 
     /// A model loaded with `historyItems` completed rows, ready to send.
     static func model(historyItems: Int = 120, failureReason: String? = nil) -> CoordinatorChatModel {
