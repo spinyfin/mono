@@ -515,7 +515,6 @@ fn compose_execution_prompt_body(
                     .maybe_review_fix_evidence(review_fix_evidence)
                     .worker_terminal_protocol(worker_terminal_protocol)
                     .build(),
-                applications,
             ));
         }
         ExecutionKind::TaskImplementation | ExecutionKind::ChoreImplementation => {
@@ -1416,7 +1415,6 @@ fn compose_revision_directive(
     attempts: (Option<&ConflictResolution>, Option<&CiRemediation>),
     merge_order_preservation: &[String],
     opts: RevisionDirectiveOpts<'_>,
-    applications: &mut crate::work::TreatmentApplications,
 ) -> String {
     let (conflict_attempt, ci_attempt) = attempts;
     let RevisionDirectiveOpts {
@@ -1731,7 +1729,6 @@ fn compose_revision_directive(
             run_done_proposals_seam_enabled,
             append_fix,
             ci_retry_requires_repair,
-            applications,
         ));
         if let WorkItem::Task(task) | WorkItem::Chore(task) = work_item
             && let Some(focus) = task
@@ -2209,7 +2206,7 @@ fn compose_conflict_resolution_fragment(
 /// is already covered by the shared revision directive.
 #[cfg(test)]
 fn compose_ci_remediation_fragment(attempt: &CiRemediation, bazel_workspace: Option<bool>) -> String {
-    compose_ci_remediation_fragment_with_evidence(attempt, bazel_workspace, true, false, true, &mut Default::default())
+    compose_ci_remediation_fragment_with_evidence(attempt, bazel_workspace, true, false, true)
 }
 
 fn compose_ci_remediation_fragment_with_evidence(
@@ -2218,7 +2215,6 @@ fn compose_ci_remediation_fragment_with_evidence(
     run_done_proposals_seam_enabled: bool,
     append_fix: bool,
     ci_retry_requires_repair: bool,
-    _applications: &mut crate::work::TreatmentApplications,
 ) -> String {
     if crate::work::queue_ci_evidence::queue_ci_verification_required(attempt) {
         return compose_queue_ci_fragment(attempt, bazel_workspace);

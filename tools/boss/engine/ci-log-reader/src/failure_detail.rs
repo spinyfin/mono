@@ -1,35 +1,30 @@
-//! Parse a failing CI job log into a bounded JSON snapshot the CI-fix
-//! revision brief can render, and format that snapshot as markdown.
+//! Parse a failing CI job log into a bounded [`JobDetail`], and define the
+//! serde types of the [`FailureDetail`] JSON stored on `ci_remediations` rows.
 //!
-//! Gathering is best-effort: a fetch or parse miss becomes
-//! `{"ok":false,"reason":...}` rather than an error, so minting a revision
-//! never blocks on this path.
+//! Nothing here fetches logs. Stored snapshots are read back with
+//! [`FailureDetail::from_json`].
 
 use std::ops::Range;
 
 use boss_github::RequiredCheckFailure;
 use serde::{Deserialize, Serialize};
 
-use super::{CiLogReaderFactory, tail_lines};
+use super::tail_lines;
 
-/// Jobs parsed into one brief. Extra jobs beyond this are omitted.
+/// Failing jobs examined per failure. Extra jobs beyond this are omitted.
 pub const MAX_JOBS: usize = 4;
-/// Maximum targets parsed per job and rendered globally per brief.
+/// Maximum targets parsed per job.
 pub const MAX_TARGETS: usize = 8;
 /// Lines of decisive error kept per target.
 pub const MAX_ERROR_LINES: usize = 24;
 /// Maximum UTF-8 bytes of decisive error kept per target.
 pub const MAX_ERROR_CHARS: usize = 1500;
-/// Hard cap on the rendered detailed-failure markdown section.
-pub const MAX_BRIEF_CHARS: usize = 8192;
 /// Trailing log lines stored as the control `log_excerpt`.
 pub const CONTROL_EXCERPT_LINES: usize = 100;
-/// Failed builds inspected for a same-target match (excluding the current build).
+/// Failed builds listed by a recent-failure lookup (excluding the current build).
 pub const MAX_HISTORY_BUILDS: usize = 5;
-/// Prior job logs fetched while matching target labels.
+/// Failed jobs a recent-failure lookup returns at most.
 pub const MAX_HISTORY_LOGS: usize = 5;
-/// Prior matches rendered in the brief.
-pub const MAX_RENDERED_HISTORY: usize = 3;
 
 /// JSON stored on `ci_remediations.failure_detail`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
@@ -48,7 +43,7 @@ pub struct FailureDetail {
     pub target_history: Option<TargetHistoryStatus>,
 }
 
-/// One failing check/job the engine could name at mint.
+/// One failing check/job the engine could name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
 pub struct JobDetail {
@@ -113,268 +108,12 @@ pub enum TargetHistoryStatus {
 }
 
 impl FailureDetail {
-    pub fn fallback(reason: &str) -> Self {
-        Self {
-            ok: false,
-            reason: Some(reason.to_owned()),
-            jobs: Vec::new(),
-            recent_same_target: Vec::new(),
-            target_history: Some(TargetHistoryStatus::Unavailable),
-        }
-    }
-
     pub fn to_json(&self) -> String {
         serde_json::to_string(self).unwrap_or_else(|_| r#"{"ok":false,"reason":"serialize_failed"}"#.to_owned())
     }
 
     pub fn from_json(raw: &str) -> Option<Self> {
         serde_json::from_str(raw).ok()
-    }
-
-    /// True when at least one job carries usable failure evidence (a target
-    /// error excerpt or a non-empty job log tail). Empty fallbacks and
-    /// all-fetch-failed snapshots return `false` so callers do not suppress a
-    /// stored control `log_excerpt`.
-    pub fn has_usable_evidence(&self) -> bool {
-        self.jobs.iter().any(|job| {
-            job.targets
-                .iter()
-                .any(|target| target.error.as_deref().is_some_and(|e| !e.trim().is_empty()))
-                || job.log_tail.as_deref().is_some_and(|t| !t.trim().is_empty())
-        })
-    }
-
-    /// True when at least one job in this snapshot names a failing Bazel target.
-    pub fn has_bazel_targets(&self) -> bool {
-        self.jobs.iter().any(|job| !job.targets.is_empty())
-    }
-}
-
-/// Bounded sub-timeout for the optional same-target history scan so a slow
-/// history lookup never consumes the full gather budget or discards collected
-/// jobs.
-const TARGET_HISTORY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
-
-/// Result of collecting logs at mint: the first job's full log (for the
-/// control 100-line tail) and the JSON snapshot for the treatment brief.
-pub struct CollectedFailureDetail {
-    pub first_full_log: Option<String>,
-    pub json: String,
-}
-
-/// Fetch up to [`MAX_JOBS`] failing-job logs. Log fetch failures, missing job
-/// ids, or exceeding [`MAX_JOBS`] record an explicit incomplete-collection notice.
-/// Per-job metadata misses, non-Bazel jobs, and unassociated diagnostics degrade
-/// gracefully within the job.
-pub async fn collect_failure_detail(
-    failures: &[RequiredCheckFailure],
-    make_reader: CiLogReaderFactory,
-) -> CollectedFailureDetail {
-    let first_log = std::sync::Mutex::new(None);
-    let partial_jobs = std::sync::Mutex::new(Vec::new());
-    let json = collect_failure_detail_with_sink(failures, make_reader, &first_log, Some(&partial_jobs)).await;
-    CollectedFailureDetail {
-        first_full_log: first_log.into_inner().ok().flatten(),
-        json,
-    }
-}
-
-async fn collect_failure_detail_with_sink(
-    failures: &[RequiredCheckFailure],
-    make_reader: CiLogReaderFactory,
-    first_log_out: &std::sync::Mutex<Option<String>>,
-    partial_jobs_out: Option<&std::sync::Mutex<Vec<JobDetail>>>,
-) -> String {
-    let mut jobs = Vec::new();
-    let mut readers = std::collections::HashMap::new();
-    let mut first_with_job_seen = false;
-    let mut reason = (failures.len() > MAX_JOBS).then_some("job_limit_exceeded");
-    for failure in failures.iter().take(MAX_JOBS) {
-        let Some(job_id) = failure.provider_job_id.as_deref().filter(|id| !id.is_empty()) else {
-            reason = Some("no_job_id");
-            let mut job = parse_job_cleaned(failure, "");
-            job.context.fetch_error = Some("failing check has no provider job id".into());
-            if let Some(sink) = partial_jobs_out
-                && let Ok(mut guard) = sink.lock()
-            {
-                guard.push(job.clone());
-            }
-            jobs.push(job);
-            continue;
-        };
-        let is_first_with_job = !first_with_job_seen;
-        first_with_job_seen = true;
-        let key = if failure.provider == boss_github::CiProvider::Buildkite {
-            failure.target_url.split('#').next().unwrap_or(&failure.target_url)
-        } else {
-            &failure.target_url
-        };
-        let reader = readers
-            .entry(key.to_owned())
-            .or_insert_with(|| make_reader(failure.provider, &failure.target_url));
-        let (mut job, cleaned_log) = match reader.read_log_full(job_id).await {
-            Ok(log) if !log.is_empty() => {
-                if is_first_with_job && let Ok(mut guard) = first_log_out.lock() {
-                    *guard = Some(log.clone());
-                }
-                let cleaned = super::transient::clean_buildkite_log(&log);
-                let job = parse_job_cleaned(failure, &cleaned);
-                (job, Some(cleaned))
-            }
-            result => {
-                reason = Some("partial_fetch_failed");
-                let mut job = parse_job_cleaned(failure, "");
-                job.context.fetch_error = Some(match result {
-                    Err(err) => clip(&format!("{err:#}"), MAX_ERROR_CHARS),
-                    Ok(_) => "provider returned an empty log".into(),
-                });
-                (job, None)
-            }
-        };
-        if let Ok((agent, os)) = reader.read_host(job_id).await {
-            job.agent = agent.or(job.agent);
-            job.os = os.or(job.os);
-        }
-        if let Ok(Some(build)) = reader.read_build_record().await
-            && let Some(record) = build.job(job_id)
-        {
-            job.name = record.name.clone().unwrap_or(job.name);
-            job.agent = job.agent.or_else(|| record.agent_name.clone());
-            job.context.started_at = record.started_at.clone();
-            job.context.finished_at = record.finished_at.clone();
-            job.context.infrastructure = infrastructure(cleaned_log.as_deref(), Some(&record.outcome));
-        }
-        if let Some(sink) = partial_jobs_out
-            && let Ok(mut guard) = sink.lock()
-        {
-            guard.push(job.clone());
-        }
-        jobs.push(job);
-    }
-    if failures.is_empty() {
-        reason = Some("no_job_id");
-    }
-    let (recent_same_target, target_history) =
-        match tokio::time::timeout(TARGET_HISTORY_TIMEOUT, collect_target_history(&jobs, make_reader)).await {
-            Ok(result) => result,
-            Err(_) => (Vec::new(), TargetHistoryStatus::Unavailable),
-        };
-    FailureDetail {
-        ok: reason.is_none(),
-        reason: reason.map(str::to_owned),
-        jobs,
-        recent_same_target,
-        target_history: Some(target_history),
-    }
-    .to_json()
-}
-
-/// Gather a persisted check snapshot at revision mint; malformed snapshots fall back.
-/// The first fetched full log is recorded into `first_log_out`
-/// immediately so a later timeout still retains the control log tail.
-/// Each collected job is also appended to `partial_jobs_out` so an outer
-/// gather timeout can keep already-collected job evidence.
-pub async fn collect_snapshot(
-    raw: &str,
-    make_reader: CiLogReaderFactory,
-    first_log_out: &std::sync::Mutex<Option<String>>,
-    partial_jobs_out: Option<&std::sync::Mutex<Vec<JobDetail>>>,
-) -> String {
-    let Ok(entries) = serde_json::from_str::<Vec<serde_json::Value>>(raw) else {
-        return FailureDetail::fallback("invalid_checks").to_json();
-    };
-    let failures: Vec<_> = entries
-        .iter()
-        .map(|v| {
-            let url = v["target_url"].as_str().unwrap_or_default();
-            RequiredCheckFailure::builder()
-                .name(v["name"].as_str().unwrap_or_default())
-                .conclusion(v["conclusion"].as_str().unwrap_or_default())
-                .target_url(url)
-                .provider(boss_github::provider_for_url(url))
-                .maybe_provider_job_id(v["provider_job_id"].as_str().map(str::to_owned))
-                .build()
-        })
-        .collect();
-    collect_failure_detail_with_sink(&failures, make_reader, first_log_out, partial_jobs_out).await
-}
-
-async fn collect_target_history(
-    jobs: &[JobDetail],
-    make_reader: CiLogReaderFactory,
-) -> (Vec<RecentTargetFailure>, TargetHistoryStatus) {
-    let labels: std::collections::BTreeSet<&str> = jobs
-        .iter()
-        .flat_map(|job| job.targets.iter().map(|target| target.label.as_str()))
-        .collect();
-    if labels.is_empty() {
-        return (Vec::new(), TargetHistoryStatus::Unavailable);
-    }
-    let current_job_ids: std::collections::BTreeSet<&str> =
-        jobs.iter().filter_map(|job| job.job_id.as_deref()).collect();
-    let current_builds: std::collections::BTreeSet<&str> = jobs
-        .iter()
-        .map(|job| job.url.split('#').next().unwrap_or(&job.url))
-        .collect();
-    let mut found = Vec::new();
-    let mut inspected = 0usize;
-    let mut listed_empty = false;
-    let mut logs_fetched = 0usize;
-    let mut seen_keys = std::collections::HashSet::new();
-    for job in jobs {
-        let provider = match job.provider.as_str() {
-            "buildkite" => boss_github::CiProvider::Buildkite,
-            "github_actions" => boss_github::CiProvider::GithubActions,
-            _ => continue,
-        };
-        let pipeline_key = job.url.split('#').next().unwrap_or(&job.url);
-        if !seen_keys.insert(pipeline_key.to_owned()) {
-            continue;
-        }
-        let reader = make_reader(provider, &job.url);
-        let priors = match reader.list_recent_failed_jobs().await {
-            Ok(priors) if priors.is_empty() => {
-                listed_empty = true;
-                continue;
-            }
-            Ok(priors) => priors,
-            Err(_) => continue,
-        };
-        for prior in priors.into_iter().take(MAX_HISTORY_BUILDS) {
-            let prior_build = prior.url.split('#').next().unwrap_or(&prior.url);
-            if current_builds.contains(prior_build) || current_job_ids.contains(prior.job_id.as_str()) {
-                continue;
-            }
-            if logs_fetched >= MAX_HISTORY_LOGS {
-                break;
-            }
-            logs_fetched += 1;
-            let Ok(log) = make_reader(provider, &prior.url).read_log_full(&prior.job_id).await else {
-                continue;
-            };
-            inspected += 1;
-            for target in parse_targets(&super::transient::clean_buildkite_log(&log)).0 {
-                if labels.contains(target.label.as_str())
-                    && !found
-                        .iter()
-                        .any(|hit: &RecentTargetFailure| hit.label == target.label && hit.url == prior.url)
-                {
-                    found.push(RecentTargetFailure {
-                        label: target.label,
-                        url: prior.url.clone(),
-                        branch: prior.branch.clone(),
-                    });
-                }
-            }
-        }
-    }
-    if !found.is_empty() {
-        found.truncate(MAX_RENDERED_HISTORY);
-        (found, TargetHistoryStatus::Found)
-    } else if inspected > 0 || listed_empty {
-        (Vec::new(), TargetHistoryStatus::NoneInWindow)
-    } else {
-        (Vec::new(), TargetHistoryStatus::Unavailable)
     }
 }
 
@@ -412,7 +151,7 @@ fn parse_job_cleaned(failure: &RequiredCheckFailure, log: &str) -> JobDetail {
         log_tail,
         context: JobContext {
             build_number: super::parse_buildkite_build_id(&failure.target_url),
-            infrastructure: (!log.is_empty()).then(|| infrastructure(Some(log), None)).flatten(),
+            infrastructure: (!log.is_empty()).then(|| infrastructure(log)).flatten(),
             ..Default::default()
         },
     }
@@ -441,12 +180,12 @@ fn without_reported_output(log: &str, reported_output: &[Range<usize>]) -> Strin
         .join("\n")
 }
 
-fn infrastructure(log: Option<&str>, outcome: Option<&super::JobOutcome>) -> Option<String> {
+fn infrastructure(log: &str) -> Option<String> {
     let evidence = super::transient::JobEvidence {
-        state: outcome.map_or("failed", |o| o.state.as_str()).to_owned(),
-        exit_status: outcome.and_then(|o| o.exit_status),
-        signal_reason: outcome.and_then(|o| o.signal_reason.clone()),
-        log_tail: log.map(str::to_owned),
+        state: "failed".to_owned(),
+        exit_status: None,
+        signal_reason: None,
+        log_tail: Some(log.to_owned()),
     };
     match super::transient::classify_job(&evidence) {
         super::transient::Verdict::Transient {
@@ -784,133 +523,6 @@ fn clip_suffix(text: &str, bytes: usize) -> String {
     format!("…{}", &text[start..])
 }
 
-fn append_indented_block(section: &mut String, text: &str) {
-    // Indented code cannot swallow the surrounding prompt, even if the log contains fences.
-    section.push('\n');
-    for line in clip(text, MAX_ERROR_CHARS).lines() {
-        section.push_str("        ");
-        section.push_str(line);
-        section.push('\n');
-    }
-    section.push('\n');
-}
-
-/// Render complete bounded evidence sections, reserving guardrails and the omission notice.
-pub fn format_detailed_brief(json: &str) -> Option<String> {
-    let detail = FailureDetail::from_json(json)?;
-    Some(format_detailed_brief_from_detail(&detail))
-}
-
-/// Render a parsed [`FailureDetail`] snapshot as markdown.
-pub fn format_detailed_brief_from_detail(detail: &FailureDetail) -> String {
-    let mut out = String::from(
-        "### Detailed failure\n\n#### Guardrails\n\n\
-        - Reproduce only the failing targets named below, using the narrowest set. Do not run full Bazel or Clippy sweeps. \
-        When a failing job has no Bazel target (for example a lint, frontend, or contract job), run that job's own verification command instead of an unrelated sweep. \
-        If job evidence is missing, obtain it before attempting a local reproduction.\n\
-        - Fix the root cause of the failing check. Do not raise budgets, thresholds or timeouts; \
-        do not add retries; do not skip or tag out tests; do not bypass caches.\n\
-        - If the failure looks pre-existing on main or flaky rather than caused by this PR, \
-        stop and report the evidence. Do not change unrelated code.\n\n",
-    );
-    if !detail.ok {
-        out.push_str(&format!(
-            "CI log collection incomplete: {}.\n\n",
-            clip(detail.reason.as_deref().unwrap_or("unknown collection failure"), 300)
-        ));
-    }
-    out.push_str(&format_target_history(detail));
-    let total: usize = detail.jobs.iter().map(|j| j.targets.len().max(1)).sum();
-    let mut shown = 0;
-    for job in &detail.jobs {
-        let mut header = format!(
-            "- `{}` — {} ({}): {} (job `{}`)\n  host/agent: `{}`; OS: `{}`\n",
-            clip(&job.name, 160),
-            clip(&job.conclusion, 40),
-            clip(&job.provider, 40),
-            clip(&job.url, 512),
-            clip(job.job_id.as_deref().unwrap_or("unknown"), 100),
-            clip(job.agent.as_deref().unwrap_or("unknown"), 100),
-            clip(job.os.as_deref().unwrap_or("unknown"), 100),
-        );
-        header.push_str(&format!(
-            "  build: `{}`; started: `{}`; finished: `{}`\n",
-            clip(job.context.build_number.as_deref().unwrap_or("unknown"), 40),
-            clip(job.context.started_at.as_deref().unwrap_or("unavailable"), 60),
-            clip(job.context.finished_at.as_deref().unwrap_or("unavailable"), 60),
-        ));
-        if let Some(classification) = &job.context.infrastructure {
-            header.push_str("  Infrastructure classification (do not reproduce locally):\n");
-            append_indented_block(&mut header, classification);
-        }
-        if let Some(reason) = &job.context.fetch_error {
-            header.push_str("  CI job log could not be fetched:\n");
-            append_indented_block(&mut header, reason);
-        }
-        if job.targets.is_empty() {
-            let mut section = header;
-            if let Some(tail) = &job.log_tail {
-                append_indented_block(&mut section, tail);
-            }
-            if shown == MAX_TARGETS || out.len() + section.len() + 80 > MAX_BRIEF_CHARS {
-                out.push_str(&format!("\n({} more targets omitted)\n", total - shown));
-                return out;
-            }
-            out.push_str(&section);
-            shown += 1;
-            continue;
-        }
-        let mut emitted_job_tail = false;
-        for target in &job.targets {
-            let mut section = format!(
-                "{header}  - `{}` **{}**\n",
-                clip(&target.label, 256),
-                clip(&target.status, 40)
-            );
-            if let Some(error) = &target.error {
-                append_indented_block(&mut section, error);
-            } else if !emitted_job_tail && let Some(tail) = &job.log_tail {
-                append_indented_block(&mut section, tail);
-                emitted_job_tail = true;
-            }
-            if shown == MAX_TARGETS || out.len() + section.len() + 80 > MAX_BRIEF_CHARS {
-                out.push_str(&format!("\n({} more targets omitted)\n", total - shown));
-                return out;
-            }
-            out.push_str(&section);
-            shown += 1;
-        }
-    }
-    out
-}
-
-fn format_target_history(detail: &FailureDetail) -> String {
-    let mut out = String::from("#### Recent same-target failures\n\n");
-    match detail.target_history.unwrap_or(TargetHistoryStatus::Unavailable) {
-        TargetHistoryStatus::Found if !detail.recent_same_target.is_empty() => {
-            for hit in detail.recent_same_target.iter().take(MAX_RENDERED_HISTORY) {
-                out.push_str(&format!(
-                    "- `{}` failed on `{}`: {}\n",
-                    clip(&hit.label, 256),
-                    clip(&hit.branch, 80),
-                    clip(&hit.url, 512)
-                ));
-            }
-            out.push('\n');
-        }
-        TargetHistoryStatus::NoneInWindow => {
-            out.push_str(&format!(
-                "No matching target in the last {MAX_HISTORY_BUILDS} failed builds of this pipeline or repository. \
-                 That does not prove the target is stable.\n\n"
-            ));
-        }
-        TargetHistoryStatus::Found | TargetHistoryStatus::Unavailable => {
-            out.push_str("Recent same-target history is unavailable. That is not evidence the target is stable.\n\n");
-        }
-    }
-    out
-}
-
 /// Control excerpt: last [`CONTROL_EXCERPT_LINES`] of `full`.
 pub fn control_excerpt(full: &str) -> String {
     tail_lines(full, CONTROL_EXCERPT_LINES)
@@ -969,89 +581,11 @@ ERROR: //foo:lib: building failed
     }
 
     #[test]
-    fn format_detailed_brief_reports_fallback() {
-        let brief = format_detailed_brief(&FailureDetail::fallback("log_fetch_failed").to_json()).unwrap();
-        assert!(brief.contains("CI log collection incomplete: log_fetch_failed"));
-        assert!(format_detailed_brief("not json").is_none());
-    }
-
-    #[test]
-    fn format_detailed_brief_names_job_target_and_guardrails() {
-        let json = FailureDetail {
-            ok: true,
-            reason: None,
-            jobs: vec![JobDetail {
-                name: "buildkite/flunge-ci".into(),
-                conclusion: "FAILURE".into(),
-                url: "https://buildkite.com/x/y/builds/1".into(),
-                job_id: Some("job-1".into()),
-                provider: "buildkite".into(),
-                agent: Some("bk-macos-m4-3".into()),
-                os: Some("macos".into()),
-                targets: vec![TargetDetail {
-                    label: "//foo:bar".into(),
-                    status: "FAIL".into(),
-                    error: Some("assertion failed".into()),
-                }],
-                log_tail: None,
-                context: JobContext::default(),
-            }],
-            recent_same_target: vec![RecentTargetFailure {
-                label: "//foo:bar".into(),
-                url: "https://buildkite.com/x/y/builds/8".into(),
-                branch: "main".into(),
-            }],
-            target_history: Some(TargetHistoryStatus::Found),
-        }
-        .to_json();
-        let brief = format_detailed_brief(&json).expect("ok snapshot");
-        for needle in [
-            "buildkite/flunge-ci",
-            "https://buildkite.com/x/y/builds/1",
-            "bk-macos-m4-3",
-            "macos",
-            "//foo:bar",
-            "**FAIL**",
-            "assertion failed",
-            "Do not raise budgets",
-            "pre-existing",
-            "failed on `main`",
-            "https://buildkite.com/x/y/builds/8",
-        ] {
-            assert!(brief.contains(needle), "missing {needle}: {brief}");
-        }
-        for hidden in ["experiment", "treatment", "control arm", "ci_fix_detailed_brief"] {
-            assert!(!brief.contains(hidden), "leaked {hidden}: {brief}");
-        }
-    }
-
-    #[test]
-    fn unicode_cuts_and_maximum_brief_preserve_guardrails() {
+    fn unicode_cuts_respect_the_error_cap() {
         let text = format!("{}✓終", "x".repeat(MAX_ERROR_CHARS - 1));
         let excerpt = excerpt_around(&[&text], 0).unwrap();
         assert!(excerpt.len() <= MAX_ERROR_CHARS);
         assert!(excerpt.ends_with('…'));
-        let mut job = parse_job(&check("ci"), "FAIL: //foo:bar\nassertion failed");
-        job.targets = (0..MAX_TARGETS)
-            .map(|n| TargetDetail {
-                label: format!("//foo:test{n}"),
-                status: "FAIL".into(),
-                error: Some("✓".repeat(1500)),
-            })
-            .collect();
-        let detail = FailureDetail {
-            ok: true,
-            reason: None,
-            jobs: vec![job; MAX_JOBS],
-            recent_same_target: vec![],
-            target_history: Some(TargetHistoryStatus::Unavailable),
-        };
-        let brief = format_detailed_brief(&detail.to_json()).unwrap();
-        assert!(brief.len() <= MAX_BRIEF_CHARS);
-        assert!(brief.contains("Do not raise budgets, thresholds or timeouts"));
-        assert!(brief.contains("do not add retries; do not skip or tag out tests; do not bypass caches"));
-        assert!(brief.contains("stop and report the evidence"));
-        assert!(brief.contains("more targets omitted"));
     }
 
     #[test]
@@ -1069,95 +603,27 @@ ERROR: //foo:lib: building failed
         assert_eq!((job.agent, job.os), (None, None));
     }
 
-    #[tokio::test]
-    async fn incomplete_gathers_fall_back_without_changing_first_log() {
-        fn reader(_: boss_github::CiProvider, url: &str) -> Box<dyn crate::CiLogReader> {
-            if url == "missing" {
-                crate::noop_reader_for(boss_github::CiProvider::Other, "")
-            } else {
-                Box::new(crate::FixedContentLogReader::new("FAIL: //foo:bar\nassertion failed"))
-            }
-        }
-        let mut first = check("first");
-        first.target_url = "missing".into();
-        let result = collect_failure_detail(&[first, check("second")], reader).await;
-        assert!(result.first_full_log.is_none());
-        assert!(result.json.contains("partial_fetch_failed"));
-        let mut no_id = check("build-only");
-        no_id.provider_job_id = None;
-        no_id.target_url = "https://buildkite.com/org/pipe/builds/9".into();
-        for checks in [
-            vec![check("ci"), no_id.clone()],
-            vec![no_id],
-            vec![check("ci"); MAX_JOBS + 1],
-        ] {
-            let detail = collect_failure_detail(&checks, reader).await;
-            assert!(!FailureDetail::from_json(&detail.json).unwrap().ok);
-        }
-    }
-
-    #[tokio::test]
-    async fn non_bazel_mixed_and_unassociated_jobs_degrade_per_job_instead_of_falling_back() {
-        fn mixed_reader(_: boss_github::CiProvider, url: &str) -> Box<dyn crate::CiLogReader> {
-            if url.contains("lint") {
-                Box::new(crate::FixedContentLogReader::new(
-                    "Runner name: bk-lint-1\nRunner OS: linux\ncheckleft: line too long\n",
-                ))
-            } else if url.contains("ambiguous") {
-                Box::new(crate::FixedContentLogReader::new(
-                    "thread 'b' panicked at b.rs:1\n//foo:a FAILED in 1.2s\n//foo:b FAILED in 2.3s\n",
-                ))
-            } else {
-                Box::new(crate::FixedContentLogReader::new(
-                    "FAIL: //foo:bar (Exit 1)\nassertion failed\n",
-                ))
-            }
-        }
-        let mut lint = check("buildkite/lint");
-        lint.target_url = "https://buildkite.com/org/pipe/builds/9/lint#job-lint".into();
-        lint.provider_job_id = Some("job-lint".into());
-
-        // Non-Bazel job alone succeeds with a bounded log tail.
-        let lint_only = collect_failure_detail(std::slice::from_ref(&lint), mixed_reader).await;
-        let parsed = FailureDetail::from_json(&lint_only.json).unwrap();
-        assert!(parsed.ok, "non-Bazel job must not fall back: {}", lint_only.json);
-        assert!(parsed.jobs[0].targets.is_empty());
+    #[test]
+    fn non_bazel_and_unassociated_jobs_keep_a_log_tail() {
+        let lint = parse_job(
+            &check("buildkite/lint"),
+            "Runner name: bk-lint-1\nRunner OS: linux\ncheckleft: line too long\n",
+        );
+        assert!(lint.targets.is_empty());
+        assert_eq!(lint.agent.as_deref(), Some("bk-lint-1"));
         assert!(
-            parsed.jobs[0]
-                .log_tail
+            lint.log_tail
                 .as_deref()
                 .is_some_and(|t| t.contains("checkleft: line too long"))
         );
-        let brief = format_detailed_brief(&lint_only.json).expect("rendered brief");
-        assert!(brief.contains("buildkite/lint"), "{brief}");
-        assert!(brief.contains("bk-lint-1"), "{brief}");
-        assert!(brief.contains("checkleft: line too long"), "{brief}");
 
-        // Mixed Bazel + non-Bazel jobs both render without falling back.
-        let mixed = collect_failure_detail(&[check("buildkite/bazel"), lint], mixed_reader).await;
-        let mixed_parsed = FailureDetail::from_json(&mixed.json).unwrap();
-        assert!(mixed_parsed.ok, "mixed gather must not fall back: {}", mixed.json);
-        let mixed_brief = format_detailed_brief(&mixed.json).expect("rendered mixed brief");
-        assert!(mixed_brief.contains("//foo:bar"), "{mixed_brief}");
-        assert!(mixed_brief.contains("buildkite/lint"), "{mixed_brief}");
-        assert!(mixed_brief.contains("checkleft: line too long"), "{mixed_brief}");
-
-        // Unassociated diagnostic degrades with a job tail instead of falling back.
-        let mut ambiguous = check("buildkite/ambiguous");
-        ambiguous.target_url = "https://buildkite.com/org/pipe/builds/9/ambiguous#job-amb".into();
-        ambiguous.provider_job_id = Some("job-amb".into());
-        let amb = collect_failure_detail(&[ambiguous], mixed_reader).await;
-        let amb_parsed = FailureDetail::from_json(&amb.json).unwrap();
-        assert!(
-            amb_parsed.ok,
-            "unassociated diagnostic must not fall back: {}",
-            amb.json
+        let ambiguous = parse_job(
+            &check("buildkite/ambiguous"),
+            "thread 'b' panicked at b.rs:1\n//foo:a FAILED in 1.2s\n//foo:b FAILED in 2.3s\n",
         );
-        assert_eq!(amb_parsed.jobs[0].targets.len(), 2);
-        let amb_brief = format_detailed_brief(&amb.json).expect("rendered ambiguous brief");
-        assert!(amb_brief.contains("//foo:a"), "{amb_brief}");
-        assert!(amb_brief.contains("//foo:b"), "{amb_brief}");
-        assert!(amb_brief.contains("panicked at b.rs:1"), "{amb_brief}");
+        let labels: Vec<_> = ambiguous.targets.iter().map(|t| t.label.as_str()).collect();
+        assert_eq!(labels, ["//foo:a", "//foo:b"]);
+        assert!(ambiguous.log_tail.unwrap().contains("panicked at b.rs:1"));
     }
 
     #[test]
@@ -1230,42 +696,6 @@ esac
         );
     }
 
-    struct MetadataFailure;
-    #[async_trait::async_trait]
-    impl crate::CiLogReader for MetadataFailure {
-        async fn read_log_tail(&self, _: &str, _: usize) -> anyhow::Result<String> {
-            Ok("FAIL: //foo:bar\nassertion failed".into())
-        }
-        async fn read_log_full(&self, id: &str) -> anyhow::Result<String> {
-            self.read_log_tail(id, 100).await
-        }
-        async fn read_host(&self, _: &str) -> anyhow::Result<(Option<String>, Option<String>)> {
-            anyhow::bail!("metadata unavailable")
-        }
-        async fn retrigger(&self, _: &str) -> anyhow::Result<String> {
-            unreachable!()
-        }
-        fn worker_cli_invocation_hint(&self, _: &str) -> String {
-            String::new()
-        }
-    }
-
-    #[tokio::test]
-    async fn failed_metadata_degrades_host_to_unknown_and_retains_control_evidence() {
-        fn reader(_: CiProvider, _: &str) -> Box<dyn crate::CiLogReader> {
-            Box::new(MetadataFailure)
-        }
-        let detail = collect_failure_detail(&[check("ci")], reader).await;
-        assert!(detail.first_full_log.unwrap().contains("assertion failed"));
-        let parsed = FailureDetail::from_json(&detail.json).unwrap();
-        assert!(parsed.ok, "host metadata error must degrade per job: {}", detail.json);
-        assert_eq!(parsed.jobs[0].agent, None);
-        assert_eq!(parsed.jobs[0].os, None);
-        let brief = format_detailed_brief(&detail.json).expect("brief still renders");
-        assert!(brief.contains("host/agent: `unknown`; OS: `unknown`"), "{brief}");
-        assert!(brief.contains("//foo:bar"), "{brief}");
-    }
-
     #[test]
     fn unicode_comment_with_later_label_is_not_a_summary() {
         for log in [
@@ -1329,91 +759,6 @@ esac
         let error = job.targets[0].error.as_deref().unwrap();
         assert!(error.lines().count() <= MAX_ERROR_LINES);
         assert!(error.len() <= MAX_ERROR_CHARS + 8);
-    }
-
-    fn history_reader(url: &str) -> Box<dyn crate::CiLogReader> {
-        match url {
-            u if u.contains("/builds/8") => Box::new(crate::FixedContentLogReader::new(
-                "FAIL: //foo:bar (Exit 1)\nassertion failed\n",
-            )),
-            u if u.contains("/builds/7") => Box::new(crate::FixedContentLogReader::new(
-                "FAIL: //foo:other (Exit 1)\nassertion failed\n",
-            )),
-            _ => Box::new(
-                crate::FixedContentLogReader::new("FAIL: //foo:bar (Exit 1)\nassertion failed\n").with_history(vec![
-                    crate::RecentFailedJob {
-                        url: "https://buildkite.com/org/pipe/builds/8#old".into(),
-                        branch: "main".into(),
-                        job_id: "old".into(),
-                    },
-                    crate::RecentFailedJob {
-                        url: "https://buildkite.com/org/pipe/builds/7#diff".into(),
-                        branch: "feature/other".into(),
-                        job_id: "diff".into(),
-                    },
-                ]),
-            ),
-        }
-    }
-
-    #[tokio::test]
-    async fn history_matches_same_target_on_main_and_ignores_a_different_target() {
-        fn reader(_: boss_github::CiProvider, url: &str) -> Box<dyn crate::CiLogReader> {
-            history_reader(url)
-        }
-        let detail = FailureDetail::from_json(&collect_failure_detail(&[check("ci")], reader).await.json).unwrap();
-        assert_eq!(detail.target_history, Some(TargetHistoryStatus::Found));
-        assert_eq!(detail.recent_same_target.len(), 1);
-        assert_eq!(detail.recent_same_target[0].label, "//foo:bar");
-        assert_eq!(detail.recent_same_target[0].branch, "main");
-        assert!(detail.recent_same_target[0].url.contains("/builds/8"));
-        assert!(!detail.recent_same_target.iter().any(|hit| hit.label == "//foo:other"));
-        let brief = format_detailed_brief(&detail.to_json()).unwrap();
-        assert!(brief.contains("failed on `main`"));
-        assert!(brief.contains("/builds/8"));
-        assert!(!brief.contains("feature/other"));
-    }
-
-    #[tokio::test]
-    async fn history_none_in_window_when_only_a_different_target_failed() {
-        fn reader(_: boss_github::CiProvider, url: &str) -> Box<dyn crate::CiLogReader> {
-            if url.contains("/builds/7") {
-                Box::new(crate::FixedContentLogReader::new(
-                    "FAIL: //foo:other (Exit 1)\nassertion failed\n",
-                ))
-            } else {
-                Box::new(
-                    crate::FixedContentLogReader::new("FAIL: //foo:bar (Exit 1)\nassertion failed\n").with_history(
-                        vec![crate::RecentFailedJob {
-                            url: "https://buildkite.com/org/pipe/builds/7#diff".into(),
-                            branch: "main".into(),
-                            job_id: "diff".into(),
-                        }],
-                    ),
-                )
-            }
-        }
-        let detail = FailureDetail::from_json(&collect_failure_detail(&[check("ci")], reader).await.json).unwrap();
-        assert_eq!(detail.target_history, Some(TargetHistoryStatus::NoneInWindow));
-        assert!(detail.recent_same_target.is_empty());
-        let brief = format_detailed_brief(&detail.to_json()).unwrap();
-        assert!(brief.contains("does not prove the target is stable"));
-        assert!(!brief.contains("failed on `main`"));
-    }
-
-    #[tokio::test]
-    async fn history_unavailable_does_not_imply_stability() {
-        fn reader(_: boss_github::CiProvider, _: &str) -> Box<dyn crate::CiLogReader> {
-            Box::new(crate::FixedContentLogReader::new(
-                "FAIL: //foo:bar (Exit 1)\nassertion failed\n",
-            ))
-        }
-        let detail = FailureDetail::from_json(&collect_failure_detail(&[check("ci")], reader).await.json).unwrap();
-        assert_eq!(detail.target_history, Some(TargetHistoryStatus::Unavailable));
-        assert!(detail.recent_same_target.is_empty());
-        let brief = format_detailed_brief(&detail.to_json()).unwrap();
-        assert!(brief.contains("history is unavailable"));
-        assert!(brief.contains("not evidence the target is stable"));
     }
 }
 
