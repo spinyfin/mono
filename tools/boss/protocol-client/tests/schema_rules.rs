@@ -2,10 +2,21 @@
 use prost::Message;
 use prost_types::{DescriptorProto, EnumDescriptorProto, FileDescriptorSet, field_descriptor_proto::Label};
 
-fn descriptors() -> FileDescriptorSet {
-    let path = std::env::var("CLIENT_V1_DESCRIPTOR").expect("descriptor runfile");
+fn descriptors_from(var: &str) -> FileDescriptorSet {
+    let path = std::env::var(var).expect("descriptor runfile");
     let bytes = std::fs::read(path).expect("read descriptor");
     FileDescriptorSet::decode(bytes.as_slice()).expect("valid descriptors")
+}
+
+fn descriptor_sets() -> Vec<FileDescriptorSet> {
+    vec![
+        descriptors_from("CLIENT_V1_DESCRIPTOR"),
+        descriptors_from("CLIENT_OPERATOR_V1_DESCRIPTOR"),
+    ]
+}
+
+fn descriptors() -> FileDescriptorSet {
+    descriptors_from("CLIENT_V1_DESCRIPTOR")
 }
 
 fn check_enum(enumeration: &EnumDescriptorProto) {
@@ -33,34 +44,36 @@ fn check_message(message: &DescriptorProto) {
 
 #[test]
 fn schemas_are_versioned_proto3_with_safe_defaults() {
-    let set = descriptors();
-    assert!(!set.file.is_empty());
-    for file in &set.file {
-        assert_eq!(file.package(), "boss.client.v1");
-        assert_eq!(file.syntax(), "proto3");
-        assert!(file.name().starts_with("boss/client/v1/"));
-        for enumeration in &file.enum_type {
-            check_enum(enumeration);
-        }
-        for message in &file.message_type {
-            check_message(message);
+    for set in descriptor_sets() {
+        assert!(!set.file.is_empty());
+        for file in &set.file {
+            assert_eq!(file.package(), "boss.client.v1");
+            assert_eq!(file.syntax(), "proto3");
+            assert!(file.name().starts_with("boss/client/v1/"));
+            for enumeration in &file.enum_type {
+                check_enum(enumeration);
+            }
+            for message in &file.message_type {
+                check_message(message);
+            }
         }
     }
 }
 
 #[test]
 fn every_rpc_is_grpc_web_compatible() {
-    let set = descriptors();
-    assert!(set.file.iter().any(|f| !f.service.is_empty()));
-    for file in &set.file {
-        for service in &file.service {
-            for method in &service.method {
-                assert!(!method.client_streaming(), "{}.{}", service.name(), method.name());
-                // Watches remain server streams; all mutations are unary.
-                if method.name().starts_with("Watch") {
-                    assert!(method.server_streaming(), "{}", method.name());
-                } else if !method.name().starts_with("Get") {
-                    assert!(!method.server_streaming(), "{}", method.name());
+    for set in descriptor_sets() {
+        assert!(set.file.iter().any(|f| !f.service.is_empty()));
+        for file in &set.file {
+            for service in &file.service {
+                for method in &service.method {
+                    assert!(!method.client_streaming(), "{}.{}", service.name(), method.name());
+                    // Watches remain server streams; all mutations are unary.
+                    if method.name().starts_with("Watch") {
+                        assert!(method.server_streaming(), "{}", method.name());
+                    } else if !method.name().starts_with("Get") {
+                        assert!(!method.server_streaming(), "{}", method.name());
+                    }
                 }
             }
         }

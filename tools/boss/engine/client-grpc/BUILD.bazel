@@ -21,7 +21,11 @@ rust_library(
     crate_name = "boss_client_grpc",
     crate_root = "src/lib.rs",
     edition = "2024",
-    visibility = ["//tools/boss/engine/app:__pkg__"],
+    visibility = [
+        "//tools/boss/bossctl:__pkg__",
+        "//tools/boss/engine/app:__pkg__",
+        "//tools/boss/engine/client-operator:__pkg__",
+    ],
     deps = DEPS + all_crate_deps(
         cargo_only = True,
         normal = True,
@@ -94,6 +98,20 @@ rust_test(
         ":test_support",
         "//tools/boss/engine/coordinator-chat:mock_host",
     ] + DEPS + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+rust_test(
+    name = "method_policy_coverage_test",
+    size = "small",
+    srcs = ["tests/method_policy_coverage.rs"],
+    data = ["//tools/boss/protocol-client:client_v1_proto"],
+    edition = "2024",
+    env = {"CLIENT_V1_DESCRIPTOR": "$(rootpath //tools/boss/protocol-client:client_v1_proto)"},
+    deps = [":client-grpc"] + DEPS + all_crate_deps(
         cargo_only = True,
         normal = True,
         normal_dev = True,

@@ -1,0 +1,446 @@
+//! End-to-end tests for `WorkCatalogService.GetProjectPlan`, operator caller
+//! policy coverage, remote/worker/coordinator enforcement, kill switch trailer,
+//! and unknown-method `UNIMPLEMENTED` behavior.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use boss_client_auth::{ClientApiConfig, ClientAuthStore, RedeemInviteInput, RedeemInviteResult};
+use boss_client_grpc::auth_interceptor::LocalPeerClass;
+use boss_client_grpc::{
+    ClientServer, ClientServerStart, DISABLED_FLAG_TRAILER, EngineHealth, EngineStatus, LocalOperationAdmission,
+    MethodPolicyTable, RunningServer,
+};
+use boss_client_operator::{OperatorRuntime, OperatorServices};
+use boss_feature_flags::{CLIENT_OPERATOR_API_FLAG, FeatureFlagsStore};
+use boss_protocol::{
+    Confidence, CoordinatorAccess, CreateProjectInput, EffortLevel, FrontendRequest, ProjectPlan, ProjectPlanEntry,
+    ProjectPlanProposalPayload, ProposalKind, ProposalState, TaskKind,
+};
+use boss_protocol_client::negotiate::{WIRE_EPOCH, WIRE_EPOCH_METADATA};
+use boss_protocol_client_convert::project_plan_record_from_proto;
+use boss_protocol_client_operator::v1::work_catalog_service_client::WorkCatalogServiceClient;
+use boss_protocol_client_operator::v1::{GetProjectPlanRequest, GetProjectPlanResponse};
+use boss_work_db::{
+    CreateExecutionInput, CreateProductInput, ExecutionKind, ExecutionStatus, SubmitWorkerProposalInput, WorkDb,
+    WorkDbTestCreators,
+};
+use hyper_util::rt::TokioIo;
+use prost::Message;
+use prost_types::FileDescriptorSet;
+use tokio::sync::watch;
+use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint};
+use tonic::{Code, Request, Status};
+
+struct TestRuntime {
+    db: WorkDb,
+}
+
+impl OperatorRuntime for TestRuntime {
+    fn read_db(&self) -> Result<WorkDb, Box<Status>> {
+        self.db
+            .query_connection()
+            .map_err(|error| Box::new(Status::internal(error.to_string())))
+    }
+
+    fn admit_local_request(&self, _peer_pid: Option<i32>, _request: &FrontendRequest) -> Result<(), Box<Status>> {
+        Ok(())
+    }
+}
+
+struct TestAdmission {
+    bg_pid: Option<i32>,
+}
+
+impl LocalOperationAdmission for TestAdmission {
+    fn admit(
+        &self,
+        peer_pid: Option<i32>,
+        _verb: &str,
+        access: CoordinatorAccess,
+        is_read: bool,
+    ) -> Result<(), String> {
+        let is_bg = peer_pid.is_some() && peer_pid == self.bg_pid;
+        if is_bg && !(access == CoordinatorAccess::Allow && is_read) {
+            return Err("background mutation denied".to_owned());
+        }
+        Ok(())
+    }
+}
+
+struct TestClients {
+    local: WorkCatalogServiceClient<Channel>,
+    remote: WorkCatalogServiceClient<Channel>,
+}
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    db: WorkDb,
+    store: ClientAuthStore,
+    flags: Arc<FeatureFlagsStore>,
+    server: RunningServer,
+}
+
+impl Fixture {
+    async fn start(class: LocalPeerClass, bg_pid: Option<i32>) -> (Self, TestClients) {
+        let (dir, db) = boss_work_db::test_support::open_db();
+        let store = ClientAuthStore::open(db.clone()).unwrap();
+        let flags = Arc::new(FeatureFlagsStore::new(dir.path().join("flags.toml")));
+        let (_status_tx, status_rx) = watch::channel(EngineStatus {
+            health: EngineHealth::Healthy as i32,
+            engine_version: "test-engine".into(),
+            ..Default::default()
+        });
+        let tls_dir = dir.path().join("tls");
+        let operator = Arc::new(OperatorServices::new(Arc::new(TestRuntime { db: db.clone() })));
+        let server = ClientServer::start_with_coordinator(
+            ClientServerStart::builder()
+                .path(dir.path().join("engine.grpc.sock"))
+                .config(
+                    ClientApiConfig::builder()
+                        .listen("127.0.0.1:0")
+                        .tls_dir(tls_dir.clone())
+                        .build(),
+                )
+                .fixture(true)
+                .auth(store.clone())
+                .flags(flags.clone())
+                .classify(Arc::new(move |_| class))
+                .status(status_rx)
+                .local_admission(Arc::new(TestAdmission { bg_pid }))
+                .extra_services(vec![operator])
+                .build(),
+        )
+        .await
+        .unwrap();
+        let path = server.local_path.clone();
+        let local = Endpoint::from_static("http://localhost")
+            .connect_with_connector(tower::service_fn(move |_| {
+                let path = path.clone();
+                async move { tokio::net::UnixStream::connect(path).await.map(TokioIo::new) }
+            }))
+            .await
+            .unwrap();
+        let ca = std::fs::read(tls_dir.join("ca.pem")).unwrap();
+        let remote = Endpoint::from_shared(format!("https://{}", server.remote_address.unwrap()))
+            .unwrap()
+            .tls_config(ClientTlsConfig::new().ca_certificate(Certificate::from_pem(ca)))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        (
+            Self {
+                _dir: dir,
+                db,
+                store,
+                flags,
+                server,
+            },
+            TestClients {
+                local: WorkCatalogServiceClient::new(local),
+                remote: WorkCatalogServiceClient::new(remote),
+            },
+        )
+    }
+
+    fn seed_project_plan(&self) -> String {
+        let product = self
+            .db
+            .create_product(
+                CreateProductInput::builder()
+                    .name("Operator API")
+                    .repo_remote_url("git@github.com:spinyfin/mono.git")
+                    .build(),
+            )
+            .unwrap();
+        let project = self
+            .db
+            .create_project(CreateProjectInput {
+                product_id: product.id.clone(),
+                name: "Operator API Project".into(),
+                description: None,
+                goal: None,
+                autostart: false,
+                no_design_task: false,
+                design_reasoning_effort_xhigh: false,
+            })
+            .unwrap();
+        let design_task = self
+            .db
+            .list_tasks(&product.id, Some(&project.id), None, false)
+            .unwrap()
+            .into_iter()
+            .find(|task| task.kind == TaskKind::Design)
+            .unwrap();
+        let execution = self
+            .db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(design_task.id.clone())
+                    .kind(ExecutionKind::ProjectDesign)
+                    .status(ExecutionStatus::Running)
+                    .build(),
+            )
+            .unwrap();
+        self.db
+            .connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET pr_url = 'https://github.com/spinyfin/mono/pull/100', pr_head_sha = 'deadbeef' WHERE id = ?1",
+                [&design_task.id],
+            )
+            .unwrap();
+        let plan = ProjectPlan {
+            entries: vec![ProjectPlanEntry {
+                handle: Some("foundation".into()),
+                title: "Foundation".into(),
+                kind: TaskKind::ProjectTask,
+                deliverables: vec!["Caller policy".into()],
+                likely_changed_files: vec!["a.rs".into()],
+                estimated_changed_files: 1,
+                estimated_changed_lines: 20,
+                generated_deletions: None,
+                effort: EffortLevel::Small,
+                reasoning: "Start here".into(),
+                description: "First PR".into(),
+                ordinal: Some(1),
+                deferred: false,
+            }],
+            edges: Vec::new(),
+            merge_order_hints: Vec::new(),
+            confidence: Confidence::High,
+            notes: "Test plan".into(),
+        };
+        let payload = ProjectPlanProposalPayload {
+            design_task_id: design_task.id.clone(),
+            submitted_execution_id: execution.id.clone(),
+            pr_url: Some("https://github.com/spinyfin/mono/pull/100".into()),
+            pr_head_sha: Some("deadbeef".into()),
+            plan,
+        };
+        let submitted = self
+            .db
+            .submit_worker_proposal(SubmitWorkerProposalInput {
+                execution_id: &execution.id,
+                work_item_id: &design_task.id,
+                kind: ProposalKind::ProjectPlan,
+                payload_json: &serde_json::to_string(&payload).unwrap(),
+                idempotency_key: "plan-1",
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(submitted.proposal.state, ProposalState::Applied);
+        design_task.id
+    }
+
+    fn paired_token(&self) -> String {
+        let invite = self.store.create_invite("Phone", 1_000).unwrap();
+        let RedeemInviteResult::Redeemed { bearer_token, .. } = self
+            .store
+            .redeem_invite(
+                &RedeemInviteInput::builder()
+                    .invite_secret(invite.secret)
+                    .device_name("Phone")
+                    .platform("ios")
+                    .client_version("1")
+                    .build(),
+                1_000,
+            )
+            .unwrap()
+        else {
+            panic!("invite must redeem");
+        };
+        bearer_token.as_str().to_owned()
+    }
+}
+
+fn req<T>(body: T, token: Option<&str>) -> Request<T> {
+    let mut request = Request::new(body);
+    request
+        .metadata_mut()
+        .insert(WIRE_EPOCH_METADATA, WIRE_EPOCH.to_string().parse().unwrap());
+    if let Some(token) = token {
+        request
+            .metadata_mut()
+            .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    }
+    request
+}
+
+#[test]
+fn every_operator_rpc_has_a_local_only_policy() {
+    let path = std::env::var("CLIENT_OPERATOR_V1_DESCRIPTOR").expect("operator descriptor runfile");
+    let bytes = std::fs::read(path).expect("read operator descriptor");
+    let set = FileDescriptorSet::decode(bytes.as_slice()).expect("decode FileDescriptorSet");
+    let mut descriptor_paths = BTreeSet::new();
+    for file in &set.file {
+        let package = file.package();
+        for service in &file.service {
+            for method in &service.method {
+                descriptor_paths.insert(format!("/{package}.{}/{}", service.name(), method.name()));
+            }
+        }
+    }
+    assert!(!descriptor_paths.is_empty());
+
+    let policies = OperatorServices::all_policies();
+    let table = MethodPolicyTable::from_policies(policies.iter().copied());
+    let policy_paths: BTreeSet<String> = policies.iter().map(|p| p.path.to_owned()).collect();
+    assert_eq!(table.len(), policy_paths.len());
+    assert_eq!(descriptor_paths, policy_paths);
+    for policy in &policies {
+        assert!(!policy.device_allowed, "{} must not be device-allowed", policy.path);
+    }
+}
+
+#[tokio::test]
+async fn get_project_plan_enforces_callers_kill_switch_and_round_trips() {
+    let (fixture, mut clients) = Fixture::start(LocalPeerClass::Operator, None).await;
+    let task_id = fixture.seed_project_plan();
+    let token = fixture.paired_token();
+
+    // Operator succeeds and round-trips identically.
+    let response: GetProjectPlanResponse = clients
+        .local
+        .get_project_plan(req(
+            GetProjectPlanRequest {
+                design_task_id: task_id.clone(),
+            },
+            None,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(response.design_task_id, task_id);
+    let converted = project_plan_record_from_proto(response.project_plan.unwrap()).unwrap();
+    let expected = fixture.db.project_plan_for_design_task(&task_id).unwrap().unwrap();
+    assert_eq!(converted, expected);
+
+    // Paired remote device is refused even with a valid token.
+    let remote_err = clients
+        .remote
+        .get_project_plan(req(
+            GetProjectPlanRequest {
+                design_task_id: task_id.clone(),
+            },
+            Some(&token),
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(remote_err.code(), Code::PermissionDenied);
+
+    // Turning off client_operator_api returns FAILED_PRECONDITION with the flag trailer.
+    fixture.flags.set(CLIENT_OPERATOR_API_FLAG, false).unwrap();
+    let disabled_err = clients
+        .local
+        .get_project_plan(req(
+            GetProjectPlanRequest {
+                design_task_id: task_id.clone(),
+            },
+            None,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(disabled_err.code(), Code::FailedPrecondition);
+    assert_eq!(
+        disabled_err
+            .metadata()
+            .get(DISABLED_FLAG_TRAILER)
+            .and_then(|v| v.to_str().ok()),
+        Some(CLIENT_OPERATOR_API_FLAG)
+    );
+    assert!(
+        disabled_err.message().contains(CLIENT_OPERATOR_API_FLAG),
+        "{}",
+        disabled_err.message()
+    );
+
+    // Remote caller is still refused with PERMISSION_DENIED when the kill switch is off.
+    let remote_err_off = clients
+        .remote
+        .get_project_plan(req(
+            GetProjectPlanRequest {
+                design_task_id: task_id.clone(),
+            },
+            Some(&token),
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(remote_err_off.code(), Code::PermissionDenied);
+
+    // Unknown method returns UNIMPLEMENTED, never disabled-by-flag.
+    let path = fixture.server.local_path.clone();
+    let channel = Endpoint::from_static("http://localhost")
+        .connect_with_connector(tower::service_fn(move |_| {
+            let path = path.clone();
+            async move { tokio::net::UnixStream::connect(path).await.map(TokioIo::new) }
+        }))
+        .await
+        .unwrap();
+    let mut raw = tonic::client::Grpc::new(channel);
+    raw.ready().await.unwrap();
+    let request = req((), None);
+    let status = raw
+        .unary::<(), (), _>(
+            request.map(|_| ()),
+            tonic::codegen::http::uri::PathAndQuery::from_static("/boss.client.v1.WorkCatalogService/UnknownMethod"),
+            tonic::codec::ProstCodec::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::Unimplemented);
+    assert!(status.metadata().get(DISABLED_FLAG_TRAILER).is_none());
+
+    fixture.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn workers_are_refused_and_coordinators_are_allowed_for_reads() {
+    let (worker, mut worker_clients) = Fixture::start(LocalPeerClass::Worker, None).await;
+    let task_id = worker.seed_project_plan();
+    let worker_err = worker_clients
+        .local
+        .get_project_plan(req(
+            GetProjectPlanRequest {
+                design_task_id: task_id.clone(),
+            },
+            None,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(worker_err.code(), Code::PermissionDenied);
+    worker.server.shutdown().await;
+
+    let (coordinator, mut coord_clients) = Fixture::start(LocalPeerClass::Coordinator, None).await;
+    let coord_task_id = coordinator.seed_project_plan();
+    let response = coord_clients
+        .local
+        .get_project_plan(req(
+            GetProjectPlanRequest {
+                design_task_id: coord_task_id.clone(),
+            },
+            None,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(response.design_task_id, coord_task_id);
+    coordinator.server.shutdown().await;
+
+    let (bg, mut bg_clients) = Fixture::start(LocalPeerClass::Coordinator, Some(std::process::id() as i32)).await;
+    let bg_task_id = bg.seed_project_plan();
+    let response = bg_clients
+        .local
+        .get_project_plan(req(
+            GetProjectPlanRequest {
+                design_task_id: bg_task_id.clone(),
+            },
+            None,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(response.design_task_id, bg_task_id);
+    bg.server.shutdown().await;
+}

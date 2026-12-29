@@ -1,0 +1,71 @@
+//! Adapter connecting `boss_client_operator` and `client-grpc`'s local
+//! admission callback to `ServerState`.
+
+use std::sync::Arc;
+
+use boss_client_grpc::{LocalOperationAdmission, Status};
+use boss_client_operator::OperatorRuntime;
+use boss_protocol::{CoordinatorAccess, FrontendRequest, WorkerTierDenial, WorkerTierDenialReason};
+use boss_work_db::WorkDb;
+
+use super::ServerState;
+
+/// Engine-side implementation of [`OperatorRuntime`] and
+/// [`LocalOperationAdmission`].
+#[derive(Clone)]
+pub(super) struct AppOperatorRuntime {
+    pub(super) state: Arc<ServerState>,
+}
+
+impl LocalOperationAdmission for AppOperatorRuntime {
+    fn admit(&self, peer_pid: Option<i32>, verb: &str, access: CoordinatorAccess, is_read: bool) -> Result<(), String> {
+        match admit_local_operation(&self.state, peer_pid, verb, access, is_read) {
+            None => Ok(()),
+            Some(denial) => Err(denial.message),
+        }
+    }
+}
+
+/// Admission check for local callers on operator gRPC operations that do not
+/// carry a [`FrontendRequest`]. Agents are refused outright; the coordinator
+/// decision is the one the frontend socket uses.
+fn admit_local_operation(
+    state: &ServerState,
+    peer_pid: Option<libc::pid_t>,
+    verb: &str,
+    access: CoordinatorAccess,
+    is_read: bool,
+) -> Option<WorkerTierDenial> {
+    let peer = state.classify_peer(peer_pid);
+    if peer.is_agent() {
+        return Some(WorkerTierDenial::closed(
+            verb.to_owned(),
+            WorkerTierDenialReason::RuntimeIsolation,
+        ));
+    }
+    state.coordinator_access_denial(
+        state.coordinator_presence(&peer, peer_pid),
+        verb.to_owned(),
+        access,
+        // The unattended coordinator has no event actions on this surface, only
+        // ordinary reads; being a read never opens a human-only operation.
+        is_read && access == CoordinatorAccess::Allow,
+    )
+}
+
+impl OperatorRuntime for AppOperatorRuntime {
+    fn read_db(&self) -> Result<WorkDb, Box<Status>> {
+        self.state.work_db.query_connection().map_err(|error| {
+            tracing::error!(%error, "failed to open read connection for operator gRPC");
+            Box::new(Status::internal("work database is unavailable"))
+        })
+    }
+
+    fn admit_local_request(&self, peer_pid: Option<i32>, request: &FrontendRequest) -> Result<(), Box<Status>> {
+        let peer_class = self.state.classify_peer(peer_pid);
+        match self.state.admit_local_request(&peer_class, peer_pid, request) {
+            None => Ok(()),
+            Some(denial) => Err(Box::new(Status::permission_denied(denial.message))),
+        }
+    }
+}

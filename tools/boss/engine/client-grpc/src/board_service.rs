@@ -16,10 +16,19 @@ use tonic::{Request, Response, Status};
 use crate::auth_interceptor::ClientAuthInterceptor;
 use crate::coordinator_service::buffered_stream_with_shutdown;
 use crate::limits::ClientApiLimits;
+use crate::method_policy::MethodPolicy;
 use crate::review_guide::{chunks_from_response, refuse_unary_oversize};
 use crate::stream_gate::{RemoteStreamGate, gated_replay};
+
 use boss_feature_flags::CLIENT_REVIEW_GUIDE_FLAG;
 use boss_protocol_client::Validate;
+
+/// Per-operation caller policies for `BoardService`.
+pub(crate) const POLICIES: &[MethodPolicy] = &[
+    MethodPolicy::operator_device_rpc("/boss.client.v1.BoardService/WatchNavigator"),
+    MethodPolicy::operator_device_rpc("/boss.client.v1.BoardService/GetWorkItem"),
+    MethodPolicy::operator_device_rpc("/boss.client.v1.BoardService/GetReviewGuide"),
+];
 
 /// Outbound broadcast capacity for per-product board updates inside the gRPC
 /// hub: one message per applied ring revision, none of them coalesced. (The

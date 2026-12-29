@@ -3,34 +3,30 @@
 //!
 //! The listener setting goes through `SetSetting` on the frontend socket.
 //! Pairing, listing and revocation use `SessionService` on the engine's local
-//! `*.grpc.sock`; the engine owns every piece of pairing state.
+//! `*.grpc.sock` through [`crate::api_client`]; the engine owns every piece of
+//! pairing state.
 
-use std::future::Future;
 use std::io::IsTerminal as _;
-use std::path::{Path, PathBuf};
-use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
-use boss_client::{BossClient, Discovery};
+use anyhow::{Context, Result, bail};
+use boss_client::BossClient;
 use boss_protocol::{FrontendEvent, FrontendRequest};
-use boss_protocol_client::negotiate::{WIRE_EPOCH, WIRE_EPOCH_METADATA};
 use boss_protocol_client::v1::session_service_client::SessionServiceClient;
 use boss_protocol_client::v1::{
     CreatePairingInviteRequest, ListPairedDevicesRequest, PairedDevice, RevokePairedDeviceRequest,
 };
 use clap::Subcommand;
-use hyper_util::rt::TokioIo;
 use qrcode::render::unicode::Dense1x2;
 use qrcode::{EcLevel, QrCode};
 use serde_json::json;
-use tonic::transport::{Channel, Endpoint};
-use tonic::{Code, Request, Status};
+
+use crate::api_client::{ApiClient, PermissionHint, request};
 
 const LISTEN_SETTING: &str = "client_api.listen";
 const DEFAULT_PORT: u16 = 9443;
-const MAX_ATTEMPTS: u32 = 5;
-const INITIAL_BACKOFF: Duration = Duration::from_millis(200);
-const MAX_BACKOFF: Duration = Duration::from_secs(2);
+const CREATE_PAIRING_INVITE_PATH: &str = "/boss.client.v1.SessionService/CreatePairingInvite";
+const LIST_PAIRED_DEVICES_PATH: &str = "/boss.client.v1.SessionService/ListPairedDevices";
+const REVOKE_PAIRED_DEVICE_PATH: &str = "/boss.client.v1.SessionService/RevokePairedDevice";
 const RESTART_HINT: &str = "The engine reads this at startup. Restart it with `boss engine stop` \
                             (Boss.app starts a new one; without the app, run `boss engine start`).";
 
@@ -81,25 +77,17 @@ pub(crate) async fn run(socket_path: &Option<String>, json: bool, action: Device
             set_listener(&mut super::connect(socket_path).await?, json, String::new()).await?
         }
         action => {
-            let discovery =
-                Discovery::from_env(socket_path.as_deref()).context("resolving engine discovery profile")?;
-            let attempts = if super::retries_disabled() { 1 } else { MAX_ATTEMPTS };
-            let engine = Engine::new(grpc_socket_path(Path::new(&discovery.socket_path)), attempts);
+            let api = ApiClient::connect(socket_path, PermissionHint::OperatorOnly).await?;
             match action {
-                DevicesAction::Pair { name } => engine.pair(&name, json, std::io::stdout().is_terminal()).await?,
-                DevicesAction::List => engine.list(json).await?,
-                DevicesAction::Revoke { device_id } => engine.revoke(&device_id, json).await?,
+                DevicesAction::Pair { name } => pair(&api, &name, json, std::io::stdout().is_terminal()).await?,
+                DevicesAction::List => list(&api, json).await?,
+                DevicesAction::Revoke { device_id } => revoke(&api, &device_id, json).await?,
                 DevicesAction::EnableListener { .. } | DevicesAction::DisableListener => unreachable!(),
             }
         }
     };
     println!("{output}");
     Ok(())
-}
-
-/// The engine serves `<stem>.grpc.sock` beside its `<stem>.sock` frontend socket.
-fn grpc_socket_path(frontend_socket: &Path) -> PathBuf {
-    frontend_socket.with_extension("grpc.sock")
 }
 
 async fn set_listener(client: &mut BossClient, json: bool, value: String) -> Result<String> {
@@ -125,128 +113,59 @@ async fn set_listener(client: &mut BossClient, json: bool, value: String) -> Res
     Ok(format!("Saved {LISTEN_SETTING} = {saved:?}.\n{RESTART_HINT}"))
 }
 
-/// The engine's session service on its local socket.
-struct Engine {
-    socket: PathBuf,
-    attempts: u32,
-}
-
-impl Engine {
-    fn new(socket: PathBuf, attempts: u32) -> Self {
-        Self { socket, attempts }
-    }
-
-    fn client(&self) -> SessionServiceClient<Channel> {
-        let path = self.socket.clone();
-        // Lazy, so a connection failure surfaces as the call's `Unavailable`
-        // status and goes through the same retry as any other.
-        let channel =
-            Endpoint::from_static("http://localhost").connect_with_connector_lazy(tower::service_fn(move |_| {
-                let path = path.clone();
-                async move { tokio::net::UnixStream::connect(path).await.map(TokioIo::new) }
-            }));
-        SessionServiceClient::new(channel)
-    }
-
-    async fn pair(&self, name: &str, json: bool, color: bool) -> Result<String> {
-        // A retry can leave an extra unused invite behind; it expires unseen.
-        let client = self.client();
-        let invite = retrying(self.attempts, || {
+async fn pair(api: &ApiClient, name: &str, json: bool, color: bool) -> Result<String> {
+    let client = SessionServiceClient::new(api.channel());
+    let invite = api
+        .call(CREATE_PAIRING_INVITE_PATH, || {
             let mut client = client.clone();
             let body = CreatePairingInviteRequest { name: name.to_owned() };
             async move { client.create_pairing_invite(request(body)).await }
         })
-        .await
-        .map_err(|status| self.explain(*status))?
+        .await?
         .into_inner();
-        if json {
-            return Ok(json!({
-                "pairing_uri": invite.pairing_uri,
-                "expires_at_ms": invite.expires_at_ms,
-            })
-            .to_string());
-        }
-        Ok(format!(
-            "{}\n\n{}\n\nScan the code or paste the URI into the Boss app. It works once and expires at {}. \
-             Treat it as a password.",
-            render_qr(&invite.pairing_uri, color)?,
-            invite.pairing_uri,
-            format_ms(invite.expires_at_ms),
-        ))
+    if json {
+        return Ok(json!({
+            "pairing_uri": invite.pairing_uri,
+            "expires_at_ms": invite.expires_at_ms,
+        })
+        .to_string());
     }
+    Ok(format!(
+        "{}\n\n{}\n\nScan the code or paste the URI into the Boss app. It works once and expires at {}. \
+         Treat it as a password.",
+        render_qr(&invite.pairing_uri, color)?,
+        invite.pairing_uri,
+        format_ms(invite.expires_at_ms),
+    ))
+}
 
-    async fn list(&self, json: bool) -> Result<String> {
-        let client = self.client();
-        let devices = retrying(self.attempts, || {
+async fn list(api: &ApiClient, json: bool) -> Result<String> {
+    let client = SessionServiceClient::new(api.channel());
+    let devices = api
+        .call(LIST_PAIRED_DEVICES_PATH, || {
             let mut client = client.clone();
             async move { client.list_paired_devices(request(ListPairedDevicesRequest {})).await }
         })
-        .await
-        .map_err(|status| self.explain(*status))?
+        .await?
         .into_inner()
         .devices;
-        Ok(render_devices(&devices, json))
-    }
-
-    async fn revoke(&self, device_id: &str, json: bool) -> Result<String> {
-        let client = self.client();
-        retrying(self.attempts, || {
-            let mut client = client.clone();
-            let body = RevokePairedDeviceRequest {
-                device_id: device_id.to_owned(),
-            };
-            async move { client.revoke_paired_device(request(body)).await }
-        })
-        .await
-        .map_err(|status| self.explain(*status))?;
-        if json {
-            return Ok(json!({ "device_id": device_id, "revoked": true }).to_string());
-        }
-        Ok(format!("Revoked {device_id}."))
-    }
-
-    fn explain(&self, status: Status) -> anyhow::Error {
-        let message = status.message();
-        match status.code() {
-            Code::Unavailable => anyhow!(
-                "cannot reach the engine at {}: {message}. Is the engine running?",
-                self.socket.display()
-            ),
-            Code::PermissionDenied => anyhow!(
-                "engine refused: {message}. Run this from your own terminal, not from a Boss worker or coordinator session."
-            ),
-            Code::Unimplemented => anyhow!("the running engine is older than this bossctl; restart it"),
-            code => anyhow!("engine refused ({code:?}): {message}"),
-        }
-    }
+    Ok(render_devices(&devices, json))
 }
 
-fn request<T>(body: T) -> Request<T> {
-    let mut request = Request::new(body);
-    request.metadata_mut().insert(WIRE_EPOCH_METADATA, WIRE_EPOCH.into());
-    request
-}
-
-/// Run `call` up to `attempts` times, backing off with jitter while it reports
-/// a transient status.
-async fn retrying<T, F, Fut>(attempts: u32, mut call: F) -> Result<T, Box<Status>>
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = Result<T, Status>>,
-{
-    let mut attempt = 0;
-    loop {
-        match call().await {
-            Err(status)
-                if attempt + 1 < attempts && matches!(status.code(), Code::Unavailable | Code::ResourceExhausted) =>
-            {
-                let delay = boss_backoff::exponential_delay(INITIAL_BACKOFF, MAX_BACKOFF, attempt);
-                tokio::time::sleep(boss_backoff::equal_jitter(delay)).await;
-                attempt += 1;
-            }
-            result => return result.map_err(Box::new),
-        }
+async fn revoke(api: &ApiClient, device_id: &str, json: bool) -> Result<String> {
+    let client = SessionServiceClient::new(api.channel());
+    api.call(REVOKE_PAIRED_DEVICE_PATH, || {
+        let mut client = client.clone();
+        let body = RevokePairedDeviceRequest {
+            device_id: device_id.to_owned(),
+        };
+        async move { client.revoke_paired_device(request(body)).await }
+    })
+    .await?;
+    if json {
+        return Ok(json!({ "device_id": device_id, "revoked": true }).to_string());
     }
+    Ok(format!("Revoked {device_id}."))
 }
 
 /// A terminal QR code. With `color`, forces black on white so it scans whatever

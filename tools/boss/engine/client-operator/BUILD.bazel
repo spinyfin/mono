@@ -1,0 +1,47 @@
+load("@mono_crates_rs//boss-client-operator:data.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+DEPS = [
+    "//tools/boss/engine/client-grpc",
+    "//tools/boss/engine/feature-flags",
+    "//tools/boss/engine/work-db",
+    "//tools/boss/protocol",
+    "//tools/boss/protocol-client:protocol-client-operator",
+    "//tools/boss/protocol-client-convert",
+]
+
+rust_library(
+    name = "client-operator",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "boss_client_operator",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = [
+        "//tools/boss/bossctl:__pkg__",
+        "//tools/boss/engine/app:__pkg__",
+    ],
+    deps = DEPS + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)
+
+rust_test(
+    name = "work_catalog_test",
+    size = "small",
+    srcs = ["tests/work_catalog_test.rs"],
+    data = ["//tools/boss/protocol-client:client_operator_v1_proto"],
+    edition = "2024",
+    env = {"CLIENT_OPERATOR_V1_DESCRIPTOR": "$(rootpath //tools/boss/protocol-client:client_operator_v1_proto)"},
+    deps = [
+        ":client-operator",
+        "//tools/boss/engine/client-auth",
+        "//tools/boss/protocol-client",
+    ] + DEPS + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)

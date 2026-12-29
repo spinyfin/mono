@@ -23,6 +23,7 @@ use anyhow::{Context, Result, bail};
 use boss_client::{BossClient, Discovery};
 
 mod agents;
+mod api_client;
 mod bedrock_concurrency;
 mod ci;
 mod command_types;
@@ -1010,7 +1011,8 @@ enum WorkAction {
     ProjectPlan {
         #[arg(value_name = boss_protocol::WORK_ITEM_ID_VALUE_NAME)]
         design_task_id: String,
-        /// Override the Boss state-root directory.
+        /// Boss state-root directory. Selects the engine whose socket is in that
+        /// directory; a `--socket-path` in another directory is refused.
         #[arg(long)]
         state_root: Option<PathBuf>,
     },
@@ -1380,7 +1382,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 design_task_id,
                 state_root,
             },
-        } => proposals::work_project_plan(cli.json, state_root, &design_task_id),
+        } => proposals::work_project_plan(&cli.socket_path, cli.json, state_root, &design_task_id).await,
         Command::Work {
             action:
                 WorkAction::Proposals {
@@ -1746,12 +1748,12 @@ fn now_epoch_ms() -> u128 {
 /// `connect(&cli.socket_path)` call sites need not each thread them through.
 static RETRY_OVERRIDES: std::sync::OnceLock<(bool, Option<u64>)> = std::sync::OnceLock::new();
 
-pub(crate) fn retries_disabled() -> bool {
-    RETRY_OVERRIDES.get().is_some_and(|(no_retry, _)| *no_retry)
+pub(crate) fn retry_overrides() -> (bool, Option<u64>) {
+    RETRY_OVERRIDES.get().copied().unwrap_or_default()
 }
 
 pub(crate) async fn connect(socket_path: &Option<String>) -> Result<BossClient> {
-    let (no_retry, max_wait) = RETRY_OVERRIDES.get().copied().unwrap_or_default();
+    let (no_retry, max_wait) = retry_overrides();
     let discovery = Discovery::from_env(socket_path.as_deref())
         .context("resolving engine discovery profile")?
         .with_retry_overrides(no_retry, max_wait);

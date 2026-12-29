@@ -12,8 +12,8 @@ use tokio::sync::oneshot;
 use super::session_end::{SessionEndReason, peer_tier};
 use super::session_writer::SessionWriter;
 use super::{
-    Dispatch, ServerState, SessionSink, coordinator_handoff, dispatch, frontend_metrics, read_admission, send_push,
-    send_response, variant_name,
+    Dispatch, PeerClass, ServerState, SessionSink, WorkerTierDenial, coordinator_handoff, dispatch, frontend_metrics,
+    read_admission, send_push, send_response, variant_name,
 };
 
 #[cfg(any(test, feature = "test-support"))]
@@ -205,12 +205,7 @@ pub(super) async fn serve_frontend_connection(
         // applied mutation escapes. One gate rather than 171 per-handler
         // checks — the policy itself is an exhaustive match, so a verb added
         // later cannot slip through unclassified.
-        let row_scope_denial = server_state.worker_row_scope_denial(&peer_class, &request);
-        if let Some(denial) = server_state
-            .worker_tier_denial_for_peer(&peer_class, peer_pid, &request)
-            .or(row_scope_denial)
-            .or_else(|| server_state.coordinator_denial(&peer_class, peer_pid, &request))
-        {
+        if let Some(denial) = server_state.admit_local_request(&peer_class, peer_pid, &request) {
             let handoff_authorization = match &request {
                 FrontendRequest::SetCoordinatorHandoff { authorization, .. } => Some(authorization.as_str()),
                 FrontendRequest::GetCoordinatorHandoff { .. }
@@ -396,4 +391,20 @@ pub(super) async fn serve_frontend_connection(
     }
     let _ = writer_task.await;
     (end_reason, read_failure.map_or(Ok(()), Err))
+}
+
+impl ServerState {
+    /// Pre-dispatch admission check shared by the legacy frontend socket and
+    /// operator gRPC handlers that carry an internal [`FrontendRequest`].
+    pub(super) fn admit_local_request(
+        &self,
+        peer_class: &PeerClass,
+        peer_pid: Option<libc::pid_t>,
+        request: &FrontendRequest,
+    ) -> Option<WorkerTierDenial> {
+        let row_scope_denial = self.worker_row_scope_denial(peer_class, request);
+        self.worker_tier_denial_for_peer(peer_class, peer_pid, request)
+            .or(row_scope_denial)
+            .or_else(|| self.coordinator_denial(peer_class, peer_pid, request))
+    }
 }

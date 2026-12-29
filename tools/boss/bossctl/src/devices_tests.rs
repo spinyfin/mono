@@ -1,17 +1,30 @@
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
+use boss_client::RetryPolicy;
+use boss_protocol_client::negotiate::{WIRE_EPOCH, WIRE_EPOCH_METADATA};
 use boss_protocol_client::v1::session_service_server::{SessionService, SessionServiceServer};
 use boss_protocol_client::v1::{
     CreatePairingInviteResponse, Empty, EngineStatus, HandshakeRequest, HandshakeResponse, ListPairedDevicesResponse,
     RedeemPairingTokenRequest, RedeemPairingTokenResponse, WatchEngineStatusRequest,
 };
 use clap::Parser;
+use prost_types::method_options::IdempotencyLevel;
 use tokio_stream::wrappers::UnixListenerStream;
-use tonic::Response;
+use tonic::{Code, Request, Response, Status};
 
 use super::*;
+use crate::api_client::{ApiClient, PermissionHint, invoke_with_policy};
 use crate::{Cli, Command};
+
+fn test_retry(max_wait: Duration) -> RetryPolicy {
+    RetryPolicy::default()
+        .with_max_wait(max_wait)
+        .with_delays(Duration::from_millis(5), Duration::from_millis(20))
+        .with_notices(boss_client::NoticeSink::silent())
+}
 
 /// A session service that is busy for its first `busy` calls and records what
 /// it was asked to do.
@@ -103,9 +116,9 @@ impl SessionService for FakeSessions {
     }
 }
 
-/// Serve `fake` on a Unix socket and return an [`Engine`] dialing it. The
-/// directory must outlive the engine.
-fn serve(fake: FakeSessions, attempts: u32) -> (tempfile::TempDir, Engine) {
+/// Serve `fake` on a Unix socket and return an [`ApiClient`] dialing it. The
+/// directory must outlive the client.
+fn serve(fake: FakeSessions, retry: RetryPolicy) -> (tempfile::TempDir, ApiClient) {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("e.grpc.sock");
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
@@ -114,7 +127,10 @@ fn serve(fake: FakeSessions, attempts: u32) -> (tempfile::TempDir, Engine) {
             .add_service(SessionServiceServer::new(fake))
             .serve_with_incoming(UnixListenerStream::new(listener)),
     );
-    (dir, Engine::new(socket, attempts))
+    (
+        dir,
+        ApiClient::for_grpc_socket(socket, retry, PermissionHint::OperatorOnly),
+    )
 }
 
 fn busy(calls: u32) -> FakeSessions {
@@ -126,28 +142,28 @@ fn busy(calls: u32) -> FakeSessions {
 
 #[tokio::test]
 async fn pair_retries_a_busy_engine_and_prints_the_uri() {
-    let (_dir, engine) = serve(busy(2), MAX_ATTEMPTS);
-    let output = engine.pair("phone", false, false).await.unwrap();
+    let (_dir, api) = serve(busy(2), test_retry(Duration::from_secs(2)));
+    let output = pair(&api, "phone", false, false).await.unwrap();
     assert!(output.contains("\nboss-pair://v1?for=phone\n"), "{output}");
     assert!(output.contains('█'), "expected a QR code: {output}");
     assert!(!output.contains('\x1b'), "no colour codes off a terminal: {output}");
 
-    let json: serde_json::Value = serde_json::from_str(&engine.pair("tablet", true, false).await.unwrap()).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&pair(&api, "tablet", true, false).await.unwrap()).unwrap();
     assert_eq!(json["pairing_uri"], "boss-pair://v1?for=tablet");
     assert_eq!(json["expires_at_ms"], 1_700_000_000_000_u64);
 }
 
 #[tokio::test]
 async fn a_single_attempt_reports_a_busy_engine() {
-    let (_dir, engine) = serve(busy(1), 1);
-    let error = engine.list(false).await.unwrap_err().to_string();
+    let (_dir, api) = serve(busy(1), RetryPolicy::disabled());
+    let error = list(&api, false).await.unwrap_err().to_string();
     assert!(error.contains("ResourceExhausted"), "{error}");
 }
 
 #[tokio::test]
 async fn list_shows_versions_and_escapes_device_supplied_text() {
-    let (_dir, engine) = serve(FakeSessions::default(), 1);
-    let output = engine.list(false).await.unwrap();
+    let (_dir, api) = serve(FakeSessions::default(), RetryPolicy::disabled());
+    let output = list(&api, false).await.unwrap();
     assert!(output.starts_with("dev-1  phone"), "{output}");
     assert!(output.contains("(ios 1.2.3)  active"), "{output}");
     assert!(output.contains("last seen never"), "{output}");
@@ -158,45 +174,51 @@ async fn list_shows_versions_and_escapes_device_supplied_text() {
 async fn revoke_reaches_the_engine_and_reports_an_unknown_device() {
     let fake = FakeSessions::default();
     let revoked = fake.revoked.clone();
-    let (_dir, engine) = serve(fake, 1);
-    assert_eq!(engine.revoke("dev-1", false).await.unwrap(), "Revoked dev-1.");
+    let (_dir, api) = serve(fake, RetryPolicy::disabled());
+    assert_eq!(revoke(&api, "dev-1", false).await.unwrap(), "Revoked dev-1.");
     assert_eq!(*revoked.lock().unwrap(), ["dev-1"]);
-    let error = engine.revoke("dev-2", false).await.unwrap_err().to_string();
+    let error = revoke(&api, "dev-2", false).await.unwrap_err().to_string();
     assert!(error.contains("no such device"), "{error}");
 }
 
 #[tokio::test(start_paused = true)]
 async fn an_unreachable_engine_is_named_after_bounded_retries() {
-    let engine = Engine::new(PathBuf::from("/nonexistent/engine.grpc.sock"), MAX_ATTEMPTS);
-    let error = engine.list(false).await.unwrap_err().to_string();
+    let api = ApiClient::for_grpc_socket(
+        PathBuf::from("/nonexistent/engine.grpc.sock"),
+        test_retry(Duration::from_millis(50)),
+        PermissionHint::OperatorOnly,
+    );
+    let error = list(&api, false).await.unwrap_err().to_string();
     assert!(error.contains("/nonexistent/engine.grpc.sock"), "{error}");
     assert!(error.contains("Is the engine running?"), "{error}");
 }
 
 #[tokio::test(start_paused = true)]
 async fn only_transient_statuses_are_retried() {
-    for (code, expected_calls) in [
-        (Code::Unavailable, 3),
-        (Code::ResourceExhausted, 3),
-        (Code::PermissionDenied, 1),
+    for (code, expected_min_calls, expect_exact) in [
+        (Code::Unavailable, 2, false),
+        (Code::ResourceExhausted, 2, false),
+        (Code::PermissionDenied, 1, true),
     ] {
         let calls = AtomicU32::new(0);
-        let result: Result<(), Box<Status>> = retrying(3, || {
-            calls.fetch_add(1, Ordering::SeqCst);
-            async move { Err(Status::new(code, "no")) }
-        })
+        let result: Result<(), Box<Status>> = invoke_with_policy(
+            &test_retry(Duration::from_millis(25)),
+            std::path::Path::new("/tmp/engine.grpc.sock"),
+            IdempotencyLevel::NoSideEffects,
+            || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async move { Err(Status::new(code, "no")) }
+            },
+        )
         .await;
         assert_eq!(result.unwrap_err().code(), code);
-        assert_eq!(calls.load(Ordering::SeqCst), expected_calls, "{code:?}");
+        let count = calls.load(Ordering::SeqCst);
+        if expect_exact {
+            assert_eq!(count, expected_min_calls, "{code:?}");
+        } else {
+            assert!(count >= expected_min_calls, "{code:?}: got {count}");
+        }
     }
-}
-
-#[test]
-fn the_grpc_socket_sits_beside_the_frontend_socket() {
-    assert_eq!(
-        grpc_socket_path(Path::new("/a b/engine.sock")),
-        Path::new("/a b/engine.grpc.sock")
-    );
 }
 
 #[test]

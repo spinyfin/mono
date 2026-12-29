@@ -22,7 +22,24 @@ use tonic::{Request, Response, Status};
 use crate::auth_interceptor::{CallerIdentity, ClientAuthInterceptor, LocalPeerClass};
 use crate::coordinator_mapping::{self as map, prompt_chat_image};
 use crate::limits::ClientApiLimits;
+use crate::method_policy::MethodPolicy;
 use crate::stream_gate::{RemoteStreamGate, gated_replay};
+
+/// Per-operation caller policies for `CoordinatorService`.
+pub(crate) const POLICIES: &[MethodPolicy] = &[
+    MethodPolicy::operator_device_rpc("/boss.client.v1.CoordinatorService/ListInstances"),
+    MethodPolicy::operator_device_rpc("/boss.client.v1.CoordinatorService/EnsureInstance"),
+    MethodPolicy::operator_device_rpc("/boss.client.v1.CoordinatorService/WatchConversation"),
+    MethodPolicy::operator_device_rpc("/boss.client.v1.CoordinatorService/SendMessage"),
+    MethodPolicy::operator_device_rpc("/boss.client.v1.CoordinatorService/UploadChatImage"),
+    MethodPolicy::operator_device_rpc("/boss.client.v1.CoordinatorService/GetChatImage"),
+    MethodPolicy::operator_device_rpc("/boss.client.v1.CoordinatorService/AnswerPermission"),
+    MethodPolicy::operator_device_rpc("/boss.client.v1.CoordinatorService/CancelTurn"),
+    MethodPolicy::operator_device_rpc("/boss.client.v1.CoordinatorService/StopTurn"),
+    MethodPolicy::operator_device_rpc("/boss.client.v1.CoordinatorService/RecreateInstance"),
+    MethodPolicy::operator_device_rpc("/boss.client.v1.CoordinatorService/ListHistory"),
+    MethodPolicy::operator_device_rpc("/boss.client.v1.CoordinatorService/SetConversationCleared"),
+];
 
 /// One live or listed coordinator instance, as the gRPC layer projects it.
 #[derive(Debug, Clone)]

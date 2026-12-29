@@ -32,53 +32,24 @@ impl ServerState {
     ) -> Option<WorkerTierDenial> {
         use FrontendRequest as R;
         use boss_protocol::CoordinatorAccess;
-        // If kernel identity lookup fails while an unattended session exists,
-        // do not let that session fall through to the legacy human surface.
-        let background = matches!(peer, PeerClass::BackgroundCoordinator)
-            || (peer_pid.is_none() && self.current_bg_coordinator_pid().is_some());
-        // Worker and progression registrations take precedence over Boss
-        // ancestry, so they must not inherit the interactive coordinator's
-        // conditional permission here. They keep their own tier denials and
-        // the contract-backed ancestry fallback in
-        // `worker_tier_denial_for_peer`.
-        let interactive = !background
-            && !peer.is_agent()
-            && (matches!(peer, PeerClass::Coordinator)
-                || peer_pid.is_some_and(|pid| is_descendant_of_any(pid, &self.all_coordinator_pids())));
-        let (reason, message) = match boss_protocol::request_contract(request).coordinator {
-            CoordinatorAccess::InteractiveConditional if background => (
-                WorkerTierDenialReason::HumanOnly,
-                "This action requires the human; the background coordinator cannot authorize it.".to_owned(),
-            ),
-            CoordinatorAccess::InteractiveConditional if interactive => {
-                if targets_coordinator_permission_switch(request) {
-                    (
-                        WorkerTierDenialReason::HumanOnly,
-                        format!(
-                            "Coordinator sessions may not change the coordinator permission switch ({}); this action requires the human.",
-                            boss_feature_flags::COORDINATOR_CONFIG_WRITES_FLAG
-                        ),
-                    )
-                } else if !self
-                    .feature_flags
-                    .is_enabled(boss_feature_flags::COORDINATOR_CONFIG_WRITES_FLAG)
-                {
-                    (
-                        WorkerTierDenialReason::HumanOnly,
-                        format!(
-                            "Coordinator sessions may not change runtime configuration while {} is switched off; this action requires the human.",
-                            boss_feature_flags::COORDINATOR_CONFIG_WRITES_FLAG
-                        ),
-                    )
-                } else {
-                    return None;
-                }
+        let presence = self.coordinator_presence(peer, peer_pid);
+        let access = boss_protocol::request_contract(request).coordinator;
+        let mut background_admitted = false;
+        match access {
+            CoordinatorAccess::InteractiveConditional
+                if presence.interactive && targets_coordinator_permission_switch(request) =>
+            {
+                return Some(WorkerTierDenial {
+                    verb: variant_name(request),
+                    reason: WorkerTierDenialReason::HumanOnly,
+                    message: format!(
+                        "Coordinator sessions may not change the coordinator permission switch ({}); this action requires the human.",
+                        boss_feature_flags::COORDINATOR_CONFIG_WRITES_FLAG
+                    ),
+                    use_instead: None,
+                });
             }
-            CoordinatorAccess::InteractiveConditional => return None,
-            CoordinatorAccess::Allow | CoordinatorAccess::HumanOnly => {
-                if !background {
-                    return None;
-                }
+            CoordinatorAccess::Allow | CoordinatorAccess::HumanOnly if presence.background => {
                 if matches!(request, R::ReadCiJobLog { .. } | R::RetryCiJob { .. })
                     && !self
                         .feature_flags
@@ -98,13 +69,13 @@ impl ServerState {
                         .is_enabled(boss_feature_flags::BG_COORDINATOR_FOLLOWUP_TRIAGE_FLAG)
                 {
                     return Some(WorkerTierDenial {
-                        verb: variant_name(request),
-                        reason: WorkerTierDenialReason::HumanOnly,
-                        message:
-                            "Background coordinator follow-up triage is disabled (`bg_coordinator_followup_triage` is off)."
-                                .to_owned(),
-                        use_instead: None,
-                    });
+                    verb: variant_name(request),
+                    reason: WorkerTierDenialReason::HumanOnly,
+                    message:
+                        "Background coordinator follow-up triage is disabled (`bg_coordinator_followup_triage` is off)."
+                            .to_owned(),
+                    use_instead: None,
+                });
                 }
                 if matches!(request, R::GetGatekeeperPrFile { .. })
                     && !self
@@ -112,84 +83,152 @@ impl ServerState {
                         .is_enabled(boss_feature_flags::BG_COORDINATOR_PR_FILE_READ_FLAG)
                 {
                     return Some(WorkerTierDenial {
-                        verb: variant_name(request),
-                        reason: WorkerTierDenialReason::HumanOnly,
-                        message:
-                            "Background coordinator pull request file reads are disabled (`bg_coordinator_pr_file_read` is off)."
-                                .to_owned(),
-                        use_instead: None,
-                    });
+                    verb: variant_name(request),
+                    reason: WorkerTierDenialReason::HumanOnly,
+                    message:
+                        "Background coordinator pull request file reads are disabled (`bg_coordinator_pr_file_read` is off)."
+                            .to_owned(),
+                    use_instead: None,
+                });
                 }
-                if background_read(request) {
-                    return None;
-                }
-                if matches!(peer, PeerClass::BackgroundCoordinator)
-                    && (matches!(request, R::ResolveGatekeeperEvent { .. })
-                        || (gatekeeper::is_event_mutation(request)
-                            && self
-                                .background
-                                .bg_coordinator_event
-                                .lock()
-                                .expect("background event mutex poisoned")
-                                .is_some()
-                            && !critical_write(request)
-                            && !matches!(request, R::RequestExecution { input } if input.force || input.bypass_dispatch_pause)))
-                {
-                    return None;
-                }
-                // These human-only boundaries remain closed for background sessions.
-                // Pending questions are resolved via ResolveGatekeeperEvent, never
-                // AnswerOperatorQuestion.
-                let reason = if critical_write(request)
-                    || matches!(
-                        request,
-                        R::MergeWhenReady { .. }
-                            | R::FixNonBlockingReviewFindings { .. }
-                            | R::FollowUpNonBlockingReviewFindings { .. }
-                            | R::SetDispatchPaused { .. }
-                            | R::Shutdown { .. }
-                            | R::UnpopulateProject { .. }
-                            | R::CreateProject { .. }
-                            | R::RegisterAppSession
-                            | R::RecreateCoordinator { .. }
-                            | R::CoordinatorChat { .. }
-                            | R::CoordinatorThreads { .. }
-                            | R::ResearchWorkspace { .. }
-                            | R::SetCoordinatorHandoff { .. }
-                            | R::AnswerOperatorQuestion { .. }
-                            | R::RequestExecution {
-                                input: boss_protocol::RequestExecutionInput {
-                                    bypass_dispatch_pause: true,
-                                    ..
-                                }
-                            }
-                            | R::RequestExecution {
-                                input: boss_protocol::RequestExecutionInput { force: true, .. }
-                            }
-                    ) {
-                    WorkerTierDenialReason::HumanOnly
-                } else {
-                    // Deny by default, including generic patches, bulk creation,
-                    // ordinary worker control and every future RPC. No mutation is
-                    // safe until an active-event transaction records its audit action.
-                    WorkerTierDenialReason::BackgroundEventRequired
-                };
-                let message = match reason {
-                    WorkerTierDenialReason::HumanOnly => {
-                        "This action requires the human; coordinator sessions cannot authorize it.".to_owned()
-                    }
-                    _ => "Background mutations require an audited active event; this route is closed.".to_owned(),
-                };
-                (reason, message)
+                background_admitted = background_read(request)
+                    || (matches!(peer, PeerClass::BackgroundCoordinator)
+                        && (matches!(request, R::ResolveGatekeeperEvent { .. })
+                            || (gatekeeper::is_event_mutation(request)
+                                && self
+                                    .background
+                                    .bg_coordinator_event
+                                    .lock()
+                                    .expect("background event mutex poisoned")
+                                    .is_some()
+                                && !critical_write(request)
+                                && !matches!(request, R::RequestExecution { input } if input.force || input.bypass_dispatch_pause))));
             }
+            _ => {}
+        }
+        let mut denial =
+            self.coordinator_access_denial(presence, variant_name(request), access, background_admitted)?;
+        // These human-only boundaries remain closed for background sessions.
+        // Pending questions are resolved via ResolveGatekeeperEvent, never
+        // AnswerOperatorQuestion. Everything else is denied by default until an
+        // active-event transaction records its audit action.
+        if denial.reason == WorkerTierDenialReason::BackgroundEventRequired
+            && (critical_write(request)
+                || matches!(
+                    request,
+                    R::MergeWhenReady { .. }
+                        | R::FixNonBlockingReviewFindings { .. }
+                        | R::FollowUpNonBlockingReviewFindings { .. }
+                        | R::SetDispatchPaused { .. }
+                        | R::Shutdown { .. }
+                        | R::UnpopulateProject { .. }
+                        | R::CreateProject { .. }
+                        | R::RegisterAppSession
+                        | R::RecreateCoordinator { .. }
+                        | R::CoordinatorChat { .. }
+                        | R::CoordinatorThreads { .. }
+                        | R::ResearchWorkspace { .. }
+                        | R::SetCoordinatorHandoff { .. }
+                        | R::AnswerOperatorQuestion { .. }
+                        | R::RequestExecution {
+                            input: boss_protocol::RequestExecutionInput {
+                                bypass_dispatch_pause: true,
+                                ..
+                            }
+                        }
+                        | R::RequestExecution {
+                            input: boss_protocol::RequestExecutionInput { force: true, .. }
+                        }
+                ))
+        {
+            denial = WorkerTierDenial::human_only(denial.verb);
+        }
+        Some(denial)
+    }
+
+    /// Which coordinator session, if any, a caller belongs to.
+    pub(super) fn coordinator_presence(&self, peer: &PeerClass, peer_pid: Option<libc::pid_t>) -> CoordinatorPresence {
+        // If kernel identity lookup fails while an unattended session exists,
+        // do not let that session fall through to the legacy human surface.
+        let background = matches!(peer, PeerClass::BackgroundCoordinator)
+            || (peer_pid.is_none() && self.current_bg_coordinator_pid().is_some());
+        // Worker and progression registrations take precedence over Boss
+        // ancestry, so they must not inherit the interactive coordinator's
+        // conditional permission here. They keep their own tier denials and
+        // the contract-backed ancestry fallback in
+        // `worker_tier_denial_for_peer`.
+        let interactive = !background
+            && !peer.is_agent()
+            && (matches!(peer, PeerClass::Coordinator)
+                || peer_pid.is_some_and(|pid| is_descendant_of_any(pid, &self.all_coordinator_pids())));
+        CoordinatorPresence {
+            background,
+            interactive,
+        }
+    }
+
+    /// The coordinator admission decision for one operation of the given
+    /// access class, shared by the frontend socket and the client API.
+    /// `background_admitted` says the unattended coordinator may run an
+    /// `Allow` or `HumanOnly` operation (an allowlisted read or an audited
+    /// event action).
+    pub(super) fn coordinator_access_denial(
+        &self,
+        presence: CoordinatorPresence,
+        verb: String,
+        access: boss_protocol::CoordinatorAccess,
+        background_admitted: bool,
+    ) -> Option<WorkerTierDenial> {
+        use boss_protocol::CoordinatorAccess;
+        let CoordinatorPresence {
+            background,
+            interactive,
+        } = presence;
+        let (reason, message) = match access {
+            CoordinatorAccess::InteractiveConditional if background => (
+                WorkerTierDenialReason::HumanOnly,
+                "This action requires the human; the background coordinator cannot authorize it.".to_owned(),
+            ),
+            CoordinatorAccess::InteractiveConditional
+                if interactive
+                    && !self
+                        .feature_flags
+                        .is_enabled(boss_feature_flags::COORDINATOR_CONFIG_WRITES_FLAG) =>
+            {
+                (
+                    WorkerTierDenialReason::HumanOnly,
+                    format!(
+                        "Coordinator sessions may not change runtime configuration while {} is switched off; this action requires the human.",
+                        boss_feature_flags::COORDINATOR_CONFIG_WRITES_FLAG
+                    ),
+                )
+            }
+            CoordinatorAccess::InteractiveConditional => return None,
+            // The frontend socket also refuses these callers earlier, in its
+            // worker-tier check.
+            CoordinatorAccess::HumanOnly if interactive || (background && !background_admitted) => {
+                return Some(WorkerTierDenial::human_only(verb));
+            }
+            CoordinatorAccess::Allow if background && !background_admitted => (
+                WorkerTierDenialReason::BackgroundEventRequired,
+                "Background mutations require an audited active event; this route is closed.".to_owned(),
+            ),
+            CoordinatorAccess::Allow | CoordinatorAccess::HumanOnly => return None,
         };
         Some(WorkerTierDenial {
-            verb: variant_name(request),
+            verb,
             reason,
             message,
             use_instead: None,
         })
     }
+}
+
+/// The coordinator session a caller belongs to; both false for a human.
+#[derive(Clone, Copy)]
+pub(super) struct CoordinatorPresence {
+    background: bool,
+    interactive: bool,
 }
 
 /// Whether a request names the coordinator permission switch itself. Only the

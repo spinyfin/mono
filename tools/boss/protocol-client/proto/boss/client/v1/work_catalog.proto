@@ -1,0 +1,166 @@
+syntax = "proto3";
+package boss.client.v1;
+
+// Operator work-catalog operations (local Unix socket only; excluded from the
+// iOS Swift proto bundle until a mobile client needs them).
+service WorkCatalogService {
+  // Latest validated project plan stored for a design task. Accepts canonical
+  // or friendly work-item references; returns the resolved `design_task_id`.
+  rpc GetProjectPlan(GetProjectPlanRequest) returns (GetProjectPlanResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+}
+
+message GetProjectPlanRequest {
+  string design_task_id = 1;
+}
+
+message GetProjectPlanResponse {
+  string design_task_id = 1;
+  optional ProjectPlanRecord project_plan = 2;
+}
+
+enum PlanConfidence {
+  PLAN_CONFIDENCE_UNSPECIFIED = 0;
+  PLAN_CONFIDENCE_HIGH = 1;
+  PLAN_CONFIDENCE_MEDIUM = 2;
+  PLAN_CONFIDENCE_LOW = 3;
+}
+
+enum PlanTaskKind {
+  PLAN_TASK_KIND_UNSPECIFIED = 0;
+  PLAN_TASK_KIND_CHORE = 1;
+  PLAN_TASK_KIND_DESIGN = 2;
+  PLAN_TASK_KIND_FOLLOWUP = 3;
+  PLAN_TASK_KIND_INVESTIGATION = 4;
+  PLAN_TASK_KIND_DESIGN_POSTMORTEM = 5;
+  PLAN_TASK_KIND_PROJECT_TASK = 6;
+  PLAN_TASK_KIND_REVISION = 7;
+  PLAN_TASK_KIND_TASK = 8;
+}
+
+enum PlanEffortLevel {
+  PLAN_EFFORT_LEVEL_UNSPECIFIED = 0;
+  PLAN_EFFORT_LEVEL_TRIVIAL = 1;
+  PLAN_EFFORT_LEVEL_SMALL = 2;
+  PLAN_EFFORT_LEVEL_MEDIUM = 3;
+  PLAN_EFFORT_LEVEL_LARGE = 4;
+  PLAN_EFFORT_LEVEL_MAX = 5;
+}
+
+enum ProjectPlanReviewStatus {
+  PROJECT_PLAN_REVIEW_STATUS_UNSPECIFIED = 0;
+  PROJECT_PLAN_REVIEW_STATUS_PENDING = 1;
+  PROJECT_PLAN_REVIEW_STATUS_APPROVED = 2;
+  PROJECT_PLAN_REVIEW_STATUS_AWAITING_MERGE_APPROVAL = 3;
+  PROJECT_PLAN_REVIEW_STATUS_CHANGES_REQUESTED = 4;
+  PROJECT_PLAN_REVIEW_STATUS_ESCALATED = 5;
+}
+
+enum ProjectPlanReviewVerdict {
+  PROJECT_PLAN_REVIEW_VERDICT_UNSPECIFIED = 0;
+  PROJECT_PLAN_REVIEW_VERDICT_APPROVE = 1;
+  PROJECT_PLAN_REVIEW_VERDICT_MERGE_SIGNOFF = 2;
+  PROJECT_PLAN_REVIEW_VERDICT_REQUEST_CHANGES = 3;
+  PROJECT_PLAN_REVIEW_VERDICT_ESCALATE = 4;
+}
+
+message ProjectPlanGeneratedDeletions {
+  uint64 lines = 1;
+  repeated string paths = 2;
+}
+
+message ProjectPlanEntry {
+  optional string handle = 1;
+  string title = 2;
+  PlanTaskKind kind = 3;
+  repeated string deliverables = 4;
+  repeated string likely_changed_files = 5;
+  uint64 estimated_changed_files = 6;
+  uint64 estimated_changed_lines = 7;
+  optional ProjectPlanGeneratedDeletions generated_deletions = 8;
+  PlanEffortLevel effort = 9;
+  string reasoning = 10;
+  string description = 11;
+  optional int64 ordinal = 12;
+  bool deferred = 13;
+}
+
+message ProjectPlanEdge {
+  string dependent = 1;
+  string prerequisite = 2;
+}
+
+message ProjectPlanMergeOrderHint {
+  string task_a = 1;
+  string task_b = 2;
+  string reason = 3;
+}
+
+message ProjectPlan {
+  repeated ProjectPlanEntry entries = 1;
+  repeated ProjectPlanEdge edges = 2;
+  repeated ProjectPlanMergeOrderHint merge_order_hints = 3;
+  PlanConfidence confidence = 4;
+  string notes = 5;
+}
+
+message ProjectPlanMergeDisclosures {
+  string proposal_id = 1;
+  string reviewed_pr_url = 2;
+  string reviewed_pr_head_sha = 3;
+  bool size_signoff_required = 4;
+  optional string size_note = 5;
+  uint64 in_scope_entry_count = 6;
+  uint64 deferred_entry_count = 7;
+  uint64 estimated_changed_files = 8;
+  uint64 estimated_changed_lines = 9;
+  repeated string scope_decisions = 10;
+}
+
+message ProjectPlanMergeApproval {
+  string approved_proposal_id = 1;
+  string approved_pr_url = 2;
+  string approved_head_sha = 3;
+  string approved_at = 4;
+  string approved_by = 5;
+  optional string surface = 6;
+}
+
+message ProjectPlanReviewRound {
+  uint32 round = 1;
+  ProjectPlanReviewVerdict verdict = 2;
+  repeated string findings = 3;
+  string summary = 4;
+  string reviewed_at = 5;
+  string reviewed_by = 6;
+  optional string event_id = 7;
+  optional string proposal_id = 8;
+  bool escalated = 9;
+}
+
+message ProjectPlanEditorialReview {
+  ProjectPlanReviewStatus status = 1;
+  uint32 round = 2;
+  optional ProjectPlanReviewVerdict verdict = 3;
+  repeated string findings = 4;
+  optional string summary = 5;
+  optional string reviewed_at = 6;
+  optional string reviewed_by = 7;
+  optional string review_event_id = 8;
+  optional string escalation_question_id = 9;
+  optional ProjectPlanMergeDisclosures merge_disclosures = 10;
+  optional ProjectPlanMergeApproval merge_approval = 11;
+  repeated ProjectPlanReviewRound history = 12;
+}
+
+message ProjectPlanRecord {
+  string design_task_id = 1;
+  string submitted_execution_id = 2;
+  optional string pr_url = 3;
+  optional string pr_head_sha = 4;
+  ProjectPlan plan = 5;
+  ProjectPlanEditorialReview review = 6;
+  string created_at = 7;
+  string updated_at = 8;
+}

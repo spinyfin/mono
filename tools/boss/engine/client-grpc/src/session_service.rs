@@ -13,8 +13,43 @@ use tonic::{Request, Response, Status};
 
 use crate::auth_interceptor::{CallerIdentity, ClientAuthInterceptor, LocalPeerClass};
 use crate::coordinator_service::CoordinatorRuntime;
+use crate::method_policy::{AuthMode, LocalAccess, MethodPolicy};
 use crate::pairing_invite::{self, RemoteEndpoint};
 use crate::stream_gate::RemoteStreamGate;
+
+/// Per-operation caller policies for `SessionService`.
+pub(crate) const POLICIES: &[MethodPolicy] = &[
+    MethodPolicy {
+        path: "/boss.client.v1.SessionService/RedeemPairingToken",
+        auth_mode: AuthMode::Pairing,
+        device_allowed: true,
+        local_access: LocalAccess::Denied,
+        kill_switch: None,
+    },
+    MethodPolicy {
+        path: "/boss.client.v1.SessionService/Handshake",
+        auth_mode: AuthMode::Handshake,
+        device_allowed: true,
+        local_access: LocalAccess::AnyNonWorker,
+        kill_switch: None,
+    },
+    MethodPolicy {
+        path: "/boss.client.v1.SessionService/CreatePairingInvite",
+        auth_mode: AuthMode::Standard,
+        device_allowed: false,
+        local_access: LocalAccess::OperatorOnly("pairing invites require a local operator"),
+        kill_switch: None,
+    },
+    MethodPolicy::operator_device_rpc("/boss.client.v1.SessionService/ListPairedDevices"),
+    MethodPolicy::operator_device_rpc("/boss.client.v1.SessionService/RevokePairedDevice"),
+    MethodPolicy {
+        path: "/boss.client.v1.SessionService/WatchEngineStatus",
+        auth_mode: AuthMode::Standard,
+        device_allowed: true,
+        local_access: LocalAccess::AnyNonWorker,
+        kill_switch: None,
+    },
+];
 
 #[derive(Clone, bon::Builder)]
 #[builder(on(String, into))]

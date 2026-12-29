@@ -8,6 +8,7 @@ rust_library(
         "src/agents_experiments.rs",
         "src/agents_experiments_tests.rs",
         "src/agents_tests.rs",
+        "src/api_client.rs",
         "src/bedrock_concurrency.rs",
         "src/ci.rs",
         "src/command_types.rs",
@@ -54,6 +55,8 @@ rust_library(
         "//tools/boss/log-files",
         "//tools/boss/protocol",
         "//tools/boss/protocol-client",
+        "//tools/boss/protocol-client:protocol-client-operator",
+        "//tools/boss/protocol-client-convert",
     ] + all_crate_deps(
         cargo_only = True,
         normal = True,
@@ -99,6 +102,32 @@ rust_test(
         "//tools/boss/log-files",
         "//tools/boss/protocol",
         "//tools/boss/protocol-client",
+        "//tools/boss/protocol-client:protocol-client-operator",
+        "//tools/boss/protocol-client-convert",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+rust_test(
+    name = "switch_parity_test",
+    size = "small",
+    srcs = ["tests/switch_parity.rs"],
+    data = [":bossctl"],
+    edition = "2024",
+    env = {"BOSSCTL_TEST_BINARY": "$(rootpath :bossctl)"},
+    deps = [
+        "//tools/boss/engine/client-auth",
+        "//tools/boss/engine/client-grpc",
+        "//tools/boss/engine/client-operator",
+        "//tools/boss/engine/core:engine_lib",
+        "//tools/boss/engine/feature-flags",
+        "//tools/boss/engine/work-db-fixtures",
+        "//tools/boss/protocol",
+        "//tools/boss/protocol-client:protocol-client-operator",
+        "//tools/boss/protocol-client-convert",
     ] + all_crate_deps(
         cargo_only = True,
         normal = True,

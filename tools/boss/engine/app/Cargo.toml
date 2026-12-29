@@ -7,6 +7,7 @@ edition = "2024"
 boss-engine-test-support = { path = "../engine-test-support", optional = true }
 boss-client-auth = { path = "../client-auth" }
 boss-client-grpc = { path = "../client-grpc" }
+boss-client-operator = { path = "../client-operator" }
 boss-worker-processes = { path = "../../worker-processes", optional = true }
 boss-engine-app-test-support = { path = "../app-test-support", optional = true }
 tempfile = { workspace = true, optional = true }

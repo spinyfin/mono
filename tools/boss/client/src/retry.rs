@@ -58,7 +58,8 @@ impl NoticeSink {
         Self::new(|_| {})
     }
 
-    pub(crate) fn emit(&self, line: &str) {
+    /// Write one progress line. For clients that run their own retry loop.
+    pub fn emit(&self, line: &str) {
         (self.0)(line);
     }
 }
