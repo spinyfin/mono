@@ -305,7 +305,7 @@ build:requested --remote_execution_priority=40
 # Linux omits the command-line flag, so this line is the only setting.
 # All Linux steps that share Rust results must keep this value. macOS CI
 # and workers stay pipelined so they keep sharing darwin_arm64 cache keys.
-build:linux --@rules_rust//rust/settings:pipelined_compilation=true
+build:linux --@rules_rust//rust/settings:pipelined_compilation=false
 
 # Linux test actions must use the namespace-capable sandbox. Naming the
 # strategy explicitly prevents Bazel from silently falling back to
