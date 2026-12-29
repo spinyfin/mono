@@ -106,6 +106,17 @@ struct ChatBackgroundAgentsSnapshot: Equatable, Sendable {
 
     var isEmpty: Bool { running.isEmpty && recent.isEmpty }
 
+    /// Prefer the engine's independent roster. Older engines fall back to loaded items.
+    /// Missing entries remain visible as a count instead of an incorrect empty state.
+    static func make(items: [Boss_Client_V1_ChatItem], state: Boss_Client_V1_ConversationState,
+                     nowMs: UInt64) -> (snapshot: Self, missingRunning: Int, missingRecent: Int) {
+        let snapshot = make(items: state.hasAgentRoster ? state.agentRoster.items : items, nowMs: nowMs)
+        let summary = ChatRunningAgentsSummary(state: state)
+        let missing = max(Int(state.agentRoster.omittedRunningCount),
+                          summary.backgroundCount + summary.unknownCount - snapshot.running.count)
+        return (snapshot, max(0, missing), Int(state.agentRoster.omittedRecentCount))
+    }
+
     /// Lists agents using Mac's `isBackgroundListed` rule: background launches,
     /// plus agents whose launch mode is unknown while they are still running.
     static func make(items: [Boss_Client_V1_ChatItem], nowMs: UInt64) -> Self {
@@ -229,16 +240,18 @@ struct ChatBackgroundAgentsSheet: View {
     static let recentHeading = "Finished in the last 30 minutes"
 
     let items: [Boss_Client_V1_ChatItem]
+    var state = Boss_Client_V1_ConversationState()
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
             TimelineView(.periodic(from: .now, by: 1)) { context in
                 let nowMs = UInt64(max(0, context.date.timeIntervalSince1970 * 1_000))
-                let snapshot = ChatBackgroundAgentsSnapshot.make(items: items, nowMs: nowMs)
+                let result = ChatBackgroundAgentsSnapshot.make(items: items, state: state, nowMs: nowMs)
+                let snapshot = result.snapshot
                 List {
                     Section {
-                        if snapshot.running.isEmpty {
+                        if snapshot.running.isEmpty && result.missingRunning == 0 {
                             Text(Self.emptyText)
                                 .font(.callout)
                                 .foregroundStyle(.secondary)
@@ -248,6 +261,14 @@ struct ChatBackgroundAgentsSheet: View {
                                 ChatBackgroundAgentListRow(entry: entry, now: context.date, isDimmed: false)
                             }
                         }
+                    }
+                    if result.missingRunning > 0 {
+                        Text("Details unavailable for \(result.missingRunning) running agent\(result.missingRunning == 1 ? "" : "s")")
+                            .foregroundStyle(.secondary)
+                    }
+                    if result.missingRecent > 0 {
+                        Text("Details unavailable for \(result.missingRecent) recently finished agent\(result.missingRecent == 1 ? "" : "s")")
+                            .foregroundStyle(.secondary)
                     }
                     if !snapshot.recent.isEmpty {
                         Section(Self.recentHeading) {

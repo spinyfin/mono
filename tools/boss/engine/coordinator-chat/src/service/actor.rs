@@ -1227,14 +1227,17 @@ impl Actor {
             .iter()
             .filter_map(|item| match &item.kind {
                 CoordinatorChatItemKind::Agent(agent) => Some(AgentLifecycleEntry {
-                    session_id: agent.session_id.clone(),
+                    item_id: item.id.clone(),
+                    seq: item.seq,
                     updated_seq: item.updated_seq,
-                    launch_mode: if suppress {
-                        boss_protocol::CoordinatorChatAgentLaunchMode::Unknown
-                    } else {
-                        agent.launch_mode
+                    ts_ms: item.ts_ms,
+                    agent: {
+                        let mut agent = agent.clone();
+                        if suppress {
+                            agent.launch_mode = boss_protocol::CoordinatorChatAgentLaunchMode::Unknown;
+                        }
+                        agent
                     },
-                    status: agent.status,
                 }),
                 _ => None,
             })

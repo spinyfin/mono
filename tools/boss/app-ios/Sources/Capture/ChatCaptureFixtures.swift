@@ -64,6 +64,9 @@ struct FixtureChatTransport: CoordinatorChatTransport {
         case single
         case several
         case noneRunning
+        case outsideWindow
+        case partialWindow
+        case limitedRoster
     }
 
     var phase: Boss_Client_V1_ConversationPhase = .waitingForPermission
@@ -296,6 +299,17 @@ struct FixtureChatTransport: CoordinatorChatTransport {
             snapshot.state.phase = bgCount > 0 || unknownCount > 0 ? .working : .idle
             snapshot.state.runningBackgroundAgentCount = UInt32(bgCount)
             snapshot.state.runningUnknownAgentCount = UInt32(unknownCount)
+            snapshot.state.agentRoster.items = agentItems.filter { $0.activity.kind == .agent }
+            if agentFixture == .outsideWindow {
+                snapshot.items = []
+            } else if agentFixture == .partialWindow {
+                snapshot.items = agentItems.filter { $0.id == "ag-ci" }
+            } else if agentFixture == .limitedRoster {
+                snapshot.items = []
+                snapshot.state.agentRoster.items = []
+                snapshot.state.agentRoster.omittedRunningCount = UInt32(bgCount + unknownCount)
+                snapshot.state.agentRoster.omittedRecentCount = 1
+            }
         } else {
             snapshot.items = largeMessages ? largeMessageItems(longReplies: longReplies) : items(phase: phase)
             snapshot.state.phase = phase
@@ -385,6 +399,8 @@ struct FixtureChatTransport: CoordinatorChatTransport {
                 makeItem("m1", seq: 7, tsMs: ago(20), message(.coordinator, "I have a CI watcher running in the background while I inspect the diff.")),
             ]
             return (items, 1, 0)
+        case .outsideWindow, .partialWindow, .limitedRoster:
+            return agentFixtureItems(.several)
         case .several:
             let items = [
                 makeItem("u1", seq: 1, tsMs: ago(600), message(.user, "Watch CI, run the audit, and summarize open PRs.")),

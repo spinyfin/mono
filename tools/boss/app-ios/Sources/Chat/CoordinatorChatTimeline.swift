@@ -261,9 +261,13 @@ enum ChatNoticeKind: Equatable {
 
 enum ChatTimeline {
     /// The live conversation, including the reply that is still streaming.
-    static func liveRows(_ projection: ConversationProjection) -> [ChatRow] {
+    static func liveRows(_ projection: ConversationProjection, historyItems: [Boss_Client_V1_ChatItem] = []) -> [ChatRow] {
         let generationID = projection.epochID ?? ""
-        var rows = rows(items: projection.items, generationID: generationID, isLive: true)
+        var merged = Dictionary(historyItems.map { ($0.id, $0) }, uniquingKeysWith: { _, newer in newer })
+        for item in projection.items { merged[item.id] = item }
+        let items = merged.values.sorted { ($0.seq, $0.timestampMs, $0.id) < ($1.seq, $1.timestampMs, $1.id) }
+        var rows = rows(items: items, generationID: generationID, isLive: true,
+                        liveItemIDs: Set(projection.items.map(\.id)))
         if let streaming = projection.inProgress,
             !projection.items.contains(where: { $0.id == streaming.itemID })
         {
@@ -291,7 +295,8 @@ enum ChatTimeline {
         items: [Boss_Client_V1_ChatItem],
         generationID: String,
         isLive: Bool,
-        idPrefix: String = ""
+        idPrefix: String = "",
+        liveItemIDs: Set<String>? = nil
     ) -> [ChatRow] {
         // Pass 1: collect all loaded agents and tool calls by id so calls
         // arriving before their agent row still nest cleanly.
@@ -543,7 +548,7 @@ enum ChatTimeline {
                 id: idPrefix + item.id,
                 timestampMs: item.timestampMs,
                 generationID: generationID,
-                isLive: isLive,
+                isLive: isLive && (liveItemIDs?.contains(item.id) ?? true),
                 content: content)
         }
     }
@@ -585,6 +590,17 @@ struct ChatHistory {
         }
         nextPageToken = response.nextPageToken
         isExhausted = response.nextPageToken.isEmpty
+    }
+
+    /// Resolve ownership once across both windows of the active generation.
+    func rows(including projection: ConversationProjection) -> [ChatRow] {
+        let generationID = projection.epochID ?? ""
+        let current = sessions.values.filter { $0.generationID == generationID }
+            .flatMap { $0.items.values }
+        var earlier = self
+        earlier.sessions = sessions.filter { $0.value.generationID != generationID }
+        return earlier.rows(excluding: projection.items)
+            + ChatTimeline.liveRows(projection, historyItems: current)
     }
 
     /// Oldest session first, without the items `live` already shows.

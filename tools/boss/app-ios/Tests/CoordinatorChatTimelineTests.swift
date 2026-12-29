@@ -371,6 +371,90 @@ final class CoordinatorChatTimelineTests: XCTestCase {
         XCTAssertEqual(snapshot.recent.first?.durationLabel(now: Date(timeIntervalSince1970: Double(nowMs) / 1_000)), "took 4m 0s")
     }
 
+    func testRosterShowsAgentsOutsideLoadedWindowAndPartialCoverage() {
+        let first = agentItem("first", seq: 1, sessionID: "s1", mode: .background)
+        let second = agentItem("second", seq: 2, sessionID: "s2", mode: .unknown)
+        var state = Boss_Client_V1_ConversationState()
+        state.runningBackgroundAgentCount = 1
+        state.runningUnknownAgentCount = 1
+        state.agentRoster.items = [first, second]
+        for loaded in [[], [first]] {
+            let result = ChatBackgroundAgentsSnapshot.make(items: loaded, state: state, nowMs: 10_000)
+            XCTAssertEqual(result.snapshot.running.map(\.id), ["s1", "s2"])
+            XCTAssertEqual(result.missingRunning, 0)
+        }
+        state.agentRoster.items = [first]
+        state.agentRoster.omittedRunningCount = 1
+        let limited = ChatBackgroundAgentsSnapshot.make(items: [], state: state, nowMs: 10_000)
+        XCTAssertEqual(limited.missingRunning, 1)
+        state.clearAgentRoster()
+        let olderEngine = ChatBackgroundAgentsSnapshot.make(items: [], state: state, nowMs: 10_000)
+        XCTAssertEqual(olderEngine.missingRunning, 2)
+        let olderPartial = ChatBackgroundAgentsSnapshot.make(items: [first], state: state, nowMs: 10_000)
+        XCTAssertEqual(olderPartial.missingRunning, 1)
+    }
+
+    func testHistoryAgentTakesOwnershipOfLivePlaceholderCalls() {
+        let call = agentTool("call", seq: 2, callID: "c1", agentSessionID: "s1")
+        let projection = projection(items: [call])
+        var history = ChatHistory()
+        guard case .agent(let placeholder) = history.rows(including: projection).first?.content else {
+            return XCTFail("expected unloaded agent")
+        }
+        XCTAssertTrue(placeholder.isUnloadedPlaceholder)
+        history.merge(ChatItems.page(session: "active", startedAtMs: 1, [
+            agentItem("agent", seq: 1, sessionID: "s1", mode: .background)
+        ]))
+        let rows = history.rows(including: projection)
+        XCTAssertEqual(rows.count, 1)
+        guard case .agent(let agent) = rows[0].content else { return XCTFail("expected agent") }
+        XCTAssertFalse(agent.isUnloadedPlaceholder)
+        XCTAssertEqual(agent.toolCallCount, 1)
+        XCTAssertEqual(rows[0].generationID, "generation-active")
+    }
+
+    func testLiveAgentTakesOwnershipOfHistoricalCallsAndKeepsActions() {
+        let agent = agentItem("agent", seq: 1, sessionID: "s1", mode: .background)
+        var permission = Boss_Client_V1_PermissionRequest()
+        permission.requestID = "permission"
+        let livePermission = ChatItems.item("permission", seq: 4, .permission(permission))
+        let projection = projection(items: [agent, livePermission])
+        var image = Boss_Client_V1_ChatImage()
+        image.imageID = "image-id"
+        var imageMessage = ChatItems.message("image-message", seq: 3)
+        imageMessage.message.images = [image]
+        var history = ChatHistory()
+        history.merge(ChatItems.page(session: "active", startedAtMs: 1, [
+            agentItem("agent", seq: 1, sessionID: "s1", status: "completed", mode: .background),
+            agentTool("call", seq: 2, callID: "c1", agentSessionID: "s1"),
+            imageMessage,
+        ]))
+        let rows = history.rows(including: projection)
+        XCTAssertEqual(rows.count, 3)
+        guard case .agent(let resolved) = rows[0].content else { return XCTFail("expected agent") }
+        XCTAssertEqual(resolved.toolCallCount, 1)
+        XCTAssertEqual(resolved.status, .running)
+        guard case .message(let message) = rows[1].content else { return XCTFail("expected image message") }
+        XCTAssertEqual(message.images, [image])
+        XCTAssertTrue(rows[0].isLive)
+        XCTAssertFalse(rows[1].isLive)
+        XCTAssertEqual(rows[1].generationID, "generation-active")
+        XCTAssertTrue(rows[2].isLive)
+        XCTAssertEqual(rows[2].content, .permission(permission))
+    }
+
+    private func projection(items: [Boss_Client_V1_ChatItem]) -> ConversationProjection {
+        var snapshot = Boss_Client_V1_ConversationSnapshot()
+        snapshot.items = items
+        var frame = Boss_Client_V1_ConversationFrame()
+        frame.cursor.epochID = "generation-active"
+        frame.cursor.seq = items.map(\.updatedSeq).max() ?? 0
+        frame.body = .snapshot(snapshot)
+        var projection = ConversationProjection()
+        _ = projection.apply(frame)
+        return projection
+    }
+
     func testRunningAgentsSummaryLabelsMatchMac() {
         XCTAssertNil(ChatRunningAgentsSummary(backgroundCount: 0, unknownCount: 0).label)
         XCTAssertEqual(ChatRunningAgentsSummary(backgroundCount: 1, unknownCount: 0).label, "1 background agent running")

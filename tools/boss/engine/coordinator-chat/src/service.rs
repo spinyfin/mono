@@ -47,16 +47,6 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use self::actor::{Actor, ActorInit, Command, OperatorSend};
 pub use self::push::{ChatPush, DELTA_PUBLISH_INTERVAL};
 
-/// Lightweight lifecycle snapshot of one native agent item, used to compute
-/// running-agent counts across the whole live conversation without cloning
-/// messages or tool outputs.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AgentLifecycleEntry {
-    pub session_id: String,
-    pub updated_seq: u64,
-    pub launch_mode: boss_protocol::CoordinatorChatAgentLaunchMode,
-    pub status: boss_protocol::CoordinatorChatAgentStatus,
-}
 use crate::intent::{IntentRecordKind, WithdrawReason, read_intent_file_if_exists};
 use crate::queue::{PromptOrigin, QueuedPrompt};
 use crate::redact::CredentialRedactor;
@@ -67,6 +57,18 @@ use crate::snapshot::{
 };
 use crate::turns::{ActiveThreadFilter, AttributionSnapshot, ThreadBindings, ThreadFilterGate};
 pub use boss_engine_agent_host_client::{ConnectError, HostConnection, HostEndpoint, HostFrame, LinkError, WriteHook};
+
+/// Lightweight lifecycle snapshot of one native agent item, used to compute
+/// running-agent counts across the whole live conversation without cloning
+/// messages or tool outputs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentLifecycleEntry {
+    pub item_id: String,
+    pub seq: u64,
+    pub updated_seq: u64,
+    pub ts_ms: u64,
+    pub agent: boss_protocol::CoordinatorChatAgentItem,
+}
 
 /// How many pushes a subscriber may fall behind by before it is told it missed
 /// some. At the publish interval and a busy stream this is minutes of slack;

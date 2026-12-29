@@ -101,6 +101,14 @@ message ConversationState {
   // are outside the loaded snapshot or cleared view. Unset from older engines.
   optional uint32 running_background_agent_count = 8;
   optional uint32 running_unknown_agent_count = 9;
+  // Independent of transcript loading/clearing. Absent on older engines.
+  AgentRoster agent_roster = 10;
+}
+message AgentRoster {
+  // Agent-only items, running first, then recently finished background agents.
+  repeated ChatItem items = 1;
+  uint32 omitted_running_count = 2;
+  uint32 omitted_recent_count = 3;
 }
 enum MessageRole {
   MESSAGE_ROLE_UNSPECIFIED = 0;

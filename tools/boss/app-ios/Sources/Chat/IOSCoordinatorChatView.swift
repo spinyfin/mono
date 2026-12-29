@@ -52,7 +52,7 @@ struct IOSCoordinatorChatView: View {
         }
         .chatImagePreview($preview)
         .sheet(isPresented: $showsBackgroundAgents) {
-            ChatBackgroundAgentsSheet(items: chat.store.projection.items)
+            ChatBackgroundAgentsSheet(items: chat.store.projection.items, state: chat.store.projection.state)
         }
         .task {
             chat.activate()
