@@ -27,8 +27,6 @@ mod worker_state;
 mod worker_traits;
 #[doc(inline)]
 pub use board_dispatch::*;
-#[cfg(test)]
-pub(crate) mod fixtures;
 mod handlers;
 #[cfg(test)]
 mod proposal_adapter;
@@ -40,8 +38,6 @@ pub mod proposal_prelude;
 pub mod proposal_probes;
 /// Fixture-only re-export of production `proposal_server` operations.
 pub mod proposal_server;
-#[cfg(test)]
-pub(in crate::app) mod socket_peer;
 #[cfg(test)]
 pub mod tmux_stub;
 
@@ -126,8 +122,6 @@ pub use boss_work_db::{TaskStatus, WorkItem};
 #[doc(inline)]
 pub use serde_json::{Value, json};
 
-#[cfg(test)]
-pub use fixtures::*;
 #[doc(inline)]
 pub use handlers::handler_helpers::{
     METADATA_KEY_AUTOMATION_PAUSE_REASON, METADATA_KEY_AUTOMATION_PAUSED, METADATA_KEY_AUTOMATION_PAUSED_SINCE,
@@ -247,6 +241,8 @@ pub use boss_engine_app_test_support::credentials::MemoryCredentialStore;
 
 #[cfg(test)]
 pub use boss_engine_app_test_fakes::proposal_fakes;
+#[cfg(test)]
+pub use proposal_fakes::EmptyProposalWorkspace;
 #[cfg(test)]
 mod service_adapters;
 #[cfg(test)]
@@ -874,102 +870,6 @@ impl TestServer {
     }
 }
 
-#[async_trait::async_trait]
-/// Production [`TranscriptPathResolver`] on the opaque [`TestServer`] facade.
-impl boss_engine_runtime::live_status_loop::TranscriptPathResolver for TestServer {
-    async fn transcript_path(&self, run_id: &str) -> Option<std::path::PathBuf> {
-        boss_engine_runtime::live_status_loop::TranscriptPathResolver::transcript_path(self.inner.as_ref(), run_id)
-            .await
-    }
-
-    async fn transcript_read_limit(&self, path: &std::path::Path) -> Result<u64, String> {
-        boss_engine_runtime::live_status_loop::TranscriptPathResolver::transcript_read_limit(self.inner.as_ref(), path)
-            .await
-    }
-
-    async fn worker_can_refresh(
-        &self,
-        run_id: &str,
-    ) -> boss_engine_runtime::worker_refresh_liveness::WorkerRefreshPermit {
-        boss_engine_runtime::live_status_loop::TranscriptPathResolver::worker_can_refresh(self.inner.as_ref(), run_id)
-            .await
-    }
-
-    async fn transcript_containment_root(&self, run_id: &str) -> Option<std::path::PathBuf> {
-        boss_engine_runtime::live_status_loop::TranscriptPathResolver::transcript_containment_root(
-            self.inner.as_ref(),
-            run_id,
-        )
-        .await
-    }
-}
-
-#[async_trait::async_trait]
-/// Production [`WorkerReaper`] on the opaque [`TestServer`] facade.
-impl boss_engine_runtime::terminal_work_sweep::WorkerReaper for TestServer {
-    async fn reap_terminal_worker(&self, run_id: &str) {
-        let _ = self.inner.release_worker_pane(run_id).await;
-    }
-}
-
-#[async_trait::async_trait]
-/// Production [`StaleWorkerReaper`] on the opaque [`TestServer`] facade.
-impl boss_engine_runtime::stale_worker_sweep::StaleWorkerReaper for TestServer {
-    fn record_worker_stop(&self) -> bool {
-        boss_engine_runtime::stale_worker_sweep::StaleWorkerReaper::record_worker_stop(&*self.inner)
-    }
-
-    async fn reap_worker(&self, execution_id: &str) {
-        boss_engine_runtime::stale_worker_sweep::StaleWorkerReaper::reap_worker(self.inner.as_ref(), execution_id)
-            .await;
-    }
-
-    async fn reap_worker_with_outcome(
-        &self,
-        execution_id: &str,
-    ) -> boss_engine_runtime::stale_worker_sweep::StaleReapCleanupOutcome {
-        boss_engine_runtime::stale_worker_sweep::StaleWorkerReaper::reap_worker_with_outcome(
-            self.inner.as_ref(),
-            execution_id,
-        )
-        .await
-    }
-}
-
-#[cfg(test)]
-pub fn test_server_state() -> (TestServer, tempfile::TempDir) {
-    TestServer::new()
-}
-
-#[cfg(test)]
-pub fn test_server_state_with_fakes() -> (TestServer, tempfile::TempDir) {
-    TestServer::with_fakes()
-}
-
-#[cfg(test)]
-pub fn test_server_state_with_overrides(overrides: ServerStateOverrides) -> (TestServer, tempfile::TempDir) {
-    TestServer::with_overrides(overrides)
-}
-
-#[cfg(test)]
-pub fn test_server_state_with_credentials(
-    overrides: ServerStateOverrides,
-    credentials: Credentials,
-) -> (TestServer, tempfile::TempDir) {
-    TestServer::with_credentials(overrides, credentials)
-}
-
-#[cfg(test)]
-pub fn test_server_state_with_flag_registries(
-    flags: Vec<boss_feature_flags::FeatureFlagSpec>,
-    experiments: Vec<boss_feature_flags::ExperimentSpec>,
-) -> (TestServer, tempfile::TempDir) {
-    TestServer::with_overrides(ServerStateOverrides {
-        feature_flag_registries: Some((flags, experiments)),
-        ..Default::default()
-    })
-}
-
 #[cfg(test)]
 pub(crate) fn source_collector_overrides(
     collector: boss_engine_completion::review_guide_capture::SourcePacketCollector,
@@ -979,41 +879,12 @@ pub(crate) fn source_collector_overrides(
 }
 
 #[cfg(test)]
-pub fn test_server_state_with_source_collector(
-    collector: boss_engine_completion::review_guide_capture::SourcePacketCollector,
-    branch_verifier: Arc<dyn boss_engine_completion::BranchVerifier>,
-) -> (TestServer, tempfile::TempDir) {
-    TestServer::with_overrides(source_collector_overrides(collector, branch_verifier))
-}
-
-#[cfg(test)]
 pub(crate) fn fakes_pr_detector_overrides(
     pr_detector: Arc<dyn boss_engine_completion::PrDetector>,
     workspace_diff_verifier: Option<Arc<dyn boss_engine_completion::WorkspaceDiffVerifier>>,
     branch_verifier: Option<Arc<dyn boss_engine_completion::BranchVerifier>>,
 ) -> ServerStateOverrides {
     service_adapters::with_pr_detector(pr_detector, workspace_diff_verifier, branch_verifier)
-}
-
-#[cfg(test)]
-pub fn test_server_state_with_fakes_and_pr_detector(
-    pr_detector: Arc<dyn boss_engine_completion::PrDetector>,
-    workspace_diff_verifier: Option<Arc<dyn boss_engine_completion::WorkspaceDiffVerifier>>,
-) -> (TestServer, tempfile::TempDir) {
-    test_server_state_with_fakes_pr_detector_and_verifier(pr_detector, workspace_diff_verifier, None)
-}
-
-#[cfg(test)]
-pub fn test_server_state_with_fakes_pr_detector_and_verifier(
-    pr_detector: Arc<dyn boss_engine_completion::PrDetector>,
-    workspace_diff_verifier: Option<Arc<dyn boss_engine_completion::WorkspaceDiffVerifier>>,
-    branch_verifier: Option<Arc<dyn boss_engine_completion::BranchVerifier>>,
-) -> (TestServer, tempfile::TempDir) {
-    TestServer::with_overrides(fakes_pr_detector_overrides(
-        pr_detector,
-        workspace_diff_verifier,
-        branch_verifier,
-    ))
 }
 
 #[cfg(test)]
@@ -1136,20 +1007,3 @@ pub async fn handle_request(ctx: Dispatch, request: FrontendRequest) {
 
 #[doc(inline)]
 pub use super::{PeerClass, ServeDependencies, ServeOverrides, serve_with_overrides};
-
-#[cfg(test)]
-pub mod background_confinement {
-    #[doc(inline)]
-    pub use super::socket_peer::forbidden;
-    use super::*;
-    /// Fixture-only forwarder of the production `child_requests` operation. Shipped binaries must
-    /// not call this.
-    pub async fn child_requests(server: Arc<TestServer>, requests: &[serde_json::Value]) -> Vec<serde_json::Value> {
-        socket_peer::child_requests(server.inner.clone(), requests).await
-    }
-    /// Fixture-only forwarder of the production `snapshot` operation. Shipped binaries must not
-    /// call this.
-    pub fn snapshot(server: &TestServer) -> Vec<String> {
-        socket_peer::snapshot(&server.inner)
-    }
-}

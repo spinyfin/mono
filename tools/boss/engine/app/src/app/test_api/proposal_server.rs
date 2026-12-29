@@ -22,17 +22,6 @@ pub fn test_server_state() -> (Arc<ServerState>, tempfile::TempDir) {
 }
 
 #[cfg(test)]
-pub fn test_server_state_with_flag_registries(
-    flags: Vec<boss_feature_flags::FeatureFlagSpec>,
-    experiments: Vec<boss_feature_flags::ExperimentSpec>,
-) -> (Arc<ServerState>, tempfile::TempDir) {
-    test_server_state_with_overrides(ServerStateOverrides {
-        feature_flag_registries: Some((flags, experiments)),
-        ..Default::default()
-    })
-}
-
-#[cfg(test)]
 pub fn test_server_state_with_overrides(overrides: ServerStateOverrides) -> (Arc<ServerState>, tempfile::TempDir) {
     test_server_state_with_credentials(overrides, test_credentials())
 }
@@ -117,13 +106,6 @@ pub fn test_server_state_with_fakes_pr_detector_and_verifier(
 pub use super::proposal_fakes::{FixedPrDetector, PerPrHeadRefVerifier, SettableHeadRefVerifier};
 
 #[cfg(test)]
-pub fn test_server_state_with_fakes_and_branch_verifier(
-    branch_verifier: Arc<dyn boss_engine_completion::BranchVerifier>,
-) -> (Arc<ServerState>, tempfile::TempDir) {
-    test_server_state_with_fakes_branch_verifier_and_pr_state(branch_verifier, None)
-}
-
-#[cfg(test)]
 pub fn test_server_state_with_fakes_branch_verifier_and_pr_state(
     branch_verifier: Arc<dyn boss_engine_completion::BranchVerifier>,
     pr_state_checker: Option<Arc<dyn boss_work_db::PrStateChecker>>,
@@ -135,20 +117,6 @@ pub fn test_server_state_with_fakes_branch_verifier_and_pr_state(
         super::service_adapters::with_branch_verifier(branch_verifier, pr_state_checker),
     );
     (Arc::new(state), temp)
-}
-
-/// Register a worker with activity at
-/// [`boss_protocol::WorkerActivity::Working`] (a PreToolUse with no
-/// balancing Stop). Used to assert the typed-input guard refuses
-/// mid-turn injection.
-#[cfg(test)]
-pub fn register_working_worker(server_state: &ServerState, run_id: &str, slot_id: u8) {
-    register_working_worker_inner(&server_state.inner, run_id, slot_id);
-}
-
-#[cfg(test)]
-pub(in crate::app) fn register_working_worker_inner(server_state: &crate::app::ServerState, run_id: &str, slot_id: u8) {
-    boss_engine_app_test_support::worker_helpers::register_working_worker(server_state, run_id, slot_id);
 }
 
 impl TestServer {

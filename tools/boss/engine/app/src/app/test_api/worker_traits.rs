@@ -5,255 +5,385 @@
 //! seams without naming the private server type.
 
 use super::TestServer;
+#[cfg(test)]
 use crate::app::*;
 
-/// Production [`WorkerSpawner`] on the opaque [`TestServer`] facade.
-#[async_trait::async_trait]
-impl boss_engine_runtime::spawn_flow::WorkerSpawner for TestServer {
-    async fn send_to_app_request(
-        &self,
-        request: EngineToAppRequest,
-        timeout: Duration,
-    ) -> Result<EngineToAppResponse, SendToAppError> {
-        boss_engine_runtime::spawn_flow::WorkerSpawner::send_to_app_request(self.inner.as_ref(), request, timeout).await
-    }
+/// Forward the engine runtime traits implemented by `ServerState` through an
+/// opaque `TestServer` wrapper. Both `app::test_api::TestServer` and
+/// `boss_engine_app_fixtures::TestServer` invoke this macro so every trait
+/// method list lives in one place and defaulted methods cannot silently drift.
+#[cfg(any(test, feature = "test-support"))]
+#[macro_export]
+macro_rules! forward_test_server_runtime_traits {
+    ($target:ty, $self:ident => $delegate:expr) => {
+        /// Production `TranscriptPathResolver` on the opaque fixture facade.
+        #[async_trait::async_trait]
+        impl boss_engine_runtime::live_status_loop::TranscriptPathResolver for $target {
+            async fn transcript_path(&self, run_id: &str) -> ::std::option::Option<::std::path::PathBuf> {
+                let $self = self;
+                boss_engine_runtime::live_status_loop::TranscriptPathResolver::transcript_path($delegate, run_id).await
+            }
 
-    async fn abort_worker_spawn(&self, run_id: &str) -> Result<(), String> {
-        boss_engine_runtime::spawn_flow::WorkerSpawner::abort_worker_spawn(self.inner.as_ref(), run_id).await
-    }
+            async fn transcript_read_limit(
+                &self,
+                path: &::std::path::Path,
+            ) -> ::std::result::Result<u64, ::std::string::String> {
+                let $self = self;
+                boss_engine_runtime::live_status_loop::TranscriptPathResolver::transcript_read_limit($delegate, path)
+                    .await
+            }
 
-    fn worker_registry(&self) -> &WorkerRegistry {
-        boss_engine_runtime::spawn_flow::WorkerSpawner::worker_registry(self.inner.as_ref())
-    }
+            async fn worker_can_refresh(
+                &self,
+                run_id: &str,
+            ) -> boss_engine_runtime::worker_refresh_liveness::WorkerRefreshPermit {
+                let $self = self;
+                boss_engine_runtime::live_status_loop::TranscriptPathResolver::worker_can_refresh($delegate, run_id)
+                    .await
+            }
 
-    fn work_db(&self) -> Option<&WorkDb> {
-        boss_engine_runtime::spawn_flow::WorkerSpawner::work_db(self.inner.as_ref())
-    }
+            async fn transcript_containment_root(&self, run_id: &str) -> ::std::option::Option<::std::path::PathBuf> {
+                let $self = self;
+                boss_engine_runtime::live_status_loop::TranscriptPathResolver::transcript_containment_root(
+                    $delegate, run_id,
+                )
+                .await
+            }
+        }
 
-    fn design_docs(&self) -> Option<Arc<boss_engine_design_docs::DesignDocsService>> {
-        boss_engine_runtime::spawn_flow::WorkerSpawner::design_docs(self.inner.as_ref())
-    }
+        /// Production `WorkerReaper` on the opaque fixture facade.
+        #[async_trait::async_trait]
+        impl boss_engine_runtime::terminal_work_sweep::WorkerReaper for $target {
+            async fn reap_terminal_worker(&self, run_id: &str) {
+                let $self = self;
+                boss_engine_runtime::terminal_work_sweep::WorkerReaper::reap_terminal_worker($delegate, run_id).await;
+            }
+        }
 
-    async fn reap_worker_pane(&self, run_id: &str) {
-        boss_engine_runtime::spawn_flow::WorkerSpawner::reap_worker_pane(self.inner.as_ref(), run_id).await
-    }
+        /// Production `StaleWorkerReaper` on the opaque fixture facade.
+        #[async_trait::async_trait]
+        impl boss_engine_runtime::stale_worker_sweep::StaleWorkerReaper for $target {
+            fn record_worker_stop(&self) -> bool {
+                let $self = self;
+                boss_engine_runtime::stale_worker_sweep::StaleWorkerReaper::record_worker_stop($delegate)
+            }
 
-    fn live_worker_state_registry(&self) -> Option<&LiveWorkerStateRegistry> {
-        boss_engine_runtime::spawn_flow::WorkerSpawner::live_worker_state_registry(self.inner.as_ref())
-    }
+            async fn reap_worker(&self, execution_id: &str) {
+                let $self = self;
+                boss_engine_runtime::stale_worker_sweep::StaleWorkerReaper::reap_worker($delegate, execution_id).await;
+            }
 
-    async fn publish_live_worker_states(&self) {
-        boss_engine_runtime::spawn_flow::WorkerSpawner::publish_live_worker_states(self.inner.as_ref()).await
-    }
+            async fn reap_worker_with_outcome(
+                &self,
+                execution_id: &str,
+            ) -> boss_engine_runtime::stale_worker_sweep::StaleReapCleanupOutcome {
+                let $self = self;
+                boss_engine_runtime::stale_worker_sweep::StaleWorkerReaper::reap_worker_with_outcome(
+                    $delegate,
+                    execution_id,
+                )
+                .await
+            }
+        }
 
-    async fn note_worker_viewer_attach_failed(&self, run_id: &str) {
-        boss_engine_runtime::spawn_flow::WorkerSpawner::note_worker_viewer_attach_failed(self.inner.as_ref(), run_id)
-            .await
-    }
+        /// Production `WorkerSpawner` on the opaque fixture facade.
+        #[async_trait::async_trait]
+        impl boss_engine_runtime::spawn_flow::WorkerSpawner for $target {
+            async fn send_to_app_request(
+                &self,
+                request: boss_protocol::EngineToAppRequest,
+                timeout: ::std::time::Duration,
+            ) -> ::std::result::Result<boss_protocol::EngineToAppResponse, $crate::app::test_api::SendToAppError> {
+                let $self = self;
+                boss_engine_runtime::spawn_flow::WorkerSpawner::send_to_app_request($delegate, request, timeout).await
+            }
 
-    fn start_live_status_slot(&self, slot_id: u8, run_id: &str, driver: Arc<dyn AgentDriver>) {
-        boss_engine_runtime::spawn_flow::WorkerSpawner::start_live_status_slot(
-            self.inner.as_ref(),
-            slot_id,
-            run_id,
-            driver,
-        )
-    }
+            async fn abort_worker_spawn(&self, run_id: &str) -> ::std::result::Result<(), ::std::string::String> {
+                let $self = self;
+                boss_engine_runtime::spawn_flow::WorkerSpawner::abort_worker_spawn($delegate, run_id).await
+            }
 
-    fn prepare_progress_ingress(
-        &self,
-        run_id: &str,
-        driver: Arc<dyn AgentDriver>,
-        ingress: boss_engine_driver::ProgressIngress,
-    ) -> Result<(), String> {
-        boss_engine_runtime::spawn_flow::WorkerSpawner::prepare_progress_ingress(
-            self.inner.as_ref(),
-            run_id,
-            driver,
-            ingress,
-        )
-    }
+            fn worker_registry(&self) -> &boss_engine_runtime::worker_registry::WorkerRegistry {
+                let $self = self;
+                boss_engine_runtime::spawn_flow::WorkerSpawner::worker_registry($delegate)
+            }
 
-    fn activate_progress_ingress(&self, run_id: &str) {
-        boss_engine_runtime::spawn_flow::WorkerSpawner::activate_progress_ingress(self.inner.as_ref(), run_id)
-    }
+            fn work_db(&self) -> ::std::option::Option<&boss_work_db::WorkDb> {
+                let $self = self;
+                boss_engine_runtime::spawn_flow::WorkerSpawner::work_db($delegate)
+            }
 
-    fn stop_progress_ingress(&self, run_id: &str) {
-        boss_engine_runtime::spawn_flow::WorkerSpawner::stop_progress_ingress(self.inner.as_ref(), run_id)
-    }
+            fn design_docs(&self) -> ::std::option::Option<::std::sync::Arc<$crate::app::test_api::DesignDocsService>> {
+                let $self = self;
+                boss_engine_runtime::spawn_flow::WorkerSpawner::design_docs($delegate)
+            }
 
-    async fn reestablish_progress_ingress(
-        &self,
-        execution: &boss_work_db::WorkExecution,
-        driver: Option<Arc<dyn AgentDriver>>,
-    ) -> boss_engine_runtime::spawn_flow::IngressReadoption {
-        boss_engine_runtime::spawn_flow::WorkerSpawner::reestablish_progress_ingress(
-            self.inner.as_ref(),
-            execution,
-            driver,
-        )
-        .await
-    }
+            async fn reap_worker_pane(&self, run_id: &str) {
+                let $self = self;
+                boss_engine_runtime::spawn_flow::WorkerSpawner::reap_worker_pane($delegate, run_id).await
+            }
 
-    async fn start_acp_worker(
-        &self,
-        run_id: &str,
-        launch: boss_engine_driver::AcpWorkerLaunch,
-        initial_prompt: String,
-    ) -> Result<(), String> {
-        boss_engine_runtime::spawn_flow::WorkerSpawner::start_acp_worker(
-            self.inner.as_ref(),
-            run_id,
-            launch,
-            initial_prompt,
-        )
-        .await
-    }
+            fn live_worker_state_registry(
+                &self,
+            ) -> ::std::option::Option<&boss_engine_live_worker_state::LiveWorkerStateRegistry> {
+                let $self = self;
+                boss_engine_runtime::spawn_flow::WorkerSpawner::live_worker_state_registry($delegate)
+            }
 
-    fn draft_pr_mode(&self) -> bool {
-        boss_engine_runtime::spawn_flow::WorkerSpawner::draft_pr_mode(self.inner.as_ref())
-    }
+            async fn publish_live_worker_states(&self) {
+                let $self = self;
+                boss_engine_runtime::spawn_flow::WorkerSpawner::publish_live_worker_states($delegate).await
+            }
 
-    fn non_opus_auto_mode(&self) -> bool {
-        boss_engine_runtime::spawn_flow::WorkerSpawner::non_opus_auto_mode(self.inner.as_ref())
-    }
+            async fn note_worker_viewer_attach_failed(&self, run_id: &str) {
+                let $self = self;
+                boss_engine_runtime::spawn_flow::WorkerSpawner::note_worker_viewer_attach_failed($delegate, run_id)
+                    .await
+            }
 
-    fn agent_bazel_config_enabled(&self) -> bool {
-        boss_engine_runtime::spawn_flow::WorkerSpawner::agent_bazel_config_enabled(self.inner.as_ref())
-    }
+            fn start_live_status_slot(
+                &self,
+                slot_id: u8,
+                run_id: &str,
+                driver: ::std::sync::Arc<dyn boss_engine_driver::AgentDriver>,
+            ) {
+                let $self = self;
+                boss_engine_runtime::spawn_flow::WorkerSpawner::start_live_status_slot(
+                    $delegate, slot_id, run_id, driver,
+                )
+            }
+
+            fn prepare_progress_ingress(
+                &self,
+                run_id: &str,
+                driver: ::std::sync::Arc<dyn boss_engine_driver::AgentDriver>,
+                ingress: boss_engine_driver::ProgressIngress,
+            ) -> ::std::result::Result<(), ::std::string::String> {
+                let $self = self;
+                boss_engine_runtime::spawn_flow::WorkerSpawner::prepare_progress_ingress(
+                    $delegate, run_id, driver, ingress,
+                )
+            }
+
+            fn activate_progress_ingress(&self, run_id: &str) {
+                let $self = self;
+                boss_engine_runtime::spawn_flow::WorkerSpawner::activate_progress_ingress($delegate, run_id)
+            }
+
+            fn stop_progress_ingress(&self, run_id: &str) {
+                let $self = self;
+                boss_engine_runtime::spawn_flow::WorkerSpawner::stop_progress_ingress($delegate, run_id)
+            }
+
+            async fn reestablish_progress_ingress(
+                &self,
+                execution: &boss_work_db::WorkExecution,
+                driver: ::std::option::Option<::std::sync::Arc<dyn boss_engine_driver::AgentDriver>>,
+            ) -> boss_engine_runtime::spawn_flow::IngressReadoption {
+                let $self = self;
+                boss_engine_runtime::spawn_flow::WorkerSpawner::reestablish_progress_ingress(
+                    $delegate, execution, driver,
+                )
+                .await
+            }
+
+            async fn start_acp_worker(
+                &self,
+                run_id: &str,
+                launch: boss_engine_driver::AcpWorkerLaunch,
+                initial_prompt: ::std::string::String,
+            ) -> ::std::result::Result<(), ::std::string::String> {
+                let $self = self;
+                boss_engine_runtime::spawn_flow::WorkerSpawner::start_acp_worker(
+                    $delegate,
+                    run_id,
+                    launch,
+                    initial_prompt,
+                )
+                .await
+            }
+
+            fn draft_pr_mode(&self) -> bool {
+                let $self = self;
+                boss_engine_runtime::spawn_flow::WorkerSpawner::draft_pr_mode($delegate)
+            }
+
+            fn non_opus_auto_mode(&self) -> bool {
+                let $self = self;
+                boss_engine_runtime::spawn_flow::WorkerSpawner::non_opus_auto_mode($delegate)
+            }
+
+            fn agent_bazel_config_enabled(&self) -> bool {
+                let $self = self;
+                boss_engine_runtime::spawn_flow::WorkerSpawner::agent_bazel_config_enabled($delegate)
+            }
+        }
+
+        /// Production `TransientRecoveryReaper` on the opaque fixture facade.
+        #[async_trait::async_trait]
+        impl boss_engine_runtime::transient_recovery::TransientRecoveryReaper for $target {
+            async fn reap_worker(&self, execution_id: &str) -> boss_engine_completion::PaneReleaseOutcome {
+                let $self = self;
+                boss_engine_runtime::transient_recovery::TransientRecoveryReaper::reap_worker($delegate, execution_id)
+                    .await
+            }
+        }
+
+        /// Production `WorkerNudger` on the opaque fixture facade.
+        #[async_trait::async_trait]
+        impl boss_engine_runtime::transient_recovery::WorkerNudger for $target {
+            async fn nudge_worker(
+                &self,
+                run_id: &str,
+                text: ::std::string::String,
+            ) -> ::std::result::Result<(), ::std::string::String> {
+                let $self = self;
+                boss_engine_runtime::transient_recovery::WorkerNudger::nudge_worker($delegate, run_id, text).await
+            }
+
+            fn verified_kiro_resume_enabled(&self) -> bool {
+                let $self = self;
+                boss_engine_runtime::transient_recovery::WorkerNudger::verified_kiro_resume_enabled($delegate)
+            }
+
+            async fn resume_failed_turn_worker(
+                &self,
+                run_id: &str,
+                text: ::std::string::String,
+                skip_interrupt: bool,
+            ) -> ::std::result::Result<(), boss_engine_runtime::transient_recovery::ResumeTurnError> {
+                let $self = self;
+                boss_engine_runtime::transient_recovery::WorkerNudger::resume_failed_turn_worker(
+                    $delegate,
+                    run_id,
+                    text,
+                    skip_interrupt,
+                )
+                .await
+            }
+
+            async fn settle_failed_turn_worker(
+                &self,
+                run_id: &str,
+            ) -> ::std::result::Result<(), ::std::string::String> {
+                let $self = self;
+                boss_engine_runtime::transient_recovery::WorkerNudger::settle_failed_turn_worker($delegate, run_id)
+                    .await
+            }
+
+            async fn resume_throttled_turn_worker(
+                &self,
+                run_id: &str,
+                text: ::std::string::String,
+            ) -> ::std::result::Result<(), boss_engine_runtime::transient_recovery::ResumeTurnError> {
+                let $self = self;
+                boss_engine_runtime::transient_recovery::WorkerNudger::resume_throttled_turn_worker(
+                    $delegate, run_id, text,
+                )
+                .await
+            }
+
+            fn feature_enabled(&self, flag: &str) -> bool {
+                let $self = self;
+                boss_engine_runtime::transient_recovery::WorkerNudger::feature_enabled($delegate, flag)
+            }
+
+            async fn interrupt_credit_worker(&self, run_id: &str) -> ::std::result::Result<(), ::std::string::String> {
+                let $self = self;
+                boss_engine_runtime::transient_recovery::WorkerNudger::interrupt_credit_worker($delegate, run_id).await
+            }
+
+            async fn capture_worker(
+                &self,
+                run_id: &str,
+            ) -> ::std::result::Result<::std::string::String, ::std::string::String> {
+                let $self = self;
+                boss_engine_runtime::transient_recovery::WorkerNudger::capture_worker($delegate, run_id).await
+            }
+
+            async fn broadcast_live_states(&self) {
+                let $self = self;
+                boss_engine_runtime::transient_recovery::WorkerNudger::broadcast_live_states($delegate).await
+            }
+        }
+
+        /// Production `SpawnAckReaper` on the opaque fixture facade.
+        #[async_trait::async_trait]
+        impl boss_engine_runtime::spawn_ack_sweep::SpawnAckReaper for $target {
+            async fn resubmit_prompt(&self, execution_id: &str) -> anyhow::Result<()> {
+                let $self = self;
+                boss_engine_runtime::spawn_ack_sweep::SpawnAckReaper::resubmit_prompt($delegate, execution_id).await
+            }
+
+            async fn reap_worker(&self, execution_id: &str) {
+                let $self = self;
+                boss_engine_runtime::spawn_ack_sweep::SpawnAckReaper::reap_worker($delegate, execution_id).await
+            }
+        }
+
+        /// Production `WorkerViewerDetach` on the opaque fixture facade.
+        #[async_trait::async_trait]
+        impl boss_engine_runtime::pool_claim_sweep::WorkerViewerDetach for $target {
+            async fn confirm_process_torn_down(
+                &self,
+                execution_id: &str,
+            ) -> ::std::result::Result<(), ::std::string::String> {
+                let $self = self;
+                boss_engine_runtime::pool_claim_sweep::WorkerViewerDetach::confirm_process_torn_down(
+                    $delegate,
+                    execution_id,
+                )
+                .await
+            }
+
+            async fn confirm_viewers_detached(
+                &self,
+                run_ids: &[::std::string::String],
+            ) -> ::std::vec::Vec<::std::result::Result<(), ::std::string::String>> {
+                let $self = self;
+                boss_engine_runtime::pool_claim_sweep::WorkerViewerDetach::confirm_viewers_detached($delegate, run_ids)
+                    .await
+            }
+        }
+
+        /// Production `HuskPaneSweepSource` on the opaque fixture facade.
+        #[async_trait::async_trait]
+        impl boss_engine_runtime::husk_pane_sweep::HuskPaneSweepSource for $target {
+            async fn list_husk_candidates(
+                &self,
+            ) -> ::std::option::Option<::std::vec::Vec<boss_engine_runtime::tmux_adoption::UntrackedTmuxSession>> {
+                let $self = self;
+                boss_engine_runtime::husk_pane_sweep::HuskPaneSweepSource::list_husk_candidates($delegate).await
+            }
+
+            fn tmux_operator_prefix(&self) -> ::std::string::String {
+                let $self = self;
+                boss_engine_runtime::husk_pane_sweep::HuskPaneSweepSource::tmux_operator_prefix($delegate)
+            }
+
+            async fn retire_husk(&self, session: &boss_engine_runtime::tmux_adoption::UntrackedTmuxSession) {
+                let $self = self;
+                boss_engine_runtime::husk_pane_sweep::HuskPaneSweepSource::retire_husk($delegate, session).await
+            }
+        }
+
+        /// Production `LiveWorkerConvergence` on the opaque fixture facade.
+        #[async_trait::async_trait]
+        impl boss_engine_runtime::worker_readoption::LiveWorkerConvergence for $target {
+            async fn converge_live_worker(&self, execution_id: &str, trigger: &str) {
+                let $self = self;
+                boss_engine_runtime::worker_readoption::LiveWorkerConvergence::converge_live_worker(
+                    $delegate,
+                    execution_id,
+                    trigger,
+                )
+                .await
+            }
+        }
+    };
 }
 
-#[async_trait::async_trait]
-/// Production [`TransientRecoveryReaper`] on the opaque [`TestServer`] facade.
-impl boss_engine_runtime::transient_recovery::TransientRecoveryReaper for TestServer {
-    async fn reap_worker(&self, execution_id: &str) -> PaneReleaseOutcome {
-        boss_engine_runtime::transient_recovery::TransientRecoveryReaper::reap_worker(self.inner.as_ref(), execution_id)
-            .await
-    }
-}
-
-#[async_trait::async_trait]
-/// Production [`WorkerNudger`] on the opaque [`TestServer`] facade.
-impl boss_engine_runtime::transient_recovery::WorkerNudger for TestServer {
-    async fn nudge_worker(&self, run_id: &str, text: String) -> Result<(), String> {
-        boss_engine_runtime::transient_recovery::WorkerNudger::nudge_worker(self.inner.as_ref(), run_id, text).await
-    }
-
-    fn verified_kiro_resume_enabled(&self) -> bool {
-        boss_engine_runtime::transient_recovery::WorkerNudger::verified_kiro_resume_enabled(self.inner.as_ref())
-    }
-
-    async fn resume_failed_turn_worker(
-        &self,
-        run_id: &str,
-        text: String,
-        skip_interrupt: bool,
-    ) -> Result<(), boss_engine_runtime::transient_recovery::ResumeTurnError> {
-        boss_engine_runtime::transient_recovery::WorkerNudger::resume_failed_turn_worker(
-            self.inner.as_ref(),
-            run_id,
-            text,
-            skip_interrupt,
-        )
-        .await
-    }
-
-    async fn settle_failed_turn_worker(&self, run_id: &str) -> Result<(), String> {
-        boss_engine_runtime::transient_recovery::WorkerNudger::settle_failed_turn_worker(self.inner.as_ref(), run_id)
-            .await
-    }
-
-    async fn resume_throttled_turn_worker(
-        &self,
-        run_id: &str,
-        text: String,
-    ) -> Result<(), boss_engine_runtime::transient_recovery::ResumeTurnError> {
-        boss_engine_runtime::transient_recovery::WorkerNudger::resume_throttled_turn_worker(
-            self.inner.as_ref(),
-            run_id,
-            text,
-        )
-        .await
-    }
-
-    fn feature_enabled(&self, flag: &str) -> bool {
-        boss_engine_runtime::transient_recovery::WorkerNudger::feature_enabled(self.inner.as_ref(), flag)
-    }
-
-    async fn interrupt_credit_worker(&self, run_id: &str) -> Result<(), String> {
-        boss_engine_runtime::transient_recovery::WorkerNudger::interrupt_credit_worker(self.inner.as_ref(), run_id)
-            .await
-    }
-
-    async fn capture_worker(&self, run_id: &str) -> Result<String, String> {
-        boss_engine_runtime::transient_recovery::WorkerNudger::capture_worker(self.inner.as_ref(), run_id).await
-    }
-
-    async fn broadcast_live_states(&self) {
-        boss_engine_runtime::transient_recovery::WorkerNudger::broadcast_live_states(self.inner.as_ref()).await
-    }
-}
-
-#[async_trait::async_trait]
-/// Production [`SpawnAckReaper`] on the opaque [`TestServer`] facade.
-impl boss_engine_runtime::spawn_ack_sweep::SpawnAckReaper for TestServer {
-    async fn resubmit_prompt(&self, execution_id: &str) -> anyhow::Result<()> {
-        boss_engine_runtime::spawn_ack_sweep::SpawnAckReaper::resubmit_prompt(self.inner.as_ref(), execution_id).await
-    }
-
-    async fn reap_worker(&self, execution_id: &str) {
-        boss_engine_runtime::spawn_ack_sweep::SpawnAckReaper::reap_worker(self.inner.as_ref(), execution_id).await
-    }
-}
-
-#[async_trait::async_trait]
-/// Production [`WorkerViewerDetach`] on the opaque [`TestServer`] facade.
-impl boss_engine_runtime::pool_claim_sweep::WorkerViewerDetach for TestServer {
-    async fn confirm_process_torn_down(&self, execution_id: &str) -> Result<(), String> {
-        boss_engine_runtime::pool_claim_sweep::WorkerViewerDetach::confirm_process_torn_down(
-            self.inner.as_ref(),
-            execution_id,
-        )
-        .await
-    }
-
-    async fn confirm_viewers_detached(&self, run_ids: &[String]) -> Vec<Result<(), String>> {
-        boss_engine_runtime::pool_claim_sweep::WorkerViewerDetach::confirm_viewers_detached(
-            self.inner.as_ref(),
-            run_ids,
-        )
-        .await
-    }
-}
-
-#[async_trait::async_trait]
-/// Production [`HuskPaneSweepSource`] on the opaque [`TestServer`] facade.
-impl boss_engine_runtime::husk_pane_sweep::HuskPaneSweepSource for TestServer {
-    async fn list_husk_candidates(&self) -> Option<Vec<boss_engine_runtime::tmux_adoption::UntrackedTmuxSession>> {
-        boss_engine_runtime::husk_pane_sweep::HuskPaneSweepSource::list_husk_candidates(self.inner.as_ref()).await
-    }
-
-    fn tmux_operator_prefix(&self) -> String {
-        boss_engine_runtime::husk_pane_sweep::HuskPaneSweepSource::tmux_operator_prefix(self.inner.as_ref())
-    }
-
-    async fn retire_husk(&self, session: &boss_engine_runtime::tmux_adoption::UntrackedTmuxSession) {
-        boss_engine_runtime::husk_pane_sweep::HuskPaneSweepSource::retire_husk(self.inner.as_ref(), session).await
-    }
-}
-
-#[async_trait::async_trait]
-/// Production [`LiveWorkerConvergence`] on the opaque [`TestServer`] facade.
-impl boss_engine_runtime::worker_readoption::LiveWorkerConvergence for TestServer {
-    async fn converge_live_worker(&self, execution_id: &str, trigger: &str) {
-        boss_engine_runtime::worker_readoption::LiveWorkerConvergence::converge_live_worker(
-            self.inner.as_ref(),
-            execution_id,
-            trigger,
-        )
-        .await
-    }
-}
+crate::forward_test_server_runtime_traits!(TestServer, this => this.inner.as_ref());
 
 #[cfg(test)]
 #[async_trait::async_trait]
