@@ -214,7 +214,7 @@ pub mod hosts {
     use super::super::Dispatch;
     use boss_protocol::FrontendRequest;
 
-    pub use crate::app::hosts::{HostProvisioner, ProvisionOutcome};
+    pub use crate::app::hosts::HostProvisioner;
 
     macro_rules! wrap {
         ($($fn:ident),+ $(,)?) => {

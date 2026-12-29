@@ -18,9 +18,9 @@
 // `AlwaysSucceedsCube` in `test_support.rs`) — the point is to make the
 // registration policy assertable without an actual machine on the far end.
 
-use super::super::hosts::{HostProvisioner, ProvisionOutcome};
+use super::super::hosts::HostProvisioner;
 use super::super::*;
-use boss_protocol::HostSnapshot;
+use boss_protocol::{HostSnapshot, WrapperPushOutcome};
 
 // ── Provisioner doubles ──────────────────────────────────────────────────────
 
@@ -29,11 +29,11 @@ use boss_protocol::HostSnapshot;
 /// clean push, `Failed` for any of its failure modes (control master
 /// refused, scp failed, `cube` not on PATH), `Skipped` for "no
 /// control-socket dir, don't even try".
-struct FixedProvisioner(ProvisionOutcome);
+struct FixedProvisioner(WrapperPushOutcome);
 
 #[async_trait::async_trait]
 impl HostProvisioner for FixedProvisioner {
-    async fn provision(&self, _host_id: &str, _ssh_target: &str) -> ProvisionOutcome {
+    async fn provision(&self, _host_id: &str, _ssh_target: &str) -> WrapperPushOutcome {
         self.0.clone()
     }
 }
@@ -47,7 +47,8 @@ impl HostProvisioner for FixedProvisioner {
 /// double stands in for rather than reimplements — the handler's job is
 /// only to persist whatever the provisioner reports.
 fn provision_ok() -> FixedProvisioner {
-    FixedProvisioner(ProvisionOutcome::Ok {
+    FixedProvisioner(WrapperPushOutcome::Ok {
+        version: "test".to_owned(),
         capabilities: Vec::new(),
     })
 }
@@ -55,7 +56,8 @@ fn provision_ok() -> FixedProvisioner {
 /// A clean provisioning that discovered `capabilities` on the far end,
 /// as a real macOS host would.
 fn provision_ok_with(capabilities: &[&str]) -> FixedProvisioner {
-    FixedProvisioner(ProvisionOutcome::Ok {
+    FixedProvisioner(WrapperPushOutcome::Ok {
+        version: "test".to_owned(),
         capabilities: capabilities.iter().map(|c| (*c).to_owned()).collect(),
     })
 }
@@ -63,7 +65,10 @@ fn provision_ok_with(capabilities: &[&str]) -> FixedProvisioner {
 /// A [`FixedProvisioner`] reporting failure with `detail` as the
 /// operator-facing reason.
 fn provision_fails(detail: &str) -> FixedProvisioner {
-    FixedProvisioner(ProvisionOutcome::Failed(detail.to_owned()))
+    FixedProvisioner(WrapperPushOutcome::Failed {
+        kind: "unclassified".to_owned(),
+        detail: detail.to_owned(),
+    })
 }
 
 /// Fails the test if the add path tries to contact a remote at all. Used
@@ -72,7 +77,7 @@ struct ProvisionMustNotBeCalled;
 
 #[async_trait::async_trait]
 impl HostProvisioner for ProvisionMustNotBeCalled {
-    async fn provision(&self, host_id: &str, _ssh_target: &str) -> ProvisionOutcome {
+    async fn provision(&self, host_id: &str, _ssh_target: &str) -> WrapperPushOutcome {
         panic!("add path must not contact host {host_id} for a request it rejects");
     }
 }
@@ -494,7 +499,9 @@ async fn add_host_leaves_the_host_enabled_when_provisioning_is_skipped() {
     let added = expect_host_result(
         add_host(
             &state,
-            &FixedProvisioner(ProvisionOutcome::Skipped),
+            &FixedProvisioner(WrapperPushOutcome::Skipped {
+                reason: "HOME unset".to_owned(),
+            }),
             "zakalwe",
             "user@zakalwe",
             2,

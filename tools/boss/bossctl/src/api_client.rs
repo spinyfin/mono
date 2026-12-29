@@ -209,7 +209,7 @@ impl ApiClient {
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<T, Status>>,
     {
-        self.call_outcome_with_error_text(method_path, call, false).await
+        self.call_outcome_with_error_text(method_path, call, false, None).await
     }
 
     /// Preserve an existing command's domain-error text while retaining the
@@ -219,7 +219,23 @@ impl ApiClient {
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<T, Status>>,
     {
-        self.call_outcome_with_error_text(method_path, call, true).await
+        self.call_outcome_with_error_text(method_path, call, true, None).await
+    }
+
+    /// Like [`Self::call_domain_outcome`], but overrides the single-attempt
+    /// response budget independently of `--no-retry` / `--engine-max-wait`.
+    pub(crate) async fn call_domain_outcome_with_timeout<T, F, Fut>(
+        &self,
+        method_path: &str,
+        response_timeout: Duration,
+        call: F,
+    ) -> Result<ApiCallOutcome<T>>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<T, Status>>,
+    {
+        self.call_outcome_with_error_text(method_path, call, true, Some(response_timeout))
+            .await
     }
 
     async fn call_outcome_with_error_text<T, F, Fut>(
@@ -227,24 +243,27 @@ impl ApiClient {
         method_path: &str,
         call: F,
         preserve_domain_text: bool,
+        response_timeout: Option<Duration>,
     ) -> Result<ApiCallOutcome<T>>
     where
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<T, Status>>,
     {
         let level = method_idempotency(method_path);
-        self.invoke_outcome(level, call).await.map_err(|status| {
-            if preserve_domain_text
-                && matches!(
-                    status.code(),
-                    Code::InvalidArgument | Code::NotFound | Code::AlreadyExists | Code::FailedPrecondition
-                )
-            {
-                anyhow!(status.message().to_owned())
-            } else {
-                self.explain_for_method(method_path, level, *status)
-            }
-        })
+        self.invoke_outcome(level, response_timeout, call)
+            .await
+            .map_err(|status| {
+                if preserve_domain_text
+                    && matches!(
+                        status.code(),
+                        Code::InvalidArgument | Code::NotFound | Code::AlreadyExists | Code::FailedPrecondition
+                    )
+                {
+                    anyhow!(status.message().to_owned())
+                } else {
+                    self.explain_for_method(method_path, level, *status)
+                }
+            })
     }
 
     /// Like [`Self::call_outcome`], but returns a non-disabled engine status
@@ -259,19 +278,20 @@ impl ApiClient {
         Fut: Future<Output = Result<T, Status>>,
     {
         let level = method_idempotency(method_path);
-        self.invoke_outcome(level, call).await
+        self.invoke_outcome(level, None, call).await
     }
 
     async fn invoke_outcome<T, F, Fut>(
         &self,
         level: IdempotencyLevel,
+        response_timeout: Option<Duration>,
         call: F,
     ) -> Result<ApiCallOutcome<T>, Box<Status>>
     where
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<T, Status>>,
     {
-        match invoke_with_policy(&self.retry, &self.socket, level, call).await {
+        match invoke_with_policy_and_timeout(&self.retry, &self.socket, level, response_timeout, call).await {
             Ok(value) => Ok(ApiCallOutcome::Ok(value)),
             Err(status) => match disabled_flag_from_status(&status) {
                 Some(flag) => Ok(ApiCallOutcome::DisabledByFlag {
@@ -422,14 +442,32 @@ fn parent_dir(path: &Path) -> PathBuf {
     }
 }
 
-/// Run `call`, retrying transient statuses with exponential backoff and jitter
-/// only when the method's protobuf `idempotency_level` allows resending. All
-/// attempts share the `max_wait` budget; an attempt that outlives it ends the
-/// call with `DeadlineExceeded` and is never resent.
+#[cfg(test)]
 pub(crate) async fn invoke_with_policy<T, F, Fut>(
     retry: &RetryPolicy,
     socket: &Path,
     level: IdempotencyLevel,
+    call: F,
+) -> Result<T, Box<Status>>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, Status>>,
+{
+    invoke_with_policy_and_timeout(retry, socket, level, None, call).await
+}
+
+/// Run `call`, retrying transient statuses with exponential backoff and jitter
+/// only when the method's protobuf `idempotency_level` allows resending. All
+/// attempts share one budget: `response_timeout` when set (replacing both
+/// `retry.max_wait` and the no-retry attempt timeout), otherwise
+/// `retry.max_wait` when retry is enabled or the no-retry attempt timeout.
+/// An attempt that outlives the budget ends the call with `DeadlineExceeded`
+/// and is never resent.
+async fn invoke_with_policy_and_timeout<T, F, Fut>(
+    retry: &RetryPolicy,
+    socket: &Path,
+    level: IdempotencyLevel,
+    response_timeout: Option<Duration>,
     mut call: F,
 ) -> Result<T, Box<Status>>
 where
@@ -441,7 +479,9 @@ where
     let mut attempt: u32 = 0;
     let mut last_notice: Option<Instant> = None;
     loop {
-        let budget = if retry.is_enabled() {
+        let budget = if let Some(timeout) = response_timeout {
+            timeout.saturating_sub(started.elapsed()).max(MIN_ATTEMPT_TIMEOUT)
+        } else if retry.is_enabled() {
             retry
                 .max_wait
                 .saturating_sub(started.elapsed())

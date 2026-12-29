@@ -5,6 +5,7 @@ edition.workspace = true
 workspace = "../../../.."
 
 [dependencies]
+anyhow = { workspace = true }
 async-trait = { workspace = true }
 boss-client-grpc = { path = "../client-grpc" }
 boss-feature-flags = { path = "../feature-flags" }

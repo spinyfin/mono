@@ -248,3 +248,110 @@ async fn workers_and_background_mutations_are_refused_even_when_switches_are_off
         fixture.server.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn handler_admission_refusal_returns_permission_denied_without_writing() {
+    let (fixture, clients) = Fixture::start(LocalPeerClass::Operator, None).await;
+    let mut client = clients.hosts;
+    fixture
+        .db
+        .add_host("existing", "user@host", 1, &["keep".into()])
+        .unwrap();
+
+    *clients.admit_denial.lock().unwrap() = Some(Box::new(|request| match request {
+        FrontendRequest::ListHosts
+        | FrontendRequest::GetHost { .. }
+        | FrontendRequest::AddHost { .. }
+        | FrontendRequest::SetHostEnabled { .. }
+        | FrontendRequest::RemoveHost { .. }
+        | FrontendRequest::RemoveHostTag { .. } => Some("carried request denied".into()),
+        // Allow AddHostTag so UpdateHostTags only fails on the later RemoveHostTag admission.
+        _ => None,
+    }));
+
+    assert_eq!(
+        client
+            .list_hosts(req(ListHostsRequest { only_enabled: false }, None))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    assert_eq!(
+        client
+            .get_host(req(GetHostRequest { id: "existing".into() }, None))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    assert_eq!(
+        client
+            .add_host(req(add("denied-add", true), None))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    assert!(fixture.db.get_host("denied-add").unwrap().is_none());
+
+    assert_eq!(
+        client
+            .set_host_enabled(req(
+                SetHostEnabledRequest {
+                    id: "existing".into(),
+                    enabled: false,
+                },
+                None,
+            ))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    assert!(fixture.db.get_host("existing").unwrap().unwrap().enabled);
+
+    assert_eq!(
+        client
+            .remove_host(req(RemoveHostRequest { id: "existing".into() }, None))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    assert!(fixture.db.get_host("existing").unwrap().is_some());
+
+    assert_eq!(
+        client
+            .update_host_tags(req(
+                UpdateHostTagsRequest {
+                    id: "existing".into(),
+                    add: vec!["should-not-write".into()],
+                    remove: vec!["keep".into()],
+                },
+                None,
+            ))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    let caps = fixture.db.list_host_capabilities("existing").unwrap();
+    assert!(caps.iter().any(|cap| cap.capability == "keep"));
+    assert!(!caps.iter().any(|cap| cap.capability == "should-not-write"));
+
+    fixture.server.shutdown().await;
+}
+
+#[test]
+fn host_error_preserves_anyhow_error_chain() {
+    let err = anyhow::anyhow!("sqlite busy").context("add_host: re-query after insert");
+    let status = boss_client_operator::host_lifecycle::host_error(err);
+    assert_eq!(status.code(), Code::FailedPrecondition);
+    assert!(
+        status.message().contains("add_host: re-query after insert"),
+        "{}",
+        status.message()
+    );
+    assert!(status.message().contains("sqlite busy"), "{}", status.message());
+}

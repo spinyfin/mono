@@ -1,7 +1,9 @@
 //! Typed host operations; the engine owns registry writes and provisioning.
 
 use crate::OperatorRuntime;
-use crate::host_lifecycle::{apply_provision_outcome, get_host, host_error, require_host};
+use crate::host_lifecycle::{
+    apply_provision_outcome, get_host, host_error, remove_host, require_host, set_host_enabled, update_host_tags,
+};
 use boss_client_grpc::auth_interceptor::CallerIdentity;
 use boss_client_grpc::{AuthMode, LocalAccess, MethodPolicy, disabled_by_flag_status};
 use boss_feature_flags::{CLIENT_OPERATOR_API_FLAG, OPERATOR_HOST_PROVISIONING_FLAG};
@@ -241,7 +243,7 @@ impl SettingsService for SettingsServiceImpl {
         )
         .map_err(|error| *error)?;
         let id = request.into_inner().id;
-        self.runtime.host_db().remove_host(&id).map_err(|e| *host_error(e))?;
+        remove_host(&self.runtime.host_db(), &id).map_err(|e| *e)?;
         Ok(Response::new(proto::RemoveHostResponse { id }))
     }
 
@@ -259,9 +261,7 @@ impl SettingsService for SettingsServiceImpl {
         )
         .map_err(|error| *error)?;
         let db = self.runtime.host_db();
-        db.set_host_enabled(&body.id, body.enabled)
-            .map_err(|e| *host_error(e))?;
-        let host = require_host(&db, &body.id).map_err(|e| *e)?;
+        let host = set_host_enabled(&db, &body.id, body.enabled).map_err(|e| *e)?;
         Ok(Response::new(proto::SetHostEnabledResponse {
             host: Some(host_to_proto(&host)),
         }))
@@ -294,14 +294,7 @@ impl SettingsService for SettingsServiceImpl {
             .map_err(|error| *error)?;
         }
         let db = self.runtime.host_db();
-        for tag in &body.add {
-            db.add_user_host_capability(&body.id, tag).map_err(|e| *host_error(e))?;
-        }
-        for tag in &body.remove {
-            db.remove_user_host_capability(&body.id, tag)
-                .map_err(|e| *host_error(e))?;
-        }
-        let host = require_host(&db, &body.id).map_err(|e| *e)?;
+        let host = update_host_tags(&db, &body.id, &body.add, &body.remove).map_err(|e| *e)?;
         Ok(Response::new(proto::UpdateHostTagsResponse {
             host: Some(host_to_proto(&host)),
         }))

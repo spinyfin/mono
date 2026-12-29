@@ -94,7 +94,7 @@ pub(super) async fn handle_add_host_with(ctx: Dispatch, req: FrontendRequest, pr
         &ssh_target,
         pool_size,
         &tags,
-        Some(async { to_wrapper_outcome(provisioner.provision(&id, &ssh_target).await) }),
+        Some(provisioner.provision(&id, &ssh_target)),
     )
     .await;
     match result {
@@ -113,16 +113,12 @@ pub(super) async fn handle_set_host_enabled(ctx: Dispatch, req: FrontendRequest)
     let FrontendRequest::SetHostEnabled { id, enabled } = req else {
         unreachable!()
     };
-    if let Err(err) = work_db.set_host_enabled(&id, enabled) {
-        send_error_msg(&sink, &request_id, err.to_string());
-        return;
-    }
-    match fetch_snapshot(&work_db, &id) {
+    match boss_client_operator::host_lifecycle::set_host_enabled(&work_db, &id, enabled) {
         Ok(host) => {
             send_response(&sink, &request_id, FrontendEvent::HostUpdated { host });
         }
         Err(err) => {
-            send_error_msg(&sink, &request_id, err.to_string());
+            send_error_msg(&sink, &request_id, err.message());
         }
     }
 }
@@ -137,12 +133,12 @@ pub(super) async fn handle_remove_host(ctx: Dispatch, req: FrontendRequest) {
     let FrontendRequest::RemoveHost { id } = req else {
         unreachable!()
     };
-    match work_db.remove_host(&id) {
+    match boss_client_operator::host_lifecycle::remove_host(&work_db, &id) {
         Ok(()) => {
             send_response(&sink, &request_id, FrontendEvent::HostRemoved { id });
         }
         Err(err) => {
-            send_error_msg(&sink, &request_id, err.to_string());
+            send_error_msg(&sink, &request_id, err.message());
         }
     }
 }
@@ -157,16 +153,12 @@ pub(super) async fn handle_add_host_tag(ctx: Dispatch, req: FrontendRequest) {
     let FrontendRequest::AddHostTag { host_id, tag } = req else {
         unreachable!()
     };
-    if let Err(err) = work_db.add_user_host_capability(&host_id, &tag) {
-        send_error_msg(&sink, &request_id, err.to_string());
-        return;
-    }
-    match fetch_snapshot(&work_db, &host_id) {
+    match boss_client_operator::host_lifecycle::add_host_tag(&work_db, &host_id, &tag) {
         Ok(host) => {
             send_response(&sink, &request_id, FrontendEvent::HostUpdated { host });
         }
         Err(err) => {
-            send_error_msg(&sink, &request_id, err.to_string());
+            send_error_msg(&sink, &request_id, err.message());
         }
     }
 }
@@ -181,83 +173,98 @@ pub(super) async fn handle_remove_host_tag(ctx: Dispatch, req: FrontendRequest) 
     let FrontendRequest::RemoveHostTag { host_id, tag } = req else {
         unreachable!()
     };
-    if let Err(err) = work_db.remove_user_host_capability(&host_id, &tag) {
-        send_error_msg(&sink, &request_id, err.to_string());
-        return;
-    }
-    match fetch_snapshot(&work_db, &host_id) {
+    match boss_client_operator::host_lifecycle::remove_host_tag(&work_db, &host_id, &tag) {
         Ok(host) => {
             send_response(&sink, &request_id, FrontendEvent::HostUpdated { host });
         }
         Err(err) => {
-            send_error_msg(&sink, &request_id, err.to_string());
+            send_error_msg(&sink, &request_id, err.message());
         }
     }
 }
 
 // ── Registration-time provisioning (shared with `bossctl hosts add`) ─────────
 
-/// What contacting a freshly-registered host produced. Separating the
-/// outcome from the DB writes it drives ([`boss_client_operator::host_lifecycle::apply_provision_outcome`]) keeps
-/// the talk-to-a-real-machine half behind [`HostProvisioner`], so the
-/// registration policy — "a host we could not provision must not be left
-/// enabled" — is exercisable without an actual remote.
-#[derive(Clone)]
-pub enum ProvisionOutcome {
-    /// Wrapper installed, `cube` confirmed invocable, and the host's
-    /// capabilities discovered. The vec is what the host reported; an
-    /// `Ok` never carries a fabricated or defaulted set.
-    Ok { capabilities: Vec<String> },
-    /// Provisioning was not attempted at all, so the host's enabled state
-    /// and error text are left exactly as registered.
-    Skipped,
-    /// The host could not be reached or provisioned. The string is the
-    /// operator-facing reason stored on `last_error_text`.
-    Failed(String),
-}
-
 /// The remote half of host registration. `handle_add_host` inserts the
 /// row, asks this to make the host actually usable, then records the
-/// outcome.
+/// outcome via [`boss_client_operator::host_lifecycle::apply_provision_outcome`].
 #[async_trait::async_trait]
 pub trait HostProvisioner: Send + Sync {
-    async fn provision(&self, host_id: &str, ssh_target: &str) -> ProvisionOutcome;
+    async fn provision(&self, host_id: &str, ssh_target: &str) -> boss_protocol::WrapperPushOutcome;
 }
 
 /// Production [`HostProvisioner`]: runs the shared registration sequence
 /// in [`boss_engine_runtime::host_provisioning`] — control master, wrapper push, `cube`
-/// probe, capability discovery — and narrows its outcome to what this
-/// handler needs. `bossctl hosts add` drives the same function, so the two
-/// registration entry points cannot drift.
+/// probe, capability discovery. `bossctl hosts add` drives the same function,
+/// so the two registration entry points cannot drift.
 pub(super) struct SshHostProvisioner;
 
 #[async_trait::async_trait]
 impl HostProvisioner for SshHostProvisioner {
-    async fn provision(&self, host_id: &str, ssh_target: &str) -> ProvisionOutcome {
-        use boss_engine_runtime::host_provisioning::{RemoteProvisionOutcome, provision_remote_host};
-
-        match provision_remote_host(host_id, ssh_target).await {
-            RemoteProvisionOutcome::Ok { capabilities } => ProvisionOutcome::Ok { capabilities },
-            RemoteProvisionOutcome::Skipped { reason } => {
-                tracing::warn!(host_id, %reason, "add_host: provisioning skipped");
-                ProvisionOutcome::Skipped
-            }
-            RemoteProvisionOutcome::Failed { detail, .. } => ProvisionOutcome::Failed(detail),
+    async fn provision(&self, host_id: &str, ssh_target: &str) -> boss_protocol::WrapperPushOutcome {
+        let outcome = boss_engine_runtime::host_provisioning::provision_remote_host(host_id, ssh_target).await;
+        if let boss_engine_runtime::host_provisioning::RemoteProvisionOutcome::Skipped { reason } = &outcome {
+            tracing::warn!(host_id, %reason, "add_host: provisioning skipped");
         }
+        wrapper_outcome_from_remote(outcome)
     }
 }
 
-fn to_wrapper_outcome(outcome: ProvisionOutcome) -> boss_protocol::WrapperPushOutcome {
+/// Single conversion from [`boss_engine_runtime::host_provisioning::RemoteProvisionOutcome`]
+/// to [`boss_protocol::WrapperPushOutcome`], shared by both the gRPC operator
+/// runtime and the legacy socket provisioner.
+pub(super) fn wrapper_outcome_from_remote(
+    outcome: boss_engine_runtime::host_provisioning::RemoteProvisionOutcome,
+) -> boss_protocol::WrapperPushOutcome {
+    use boss_engine_runtime::host_provisioning::RemoteProvisionOutcome;
     use boss_protocol::WrapperPushOutcome;
     match outcome {
-        ProvisionOutcome::Skipped => WrapperPushOutcome::Skipped { reason: String::new() },
-        ProvisionOutcome::Ok { capabilities } => WrapperPushOutcome::Ok {
+        RemoteProvisionOutcome::Ok { capabilities } => WrapperPushOutcome::Ok {
             version: boss_engine_runtime::remote_wrapper::expected_version(),
             capabilities,
         },
-        ProvisionOutcome::Failed(detail) => WrapperPushOutcome::Failed {
-            kind: "unclassified".into(),
+        RemoteProvisionOutcome::Skipped { reason } => WrapperPushOutcome::Skipped { reason },
+        RemoteProvisionOutcome::Failed { kind, detail } => WrapperPushOutcome::Failed {
+            kind: kind.into(),
             detail,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use boss_engine_runtime::host_provisioning::RemoteProvisionOutcome;
+    use boss_protocol::WrapperPushOutcome;
+
+    #[test]
+    fn wrapper_outcome_from_remote_preserves_all_fields() {
+        assert_eq!(
+            wrapper_outcome_from_remote(RemoteProvisionOutcome::Ok {
+                capabilities: vec!["os=linux".into()],
+            }),
+            WrapperPushOutcome::Ok {
+                version: boss_engine_runtime::remote_wrapper::expected_version(),
+                capabilities: vec!["os=linux".into()],
+            }
+        );
+        assert_eq!(
+            wrapper_outcome_from_remote(RemoteProvisionOutcome::Skipped {
+                reason: "HOME unset".into(),
+            }),
+            WrapperPushOutcome::Skipped {
+                reason: "HOME unset".into(),
+            }
+        );
+        assert_eq!(
+            wrapper_outcome_from_remote(RemoteProvisionOutcome::Failed {
+                kind: "connection_lost",
+                detail: "ssh refused".into(),
+            }),
+            WrapperPushOutcome::Failed {
+                kind: "connection_lost".into(),
+                detail: "ssh refused".into(),
+            }
+        );
     }
 }
