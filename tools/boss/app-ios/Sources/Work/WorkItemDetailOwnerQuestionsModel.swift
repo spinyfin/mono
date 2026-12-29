@@ -13,6 +13,8 @@ import Observation
 ///   that question is hidden as open and moved to the resolved notice even if
 ///   the detail fetch fails. Uncaught-up replacement streams never clear open
 ///   questions.
+/// - Only a fetch issued after a question was resolved can reopen it, so a
+///   response requested earlier cannot undo a live resolution.
 @MainActor
 @Observable
 final class WorkItemDetailOwnerQuestionsModel {
@@ -20,7 +22,9 @@ final class WorkItemDetailOwnerQuestionsModel {
     private(set) var isLoading = true
     private(set) var errorMessage: String?
     private(set) var seenQuestions: [String: String] = [:]
-    private(set) var resolvedQuestions: [(id: String, title: String)] = []
+    /// `resolvedAt` is the newest fetch generation issued when the question
+    /// was resolved; only later fetches may reopen it.
+    private(set) var resolvedQuestions: [(id: String, title: String, resolvedAt: UInt64)] = []
 
     @ObservationIgnored private let fetchWorkItem: @Sendable () async throws -> Boss_Client_V1_WorkItem
     @ObservationIgnored private let liveSummaries: @MainActor () -> [Boss_Client_V1_OwnerQuestionSummary]
@@ -102,6 +106,8 @@ final class WorkItemDetailOwnerQuestionsModel {
     func load() async -> Boss_Client_V1_WorkItem? {
         isLoading = true
         errorMessage = nil
+        // Record what is open now, so a resolution during the fetch is noticed.
+        reconcileWithLiveStream()
         inFlightFetch = true
         let generation = issueGeneration()
         var loadedItem: Boss_Client_V1_WorkItem?
@@ -110,7 +116,7 @@ final class WorkItemDetailOwnerQuestionsModel {
             if generation > appliedGeneration {
                 appliedGeneration = generation
                 workItem = fetched
-                reconcileWithFetched(fetched.ownerQuestions)
+                reconcileWithFetched(fetched.ownerQuestions, generation: generation)
                 loadedItem = fetched
             }
         } catch {
@@ -180,7 +186,7 @@ final class WorkItemDetailOwnerQuestionsModel {
                 if generation > appliedGeneration {
                     appliedGeneration = generation
                     workItem = fetched
-                    reconcileWithFetched(fetched.ownerQuestions)
+                    reconcileWithFetched(fetched.ownerQuestions, generation: generation)
                 }
             } catch {
                 reconcileWithLiveStream()
@@ -199,23 +205,24 @@ final class WorkItemDetailOwnerQuestionsModel {
         return nextGeneration
     }
 
-    private func reconcileWithFetched(_ current: [Boss_Client_V1_OwnerQuestion]) {
+    private func reconcileWithFetched(_ current: [Boss_Client_V1_OwnerQuestion], generation: UInt64) {
         guard isOwnerQuestionsEnabled() else {
             clearOwnerQuestionsState()
             return
         }
         // Fetches may lead or lag the stream. Only a live-stream transition
         // can resolve a question; fetched-only ids never enter seenQuestions.
-        // A fetch can also re-raise an id before its next stream delta.
-        for question in current where seenQuestions[question.questionID] == nil {
-            resolvedQuestions.removeAll { $0.id == question.questionID }
+        // A fetch can also re-raise an id before its next stream delta, but
+        // only if it was issued after the id was resolved.
+        for question in current {
+            resolvedQuestions.removeAll { $0.id == question.questionID && generation > $0.resolvedAt }
         }
         reconcileWithLiveStream()
     }
 
     private func appendResolved(id: String, title: String) {
         if !resolvedQuestions.contains(where: { $0.id == id }) {
-            resolvedQuestions.append((id: id, title: title))
+            resolvedQuestions.append((id: id, title: title, resolvedAt: nextGeneration))
         }
     }
 }
