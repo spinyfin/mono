@@ -2957,6 +2957,10 @@ pub enum OperatorQuestionError {
         state: String,
         answer: Option<OperatorAnswer>,
     },
+    LiveExecution {
+        execution_id: String,
+        status: String,
+    },
     ValidationFailed {
         message: String,
     },
@@ -3007,6 +3011,10 @@ impl std::fmt::Display for OperatorQuestionError {
                 }
                 write!(f, ")")
             }
+            Self::LiveExecution { execution_id, status } => write!(
+                f,
+                "a live run ({execution_id}, state: {status}) owns this work item; wait for it to finish, stop it, or dismiss the card before choosing an item-changing option"
+            ),
             Self::ValidationFailed { message } => write!(f, "invalid answer: {message}"),
         }
     }

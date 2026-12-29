@@ -104,7 +104,7 @@ impl WorkDb {
             &now,
         )?;
         let preserve_live_execution = matches!(task.status, TaskStatus::Active | TaskStatus::Todo)
-            && crate::question_lookup::item_has_non_terminal_execution(&tx, &task.id)?;
+            && crate::question_lookup::non_terminal_execution_for_item(&tx, &task.id)?.is_some();
         // Candidate Raises and origin gaps do not own the origin item's worker hold;
         // plan escalations are recorded above.
         if !candidate_raise

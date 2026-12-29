@@ -872,8 +872,6 @@ pub(crate) fn abandoned_never_started(conn: &Connection, execution: &WorkExecuti
     )?)
 }
 
-const TERMINAL_EXECUTION_STATUSES_SQL: &str = "'completed', 'failed', 'abandoned', 'cancelled', 'orphaned'";
-
 /// SQL true when `{we}` is a terminal row whose item still has open
 /// `repo_unresolved` attention and now resolves a repo — the reconcile
 /// continuation arm. `{we}` and `{t}` are compile-time aliases.
@@ -895,7 +893,7 @@ fn answered_repo_unresolved_continuation_sql(we: &str, t: &str) -> String {
                        AND attn.kind = '{kind}'
                        AND attn.status = 'open')
          AND {repo}",
-        terminal = TERMINAL_EXECUTION_STATUSES_SQL,
+        terminal = crate::terminal_execution_statuses_sql(),
         kind = kind,
         repo = repo,
         we = we,

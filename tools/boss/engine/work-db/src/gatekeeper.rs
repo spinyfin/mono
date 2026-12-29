@@ -662,7 +662,7 @@ pub(crate) fn promote_pending_question_to_open_in_tx(
            AND (status IN ('active', 'todo')
                 OR (status = 'blocked'
                     AND blocked_reason IN {}))",
-        crate::question_lookup::PARKABLE_QUESTION_BLOCKED_REASONS_SQL
+        crate::question_lookup::parkable_question_blocked_reasons_sql()
     );
     crate::task_status_audit::execute(
         conn,

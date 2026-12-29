@@ -136,31 +136,76 @@ pub(crate) const PARKABLE_QUESTION_BLOCKED_REASONS: &[&str] = &[
     "question_dismissed",
 ];
 
-/// SQL `IN (...)` list matching [`PARKABLE_QUESTION_BLOCKED_REASONS`].
-pub(crate) const PARKABLE_QUESTION_BLOCKED_REASONS_SQL: &str =
-    "('awaiting_operator_answer', 'awaiting_gatekeeper', 'worker_failed', 'question_dismissed')";
+/// SQL `IN (...)` list derived from [`PARKABLE_QUESTION_BLOCKED_REASONS`].
+pub(crate) fn parkable_question_blocked_reasons_sql() -> &'static str {
+    static SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let inner = PARKABLE_QUESTION_BLOCKED_REASONS
+            .iter()
+            .map(|reason| format!("'{reason}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("({inner})")
+    });
+    SQL.as_str()
+}
 
-/// Whether `work_item_id` currently has any non-terminal execution (queued,
-/// ready, waiting_dependency, claimed, running, waiting_human, etc.).
+/// The most recent non-terminal execution (queued, ready, waiting_dependency,
+/// claimed, running, waiting_human, etc.) on `work_item_id`, returning its
+/// `(execution_id, status)`.
 ///
 /// Progression executions count. This is a safety guard against rewriting
 /// task status or minting a duplicate attempt while any in-flight work still
 /// occupies the item. Dispatch's `query_live_execution_for_work_item`
 /// excludes `kind = 'progression'` because it is looking for the governing
 /// implementation worker to attach, which is a different question.
-pub(crate) fn item_has_non_terminal_execution(conn: &Connection, work_item_id: &str) -> Result<bool> {
+pub(crate) fn non_terminal_execution_for_item(
+    conn: &Connection,
+    work_item_id: &str,
+) -> Result<Option<(String, String)>> {
     conn.query_row(
         &format!(
-            "SELECT EXISTS(
-                 SELECT 1 FROM work_executions
-                 WHERE work_item_id = ?1
-                   AND status NOT IN ({})
-             )",
-            crate::TERMINAL_EXECUTION_STATUSES_SQL
+            "SELECT id, status FROM work_executions
+             WHERE work_item_id = ?1
+               AND status NOT IN ({})
+             ORDER BY created_at DESC, id DESC
+             LIMIT 1",
+            crate::terminal_execution_statuses_sql()
         ),
         [work_item_id],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )
+    .optional()
+    .map_err(Into::into)
+}
+
+/// A non-terminal execution that directly asked `question` or is linked to it
+/// via an open `operator_question_links` row. Answering while the asking run is
+/// still finalizing must refuse so finalization parks the item normally instead
+/// of losing the answer and filing a duplicate fallback attention.
+fn asking_non_terminal_execution(
+    conn: &Connection,
+    question: &OperatorQuestionRecord,
+) -> Result<Option<(String, String)>> {
+    let direct_exec = question.question.execution_id.trim();
+    conn.query_row(
+        &format!(
+            "SELECT id, status FROM work_executions
+             WHERE status NOT IN ({})
+               AND (
+                   (?1 != '' AND id = ?1)
+                   OR id IN (
+                       SELECT execution_id FROM operator_question_links
+                       WHERE canonical_question_id = ?2 AND status = 'open' AND execution_id IS NOT NULL
+                   )
+               )
+             ORDER BY created_at DESC, id DESC
+             LIMIT 1",
+            crate::terminal_execution_statuses_sql()
+        ),
+        params![direct_exec, question.question.id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional()
     .map_err(Into::into)
 }
 
@@ -170,12 +215,41 @@ pub(crate) fn item_has_non_terminal_execution(conn: &Connection, work_item_id: &
 fn answer_mutates_item_beyond_resume(
     tx: &Connection,
     question: &OperatorQuestionRecord,
+    proposal_id: &str,
     answer: &OperatorAnswer,
     disposition: Option<boss_protocol::ChoiceDisposition>,
 ) -> Result<bool> {
     use boss_protocol::{ChoiceDisposition, OperatorAnswerType};
     if disposition.is_some_and(|disposition| disposition != ChoiceDisposition::Resume) {
         return Ok(true);
+    }
+    if proposal_id == crate::finding_confirmation::RECOVERED_REVIEW_PROPOSAL
+        && matches!(
+            answer,
+            OperatorAnswer::MultipleChoice { value }
+                if crate::finding_confirmation::is_confirm_answer(value)
+        )
+    {
+        return Ok(true);
+    }
+    if !proposal_id.is_empty() {
+        let payload: Option<String> = tx
+            .query_row(
+                "SELECT payload_json FROM worker_proposals
+                 WHERE id = ?1 AND kind = 'run_done'",
+                [proposal_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(payload) = payload {
+            let actions = match boss_protocol::run_done_answer_actions(&payload) {
+                Ok(actions) => actions,
+                Err(_) => return Ok(true),
+            };
+            if actions.iter().any(|bound| bound.applies_to(answer)) {
+                return Ok(true);
+            }
+        }
     }
     if crate::progression_ladder::is_ladder_question(tx, &question.question.id)? {
         return Ok(true);
@@ -186,7 +260,15 @@ fn answer_mutates_item_beyond_resume(
         return Ok(true);
     }
     Ok(match &question.question.answer_type {
-        OperatorAnswerType::CreatePrerequisiteTask { .. } | OperatorAnswerType::LinkPrerequisiteTask { .. } => true,
+        OperatorAnswerType::CreatePrerequisiteTask { .. } | OperatorAnswerType::LinkPrerequisiteTask { .. } => {
+            match answer {
+                OperatorAnswer::YesNo { value: true } => true,
+                OperatorAnswer::YesNo { value: false } => {
+                    question.question.answer_type.no_authorizes_file_count_bypass()
+                }
+                _ => true,
+            }
+        }
         OperatorAnswerType::YesNo if question.complete_item_on_yes => {
             matches!(answer, OperatorAnswer::YesNo { value: true })
         }
@@ -221,7 +303,8 @@ pub(crate) fn park_if_terminal_execution_left_question_in_tx(
              WHERE id = ?1
                AND deleted_at IS NULL
                AND (status IN ('active', 'todo')
-                    OR (status = 'blocked' AND blocked_reason IN {PARKABLE_QUESTION_BLOCKED_REASONS_SQL}))"
+                    OR (status = 'blocked' AND blocked_reason IN {parkable}))",
+            parkable = parkable_question_blocked_reasons_sql()
         );
         crate::task_status_audit::execute(
             tx,
@@ -839,14 +922,31 @@ impl WorkDb {
             "UPDATE operator_questions SET question_json = ?2 WHERE id = ?1",
             params![question.question.id, resolved_json],
         )?;
+        let canonical_proposal_id: String = tx
+            .query_row(
+                "SELECT proposal_id FROM operator_questions WHERE id = ?1",
+                [&question.question.id],
+                |row| row.get::<_, Option<String>>(0),
+            )?
+            .unwrap_or_default();
         // Origin-gap, plan-escalation and candidate Raise cards do not belong to
         // the item's worker, so their effects still apply while a live execution
         // owns the item.
-        let preserve_live_execution = !origin_gap
+        let checks_live_execution = !origin_gap
             && !crate::project_plans::is_open_plan_escalation_question(&tx, &question.question.id)?
             && !candidate_raise
-            && matches!(task.status, TaskStatus::Active | TaskStatus::Todo)
-            && item_has_non_terminal_execution(&tx, &task.id)?;
+            && matches!(task.status, TaskStatus::Active | TaskStatus::Todo);
+        if checks_live_execution && let Some((execution_id, status)) = asking_non_terminal_execution(&tx, &question)? {
+            // Refuse while the asking run (direct or linked) is still finalizing
+            // so the card stays open and finalization does not lose the answer.
+            return Err(OperatorQuestionError::LiveExecution { execution_id, status }.into());
+        }
+        let live_execution = if checks_live_execution {
+            non_terminal_execution_for_item(&tx, &task.id)?
+        } else {
+            None
+        };
+        let preserve_live_execution = live_execution.is_some();
         // Only the owner's choice of a structured item-local disposition acts on
         // the item; non-owner answerers and `resume` options resume as normal,
         // and label wording never affects which branch runs.
@@ -856,13 +956,15 @@ impl WorkDb {
             }
             _ => None,
         };
-        if preserve_live_execution && answer_mutates_item_beyond_resume(&tx, &question, &answer, disposition)? {
+        if let Some((execution_id, status)) = live_execution.as_ref()
+            && answer_mutates_item_beyond_resume(&tx, &question, &canonical_proposal_id, &answer, disposition)?
+        {
             // The card belongs to an earlier run; a live execution already owns
             // the item. Refuse rather than mark the card answered and drop
-            // park/archive, prerequisite, mismatch, or ladder effects.
-            return Err(OperatorQuestionError::Conflict {
-                state: "running".into(),
-                answer: None,
+            // park/archive, prerequisite, bound-action, mismatch, or ladder effects.
+            return Err(OperatorQuestionError::LiveExecution {
+                execution_id: execution_id.clone(),
+                status: status.clone(),
             }
             .into());
         }
@@ -893,13 +995,6 @@ impl WorkDb {
             }
             OperatorAnswer::YesNo { .. } => {}
         }
-        let canonical_proposal_id: String = tx
-            .query_row(
-                "SELECT proposal_id FROM operator_questions WHERE id = ?1",
-                [&question.question.id],
-                |row| row.get::<_, Option<String>>(0),
-            )?
-            .unwrap_or_default();
         let mut pending = PendingEvents::new();
         let queued_behind = if candidate_raise || preserve_live_execution {
             None

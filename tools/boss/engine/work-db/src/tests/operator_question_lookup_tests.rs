@@ -4,13 +4,12 @@
 
 use boss_protocol::{
     CreateExecutionInput, ExecutionKind, ExecutionStatus, GatekeeperResolution, OperatorAnswer, OperatorAnswerType,
-    OperatorChoiceOption, OperatorQuestion, OperatorQuestionError, OperatorQuestionStatus, ProposalKind, ProposalState,
-    RunDoneOutcome, RunDoneProposalPayload, Task, TaskStatus,
+    OperatorChoiceOption, OperatorQuestion, OperatorQuestionError, OperatorQuestionStatus, TaskStatus,
 };
 use rusqlite::params;
 
-use crate::test_support::{create_ready_chore_execution, create_test_chore, create_test_product, open_db};
-use crate::{ProposalApplyFlags, SubmitWorkerProposalInput, WorkDb};
+use super::gatekeeper_routing_tests::{load_task, start_chore_execution, submit_run_done_question};
+use crate::test_support::{create_test_chore, create_test_product, open_db};
 
 fn yes_no_question(text: &str) -> OperatorQuestion {
     OperatorQuestion {
@@ -48,55 +47,6 @@ fn multiple_choice_question(text: &str, resume_label: &str, park_label: &str) ->
             "Context:\nExternal system returned a conflict.\n{resume_label}:\nRetry with reconciled state.\n{park_label}:\nPause until external state stabilizes.\nRecommendation:\n{resume_label}."
         ),
     }
-}
-
-fn load_task(db: &WorkDb, id: &str) -> Task {
-    crate::query_ensure::query_task(&db.connect().unwrap(), id)
-        .unwrap()
-        .unwrap()
-}
-
-fn start_chore_execution(db: &WorkDb, chore_id: &str) -> String {
-    let exec = create_ready_chore_execution(db, chore_id.to_owned());
-    db.start_execution_run(&exec.id, "worker-1", "repo-1", "lease-1", "ws-1", "/tmp/ws-1")
-        .unwrap();
-    exec.id
-}
-
-fn submit_run_done_question(
-    db: &WorkDb,
-    exec_id: &str,
-    chore_id: &str,
-    question: &OperatorQuestion,
-    background_coordinator: bool,
-    key: &str,
-) {
-    let payload = serde_json::to_string(&RunDoneProposalPayload {
-        outcome: RunDoneOutcome::Blocked,
-        summary: "Waiting on a decision".to_owned(),
-        question: Some(question.clone()),
-        queue_ci_evidence: None,
-        superseded_by: None,
-    })
-    .unwrap();
-    let outcome = db
-        .submit_worker_proposal_with_apply_flags(
-            SubmitWorkerProposalInput {
-                execution_id: exec_id,
-                work_item_id: chore_id,
-                kind: ProposalKind::RunDone,
-                payload_json: &payload,
-                idempotency_key: key,
-            },
-            ProposalApplyFlags {
-                pr_created_proposals_seam: false,
-                background_coordinator,
-                ..ProposalApplyFlags::default()
-            },
-        )
-        .unwrap()
-        .unwrap();
-    assert_eq!(outcome.proposal.state, ProposalState::Applied);
 }
 
 #[test]
@@ -607,7 +557,7 @@ fn stale_card_on_active_item_with_running_execution_does_not_rewrite_status_or_m
             .unwrap()
     };
 
-    let make_active_with_stale_card = |chore_id: &str, question: &OperatorQuestion, key: &str| {
+    let make_active_with_stale_card = |chore_id: &str, question: &OperatorQuestion, key: &str| -> String {
         let earlier = start_chore_execution(&db, chore_id);
         submit_run_done_question(&db, &earlier, chore_id, question, false, key);
         {
@@ -615,12 +565,13 @@ fn stale_card_on_active_item_with_running_execution_does_not_rewrite_status_or_m
             conn.execute("UPDATE work_executions SET status = 'failed' WHERE id = ?1", [&earlier])
                 .unwrap();
         }
-        let _running = start_chore_execution(&db, chore_id);
+        let running = start_chore_execution(&db, chore_id);
         assert_eq!(load_task(&db, chore_id).status, TaskStatus::Active);
         assert_eq!(
             db.list_operator_questions(chore_id).unwrap()[0].status,
             OperatorQuestionStatus::Open
         );
+        running
     };
 
     // 1. Answering with a `Resume` choice leaves the active task active and
@@ -650,7 +601,7 @@ fn stale_card_on_active_item_with_running_execution_does_not_rewrite_status_or_m
     //    the item, leaving the card open and the item unparked.
     let park_chore = create_test_chore(&db, product.id.clone(), "Active item with stale park card");
     let q_2 = multiple_choice_question("Pause work?", "Keep going", "Park item");
-    make_active_with_stale_card(&park_chore.id, &q_2, "stale-active-park");
+    let running_2 = make_active_with_stale_card(&park_chore.id, &q_2, "stale-active-park");
     let exec_count_before_2 = count_executions(&park_chore.id);
 
     let park_err = db
@@ -663,10 +614,19 @@ fn stale_card_on_active_item_with_running_execution_does_not_rewrite_status_or_m
         .unwrap_err();
     assert_eq!(
         park_err.downcast_ref::<OperatorQuestionError>(),
-        Some(&OperatorQuestionError::Conflict {
-            state: "running".to_owned(),
-            answer: None,
+        Some(&OperatorQuestionError::LiveExecution {
+            execution_id: running_2.clone(),
+            status: "running".to_owned(),
         })
+    );
+    let park_msg = park_err.to_string();
+    assert!(
+        park_msg.contains("live run") && park_msg.contains(&running_2) && park_msg.contains("stop it"),
+        "unexpected live-execution refusal message: {park_msg}"
+    );
+    assert!(
+        park_msg.contains("dismiss the card") && park_msg.contains("item-changing"),
+        "unexpected live-execution refusal message: {park_msg}"
     );
     let after_park = load_task(&db, &park_chore.id);
     assert_eq!(after_park.status, TaskStatus::Active);
@@ -714,7 +674,7 @@ fn stale_create_prerequisite_card_on_live_execution_refuses_and_leaves_linked_it
         conn.execute("UPDATE work_executions SET status = 'failed' WHERE id = ?1", [&earlier])
             .unwrap();
     }
-    let _running = start_chore_execution(&db, &canonical.id);
+    let running = start_chore_execution(&db, &canonical.id);
     assert_eq!(load_task(&db, &canonical.id).status, TaskStatus::Active);
     let canonical_qid = db.list_operator_questions(&canonical.id).unwrap()[0]
         .question
@@ -759,9 +719,9 @@ fn stale_create_prerequisite_card_on_live_execution_refuses_and_leaves_linked_it
         .unwrap_err();
     assert_eq!(
         err.downcast_ref::<OperatorQuestionError>(),
-        Some(&OperatorQuestionError::Conflict {
-            state: "running".to_owned(),
-            answer: None,
+        Some(&OperatorQuestionError::LiveExecution {
+            execution_id: running,
+            status: "running".to_owned(),
         })
     );
 
@@ -1073,25 +1033,186 @@ fn multiple_drifted_pending_gatekeeper_rows_promote_oldest_and_close_event() {
 }
 
 #[test]
-fn parkable_blocked_reasons_sql_matches_rust_list() {
-    let expected = format!(
-        "({})",
-        crate::question_lookup::PARKABLE_QUESTION_BLOCKED_REASONS
-            .iter()
-            .map(|r| format!("'{r}'"))
-            .collect::<Vec<_>>()
-            .join(", ")
+fn answer_while_asking_run_is_still_finalizing_refuses_and_preserves_answer_for_retry() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let chore = create_test_chore(&db, product.id, "Chore awaiting finalization");
+    let asking_exec = start_chore_execution(&db, &chore.id);
+    let q = yes_no_question("Should we proceed with option A?");
+
+    // Window between `apply_run_done` opening the card and `record_worker_awaiting_operator_answer`
+    // finalizing the asking execution and parking the task.
+    submit_run_done_question(&db, &asking_exec, &chore.id, &q, false, "asking-finalizing-1");
+    assert_eq!(load_task(&db, &chore.id).status, TaskStatus::Active);
+
+    let err = db
+        .answer_operator_question(&chore.id, OperatorAnswer::YesNo { value: true })
+        .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<OperatorQuestionError>(),
+        Some(&OperatorQuestionError::LiveExecution {
+            execution_id: asking_exec.clone(),
+            status: "running".to_owned(),
+        })
     );
-    assert_eq!(crate::question_lookup::PARKABLE_QUESTION_BLOCKED_REASONS_SQL, expected);
+    assert_eq!(
+        db.list_operator_questions(&chore.id).unwrap()[0].status,
+        OperatorQuestionStatus::Open,
+        "card must remain open while asking run is finalizing"
+    );
+
+    // Finalize the asking run; it must park cleanly without filing a duplicate
+    // fallback worker_question attention or stranding the task active.
+    let completion = db
+        .record_worker_awaiting_operator_answer(&asking_exec, "blocked on decision", &q)
+        .unwrap()
+        .unwrap();
+    assert!(
+        completion.attentions.is_empty(),
+        "must not file a fallback attention when the card stayed open"
+    );
+    let parked = load_task(&db, &chore.id);
+    assert_eq!(parked.status, TaskStatus::Blocked);
+    assert_eq!(parked.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
+
+    // Retrying the answer after finalization delivers it and resumes the item.
+    let outcome = db
+        .answer_operator_question(&chore.id, OperatorAnswer::YesNo { value: true })
+        .unwrap();
+    assert!(outcome.minted_execution);
+    assert_eq!(
+        db.list_operator_questions(&chore.id).unwrap()[0].status,
+        OperatorQuestionStatus::Answered
+    );
+    assert_eq!(load_task(&db, &chore.id).status, TaskStatus::Todo);
 }
 
 #[test]
-fn terminal_execution_statuses_sql_matches_protocol() {
-    let expected = ExecutionStatus::ALL
-        .iter()
-        .filter(|status| status.is_terminal())
-        .map(|status| format!("'{}'", status.as_str()))
-        .collect::<Vec<_>>()
-        .join(", ");
-    assert_eq!(crate::TERMINAL_EXECUTION_STATUSES_SQL, expected);
+fn stale_card_with_bound_action_on_live_execution_refuses_without_dropping_action() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let chore = create_test_chore(&db, product.id, "Active item with bound set-priority card");
+    let original_priority = load_task(&db, &chore.id).priority.clone();
+    let target_priority = if original_priority == "high" { "low" } else { "high" };
+
+    let earlier = start_chore_execution(&db, &chore.id);
+    let q = yes_no_question(&format!("Raise priority to {target_priority}?"));
+    let payload = serde_json::json!({
+        "outcome": "blocked",
+        "summary": "Waiting on priority decision",
+        "question": q,
+        "answer_actions": [{
+            "answer": "yes",
+            "action": {
+                "kind": "set_priority",
+                "item": chore.id,
+                "priority": target_priority,
+            }
+        }],
+    })
+    .to_string();
+    assert_eq!(boss_protocol::run_done_answer_actions(&payload).unwrap().len(), 1);
+    let proposal_id = "prop_stale_bound_action";
+    let question_id = "oq_stale_bound_action";
+    {
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "INSERT INTO worker_proposals (id, execution_id, work_item_id, kind, payload_json, state, idempotency_key, created_at)
+             VALUES (?1, ?2, ?3, 'run_done', ?4, 'applied', 'stale-bound-action-1', '1700000000')",
+            params![proposal_id, earlier, chore.id, payload],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO operator_questions (id, work_item_id, execution_id, proposal_id, question_json, status, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'open', '1700000000')",
+            params![question_id, chore.id, earlier, proposal_id, serde_json::to_string(&q).unwrap()],
+        )
+        .unwrap();
+        conn.execute("UPDATE work_executions SET status = 'failed' WHERE id = ?1", [&earlier])
+            .unwrap();
+    }
+    let running = start_chore_execution(&db, &chore.id);
+    assert_eq!(load_task(&db, &chore.id).status, TaskStatus::Active);
+
+    // Answering `yes` would drop the bound `set_priority` action, so it refuses.
+    let err = db
+        .answer_operator_question(question_id, OperatorAnswer::YesNo { value: true })
+        .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<OperatorQuestionError>(),
+        Some(&OperatorQuestionError::LiveExecution {
+            execution_id: running,
+            status: "running".to_owned(),
+        })
+    );
+    assert_eq!(
+        db.list_operator_questions(&chore.id).unwrap()[0].status,
+        OperatorQuestionStatus::Open,
+        "bound-action card must remain open when refused"
+    );
+    assert_eq!(
+        load_task(&db, &chore.id).priority,
+        original_priority,
+        "bound set-priority target must remain unchanged"
+    );
+
+    // Answering `no` carries no bound action, so it is accepted as a plain resume.
+    let no_outcome = db
+        .answer_operator_question(question_id, OperatorAnswer::YesNo { value: false })
+        .unwrap();
+    assert!(!no_outcome.minted_execution);
+    assert_eq!(
+        db.list_operator_questions(&chore.id).unwrap()[0].status,
+        OperatorQuestionStatus::Answered
+    );
+    assert_eq!(load_task(&db, &chore.id).priority, original_priority);
+}
+
+#[test]
+fn stale_create_prerequisite_card_on_live_execution_allows_plain_decline() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let chore = create_test_chore(&db, product.id, "Active item with stale prereq card");
+    let earlier = start_chore_execution(&db, &chore.id);
+    let q = create_prerequisite_question(
+        "Create a prerequisite for the helper?",
+        "Extract shared helper",
+        "Pull the helper into a shared crate.",
+    );
+    submit_run_done_question(&db, &earlier, &chore.id, &q, false, "stale-prereq-decline");
+    {
+        let conn = db.connect().unwrap();
+        conn.execute("UPDATE work_executions SET status = 'failed' WHERE id = ?1", [&earlier])
+            .unwrap();
+    }
+    let _running = start_chore_execution(&db, &chore.id);
+    let exec_count_before: i64 = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM work_executions WHERE work_item_id = ?1",
+            [&chore.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+
+    let outcome = db
+        .answer_operator_question(&chore.id, OperatorAnswer::YesNo { value: false })
+        .unwrap();
+    assert!(!outcome.minted_execution);
+    assert_eq!(load_task(&db, &chore.id).status, TaskStatus::Active);
+    assert_eq!(
+        db.list_operator_questions(&chore.id).unwrap()[0].status,
+        OperatorQuestionStatus::Answered
+    );
+    let exec_count_after: i64 = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM work_executions WHERE work_item_id = ?1",
+            [&chore.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(exec_count_after, exec_count_before);
 }

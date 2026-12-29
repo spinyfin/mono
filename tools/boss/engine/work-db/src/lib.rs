@@ -47,10 +47,19 @@ pub struct InFlightCiFixRevision {
 }
 
 /// SQL `IN (...)` list of [`boss_protocol::ExecutionStatus::is_terminal`]
-/// values, in [`boss_protocol::ExecutionStatus::ALL`] order. Shared by
-/// live-execution guards and operator-forced admission so the set cannot
-/// drift from the protocol predicate.
-pub(crate) const TERMINAL_EXECUTION_STATUSES_SQL: &str = "'completed', 'failed', 'abandoned', 'cancelled', 'orphaned'";
+/// values, derived from [`boss_protocol::ExecutionStatus::ALL`] so the set
+/// cannot drift from the protocol predicate.
+pub(crate) fn terminal_execution_statuses_sql() -> &'static str {
+    static SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        boss_protocol::ExecutionStatus::ALL
+            .iter()
+            .filter(|status| status.is_terminal())
+            .map(|status| format!("'{}'", status.as_str()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    });
+    SQL.as_str()
+}
 
 /// SQL boolean: `{alias}` is a live writer for the revision chain-tail gate,
 /// [`WorkDb::has_in_flight_ci_fix_revision`], and same-chain revision
@@ -81,6 +90,7 @@ pub fn live_chain_writer_sql(alias: &str) -> String {
         "live_chain_writer_sql alias must be a SQL identifier, got {alias:?}"
     );
     let delivered_ci_revision = crate::ci_continuation::delivered_revision_sql(&format!("{alias}.id"));
+    let terminal_statuses = terminal_execution_statuses_sql();
     format!(
         "(({alias}.status IN ('todo', 'active')
             AND NOT ({alias}.status = 'active' AND {delivered_ci_revision}))
@@ -100,7 +110,7 @@ pub fn live_chain_writer_sql(alias: &str) -> String {
                   OR EXISTS (
                       SELECT 1 FROM work_executions e
                        WHERE e.work_item_id = {alias}.id
-                         AND e.status NOT IN ({TERMINAL_EXECUTION_STATUSES_SQL})
+                         AND e.status NOT IN ({terminal_statuses})
                   )
               )
           ))"

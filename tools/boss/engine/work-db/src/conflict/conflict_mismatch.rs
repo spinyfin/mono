@@ -193,7 +193,7 @@ pub(crate) fn mark_operator_forced_admission_in_tx(tx: &Transaction<'_>, work_it
                  WHERE work_item_id = ?1
                    AND status NOT IN ({})
                  ORDER BY created_at DESC, id DESC LIMIT 1",
-                crate::TERMINAL_EXECUTION_STATUSES_SQL
+                crate::terminal_execution_statuses_sql()
             ),
             [work_item_id],
             |row| row.get(0),
