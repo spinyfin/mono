@@ -777,6 +777,8 @@ fn standard_path_independently_enabled_at_zero_share_conn(
                 AND (
                     status = 'active'
                     OR (status = 'todo' AND autostart = 1 AND deferred = 0 AND human_driven = 0)
+                    OR (status IN ('todo', 'blocked', 'in_review')
+                        AND COALESCE(dispatch_failed_reason, '') NOT IN ('', 'deliberate_park'))
                 )
               LIMIT 1",
             params![driver],
@@ -787,6 +789,38 @@ fn standard_path_independently_enabled_at_zero_share_conn(
     if has_runnable_pinned_task {
         return Ok(true);
     }
+
+    let mut stmt = conn.prepare(
+        "SELECT t.id, we.kind, we.status, we.pre_start_failure_count
+           FROM tasks t
+           JOIN work_executions we ON we.work_item_id = t.id
+          WHERE t.deleted_at IS NULL
+            AND trim(COALESCE(t.driver, '')) = ?1
+            AND t.status IN ('blocked', 'in_review')
+          ORDER BY t.id, CAST(we.created_at AS INTEGER) DESC, we.rowid DESC",
+    )?;
+    let mut rows = stmt.query(params![driver])?;
+    let mut resolved_task: Option<String> = None;
+    while let Some(row) = rows.next()? {
+        let task_id: String = row.get(0)?;
+        if resolved_task.as_deref() == Some(task_id.as_str()) {
+            continue;
+        }
+        let kind_raw: String = row.get(1)?;
+        if kind_raw
+            .parse::<ExecutionKind>()
+            .is_ok_and(|kind| worker_kind_for_execution(&kind) == WorkerKind::Standard)
+        {
+            let status: String = row.get(2)?;
+            let pre_start_failure_count: i64 = row.get(3)?;
+            if status == ExecutionStatus::Failed.as_str() && pre_start_failure_count > 0 {
+                return Ok(true);
+            }
+            resolved_task = Some(task_id);
+        }
+    }
+    drop(rows);
+    drop(stmt);
 
     let active_statuses = [
         ExecutionStatus::Queued,

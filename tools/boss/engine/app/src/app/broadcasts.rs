@@ -550,7 +550,7 @@ impl ServerState {
                             };
                             let state_for_reconcile = Arc::clone(&state);
                             let _ = tokio::task::spawn_blocking(move || {
-                                state_for_reconcile.withdraw_disabled_traffic_pre_start_streaks(None, None)
+                                state_for_reconcile.withdraw_disabled_traffic_pre_start_streaks()
                             })
                             .await;
                             tracing::debug!(

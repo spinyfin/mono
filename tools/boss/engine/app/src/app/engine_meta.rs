@@ -833,9 +833,7 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
                 server_state.execution_coordinator.kick();
                 server_state.publish_driver_availability_if_changed().await;
             }
-            if name == boss_feature_flags::ZERO_SHARE_SPAWN_FAILURE_STREAK_RESET_FLAG && enabled {
-                server_state.reconcile_zero_share_pre_start_streaks().await;
-            }
+            server_state.reconcile_zero_share_pre_start_streaks().await;
             push_app_consumed_flag(&server_state, &name).await;
             if name == boss_feature_flags::COORDINATOR_THREADS_FLAG {
                 super::coordinator_threads::publish(&server_state, Vec::new(), Vec::new()).await;
@@ -1281,9 +1279,7 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
                 server_state.execution_coordinator.kick();
                 server_state.publish_driver_availability_if_changed().await;
             }
-            if name == boss_feature_flags::ZERO_SHARE_SPAWN_FAILURE_STREAK_RESET_FLAG && enabled {
-                server_state.reconcile_zero_share_pre_start_streaks().await;
-            }
+            server_state.reconcile_zero_share_pre_start_streaks().await;
             push_app_consumed_flag(&server_state, &name).await;
             if name == boss_feature_flags::COORDINATOR_THREAD_HIDE_UNTIL_NAMED_FLAG {
                 super::coordinator_threads::publish_seed_threads(&server_state).await;

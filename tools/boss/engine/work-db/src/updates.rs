@@ -282,6 +282,9 @@ impl WorkDb {
 
         let updated = query_product(&tx, id).require("product", id)?;
         tx.commit()?;
+        self.event_bus.publish(boss_event_bus::Event::DispatchPathChanged {
+            work_item_id: id.to_owned(),
+        });
         Ok(WorkItem::Product(updated))
     }
 
@@ -965,6 +968,17 @@ impl WorkDb {
         boothby::capture_task_update(tx, self, actor, &before, &updated, &task.updated_at)?;
         crate::deferred_scope_owner_gate::raise_pending_major_deferrals_after_question_close(tx, pending, id)?;
         updated = query_task(tx, id).require("task", id)?;
+        if before.driver != updated.driver
+            || before.status != updated.status
+            || before.autostart != updated.autostart
+            || before.deferred != updated.deferred
+            || before.human_driven != updated.human_driven
+            || before.dispatch_failed_reason != updated.dispatch_failed_reason
+        {
+            pending.push(boss_event_bus::Event::DispatchPathChanged {
+                work_item_id: id.to_owned(),
+            });
+        }
         // Same single-item projection `get_work_item` runs, so SetStatus's
         // WorkItemUpdated does not flicker derived flags to mapper zeros
         // for the 150 ms until the invalidation refetch lands.
