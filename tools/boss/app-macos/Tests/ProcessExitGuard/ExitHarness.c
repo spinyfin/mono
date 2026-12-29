@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 // External and not tail-called so dladdr/backtrace_symbols_fd can name it.
@@ -18,6 +19,15 @@ __attribute__((noinline)) void *background_exit_caller(void *unused) {
 
 static void stuck_exit_handler(void) {
     for (;;) pause();
+}
+
+static void *delayed_ghostty_init(void *argv) {
+    // Force the ordering that failed in CI: the main thread reaches the
+    // readiness check while the asynchronous backend has not installed yet.
+    const struct timespec delay = {.tv_nsec = 100000000};
+    nanosleep(&delay, NULL);
+    if (ghostty_init(1, argv) != GHOSTTY_SUCCESS) _exit(97);
+    return NULL;
 }
 
 static mach_port_t hardware_port(void) {
@@ -61,6 +71,16 @@ static void send_unhandled_message(mach_port_t port) {
         sizeof(message), 0, MACH_PORT_NULL, 1000, MACH_PORT_NULL) != KERN_SUCCESS) abort();
 }
 
+static void receive_unhandled_message(mach_port_t port) {
+    struct {
+        mach_msg_header_t header;
+        char payload[512];
+    } message;
+    if (mach_msg(&message.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0,
+        sizeof(message), port, 1000, MACH_PORT_NULL) != KERN_SUCCESS ||
+        message.header.msgh_id != 99999) abort();
+}
+
 int main(int argc, char **argv) {
     if (argc != 3) return 90;
     const char *mode = argv[1];
@@ -89,10 +109,29 @@ int main(int argc, char **argv) {
                                      EXCEPTION_DEFAULT, THREAD_STATE_NONE) != KERN_SUCCESS) return 95;
     }
     if (boss_exception_ports_save() != KERN_SUCCESS) return 96;
-    // Only argv[0]: harness modes are not Ghostty CLI options.
-    if (ghostty_init(1, argv) != GHOSTTY_SUCCESS) return 97;
+    // An unchanged snapshot must never be mistaken for a ready backend, even
+    // when it contains a valid pre-existing debugger port. Timeout keeps it
+    // available for the subsequent successful wait and restoration.
+    if (boss_exception_ports_wait_for_handler(0) != KERN_OPERATION_TIMED_OUT) return 104;
+    if (!strcmp(mode, "backend-absent")) {
+        if (boss_exception_ports_wait_for_handler(20) != KERN_OPERATION_TIMED_OUT ||
+            boss_exception_ports_restore() != KERN_SUCCESS ||
+            hardware_port() != MACH_PORT_NULL) return 107;
+        boss_exit_guard_expect_current_thread();
+        return 0;
+    }
+    pthread_t initializer;
+    int delayed = !strcmp(mode, "delayed-init");
+    if (delayed) {
+        if (pthread_create(&initializer, NULL, delayed_ghostty_init, argv)) return 105;
+    } else {
+        // Only argv[0]: harness modes are not Ghostty CLI options.
+        if (ghostty_init(1, argv) != GHOSTTY_SUCCESS) return 97;
+    }
+    if (boss_exception_ports_wait_for_handler(5000) != KERN_SUCCESS) return 106;
     mach_port_t breakpad = hardware_port();
     if (!MACH_PORT_VALID(breakpad) || breakpad == sentinel) return 98;
+    if (delayed) pthread_join(initializer, NULL);
     struct sigaction before, after;
     sigaction(SIGABRT, NULL, &before);
     if (!strcmp(mode, "breakpad-before")) {
@@ -108,16 +147,22 @@ int main(int argc, char **argv) {
         // The same invalid message now goes to the pre-existing handler's
         // receive queue, never Breakpad. Boss must stay alive.
         send_unhandled_message(restored);
+        receive_unhandled_message(sentinel);
         mach_port_deallocate(mach_task_self(), restored);
     }
     // A new child must not inherit the Breakpad route either.
     pid_t child = fork();
     if (child == 0) {
         mach_port_t inherited = hardware_port();
-        _exit((MACH_PORT_VALID(inherited) != MACH_PORT_VALID(sentinel)) ? 102 : 0);
+        if (MACH_PORT_VALID(inherited) != MACH_PORT_VALID(sentinel)) _exit(102);
+        // Port names are task-local, so compare routing by delivery rather
+        // than comparing the child's name with the parent's integer name.
+        if (MACH_PORT_VALID(inherited)) send_unhandled_message(inherited);
+        _exit(0);
     }
     int status;
     if (child < 0 || waitpid(child, &status, 0) != child || status != 0) return 103;
+    if (MACH_PORT_VALID(sentinel)) receive_unhandled_message(sentinel);
     mach_port_deallocate(mach_task_self(), breakpad);
     boss_exit_guard_expect_current_thread();
     puts("restored ports; SIGABRT unchanged; child route verified");

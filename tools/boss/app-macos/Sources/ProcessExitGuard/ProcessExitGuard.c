@@ -86,36 +86,3 @@ int boss_exit_guard_install(const char *directory, const char *version) {
 void boss_exit_guard_expect_current_thread(void) {
     atomic_store_explicit(&expected_thread, pthread_self(), memory_order_relaxed);
 }
-
-// Breakpad's s_exception_mask. Other exception classes are untouched.
-static const exception_mask_t hardware_mask = EXC_MASK_BAD_ACCESS |
-    EXC_MASK_BAD_INSTRUCTION | EXC_MASK_ARITHMETIC | EXC_MASK_BREAKPOINT;
-static exception_mask_t saved_masks[EXC_TYPES_COUNT];
-static mach_port_t saved_ports[EXC_TYPES_COUNT];
-static exception_behavior_t saved_behaviors[EXC_TYPES_COUNT];
-static thread_state_flavor_t saved_flavors[EXC_TYPES_COUNT];
-static mach_msg_type_number_t saved_count;
-static int have_snapshot;
-
-kern_return_t boss_exception_ports_save(void) {
-    if (have_snapshot) return KERN_FAILURE;
-    saved_count = EXC_TYPES_COUNT;
-    kern_return_t result = task_get_exception_ports(mach_task_self(), hardware_mask,
-        saved_masks, &saved_count, saved_ports, saved_behaviors, saved_flavors);
-    have_snapshot = result == KERN_SUCCESS;
-    return result;
-}
-
-kern_return_t boss_exception_ports_restore(void) {
-    if (!have_snapshot) return KERN_FAILURE;
-    kern_return_t result = task_set_exception_ports(mach_task_self(), hardware_mask,
-        MACH_PORT_NULL, EXCEPTION_DEFAULT, THREAD_STATE_NONE);
-    for (mach_msg_type_number_t i = 0; i < saved_count; ++i) {
-        kern_return_t restored = task_set_exception_ports(mach_task_self(), saved_masks[i],
-            saved_ports[i], saved_behaviors[i], saved_flavors[i]);
-        if (restored != KERN_SUCCESS) result = restored;
-        if (MACH_PORT_VALID(saved_ports[i])) mach_port_deallocate(mach_task_self(), saved_ports[i]);
-    }
-    have_snapshot = 0;
-    return result;
-}

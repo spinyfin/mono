@@ -8,7 +8,8 @@ import time
 harness = str(Path(sys.argv[1]).resolve())
 root = Path(os.environ['TEST_TMPDIR'])
 for mode in ('background', 'quit', 'startup-swap', 'capture', 'quit-background',
-             'bounded', 'breakpad-before', 'breakpad-after', 'preserve'):
+             'bounded', 'breakpad-before', 'breakpad-after', 'preserve', 'delayed-init',
+             'backend-absent'):
     directory = root / mode
     directory.mkdir()
     env = dict(os.environ, HOME=str(directory), XDG_STATE_HOME=str(directory),

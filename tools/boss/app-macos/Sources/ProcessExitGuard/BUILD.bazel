@@ -2,7 +2,10 @@ load("@rules_cc//cc:objc_library.bzl", "objc_library")
 
 objc_library(
     name = "ProcessExitGuard",
-    srcs = ["ProcessExitGuard.c"],
+    srcs = [
+        "ExceptionPorts.c",
+        "ProcessExitGuard.c",
+    ],
     hdrs = ["include/ProcessExitGuard.h"],
     enable_modules = True,
     module_name = "ProcessExitGuard",

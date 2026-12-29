@@ -65,10 +65,10 @@ import Darwin
 ///
 /// ## What this does not cover
 ///
-/// Only signal-delivered faults. On macOS, Breakpad claims hardware faults
-/// (`EXC_BAD_ACCESS`, `EXC_BREAKPOINT`, …) through a Mach exception port and
-/// handles them on its own thread, so no POSIX signal is generated and this
-/// chain never sees them. `abort()` — the reported failure mode, and the
+/// Only signal-delivered faults. Boss restores the task-level hardware
+/// exception ports after Breakpad installs, so hardware faults follow the
+/// pre-existing macOS/debugger route. This watchdog does not handle Mach
+/// messages. `abort()` — the reported failure mode, and the
 /// terminal path of every uncaught `NSException` and every Swift runtime trap
 /// that lowers to `abort` — does deliver `SIGABRT` to the faulting thread and
 /// is fully covered.
@@ -151,9 +151,9 @@ public enum CrashWatchdog {
     /// saved Sentry/Breakpad dispositions with our own.
     ///
     /// Call this *after* the crash reporter has installed its handlers
-    /// (for Boss: immediately after `ghostty_init`, which is what initialises
-    /// Sentry). Installing earlier would leave us behind Breakpad in the
-    /// chain, where an unbounded spin never reaches us.
+    /// (for Boss: after observing Breakpad's task ports, since `ghostty_init`
+    /// starts Sentry asynchronously). Installing earlier would leave us behind
+    /// Breakpad in the chain, where an unbounded spin never reaches us.
     ///
     /// - Parameter graceSeconds: overrides both the default and the
     ///   environment variable. Clamped like the environment value.

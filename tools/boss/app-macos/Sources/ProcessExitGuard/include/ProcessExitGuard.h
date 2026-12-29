@@ -10,9 +10,13 @@ int boss_exit_guard_install(const char *directory, const char *version);
 // or a startup swap commits; only one thread can be marked at a time.
 void boss_exit_guard_expect_current_thread(void);
 
-// Pair around ghostty_init on the same startup thread. Restore pre-existing
-// handlers (including a debugger), not just null ports. Does not touch signals.
+// Save before ghostty_init. Ghostty starts Sentry asynchronously: wait for its
+// task ports before restoring them and chaining CrashWatchdog after SIGABRT.
+// The bounded wait uses only Mach queries, never Sentry's initialization lock.
+// A timeout leaves the snapshot intact so the caller can retry.
+// Restore pre-existing handlers (including a debugger). Does not touch signals.
 kern_return_t boss_exception_ports_save(void);
+kern_return_t boss_exception_ports_wait_for_handler(unsigned timeout_ms);
 kern_return_t boss_exception_ports_restore(void);
 
 #endif
