@@ -811,7 +811,11 @@ fn seed_chore_with_conflict_attempt(
 /// module doc) so they do not share that registry. This test cannot:
 /// it goes over RPC to a live engine that reads the process-wide set.
 /// Registration is still safe here because the window is kept as tight
-/// as possible around the `--background` invocations — every
+/// as possible around the `--background` invocations. The registry is
+/// shared by every module of `cli_integration_test`, so no test in that
+/// binary may shut down an in-process engine while this lease is
+/// registered: `release_all_on_shutdown` would drain the registry and
+/// make the `background_work` length assertion flaky. Every
 /// `TestEngine::spawn` in this binary starts
 /// `ladder_lease_heartbeat::spawn_loop`, whose first pass fires
 /// immediately and would `cube_client.heartbeat_lease` every

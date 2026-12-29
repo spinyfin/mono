@@ -2341,7 +2341,7 @@ fn friendly_tnnn_form_parses_as_short_id() {
 /// `boss project show proj_…` accepts a globally-unique typed id
 /// without `--product`. The parser shape pin is the user-facing
 /// half of the inference fix; the engine half is exercised by
-/// the in-process integration test in `tests/infer_product.rs`.
+/// the in-process integration test in `tests/cli_integration/infer_product.rs`.
 #[test]
 fn parses_project_show_with_typed_id_and_no_product() {
     let cli = Cli::parse_from(["boss", "project", "show", "proj_18aeacce8acf9140_27"]);
