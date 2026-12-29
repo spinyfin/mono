@@ -1,7 +1,7 @@
 //! Retention for stored evidence.
 //!
 //! Same shape as the Codex/Grok home sweeps
-//! (`tools/boss/engine/grok-home-retention/src/lib.rs`) so an operator has one
+//! (`tools/boss/engine/driver-home-retention/src/lib.rs`) so an operator has one
 //! retention model to learn, not three: age-based with a total-bytes backstop,
 //! candidates supplied by the caller from recorded rows rather than discovered
 //! by scanning a directory, and liveness taken as a fact about the owning

@@ -2109,7 +2109,7 @@ impl AgentDriver for CodexDriver {
     /// Boss-owned transcript storage, while auth and every other home file
     /// remain temporary. Disk reclaim later uses the recorded path only;
     /// it never scans `~/.codex` or infers a home from the engine environment.
-    /// `boss-engine-codex-rollout-retention` and `codex_home_retention_sweep`
+    /// `home_retention_sweep` and `boss-engine-driver-home-retention`
     /// own that reclaim policy. Idempotent: a missing home or missing runtime
     /// state is a pure no-op.
     async fn teardown_workspace(
