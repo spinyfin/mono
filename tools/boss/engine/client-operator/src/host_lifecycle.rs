@@ -77,13 +77,11 @@ pub fn remove_host(db: &WorkDb, id: &str) -> Result<(), Box<Status>> {
 }
 
 pub fn add_host_tag(db: &WorkDb, host_id: &str, tag: &str) -> Result<HostSnapshot, Box<Status>> {
-    db.add_user_host_capability(host_id, tag).map_err(host_error)?;
-    require_host(db, host_id)
+    update_host_tags(db, host_id, &[tag.to_owned()], &[])
 }
 
 pub fn remove_host_tag(db: &WorkDb, host_id: &str, tag: &str) -> Result<HostSnapshot, Box<Status>> {
-    db.remove_user_host_capability(host_id, tag).map_err(host_error)?;
-    require_host(db, host_id)
+    update_host_tags(db, host_id, &[], &[tag.to_owned()])
 }
 
 pub fn update_host_tags(

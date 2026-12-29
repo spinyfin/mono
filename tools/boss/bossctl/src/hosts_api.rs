@@ -9,10 +9,13 @@ use std::path::Path;
 use std::time::Duration;
 
 /// Response budget for `AddHost` and `ProbeHost`, independent of `--no-retry`
-/// and `--engine-max-wait`. Covers sequential SSH provisioning steps: control
-/// master (10s), mkdir (30s), scp (20s), chmod+mv (30s), wrapper version (30s),
-/// `cube --help` (30s), `uname`, `gh auth status`, and driver probes (30s each).
-const HOST_PROVISIONING_TIMEOUT: Duration = Duration::from_secs(300);
+/// and `--engine-max-wait`. Covers sequential SSH provisioning steps (480s
+/// worst case) with headroom for additional drivers: control master (10s),
+/// mkdir (30s), scp (20s), chmod+mv (30s), wrapper version (30s), `cube --help`
+/// (30s), `uname -s` (30s), `uname -m` (30s), `gh auth status` (30s), and 8
+/// registered-driver probes in `DriverRegistry::default()` (8 × 30s = 240s).
+/// Also preserves the previous 600s default `max_wait`.
+const HOST_PROVISIONING_TIMEOUT: Duration = Duration::from_secs(600);
 
 pub(crate) enum HostCommand {
     List(bool),
@@ -239,7 +242,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn add_and_probe_exceed_no_retry_timeout_without_failing() {
+    async fn add_and_probe_exceed_no_retry_and_short_max_wait_timeouts() {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("engine.grpc.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
@@ -247,49 +250,65 @@ mod tests {
         let server = tokio::spawn(
             tonic::transport::Server::builder()
                 .add_service(SettingsServiceServer::new(DelayedSettingsService {
-                    // Exceeds the generic 10s --no-retry attempt timeout.
-                    delay: Duration::from_secs(15),
+                    // Exceeds the previous 300s provisioning budget as well as
+                    // the 10s --no-retry timeout and a short --engine-max-wait.
+                    delay: Duration::from_secs(360),
                 }))
                 .serve_with_incoming(incoming),
         );
 
-        let retry = Discovery::from_env(socket.to_str())
-            .unwrap()
-            .with_retry_overrides(true, None)
-            .retry
-            .with_notices(boss_client::NoticeSink::silent());
-        assert!(!retry.is_enabled());
-        let api = ApiClient::for_grpc_socket(socket, retry, PermissionHint::CoordinatorAllowed);
+        let configs = [
+            (
+                "no-retry",
+                Discovery::from_env(socket.to_str())
+                    .unwrap()
+                    .with_retry_overrides(true, None)
+                    .retry
+                    .with_notices(boss_client::NoticeSink::silent()),
+            ),
+            (
+                "short-max-wait",
+                Discovery::from_env(socket.to_str())
+                    .unwrap()
+                    .with_retry_overrides(false, Some(1))
+                    .retry
+                    .with_notices(boss_client::NoticeSink::silent()),
+            ),
+        ];
 
-        let add_reply = call_with_client(
-            &api,
-            HostCommand::Add(proto::AddHostRequest {
-                id: "remote".into(),
-                ssh_target: "user@host".into(),
-                pool_size: 2,
-                tags: Vec::new(),
-                skip_wrapper_push: false,
-            }),
-            HOST_PROVISIONING_TIMEOUT,
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(add_reply.hosts[0].id, "remote");
+        for (label, retry) in configs {
+            let api = ApiClient::for_grpc_socket(socket.clone(), retry, PermissionHint::CoordinatorAllowed);
 
-        let probe_reply = call_with_client(&api, HostCommand::Probe("remote".into()), HOST_PROVISIONING_TIMEOUT)
+            let add_reply = call_with_client(
+                &api,
+                HostCommand::Add(proto::AddHostRequest {
+                    id: "remote".into(),
+                    ssh_target: "user@host".into(),
+                    pool_size: 2,
+                    tags: Vec::new(),
+                    skip_wrapper_push: false,
+                }),
+                HOST_PROVISIONING_TIMEOUT,
+            )
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(probe_reply.hosts[0].id, "remote");
+            assert_eq!(add_reply.hosts[0].id, "remote", "{label}");
 
-        // Non-provisioning commands still use the generic --no-retry budget.
-        let list_err = call_with_client(&api, HostCommand::List(false), HOST_PROVISIONING_TIMEOUT)
-            .await
-            .map(|_| ())
-            .unwrap_err()
-            .to_string();
-        assert!(list_err.contains("did not respond"), "{list_err}");
+            let probe_reply = call_with_client(&api, HostCommand::Probe("remote".into()), HOST_PROVISIONING_TIMEOUT)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(probe_reply.hosts[0].id, "remote", "{label}");
+
+            // Non-provisioning commands still use the generic client budget.
+            let list_err = call_with_client(&api, HostCommand::List(false), HOST_PROVISIONING_TIMEOUT)
+                .await
+                .map(|_| ())
+                .unwrap_err()
+                .to_string();
+            assert!(list_err.contains("did not respond"), "{label}: {list_err}");
+        }
 
         server.abort();
     }

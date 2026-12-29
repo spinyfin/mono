@@ -442,10 +442,6 @@ fn parent_dir(path: &Path) -> PathBuf {
     }
 }
 
-/// Run `call`, retrying transient statuses with exponential backoff and jitter
-/// only when the method's protobuf `idempotency_level` allows resending. All
-/// attempts share the `max_wait` budget; an attempt that outlives it ends the
-/// call with `DeadlineExceeded` and is never resent.
 #[cfg(test)]
 pub(crate) async fn invoke_with_policy<T, F, Fut>(
     retry: &RetryPolicy,
@@ -460,6 +456,13 @@ where
     invoke_with_policy_and_timeout(retry, socket, level, None, call).await
 }
 
+/// Run `call`, retrying transient statuses with exponential backoff and jitter
+/// only when the method's protobuf `idempotency_level` allows resending. All
+/// attempts share one budget: `response_timeout` when set (replacing both
+/// `retry.max_wait` and the no-retry attempt timeout), otherwise
+/// `retry.max_wait` when retry is enabled or the no-retry attempt timeout.
+/// An attempt that outlives the budget ends the call with `DeadlineExceeded`
+/// and is never resent.
 async fn invoke_with_policy_and_timeout<T, F, Fut>(
     retry: &RetryPolicy,
     socket: &Path,
