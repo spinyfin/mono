@@ -233,6 +233,7 @@ edition = "2024"
 [workspace.dependencies]
 time = { version = "0.3", default-features = false }
 async-stream = "0.3.6"
+hyper = { version = "1.10.1", default-features = false, features = ["http1", "server"] }
 hyper-util = "0.1.20"
 tower = "0.4.13"
 pulldown-cmark = { version = "0.13", default-features = false }
@@ -247,6 +248,7 @@ anyhow = "1.0.97"
 # GitHub schema (tools/boss/github-graphql-schema). Test-only.
 apollo-compiler = "1"
 async-trait = "0.1.92"
+axum = { version = "0.7.9", default-features = false, features = ["http1", "tokio"] }
 base64 = "0.22"
 bon = "3.9.1"
 # chrono / chrono-tz: IANA-timezone-aware occurrence math for the

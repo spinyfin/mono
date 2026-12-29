@@ -13,15 +13,6 @@
 //! image sources through camo, which fetches from GitHub's servers and cannot
 //! reach anyone's loopback. A link is the honest shape.
 //!
-//! ## Why hand-rolled
-//!
-//! There is no HTTP server anywhere in this repo to reuse (searched before
-//! writing: `http_retry` is a client-side retry helper). What this surface
-//! serves is a handful of static byte blobs and one generated page, to a
-//! browser on the same machine. Pulling `hyper`/`axum` in would add a
-//! vendored dependency tree to the process that owns the engine database, in
-//! exchange for routing this file does in a `match`.
-//!
 //! ## Why it is safe to run
 //!
 //! It binds `127.0.0.1` only, so nothing off-host can reach it. Two further
@@ -35,10 +26,19 @@
 
 use std::sync::Arc;
 
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{Path, Request, State};
+use axum::http::{HeaderValue, Method, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::get;
 use boss_engine_utils::format_local::{format_local_exact, format_local_friendly};
 use boss_protocol::{WorkAttachment, attachment_gallery_path, attachment_image_path};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use hyper::server::conn::http1;
+use hyper_util::rt::TokioIo;
+use hyper_util::service::TowerToHyperService;
+use tokio::net::TcpListener;
 
 use crate::store::AttachmentStore;
 
@@ -52,10 +52,11 @@ pub const DEFAULT_PORT: u16 = 8419;
 /// Env var overriding [`DEFAULT_PORT`]. `0` disables the surface entirely.
 pub const PORT_ENV: &str = "BOSS_ATTACHMENT_PORT";
 
-/// Largest request head the server will read before giving up. A browser's
-/// `GET` with cookies and `Accept-*` is well under this; anything larger is
-/// not a request this surface has any business answering.
+/// Largest request head the server accepts. A browser's `GET` with cookies and
+/// `Accept-*` is well under this; anything larger is rejected.
 const MAX_REQUEST_HEAD_BYTES: usize = 8 * 1024;
+
+const CSP: &str = "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'";
 
 /// What the engine needs to look up to render a page. Implemented over the
 /// work database by `boss-engine-core`; kept as a trait here so this crate
@@ -75,6 +76,12 @@ pub trait EvidenceCatalog: Send + Sync + 'static {
 pub struct WorkItemLabel {
     pub name: String,
     pub pr_url: Option<String>,
+}
+
+#[derive(Clone)]
+struct AppState {
+    catalog: Arc<dyn EvidenceCatalog>,
+    store: AttachmentStore,
 }
 
 /// Resolve the configured port. `None` when the surface is disabled.
@@ -100,93 +107,19 @@ pub fn base_url(port: u16) -> String {
     format!("http://127.0.0.1:{port}")
 }
 
-/// A parsed request head. Only what routing needs.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HttpRequest {
-    pub method: String,
-    pub target: String,
-    pub host: Option<String>,
+/// The loopback gallery URL for one work item.
+pub fn gallery_url_for(port: u16, work_item_id: &str) -> String {
+    format!("{}{}", base_url(port), attachment_gallery_path(work_item_id))
 }
 
-impl HttpRequest {
-    /// Parse a request head. `None` for anything that is not a plausible
-    /// HTTP/1.x request line — the connection is then closed without a reply.
-    pub fn parse(head: &str) -> Option<Self> {
-        let mut lines = head.split("\r\n");
-        let mut request_line = lines.next()?.split(' ');
-        let method = request_line.next()?.to_owned();
-        let target = request_line.next()?.to_owned();
-        if method.is_empty() || !target.starts_with('/') {
-            return None;
-        }
-        let host = lines.find_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            name.eq_ignore_ascii_case("host").then(|| value.trim().to_owned())
-        });
-        Some(Self { method, target, host })
-    }
-
-    /// Path with any query string stripped.
-    fn path(&self) -> &str {
-        self.target.split('?').next().unwrap_or(&self.target)
-    }
-}
-
-/// A response, ready to serialise.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HttpResponse {
-    pub status: u16,
-    pub reason: &'static str,
-    pub content_type: &'static str,
-    pub body: Vec<u8>,
-}
-
-impl HttpResponse {
-    fn html(status: u16, reason: &'static str, body: String) -> Self {
-        Self {
-            status,
-            reason,
-            content_type: "text/html; charset=utf-8",
-            body: body.into_bytes(),
-        }
-    }
-
-    fn ok_html(body: String) -> Self {
-        Self::html(200, "OK", body)
-    }
-
-    fn image(content_type: &'static str, bytes: Vec<u8>) -> Self {
-        Self {
-            status: 200,
-            reason: "OK",
-            content_type,
-            body: bytes,
-        }
-    }
-
-    /// Serialise head + body. `include_body` is false for `HEAD`.
-    pub fn to_bytes(&self, include_body: bool) -> Vec<u8> {
-        let head = format!(
-            "HTTP/1.1 {} {}\r\n\
-             Content-Type: {}\r\n\
-             Content-Length: {}\r\n\
-             Cache-Control: no-store\r\n\
-             X-Content-Type-Options: nosniff\r\n\
-             Referrer-Policy: no-referrer\r\n\
-             Content-Security-Policy: default-src 'none'; img-src 'self'; style-src 'unsafe-inline'\r\n\
-             Connection: close\r\n\
-             \r\n",
-            self.status,
-            self.reason,
-            self.content_type,
-            self.body.len(),
-        );
-        let mut out = head.into_bytes();
-        if include_body {
-            out.extend_from_slice(&self.body);
-        }
-        out
-    }
+fn router(catalog: Arc<dyn EvidenceCatalog>, store: AttachmentStore) -> Router {
+    Router::new()
+        .route("/", get(index_handler))
+        .route("/w/:work_item_id", get(gallery_handler))
+        .route("/a/:attachment_id", get(image_handler))
+        .fallback(not_found)
+        .layer(middleware::from_fn(guard_and_headers))
+        .with_state(AppState { catalog, store })
 }
 
 /// Whether `host` names loopback. The DNS-rebinding gate: a browser fetching
@@ -203,122 +136,129 @@ fn host_is_loopback(host: Option<&str>) -> bool {
     matches!(hostname, "127.0.0.1" | "localhost" | "::1")
 }
 
-/// Route and render one request. Pure with respect to the network — every
-/// routing and rendering decision is testable without a socket.
-pub fn respond(request: &HttpRequest, catalog: &dyn EvidenceCatalog, store: &AttachmentStore) -> HttpResponse {
-    if !matches!(request.method.as_str(), "GET" | "HEAD") {
-        return HttpResponse::html(
-            405,
-            "Method Not Allowed",
-            page("Method not allowed", "<p>This surface is read-only.</p>".to_owned()),
-        );
-    }
-    if !host_is_loopback(request.host.as_deref()) {
-        return HttpResponse::html(
-            403,
+async fn guard_and_headers(req: Request, next: Next) -> Response {
+    let mut response = if !matches!(*req.method(), Method::GET | Method::HEAD) {
+        html_response(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "Method not allowed",
+            "<p>This surface is read-only.</p>".to_owned(),
+        )
+    } else if !host_is_loopback(req.headers().get(header::HOST).and_then(|v| v.to_str().ok())) {
+        html_response(
+            StatusCode::FORBIDDEN,
             "Forbidden",
-            page(
-                "Forbidden",
-                "<p>Boss evidence is served to loopback only. Open the link as \
-                 <code>127.0.0.1</code>.</p>"
-                    .to_owned(),
-            ),
-        );
-    }
+            "<p>Boss evidence is served to loopback only. Open the link as \
+             <code>127.0.0.1</code>.</p>"
+                .to_owned(),
+        )
+    } else {
+        next.run(req).await
+    };
 
-    let path = request.path();
-    if path == "/" {
-        return HttpResponse::ok_html(index_page());
-    }
-    if let Some(work_item_id) = path.strip_prefix("/w/") {
-        return gallery_response(work_item_id, catalog);
-    }
-    if let Some(attachment_id) = path.strip_prefix("/a/") {
-        return image_response(attachment_id, catalog, store);
-    }
-    not_found()
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(CSP));
+    headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
+    response
 }
 
-fn not_found() -> HttpResponse {
-    HttpResponse::html(
-        404,
-        "Not Found",
-        page("Not found", "<p>No such evidence.</p>".to_owned()),
+fn html_response(status: StatusCode, title: &str, body: String) -> Response {
+    (status, Html(page(title, body))).into_response()
+}
+
+async fn index_handler() -> Response {
+    html_response(
+        StatusCode::OK,
+        "Boss evidence",
+        "<h1>Boss evidence</h1>\
+         <p class=\"sub\">Screenshots workers attached for their own verification and local inspection, served to loopback only.</p>\
+         <p>There is no global index by design. Open a work item's gallery directly \
+         (<code>/w/&lt;work-item-id&gt;</code>), or list \
+         what is stored with <code>bossctl attachments list</code>.</p>"
+            .to_owned(),
     )
 }
 
-fn gallery_response(work_item_id: &str, catalog: &dyn EvidenceCatalog) -> HttpResponse {
-    if !is_plausible_id(work_item_id) {
-        return not_found();
+async fn not_found() -> Response {
+    html_response(
+        StatusCode::NOT_FOUND,
+        "Not found",
+        "<p>No such evidence.</p>".to_owned(),
+    )
+}
+
+async fn gallery_handler(State(state): State<AppState>, Path(work_item_id): Path<String>) -> Response {
+    if !is_plausible_id(&work_item_id) {
+        return not_found().await;
     }
-    let attachments = catalog.attachments_for_work_item(work_item_id);
+    let attachments = state.catalog.attachments_for_work_item(&work_item_id);
     if attachments.is_empty() {
-        return HttpResponse::html(
-            404,
-            "Not Found",
-            page(
-                "No evidence",
-                format!(
-                    "<p>No attachments are stored for <code>{}</code>.</p>",
-                    escape(work_item_id)
-                ),
+        return html_response(
+            StatusCode::NOT_FOUND,
+            "No evidence",
+            format!(
+                "<p>No attachments are stored for <code>{}</code>.</p>",
+                escape(&work_item_id)
             ),
         );
     }
-    let label = catalog.work_item_label(work_item_id).unwrap_or_default();
-    HttpResponse::ok_html(gallery_page(work_item_id, &label, &attachments))
+    let label = state.catalog.work_item_label(&work_item_id).unwrap_or_default();
+    (StatusCode::OK, Html(gallery_page(&work_item_id, &label, &attachments))).into_response()
 }
 
-fn image_response(attachment_id: &str, catalog: &dyn EvidenceCatalog, store: &AttachmentStore) -> HttpResponse {
-    if !is_plausible_id(attachment_id) {
-        return not_found();
+async fn image_handler(State(state): State<AppState>, Path(attachment_id): Path<String>) -> Response {
+    if !is_plausible_id(&attachment_id) {
+        return not_found().await;
     }
-    let Some(attachment) = catalog.attachment(attachment_id) else {
-        return not_found();
+    let Some(attachment) = state.catalog.attachment(&attachment_id) else {
+        return not_found().await;
     };
     if let Some(reclaimed_at) = attachment.reclaimed_at.as_deref() {
         return reclaimed_response(&attachment, reclaimed_at);
     }
-    match store.read_blob(&attachment.content_digest, attachment.media_type) {
-        Ok(Some(bytes)) => HttpResponse::image(attachment.media_type.mime(), bytes),
+    match state.store.read_blob(&attachment.content_digest, attachment.media_type) {
+        Ok(Some(bytes)) => {
+            let mut response = Response::new(Body::from(bytes));
+            response.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static(attachment.media_type.mime()),
+            );
+            response
+        }
         // The row says the blob should be here and it is not. That is a
         // retention/store inconsistency, not a caller error, and saying so
         // beats a bare 404 that reads like a bad link.
-        Ok(None) => HttpResponse::html(
-            410,
-            "Gone",
-            page(
-                "Evidence missing",
-                "<p>This attachment's row exists but its bytes are gone from the store. \
-                 Run <code>bossctl attachments sweep</code> to reconcile.</p>"
-                    .to_owned(),
-            ),
+        Ok(None) => html_response(
+            StatusCode::GONE,
+            "Evidence missing",
+            "<p>This attachment's row exists but its bytes are gone from the store. \
+             Run <code>bossctl attachments sweep</code> to reconcile.</p>"
+                .to_owned(),
         ),
         Err(err) => {
             tracing::warn!(attachment_id, error = %format!("{err:#}"), "evidence server: failed to read blob");
-            HttpResponse::html(
-                500,
-                "Internal Server Error",
-                page("Read failed", "<p>The stored image could not be read.</p>".to_owned()),
+            html_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Read failed",
+                "<p>The stored image could not be read.</p>".to_owned(),
             )
         }
     }
 }
 
-fn reclaimed_response(attachment: &WorkAttachment, reclaimed_at: &str) -> HttpResponse {
-    HttpResponse::html(
-        410,
-        "Gone",
-        page(
-            "Evidence reclaimed",
-            format!(
-                "<p>This screenshot was captured by execution <code>{}</code> on {} and reclaimed \
-                 by retention on {}.</p><p>Retention is bounded on purpose; see \
-                 <code>BOSS_ATTACHMENT_RETENTION_DAYS</code>.</p>",
-                escape(&attachment.execution_id),
-                time_html(&attachment.created_at),
-                time_html(reclaimed_at),
-            ),
+fn reclaimed_response(attachment: &WorkAttachment, reclaimed_at: &str) -> Response {
+    html_response(
+        StatusCode::GONE,
+        "Evidence reclaimed",
+        format!(
+            "<p>This screenshot was captured by execution <code>{}</code> on {} and reclaimed \
+             by retention on {}.</p><p>Retention is bounded on purpose; see \
+             <code>BOSS_ATTACHMENT_RETENTION_DAYS</code>.</p>",
+            escape(&attachment.execution_id),
+            time_html(&attachment.created_at),
+            time_html(reclaimed_at),
         ),
     )
 }
@@ -395,18 +335,6 @@ fn page(title: &str, body: String) -> String {
     )
 }
 
-fn index_page() -> String {
-    page(
-        "Boss evidence",
-        "<h1>Boss evidence</h1>\
-         <p class=\"sub\">Screenshots workers attached for their own verification and local inspection, served to loopback only.</p>\
-         <p>There is no global index by design. Open a work item's gallery directly \
-         (<code>/w/&lt;work-item-id&gt;</code>), or list \
-         what is stored with <code>bossctl attachments list</code>.</p>"
-            .to_owned(),
-    )
-}
-
 fn gallery_page(work_item_id: &str, label: &WorkItemLabel, attachments: &[WorkAttachment]) -> String {
     let mut body = String::new();
     body.push_str(&format!(
@@ -478,68 +406,38 @@ fn figure(attachment: &WorkAttachment) -> String {
     )
 }
 
-/// The loopback gallery URL for one work item.
-pub fn gallery_url_for(port: u16, work_item_id: &str) -> String {
-    format!("{}{}", base_url(port), attachment_gallery_path(work_item_id))
-}
-
 // ── Serving ─────────────────────────────────────────────────────────────────
 
-/// Bind the evidence surface to loopback. `Ok(None)` when it is disabled by
-/// configuration; `Err` when the port is taken (the caller logs and carries
-/// on — a missing evidence surface must never stop the engine booting).
+/// Bind the evidence surface to loopback. `Err` when the port is taken (the
+/// caller logs and carries on — a missing evidence surface must never stop the
+/// engine booting).
 pub async fn bind(port: u16) -> std::io::Result<TcpListener> {
     TcpListener::bind(("127.0.0.1", port)).await
 }
 
-/// Accept and answer forever. One request per connection (`Connection: close`)
-/// — this surface serves a browser clicking a link, not a keep-alive workload.
+/// Accept and answer requests on loopback until the listener closes.
 pub async fn serve(listener: TcpListener, catalog: Arc<dyn EvidenceCatalog>, store: AttachmentStore) {
+    let app = router(catalog, store);
     loop {
-        let (stream, _peer) = match listener.accept().await {
+        let (stream, _) = match listener.accept().await {
             Ok(accepted) => accepted,
             Err(err) => {
                 tracing::warn!(error = %err, "evidence server: accept failed");
                 continue;
             }
         };
-        let catalog = Arc::clone(&catalog);
-        let store = store.clone();
+        let service = TowerToHyperService::new(app.clone());
         boss_task_scope::spawn(async move {
-            if let Err(err) = handle_connection(stream, catalog.as_ref(), &store).await {
-                tracing::debug!(error = %err, "evidence server: connection ended early");
+            let io = TokioIo::new(stream);
+            if let Err(err) = http1::Builder::new()
+                .max_buf_size(MAX_REQUEST_HEAD_BYTES)
+                .serve_connection(io, service)
+                .await
+            {
+                tracing::debug!(error = %err, "evidence server: connection error");
             }
         });
     }
-}
-
-async fn handle_connection(
-    mut stream: TcpStream,
-    catalog: &dyn EvidenceCatalog,
-    store: &AttachmentStore,
-) -> std::io::Result<()> {
-    let mut head = Vec::with_capacity(1024);
-    let mut chunk = [0u8; 1024];
-    loop {
-        let read = stream.read(&mut chunk).await?;
-        if read == 0 {
-            break;
-        }
-        head.extend_from_slice(&chunk[..read]);
-        if head.windows(4).any(|w| w == b"\r\n\r\n") {
-            break;
-        }
-        if head.len() > MAX_REQUEST_HEAD_BYTES {
-            return Ok(());
-        }
-    }
-    let Some(request) = std::str::from_utf8(&head).ok().and_then(HttpRequest::parse) else {
-        return Ok(());
-    };
-    let include_body = request.method != "HEAD";
-    let response = respond(&request, catalog, store);
-    stream.write_all(&response.to_bytes(include_body)).await?;
-    stream.flush().await
 }
 
 #[cfg(test)]
@@ -547,6 +445,8 @@ mod tests {
     use super::*;
     use crate::image::png_bytes;
     use boss_protocol::AttachmentMediaType;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
 
     struct FakeCatalog {
         attachments: Vec<WorkAttachment>,
@@ -587,14 +487,6 @@ mod tests {
             .build()
     }
 
-    fn get(target: &str) -> HttpRequest {
-        HttpRequest {
-            method: "GET".to_owned(),
-            target: target.to_owned(),
-            host: Some("127.0.0.1:8419".to_owned()),
-        }
-    }
-
     fn fixture() -> (tempfile::TempDir, AttachmentStore, FakeCatalog, String) {
         let tmp = tempfile::tempdir().unwrap();
         let store = AttachmentStore::at(tmp.path().join("attachments"));
@@ -610,21 +502,67 @@ mod tests {
         (tmp, store, catalog, digest)
     }
 
-    #[test]
-    fn serves_the_image_bytes() {
-        let (_tmp, store, catalog, _digest) = fixture();
-        let response = respond(&get("/a/atc_new"), &catalog, &store);
-        assert_eq!(response.status, 200);
-        assert_eq!(response.content_type, "image/png");
-        assert_eq!(response.body, png_bytes(800, 600));
+    async fn spawn_server(catalog: FakeCatalog, store: AttachmentStore) -> u16 {
+        let listener = bind(0).await.expect("loopback bind");
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(serve(listener, Arc::new(catalog), store));
+        port
     }
 
-    #[test]
-    fn gallery_groups_by_execution_newest_first() {
+    async fn send_raw(port: u16, request: &str) -> (String, Vec<u8>) {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        let split = response.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        (
+            String::from_utf8_lossy(&response[..split]).into_owned(),
+            response[split + 4..].to_vec(),
+        )
+    }
+
+    async fn send(port: u16, method: &str, target: &str, host: Option<&str>) -> (String, Vec<u8>) {
+        let host_line = host.map(|h| format!("Host: {h}\r\n")).unwrap_or_default();
+        send_raw(port, &format!("{method} {target} HTTP/1.1\r\n{host_line}\r\n")).await
+    }
+
+    async fn get(port: u16, target: &str) -> (String, Vec<u8>) {
+        let host = format!("127.0.0.1:{port}");
+        send(port, "GET", target, Some(&host)).await
+    }
+
+    #[tokio::test]
+    async fn serves_the_image_bytes_end_to_end() {
         let (_tmp, store, catalog, _digest) = fixture();
-        let response = respond(&get("/w/task_1"), &catalog, &store);
-        assert_eq!(response.status, 200);
-        let html = String::from_utf8(response.body).unwrap();
+        let port = spawn_server(catalog, store).await;
+
+        let (head, body) = get(port, "/a/atc_new").await;
+        assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+        let head_lower = head.to_ascii_lowercase();
+        assert!(head_lower.contains("content-type: image/png"), "{head}");
+        assert!(head_lower.contains("x-content-type-options: nosniff"), "{head}");
+        assert!(head_lower.contains("cache-control: no-store"), "{head}");
+        assert!(head_lower.contains("referrer-policy: no-referrer"), "{head}");
+        assert!(head_lower.contains("content-security-policy:"), "{head}");
+        assert!(
+            !head_lower.contains("access-control-allow"),
+            "cross-origin script must never be able to read evidence bytes: {head}"
+        );
+        assert_eq!(
+            body,
+            png_bytes(800, 600),
+            "the bytes a browser receives are the bytes that were stored"
+        );
+    }
+
+    #[tokio::test]
+    async fn gallery_groups_by_execution_newest_first() {
+        let (_tmp, store, catalog, _digest) = fixture();
+        let port = spawn_server(catalog, store).await;
+
+        let (head, body) = get(port, "/w/task_1").await;
+        assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+        let html = String::from_utf8(body).unwrap();
 
         let newest = html.find("exec_2").expect("newest run must be rendered");
         let oldest = html.find("exec_1").expect("older run must be rendered");
@@ -632,153 +570,219 @@ mod tests {
         assert!(html.contains("latest run"), "the newest run is labelled");
         assert!(html.contains("src=\"/a/atc_new\""), "images are linked by id");
         assert!(html.contains("Wide table layout"), "the work item name titles the page");
-    }
-
-    #[test]
-    fn gallery_renders_the_timestamp_as_markup_not_text() {
-        let (_tmp, store, catalog, _digest) = fixture();
-        let html = String::from_utf8(respond(&get("/w/task_1"), &catalog, &store).body).unwrap();
         assert!(html.contains("<span title="), "{html}");
         assert!(!html.contains("&lt;span"), "{html}");
     }
 
-    #[test]
-    fn reclaimed_attachment_explains_itself_instead_of_404ing() {
+    #[tokio::test]
+    async fn reclaimed_attachment_explains_itself_instead_of_404ing() {
         let tmp = tempfile::tempdir().unwrap();
         let store = AttachmentStore::at(tmp.path().join("attachments"));
         let mut gone = attachment("atc_gone", "exec_1", "deadbeef");
         gone.reclaimed_at = Some("1700086400".to_owned());
-        let catalog = FakeCatalog {
-            attachments: vec![gone],
-        };
+        let port = spawn_server(
+            FakeCatalog {
+                attachments: vec![gone],
+            },
+            store,
+        )
+        .await;
 
-        let response = respond(&get("/a/atc_gone"), &catalog, &store);
-        assert_eq!(response.status, 410, "Gone, not Not Found");
-        let html = String::from_utf8(response.body).unwrap();
+        let (head, body) = get(port, "/a/atc_gone").await;
+        assert!(head.starts_with("HTTP/1.1 410 Gone"), "{head}");
+        let html = String::from_utf8(body).unwrap();
         assert!(html.contains("reclaimed by retention"), "{html}");
         assert!(html.contains("exec_1"), "says which run captured it: {html}");
     }
 
-    #[test]
-    fn rejects_a_non_loopback_host_header() {
+    #[tokio::test]
+    async fn rejects_a_non_loopback_host_header() {
         // DNS rebinding: evil.com resolves to 127.0.0.1, but the browser
         // still sends the attacker's hostname.
         let (_tmp, store, catalog, _digest) = fixture();
-        let request = HttpRequest {
-            host: Some("evil.example.com:8419".to_owned()),
-            ..get("/a/atc_new")
-        };
-        assert_eq!(respond(&request, &catalog, &store).status, 403);
+        let port = spawn_server(catalog, store).await;
 
-        let hostless = HttpRequest {
-            host: None,
-            ..get("/a/atc_new")
-        };
-        assert_eq!(respond(&hostless, &catalog, &store).status, 403);
+        let (head, _) = send(port, "GET", "/a/atc_new", Some("evil.example.com:8419")).await;
+        assert!(head.starts_with("HTTP/1.1 403 Forbidden"), "{head}");
+        assert!(
+            head.to_ascii_lowercase().contains("x-content-type-options: nosniff"),
+            "{head}"
+        );
+
+        let (hostless, _) = send(port, "GET", "/a/atc_new", None).await;
+        assert!(hostless.starts_with("HTTP/1.1 403 Forbidden"), "{hostless}");
     }
 
-    #[test]
-    fn rejects_writes_and_traversal() {
+    #[tokio::test]
+    async fn rejects_writes_and_traversal() {
         let (_tmp, store, catalog, _digest) = fixture();
-        let post = HttpRequest {
-            method: "POST".to_owned(),
-            ..get("/a/atc_new")
-        };
-        assert_eq!(respond(&post, &catalog, &store).status, 405);
-        assert_eq!(respond(&get("/a/../../etc/passwd"), &catalog, &store).status, 404);
-        assert_eq!(respond(&get("/a/%2e%2e%2fsecret"), &catalog, &store).status, 404);
-        assert_eq!(respond(&get("/nope"), &catalog, &store).status, 404);
+        let port = spawn_server(catalog, store).await;
+        let host = format!("127.0.0.1:{port}");
+
+        let (post, _) = send(port, "POST", "/a/atc_new", Some(&host)).await;
+        assert!(post.starts_with("HTTP/1.1 405 Method Not Allowed"), "{post}");
+
+        for path in ["/a/../../etc/passwd", "/a/%2e%2e%2fsecret", "/nope"] {
+            let (head, _) = get(port, path).await;
+            assert!(head.starts_with("HTTP/1.1 404 Not Found"), "{path}: {head}");
+        }
     }
 
-    #[test]
-    fn unknown_work_item_says_so() {
+    #[tokio::test]
+    async fn unknown_work_item_says_so() {
         let (_tmp, store, catalog, _digest) = fixture();
-        let response = respond(&get("/w/task_absent"), &catalog, &store);
-        assert_eq!(response.status, 404);
-        assert!(String::from_utf8(response.body).unwrap().contains("task_absent"));
+        let port = spawn_server(catalog, store).await;
+
+        let (head, body) = get(port, "/w/task_absent").await;
+        assert!(head.starts_with("HTTP/1.1 404 Not Found"), "{head}");
+        assert!(String::from_utf8(body).unwrap().contains("task_absent"));
     }
 
-    #[test]
-    fn query_strings_do_not_defeat_routing() {
+    #[tokio::test]
+    async fn query_strings_do_not_defeat_routing() {
         let (_tmp, store, catalog, _digest) = fixture();
-        assert_eq!(respond(&get("/a/atc_new?v=2"), &catalog, &store).status, 200);
+        let port = spawn_server(catalog, store).await;
+
+        let (head, _) = get(port, "/a/atc_new?v=2").await;
+        assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
     }
 
-    #[test]
-    fn captions_and_names_are_escaped() {
+    #[tokio::test]
+    async fn captions_and_names_are_escaped() {
         let tmp = tempfile::tempdir().unwrap();
         let store = AttachmentStore::at(tmp.path().join("attachments"));
         let mut hostile = attachment("atc_x", "exec_1", "aa");
         hostile.caption = "<script>alert(1)</script>".to_owned();
-        let catalog = FakeCatalog {
-            attachments: vec![hostile],
-        };
-        let html = String::from_utf8(respond(&get("/w/task_1"), &catalog, &store).body).unwrap();
+        let port = spawn_server(
+            FakeCatalog {
+                attachments: vec![hostile],
+            },
+            store,
+        )
+        .await;
+
+        let (_, body) = get(port, "/w/task_1").await;
+        let html = String::from_utf8(body).unwrap();
         assert!(!html.contains("<script>"), "worker-supplied text must be escaped");
         assert!(html.contains("&lt;script&gt;"));
     }
 
-    #[test]
-    fn parses_a_request_head() {
-        let request = HttpRequest::parse("GET /w/task_1 HTTP/1.1\r\nHost: 127.0.0.1:8419\r\nAccept: */*\r\n\r\n")
-            .expect("a normal browser GET must parse");
-        assert_eq!(request.method, "GET");
-        assert_eq!(request.target, "/w/task_1");
-        assert_eq!(request.host.as_deref(), Some("127.0.0.1:8419"));
-        assert!(HttpRequest::parse("garbage").is_none());
-    }
-
-    #[test]
-    fn head_response_omits_the_body_but_keeps_the_length() {
+    #[tokio::test]
+    async fn head_response_omits_the_body_but_keeps_the_length() {
         let (_tmp, store, catalog, _digest) = fixture();
-        let response = respond(&get("/a/atc_new"), &catalog, &store);
-        let wire = response.to_bytes(false);
-        let text = String::from_utf8_lossy(&wire);
-        assert!(text.contains(&format!("Content-Length: {}", response.body.len())));
-        assert!(!wire.ends_with(&response.body));
-    }
+        let port = spawn_server(catalog, store).await;
+        let host = format!("127.0.0.1:{port}");
+        let expected_len = png_bytes(800, 600).len();
 
-    #[test]
-    fn responses_never_carry_cors_headers() {
-        let (_tmp, store, catalog, _digest) = fixture();
-        let wire = respond(&get("/a/atc_new"), &catalog, &store).to_bytes(true);
-        let text = String::from_utf8_lossy(&wire);
+        let (head, body) = send(port, "HEAD", "/a/atc_new", Some(&host)).await;
+        assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
         assert!(
-            !text.to_ascii_lowercase().contains("access-control-allow"),
-            "cross-origin script must never be able to read evidence bytes"
+            head.to_ascii_lowercase()
+                .contains(&format!("content-length: {expected_len}")),
+            "{head}"
         );
-        assert!(text.contains("X-Content-Type-Options: nosniff"));
+        assert!(body.is_empty(), "HEAD must not include a body");
+    }
+
+    #[tokio::test]
+    async fn scope_shutdown_cancels_partial_request_connection_and_releases_catalog() {
+        let (_tmp, store, catalog, _digest) = fixture();
+        let catalog: Arc<dyn EvidenceCatalog> = Arc::new(catalog);
+        let weak_catalog = Arc::downgrade(&catalog);
+        let listener = bind(0).await.expect("loopback bind");
+        let port = listener.local_addr().unwrap().port();
+
+        boss_task_scope::run(async move {
+            boss_task_scope::spawn(serve(listener, catalog, store));
+
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            stream
+                .write_all(b"GET /a/atc_new HTTP/1.1\r\nHost: 127.0.0.1")
+                .await
+                .unwrap();
+
+            // Wait until the accept loop has spawned the connection task,
+            // which holds a cloned Router (and therefore a strong Arc to the catalog).
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while weak_catalog.strong_count() < 2 {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("accepted connection should hold a catalog reference");
+
+            boss_task_scope::shutdown().await;
+
+            assert!(
+                weak_catalog.upgrade().is_none(),
+                "scope shutdown must cancel and drain open connections and release the catalog"
+            );
+
+            let mut buf = [0u8; 64];
+            let read = tokio::time::timeout(std::time::Duration::from_secs(2), stream.read(&mut buf))
+                .await
+                .expect("client read should finish promptly after scope shutdown");
+            match read {
+                Ok(0) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => {}
+                other => panic!("expected connection close (EOF or reset) on scope shutdown, got {other:?}"),
+            }
+        })
+        .await;
+    }
+
+    async fn read_response_lossy(port: u16, request: &str) -> String {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let _ = stream.write_all(request.as_bytes()).await;
+        let mut response = Vec::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            match stream.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => response.extend_from_slice(&buf[..n]),
+                Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => break,
+                Err(err) => panic!("unexpected read error: {err}"),
+            }
+        }
+        String::from_utf8_lossy(&response).into_owned()
+    }
+
+    #[tokio::test]
+    async fn enforces_request_head_size_limit_at_transport() {
+        let (_tmp, store, catalog, _digest) = fixture();
+        let port = spawn_server(catalog, store).await;
+        let host = format!("127.0.0.1:{port}");
+
+        // Ordinary request within the limit still succeeds.
+        let (ok, _) = get(port, "/a/atc_new").await;
+        assert!(ok.starts_with("HTTP/1.1 200 OK"), "{ok}");
+
+        // Incomplete oversized head (no trailing CRLFCRLF).
+        let incomplete = format!(
+            "GET /a/atc_new HTTP/1.1\r\nHost: {host}\r\nX-Pad: {}",
+            "a".repeat(MAX_REQUEST_HEAD_BYTES)
+        );
+        let incomplete_head = read_response_lossy(port, &incomplete).await;
+        assert!(
+            incomplete_head.starts_with("HTTP/1.1 431"),
+            "oversized incomplete head should be rejected: {incomplete_head}"
+        );
+
+        // Complete oversized head padded with header optional whitespace.
+        let ws_padded = format!(
+            "GET /a/atc_new HTTP/1.1\r\nHost: {host}\r\nX-Pad:{}v\r\n\r\n",
+            " ".repeat(MAX_REQUEST_HEAD_BYTES)
+        );
+        let ws_head = read_response_lossy(port, &ws_padded).await;
+        assert!(
+            ws_head.starts_with("HTTP/1.1 431"),
+            "whitespace-padded oversized head should be rejected: {ws_head}"
+        );
     }
 
     #[test]
     fn port_config_reads_the_env_override() {
         assert_eq!(base_url(8419), "http://127.0.0.1:8419");
         assert_eq!(gallery_url_for(8419, "task_1"), "http://127.0.0.1:8419/w/task_1");
-    }
-
-    #[tokio::test]
-    async fn end_to_end_over_a_real_socket() {
-        let (_tmp, store, catalog, _digest) = fixture();
-        let listener = bind(0).await.expect("loopback bind");
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(serve(listener, Arc::new(catalog), store));
-
-        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        stream
-            .write_all(format!("GET /a/atc_new HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes())
-            .await
-            .unwrap();
-        let mut response = Vec::new();
-        stream.read_to_end(&mut response).await.unwrap();
-
-        let split = response.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
-        let head = String::from_utf8_lossy(&response[..split]);
-        assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
-        assert!(head.contains("Content-Type: image/png"), "{head}");
-        assert_eq!(
-            &response[split + 4..],
-            png_bytes(800, 600).as_slice(),
-            "the bytes a browser receives are the bytes that were stored"
-        );
     }
 }
