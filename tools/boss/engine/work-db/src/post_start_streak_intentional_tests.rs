@@ -470,31 +470,9 @@ fn engine_raised_confirmation_question_on_bare_blocked_run_still_counts_and_keep
     // `raise_engine_decision_in_tx` raises a confirmation question even though
     // the worker itself submitted no question.
     let pr_url = "https://github.com/org/repo/pull/5701";
-    let review = boss_pr_review::ReviewResult {
-        pr_url: pr_url.into(),
-        head_sha: "cafebabe".into(),
-        summary: "One high finding.".into(),
-        revision_warranted: true,
-        findings: vec![
-            boss_pr_review::ReviewFinding::builder()
-                .id("C1")
-                .sources(vec!["claude_reviewer".into()])
-                .severity(boss_pr_review::ReviewFindingSeverity::High)
-                .category(boss_pr_review::ReviewFindingCategory::Correctness)
-                .file("src/lib.rs")
-                .title("Bug")
-                .detail("Detail.")
-                .confidence(boss_pr_review::ReviewFindingConfidence::High)
-                .build(),
-        ],
-        regression_check: boss_pr_review::RegressionCheck {
-            performed: true,
-            suspected_deletions: vec![],
-        },
-    };
     let rev_item = fx.stuck_chore("Revision item");
     fx.sql(&format!(
-        "UPDATE tasks SET kind = 'revision', pr_url = '{pr_url}', parent_task_id = '{}' WHERE id = '{rev_item}'",
+        "UPDATE tasks SET kind = 'revision', status = 'active', blocked_reason = NULL, pr_url = '{pr_url}', parent_task_id = '{}' WHERE id = '{rev_item}'",
         items[0]
     ));
     let rev_exec = fx.post_start_run(
@@ -505,16 +483,17 @@ fn engine_raised_confirmation_question_on_bare_blocked_run_still_counts_and_keep
         None,
         now(),
     );
-    let review_json = serde_json::to_string(&review).unwrap();
     let now_s = now();
     fx.sql(&format!(
-        "INSERT INTO review_finding_batches (id, work_item_id, pr_url, head_sha, source_run_id, findings_json, created_at)
-         VALUES ('batch_1', '{rev_item}', '{pr_url}', 'cafebabe', 'run_rev', '{}', '{now_s}')",
-        review_json.replace('\'', "''")
-    ));
-    fx.sql(&format!(
-        "INSERT INTO review_finding_dispositions (id, batch_id, finding_id, work_item_id, execution_id, disposition, evidence, owner_decision_required, created_at)
-         VALUES ('disp_1', 'batch_1', 'C1', '{rev_item}', '{rev_exec}', 'rejected_premise', 'src/lib.rs:1 handles this', 1, '{now_s}')"
+        "INSERT INTO pr_review_finding_dispositions (
+             id, proposal_id, work_item_id, pr_url, review_round, finding_id,
+             severity, reviewer_sources_json, disposition, evidence,
+             triggered_confirmation, owner_answer, owner_answered_at, created_at, updated_at
+         ) VALUES (
+             'disp_1', 'prop_disp_1', '{rev_item}', '{pr_url}', 1, 'C1',
+             'high', '[\"claude_reviewer\"]', 'rejected_premise', 'src/lib.rs:1 handles this',
+             1, NULL, NULL, '{now_s}', '{now_s}'
+         )"
     ));
     // Bare-blocked failure with NO caller-supplied worker question.
     fx.db
@@ -524,6 +503,12 @@ fn engine_raised_confirmation_question_on_bare_blocked_run_still_counts_and_keep
             crate::WorkerFailureBasis::DeclaredBlocked,
         )
         .unwrap();
+    let questions = fx.db.list_operator_questions(&rev_item).unwrap();
+    assert_eq!(
+        questions.len(),
+        1,
+        "expected engine to raise confirmation question for owed rejection: {questions:?}"
+    );
 
     let conn = fx.db.connect().unwrap();
     let (cause, error): (Option<String>, String) = conn
