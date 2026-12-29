@@ -16,7 +16,8 @@
 # must stay the same expression as the query below (mac_app_build_decision_test
 # compares them).
 #
-# Also provides ci_build_keep_going_flag, for every build and Clippy invocation.
+# Also provides ci_build_keep_going_flag, used by the bazel-build-test.sh build +
+# Clippy command and by clippy_manual_targets.
 #
 # Usage: clippy_manual_targets [-//excluded/pattern/... ...]
 # Each argument is a negative pattern (leading "-") limiting the scope to match

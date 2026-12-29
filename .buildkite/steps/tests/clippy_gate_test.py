@@ -115,8 +115,9 @@ bazel_verify_only() { printf '%s\\n' "$*" >> "$CALLS"; }
                         if name == 'bazel-build-test.sh':
                             keep_going = [kind not in queue] * 2
                         else:
-                            # The Apple build never passed --keep_going; only
-                            # its manual-target Clippy depends on the build.
+                            # The Apple build passes no --keep_going in any build;
+                            # only its manual-target Clippy depends on the kind
+                            # of build.
                             keep_going = [False, kind not in queue]
                         self.assertEqual(['--keep_going' in cmd for cmd in build_phase],
                                          keep_going)
