@@ -26,7 +26,7 @@ fn worker(id: &str, kind: ExecutionKind, activity: WorkerActivity) -> LiveWorker
 
 fn classify(db: &WorkDb, states: &[LiveWorkerState]) -> BTreeMap<String, DoingSection> {
     let projection = crate::app::live_worker_board_projection::LiveWorkerBoardProjection::default();
-    let inputs = projection.inputs_for(db, states);
+    let inputs = projection.inputs_for(db, states, true);
     classify_doing_sections(&inputs.doing, states)
 }
 

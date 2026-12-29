@@ -29,10 +29,14 @@ pub enum Enrolment<'a> {
 /// Classify a family from the arms its launched executions recorded for one
 /// experiment. `first_driver` and `applicable_drivers` scope the experiment to
 /// the drivers it applies to; `None` for the latter means every driver.
+///
+/// When `enrol_kiro` is false, a family first launched on Kiro is
+/// `NotApplicable` regardless of declared scope.
 pub fn experiment_enrolment<'a>(
     arms: &'a [RecordedLaunchArm],
     first_driver: Option<&str>,
     applicable_drivers: Option<&[&str]>,
+    enrol_kiro: bool,
 ) -> Enrolment<'a> {
     let mut recorded = arms.iter().filter_map(|arm| match arm {
         RecordedLaunchArm::Arm(value) => Some(value.as_str()),
@@ -44,10 +48,7 @@ pub fn experiment_enrolment<'a>(
         }
         return Enrolment::NotRecorded;
     };
-    if first_driver == Some(DRIVER_SLUG_KIRO) {
-        // Credit-billed Kiro families expose credits rather than exact token
-        // classes and are never applicable to token experiments, even if an
-        // experiment names `kiro` in `applicable_drivers`.
+    if !enrol_kiro && first_driver == Some(DRIVER_SLUG_KIRO) {
         return Enrolment::NotApplicable;
     }
     if let Some(drivers) = applicable_drivers {
@@ -86,18 +87,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn kiro_is_not_applicable_even_when_explicitly_listed() {
+    fn kiro_enrolment_follows_the_kill_switch_and_declared_scope() {
         let arms = [RecordedLaunchArm::Arm("treatment".to_owned())];
         assert_eq!(
-            experiment_enrolment(&arms, Some(DRIVER_SLUG_KIRO), None),
+            experiment_enrolment(&arms, Some(DRIVER_SLUG_KIRO), None, true),
+            Enrolment::Arm("treatment")
+        );
+        assert_eq!(
+            experiment_enrolment(&arms, Some(DRIVER_SLUG_KIRO), Some(&[DRIVER_SLUG_KIRO]), true),
+            Enrolment::Arm("treatment")
+        );
+        assert_eq!(
+            experiment_enrolment(&arms, Some("claude"), Some(&["claude", DRIVER_SLUG_KIRO]), true),
+            Enrolment::Arm("treatment")
+        );
+        assert_eq!(
+            experiment_enrolment(&arms, Some(DRIVER_SLUG_KIRO), Some(&["claude"]), true),
             Enrolment::NotApplicable
         );
         assert_eq!(
-            experiment_enrolment(&arms, Some(DRIVER_SLUG_KIRO), Some(&[DRIVER_SLUG_KIRO])),
+            experiment_enrolment(&arms, Some(DRIVER_SLUG_KIRO), None, false),
             Enrolment::NotApplicable
         );
         assert_eq!(
-            experiment_enrolment(&arms, Some("claude"), Some(&["claude", DRIVER_SLUG_KIRO])),
+            experiment_enrolment(&arms, Some(DRIVER_SLUG_KIRO), Some(&[DRIVER_SLUG_KIRO]), false),
+            Enrolment::NotApplicable
+        );
+        assert_eq!(
+            experiment_enrolment(&arms, Some("claude"), None, false),
+            Enrolment::Arm("treatment")
+        );
+        assert_eq!(
+            experiment_enrolment(&arms, Some("claude"), Some(&["claude"]), false),
             Enrolment::Arm("treatment")
         );
     }

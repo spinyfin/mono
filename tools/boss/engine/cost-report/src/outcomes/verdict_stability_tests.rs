@@ -567,3 +567,38 @@ fn families_guardrail_excludes_live_no_pr_family_and_counts_it_once_terminal() {
         .arms[0];
     assert_eq!(settled_arm.guardrail_projection.as_ref().unwrap().observed, 2);
 }
+
+#[test]
+fn post_merge_kiro_review_only_excludes_matching_per_run_stages() {
+    let mut family = family(TREATMENT, 0);
+    let mut pre_merge = run("implementation".into(), 123);
+    pre_merge.pipeline_stage = Some("filed_work".into());
+    family.runs.push(pre_merge);
+    let mut review = run("kiro-review".into(), 0);
+    review.driver = Some("kiro".into());
+    review.input_tokens = None;
+    family.post_merge_runs.push(review);
+    let families = [&family];
+    for enrol_kiro in [false, true] {
+        let options = ExperimentOutcomesOptions {
+            enrol_kiro,
+            ..options()
+        };
+        for (stage, expected) in [("filed_work", Some(123.0)), ("post_merge_review", None)] {
+            let scope = StageScope {
+                experiment: "post_merge_review_sonnet",
+                primary_stage: stage,
+                predicate_label: None,
+            };
+            let sample = sample(
+                &families,
+                TREATMENT,
+                &options,
+                Some(scope),
+                HeadlineMetric::StagePerRun(stage),
+            );
+            assert_eq!(sample.mean(), expected, "{stage}");
+            assert_eq!(sample.unmeasured_runs, 0);
+        }
+    }
+}

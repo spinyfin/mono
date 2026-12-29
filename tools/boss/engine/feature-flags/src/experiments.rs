@@ -119,11 +119,17 @@ pub enum ApplicableDrivers {
 }
 
 impl ApplicableDrivers {
-    /// Whether `driver` is inside this token experiment's applicable set.
+    /// Whether `driver` is inside this experiment's declared applicable set.
+    /// Kiro follows that set; the live [`KIRO_EXPERIMENT_ENROLMENT_FLAG`] overlay
+    /// is applied by [`Self::includes_with_kiro_enrolment`].
     pub fn includes(self, driver: &str) -> bool {
-        // Kiro reports credits, never tokens, so token experiments exclude it.
-        // Bedrock reports four token classes with metered Ergo list prices.
-        if driver == "kiro" {
+        self.includes_with_kiro_enrolment(driver, true)
+    }
+
+    /// [`Self::includes`] with the live [`KIRO_EXPERIMENT_ENROLMENT_FLAG`] value.
+    /// When `enrol_kiro` is false, Kiro is excluded regardless of declared scope.
+    pub fn includes_with_kiro_enrolment(self, driver: &str, enrol_kiro: bool) -> bool {
+        if driver == "kiro" && !enrol_kiro {
             return false;
         }
         match self {
@@ -700,7 +706,10 @@ fn resolve_arms_inner(
                 return None;
             }
             if let Some(driver) = driver
-                && !spec.focus.applicable_drivers.includes(driver)
+                && !spec
+                    .focus
+                    .applicable_drivers
+                    .includes_with_kiro_enrolment(driver, flag(KIRO_EXPERIMENT_ENROLMENT_FLAG))
             {
                 return Some((spec.key, ExperimentArm::NotApplicable));
             }

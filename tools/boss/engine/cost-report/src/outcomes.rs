@@ -75,8 +75,17 @@ const CONTROL: &str = "control";
 use boss_engine_storage_values::{Enrolment, experiment_enrolment};
 mod compact_build;
 
-fn enrolment<'a>(family: &'a FamilyOutcomeRecord, applicable_drivers: Option<&[&str]>) -> Enrolment<'a> {
-    experiment_enrolment(&family.launch_arms, family.first_driver.as_deref(), applicable_drivers)
+fn enrolment<'a>(
+    family: &'a FamilyOutcomeRecord,
+    applicable_drivers: Option<&[&str]>,
+    enrol_kiro: bool,
+) -> Enrolment<'a> {
+    experiment_enrolment(
+        &family.launch_arms,
+        family.first_driver.as_deref(),
+        applicable_drivers,
+        enrol_kiro,
+    )
 }
 
 /// Fold the families of `experiment` (or every family, when `None`) into
@@ -100,7 +109,7 @@ pub fn build_experiment_outcomes_in_window(
 
 /// Options controlling how [`build_experiment_outcomes_with_options`] scopes
 /// arms, qualifying families, and per-run stage statistics.
-#[derive(Debug, Clone, Default, bon::Builder)]
+#[derive(Debug, Clone, bon::Builder)]
 pub struct ExperimentOutcomesOptions<'a> {
     /// Emergency rollback for the completed-execution verdict sample. The
     /// default excludes live token counters and launch-only coverage gaps.
@@ -130,6 +139,35 @@ pub struct ExperimentOutcomesOptions<'a> {
     /// Kiro credit allowance used by the quota-share Kiro line. When absent
     /// and the arm has Kiro runs, that line reads "allowance not set".
     pub kiro: Option<&'a KiroAllowance>,
+    /// When false, a family first launched on Kiro is NotApplicable at readout
+    /// regardless of declared scope. Matches `kiro_experiment_enrolment`
+    /// (default on).
+    #[builder(default = true)]
+    pub enrol_kiro: bool,
+}
+
+impl Default for ExperimentOutcomesOptions<'_> {
+    fn default() -> Self {
+        Self {
+            legacy_live_verdict: false,
+            event_records: None,
+            guardrail: None,
+            qualification_source: None,
+            expected_treatment_share: None,
+            observed_at_epoch_s: None,
+            experiment: None,
+            primary_stage: None,
+            run_predicate_label: None,
+            has_run_predicate: false,
+            reached_stage: false,
+            applicable_drivers: None,
+            since_epoch_s: None,
+            until_epoch_s: None,
+            quota_calibration: None,
+            kiro: None,
+            enrol_kiro: true,
+        }
+    }
 }
 
 /// Active stage scope for an experiment with a registered `primary_stage`.
@@ -253,7 +291,7 @@ pub fn build_experiment_outcomes_with_options(
         arm_labels.iter().map(|arm| (*arm, Vec::new())).collect();
     for family in families {
         if let Some(reason) = family.exclusion.as_deref() {
-            let arm = match enrolment(family, scoped_drivers) {
+            let arm = match enrolment(family, scoped_drivers, options.enrol_kiro) {
                 Enrolment::Arm(arm) => arm,
                 Enrolment::NotApplicable => "not_applicable",
                 Enrolment::NotEnrolled => "not_enrolled",
@@ -269,7 +307,7 @@ pub fn build_experiment_outcomes_with_options(
             cohorts.entry(ALL_FAMILIES_ARM).or_default().push(family);
             continue;
         }
-        match enrolment(family, scoped_drivers) {
+        match enrolment(family, scoped_drivers, options.enrol_kiro) {
             Enrolment::NotEnrolled => not_enrolled += 1,
             Enrolment::NotRecorded => not_recorded += 1,
             Enrolment::NotApplicable => not_applicable += 1,

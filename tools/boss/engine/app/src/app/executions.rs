@@ -354,7 +354,13 @@ pub(super) async fn handle_list_executions(ctx: Dispatch, req: FrontendRequest) 
                     executions.len()
                 };
                 let ids: Vec<_> = executions[..projection_len].iter().map(|e| e.id.as_str()).collect();
-                match work_db.execution_experiments(&ids, &experiment_applicable_drivers) {
+                match work_db.execution_experiments(
+                    &ids,
+                    &experiment_applicable_drivers,
+                    server_state
+                        .feature_flags
+                        .is_enabled(boss_feature_flags::KIRO_EXPERIMENT_ENROLMENT_FLAG),
+                ) {
                     Ok(mut experiments) => {
                         for execution in &mut executions[..projection_len] {
                             *execution.experiments = experiments.remove(&execution.id).unwrap_or_default();
@@ -415,6 +421,7 @@ pub(super) async fn handle_get_task_runtime(ctx: Dispatch, req: FrontendRequest)
 
 pub(super) async fn handle_get_execution(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
+        server_state,
         work_db,
         sink,
         request_id,
@@ -425,7 +432,13 @@ pub(super) async fn handle_get_execution(ctx: Dispatch, req: FrontendRequest) {
     };
     match work_db.get_execution(&id) {
         Ok(mut execution) => {
-            match work_db.execution_experiments(&[&execution.id], &experiment_applicable_drivers) {
+            match work_db.execution_experiments(
+                &[&execution.id],
+                &experiment_applicable_drivers,
+                server_state
+                    .feature_flags
+                    .is_enabled(boss_feature_flags::KIRO_EXPERIMENT_ENROLMENT_FLAG),
+            ) {
                 Ok(mut values) => {
                     *execution.experiments = values.remove(&execution.id).unwrap_or_default();
                 }

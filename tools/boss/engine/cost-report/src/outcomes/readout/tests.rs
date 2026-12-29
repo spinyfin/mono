@@ -344,3 +344,72 @@ fn ci_release_readout_includes_whole_family_cost_slot_time_and_quality() {
             .contains("all revisions and CI fixes")
     );
 }
+
+fn kiro_only_family(arm: &str, index: usize) -> FamilyOutcomeRecord {
+    let mut family = family(arm, index, true, None);
+    family.first_driver = Some(boss_protocol::DRIVER_SLUG_KIRO.into());
+    family.runs[0].driver = Some(boss_protocol::DRIVER_SLUG_KIRO.into());
+    family
+}
+
+fn mixed_kiro_family(arm: &str, index: usize, tokens: i64) -> FamilyOutcomeRecord {
+    let mut family = priced_family(arm, index, tokens);
+    family.first_driver = Some("claude".into());
+    let mut kiro = family.runs[0].clone();
+    kiro.run_id = format!("{arm}-{index}-kiro");
+    kiro.execution_id = format!("exec-{arm}-{index}-kiro");
+    kiro.driver = Some(boss_protocol::DRIVER_SLUG_KIRO.into());
+    kiro.model = None;
+    kiro.input_tokens = None;
+    kiro.output_tokens = None;
+    kiro.cache_creation_tokens = None;
+    kiro.cache_read_tokens = None;
+    family.runs.push(kiro);
+    family
+}
+
+#[test]
+fn adding_merged_kiro_only_and_mixed_families_leaves_the_token_readout_unchanged() {
+    let mut base = arm(TREATMENT, 30, 30, 100);
+    base.extend(arm(CONTROL, 30, 30, 10_000));
+    let (base_readout, _) = read(&base, &options());
+    let base_tokens = metric(&base_readout, "tokens_per_merged_family").clone();
+
+    let mut with_kiro = base.clone();
+    with_kiro.push(kiro_only_family(TREATMENT, 90));
+    with_kiro.push(mixed_kiro_family(TREATMENT, 91, 9_000_000));
+    let (kiro_readout, _) = read(&with_kiro, &options());
+    let kiro_tokens = metric(&kiro_readout, "tokens_per_merged_family");
+
+    assert_eq!(kiro_tokens.treatment, base_tokens.treatment);
+    assert_eq!(kiro_tokens.control, base_tokens.control);
+    assert_eq!(kiro_tokens.difference, base_tokens.difference);
+    assert_eq!(kiro_tokens.interval_low, base_tokens.interval_low);
+    assert_eq!(kiro_tokens.interval_high, base_tokens.interval_high);
+    assert_eq!(kiro_tokens.verdict, base_tokens.verdict);
+    assert_eq!(kiro_tokens.reason, base_tokens.reason);
+    assert_eq!(kiro_tokens.treatment_n, base_tokens.treatment_n);
+    assert_eq!(kiro_tokens.control_n, base_tokens.control_n);
+}
+
+#[test]
+fn post_merge_kiro_review_keeps_pre_merge_token_readout_samples() {
+    let mut families = arm(TREATMENT, GATE, GATE, 100);
+    families.extend(arm(CONTROL, GATE, GATE, 10_000));
+    let mut options = options();
+    options.enrol_kiro = false;
+    let (baseline, _) = read(&families, &options);
+    for family in &mut families {
+        family.first_driver = Some("claude".into());
+        let mut review = family.runs[0].clone();
+        review.driver = Some("kiro".into());
+        review.pipeline_stage = Some("post_merge_review".into());
+        review.input_tokens = None;
+        family.post_merge_runs.push(review);
+    }
+    let (with_reviews, _) = read(&families, &options);
+    let tokens = metric(&with_reviews, "tokens_per_merged_family");
+    assert_eq!(tokens.treatment_n, GATE as u64);
+    assert_eq!(tokens.control_n, GATE as u64);
+    assert_eq!(tokens, metric(&baseline, "tokens_per_merged_family"));
+}
