@@ -767,6 +767,7 @@ private struct CommentRow: View {
                             RoundedRectangle(cornerRadius: 4)
                                 .stroke(Color.accentColor.opacity(0.25), lineWidth: 0.5)
                         )
+                        .padding(.trailing, 42)
                 }
 
                 StructuredText(markdown: comment.body)
@@ -803,8 +804,8 @@ private struct CommentRow: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
 
-            // Action buttons: show in document + dismiss, stacked at top-right.
-            VStack(spacing: 4) {
+            // Action buttons: show in document + dismiss, side-by-side at top-right.
+            HStack(spacing: 6) {
                 Button {
                     layer.jumpTo(comment)
                 } label: {
@@ -830,8 +831,8 @@ private struct CommentRow: View {
                 .help("Dismiss comment")
                 .accessibilityIdentifier("comment-dismiss")
             }
-            .padding(.top, 8)
-            .padding(.trailing, 8)
+            .padding(.top, 12)
+            .padding(.trailing, 10)
         }
     }
 }

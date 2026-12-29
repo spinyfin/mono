@@ -1596,8 +1596,6 @@ mod revision_dispatch;
 
 #[cfg(test)]
 mod proposed_edit_tests;
-#[cfg(test)]
-mod revision_dispatch_tests;
 pub(super) use proposed_edit::{handle_comments_approve_edit, handle_comments_dismiss_edit};
 pub(super) use revision_dispatch::handle_comments_revise_doc;
 

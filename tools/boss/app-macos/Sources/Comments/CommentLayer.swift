@@ -1392,23 +1392,54 @@ final class CommentLayer: NSObject, ObservableObject {
             let shownPlain = currentShownProjection()
             if !shownPlain.isEmpty {
                 // Prefer the host's authoritative document chunk range (carried
-                // by `MarkdownChunkRangeMarkerView`), which counts every chunk
+                // by `MarkdownChunkRangeMarkerNSView`), which counts every chunk
                 // in source order including collapsed and unmounted ones.
-                if let chunkStartOffset = chunkProjectionStartOffset(for: host) {
-                    let lower = chunkStartOffset + effectiveBefore.count
-                    let upper = lower + parts.trimmed.count
-                    if lower >= 0, upper <= shownPlain.count {
+                if let chunkMarker = chunkRangeMarker(for: host),
+                   let chunkRange = chunkProjectionRange(for: chunkMarker, in: shownPlain)
+                {
+                    let lower = Self.resolveSelectionOffset(
+                        of: parts.trimmed,
+                        effectiveBefore: effectiveBefore,
+                        effectiveAfter: effectiveAfter,
+                        host: host,
+                        withinChunkRange: chunkRange,
+                        chunkMarker: chunkMarker,
+                        in: shownPlain,
+                        root: (hostWindow ?? NSApp.keyWindow)?.contentView
+                    )
+                    if let lower, lower >= chunkRange.lowerBound, lower + parts.trimmed.count <= chunkRange.upperBound {
+                        let upper = lower + parts.trimmed.count
                         let selStart = shownPlain.index(shownPlain.startIndex, offsetBy: lower)
-                        let selEnd = shownPlain.index(shownPlain.startIndex, offsetBy: upper)
-                        if String(shownPlain[selStart..<selEnd]) == parts.trimmed {
-                            let occ = countOccurrencesIn(prefix: String(shownPlain[..<selStart]), of: parts.trimmed)
-                            return CapturedSelection(
-                                text: parts.trimmed,
-                                shownRange: lower..<upper,
-                                occurrenceIndex: occ
-                            )
-                        }
+                        let occ = countOccurrencesIn(prefix: String(shownPlain[..<selStart]), of: parts.trimmed)
+                        return CapturedSelection(
+                            text: parts.trimmed,
+                            shownRange: lower..<upper,
+                            occurrenceIndex: occ
+                        )
                     }
+                    // Never apply a host-local occurrence ordinal to the whole
+                    // document when the host sits inside an authoritative chunk.
+                    let chunkStartIdx = shownPlain.index(shownPlain.startIndex, offsetBy: chunkRange.lowerBound)
+                    let chunkEndIdx = shownPlain.index(shownPlain.startIndex, offsetBy: chunkRange.upperBound)
+                    let chunkSlice = String(shownPlain[chunkStartIdx..<chunkEndIdx])
+                    let candidates = HighlightingMarkdownParser.flexibleMatchRanges(of: parts.trimmed, in: chunkSlice)
+                    if let best = Self.bestMatchingRange(
+                        in: candidates,
+                        within: chunkSlice,
+                        before: effectiveBefore,
+                        after: effectiveAfter
+                    ) {
+                        let matchLower = chunkRange.lowerBound + chunkSlice.distance(from: chunkSlice.startIndex, to: best.lowerBound)
+                        let matchUpper = chunkRange.lowerBound + chunkSlice.distance(from: chunkSlice.startIndex, to: best.upperBound)
+                        let selStart = shownPlain.index(shownPlain.startIndex, offsetBy: matchLower)
+                        let occ = countOccurrencesIn(prefix: String(shownPlain[..<selStart]), of: parts.trimmed)
+                        return CapturedSelection(
+                            text: parts.trimmed,
+                            shownRange: matchLower..<matchUpper,
+                            occurrenceIndex: occ
+                        )
+                    }
+                    return CapturedSelection(text: parts.trimmed, shownRange: nil, occurrenceIndex: -1)
                 } else if !hasChunkRangeMarkers(),
                           let chunkOccurrence = chunkOccurrenceIndexIfUnambiguous(of: host, matchingChunkText: chunkText),
                           let chunkRange = Self.nthOccurrenceRange(of: chunkText, index: chunkOccurrence, in: shownPlain)
@@ -1427,7 +1458,7 @@ final class CommentLayer: NSObject, ObservableObject {
                     }
                 }
             }
-            let occ = countOccurrencesIn(prefix: effectiveBefore, of: parts.trimmed)
+            let occ = hasChunkRangeMarkers() ? -1 : countOccurrencesIn(prefix: effectiveBefore, of: parts.trimmed)
             return CapturedSelection(text: parts.trimmed, shownRange: nil, occurrenceIndex: occ)
         }
 
@@ -1505,16 +1536,22 @@ final class CommentLayer: NSObject, ObservableObject {
         return !Self.descendants(of: root, as: MarkdownChunkRangeMarkerNSView.self).isEmpty
     }
 
-    /// Resolves the authoritative starting character offset of `targetHost`'s
-    /// chunk in the document's shown projection by matching its view frame
-    /// against the `MarkdownChunkRangeMarkerNSView` placed behind each chunk.
+    /// Resolves the `MarkdownChunkRangeMarkerNSView` enclosing `targetHost`
+    /// by matching its view frame against the markers placed behind each chunk.
     ///
     /// Searches `targetWindow.contentView` rather than `scopeView` because
     /// `scopeView` is the sibling window-binder view (it has no descendants).
-    private func chunkProjectionStartOffset(for targetHost: any TextualSelectionHost) -> Int? {
+    private func chunkRangeMarker(for targetHost: any TextualSelectionHost) -> MarkdownChunkRangeMarkerNSView? {
         let targetWindow = hostWindow ?? NSApp.keyWindow
         guard let root = targetWindow?.contentView else { return nil }
-        let markers = Self.descendants(of: root, as: MarkdownChunkRangeMarkerNSView.self)
+        return Self.chunkRangeMarker(for: targetHost, in: root)
+    }
+
+    private static func chunkRangeMarker(
+        for targetHost: any TextualSelectionHost,
+        in root: NSView
+    ) -> MarkdownChunkRangeMarkerNSView? {
+        let markers = descendants(of: root, as: MarkdownChunkRangeMarkerNSView.self)
             .filter { !$0.isHiddenOrHasHiddenAncestor && $0.projectionStartOffset != nil }
         guard !markers.isEmpty else { return nil }
 
@@ -1526,7 +1563,7 @@ final class CommentLayer: NSObject, ObservableObject {
             return (marker, max(0, rect.width * rect.height))
         }
         if let best = containing.min(by: { $0.area < $1.area }) {
-            return best.marker.projectionStartOffset
+            return best.marker
         }
 
         let intersecting = markers.compactMap { marker -> (marker: MarkdownChunkRangeMarkerNSView, overlap: CGFloat)? in
@@ -1535,7 +1572,152 @@ final class CommentLayer: NSObject, ObservableObject {
             guard !inter.isNull, !inter.isEmpty else { return nil }
             return (marker, inter.width * inter.height)
         }
-        return intersecting.max(by: { $0.overlap < $1.overlap })?.marker.projectionStartOffset
+        return intersecting.max(by: { $0.overlap < $1.overlap })?.marker
+    }
+
+    private func chunkProjectionRange(
+        for marker: MarkdownChunkRangeMarkerNSView,
+        in shownPlain: String
+    ) -> Range<Int>? {
+        guard let start = marker.projectionStartOffset else { return nil }
+        let rawEnd = marker.projectionEndOffset ?? shownPlain.count
+        let clampedStart = max(0, min(start, shownPlain.count))
+        let clampedEnd = max(clampedStart, min(rawEnd, shownPlain.count))
+        return clampedStart..<clampedEnd
+    }
+
+    /// Maps a selection from a `TextualSelectionHost` strictly within its
+    /// enclosing chunk's projection range `[chunkRange.lowerBound, chunkRange.upperBound)`.
+    ///
+    /// - For ordinary prose chunks and `Overflow`-wrapped sub-hosts (code blocks
+    ///   and tables), `host.fullProjectionText` appears contiguously inside the
+    ///   chunk slice. When it appears more than once in the same chunk, sibling
+    ///   host order inside that marker disambiguates which occurrence it is.
+    /// - For an outer prose host whose text omits nested code blocks or tables,
+    ///   candidates within the chunk slice are scored by longest common suffix
+    ///   with `effectiveBefore` and longest common prefix with `effectiveAfter`.
+    private static func resolveSelectionOffset(
+        of selected: String,
+        effectiveBefore: String,
+        effectiveAfter: String,
+        host: any TextualSelectionHost,
+        withinChunkRange chunkRange: Range<Int>,
+        chunkMarker: MarkdownChunkRangeMarkerNSView,
+        in shownPlain: String,
+        root: NSView?
+    ) -> Int? {
+        let chunkStartIdx = shownPlain.index(shownPlain.startIndex, offsetBy: chunkRange.lowerBound)
+        let chunkEndIdx = shownPlain.index(shownPlain.startIndex, offsetBy: chunkRange.upperBound)
+        let chunkSlice = String(shownPlain[chunkStartIdx..<chunkEndIdx])
+        let hostFullText = effectiveBefore + selected + effectiveAfter
+
+        if !hostFullText.isEmpty {
+            let hostMatches = allRanges(of: hostFullText, in: chunkSlice)
+            if !hostMatches.isEmpty {
+                let matchIndex: Int
+                if hostMatches.count > 1, let root {
+                    let matchingSiblings = descendants(of: root, as: (any TextualSelectionHost).self)
+                        .filter { candidate in
+                            !candidate.isHiddenOrHasHiddenAncestor
+                                && candidate.fullProjectionText == hostFullText
+                                && chunkRangeMarker(for: candidate, in: root) === chunkMarker
+                        }
+                        .sorted { lhs, rhs in
+                            let lhsTop = lhs.convert(NSPoint(x: 0, y: lhs.isFlipped ? 0 : lhs.bounds.maxY), to: root)
+                            let rhsTop = rhs.convert(NSPoint(x: 0, y: rhs.isFlipped ? 0 : rhs.bounds.maxY), to: root)
+                            return root.isFlipped ? (lhsTop.y < rhsTop.y) : (lhsTop.y > rhsTop.y)
+                        }
+                    let idx = matchingSiblings.firstIndex(where: { $0 === host }) ?? 0
+                    matchIndex = min(idx, hostMatches.count - 1)
+                } else {
+                    matchIndex = 0
+                }
+                let hostOffsetInChunk = chunkSlice.distance(
+                    from: chunkSlice.startIndex,
+                    to: hostMatches[matchIndex].lowerBound
+                )
+                let candidateLower = chunkRange.lowerBound + hostOffsetInChunk + effectiveBefore.count
+                let candidateUpper = candidateLower + selected.count
+                if candidateUpper <= chunkRange.upperBound {
+                    let selStart = shownPlain.index(shownPlain.startIndex, offsetBy: candidateLower)
+                    let selEnd = shownPlain.index(shownPlain.startIndex, offsetBy: candidateUpper)
+                    if String(shownPlain[selStart..<selEnd]) == selected {
+                        return candidateLower
+                    }
+                }
+            }
+        }
+
+        // Outer prose host with gaps where nested Overflow hosts (code blocks /
+        // tables) sit: pick the occurrence inside this chunk whose surrounding
+        // text agrees best with `effectiveBefore` and `effectiveAfter`.
+        let candidates = allRanges(of: selected, in: chunkSlice)
+        guard let best = bestMatchingRange(
+            in: candidates,
+            within: chunkSlice,
+            before: effectiveBefore,
+            after: effectiveAfter
+        ) else {
+            return nil
+        }
+        return chunkRange.lowerBound + chunkSlice.distance(from: chunkSlice.startIndex, to: best.lowerBound)
+    }
+
+    private static func allRanges(of needle: String, in haystack: String) -> [Range<String.Index>] {
+        guard !needle.isEmpty else { return [] }
+        var ranges: [Range<String.Index>] = []
+        var searchStart = haystack.startIndex
+        while let found = haystack.range(of: needle, range: searchStart..<haystack.endIndex) {
+            ranges.append(found)
+            searchStart = found.upperBound
+        }
+        return ranges
+    }
+
+    private static func bestMatchingRange(
+        in candidates: [Range<String.Index>],
+        within haystack: String,
+        before: String,
+        after: String
+    ) -> Range<String.Index>? {
+        guard !candidates.isEmpty else { return nil }
+        if candidates.count == 1 { return candidates[0] }
+        let scored = candidates.map { range -> (range: Range<String.Index>, score: Int, prefixScore: Int, suffixScore: Int) in
+            let prefixScore = commonSuffixLength(haystack[..<range.lowerBound], before)
+            let suffixScore = commonPrefixLength(haystack[range.upperBound...], after)
+            return (range, prefixScore + suffixScore, prefixScore, suffixScore)
+        }
+        return scored.max(by: { lhs, rhs in
+            if lhs.score != rhs.score { return lhs.score < rhs.score }
+            if lhs.prefixScore != rhs.prefixScore { return lhs.prefixScore < rhs.prefixScore }
+            return lhs.suffixScore < rhs.suffixScore
+        })?.range
+    }
+
+    private static func commonSuffixLength(_ lhs: Substring, _ rhs: String) -> Int {
+        var count = 0
+        var i = lhs.endIndex
+        var j = rhs.endIndex
+        while i > lhs.startIndex, j > rhs.startIndex {
+            i = lhs.index(before: i)
+            j = rhs.index(before: j)
+            if lhs[i] != rhs[j] { break }
+            count += 1
+        }
+        return count
+    }
+
+    private static func commonPrefixLength(_ lhs: Substring, _ rhs: String) -> Int {
+        var count = 0
+        var i = lhs.startIndex
+        var j = rhs.startIndex
+        while i < lhs.endIndex, j < rhs.endIndex {
+            if lhs[i] != rhs[j] { break }
+            i = lhs.index(after: i)
+            j = rhs.index(after: j)
+            count += 1
+        }
+        return count
     }
 
     private func chunkOccurrenceIndexIfUnambiguous(

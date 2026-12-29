@@ -23,6 +23,7 @@ enum CommentPanelComponentScene {
         "anchor-lost-in-revision",
         "failed-retry",
         "stuck-attention",
+        "waiting-for-revise",
         "empty",
     ]
 
@@ -108,6 +109,8 @@ enum CommentPanelComponentScene {
             return CommentsBannerState(revisable: false, unresolvedCount: 0, inRevisionCount: 1)
         case "stuck-attention":
             return CommentsBannerState(revisable: true, unresolvedCount: 1, inRevisionCount: 0)
+        case "waiting-for-revise":
+            return CommentsBannerState(revisable: true, unresolvedCount: 1, inRevisionCount: 0, autoReviseEnabled: false)
         default:
             return CommentsBannerState(revisable: false, unresolvedCount: 0, inRevisionCount: 0)
         }
@@ -200,6 +203,31 @@ enum CommentPanelComponentScene {
                     answerAgentFailed: false
                 ),
             ]
+        case "waiting-for-revise":
+            return [
+                CommentWithThread(
+                    comment: WorkComment(
+                        id: "cmt_waiting",
+                        artifactId: artifactId,
+                        anchor: CommentAnchor(
+                            exact: "Unix-socket daemon placement first",
+                            prefix: "Keep spoke workers stateless across queue handoffs.Decision S2 (ship local ",
+                            suffix: ", proven alongside remote spoke execution) so local restarts"
+                        ),
+                        artifactKind: "pr_doc",
+                        author: "user:reviewer",
+                        body: "Split local socket lifecycle from remote spoke transport in S2.",
+                        createdAt: "1798500000",
+                        status: "active",
+                        lastResolvedWith: "exact",
+                        intent: "revision",
+                        intentConfidence: 0.88
+                    ),
+                    threadEntries: [],
+                    answerAgentRunning: false,
+                    answerAgentFailed: false
+                ),
+            ]
         default: // "in-revision"
             return [
                 CommentWithThread(
@@ -232,7 +260,7 @@ enum CommentPanelComponentScene {
     private static func fixtureResolutions(for state: String, artifactId: String) -> [ResolvedComment] {
         let rows = fixtureComments(for: state, artifactId: artifactId)
         switch state {
-        case "in-revision", "failed-retry":
+        case "in-revision", "failed-retry", "waiting-for-revise":
             guard let row = rows.first else { return [] }
             return [
                 ResolvedComment(

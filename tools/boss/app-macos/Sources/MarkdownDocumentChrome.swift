@@ -708,7 +708,8 @@ private struct MarkdownDocumentColumn: View {
                 parser: entry.parser,
                 highlightGeneration: highlightGeneration,
                 chunkIndex: entry.id,
-                projectionStartOffset: entry.projectionStartOffset
+                projectionStartOffset: entry.projectionStartOffset,
+                projectionEndOffset: entry.projectionEndOffset
             )
             .modifier(MarkdownChunkTopSpacing(isFirst: entry.id == 0, editorialTop: entry.editorialTopSpacing))
             .modifier(ExactDateHelp(entry.dateHelp))
@@ -720,6 +721,7 @@ private struct MarkdownDocumentColumn: View {
                 highlightGeneration: highlightGeneration,
                 chunkIndex: entry.id,
                 projectionStartOffset: entry.projectionStartOffset,
+                projectionEndOffset: entry.projectionEndOffset,
                 isExpanded: expandedSectionsBinding(for: heading)
             )
             .modifier(ExactDateHelp(entry.dateHelp))
@@ -770,7 +772,7 @@ private struct MarkdownDocumentColumn: View {
         )
         var cursor = source.startIndex
         var projectionCursor = 0
-        let chunkStartOffsets: [Int?] = chunks.indices.map { index in
+        let chunkProjectionRanges: [Range<Int>?] = chunks.indices.map { index in
             guard index < sections.count else { return nil }
             let sectionStart = sections[index].range.lowerBound
             if sectionStart > cursor {
@@ -794,8 +796,9 @@ private struct MarkdownDocumentColumn: View {
                 shownText = String(parsed[index].characters)
             }
             projectionCursor += shownText.count
+            let end = projectionCursor
             cursor = sections[index].range.upperBound
-            return start
+            return start..<end
         }
         return chunks.enumerated().map { index, chunk in
             let localized = localizesDates ? LocalizedMarkdown(parsed[index]) : nil
@@ -809,7 +812,8 @@ private struct MarkdownDocumentColumn: View {
                     anchors: index < anchorMap.count ? anchorMap[index] : .empty
                 ),
                 dateHelp: localized?.help ?? "",
-                projectionStartOffset: chunkStartOffsets[index]
+                projectionStartOffset: chunkProjectionRanges[index]?.lowerBound,
+                projectionEndOffset: chunkProjectionRanges[index]?.upperBound
             )
         }
     }
@@ -963,6 +967,7 @@ private struct RenderedMarkdownChunk: Identifiable {
     let parser: any MarkupParser
     let dateHelp: String
     var projectionStartOffset: Int? = nil
+    var projectionEndOffset: Int? = nil
 }
 
 /// Splits a markdown source into one `MarkdownDocumentChunk` per heading
@@ -1131,18 +1136,14 @@ enum MarkdownHeadingSections {
     }
 }
 
-/// One on-screen `StructuredText` for a document chunk. StructuredText
-/// re-parses only when its markup string changes, so highlight updates
-/// (comments, find) are expressed by tagging the markup with
-/// `highlightGeneration` and stripping that tag inside the parser — never
-/// by `.id()`, which would discard the parsed tree and reset scroll.
-/// AppKit marker view carrying a chunk's index and authoritative starting
-/// character offset in the document's shown projection (including collapsed
-/// and unmounted chunks), so `CommentLayer` maps selections to the exact
-/// chunk without text-searching the whole document.
+/// AppKit marker view carrying a chunk's index and authoritative character
+/// range in the document's shown projection (including collapsed and
+/// unmounted chunks), so `CommentLayer` maps selections to the exact chunk
+/// without text-searching the whole document.
 final class MarkdownChunkRangeMarkerNSView: NSView {
     var chunkIndex: Int = 0
     var projectionStartOffset: Int?
+    var projectionEndOffset: Int?
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
@@ -1150,20 +1151,28 @@ final class MarkdownChunkRangeMarkerNSView: NSView {
 private struct MarkdownChunkRangeMarker: NSViewRepresentable {
     let chunkIndex: Int
     let projectionStartOffset: Int?
+    let projectionEndOffset: Int?
 
     func makeNSView(context: Context) -> MarkdownChunkRangeMarkerNSView {
         let view = MarkdownChunkRangeMarkerNSView()
         view.chunkIndex = chunkIndex
         view.projectionStartOffset = projectionStartOffset
+        view.projectionEndOffset = projectionEndOffset
         return view
     }
 
     func updateNSView(_ nsView: MarkdownChunkRangeMarkerNSView, context: Context) {
         nsView.chunkIndex = chunkIndex
         nsView.projectionStartOffset = projectionStartOffset
+        nsView.projectionEndOffset = projectionEndOffset
     }
 }
 
+/// One on-screen `StructuredText` for a document chunk. StructuredText
+/// re-parses only when its markup string changes, so highlight updates
+/// (comments, find) are expressed by tagging the markup with
+/// `highlightGeneration` and stripping that tag inside the parser — never
+/// by `.id()`, which would discard the parsed tree and reset scroll.
 private struct DocumentStructuredText: View {
     nonisolated static let placeholderHeight: CGFloat = 1
 
@@ -1172,6 +1181,7 @@ private struct DocumentStructuredText: View {
     let highlightGeneration: Int
     var chunkIndex: Int = 0
     var projectionStartOffset: Int? = nil
+    var projectionEndOffset: Int? = nil
     @Environment(\.markdownChunkAppearProbe) private var appearProbe
 
     var body: some View {
@@ -1188,7 +1198,8 @@ private struct DocumentStructuredText: View {
         .background(
             MarkdownChunkRangeMarker(
                 chunkIndex: chunkIndex,
-                projectionStartOffset: projectionStartOffset
+                projectionStartOffset: projectionStartOffset,
+                projectionEndOffset: projectionEndOffset
             )
         )
         .onAppear {
@@ -1271,6 +1282,7 @@ private struct CollapsibleMarkdownSection: View {
     var highlightGeneration: Int = 0
     var chunkIndex: Int = -1
     var projectionStartOffset: Int? = nil
+    var projectionEndOffset: Int? = nil
     @Binding var isExpanded: Bool
     @Environment(\.markdownEditorialStyle) private var isEditorial
     @ScaledMetric(relativeTo: .body) private var bodySize: CGFloat = BossHeadingStyle.bodyPointSize
@@ -1291,7 +1303,8 @@ private struct CollapsibleMarkdownSection: View {
                     parser: parser,
                     highlightGeneration: highlightGeneration,
                     chunkIndex: chunkIndex,
-                    projectionStartOffset: projectionStartOffset
+                    projectionStartOffset: projectionStartOffset,
+                    projectionEndOffset: projectionEndOffset
                 )
             }
         }

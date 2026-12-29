@@ -305,6 +305,7 @@ impl WorkDb {
                AND revise_task_id IS NULL
                AND revise_error IS NULL
                AND revise_needs_attention = 0
+               AND reopened_at IS NULL
                AND status IN ('{COMMENT_STATUS_ACTIVE}', '{COMMENT_STATUS_ORPHANED}')
              ORDER BY created_at ASC, id ASC"
         );
@@ -462,6 +463,84 @@ mod tests {
                 .iter()
                 .any(|a| a.kind == COMMENT_REVISION_UNCREATED_ATTENTION_KIND && a.status == "open"),
             "attention must resolve once no stuck/failed revision comments remain"
+        );
+    }
+
+    #[test]
+    fn startup_sweep_leaves_reopened_comments_untouched() {
+        let db = mem_db();
+        let (design, artifact_id) = seed_design_owned_artifact(&db);
+        db.update_work_item(
+            &design.id,
+            WorkItemPatch {
+                status: Some("in_review".to_owned()),
+                pr_url: Some("https://github.com/o/r/pull/5738".to_owned()),
+                ..WorkItemPatch::default()
+            },
+        )
+        .unwrap();
+
+        let comment = make_comment(&db, &artifact_id, "Decision S2");
+        db.set_comment_intent(&comment.id, "revision", 0.9).unwrap();
+
+        let outcome = db
+            .revise_doc(
+                ReviseDocInput::builder()
+                    .artifact_kind("pr_doc")
+                    .artifact_id(artifact_id)
+                    .comment_ids(vec![comment.id.clone()])
+                    .build(),
+                &open_checker(),
+            )
+            .unwrap();
+        let task_id = match outcome {
+            ReviseDocOutcome::Created { task_id, .. } => task_id,
+            other => panic!("expected Created, got {other:?}"),
+        };
+
+        // Reopen the comment via task abandonment (which clears revise_task_id
+        // and stamps reopened_at).
+        {
+            let mut conn = db.connect().unwrap();
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+            let now = now_string();
+            reconcile_comments_for_task(
+                &tx,
+                &task_id,
+                CommentReconcileOutcome::Reopened {
+                    include_resolved: false,
+                },
+                &now,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        let reopened = db.get_comment(&comment.id).unwrap().unwrap();
+        assert_eq!(reopened.status, COMMENT_STATUS_ACTIVE);
+        assert!(reopened.revise_task_id.is_none());
+        assert!(reopened.reopened_at.is_some());
+        assert!(!reopened.revise_needs_attention);
+        assert!(reopened.revise_error.is_none());
+
+        // Engine restart with auto-revise enabled must NOT overwrite a reopened
+        // comment with "No revision was created" needs-attention state.
+        db.flag_interrupted_revision_comments_on_startup(true).unwrap();
+
+        let after = db.get_comment(&comment.id).unwrap().unwrap();
+        assert_eq!(after.status, COMMENT_STATUS_ACTIVE);
+        assert!(after.revise_task_id.is_none());
+        assert!(after.reopened_at.is_some());
+        assert!(!after.revise_needs_attention);
+        assert!(after.revise_error.is_none());
+        assert!(after.revise_failed_at.is_none());
+        assert!(
+            !db.list_attention_items_for_work_item(&design.id)
+                .unwrap()
+                .iter()
+                .any(|a| a.kind == COMMENT_REVISION_UNCREATED_ATTENTION_KIND && a.status == "open"),
+            "reopened comment must not raise comment_revision_uncreated attention on startup"
         );
     }
 }

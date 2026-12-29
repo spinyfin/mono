@@ -1544,6 +1544,7 @@ final class CommentLayerTests: XCTestCase {
                 let suffix: String
             }
             let markdown: String
+            let plain_text: String
             let selected_text: String
             let comment_body: String
             let expected_anchor: Anchor
@@ -1580,7 +1581,107 @@ final class CommentLayerTests: XCTestCase {
         XCTAssertFalse(anchor.exact.contains("3."), "must never store drawn outer list number")
         XCTAssertFalse(anchor.exact.contains("2."), "must never store drawn inner list number")
         let projection = CommentProjection.plainText(for: fixture.markdown)
+        XCTAssertEqual(projection, fixture.plain_text)
         XCTAssertNotNil(HighlightingMarkdownParser.resolveRange(for: anchor, in: projection))
+    }
+
+    func testRealMouseSelectionInCodeBlockMatchingEarlierPhrase() throws {
+        let shared = "target token value"
+        let markdown = """
+        # Earlier Section
+
+        Earlier prose mentions \(shared) before the code block section.
+
+        # Implementation Details
+
+        Intro paragraph before the fenced block.
+
+        ```swift
+        let config = "\(shared)"
+        ```
+
+        Outro paragraph after the fenced block.
+        """
+        let projection = CommentProjection.plainText(for: markdown)
+        let ranges = HighlightingMarkdownParser.flexibleMatchRanges(of: shared, in: projection)
+        XCTAssertEqual(ranges.count, 2)
+
+        let harness = try HostedCommentViewerHarness(markdown: markdown)
+        defer { harness.tearDown() }
+
+        let anchor = try harness.selectWithMouseAndCaptureAnchor(
+            selecting: shared,
+            occurrence: 1,
+            body: "Document this code block value."
+        )
+        let resolved = try XCTUnwrap(HighlightingMarkdownParser.resolveRange(for: anchor, in: projection))
+        XCTAssertEqual(resolved, ranges[1], "code block selection must not anchor to earlier phrase in document")
+    }
+
+    func testRealMouseSelectionInTableCellMatchingEarlierPhrase() throws {
+        let shared = "target table phrase"
+        let markdown = """
+        # Earlier Section
+
+        Earlier prose mentions \(shared) before the table section.
+
+        # Comparison Matrix
+
+        Intro paragraph before the table.
+
+        | Component | Note |
+        | --- | --- |
+        | Worker | Uses \(shared) in cells |
+
+        Outro paragraph after the table.
+        """
+        let projection = CommentProjection.plainText(for: markdown)
+        let ranges = HighlightingMarkdownParser.flexibleMatchRanges(of: shared, in: projection)
+        XCTAssertEqual(ranges.count, 2)
+
+        let harness = try HostedCommentViewerHarness(markdown: markdown)
+        defer { harness.tearDown() }
+
+        let anchor = try harness.selectWithMouseAndCaptureAnchor(
+            selecting: shared,
+            occurrence: 1,
+            body: "Update this table cell note."
+        )
+        let resolved = try XCTUnwrap(HighlightingMarkdownParser.resolveRange(for: anchor, in: projection))
+        XCTAssertEqual(resolved, ranges[1], "table cell selection must not anchor to earlier phrase in document")
+    }
+
+    func testRealMouseSelectionInProseAfterCodeBlockMatchingEarlierPhrase() throws {
+        let shared = "repeated post-block phrase"
+        let markdown = """
+        # Earlier Section
+
+        Earlier prose mentions \(shared) at the top of the document.
+
+        # Rollout Section
+
+        Lead-in prose before the fenced block.
+
+        ```sh
+        echo "inside code block"
+        ```
+
+        Follow-up prose after the block cites \(shared) with distinct context.
+        """
+        let projection = CommentProjection.plainText(for: markdown)
+        let ranges = HighlightingMarkdownParser.flexibleMatchRanges(of: shared, in: projection)
+        XCTAssertEqual(ranges.count, 2)
+
+        let harness = try HostedCommentViewerHarness(markdown: markdown)
+        defer { harness.tearDown() }
+
+        let anchor = try harness.selectWithMouseAndCaptureAnchor(
+            selecting: shared,
+            occurrence: 1,
+            body: "Anchor to the prose after the code block."
+        )
+        let resolved = try XCTUnwrap(HighlightingMarkdownParser.resolveRange(for: anchor, in: projection))
+        XCTAssertEqual(resolved, ranges[1], "prose after a code block must not anchor to earlier phrase in document")
     }
 
     func testRealMouseSelectionInLaterSectionMatchingSubstringOfEarlierSection() throws {
