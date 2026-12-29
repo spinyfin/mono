@@ -18,6 +18,9 @@ final class BetaTests: XCTestCase {
 
 final class FailTests: XCTestCase {
     func testFails() {
+        if ProcessInfo.processInfo.environment["MONO_XCTEST_FIXTURE_CRASH"] == "1" {
+            fatalError("intentional fixture crash")
+        }
         if ProcessInfo.processInfo.environment["MONO_XCTEST_FIXTURE_FAIL"] == "1" {
             XCTFail("intentional fixture failure")
         }

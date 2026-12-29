@@ -25,12 +25,13 @@ fail() {
   failures=$((failures + 1))
 }
 
-# Usage: run_runner <filter> [fail_env]
+# Usage: run_runner <filter> [fail_env] [crash_env]
 # Empty filter means unset TESTBRIDGE_TEST_ONLY. Captures combined output in
 # $out, status in $status.
 run_runner() {
   local filter="$1"
   local fail_env="${2:-}"
+  local crash_env="${3:-}"
 
   status=0
   out=$(
@@ -54,6 +55,7 @@ run_runner() {
       unset MONO_XCTEST_FIXTURE_FAIL
     fi
 
+    export MONO_XCTEST_FIXTURE_CRASH="${crash_env}"
     "./${runner_rel}" 2>&1
   ) || status=$?
 }
@@ -236,6 +238,22 @@ ${out}"
 elif ! printf '%s\n' "${out}" | grep -q "intentional fixture failure"; then
   fail "failure-under-filter must surface the XCTest failure. Output:
 ${out}"
+fi
+
+# --- Case 7: a crash before the summary must retain the crash diagnosis. ----
+rm -f "${premature_file}"
+run_runner "FailTests/testFails" "" "1"
+if [[ ${status} -eq 0 ]]; then
+  fail "a crashing test under a filter must not report success. Output:
+${out}"
+elif [[ "${out}" == *"matched none of the tests"* ]]; then
+  fail "a crash must not be misdiagnosed as an empty selection. Output:
+${out}"
+elif [[ "${out}" != *"intentional fixture crash"* ]]; then
+  fail "crash-under-filter must surface the crash diagnostic. Output:
+${out}"
+elif [[ ! -e "${premature_file}" ]]; then
+  fail "a crash must retain TEST_PREMATURE_EXIT_FILE"
 fi
 
 if [[ ${failures} -ne 0 ]]; then

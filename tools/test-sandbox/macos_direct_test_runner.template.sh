@@ -59,16 +59,16 @@ if [[ -n "${test_filter}" ]]; then
     printf '%s\n' "  refusing to run the full bundle for a filter this runner cannot honour." >&2
     exit 1
   fi
-  # bash 3.2 with `set -u` treats an empty array expansion as unbound.
-  # `tee` keeps the live xctest log on the action stdout (pipefail is on).
+  # A regular file lets xctest exit without waiting for descendants that
+  # inherited its output descriptors. Print the captured log after it exits.
   "${xctest_bin}" -XCTest "${test_filter}" "${xctest_bundle}" \
-    2>&1 | tee "${xctest_log}" || test_status=$?
+    >"${xctest_log}" 2>&1 || test_status=$?
+  cat "${xctest_log}"
 else
-  "${xctest_bin}" "${xctest_bundle}" \
-    2>&1 | tee "${xctest_log}" || test_status=$?
+  "${xctest_bin}" "${xctest_bundle}" || test_status=$?
 fi
 
-if [[ -n "${test_filter}" ]]; then
+if [[ "${test_status}" == "0" && -n "${test_filter}" ]]; then
   executed="$(sed -n 's/.*Executed \([0-9][0-9]*\) test.*/\1/p' "${xctest_log}" | tail -1)"
   if [[ -z "${executed}" || "${executed}" == "0" ]]; then
     printf '%s\n' "macos direct XCTest runner: --test_filter=${test_filter} matched none of the tests;" >&2
