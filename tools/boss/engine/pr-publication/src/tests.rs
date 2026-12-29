@@ -684,7 +684,7 @@ async fn state_survives_reopening_the_database() {
     let path = db.path().to_path_buf();
     drop(db);
 
-    let db = boss_work_db::test_support::open_with_cached_schema(path).unwrap();
+    let db = boss_work_db_test_support::open_with_cached_schema(path).unwrap();
     let github = FakeGitHub::default();
     let publisher = DraftPrPublisher::new(&db, &github);
     assert_eq!(
@@ -826,7 +826,7 @@ async fn a_delivery_declared_before_checks_finish_publishes_after_a_restart() {
     assert_eq!(f.github.calls(), 0);
 
     let path = f.db.path().to_path_buf();
-    f.db = Arc::new(boss_work_db::test_support::open_with_cached_schema(path).unwrap());
+    f.db = Arc::new(boss_work_db_test_support::open_with_cached_schema(path).unwrap());
     assert_eq!(f.pass(&green("a")).await.published, [URL]);
     assert_eq!(f.github.calls(), 1);
     assert!(f.db.draft_publication_watches().unwrap().is_empty());

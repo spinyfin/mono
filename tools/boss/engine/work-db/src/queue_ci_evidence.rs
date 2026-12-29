@@ -63,11 +63,11 @@ struct JobNeeds {
 }
 
 #[doc(hidden)]
-pub(super) use test_support::is_lint_check;
+pub use test_support::is_lint_check;
 
 #[doc(hidden)]
 mod test_support {
-    pub(crate) fn is_lint_check(name: &str) -> bool {
+    pub fn is_lint_check(name: &str) -> bool {
         super::job_needs(name).lint
     }
 }

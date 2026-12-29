@@ -1,8 +1,9 @@
 //! Common entity and execution fixture builders over production [`WorkDb`].
 
 use boss_protocol::{
-    CreateChoreInput, CreateExecutionInput, CreateProductInput, ExecutionKind, ExecutionStatus, Product, Task,
-    WorkExecution, WorkItemPatch,
+    Automation, AutomationTrigger, CreateAutomationInput, CreateChoreInput, CreateExecutionInput, CreateProductInput,
+    ExecutionKind, ExecutionStatus, FinishExecutionRunInput, Product, RequestExecutionInput, Task, WorkExecution,
+    WorkItemPatch,
 };
 use boss_work_db::WorkDb;
 use boss_work_db_fixtures::WorkDbFixtures;
@@ -75,6 +76,18 @@ pub fn enable_autostart(db: &WorkDb, work_item_id: &str) {
     .unwrap();
 }
 
+/// Request a human-initiated start, including for items with autostart off.
+/// Unlike raw row fixtures, this follows admission and reuses live executions.
+pub fn request_manual_execution(db: &WorkDb, work_item_id: impl Into<String>) -> WorkExecution {
+    db.request_execution(
+        RequestExecutionInput::builder()
+            .work_item_id(work_item_id)
+            .explicit_start(true)
+            .build(),
+    )
+    .unwrap()
+}
+
 /// Insert a raw ready row for automatic dispatch or historical-state fixtures.
 pub fn create_ready_chore_execution(db: &WorkDb, work_item_id: impl Into<String>) -> WorkExecution {
     db.create_execution(
@@ -112,6 +125,91 @@ pub fn create_active_chore(db: &WorkDb, product_id: &str, name: &str) -> String 
     )
     .unwrap();
     chore.id
+}
+
+pub fn create_execution_started_secs_ago(db: &WorkDb, work_item_id: &str, secs_ago: u64) -> String {
+    let execution = request_manual_execution(db, work_item_id);
+    let started_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+        .saturating_sub(secs_ago as i64)
+        .max(0);
+    db.force_started_at_for_test(&execution.id, started_at).unwrap();
+    execution.id
+}
+
+pub fn create_execution_started_now(db: &WorkDb, work_item_id: &str) -> String {
+    create_execution_started_secs_ago(db, work_item_id, 0)
+}
+
+pub fn create_old_execution(db: &WorkDb, work_item_id: &str) -> String {
+    create_execution_started_secs_ago(db, work_item_id, 300)
+}
+
+pub fn finish_run_worker_pane_alive(db: &WorkDb, execution_id: &str, run_id: &str, result_summary: Option<&str>) {
+    db.finish_execution_run(
+        FinishExecutionRunInput::builder()
+            .execution_id(execution_id)
+            .run_id(run_id)
+            .execution_status(ExecutionStatus::Running)
+            .run_status("completed")
+            .maybe_result_summary(result_summary)
+            .build(),
+    )
+    .unwrap();
+}
+
+pub fn create_spawned_execution(db: &WorkDb, work_item_id: &str, shell_pid: i64) -> String {
+    let execution_id = create_old_execution(db, work_item_id);
+    let (_exec, run) = db
+        .start_execution_run(&execution_id, "worker-1", "repo-1", "lease-1", "ws-1", "/tmp/ws")
+        .unwrap();
+    assert!(
+        db.set_run_shell_pid_for_execution(&execution_id, shell_pid).unwrap(),
+        "the run row must exist before a shell pid can be recorded against it",
+    );
+    finish_run_worker_pane_alive(db, &execution_id, &run.id, Some("Spawned worker pane in slot 1."));
+    execution_id
+}
+
+pub fn start_tmux_run(db: &WorkDb) -> (String, String) {
+    let product = create_test_product(db);
+    let chore = create_test_chore(db, product.id.clone(), "Cleanup");
+    let execution = create_ready_chore_execution(db, chore.id.clone());
+    db.start_execution_run(
+        &execution.id,
+        "worker-1",
+        "mono",
+        "lease-1",
+        "mono-agent-001",
+        "/tmp/mono-agent-001",
+    )
+    .unwrap();
+    assert!(
+        db.record_tmux_spawn_intent_for_execution(&execution.id, "boss", "boss-worker-1", "tok-1")
+            .unwrap()
+    );
+    assert!(
+        db.record_tmux_session_created_for_execution(&execution.id, "tok-1", 4242)
+            .unwrap()
+    );
+    (execution.id, "tok-1".to_owned())
+}
+
+pub fn seed_daily_automation(db: &WorkDb, product_id: &str) -> Automation {
+    db.create_automation(
+        CreateAutomationInput::builder()
+            .product_id(product_id.to_owned())
+            .name("daily")
+            .trigger(AutomationTrigger::Schedule {
+                cron: "0 14 * * *".to_owned(),
+                timezone: "UTC".to_owned(),
+            })
+            .standing_instruction("do the thing")
+            .build(),
+    )
+    .unwrap()
 }
 
 /// Overwrite every execution row for `work_item_id` to `status`.

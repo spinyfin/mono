@@ -3,9 +3,9 @@ load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 
 exports_files(["Cargo.toml"])
 
-# Test-only support helpers linked against the production `work-db` library, so
-# migrated downstream test targets do not compile a second `work_db_test_support`
-# copy of `work-db`.
+# Test-only support helpers linked against the production `work-db` library.
+# `//tools/boss/engine/work-db:work_db_test_support` aliases this target as
+# `boss_work_db` so downstream tests share the production `WorkDb` type.
 rust_library(
     name = "work-db-test-support",
     testonly = True,
@@ -26,6 +26,7 @@ rust_library(
         "//tools/boss/engine/rpc-reporting:__pkg__",
         "//tools/boss/engine/rpc-work-catalog:__pkg__",
         "//tools/boss/engine/service-fixture-adapters:__pkg__",
+        "//tools/boss/engine/work-db:__pkg__",
     ],
     deps = [
         "//tools/boss/engine/pr-review-sources",

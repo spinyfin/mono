@@ -2019,7 +2019,8 @@ pub mod guide_updates {
     /// root is resolved from the attempt's series, so an attempt admitted before
     /// completion attribution arrives is held too. Parked (todo/blocked)
     /// revisions are not writing and never hold an update.
-    pub(crate) fn chain_has_active_writer(conn: &Connection, attempt: &str) -> Result<bool> {
+    #[doc(hidden)]
+    pub fn chain_has_active_writer(conn: &Connection, attempt: &str) -> Result<bool> {
         let root: Option<String> = conn
             .query_row(
                 "SELECT s.root_task_id FROM pr_review_guide_attempts a

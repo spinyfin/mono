@@ -159,7 +159,8 @@ pub(crate) fn migrate_views_noop(_conn: &Connection) -> Result<()> {
 /// [`WorkDb::init`] calls this after migrations on every open so a database
 /// evaluates the predicate this binary ships (the helpers interpolated into
 /// [`views_sql`] are live Rust, not frozen SQL).
-pub(crate) fn migrate_views(conn: &Connection) -> Result<()> {
+#[doc(hidden)]
+pub fn migrate_views(conn: &Connection) -> Result<()> {
     conn.execute_batch(&views_sql())?;
     Ok(())
 }
@@ -185,7 +186,8 @@ const DROP_VIEWS: &str = "DROP VIEW IF EXISTS progression_candidates;
 /// [`WorkDb::init`] drops them before the migration runner and recreates them
 /// from [`views_sql`] afterwards; a test that simulates an older database by
 /// dropping a table they read drops them first too.
-pub(crate) fn drop_views(conn: &Connection) -> Result<()> {
+#[doc(hidden)]
+pub fn drop_views(conn: &Connection) -> Result<()> {
     conn.execute_batch(DROP_VIEWS)?;
     Ok(())
 }

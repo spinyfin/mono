@@ -139,7 +139,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let dir = tempfile::TempDir::new().unwrap();
-        let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("state.db")).unwrap());
+        let db = Arc::new(boss_work_db_test_support::open_with_cached_schema(dir.path().join("state.db")).unwrap());
         let product = db
             .create_product(
                 CreateProductInput::builder()

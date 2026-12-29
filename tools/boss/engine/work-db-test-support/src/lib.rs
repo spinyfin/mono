@@ -1,34 +1,63 @@
-//! Small test-only support crate linked against the production `boss_work_db`
-//! library.
+//! Test-only support crate linked against the production `boss_work_db` library.
 //!
-//! This crate is a fixture facade over the production `WorkDb`. Downstream
-//! test targets that depend on it share that type, including consumers of the
-//! `work_db_test_support` Bazel alias.
+//! Downstream test targets that depend on the `work_db_test_support` Bazel alias
+//! receive this crate as `boss_work_db`. `WorkDb` is therefore the production
+//! type, and `boss_work_db::test_support` is this crate's fixture helpers.
 //!
-//! `boss_work_db::test_support` carries overlapping fixture helpers, and both
-//! operate on the same `WorkDb` type, so a caller can mix them. The overlap is
-//! redundant and could be folded into one of the two crates in a later change.
+//! work-db's own unit-test crate still compiles a `#[cfg(test)]` copy of the
+//! same helpers against its distinct `WorkDb` type. Cross-package `#[path]`
+//! sharing is forbidden, so that in-crate copy stays next to those tests.
 
 mod db_template;
 mod fixtures;
+mod helpers;
 pub mod log_capture;
-mod pr_state;
+mod resources;
 mod review_guide;
 mod sqlite_vm_steps;
+mod trace_log;
 
+pub use boss_work_db::*;
 pub use boss_work_db_fixtures::WorkDbFixtures;
-pub use db_template::open_db;
+pub use db_template::{open_db, open_with_cached_schema};
 pub use fixtures::{
-    TEST_REPO_REMOTE_URL, create_active_chore, create_product, create_ready_chore_execution, create_test_chore,
+    TEST_REPO_REMOTE_URL, create_active_chore, create_execution_started_now, create_execution_started_secs_ago,
+    create_old_execution, create_product, create_ready_chore_execution, create_spawned_execution, create_test_chore,
     create_test_chore_manual, create_test_product, create_test_product_named, create_test_product_with_repo,
-    enable_autostart, force_execution_status_for_test, insert_host_capability,
+    enable_autostart, finish_run_worker_pane_alive, force_execution_status_for_test, insert_host_capability,
+    request_manual_execution, seed_daily_automation, start_tmux_run,
 };
-pub use pr_state::FakePrStateChecker;
+pub use helpers::{
+    apply_review_verdict_without_freshness, execute_schema_change, guide_update_has_active_writer, is_lint_check,
+    persona_lease_active, record_driver_credential_failure, review_guide_version_count, source_capture_error,
+    tombstone_orphaned_remediation, validate_queue_ci_evidence, with_connection_held,
+};
+pub use resources::{install_peak_memory_report, rusage_cpu_seconds, rusage_max_rss};
 pub use review_guide::{
     add_guide_comment, review_guide_source_packet, seed_published_guide, seed_review_guide_series,
     seed_review_guide_series_for_pr,
 };
 pub use sqlite_vm_steps::SqliteVmSteps;
+pub use trace_log::TraceLog;
+
+/// Fixture helpers. Re-exported at crate root as well, so both
+/// `boss_work_db_test_support::open_db` and `boss_work_db::test_support::open_db`
+/// (when this crate is aliased as `boss_work_db`) resolve.
+pub mod test_support {
+    pub use super::{
+        SqliteVmSteps, TEST_REPO_REMOTE_URL, TraceLog, add_guide_comment, apply_review_verdict_without_freshness,
+        create_active_chore, create_execution_started_now, create_execution_started_secs_ago, create_old_execution,
+        create_product, create_ready_chore_execution, create_spawned_execution, create_test_chore,
+        create_test_chore_manual, create_test_product, create_test_product_named, create_test_product_with_repo,
+        enable_autostart, execute_schema_change, finish_run_worker_pane_alive, force_execution_status_for_test,
+        guide_update_has_active_writer, insert_host_capability, install_peak_memory_report, is_lint_check, log_capture,
+        open_db, open_with_cached_schema, persona_lease_active, record_driver_credential_failure,
+        request_manual_execution, review_guide_source_packet, review_guide_version_count, rusage_cpu_seconds,
+        rusage_max_rss, seed_daily_automation, seed_published_guide, seed_review_guide_series,
+        seed_review_guide_series_for_pr, set_before_packet_read_hook, source_capture_error, start_tmux_run,
+        tombstone_orphaned_remediation, validate_queue_ci_evidence, with_connection_held,
+    };
+}
 
 use boss_protocol::{ProposalKind, ProposalState};
 use boss_work_db::{SubmitWorkerProposalInput, WorkDb};
