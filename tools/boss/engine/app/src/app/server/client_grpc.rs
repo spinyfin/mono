@@ -1524,81 +1524,102 @@ mod phone_merge_tests {
     async fn phone_merge_trunk_checks_live_head_before_recording_even_with_standing_intent() {
         use wiremock::matchers::method;
         use wiremock::{Mock, MockServer, ResponseTemplate};
-        for (cached, live, standing, expected_reason) in [
-            (
-                "old-head",
-                Some("new-head"),
-                false,
-                ClientMergeRefusalReason::HeadChanged,
-            ),
-            (
-                "new-head",
-                Some("new-head"),
-                true,
-                ClientMergeRefusalReason::HeadChanged,
-            ),
-            (
-                "old-head",
-                Some("new-head"),
-                true,
-                ClientMergeRefusalReason::HeadChanged,
-            ),
-            ("old-head", None, false, ClientMergeRefusalReason::HeadUnknown),
-        ] {
-            let queue = MockServer::start().await;
-            Mock::given(method("POST"))
-                .respond_with(ResponseTemplate::new(200))
-                .expect(0)
-                .mount(&queue)
-                .await;
-            let trunk_client = boss_trunk_client::TrunkClient::new(
-                Arc::new(boss_trunk_client::StaticTokenProvider::new("fake-token")),
-                boss_trunk_client::CallConfig::new(std::time::Duration::from_secs(5)).with_base_url(queue.uri()),
-            );
-            let (state, _dir) = test_server_state_with_overrides(ServerStateOverrides {
-                trunk_client: Some(trunk_client),
-                merge_probe: Some(Arc::new(PhoneHeadProbe { head: live })),
-                ..Default::default()
-            });
-            let (changes_tx, _) = tokio::sync::broadcast::channel(BOARD_CHANGE_CHANNEL_CAPACITY);
-            let (watch_tx, _) = tokio::sync::mpsc::unbounded_channel();
-            let runtime = AppBoardRuntime {
-                auth: boss_client_auth::ClientAuthStore::open((*state.work_db).clone()).unwrap(),
-                state: state.clone(),
-                merge_idempotency: Arc::default(),
-                changes_tx,
-                watch_tx,
-            };
-            let product =
-                create_test_product_with_repo(&state.work_db, "trunk-head", Some("git@github.com:spinyfin/mono.git"));
-            state
-                .work_db
-                .set_product_merge_mechanism(&product.id, Some("trunk_queue"))
-                .unwrap();
-            let root = seed_ready_chore(&state.work_db, &product.id, 450, Some(cached));
-            let pr = "https://github.com/spinyfin/mono/pull/450";
-            state
-                .work_db
-                .record_draft_pr_intent_for_execution(&root, false, None, Some("feature"))
-                .unwrap();
-            if standing {
-                state.work_db.record_merge_intent(&root, pr, Some("old-head")).unwrap();
+        for known_conflict in [false, true] {
+            for (cached, live, standing, expected_reason) in [
+                (
+                    "old-head",
+                    Some("new-head"),
+                    false,
+                    ClientMergeRefusalReason::HeadChanged,
+                ),
+                (
+                    "new-head",
+                    Some("new-head"),
+                    true,
+                    ClientMergeRefusalReason::HeadChanged,
+                ),
+                (
+                    "old-head",
+                    Some("new-head"),
+                    true,
+                    ClientMergeRefusalReason::HeadChanged,
+                ),
+                ("old-head", None, false, ClientMergeRefusalReason::HeadUnknown),
+            ] {
+                let queue = MockServer::start().await;
+                Mock::given(method("POST"))
+                    .respond_with(ResponseTemplate::new(200))
+                    .expect(0)
+                    .mount(&queue)
+                    .await;
+                let trunk_client = boss_trunk_client::TrunkClient::new(
+                    Arc::new(boss_trunk_client::StaticTokenProvider::new("fake-token")),
+                    boss_trunk_client::CallConfig::new(std::time::Duration::from_secs(5)).with_base_url(queue.uri()),
+                );
+                let (state, _dir) = test_server_state_with_overrides(ServerStateOverrides {
+                    trunk_client: Some(trunk_client),
+                    merge_probe: Some(Arc::new(PhoneHeadProbe { head: live })),
+                    ..Default::default()
+                });
+                let (changes_tx, _) = tokio::sync::broadcast::channel(BOARD_CHANGE_CHANNEL_CAPACITY);
+                let (watch_tx, _) = tokio::sync::mpsc::unbounded_channel();
+                let runtime = AppBoardRuntime {
+                    auth: boss_client_auth::ClientAuthStore::open((*state.work_db).clone()).unwrap(),
+                    state: state.clone(),
+                    merge_idempotency: Arc::default(),
+                    changes_tx,
+                    watch_tx,
+                };
+                let product = create_test_product_with_repo(
+                    &state.work_db,
+                    "trunk-head",
+                    Some("git@github.com:spinyfin/mono.git"),
+                );
+                state
+                    .work_db
+                    .set_product_merge_mechanism(&product.id, Some("trunk_queue"))
+                    .unwrap();
+                let root = seed_ready_chore(&state.work_db, &product.id, 450, Some(cached));
+                if known_conflict {
+                    state
+                        .work_db
+                        .update_task_pr_poll_state(
+                            &root,
+                            PrPollStateInput {
+                                caller: "phone_merge_test",
+                                ci_required_state: "success",
+                                review_required_state: "approved",
+                                pr_mergeable_state: "conflicting",
+                                pr_head_sha: Some(cached),
+                                ..Default::default()
+                            },
+                        )
+                        .unwrap();
+                }
+                let pr = "https://github.com/spinyfin/mono/pull/450";
+                state
+                    .work_db
+                    .record_draft_pr_intent_for_execution(&root, false, None, Some("feature"))
+                    .unwrap();
+                if standing {
+                    state.work_db.record_merge_intent(&root, pr, Some("old-head")).unwrap();
+                }
+                let response = runtime
+                    .merge_when_ready(
+                        pair_ios_caller(&runtime),
+                        ClientMergeWhenReadyRequest {
+                            work_item_id: root.clone(),
+                            client_request_id: "trunk-head".into(),
+                            expected_head_sha: "old-head".into(),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.outcome, i32::from(ClientMergeOutcome::Refused));
+                assert_eq!(response.refusal_reason, i32::from(expected_reason));
+                assert!(state.work_db.get_active_trunk_merge_intent(&root).unwrap().is_none());
+                queue.verify().await;
             }
-            let response = runtime
-                .merge_when_ready(
-                    pair_ios_caller(&runtime),
-                    ClientMergeWhenReadyRequest {
-                        work_item_id: root.clone(),
-                        client_request_id: "trunk-head".into(),
-                        expected_head_sha: "old-head".into(),
-                    },
-                )
-                .await
-                .unwrap();
-            assert_eq!(response.outcome, i32::from(ClientMergeOutcome::Refused));
-            assert_eq!(response.refusal_reason, i32::from(expected_reason));
-            assert!(state.work_db.get_active_trunk_merge_intent(&root).unwrap().is_none());
-            queue.verify().await;
         }
     }
 

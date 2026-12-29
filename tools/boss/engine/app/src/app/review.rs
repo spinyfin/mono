@@ -666,6 +666,17 @@ pub(super) async fn execute_merge_when_ready(input: MergeExecutionInput) {
                     return;
                 }
             };
+        if (is_conflict_blocked || is_known_conflict)
+            && matches!(
+                &mechanism,
+                boss_engine_runtime::merge_mechanism::MergeMechanism::TrunkQueue { .. }
+            )
+            && let Some(expected) = expected_head_sha.as_deref()
+            && let Err((reason, message)) = verify_trunk_caller_head(&server_state, &pr_url, expected).await
+        {
+            refuse_merge_when_ready_typed(&sink, &request_id, &work_item_id, reason, message);
+            return;
+        }
         if is_conflict_blocked {
             handle_blocked_conflict_merge(
                 &server_state,
@@ -1574,6 +1585,32 @@ fn held_after_rebase_detail(after: &AfterRebaseRecord) -> String {
     )
 }
 
+/// Verify a phone-confirmed head before a queue or conflict-repair intent is armed.
+async fn verify_trunk_caller_head(
+    server_state: &ServerState,
+    pr_url: &str,
+    expected: &str,
+) -> Result<(), (ClientMergeRefusalReason, String)> {
+    let refusal = match server_state.merge_probe.probe(pr_url).await {
+        Ok(probe) => match probe.head_ref_oid.as_deref().filter(|head| !head.is_empty()) {
+            Some(head) if head == expected => return Ok(()),
+            Some(_) => (
+                ClientMergeRefusalReason::HeadChanged,
+                "This pull request changed since you opened it; review the latest commit and try again.",
+            ),
+            None => (
+                ClientMergeRefusalReason::HeadUnknown,
+                "The pull request's current commit could not be verified; try again.",
+            ),
+        },
+        Err(_) => (
+            ClientMergeRefusalReason::HeadUnknown,
+            "The pull request's current commit could not be verified; try again.",
+        ),
+    };
+    Err((refusal.0, refusal.1.to_owned()))
+}
+
 /// The `trunk_queue` branch of [`handle_merge_when_ready`]: submit the PR
 /// to the product's Trunk merge queue and record a standing merge intent.
 ///
@@ -1663,28 +1700,11 @@ pub(super) async fn handle_trunk_queue_merge(
         .await;
         return;
     }
-    if let Some(expected) = caller_expected_head_sha.as_deref() {
-        let refusal = match server_state.merge_probe.probe(&pr_url).await {
-            Ok(probe) => match probe.head_ref_oid.as_deref() {
-                Some(head) if head == expected => None,
-                Some(_) => Some((
-                    ClientMergeRefusalReason::HeadChanged,
-                    "This pull request changed since you opened it; review the latest commit and try again.",
-                )),
-                None => Some((
-                    ClientMergeRefusalReason::HeadUnknown,
-                    "The pull request's current commit could not be verified; try again.",
-                )),
-            },
-            Err(_) => Some((
-                ClientMergeRefusalReason::HeadUnknown,
-                "The pull request's current commit could not be verified; try again.",
-            )),
-        };
-        if let Some((reason, message)) = refusal {
-            reply_or_surface_error(reason, message.to_owned()).await;
-            return;
-        }
+    if let Some(expected) = caller_expected_head_sha.as_deref()
+        && let Err((reason, message)) = verify_trunk_caller_head(&server_state, &pr_url, expected).await
+    {
+        reply_or_surface_error(reason, message).await;
+        return;
     }
     let insert_input = boss_work_db::TrunkMergeIntentInsertInput::builder()
         .work_item_id(work_item_id.clone())
