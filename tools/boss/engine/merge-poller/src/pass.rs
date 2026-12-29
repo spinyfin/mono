@@ -651,22 +651,31 @@ pub async fn run_one_pass_tracked(
             Vec::new()
         }
     };
-    let blocked_positioning_refused = match work_db.list_chores_blocked_on_positioning_refusal() {
-        Ok(items) => items,
-        Err(err) => {
-            tracing::warn!(
-                ?err,
-                "merge poller: failed to list rows blocked on workspace_positioning_refused"
-            );
-            Vec::new()
+    let recovery = crate::ended_pr_review_recovery_enabled(publisher);
+    let blocked_positioning_refused = if recovery {
+        match work_db.list_chores_blocked_on_positioning_refusal() {
+            Ok(items) => items,
+            Err(err) => {
+                tracing::warn!(
+                    ?err,
+                    "merge poller: failed to list rows blocked on workspace_positioning_refused"
+                );
+                Vec::new()
+            }
         }
+    } else {
+        Vec::new()
     };
-    let blocked_merge_watch = match work_db.list_chores_blocked_pending_merge_watch() {
-        Ok(items) => items,
-        Err(err) => {
-            tracing::warn!(?err, "merge poller: failed to list blocked rows watched for merge");
-            Vec::new()
+    let blocked_merge_watch = if recovery {
+        match work_db.list_chores_blocked_pending_merge_watch() {
+            Ok(items) => items,
+            Err(err) => {
+                tracing::warn!(?err, "merge poller: failed to list blocked rows watched for merge");
+                Vec::new()
+            }
         }
+    } else {
+        Vec::new()
     };
     // Delivered ahead of CI: `active`, but owed the same upkeep as a PR in
     // review, so conflicts, failures and passes are all seen.

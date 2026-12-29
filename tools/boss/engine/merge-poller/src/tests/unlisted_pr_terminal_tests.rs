@@ -778,10 +778,14 @@ async fn closed_pr_cancels_the_single_reviewer_still_queued_for_a_held_chore() {
     single_reviewer_held_row_ends_with(PrLifecycleState::ClosedUnmerged, "PR closed unmerged").await;
 }
 
+fn recovery_publisher() -> boss_execution_contracts::test_doubles::RecordingPublisherWithFlag {
+    RecordingPublisher::with_enabled_flag(boss_feature_flags::ENDED_PR_REVIEW_RECOVERY_FLAG)
+}
+
 /// Seed a card already stuck in `blocked: workspace_positioning_refused` with
-/// an open `workspace_positioning_refused` attention item (the exact pre-fix
-/// state left behind when a late `pr_review` hit `PositioningRefused` on a
-/// merged or closed PR).
+/// an open `workspace_positioning_refused` attention item (the state left
+/// behind when a late `pr_review` hit `PositioningRefused` on a merged or
+/// closed PR).
 fn seed_already_stuck_positioning_refused_chore(db: &WorkDb, name: &str, pr: &str) -> (String, String) {
     let (product_id, chore_id, _) = chore_held_for_review(db, name, pr);
     let review = db
@@ -852,7 +856,7 @@ async fn already_stuck_positioning_refused_card_recovers_to_done_and_closes_atte
         .lock()
         .unwrap()
         .insert(PR.to_owned(), Ok(probe_ci_failing(PR, "head-a")));
-    let open = run_one_pass(&db, probe.as_ref(), &RecordingPublisher::default(), None, None, None).await;
+    let open = run_one_pass(&db, probe.as_ref(), &recovery_publisher(), None, None, None).await;
     assert_eq!(open.total_transitions(), 0, "{open:?}");
     let still_blocked = task(&db, &chore_id);
     assert_eq!(still_blocked.status, TaskStatus::Blocked);
@@ -882,7 +886,7 @@ async fn already_stuck_positioning_refused_card_recovers_to_done_and_closes_atte
             .review(boss_observation_contracts::PrReviewState::Unknown)
             .build(),
     );
-    let merged = run_one_pass(&db, probe.as_ref(), &RecordingPublisher::default(), None, None, None).await;
+    let merged = run_one_pass(&db, probe.as_ref(), &recovery_publisher(), None, None, None).await;
     assert_eq!(merged.merged, 1, "{merged:?}");
 
     let recovered = task(&db, &chore_id);
@@ -914,16 +918,7 @@ async fn already_stuck_positioning_refused_card_retires_via_closed_unmerged_when
     let probe = StubProbe::new();
     probe.set(PR, PrLifecycleState::ClosedUnmerged);
 
-    let (outcome, _) = reconcile_one(
-        &db,
-        probe.as_ref(),
-        &RecordingPublisher::default(),
-        None,
-        None,
-        None,
-        PR,
-    )
-    .await;
+    let (outcome, _) = reconcile_one(&db, probe.as_ref(), &recovery_publisher(), None, None, None, PR).await;
 
     assert_eq!(outcome.closed_unmerged, 1, "{outcome:?}");
     assert_eq!(outcome.merged, 0, "{outcome:?}");
@@ -967,15 +962,7 @@ async fn unlisted_blocked_card_finishes_on_merge_and_keeps_existing_handling_on_
     // blocks are not silently retired as closed-unmerged.
     let closed_probe = StubProbe::new();
     closed_probe.set(PR, PrLifecycleState::ClosedUnmerged);
-    let closed = run_one_pass(
-        &db,
-        closed_probe.as_ref(),
-        &RecordingPublisher::default(),
-        None,
-        None,
-        None,
-    )
-    .await;
+    let closed = run_one_pass(&db, closed_probe.as_ref(), &recovery_publisher(), None, None, None).await;
     assert_eq!(closed.closed_unmerged, 0, "{closed:?}");
     assert_eq!(task(&db, &chore_id).status, TaskStatus::Blocked);
     assert_eq!(task(&db, &chore_id).blocked_reason.as_deref(), Some("deletion_signoff"));
@@ -983,15 +970,7 @@ async fn unlisted_blocked_card_finishes_on_merge_and_keeps_existing_handling_on_
     // Merging into the default branch always finishes the work item.
     let merged_probe = StubProbe::new();
     merged_probe.set(PR, PrLifecycleState::Merged);
-    let merged = run_one_pass(
-        &db,
-        merged_probe.as_ref(),
-        &RecordingPublisher::default(),
-        None,
-        None,
-        None,
-    )
-    .await;
+    let merged = run_one_pass(&db, merged_probe.as_ref(), &recovery_publisher(), None, None, None).await;
     assert_eq!(merged.merged, 1, "{merged:?}");
     let finished = task(&db, &chore_id);
     assert_eq!(finished.status, TaskStatus::Done);
@@ -1084,4 +1063,31 @@ async fn orphaned_delivered_revision_stuck_on_positioning_refusal_settles_to_don
             .iter()
             .all(|item| item.status != "open")
     );
+}
+
+#[tokio::test]
+async fn kill_switch_off_skips_extra_blocked_card_merge_probes() {
+    let (_dir, db) = open_db();
+    let (_product_id, stuck_id) = seed_already_stuck_positioning_refused_chore(&db, "stuck-flag-off", PR);
+    let (_product_id2, gated_id) = make_chore_in_review(&db, "blocked-signoff-flag-off", PR);
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks
+             SET status = 'blocked',
+                 blocked_reason = 'deletion_signoff',
+                 blocked_detail = 'Removed public helper',
+                 pr_url = ?2
+             WHERE id = ?1",
+            rusqlite::params![gated_id, format!("{PR}-gated")],
+        )
+        .unwrap();
+
+    let probe = StubProbe::new();
+    probe.set(PR, PrLifecycleState::Merged);
+    probe.set(&format!("{PR}-gated"), PrLifecycleState::Merged);
+    let outcome = run_one_pass(&db, probe.as_ref(), &RecordingPublisher::default(), None, None, None).await;
+    assert_eq!(outcome.total_transitions(), 0, "{outcome:?}");
+    assert_eq!(task(&db, &stuck_id).status, TaskStatus::Blocked);
+    assert_eq!(task(&db, &gated_id).status, TaskStatus::Blocked);
 }

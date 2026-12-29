@@ -1388,6 +1388,7 @@ impl ExecutionCoordinator {
         let immutable_target_sha = self.immutable_execution_target(execution)?;
         if execution.kind == ExecutionKind::PrReview
             && immutable_target_sha.is_none()
+            && self.ended_pr_review_recovery_enabled()
             && let Some((pr_url, reason)) = self
                 .work_db
                 .retire_pre_merge_pr_review_if_already_ended(&execution.id)?
@@ -1867,6 +1868,7 @@ impl ExecutionCoordinator {
                 }
                 Err(err) => {
                     if matches!(target, GotoTarget::Pr(_))
+                        && self.ended_pr_review_recovery_enabled()
                         && let Some((pr_url, open_state)) =
                             self.ended_pr_for_refused_review(execution, &work_item, &err).await
                     {
@@ -2150,7 +2152,11 @@ impl ExecutionCoordinator {
         }
 
         if execution.kind == ExecutionKind::PrReview {
-            match self.work_db.check_review_batch_head_before_start(&execution.id).await {
+            match self
+                .work_db
+                .check_review_batch_head_before_start(&execution.id, self.ended_pr_review_recovery_enabled())
+                .await
+            {
                 Ok(boss_work_db::ReviewHeadCheck::Proceed) => {}
                 Ok(boss_work_db::ReviewHeadCheck::Retired { reason }) => {
                     tracing::info!(

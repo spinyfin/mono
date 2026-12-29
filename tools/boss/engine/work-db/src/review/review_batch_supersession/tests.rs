@@ -62,7 +62,7 @@ async fn parked_batch_resumes_at_new_head_through_durable_admission() {
         [&batch.id],
     ).unwrap();
     assert!(matches!(
-        db.check_review_batch_head_before_start(&executions[0].id)
+        db.check_review_batch_head_before_start(&executions[0].id, true)
             .await
             .unwrap(),
         ReviewHeadCheck::Retired { .. }
@@ -92,7 +92,7 @@ async fn parked_batch_resumes_at_new_head_through_durable_admission() {
     };
     assert_eq!(replacement.target_sha, "new");
     assert_eq!(
-        db.check_review_batch_head_before_start(&executions[0].id)
+        db.check_review_batch_head_before_start(&executions[0].id, true)
             .await
             .unwrap(),
         ReviewHeadCheck::Proceed
@@ -115,7 +115,7 @@ async fn unchanged_head_resumes_without_replacement() {
             .is_none()
     );
     assert_eq!(
-        db.check_review_batch_head_before_start(&executions[0].id)
+        db.check_review_batch_head_before_start(&executions[0].id, true)
             .await
             .unwrap(),
         ReviewHeadCheck::Proceed
@@ -138,7 +138,7 @@ async fn disabled_flag_keeps_frozen_target_and_skips_unknown_head_read() {
         0
     );
     assert_eq!(
-        db.check_review_batch_head_before_start(&executions[0].id)
+        db.check_review_batch_head_before_start(&executions[0].id, true)
             .await
             .unwrap(),
         ReviewHeadCheck::Proceed
@@ -153,7 +153,7 @@ async fn disabled_flag_keeps_frozen_target_and_skips_unknown_head_read() {
 async fn unknown_head_does_not_start_or_retire_review() {
     let (db, _, batch, executions) = fixture(None);
     assert!(
-        db.check_review_batch_head_before_start(&executions[0].id)
+        db.check_review_batch_head_before_start(&executions[0].id, true)
             .await
             .is_err()
     );
@@ -298,7 +298,7 @@ async fn closed_or_merged_pr_retires_batch_through_ended_pr_lifecycle() {
             panic!("review must be admitted");
         };
         assert!(matches!(
-            db.check_review_batch_head_before_start(&executions[0].id)
+            db.check_review_batch_head_before_start(&executions[0].id, true)
                 .await
                 .unwrap(),
             ReviewHeadCheck::Retired { .. }

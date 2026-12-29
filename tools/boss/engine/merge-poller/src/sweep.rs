@@ -243,7 +243,7 @@ pub(crate) async fn reconcile_batch_unlocked(
         super::disarm_drain::drain_pending_merge_disarms(work_db, probe, publisher, host).await;
     }
 
-    let lists = load_reconcile_lists(work_db, &wanted);
+    let lists = load_reconcile_lists(work_db, &wanted, crate::ended_pr_review_recovery_enabled(publisher));
     let [in_review, blocked_conflict, blocked_ci, blocked_other] = &lists.merge;
     let stranded_blocked = &lists.stranded_blocked;
     let ci_waiting = &lists.ci_waiting;
@@ -625,7 +625,7 @@ async fn reconcile_pr_on_demand_inner(
     accept_observation(work_db, &candidate.pr_url, &source_observation_sequences);
     crate::pass::record_draft_states(work_db, publisher, &probe_results, &HashMap::new());
     let wanted = std::collections::HashSet::from([candidate.pr_url.as_str()]);
-    let lists = load_reconcile_lists(work_db, &wanted);
+    let lists = load_reconcile_lists(work_db, &wanted, crate::ended_pr_review_recovery_enabled(publisher));
     let [in_review, blocked_conflict, blocked_ci, blocked_other] = &lists.merge;
     let stranded_blocked = &lists.stranded_blocked;
     let held_active = &lists.held_active;
@@ -789,7 +789,7 @@ struct ReconcileLists {
     orphaned_chains: Vec<crate::work::OrphanedRevisionChain>,
 }
 
-fn load_reconcile_lists(work_db: &WorkDb, wanted: &std::collections::HashSet<&str>) -> ReconcileLists {
+fn load_reconcile_lists(work_db: &WorkDb, wanted: &std::collections::HashSet<&str>, recovery: bool) -> ReconcileLists {
     let orphaned_chains = match work_db.list_orphaned_in_review_revision_chains() {
         Ok(chains) => chains
             .into_iter()
@@ -822,14 +822,16 @@ fn load_reconcile_lists(work_db: &WorkDb, wanted: &std::collections::HashSet<&st
             work_db.list_chores_held_active_with_pr(),
             wanted,
         ))
-        .blocked_positioning_refused(candidates_for_pr_urls(
-            work_db.list_chores_blocked_on_positioning_refusal(),
-            wanted,
-        ))
-        .blocked_merge_watch(candidates_for_pr_urls(
-            work_db.list_chores_blocked_pending_merge_watch(),
-            wanted,
-        ))
+        .blocked_positioning_refused(if recovery {
+            candidates_for_pr_urls(work_db.list_chores_blocked_on_positioning_refusal(), wanted)
+        } else {
+            Vec::new()
+        })
+        .blocked_merge_watch(if recovery {
+            candidates_for_pr_urls(work_db.list_chores_blocked_pending_merge_watch(), wanted)
+        } else {
+            Vec::new()
+        })
         .orphaned_chains(orphaned_chains)
         .build()
 }

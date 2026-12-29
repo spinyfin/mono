@@ -95,15 +95,10 @@ impl WorkDb {
     /// `review_batch_pr_ended` on the member executions it retires. Only the
     /// batches reviewing `pr_url` are failed, so a replacement PR under the
     /// same root keeps its own review. Post-merge batches are left alone.
-    /// Returns the failed batch ids.
-    pub fn fail_pre_merge_review_batches_for_ended_pr(&self, chain_root_id: &str, pr_url: &str) -> Result<Vec<String>> {
-        self.fail_pre_merge_review_batches_for_ended_pr_with_reason(chain_root_id, pr_url, None)
-    }
-
-    /// Like [`Self::fail_pre_merge_review_batches_for_ended_pr`], stamping a
-    /// specific reason (e.g. `"parent PR merged"` or `"PR closed unmerged"`)
-    /// onto retired member executions and open runs.
-    pub fn fail_pre_merge_review_batches_for_ended_pr_with_reason(
+    /// `ended_reason` is stamped on retired member executions and open runs
+    /// when given (for example `"parent PR merged"`). Returns the failed
+    /// batch ids.
+    pub fn fail_pre_merge_review_batches_for_ended_pr(
         &self,
         chain_root_id: &str,
         pr_url: &str,
@@ -155,6 +150,8 @@ impl WorkDb {
         for (batch_id, cycle_root_id, pr_url, deleted_at) in rows {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let mut pending = PendingEvents::new();
+            // Read before the write below so the release that follows knows
+            // which head this batch was the review of.
             let reaped_target: Option<(String, String)> = tx
                 .query_row(
                     "SELECT phase, target_sha FROM pr_review_batches WHERE id = ?1",
@@ -179,6 +176,12 @@ impl WorkDb {
                 tx.commit()?;
                 continue;
             }
+            // Reaping is a terminal decision for the batch's head like any
+            // other failure, so it releases the revisions held for that head
+            // as `fail_review_batch_with_attention` does. Nothing else
+            // releases a revision held for a reaped batch's head until a
+            // replacement generation decides that head, and nothing does once
+            // the generation cap allows no replacement.
             let pre_merge_reaped_target = reaped_target.as_ref().and_then(|(phase, target_sha)| {
                 (phase == ReviewBatchPhase::PreMerge.as_str() && deleted_at.is_none()).then_some(target_sha.as_str())
             });
@@ -195,6 +198,25 @@ impl WorkDb {
                     )?;
                 }
             }
+            // The dead-root branch (`deleted_at IS NOT NULL`, or `status IN
+            // (done, archived)` for a non-post-merge batch) bypasses the
+            // staleness branch's "no non-terminal member" guard, so a batch
+            // reaped this way can still have leaf reviewers actually
+            // running in review-pool slots. Terminalize them in the same
+            // transaction that frees the batch's reservation, so the
+            // physical slots are freed at the same moment — otherwise
+            // admission would let another batch in while up to
+            // `PRE_MERGE_BATCH_RESERVATION_UNITS` physical slots are still
+            // occupied, and the orphaned leaves would later settle silently
+            // against a batch that is already `failed`.
+            //
+            // Collect the ids the UPDATE below is about to terminalize
+            // FIRST, then stage an `ExecutionTerminal` event per row — the
+            // same pattern `abandon_stranded_executions_on_closed_work_items`
+            // uses. A raw UPDATE alone would leave a still-`running`
+            // reviewer with no terminal event — nothing tears down its
+            // pane, cube lease, or worker process even though the DB now
+            // says `abandoned`.
             let member_execution_ids: Vec<String> = {
                 let mut stmt = tx.prepare(
                     "SELECT we.id

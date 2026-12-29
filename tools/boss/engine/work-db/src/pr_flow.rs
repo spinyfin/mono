@@ -2136,6 +2136,11 @@ impl WorkDb {
                 &now,
             )?;
         }
+        // Capture remaining major deferred-scope before `done` withdraws the
+        // open owner question. After the write, queued `pending-major-deferral:`
+        // rows take the terminal-origin follow-up path.
+        let origin_id = crate::chain_helpers::chain_root(&tx, &task.id)?;
+        crate::deferred_scope_owner_gate::preserve_major_deferred_scope_on_merge_in_tx(&tx, &mut pending, &task.id)?;
         crate::task_status_audit::execute(
             &tx,
             "mark_chore_pr_merged",
@@ -2155,6 +2160,7 @@ impl WorkDb {
              WHERE id = ?1",
             params![task.id, pr_url, now, merged_head_sha],
         )?;
+        crate::deferred_scope_owner_gate::raise_pending_major_deferrals_in_tx(&tx, &mut pending, &origin_id)?;
         cascade_dependents_after_prereq_status_change(&mut pending, &tx, &task.id, "done", &now)?;
         // merge_order sequencing (direction 2): order the pair. Any in-flight
         // merge_order sibling of this just-merged task is now the "later" side

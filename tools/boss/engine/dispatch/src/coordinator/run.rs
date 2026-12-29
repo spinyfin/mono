@@ -1701,7 +1701,11 @@ impl ExecutionCoordinator {
         };
 
         if execution.kind == ExecutionKind::PrReview {
-            match self.work_db.check_review_batch_head_before_start(&execution.id).await {
+            match self
+                .work_db
+                .check_review_batch_head_before_start(&execution.id, self.ended_pr_review_recovery_enabled())
+                .await
+            {
                 Ok(boss_work_db::ReviewHeadCheck::Proceed) => {}
                 Ok(boss_work_db::ReviewHeadCheck::Retired { reason }) => {
                     tracing::info!(

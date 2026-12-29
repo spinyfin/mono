@@ -4,6 +4,13 @@
 use super::*;
 
 impl ExecutionCoordinator {
+    /// Kill switch for quiet retirement of pre-merge reviews whose PR has
+    /// already merged or closed. Matches `ended_pr_review_recovery` in
+    /// `boss-feature-flags`. Test publishers report false unless they enable it.
+    pub(crate) fn ended_pr_review_recovery_enabled(&self) -> bool {
+        self.publisher.feature_flag_enabled("ended_pr_review_recovery")
+    }
+
     pub(super) async fn ended_pr_for_refused_review(
         &self,
         execution: &WorkExecution,

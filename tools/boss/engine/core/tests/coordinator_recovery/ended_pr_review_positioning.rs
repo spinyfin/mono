@@ -10,7 +10,7 @@ use boss_engine_runtime::merge_poller::tests::StubProbe;
 use boss_engine_runtime::merge_poller::{PrLifecycleProbe, PrLifecycleState, run_one_pass};
 use boss_engine_runtime::work::{PrInspect, PrOpenState, PrStateChecker, ReviewBatchCreateInput, ReviewBatchDispatch};
 use boss_execution_contracts::ExecutionPublisher;
-use boss_execution_contracts::test_doubles::RecordingPublisher;
+use boss_execution_contracts::test_doubles::{RecordingPublisher, RecordingPublisherWithFlag};
 use boss_host_execution::cube::RefusedPrState;
 use boss_observation_contracts::{CompletionRequests, PrReviewState, ReviewBatchEnqueuer, StopOutcome};
 use boss_protocol::{
@@ -278,9 +278,8 @@ fn make_test_coordinator(
     db: &Arc<WorkDb>,
     cube: Arc<FakeCubeClient>,
     events: Arc<RecordingDispatchEventSink>,
-    publisher: Arc<RecordingPublisher>,
+    publisher: Arc<dyn ExecutionPublisher>,
 ) -> Arc<ExecutionCoordinator> {
-    let publisher_dyn: Arc<dyn ExecutionPublisher> = publisher;
     Arc::new(
         ExecutionCoordinator::with_publisher(
             db.clone(),
@@ -290,7 +289,7 @@ fn make_test_coordinator(
                 pending: true,
                 ..Default::default()
             }),
-            publisher_dyn,
+            publisher,
         )
         .with_dispatch_events(events),
     )
@@ -304,6 +303,10 @@ fn assert_no_open_attentions(db: &WorkDb, work_item_id: &str) {
         .filter(|item| item.status == "open")
         .collect();
     assert!(open.is_empty(), "expected no open attention items, got {open:?}");
+}
+
+fn recovery_publisher() -> RecordingPublisherWithFlag {
+    RecordingPublisher::with_enabled_flag("ended_pr_review_recovery")
 }
 
 fn abandon_reason_code(db: &WorkDb, execution_id: &str) -> Option<String> {
@@ -334,13 +337,13 @@ async fn pr_merged_before_review_positions_workspace_ends_review_quietly_and_fin
         db.claim_execution_for_dispatch(&review_exec.id).unwrap(),
         DispatchClaimOutcome::Won
     ));
-    let poller_publisher = RecordingPublisher::default();
+    let poller_publisher = recovery_publisher();
     let outcome = run_one_pass(&db, merged_probe().as_ref(), &poller_publisher, None, None, None).await;
     assert_eq!(outcome.merged, 1);
 
     let cube = Arc::new(FakeCubeClient::default());
     let events = Arc::new(RecordingDispatchEventSink::new());
-    let publisher = Arc::new(RecordingPublisher::default());
+    let publisher = Arc::new(recovery_publisher());
     let coordinator = make_test_coordinator(&db, cube.clone(), events.clone(), publisher);
     let worker = coordinator
         .pool_for_execution_for_test(&review_exec)
@@ -401,7 +404,7 @@ async fn pr_merged_during_review_workspace_positioning_ends_review_quietly_and_t
         ..Default::default()
     });
     let events = Arc::new(RecordingDispatchEventSink::new());
-    let publisher = Arc::new(RecordingPublisher::default());
+    let publisher = Arc::new(recovery_publisher());
     let coordinator = make_test_coordinator(&db, cube.clone(), events.clone(), publisher.clone());
     let worker = coordinator
         .pool_for_execution_for_test(&review_exec)
@@ -480,7 +483,7 @@ async fn pr_merged_during_review_workspace_positioning_ends_review_quietly_and_t
         ..Default::default()
     });
     let events2 = Arc::new(RecordingDispatchEventSink::new());
-    let publisher2 = Arc::new(RecordingPublisher::default());
+    let publisher2 = Arc::new(recovery_publisher());
     let coordinator2 = make_test_coordinator(&db2, cube2.clone(), events2.clone(), publisher2.clone());
     let worker2 = coordinator2
         .pool_for_execution_for_test(&review_exec2)
@@ -514,7 +517,7 @@ async fn pr_merged_after_review_workspace_is_positioned_finishes_card_and_retire
 
     let cube = Arc::new(FakeCubeClient::default());
     let events = Arc::new(RecordingDispatchEventSink::new());
-    let publisher = Arc::new(RecordingPublisher::default());
+    let publisher = Arc::new(recovery_publisher());
     let coordinator = make_test_coordinator(&db, cube.clone(), events, publisher.clone());
     let worker = coordinator
         .pool_for_execution_for_test(&review_exec)
@@ -584,7 +587,7 @@ async fn pr_closed_unmerged_before_review_positions_workspace_keeps_closed_unmer
         db.claim_execution_for_dispatch(&review_exec.id).unwrap(),
         DispatchClaimOutcome::Won
     ));
-    let publisher = Arc::new(RecordingPublisher::default());
+    let publisher = Arc::new(recovery_publisher());
     let outcome = run_one_pass(
         &db,
         closed_unmerged_probe().as_ref(),
@@ -655,7 +658,7 @@ async fn pr_closed_unmerged_during_review_workspace_positioning_ends_review_quie
         ..Default::default()
     });
     let events = Arc::new(RecordingDispatchEventSink::new());
-    let publisher = Arc::new(RecordingPublisher::default());
+    let publisher = Arc::new(recovery_publisher());
     let coordinator = make_test_coordinator(&db, cube.clone(), events.clone(), publisher.clone());
     let worker = coordinator
         .pool_for_execution_for_test(&review_exec)
@@ -725,7 +728,7 @@ async fn pr_closed_unmerged_during_review_workspace_positioning_ends_review_quie
         ..Default::default()
     });
     let events2 = Arc::new(RecordingDispatchEventSink::new());
-    let publisher2 = Arc::new(RecordingPublisher::default());
+    let publisher2 = Arc::new(recovery_publisher());
     let coordinator2 = make_test_coordinator(&db2, cube2.clone(), events2, publisher2.clone());
     let worker2 = coordinator2
         .pool_for_execution_for_test(&review_exec2)
@@ -767,7 +770,7 @@ async fn pr_closed_unmerged_after_review_workspace_is_positioned_keeps_closed_un
 
     let cube = Arc::new(FakeCubeClient::default());
     let events = Arc::new(RecordingDispatchEventSink::new());
-    let publisher = Arc::new(RecordingPublisher::default());
+    let publisher = Arc::new(recovery_publisher());
     let coordinator = make_test_coordinator(&db, cube.clone(), events, publisher.clone());
     let worker = coordinator
         .pool_for_execution_for_test(&review_exec)
@@ -829,7 +832,7 @@ async fn real_positioning_refusal_on_open_pr_still_blocks_and_reports_then_finis
     let cube = Arc::new(FakeCubeClient::default());
     cube.positioning_refused.store(true, Ordering::SeqCst);
     let events = Arc::new(RecordingDispatchEventSink::new());
-    let publisher = Arc::new(RecordingPublisher::default());
+    let publisher = Arc::new(recovery_publisher());
     let coordinator = make_test_coordinator(&db, cube, events.clone(), publisher.clone());
     let worker = coordinator
         .pool_for_execution_for_test(&review_exec)
@@ -896,6 +899,17 @@ async fn real_positioning_refusal_on_open_pr_still_blocks_and_reports_then_finis
             .into_iter()
             .all(|a| !(a.status == "open" && a.kind == "workspace_positioning_refused"))
     );
+    let open_quorum: Vec<_> = db
+        .list_attention_items_for_work_item(&chore_id)
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.status == "open" && a.kind == "pr_review_quorum_failed")
+        .collect();
+    assert_eq!(
+        open_quorum.len(),
+        1,
+        "a genuine open-PR pr_review_quorum_failed item must stay open after merge: {open_quorum:?}"
+    );
 }
 
 #[tokio::test]
@@ -906,8 +920,9 @@ async fn already_stuck_card_recovers_without_manual_repair_and_closes_attention(
     let (_product_id, chore_id, _batch_id, review_exec) =
         seed_active_chore_with_pre_merge_review_batch(&db, ReviewProfile::Light);
 
-    // Reproduce the pre-fix stuck DB state directly: `record_workspace_positioning_refusal`
-    // moved the `active` card to `blocked: workspace_positioning_refused` and opened the
+    // Reproduce a card already stuck after `goto --pr` refused a merged PR:
+    // `record_workspace_positioning_refusal` moved the `active` card to
+    // `blocked: workspace_positioning_refused` and opened the
     // `workspace_positioning_refused` attention item, while `fail_review_batch_for_dispatch_failure`
     // also opened the ended-PR `pr_review_quorum_failed` item.
     db.connect()
@@ -937,7 +952,7 @@ async fn already_stuck_card_recovers_without_manual_repair_and_closes_attention(
     );
 
     // One merge-poller pass recovers the card to Done without manual intervention.
-    let publisher = RecordingPublisher::default();
+    let publisher = recovery_publisher();
     let outcome = run_one_pass(&db, merged_probe().as_ref(), &publisher, None, None, None).await;
     assert_eq!(outcome.merged, 1);
 
@@ -947,4 +962,103 @@ async fn already_stuck_card_recovers_without_manual_repair_and_closes_attention(
     assert!(recovered.blocked_detail.is_none());
     assert_no_open_attentions(&db, &chore_id);
     assert!(db.list_positioning_holds().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn kill_switch_off_leaves_late_ended_pr_review_as_a_positioning_block() {
+    let dir = tempdir().unwrap();
+    let checker = DynamicPrChecker::new(PrOpenState::Merged, HEAD_SHA);
+    let db = open_db_with_checker(dir.path().join("boss.db"), checker);
+    let (_product_id, chore_id, _batch_id, review_exec) =
+        seed_active_chore_with_pre_merge_review_batch(&db, ReviewProfile::Light);
+
+    let cube = Arc::new(FakeCubeClient {
+        refused_pr_state: Some(RefusedPrState::Merged),
+        ..Default::default()
+    });
+    let events = Arc::new(RecordingDispatchEventSink::new());
+    let publisher = Arc::new(RecordingPublisher::default());
+    let coordinator = make_test_coordinator(&db, cube, events.clone(), publisher);
+    let worker = coordinator
+        .pool_for_execution_for_test(&review_exec)
+        .claim_worker(&review_exec.id, None)
+        .await
+        .unwrap();
+
+    assert!(
+        coordinator
+            .schedule_execution_for_test(&review_exec, &worker, DispatchAdmission::Queued)
+            .await
+            .is_err()
+    );
+    let blocked = task_row(&db, &chore_id);
+    assert_eq!(blocked.status, TaskStatus::Blocked);
+    assert_eq!(blocked.blocked_reason.as_deref(), Some("workspace_positioning_refused"));
+    let recorded_events = events.events_for(&review_exec.id).await;
+    assert!(
+        recorded_events.iter().any(|e| e.stage == "pre_start_failure"),
+        "flag off must keep the pre-start failure path: {recorded_events:?}"
+    );
+}
+
+#[tokio::test]
+async fn kill_switch_off_does_not_probe_stuck_blocked_cards_and_open_pr_refusals_still_block() {
+    let dir = tempdir().unwrap();
+    let checker = DynamicPrChecker::new(PrOpenState::Merged, HEAD_SHA);
+    let db = open_db_with_checker(dir.path().join("boss.db"), checker);
+    let (_product_id, chore_id, _batch_id, review_exec) =
+        seed_active_chore_with_pre_merge_review_batch(&db, ReviewProfile::Light);
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'claimed' WHERE id = ?1",
+            [&review_exec.id],
+        )
+        .unwrap();
+    let refusal_msg = "PR 5737 (spinyfin/mono) is MERGED — cannot position on a non-open PR.";
+    let error_text = format!("Cube command failed: {refusal_msg}");
+    db.record_workspace_positioning_refusal(&review_exec.id, "review-worker-25", None, &error_text, refusal_msg)
+        .unwrap();
+    assert_eq!(task_row(&db, &chore_id).status, TaskStatus::Blocked);
+
+    let outcome = run_one_pass(
+        &db,
+        merged_probe().as_ref(),
+        &RecordingPublisher::default(),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(outcome.total_transitions(), 0, "{outcome:?}");
+    assert_eq!(task_row(&db, &chore_id).status, TaskStatus::Blocked);
+    assert_eq!(
+        task_row(&db, &chore_id).blocked_reason.as_deref(),
+        Some("workspace_positioning_refused")
+    );
+
+    let dir_open = tempdir().unwrap();
+    let open_checker = DynamicPrChecker::new(PrOpenState::Open, HEAD_SHA);
+    let db_open = open_db_with_checker(dir_open.path().join("boss.db"), open_checker);
+    let (_product_id, open_chore, _, open_review) =
+        seed_active_chore_with_pre_merge_review_batch(&db_open, ReviewProfile::Light);
+    let cube = Arc::new(FakeCubeClient::default());
+    cube.positioning_refused.store(true, Ordering::SeqCst);
+    let events = Arc::new(RecordingDispatchEventSink::new());
+    let publisher = Arc::new(RecordingPublisher::default());
+    let coordinator = make_test_coordinator(&db_open, cube, events, publisher);
+    let worker = coordinator
+        .pool_for_execution_for_test(&open_review)
+        .claim_worker(&open_review.id, None)
+        .await
+        .unwrap();
+    assert!(
+        coordinator
+            .schedule_execution_for_test(&open_review, &worker, DispatchAdmission::Queued)
+            .await
+            .is_err()
+    );
+    let blocked = task_row(&db_open, &open_chore);
+    assert_eq!(blocked.status, TaskStatus::Blocked);
+    assert_eq!(blocked.blocked_reason.as_deref(), Some("workspace_positioning_refused"));
 }

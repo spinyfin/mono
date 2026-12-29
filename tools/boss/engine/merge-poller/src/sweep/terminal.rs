@@ -191,6 +191,10 @@ pub(crate) async fn mark_merged(
         pr_url = %candidate.pr_url,
         "merge poller: PR merged; work item moved to done",
     );
+    // Auto-populate the per-task doc pointer on merge for every kind.
+    // The project-level design-doc pointer is a separate mechanism
+    // (the `kind=design` + project_id arm below). Errors are logged
+    // inside the detector.
     let Some(host) = host else {
         return true;
     };
@@ -215,6 +219,16 @@ pub(crate) async fn mark_merged(
         )
         .await;
 
+        // Materialise the worker-submitted plan after recording the merged
+        // design-doc pointer. The background pass validates the stored plan
+        // and stages tasks; missing or invalid plans create no implementation
+        // work. No model or document-fetch call is made here.
+        //
+        // Only the initial `design` task triggers this: a postmortem's PR
+        // updates the *existing* doc to reflect what already shipped, not a
+        // fresh "Proposed implementation task breakdown" the Populator
+        // should materialise into new work — re-running it here would spawn
+        // a duplicate task batch off a doc that was never meant to seed one.
         if updated.kind == TaskKind::Design {
             host.enqueue_from_merge(
                 work_db,

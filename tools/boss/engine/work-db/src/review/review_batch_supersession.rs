@@ -31,7 +31,11 @@ impl WorkDb {
     ///   unknown head, or concurrent observation-generation change during the
     ///   read). Callers route errors through pre-start retry/backoff rather
     ///   than terminally failing the reviewer.
-    pub async fn check_review_batch_head_before_start(&self, execution_id: &str) -> Result<ReviewHeadCheck> {
+    pub async fn check_review_batch_head_before_start(
+        &self,
+        execution_id: &str,
+        retire_ended_pr: bool,
+    ) -> Result<ReviewHeadCheck> {
         if self.get_metadata(FLAG)?.as_deref() == Some("false") {
             return Ok(ReviewHeadCheck::Proceed);
         }
@@ -56,13 +60,9 @@ impl WorkDb {
             crate::pr_state::PR_QUERY_TIMEOUT,
         )
         .await?;
-        if observation.open_state != crate::PrOpenState::Open {
+        if retire_ended_pr && observation.open_state != crate::PrOpenState::Open {
             let reason = ended_pr_review_reason(observation.open_state);
-            self.fail_pre_merge_review_batches_for_ended_pr_with_reason(
-                &batch.cycle_root_id,
-                &batch.pr_url,
-                Some(reason),
-            )?;
+            self.fail_pre_merge_review_batches_for_ended_pr(&batch.cycle_root_id, &batch.pr_url, Some(reason))?;
             return Ok(ReviewHeadCheck::Retired { reason: reason.into() });
         }
         let head = observation
@@ -141,16 +141,8 @@ impl WorkDb {
             if !root_ended {
                 return Ok(None);
             }
-            let reason = if self.get_merge_evidence(&batch.cycle_root_id)?.is_some() {
-                "parent PR merged"
-            } else {
-                "PR closed unmerged"
-            };
-            self.fail_pre_merge_review_batches_for_ended_pr_with_reason(
-                &batch.cycle_root_id,
-                &batch.pr_url,
-                Some(reason),
-            )?;
+            let reason = ended_card_review_reason(self.get_merge_evidence(&batch.cycle_root_id)?.is_some());
+            self.fail_pre_merge_review_batches_for_ended_pr(&batch.cycle_root_id, &batch.pr_url, Some(reason))?;
             self.abandon_review_member_if_unfinished(execution_id, &batch.cycle_root_id, reason)?;
             return Ok(Some((Some(batch.pr_url), reason.to_owned())));
         }
@@ -186,11 +178,7 @@ impl WorkDb {
                     .filter(|url| !url.trim().is_empty())
             })
             .or_else(|| root.and_then(|task| task.pr_url).filter(|url| !url.trim().is_empty()));
-        let reason = if self.get_merge_evidence(&chain_root_id)?.is_some() {
-            "parent PR merged"
-        } else {
-            "PR closed unmerged"
-        };
+        let reason = ended_card_review_reason(self.get_merge_evidence(&chain_root_id)?.is_some());
         if let Some(ref url) = pr_url {
             self.cancel_single_pr_reviews_for_chain(&chain_root_id, url, reason)?;
         }
@@ -219,11 +207,7 @@ impl WorkDb {
             if batch.phase != ReviewBatchPhase::PreMerge {
                 return Ok(None);
             }
-            self.fail_pre_merge_review_batches_for_ended_pr_with_reason(
-                &batch.cycle_root_id,
-                &batch.pr_url,
-                Some(reason),
-            )?;
+            self.fail_pre_merge_review_batches_for_ended_pr(&batch.cycle_root_id, &batch.pr_url, Some(reason))?;
             self.abandon_review_member_if_unfinished(execution_id, &batch.cycle_root_id, reason)?;
             return Ok(Some(reason.to_owned()));
         }
@@ -523,5 +507,16 @@ fn ended_pr_review_reason(open_state: crate::PrOpenState) -> &'static str {
         crate::PrOpenState::Merged => "parent PR merged",
         crate::PrOpenState::ClosedUnmerged => "PR closed unmerged",
         crate::PrOpenState::Open => "review PR is open",
+    }
+}
+
+/// Reason recorded when the work item is already terminal or gone and the
+/// PR itself was not inspected. Merge evidence is the only signal that the
+/// PR actually merged; without it, do not claim the PR was closed.
+fn ended_card_review_reason(has_merge_evidence: bool) -> &'static str {
+    if has_merge_evidence {
+        "parent PR merged"
+    } else {
+        "work item is already done, archived or deleted"
     }
 }

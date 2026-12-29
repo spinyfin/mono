@@ -122,10 +122,10 @@ fn delivered_revision_held_for_review_sql(alias: &str) -> String {
 }
 
 /// Resolve open `workspace_positioning_refused` attention items on
-/// `work_item_id`, plus any pre-fix `pr_review_quorum_failed` attention item
-/// that was filed solely because `cube workspace goto --pr` refused a non-open
-/// (already merged or closed) pull request. Genuine open-PR quorum failures
-/// remain `ClearedBy::HumanDecision`.
+/// `work_item_id`, plus any `pr_review_quorum_failed` attention item that was
+/// filed solely because `cube workspace goto --pr` refused a merged or closed
+/// pull request. Genuine open-PR quorum failures remain
+/// `ClearedBy::HumanDecision`.
 pub(crate) fn resolve_ended_pr_positioning_attentions_in_tx(conn: &Connection, work_item_id: &str) -> Result<()> {
     resolve_attention_kind_in_tx(conn, work_item_id, WORKSPACE_POSITIONING_REFUSED)?;
     let now = now_string();
