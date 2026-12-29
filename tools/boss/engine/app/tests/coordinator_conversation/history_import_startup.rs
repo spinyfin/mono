@@ -276,3 +276,112 @@ async fn a_source_whose_import_did_not_complete_is_read_again() {
     assert!(stored_history(&state).contains("reply worth keeping"));
     assert_eq!(import(redactor.as_ref()).sources_read, 0);
 }
+
+#[tokio::test]
+async fn a_source_mentioning_nonexistent_work_ids_is_marked_imported() {
+    let (state, dir) = test_server_state();
+    let root = dir.path().join("generations");
+    generation_with_reply(
+        &GenerationStore::new(&root),
+        "missing-ids-session",
+        "checking task_missing0001 and proj_missing0001",
+    );
+    let redactor = state.conversation_redactor();
+    let import = || {
+        import_sources_blocking(
+            &state.work_db,
+            redactor.as_ref(),
+            HistoryImportSources::builder().generation_store_root(&root).build(),
+            None,
+            &|| true,
+        )
+        .unwrap()
+    };
+
+    let first = import();
+    assert_eq!((first.sources_read, first.sessions_imported), (1, 1));
+    assert!(stored_history(&state).contains("task_missing0001"));
+
+    let second = import();
+    assert_eq!(second.sources_read, 0);
+    assert_eq!(second.sources_unchanged, 1);
+}
+
+#[tokio::test]
+async fn a_failed_attribution_lookup_leaves_the_source_unmarked_until_it_succeeds() {
+    use boss_work_db::WorkDbTestCreators;
+
+    let (state, dir) = test_server_state();
+    let product = create_test_product(&state.work_db);
+    let task = state
+        .work_db
+        .create_chore(
+            boss_protocol::CreateChoreInput::builder()
+                .product_id(product.id.clone())
+                .name("Attributed task")
+                .description("desc")
+                .build(),
+        )
+        .unwrap();
+    let root = dir.path().join("generations");
+    generation_with_reply(
+        &GenerationStore::new(&root),
+        "lookup-error-session",
+        &format!("following up on {}", task.id),
+    );
+
+    let conn = rusqlite::Connection::open(state.work_db.path()).unwrap();
+    let original_effort: Option<String> = conn
+        .query_row("SELECT effort_level FROM tasks WHERE id = ?1", [&task.id], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    conn.execute("UPDATE tasks SET effort_level = 'invalid' WHERE id = ?1", [&task.id])
+        .unwrap();
+
+    let redactor = state.conversation_redactor();
+    let import = || {
+        import_sources_blocking(
+            &state.work_db,
+            redactor.as_ref(),
+            HistoryImportSources::builder().generation_store_root(&root).build(),
+            None,
+            &|| true,
+        )
+        .unwrap()
+    };
+
+    let first = import();
+    assert_eq!((first.sources_read, first.sessions_imported), (1, 1));
+    let unattributed = state
+        .work_db
+        .fetch_coordinator_history_page(None, Some(&product.id), 50)
+        .unwrap();
+    assert!(
+        unattributed.items.is_empty(),
+        "lookup error should prevent attribution on the failing pass"
+    );
+
+    conn.execute(
+        "UPDATE tasks SET effort_level = ?1 WHERE id = ?2",
+        rusqlite::params![original_effort, &task.id],
+    )
+    .unwrap();
+
+    let retried = import();
+    assert_eq!(retried.sources_read, 1);
+    let attributed = state
+        .work_db
+        .fetch_coordinator_history_page(None, Some(&product.id), 50)
+        .unwrap();
+    assert!(
+        serde_json::to_string(&attributed).unwrap().contains(&task.id),
+        "expected turn referencing {} to be attributed to {}",
+        task.id,
+        product.id
+    );
+
+    let settled = import();
+    assert_eq!(settled.sources_read, 0);
+    assert_eq!(settled.sources_unchanged, 1);
+}

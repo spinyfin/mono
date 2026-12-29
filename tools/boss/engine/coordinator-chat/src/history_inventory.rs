@@ -13,6 +13,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+use boss_engine_live_status_redact::CREDENTIAL_RULES_VERSION;
+
 use crate::conversation::CONVERSATION_REDACTION_RULES_VERSION;
 use crate::history_import::HistoryImportError;
 use crate::retention::{Generation, GenerationStore};
@@ -71,7 +73,7 @@ impl HistoryInventory {
         context: &str,
     ) -> Self {
         let context = format!(
-            "v{HISTORY_IMPORT_VERSION}.{SNAPSHOT_SCHEMA_VERSION}.r{CONVERSATION_REDACTION_RULES_VERSION};{context}"
+            "v{HISTORY_IMPORT_VERSION}.{SNAPSHOT_SCHEMA_VERSION}.r{CONVERSATION_REDACTION_RULES_VERSION}.c{CREDENTIAL_RULES_VERSION};{context}"
         );
         let mut inventory = Self::default();
         if let Some(root) = generation_store_root {
