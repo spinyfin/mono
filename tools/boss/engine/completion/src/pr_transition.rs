@@ -2703,6 +2703,7 @@ mod observation_seam_tests {
 
         let plan = boss_protocol::ProjectPlan {
             entries: vec![boss_protocol::ProjectPlanEntry {
+                target_repo_remote_url: None,
                 handle: Some("unit".into()),
                 title: "Implement feature".into(),
                 kind: boss_protocol::TaskKind::ProjectTask,

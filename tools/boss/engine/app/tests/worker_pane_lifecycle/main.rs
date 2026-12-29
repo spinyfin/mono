@@ -1,7 +1,7 @@
 //! Independent worker pane lifecycle suite over the shared app fixture.
 
-use boss_engine_app::app::test_api::worker_prelude::*;
-use boss_engine_app::app::test_api::worker_routes as app;
+use boss_engine_app_fixtures::worker_prelude::*;
+use boss_engine_app_fixtures::worker_routes as app;
 use boss_engine_app_test_support::probe_helpers as probe_interrupt;
 
 mod answer_agent_lifecycle;
@@ -19,4 +19,5 @@ mod worker_pane_reattach;
 mod worker_process_reaping;
 mod worker_readoption;
 mod worker_readoption_confinement;
+mod worker_stop;
 mod worker_tier;

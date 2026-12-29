@@ -1,7 +1,7 @@
 //! Independent probe progress suite over the shared app fixture.
 
-use boss_engine_app::app::test_api::worker_prelude::*;
-use boss_engine_app::app::test_api::worker_routes as app;
+use boss_engine_app_fixtures::worker_prelude::*;
+use boss_engine_app_fixtures::worker_routes as app;
 
 mod awaiting_input_status;
 mod driver_start_signal;

@@ -103,7 +103,13 @@ extension ChatViewModel {
             + (productLevelTasksByProductID[productID] ?? [])
         let nextItems = tasks + chores
         let payloadChanges = nextItems.filter { boardTask(withID: $0.id) != $0 }
-        let preservesLayout = Set(priorItems.map(\.id)) == Set(nextItems.map(\.id))
+        let priorIDs = Set(priorItems.map(\.id))
+        let nextIDs = Set(nextItems.map(\.id))
+        if let keyed = keyedCardRefresh {
+            for task in payloadChanges { keyed.noteTransition(task.id, previous: boardTask(withID: task.id)) }
+            for task in priorItems where !nextIDs.contains(task.id) { keyed.noteTransition(task.id, previous: task) }
+        }
+        let preservesLayout = priorIDs == nextIDs
             && priorProjectIDs == nextProjectIDs
             && nextProjectIDs.allSatisfy { tasksByProjectID[$0]?.map(\.id) == projects[$0]?.map(\.id) }
             && (choresByProductID[productID] ?? []).map(\.id) == sortedChores.map(\.id)

@@ -7,6 +7,7 @@ use boss_protocol::{
 fn plan(title: &str) -> ProjectPlan {
     ProjectPlan {
         entries: vec![ProjectPlanEntry {
+            target_repo_remote_url: None,
             handle: None,
             title: title.to_owned(),
             kind: TaskKind::ProjectTask,
@@ -1002,3 +1003,5 @@ mod keep_approved_tests;
 mod submission_gate_tests;
 
 mod owner_decision_tests;
+
+mod repository_tests;

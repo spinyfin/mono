@@ -406,6 +406,7 @@ pub(super) fn project_plan_to_planner_output(
         description.push_str(&effort_line);
 
         tasks.push(ProposedTask {
+            target_repo_remote_url: entry.target_repo_remote_url.clone(),
             handle,
             name: entry.title.trim().to_owned(),
             description,

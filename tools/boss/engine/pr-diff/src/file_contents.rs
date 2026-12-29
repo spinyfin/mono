@@ -1,6 +1,6 @@
 //! Immutable file-side reads, independent of the agent's paged read tracking.
 
-use std::collections::VecDeque;
+use hashlink::LruCache;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -58,18 +58,14 @@ enum Value {
 }
 
 struct Cache {
-    entries: VecDeque<(Key, Arc<Value>, usize)>,
+    entries: LruCache<Key, (Arc<Value>, usize)>,
     bytes: usize,
     max_bytes: usize,
 }
 
 impl Cache {
     fn get(&mut self, key: &Key) -> Option<Arc<Value>> {
-        let index = self.entries.iter().position(|(cached, _, _)| cached == key)?;
-        let entry = self.entries.remove(index)?;
-        let value = entry.1.clone();
-        self.entries.push_back(entry);
-        Some(value)
+        self.entries.get(key).map(|(value, _)| Arc::clone(value))
     }
 
     fn insert(&mut self, key: Key, value: Arc<Value>) {
@@ -83,13 +79,16 @@ impl Cache {
         if bytes > self.max_bytes {
             return;
         }
+        if let Some((_, removed)) = self.entries.remove(&key) {
+            self.bytes -= removed;
+        }
         while self.bytes + bytes > self.max_bytes || self.entries.len() >= MAX_CACHE_ENTRIES {
-            if let Some((_, _, removed)) = self.entries.pop_front() {
+            if let Some((_, (_, removed))) = self.entries.remove_lru() {
                 self.bytes -= removed;
             }
         }
         self.bytes += bytes;
-        self.entries.push_back((key, value, bytes));
+        self.entries.insert(key, (value, bytes));
     }
 }
 
@@ -114,7 +113,7 @@ impl PrFileContentsService {
             diff,
             source,
             cache: Mutex::new(Cache {
-                entries: VecDeque::new(),
+                entries: LruCache::new_unbounded(),
                 bytes: 0,
                 max_bytes: MAX_CONTENTS_CACHE_BYTES,
             }),

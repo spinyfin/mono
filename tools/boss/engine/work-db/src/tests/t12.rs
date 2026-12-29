@@ -478,52 +478,6 @@ fn boss_archive_requires_a_reason_and_stamps_its_own_mechanism() {
     assert_eq!(archived.last_status_actor, boss_protocol::LAST_STATUS_ACTOR_BOSS);
 }
 
-/// Boothby archives derive `archived_by` from the armed verb and fill
-/// `archived_reason` from the armed rationale when the patch omitted one.
-#[test]
-fn boothby_archive_uses_armed_verb_and_rationale() {
-    let db = crate::test_support::open_with_cached_schema(temp_db_path("boothby-archive-provenance")).unwrap();
-    let product_id = make_revision_product(&db, "boothby-archive-prov");
-    let chore = create_test_chore_manual(&db, product_id, "stale chore");
-    db.connect()
-        .unwrap()
-        .execute(
-            "INSERT INTO boothby_passes (id, trigger, started_at) VALUES ('bp_1', 'schedule', ?1)",
-            rusqlite::params![now_string()],
-        )
-        .unwrap();
-
-    let _guard = db
-        .arm_boothby_action(
-            BoothbyActionContext::builder()
-                .verb("close_stale_task")
-                .rationale("no activity in 90 days and no PR")
-                .reversibility(boss_protocol::BOOTHBY_REVERSIBILITY_REVERSIBLE)
-                .build(),
-        )
-        .unwrap();
-    let archived = match db
-        .update_work_item_as_actor(
-            &chore.id,
-            WorkItemPatch {
-                status: Some("archived".into()),
-                ..WorkItemPatch::default()
-            },
-            LAST_STATUS_ACTOR_BOOTHBY,
-        )
-        .unwrap()
-    {
-        WorkItem::Task(task) | WorkItem::Chore(task) => task,
-        other => panic!("expected archived chore, got {other:?}"),
-    };
-    assert_eq!(archived.archived_by.as_deref(), Some("close_stale_task"));
-    assert_eq!(
-        archived.archived_reason.as_deref(),
-        Some("no activity in 90 days and no PR")
-    );
-    assert_eq!(archived.last_status_actor, LAST_STATUS_ACTOR_BOOTHBY);
-}
-
 /// A non-empty `archived_reason` on a row that is not (and is not
 /// becoming) archived must fail rather than being silently discarded
 /// by the archival-provenance invariant.

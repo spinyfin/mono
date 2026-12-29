@@ -1,6 +1,6 @@
 //! Shared stubbed [`CommandRunner`]s for tmux tests, so teardown,
 //! pane-delivery, probe-interrupt, and probe-dispatch fixtures don't each
-//! hand-roll their own copy — mirroring [`boss_engine_runtime::tmux_adoption`]'s
+//! hand-roll their own copy — mirroring the runtime tmux adoption code's
 //! `FakeTmuxServer` pattern.
 
 use std::collections::VecDeque;
@@ -508,9 +508,9 @@ pub fn install_teardown(server: &dyn crate::worker_fixture::WorkerFixture, execu
 }
 
 pub fn seed_teardown(server: &dyn crate::worker_fixture::WorkerFixture) -> String {
-    let product = boss_engine_runtime::test_support::create_product(server.work_db());
-    let item = boss_engine_runtime::test_support::create_active_chore(server.work_db(), &product, "tmux worker");
-    let execution = boss_engine_runtime::test_support::create_old_execution(server.work_db(), &item);
+    let product = boss_work_db::test_support::create_product(server.work_db());
+    let item = boss_work_db::test_support::create_active_chore(server.work_db(), &product, "tmux worker");
+    let execution = boss_work_db::test_support::create_old_execution(server.work_db(), &item);
     install_teardown(server, &execution, 4_194_303);
     execution
 }

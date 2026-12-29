@@ -185,6 +185,7 @@ fn execution_durations_keep_actual_driver_and_unpublished_executions_separate_fr
             focus: None,
             family_enrolments: &enrolments,
             off_stage_executions: 0,
+            enrol_kiro: true,
         },
     );
     let codex = report
@@ -314,6 +315,7 @@ fn duration_outcomes_for(
             focus,
             family_enrolments: &family_enrolments,
             off_stage_executions,
+            enrol_kiro: true,
         },
     )
 }

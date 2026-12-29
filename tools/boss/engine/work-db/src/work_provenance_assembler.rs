@@ -9,8 +9,8 @@ use std::collections::{HashMap, HashSet};
 
 use boss_protocol::{
     CREATED_VIA_ATTENTION, CREATED_VIA_BG_COORDINATOR, CREATED_VIA_BG_COORDINATOR_BOSS_BUG,
-    CREATED_VIA_BG_FOLLOWUP_CARD_PREFIX, CREATED_VIA_BG_FOLLOWUP_PROPOSAL_PREFIX, CREATED_VIA_BOOTHBY_PREFIX,
-    CREATED_VIA_BOSSCTL, CREATED_VIA_CI_FIX_PREFIX, CREATED_VIA_CLI, CREATED_VIA_CONFLICT_RECOVERY_PREFIX,
+    CREATED_VIA_BG_FOLLOWUP_CARD_PREFIX, CREATED_VIA_BG_FOLLOWUP_PROPOSAL_PREFIX, CREATED_VIA_BOSSCTL,
+    CREATED_VIA_CI_FIX_PREFIX, CREATED_VIA_CLI, CREATED_VIA_CONFLICT_RECOVERY_PREFIX,
     CREATED_VIA_DEFERRED_SCOPE_PREFIX, CREATED_VIA_DOC_COMMENT_PREFIX, CREATED_VIA_ENGINE_AUTO,
     CREATED_VIA_EXTERNAL_TRACKER_SYNC, CREATED_VIA_FLAG_CLEANUP_PREFIX, CREATED_VIA_GUIDE_COMMENT_PREFIX,
     CREATED_VIA_IDEA_GRADUATION_PREFIX, CREATED_VIA_MAC_APP, CREATED_VIA_MERGE_CONFLICT_PREFIX,
@@ -1016,7 +1016,7 @@ impl ProvenanceDraft {
 /// 1. Gatekeeper / background coordinator
 /// 2. PR review, CI fix, merge conflict, and PR/doc/guide comment revisions
 /// 3. Splits, deferred scope, idea graduation, and attention follow-ups
-/// 4. Automations and specialized engine stamps (decision, Boothby, progression, flags, external sync)
+/// 4. Automations and specialized engine stamps (decision, progression, flags, external sync)
 /// 5. Interactive coordinator chat / terminal
 /// 6. Worker / agent and human (macOS app, CLI, bossctl)
 /// 7. Ordinary automatic engine work (`engine_auto`)
@@ -1658,16 +1658,7 @@ fn try_assemble_automation_and_engine(ctx: &AssemblyContext<'_>) -> Option<WorkP
         return Some(draft.default_actor("engine").finish(task));
     }
 
-    // Boothby, Progression, Flag cleanup.
-    if let Some(pass_id) = via.strip_prefix(CREATED_VIA_BOOTHBY_PREFIX) {
-        let mut draft = ctx.draft(WorkProvenanceCreatorKind::Boothby, "Boothby");
-        draft.summary = "Filed by Boothby maintenance pass".to_owned();
-        draft.push_text(&draft.summary.clone());
-        if draft.reason.is_none() && !pass_id.is_empty() {
-            draft.reason = Some(format!("pass {pass_id}"));
-        }
-        return Some(draft.default_actor("boothby").finish(task));
-    }
+    // Progression, Flag cleanup.
     if via.starts_with(CREATED_VIA_PROGRESSION_PREFIX) {
         let mut draft = ctx.draft(WorkProvenanceCreatorKind::Progression, "Progression");
         draft.summary = if via.starts_with(boss_protocol::CREATED_VIA_PROGRESSION_REBASE_PREFIX) {

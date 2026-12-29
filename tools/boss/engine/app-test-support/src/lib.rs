@@ -1,9 +1,9 @@
 //! Test-only construction, seeding, credentials, and worker/proposal fixtures.
 //!
 //! This crate never depends on the app. WorkerFixture and ProposalServer expose
-//! only the service handles and operations needed by the recipes; the app
-//! implements their adapters beside its private ServerState. Runtime and other
-//! dependency variants remain identical to the app fixture graph.
+//! only protocol/storage values and narrow operations needed by the recipes.
+//! Concrete runtime and service variants belong to the app-fixtures wrapper
+//! and the app's private test adapters.
 
 pub mod prelude;
 pub mod probe_helpers;
@@ -18,5 +18,4 @@ pub mod proposal_contract;
 pub mod proposal_fakes;
 pub mod proposal_fixtures;
 pub mod server_config;
-pub mod server_services;
 pub mod session_fixtures;

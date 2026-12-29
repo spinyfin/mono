@@ -52,8 +52,6 @@ pub enum WorkProvenanceCreatorKind {
     Attention,
     /// Imported from an external issue tracker.
     ExternalTracker,
-    /// Filed by Boothby during a maintenance pass.
-    Boothby,
     /// Created by a progression run for a stuck work item.
     Progression,
     /// Feature-flag cleanup chore.
@@ -286,7 +284,7 @@ pub struct WorkProvenance {
     #[builder(default)]
     pub sources: Vec<WorkProvenanceSource>,
     /// Immutable creation-time actor (`"human"`, `"boss"`, `"worker"`,
-    /// `"bg_coordinator"`, `"engine"`, `"boothby"`, `"progression"`), when known.
+    /// `"bg_coordinator"`, `"engine"`, `"progression"`), when known.
     /// Never inferred from mutable `last_status_actor`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub creator_actor: Option<String>,

@@ -1954,6 +1954,12 @@ impl CodexDriver {
         }
     }
 
+    /// Replace the hook-trust observe deadline, keeping the rest of the driver.
+    pub fn and_observe_timeout(mut self, observe_timeout: Duration) -> Self {
+        self.observe_timeout = Some(observe_timeout);
+        self
+    }
+
     /// Construct a driver whose [`AgentDriver::write_permission_config`] uses
     /// `observe_timeout` for the `codex app-server` `hooks/list` trust
     /// observation instead of the production 10s deadline.

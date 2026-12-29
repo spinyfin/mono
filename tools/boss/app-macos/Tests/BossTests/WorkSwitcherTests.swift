@@ -245,8 +245,13 @@ final class WorkSwitcherTests: XCTestCase {
             model.engine.outboundRecorder = { requests.append($0) }
             let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 300),
                                   styleMask: [.titled], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
             let host = NSHostingView(rootView: WorkSwitcherMenu(model: model) { dismissed = true })
             window.contentView = host
+            defer {
+                window.contentView = nil
+                window.close()
+            }
             for _ in 0..<5 {
                 host.layoutSubtreeIfNeeded()
                 RunLoop.current.run(until: Date().addingTimeInterval(0.02))
@@ -536,7 +541,13 @@ final class WorkSwitcherTests: XCTestCase {
         let fullScreenObserver = WindowFullScreenObserver()
         fullScreenObserver.attach(to: fullScreenWindow)
         defer { fullScreenObserver.detach() }
-        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        var drainedMainQueueTurn = false
+        DispatchQueue.main.async { drainedMainQueueTurn = true }
+        let drainDeadline = Date().addingTimeInterval(2.0)
+        while !drainedMainQueueTurn, Date() < drainDeadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+        }
+        XCTAssertTrue(drainedMainQueueTurn, "Main queue turn must drain promptly")
         XCTAssertTrue(
             fullScreenObserver.isFullScreen,
             "Attaching to a window whose style mask already contains .fullScreen must publish after the next runloop turn"
@@ -544,30 +555,184 @@ final class WorkSwitcherTests: XCTestCase {
     }
 
     func testSidebarsOmitSwitcherRowWhenMovedToTitlebarStrip() {
-        withDefaults { defaults in
+        runSidebarsOmitSwitcherRowCheck(phaseLog: SidebarSwitcherPhaseLog())
+    }
+
+    func testSidebarsOmitSwitcherRowEmitsPhaseMarkersInExecutionOrder() throws {
+        var writes: [String] = []
+        let log = SidebarSwitcherPhaseLog { data in
+            writes.append(String(decoding: data, as: UTF8.self))
+        }
+        runSidebarsOmitSwitcherRowCheck(phaseLog: log)
+
+        XCTAssertFalse(writes.isEmpty)
+        var phases: [String] = []
+        var previousElapsedMs: Int64 = 0
+        for chunk in writes {
+            XCTAssertTrue(chunk.hasSuffix("\n"), "Each phase write must flush a complete line: \(chunk)")
+            let trimmed = chunk.dropLast()
+            XCTAssertFalse(trimmed.contains("\n"), "Each write must carry one phase marker: \(chunk)")
+            XCTAssertTrue(trimmed.hasPrefix("\(SidebarSwitcherPhaseLog.markerPrefix) phase="), String(trimmed))
+            let fields = Dictionary(
+                uniqueKeysWithValues: trimmed
+                    .split(separator: " ")
+                    .dropFirst()
+                    .compactMap { token -> (String, String)? in
+                        guard let eq = token.firstIndex(of: "=") else { return nil }
+                        return (String(token[..<eq]), String(token[token.index(after: eq)...]))
+                    }
+            )
+            let phase = try XCTUnwrap(fields["phase"])
+            let elapsedMs = try XCTUnwrap(fields["elapsed_ms"].flatMap { Int64($0) })
+            XCTAssertNotNil(fields["windows"].flatMap { Int($0) })
+            XCTAssertGreaterThanOrEqual(elapsedMs, previousElapsedMs)
+            previousElapsedMs = elapsedMs
+            phases.append(phase)
+        }
+
+        XCTAssertEqual(phases.first, "setup-defaults")
+        XCTAssertEqual(phases.last, "complete")
+        let kanbanSwitchIndex = try XCTUnwrap(phases.firstIndex(of: "switch-to-kanban"))
+        let teardownDefaultsIndex = try XCTUnwrap(phases.firstIndex(of: "teardown-defaults"))
+        XCTAssertLessThan(kanbanSwitchIndex, teardownDefaultsIndex)
+
+        for surface in ["navigator-shown", "navigator-omitted", "kanban-shown", "kanban-omitted"] {
+            let enableIdx = try XCTUnwrap(phases.firstIndex(of: "\(surface):ax-enable"))
+            let mountIdx = try XCTUnwrap(phases.firstIndex(of: "\(surface):mount-window"))
+            let layoutIdx = try XCTUnwrap(phases.firstIndex(of: "\(surface):layout-runloop"))
+            let queryIdx = try XCTUnwrap(phases.firstIndex(of: "\(surface):ax-query"))
+            let teardownIdx = try XCTUnwrap(phases.firstIndex(of: "\(surface):teardown-window"))
+            XCTAssertLessThan(enableIdx, mountIdx, surface)
+            XCTAssertLessThan(mountIdx, layoutIdx, surface)
+            XCTAssertLessThan(layoutIdx, queryIdx, surface)
+            XCTAssertLessThan(queryIdx, teardownIdx, surface)
+            if surface.hasPrefix("navigator-") {
+                XCTAssertLessThan(teardownIdx, kanbanSwitchIndex, surface)
+            } else {
+                XCTAssertGreaterThan(enableIdx, kanbanSwitchIndex, surface)
+                XCTAssertLessThan(teardownIdx, teardownDefaultsIndex, surface)
+            }
+        }
+    }
+
+    func testSidebarsOmitSwitcherRowCompletesWithLiveTitlebarHostAndPendingUpdates() {
+        withDefaults { backgroundDefaults in
+            let alpha = product("Alpha")
+            let backgroundModel = model(backgroundDefaults)
+            backgroundModel.products = [alpha]
+            backgroundModel.selectWorkProduct(alpha.id)
+            backgroundModel.presentationUpdates.flush()
+
+            // Leave an active titlebar host (30 Hz chromeTimer on RunLoop.main)
+            // and pre-enabled AXEnhancedUserInterface live across the check.
+            let fixture = TitlebarHostFixture(sidebarWidth: 280)
+            defer { fixture.close() }
+            let titlebarHost = WorkSwitcherTitlebarHost()
+            defer { titlebarHost.detach() }
+            XCTAssertTrue(
+                titlebarHost.update(
+                    window: fixture.window,
+                    content: AnyView(WorkSwitcherSidebarToolbarContent(model: backgroundModel)),
+                    isPresented: true
+                )
+            )
+
+            var recordedPhases: [String] = []
+            let log = SidebarSwitcherPhaseLog { data in
+                let text = String(decoding: data, as: UTF8.self)
+                if let range = text.range(of: "phase=") {
+                    let tail = text[range.upperBound...]
+                    let phase = tail.prefix { $0 != " " && $0 != "\n" }
+                    recordedPhases.append(String(phase))
+                }
+            }
+
+            AccessibilityTestHelpers.withAccessibilityTree {
+                runSidebarsOmitSwitcherRowCheck(
+                    phaseLog: log,
+                    flushBeforeHosting: false
+                ) { model, selectedProduct in
+                    let proj = self.project("One", product: selectedProduct.id)
+                    let task = WorkTask(
+                        id: "t_live", productID: selectedProduct.id, projectID: proj.id,
+                        kind: "task", name: "Task", description: "", status: "todo",
+                        priority: "medium", ordinal: 0, prURL: nil, deletedAt: nil,
+                        createdAt: "", updatedAt: ""
+                    )
+                    model.projectsByProductID[selectedProduct.id] = [proj]
+                    model.applyEventForTest(.workTree(
+                        product: selectedProduct, projects: [proj], tasks: [task],
+                        chores: [], taskRuntimes: [], dependencies: [], ideas: []
+                    ))
+                }
+            }
+
+            XCTAssertEqual(recordedPhases.last, "complete")
+        }
+    }
+
+    private func runSidebarsOmitSwitcherRowCheck(
+        phaseLog: SidebarSwitcherPhaseLog,
+        flushBeforeHosting: Bool = true,
+        configureModel: @MainActor (ChatViewModel, WorkProduct) -> Void = { _, _ in }
+    ) {
+        phaseLog.mark("setup-defaults")
+        let suiteName = "work-switcher-tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        do {
+            defer {
+                phaseLog.mark("teardown-defaults")
+                defaults.removePersistentDomain(forName: suiteName)
+            }
+            phaseLog.mark("setup-model")
             let alpha = product("Alpha")
             let model = model(defaults)
             model.products = [alpha]
             model.selectWorkProduct(alpha.id)
+            configureModel(model, alpha)
             model.setWorkViewMode(.navigator)
-            model.presentationUpdates.flush()
+            if flushBeforeHosting {
+                model.presentationUpdates.flush()
+            }
 
             XCTAssertNotNil(
-                findSwitcherAccessibilityFrame(in: NavigatorSidebarTestHost(model: model, showsSwitcherInSidebar: true))
+                findSwitcherAccessibilityFrame(
+                    in: NavigatorSidebarTestHost(model: model, showsSwitcherInSidebar: true),
+                    phasePrefix: "navigator-shown",
+                    phaseLog: phaseLog
+                )
             )
             XCTAssertNil(
-                findSwitcherAccessibilityFrame(in: NavigatorSidebarTestHost(model: model, showsSwitcherInSidebar: false)),
+                findSwitcherAccessibilityFrame(
+                    in: NavigatorSidebarTestHost(model: model, showsSwitcherInSidebar: false),
+                    phasePrefix: "navigator-omitted",
+                    phaseLog: phaseLog
+                ),
                 "Navigator sidebar must omit its switcher row when the picker moves into the titlebar strip"
             )
 
+            phaseLog.mark("switch-to-kanban")
             model.setWorkViewMode(.kanban)
-            model.presentationUpdates.flush()
-            XCTAssertNotNil(findSwitcherAccessibilityFrame(in: WorkSidebarView(model: model, showsSwitcherInSidebar: true)))
+            if flushBeforeHosting {
+                model.presentationUpdates.flush()
+            }
+            XCTAssertNotNil(
+                findSwitcherAccessibilityFrame(
+                    in: WorkSidebarView(model: model, showsSwitcherInSidebar: true),
+                    phasePrefix: "kanban-shown",
+                    phaseLog: phaseLog
+                )
+            )
             XCTAssertNil(
-                findSwitcherAccessibilityFrame(in: WorkSidebarView(model: model, showsSwitcherInSidebar: false)),
+                findSwitcherAccessibilityFrame(
+                    in: WorkSidebarView(model: model, showsSwitcherInSidebar: false),
+                    phasePrefix: "kanban-omitted",
+                    phaseLog: phaseLog
+                ),
                 "Kanban sidebar must omit its switcher row when the picker moves into the titlebar strip"
             )
         }
+        phaseLog.mark("complete")
     }
 
     func testTitlebarHostInstallsAlignedToSidebarAndClearsWhenHidden() throws {
@@ -916,47 +1081,66 @@ final class WorkSwitcherTests: XCTestCase {
         }
     }
 
-    private func findSwitcherAccessibilityFrame<V: View>(in rootView: V) -> NSRect? {
-        AccessibilityTestHelpers.withAccessibilityTree {
-            let window = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 280, height: 400),
-                styleMask: [.titled], backing: .buffered, defer: false
-            )
-            window.isReleasedWhenClosed = false
-            let host = NSHostingView(rootView: rootView.frame(width: 280, height: 400))
-            window.contentView = host
-            defer { window.close() }
-            for _ in 0..<5 {
-                host.layoutSubtreeIfNeeded()
-                RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+    private func findSwitcherAccessibilityFrame<V: View>(
+        in rootView: V,
+        phasePrefix: String? = nil,
+        phaseLog: SidebarSwitcherPhaseLog? = nil
+    ) -> NSRect? {
+        if let phasePrefix { phaseLog?.mark("\(phasePrefix):ax-enable") }
+        return AccessibilityTestHelpers.withAccessibilityTree {
+            autoreleasepool {
+                if let phasePrefix { phaseLog?.mark("\(phasePrefix):mount-window") }
+                let window = NSWindow(
+                    contentRect: NSRect(x: 0, y: 0, width: 280, height: 400),
+                    styleMask: [.titled], backing: .buffered, defer: false
+                )
+                window.isReleasedWhenClosed = false
+                let host = NSHostingView(rootView: rootView.frame(width: 280, height: 400))
+                window.contentView = host
+                defer {
+                    if let phasePrefix { phaseLog?.mark("\(phasePrefix):teardown-window") }
+                    window.contentView = nil
+                    window.close()
+                }
+                if let phasePrefix { phaseLog?.mark("\(phasePrefix):layout-runloop") }
+                for _ in 0..<5 {
+                    host.layoutSubtreeIfNeeded()
+                    RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+                }
+                if let phasePrefix { phaseLog?.mark("\(phasePrefix):ax-query") }
+                guard let node = AccessibilityTestHelpers.findIdentifier("work.recentSwitcher", in: host) else {
+                    return nil
+                }
+                return accessibilityFrame(of: node)
             }
-            guard let node = AccessibilityTestHelpers.findIdentifier("work.recentSwitcher", in: host) else {
-                return nil
-            }
-            return accessibilityFrame(of: node)
         }
     }
 
     private func findSwitcherTopInset<V: View>(in rootView: V) -> CGFloat? {
         AccessibilityTestHelpers.withAccessibilityTree {
-            let window = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 280, height: 400),
-                styleMask: [.titled], backing: .buffered, defer: false
-            )
-            window.isReleasedWhenClosed = false
-            let host = NSHostingView(rootView: rootView.frame(width: 280, height: 400))
-            window.contentView = host
-            defer { window.close() }
-            for _ in 0..<5 {
-                host.layoutSubtreeIfNeeded()
-                RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+            autoreleasepool {
+                let window = NSWindow(
+                    contentRect: NSRect(x: 0, y: 0, width: 280, height: 400),
+                    styleMask: [.titled], backing: .buffered, defer: false
+                )
+                window.isReleasedWhenClosed = false
+                let host = NSHostingView(rootView: rootView.frame(width: 280, height: 400))
+                window.contentView = host
+                defer {
+                    window.contentView = nil
+                    window.close()
+                }
+                for _ in 0..<5 {
+                    host.layoutSubtreeIfNeeded()
+                    RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+                }
+                guard let switcher = AccessibilityTestHelpers.findIdentifier("work.recentSwitcher", in: host),
+                      let switcherFrame = accessibilityFrame(of: switcher)
+                else { return nil }
+                let hostFrame = host.accessibilityFrame()
+                // AppKit screen coordinates have origin at bottom-left, so top inset is host.maxY - switcher.maxY.
+                return hostFrame.maxY - switcherFrame.maxY
             }
-            guard let switcher = AccessibilityTestHelpers.findIdentifier("work.recentSwitcher", in: host),
-                  let switcherFrame = accessibilityFrame(of: switcher)
-            else { return nil }
-            let hostFrame = host.accessibilityFrame()
-            // AppKit screen coordinates have origin at bottom-left, so top inset is host.maxY - switcher.maxY.
-            return hostFrame.maxY - switcherFrame.maxY
         }
     }
 
@@ -1114,5 +1298,36 @@ private struct NavigatorSidebarTestHost: View {
 
     var body: some View {
         WorkNavigatorSidebar(model: model, focus: $focus, showsSwitcherInSidebar: showsSwitcherInSidebar)
+    }
+}
+
+/// Emits unbuffered single-line phase markers to stderr so the active phase is
+/// preserved in `test.log` even when the test runner is killed at a timeout.
+@MainActor
+private struct SidebarSwitcherPhaseLog {
+    static let markerPrefix = "WORK_SWITCHER_SIDEBAR_ROW_PHASE"
+
+    private let clock = ContinuousClock()
+    private let startedAt: ContinuousClock.Instant
+    private let writeBytes: (Data) -> Void
+
+    init(
+        writeBytes: @escaping (Data) -> Void = { data in
+            try? FileHandle.standardError.write(contentsOf: data)
+        }
+    ) {
+        startedAt = clock.now
+        self.writeBytes = writeBytes
+    }
+
+    func mark(_ phase: String) {
+        let elapsed = startedAt.duration(to: clock.now)
+        let elapsedMs = max(
+            0,
+            Int64(elapsed.components.seconds) * 1_000
+                + Int64(elapsed.components.attoseconds / 1_000_000_000_000_000)
+        )
+        let line = "\(Self.markerPrefix) phase=\(phase) elapsed_ms=\(elapsedMs) windows=\(NSApp.windows.count)\n"
+        writeBytes(Data(line.utf8))
     }
 }

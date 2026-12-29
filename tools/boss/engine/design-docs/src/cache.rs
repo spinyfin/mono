@@ -12,7 +12,7 @@
 //! engine.
 
 use boss_engine_utils::atomic_blob::write_blob_atomic;
-use std::collections::HashMap;
+use hashlink::LruCache;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -83,23 +83,14 @@ struct MemEntry {
     markdown: String,
     etag: Option<String>,
     size: u64,
-    last_access: u64,
     blob_hex: String,
-}
-
-struct Inner {
-    entries: HashMap<CacheKey, MemEntry>,
-    /// Monotonic LRU clock. Wall time is too coarse (many puts in one
-    /// second would all look equally old); this tick is what eviction
-    /// actually orders on.
-    tick: u64,
 }
 
 /// LRU body cache. `dir` empty means in-memory only (unit tests that
 /// don't want a tempfile).
 pub struct BodyCache {
     dir: PathBuf,
-    inner: Mutex<Inner>,
+    inner: Mutex<LruCache<CacheKey, MemEntry>>,
     /// Serializes on-disk writes so two `put`s cannot clobber
     /// `index.json.tmp`. Distinct from `inner` so `get` is not blocked
     /// behind filesystem work.
@@ -125,10 +116,7 @@ impl BodyCache {
     pub fn in_memory() -> Self {
         Self {
             dir: PathBuf::new(),
-            inner: Mutex::new(Inner {
-                entries: HashMap::new(),
-                tick: 0,
-            }),
+            inner: Mutex::new(LruCache::new_unbounded()),
             persist_lock: Mutex::new(()),
         }
     }
@@ -140,10 +128,7 @@ impl BodyCache {
     /// Look up `(owner, repo, path, ref)`. Bumps last-access on hit.
     pub fn get(&self, key: &CacheKey) -> Option<CachedBody> {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        inner.tick += 1;
-        let last_access = inner.tick;
-        let entry = inner.entries.get_mut(key)?;
-        entry.last_access = last_access;
+        let entry = inner.get(key)?;
         Some(CachedBody {
             markdown: entry.markdown.clone(),
             etag: entry.etag.clone(),
@@ -159,24 +144,21 @@ impl BodyCache {
         let mut needs_gc = false;
         {
             let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            inner.tick += 1;
-            let last_access = inner.tick;
-            let old = inner.entries.insert(
+            let old = inner.insert(
                 key,
                 MemEntry {
                     markdown,
                     etag,
                     size,
-                    last_access,
                     blob_hex: blob_hex.clone(),
                 },
             );
             if old.is_some_and(|prev| prev.blob_hex != blob_hex) {
                 needs_gc = true;
             }
-            let before = inner.entries.len();
-            evict_until_within_caps(&mut inner.entries);
-            if inner.entries.len() < before {
+            let before = inner.len();
+            evict_until_within_caps(&mut inner);
+            if inner.len() < before {
                 needs_gc = true;
             }
         }
@@ -195,21 +177,16 @@ impl BodyCache {
     /// stored ETag.
     pub fn touch_etag(&self, key: &CacheKey, etag: Option<String>) {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if inner.entries.contains_key(key) {
-            inner.tick += 1;
-            let last_access = inner.tick;
-            if let Some(entry) = inner.entries.get_mut(key) {
-                if let Some(etag) = etag {
-                    entry.etag = Some(etag);
-                }
-                entry.last_access = last_access;
-            }
+        if let Some(entry) = inner.get_mut(key)
+            && let Some(etag) = etag
+        {
+            entry.etag = Some(etag);
         }
     }
 
     /// Number of entries currently held. Test/metrics helper.
     pub fn len(&self) -> usize {
-        self.inner.lock().unwrap_or_else(|p| p.into_inner()).entries.len()
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -232,9 +209,8 @@ impl BodyCache {
         let live = {
             let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             inner
-                .entries
-                .values()
-                .map(|e| e.blob_hex.clone())
+                .iter()
+                .map(|(_, e)| e.blob_hex.clone())
                 .collect::<std::collections::HashSet<_>>()
         };
         gc_orphan_blobs(&self.dir, &live)
@@ -254,52 +230,46 @@ fn index_path(root: &Path) -> PathBuf {
     root.join("index.json")
 }
 
-fn load_from_disk(dir: &Path) -> Inner {
-    let mut entries = HashMap::new();
-    let empty = Inner {
-        entries: HashMap::new(),
-        tick: 0,
-    };
+fn load_from_disk(dir: &Path) -> LruCache<CacheKey, MemEntry> {
+    let mut entries = LruCache::new_unbounded();
     let Ok(bytes) = fs::read(index_path(dir)) else {
-        return empty;
+        return entries;
     };
-    let Ok(file) = serde_json::from_slice::<IndexFile>(&bytes) else {
+    let Ok(mut file) = serde_json::from_slice::<IndexFile>(&bytes) else {
         tracing::warn!(path = %index_path(dir).display(), "design-doc cache: index unreadable, starting empty");
-        return empty;
+        return entries;
     };
-    let mut tick = 0;
+    file.entries.sort_by_key(|entry| entry.last_access);
     for meta in file.entries {
         let blob_path = blobs_dir(dir).join(&meta.blob);
         let Ok(markdown) = fs::read_to_string(&blob_path) else {
             continue;
         };
-        tick = tick.max(meta.last_access);
         entries.insert(
             meta.key,
             MemEntry {
                 markdown,
                 etag: meta.etag,
                 size: meta.size,
-                last_access: meta.last_access,
                 blob_hex: meta.blob,
             },
         );
     }
-    Inner { entries, tick }
+    entries
 }
 
-fn snapshot_entries(inner: &Inner) -> Vec<(IndexEntry, String)> {
+fn snapshot_entries(inner: &LruCache<CacheKey, MemEntry>) -> Vec<(IndexEntry, String)> {
     inner
-        .entries
         .iter()
-        .map(|(key, entry)| {
+        .enumerate()
+        .map(|(last_access, (key, entry))| {
             (
                 IndexEntry {
                     key: key.clone(),
                     etag: entry.etag.clone(),
                     blob: entry.blob_hex.clone(),
                     size: entry.size,
-                    last_access: entry.last_access,
+                    last_access: last_access as u64,
                 },
                 entry.markdown.clone(),
             )
@@ -341,18 +311,13 @@ fn gc_orphan_blobs(dir: &Path, live: &std::collections::HashSet<String>) -> io::
     Ok(())
 }
 
-fn evict_until_within_caps(entries: &mut HashMap<CacheKey, MemEntry>) {
-    loop {
-        let total_bytes: u64 = entries.values().map(|e| e.size).sum();
-        if entries.len() <= MAX_ENTRIES && total_bytes <= MAX_BYTES {
+fn evict_until_within_caps(entries: &mut LruCache<CacheKey, MemEntry>) {
+    let mut total_bytes: u64 = entries.iter().map(|(_, e)| e.size).sum();
+    while entries.len() > MAX_ENTRIES || total_bytes > MAX_BYTES {
+        let Some((_, victim)) = entries.remove_lru() else {
             return;
-        }
-        let victim = entries
-            .iter()
-            .min_by_key(|(_, e)| e.last_access)
-            .map(|(k, _)| k.clone());
-        let Some(victim) = victim else { return };
-        entries.remove(&victim);
+        };
+        total_bytes -= victim.size;
     }
 }
 
@@ -405,6 +370,42 @@ mod tests {
             cache.get(&key(MAX_ENTRIES as u32)).is_some(),
             "newest entry must survive"
         );
+    }
+
+    #[test]
+    fn persisted_recency_survives_unordered_legacy_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = BodyCache::in_memory();
+        for i in 0..MAX_ENTRIES as u32 {
+            cache.put(key(i), format!("doc {i}"), None);
+        }
+        cache.get(&key(0)).unwrap();
+        cache.touch_etag(&key(1), None);
+        cache.put(key(2), "replacement".into(), None);
+        let mut snapshot = snapshot_entries(&cache.inner.lock().unwrap());
+        // The old HashMap writer stored entries in arbitrary order.
+        snapshot.reverse();
+        persist_snapshot(dir.path(), &snapshot).unwrap();
+        let reopened = BodyCache::open(dir.path().to_path_buf());
+        reopened.put(key(MAX_ENTRIES as u32), "new".into(), None);
+        assert!(reopened.get(&key(3)).is_none());
+        assert_eq!(reopened.get(&key(0)).unwrap().markdown, "doc 0");
+        assert_eq!(reopened.get(&key(1)).unwrap().markdown, "doc 1");
+        assert_eq!(reopened.get(&key(2)).unwrap().markdown, "replacement");
+    }
+
+    #[test]
+    fn byte_cap_evicts_lru_and_rejects_oversized_bodies() {
+        let cache = BodyCache::in_memory();
+        let half = "x".repeat(MAX_BYTES as usize / 2);
+        cache.put(key(0), half.clone(), None);
+        cache.put(key(1), half, None);
+        cache.get(&key(0)).unwrap();
+        cache.put(key(2), "new".into(), None);
+        assert!(cache.get(&key(1)).is_none());
+        assert!(cache.get(&key(0)).is_some());
+        cache.put(key(2), "x".repeat(MAX_BYTES as usize + 1), None);
+        assert!(cache.is_empty());
     }
 
     #[test]

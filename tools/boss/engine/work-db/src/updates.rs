@@ -97,37 +97,13 @@ fn is_movable_project_membership_kind(kind: &TaskKind) -> bool {
 
 /// Stamp mechanism / time / reason when `update_task` first moves a row
 /// to `archived`. Human archives stay `manual_status_change` with an
-/// optional reason. Automated actors (`boss`, `engine`, `boothby`, `progression`) must
+/// optional reason. Automated actors (`boss`, `engine`, `progression`) must
 /// record a non-empty reason — never a constant placeholder and never a
 /// blanket `None` that would wipe a caller-supplied value.
-fn apply_archive_transition_provenance(db: &WorkDb, task: &mut Task, actor: &str) -> Result<()> {
+fn apply_archive_transition_provenance(task: &mut Task, actor: &str) -> Result<()> {
     task.archived_at = Some(task.updated_at.clone());
     if actor == LAST_STATUS_ACTOR_HUMAN {
         task.archived_by = Some(ARCHIVE_MECHANISM_MANUAL_STATUS_CHANGE.to_owned());
-        return Ok(());
-    }
-    if actor == LAST_STATUS_ACTOR_BOOTHBY {
-        let context = db.armed_boothby_action()?.ok_or_else(|| {
-            anyhow::anyhow!(
-                "cannot archive {} as boothby without an armed action context (verb + rationale)",
-                task.id
-            )
-        })?;
-        let verb = context.verb.trim();
-        if verb.is_empty() {
-            bail!("cannot archive {} as boothby: armed verb is empty", task.id);
-        }
-        task.archived_by = Some(verb.to_owned());
-        if task.archived_reason.as_deref().is_none_or(|s| s.trim().is_empty()) {
-            let rationale = context.rationale.trim();
-            if rationale.is_empty() {
-                bail!(
-                    "cannot archive {} as boothby without a rationale or archived_reason",
-                    task.id
-                );
-            }
-            task.archived_reason = Some(rationale.to_owned());
-        }
         return Ok(());
     }
 
@@ -294,12 +270,6 @@ impl WorkDb {
         tracing::debug!(target: "work_write_timing", boundary = "transaction_begin");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut project = query_project(&tx, id).require("project", id)?;
-        // Pre-image for the Boothby audit trail. Cloned unconditionally
-        // rather than behind the actor gate: `project` is mutated in place
-        // by the patch application below, so by the time the gate is
-        // consulted the original is gone. One clone of a small struct on a
-        // path that already does several SQL round-trips.
-        let before = project.clone();
         let previous_status = project.status;
         let status_changed = patch.status.is_some();
 
@@ -394,9 +364,6 @@ impl WorkDb {
         }
 
         let updated = query_project(&tx, id).require("project", id)?;
-        // Audit inside `tx`: the action row and the write it describes
-        // commit together or not at all. Inert unless `actor` is Boothby.
-        boothby::capture_project_update(&tx, self, actor, &before, &updated, &project.updated_at)?;
         commit_and_publish(tx, pending, self.event_bus())?;
         Ok(WorkItem::Project(updated))
     }
@@ -514,9 +481,6 @@ impl WorkDb {
                 task.kind
             );
         }
-        // Pre-image for the Boothby audit trail — see the note in
-        // `update_project`. Taken after the two refusal checks above so a
-        // rejected patch never reaches the audit path at all.
         let before = task.clone();
         let previous_blocked_reason = task.blocked_reason.clone();
         let status_changed = patch.status.is_some();
@@ -791,7 +755,7 @@ impl WorkDb {
             ""
         };
         if status_changed && previous_status != task.status && task.status == TaskStatus::Archived {
-            apply_archive_transition_provenance(self, &mut task, actor)?;
+            apply_archive_transition_provenance(&mut task, actor)?;
         }
 
         let effort_level_value = task.effort_level.map(|level| level.as_str().to_owned());
@@ -963,11 +927,8 @@ impl WorkDb {
         }
         let current = query_task(tx, id).require("task", id)?;
         crate::declared_incomplete::resume_after_edit(tx, pending, &before, &current, actor, brief_submitted)?;
-        let mut updated = query_task(tx, id).require("task", id)?;
-        // Audit the stored status before applying the board presentation.
-        boothby::capture_task_update(tx, self, actor, &before, &updated, &task.updated_at)?;
         crate::deferred_scope_owner_gate::raise_pending_major_deferrals_after_question_close(tx, pending, id)?;
-        updated = query_task(tx, id).require("task", id)?;
+        let mut updated = query_task(tx, id).require("task", id)?;
         if before.driver != updated.driver
             || before.status != updated.status
             || before.autostart != updated.autostart

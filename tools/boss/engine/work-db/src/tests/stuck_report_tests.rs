@@ -576,7 +576,7 @@ fn unfinished_prerequisites_keep_dependents_waiting_even_at_human_gates() {
         ),
         ("blocked", None, false, "human", StuckBucket::WaitingOnHuman),
         ("blocked", None, false, "boss", StuckBucket::WaitingOnHuman),
-        ("blocked", None, false, "boothby", StuckBucket::WaitingOnHuman),
+        ("blocked", None, false, "bg_coordinator", StuckBucket::WaitingOnHuman),
         ("blocked", None, false, "progression", StuckBucket::WaitingOnHuman),
         ("todo", None, true, "engine", StuckBucket::WaitingOnHuman),
         ("blocked", None, false, "engine", StuckBucket::EngineStuck),

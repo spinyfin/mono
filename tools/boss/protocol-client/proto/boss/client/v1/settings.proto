@@ -1,0 +1,85 @@
+syntax = "proto3";
+package boss.client.v1;
+
+// Local operator settings. Remote devices cannot call these operations.
+service SettingsService {
+  rpc ListHosts(ListHostsRequest) returns (ListHostsResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+  rpc GetHost(GetHostRequest) returns (GetHostResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+  rpc AddHost(AddHostRequest) returns (AddHostResponse);
+  rpc ProbeHost(ProbeHostRequest) returns (ProbeHostResponse);
+  rpc RemoveHost(RemoveHostRequest) returns (RemoveHostResponse);
+  rpc SetHostEnabled(SetHostEnabledRequest) returns (SetHostEnabledResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+  rpc UpdateHostTags(UpdateHostTagsRequest) returns (UpdateHostTagsResponse);
+}
+
+message Host {
+  string id = 1;
+  optional string ssh_target = 2;
+  int64 pool_size = 3;
+  bool enabled = 4;
+  optional string last_seen_at = 5;
+  optional string last_error_text = 6;
+  int64 consecutive_failures = 7;
+  string created_at = 8;
+  repeated HostCapability capabilities = 9;
+}
+message HostCapability {
+  string capability = 1;
+  string source = 2;
+}
+message WrapperPushOutcome {
+  oneof outcome {
+    WrapperPushSuccess ok = 1;
+    WrapperPushSkipped skipped = 2;
+    WrapperPushFailure failed = 3;
+  }
+}
+message WrapperPushSuccess {
+  // The engine's wrapper version, not the calling client's version.
+  string version = 1;
+  repeated string capabilities = 2;
+}
+message WrapperPushSkipped { string reason = 1; }
+message WrapperPushFailure {
+  string kind = 1;
+  string detail = 2;
+}
+message ListHostsRequest { bool only_enabled = 1; }
+message ListHostsResponse { repeated Host hosts = 1; }
+message GetHostRequest { string id = 1; }
+message GetHostResponse { optional Host host = 1; }
+message AddHostRequest {
+  string id = 1;
+  string ssh_target = 2;
+  int64 pool_size = 3;
+  repeated string tags = 4;
+  bool skip_wrapper_push = 5;
+}
+message AddHostResponse {
+  Host host = 1;
+  optional WrapperPushOutcome wrapper_push = 2;
+}
+message ProbeHostRequest { string id = 1; }
+message ProbeHostResponse {
+  Host host = 1;
+  WrapperPushOutcome wrapper_push = 2;
+}
+message RemoveHostRequest { string id = 1; }
+message RemoveHostResponse { string id = 1; }
+message SetHostEnabledRequest {
+  string id = 1;
+  bool enabled = 2;
+}
+message SetHostEnabledResponse { Host host = 1; }
+message UpdateHostTagsRequest {
+  string id = 1;
+  repeated string add = 2;
+  repeated string remove = 3;
+}
+message UpdateHostTagsResponse { Host host = 1; }

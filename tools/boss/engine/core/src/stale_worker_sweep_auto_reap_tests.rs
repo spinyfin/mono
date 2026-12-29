@@ -10,6 +10,24 @@ use super::*;
 /// it, the sweep does not stop at an attention — it destructively reaps:
 /// recovery backup, orphan + audit, driver teardown, the token-verified
 /// tmux reap, cube-lease + slot release, and a coordinator kick.
+struct ReadoptionDuringStopReaper {
+    db: Arc<WorkDb>,
+    inner: ReleasingReaper,
+}
+
+#[async_trait]
+impl StaleWorkerReaper for ReadoptionDuringStopReaper {
+    async fn reap_worker(&self, execution_id: &str) {
+        assert!(self.db.worker_stop_recorded(execution_id).unwrap());
+        assert!(
+            self.db
+                .readopt_inferred_terminal_execution(execution_id, "live hook mid-stop", None)
+                .is_err()
+        );
+        self.inner.reap_worker(execution_id).await;
+    }
+}
+
 #[tokio::test]
 async fn two_hour_idle_tmux_worker_is_auto_reaped() {
     let (_dir, db) = open_db();
@@ -28,11 +46,14 @@ async fn two_hour_idle_tmux_worker_is_auto_reaped() {
     let claimed_before = coordinator.worker_pool().claimed_execution_ids().await;
     assert!(claimed_before.contains(&execution_id));
 
-    let reaper = Arc::new(ReleasingReaper {
-        coordinator: coordinator.clone(),
-        live_states: live_states.clone(),
-        slot_id: 1,
-        reaped: StdMutex::new(Vec::new()),
+    let reaper = Arc::new(ReadoptionDuringStopReaper {
+        db: db.clone(),
+        inner: ReleasingReaper {
+            coordinator: coordinator.clone(),
+            live_states: live_states.clone(),
+            slot_id: 1,
+            reaped: StdMutex::new(Vec::new()),
+        },
     });
     let sink = Arc::new(RecordingDispatchEventSink::new());
     let inspector = StaticTerminalInspector(live_terminal(0));
@@ -80,6 +101,21 @@ async fn two_hour_idle_tmux_worker_is_auto_reaped() {
 
     let exec = db.get_execution(&execution_id).unwrap();
     assert_eq!(exec.status, ExecutionStatus::Orphaned);
+    let reason = exec.last_error.clone().unwrap();
+    assert!(reason.starts_with("stale-worker-auto-reap:"));
+    assert!(db.worker_stop_recorded(&execution_id).unwrap());
+    assert!(
+        db.readopt_inferred_terminal_execution(&execution_id, "late hook after teardown", None)
+            .is_err()
+    );
+    assert!(
+        db.mark_execution_orphaned(&execution_id, "pane-death: unknown cause")
+            .is_err()
+    );
+    assert_eq!(
+        db.get_execution(&execution_id).unwrap().last_error.as_deref(),
+        Some(reason.as_str())
+    );
 
     let claimed_after = coordinator.worker_pool().claimed_execution_ids().await;
     assert!(
@@ -89,7 +125,7 @@ async fn two_hour_idle_tmux_worker_is_auto_reaped() {
 
     // The production-shaped reaper released bookkeeping itself; the
     // sweep's guarded cleanup did not fabricate another free signal.
-    assert_eq!(reaper.reaped.lock().unwrap().as_slice(), [execution_id.as_str()],);
+    assert_eq!(reaper.inner.reaped.lock().unwrap().as_slice(), [execution_id.as_str()],);
     assert_eq!(live_states.snapshot().len(), 0);
 
     let events = sink.events().await;

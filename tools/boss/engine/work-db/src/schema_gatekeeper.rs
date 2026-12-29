@@ -390,7 +390,7 @@ fn rebuild_operator_questions(conn: &Connection) -> Result<()> {
 
 /// Engine reason churn must leave questions available to the fail-open sweep,
 /// while human and non-engine coordinator/maintenance actors (`boss`, `human`,
-/// `boothby`, `progression`) still override active gatekeeper holds.
+/// `bg_coordinator`, `progression`) still override active gatekeeper holds.
 pub(super) fn migrate_preserve_questions(conn: &Connection) -> Result<()> {
     let engine = boss_protocol::LAST_STATUS_ACTOR_ENGINE;
     install_operator_questions_task_override(conn, None)?;

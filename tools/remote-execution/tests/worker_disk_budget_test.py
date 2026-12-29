@@ -43,7 +43,7 @@ class BudgetTests(unittest.TestCase):
         for host, store_gb in STORE_GB.items():
             with self.subTest(host=host):
                 self.env["NL_WORKER_NAME"] = host
-                self.env["NL_WORKER_SLOTS"] = "12" if host in ("anaplian", "skaffen", "zakalwe") else "10"
+                self.env["NL_WORKER_SLOTS"] = "12" if host in ("anaplian", "skaffen", "zakalwe", "determinist") else "10"
                 result = configure(self.plist)
                 env = result["EnvironmentVariables"]
                 self.assertEqual(int(env["NL_WORKER_STORE_MAX_BYTES"]), store_gb * GB)

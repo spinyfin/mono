@@ -23,7 +23,10 @@ impl ServerState {
     /// uncached input cost.
     pub(super) fn live_worker_board_snapshot_with(&self, projection: &LiveWorkerBoardProjection) -> FrontendEvent {
         let mut states = self.live_worker_states_snapshot();
-        let inputs = projection.inputs_for(&self.work_db, &states);
+        let enrol_kiro = self
+            .feature_flags
+            .is_enabled(boss_feature_flags::KIRO_EXPERIMENT_ENROLMENT_FLAG);
+        let inputs = projection.inputs_for(&self.work_db, &states, enrol_kiro);
         if let Some(experiments) = &inputs.experiments {
             for state in &mut states {
                 state.experiments = experiments

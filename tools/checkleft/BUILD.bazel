@@ -93,52 +93,6 @@ rust_library(
     ],
 )
 
-# Same crate as `checkleft_lib`, built with the `test-support` feature so
-# `checkleft::test_git` (gated `#[cfg(any(test, feature = "test-support"))]`
-# in src/lib.rs) is present. `checkleft_lib` itself is built without this
-# feature so ordinary (non-test) consumers — the `checkleft` binary,
-# `precompile_cwasm` — never link in test scaffolding. Only the `tests/*_e2e.rs`
-# integration tests, which depend on the library normally rather than
-# compiling it with `--cfg test`, need this variant.
-rust_library(
-    name = "checkleft_lib_test_support",
-    testonly = True,
-    srcs = glob(
-        ["src/**/*.rs"],
-        exclude = ["src/main.rs"],
-    ),
-    compile_data = [
-        "checks/format/bazel.yaml",
-        "checks/format/biome.yaml",
-        "checks/format/oxc.yaml",
-        "checks/format/prettier.yaml",
-        "checks/format/rust.yaml",
-        "checks/lint/bazel.yaml",
-        "checks/lint/biome.yaml",
-        "checks/lint/js.yaml",
-        "checks/lint/oxc.yaml",
-        "checks/lint/rust.yaml",
-        "//tools/checkleft/wit:check.wit",
-    ],
-    crate_features = ["test-support"],
-    crate_name = "checkleft",
-    crate_root = "src/lib.rs",
-    edition = "2024",
-    rustc_env = {
-        "CHECKLEFT_WASMTIME_VERSION": "42.0.2",
-    },
-    rustc_env_files = [":cargo_toml_env_vars"],
-    rustc_flags = ["--cfg=checkleft_with_repobin_cache"],
-    visibility = ["//tools/checkleft:__pkg__"],
-    deps = all_crate_deps(
-        cargo_only = True,
-        normal = True,
-    ) + [
-        "//tools/checkleft/preinstalled-bundle:checkleft_wasm_bundle_lib",
-        "//tools/repobin:repobin_lib",
-    ],
-)
-
 rust_binary(
     name = "checkleft",
     srcs = glob(["src/**/*.rs"]),
@@ -198,32 +152,6 @@ opt_binary(
 opt_binary_runfiles_symlinks_test(
     name = "opt_binary_runfiles_symlinks_test",
     target_under_test = ":opt_binary_symlink_fixture_opt",
-)
-
-# Test-only twin of `:checkleft`, linked against `:checkleft_lib_test_support`
-# instead of `:checkleft_lib`. `checkleft_bin_test` below builds this crate
-# with `--cfg test` (via its `crate` attribute), and `src/main.rs`'s own
-# `#[cfg(test)] mod tests` reaches `checkleft::test_git` the same way the
-# `tests/*_e2e.rs` integration tests do — through the linked library, not
-# through its own `--cfg test` (that only applies to this binary's own crate,
-# not to the separately-compiled `checkleft` lib it links against). The real
-# `:checkleft` binary keeps linking `:checkleft_lib` so the shipped release
-# binary never pulls in test scaffolding.
-rust_binary(
-    name = "checkleft_test_support_bin",
-    testonly = True,
-    srcs = glob(["src/**/*.rs"]),
-    crate_name = "checkleft",
-    crate_root = "src/main.rs",
-    edition = "2024",
-    rustc_env_files = [":cargo_toml_env_vars"],
-    visibility = ["//tools/checkleft:__pkg__"],
-    deps = [
-        ":checkleft_lib_test_support",
-    ] + all_crate_deps(
-        cargo_only = True,
-        normal = True,
-    ),
 )
 
 # Host tool: precompile each bundled wasm check component to an AOT `.cwasm`
@@ -397,6 +325,7 @@ rust_test(
         normal = True,
         normal_dev = True,
     ) + [
+        "//lib/rust/test_git",
         "//tools/repobin:repobin_lib",
         "@rules_rust//rust/runfiles",
     ],
@@ -444,8 +373,10 @@ test_suite(
 rust_test(
     name = "checkleft_bin_test",
     size = "small",
-    crate = ":checkleft_test_support_bin",
-    deps = all_crate_deps(
+    crate = ":checkleft",
+    deps = [
+        "//lib/rust/test_git",
+    ] + all_crate_deps(
         cargo_only = True,
         normal = True,
         normal_dev = True,
@@ -464,7 +395,8 @@ rust_test(
     compile_data = glob(["tests/fixtures/**"]),
     edition = "2024",
     deps = [
-        ":checkleft_lib_test_support",
+        ":checkleft_lib",
+        "//lib/rust/test_git",
     ] + all_crate_deps(
         cargo_only = True,
         normal = True,
@@ -488,7 +420,8 @@ rust_test(
         "CHECKLEFT_E2E_BIN": "$(rlocationpath :checkleft)",
     },
     deps = [
-        ":checkleft_lib_test_support",
+        ":checkleft_lib",
+        "//lib/rust/test_git",
     ] + all_crate_deps(
         cargo_only = True,
         normal = True,
@@ -507,7 +440,8 @@ rust_test(
     srcs = ["tests/changed_lines_only_e2e.rs"],
     edition = "2024",
     deps = [
-        ":checkleft_lib_test_support",
+        ":checkleft_lib",
+        "//lib/rust/test_git",
     ] + all_crate_deps(
         cargo_only = True,
         normal = True,
@@ -530,7 +464,7 @@ rust_test(
         "CHECKLEFT_PRECOMPILED_CWASM_DIR": "$(rlocationpath :precompiled_cwasm)",
     },
     deps = [
-        ":checkleft_lib_test_support",
+        ":checkleft_lib",
         "@rules_rust//rust/runfiles",
     ] + all_crate_deps(
         cargo_only = True,

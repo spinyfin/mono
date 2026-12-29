@@ -101,8 +101,6 @@ APP_DEPS = [
 _APP_PRODUCTION_SWAPS = APP_TEST_SWAPS + ["//tools/boss/engine/core:runtime"]
 
 APP_FIXTURE_LIB_DEPS = [d for d in APP_DEPS if d not in _APP_PRODUCTION_SWAPS] + APP_TEST_DEPS + [
-    "//tools/boss/engine/app-test-support",
-    "//tools/boss/engine/engine-test-support",
     "//tools/boss/worker-processes",
 ]
 
@@ -121,7 +119,7 @@ rust_library(
 )
 
 # Retain the fixture app variant until the shared-library consolidation.
-# High-level recipes live in app-test-support; test_api keeps private-state adapters.
+# Fixture recipes, fake credentials, and preludes live in app-fixtures / app-test-support.
 rust_library(
     name = "app_test_support",
     testonly = True,
@@ -138,15 +136,15 @@ rust_library(
     crate_root = "src/lib.rs",
     edition = "2024",
     rustc_env = {"BOSS_ENGINE_BAZEL_RUN_COMMAND": ENGINE_BINARY_BAZEL_RUN_COMMAND},
-    visibility = ["//visibility:private"],
-    deps = APP_FIXTURE_LIB_DEPS + ["@mono_crates_rs//tempfile"] + all_crate_deps(
+    visibility = ["//tools/boss/engine/app-fixtures:__pkg__"],
+    deps = APP_FIXTURE_LIB_DEPS + all_crate_deps(
         cargo_only = True,
         normal = True,
     ),
 )
 
 _FRONTEND_SESSION_DEPS = [
-    "//tools/boss/engine/app:app_test_support",
+    "//tools/boss/engine/app-fixtures",
     "//tools/boss/engine/app-test-support",
     "//tools/boss/engine/core:runtime_test_support",
     "//tools/boss/engine/dispatch:dispatch_test_support",
@@ -221,7 +219,7 @@ rust_test(
 )
 
 _PROPOSAL_COMMON_DEPS = [
-    ":app_test_support",
+    "//tools/boss/engine/app-fixtures",
     "//tools/boss/engine/app-test-support",
     "//tools/boss/engine/core:runtime_test_support",
     "//tools/boss/engine/driver",
@@ -309,7 +307,7 @@ rust_test(
 )
 
 _BOARD_DISPATCH_DEPS = [
-    ":app_test_support",
+    "//tools/boss/engine/app-fixtures",
     "//tools/boss/engine/app-test-support",
     "//tools/boss/engine/core:runtime_test_support",
     "//tools/boss/engine/dispatch:dispatch_test_support",
@@ -353,7 +351,7 @@ rust_test(
 )
 
 _REVIEW_SERVICE_RPC_DEPS = [
-    ":app_test_support",
+    "//tools/boss/engine/app-fixtures",
     "//tools/boss/credential-store",
     "//tools/boss/engine/app-test-support",
     "//tools/boss/engine/attachments",
@@ -382,7 +380,7 @@ _REVIEW_SERVICE_RPC_DEPS = [
 ]
 
 _POLICY_RPC_DEPS = [
-    ":app_test_support",
+    "//tools/boss/engine/app-fixtures",
     "//tools/boss/engine/app-test-support",
     "//tools/boss/engine/completion:completion_test_support",
     "//tools/boss/engine/core:runtime_test_support",
@@ -516,7 +514,7 @@ rust_binary(
 )
 
 _WORKER_PANE_LIFECYCLE_DEPS = [
-    "//tools/boss/engine/app:app_test_support",
+    "//tools/boss/engine/app-fixtures",
     "//tools/boss/engine/app-test-support",
     "//tools/boss/engine/core:runtime_test_support",
     "//tools/boss/engine/completion:completion_test_support",
@@ -572,7 +570,7 @@ rust_test(
 )
 
 _PROBE_PROGRESS_DEPS = [
-    "//tools/boss/engine/app:app_test_support",
+    "//tools/boss/engine/app-fixtures",
     "//tools/boss/engine/app-test-support",
     "//tools/boss/engine/core:runtime_test_support",
     "//tools/boss/engine/completion:completion_test_support",
@@ -638,4 +636,24 @@ rust_test(
         normal = True,
         normal_dev = True,
     ),
+)
+
+# Compile one recipe against the production queue and the existing app fixture
+# adapter together; neither library is rebuilt with another fixture variant.
+rust_test(
+    name = "fixture_boundaries_test",
+    size = "small",
+    srcs = ["tests/fixture_boundaries.rs"],
+    crate_root = "tests/fixture_boundaries.rs",
+    edition = "2024",
+    visibility = ["//visibility:private"],
+    deps = [
+        "//tools/boss/engine/app-fixtures",
+        "//tools/boss/engine/app-test-support",
+        "//tools/boss/engine/metrics",
+        "//tools/boss/engine/rpc-session-queue",
+        "//tools/boss/protocol",
+        "@mono_crates_rs//async-trait",
+        "@mono_crates_rs//tokio",
+    ],
 )

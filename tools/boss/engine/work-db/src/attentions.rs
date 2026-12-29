@@ -717,14 +717,13 @@ impl WorkDb {
     }
 
     /// Like [`Self::dismiss_attention`] but attributes the dismissal to
-    /// `actor`, auditing it as a `boothby_actions` row when that actor is
-    /// Boothby — this is the path Boothby's attention-tidying takes, and
-    /// the pre-image is what lets a human put a wrongly-dismissed group
-    /// (or member) back.
+    /// `actor`.
     ///
-    /// Both the group path and the `atn_…` member path (via
-    /// [`Self::set_member_answer_state`], journalled under
-    /// [`boss_protocol::BOOTHBY_TARGET_ATTENTION_ITEM`]) are audited.
+    /// Only the `atn_…` member path records `actor` (as `answer_actor`, via
+    /// [`Self::set_member_answer_state`]). A group dismissal does not persist
+    /// `actor`: its `UPDATE` sets only `state`, `dismissed_at`, and
+    /// `dismissed_reason`, and any staged follow-up proposals are marked
+    /// rejected by [`boss_protocol::ProposalDecider::Human`].
     pub fn dismiss_attention_as_actor(&self, id: &str, reason: Option<String>, actor: &str) -> Result<AttentionGroup> {
         let normalized_reason = reason.as_deref().map(str::trim).filter(|s| !s.is_empty());
         if id.starts_with("atn_") {
@@ -734,7 +733,6 @@ impl WorkDb {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let group = resolve_group(&tx, id).require("attention group", id)?;
-        let before = group.clone();
         match group.state.as_str() {
             // Idempotent: dismissing an already-dismissed group is a no-op.
             "dismissed" => {
@@ -770,19 +768,13 @@ impl WorkDb {
         )?;
         let group = query_attention_group(&tx, &group.id)?
             .with_context(|| format!("missing attention group after dismiss: {}", group.id))?;
-        // Audit inside `tx`. Inert unless `actor` is Boothby. Note the
-        // idempotent already-dismissed arm above returns before reaching
-        // here, so a re-dismiss appends no second action row.
-        boothby::capture_attention_group_update(&tx, self, actor, &before, &group, &now)?;
         tx.commit()?;
         Ok(group)
     }
 
     /// Shared member-state transition for `answer_attention` /
     /// `dismiss_attention` / `withdraw_attention`. Refuses to mutate a member
-    /// whose group is terminal, then recomputes and returns the group. Audits
-    /// the member mutation in-transaction when `actor` is Boothby (inert
-    /// otherwise) — see [`boothby::capture_attention_member_update`].
+    /// whose group is terminal, then recomputes and returns the group.
     fn set_member_answer_state(
         &self,
         member_id: &str,
@@ -836,18 +828,12 @@ impl WorkDb {
         } else {
             None
         };
-        let now = answered_at.clone().unwrap_or_else(now_string);
         tx.execute(
             "UPDATE attentions
                 SET answer_state = ?2, answer = ?3, answered_at = ?4, answer_actor = ?5
               WHERE id = ?1",
             params![member_id, new_state, answer, answered_at, actor],
         )?;
-        let after = query_attention(&tx, member_id)
-            .require("attention", member_id)
-            .with_context(|| format!("missing attention after update: {member_id}"))?;
-        // Audit inside `tx`. Inert unless `actor` is Boothby.
-        boothby::capture_attention_member_update(&tx, self, actor, &before, &after, &now)?;
         recompute_group_state(&tx, &group.id, reason, actor)?;
         let group = query_attention_group(&tx, &group.id)?
             .with_context(|| format!("missing attention group after update: {}", group.id))?;

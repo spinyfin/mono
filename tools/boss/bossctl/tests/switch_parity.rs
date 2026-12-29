@@ -17,7 +17,7 @@ use boss_engine::work::{
 };
 use boss_feature_flags::{CLIENT_OPERATOR_API_FLAG, FeatureFlagsStore};
 use boss_protocol::{
-    Confidence, CoordinatorAccess, CreateProjectInput, EffortLevel, ProjectPlan, ProjectPlanEntry,
+    Confidence, CoordinatorAccess, CreateProjectInput, EffortLevel, FrontendRequest, ProjectPlan, ProjectPlanEntry,
     ProjectPlanProposalPayload, ProposalKind, ProposalState, TaskKind,
 };
 use boss_work_db_fixtures::WorkDbFixtures;
@@ -25,17 +25,39 @@ use tokio::sync::watch;
 use tokio_stream::wrappers::UnixListenerStream;
 use tonic::Status;
 
+mod hosts_switch_parity;
+
 struct TestRuntime {
+    flags: Arc<FeatureFlagsStore>,
     db: WorkDb,
     reads: Arc<AtomicUsize>,
 }
 
+#[async_trait::async_trait]
 impl OperatorRuntime for TestRuntime {
+    fn host_db(&self) -> WorkDb {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.db.clone()
+    }
+    fn host_provisioning_enabled(&self) -> bool {
+        self.flags
+            .is_enabled(boss_feature_flags::OPERATOR_HOST_PROVISIONING_FLAG)
+    }
+    async fn provision_host(&self, _id: &str, _ssh_target: &str) -> boss_protocol::WrapperPushOutcome {
+        boss_protocol::WrapperPushOutcome::Skipped {
+            reason: "HOME unset; cannot determine control-socket dir".into(),
+        }
+    }
+
     fn read_db(&self) -> Result<WorkDb, Box<Status>> {
         self.reads.fetch_add(1, Ordering::SeqCst);
         self.db
             .query_connection()
             .map_err(|error| Box::new(Status::internal(error.to_string())))
+    }
+
+    fn admit_local_request(&self, _peer_pid: Option<i32>, _request: &FrontendRequest) -> Result<(), Box<Status>> {
+        Ok(())
     }
 }
 
@@ -77,6 +99,7 @@ impl Engine {
         });
         let operator = OperatorServices::new(Arc::new(TestRuntime {
             db: db.clone(),
+            flags: flags.clone(),
             reads: reads.clone(),
         }));
         let server = ClientServer::start_with_coordinator(
@@ -184,6 +207,7 @@ fn seed_fixture(dir: &Path) -> (WorkDb, String, String) {
         .unwrap();
     let plan = ProjectPlan {
         entries: vec![ProjectPlanEntry {
+            target_repo_remote_url: None,
             handle: Some("foundation".into()),
             title: "Operator API foundation".into(),
             kind: TaskKind::ProjectTask,
@@ -235,7 +259,14 @@ async fn bind_dummy_frontend(path: &Path) -> tokio::task::JoinHandle<()> {
 
 /// Run `bossctl --no-retry <args>` with only the given engine environment.
 async fn bossctl(args: &[&str], env: &[(&str, &Path)]) -> std::process::Output {
+    bossctl_with_home(args, env, false).await
+}
+
+async fn bossctl_with_home(args: &[&str], env: &[(&str, &Path)], unset_home: bool) -> std::process::Output {
     let mut cmd = tokio::process::Command::new(std::env::var("BOSSCTL_TEST_BINARY").unwrap());
+    if unset_home {
+        cmd.env_remove("HOME").env_remove("BOSS_RUNTIME_DIR");
+    }
     for name in [
         "BOSS_SOCKET_PATH",
         "BOSS_DB_PATH",

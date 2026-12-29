@@ -193,7 +193,7 @@ enum SchedulePreset: String, CaseIterable, Identifiable {
 /// Fetch state for the automations list, keyed by product id in
 /// [[ChatViewModel.automationsFetchStateByProductID]]. `nil` (absent) means
 /// no fetch has been issued for that product yet.
-enum AutomationsFetchState {
+enum AutomationsFetchState: Equatable {
     case loading
     case loaded
     case failed(String)

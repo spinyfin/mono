@@ -14,7 +14,7 @@ use boss_client_grpc::{
 use boss_client_operator::{OperatorRuntime, OperatorServices};
 use boss_feature_flags::{CLIENT_OPERATOR_API_FLAG, FeatureFlagsStore};
 use boss_protocol::{
-    Confidence, CoordinatorAccess, CreateProjectInput, EffortLevel, ProjectPlan, ProjectPlanEntry,
+    Confidence, CoordinatorAccess, CreateProjectInput, EffortLevel, FrontendRequest, ProjectPlan, ProjectPlanEntry,
     ProjectPlanProposalPayload, ProposalKind, ProposalState, TaskKind,
 };
 use boss_protocol_client::negotiate::{WIRE_EPOCH, WIRE_EPOCH_METADATA};
@@ -32,15 +32,35 @@ use tokio::sync::watch;
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint};
 use tonic::{Code, Request, Status};
 
+mod hosts;
+
 struct TestRuntime {
     db: WorkDb,
+    flags: Arc<FeatureFlagsStore>,
+    provisioning: Arc<std::sync::Mutex<boss_protocol::WrapperPushOutcome>>,
 }
 
+#[async_trait::async_trait]
 impl OperatorRuntime for TestRuntime {
+    fn host_db(&self) -> WorkDb {
+        self.db.clone()
+    }
+    fn host_provisioning_enabled(&self) -> bool {
+        self.flags
+            .is_enabled(boss_feature_flags::OPERATOR_HOST_PROVISIONING_FLAG)
+    }
+    async fn provision_host(&self, _id: &str, _ssh_target: &str) -> boss_protocol::WrapperPushOutcome {
+        self.provisioning.lock().unwrap().clone()
+    }
+
     fn read_db(&self) -> Result<WorkDb, Box<Status>> {
         self.db
             .query_connection()
             .map_err(|error| Box::new(Status::internal(error.to_string())))
+    }
+
+    fn admit_local_request(&self, _peer_pid: Option<i32>, _request: &FrontendRequest) -> Result<(), Box<Status>> {
+        Ok(())
     }
 }
 
@@ -67,6 +87,8 @@ impl LocalOperationAdmission for TestAdmission {
 struct TestClients {
     local: WorkCatalogServiceClient<Channel>,
     remote: WorkCatalogServiceClient<Channel>,
+    hosts: boss_protocol_client_operator::v1::settings_service_client::SettingsServiceClient<Channel>,
+    provisioning: Arc<std::sync::Mutex<boss_protocol::WrapperPushOutcome>>,
 }
 
 struct Fixture {
@@ -88,7 +110,15 @@ impl Fixture {
             ..Default::default()
         });
         let tls_dir = dir.path().join("tls");
-        let operator = Arc::new(OperatorServices::new(Arc::new(TestRuntime { db: db.clone() })));
+        let provisioning = Arc::new(std::sync::Mutex::new(boss_protocol::WrapperPushOutcome::Ok {
+            version: "engine-wrapper-version".into(),
+            capabilities: vec!["os=linux".into()],
+        }));
+        let operator = Arc::new(OperatorServices::new(Arc::new(TestRuntime {
+            db: db.clone(),
+            flags: flags.clone(),
+            provisioning: provisioning.clone(),
+        })));
         let server = ClientServer::start_with_coordinator(
             ClientServerStart::builder()
                 .path(dir.path().join("engine.grpc.sock"))
@@ -134,6 +164,10 @@ impl Fixture {
                 server,
             },
             TestClients {
+                provisioning,
+                hosts: boss_protocol_client_operator::v1::settings_service_client::SettingsServiceClient::new(
+                    local.clone(),
+                ),
                 local: WorkCatalogServiceClient::new(local),
                 remote: WorkCatalogServiceClient::new(remote),
             },
@@ -189,6 +223,7 @@ impl Fixture {
             .unwrap();
         let plan = ProjectPlan {
             entries: vec![ProjectPlanEntry {
+                target_repo_remote_url: None,
                 handle: Some("foundation".into()),
                 title: "Foundation".into(),
                 kind: TaskKind::ProjectTask,

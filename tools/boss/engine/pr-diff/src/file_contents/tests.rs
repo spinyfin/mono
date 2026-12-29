@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use boss_protocol::{PrDiffFile, PrDiffFileStatus, PrDiffView};
@@ -255,7 +255,7 @@ fn lru_is_bounded_by_bytes_and_entry_count_including_missing_values() {
     };
     let value = Arc::new(Value::File(text("file contents")));
     let mut cache = Cache {
-        entries: VecDeque::new(),
+        entries: LruCache::new_unbounded(),
         bytes: 0,
         max_bytes: 750,
     };
@@ -279,7 +279,7 @@ fn lru_is_bounded_by_bytes_and_entry_count_including_missing_values() {
     assert!(cache.get(&key(999)).is_some());
     assert!(cache.get(&key(0)).is_none());
     let mut tiny = Cache {
-        entries: VecDeque::new(),
+        entries: LruCache::new_unbounded(),
         bytes: 0,
         max_bytes: 1,
     };
@@ -294,7 +294,7 @@ fn thirty_large_sides_fit_under_the_contents_cache_bound() {
     // if the user jumps around; 16 MiB leaves more than 5x headroom.
     let payload = "x".repeat(200 * 1024);
     let mut cache = Cache {
-        entries: VecDeque::new(),
+        entries: LruCache::new_unbounded(),
         bytes: 0,
         max_bytes: MAX_CONTENTS_CACHE_BYTES,
     };

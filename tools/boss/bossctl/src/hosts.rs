@@ -12,7 +12,10 @@ use boss_engine::remote_wrapper::expected_version;
 use boss_engine::work::WorkDb;
 use clap::Subcommand;
 
+use crate::hosts_api::{self, HostCommand};
 use crate::open_state_db;
+use boss_protocol::WrapperPushOutcome as EagerPushOutcome;
+use boss_protocol_client_operator::v1::AddHostRequest;
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum HostsAction {
@@ -124,25 +127,46 @@ pub(crate) enum HostsTagAction {
 }
 
 pub(crate) async fn hosts_add(
+    socket_path: &Option<String>,
     json: bool,
     state_root: Option<PathBuf>,
-    id: String,
-    ssh_target: String,
-    pool_size: i64,
-    tags: Vec<String>,
-    skip_wrapper_push: bool,
+    body: AddHostRequest,
 ) -> Result<()> {
-    let db = open_state_db(state_root)?;
-    let host = db.add_host(&id, &ssh_target, pool_size, &tags)?;
-
-    let push_outcome = if skip_wrapper_push {
-        None
+    let AddHostRequest {
+        id,
+        ssh_target,
+        pool_size,
+        tags,
+        skip_wrapper_push,
+    } = body;
+    let (host, caps, push_outcome) = if let Some(reply) = hosts_api::call(
+        socket_path,
+        state_root.as_deref(),
+        HostCommand::Add(AddHostRequest {
+            id: id.clone(),
+            ssh_target: ssh_target.clone(),
+            pool_size,
+            tags: tags.clone(),
+            skip_wrapper_push,
+        }),
+    )
+    .await?
+    {
+        let (host, outcome) = reply.required_host()?;
+        let (host, caps) = snapshot_parts(host);
+        (host, caps, outcome)
     } else {
-        Some(eager_push_wrapper(&db, &host.id, &ssh_target, &SshHostProvisioner).await)
+        let db = open_state_db(state_root)?;
+        let host = db.add_host(&id, &ssh_target, pool_size, &tags)?;
+        let outcome = if skip_wrapper_push {
+            None
+        } else {
+            Some(eager_push_wrapper(&db, &host.id, &ssh_target, &SshHostProvisioner).await)
+        };
+        let host = db.get_host(&host.id)?.context("host disappeared after registration")?;
+        let caps = db.list_host_capabilities(&host.id)?;
+        (host, caps, outcome)
     };
-
-    let host = db.get_host(&host.id)?.context("host disappeared after registration")?;
-    let caps = db.list_host_capabilities(&host.id)?;
     if json {
         let mut obj = host_to_json(&host, &caps);
         if let Some(outcome) = push_outcome.as_ref() {
@@ -172,25 +196,6 @@ pub(crate) async fn hosts_add(
         }
     }
     Ok(())
-}
-
-#[derive(Debug, serde::Serialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-enum EagerPushOutcome {
-    Ok {
-        version: String,
-        /// Capabilities discovered on the host during registration.
-        capabilities: Vec<String>,
-    },
-    Skipped {
-        reason: String,
-    },
-    Failed {
-        /// One of `disk_full` / `permission_denied` / `connection_lost`
-        /// / `unclassified` (matches the design's Q6 subclass labels).
-        kind: String,
-        detail: String,
-    },
 }
 
 /// Provision a freshly-registered host and record the result on its row.
@@ -272,9 +277,22 @@ async fn probe_host_with(
 }
 
 /// Re-run provisioning and discovery for an existing remote host.
-pub(crate) async fn hosts_probe(json: bool, state_root: Option<PathBuf>, id: String) -> Result<()> {
-    let db = open_state_db(state_root)?;
-    let (outcome, host, caps) = probe_host_with(&db, &id, &SshHostProvisioner).await?;
+pub(crate) async fn hosts_probe(
+    socket_path: &Option<String>,
+    json: bool,
+    state_root: Option<PathBuf>,
+    id: String,
+) -> Result<()> {
+    let (outcome, host, caps) = if let Some(reply) =
+        hosts_api::call(socket_path, state_root.as_deref(), HostCommand::Probe(id.clone())).await?
+    {
+        let (host, outcome) = reply.required_host()?;
+        let (host, caps) = snapshot_parts(host);
+        (outcome.context("engine response is missing wrapper_push")?, host, caps)
+    } else {
+        let db = open_state_db(state_root)?;
+        probe_host_with(&db, &id, &SshHostProvisioner).await?
+    };
     if json {
         let mut obj = host_to_json(&host, &caps);
         obj["wrapper_push"] = serde_json::to_value(&outcome).unwrap_or(serde_json::Value::Null);
@@ -292,35 +310,60 @@ pub(crate) async fn hosts_probe(json: bool, state_root: Option<PathBuf>, id: Str
     Ok(())
 }
 
-pub(crate) fn hosts_list(json: bool, state_root: Option<PathBuf>, only_enabled: bool) -> Result<()> {
-    let db = open_state_db(state_root)?;
-    let mut hosts = db.list_hosts()?;
-    if only_enabled {
-        hosts.retain(|h| h.enabled);
-    }
-    if json {
-        let arr: Vec<serde_json::Value> = hosts
-            .iter()
-            .map(|h| {
-                let caps = db.list_host_capabilities(&h.id).unwrap_or_default();
-                host_to_json(h, &caps)
+pub(crate) async fn hosts_list(
+    socket_path: &Option<String>,
+    json: bool,
+    state_root: Option<PathBuf>,
+    only_enabled: bool,
+) -> Result<()> {
+    let hosts = if let Some(reply) =
+        hosts_api::call(socket_path, state_root.as_deref(), HostCommand::List(only_enabled)).await?
+    {
+        reply.hosts.into_iter().map(snapshot_parts).collect::<Vec<_>>()
+    } else {
+        let db = open_state_db(state_root)?;
+        db.list_hosts()?
+            .into_iter()
+            .filter(|host| !only_enabled || host.enabled)
+            .map(|host| {
+                let caps = db.list_host_capabilities(&host.id).unwrap_or_default();
+                (host, caps)
             })
-            .collect();
+            .collect()
+    };
+    if json {
+        let arr: Vec<_> = hosts.iter().map(|(host, caps)| host_to_json(host, caps)).collect();
         println!("{}", serde_json::json!({ "hosts": arr }));
     } else if hosts.is_empty() {
         println!("no hosts registered");
     } else {
-        for host in &hosts {
-            let caps = db.list_host_capabilities(&host.id).unwrap_or_default();
-            print_host_short(host, &caps);
+        for (host, caps) in &hosts {
+            print_host_short(host, caps);
         }
     }
     Ok(())
 }
 
-pub(crate) fn hosts_show(json: bool, state_root: Option<PathBuf>, id: String) -> Result<()> {
-    let db = open_state_db(state_root)?;
-    match db.get_host(&id)? {
+pub(crate) async fn hosts_show(
+    socket_path: &Option<String>,
+    json: bool,
+    state_root: Option<PathBuf>,
+    id: String,
+) -> Result<()> {
+    let found = if let Some(mut reply) =
+        hosts_api::call(socket_path, state_root.as_deref(), HostCommand::Get(id.clone())).await?
+    {
+        reply.hosts.pop().map(snapshot_parts)
+    } else {
+        let db = open_state_db(state_root)?;
+        db.get_host(&id)?
+            .map(|host| {
+                let caps = db.list_host_capabilities(&host.id)?;
+                Ok::<_, anyhow::Error>((host, caps))
+            })
+            .transpose()?
+    };
+    match found {
         None => {
             if json {
                 println!("{}", serde_json::json!({ "host": null, "id": id }));
@@ -328,8 +371,7 @@ pub(crate) fn hosts_show(json: bool, state_root: Option<PathBuf>, id: String) ->
                 println!("host not found: {id}");
             }
         }
-        Some(host) => {
-            let caps = db.list_host_capabilities(&host.id)?;
+        Some((host, caps)) => {
             if json {
                 println!("{}", host_to_json(&host, &caps));
             } else {
@@ -340,13 +382,30 @@ pub(crate) fn hosts_show(json: bool, state_root: Option<PathBuf>, id: String) ->
     Ok(())
 }
 
-pub(crate) fn hosts_tag_add(json: bool, state_root: Option<PathBuf>, id: String, tags: Vec<String>) -> Result<()> {
-    let db = open_state_db(state_root)?;
-    for tag in &tags {
-        db.add_user_host_capability(&id, tag)?;
-    }
-    let host = db.get_host(&id)?.context("host disappeared after tag add")?;
-    let caps = db.list_host_capabilities(&id)?;
+pub(crate) async fn hosts_tag_add(
+    socket_path: &Option<String>,
+    json: bool,
+    state_root: Option<PathBuf>,
+    id: String,
+    tags: Vec<String>,
+) -> Result<()> {
+    let (host, caps) = if let Some(reply) = hosts_api::call(
+        socket_path,
+        state_root.as_deref(),
+        HostCommand::Tags(id.clone(), tags.clone(), Vec::new()),
+    )
+    .await?
+    {
+        snapshot_parts(reply.required_host()?.0)
+    } else {
+        let db = open_state_db(state_root)?;
+        for tag in &tags {
+            db.add_user_host_capability(&id, tag)?;
+        }
+        let host = db.get_host(&id)?.context("host disappeared after update")?;
+        let caps = db.list_host_capabilities(&id)?;
+        (host, caps)
+    };
     if json {
         println!("{}", host_to_json(&host, &caps));
     } else {
@@ -356,13 +415,30 @@ pub(crate) fn hosts_tag_add(json: bool, state_root: Option<PathBuf>, id: String,
     Ok(())
 }
 
-pub(crate) fn hosts_tag_remove(json: bool, state_root: Option<PathBuf>, id: String, tags: Vec<String>) -> Result<()> {
-    let db = open_state_db(state_root)?;
-    for tag in &tags {
-        db.remove_user_host_capability(&id, tag)?;
-    }
-    let host = db.get_host(&id)?.context("host disappeared after tag remove")?;
-    let caps = db.list_host_capabilities(&id)?;
+pub(crate) async fn hosts_tag_remove(
+    socket_path: &Option<String>,
+    json: bool,
+    state_root: Option<PathBuf>,
+    id: String,
+    tags: Vec<String>,
+) -> Result<()> {
+    let (host, caps) = if let Some(reply) = hosts_api::call(
+        socket_path,
+        state_root.as_deref(),
+        HostCommand::Tags(id.clone(), Vec::new(), tags.clone()),
+    )
+    .await?
+    {
+        snapshot_parts(reply.required_host()?.0)
+    } else {
+        let db = open_state_db(state_root)?;
+        for tag in &tags {
+            db.remove_user_host_capability(&id, tag)?;
+        }
+        let host = db.get_host(&id)?.context("host disappeared after update")?;
+        let caps = db.list_host_capabilities(&id)?;
+        (host, caps)
+    };
     if json {
         println!("{}", host_to_json(&host, &caps));
     } else {
@@ -372,11 +448,28 @@ pub(crate) fn hosts_tag_remove(json: bool, state_root: Option<PathBuf>, id: Stri
     Ok(())
 }
 
-pub(crate) fn hosts_set_enabled(json: bool, state_root: Option<PathBuf>, id: String, enabled: bool) -> Result<()> {
-    let db = open_state_db(state_root)?;
-    db.set_host_enabled(&id, enabled)?;
-    let host = db.get_host(&id)?.context("host disappeared after enable/disable")?;
-    let caps = db.list_host_capabilities(&host.id)?;
+pub(crate) async fn hosts_set_enabled(
+    socket_path: &Option<String>,
+    json: bool,
+    state_root: Option<PathBuf>,
+    id: String,
+    enabled: bool,
+) -> Result<()> {
+    let (host, caps) = if let Some(reply) = hosts_api::call(
+        socket_path,
+        state_root.as_deref(),
+        HostCommand::SetEnabled(id.clone(), enabled),
+    )
+    .await?
+    {
+        snapshot_parts(reply.required_host()?.0)
+    } else {
+        let db = open_state_db(state_root)?;
+        db.set_host_enabled(&id, enabled)?;
+        let host = db.get_host(&id)?.context("host disappeared after update")?;
+        let caps = db.list_host_capabilities(&id)?;
+        (host, caps)
+    };
     if json {
         println!("{}", host_to_json(&host, &caps));
     } else {
@@ -386,15 +479,49 @@ pub(crate) fn hosts_set_enabled(json: bool, state_root: Option<PathBuf>, id: Str
     Ok(())
 }
 
-pub(crate) fn hosts_remove(json: bool, state_root: Option<PathBuf>, id: String) -> Result<()> {
-    let db = open_state_db(state_root)?;
-    db.remove_host(&id)?;
+pub(crate) async fn hosts_remove(
+    socket_path: &Option<String>,
+    json: bool,
+    state_root: Option<PathBuf>,
+    id: String,
+) -> Result<()> {
+    if hosts_api::call(socket_path, state_root.as_deref(), HostCommand::Remove(id.clone()))
+        .await?
+        .is_none()
+    {
+        open_state_db(state_root)?.remove_host(&id)?;
+    }
     if json {
         println!("{}", serde_json::json!({ "status": "removed", "id": id }));
     } else {
         println!("removed host {id}");
     }
     Ok(())
+}
+
+fn snapshot_parts(host: boss_protocol::HostSnapshot) -> (Host, Vec<HostCapability>) {
+    let caps = host
+        .capabilities
+        .into_iter()
+        .map(|cap| HostCapability {
+            host_id: host.id.clone(),
+            capability: cap.capability,
+            source: cap.source,
+        })
+        .collect();
+    (
+        Host {
+            id: host.id,
+            ssh_target: host.ssh_target,
+            pool_size: host.pool_size,
+            enabled: host.enabled,
+            last_seen_at: host.last_seen_at,
+            last_error_text: host.last_error_text,
+            consecutive_failures: host.consecutive_failures,
+            created_at: host.created_at,
+        },
+        caps,
+    )
 }
 
 fn host_to_json(host: &Host, caps: &[HostCapability]) -> serde_json::Value {

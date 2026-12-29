@@ -1,13 +1,4 @@
 //! Execution seeding and proposal payload fixtures.
-pub struct EmptyProposalWorkspace;
-
-#[async_trait::async_trait]
-impl boss_engine_completion::WorkspaceDiffVerifier for EmptyProposalWorkspace {
-    async fn is_workspace_contribution_empty(&self, _path: &std::path::Path) -> anyhow::Result<bool> {
-        Ok(true)
-    }
-}
-
 pub fn new_execution_state(
     server_state: &dyn crate::worker_fixture::WorkerFixture,
     chore_name: &str,
@@ -15,7 +6,7 @@ pub fn new_execution_state(
     new_execution_with_repo_state(
         server_state,
         chore_name,
-        boss_engine_runtime::test_support::TEST_REPO_REMOTE_URL,
+        boss_work_db::test_support::TEST_REPO_REMOTE_URL,
     )
 }
 
@@ -63,9 +54,9 @@ pub fn review_report_payload(batch_id: &str, target_sha: &str) -> serde_json::Va
 }
 
 pub fn new_execution_with_repo(db: &boss_work_db::WorkDb, chore_name: &str, repo: &str) -> (String, String) {
-    let product = boss_engine_runtime::test_support::create_test_product_with_repo(db, "Boss", Some(repo));
-    let chore = boss_engine_runtime::test_support::create_test_chore(db, product.id, chore_name);
-    let execution = boss_engine_runtime::test_support::create_ready_chore_execution(db, chore.id.clone());
+    let product = boss_work_db::test_support::create_test_product_with_repo(db, "Boss", Some(repo));
+    let chore = boss_work_db::test_support::create_test_chore(db, product.id, chore_name);
+    let execution = boss_work_db::test_support::create_ready_chore_execution(db, chore.id.clone());
     (execution.id, chore.id)
 }
 

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use boss_client_grpc::{LocalOperationAdmission, Status};
 use boss_client_operator::OperatorRuntime;
-use boss_protocol::{CoordinatorAccess, WorkerTierDenial, WorkerTierDenialReason};
+use boss_protocol::{CoordinatorAccess, FrontendRequest, WorkerTierDenial, WorkerTierDenialReason};
 use boss_work_db::WorkDb;
 
 use super::ServerState;
@@ -53,11 +53,46 @@ fn admit_local_operation(
     )
 }
 
+#[async_trait::async_trait]
 impl OperatorRuntime for AppOperatorRuntime {
+    fn host_db(&self) -> WorkDb {
+        self.state.work_db.as_ref().clone()
+    }
+
+    fn host_provisioning_enabled(&self) -> bool {
+        self.state
+            .feature_flags
+            .is_enabled(boss_feature_flags::OPERATOR_HOST_PROVISIONING_FLAG)
+    }
+
+    async fn provision_host(&self, id: &str, ssh_target: &str) -> boss_protocol::WrapperPushOutcome {
+        use boss_engine_runtime::host_provisioning::{RemoteProvisionOutcome, provision_remote_host};
+        use boss_protocol::WrapperPushOutcome;
+        match provision_remote_host(id, ssh_target).await {
+            RemoteProvisionOutcome::Ok { capabilities } => WrapperPushOutcome::Ok {
+                version: boss_engine_runtime::remote_wrapper::expected_version(),
+                capabilities,
+            },
+            RemoteProvisionOutcome::Skipped { reason } => WrapperPushOutcome::Skipped { reason },
+            RemoteProvisionOutcome::Failed { kind, detail } => WrapperPushOutcome::Failed {
+                kind: kind.into(),
+                detail,
+            },
+        }
+    }
+
     fn read_db(&self) -> Result<WorkDb, Box<Status>> {
         self.state.work_db.query_connection().map_err(|error| {
             tracing::error!(%error, "failed to open read connection for operator gRPC");
             Box::new(Status::internal("work database is unavailable"))
         })
+    }
+
+    fn admit_local_request(&self, peer_pid: Option<i32>, request: &FrontendRequest) -> Result<(), Box<Status>> {
+        let peer_class = self.state.classify_peer(peer_pid);
+        match self.state.admit_local_request(&peer_class, peer_pid, request) {
+            None => Ok(()),
+            Some(denial) => Err(Box::new(Status::permission_denied(denial.message))),
+        }
     }
 }

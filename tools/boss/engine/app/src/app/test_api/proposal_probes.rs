@@ -51,6 +51,7 @@ pub async fn handle_undelivered_project_plan_review_probe(
         .await;
 }
 
+#[cfg(test)]
 pub fn install_live_tmux_delivery(
     server: &TestServer,
     run_id: &str,

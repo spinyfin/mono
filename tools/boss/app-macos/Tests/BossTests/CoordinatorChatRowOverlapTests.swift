@@ -125,7 +125,7 @@ private final class HostedPanel {
             }
         }
         for segment in CoordinatorChatTimelineSegment.segments(of: model.timelineEntries) {
-            guard case let .lazy(entries, _) = segment, let run = probe.rowFrames[segment.id] else { continue }
+            guard case let .lazy(entries, _, _) = segment, let run = probe.rowFrames[segment.id] else { continue }
             for entry in entries {
                 guard let row = probe.rowFrames[entry.id], row.intersects(visible),
                       row.minY < run.minY - 1 || row.maxY > run.maxY + 1 else { continue }

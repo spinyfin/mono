@@ -262,6 +262,7 @@ extension CoordinatorChatModel {
         guard let target = seekingFullChatEntryID else { return }
         seekingFullChatEntryID = nil
         fullChatSeekPagesRemaining = 0
+        followState.cancelExplicitEntryJump?()
         if case let .entry(id, _) = pendingScrollJump, id == target {
             consumeScrollJump()
         }

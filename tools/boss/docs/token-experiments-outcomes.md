@@ -6,7 +6,9 @@ A living register of every token-reduction experiment: what it is, where it stan
 - **How they are built, assigned and read:** [the experiments design](designs/token-consumption-reduction-experiments.md), section 9 for the list and section 10 for the enable order.
 - **How to start, split, stop and read one:** [the experiments reference](token-experiments.md), which has a full table per experiment.
 
-**As of:** 2026-12-23, recording two decisions by the repo owner from `boss cost rows` and `boss cost experiment` readouts taken that day (`investigation_routing` is adopted for every eligible run, and `ranged_reads` is dropped), and adding the registered-but-not-started entry for `review_fix_evidence_v1` (ships inert, default off). Other decisions are unchanged.
+**As of:** 2026-12-28, recording that the repo owner stopped `ci_fix_detailed_brief` (failed, no meaningful effect; removal of code and flags under way). Other decisions are unchanged.
+
+**Previous update:** 2026-12-23, recording two decisions by the repo owner from `boss cost rows` and `boss cost experiment` readouts taken that day (`investigation_routing` is adopted for every eligible run, and `ranged_reads` is dropped), and adding the registered-but-not-started entry for `review_fix_evidence_v1` (ships inert, default off). Other decisions are unchanged.
 
 **Previous update:** 2026-12-22 15:50 CET, recording retirement to control for `min_review_changed_lines_v2` and `claude_lean_environment_v2`, with both primary switches verified off at the decision. Code removal is pending. Their all-time `boss cost experiment <key>` readouts were taken shortly before switch-off on December 22.
 
@@ -43,7 +45,7 @@ Unless a section specifies stage- or run-level evidence at a decision, figures b
 | `claude_lean_environment_v2`       | Retired to control (`off`; removal pending) | Retired to control, 2026-12-22                             | No clear affected-stage mean savings (+30%); whole-family median −29%. Quality sample threshold met; incomplete coverage, no proven harm.                                                                           |
 | `ci_fix_standard_tier`             | Retired (restarted)                         | Closed 2026-12-08; replaced by `ci_fix_standard_tier_v2`   | Zero qualifying no-evidence runs recorded after match tracking landed; replaced by a v2 targeting Standard CI-fix revisions.                                                                                        |
 | `ci_fix_standard_tier_v2`          | `off`                                       | None                                                       | Never enrolled any family (no data).                                                                                                                                                                                |
-| `ci_fix_detailed_brief`            | `off`                                       | None                                                       | Never enrolled any family (no data).                                                                                                                                                                                |
+| `ci_fix_detailed_brief`            | Stopped (removal under way)                 | Stopped, 2026-12-28                                        | Failed, no meaningful effect. 19 vs 24 families with CI fixes (21 vs 27 runs): cost/run mean $0.86 vs $0.99, tokens/run mean −5% / median +10%, merged cost −$1.22 (95% CI −$4.57 to +$2.03).                       |
 | `investigation_routing`            | Retired (permanent)                         | Adopted and made permanent, 2026-12-23                     | Runs it changes: about −67% tokens per run (13.4M vs 40.7M; 10 vs 9 runs). Findings per PR 7.7 vs 5.3 (worse); quality sample 6/40.                                                                                 |
 | `post_merge_review_slim`           | Retired (permanent)                         | Adopted and made permanent, 2026-12-03                     | Tokens per review about −32% mean / −33% median; quality monitored after adoption.                                                                                                                                  |
 | `post_merge_review_sonnet`         | Adopted (all)                               | Adopted (all), 2026-12-15                                  | Post-merge review per run −$0.83 (−47%), median −1.37M tokens; findings 3.57 vs 3.58; agy SRM p=0.0046 caveat.                                                                                                      |
@@ -60,7 +62,7 @@ Unless a section specifies stage- or run-level evidence at a decision, figures b
 | `ranged_reads`                     | Retired (dropped)                           | Dropped (`off`), 2026-12-23                                | Claude implementation and fix runs, 53 vs 46: rounds per run +19%, tokens per run +17%. Early-stop rule met; no sign of a saving.                                                                                   |
 | `codex_reasoning_effort`           | Registered, not started (`off`)             | None                                                       | Codex-only, standard-reasoning effort step-down (−1 notch); ships inert, never enrolled any family.                                                                                                                 |
 | `review_fix_evidence_v1`           | Registered, not started (`off`)             | None                                                       | SHA-pinned review-fix evidence packet for pre-merge review-finding revisions; ships inert, never enrolled any family.                                                                                               |
-| Never enrolled / not started       | `off` or open PR / proposed                 | None                                                       | 10 experiments never enrolled any family (no data); see [Never enrolled any family](#never-enrolled-any-family).                                                                                                    |
+| Never enrolled / not started       | `off` or open PR / proposed                 | None                                                       | 9 experiments never enrolled any family (no data); see [Never enrolled any family](#never-enrolled-any-family).                                                                                                     |
 
 ## Registered experiments
 
@@ -301,13 +303,33 @@ Per-driver samples were small. Codex-first treatment merged 22/28 (78.6%) agains
 - **Outcome so far:** none. Read the new window with `boss cost experiment ci_fix_standard_tier_v2`.
 - **Decision:** none.
 
-### `ci_fix_detailed_brief`
+<a id="ci_fix_detailed_brief"></a>
 
-- **What it is:** a bounded, immutable CI failure snapshot gathered before revision minting to avoid repeated worker discovery, with control-brief fallback.
-- **Status:** registered, disabled by default, in the worker-prompt lane.
-- **Measures:** tokens per CI-fix run, elapsed repair time, first terminal CI on the pushed repair head, and suppression-only diff rate from durable repair outcomes. The CLI reports denominators and missing observations; fallback families remain in intent-to-treat arm metrics and are also counted as a diagnostic.
-- **Outcome so far:** no rollout measurement yet.
-- **Decision:** none.
+### `ci_fix_detailed_brief` (stopped: 2026-12-28)
+
+- **Lane:** `worker_prompt` (removal of code and flags under way).
+- **What it is:** CI-fix revisions in the treatment group started with a detailed Buildkite and GitHub failure brief, and the control group got the short brief.
+- **Status:** stopped on 2026-12-28 by the repo owner. Code and flags are being removed separately; historical arms remain readable with `boss cost experiment ci_fix_detailed_brief`.
+- **Outcome at the decision** (from `boss cost experiment ci_fix_detailed_brief`, window 2026-12-22 08:54 CST to 2026-12-28 late evening; treatment vs control):
+
+| Measure                                    | Treatment | Control   | Delta / note                           |
+| ------------------------------------------ | --------- | --------- | -------------------------------------- |
+| Enrolled families compared                 | 161       | 169       |                                        |
+| Families that reached a CI fix             | 19        | 24        |                                        |
+| CI-fix runs                                | 21        | 27        |                                        |
+| Estimated cost per CI-fix run (list price) | $0.86     | $0.99     | mean                                   |
+| Estimated cost per CI-fix run (list price) | $0.58     | $0.64     | median                                 |
+| Tokens per CI-fix run (mean)               | 3,959,297 | 4,180,841 | 5% lower                               |
+| Tokens per CI-fix run (median)             | 2,223,426 | 2,017,674 | 10% higher                             |
+| CI-fix runs per family that had one        | 1.11      | 1.12      | fixes did not take fewer attempts      |
+| Estimated cost per merged family (mean)    | $12.37    | $13.59    | −$1.22 (95% interval −$4.57 to +$2.03) |
+| First-try CI pass rate                     | 95.3%     | 93.1%     | no clear difference                    |
+| Merged rate                                | 80.1%     | 86.4%     | −6.3 pp (95% interval −14.4 to +1.8)   |
+
+- **Decision:** **Failed, no meaningful effect, stopped**, 2026-12-28, by the repo owner. It did no measurable harm, but showed no real benefit. It was not proven worse; it was stopped because no saving showed up and the most it could save was small.
+- **Lessons:**
+  - An early readout on 2026-12-23 showed 86% fewer tokens in this stage, from 7 vs 15 runs. It disappeared as more data arrived. Do not act on samples that small.
+  - CI fixes are a small part of the cost of a PR, so even a large improvement here saves little. Before starting an experiment, check that it could plausibly save at least about 5% of a PR's total cost.
 
 <a id="investigation_routing"></a>
 
@@ -645,14 +667,13 @@ Reweighting to a common driver mix puts the gap at about −0.2h to +0.6h. These
 
 ## Never enrolled any family (no data)
 
-These ten experiments have never enrolled any family (no data):
+These nine experiments have never enrolled any family (no data):
 
 - `codex_reasoning_effort` (registered, not started; see [above](#codex_reasoning_effort))
 - `review_fix_evidence_v1` (registered, not started; see [above](#review_fix_evidence_v1))
 - `ci_fix_standard_tier_v2` (registered, `off`; see [above](#ci_fix_standard_tier_v2))
 - `post_merge_size_eligibility` (designed, not started)
 - `post_merge_followup_bar` (designed, not started)
-- `ci_fix_detailed_brief` (registered, `off`; see [above](#ci_fix_detailed_brief))
 - `ci_as_checkleft` (registered, `off`; see [above](#ci_as_checkleft))
 - `containing_project_slim` (registered, `off`; see [`token-experiments.md`](token-experiments.md#containing_project_slim))
 - `coordinator_autocompact` (designed, not started)

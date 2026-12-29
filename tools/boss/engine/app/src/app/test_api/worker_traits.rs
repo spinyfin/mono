@@ -244,17 +244,46 @@ impl boss_engine_runtime::worker_readoption::LiveWorkerConvergence for TestServe
     }
 }
 
+#[cfg(test)]
 #[async_trait::async_trait]
 impl boss_engine_app_test_support::worker_fixture::WorkerFixture for ServerState {
     fn work_db(&self) -> &Arc<WorkDb> {
         &self.work_db
     }
-    fn worker_registry(&self) -> &WorkerRegistry {
-        &self.worker_registry
+    fn register_worker(&self, pid: libc::pid_t, run: String) {
+        self.worker_registry.register(pid, run);
     }
-    fn live_worker_states(&self) -> &Arc<LiveWorkerStateRegistry> {
-        &self.live_worker_states
+    fn register_run_slot(&self, run: &str, slot: u8) {
+        self.worker_registry.register_run_slot(run, slot);
     }
+    fn register_tmux_run_slot(&self, run: &str, slot: u8, session: &str) {
+        self.worker_registry.register_tmux_run_slot(run, slot, session);
+    }
+    fn register_spawn(&self, slot: u8, run: String, model: &str, pid: i32) {
+        self.live_worker_states.register_spawn(slot, run, model, pid, None);
+    }
+    fn set_worker_activity(&self, slot: u8, activity: boss_protocol::WorkerActivity) {
+        self.live_worker_states.set_activity_for_test(slot, activity);
+    }
+    fn worker_activity(&self, slot: u8) -> Option<boss_protocol::WorkerActivity> {
+        self.live_worker_states.get(slot).map(|state| state.activity)
+    }
+    fn apply_worker_event(&self, slot: u8, event: &boss_protocol::WorkerEvent) {
+        self.live_worker_states.apply_event(slot, event);
+    }
+    fn worker_event_sender(&self) -> boss_engine_app_test_support::worker_fixture::WorkerEventSender {
+        let registry = self.live_worker_states.clone();
+        Arc::new(move |slot, event| {
+            registry.apply_event(slot, &event);
+        })
+    }
+    fn escalation_attention_kind(&self) -> &'static str {
+        boss_engine_completion::worker_escalation::WORKER_ESCALATION_ATTENTION_KIND
+    }
+    fn preserve_workspace(&self, execution: &str) {
+        boss_engine_runtime::test_support::preserve_test_workspace(&self.work_db, execution);
+    }
+
     fn set_tmux_override_for_test(&self, tmux: boss_tmux::Tmux) {
         self.set_tmux_override_for_test(tmux);
     }
@@ -266,17 +295,46 @@ impl boss_engine_app_test_support::worker_fixture::WorkerFixture for ServerState
     }
 }
 
+#[cfg(test)]
 #[async_trait::async_trait]
 impl boss_engine_app_test_support::worker_fixture::WorkerFixture for TestServer {
     fn work_db(&self) -> &Arc<WorkDb> {
         &self.work_db
     }
-    fn worker_registry(&self) -> &WorkerRegistry {
-        &self.worker_registry
+    fn register_worker(&self, pid: libc::pid_t, run: String) {
+        self.worker_registry.register(pid, run);
     }
-    fn live_worker_states(&self) -> &Arc<LiveWorkerStateRegistry> {
-        &self.live_worker_states
+    fn register_run_slot(&self, run: &str, slot: u8) {
+        self.worker_registry.register_run_slot(run, slot);
     }
+    fn register_tmux_run_slot(&self, run: &str, slot: u8, session: &str) {
+        self.worker_registry.register_tmux_run_slot(run, slot, session);
+    }
+    fn register_spawn(&self, slot: u8, run: String, model: &str, pid: i32) {
+        self.live_worker_states.register_spawn(slot, run, model, pid, None);
+    }
+    fn set_worker_activity(&self, slot: u8, activity: boss_protocol::WorkerActivity) {
+        self.live_worker_states.set_activity_for_test(slot, activity);
+    }
+    fn worker_activity(&self, slot: u8) -> Option<boss_protocol::WorkerActivity> {
+        self.live_worker_states.get(slot).map(|state| state.activity)
+    }
+    fn apply_worker_event(&self, slot: u8, event: &boss_protocol::WorkerEvent) {
+        self.live_worker_states.apply_event(slot, event);
+    }
+    fn worker_event_sender(&self) -> boss_engine_app_test_support::worker_fixture::WorkerEventSender {
+        let registry = self.live_worker_states.clone();
+        Arc::new(move |slot, event| {
+            registry.apply_event(slot, &event);
+        })
+    }
+    fn escalation_attention_kind(&self) -> &'static str {
+        boss_engine_completion::worker_escalation::WORKER_ESCALATION_ATTENTION_KIND
+    }
+    fn preserve_workspace(&self, execution: &str) {
+        boss_engine_runtime::test_support::preserve_test_workspace(&self.work_db, execution);
+    }
+
     fn set_tmux_override_for_test(&self, tmux: boss_tmux::Tmux) {
         self.set_tmux_override_for_test(tmux);
     }
@@ -288,13 +346,15 @@ impl boss_engine_app_test_support::worker_fixture::WorkerFixture for TestServer 
     }
 }
 
+#[cfg(test)]
 #[async_trait::async_trait]
 impl boss_engine_app_test_support::worker_fixture::ProbeFixture for TestServer {
     fn clone_probe_fixture(&self) -> Arc<dyn boss_engine_app_test_support::worker_fixture::ProbeFixture> {
         Arc::new(self.clone())
     }
-    async fn dispatch_live_worker_state(&self, incoming: &boss_engine_runtime::events_socket::IncomingHookEvent) {
-        super::worker_routes::worker_events::dispatch_live_worker_state(self, incoming).await;
+    async fn dispatch_live_worker_state(&self, event: boss_protocol::WorkerEvent, run: Option<String>) {
+        let incoming = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(event, run, None);
+        super::worker_routes::worker_events::dispatch_live_worker_state(self, &incoming).await;
     }
     fn probe_lifecycle_state(&self, probe_id: &str) -> Option<boss_protocol::ProbeDeliveryState> {
         self.probe_lifecycle_state(probe_id)

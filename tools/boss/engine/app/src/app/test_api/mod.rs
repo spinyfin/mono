@@ -14,23 +14,28 @@
 //!   re-exported with `pub use` from `test_api`.
 
 mod conversation;
-mod proposal_adapter;
 pub use conversation::*;
 mod board_dispatch;
 mod probe;
 mod worker;
-pub mod worker_prelude;
 pub mod worker_routes;
 mod worker_state;
 mod worker_traits;
 pub use board_dispatch::*;
+#[cfg(test)]
 pub(crate) mod fixtures;
 mod handlers;
+#[cfg(test)]
+mod proposal_adapter;
+#[cfg(test)]
 pub mod proposal_fixtures;
+#[cfg(test)]
 pub mod proposal_prelude;
 pub mod proposal_probes;
 pub mod proposal_server;
+#[cfg(test)]
 pub(in crate::app) mod socket_peer;
+#[cfg(test)]
 pub mod tmux_stub;
 
 use std::sync::Arc;
@@ -67,6 +72,7 @@ pub use super::{
 pub use crate::app::coordinator_handoff::PendingAuthorizationDelivery;
 pub use crate::metrics_init;
 pub use boss_engine_completion::PaneReleaseOutcome;
+pub use boss_engine_design_docs::DesignDocsService;
 pub use boss_engine_driver::AgentDriver;
 pub use boss_engine_runtime::config::RuntimeConfig;
 pub use boss_engine_runtime::events_socket::peer_pid;
@@ -86,6 +92,7 @@ pub use boss_rpc_work_catalog::{ideas, products, projects};
 pub use boss_work_db::{TaskStatus, WorkItem};
 pub use serde_json::{Value, json};
 
+#[cfg(test)]
 pub use fixtures::*;
 pub use handlers::handler_helpers::{
     METADATA_KEY_AUTOMATION_PAUSE_REASON, METADATA_KEY_AUTOMATION_PAUSED, METADATA_KEY_AUTOMATION_PAUSED_SINCE,
@@ -193,8 +200,17 @@ pub struct TestServer {
     pub(in crate::app) inner: Arc<ServerState>,
 }
 
+#[cfg(test)]
 pub use boss_engine_app_test_support::credentials::MemoryCredentialStore;
 
+#[cfg(test)]
+mod proposal_fakes;
+#[cfg(test)]
+mod service_adapters;
+#[cfg(test)]
+pub mod session_adapter;
+
+#[cfg(test)]
 pub fn test_credentials() -> Credentials {
     Credentials {
         github: Arc::new(MemoryCredentialStore::default()),
@@ -202,15 +218,17 @@ pub fn test_credentials() -> Credentials {
     }
 }
 
-/// Shared constructor used by [`TestServer`] and remaining in-crate helpers.
+/// Shared constructor used by remaining in-crate unit tests.
+#[cfg(test)]
 pub(in crate::app) fn build_server_state(
     mut overrides: ServerStateOverrides,
     credentials: Credentials,
 ) -> (Arc<ServerState>, tempfile::TempDir) {
-    let (cfg, temp) = boss_engine_app_test_support::server_config::prepare_server(
-        &mut overrides.work_db,
-        &mut overrides.run_cost_capture,
-    );
+    let temp = boss_engine_app_test_support::server_config::prepare_server(&mut overrides.work_db);
+    overrides
+        .run_cost_capture
+        .get_or_insert_with(|| Arc::new(boss_engine_runtime::run_cost::RunCostCapture::new()));
+    let cfg = super::test_api::service_adapters::config_at(temp.path());
     let state = ServerState::new_arc_with_credentials(cfg, None, None, overrides, credentials).unwrap();
     (state, temp)
 }
@@ -282,35 +300,54 @@ fn wrap_state(state: Arc<ServerState>) -> TestServer {
     }
 }
 
+#[cfg(test)]
 fn wrap(state: Arc<ServerState>, temp: tempfile::TempDir) -> (TestServer, tempfile::TempDir) {
     (wrap_state(state), temp)
 }
 
 impl TestServer {
+    /// Configuration and credential-based opaque constructor.
+    pub fn from_config_with_credentials(
+        cfg: Arc<RuntimeConfig>,
+        app_pid: Option<libc::pid_t>,
+        control_token: Option<Arc<String>>,
+        overrides: ServerStateOverrides,
+        credentials: Credentials,
+    ) -> Result<Self> {
+        let state = ServerState::new_arc_with_credentials(cfg, app_pid, control_token, overrides, credentials)?;
+        Ok(wrap_state(state))
+    }
+
+    #[cfg(test)]
     pub fn new() -> (Self, tempfile::TempDir) {
         Self::with_overrides(ServerStateOverrides::default())
     }
 
+    #[cfg(test)]
     pub fn with_overrides(overrides: ServerStateOverrides) -> (Self, tempfile::TempDir) {
         let (state, temp) = build_server_state(overrides, test_credentials());
         wrap(state, temp)
     }
 
+    #[cfg(test)]
     pub fn with_credentials(overrides: ServerStateOverrides, credentials: Credentials) -> (Self, tempfile::TempDir) {
         let (state, temp) = build_server_state(overrides, credentials);
         wrap(state, temp)
     }
 
+    #[cfg(test)]
     pub fn with_fakes() -> (Self, tempfile::TempDir) {
-        Self::with_overrides(boss_engine_app_test_support::server_services::with_fakes().into())
+        Self::with_overrides(service_adapters::with_fakes())
     }
 
     /// Build over an already-configured [`RuntimeConfig`]. The caller keeps
     /// the `TempDir` that owns `cfg`'s database path.
+    #[cfg(test)]
     pub fn from_config(cfg: Arc<RuntimeConfig>, overrides: ServerStateOverrides) -> Self {
         Self::from_config_with_pids(cfg, None, overrides)
     }
 
+    #[cfg(test)]
     pub fn from_config_with_pids(
         cfg: Arc<RuntimeConfig>,
         app_pid: Option<libc::pid_t>,
@@ -716,6 +753,10 @@ impl boss_engine_runtime::terminal_work_sweep::WorkerReaper for TestServer {
 
 #[async_trait::async_trait]
 impl boss_engine_runtime::stale_worker_sweep::StaleWorkerReaper for TestServer {
+    fn record_worker_stop(&self) -> bool {
+        boss_engine_runtime::stale_worker_sweep::StaleWorkerReaper::record_worker_stop(&*self.inner)
+    }
+
     async fn reap_worker(&self, execution_id: &str) {
         boss_engine_runtime::stale_worker_sweep::StaleWorkerReaper::reap_worker(self.inner.as_ref(), execution_id)
             .await;
@@ -733,18 +774,22 @@ impl boss_engine_runtime::stale_worker_sweep::StaleWorkerReaper for TestServer {
     }
 }
 
+#[cfg(test)]
 pub fn test_server_state() -> (TestServer, tempfile::TempDir) {
     TestServer::new()
 }
 
+#[cfg(test)]
 pub fn test_server_state_with_fakes() -> (TestServer, tempfile::TempDir) {
     TestServer::with_fakes()
 }
 
+#[cfg(test)]
 pub fn test_server_state_with_overrides(overrides: ServerStateOverrides) -> (TestServer, tempfile::TempDir) {
     TestServer::with_overrides(overrides)
 }
 
+#[cfg(test)]
 pub fn test_server_state_with_credentials(
     overrides: ServerStateOverrides,
     credentials: Credentials,
@@ -752,6 +797,7 @@ pub fn test_server_state_with_credentials(
     TestServer::with_credentials(overrides, credentials)
 }
 
+#[cfg(test)]
 pub fn test_server_state_with_flag_registries(
     flags: Vec<boss_feature_flags::FeatureFlagSpec>,
     experiments: Vec<boss_feature_flags::ExperimentSpec>,
@@ -762,13 +808,15 @@ pub fn test_server_state_with_flag_registries(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn source_collector_overrides(
     collector: boss_engine_completion::review_guide_capture::SourcePacketCollector,
     branch_verifier: Arc<dyn boss_engine_completion::BranchVerifier>,
 ) -> ServerStateOverrides {
-    boss_engine_app_test_support::server_services::with_source_collector(collector, branch_verifier).into()
+    service_adapters::with_source_collector(collector, branch_verifier)
 }
 
+#[cfg(test)]
 pub fn test_server_state_with_source_collector(
     collector: boss_engine_completion::review_guide_capture::SourcePacketCollector,
     branch_verifier: Arc<dyn boss_engine_completion::BranchVerifier>,
@@ -776,19 +824,16 @@ pub fn test_server_state_with_source_collector(
     TestServer::with_overrides(source_collector_overrides(collector, branch_verifier))
 }
 
+#[cfg(test)]
 pub(crate) fn fakes_pr_detector_overrides(
     pr_detector: Arc<dyn boss_engine_completion::PrDetector>,
     workspace_diff_verifier: Option<Arc<dyn boss_engine_completion::WorkspaceDiffVerifier>>,
     branch_verifier: Option<Arc<dyn boss_engine_completion::BranchVerifier>>,
 ) -> ServerStateOverrides {
-    boss_engine_app_test_support::server_services::with_pr_detector(
-        pr_detector,
-        workspace_diff_verifier,
-        branch_verifier,
-    )
-    .into()
+    service_adapters::with_pr_detector(pr_detector, workspace_diff_verifier, branch_verifier)
 }
 
+#[cfg(test)]
 pub fn test_server_state_with_fakes_and_pr_detector(
     pr_detector: Arc<dyn boss_engine_completion::PrDetector>,
     workspace_diff_verifier: Option<Arc<dyn boss_engine_completion::WorkspaceDiffVerifier>>,
@@ -796,6 +841,7 @@ pub fn test_server_state_with_fakes_and_pr_detector(
     test_server_state_with_fakes_pr_detector_and_verifier(pr_detector, workspace_diff_verifier, None)
 }
 
+#[cfg(test)]
 pub fn test_server_state_with_fakes_pr_detector_and_verifier(
     pr_detector: Arc<dyn boss_engine_completion::PrDetector>,
     workspace_diff_verifier: Option<Arc<dyn boss_engine_completion::WorkspaceDiffVerifier>>,
@@ -808,7 +854,10 @@ pub fn test_server_state_with_fakes_pr_detector_and_verifier(
     ))
 }
 
+#[cfg(test)]
 pub use boss_engine_app_test_support::session_fixtures::*;
+#[cfg(test)]
+pub use session_adapter::make_session_sink;
 
 pub async fn handle_frontend_connection(
     stream: UnixStream,
@@ -904,6 +953,7 @@ pub async fn handle_request(ctx: Dispatch, request: FrontendRequest) {
 
 pub use super::{PeerClass, ServeDependencies, ServeOverrides, serve_with_overrides};
 
+#[cfg(test)]
 pub mod background_confinement {
     pub use super::socket_peer::forbidden;
     use super::*;

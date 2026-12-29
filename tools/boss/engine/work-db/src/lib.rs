@@ -162,16 +162,7 @@ pub use boss_protocol::Automation;
 pub use boss_protocol::AutomationPatch;
 pub use boss_protocol::AutomationRun;
 pub use boss_protocol::AutomationTrigger;
-pub use boss_protocol::BOOTHBY_REVERSIBILITY_IRREVERSIBLE;
-pub use boss_protocol::BOOTHBY_TARGET_ATTENTION;
-pub use boss_protocol::BOOTHBY_TARGET_ATTENTION_ITEM;
-pub use boss_protocol::BOOTHBY_TARGET_PROJECT;
-pub use boss_protocol::BOOTHBY_TARGET_TASK;
 pub use boss_protocol::BlockedSignal;
-pub use boss_protocol::BoothbyAction;
-pub use boss_protocol::BoothbyCursor;
-pub use boss_protocol::BoothbyFinding;
-pub use boss_protocol::BoothbyPass;
 pub use boss_protocol::BranchNaming;
 pub use boss_protocol::COMMENT_STATUS_ACTIVE;
 pub use boss_protocol::COMMENT_STATUS_ANSWER_FAILED;
@@ -183,7 +174,6 @@ pub use boss_protocol::COMMENT_STATUS_IN_REVISION;
 pub use boss_protocol::COMMENT_STATUS_ORPHANED;
 pub use boss_protocol::COMMENT_STATUS_RESOLVED;
 pub use boss_protocol::CREATED_VIA_ATTENTION;
-pub use boss_protocol::CREATED_VIA_BOOTHBY_PREFIX;
 pub use boss_protocol::CREATED_VIA_CI_FIX_PREFIX;
 pub use boss_protocol::CREATED_VIA_DOC_COMMENT_PREFIX;
 pub use boss_protocol::CREATED_VIA_ENGINE_AUTO;
@@ -251,7 +241,6 @@ pub use boss_protocol::Idea;
 pub use boss_protocol::IdeaGraduationKind;
 pub use boss_protocol::IdeaPatch;
 pub use boss_protocol::IdeaStatus;
-pub use boss_protocol::LAST_STATUS_ACTOR_BOOTHBY;
 pub use boss_protocol::LAST_STATUS_ACTOR_HUMAN;
 pub use boss_protocol::ListDependenciesInput;
 pub use boss_protocol::PrWorkItemMatch;
@@ -535,16 +524,6 @@ pub struct WorkDb {
     conn: Arc<Mutex<Connection>>,
     #[builder(default)]
     ingress_writer: Arc<std::sync::OnceLock<boss_write_batch::Writer>>,
-    /// The Boothby action the executor is currently performing, if any.
-    /// Set by [`WorkDb::arm_boothby_action`] and read by the mutation layer
-    /// when a write arrives with `actor = "boothby"`, which is how the
-    /// executor's `verb` / `rationale` / `reversibility` reach the journal
-    /// without threading them through every mutation signature.
-    ///
-    /// `Arc` so it is shared across clones rather than copied: `WorkDb` is
-    /// cloned freely across the engine, and an arm on one handle must be
-    /// visible to the mutation that runs through another.
-    boothby_action: Arc<Mutex<Option<boothby::BoothbyActionContext>>>,
     /// PR chains the engine is rebasing in the shared jj store right now.
     /// Shared across clones so the conflict ladder's hold is visible to the
     /// dispatch chain guard; see [`EngineRebaseHold`].
@@ -585,7 +564,6 @@ impl Clone for WorkDb {
             memory: self.memory.clone(),
             conn: Arc::clone(&self.conn),
             ingress_writer: Arc::clone(&self.ingress_writer),
-            boothby_action: Arc::clone(&self.boothby_action),
             engine_rebase_holds: Arc::clone(&self.engine_rebase_holds),
             event_bus: Arc::clone(&self.event_bus),
             dispatch_events: Arc::clone(&self.dispatch_events),
@@ -824,7 +802,6 @@ pub mod board_projection_schema;
 pub mod board_review_cache;
 pub mod board_runtime_cache;
 mod board_runtime_inputs;
-mod boothby;
 mod cached_task_runtimes;
 pub mod candidate_decisions;
 pub mod candidate_review;
@@ -1049,7 +1026,6 @@ pub use bedrock_budget::{
     METADATA_KEY_BEDROCK_MONTHLY_BUDGET_USD,
 };
 pub use board_patch::WorkRuntimePatch;
-pub use boothby::{BoothbyActionContext, BoothbyActionGuard};
 pub use candidate_review::enqueue_candidate_review_in_transaction;
 pub use candidate_tasks::{CandidateIntake, CandidateIntakeOutcome, CandidateOrigin, CandidateTask};
 pub use chain_helpers::*;
@@ -1192,6 +1168,7 @@ pub use products_design::{
 pub use progression::*;
 pub use project_plan_recovery::ProjectPlanRecovery;
 pub use project_plans::ProjectPlanMissing;
+pub use project_plans::repositories::{PlanRepositoryOutcome, apply_plan_repository_in_tx};
 pub use proposal_apply::*;
 pub use proposals::AppliedEffortEscalation;
 pub use proposals::ProposalApplyFlags;

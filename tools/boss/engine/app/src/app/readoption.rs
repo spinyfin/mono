@@ -85,6 +85,26 @@ impl ServerState {
     }
 
     async fn converge_terminal_execution_inner(&self, execution: &WorkExecution, trigger: &str) -> &'static str {
+        // This read avoids redundant teardown while the original owner awaits
+        // tmux. Storage also checks the marker inside the readoption transaction.
+        match self.work_db.worker_stop_recorded(&execution.id) {
+            Ok(true) => {
+                match self.work_db.claim_worker_stop_retry(&execution.id) {
+                    Ok(true) => {
+                        boss_engine_runtime::worker_stop::reap_recorded_worker(&self.work_db, self, &execution.id)
+                            .await;
+                    }
+                    Ok(false) => {}
+                    Err(err) => tracing::warn!(?err, "could not claim interrupted worker stop"),
+                }
+                return "engine_stop";
+            }
+            Ok(false) => {}
+            Err(err) => {
+                tracing::warn!(?err, "could not read worker stop state; deferring convergence");
+                return "stop_lookup_failed";
+            }
+        }
         let other_live = self
             .work_db
             .get_live_execution_for_work_item(&execution.work_item_id, &execution.id)

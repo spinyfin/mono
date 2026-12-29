@@ -114,11 +114,13 @@ struct CoordinatorChatLazySegmentView: View, @MainActor Equatable {
     let rowSpacing: CGFloat
     let rows: [CoordinatorChatRenderedTimelineRow]
     let liveTail: CoordinatorChatLiveTailState?
+    var measuresTrailingRows = false
     var actions: CoordinatorChatSegmentActions
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.segmentID == rhs.segmentID
             && lhs.anchorAtEnd == rhs.anchorAtEnd
+            && lhs.measuresTrailingRows == rhs.measuresTrailingRows
             && lhs.rowSpacing == rhs.rowSpacing
             && lhs.rows == rhs.rows
             && lhs.liveTail == rhs.liveTail
@@ -132,20 +134,32 @@ struct CoordinatorChatLazySegmentView: View, @MainActor Equatable {
         // These measured rows also stop estimated heights from stranding a
         // marker-based tail scroll beyond the realized markdown rows.
         let measuredCount = CoordinatorChatTimelineSegment.mountedRunLimit
+        // Closing a live run must not rename it or move its leading measured
+        // rows: doing so re-estimates history above an unpinned reader. Keep
+        // that prefix stable and measure a bounded suffix beside the new reply.
+        let trailingCount = measuresTrailingRows && !anchorAtEnd
+            ? min(measuredCount, max(0, rows.count - measuredCount)) : 0
+        let lazyRows = anchorAtEnd ? rows.dropLast(measuredCount)
+            : rows.dropFirst(measuredCount).dropLast(trailingCount)
         VStack(alignment: .leading, spacing: rowSpacing) {
             if !anchorAtEnd {
                 ForEach(rows.prefix(measuredCount)) { row in
                     rowView(row)
                 }
             }
-            if rows.count > measuredCount || (!anchorAtEnd && liveTail != nil) {
+            if !lazyRows.isEmpty || (!anchorAtEnd && liveTail != nil) {
                 LazyVStack(alignment: .leading, spacing: rowSpacing) {
-                    ForEach(anchorAtEnd ? rows.dropLast(measuredCount) : rows.dropFirst(measuredCount)) { row in
+                    ForEach(lazyRows) { row in
                         rowView(row)
                     }
                     if !anchorAtEnd, let liveTail {
                         CoordinatorChatLiveTailView(state: liveTail, actions: actions)
                     }
+                }
+            }
+            if trailingCount > 0 {
+                ForEach(rows.suffix(trailingCount)) { row in
+                    rowView(row)
                 }
             }
             if anchorAtEnd {

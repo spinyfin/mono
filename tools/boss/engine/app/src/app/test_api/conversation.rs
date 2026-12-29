@@ -3,6 +3,7 @@
 use super::*;
 
 impl TestServer {
+    #[cfg(test)]
     pub fn from_runtime_config(
         cfg: Arc<RuntimeConfig>,
         app_pid: Option<libc::pid_t>,

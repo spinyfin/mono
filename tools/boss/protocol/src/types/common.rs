@@ -300,17 +300,6 @@ pub const LAST_STATUS_ACTOR_BOSS: &str = "boss";
 /// A status change made directly by the engine (auto-block, dep-unblock,
 /// merge poller, CI watch, etc.) — never comes from a peer RPC call.
 pub const LAST_STATUS_ACTOR_ENGINE: &str = "engine";
-/// A status change made by Boothby, the autonomous groundskeeper, during
-/// a maintenance pass (closing a stale task, archiving an empty project,
-/// unwedging stuck work). Like `'human'` and `'boss'` — and unlike
-/// `'engine'` — a Boothby status change is a *deliberate* decision about
-/// one row, not a cascade the engine may silently reverse. See
-/// [`StatusActor::is_engine_cascade`] for the consumer-facing rule.
-///
-/// Boothby never arrives over the peer-RPC path (`resolve_status_actor`
-/// only ever resolves `'boss'` or `'human'`); it is engine-internal and
-/// passes this literal to `update_work_item_as_actor` directly.
-pub const LAST_STATUS_ACTOR_BOOTHBY: &str = "boothby";
 /// Scoped autonomous progression decisions are not reversible engine cascades.
 pub const LAST_STATUS_ACTOR_PROGRESSION: &str = "progression";
 
@@ -320,7 +309,7 @@ pub const LAST_STATUS_ACTOR_PROGRESSION: &str = "progression";
 /// `LAST_STATUS_ACTOR_*` literals, so this enum is a *view* over that
 /// vocabulary rather than the storage type. Consumers that have to make
 /// a real decision about who touched a row should [`FromStr`]-parse the
-/// stored value and `match` exhaustively, so that adding a fifth actor
+/// stored value and `match` exhaustively, so that adding another actor
 /// is a compile error at each such site instead of silently falling into
 /// whichever branch happened to be the default.
 ///
@@ -336,7 +325,6 @@ pub enum StatusActor {
     Human,
     Boss,
     Engine,
-    Boothby,
     Progression,
     #[serde(rename = "bg_coordinator")]
     BgCoordinator,
@@ -347,7 +335,6 @@ impl StatusActor {
         StatusActor::Human,
         StatusActor::Boss,
         StatusActor::Engine,
-        StatusActor::Boothby,
         StatusActor::Progression,
         StatusActor::BgCoordinator,
     ];
@@ -357,7 +344,6 @@ impl StatusActor {
             StatusActor::Human => LAST_STATUS_ACTOR_HUMAN,
             StatusActor::Boss => LAST_STATUS_ACTOR_BOSS,
             StatusActor::Engine => LAST_STATUS_ACTOR_ENGINE,
-            StatusActor::Boothby => LAST_STATUS_ACTOR_BOOTHBY,
             StatusActor::Progression => LAST_STATUS_ACTOR_PROGRESSION,
             StatusActor::BgCoordinator => "bg_coordinator",
         }
@@ -371,21 +357,13 @@ impl StatusActor {
     /// the macOS app, stated once so the next actor added has to answer
     /// the question explicitly rather than inherit an answer.
     ///
-    /// `Boothby` sits on the `false` side with `Human` and `Boss`. Boothby
-    /// is autonomous, but its writes are per-row judgements ("this task is
-    /// stale, close it"), not cascade bookkeeping — so the dep-unblock
-    /// sweep must leave a Boothby-touched row alone exactly as it leaves a
-    /// human's alone. Note this branch is unreachable for the auto-block
-    /// path regardless: `write_engine_status` hardcodes `'engine'`, so a
-    /// cascade-owned block can never carry any other actor.
+    /// Note the `false` branch is unreachable for the auto-block path:
+    /// `write_engine_status` hardcodes `'engine'`, so a cascade-owned block
+    /// can never carry any other actor.
     pub fn is_engine_cascade(self) -> bool {
         match self {
             StatusActor::Engine => true,
-            StatusActor::Human
-            | StatusActor::Boss
-            | StatusActor::Boothby
-            | StatusActor::Progression
-            | StatusActor::BgCoordinator => false,
+            StatusActor::Human | StatusActor::Boss | StatusActor::Progression | StatusActor::BgCoordinator => false,
         }
     }
 }
@@ -403,11 +381,10 @@ impl std::str::FromStr for StatusActor {
             LAST_STATUS_ACTOR_HUMAN => Ok(StatusActor::Human),
             LAST_STATUS_ACTOR_BOSS => Ok(StatusActor::Boss),
             LAST_STATUS_ACTOR_ENGINE => Ok(StatusActor::Engine),
-            LAST_STATUS_ACTOR_BOOTHBY => Ok(StatusActor::Boothby),
             LAST_STATUS_ACTOR_PROGRESSION => Ok(StatusActor::Progression),
             "bg_coordinator" => Ok(StatusActor::BgCoordinator),
             other => Err(format!(
-                "unknown status actor `{other}`; expected one of: human, boss, engine, boothby, progression, bg_coordinator"
+                "unknown status actor `{other}`; expected one of: human, boss, engine, progression, bg_coordinator"
             )),
         }
     }
@@ -471,11 +448,6 @@ pub const CREATED_VIA_DOC_COMMENT_PREFIX: &str = "doc-comment:";
 /// revision prompt can attach implementation/test directives without
 /// changing document-comment chores.
 pub const CREATED_VIA_GUIDE_COMMENT_PREFIX: &str = "guide-comment:";
-/// Prefix for work Boothby files during a maintenance pass:
-/// `boothby:<boothby_passes.id>`. The pass id is the back-pointer — every
-/// row Boothby touched in that pass is recoverable from `boothby_actions`,
-/// which carries the pre/post images needed to undo it.
-pub const CREATED_VIA_BOOTHBY_PREFIX: &str = "boothby:";
 /// Prefix for work a progression run created for a stuck item (a revision, a
 /// precursor chore, or the execution a `redispatch` minted):
 /// `progression:<progression execution id>`. The execution id is the
@@ -572,7 +544,6 @@ const KNOWN_CREATED_VIA_PREFIXES: &[&str] = &[
     CREATED_VIA_CI_FIX_PREFIX,
     CREATED_VIA_DOC_COMMENT_PREFIX,
     CREATED_VIA_GUIDE_COMMENT_PREFIX,
-    CREATED_VIA_BOOTHBY_PREFIX,
     CREATED_VIA_IDEA_GRADUATION_PREFIX,
     CREATED_VIA_DEFERRED_SCOPE_PREFIX,
     CREATED_VIA_CANDIDATE_PREFIX,
@@ -581,9 +552,9 @@ const KNOWN_CREATED_VIA_PREFIXES: &[&str] = &[
 
 /// `true` when `value` is one of the documented `created_via` strings
 /// or matches a documented prefix pattern (`merge-conflict:*`,
-/// `ci-fix:*`, `pr-comment:*`, `doc-comment:*`, `guide-comment:*`,
-/// `boothby:*`). Engine writes for unknown values still go through, but
-/// a warning is logged at the insert site.
+/// `ci-fix:*`, `pr-comment:*`, `doc-comment:*`, `guide-comment:*`).
+/// Engine writes for unknown values still go through, but a warning is
+/// logged at the insert site.
 pub fn is_known_created_via(value: &str) -> bool {
     KNOWN_CREATED_VIA.contains(&value)
         || KNOWN_CREATED_VIA_PREFIXES

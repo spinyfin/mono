@@ -49,6 +49,12 @@ the macOS Feature Flags pane uses, so the engine's one flag store stays the
 only source of truth; each change is logged by the engine with its source.
 See [token experiments](../docs/token-experiments.md).
 
+`hosts list|show|add|probe|tag add|tag remove|enable|disable|remove` use the typed local engine API. These commands need a responding engine; an unavailable API or an older engine without the operation exits with an error instead of opening the database. `--state-root` selects the engine in that directory, and conflicting socket/database overrides are refused.
+
+The engine runs SSH/SCP provisioning for `hosts add` and `hosts probe`, using its SSH environment and non-interactive authentication. Configure credentials and host trust before adding a host that would otherwise prompt. The `wrapper_push.version` in JSON output is the engine's wrapper version. `--skip-wrapper-push` still registers an enabled, unverified host without contacting it.
+
+Both runtime switches default on: turning `client_operator_api` off selects the previous database implementation for all hosts commands; turning `operator_host_provisioning` off selects terminal provisioning for add/probe only. These fallbacks require an explicit disabled-by-flag response from the engine.
+
 `devices` sets up the engine's Tailscale listener (`enable-listener`,
 `disable-listener`) and pairs, lists and revokes client devices (`pair`,
 `list`, `revoke <id>`). Unlike most verbs it is for the operator's own

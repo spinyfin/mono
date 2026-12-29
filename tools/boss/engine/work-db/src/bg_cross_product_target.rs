@@ -142,6 +142,39 @@ fn active_products(conn: &Connection) -> Result<Vec<(TargetProduct, bool)>> {
     collect_rows(rows)
 }
 
+/// The active products whose repository is `key` (a [`repo_key`]), oldest first.
+fn active_owners(products: &[(TargetProduct, bool)], key: &str) -> Vec<TargetProduct> {
+    products
+        .iter()
+        .filter(|(product, active)| *active && product.repo_remote_url.as_deref().map(repo_key).as_deref() == Some(key))
+        .map(|(product, _)| product.clone())
+        .collect()
+}
+
+/// Resolve a plan entry's repository declaration without choosing between
+/// duplicate owners. Plan failures name the repository and the ownership
+/// rule instead of the coordinator-facing routing advice.
+pub(crate) fn require_unique_repo_owner(conn: &Connection, repo: &str) -> Result<TargetProduct> {
+    let key = repo_key(repo);
+    anyhow::ensure!(!key.is_empty(), "Target repository must not be blank");
+    let owners = active_owners(&active_products(conn)?, &key);
+    match owners.as_slice() {
+        [] => anyhow::bail!(
+            "No active product owns repository `{repo}`, so no tasks were created. \
+             Exactly one active product must own the repository of a plan entry."
+        ),
+        [only] => Ok(only.clone()),
+        many => anyhow::bail!(
+            "Repository `{repo}` is owned by more than one active product ({}), so no tasks were created. \
+             Exactly one active product must own the repository of a plan entry.",
+            many.iter()
+                .map(|product| product.slug.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
 /// Resolve the destination a creation request names.
 ///
 /// `named_product` is the product the request carries (the asking product when
@@ -192,22 +225,16 @@ pub(crate) fn resolve_creation_target(
     } else {
         let repo = named_repo.expect("a request that stays home names a repository here");
         let key = repo_key(repo);
-        let owners: Vec<&TargetProduct> = products
-            .iter()
-            .filter(|(product, active)| {
-                *active && product.repo_remote_url.as_deref().map(repo_key).as_deref() == Some(key.as_str())
-            })
-            .map(|(product, _)| product)
-            .collect();
+        let owners = active_owners(&products, &key);
         match owners.as_slice() {
             [] => return Err(TargetError::NoProductForRepo(repo.to_owned()).into_error()),
-            [only] => (*only).clone(),
+            [only] => only.clone(),
             many => {
                 // Naming a shared repository from a product that already owns
                 // it stays home. Only refuse when the asking product is not
                 // among the owners, so a coordinator must name the product.
                 if let Some(home) = many.iter().find(|product| product.id == asking_product_id) {
-                    (*home).clone()
+                    home.clone()
                 } else {
                     return Err(TargetError::AmbiguousRepo {
                         repo: repo.to_owned(),
@@ -413,12 +440,33 @@ pub(crate) fn hold_for_repo_mismatch(
     Ok(())
 }
 
+/// The repository the product works in, else the task's own non-blank override.
+/// Dispatch and plan reapplication share this precedence so they agree on
+/// whether a declared repository matches.
+pub(crate) fn effective_repository(product_repo: Option<String>, task_repo: Option<String>) -> Option<String> {
+    product_repo
+        .filter(|repo| !repo.trim().is_empty())
+        .or(task_repo.filter(|repo| !repo.trim().is_empty()))
+}
+
 /// The mismatch between an item's declared repository and the repository its
 /// product (or its own override, for a product without a repository) names.
 /// `None` when the flag is off (stored declarations stay so re-enabling
 /// works), nothing was declared, or the two agree.
 pub(crate) fn repo_mismatch(conn: &Connection, work_item_id: &str) -> Result<Option<RepoMismatch>> {
-    if !creation_allowed(conn)? {
+    let declared_by: Option<String> = conn
+        .query_row(
+            "SELECT declared_by FROM work_item_target_repo WHERE work_item_id = ?1",
+            [work_item_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let enabled = if declared_by.as_deref() == Some("project_plan") {
+        crate::project_plans::repositories::enabled(conn)?
+    } else {
+        creation_allowed(conn)?
+    };
+    if !enabled {
         return Ok(None);
     }
     let row: Option<(String, Option<String>, Option<String>, String)> = conn
@@ -435,9 +483,7 @@ pub(crate) fn repo_mismatch(conn: &Connection, work_item_id: &str) -> Result<Opt
     let Some((declared, task_repo, product_repo, product_slug)) = row else {
         return Ok(None);
     };
-    let effective = product_repo
-        .filter(|repo| !repo.trim().is_empty())
-        .or(task_repo.filter(|repo| !repo.trim().is_empty()));
+    let effective = effective_repository(product_repo, task_repo);
     if effective.as_deref().map(repo_key) == Some(repo_key(&declared)) {
         return Ok(None);
     }

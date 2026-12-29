@@ -1,6 +1,6 @@
 //! Periodic reclaim of stored screenshot evidence past retention policy.
 //!
-//! Mirrors `codex_home_retention_sweep` / `grok_home_retention_sweep`: same
+//! Mirrors `home_retention_sweep`: same
 //! cadence, same outcome shape, same "candidates come from recorded rows,
 //! liveness comes from execution status" rule. Two things differ, both
 //! forced by content addressing:

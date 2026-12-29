@@ -1003,7 +1003,7 @@ pub struct Task {
 
     pub kind: TaskKind,
     /// Who made the most recent status change — `'human'`, `'boss'`,
-    /// `'engine'`, `'boothby'`, or `'progression'`. See `Project.last_status_actor` for
+    /// `'engine'`, or `'progression'`. See `Project.last_status_actor` for
     /// full semantics and [`StatusActor`] for the parsed vocabulary.
     #[serde(default = "default_human_actor")]
     #[builder(default = default_human_actor())]
@@ -1018,7 +1018,7 @@ pub struct Task {
     /// `critical` is the human owner's escape hatch above `high`: the
     /// engine accepts a raise to `critical` only from the human caller
     /// tier (never from the coordinator session, a worker, an engine
-    /// sweep, an automation, or Boothby), and a critical item is
+    /// sweep, or an automation), and a critical item is
     /// dispatched ahead of every non-critical item, is not held by the
     /// interactive concurrency cap, and still dispatches under an
     /// operator dispatch pause. Lowering from `critical` is an ordinary
@@ -1077,9 +1077,8 @@ pub struct Task {
     /// Stable machine-readable mechanism that archived this row, e.g.
     /// `"revision_parent_close_sweep"` or `"ci_watch_supersession"`.
     /// Human `task update` archives carry `"manual_status_change"`; a
-    /// Boss-worker archive carries `"boss_status_change"`; a Boothby
-    /// archive carries the armed verb (e.g. `"close_stale_task"`). The
-    /// actor is retained in [`Self::last_status_actor`]. `None` for
+    /// Boss-worker archive carries `"boss_status_change"`. The actor is
+    /// retained in [`Self::last_status_actor`]. `None` for
     /// non-archived rows and legacy rows whose archival predates
     /// provenance capture.
     #[serde(default, skip_serializing_if = "Option::is_none")]

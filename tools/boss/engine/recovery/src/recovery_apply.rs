@@ -41,7 +41,7 @@ const BOOKKEEPING_PREFIXES: &[&str] = &[".boss/"];
 /// Suffix appended to a patch file once it has been successfully applied, so
 /// a later engine restart does not replay it on top of the work it already
 /// restored. Kept (rather than deleted) so the artifact survives for
-/// forensics; `boothby`'s recovery-patch GC is what eventually removes it.
+/// forensics.
 const CONSUMED_SUFFIX: &str = ".applied";
 
 /// Basename of the marker the engine drops in a recovered workspace so the

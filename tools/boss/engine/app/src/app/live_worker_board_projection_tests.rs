@@ -1,7 +1,8 @@
 use super::*;
 use crate::app::tests::test_server_state_with_fakes;
 use boss_engine_runtime::test_support::{create_test_chore_manual, create_test_product, seed_review_guide_series};
-use boss_protocol::RequestExecutionInput;
+use boss_protocol::{FamilyEnrolmentStatus, RequestExecutionInput};
+use boss_work_db::ExecutionLaunchRecord;
 
 #[test]
 fn requested_experiment_population_refreshes_the_whole_family() {
@@ -32,14 +33,14 @@ fn requested_experiment_population_refreshes_the_whole_family() {
         vec![a.id.as_str()],
     ] {
         let expected = db
-            .execution_experiments(&ids, &super::super::executions::experiment_applicable_drivers)
+            .execution_experiments(&ids, &super::super::executions::experiment_applicable_drivers, true)
             .unwrap();
         let ids = ids.into_iter().map(str::to_owned).collect();
-        assert_eq!(*projection.experiments(db, &ids).unwrap(), expected);
+        assert_eq!(*projection.experiments(db, &ids, true).unwrap(), expected);
         // An overlapping snapshot can prune a sibling after this population
         // was cached. A partial miss must still query the complete population.
         projection.state.lock().unwrap().experiments.remove(&b.id);
-        assert_eq!(*projection.experiments(db, &ids).unwrap(), expected);
+        assert_eq!(*projection.experiments(db, &ids, true).unwrap(), expected);
     }
 }
 
@@ -94,7 +95,7 @@ fn launch_ledger_and_task_writes_refresh_experiment_attribution() {
     projection.attach(db).unwrap();
     let ids = BTreeSet::from([execution.id.clone()]);
     assert!(
-        projection.experiments(db, &ids).unwrap()[&execution.id]
+        projection.experiments(db, &ids, true).unwrap()[&execution.id]
             .launch
             .is_none()
     );
@@ -102,7 +103,7 @@ fn launch_ledger_and_task_writes_refresh_experiment_attribution() {
         "INSERT INTO worker_launch_evidence(execution_id, driver, model, transport, created_at, prompt_bytes, applications)
          VALUES (?1, 'codex', 'model', 'cli', '1', 0, '{}')", [&execution.id]).unwrap();
     assert!(
-        projection.experiments(db, &ids).unwrap()[&execution.id]
+        projection.experiments(db, &ids, true).unwrap()[&execution.id]
             .launch
             .is_some()
     );
@@ -114,7 +115,7 @@ fn launch_ledger_and_task_writes_refresh_experiment_attribution() {
         )
         .unwrap();
     assert!(
-        !projection.experiments(db, &ids).unwrap()[&execution.id]
+        !projection.experiments(db, &ids, true).unwrap()[&execution.id]
             .family
             .as_ref()
             .unwrap()
@@ -128,7 +129,7 @@ fn launch_ledger_and_task_writes_refresh_experiment_attribution() {
         )
         .unwrap();
     assert!(
-        projection.experiments(db, &ids).unwrap()[&execution.id]
+        projection.experiments(db, &ids, true).unwrap()[&execution.id]
             .family
             .as_ref()
             .unwrap()
@@ -139,7 +140,7 @@ fn launch_ledger_and_task_writes_refresh_experiment_attribution() {
         .execute("UPDATE tasks SET pr_url = NULL WHERE id = ?1", [&root.id])
         .unwrap();
     assert!(
-        !projection.experiments(db, &ids).unwrap()[&execution.id]
+        !projection.experiments(db, &ids, true).unwrap()[&execution.id]
             .family
             .as_ref()
             .unwrap()
@@ -174,4 +175,67 @@ fn comparison_rebinding_refreshes_its_owner() {
         )
         .unwrap();
     assert_eq!(projection.owners(db, &ids)[&comparison], second.id);
+}
+
+#[test]
+fn flipping_kiro_enrolment_refreshes_cached_experiments_without_a_write() {
+    let (server, _dir) = test_server_state_with_fakes();
+    let db = &server.work_db;
+    let product = create_test_product(db);
+    let kiro_task = create_test_chore_manual(db, product.id.clone(), "kiro");
+    let claude_task = create_test_chore_manual(db, product.id.clone(), "claude");
+    let kiro = db
+        .request_execution(
+            RequestExecutionInput::builder()
+                .work_item_id(kiro_task.id.clone())
+                .build(),
+        )
+        .unwrap();
+    let claude = db
+        .request_execution(
+            RequestExecutionInput::builder()
+                .work_item_id(claude_task.id.clone())
+                .build(),
+        )
+        .unwrap();
+    db.record_execution_launch(
+        &ExecutionLaunchRecord::builder()
+            .execution_id(&kiro.id)
+            .driver("kiro")
+            .model("model")
+            .experiment_arms(r#"{"exp_a":"treatment"}"#)
+            .build(),
+    )
+    .unwrap();
+    db.record_execution_launch(
+        &ExecutionLaunchRecord::builder()
+            .execution_id(&claude.id)
+            .driver("claude")
+            .model("model")
+            .experiment_arms(r#"{"exp_a":"treatment"}"#)
+            .build(),
+    )
+    .unwrap();
+    let projection = LiveWorkerBoardProjection::default();
+    projection.attach(db).unwrap();
+    let ids = BTreeSet::from([kiro.id.clone(), claude.id.clone()]);
+    let on = projection.experiments(db, &ids, true).unwrap();
+    assert_eq!(
+        on[&kiro.id].family.as_ref().unwrap().experiments["exp_a"].status,
+        FamilyEnrolmentStatus::Enrolled
+    );
+    assert_eq!(
+        on[&claude.id].family.as_ref().unwrap().experiments["exp_a"].status,
+        FamilyEnrolmentStatus::Enrolled
+    );
+
+    let off = projection.experiments(db, &ids, false).unwrap();
+    assert_eq!(
+        off[&kiro.id].family.as_ref().unwrap().experiments["exp_a"].status,
+        FamilyEnrolmentStatus::NotApplicable
+    );
+    assert_eq!(
+        off[&claude.id].family.as_ref().unwrap().experiments["exp_a"].status,
+        FamilyEnrolmentStatus::Enrolled
+    );
 }

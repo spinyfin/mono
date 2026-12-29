@@ -2059,6 +2059,7 @@ mod phone_merge_tests {
             pr_head_sha: Some("sha-222".to_owned()),
             plan: boss_protocol::ProjectPlan {
                 entries: vec![boss_protocol::ProjectPlanEntry {
+                    target_repo_remote_url: None,
                     handle: None,
                     title: "Ship phone merge".to_owned(),
                     kind: boss_protocol::TaskKind::ProjectTask,

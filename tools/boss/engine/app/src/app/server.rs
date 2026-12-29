@@ -2108,43 +2108,16 @@ async fn serve_scoped(
         boss_engine_live_worker_state::DRIVER_START_GRACE_SECS,
     );
 
-    // Periodic Boss-owned Codex home reclaim: deletes recorded per-run
-    // CODEX_HOME trees for terminal executions past the retention window
-    // (and a total-bytes backstop). Operates only on paths stored in
-    // driver_runtime_state — never scans ~/.codex or cwd under cube
-    // workspaces. Live (non-terminal) executions are never touched.
-    // Spawned before the execution-row prune so a reclaim pass can see
-    // DB pointers that prune would otherwise remove (the prune path also
-    // reclaims homes that lose their last pointer; see execution_retention).
-    let _codex_home_retention_sweep_handle = boss_engine_runtime::codex_home_retention_sweep::spawn_loop(
+    // Periodic single-pass reclaim of Boss-owned per-run driver homes
+    // across all harnesses (Codex/Claude, Grok, Antigravity, OpenCode, Kiro)
+    // for terminal executions past retention policy. Operates only on paths
+    // stored in driver_runtime_state — never scans interactive provider
+    // homes or cwd under cube workspaces. Live executions are never touched.
+    // Spawned before the execution-row prune so a reclaim pass can see DB
+    // pointers that prune would otherwise remove.
+    let _home_retention_sweep_handle = boss_engine_runtime::home_retention_sweep::spawn_loop(
         server_state.work_db.clone(),
-        boss_engine_runtime::codex_home_retention_sweep::DEFAULT_INTERVAL,
-    );
-
-    // Periodic grok-home retention sweep: mirrors the Codex-home sweep
-    // immediately above, reclaiming Boss-owned per-run Grok run containers
-    // (`grok-home/` + `process-home/`) past retention policy. Operates
-    // only on paths stored in driver_runtime_state — never scans ~/.grok
-    // or cwd under cube workspaces. Live (non-terminal) executions are
-    // never touched.
-    let _grok_home_retention_sweep_handle = boss_engine_runtime::grok_home_retention_sweep::spawn_loop(
-        server_state.work_db.clone(),
-        boss_engine_runtime::grok_home_retention_sweep::DEFAULT_INTERVAL,
-    );
-    let _opencode_home_retention_sweep_handle =
-        boss_engine_runtime::opencode_home_retention_sweep::spawn_loop(server_state.work_db.clone());
-
-    // Periodic agy-home retention sweep: mirrors the Grok-home sweep
-    // immediately above, reclaiming Boss-owned per-run Antigravity run
-    // containers (`process-home/` + `control/` + `rules-root/`) past
-    // retention policy. Each home carries a SQLite conversation DB and a
-    // `brain/` tree, so unreclaimed homes are a disk-exhaustion risk.
-    // Operates only on paths stored in driver_runtime_state — never scans
-    // ~/.gemini or cwd under cube workspaces. Live (non-terminal)
-    // executions are never touched.
-    let _agy_home_retention_sweep_handle = boss_engine_runtime::agy_home_retention_sweep::spawn_loop(
-        server_state.work_db.clone(),
-        boss_engine_runtime::agy_home_retention_sweep::DEFAULT_INTERVAL,
+        boss_engine_runtime::home_retention_sweep::DEFAULT_INTERVAL,
     );
 
     // The evidence surface: a loopback HTTP gallery for screenshots workers

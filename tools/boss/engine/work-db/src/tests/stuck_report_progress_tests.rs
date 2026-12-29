@@ -167,7 +167,7 @@ fn waiting_human_row_is_kept_when_a_sibling_revision_is_queued() {
 fn workspace_capacity_and_coordinator_manual_start_are_expected_waits() {
     let db = crate::test_support::open_with_cached_schema(temp_db_path("stuck-capacity-actor")).unwrap();
     let product = create_test_product_named(&db, "Capacity");
-    for actor in ["human", "boss", "boothby", "progression"] {
+    for actor in ["human", "boss", "bg_coordinator", "progression"] {
         let task = db
             .create_chore_as_actor(
                 CreateChoreInput::builder()

@@ -232,13 +232,36 @@ impl Materializer {
             merge_order_edges_created += 1;
         }
 
+        // Apply after edges so a dependency hold cannot replace the more
+        // specific repository mismatch. Include deduplicated tasks on retries.
+        let mut repository_held = Vec::new();
+        let mut repository_disagreements = Vec::new();
+        for task in &output.tasks {
+            let task_id = &handle_to_id[&task.handle];
+            let outcome = boss_work_db::apply_plan_repository_in_tx(
+                &tx,
+                &mut pending,
+                task_id,
+                task.target_repo_remote_url.as_deref(),
+                created.contains(task_id),
+            )
+            .with_context(|| format!("plan entry `{}`", task.name))?;
+            match outcome {
+                boss_work_db::PlanRepositoryOutcome::Held => repository_held.push(task.name.clone()),
+                boss_work_db::PlanRepositoryOutcome::Disagrees => repository_disagreements.push(task.name.clone()),
+                boss_work_db::PlanRepositoryOutcome::Unaffected => {}
+            }
+        }
+
         commit_and_publish(tx, pending, db.event_bus())?;
-        Ok(ApplyResult {
-            created,
-            skipped,
-            edges_created,
-            merge_order_edges_created,
-        })
+        Ok(ApplyResult::builder()
+            .created(created)
+            .skipped(skipped)
+            .edges_created(edges_created)
+            .merge_order_edges_created(merge_order_edges_created)
+            .repository_held(repository_held)
+            .repository_disagreements(repository_disagreements)
+            .build())
     }
 }
 
@@ -414,6 +437,7 @@ mod tests {
 
     fn ptask(handle: &str, name: &str, kind: TaskKind) -> ProposedTask {
         ProposedTask {
+            target_repo_remote_url: None,
             handle: handle.to_owned(),
             name: name.to_owned(),
             description: format!(

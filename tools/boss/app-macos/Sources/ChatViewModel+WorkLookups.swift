@@ -324,11 +324,7 @@ extension ChatViewModel {
     /// routed across products) or when the origin item is not loaded locally.
     func originTask(for task: WorkTask) -> WorkTask? {
         guard let shortID = task.originTaskShortId else { return nil }
-        if taskIndexByID == nil { rebuildTaskIndex() }
-        if let match = taskIndexByID?.values
-            .filter({ $0.productID == task.productID && $0.shortID == shortID })
-            .sorted(by: { $0.id < $1.id })
-            .first {
+        if let match = liveOriginTask(productID: task.productID, shortID: shortID) {
             return match
         }
         guard usesPagedDoneHistory else { return nil }
