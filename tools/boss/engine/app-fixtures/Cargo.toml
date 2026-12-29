@@ -8,6 +8,7 @@ workspace = "../../../.."
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 boss-engine-app = { path = "../app", features = ["test-support"] }
+boss-engine-app-test-fakes = { path = "../app-test-fakes" }
 boss-engine-app-test-support = { path = "../app-test-support" }
 boss-engine-completion = { path = "../completion", features = ["test-support"] }
 boss-engine-coordinator-chat = { path = "../coordinator-chat" }
@@ -26,4 +27,3 @@ libc = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
-boss-github = { path = "../../github" }

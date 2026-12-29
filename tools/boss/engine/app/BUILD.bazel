@@ -489,6 +489,7 @@ rust_test(
     shard_count = 8,
     visibility = ["//tools/boss/engine/core:__pkg__"],
     deps = ["//tools/boss/engine/capture:test_support"] + APP_TEST_DEPS + [
+        "//tools/boss/engine/app-test-fakes",
         "//tools/boss/engine/app-test-support",
         "//tools/boss/engine/coordinator-chat:mock_host",
         "//tools/boss/engine/engine-test-support",

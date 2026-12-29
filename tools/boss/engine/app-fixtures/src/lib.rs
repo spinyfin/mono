@@ -8,15 +8,14 @@
 //! normal dependencies.
 
 mod fixtures;
-mod proposal_fakes;
 mod proposal_support;
 mod runtime_inputs;
 mod service_adapters;
-pub mod session_adapter;
 mod test_server;
 pub mod worker_prelude;
 
 pub use boss_engine_app::app::test_api::*;
+pub use boss_engine_app_test_fakes::{proposal_fakes, session_adapter};
 pub use boss_engine_app_test_support::credentials::MemoryCredentialStore;
 pub use boss_engine_app_test_support::session_fixtures::*;
 pub use runtime_inputs::{IncomingHookEvent, hook_event, set_worker_spawn_time};

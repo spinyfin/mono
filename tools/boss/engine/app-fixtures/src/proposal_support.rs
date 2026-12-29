@@ -149,6 +149,10 @@ pub mod proposal_fixtures {
     pub fn live_chore_execution_with_pr_status(
         status: boss_engine_completion::PrStatus,
     ) -> (Arc<ServerState>, tempfile::TempDir, String, String) {
+        // Model a worker that reports its published PR before declaring delivery.
+        // Verify its execution branch without reaching GitHub from the sandbox.
+        // This fixture tests proposal lifecycle, not the jj subprocess. Supply
+        // the same explicit empty-workspace evidence as the completion fixtures.
         let report_url = match &status {
             boss_engine_completion::PrStatus::Fresh { url } => Some(url.clone()),
             _ => None,

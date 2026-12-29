@@ -12,6 +12,10 @@ pub trait ProposalServer: WorkerFixture {
         Self: Sized;
     type Session: FixtureSession;
     fn make_session() -> Self::Session;
+    /// Model a worker that reports its published PR before declaring delivery.
+    /// Verify its execution branch without reaching GitHub from the sandbox.
+    /// This fixture tests proposal lifecycle, not the jj subprocess. Supply
+    /// the same explicit empty-workspace evidence as the completion fixtures.
     fn with_live_chore_services() -> (Arc<Self>, tempfile::TempDir, Arc<HeadRef>)
     where
         Self: Sized;

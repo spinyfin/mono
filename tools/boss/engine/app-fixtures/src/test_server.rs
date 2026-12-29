@@ -365,9 +365,6 @@ impl boss_engine_app_test_support::worker_fixture::WorkerFixture for TestServer 
             registry.apply_event(slot, &event);
         })
     }
-    fn escalation_attention_kind(&self) -> &'static str {
-        boss_engine_completion::worker_escalation::WORKER_ESCALATION_ATTENTION_KIND
-    }
     fn preserve_workspace(&self, execution: &str) {
         boss_engine_runtime::test_support::preserve_test_workspace(&self.0.work_db, execution);
     }

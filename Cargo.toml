@@ -102,6 +102,7 @@ members = [
   "tools/boss/engine/rpc-work-catalog",
   "tools/boss/engine/coordinator-fixtures",
   "tools/boss/engine/engine-test-support",
+  "tools/boss/engine/app-test-fakes",
   "tools/boss/engine/app-test-support",
   "tools/boss/engine/app-fixtures",
   "tools/boss/engine/app",

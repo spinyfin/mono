@@ -1,0 +1,34 @@
+load("@mono_crates_rs//boss-engine-app-test-fakes:data.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library")
+load("//tools/boss/engine/core:runtime.bzl", "app_fixture_aliases")
+
+exports_files(["Cargo.toml"])
+
+_FIXTURE_DEPS = [
+    "//tools/boss/engine/app-test-support",
+    "//tools/boss/engine/completion:completion_test_support",
+    "//tools/boss/engine/rpc-session-queue:test_support",
+    "//tools/boss/engine/work-db:work_db_test_support",
+    "//tools/boss/github",
+    "//tools/boss/protocol",
+]
+
+# Completion and session-queue fakes with no app type in their signatures.
+# Linked by both `app_test` and `app-fixtures` so one copy serves every suite.
+rust_library(
+    name = "app-test-fakes",
+    testonly = True,
+    srcs = glob(["src/**/*.rs"]),
+    aliases = app_fixture_aliases(_FIXTURE_DEPS),
+    crate_name = "boss_engine_app_test_fakes",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = [
+        "//tools/boss/engine/app:__pkg__",
+        "//tools/boss/engine/app-fixtures:__pkg__",
+    ],
+    deps = _FIXTURE_DEPS + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)

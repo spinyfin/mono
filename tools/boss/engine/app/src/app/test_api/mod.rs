@@ -204,11 +204,11 @@ pub struct TestServer {
 pub use boss_engine_app_test_support::credentials::MemoryCredentialStore;
 
 #[cfg(test)]
-mod proposal_fakes;
+pub use boss_engine_app_test_fakes::proposal_fakes;
 #[cfg(test)]
 mod service_adapters;
 #[cfg(test)]
-pub mod session_adapter;
+pub use boss_engine_app_test_fakes::session_adapter;
 
 #[cfg(test)]
 pub fn test_credentials() -> Credentials {

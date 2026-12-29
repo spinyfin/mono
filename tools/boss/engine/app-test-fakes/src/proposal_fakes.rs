@@ -1,6 +1,8 @@
 //! Deterministic PR collaborators for app proposal fixtures.
 use std::sync::Arc;
 
+use boss_engine_app_test_support::proposal_fakes::HeadRef;
+
 /// [`boss_engine_completion::PrDetector`] stub returning one canned status for
 /// every branch.
 pub struct FixedPrDetector(pub boss_engine_completion::PrStatus);
@@ -20,7 +22,7 @@ impl boss_engine_completion::PrDetector for FixedPrDetector {
 /// answers a branch the test sets after it knows the execution id (the
 /// server state — and so the verifier — exists before the execution does).
 #[derive(Default)]
-pub struct SettableHeadRefVerifier(pub Arc<boss_engine_app_test_support::proposal_fakes::HeadRef>);
+pub struct SettableHeadRefVerifier(pub Arc<HeadRef>);
 
 impl SettableHeadRefVerifier {
     pub fn set_head_ref(&self, branch: &str) {

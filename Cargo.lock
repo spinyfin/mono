@@ -1080,6 +1080,7 @@ dependencies = [
  "boss-dispatch-reader",
  "boss-editorial",
  "boss-engine-acp-worker",
+ "boss-engine-app-test-fakes",
  "boss-engine-app-test-support",
  "boss-engine-attachments",
  "boss-engine-board-gesture",
@@ -1177,6 +1178,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "boss-engine-app",
+ "boss-engine-app-test-fakes",
  "boss-engine-app-test-support",
  "boss-engine-completion",
  "boss-engine-coordinator-chat",
@@ -1187,7 +1189,6 @@ dependencies = [
  "boss-event-bus",
  "boss-execution-contracts",
  "boss-feature-flags",
- "boss-github",
  "boss-protocol",
  "boss-rpc-session-queue",
  "boss-tmux",
@@ -1199,6 +1200,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "boss-engine-app-test-fakes"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "boss-engine-app-test-support",
+ "boss-engine-completion",
+ "boss-github",
+ "boss-protocol",
+ "boss-rpc-session-queue",
+ "boss-work-db",
+ "tokio",
+]
+
+[[package]]
 name = "boss-engine-app-test-support"
 version = "0.1.0"
 dependencies = [
@@ -1206,6 +1222,7 @@ dependencies = [
  "async-trait",
  "boss-credential-store",
  "boss-engine-effort",
+ "boss-engine-storage-values",
  "boss-event-bus",
  "boss-protocol",
  "boss-tmux",
