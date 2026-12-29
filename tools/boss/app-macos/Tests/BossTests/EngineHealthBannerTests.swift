@@ -447,9 +447,9 @@ final class EngineHealthBannerTests: XCTestCase {
         XCTAssertNil(EngineClient.optionalBool(from: json, key: "zero"))
     }
 
-    func testBedrockTokenPresenceStatusLabels() {
-        XCTAssertEqual(BedrockTokenPresence.statusLabel(stored: false), "Not set")
-        XCTAssertEqual(BedrockTokenPresence.statusLabel(stored: true), "Stored")
+    func testStoredSecretPresenceStatusLabels() {
+        XCTAssertEqual(StoredSecretPresence.statusLabel(stored: false), "Not set")
+        XCTAssertEqual(StoredSecretPresence.statusLabel(stored: true), "Stored")
     }
 
     func testSpawnFailureBannerWithdrawsAlongWithConditionWhenTrafficIsSwitchedOff() throws {

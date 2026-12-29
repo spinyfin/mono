@@ -710,7 +710,41 @@ try {
     assert.equal(row.serving_provider, "Doubleword");
   }
 
-  // 7d. Cancelled stream writes partial capture row promptly.
+  // 7d. A connection that drops after a partial SSE response is a failed request,
+  // not a successful response with no cost.
+  {
+    const firstChunk = `data: ${JSON.stringify({ id: "gen-transport", provider: "Morph", choices: [{ delta: { content: "partial" } }] })}\n\n`;
+    let sentFirst = false;
+    const stream = new ReadableStream({
+      pull(controller) {
+        if (!sentFirst) {
+          sentFirst = true;
+          controller.enqueue(new TextEncoder().encode(firstChunk));
+          return;
+        }
+        controller.error(new Error("socket reset"));
+      },
+    });
+    const beforeLen = readJsonl(reqPath).length;
+    globalThis.fetch = async () =>
+      new Response(stream, {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      });
+    const resp = await fetcher(CHAT_URL, {
+      method: "POST",
+      body: JSON.stringify({ model: MODEL, messages: [], stream: true }),
+    });
+    await assert.rejects(() => resp.text(), /socket reset/);
+    const row = readJsonl(reqPath).slice(beforeLen)[0];
+    assert.equal(row.status, 200);
+    assert.equal(row.error_class, "transport_error");
+    assert.equal(row.in_stream_error, false);
+    assert.equal(row.serving_provider, "Morph");
+    assert.equal(row.reported_cost_nanos, null);
+  }
+
+  // 7e. Cancelled stream writes partial capture row promptly.
   {
     const firstChunk = `data: ${JSON.stringify({ id: "gen-cancel", provider: "Morph", choices: [{ delta: { content: "hi" } }] })}\n\n`;
     let sentFirst = false;
@@ -745,7 +779,7 @@ try {
     assert.equal(row.generation_id, "gen-cancel");
   }
 
-  // 7e. Failed sidecar write preserves billed response.
+  // 7f. Failed sidecar write preserves billed response.
   {
     const saved = join(home, "saved-openrouter-requests.jsonl");
     renameSync(reqPath, saved);
@@ -773,7 +807,7 @@ try {
     }
   }
 
-  // 7f. AbortSignal cancels retry sleep.
+  // 7g. AbortSignal cancels retry sleep.
   const controller = new AbortController();
   controller.abort();
   globalThis.fetch = async () =>
