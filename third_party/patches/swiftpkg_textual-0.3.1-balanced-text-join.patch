@@ -1,0 +1,38 @@
+--- a/Sources/Textual/Internal/TextFragment/TextBuilder.swift
++++ b/Sources/Textual/Internal/TextFragment/TextBuilder.swift
+@@ -107,9 +107,33 @@
+       return text
+     }
+ 
+-    self = textValues.reduce(Text(verbatim: "")) { partialResult, text in
+-      Text("\(partialResult)\(text)")
++    self = Self.joinBalanced(textValues)
++  }
++
++  /// Joins neighbouring `Text` runs pairwise so the resulting tree depth is
++  /// O(log n) instead of O(n). SwiftUI resolves nested `Text` recursively, so
++  /// left-folding hundreds of runs overflows the ~1 MB iOS main-thread stack.
++  /// Runs keep their own `Text` values and custom attributes.
++  fileprivate static func joinBalanced(_ values: [Text]) -> Text {
++    guard !values.isEmpty else {
++      return Text(verbatim: "")
+     }
++    var current = values
++    while current.count > 1 {
++      var next: [Text] = []
++      next.reserveCapacity((current.count + 1) / 2)
++      var index = 0
++      while index < current.count {
++        if index + 1 < current.count {
++          next.append(Text("\(current[index])\(current[index + 1])"))
++        } else {
++          next.append(current[index])
++        }
++        index += 2
++      }
++      current = next
++    }
++    return current[0]
+   }
+ 
+   private init(placeholderSize size: CGSize) {
