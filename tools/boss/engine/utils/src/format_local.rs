@@ -1,62 +1,43 @@
 //! Convert between epoch timestamps and the process's local timezone.
 //!
 //! Storage is UTC epoch seconds or milliseconds; only display converts.
-//! Conversion goes through `localtime_r`, so each timestamp uses the offset
+//! Conversion goes through `chrono::Local`, so each timestamp uses the offset
 //! that was in effect at that instant (a series that spans a DST change
-//! stays correct). The workspace `chrono` dependency ships without the
-//! `clock` feature, so `chrono::Local` is unavailable; `localtime_r` is
-//! the in-process alternative and needs no subprocess.
+//! stays correct), and a change of the system time zone is picked up while
+//! the process runs.
 
-use chrono::{Datelike, Duration, NaiveDateTime, Timelike};
+use chrono::{DateTime, Datelike, Duration, Local, MappedLocalTime, NaiveDate, NaiveDateTime, TimeZone, Timelike};
 
-fn offset_suffix(offset_s: i32) -> String {
-    let sign = if offset_s < 0 { '-' } else { '+' };
-    let abs = offset_s.unsigned_abs();
-    format!("{sign}{:02}:{:02}", abs / 3_600, (abs % 3_600) / 60)
+fn local_dt(epoch_s: i64) -> Option<DateTime<Local>> {
+    Local.timestamp_opt(epoch_s, 0).single()
 }
 
-fn local_tm(epoch_s: i64) -> Option<libc::tm> {
-    let secs: libc::time_t = epoch_s as libc::time_t;
-    // SAFETY: `tm` is plain integers/pointers; zeroed is a valid
-    // placeholder that `localtime_r` fully overwrites on success.
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    // SAFETY: both pointers are valid for the duration of the call.
-    if unsafe { libc::localtime_r(&secs, &mut tm) }.is_null() {
-        return None;
+fn earliest_local_epoch(wall: NaiveDateTime) -> Option<i64> {
+    match Local.from_local_datetime(&wall) {
+        MappedLocalTime::Single(dt) => Some(dt.timestamp()),
+        // chrono 0.4's Unix `Local` orders `Ambiguous` by ascending UTC offset
+        // instead of ascending instant, so take the smaller epoch timestamp.
+        MappedLocalTime::Ambiguous(a, b) => Some(a.timestamp().min(b.timestamp())),
+        MappedLocalTime::None => None,
     }
-    Some(tm)
-}
-
-fn strftime_tm(tm: &libc::tm, fmt: &std::ffi::CStr) -> Option<String> {
-    let mut buf = [0u8; 64];
-    // SAFETY: `buf` is valid for `buf.len()` bytes; `fmt` is NUL-terminated.
-    let n = unsafe { libc::strftime(buf.as_mut_ptr().cast(), buf.len(), fmt.as_ptr(), tm) };
-    if n == 0 {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&buf[..n]).into_owned())
 }
 
 /// `2026-10-09 14:03:07 -0700` for an epoch-millisecond timestamp, in the
-/// process's local timezone. Falls back to the raw milliseconds if the C
-/// library can't convert it.
+/// process's local timezone. Falls back to the raw milliseconds if it can't
+/// be converted.
 pub fn format_local_ms(ts_ms: i64) -> String {
-    match local_tm(ts_ms.div_euclid(1000)).and_then(|tm| strftime_tm(&tm, c"%Y-%m-%d %H:%M:%S %z")) {
-        Some(s) => s,
+    match local_dt(ts_ms.div_euclid(1000)) {
+        Some(dt) => dt.format("%Y-%m-%d %H:%M:%S %z").to_string(),
         None => format!("{ts_ms}ms"),
     }
 }
 
 /// RFC 3339-like `YYYY-MM-DDTHH:MM:SS±HH:MM` for an epoch-second timestamp,
-/// in the process's local timezone. Falls back to Zulu ISO-8601 if the C
-/// library can't convert it.
+/// in the process's local timezone. Falls back to Zulu ISO-8601 if it can't
+/// be converted.
 pub fn format_local_epoch(epoch_s: i64) -> String {
-    match local_tm(epoch_s).and_then(|tm| {
-        let datetime = strftime_tm(&tm, c"%Y-%m-%dT%H:%M:%S")?;
-        let offset_s = i32::try_from(tm.tm_gmtoff).ok()?;
-        Some(format!("{datetime}{}", offset_suffix(offset_s)))
-    }) {
-        Some(s) => s,
+    match local_dt(epoch_s) {
+        Some(dt) => dt.format("%Y-%m-%dT%H:%M:%S%:z").to_string(),
         None => crate::iso8601::format_epoch_iso8601(epoch_s),
     }
 }
@@ -74,45 +55,8 @@ pub fn parse_local_datetime(value: &str) -> Option<i64> {
         .ok()?;
     (0..=crate::local_time::MAX_GAP_ADVANCE_MINUTES).find_map(|minutes| {
         let candidate = wall.checked_add_signed(Duration::minutes(minutes))?;
-        // `tm_isdst` names a side of a transition; try each and keep the
-        // readings that name exactly this wall time.
-        [-1, 0, 1]
-            .into_iter()
-            .filter_map(|isdst| mktime_exact(candidate, isdst))
-            .min()
+        earliest_local_epoch(candidate)
     })
-}
-
-fn mktime_exact(wall: NaiveDateTime, isdst: i32) -> Option<i64> {
-    // SAFETY: `tm` is plain integers/pointers; zeroed is valid.
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    tm.tm_year = wall.year() - 1900;
-    tm.tm_mon = i32::try_from(wall.month0()).ok()?;
-    tm.tm_mday = i32::try_from(wall.day()).ok()?;
-    tm.tm_hour = i32::try_from(wall.hour()).ok()?;
-    tm.tm_min = i32::try_from(wall.minute()).ok()?;
-    tm.tm_sec = i32::try_from(wall.second()).ok()?;
-    tm.tm_isdst = isdst;
-    let asked = (tm.tm_year, tm.tm_mon, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
-    // SAFETY: `tm` is a valid, exclusively borrowed struct.
-    let secs = unsafe { libc::mktime(&mut tm) } as i64;
-    let back = local_tm(secs)?;
-    let got = (
-        back.tm_year,
-        back.tm_mon,
-        back.tm_mday,
-        back.tm_hour,
-        back.tm_min,
-        back.tm_sec,
-    );
-    (got == asked).then_some(secs)
-}
-
-/// Days since a fixed origin for the local calendar date in `tm`, so that
-/// consecutive calendar days differ by one across DST and year boundaries.
-fn civil_day(tm: &libc::tm) -> i64 {
-    let previous_years = i64::from(tm.tm_year) + 1899;
-    previous_years * 365 + previous_years / 4 - previous_years / 100 + previous_years / 400 + i64::from(tm.tm_yday)
 }
 
 /// A local time a person reads on a server-rendered page, bucketed by local
@@ -122,79 +66,59 @@ fn civil_day(tm: &libc::tm) -> i64 {
 /// with the year (`Dec 9, 2025, 2 PM`) when it differs. Outside today, `:00`
 /// minutes are dropped.
 pub fn format_local_friendly(epoch_s: i64, now_s: i64) -> String {
-    local_tm(epoch_s)
-        .zip(local_tm(now_s))
-        .and_then(|(tm, now)| {
-            let day_delta = civil_day(&tm) - civil_day(&now);
-            if day_delta == 0 {
-                return strftime_tm(&tm, c"%-I:%M %p");
-            }
-            let date = if tm.tm_year != now.tm_year {
-                strftime_tm(&tm, c"%b %-d, %Y,")?
-            } else {
-                match day_delta {
-                    -1 => "Yesterday".to_owned(),
-                    1 => "Tomorrow".to_owned(),
-                    -6..=6 => strftime_tm(&tm, c"%A")?,
-                    _ => strftime_tm(&tm, c"%b %-d,")?,
-                }
-            };
-            let time = if tm.tm_min == 0 {
-                strftime_tm(&tm, c"%-I %p")?
-            } else {
-                strftime_tm(&tm, c"%-I:%M %p")?
-            };
-            Some(format!("{date} {time}"))
-        })
-        .unwrap_or_else(|| "unknown time".to_owned())
+    let (Some(dt), Some(now)) = (local_dt(epoch_s), local_dt(now_s)) else {
+        return "unknown time".to_owned();
+    };
+    let day_delta = dt.date_naive().signed_duration_since(now.date_naive()).num_days();
+    if day_delta == 0 {
+        return dt.format("%-I:%M %p").to_string();
+    }
+    let date = if dt.year() != now.year() {
+        dt.format("%b %-d, %Y,").to_string()
+    } else {
+        match day_delta {
+            -1 => "Yesterday".to_owned(),
+            1 => "Tomorrow".to_owned(),
+            -6..=6 => dt.format("%A").to_string(),
+            _ => dt.format("%b %-d,").to_string(),
+        }
+    };
+    let time = if dt.minute() == 0 {
+        dt.format("%-I %p")
+    } else {
+        dt.format("%-I:%M %p")
+    };
+    format!("{date} {time}")
 }
 
 /// `Dec 9, 2026 at 2:03:07 PM GMT-07:00`: the exact local instant, for the
 /// hover text behind [`format_local_friendly`].
 pub fn format_local_exact(epoch_s: i64) -> String {
-    local_tm(epoch_s)
-        .and_then(|tm| {
-            let datetime = strftime_tm(&tm, c"%b %-d, %Y at %-I:%M:%S %p")?;
-            let offset_s = i32::try_from(tm.tm_gmtoff).ok()?;
-            Some(format!("{datetime} GMT{}", offset_suffix(offset_s)))
-        })
+    local_dt(epoch_s)
+        .map(|dt| dt.format("%b %-d, %Y at %-I:%M:%S %p GMT%:z").to_string())
         .unwrap_or_else(|| "unknown time".to_owned())
 }
 
-fn local_month_start_epoch(year: i32, month: i32) -> Option<i64> {
-    for hour in 0..6 {
-        // SAFETY: `tm` is plain integers/pointers; zeroed is valid before initializing fields.
-        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-        tm.tm_year = year.checked_sub(1900)?;
-        tm.tm_mon = month.checked_sub(1)?;
-        tm.tm_mday = 1;
-        tm.tm_hour = hour;
-        tm.tm_min = 0;
-        tm.tm_sec = 0;
-        tm.tm_isdst = -1;
-        // SAFETY: `tm` points to a valid initialized struct for the call duration.
-        let ts = unsafe { libc::mktime(&mut tm) };
-        if ts != -1 && tm.tm_year == year - 1900 && tm.tm_mon == month - 1 && tm.tm_mday == 1 {
-            return Some(ts as i64);
-        }
-    }
-    None
+fn local_month_start_epoch(year: i32, month: u32) -> Option<i64> {
+    let first = NaiveDate::from_ymd_opt(year, month, 1)?;
+    // A midnight skipped by DST resolves to the first valid hour after it.
+    (0..6).find_map(|hour| {
+        let wall = first.and_hms_opt(hour, 0, 0)?;
+        earliest_local_epoch(wall)
+    })
 }
 
 /// Calendar month key (`YYYY-MM`) for `epoch_s` in the process's local timezone.
 pub fn local_month_key(epoch_s: i64) -> Option<String> {
-    let tm = local_tm(epoch_s)?;
-    let year = tm.tm_year.checked_add(1900)?;
-    let month = tm.tm_mon.checked_add(1)?;
-    Some(format!("{year:04}-{month:02}"))
+    let dt = local_dt(epoch_s)?;
+    Some(format!("{:04}-{:02}", dt.year(), dt.month()))
 }
 
 /// `(month_key, start_epoch_s, next_month_start_epoch_s)` for the local
 /// calendar month containing `epoch_s`.
 pub fn local_month_window(epoch_s: i64) -> Option<(String, i64, i64)> {
-    let tm = local_tm(epoch_s)?;
-    let year = tm.tm_year.checked_add(1900)?;
-    let month = tm.tm_mon.checked_add(1)?;
+    let dt = local_dt(epoch_s)?;
+    let (year, month) = (dt.year(), dt.month());
     let (next_year, next_month) = if month == 12 { (year + 1, 1) } else { (year, month + 1) };
     Some((
         format!("{year:04}-{month:02}"),
@@ -206,13 +130,6 @@ pub fn local_month_window(epoch_s: i64) -> Option<(String, i64, i64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn offset_suffix_formats_negative_zero_and_positive() {
-        assert_eq!(offset_suffix(-19_800), "-05:30");
-        assert_eq!(offset_suffix(0), "+00:00");
-        assert_eq!(offset_suffix(3_600), "+01:00");
-    }
 
     #[test]
     fn format_local_ms_renders_a_date_time_and_numeric_offset() {
@@ -247,18 +164,12 @@ mod tests {
 
     /// Epoch seconds for a wall-clock time in the process's timezone, so the
     /// expected renderings hold wherever the test runs.
-    fn local_epoch(year: i32, month: i32, day: i32, hour: i32, minute: i32) -> i64 {
-        // SAFETY: `tm` is plain integers/pointers; zeroed is valid.
-        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-        tm.tm_year = year - 1900;
-        tm.tm_mon = month - 1;
-        tm.tm_mday = day;
-        tm.tm_hour = hour;
-        tm.tm_min = minute;
-        tm.tm_isdst = -1;
-        // SAFETY: `tm` is a valid, exclusively borrowed struct.
-        let secs = unsafe { libc::mktime(&mut tm) };
-        secs as i64
+    fn local_epoch(year: i32, month: u32, day: u32, hour: u32, minute: u32) -> i64 {
+        let wall = NaiveDate::from_ymd_opt(year, month, day)
+            .unwrap()
+            .and_hms_opt(hour, minute, 0)
+            .unwrap();
+        earliest_local_epoch(wall).unwrap()
     }
 
     #[test]
@@ -287,10 +198,6 @@ mod tests {
         let now = local_epoch(2027, 1, 1, 9, 0);
         let at = local_epoch(2026, 12, 31, 20, 0);
         assert_eq!(format_local_friendly(at, now), "Dec 31, 2026, 8 PM");
-        assert_eq!(
-            civil_day(&local_tm(now).unwrap()) - civil_day(&local_tm(at).unwrap()),
-            1
-        );
     }
 
     #[test]
