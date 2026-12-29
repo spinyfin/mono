@@ -254,15 +254,6 @@ pub trait ExecutionPublisher: Send + Sync {
     /// poller still probes GitHub and enforces every check and review gate.
     async fn request_pr_reconcile(&self, _pr_url: &str) {}
 
-    /// Whether the family rooted at `family_root_id` is in the treatment arm of
-    /// the experiment `experiment_key` right now. Read-only: it resolves the
-    /// same decision the engine's other experiment consumers use, including the
-    /// master switch, the A/B split bucket and lane holds. Default is `false`
-    /// (control) — only the production `BrokerExecutionPublisher` overrides it.
-    fn experiment_treated(&self, _experiment_key: &str, _family_root_id: &str) -> bool {
-        false
-    }
-
     /// Whether the named engine feature flag is enabled right now. Read-only;
     /// production `BrokerExecutionPublisher` delegates to the live
     /// `FeatureFlagsStore` so `bossctl flags set <name> off` takes effect

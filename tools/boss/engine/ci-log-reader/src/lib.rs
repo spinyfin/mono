@@ -251,16 +251,6 @@ impl CiLogReader for BuildkiteLogReader {
         flaky::buildkite_pass_evidence(self, job_id, targets).await
     }
 
-    async fn list_recent_failed_jobs(&self) -> Result<Vec<RecentFailedJob>> {
-        let path = format!(
-            "/pipelines/{}/builds?state=failed&per_page={}",
-            self.pipeline_slug,
-            crate::failure_detail::MAX_HISTORY_BUILDS + 1
-        );
-        let output = run_capture(&self.binary, &["api", &path]).await?;
-        parse_buildkite_recent_failed_jobs(&output, &self.build_number, crate::failure_detail::MAX_HISTORY_BUILDS)
-    }
-
     async fn read_recent_job_history(
         &self,
         step_key: Option<&str>,
@@ -540,21 +530,13 @@ impl CiLogReader for NoOpCiLogReader {
 #[derive(Debug, Clone)]
 pub struct FixedContentLogReader {
     content: String,
-    history: Option<Vec<RecentFailedJob>>,
 }
 
 impl FixedContentLogReader {
     pub fn new(content: impl Into<String>) -> Self {
         Self {
             content: content.into(),
-            history: None,
         }
-    }
-
-    /// Successful history lookup, including an empty window.
-    pub fn with_history(mut self, jobs: Vec<RecentFailedJob>) -> Self {
-        self.history = Some(jobs);
-        self
     }
 }
 
@@ -566,12 +548,6 @@ impl CiLogReader for FixedContentLogReader {
 
     async fn read_log_full(&self, _job_id: &str) -> Result<String> {
         Ok(self.content.clone())
-    }
-
-    async fn list_recent_failed_jobs(&self) -> Result<Vec<RecentFailedJob>> {
-        self.history
-            .clone()
-            .ok_or_else(|| anyhow!("recent-failure history unavailable"))
     }
 
     async fn retrigger(&self, id: &str) -> Result<String> {
@@ -750,60 +726,6 @@ fn path_segment_after(url: &str, marker: &str) -> Option<String> {
 /// [`parse_buildkite_job_id`] for why.
 pub fn parse_gha_job_id(url: &str) -> Option<String> {
     boss_github::parse_provider_job_id(CiProvider::GithubActions, url)
-}
-
-/// Parse a Buildkite `GET /pipelines/.../builds?state=failed` array, skipping
-/// `current_build_number` and keeping failed script jobs.
-pub fn parse_buildkite_recent_failed_jobs(
-    output: &str,
-    current_build_number: &str,
-    limit: usize,
-) -> Result<Vec<RecentFailedJob>> {
-    let builds: serde_json::Value = serde_json::from_str(output).context("parsing Buildkite failed-build list")?;
-    let builds = builds
-        .as_array()
-        .context("Buildkite failed-build list is not an array")?;
-    let mut out = Vec::new();
-    for build in builds {
-        let number = build["number"]
-            .as_u64()
-            .map(|n| n.to_string())
-            .or_else(|| build["number"].as_str().map(str::to_owned))
-            .unwrap_or_default();
-        if number.is_empty() || number == current_build_number {
-            continue;
-        }
-        let branch = build["branch"].as_str().unwrap_or_default().to_owned();
-        let web_url = build["web_url"].as_str().unwrap_or_default().to_owned();
-        if web_url.is_empty() {
-            continue;
-        }
-        let Some(jobs) = build["jobs"].as_array() else {
-            continue;
-        };
-        for job in jobs {
-            if job["state"].as_str() != Some("failed") {
-                continue;
-            }
-            if let Some(job_type) = job["type"].as_str()
-                && job_type != "script"
-            {
-                continue;
-            }
-            let Some(job_id) = job["id"].as_str().filter(|id| !id.is_empty()) else {
-                continue;
-            };
-            out.push(RecentFailedJob {
-                url: format!("{web_url}#{job_id}"),
-                branch: branch.clone(),
-                job_id: job_id.to_owned(),
-            });
-            if out.len() >= limit {
-                return Ok(out);
-            }
-        }
-    }
-    Ok(out)
 }
 
 /// Parse a Buildkite `GET /pipelines/.../builds` array for recent completed
@@ -1525,30 +1447,6 @@ mod tests {
     fn gha_run_id_parses_from_canonical_url() {
         let url = "https://github.com/owner/repo/actions/runs/9988776655/job/12345";
         assert_eq!(parse_gha_run_id(url).as_deref(), Some("9988776655"));
-    }
-
-    #[test]
-    fn parse_buildkite_recent_failed_jobs_skips_current_build_and_non_script_jobs() {
-        let json = r#"[{
-            "number": 9,
-            "branch": "pr-1",
-            "web_url": "https://buildkite.com/org/pipe/builds/9",
-            "jobs": [{"id": "cur", "state": "failed", "type": "script"}]
-        },{
-            "number": 8,
-            "branch": "main",
-            "web_url": "https://buildkite.com/org/pipe/builds/8",
-            "jobs": [
-                {"id": "wait", "state": "failed", "type": "waiter"},
-                {"id": "old", "state": "failed", "type": "script"},
-                {"id": "ok", "state": "passed", "type": "script"}
-            ]
-        }]"#;
-        let jobs = parse_buildkite_recent_failed_jobs(json, "9", 5).unwrap();
-        assert_eq!(jobs.len(), 1);
-        assert_eq!(jobs[0].job_id, "old");
-        assert_eq!(jobs[0].branch, "main");
-        assert_eq!(jobs[0].url, "https://buildkite.com/org/pipe/builds/8#old");
     }
 
     #[test]

@@ -22,8 +22,7 @@ pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
              Standard workers launch with a 15-minute background-terminal timeout and their rules ask for a \
              matching poll yield. Shorter commands stay in the foreground. Which PR families are treated is \
              decided by `blocking_waits_ab_split`, and every launch records its family's arm in the execution's \
-             launch record. Has no effect while `token_experiments` is off, and is held back while another \
-             experiment in the `worker_prompt` lane (for example `ci_as_checkleft`) is splitting. DEFAULT OFF: ships \
+             launch record. Has no effect while `token_experiments` is off. DEFAULT OFF: ships \
              inert. Kill switch: set false and the next launch gets today's brief, rules and launch line; a worker \
              already running keeps the ones it started with.",
     category: EXPERIMENT_FLAG_CATEGORY,

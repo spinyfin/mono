@@ -49,7 +49,7 @@ async fn default_factory_is_noop_so_excerpt_stays_absent() {
     let detail = attempt.failure_detail.as_deref().unwrap_or("");
     assert!(
         detail.contains("\"ok\":false") && detail.contains("not_gathered_on_path"),
-        "control mint keeps the explicit ungathered snapshot: {detail}"
+        "keeps the explicit ungathered snapshot: {detail}"
     );
 }
 
@@ -89,7 +89,7 @@ async fn injected_factory_stores_log_excerpt_on_attempt() {
     let detail = attempt.failure_detail.as_deref().unwrap_or("");
     assert!(
         detail.contains("not_gathered_on_path"),
-        "control mint must not gather detailed evidence: {detail}"
+        "must not gather detailed evidence: {detail}"
     );
 
     ci_log_reader_hooks::reset();

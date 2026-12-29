@@ -1082,10 +1082,11 @@ pub(crate) async fn maybe_spawn_ci_revision(
                 .build(),
         )
         .build();
-    // Gather CI evidence before the revision exists, so no scheduler tick can
-    // launch the worker while `log_excerpt` is still empty.
+    // With `failing_test_lines` off the revision is created first and the log
+    // tail is read afterwards; with it on, the excerpt is stored before the
+    // revision exists, so no scheduler tick can launch the worker while
+    // `log_excerpt` is still empty.
     let stored_log_excerpt = attempt.log_excerpt.as_deref().is_some_and(|s| !s.is_empty());
-    // Rollback preserves the legacy lifecycle: the control tail read follows creation.
     let legacy_revision = if failing_test_lines {
         None
     } else {
