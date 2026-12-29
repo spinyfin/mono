@@ -865,7 +865,6 @@ pub(super) fn all() -> Vec<Migration> {
         },
         Migration {
             id: host_timing::BRACKET_END_INDEX_MIGRATION_ID.into(),
-            legacy_version: None,
             apply: host_timing::migrate_bracket_end_idx,
         },
         Migration {
