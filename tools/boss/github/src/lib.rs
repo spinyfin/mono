@@ -36,10 +36,10 @@ pub use check_runs::{
     provider_for_url,
 };
 use std::sync::OnceLock;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+pub use github_app_auth::{JWT_TTL_SECS, build_jwt, build_jwt_at};
 use serde::{Deserialize, Serialize};
 
 /// Default base URL for the GitHub REST API. Overridable via
@@ -60,10 +60,6 @@ const VIA_SHAKE_LABEL: &str = "via-shake";
 /// User-Agent on every GitHub API call. GitHub rejects calls without
 /// one; a stable string makes our traffic identifiable in audit logs.
 const USER_AGENT: &str = "boss-shake";
-
-/// JWT lifetime. GitHub allows up to 10 minutes; 9 gives clock-skew
-/// slack on both ends.
-const JWT_TTL_SECS: u64 = 9 * 60;
 
 // Credentials embedded at compile time from environment variables.
 // Set BOSS_SHAKE_APP_ID, BOSS_SHAKE_INSTALLATION_ID, and
@@ -114,12 +110,6 @@ pub fn embedded_config() -> Result<AppConfig> {
     })
 }
 
-/// Result of `POST /app/installations/{id}/access_tokens`.
-#[derive(Debug, Deserialize)]
-struct InstallationTokenResponse {
-    token: String,
-}
-
 /// Body for `POST /repos/{owner}/{repo}/issues`. Only the fields we use.
 #[derive(Debug, Serialize)]
 struct CreateIssueBody<'a> {
@@ -139,49 +129,13 @@ pub struct IssueResponse {
     pub node_id: String,
 }
 
-/// Mint a 9-minute JWT signed with the App's private key. GitHub
-/// accepts this as proof we control the App; we trade it for an
-/// installation token in the next step.
-pub fn build_jwt(app_id: &str, private_key_pem: &[u8]) -> Result<String> {
-    build_jwt_at(app_id, private_key_pem, current_unix_time()?)
-}
-
-/// `build_jwt` with the issued-at time injected so tests can pin it.
-fn build_jwt_at(app_id: &str, private_key_pem: &[u8], iat: u64) -> Result<String> {
-    let key =
-        EncodingKey::from_rsa_pem(private_key_pem).context("parse GitHub App private key (must be PEM-encoded RSA)")?;
-
-    #[derive(Serialize)]
-    struct Claims<'a> {
-        iat: u64,
-        exp: u64,
-        iss: &'a str,
-    }
-
-    let claims = Claims {
-        iat: iat.saturating_sub(60), // GitHub allows 60s skew; subtract to absorb it.
-        exp: iat + JWT_TTL_SECS,
-        iss: app_id,
-    };
-    let header = Header::new(Algorithm::RS256);
-    encode(&header, &claims, &key).context("sign JWT for GitHub App")
-}
-
-fn current_unix_time() -> Result<u64> {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .context("system clock is before UNIX epoch")
-}
-
-/// Process-wide reqwest client. Matches the engine's pane_summary
-/// pattern: install the rustls default provider once, then share a
-/// pooled client across calls. Shared with other Boss crates (e.g.
-/// `boss`'s buildkite_release) so the OnceLock/rustls setup lives once.
+/// Process-wide reqwest client. Delegates the rustls default provider
+/// installation to [`http_retry::ensure_rustls_provider`], then shares a
+/// pooled client with a 30s timeout across calls.
 pub fn http_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        http_retry::ensure_rustls_provider();
         reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .build()
@@ -304,18 +258,14 @@ async fn fetch_installation_token(
     jwt: &str,
     client: &reqwest::Client,
 ) -> Result<String> {
-    let url = format!(
-        "{}/app/installations/{}/access_tokens",
-        api_base.trim_end_matches('/'),
-        installation_id
-    );
+    let url = github_app_auth::access_tokens_url(api_base, installation_id);
     let resp = send_instrumented(github_headers(client.post(&url).bearer_auth(jwt)), "POST", &url)
         .await
         .with_context(|| format!("POST {url}"))?;
 
     let resp = ensure_success(resp, "installation token exchange", None).await?;
-    let parsed: InstallationTokenResponse = resp.json().await.context("decode installation token response")?;
-    Ok(parsed.token)
+    let bytes = resp.bytes().await.context("decode installation token response")?;
+    github_app_auth::parse_installation_token(&bytes).context("decode installation token response")
 }
 
 /// Build the effective label list: user-supplied labels plus the
@@ -481,7 +431,7 @@ pub async fn add_issue_to_project_with_embedded_token(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jsonwebtoken::{DecodingKey, Validation, decode};
+    use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode};
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -694,7 +644,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        http_retry::ensure_rustls_provider();
         let client = reqwest::Client::new();
         add_issue_to_project(
             &server.uri(),
@@ -738,7 +688,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        http_retry::ensure_rustls_provider();
         let client = reqwest::Client::new();
         let err = add_issue_to_project(
             &server.uri(),
@@ -771,7 +721,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        http_retry::ensure_rustls_provider();
         let client = reqwest::Client::new();
         let err = add_issue_to_project(
             &server.uri(),
@@ -810,7 +760,7 @@ mod tests {
             .await;
 
         let cfg = make_test_config();
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        http_retry::ensure_rustls_provider();
         let client = reqwest::Client::new();
 
         with_github_traffic_enabled_for_test(false, async {

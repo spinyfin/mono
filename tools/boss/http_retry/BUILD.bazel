@@ -1,5 +1,5 @@
 load("@mono_crates_rs//boss-http-retry:data.bzl", "all_crate_deps")
-load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("@rules_rust//rust:defs.bzl", "rust_library")
 
 exports_files(["Cargo.toml"])
 
@@ -13,23 +13,9 @@ rust_library(
         "//tools/boss:__subpackages__",
     ],
     deps = [
-        "//tools/boss/backoff",
+        "//lib/rust/http_retry",
     ] + all_crate_deps(
         cargo_only = True,
         normal = True,
-    ),
-)
-
-rust_test(
-    name = "http_retry_test",
-    size = "small",
-    crate = ":http_retry",
-    edition = "2024",
-    deps = [
-        "//tools/boss/backoff",
-    ] + all_crate_deps(
-        cargo_only = True,
-        normal = True,
-        normal_dev = True,
     ),
 )

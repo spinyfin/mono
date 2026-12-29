@@ -41,18 +41,17 @@ base64 = { workspace = true }
 console = { workspace = true }
 directories = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
+github-app-auth = { path = "../../lib/rust/github_app_auth" }
 globset = { workspace = true }
+http-retry = { path = "../../lib/rust/http_retry" }
 jaq-core = { workspace = true }
 jaq-interpret = { workspace = true }
 jaq-parse = { workspace = true }
 hashbrown = { workspace = true }
 flate2 = { workspace = true }
-httpdate = "1.0.3"
-jsonwebtoken = { workspace = true }
 rayon = { workspace = true }
 regex = { workspace = true }
 reqwest = { workspace = true }
-rustls = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }

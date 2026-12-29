@@ -88,10 +88,13 @@ rust_library(
         cargo_only = True,
         normal = True,
     ) + [
+        "//lib/rust/github_app_auth",
+        "//lib/rust/http_retry",
         "//tools/checkleft/preinstalled-bundle:checkleft_wasm_bundle_lib",
         "//tools/repobin:repobin_lib",
     ],
 )
+
 
 rust_binary(
     name = "checkleft",
@@ -325,6 +328,8 @@ rust_test(
         normal = True,
         normal_dev = True,
     ) + [
+        "//lib/rust/github_app_auth",
+        "//lib/rust/http_retry",
         "//lib/rust/test_git",
         "//tools/repobin:repobin_lib",
         "@rules_rust//rust/runfiles",

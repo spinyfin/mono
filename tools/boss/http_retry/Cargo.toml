@@ -5,6 +5,5 @@ edition.workspace = true
 workspace = "../../.."
 
 [dependencies]
-boss-backoff = { path = "../backoff" }
+http-retry = { path = "../../../lib/rust/http_retry" }
 reqwest = { workspace = true, features = ["json"] }
-rustls = { workspace = true }

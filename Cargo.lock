@@ -371,6 +371,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "backon"
+version = "1.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bb749c29d5eec277b9d87fa91883d43b3c11057adf8c4c6e1a257943ecbcdf9b"
+dependencies = [
+ "fastrand 2.4.1",
+ "gloo-timers",
+ "tokio",
+]
+
+[[package]]
 name = "base16ct"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2481,9 +2492,10 @@ dependencies = [
  "boss-gh-telemetry",
  "boss-pr-reference",
  "git-utils",
+ "github-app-auth",
+ "http-retry",
  "jsonwebtoken",
  "reqwest",
- "rustls",
  "serde",
  "serde_json",
  "thiserror 1.0.69",
@@ -2586,9 +2598,8 @@ dependencies = [
 name = "boss-http-retry"
 version = "0.1.0"
 dependencies = [
- "boss-backoff",
+ "http-retry",
  "reqwest",
- "rustls",
 ]
 
 [[package]]
@@ -3913,20 +3924,19 @@ dependencies = [
  "directories",
  "filetime",
  "flate2",
+ "github-app-auth",
  "globset",
  "hashbrown 0.15.5",
- "httpdate",
+ "http-retry",
  "ignore",
  "jaq-core",
  "jaq-interpret",
  "jaq-parse",
- "jsonwebtoken",
  "rand 0.8.6",
  "rayon",
  "regex",
  "reqwest",
  "rsa",
- "rustls",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -5285,6 +5295,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "github-app-auth"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "http-retry",
+ "jsonwebtoken",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "wiremock",
+]
+
+[[package]]
 name = "globset"
 version = "0.4.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5295,6 +5320,18 @@ dependencies = [
  "log",
  "regex-automata",
  "regex-syntax",
+]
+
+[[package]]
+name = "gloo-timers"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a4460540da666acdb5722b2a62ac47d18f627fcfc0c728d04dc7226b3f6d40a7"
+dependencies = [
+ "futures-channel",
+ "futures-core",
+ "js-sys",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -5507,6 +5544,21 @@ dependencies = [
  "http 1.4.2",
  "http-body 1.0.1",
  "pin-project-lite",
+]
+
+[[package]]
+name = "http-retry"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "backon",
+ "fastrand 2.4.1",
+ "httpdate",
+ "reqwest",
+ "rustls",
+ "tokio",
+ "tracing",
+ "wiremock",
 ]
 
 [[package]]
@@ -7276,11 +7328,11 @@ dependencies = [
  "clap",
  "git-utils",
  "git_changelog",
+ "http-retry",
  "http-upload",
  "r2-client",
  "release-process",
  "reqwest",
- "rustls",
  "serde",
  "serde_json",
  "sha2",

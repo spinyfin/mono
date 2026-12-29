@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail, ensure};
 use reqwest::StatusCode;
 use tokio::io::AsyncWriteExt;
 
-use crate::http_runtime::{ensure_rustls_provider, tokio_runtime};
+use crate::http_runtime::tokio_runtime;
 use crate::runner::STALL_TIMEOUT;
 
 const METADATA_ATTEMPTS: usize = 3;
@@ -30,7 +30,7 @@ pub(crate) fn fetch_bytes(url: &str) -> Result<Option<Vec<u8>>> {
 }
 
 async fn fetch_bytes_with_backoff(url: &str, base_backoff: Duration) -> Result<Option<Vec<u8>>> {
-    ensure_rustls_provider();
+    http_retry::ensure_rustls_provider();
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(METADATA_CONNECT_TIMEOUT)
@@ -98,7 +98,7 @@ async fn download_file_with_config(
     stall_timeout: Duration,
     base_backoff: Duration,
 ) -> Result<()> {
-    ensure_rustls_provider();
+    http_retry::ensure_rustls_provider();
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
@@ -385,7 +385,7 @@ mod tests {
         let dest = dir.path().join("stalled.zip");
         // This test builds its own client, so it cannot rely on another test
         // having installed the provider first.
-        ensure_rustls_provider();
+        http_retry::ensure_rustls_provider();
         let client = reqwest::Client::new();
         let err = download_once(
             &client,

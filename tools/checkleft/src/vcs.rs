@@ -1,7 +1,6 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -94,17 +93,6 @@ impl std::error::Error for GithubApiTimeout {}
 
 fn github_timeout(operation: &'static str, attempts: u32) -> anyhow::Error {
     GithubApiTimeout::after_attempts(operation, attempts).into()
-}
-
-/// Install the process-wide rustls crypto provider exactly once, before the
-/// first TLS handshake. Shared by every authenticated GitHub API path (PR
-/// description lookup here, and the Check Runs backend in
-/// [`crate::annotate::check_run`]) so they all serialize through one `OnceLock`.
-pub(crate) fn ensure_rustls_provider() {
-    static INIT: OnceLock<()> = OnceLock::new();
-    INIT.get_or_init(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    });
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -472,7 +460,7 @@ async fn fetch_github_bytes(
     skip_name: &'static str,
     repository: &str,
 ) -> Result<FetchedGithubBytes> {
-    ensure_rustls_provider();
+    http_retry::ensure_rustls_provider();
     let client = reqwest::Client::builder()
         .timeout(github.timeout)
         .build()
