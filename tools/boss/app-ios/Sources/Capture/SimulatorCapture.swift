@@ -27,6 +27,10 @@ final class SimulatorCapture {
         case tabsChat = "tabs-chat"
         case tabsInProgress = "tabs-in-progress"
         case tabsReady = "tabs-ready"
+        case tabsMerging = "tabs-merging"
+        case mergingSingle = "merging-single"
+        case mergingEmpty = "merging-empty"
+        case mergingUnavailable = "merging-unavailable"
         case chatAttachments = "chat-attachments"
         case chatCleared = "chat-cleared"
         case chatLargeMessageOpen = "chat-large-message-open"
@@ -68,6 +72,7 @@ final class SimulatorCapture {
         let tab: ShellTab
         switch scene {
         case .tabsInProgress: tab = .inProgress
+        case .tabsMerging, .mergingSingle, .mergingEmpty, .mergingUnavailable: tab = .merging
         case .tabsReady, .workDetailReadyGuide, .workDetailReadyNoMergeCapability,
             .workDetailOutdatedGuide, .workDetailNoGuide,
             .workDetailMergeConfirmation, .workDetailMergeInProgress,
@@ -133,7 +138,7 @@ final class SimulatorCapture {
         if scene == .pairingLoadFailed {
             store.loadError = .keychain(-25308)
         }
-        let boardCapabilities: [String] = scene == .workDetailReadyNoMergeCapability
+        let boardCapabilities: [String] = [.workDetailReadyNoMergeCapability, .mergingUnavailable].contains(scene)
             ? [BoardCapabilities.reviewGuide]
             : [BoardCapabilities.reviewGuide, BoardCapabilities.mergeWhenReady]
         return AppModel(
@@ -145,7 +150,7 @@ final class SimulatorCapture {
             runWatch: needsWatch,
             watch: needsWatch ? watch : nil,
             chatTransport: chatTransport,
-            boardTransport: FixtureBoardTransport(capabilities: boardCapabilities),
+            boardTransport: FixtureBoardTransport(capabilities: boardCapabilities, scene: scene),
             productSelectionStore: MemoryProductSelectionStore()
         )
     }
@@ -254,7 +259,7 @@ final class SimulatorCapture {
 
     private var needsSavedPairing: Bool {
         switch scene {
-        case .pairingLoadFailed, .tabsChat, .tabsInProgress, .tabsReady, .chatAttachments, .chatCleared,
+        case .pairingLoadFailed, .tabsChat, .tabsInProgress, .tabsReady, .tabsMerging, .mergingSingle, .mergingEmpty, .mergingUnavailable, .chatAttachments, .chatCleared,
             .chatWorking, .chatStopping, .chatStopFailed, .chatAgentsNone, .chatAgentsOne,
             .chatAgentsSeveral, .chatAgentsExpanded, .chatAgentsList,
             .chatAgentsOutsideWindow, .chatAgentsPartialWindow, .chatAgentsLimitedRoster, .chatLargeMessages, .chatLargeMessageOpen,
@@ -271,7 +276,7 @@ final class SimulatorCapture {
 
     private var needsWatch: Bool {
         switch scene {
-        case .tabsChat, .tabsInProgress, .tabsReady, .chatAttachments, .chatCleared,
+        case .tabsChat, .tabsInProgress, .tabsReady, .tabsMerging, .mergingSingle, .mergingEmpty, .mergingUnavailable, .chatAttachments, .chatCleared,
             .chatWorking, .chatStopping, .chatStopFailed, .chatAgentsNone, .chatAgentsOne,
             .chatAgentsSeveral, .chatAgentsExpanded, .chatAgentsList,
             .chatAgentsOutsideWindow, .chatAgentsPartialWindow, .chatAgentsLimitedRoster, .chatLargeMessages, .chatLargeMessageOpen,
@@ -326,7 +331,7 @@ final class SimulatorCapture {
             model.connectionStatus == .connecting
         case .bannerUnavailable, .sessionUnavailable:
             if case .failed = model.connectionStatus { true } else { false }
-        case .tabsChat, .tabsInProgress, .tabsReady, .chatAttachments, .chatCleared,
+        case .tabsChat, .tabsInProgress, .tabsReady, .tabsMerging, .mergingSingle, .mergingEmpty, .mergingUnavailable, .chatAttachments, .chatCleared,
             .chatWorking, .chatStopping, .chatStopFailed, .chatAgentsNone, .chatAgentsOne,
             .chatAgentsSeveral, .chatAgentsExpanded, .chatAgentsList,
             .chatAgentsOutsideWindow, .chatAgentsPartialWindow, .chatAgentsLimitedRoster, .chatLargeMessages, .chatLargeMessageOpen,

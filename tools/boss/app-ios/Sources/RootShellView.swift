@@ -2,7 +2,7 @@ import BossClientProtocol
 import SwiftUI
 
 enum ShellTab: Hashable, Sendable {
-    case chat, inProgress, ready
+    case chat, inProgress, ready, merging
 }
 
 /// Tab shell shown after this iPhone is paired: coordinator chat, read-only
@@ -29,6 +29,10 @@ struct RootShellView: View {
                 readyTab
                     .tabItem { Label("Ready", systemImage: "checkmark.circle") }
                     .tag(ShellTab.ready)
+
+                mergingTab
+                    .tabItem { Label("Merging", systemImage: "arrow.triangle.merge") }
+                    .tag(ShellTab.merging)
             }
         }
         .sheet(isPresented: $showingSession) {
@@ -56,7 +60,7 @@ struct RootShellView: View {
             let deadline = ContinuousClock.now + .seconds(2)
             while ContinuousClock.now < deadline {
                 if let board = model.board {
-                    let cards = board.readyCards + board.workingCards
+                    let cards = board.readyCards + board.workingCards + board.mergingCards
                     if let card = cards.first(where: { $0.rootID == rootID }) {
                         captureWorkItem = card
                         return
@@ -113,6 +117,19 @@ struct RootShellView: View {
     @ViewBuilder private var readyTab: some View {
         if let board = model.board {
             ReadyToMergeListView(
+                board: board,
+                products: model.boardProducts ?? [],
+                onAskCoordinator: askCoordinator
+            )
+            .id(ObjectIdentifier(board))
+        } else {
+            ProgressView()
+        }
+    }
+
+    @ViewBuilder private var mergingTab: some View {
+        if let board = model.board {
+            MergingListView(
                 board: board,
                 products: model.boardProducts ?? [],
                 onAskCoordinator: askCoordinator
