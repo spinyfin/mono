@@ -50,37 +50,58 @@ impl AppBoardRuntime {
         }
     }
 
-    fn revision_seq_for(&self, work_item_id: &str) -> Option<u64> {
-        match self.state.work_db.get_work_item(work_item_id) {
-            Ok(boss_protocol::WorkItem::Task(task) | boss_protocol::WorkItem::Chore(task)) => {
-                task.revision_seq.and_then(|seq| u64::try_from(seq).ok())
-            }
-            _ => None,
-        }
-    }
-
-    fn current_revision_seq_for(&self, root_id: &str) -> u64 {
+    /// Creation-order R-numbers for a family (root is omitted; first
+    /// revision is 1). Independent of board merge-folding on `get_work_item`.
+    fn family_revision_seqs(&self, root_id: &str) -> Vec<(String, u64)> {
         let Ok(boss_protocol::WorkItem::Task(root) | boss_protocol::WorkItem::Chore(root)) =
             self.state.work_db.get_work_item(root_id)
         else {
-            return 0;
+            return Vec::new();
         };
         let Ok(revisions) = self
             .state
             .work_db
             .list_revisions(&root.product_id, None, false, Some(root_id))
         else {
-            return 0;
+            return Vec::new();
         };
         revisions
-            .iter()
-            .filter(|rev| {
-                !matches!(
-                    rev.status,
-                    boss_protocol::TaskStatus::Todo | boss_protocol::TaskStatus::Archived
-                )
+            .into_iter()
+            .enumerate()
+            .map(|(index, revision)| (revision.id, (index + 1) as u64))
+            .collect()
+    }
+
+    fn revision_seq_for(&self, root_id: &str, work_item_id: &str) -> Option<u64> {
+        self.family_revision_seqs(root_id)
+            .into_iter()
+            .find(|(id, _)| id == work_item_id)
+            .map(|(_, seq)| seq)
+    }
+
+    /// True when this revision has actually run: a `revision_implementation`
+    /// execution that left the pre-run queue (ready / waiting-dependency /
+    /// claimed) and has a start timestamp. A queued second revision is born
+    /// with a `waiting_dependency` row and must not move `current_revision_seq`.
+    fn revision_has_run(&self, work_item_id: &str) -> bool {
+        self.state
+            .work_db
+            .list_executions(Some(work_item_id))
+            .ok()
+            .is_some_and(|executions| {
+                executions.iter().any(|execution| {
+                    execution.kind == boss_protocol::ExecutionKind::RevisionImplementation
+                        && execution.started_at.is_some()
+                        && !execution.status.is_pre_run()
+                })
             })
-            .filter_map(|rev| self.revision_seq_for(&rev.id))
+    }
+
+    fn current_revision_seq_for(&self, root_id: &str) -> u64 {
+        self.family_revision_seqs(root_id)
+            .into_iter()
+            .filter(|(id, _)| self.revision_has_run(id))
+            .map(|(_, seq)| seq)
             .max()
             .unwrap_or(0)
     }
@@ -99,6 +120,7 @@ impl AppBoardRuntime {
         tokio::task::spawn_blocking(move || {
             let root_id = runtime.screenshot_family_root(&work_item_id)?;
             let current_revision_seq = runtime.current_revision_seq_for(&root_id);
+            let family_seqs = runtime.family_revision_seqs(&root_id);
             let attachments = runtime
                 .state
                 .work_db
@@ -107,17 +129,11 @@ impl AppBoardRuntime {
                     tracing::error!(%error, work_item_id, "failed to list screenshots for client gRPC");
                     Box::new(boss_client_grpc::Status::internal("screenshot storage is unavailable"))
                 })?;
-            let mut revision_seqs = std::collections::HashMap::<String, Option<u64>>::new();
-            for attachment in &attachments {
-                if !revision_seqs.contains_key(&attachment.work_item_id) {
-                    let seq = runtime.revision_seq_for(&attachment.work_item_id);
-                    revision_seqs.insert(attachment.work_item_id.clone(), seq);
-                }
-            }
+            let revision_seqs: std::collections::HashMap<String, u64> = family_seqs.into_iter().collect();
             let screenshots = attachments
                 .iter()
                 .map(|attachment| {
-                    let seq = revision_seqs.get(&attachment.work_item_id).copied().flatten();
+                    let seq = revision_seqs.get(&attachment.work_item_id).copied();
                     runtime.screenshot_metadata(attachment, seq)
                 })
                 .collect();
@@ -167,7 +183,7 @@ impl AppBoardRuntime {
                     "screenshot was removed by retention",
                 )));
             }
-            let revision_seq = runtime.revision_seq_for(&attachment.work_item_id);
+            let revision_seq = runtime.revision_seq_for(&root_id, &attachment.work_item_id);
             let metadata = runtime.screenshot_metadata(&attachment, revision_seq);
             let path = runtime
                 .state

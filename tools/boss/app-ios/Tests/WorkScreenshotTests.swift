@@ -8,28 +8,42 @@ import XCTest
 @testable import BossIOS
 
 final class ScreenshotTrackingTransport: BoardTransport, @unchecked Sendable {
-    private let requestedIDsState = Mutex<[String]>([])
-    private let fetchStarted = Mutex<CheckedContinuation<Void, Never>?>(nil)
-    private let fetchGate = Mutex<CheckedContinuation<Void, Never>?>(nil)
-    private var holdNextFetch = false
+    private struct HeldFetchState: Sendable {
+        var requestedIDs: [String] = []
+        var holdNextFetch = false
+        var pendingArrivals = 0
+        var startedWaiters: [CheckedContinuation<Void, Never>] = []
+        var gates: [CheckedContinuation<Void, Never>] = []
+    }
+
+    private let heldFetch = Mutex<HeldFetchState>(HeldFetchState())
     var dataByID: [String: Data] = [:]
     var delay: Duration?
 
     func holdNextDataFetch() {
-        holdNextFetch = true
+        heldFetch.withLock { $0.holdNextFetch = true }
     }
 
     func waitForHeldFetch() async {
-        await withCheckedContinuation { continuation in
-            fetchStarted.withLock { $0 = continuation }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let alreadyArrived = heldFetch.withLock { state -> Bool in
+                if state.pendingArrivals > 0 {
+                    state.pendingArrivals -= 1
+                    return true
+                }
+                state.startedWaiters.append(continuation)
+                return false
+            }
+            if alreadyArrived {
+                continuation.resume()
+            }
         }
     }
 
     func releaseHeldFetch() {
-        let continuation = fetchGate.withLock { value in
-            let current = value
-            value = nil
-            return current
+        let continuation = heldFetch.withLock { state -> CheckedContinuation<Void, Never>? in
+            guard !state.gates.isEmpty else { return nil }
+            return state.gates.removeFirst()
         }
         continuation?.resume()
     }
@@ -56,17 +70,25 @@ final class ScreenshotTrackingTransport: BoardTransport, @unchecked Sendable {
     }
 
     func workItemScreenshotData(workItemID: String, screenshotID: String) async throws -> Data {
-        requestedIDsState.withLock { $0.append(screenshotID) }
-        if holdNextFetch {
-            holdNextFetch = false
+        let shouldHold = heldFetch.withLock { state -> Bool in
+            state.requestedIDs.append(screenshotID)
+            if state.holdNextFetch {
+                state.holdNextFetch = false
+                return true
+            }
+            return false
+        }
+        if shouldHold {
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                fetchGate.withLock { $0 = continuation }
-                let started = fetchStarted.withLock { value in
-                    let current = value
-                    value = nil
-                    return current
+                let waiter = heldFetch.withLock { state -> CheckedContinuation<Void, Never>? in
+                    state.gates.append(continuation)
+                    if state.startedWaiters.isEmpty {
+                        state.pendingArrivals += 1
+                        return nil
+                    }
+                    return state.startedWaiters.removeFirst()
                 }
-                started?.resume()
+                waiter?.resume()
             }
         }
         if let delay { try await Task.sleep(for: delay) }
@@ -77,7 +99,7 @@ final class ScreenshotTrackingTransport: BoardTransport, @unchecked Sendable {
     }
 
     var requestedIDs: [String] {
-        requestedIDsState.withLock { $0 }
+        heldFetch.withLock { $0.requestedIDs }
     }
 }
 
@@ -206,14 +228,43 @@ final class WorkScreenshotTests: XCTestCase {
         transport.holdNextDataFetch()
         cancelled.start()
         await transport.waitForHeldFetch()
-        cancelled.cancel()
+        let cancelledTask = cancelled.cancel()
         transport.releaseHeldFetch()
-        await Task.yield()
-        try await waitUntil { cancelled.state == .loading || cancelled.state == .idle }
+        await cancelledTask?.value
         if case .loaded = cancelled.state {
             XCTFail("Cancelled screenshot model must never reach .loaded")
         }
         XCTAssertNil(freshCache.data(for: cancelledShot.cacheKey))
+    }
+
+    func testSupersededFetchDoesNotDropReplacementHandle() async throws {
+        let transport = ScreenshotTrackingTransport()
+        let shot = screenshot("restarted", caption: "Restarted")
+        transport.dataByID["restarted"] = Data(repeating: 4, count: 32)
+        let cache = ScreenshotImageCache(totalCostLimit: 1024, countLimit: 2)
+        let board = WorkBoardViewModel(
+            selectionStore: MemoryProductSelectionStore(),
+            transport: transport,
+            screenshotCache: cache
+        )
+        let model = WorkScreenshotImageModel(screenshot: shot, board: board)
+
+        transport.holdNextDataFetch()
+        model.start()
+        await transport.waitForHeldFetch()
+        let first = model.cancel()
+        transport.holdNextDataFetch()
+        model.start()
+        await transport.waitForHeldFetch()
+        transport.releaseHeldFetch()
+        await first?.value
+        let second = model.cancel()
+        transport.releaseHeldFetch()
+        await second?.value
+        if case .loaded = model.state {
+            XCTFail("Replacement fetch cancelled after the first task finished must not reach .loaded")
+        }
+        XCTAssertNil(cache.data(for: shot.cacheKey))
     }
 
     func testNinetySixFullSizeImagesStayBoundedWhileScrolling() async throws {
@@ -247,7 +298,12 @@ final class WorkScreenshotTests: XCTestCase {
         }
         XCTAssertEqual(transport.requestedIDs.count, 96)
         XCTAssertLessThan(cache.storedCount, 96)
-        XCTAssertLessThanOrEqual(cache.storedCount, 32)
+        let retainedMiB = cache.storedCount * 8
+        XCTAssertLessThanOrEqual(
+            cache.storedCount,
+            32,
+            "After scrolling 96 full-size 8 MiB screenshots (768 MiB if all retained), cache kept \(cache.storedCount) images (~\(retainedMiB) MiB) under the 64 MiB cost / 96-count limit"
+        )
     }
 
     func testInFlightFetchAfterCacheClearDoesNotRefillCache() async throws {
@@ -341,6 +397,18 @@ final class WorkScreenshotTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: second.url.path))
         ShareableScreenshot.clearTemporaryDirectory()
         XCTAssertFalse(FileManager.default.fileExists(atPath: second.url.path))
+    }
+
+    func testShareSessionCleansUpAfterItemBindingIsNilled() throws {
+        let session = ScreenshotShareSession()
+        let shared = try XCTUnwrap(ShareableScreenshot(data: Data(repeating: 9, count: 32), mediaType: "png"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: shared.url.path))
+        session.present(shared)
+        var shareItem: ShareableScreenshot? = shared
+        shareItem = nil
+        XCTAssertNil(shareItem)
+        session.cleanupPresentedFile()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: shared.url.path))
     }
 
     private func waitUntil(

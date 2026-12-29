@@ -20,6 +20,7 @@ final class WorkScreenshotImageModel {
     private let board: WorkBoardViewModel
     private(set) var state: State = .idle
     private var task: Task<Void, Never>?
+    private var generation: UInt64 = 0
 
     init(screenshot: WorkScreenshot, board: WorkBoardViewModel) {
         self.screenshot = screenshot
@@ -33,34 +34,55 @@ final class WorkScreenshotImageModel {
             return
         }
         state = .loading
+        generation += 1
+        let startGeneration = generation
         task = Task { [weak self] in
             guard let self else { return }
-            defer { self.task = nil }
+            defer {
+                if self.generation == startGeneration {
+                    self.task = nil
+                }
+            }
             do {
                 let data = try await board.loadScreenshotData(for: screenshot)
                 try Task.checkCancellation()
-                state = .loaded(data)
+                apply(startGeneration) { $0.state = .loaded(data) }
             } catch is CancellationError {
             } catch let error as RPCError where error.code == .unavailable {
-                if !Task.isCancelled { state = .offline }
+                apply(startGeneration) {
+                    if !Task.isCancelled { $0.state = .offline }
+                }
             } catch {
-                if !Task.isCancelled {
-                    state = .failed(WorkPresentation.describe(error))
+                apply(startGeneration) {
+                    if !Task.isCancelled {
+                        $0.state = .failed(WorkPresentation.describe(error))
+                    }
                 }
             }
         }
     }
 
-    func cancel() {
-        task?.cancel()
+    /// Cancels the in-flight fetch and returns it so tests can wait until it
+    /// actually finishes. Superseded tasks must not clear a replacement handle.
+    @discardableResult
+    func cancel() -> Task<Void, Never>? {
+        generation += 1
+        let previous = task
+        previous?.cancel()
         task = nil
         if case .loaded = state {
             state = .idle
         }
+        return previous
     }
 
     func retry() {
         cancel()
         start()
+    }
+
+    private func apply(_ startGeneration: UInt64, _ body: (WorkScreenshotImageModel) -> Void) {
+        guard generation == startGeneration else { return }
+        body(self)
     }
 }

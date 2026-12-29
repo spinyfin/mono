@@ -15,6 +15,7 @@ struct ScreenshotViewerView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var selection: Int
     @State private var shareItem: ShareableScreenshot?
+    @State private var shareSession = ScreenshotShareSession()
     @State private var isPreparingShare = false
     @State private var shareError: String?
 
@@ -111,9 +112,11 @@ struct ScreenshotViewerView: View {
             .accessibilityLabel("Share or save screenshot")
             .disabled(isPreparingShare)
             .sheet(item: $shareItem, onDismiss: {
-                shareItem?.cleanup()
+                shareSession.cleanupPresentedFile()
             }) { payload in
-                ScreenshotActivityView(url: payload.url)
+                ScreenshotActivityView(url: payload.url, onComplete: {
+                    shareSession.cleanupPresentedFile()
+                })
             }
 #else
             Button("Share or Save") {}
@@ -136,6 +139,7 @@ struct ScreenshotViewerView: View {
                 shareError = "The screenshot could not be prepared for sharing."
                 return
             }
+            shareSession.present(item)
             shareItem = item
         } catch {
             shareError = WorkPresentation.describe(error)
@@ -208,6 +212,23 @@ private struct ScreenshotViewerPage: View {
     }
 }
 
+/// Holds the on-disk share copy separately from the SwiftUI sheet item.
+/// SwiftUI nils the item binding before `onDismiss` runs, so cleanup must
+/// not read that binding.
+final class ScreenshotShareSession {
+    private var presentedFile: ShareableScreenshot?
+
+    func present(_ file: ShareableScreenshot) {
+        presentedFile?.cleanup()
+        presentedFile = file
+    }
+
+    func cleanupPresentedFile() {
+        presentedFile?.cleanup()
+        presentedFile = nil
+    }
+}
+
 struct ShareableScreenshot: Identifiable {
     static var temporaryDirectoryURL: URL {
         let base: URL
@@ -248,9 +269,27 @@ struct ShareableScreenshot: Identifiable {
 #if os(iOS)
 private struct ScreenshotActivityView: UIViewControllerRepresentable {
     let url: URL
+    var onComplete: () -> Void = {}
+
+    final class Coordinator {
+        let onComplete: () -> Void
+        init(onComplete: @escaping () -> Void) {
+            self.onComplete = onComplete
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onComplete: onComplete)
+    }
 
     func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        let controller = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        controller.completionWithItemsHandler = { [onComplete = context.coordinator.onComplete] _, _, _, _ in
+            Task { @MainActor in
+                onComplete()
+            }
+        }
+        return controller
     }
 
     func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}

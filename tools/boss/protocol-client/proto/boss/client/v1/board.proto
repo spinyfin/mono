@@ -310,8 +310,9 @@ message WorkItemScreenshot {
 message ListWorkItemScreenshotsResponse {
   string root_id = 1;
   repeated WorkItemScreenshot screenshots = 2;
-  // The family's current revision number (root counts as 0). Revisions that
-  // have not run or were cancelled are excluded.
+  // The family's current revision number (root counts as 0). A revision
+  // counts only after a `revision_implementation` execution has started.
+  // Queued, blocked, or cancelled revisions that never ran are excluded.
   optional uint64 current_revision_seq = 3;
 }
 message GetWorkItemScreenshotRequest {
