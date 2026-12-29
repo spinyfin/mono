@@ -1,6 +1,11 @@
 load("@mono_crates_rs//boss-service-fixture-adapters:data.bzl", "all_crate_deps")
 load("@rules_python//python:defs.bzl", "py_test")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load(
+    ":fixture_control_consumers.bzl",
+    "FIXTURE_BOUNDARY_DATA",
+    "FIXTURE_BOUNDARY_PACKAGES",
+)
 
 exports_files(["Cargo.toml"])
 
@@ -76,15 +81,7 @@ py_test(
     name = "fixture_control_boundary_test",
     size = "small",
     srcs = ["tests/fixture_control_boundary_test.py"],
-    data = [
-        "//tools/boss/engine/app:srcs",
-        "//tools/boss/engine/completion:fixture_boundary_srcs",
-        "//tools/boss/engine/core:fixture_boundary_srcs",
-        "//tools/boss/engine/dispatch:srcs",
-        "//tools/boss/engine/execution-runner:fixture_boundary_srcs",
-        "//tools/boss/engine/live-status-runtime:fixture_boundary_srcs",
-        "//tools/boss/engine/live-worker-state:srcs",
-        "//tools/boss/engine/worker-settings:srcs",
-    ],
+    args = FIXTURE_BOUNDARY_PACKAGES,
+    data = FIXTURE_BOUNDARY_DATA,
     main = "tests/fixture_control_boundary_test.py",
 )

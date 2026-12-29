@@ -1,5 +1,6 @@
 load("@mono_crates_rs//boss-engine-live-worker-state:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("//tools/boss/engine/service-fixture-adapters:fixture_control_consumers.bzl", "LIVE_WORKER_STATE_VISIBILITY")
 
 exports_files(["Cargo.toml"])
 
@@ -27,13 +28,7 @@ rust_library(
     crate_name = "boss_engine_live_worker_state",
     crate_root = "src/lib.rs",
     edition = "2024",
-    visibility = [
-        "//tools/boss/engine/app:__pkg__",
-        "//tools/boss/engine/completion:__pkg__",
-        "//tools/boss/engine/core:__pkg__",
-        "//tools/boss/engine/live-status-runtime:__pkg__",
-        "//tools/boss/engine/service-fixture-adapters:__pkg__",
-    ],
+    visibility = LIVE_WORKER_STATE_VISIBILITY,
     deps = LIVE_WORKER_STATE_DEPS + all_crate_deps(
         cargo_only = True,
         normal = True,

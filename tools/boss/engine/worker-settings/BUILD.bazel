@@ -1,6 +1,7 @@
 load("@mono_crates_rs//boss-worker-settings:data.bzl", "all_crate_deps")
 load("@rules_python//python:defs.bzl", "py_test")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("//tools/boss/engine/service-fixture-adapters:fixture_control_consumers.bzl", "WORKER_SETTINGS_VISIBILITY")
 
 exports_files(["Cargo.toml"])
 
@@ -33,11 +34,7 @@ rust_library(
     crate_name = "boss_worker_settings",
     crate_root = "src/lib.rs",
     edition = "2024",
-    visibility = [
-        "//tools/boss/engine/core:__pkg__",
-        "//tools/boss/engine/execution-runner:__pkg__",
-        "//tools/boss/engine/service-fixture-adapters:__pkg__",
-    ],
+    visibility = WORKER_SETTINGS_VISIBILITY,
     deps = DEPS,
 )
 
@@ -50,11 +47,7 @@ rust_library(
     crate_name = "boss_worker_settings",
     crate_root = "src/lib.rs",
     edition = "2024",
-    visibility = [
-        "//tools/boss/engine/core:__pkg__",
-        "//tools/boss/engine/execution-runner:__pkg__",
-        "//tools/boss/engine/service-fixture-adapters:__pkg__",
-    ],
+    visibility = WORKER_SETTINGS_VISIBILITY,
     deps = DEPS,
 )
 
