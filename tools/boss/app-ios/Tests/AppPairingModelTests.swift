@@ -56,7 +56,8 @@ final class AppPairingModelTests: XCTestCase {
                 )
             },
             runWatch: watch != nil,
-            watch: watch
+            watch: watch,
+            productSelectionStore: MemoryProductSelectionStore()
         )
     }
 
@@ -443,7 +444,8 @@ final class BoardProductsReconnectTests: XCTestCase {
                     statusGate.withLock { $0 = continuation }
                 }
             },
-            boardTransport: ReconnectStubBoardTransport()
+            boardTransport: ReconnectStubBoardTransport(),
+            productSelectionStore: MemoryProductSelectionStore()
         )
         model.start()
 

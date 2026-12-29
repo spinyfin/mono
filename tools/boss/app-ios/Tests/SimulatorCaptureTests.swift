@@ -215,4 +215,25 @@ final class SimulatorCaptureTests: XCTestCase {
         XCTAssertEqual(DeviceSessionSheet.healthLabel(status: .unauthorized, engine: nil), "Unpaired")
         XCTAssertEqual(DeviceSessionSheet.healthLabel(status: .connecting, engine: nil), "Connecting")
     }
+
+    func testCaptureBoardDoesNotWriteTheStandardProductPreference() throws {
+        let key = "work.selectedProductID"
+        let previous = UserDefaults.standard.object(forKey: key)
+        defer {
+            if let previous {
+                UserDefaults.standard.set(previous, forKey: key)
+            } else {
+                UserDefaults.standard.removeObject(forKey: key)
+            }
+        }
+        UserDefaults.standard.set("prod-from-defaults", forKey: key)
+
+        let capture = SimulatorCapture(scene: .tabsReady)
+        let model = capture.makeModel()
+        model.start()
+        let board = try XCTUnwrap(model.board)
+        board.selectProduct("prod-mono")
+        XCTAssertEqual(UserDefaults.standard.string(forKey: key), "prod-from-defaults")
+        model.unpair()
+    }
 }

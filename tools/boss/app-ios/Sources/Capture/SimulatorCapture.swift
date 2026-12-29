@@ -10,9 +10,10 @@ import Synchronization
 
 /// Launch-argument fixtures for Simulator screenshots.
 ///
-/// Injects a `CredentialsStore`, clipboard, redeem handler, status `watch` and
-/// chat transport at `AppModel`'s initializer. None of them dial the engine,
-/// so screenshots taken this way do not show a live connection. Pass:
+/// Injects a `CredentialsStore`, in-memory product preference, clipboard,
+/// redeem handler, status `watch` and chat transport at `AppModel`'s
+/// initializer. None of them dial the engine, so screenshots taken this way
+/// do not show a live connection. Pass:
 ///
 /// `--capture-scene <name> [--capture-appearance light|dark]`
 @MainActor
@@ -134,7 +135,8 @@ final class SimulatorCapture {
             runWatch: needsWatch,
             watch: needsWatch ? watch : nil,
             chatTransport: chatTransport,
-            boardTransport: FixtureBoardTransport(capabilities: boardCapabilities)
+            boardTransport: FixtureBoardTransport(capabilities: boardCapabilities),
+            productSelectionStore: MemoryProductSelectionStore()
         )
     }
 
@@ -362,5 +364,16 @@ private final class MemoryCredentialsStore: CredentialsStore, Sendable {
     }
 
     func delete() throws { stored.withLock { $0 = nil } }
+}
+
+@MainActor
+private final class MemoryProductSelectionStore: ProductSelectionStore {
+    private var productID: String?
+
+    func load() -> String? { productID }
+
+    func save(_ productID: String) {
+        self.productID = productID
+    }
 }
 #endif

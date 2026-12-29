@@ -824,7 +824,8 @@ final class CoordinatorChatViewModelTests: XCTestCase {
         let app = AppModel(
             store: StaticCredentialsStore(credentials: SimulatorCapture.fixtureCredentials),
             runWatch: false,
-            chatTransport: transport)
+            chatTransport: transport,
+            productSelectionStore: MemoryProductSelectionStore())
         app.start()
         let chat = try XCTUnwrap(app.chat)
         await goLive(chat, [])
