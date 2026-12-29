@@ -449,10 +449,15 @@ final class PRDiffNativeViewTests: XCTestCase {
         return view.subviews.lazy.compactMap { self.segmentedControl(in: $0) }.first
     }
 
+    private struct SurfaceTimeout: Error {}
+
     private func waitUntil(_ condition: () -> Bool) async throws {
         let deadline = Date().addingTimeInterval(10)
         while !condition(), Date() < deadline { try await Task.sleep(for: .milliseconds(20)) }
-        XCTAssertTrue(condition(), "Diff surface did not settle")
+        guard condition() else {
+            XCTFail("Diff surface did not settle")
+            throw SurfaceTimeout()
+        }
     }
 
     private func tallFile(_ path: String) -> PRDiffFile {
