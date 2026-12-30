@@ -2,20 +2,6 @@
 use super::*;
 use fs4::fs_std::FileExt;
 
-pub(crate) const RETENTION_INDEXES_MIGRATION_ID: &str = "20261122_0515_review_guide_retention_indexes";
-
-pub(crate) fn migrate_retention_indexes(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE INDEX IF NOT EXISTS pr_review_guide_versions_attempt_idx
-             ON pr_review_guide_versions(attempt_id);
-         CREATE INDEX IF NOT EXISTS pr_review_guide_versions_comparison_idx
-             ON pr_review_guide_versions(comparison_id);
-         CREATE INDEX IF NOT EXISTS pr_review_guide_updates_previous_version_idx
-             ON pr_review_guide_updates(previous_version_id);",
-    )?;
-    Ok(())
-}
-
 pub(crate) struct SourceRetentionPolicy {
     pub terminal_age_seconds: i64,
     pub recent_comparisons: i64,

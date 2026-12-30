@@ -1,18 +1,20 @@
 use super::*;
 
-fn legacy_db() -> Connection {
-    let conn = Connection::open_in_memory().unwrap();
+/// A fresh database, so the triggers under test are the ones the schema
+/// baseline installs.
+fn history_db() -> (tempfile::TempDir, WorkDb) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = crate::test_support::open_with_cached_schema(dir.path().join("history.db")).unwrap();
+    let conn = db.connect().unwrap();
     conn.execute_batch(
-        "CREATE TABLE tasks (id TEXT PRIMARY KEY, kind TEXT, status TEXT, completed_at TEXT);
-         CREATE TABLE operator_questions (id TEXT PRIMARY KEY, status TEXT, answered_at TEXT);
-         CREATE TABLE work_executions (id TEXT PRIMARY KEY, work_item_id TEXT, owner_task_id TEXT,
-            kind TEXT, status TEXT, run_done_outcome TEXT, run_done_declared_at TEXT, finished_at TEXT, created_at TEXT,
-            pr_head_after TEXT, revision_stop_contributed_head TEXT);
-         CREATE TABLE task_status_audit (id INTEGER PRIMARY KEY, work_item_id TEXT, property TEXT,
-            old_value TEXT, new_value TEXT, basis TEXT, changed_at TEXT, age_is_lower_bound INTEGER);",
+        "INSERT INTO products (id, name, slug, status, created_at, updated_at)
+            VALUES ('product', 'Timeline', 'timeline', 'active', '1790000000', '1790000000');
+         INSERT INTO tasks (id, product_id, kind, name, status, created_at, updated_at)
+            VALUES ('root', 'product', 'task', 'Root', 'active', '1790000000', '1790000000');",
     )
     .unwrap();
-    conn
+    drop(conn);
+    (dir, db)
 }
 
 fn delivered(conn: &Connection, id: &str) -> Option<String> {
@@ -23,50 +25,18 @@ fn delivered(conn: &Connection, id: &str) -> Option<String> {
 }
 
 #[test]
-fn migration_recovers_only_durable_delivery_times_and_is_idempotent() {
-    let conn = legacy_db();
+fn live_delivery_and_bulk_withdrawals_stamp_the_transition_once() {
+    let (_dir, db) = history_db();
+    let mut conn = db.connect().unwrap();
     conn.execute_batch(
-        "INSERT INTO tasks VALUES ('declared', 'revision', 'in_review', NULL),
-            ('audited', 'revision', 'done', '1790000900'),
-            ('completed', 'revision', 'done', '1790000300'),
-            ('unknown', 'revision', 'in_review', NULL),
-            ('archived', 'revision', 'archived', '1790000400');
-         INSERT INTO work_executions VALUES ('execution', 'declared', NULL, 'revision_implementation', 'completed',
-            'delivered', '1790000100', '1790000200', '1790000000', NULL, NULL);
-         INSERT INTO task_status_audit VALUES (1, 'audited', 'status', 'active', 'in_review',
-            'record_worker_pr_completion', '1790000200', 0),
-            (2, 'unknown', 'status', 'active', 'in_review', 'unknown_legacy', '1790000500', 1);
-         INSERT INTO operator_questions VALUES ('unknown_withdrawal', 'withdrawn', '1790000400');",
+        "INSERT INTO tasks (id, product_id, kind, parent_task_id, name, status, created_at, updated_at)
+            VALUES ('revision', 'product', 'revision', 'root', 'Revision', 'active', '1790000000', '1790000000');
+         INSERT INTO work_executions (id, work_item_id, kind, status, repo_remote_url, created_at)
+            VALUES ('execution', 'revision', 'revision_implementation', 'running', 'repo', '1790000000');
+         UPDATE work_executions SET run_done_outcome = 'delivered', run_done_declared_at = '1790000100'
+            WHERE id = 'execution';",
     )
     .unwrap();
-    migrate(&conn).unwrap();
-    migrate(&conn).unwrap();
-    assert_eq!(delivered(&conn, "declared").as_deref(), Some("1790000100"));
-    assert_eq!(delivered(&conn, "audited").as_deref(), Some("1790000200"));
-    assert_eq!(delivered(&conn, "completed").as_deref(), Some("1790000300"));
-    assert_eq!(delivered(&conn, "unknown"), None);
-    assert_eq!(delivered(&conn, "archived"), None);
-    let withdrawn: Option<String> = conn
-        .query_row(
-            "SELECT withdrawn_at FROM operator_questions WHERE id = 'unknown_withdrawal'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(withdrawn, None);
-}
-
-#[test]
-fn live_delivery_and_bulk_withdrawals_stamp_the_transition_once() {
-    let mut conn = legacy_db();
-    migrate(&conn).unwrap();
-    conn.execute_batch(
-        "INSERT INTO tasks (id, kind, status) VALUES ('revision', 'revision', 'active');
-         INSERT INTO work_executions (id, work_item_id, kind) VALUES ('execution', 'revision', 'revision_implementation');
-         UPDATE work_executions SET run_done_outcome = 'delivered', run_done_declared_at = '1790000100'
-            WHERE id = 'execution';
-         INSERT INTO operator_questions (id, status) VALUES ('a', 'open'), ('b', 'open');",
-    ).unwrap();
     assert_eq!(delivered(&conn, "revision"), None, "declaration is not delivery");
     conn.execute("UPDATE tasks SET status = 'in_review' WHERE id = 'revision'", [])
         .unwrap();
@@ -78,6 +48,13 @@ fn live_delivery_and_bulk_withdrawals_stamp_the_transition_once() {
     )
     .unwrap();
     assert_eq!(delivered(&conn, "revision"), Some(occurrence));
+    // Opened after the revision finishes, so finishing does not withdraw them first.
+    conn.execute_batch(
+        "INSERT INTO operator_questions (id, work_item_id, execution_id, proposal_id, question_json, status, created_at)
+            VALUES ('a', 'root', 'execution', 'proposal-a', '{}', 'open', '1790000000'),
+                   ('b', 'revision', 'execution', 'proposal-b', '{}', 'open', '1790000000');",
+    )
+    .unwrap();
     // A rollback must also roll back the occurrence timestamp.
     {
         let tx = conn.transaction().unwrap();
@@ -187,10 +164,11 @@ fn new_runs_record_start_and_terminal_times_without_overwriting_explicit_times()
 
 #[test]
 fn head_observation_is_recorded_before_execution_finishes_and_not_refreshed() {
-    let conn = legacy_db();
-    migrate(&conn).unwrap();
+    let (_dir, db) = history_db();
+    let conn = db.connect().unwrap();
     conn.execute_batch(
-        "INSERT INTO work_executions (id) VALUES ('execution');
+        "INSERT INTO work_executions (id, work_item_id, kind, status, repo_remote_url, created_at)
+            VALUES ('execution', 'root', 'task_implementation', 'running', 'repo', '1790000000');
         UPDATE work_executions SET pr_head_after = 'head' WHERE id = 'execution';",
     )
     .unwrap();
@@ -215,55 +193,48 @@ fn head_observation_is_recorded_before_execution_finishes_and_not_refreshed() {
 }
 
 #[test]
-fn unsuccessful_declarations_never_record_delivery_live_or_during_migration() {
+fn unsuccessful_declarations_never_record_delivery() {
     for status in ["running", "failed", "orphaned"] {
-        for live in [false, true] {
-            let conn = legacy_db();
-            if live {
-                migrate(&conn).unwrap();
-            }
-            conn.execute(
-                "INSERT INTO tasks (id, kind, status) VALUES ('revision', 'revision', 'active')",
-                [],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO work_executions (id, work_item_id, kind, status)
-                 VALUES ('execution', 'revision', 'revision_implementation', ?1)",
-                [status],
-            )
-            .unwrap();
-            conn.execute(
-                "UPDATE work_executions SET run_done_outcome = 'delivered',
-                 run_done_declared_at = '1790000100', finished_at = '1790000200'",
-                [],
-            )
-            .unwrap();
-            if !live {
-                migrate(&conn).unwrap();
-            }
-            assert_eq!(delivered(&conn, "revision"), None, "{status}, live={live}");
-        }
+        let (_dir, db) = history_db();
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "INSERT INTO tasks (id, product_id, kind, parent_task_id, name, status, created_at, updated_at)
+             VALUES ('revision', 'product', 'revision', 'root', 'Revision', 'active', '1790000000', '1790000000')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO work_executions (id, work_item_id, kind, status, repo_remote_url, created_at)
+             VALUES ('execution', 'revision', 'revision_implementation', ?1, 'repo', '1790000000')",
+            [status],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE work_executions SET run_done_outcome = 'delivered',
+             run_done_declared_at = '1790000100', finished_at = '1790000200'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(delivered(&conn, "revision"), None, "{status}");
     }
 }
 
 #[test]
-fn parent_merge_preserves_migrated_unknown_delivery_time() {
+fn parent_merge_preserves_unknown_delivery_time() {
     let dir = tempfile::tempdir().unwrap();
     let db = crate::test_support::open_with_cached_schema(dir.path().join("legacy-review.db")).unwrap();
     let conn = db.connect().unwrap();
     conn.execute_batch(
-        "DROP TRIGGER history_revision_insert_delivered;
-         INSERT INTO products (id, name, slug, status, created_at, updated_at)
+        "INSERT INTO products (id, name, slug, status, created_at, updated_at)
             VALUES ('product', 'Timeline', 'timeline', 'active', '1790000000', '1790000000');
          INSERT INTO tasks (id, product_id, kind, name, status, created_at, updated_at)
             VALUES ('root', 'product', 'task', 'Root', 'active', '1790000000', '1790000000');
          INSERT INTO tasks (id, product_id, kind, parent_task_id, name, status, created_at, updated_at)
             VALUES ('legacy', 'product', 'revision', 'root', 'Legacy', 'in_review', '1790000000', '1790000000'),
-                   ('new', 'product', 'revision', 'root', 'New', 'active', '1790000000', '1790000000');",
+                   ('new', 'product', 'revision', 'root', 'New', 'active', '1790000000', '1790000000');
+         UPDATE tasks SET revision_delivered_at = NULL WHERE id = 'legacy';",
     )
     .unwrap();
-    migrate(&conn).unwrap();
     assert_eq!(delivered(&conn, "legacy"), None);
     conn.execute("UPDATE tasks SET status = 'in_review' WHERE id = 'new'", [])
         .unwrap();
@@ -271,9 +242,6 @@ fn parent_merge_preserves_migrated_unknown_delivery_time() {
     crate::chain_helpers::flip_in_review_revisions_to_done(&conn, "root", "1890000000").unwrap();
     assert_eq!(delivered(&conn, "legacy"), None);
     assert_eq!(delivered(&conn, "new"), Some(new_delivery));
-    // Even a repeated backfill must not reinterpret the parent merge as delivery.
-    migrate(&conn).unwrap();
-    assert_eq!(delivered(&conn, "legacy"), None);
     drop(conn);
     let snapshot = db.work_item_history_snapshot("root").unwrap();
     let legacy = snapshot.revisions.iter().find(|r| r.id == "legacy").unwrap();

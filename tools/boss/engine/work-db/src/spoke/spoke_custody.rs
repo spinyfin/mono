@@ -19,8 +19,6 @@
 //! engine's existing consumers decide.
 use crate::*;
 
-pub(crate) const MIGRATION_ID: &str = "20261112_2330_spoke_custody";
-
 /// Where one resource's custody stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CustodyState {
@@ -106,35 +104,6 @@ pub struct SpokeCustody {
 
 fn now_ms() -> i64 {
     boss_engine_utils::epoch_time::now_epoch_ms() as i64
-}
-
-pub(crate) fn migrate(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS spoke_custody (
-            execution_id          TEXT NOT NULL,
-            assignment_generation INTEGER NOT NULL,
-            resource              TEXT NOT NULL,
-            host_id               TEXT NOT NULL,
-            run_id                TEXT NOT NULL,
-            kind                  TEXT NOT NULL,
-            state                 TEXT NOT NULL,
-            path                  TEXT NOT NULL DEFAULT '',
-            materialized          INTEGER NOT NULL DEFAULT 0,
-            total_bytes           INTEGER,
-            artifact_kind         INTEGER,
-            expected_digest       TEXT,
-            metadata_json         TEXT,
-            caught_up             INTEGER NOT NULL DEFAULT 0,
-            reason                TEXT,
-            source_sequence       INTEGER NOT NULL DEFAULT 0,
-            created_at_ms         INTEGER NOT NULL,
-            updated_at_ms         INTEGER NOT NULL,
-            PRIMARY KEY (execution_id, assignment_generation, resource)
-         );
-         CREATE INDEX IF NOT EXISTS spoke_custody_kind_idx
-            ON spoke_custody(execution_id, kind, source_sequence);",
-    )?;
-    Ok(())
 }
 
 const COLUMNS: &str = "execution_id, assignment_generation, resource, host_id, run_id, kind, state, path,

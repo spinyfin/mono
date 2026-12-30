@@ -45,24 +45,6 @@ fn sample_wait_input(execution_id: &str, decided_at: i64, next_eligible_at: i64)
 }
 
 #[test]
-fn migrate_is_idempotent_and_preserves_existing_rows() {
-    let db = WorkDb::open_in_memory().unwrap();
-    let exec_id = seed_execution(&db, "idempotent");
-    let inserted = db
-        .record_route_decision(&sample_routed_input(&exec_id, 1_700_000_000))
-        .unwrap();
-    assert!(inserted.was_inserted());
-
-    let conn = db.connect().unwrap();
-    migrate(&conn).unwrap();
-    drop(conn);
-
-    let rows = db.list_route_decisions_for_execution(&exec_id).unwrap();
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0], *inserted.decision());
-}
-
-#[test]
 fn round_trip_preserves_all_summary_columns_and_snapshot_json() {
     let db = WorkDb::open_in_memory().unwrap();
     let exec_routed = seed_execution(&db, "routed");

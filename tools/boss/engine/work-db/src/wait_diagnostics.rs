@@ -4,40 +4,9 @@ use std::sync::{LazyLock, Mutex};
 
 use super::*;
 
-pub(super) const MIGRATION_ID: &str = "20261118_0600_execution_state_transitions";
-
 /// How long one anomaly stays suppressed. An anomaly still present after this
 /// long is reported again, so a wait that outlives a log rotation stays visible.
 const REPORT_TTL_SECS: i64 = 3600;
-
-/// Execution-level transition times, which `task_status_audit` cannot give: a
-/// claim, a claim release or a wait-reason change never moves `tasks.status`.
-pub(super) fn migrate(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS execution_state_transitions (
-            execution_id TEXT PRIMARY KEY REFERENCES work_executions(id) ON DELETE CASCADE,
-            changed_at INTEGER NOT NULL,
-            age_is_lower_bound INTEGER NOT NULL DEFAULT 0
-         );
-         INSERT OR IGNORE INTO execution_state_transitions (execution_id, changed_at, age_is_lower_bound)
-            SELECT id, CAST(strftime('%s','now') AS INTEGER), 1 FROM work_executions;
-         CREATE TRIGGER IF NOT EXISTS execution_state_transitions_insert AFTER INSERT ON work_executions
-         BEGIN
-            INSERT INTO execution_state_transitions (execution_id, changed_at)
-                VALUES (NEW.id, CAST(strftime('%s','now') AS INTEGER))
-                ON CONFLICT(execution_id) DO UPDATE SET changed_at = excluded.changed_at, age_is_lower_bound = 0;
-         END;
-         CREATE TRIGGER IF NOT EXISTS execution_state_transitions_update
-         AFTER UPDATE OF status, dispatch_wait_reason ON work_executions
-         WHEN OLD.status IS NOT NEW.status OR OLD.dispatch_wait_reason IS NOT NEW.dispatch_wait_reason
-         BEGIN
-            INSERT INTO execution_state_transitions (execution_id, changed_at)
-                VALUES (NEW.id, CAST(strftime('%s','now') AS INTEGER))
-                ON CONFLICT(execution_id) DO UPDATE SET changed_at = excluded.changed_at, age_is_lower_bound = 0;
-         END;",
-    )?;
-    Ok(())
-}
 
 /// One item whose classification came out unclassified. `execution_id` is the
 /// row the classifier consulted, and `None` means it consulted none: the log

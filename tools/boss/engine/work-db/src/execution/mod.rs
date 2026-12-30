@@ -5,7 +5,6 @@ pub(crate) mod execution_experiments;
 pub(crate) mod execution_guardrails;
 pub(crate) mod execution_launch_config;
 pub(crate) mod execution_query;
-pub(crate) mod execution_recovery_rearm;
 pub(crate) mod execution_retention;
 pub(crate) mod execution_wait_resume;
 pub(crate) mod executions_runs;

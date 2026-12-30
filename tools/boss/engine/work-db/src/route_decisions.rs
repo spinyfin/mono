@@ -14,9 +14,6 @@ use rusqlite::types::Value;
 
 use super::*;
 
-/// Ledger id of the migration that creates `route_decisions`.
-pub(crate) const MIGRATION_ID: &str = "20261214_0710_route_decisions";
-
 /// How long route decision input/candidate snapshots are retained before being
 /// cleared to `NULL`. Matches [`crate::DRIVER_QUOTA_RETENTION_DAYS`].
 pub const ROUTE_DECISION_SNAPSHOT_RETENTION_DAYS: i64 = 30;
@@ -39,41 +36,6 @@ pub const ROUTE_LAUNCH_OUTCOME_FAILED_BEFORE_BRIEF: &str = "failed_before_brief"
 const COLUMNS: &str = "id, execution_id, decided_at, mode, policy_digest, work_class, band, tier, \
     chosen_driver, chosen_model, chosen_effort, basis, legacy_driver, wait_reason, \
     next_eligible_at, launch_outcome, trial_key, trial_arm, snapshot_json";
-
-/// Idempotent: creates `route_decisions` and its query/retention indexes.
-pub(crate) fn migrate(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS route_decisions (
-             id               INTEGER PRIMARY KEY AUTOINCREMENT,
-             execution_id     TEXT    NOT NULL REFERENCES work_executions(id) ON DELETE CASCADE,
-             decided_at       INTEGER NOT NULL,
-             mode             TEXT    NOT NULL,
-             policy_digest    TEXT    NOT NULL,
-             work_class       TEXT    NOT NULL,
-             band             TEXT    NOT NULL,
-             tier             TEXT    NOT NULL,
-             chosen_driver    TEXT,
-             chosen_model     TEXT,
-             chosen_effort    TEXT,
-             basis            TEXT    NOT NULL,
-             legacy_driver    TEXT,
-             wait_reason      TEXT,
-             next_eligible_at INTEGER,
-             launch_outcome   TEXT,
-             trial_key        TEXT,
-             trial_arm        TEXT,
-             snapshot_json    TEXT
-         );
-         CREATE INDEX IF NOT EXISTS idx_route_decisions_execution_id
-             ON route_decisions (execution_id, id);
-         CREATE INDEX IF NOT EXISTS idx_route_decisions_decided_at
-             ON route_decisions (decided_at DESC, id DESC);
-         CREATE INDEX IF NOT EXISTS idx_route_decisions_snapshot_retention
-             ON route_decisions (decided_at)
-             WHERE snapshot_json IS NOT NULL;",
-    )?;
-    Ok(())
-}
 
 /// One stored routing decision row.
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]

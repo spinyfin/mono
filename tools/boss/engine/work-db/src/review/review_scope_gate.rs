@@ -37,61 +37,6 @@ const FINDINGS_JSON_MARKER: &str = "FINDINGS_JSON:\n";
 /// title, so a long title cannot crowd out the "Scope decision for PR #n" lead.
 const TITLE_NAME_MAX_CHARS: usize = 72;
 
-const MIGRATE_REVIEW_SCOPE_DECISIONS_SQL: &str = "
-CREATE TABLE IF NOT EXISTS pr_review_scope_decisions (
-    id TEXT PRIMARY KEY,
-    product_id TEXT NOT NULL,
-    work_item_id TEXT NOT NULL,
-    decision_task_id TEXT NOT NULL,
-    proposal_id TEXT NOT NULL,
-    pr_number INTEGER NOT NULL,
-    review_round INTEGER NOT NULL,
-    finding_id TEXT NOT NULL,
-    finding_file TEXT NOT NULL,
-    finding_title TEXT NOT NULL,
-    finding_key TEXT NOT NULL,
-    severity TEXT NOT NULL,
-    scope_reason TEXT NOT NULL,
-    trigger_a INTEGER NOT NULL DEFAULT 0,
-    trigger_b INTEGER NOT NULL DEFAULT 0,
-    trigger_c INTEGER NOT NULL DEFAULT 0,
-    trigger_d INTEGER NOT NULL DEFAULT 0,
-    answer TEXT NOT NULL DEFAULT 'unanswered',
-    raised_at INTEGER NOT NULL,
-    answered_at INTEGER,
-    UNIQUE(proposal_id, finding_id)
-);
-CREATE INDEX IF NOT EXISTS idx_pr_review_scope_decisions_cycle
-    ON pr_review_scope_decisions (work_item_id, answer);
-CREATE INDEX IF NOT EXISTS idx_pr_review_scope_decisions_stats
-    ON pr_review_scope_decisions (product_id, raised_at);
-";
-
-pub(crate) fn migrate_review_scope_decisions(conn: &Connection) -> Result<()> {
-    conn.execute_batch(MIGRATE_REVIEW_SCOPE_DECISIONS_SQL)?;
-    Ok(())
-}
-
-pub(crate) const PR_LINKS_MIGRATION_ID: &str = "20261201_0600_review_scope_decision_pr_links";
-
-/// Adds the PR link and title to each persisted decision row. They are plain
-/// reference columns: nothing binds the decision chore to the PR lifecycle.
-pub(crate) fn migrate_review_scope_decision_pr_links(conn: &Connection) -> Result<()> {
-    for column in ["pr_url", "pr_title"] {
-        let present: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM pragma_table_info('pr_review_scope_decisions') WHERE name = ?1",
-            params![column],
-            |row| row.get(0),
-        )?;
-        if present == 0 {
-            conn.execute_batch(&format!(
-                "ALTER TABLE pr_review_scope_decisions ADD COLUMN {column} TEXT"
-            ))?;
-        }
-    }
-    Ok(())
-}
-
 /// The review round a scope decision belongs to.
 pub(crate) struct ScopeDecisionRound<'a> {
     pub cycle_root_id: &'a str,
@@ -247,15 +192,6 @@ pub(crate) fn migrate_backfill_missing_scope_decisions(conn: &Connection) -> Res
             &scoped,
         )?;
     }
-    Ok(())
-}
-
-/// Remove legacy display-only bindings; the question subject retains the link.
-pub(crate) fn migrate_scope_chore_bindings(conn: &Connection) -> Result<()> {
-    conn.execute(
-        "UPDATE tasks SET pr_url = NULL WHERE created_via LIKE 'pr_review:scope:%'",
-        [],
-    )?;
     Ok(())
 }
 

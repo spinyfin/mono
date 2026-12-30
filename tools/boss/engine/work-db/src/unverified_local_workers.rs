@@ -6,42 +6,17 @@
 //! running with no pane to find. The startup scan in
 //! `boss_engine::unverified_local_workers` decides, per execution, whether such
 //! a row still has a live process or is a spawn that never completed; this
-//! module supplies the candidate query, the per-execution terminalization, and
-//! the migration that clears the global dispatch hold earlier builds stored.
+//! module supplies the candidate query and the per-execution terminalization.
 //! No state of one execution gates dispatch of any other.
 
 use anyhow::Result;
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::OptionalExtension;
 
 use super::WorkDb;
-
-/// `metadata` key under which earlier builds persisted the global
-/// local-dispatch hold.
-const LEGACY_HOLD_METADATA_KEY: &str = "local_worker_startup_quarantine";
-
-/// `work_attention_items.kind` earlier builds filed alongside the hold.
-const LEGACY_HOLD_ATTENTION_KIND: &str = "local_worker_startup_quarantine";
-
-/// Migration id for [`migrate_clear_legacy_dispatch_hold`].
-pub(super) const CLEAR_LEGACY_HOLD_MIGRATION_ID: &str = "20261130_1700_clear_local_dispatch_hold";
 
 /// Reason recorded on an execution whose spawn was cut short by an engine
 /// restart and whose worker left no trace.
 pub const INTERRUPTED_SPAWN_REASON: &str = "worker spawn interrupted: no pane found after engine restart";
-
-/// Drop the stored local-dispatch hold and resolve its attention items, so an
-/// engine that was holding dispatch when this build ships is unblocked by
-/// installing it. Idempotent: a database that never held anything is left
-/// untouched.
-pub(super) fn migrate_clear_legacy_dispatch_hold(conn: &Connection) -> Result<()> {
-    conn.execute("DELETE FROM metadata WHERE key = ?1", [LEGACY_HOLD_METADATA_KEY])?;
-    conn.execute(
-        "UPDATE work_attention_items SET status = 'resolved', resolved_at = ?2
-         WHERE kind = ?1 AND status != 'resolved'",
-        rusqlite::params![LEGACY_HOLD_ATTENTION_KIND, super::now_string()],
-    )?;
-    Ok(())
-}
 
 #[work_db_boundary::instrument]
 impl WorkDb {
@@ -110,20 +85,8 @@ impl WorkDb {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::WorkDbTestCreators;
     use crate::{CreateChoreInput, RequestExecutionInput};
-
-    #[test]
-    fn upgrade_is_a_no_op_on_a_database_that_never_held_dispatch() {
-        let (_dir, db) = crate::test_support::open_db();
-        {
-            let conn = db.connect().unwrap();
-            migrate_clear_legacy_dispatch_hold(&conn).unwrap();
-            migrate_clear_legacy_dispatch_hold(&conn).unwrap();
-        }
-        assert_eq!(db.get_metadata(LEGACY_HOLD_METADATA_KEY).unwrap(), None);
-    }
 
     #[test]
     fn candidates_are_non_terminal_local_runs_without_a_tmux_identity() {

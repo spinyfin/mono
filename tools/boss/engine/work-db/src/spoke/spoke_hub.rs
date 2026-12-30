@@ -18,10 +18,6 @@
 //! The ingress sink that stores spoke observations joins the same database.
 use crate::*;
 
-pub(crate) const MIGRATION_ID: &str = "20261106_1500_spoke_hub_assignments_and_outbox";
-pub(crate) const RUN_INDEX_MIGRATION_ID: &str = "20261107_1600_host_commands_run_idx";
-pub(crate) const LEGACY_DESTINATION_MIGRATION_ID: &str = "20261108_2100_legacy_destination_claims";
-
 /// Most unsettled commands and encoded bytes one host may hold.
 pub const MAX_UNSETTLED_HOST_COMMANDS: i64 = 1024;
 pub const MAX_UNSETTLED_HOST_COMMAND_BYTES: i64 = 64 * 1024 * 1024;
@@ -52,81 +48,6 @@ pub fn host_command_spawn_id(run_id: &str) -> String {
 /// part of its own, so retention and the adapter cannot disagree about it.
 pub fn host_command_stop_id(grace_ms: u32, run_id: &str) -> String {
     format!("{HOST_COMMAND_STOP_PREFIX}{grace_ms}-{run_id}")
-}
-
-pub(crate) fn migrate(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS spoke_assignments (
-            execution_id          TEXT NOT NULL,
-            assignment_generation INTEGER NOT NULL,
-            run_id                TEXT NOT NULL UNIQUE,
-            spawn_token           TEXT NOT NULL UNIQUE,
-            host_id               TEXT NOT NULL,
-            repo_id               TEXT,
-            workspace_id          TEXT,
-            lease_id              TEXT,
-            display_path          TEXT,
-            pane_pid              INTEGER,
-            in_doubt              INTEGER NOT NULL DEFAULT 0,
-            created_at_ms         INTEGER NOT NULL,
-            resolved_at_ms        INTEGER,
-            resolution            TEXT,
-            PRIMARY KEY (execution_id, assignment_generation)
-         );
-         CREATE UNIQUE INDEX IF NOT EXISTS spoke_assignments_open_idx
-            ON spoke_assignments(execution_id) WHERE resolved_at_ms IS NULL;
-         CREATE INDEX IF NOT EXISTS spoke_assignments_lease_idx
-            ON spoke_assignments(host_id, lease_id) WHERE lease_id IS NOT NULL;
-         CREATE TABLE IF NOT EXISTS host_transports (
-            host_id       TEXT PRIMARY KEY,
-            transport     TEXT NOT NULL,
-            updated_at_ms INTEGER NOT NULL
-         );
-         CREATE TABLE IF NOT EXISTS host_command_journals (
-            host_id    TEXT PRIMARY KEY,
-            journal_id TEXT NOT NULL,
-            received   INTEGER NOT NULL DEFAULT 0
-         );
-         CREATE TABLE IF NOT EXISTS host_commands (
-            host_id          TEXT NOT NULL,
-            command_id       TEXT NOT NULL,
-            sequence         INTEGER,
-            run_execution_id TEXT,
-            run_generation   INTEGER,
-            run_id           TEXT,
-            spawn_token      TEXT,
-            request          BLOB NOT NULL,
-            wire             BLOB NOT NULL,
-            result           BLOB,
-            created_at_ms    INTEGER NOT NULL,
-            settled_at_ms    INTEGER,
-            PRIMARY KEY (host_id, command_id)
-         );
-         CREATE UNIQUE INDEX IF NOT EXISTS host_commands_sequence_idx
-            ON host_commands(host_id, sequence) WHERE sequence IS NOT NULL;",
-    )?;
-    Ok(())
-}
-
-pub(crate) fn migrate_host_commands_run_idx(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE INDEX IF NOT EXISTS host_commands_run_idx
-         ON host_commands(run_execution_id, run_generation)
-         WHERE run_execution_id IS NOT NULL",
-    )?;
-    Ok(())
-}
-
-pub(crate) fn migrate_legacy_destinations(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS legacy_destinations (
-            execution_id  TEXT PRIMARY KEY,
-            host_id       TEXT NOT NULL,
-            transport     TEXT NOT NULL,
-            claimed_at_ms INTEGER NOT NULL
-         );",
-    )?;
-    Ok(())
 }
 
 /// The durable ownership of one execution attempt by one spoke host.

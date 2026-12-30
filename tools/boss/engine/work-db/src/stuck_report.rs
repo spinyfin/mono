@@ -586,29 +586,3 @@ pub(super) fn questions_by_kind(conn: &Connection, since: i64, now: i64) -> Resu
         .query_map(params![since, now], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?)
 }
-
-pub(super) fn migrate_wait_history(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "INSERT INTO task_status_audit
-         (work_item_id, property, new_value, actor, changed_at, basis, age_is_lower_bound)
-         SELECT work_item_id, 'execution_waiting_human', id, 'engine', strftime('%s','now'),
-                'unknown_legacy', 1 FROM work_executions e WHERE NOT EXISTS (SELECT 1 FROM task_status_audit a WHERE a.property = 'execution_waiting_human' AND a.new_value = e.id) AND status = 'waiting_human'
-         AND EXISTS (SELECT 1 FROM tasks WHERE id = e.work_item_id);
-         CREATE TRIGGER IF NOT EXISTS execution_waiting_human_insert AFTER INSERT ON work_executions
-         WHEN NEW.status = 'waiting_human' AND EXISTS (SELECT 1 FROM tasks WHERE id = NEW.work_item_id) BEGIN
-            INSERT INTO task_status_audit
-                (work_item_id, property, new_value, actor, changed_at, basis)
-            VALUES (NEW.work_item_id, 'execution_waiting_human', NEW.id, 'engine',
-                    strftime('%s','now'), 'execution_waiting_human');
-         END;
-         CREATE TRIGGER IF NOT EXISTS execution_waiting_human_update AFTER UPDATE OF status ON work_executions
-         WHEN NEW.status = 'waiting_human' AND OLD.status IS NOT NEW.status
-         AND EXISTS (SELECT 1 FROM tasks WHERE id = NEW.work_item_id) BEGIN
-            INSERT INTO task_status_audit
-                (work_item_id, property, new_value, actor, changed_at, basis)
-            VALUES (NEW.work_item_id, 'execution_waiting_human', NEW.id, 'engine',
-                    strftime('%s','now'), 'execution_waiting_human');
-         END;",
-    )?;
-    Ok(())
-}

@@ -31,13 +31,6 @@
 //! durable and replay-safe.
 use crate::*;
 
-pub(crate) const MIGRATION_ID: &str = "20261112_1400_spoke_projection";
-/// Turn state for parked remote workers, and a persisted halt reason per host.
-pub(crate) const TURN_STATE_MIGRATION_ID: &str = "20261112_1900_spoke_turn_state";
-/// Submission-keyed run-write results, projection stall columns, and
-/// tombstones for unretained sequences that were receipted without a row.
-pub(crate) const APPLIED_WRITES_MIGRATION_ID: &str = "20261112_2315_spoke_applied_writes";
-
 /// Effect rows live in `spoke_effects.state`.
 const PENDING: &str = "pending";
 const DONE: &str = "done";
@@ -126,126 +119,6 @@ pub enum SpokeProjectionFault {
     /// The host's cursor belongs to another journal. Never reset automatically.
     #[error("the host's projection cursor belongs to another journal")]
     JournalChanged,
-}
-
-pub(crate) fn migrate(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS spoke_projection (
-            host_id    TEXT PRIMARY KEY,
-            journal_id TEXT NOT NULL,
-            applied    INTEGER NOT NULL DEFAULT 0
-         );
-         CREATE TABLE IF NOT EXISTS spoke_effects (
-            host_id       TEXT NOT NULL,
-            journal_id    TEXT NOT NULL,
-            sequence      INTEGER NOT NULL,
-            effect_kind   TEXT NOT NULL,
-            effect_key    TEXT NOT NULL,
-            state         TEXT NOT NULL,
-            payload       BLOB NOT NULL,
-            attempts      INTEGER NOT NULL DEFAULT 0,
-            rejections    INTEGER NOT NULL DEFAULT 0,
-            last_error    TEXT,
-            created_at_ms INTEGER NOT NULL,
-            updated_at_ms INTEGER NOT NULL,
-            PRIMARY KEY (host_id, journal_id, sequence, effect_kind, effect_key)
-         );
-         CREATE UNIQUE INDEX IF NOT EXISTS spoke_effects_key_idx
-            ON spoke_effects(host_id, effect_kind, effect_key);
-         CREATE INDEX IF NOT EXISTS spoke_effects_pending_idx
-            ON spoke_effects(host_id, sequence) WHERE state = 'pending';
-         CREATE TABLE IF NOT EXISTS spoke_pane_observations (
-            execution_id          TEXT NOT NULL,
-            assignment_generation INTEGER NOT NULL,
-            host_id               TEXT NOT NULL,
-            life                  INTEGER NOT NULL,
-            session               TEXT NOT NULL,
-            pane_id               TEXT NOT NULL,
-            pid                   INTEGER NOT NULL,
-            exit_code             INTEGER,
-            boot_id               TEXT NOT NULL,
-            source_sequence       INTEGER NOT NULL,
-            observed_at_ms        INTEGER NOT NULL,
-            PRIMARY KEY (execution_id, assignment_generation)
-         );",
-    )?;
-    Ok(())
-}
-
-pub(crate) fn migrate_turn_state(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS spoke_turn_state (
-            execution_id          TEXT PRIMARY KEY,
-            assignment_generation INTEGER NOT NULL,
-            parked                INTEGER NOT NULL
-         );",
-    )?;
-    let has_halt: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM pragma_table_info('spoke_projection') WHERE name = 'halt_reason'",
-        [],
-        |row| row.get(0),
-    )?;
-    if has_halt == 0 {
-        conn.execute_batch("ALTER TABLE spoke_projection ADD COLUMN halt_reason TEXT")?;
-    }
-    Ok(())
-}
-
-pub(crate) fn migrate_applied_writes(conn: &Connection) -> Result<()> {
-    let has_stall: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM pragma_table_info('spoke_projection') WHERE name = 'stall_reason'",
-        [],
-        |row| row.get(0),
-    )?;
-    if has_stall == 0 {
-        conn.execute_batch(
-            "ALTER TABLE spoke_projection ADD COLUMN stall_reason TEXT;
-             ALTER TABLE spoke_projection ADD COLUMN stalled_since_ms INTEGER",
-        )?;
-    }
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS spoke_applied_writes (
-            application_key TEXT PRIMARY KEY,
-            host_id TEXT NOT NULL,
-            contract TEXT NOT NULL,
-            accepted INTEGER NOT NULL,
-            reason TEXT NOT NULL,
-            result_json TEXT NOT NULL,
-            created_at_ms INTEGER NOT NULL
-         )",
-    )?;
-    // Backfill the holes the previous schema left above `pruned_through`.
-    // Before tombstones, the only way a sequence above the prune point could be
-    // receipted without a stored row was an unretained pane capture
-    // (`retain = false` advanced `received` and stored nothing), and the only
-    // `DELETE FROM spoke_ingress` is the prune, which moves `pruned_through`
-    // past what it removes. So at upgrade time every such hole is evidence of a
-    // live-only capture and nothing else, and it is filled as a frameless skip.
-    // Sequences at or below `pruned_through` are never touched. A retained
-    // frame that disappears after this migration is a hole with no tombstone,
-    // which still halts the host.
-    conn.execute_batch(
-        "WITH RECURSIVE seqs(host_id, journal_id, seq, received) AS (
-            SELECT host_id, journal_id, pruned_through + 1, received
-              FROM spoke_journals
-             WHERE received > pruned_through
-            UNION ALL
-            SELECT host_id, journal_id, seq + 1, received
-              FROM seqs
-             WHERE seq < received
-         )
-         INSERT OR IGNORE INTO spoke_ingress
-            (host_id, journal_id, sequence, frame, epoch, features, observed_at_ms)
-         SELECT host_id, journal_id, seq, X'', 0, '', 0
-           FROM seqs
-          WHERE NOT EXISTS (
-                SELECT 1 FROM spoke_ingress i
-                 WHERE i.host_id = seqs.host_id
-                   AND i.journal_id = seqs.journal_id
-                   AND i.sequence = seqs.seq
-          )",
-    )?;
-    Ok(())
 }
 
 /// Where one host's projection stands against its durable receipt.
@@ -1275,33 +1148,6 @@ mod tests {
         assert_eq!(
             db.check_spoke_projection_advance("host-a", "journal", 1).unwrap(),
             SpokeAdvance::AlreadyApplied
-        );
-    }
-
-    #[test]
-    fn upgrade_fills_only_holes_above_the_prune_point_with_frameless_tombstones() {
-        let db = db();
-        receive(&db, "host-a", 4);
-        {
-            let conn = db.connect().unwrap();
-            // An old-schema unretained capture at 3, and a pruned prefix.
-            conn.execute("DELETE FROM spoke_ingress WHERE sequence = 3", [])
-                .unwrap();
-            conn.execute("DELETE FROM spoke_ingress WHERE sequence <= 1", [])
-                .unwrap();
-            conn.execute("UPDATE spoke_journals SET pruned_through = 1", [])
-                .unwrap();
-            migrate_applied_writes(&conn).unwrap();
-        }
-        assert!(db.spoke_ingress_frame("host-a", 1).unwrap().is_none());
-        assert_eq!(
-            db.spoke_ingress_frame("host-a", 2).unwrap().as_deref(),
-            Some(&b"frame-2"[..])
-        );
-        assert_eq!(db.spoke_ingress_frame("host-a", 3).unwrap().as_deref(), Some(&b""[..]));
-        assert_eq!(
-            db.spoke_ingress_frame("host-a", 4).unwrap().as_deref(),
-            Some(&b"frame-4"[..])
         );
     }
 

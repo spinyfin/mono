@@ -8,8 +8,6 @@
 use crate::spoke_hub::settle_host_command_in_tx;
 use crate::*;
 
-pub(crate) const MIGRATION_ID: &str = "20261109_1800_spoke_ingress_journal";
-
 /// Most encoded observation bytes one host may hold unpruned on the hub.
 pub const MAX_HOST_INGRESS_BYTES: i64 = 512 * 1024 * 1024;
 /// Most observation frames one host may hold unpruned on the hub.
@@ -76,31 +74,6 @@ fn fault(fault: HostOutboxFault) -> anyhow::Error {
 
 fn now_ms() -> i64 {
     boss_engine_utils::epoch_time::now_epoch_ms() as i64
-}
-
-pub(crate) fn migrate(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS spoke_journals (
-            host_id    TEXT PRIMARY KEY,
-            journal_id TEXT NOT NULL,
-            generation INTEGER NOT NULL DEFAULT 0,
-            received   INTEGER NOT NULL DEFAULT 0,
-            record_count   INTEGER NOT NULL DEFAULT 0,
-            byte_count     INTEGER NOT NULL DEFAULT 0,
-            pruned_through INTEGER NOT NULL DEFAULT 0
-         );
-         CREATE TABLE IF NOT EXISTS spoke_ingress (
-            host_id        TEXT NOT NULL,
-            journal_id     TEXT NOT NULL,
-            sequence       INTEGER NOT NULL,
-            frame          BLOB NOT NULL,
-            epoch          INTEGER NOT NULL,
-            features       TEXT NOT NULL,
-            observed_at_ms INTEGER NOT NULL,
-            PRIMARY KEY (host_id, journal_id, sequence)
-         );",
-    )?;
-    Ok(())
 }
 
 fn host_owns_run(tx: &rusqlite::Transaction<'_>, host_id: &str, run: &SpokeRunKey) -> Result<bool> {

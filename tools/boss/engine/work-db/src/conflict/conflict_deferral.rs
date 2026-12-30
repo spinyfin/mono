@@ -421,21 +421,6 @@ mod tests {
     }
 
     #[test]
-    fn board_trigger_rebuild_keeps_the_deferral_triggers() {
-        let (db, ..) = db_with_review_item();
-        let conn = db.connect().unwrap();
-        crate::board_projection_schema::refine_triggers(&conn).unwrap();
-        let count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'conflict_deferral_board_%'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(count, 2);
-    }
-
-    #[test]
     fn a_deferral_is_one_ledger_row_that_is_not_an_attempt() {
         let (db, product, item) = db_with_review_item();
         let before = updated_at(&db, &item);

@@ -68,7 +68,6 @@ fn cumulative(session: &str, value: f64) -> ProviderCreditRecord {
 }
 
 type Headline = (Option<f64>, Option<String>, Option<String>);
-type UpgradedRow = (String, Option<i64>, Option<f64>, Option<String>, Option<String>);
 
 fn headline(db: &WorkDb, run_id: &str) -> Headline {
     db.connect()
@@ -416,37 +415,4 @@ fn credits_go_with_their_run() {
         .execute("DELETE FROM work_runs WHERE id = ?1", [&run_id])
         .unwrap();
     assert_eq!(row_count(&db, &run_id), 0);
-}
-
-#[test]
-fn the_migration_is_idempotent_on_a_partly_applied_schema() {
-    let conn = rusqlite::Connection::open_in_memory().unwrap();
-    conn.execute_batch(
-        "PRAGMA foreign_keys = ON;
-         CREATE TABLE work_runs (id TEXT PRIMARY KEY, input_tokens INTEGER, provider_credits REAL);
-         INSERT INTO work_runs (id, input_tokens) VALUES ('old', 0), ('older', NULL);",
-    )
-    .unwrap();
-    for _ in 0..2 {
-        crate::schema_provider_credits::migrate(&conn).unwrap();
-    }
-    let rows: Vec<UpgradedRow> = conn
-        .prepare(
-            "SELECT id, input_tokens, provider_credits, provider_credit_unit, provider_credit_provenance
-             FROM work_runs ORDER BY id",
-        )
-        .unwrap()
-        .query_map([], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
-        })
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap();
-    assert_eq!(
-        rows,
-        vec![
-            ("old".into(), Some(0), None, None, None),
-            ("older".into(), None, None, None, None),
-        ]
-    );
 }

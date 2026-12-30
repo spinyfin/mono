@@ -100,49 +100,6 @@ fn attention_entry_and_reopening_never_inherit_old_task_history() {
 }
 
 #[test]
-fn observation_upgrade_skips_terminal_deleted_and_unobserved_tasks() {
-    let f = fixture();
-    let mut ids = Vec::new();
-    for state in ["done", "archived", "deleted", "unobserved"] {
-        let id = f.chore(state);
-        if state != "unobserved" {
-            transition_at(&f, &id, "pr_mergeable_state = 'conflicting'", now());
-        }
-        match state {
-            "deleted" => f.sql(&format!("UPDATE tasks SET deleted_at = '{}' WHERE id = '{id}'", now())),
-            "unobserved" => {}
-            _ => f.sql(&format!("UPDATE tasks SET status = '{state}' WHERE id = '{id}'")),
-        }
-        f.sql(&format!("DELETE FROM task_status_audit WHERE work_item_id = '{id}' AND property IN ('pr_mergeable_state','ci_required_state')"));
-        ids.push(id);
-    }
-    let conn = f.db.connect().unwrap();
-    crate::task_status_audit::migrate_pr_observations(&conn).unwrap();
-    for id in ids {
-        let count: i64 = conn.query_row("SELECT COUNT(*) FROM task_status_audit WHERE work_item_id = ?1 AND property IN ('pr_mergeable_state','ci_required_state')", [&id], |r| r.get(0)).unwrap();
-        assert_eq!(count, 0);
-    }
-}
-
-#[test]
-fn legacy_conflict_baseline_is_conservative_and_idempotent() {
-    let f = fixture();
-    let id = f.chore("Conflict at upgrade");
-    f.stick(&id, "status = 'in_review'", 8);
-    transition_at(&f, &id, "pr_mergeable_state = 'conflicting'", now() - 8 * HOUR);
-    let conn = f.db.connect().unwrap();
-    conn.execute("DELETE FROM task_status_audit WHERE work_item_id = ?1 AND property IN ('pr_mergeable_state','ci_required_state')", [&id]).unwrap();
-    crate::task_status_audit::migrate_pr_observations(&conn).unwrap();
-    crate::task_status_audit::migrate_pr_observations(&conn).unwrap();
-    let (count, lower): (i64, bool) = conn.query_row("SELECT COUNT(*), MIN(age_is_lower_bound) FROM task_status_audit WHERE work_item_id = ?1 AND property = 'pr_mergeable_state'", [&id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
-    assert_eq!(count, 1);
-    assert!(lower);
-    drop(conn);
-    assert!((f.clauses(&id).stuck_since - now()).abs() < 5);
-    f.assert_candidate(&id, false);
-}
-
-#[test]
 fn poll_changes_preserve_report_age_and_classify_conflicts_consistently() {
     let f = fixture();
     let id = f.chore("Review poll history");

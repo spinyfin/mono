@@ -12,7 +12,6 @@ use boss_protocol::{
 use rusqlite::params;
 
 use crate::gatekeeper_guard::GatekeeperBinding;
-use crate::schema_init::table_exists;
 use crate::test_support::{create_test_product_named, open_db};
 use crate::work_provenance::CreationProvenance;
 use crate::{FakePrStateChecker, PrOpenState, WorkDb, next_id, now_string};
@@ -627,7 +626,7 @@ fn automation_ci_fix_merge_conflict_deferred_scope_idea_and_split_origins() {
 }
 
 #[test]
-fn kill_switch_disables_recording_and_projection_and_migration_upgrades_cleanly() {
+fn kill_switch_disables_recording_and_projection() {
     let (_dir, db) = open_db();
     let product = create_test_product_named(&db, "KillSwitch");
     let item = db
@@ -639,19 +638,9 @@ fn kill_switch_disables_recording_and_projection_and_migration_upgrades_cleanly(
         )
         .unwrap();
 
-    // 1. Verify schema upgrade from pre-migration state.
+    // 1. Provenance writes are journaled for the board.
     {
         let conn = db.connect().unwrap();
-        conn.execute_batch(
-            "DROP TRIGGER IF EXISTS board_changes_work_item_creation_provenance_INSERT;
-             DROP TRIGGER IF EXISTS board_changes_work_item_creation_provenance_UPDATE;
-             DROP TRIGGER IF EXISTS board_changes_work_item_creation_provenance_DELETE;
-             DROP TABLE IF EXISTS work_item_creation_provenance;",
-        )
-        .unwrap();
-        assert!(!table_exists(&conn, "work_item_creation_provenance").unwrap());
-        crate::work_provenance::migrate(&conn).unwrap();
-        assert!(table_exists(&conn, "work_item_creation_provenance").unwrap());
         conn.execute(
             "DELETE FROM work_item_creation_provenance WHERE work_item_id = ?1",
             [&item.id],

@@ -205,34 +205,6 @@ fn squashed_migrations_are_at_or_below_the_floor() {
 }
 
 #[test]
-fn launch_failure_migration_preserves_started_runs_and_is_applied_once() {
-    let mut conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(CREATE_LEDGER).unwrap();
-    conn.execute_batch(
-        "CREATE TABLE work_executions (id TEXT PRIMARY KEY, status TEXT, started_at TEXT);
-         INSERT INTO work_executions VALUES ('started', 'failed', '123');",
-    )
-    .unwrap();
-    let migration = registry::all()
-        .into_iter()
-        .find(|m| m.id == "20261118_0258_execution_launch_failed")
-        .unwrap();
-    for _ in 0..2 {
-        let tx = conn.transaction().unwrap();
-        apply(&tx, std::slice::from_ref(&migration)).unwrap();
-        tx.commit().unwrap();
-    }
-    let row: (String, String, bool) = conn
-        .query_row(
-            "SELECT status, started_at, launch_failed FROM work_executions WHERE id = 'started'",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .unwrap();
-    assert_eq!(row, ("failed".into(), "123".into(), false));
-}
-
-#[test]
 fn host_timing_bracket_end_index_upgrades_existing_database() {
     let (dir, db) = crate::test_support::open_db();
     let path = db.path().to_path_buf();
@@ -282,39 +254,6 @@ fn host_timing_bracket_end_index_upgrades_existing_database() {
     }
     drop(upgraded);
     drop(dir);
-}
-
-#[test]
-fn launch_failed_backfill_marks_old_unstarted_progression_failures() {
-    let mut conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(CREATE_LEDGER).unwrap();
-    conn.execute_batch(
-        "CREATE TABLE work_executions (
-             id TEXT PRIMARY KEY, kind TEXT, status TEXT, started_at TEXT,
-             pre_start_failure_count INTEGER NOT NULL DEFAULT 0,
-             launch_failed INTEGER NOT NULL DEFAULT 0);
-         INSERT INTO work_executions (id, kind, status, started_at, pre_start_failure_count) VALUES
-             ('counted', 'progression', 'failed', '5', 1),
-             ('unstarted', 'progression', 'failed', NULL, 0),
-             ('died', 'progression', 'failed', '5', 0),
-             ('other_kind', 'work', 'failed', NULL, 1);",
-    )
-    .unwrap();
-    let migration = registry::all()
-        .into_iter()
-        .find(|m| m.id == "20261118_1200_backfill_progression_launch_failed")
-        .unwrap();
-    let tx = conn.transaction().unwrap();
-    apply(&tx, std::slice::from_ref(&migration)).unwrap();
-    tx.commit().unwrap();
-    let marked: Vec<String> = conn
-        .prepare("SELECT id FROM work_executions WHERE launch_failed = 1 ORDER BY id")
-        .unwrap()
-        .query_map([], |row| row.get(0))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap();
-    assert_eq!(marked, vec!["counted", "unstarted"]);
 }
 
 #[test]
