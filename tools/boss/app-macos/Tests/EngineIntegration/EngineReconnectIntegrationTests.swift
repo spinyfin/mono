@@ -262,7 +262,9 @@ final class EngineReconnectIntegrationTests: XCTestCase {
             ]
             if kind == "set_experiment_state" { payload["state"] = "off" }
             // Out of bounds, so the fixture engine refuses it and stores nothing.
-            if kind == "set_bedrock_max_workers" { payload["max_workers"] = 0 }
+            if kind == "set_bedrock_max_workers" || kind == "set_open_router_max_workers" {
+                payload["max_workers"] = 0
+            }
             if kind == "add_host" { payload["id"] = "local" }
             if kind == "answer_operator_question" { payload["answer"] = ["kind": "yes_no", "value": false] }
             if kind == "set_review_drivers" {
@@ -274,6 +276,9 @@ final class EngineReconnectIntegrationTests: XCTestCase {
             }
             if kind == "set_bedrock_monthly_budget" {
                 payload["limit_usd"] = 200
+            }
+            if kind == "set_open_router_weekly_budget" {
+                payload["limit_usd"] = 10
             }
             XCTAssertTrue(EngineClient.isRetainable(payload), kind)
             let id = try XCTUnwrap(client.sendLine(payload))

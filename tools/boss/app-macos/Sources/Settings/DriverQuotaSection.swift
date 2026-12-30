@@ -138,7 +138,8 @@ enum DriverQuotaOutcome: Equatable, Sendable {
     /// The engine has not completed a probe cycle in this process yet.
     /// Distinct from `.unavailable(.probeFailed, …)`: nothing has failed.
     case pending
-    /// This driver has no provider quota probe; AWS enforces its budget.
+    /// This driver has no provider quota probe; Boss's own dollar limit bounds
+    /// its spend.
     case notTracked
 }
 
@@ -487,7 +488,9 @@ struct DriverQuotaSection: View {
                     },
                     dispatch: chatModel.driverQuota.dispatch.first(where: { $0.driver == entry.driver }),
                     bedrockConcurrency: entry.driver == DriverSlug.bedrock.rawValue
-                        ? chatModel.driverEffectiveRouting.bedrockConcurrency : nil
+                        ? chatModel.driverEffectiveRouting.bedrockConcurrency : nil,
+                    openrouterBudget: entry.driver == DriverSlug.openrouter.rawValue
+                        ? chatModel.driverEffectiveRouting.openrouterBudget : nil
                 )
             }
             HStack(spacing: 8) {
@@ -549,14 +552,14 @@ struct DriverQuotaSection: View {
     /// having produced no result. Silently dropping it would be exactly the
     /// "quietly skip a driver that failed" behaviour this pane exists to
     /// prevent — the roster is the app's own guarantee that the reader sees
-    /// seven drivers or is told why they do not.
+    /// eight drivers or is told why they do not.
     static func roster(from snapshot: DriverQuotaSnapshot) -> [DriverQuotaEntry] {
         let known = Dictionary(uniqueKeysWithValues: snapshot.entries.map { ($0.driver, $0) })
         return DriverSlug.allCases
             .map(\.rawValue)
             .sorted()
             .map { slug in
-                if slug == DriverSlug.bedrock.rawValue {
+                if slug == DriverSlug.bedrock.rawValue || slug == DriverSlug.openrouter.rawValue {
                     return DriverQuotaEntry(driver: slug, observedAtEpochS: 0, outcome: .notTracked)
                 }
                 if let known = known[slug] {
@@ -596,9 +599,21 @@ struct DriverQuotaRow: View {
     /// Set on the Bedrock row only: the one live figure it has, as AWS
     /// publishes no quota to probe.
     var bedrockConcurrency: BedrockConcurrencyLimit? = nil
+    /// Set on the OpenRouter row only. The engine does not send a dispatch
+    /// status for OpenRouter, so the weekly-limit hold is read from here.
+    var openrouterBudget: OpenRouterWeeklyBudgetStatus? = nil
 
     /// "Workers unknown" would contradict a row that reports live occupancy.
     var showsWorkersText: Bool { pacing != nil || bedrockConcurrency == nil }
+
+    /// Weekly-limit hold the engine reports on OpenRouter. `ok` and
+    /// `nearLimit` are not holds; dispatch still takes precedence when present.
+    var openrouterBudgetHold: OpenRouterWeeklyBudgetStatus? {
+        guard let openrouterBudget,
+              openrouterBudget.state == .limitReached || openrouterBudget.state == .unavailable
+        else { return nil }
+        return openrouterBudget
+    }
 
     private static let presetCaps = [1, 2, 4, 6, 8, 12, 16]
 
@@ -632,17 +647,22 @@ struct DriverQuotaRow: View {
     }
 
     var pauseUntil: Int? {
-        guard let dispatch, dispatch.state.holdsDispatch else { return nil }
-        return dispatch.untilEpochS
+        if let dispatch, dispatch.state.holdsDispatch {
+            return dispatch.untilEpochS
+        }
+        return openrouterBudgetHold?.resetsAtEpochS
     }
 
     var statusIsHold: Bool {
-        dispatch?.state.holdsDispatch == true
+        dispatch?.state.holdsDispatch == true || openrouterBudgetHold != nil
     }
 
     var statusText: String {
         if let dispatch, dispatch.state.holdsDispatch {
             return dispatchStatusText(dispatch)
+        }
+        if let budget = openrouterBudgetHold {
+            return budget.state == .limitReached ? "Paused by weekly limit" : "Paused"
         }
         switch entry.outcome {
         case .unavailable(let kind, _):
@@ -689,6 +709,7 @@ struct DriverQuotaRow: View {
 
     var explanation: String {
         if let dispatch { return dispatch.explanation }
+        if let reason = openrouterBudgetHold?.reason, !reason.isEmpty { return reason }
         if let cap = pacing?.cap {
             return "Up to \(cap) workers can run at once. Additional work waits for capacity or goes to other eligible drivers."
         }
@@ -765,8 +786,15 @@ struct DriverQuotaRow: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             if case .notTracked = entry.outcome {
-                Text("No provider quota probe is available; Boss enforces a local monthly dollar limit (estimate at list price, not the AWS bill).")
+                Text(entry.driver == DriverSlug.openrouter.rawValue
+                    ? "No provider quota probe is available; Boss enforces a local weekly dollar limit on OpenRouter's reported usage."
+                    : "No provider quota probe is available; Boss enforces a local monthly dollar limit (estimate at list price, not the AWS bill).")
                     .font(.caption).foregroundStyle(.secondary)
+                if let reason = openrouterBudgetHold?.reason, !reason.isEmpty {
+                    EngineText(reason)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
             DisclosureGroup("Details") {
                 VStack(alignment: .leading, spacing: 6) {
@@ -777,7 +805,7 @@ struct DriverQuotaRow: View {
                         Text(line)
                             .help(FriendlyDate.absolute(epochSeconds: bedrockConcurrency?.lastSignalEpochS) ?? "")
                     }
-                    if dispatch != nil || pacing != nil {
+                    if dispatch != nil || pacing != nil || openrouterBudgetHold != nil {
                         let prose = explanationProse
                         Text(prose.text)
                             .help(DriverQuotaReading.absoluteResetInstant(pauseUntil)
@@ -917,7 +945,8 @@ struct DriverQuotaRow: View {
                 let details = [concurrency.limitNote, concurrency.lastSignalLine(now: now)].compactMap { $0 }
                 return "; " + ([concurrency.summary] + details).joined(separator: "; ")
             } ?? ""
-            return "\(entry.outcome.headline(checking: checking))\(concurrencyClause)\(pacingClause)"
+            let blocked = openrouterBudgetHold == nil ? "" : "\(statusText); \(explanationProse.text) "
+            return "\(blocked)\(entry.outcome.headline(checking: checking))\(concurrencyClause)\(pacingClause)"
         }
     }
 }

@@ -25,6 +25,8 @@ struct StoredSecretSettingsSection: View {
     let readSecret: () -> String?
     let saveSecret: (String) throws -> Void
     let clearSecret: () throws -> Void
+    /// Told whether a secret is stored: on appear and after each save or clear.
+    let onStoredChange: (Bool) -> Void
 
     @State private var draft: String = ""
     @State private var hasStoredSecret: Bool
@@ -41,7 +43,8 @@ struct StoredSecretSettingsSection: View {
         clearedStatus: String,
         readSecret: @escaping () -> String?,
         saveSecret: @escaping (String) throws -> Void,
-        clearSecret: @escaping () throws -> Void
+        clearSecret: @escaping () throws -> Void,
+        onStoredChange: @escaping (Bool) -> Void = { _ in }
     ) {
         self.title = title
         self.accountLabel = accountLabel
@@ -53,6 +56,7 @@ struct StoredSecretSettingsSection: View {
         self.readSecret = readSecret
         self.saveSecret = saveSecret
         self.clearSecret = clearSecret
+        self.onStoredChange = onStoredChange
         _hasStoredSecret = State(initialValue: readSecret() != nil)
     }
 
@@ -69,6 +73,7 @@ struct StoredSecretSettingsSection: View {
             }
             .onAppear {
                 hasStoredSecret = readSecret() != nil
+                onStoredChange(hasStoredSecret)
             }
 
             VStack(alignment: .leading, spacing: 8) {
@@ -118,6 +123,7 @@ struct StoredSecretSettingsSection: View {
             try saveSecret(trimmed)
             draft = ""
             hasStoredSecret = true
+            onStoredChange(true)
             errorMessage = nil
             statusMessage = savedStatus
         } catch {
@@ -131,6 +137,7 @@ struct StoredSecretSettingsSection: View {
         do {
             try clearSecret()
             hasStoredSecret = false
+            onStoredChange(false)
             errorMessage = nil
             statusMessage = clearedStatus
         } catch {

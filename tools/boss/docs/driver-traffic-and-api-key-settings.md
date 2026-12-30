@@ -7,8 +7,8 @@ document is where the detail that used to live in those captions moved to.
 
 The eight shares (Codex / Claude / Grok / Antigravity / Antigravity (Claude) / Kiro / Bedrock / OpenRouter)
 control what percentage of new work is sent to each driver. The OpenRouter share
-covers [small coding tasks only](#openrouter-traffic-share) and has no control
-in Settings yet; set it with `bossctl`. They always sum
+covers [small coding tasks only](#openrouter-traffic-share). Set it from Settings
+→ Engine → Driver Traffic, or with `bossctl`. They always sum
 to 100%. **0% is off** for allocated work: that driver receives none. Any share
 above 0 is eligible in proportion to its share. Work-kind and model
 restrictions can narrow the eligible set further. The split survives
@@ -97,10 +97,8 @@ allocation is refused because every eligible driver is at 0%.
   only the derived percentages move so the eight still sum to 100%.
 - **The previous steppers (flag off) raise a share by draining Claude first,
   then Codex, then Grok, then Antigravity, then Antigravity (Claude), then
-  Kiro, then Bedrock, each only as far as zero; lowering a share hands the
+  Kiro, then Bedrock, then OpenRouter, each only as far as zero; lowering a share hands the
   whole surplus to Claude (or to Codex when Claude itself is lowered).**
-  Those steppers have no OpenRouter row; see the warning under
-  [OpenRouter traffic share](#openrouter-traffic-share) before using them.
 - **Up to seven drivers may sit at 0%.** A driver at zero receives no split-selected work.
   Fresh installations start both Antigravity shares at 0%. If every eligible driver is
   at 0%, allocation fails visibly rather than selecting a driver at zero,
@@ -690,10 +688,11 @@ limit and from the [worker maximum](#openrouter-worker-maximum):
   gates enforcement. `bossctl flags set openrouter_weekly_budget false`
   releases budget-owned waits immediately while spend stays visible.
 - **Setting and default.** Whole US dollars stored in
-  `metadata['openrouter_weekly_budget_usd']`, defaulting to **$10**. Read it
-  with `bossctl dispatch openrouter-budget`; set it with
+  `metadata['openrouter_weekly_budget_usd']`, defaulting to **$10**. Set it from
+  Settings → Engine → Driver Traffic (OpenRouter weekly limit), or with
   `bossctl dispatch openrouter-budget --set <USD>` (human-only RPC, audit-logged
-  as `openrouter_weekly_budget_changed`). The command prints spend, limit,
+  as `openrouter_weekly_budget_changed`). Read it with
+  `bossctl dispatch openrouter-budget`. The command prints spend, limit,
   reset time, and how much is estimated. **`0` stops all new OpenRouter
   launches; there is no unlimited value.**
 - **Week and spend.** The window is Monday 00:00 through the next Monday 00:00
@@ -720,9 +719,10 @@ limit and from the [worker maximum](#openrouter-worker-maximum):
 ### OpenRouter traffic share
 
 The share starts at **0%**, including when reading older saved splits and
-levels, so no work is allocated to OpenRouter until the repo owner raises it:
-`bossctl dispatch traffic-split --level openrouter=a_little`, or an exact split
-with `--openrouter <pct>` or `--set openrouter=<pct>,...` (omitted drivers
+levels, so no work is allocated to OpenRouter until the repo owner raises it
+from Settings → Engine → Driver Traffic (the OpenRouter row in the levels or
+percentage view), with `bossctl dispatch traffic-split --level openrouter=a_little`,
+or an exact split with `--openrouter <pct>` or `--set openrouter=<pct>,...` (omitted drivers
 become 0). OpenRouter's bucket comes after Bedrock's, so at 0% every existing
 assignment is unchanged.
 
@@ -746,26 +746,19 @@ limit.
 The `openrouter_traffic_allocation` flag (default **on**) is the kill switch.
 `bossctl flags set openrouter_traffic_allocation false` removes OpenRouter from
 automatic routing and shares its percentage among the other funded drivers,
-without rewriting the saved split or blocking pins.
-
-**Settings → Engine → Driver Traffic does not yet understand a split that gives
-OpenRouter a share.** The app reads only the other seven shares, finds that they
-no longer add to 100, and shows its built-in default (everything on Claude)
-instead, so the percentages it shows are wrong while the share is above 0.
-Clicking a level still keeps OpenRouter in the split, because the engine computes
-the new split (rounding a hand-set split to levels, as it always does). The
-previous steppers (`driver_traffic_levels` off) send a whole split without
-OpenRouter and would replace the saved one, so do not use them while the share is
-above 0.
+without rewriting the saved split or blocking pins. Settings → Engine → Driver
+Traffic shows that state as an orange notice under the OpenRouter row and still
+writes the saved share.
 
 ### OpenRouter worker maximum
 
 At most this many OpenRouter workers run at once, pinned and allocated runs
 together. It is a plain stored number (`metadata['openrouter_max_workers']`)
-with no adaptive controller: **1** by default, from 1 to 8. Read it with
+with no adaptive controller: **1** by default, from 1 to 8. Set it from
+Settings → Engine → Driver Traffic (OpenRouter maximum workers), or with
+`bossctl dispatch openrouter-concurrency --set <n>`. Read it with
 `bossctl dispatch openrouter-concurrency` (also shown by
-`bossctl dispatch traffic-split`) and set it with
-`bossctl dispatch openrouter-concurrency --set <n>`; changes apply without a
+`bossctl dispatch traffic-split`); changes apply without a
 restart and are audit-logged as `openrouter_max_workers_changed`.
 
 The ceiling of 8 matches Bedrock's and is **not measured** for OpenRouter: only

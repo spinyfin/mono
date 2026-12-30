@@ -72,6 +72,10 @@ extension EngineClient {
         sendLine(["type": "set_bedrock_max_workers", "max_workers": maxWorkers])
     }
 
+    func sendSetOpenRouterMaxWorkers(_ maxWorkers: Int) {
+        sendLine(["type": "set_open_router_max_workers", "max_workers": maxWorkers])
+    }
+
     func sendSetCodexSolPercentage(_ percentage: Int) {
         sendLine(["type": "set_codex_sol_percentage", "percentage": percentage])
     }
@@ -98,7 +102,7 @@ extension EngineClient {
         ], returnRetainedRequestId: true)
     }
 
-    /// Set the driver traffic split. The six shares must sum to exactly
+    /// Set the driver traffic split. The shares must sum to exactly
     /// 100; the engine rejects anything else with a `work_error` rather
     /// than repairing it, so callers must send a split built by
     /// `DriverTrafficSplit.adjusting(_:to:)`, which preserves that
@@ -117,6 +121,8 @@ extension EngineClient {
                 "agy-3p": split.agy3p,
                 "kiro": split.kiro,
                 "bedrock": split.bedrock,
+                // The engine reads a missing share as 0, so every write names it.
+                "openrouter": split.openrouter,
             ],
         ])
     }
@@ -153,6 +159,16 @@ extension EngineClient {
     func sendSetBedrockMonthlyBudget(limitUsd: Int) {
         sendLine([
             "type": "set_bedrock_monthly_budget",
+            "limit_usd": limitUsd,
+        ])
+    }
+
+    /// Set the weekly OpenRouter dollar limit in whole US dollars (`0` blocks
+    /// all new OpenRouter launches; there is no unlimited value). Replies with
+    /// `driver_traffic_split_result`.
+    func sendSetOpenRouterWeeklyBudget(limitUsd: Int) {
+        sendLine([
+            "type": "set_open_router_weekly_budget",
             "limit_usd": limitUsd,
         ])
     }

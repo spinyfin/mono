@@ -8,13 +8,17 @@ enum ConditionsComponentScene {
         name: "conditions",
         summary: "Settings current conditions: driver credit state",
         defaultSize: CGSize(width: 880, height: 480),
-        states: ["claude-credits", "agy-credits", "codex-credits", "codex-exhausted"],
+        states: ["claude-credits", "agy-credits", "codex-credits", "codex-exhausted", "openrouter-budget"],
         makeView: { context in
             AnyView(Form {
                 if context.state?.hasPrefix("codex") == true {
                     codexQuotaRow(funded: context.state == "codex-credits")
                 }
-                CurrentConditionsSection(conditions: [condition(state: context.state)], enabled: true)
+                CurrentConditionsSection(
+                    conditions: context.state == "openrouter-budget"
+                        ? openRouterBudgetConditions
+                        : [condition(state: context.state)],
+                    enabled: true)
             }
             .formStyle(.grouped)
             .frame(width: context.size.width, height: context.size.height))
@@ -42,6 +46,29 @@ enum ConditionsComponentScene {
                 untilEpochS: now + 360_000)
         return DriverQuotaRow(entry: entry, now: Date(timeIntervalSince1970: TimeInterval(now)), checking: false,
             dispatch: dispatch)
+    }
+
+    /// The weekly-limit conditions, with the engine's evidence sentences.
+    private static var openRouterBudgetConditions: [EngineCondition] {
+        [
+            openRouterCondition(
+                kind: "openrouter_budget_near_limit",
+                evidence: "OpenRouter spend is at 92% of the weekly dollar limit ($9.20 / $10.00 in "
+                    + "OpenRouter-reported usage; resets 2027-01-04T08:00:00Z).",
+                handling: "OpenRouter is nearing its weekly dollar limit; in-flight runs finish and can overshoot it."),
+            openRouterCondition(
+                kind: "openrouter_budget_held",
+                evidence: "OpenRouter weekly dollar limit reached ($10.42 / $10.00 in OpenRouter-reported usage; "
+                    + "resets 2027-01-04T08:00:00Z).",
+                handling: "New OpenRouter launches are stopped across pins, retries and resumes."),
+        ]
+    }
+
+    private static func openRouterCondition(kind: String, evidence: String, handling: String) -> EngineCondition {
+        EngineCondition(
+            kind: kind, scopeKind: "driver", scopeTarget: "openrouter",
+            sinceEpochS: 1_797_267_600, lastSeenEpochS: 1_797_267_600,
+            evidence: evidence, recommendedHandling: handling)
     }
 
     private static func condition(state: String?) -> EngineCondition {

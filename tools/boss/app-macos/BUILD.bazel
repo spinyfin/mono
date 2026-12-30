@@ -426,6 +426,7 @@ _SHARD1_SRCS = [
     "Tests/BossTests/EngineAutoChoreKanbanTests.swift",
     "Tests/BossTests/EngineClientInterleavingTests.swift",
     "Tests/BossTests/EngineClientLifecycleOrderingTests.swift",
+    "Tests/BossTests/OpenRouterControlsTests.swift",
     "Tests/BossTests/EngineLockRecoveryTests.swift",
     "Tests/BossTests/KanbanExternalRefLinkTests.swift",
     "Tests/BossTests/KanbanRepoChipTests.swift",
@@ -1161,8 +1162,9 @@ trap 'rm -f "$$tmp"' EXIT
 echo 'enum DriverRoutingLabels {' > "$$tmp"
 sed -n 's/^pub const DRIVER_LABEL_AGY_3P: &str = \\(.*\\);$$/    static let agy3p = \\1/p' $(SRCS) >> "$$tmp"
 sed -n 's/^pub const DRIVER_LABEL_BEDROCK: &str = \\(.*\\);$$/    static let bedrock = \\1/p' $(SRCS) >> "$$tmp"
+sed -n 's/^pub const DRIVER_LABEL_OPENROUTER: &str = \\(.*\\);$$/    static let openrouter = \\1/p' $(SRCS) >> "$$tmp"
 echo '}' >> "$$tmp"
-if [ "$$(wc -l < "$$tmp" | tr -d ' ')" -ne 4 ]; then
+if [ "$$(wc -l < "$$tmp" | tr -d ' ')" -ne 5 ]; then
     echo "error: failed to extract routing labels including DRIVER_LABEL_AGY_3P from $(SRCS) (expected single-line 'pub const DRIVER_LABEL_AGY_3P: &str = \"...\";' in tools/boss/protocol/src/types/driver_split.rs)" >&2
     exit 1
 fi

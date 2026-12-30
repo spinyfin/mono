@@ -26,6 +26,7 @@ struct DriverTrafficLevels: Equatable, Sendable {
     var agy3p: DriverTrafficLevel
     var kiro: DriverTrafficLevel
     var bedrock: DriverTrafficLevel
+    var openrouter: DriverTrafficLevel = .off
 
     func level(for driver: DriverSlug) -> DriverTrafficLevel {
         switch driver {
@@ -36,6 +37,7 @@ struct DriverTrafficLevels: Equatable, Sendable {
         case .agy3p: return agy3p
         case .kiro: return kiro
         case .bedrock: return bedrock
+        case .openrouter: return openrouter
         }
     }
 
@@ -53,9 +55,12 @@ struct DriverTrafficLevels: Equatable, Sendable {
               let bedrock = parse("bedrock") else {
             return nil
         }
+        // Engines from before OpenRouter took a share send no key for it.
+        let openrouter = raw["openrouter"] == nil ? DriverTrafficLevel.off : parse("openrouter")
+        guard let openrouter else { return nil }
         return DriverTrafficLevels(
             claude: claude, codex: codex, grok: grok, agy: agy,
-            agy3p: agy3p, kiro: kiro, bedrock: bedrock
+            agy3p: agy3p, kiro: kiro, bedrock: bedrock, openrouter: openrouter
         )
     }
 }

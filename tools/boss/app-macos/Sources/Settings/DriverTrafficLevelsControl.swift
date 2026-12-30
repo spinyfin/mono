@@ -37,6 +37,7 @@ struct DriverTrafficLevelsControl: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            OpenRouterShareNote()
             BedrockConcurrencyControls()
         }
         .padding(.vertical, 2)
