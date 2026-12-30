@@ -64,6 +64,20 @@ impl OperatorRuntime for TestOperatorRuntime {
         Ok(())
     }
 
+    async fn send_to_app(
+        &self,
+        _request: boss_protocol::EngineToAppRequest,
+        _wait: std::time::Duration,
+    ) -> Result<boss_protocol::EngineToAppResponse, Box<Status>> {
+        Err(Box::new(Status::unimplemented(
+            "app update is not configured in runs read tests",
+        )))
+    }
+
+    fn engine_version(&self) -> String {
+        "test-engine".to_owned()
+    }
+
     async fn dispatch_local_request(
         &self,
         _peer_pid: Option<i32>,

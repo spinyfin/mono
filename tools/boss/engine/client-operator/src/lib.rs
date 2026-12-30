@@ -6,8 +6,8 @@ pub mod attention_service;
 pub mod host_lifecycle;
 pub mod merge_review_service;
 mod read;
-pub mod settings_app_update;
 pub mod runs_service;
+pub mod settings_app_update;
 pub mod settings_hosts;
 pub mod settings_metrics;
 pub mod settings_retention;
@@ -21,9 +21,9 @@ use boss_client_grpc::{ExtraServices, MethodPolicy};
 use boss_protocol::{
     EngineToAppRequest, EngineToAppResponse, FrontendEvent, FrontendRequest, MetricLiveEntry, WrapperPushOutcome,
 };
-use boss_protocol_client_operator::v1::runs_service_server::RunsServiceServer;
 use boss_protocol_client_operator::v1::attention_service_server::AttentionServiceServer;
 use boss_protocol_client_operator::v1::merge_review_service_server::MergeReviewServiceServer;
+use boss_protocol_client_operator::v1::runs_service_server::RunsServiceServer;
 use boss_protocol_client_operator::v1::settings_service_server::SettingsServiceServer;
 use boss_protocol_client_operator::v1::work_catalog_service_server::WorkCatalogServiceServer;
 use boss_work_db::WorkDb;
@@ -40,14 +40,7 @@ pub use work_catalog_service::WorkCatalogServiceImpl;
 /// missing items to `NOT_FOUND` and malformed/ambiguous references to
 /// `INVALID_ARGUMENT`.
 pub fn resolve_work_item_strict(db: &WorkDb, work_item_id: &str) -> Result<String, Box<Status>> {
-    db.resolve_work_item_ref_strict(work_item_id).map_err(|error| {
-        let message = error.to_string();
-        if message.contains(boss_protocol::WORK_ITEM_ID_NOT_FOUND_MARKER) {
-            Box::new(Status::not_found(message))
-        } else {
-            Box::new(Status::invalid_argument(message))
-        }
-    })
+    read::resolve_work_item(db, work_item_id)
 }
 
 /// Process-local engine surface used by operator gRPC handlers (implemented by

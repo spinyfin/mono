@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use boss_client_auth::{ClientApiConfig, ClientAuthStore};
 use boss_client_grpc::auth_interceptor::LocalPeerClass;
 use boss_client_grpc::{
-    BoardChange, BoardRuntime, NavigatorProductSnapshot, board_service, ClientServer, ClientServerStart, EngineHealth, EngineStatus, LocalOperationAdmission, RunningServer,
+    BoardChange, BoardRuntime, ClientServer, ClientServerStart, EngineHealth, EngineStatus, LocalOperationAdmission,
+    NavigatorProductSnapshot, RunningServer, board_service,
 };
 use boss_client_operator::{OperatorServices, RetentionPassPolicy, RetentionPassReport, RetentionPassTarget};
 use boss_client_operator_test_support::{RuntimeExtension, TestRuntime};

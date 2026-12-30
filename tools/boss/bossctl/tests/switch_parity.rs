@@ -14,9 +14,8 @@ use boss_protocol::{
     AttachmentMediaType, Confidence, CreateChoreInput, CreateProjectInput, EffortLevel, MetricLiveEntry, ProjectPlan,
     ProjectPlanEntry, ProjectPlanProposalPayload, ProposalKind, ProposalState, RequestExecutionInput, TaskKind,
 };
-use boss_protocol_client::v1::ListAttachmentsResponse;
 use boss_work_db_fixtures::WorkDbFixtures;
-use bossctl_test_support::engine::{Engine, TRANSCRIPT_LINES, bind_dummy_frontend, bossctl, bossctl_with_home};
+use bossctl_test_support::engine::{Engine, bind_dummy_frontend, bossctl, bossctl_with_home};
 use bossctl_test_support::review_fixture::{self, DOC_ARTIFACT_OTHER_HOST, DOC_ARTIFACT_SLUG, ReviewFixture};
 use tokio_stream::wrappers::UnixListenerStream;
 

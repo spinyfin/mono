@@ -7,7 +7,10 @@ use std::time::Duration;
 use boss_client_grpc::{LocalOperationAdmission, Status};
 use boss_client_operator::{OperatorRuntime, RetentionPassPolicy, RetentionPassReport, RetentionPassTarget};
 use boss_execution_contracts::SendToAppError;
-use boss_protocol::{CoordinatorAccess, EngineToAppRequest, EngineToAppResponse, FrontendEvent, FrontendRequest, WorkerTierDenial, WorkerTierDenialReason};
+use boss_protocol::{
+    CoordinatorAccess, EngineToAppRequest, EngineToAppResponse, FrontendEvent, FrontendRequest, WorkerTierDenial,
+    WorkerTierDenialReason,
+};
 use boss_work_db::WorkDb;
 
 use super::{Dispatch, ServerState, SessionSink};

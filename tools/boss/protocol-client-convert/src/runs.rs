@@ -453,6 +453,7 @@ pub fn proposal_kind_to_proto(value: ProposalKind) -> proto::ProposalKind {
         ProposalKind::ClearSignal => proto::ProposalKind::ClearSignal,
         ProposalKind::ArchiveRevision => proto::ProposalKind::ArchiveRevision,
         ProposalKind::Unblock => proto::ProposalKind::Unblock,
+        ProposalKind::MergeIntentReview => proto::ProposalKind::MergeIntentReview,
     }
 }
 
@@ -483,6 +484,7 @@ pub fn proposal_kind_from_proto(value: i32) -> Result<ProposalKind, ConvertError
         Ok(proto::ProposalKind::ClearSignal) => Ok(ProposalKind::ClearSignal),
         Ok(proto::ProposalKind::ArchiveRevision) => Ok(ProposalKind::ArchiveRevision),
         Ok(proto::ProposalKind::Unblock) => Ok(ProposalKind::Unblock),
+        Ok(proto::ProposalKind::MergeIntentReview) => Ok(ProposalKind::MergeIntentReview),
         Ok(proto::ProposalKind::Unspecified) | Err(_) => Err(ConvertError::UnknownEnum {
             name: "ProposalKind",
             value,

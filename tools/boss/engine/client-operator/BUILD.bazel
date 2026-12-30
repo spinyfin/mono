@@ -85,10 +85,15 @@ rust_test(
     name = "runs_reads_test",
     size = "small",
     srcs = ["tests/runs_reads.rs"],
+    aliases = {
+        "//tools/boss/engine/work-db:work-db": "boss_work_db_production",
+        "//tools/boss/engine/work-db:work_db_test_support": "boss_work_db",
+    },
     edition = "2024",
     deps = [
         ":client-operator",
         "//tools/boss/engine/client-auth",
+        "//tools/boss/engine/work-db:work_db_test_support",
     ] + DEPS + all_crate_deps(
         cargo_only = True,
         normal = True,
