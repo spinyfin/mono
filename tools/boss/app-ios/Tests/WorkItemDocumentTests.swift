@@ -164,7 +164,7 @@ final class WorkItemDocumentAssemblyTests: XCTestCase {
 final class WorkItemDocumentLoaderTests: XCTestCase {
     func testUnexpandedDocumentLoadsWhenAnOpenItemMovesToReady() async {
         let transport = DocumentTransport([.success("# Design")])
-        let loader = WorkItemDocumentLoader(board: WorkBoardViewModel(transport: transport), workItemID: "item-1")
+        let loader = WorkItemDocumentLoader(board: WorkBoardViewModel(selectionStore: MemoryProductSelectionStore(), transport: transport), workItemID: "item-1")
 
         // The sheet opens in Working without expanding its document.
         await loader.loadIfLeading(lead(.working))
@@ -188,7 +188,7 @@ final class WorkItemDocumentLoaderTests: XCTestCase {
             .failure(RPCError(code: .failedPrecondition, message: "The file may have moved.")),
             .success("# Design"),
         ])
-        let loader = WorkItemDocumentLoader(board: WorkBoardViewModel(transport: transport), workItemID: "item-1")
+        let loader = WorkItemDocumentLoader(board: WorkBoardViewModel(selectionStore: MemoryProductSelectionStore(), transport: transport), workItemID: "item-1")
 
         await loader.load()
         XCTAssertNil(loader.markdown)

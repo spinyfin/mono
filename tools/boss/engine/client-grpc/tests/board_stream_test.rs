@@ -2213,6 +2213,8 @@ async fn needs_attention_section_respects_old_client_filter_and_kill_switch() {
         review_guide: None,
         screenshots_available: false,
         owner_questions: vec![full.clone()],
+        document: None,
+        review_guide_absence_reason: None,
     });
 
     // Old phone sending empty sections only receives Ready and Working.
