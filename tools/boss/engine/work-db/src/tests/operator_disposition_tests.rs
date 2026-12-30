@@ -1,4 +1,4 @@
-//! Creation-time validation and the upgrade repair of stored decision cards.
+//! Creation-time validation and execution of choice dispositions.
 
 use super::*;
 use boss_protocol::{
