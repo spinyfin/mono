@@ -12,9 +12,20 @@ struct ActivityFeedWindow: View {
     /// Reports each row's top edge in the list's visible area, for hosted tests.
     var rowPositionProbe: ((String, CGFloat) -> Void)?
     /// The row at the top of the list. The scroll view holds it in place when
-    /// rows above it are dropped.
-    @State private var topRowID: String?
+    /// rows above it are dropped. Follow-head uses a top-edge target, not the
+    /// first row, so the day header stays in view and the offset stays at 0.
+    @State private var scrollPosition = ScrollPosition(idType: String.self)
     @AppStorage(SecondaryWindowMenu.activity.defaultsKey, store: BossDefaults.store) private var isOpen = false
+
+    private static let topEdgePrefix = "activity-feed-top-"
+
+    private func topEdgeID(_ generation: Int) -> String {
+        Self.topEdgePrefix + String(generation)
+    }
+
+    private func isFeedRowID(_ id: String) -> Bool {
+        !id.hasPrefix(Self.topEdgePrefix)
+    }
 
     var body: some View {
         let state = model.activityFeed
@@ -45,14 +56,20 @@ struct ActivityFeedWindow: View {
         .onChange(of: model.isConnected) { _, connected in
             if loadsOnAppear, connected { model.activityFeedAppeared() }
         }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in
+            if loadsOnAppear { model.catchUpActivityFeedFromWake() }
+        }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.screensDidWakeNotification)) { _ in
+            if loadsOnAppear { model.catchUpActivityFeedFromWake() }
+        }
     }
 
     @ViewBuilder private func topOverlays(_ state: ActivityFeedState) -> some View {
         let showOffline = !model.isConnected
         let showError = state.error != nil && !state.isEmpty
-        let showWaiting = state.waitingCount > 0
-        let showBackToLatest = state.hasDroppedNewer && !showWaiting
-        if showOffline || showError || showWaiting || showBackToLatest {
+        let showNewAbove = state.newAboveCount > 0
+        let showBackToLatest = state.hasDroppedNewer && !showNewAbove
+        if showOffline || showError || showNewAbove || showBackToLatest {
             VStack(spacing: 6) {
                 if showOffline {
                     Label("Offline · reconnect to update activity", systemImage: "wifi.slash")
@@ -62,7 +79,7 @@ struct ActivityFeedWindow: View {
                         .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
                 }
                 if showError { errorBanner(state) }
-                if showWaiting { waitingButton(state.waitingCount) }
+                if showNewAbove { jumpToNewButton(state.newAboveCount) }
                 if showBackToLatest { backToLatestButton() }
             }
             .padding(.top, 8)
@@ -131,6 +148,9 @@ struct ActivityFeedWindow: View {
         let firstSectionID = state.sections.first?.id
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: 0, pinnedViews: []) {
+                Color.clear
+                    .frame(height: 16)
+                    .id(topEdgeID(state.followHeadGeneration))
                 ForEach(state.sections) { section in
                     Section {
                         ForEach(section.rows) { row in
@@ -141,8 +161,17 @@ struct ActivityFeedWindow: View {
                             )
                             .onGeometryChange(for: CGFloat.self) { proxy in
                                 proxy.frame(in: .scrollView).minY
-                            } action: { minY in
-                                rowPositionProbe?(row.id, minY)
+                            } action: { top in
+                                rowPositionProbe?(row.id, top)
+                            }
+                            // A small threshold, so a row taller than the
+                            // viewport still counts while it is being read.
+                            .onScrollVisibilityChange(threshold: 0.01) { isVisible in
+                                state.viewport.noteRowVisibility(row.id, isVisible: isVisible)
+                            }
+                            // A destroyed row reports no visibility change.
+                            .onDisappear {
+                                state.viewport.noteRowVisibility(row.id, isVisible: false)
                             }
                         }
                     } header: {
@@ -155,12 +184,34 @@ struct ActivityFeedWindow: View {
                 footer(state)
             }
             .scrollTargetLayout()
-            .padding(16)
+            .padding(.horizontal, 16)
+            .padding(.bottom, 16)
         }
-        .scrollPosition(id: $topRowID, anchor: .top)
+        .scrollPosition($scrollPosition)
         .id(state.headRevision)
         .accessibilityIdentifier("activity-feed-list")
-        .onDisappear { topRowID = nil }
+        .onScrollGeometryChange(for: CGFloat.self) { geo in
+            geo.contentOffset.y
+        } action: { _, offset in
+            updatePin(atTop: offset <= 8)
+        }
+        .onChange(of: state.headRevision) { _, _ in
+            scrollPosition.scrollTo(edge: .top)
+        }
+        .onChange(of: state.followHeadGeneration) { _, generation in
+            // Unique top-edge id so equal `.top` targets are not dropped, then
+            // the content edge so padding and the first day header stay in view.
+            scrollPosition.scrollTo(id: topEdgeID(generation), anchor: .top)
+            scrollPosition.scrollTo(edge: .top)
+        }
+        .onChange(of: scrollPosition) { _, position in
+            guard let id = position.viewID(type: String.self), isFeedRowID(id) else { return }
+            state.viewport.anchorRowID = id
+            if id != state.events.first?.id {
+                updatePin(atTop: false)
+            }
+        }
+        .onDisappear { scrollPosition = ScrollPosition(idType: String.self) }
     }
 
     @ViewBuilder private func footer(_ state: ActivityFeedState) -> some View {
@@ -198,19 +249,31 @@ struct ActivityFeedWindow: View {
         .overlay(Capsule().strokeBorder(Color.orange.opacity(0.35), lineWidth: 1))
     }
 
-    private func waitingButton(_ count: Int) -> some View {
+    private func jumpToNewButton(_ count: Int) -> some View {
         Button {
-            topRowID = nil
-            model.showWaitingActivity()
+            scrollPosition.scrollTo(edge: .top)
+            model.jumpToNewActivity()
         } label: {
-            Label(count == 1 ? "Show 1 new event" : "Show \(count) new events", systemImage: "arrow.up")
+            Label(count == 1 ? "1 new event" : "\(count) new events", systemImage: "arrow.up")
                 .font(.callout)
                 .padding(.horizontal, 12).padding(.vertical, 5)
                 .background(.regularMaterial, in: Capsule())
                 .overlay(Capsule().strokeBorder(Color.accentColor.opacity(0.4), lineWidth: 1))
         }
         .buttonStyle(.plain)
-        .accessibilityIdentifier("activity-feed-show-new")
+        .accessibilityIdentifier("activity-feed-jump-new")
+        .help("Jump to the newest events. They are already in the list.")
+    }
+
+    /// Follow the head while the list is at offset zero; pin once the person
+    /// has scrolled so a later insert cannot move the row they are reading.
+    private func updatePin(atTop: Bool) {
+        if model.activityFeed.pinVisibleRow == atTop {
+            model.activityFeed.pinVisibleRow = !atTop
+        }
+        if atTop, model.activityFeed.newAboveCount > 0 {
+            model.activityFeed.clearNewAbove()
+        }
     }
 
     private func backToLatestButton() -> some View {

@@ -167,6 +167,7 @@ enum ActivityFeedComponentScene {
             return ActivityFeedFixtures.loaded(ActivityFeedFixtures.allProducts(), filters: filters, selectedProductID: nil)
         case "new-events":
             var loaded = ActivityFeedFixtures.loaded(Array(busy.dropFirst(3)))
+            loaded.pinVisibleRow = true
             let key = loaded.key ?? loaded.filters.requestKey(selectedProductID: ActivityFeedFixtures.boss.id)
             loaded.begin(requestID: "refresh", purpose: .refresh, key: key)
             loaded.receive(ActivityFeedPage(events: busy, nextCursor: nil), requestID: "refresh")

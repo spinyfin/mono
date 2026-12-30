@@ -6,9 +6,10 @@ extension EngineClient {
     }
 }
 
-/// The Activity window's client side: send the filters, hold the page, and keep
-/// new events from moving rows the person is reading. No selection, grouping or
-/// wording happens here.
+/// The Activity window's client side: send the filters, hold the page, and
+/// insert new events as update signals arrive. When the person has scrolled,
+/// rows they are reading stay put. No selection, grouping or wording happens
+/// here.
 extension ChatViewModel {
     var activityFeedRequestKey: ActivityFeedRequestKey {
         activityFeed.filters.requestKey(selectedProductID: currentSelectedProductID)
@@ -29,6 +30,8 @@ extension ChatViewModel {
         activityFeedVisible = false
         activityFeedRefreshTask?.cancel()
         activityFeedRefreshTask = nil
+        activityFeedCatchUpPending = false
+        activityFeed.resetVisibleFollow()
         refreshWorkSubscriptions(refreshRemediation: false)
     }
 
@@ -65,9 +68,13 @@ extension ChatViewModel {
         loadOlderActivity()
     }
 
-    /// Re-read the newest page. Anything new waits behind "Show new events".
+    /// Re-read the newest page and insert anything new.
     func refreshActivityFeedNow() {
-        guard isConnected, !activityFeed.loading, activityFeed.hasLoaded, let key = activityFeed.key else { return }
+        guard isConnected, activityFeed.hasLoaded, let key = activityFeed.key else { return }
+        if activityFeed.loading {
+            activityFeedCatchUpPending = true
+            return
+        }
         requestActivityFeed(purpose: .refresh, key: key, cursor: nil)
     }
 
@@ -76,12 +83,22 @@ extension ChatViewModel {
         if activityFeed.hasLoaded { refreshActivityFeedNow() } else { reloadActivityFeed() }
     }
 
-    func showWaitingActivity() {
-        activityFeed.showWaiting()
+    func jumpToNewActivity() {
+        activityFeed.jumpToNewHead()
     }
 
     func jumpToLatestActivity() {
         reloadActivityFeed()
+    }
+
+    /// Catch up after the Mac wakes. No work while the window is closed.
+    func catchUpActivityFeedFromWake() {
+        guard activityFeedVisible, isConnected else { return }
+        if activityFeed.hasLoaded {
+            refreshActivityFeedNow()
+        } else {
+            reloadActivityFeed()
+        }
     }
 
     private func requestActivityFeed(purpose: ActivityFeedPurpose, key: ActivityFeedRequestKey, cursor: ActivityFeedCursor?) {
@@ -91,29 +108,58 @@ extension ChatViewModel {
         guard let generation = activityFeed.begin(requestID: requestID, purpose: purpose, key: key) else { return }
         Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(45))
-            _ = self?.activityFeed.failOnTimeout(generation: generation)
+            guard let self, self.activityFeed.failOnTimeout(generation: generation) else { return }
+            self.continueActivityFeedAfterReply()
         }
     }
 
     func receiveActivityFeed(_ page: ActivityFeedPage, requestId: String?) {
         guard activityFeed.receive(page, requestID: requestId) else { return }
-        if activityFeedVisible, activityFeed.needsOlderPageToFill {
-            loadOlderActivity()
-        }
+        continueActivityFeedAfterReply()
     }
 
     func receiveActivityFeedError(message: String, requestId: String?) -> Bool {
-        activityFeed.fail(message: message, requestID: requestId)
+        let accepted = activityFeed.fail(message: message, requestID: requestId)
+        if accepted { continueActivityFeedAfterReply() }
+        return accepted
     }
 
     func disconnectActivityFeed() {
-        _ = activityFeed.failOnDisconnect()
+        if activityFeed.failOnDisconnect() {
+            continueActivityFeedAfterReply()
+        }
+    }
+
+    private func loadBridgeActivity() {
+        guard isConnected, activityFeed.needsBridgePage, let key = activityFeed.key,
+              let cursor = activityFeed.bridgingPageCursor else { return }
+        requestActivityFeed(purpose: .bridge, key: key, cursor: cursor)
+    }
+
+    private func continueActivityFeedAfterReply() {
+        if activityFeedVisible, activityFeed.needsOlderPageToFill {
+            loadOlderActivity()
+            return
+        }
+        if activityFeedVisible, activityFeed.needsBridgePage {
+            loadBridgeActivity()
+            return
+        }
+        finishPendingActivityCatchUp()
+    }
+
+    private func finishPendingActivityCatchUp() {
+        guard activityFeedCatchUpPending else { return }
+        activityFeedCatchUpPending = false
+        guard activityFeedVisible, isConnected, !activityFeed.loading else { return }
+        refreshActivityFeedNow()
     }
 
     /// Bound the per-product update signal to one automatic refresh per ten
     /// seconds, as the item history does, keeping a trailing refresh so the last
     /// update in a burst is not lost.
-    func refreshActivityFeed(productID: String, delay: Duration = .seconds(10)) {
+    func refreshActivityFeed(productID: String, delay: Duration? = nil) {
+        let delay = delay ?? activityFeedRefreshDelay
         guard activityFeedVisible, activityFeed.hasLoaded, let key = activityFeed.key,
               productID == Self.unscopedRefetchKey || key.productID == nil || key.productID == productID,
               activityFeedRefreshTask == nil else { return }

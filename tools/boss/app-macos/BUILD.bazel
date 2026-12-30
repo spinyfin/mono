@@ -278,6 +278,12 @@ _SECONDARY_WINDOW_CONTROLS_SHARD_SRCS = [
     "Tests/BossTests/SecondaryWindowControlsTests.swift",
 ]
 
+# Hosted pin/refresh cases take enough XCTest wall that they cannot share a
+# catch-all small action with the rest of Shard4.
+_ACTIVITY_FEED_SHARD_SRCS = [
+    "Tests/BossTests/ActivityFeedTests.swift",
+]
+
 _COORDINATOR_CHAT_THREAD_FILTER_SHARD_SRCS = [
     "Tests/BossTests/CoordinatorChatThreadFilterTests.swift",
 ]
@@ -821,6 +827,28 @@ swift_library(
 )
 
 macos_unit_test(
+    name = "BossTestsActivityFeed",
+    size = "small",
+    env = XCODE_TEST_ENV,
+    infoplists = _BOSS_TESTS_INFOPLISTS,
+    minimum_os_version = "15.0",
+    runner = "//tools/test-sandbox:macos_direct_test_runner",
+    visibility = ["//visibility:private"],
+    deps = [":boss_mac_app_tests_activity_feed_lib"],
+)
+
+swift_library(
+    name = "boss_mac_app_tests_activity_feed_lib",
+    testonly = True,
+    srcs = _ACTIVITY_FEED_SHARD_SRCS + _BOSS_TESTS_PRINCIPAL_SRCS,
+    copts = ["-DTEXTUAL_ENABLE_TEXT_SELECTION"],
+    linkopts = _COVERAGE_LINKOPTS,
+    module_name = "BossTestsActivityFeed",
+    visibility = ["//visibility:private"],
+    deps = [":boss_mac_app_lib"],
+)
+
+macos_unit_test(
     name = "BossTestsCoordinatorChatCodeBlockCopy",
     size = "small",
     env = XCODE_TEST_ENV,
@@ -1046,7 +1074,7 @@ macos_unit_test(
 app_test_shards(
     srcs = glob(
         ["Tests/BossTests/**/*.swift"],
-        exclude = ["Tests/BossTests/PRDiffReopenTests.swift"] + _CHROME_SHARD_SRCS + _LARGE_MESSAGE_RENDER_SHARD_SRCS + _COORDINATOR_CHAT_LARGE_MESSAGE_SHARD_SRCS + _COORDINATOR_CHAT_INVALIDATION_SHARD_SRCS + _WORK_SWITCHER_SHARD_SRCS + _RENDER_SHARD_SRCS + _SECONDARY_WINDOW_CONTROLS_SHARD_SRCS + _COORDINATOR_CHAT_CODE_BLOCK_COPY_SHARD_SRCS + _COORDINATOR_CHAT_THREAD_FILTER_SHARD_SRCS + _NAVIGATOR_SHARD_SRCS + _NAVIGATOR_ATTENTION_SHARD_SRCS + _NAVIGATOR_PERFORMANCE_SHARD_SRCS + _NAVIGATOR_SUPPORT_SRCS + _COMMENTS_TRANSCRIPT_SHARD_SRCS + _COORDINATOR_CHAT_FOLLOW_SHARD_SRCS + _COORDINATOR_CHAT_HISTORY_SCROLL_SRCS + _COORDINATOR_CHAT_HISTORY_SCROLLBACK_SRCS + _COORDINATOR_CHAT_ROW_LAYOUT_SRCS + _SHARD1_SRCS + _SHARD2_SRCS + _BOSS_TESTS_PRINCIPAL_SRCS,
+        exclude = ["Tests/BossTests/PRDiffReopenTests.swift"] + _CHROME_SHARD_SRCS + _LARGE_MESSAGE_RENDER_SHARD_SRCS + _COORDINATOR_CHAT_LARGE_MESSAGE_SHARD_SRCS + _COORDINATOR_CHAT_INVALIDATION_SHARD_SRCS + _WORK_SWITCHER_SHARD_SRCS + _RENDER_SHARD_SRCS + _SECONDARY_WINDOW_CONTROLS_SHARD_SRCS + _ACTIVITY_FEED_SHARD_SRCS + _COORDINATOR_CHAT_CODE_BLOCK_COPY_SHARD_SRCS + _COORDINATOR_CHAT_THREAD_FILTER_SHARD_SRCS + _NAVIGATOR_SHARD_SRCS + _NAVIGATOR_ATTENTION_SHARD_SRCS + _NAVIGATOR_PERFORMANCE_SHARD_SRCS + _NAVIGATOR_SUPPORT_SRCS + _COMMENTS_TRANSCRIPT_SHARD_SRCS + _COORDINATOR_CHAT_FOLLOW_SHARD_SRCS + _COORDINATOR_CHAT_HISTORY_SCROLL_SRCS + _COORDINATOR_CHAT_HISTORY_SCROLLBACK_SRCS + _COORDINATOR_CHAT_ROW_LAYOUT_SRCS + _SHARD1_SRCS + _SHARD2_SRCS + _BOSS_TESTS_PRINCIPAL_SRCS,
     ),
     linkopts = _COVERAGE_LINKOPTS,
     principal_srcs = _BOSS_TESTS_PRINCIPAL_SRCS,
