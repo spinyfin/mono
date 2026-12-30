@@ -487,6 +487,34 @@ fn editorial_review_approval_restarts_the_report_allowance() {
 }
 
 #[test]
+fn editorial_review_merge_signoff_restarts_the_report_allowance() {
+    let (_dir, db, design, execution) = fixture();
+    submit_with_bg(&db, &design, &execution, &plan("Capability A"), "plan-1");
+    let binding = claim_review_event(&db, &design);
+    db.use_up_run_reports_for_test(&execution).unwrap();
+    assert!(db.proposal_limit_reached(&execution, ProposalKind::RunDone).unwrap());
+
+    db.resolve_structured_gatekeeper_event(
+        &binding,
+        &review_outcome("Defer size signoff to Merge."),
+        GatekeeperResolution::ProjectPlanMergeSignoff {
+            size_signoff: true,
+            size_note: Some("One bounded unit.".to_owned()),
+            scope_decisions: vec![],
+        },
+    )
+    .unwrap();
+
+    let stored = db.project_plan_for_design_task(&design).unwrap().unwrap();
+    assert_eq!(stored.review.status, ProjectPlanReviewStatus::AwaitingMergeApproval);
+    assert!(!db.proposal_limit_reached(&execution, ProposalKind::RunDone).unwrap());
+    assert_eq!(
+        submit_run_done_delivered(&db, &execution, "done-after-merge-signoff").state,
+        ProposalState::Applied
+    );
+}
+
+#[test]
 fn editorial_review_findings_returned_and_resubmission_re_reviewed() {
     let (_dir, db, design, execution) = fixture();
     submit_with_bg(&db, &design, &execution, &plan("Layer-only row"), "plan-r1");

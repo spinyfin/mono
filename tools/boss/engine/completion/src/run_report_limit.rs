@@ -210,9 +210,9 @@ impl WorkerCompletionHandler {
         let ci = match ci {
             Ok(ci) => ci,
             // Recording this as a proposal would persist a rejection under the
-            // stable idempotency key above, and every later sweep would replay
+            // stable idempotency key below, and every later sweep would replay
             // it without giving the provider lookup another chance.
-            Err(err) => return Filed::Inconclusive(format!("The queue CI lookup failed: {err}")),
+            Err(err) => return Filed::Inconclusive(format!("Queue CI could not be verified: {err}")),
         };
         let submitted = self.work_db.submit_worker_proposal_with_verified_ci(
             SubmitWorkerProposalInput {

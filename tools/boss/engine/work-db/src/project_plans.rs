@@ -2504,15 +2504,17 @@ pub(crate) fn resolve_project_plan_review_in_tx(
          WHERE id = ?1",
         params![event.id, disposition, decision_summary, question_id, now],
     )?;
-    if matches!(
-        new_status,
-        ProjectPlanReviewStatus::ChangesRequested | ProjectPlanReviewStatus::Approved
-    ) {
-        crate::run_report_limit::restart_allowance_for_plan_feedback_in_tx(
-            tx,
-            &stored.submitted_execution_id,
-            &target_work_item_id,
-        )?;
+    match new_status {
+        ProjectPlanReviewStatus::ChangesRequested
+        | ProjectPlanReviewStatus::Approved
+        | ProjectPlanReviewStatus::AwaitingMergeApproval => {
+            crate::run_report_limit::restart_allowance_for_plan_feedback_in_tx(
+                tx,
+                &stored.submitted_execution_id,
+                &target_work_item_id,
+            )?;
+        }
+        ProjectPlanReviewStatus::Pending | ProjectPlanReviewStatus::Escalated => {}
     }
     sync_project_plan_proposal_decision_reason_in_tx(tx, &event.work_item_id)?;
     stage_task_board_change(pending, tx, &event.work_item_id)?;

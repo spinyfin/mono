@@ -661,13 +661,6 @@ impl WorkerCompletionHandler {
         self
     }
 
-    /// Inject the GitHub reads used by queue-CI verification, so a test can
-    /// move from a transient provider failure to a successful lookup.
-    pub fn with_queue_ci_github(mut self, github: Arc<dyn boss_github::gh_runner::GhRunner>) -> Self {
-        self.queue_ci_github = github;
-        self
-    }
-
     fn apply_merge_queue_timeline_to_default_verifier(&mut self) {
         if self.branch_verifier_overridden {
             return;
