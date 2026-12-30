@@ -21,7 +21,7 @@ pub use policy::*;
 pub use request::*;
 pub use work::*;
 
-pub use capacity::{active_seconds_until, conservative_date_reset_epoch};
+pub use capacity::{active_seconds_until, conservative_date_reset_epoch, router_state};
 
 use sha2::{Digest, Sha256};
 

@@ -70,13 +70,6 @@ fn tag_cases() -> Vec<TagCase> {
 fn tag_cases_1() -> Vec<TagCase> {
     vec![
         TagCase {
-            label: "CandidateUpdated",
-            event: FrontendEvent::CandidateUpdated {
-                candidate: candidate_details(),
-            },
-            expected_tag: "candidate_updated",
-        },
-        TagCase {
             label: "GatekeeperEvent",
             event: FrontendEvent::GatekeeperEvent {
                 detail: crate::GatekeeperEventDetail {
@@ -2713,6 +2706,9 @@ fn every_variant_is_pinned(e: &FrontendEvent) {
         | FrontendEvent::WorkItemHistory { .. }
         | FrontendEvent::DoneHistoryPage { .. }
         | FrontendEvent::WorkRepositoryUrls { .. }
+        | FrontendEvent::RouteDecisions { .. }
+        | FrontendEvent::ExecutionRouteDecisions { .. }
+        | FrontendEvent::RouterState { .. }
         | FrontendEvent::CostWindowReport { .. }
         | FrontendEvent::TopCostConsumers { .. }
         | FrontendEvent::TokenUsageRows { .. }

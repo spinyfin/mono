@@ -43,57 +43,29 @@ sql_table_mapper! {
     }
 }
 
-/// One stored routing decision row.
-#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
-#[builder(on(String, into))]
-pub struct RouteDecision {
-    pub id: i64,
-    pub execution_id: String,
-    pub decided_at: i64,
-    pub mode: String,
-    pub policy_digest: String,
-    pub work_class: String,
-    pub band: String,
-    pub tier: String,
-    pub chosen_driver: Option<String>,
-    pub chosen_model: Option<String>,
-    pub chosen_effort: Option<String>,
-    pub basis: String,
-    pub legacy_driver: Option<String>,
-    pub wait_reason: Option<String>,
-    pub next_eligible_at: Option<i64>,
-    pub launch_outcome: Option<String>,
-    pub trial_key: Option<String>,
-    pub trial_arm: Option<String>,
-    /// JSON payload holding the input snapshot and candidate list, or `None`
-    /// after the 30-day snapshot clearing pass has run on this row.
-    pub snapshot_json: Option<String>,
-}
+pub use boss_protocol::{RouteDecision, RouteDecisionFilter};
 
-impl RouteDecision {
-    fn matches_outcome(&self, input: &RecordRouteDecisionInput) -> bool {
-        self.mode == input.mode
-            && self.policy_digest == input.policy_digest
-            && self.work_class == input.work_class
-            && self.band == input.band
-            && self.tier == input.tier
-            && self.chosen_driver == input.chosen_driver
-            && self.chosen_model == input.chosen_model
-            && self.chosen_effort == input.chosen_effort
-            && self.basis == input.basis
-            && self.legacy_driver == input.legacy_driver
-            && self.wait_reason == input.wait_reason
-            && self.next_eligible_at == input.next_eligible_at
-            && self.trial_key == input.trial_key
-            && self.trial_arm == input.trial_arm
+fn matches_outcome(decision: &RouteDecision, input: &RecordRouteDecisionInput) -> bool {
+    decision.mode == input.mode
+            && decision.policy_digest == input.policy_digest
+            && decision.work_class == input.work_class
+            && decision.band == input.band
+            && decision.tier == input.tier
+            && decision.chosen_driver == input.chosen_driver
+            && decision.chosen_model == input.chosen_model
+            && decision.chosen_effort == input.chosen_effort
+            && decision.basis == input.basis
+            && decision.legacy_driver == input.legacy_driver
+            && decision.wait_reason == input.wait_reason
+            && decision.next_eligible_at == input.next_eligible_at
+            && decision.trial_key == input.trial_key
+            && decision.trial_arm == input.trial_arm
             // A cleared snapshot has no explanation left to compare.
-            && self
+            && decision
                 .snapshot_json
                 .as_deref()
                 .is_none_or(|latest| legacy_explanation(latest) == legacy_explanation(&input.snapshot_json))
-    }
 }
-
 /// Why the legacy path decided as it did: the reason and exclusions a snapshot
 /// records under `legacy`.
 fn legacy_explanation(snapshot_json: &str) -> (serde_json::Value, serde_json::Value) {
@@ -158,34 +130,6 @@ impl RecordRouteDecisionOutcome {
     }
 }
 
-/// Optional filters for [`WorkDb::list_route_decisions`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, bon::Builder)]
-#[builder(on(String, into))]
-pub struct RouteDecisionFilter {
-    /// Filter by `chosen_driver`.
-    pub driver: Option<String>,
-    /// Filter by `work_class`.
-    pub work_class: Option<String>,
-    /// Filter by `band`.
-    pub band: Option<String>,
-    /// Filter by `basis`.
-    pub basis: Option<String>,
-    /// Filter by `mode`.
-    pub mode: Option<String>,
-    /// Filter by `trial_key`.
-    pub trial_key: Option<String>,
-    /// Filter by `launch_outcome`.
-    pub launch_outcome: Option<String>,
-    /// Inclusive lower bound on `decided_at` (Unix epoch seconds).
-    pub since_epoch_s: Option<i64>,
-    /// Inclusive upper bound on `decided_at` (Unix epoch seconds).
-    pub until_epoch_s: Option<i64>,
-    /// Maximum number of rows to return (`None` uses
-    /// [`DEFAULT_ROUTE_DECISION_LIST_LIMIT`]; capped at
-    /// [`MAX_ROUTE_DECISION_LIST_LIMIT`]).
-    pub limit: Option<u32>,
-}
-
 fn validate_non_empty(field: &str, value: &str) -> Result<()> {
     anyhow::ensure!(!value.trim().is_empty(), "route decision {field} must not be empty");
     Ok(())
@@ -230,7 +174,7 @@ pub(crate) fn record_route_decision_in_tx(
     validate_input(input)?;
     if let Some(latest) = latest_for_execution_on(conn, &input.execution_id)?
         && latest.launch_outcome.is_none()
-        && latest.matches_outcome(input)
+        && matches_outcome(&latest, input)
     {
         return Ok(RecordRouteDecisionOutcome::Unchanged(latest));
     }

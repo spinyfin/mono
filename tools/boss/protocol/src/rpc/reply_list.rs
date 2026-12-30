@@ -1330,6 +1330,15 @@ macro_rules! rpc_reply_list {
             coordinators: Option<CoordinatorsConfigSnapshot>,
         },
 
+        /// Stored routing decisions for one execution.
+        #[worker(passthrough)]
+        ExecutionRouteDecisions { execution_id: String, decisions: Vec<crate::RouteDecision> },
+        /// Stored routing decision query results.
+        #[worker(passthrough)]
+        RouteDecisions { decisions: Vec<crate::RouteDecision> },
+        /// Stored fleet and policy state.
+        #[worker(passthrough)]
+        RouterState { report: crate::RouterStateReport },
         #[worker(passthrough)]
         SolComparisonReport { report: crate::SolComparisonReport },
 
