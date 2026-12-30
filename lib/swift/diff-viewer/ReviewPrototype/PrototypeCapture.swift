@@ -9,6 +9,7 @@ enum PrototypeCapture {
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
         NSApplication.shared.setActivationPolicy(.prohibited)
         var attachments: [String] = []
+        var screenCount = 0
         for (designIndex, design) in ReviewDesign.allCases.enumerated() {
             var commentCaptures: [(String, NSBitmapImageRep)] = []
             for appearance in ["Light", "Dark"] {
@@ -31,16 +32,17 @@ enum PrototypeCapture {
                     }
                     let stem = "\(designIndex)-\(appearance.lowercased())-\(scene)"
                     try write(bitmap, to: output.appendingPathComponent("\(stem).png"))
+                    screenCount += 1
                     captures.append((scene, bitmap))
                 }
-                for group in 0..<2 {
+                for group in 0..<(captures.count / 4) {
                     let entries = Array(captures[(group * 4)..<(group * 4 + 4)])
                     let caption = "\(design.rawValue), \(appearance.lowercased()): \(entries.map(\.0).joined(separator: ", ")). Real prototype, never-presented window; original-size panels."
                     let filename = "\(designIndex)-\(appearance.lowercased())-sheet-\(group + 1).png"
                     try write(try sheet(entries, title: "\(design.rawValue) · \(appearance)"), to: output.appendingPathComponent(filename))
                     attachments.append("\(output.appendingPathComponent(filename).path)\t\(caption)")
                 }
-                print("Captured \(design.rawValue), \(appearance): all eight states")
+                print("Captured \(design.rawValue), \(appearance): \(captures.count) states")
                 for scene in ["code-answer", "narrative-revision"] {
                     let state = ReviewState(samples: samples)
                     state.design = design
@@ -62,6 +64,7 @@ enum PrototypeCapture {
                     state.submit()
                     let bitmap = try await render(state, size: NSSize(width: 1_440, height: 1_000))
                     try write(bitmap, to: output.appendingPathComponent("\(designIndex)-\(appearance.lowercased())-\(scene).png"))
+                    screenCount += 1
                     commentCaptures.append(("\(appearance) · \(scene)", bitmap))
                 }
             }
@@ -71,7 +74,7 @@ enum PrototypeCapture {
         }
         try (attachments.joined(separator: "\n") + "\n").write(
             to: output.appendingPathComponent("attachments.tsv"), atomically: true, encoding: .utf8)
-        print("96 screens and 28 contact sheets written to \(output.path)")
+        print("\(screenCount) screens and \(attachments.count) contact sheets written to \(output.path)")
     }
 
     private static func configure(_ state: ReviewState, scene: String) {
@@ -100,13 +103,17 @@ enum PrototypeCapture {
         }
     }
 
-    private static func render(_ state: ReviewState, size: NSSize) async throws -> NSBitmapImageRep {
-        let appearance = NSAppearance(named: state.appearance == "Dark" ? .darkAqua : .aqua)
+    static func render(_ state: ReviewState, size: NSSize) async throws -> NSBitmapImageRep {
+        try await render(ReviewScreen(state: state), size: size, dark: state.appearance == "Dark")
+    }
+
+    static func render<V: View>(_ view: V, size: NSSize, dark: Bool) async throws -> NSBitmapImageRep {
+        let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
         NSApplication.shared.appearance = appearance
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.appearance = appearance
-        let host = NSHostingView(rootView: ReviewScreen(state: state))
+        let host = NSHostingView(rootView: view)
         host.frame = NSRect(origin: .zero, size: size)
         window.contentView = host
         defer { window.contentView = nil; window.close() }
@@ -139,7 +146,7 @@ enum PrototypeCapture {
         return rep
     }
 
-    private static func sheet(_ entries: [(String, NSBitmapImageRep)], title: String) throws -> NSBitmapImageRep {
+    static func sheet(_ entries: [(String, NSBitmapImageRep)], title: String) throws -> NSBitmapImageRep {
         let size = NSSize(width: 2_880, height: 2_072)
         let rep = try bitmap(size: size)
         guard let context = NSGraphicsContext(bitmapImageRep: rep) else { throw PrototypeError("No graphics context") }
@@ -159,7 +166,7 @@ enum PrototypeCapture {
         return rep
     }
 
-    private static func write(_ rep: NSBitmapImageRep, to output: URL) throws {
+    static func write(_ rep: NSBitmapImageRep, to output: URL) throws {
         guard let png = rep.representation(using: .png, properties: [:]) else { throw PrototypeError("PNG encoding failed") }
         try png.write(to: output)
     }

@@ -103,6 +103,7 @@ enum ComponentCaptureRegistry {
         RevealComponentScene.scene,
         EngineMergeComponentScene.scene,
         ReviewGuideHeaderComponentScene.scene,
+        GuideTypographyComponentScene.scene,
         PlanReviewLimitComponentScene.scene,
         DesignReaderComponentScene.scene,
         DesignPlanReviewComponentScene.scene,

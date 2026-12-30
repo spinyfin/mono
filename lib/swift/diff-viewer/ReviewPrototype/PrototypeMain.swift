@@ -4,23 +4,45 @@ import SwiftUI
 @main
 struct PrototypeMain {
     @MainActor
-    static func main() async {
+    static func main() {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.prohibited)
+        // AppKit owns the main thread outside a Swift concurrency job. Running
+        // its blocking event loop inside async main starves main-actor work.
+        Task { await start() }
+        app.run()
+    }
+
+    @MainActor
+    private static func start() async {
         do {
             let arguments = Array(CommandLine.arguments.dropFirst())
             let directory = try fixtureDirectory()
             let samples = try await Task.detached { try ReviewSample.load(from: directory) }.value
             let state = ReviewState(samples: samples)
+            if arguments == ["--live-probe"] {
+                LiveDiffVerification.start(state: state)
+                return
+            }
+            if arguments == ["--verify-live"] {
+                try await LiveViewVerification.run(samples: samples)
+                exit(0)
+            }
             if arguments == ["--verify"] {
                 try PrototypeVerification.run(state)
                 try await ReadingPositionVerification.run(samples: samples)
-                return
+                exit(0)
+            }
+            if arguments.count == 2, arguments[0] == "--capture-revision" {
+                try await RevisionCapture.run(samples: samples, output: URL(fileURLWithPath: arguments[1]))
+                exit(0)
             }
             if arguments.count == 2, arguments[0] == "--capture" {
                 try await PrototypeCapture.run(samples: samples, output: URL(fileURLWithPath: arguments[1]))
-                return
+                exit(0)
             }
             guard arguments.isEmpty else {
-                throw PrototypeError("Usage: review_prototype [--verify | --capture /absolute/output/directory]")
+                throw PrototypeError("Usage: review_prototype [--verify | --verify-live | --live-probe | --capture DIR | --capture-revision DIR]")
             }
             let app = NSApplication.shared
             app.setActivationPolicy(.regular)
@@ -28,18 +50,21 @@ struct PrototypeMain {
             app.delegate = delegate
             delegate.openWindow()
             app.activate(ignoringOtherApps: true)
-            app.run()
-            withExtendedLifetime(delegate) {}
+            self.delegate = delegate
         } catch {
             FileHandle.standardError.write(Data("review_prototype: \(error)\n".utf8))
             exit(1)
         }
     }
 
+    @MainActor private static var delegate: PrototypeDelegate?
+
     private static func fixtureDirectory() throws -> URL {
         let relative = "lib/swift/diff-viewer/ReviewPrototype/Fixtures"
         let environment = ProcessInfo.processInfo.environment
+        let executable = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
         let roots = [
+            executable.path + ".runfiles/_main",
             environment["BUILD_WORKSPACE_DIRECTORY"],
             environment["RUNFILES_DIR"].map { $0 + "/_main" },
             environment["TEST_SRCDIR"].map { $0 + "/_main" },
@@ -59,13 +84,24 @@ final class PrototypeDelegate: NSObject, NSApplicationDelegate {
     var window: NSWindow?
     init(state: ReviewState) { self.state = state }
 
-    func openWindow() {
+    static func makeWindow(state: ReviewState, available: NSRect? = nil) -> NSWindow {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1_440, height: 1_000),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         window.title = "Review Lab — local interactive prototype"
         window.minSize = NSSize(width: 680, height: 740)
-        window.contentView = NSHostingView(rootView: ReviewScreen(state: state))
+        let host = NSHostingView(rootView: ReviewScreen(state: state))
+        host.sizingOptions = []
+        window.contentView = host
+        let screen = available ?? window.screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 1028)
+        let content = window.contentRect(forFrameRect: screen).size
+        window.setContentSize(NSSize(width: min(1440, content.width), height: min(1000, content.height)))
         window.center()
+        window.isReleasedWhenClosed = false
+        return window
+    }
+
+    func openWindow() {
+        let window = Self.makeWindow(state: state)
         window.makeKeyAndOrderFront(nil)
         self.window = window
         let menu = NSMenu()

@@ -38,7 +38,7 @@ struct DetailPanel: View {
                     Label("Ask", systemImage: "bubble.left.and.bubble.right")
                 }
             }.buttonStyle(.plain).padding(.horizontal, 18)
-            Text(state.passage.title).font(.system(size: 19, weight: .semibold))
+            Text(state.passage.title).font(.system(size: ReviewStyle.headingSize, weight: .semibold))
                 .padding(.horizontal, 18).padding(.vertical, 12)
             HStack(spacing: 4) {
                 ForEach(DetailDepth.allCases) { depth in
@@ -78,7 +78,7 @@ struct DetailPanel: View {
                 VStack(alignment: .leading, spacing: 18) {
                     Text("WHAT CHANGED & WHY").font(.system(size: 10, weight: .bold)).tracking(1)
                         .foregroundStyle(ReviewStyle.accent)
-                    Text(state.passage.explanation).font(.system(size: 16)).lineSpacing(7).textSelection(.enabled)
+                    Text(state.passage.explanation).font(.system(size: ReviewStyle.bodySize)).lineSpacing(ReviewStyle.leading).textSelection(.enabled)
                     Button { state.comment(on: "Narrative · \(state.passage.title)") } label: {
                         Label("Comment on this explanation", systemImage: "text.bubble")
                     }.buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(ReviewStyle.accent)
@@ -101,7 +101,7 @@ struct DetailPanel: View {
                         VStack(alignment: .leading, spacing: 10) {
                             Text("HOW THE SURROUNDING CODE FITS").font(.system(size: 10, weight: .bold))
                                 .foregroundStyle(ReviewStyle.accent)
-                            Text(state.passage.context).font(.system(size: 14)).lineSpacing(5).textSelection(.enabled)
+                            Text(state.passage.context).font(.system(size: ReviewStyle.bodySize)).lineSpacing(ReviewStyle.leading).textSelection(.enabled)
                             Button("Comment on this context") {
                                 state.comment(on: "Context · \(state.passage.title)")
                             }.buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(ReviewStyle.accent)
@@ -120,7 +120,7 @@ struct DetailPanel: View {
                 DiffView(document: state.depth == .keyLines
                          ? state.sample.keyLines[state.passage.id] ?? state.fileDocument : state.fileDocument,
                          theme: colorScheme == .dark ? .dark : .light,
-                         highlighter: DiffHighlighter())
+                         highlighter: ReviewStyle.highlighter)
                     .frame(minHeight: 130, maxHeight: .infinity)
                     .overlay {
                         if state.linePickerOpen { LinePicker(state: state) }

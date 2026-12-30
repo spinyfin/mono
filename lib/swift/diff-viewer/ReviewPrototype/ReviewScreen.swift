@@ -1,8 +1,14 @@
+import AppKit
+import DiffHighlighting
 import SwiftUI
 
 enum ReviewStyle {
     // Matches BossMarkdownStyle's editorial system body, leading and measure.
-    static let bodySize: CGFloat = 17 * 1.12
+    static let bodySize = NSFont.preferredFont(forTextStyle: .body).pointSize * 1.12
+    static let headingSize = bodySize * 1.30
+    // Boss MarkdownDocumentMeasure.proseContent: 720 minus two 40pt insets.
+    static let proseWidth: CGFloat = 640
+    static let highlighter = DiffHighlighter()
     static let leading: CGFloat = bodySize * 0.47
     static let accent = Color(red: 0.08, green: 0.48, blue: 0.47)
     static let paper = Color(nsColor: .textBackgroundColor)
@@ -111,7 +117,7 @@ struct ReviewScreen: View {
             VStack(alignment: .leading, spacing: 7) {
                 Text(verbatim: "MERGED PR #\(state.sample.id)  /  REVIEW GUIDE")
                     .font(.system(size: 10, weight: .semibold)).tracking(1).foregroundStyle(.secondary)
-                Text(state.sample.fixture.title).font(.system(size: 23, weight: .semibold))
+                Text(state.sample.fixture.title).font(.system(size: ReviewStyle.headingSize, weight: .semibold))
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 0)
@@ -141,14 +147,14 @@ struct GuideReader: View {
                         Text("Start with the problem").font(.system(size: 12, weight: .semibold)).foregroundStyle(ReviewStyle.accent)
                         prose(state.sample.fixture.introduction)
                     }
-                    .frame(maxWidth: 640, alignment: .leading)
+                    .frame(maxWidth: ReviewStyle.proseWidth, alignment: .leading)
                     .id(introductionID)
                     .background(frameReporter(index: -1))
                     ForEach(Array(state.sample.fixture.passages.enumerated()), id: \.element.id) { index, passage in
                         HStack(alignment: .top, spacing: 32) {
                             passageView(passage, index: index)
-                                .frame(width: margin ? 640 : nil)
-                                .frame(maxWidth: 640, alignment: .leading)
+                                .frame(width: margin ? ReviewStyle.proseWidth : nil)
+                                .frame(maxWidth: ReviewStyle.proseWidth, alignment: .leading)
                             if margin {
                                 marginCard(passage, index: index)
                             }
@@ -160,9 +166,9 @@ struct GuideReader: View {
                         Label("Continue with \(state.sample.uncovered.count) files beyond this guide", systemImage: "arrow.right.circle")
                     }.buttonStyle(.bordered).padding(.vertical, 10)
                     Text(state.sample.fixture.guideSource)
-                        .font(.system(size: 11)).foregroundStyle(.secondary).frame(maxWidth: 640, alignment: .leading)
+                        .font(.system(size: 11)).foregroundStyle(.secondary).frame(maxWidth: ReviewStyle.proseWidth, alignment: .leading)
                 }
-                .frame(maxWidth: margin ? .infinity : 640, alignment: .leading)
+                .frame(maxWidth: margin ? .infinity : ReviewStyle.proseWidth, alignment: .leading)
                 .padding(.horizontal, 30).padding(.vertical, 32)
                 .frame(maxWidth: .infinity, alignment: .center)
             }
@@ -201,7 +207,7 @@ struct GuideReader: View {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 Text(String(format: "%02d", index + 1))
                     .font(.system(size: 11, weight: .semibold, design: .monospaced)).foregroundStyle(ReviewStyle.accent)
-                Text(passage.title).font(.system(size: 23, weight: .semibold))
+                Text(passage.title).font(.system(size: ReviewStyle.headingSize, weight: .semibold))
             }
             prose(passage.prose)
             HStack(spacing: 16) {

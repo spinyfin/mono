@@ -1,7 +1,14 @@
 # Review Lab
 
 ```sh
-bazel run //lib/swift/diff-viewer/ReviewPrototype:review_prototype
+bazel run -c opt //lib/swift/diff-viewer/ReviewPrototype:review_prototype
+```
+
+The target includes its local fixtures in runfiles; it does not depend on the launch directory. For a built launcher, keep `review_prototype` and `review_prototype.runfiles` together and invoke the launcher by its absolute path. Copying only `review_prototype_bin` does not package the fixtures. To launch outside the checkout after building:
+
+```sh
+bazel build -c opt --remote_download_outputs=toplevel //lib/swift/diff-viewer/ReviewPrototype:review_prototype
+/absolute/path/to/checkout/bazel-bin/lib/swift/diff-viewer/ReviewPrototype/review_prototype
 ```
 
 A standalone, local macOS prototype. Switch between Single column, Margin cards, Follow along, and Open on demand, then choose a small, medium, or large merged PR. The light/dark switch applies to both prose and the native diff viewer.
@@ -23,10 +30,16 @@ Each `.patch` is the unchanged output of `gh pr diff NUMBER -R spinyfin/mono`. P
 ## Verification and captures
 
 ```sh
-bazel test //lib/swift/diff-viewer/ReviewPrototype:prototype_test
-bazel run //lib/swift/diff-viewer/ReviewPrototype:review_prototype -- --capture /tmp/review-lab-captures
+bazel test //lib/swift/diff-viewer/ReviewPrototype:prototype_test //lib/swift/diff-viewer/ReviewPrototype:live_view_test //lib/swift/diff-viewer/ReviewPrototype:live_diff_test
+bazel run -c opt //lib/swift/diff-viewer/ReviewPrototype:review_prototype -- --capture /tmp/review-lab-captures
 ```
 
-The test checks fixture grounding, short key excerpts, feedback routing and isolation, narrow-overlay close behaviour, and both scroll offset and visible passage position through every depth at 760, 1100, and 1440 points, plus the introduction after a sample switch. Capture uses real SwiftUI and DiffViewer views in never-presented windows with prohibited activation. It writes 96 individual screens and 28 captioned contact sheets, preserving each panel's original size. `attachments.tsv` lists sheet paths and captions for `boss attach`. There are no network or model calls. Capture is an explicit export; ordinary interaction keeps state only in memory.
+The test checks fixture grounding, short key excerpts, feedback routing and isolation, narrow-overlay close behaviour, and both scroll offset and visible passage position through every depth at 760, 1100, and 1440 points, plus the introduction after a sample switch. Capture uses real SwiftUI and DiffViewer views in never-presented windows with prohibited activation. It writes 112 individual screens (96 navigation states and 16 feedback states) and 28 captioned contact sheets, preserving each panel's original size. `attachments.tsv` lists sheet paths and captions for `boss attach`. There are no network or model calls. Capture is an explicit export; ordinary interaction keeps state only in memory.
 
-The prototype has private Bazel targets and no dependency on Boss app, engine, or protocol code. It uses the existing diff viewer through its public API. The reader reproduces Boss's editorial system-sans measurements locally, keeping the baseline independent of the production app.
+The additional live tests keep one mounted SwiftUI hierarchy while changing design, appearance, passage, depth, file, and sample, and assert that the displayed diff receives coloured spans for the requested document. They also exercise the actual window factory at large and small screen sizes. The scroll test sends three sequences of 60 precise 12-point wheel events at a requested 120 Hz through the main queue and the hit-tested responder, logging delivery latency, full-viewport paint time, and distance. These tests run from a temporary directory with the checkout fallback disabled. They never present a window. Phased WindowServer gesture routing and physical trackpad input are not simulated by unordered windows.
+
+For comparable scrolling measurements on one machine, use `bazel test --strategy=TestRunner=local --local_test_jobs=1 --runs_per_test=3 //lib/swift/diff-viewer/ReviewPrototype:live_diff_test --test_output=all`, then the same command with `-c opt`. Builds still use the configured remote executor and caches. The live AppKit loop must run outside a Swift concurrency job: putting `NSApplication.run()` inside `async main` blocks queued main-thread work, including highlighting. A shared highlighter also retains its cache across view updates. Optimisation does not fix a blocked main queue; the documented opt command is intended for interactive use.
+
+The prototype has private Bazel targets and no dependency on Boss app, engine, or protocol code. Its verification uses package-scoped viewer diagnostics without expanding the public API. The reader derives its body from the macOS system body font with a 1.12 scale, leading of 0.47 times that size, and level-two headings of 1.30 times that size. Its 640-point content limit matches `MarkdownDocumentMeasure.proseContent` (720 points minus two 40-point insets). This matches those specific metrics, not the production renderer's complete layout or paragraph/heading treatment.
+
+`--capture-revision /absolute/output/directory` batches every depth and inventory design in both appearances, and writes real-reader images plus JSON fixtures for the Boss `guide-typography` component scene. That scene places the same guide text in the production renderer beside the unscaled prototype capture for comparison.

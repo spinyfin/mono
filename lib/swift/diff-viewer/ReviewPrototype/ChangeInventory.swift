@@ -83,7 +83,7 @@ struct ChangeInventory: View {
                 }
             }.padding(14)
             DiffView(document: state.fileDocument, theme: colorScheme == .dark ? .dark : .light,
-                     highlighter: DiffHighlighter())
+                     highlighter: ReviewStyle.highlighter)
                 .overlay { if state.linePickerOpen { LinePicker(state: state) } }
             if state.feedbackAnchor != nil { FeedbackPanel(state: state) }
         }
