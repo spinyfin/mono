@@ -3,31 +3,36 @@ import DiffModel
 import DiffViewer
 import SwiftUI
 
+enum DetailPresentation {
+    case pane
+    case overlay
+    case margin
+}
+
 struct DetailPanel: View {
     @ObservedObject var state: ReviewState
-    var overlay = false
+    var presentation: DetailPresentation = .pane
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Label(state.design == .margin ? "Margin card" : "Supporting detail", systemImage: "sidebar.right")
+                Label(presentation == .margin ? "Margin card" : "Supporting detail", systemImage: "sidebar.right")
                     .font(.system(size: 11, weight: .semibold)).foregroundStyle(ReviewStyle.accent)
                 Spacer()
-                if overlay || state.design == .demand {
-                    Button { state.detailOpen = false; state.detailDismissed = true } label: {
-                        Label("Back to guide", systemImage: "xmark")
+                if presentation != .pane || state.design == .demand {
+                    Button { state.closeDetail() } label: {
+                        Label(presentation == .margin ? "Close card" : "Back to guide", systemImage: "xmark")
                     }.buttonStyle(.plain).font(.system(size: 11)).keyboardShortcut(.escape, modifiers: [])
                 }
             }.padding(18)
             HStack {
-                Button { state.open(max(0, state.selected - 1)) } label: { Image(systemName: "chevron.left") }
+                Button { state.stepPassage(-1) } label: { Image(systemName: "chevron.left") }
                     .disabled(state.selected == 0)
                 Text("Passage \(state.selected + 1) of \(state.sample.fixture.passages.count)")
                     .font(.system(size: 11)).foregroundStyle(.secondary)
-                Button { state.open(min(state.sample.fixture.passages.count - 1, state.selected + 1)) } label: {
-                    Image(systemName: "chevron.right")
-                }.disabled(state.selected == state.sample.fixture.passages.count - 1)
+                Button { state.stepPassage(1) } label: { Image(systemName: "chevron.right") }
+                    .disabled(state.selected == state.sample.fixture.passages.count - 1)
                 Spacer()
                 Button { state.comment(on: "PR chat · \(state.passage.title)") } label: {
                     Label("Ask", systemImage: "bubble.left.and.bubble.right")
@@ -63,6 +68,7 @@ struct DetailPanel: View {
                 FeedbackPanel(state: state)
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(ReviewStyle.surface.opacity(0.6))
     }
 
@@ -105,7 +111,7 @@ struct DetailPanel: View {
                     Text(state.passage.summary).font(.system(size: 13)).padding(14)
                 }
                 HStack {
-                    Text(state.depth == .keyLines ? "Selected hunk · original line numbers" : "Complete file patch · unchanged context from the patch")
+                    Text(state.depth == .keyLines ? "Key excerpt · original line numbers" : "Complete file patch · unchanged context from the patch")
                         .font(.system(size: 10)).foregroundStyle(.secondary)
                     Spacer()
                     Button { state.linePickerOpen.toggle() } label: { Label("Comment on line", systemImage: "plus.bubble") }
@@ -140,10 +146,12 @@ struct LinePicker: View {
                 LazyVStack(alignment: .leading, spacing: 3) {
                     ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
                         Button {
-                            state.comment(on: "\(state.currentPath) · \(line.side) line \(line.number) · \(line.text)")
+                            state.comment(onCode: state.currentPath, side: line.side,
+                                          line: line.number, text: line.text)
                         } label: {
                             HStack(alignment: .top) {
-                                Text("\(line.side) \(line.number)").frame(width: 72, alignment: .trailing)
+                                Text("\(line.side == .old ? "old" : "new") \(line.number)")
+                                    .frame(width: 72, alignment: .trailing)
                                     .foregroundStyle(.secondary)
                                 Text(line.text).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
                             }.font(.system(size: 11, design: .monospaced)).padding(6)
@@ -156,11 +164,11 @@ struct LinePicker: View {
         }.padding(14).background(ReviewStyle.paper).overlay(Rectangle().stroke(.quaternary))
     }
 
-    private var lines: [(side: String, number: Int, text: String)] {
+    private var lines: [(side: DiffSide, number: Int, text: String)] {
         let document = state.fileDocument
         return document.files.flatMap { $0.hunks.flatMap(\.lines) }.compactMap { line in
             let text = document.text(in: line.byteRange) ?? ""
-            let side = line.kind == .deletion ? "old" : "new"
+            let side: DiffSide = line.kind == .deletion ? .old : .new
             guard let number = line.kind == .deletion ? line.oldLineNumber : line.newLineNumber else { return nil }
             guard search.isEmpty || text.localizedCaseInsensitiveContains(search) || String(number).contains(search) else { return nil }
             return (side, number, text)

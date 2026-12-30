@@ -14,6 +14,10 @@
       "context": "push_app_consumed_flag sits after a flag mutation. Its list identifies settings that affect a connected app, rather than only engine work. The surrounding entries cover other chat and review features. This patch changes membership in that list; it does not alter the event transport or the clock implementation.",
       "path": "tools/boss/engine/app/src/app/engine_meta.rs",
       "key": "COORDINATOR_CHAT_AGENT_STATUS_CLOCK_FLAG",
+      "keyRange": {
+        "start": 1366,
+        "end": 1372
+      },
       "question": "Does this add another timer?",
       "answer": "No. The timer choices already exist. This change forwards the saved switch value through the app-notification path, so an open app can change which existing mechanism it uses. It does not change the one-second update interval.",
       "request": "Add an assertion that an already-connected worker conversation receives the switch change."
@@ -27,6 +31,10 @@
       "context": "Nearby tests use the same helper for other app-consumed switches. The helper owns setup and delivery assertions; this test supplies the clock flag. A separate UI test would be needed to demonstrate the label's rendered state after notification.",
       "path": "tools/boss/engine/app/src/app/merge_reconciliation_flag_tests.rs",
       "key": "cli_agent_status_clock_switch",
+      "keyRange": {
+        "start": 21,
+        "end": 31
+      },
       "question": "What does this regression actually prove?",
       "answer": "It exercises changing the clock switch through the CLI-to-app path. It is evidence that the connected app receives the change. It does not measure repaint timing or inspect a rendered elapsed-time label.",
       "request": "Add a UI-level check that the label uses the new clock mode after delivery."

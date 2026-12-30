@@ -13,13 +13,22 @@ enum PrototypeCapture {
             var commentCaptures: [(String, NSBitmapImageRep)] = []
             for appearance in ["Light", "Dark"] {
                 var captures: [(String, NSBitmapImageRep)] = []
-                for scene in ["first-open", "mid-depth", "full-depth", "answered", "revision", "large", "narrow", "all-changes"] {
+                for scene in ["first-open", "mid-depth", "full-depth", "answered", "revision", "large",
+                              "narrow", "narrow-first-open", "mid-width", "large-key-lines",
+                              "large-freshness-key-lines", "all-changes"] {
                     let state = ReviewState(samples: samples)
                     state.design = design
                     state.appearance = appearance
                     configure(state, scene: scene)
-                    let size = NSSize(width: scene == "narrow" ? 760 : 1_440, height: 1_000)
-                    let bitmap = try await render(state, size: size)
+                    let width: CGFloat = (scene == "narrow" || scene == "narrow-first-open") ? 760
+                        : scene == "mid-width" ? 1_100 : 1_440
+                    let size = NSSize(width: width, height: 1_000)
+                    let bitmap: NSBitmapImageRep
+                    do {
+                        bitmap = try await render(state, size: size)
+                    } catch {
+                        throw PrototypeError("\(design.rawValue) / \(appearance) / \(scene): \(error)")
+                    }
                     let stem = "\(designIndex)-\(appearance.lowercased())-\(scene)"
                     try write(bitmap, to: output.appendingPathComponent("\(stem).png"))
                     captures.append((scene, bitmap))
@@ -43,7 +52,8 @@ enum PrototypeCapture {
                         guard let line = document.files.flatMap(\.hunks).flatMap(\.lines).first(where: {
                             $0.kind == .addition && document.text(in: $0.byteRange)?.contains(state.passage.key) == true
                         }), let number = line.newLineNumber else { throw PrototypeError("Missing comment anchor") }
-                        state.comment(on: "\(state.passage.path) · new line \(number) · \(document.text(in: line.byteRange) ?? "")")
+                        state.comment(onCode: state.passage.path, side: .new, line: number,
+                                      text: document.text(in: line.byteRange) ?? "")
                     } else {
                         state.comment(on: "Narrative · \(state.passage.title)")
                     }
@@ -61,12 +71,21 @@ enum PrototypeCapture {
         }
         try (attachments.joined(separator: "\n") + "\n").write(
             to: output.appendingPathComponent("attachments.tsv"), atomically: true, encoding: .utf8)
-        print("80 screens and 20 contact sheets written to \(output.path)")
+        print("96 screens and 28 contact sheets written to \(output.path)")
     }
 
     private static func configure(_ state: ReviewState, scene: String) {
-        if scene == "large" { state.chooseSample(2) }
-        if scene != "first-open" && scene != "large" {
+        if scene == "large" || scene.hasPrefix("large-") { state.chooseSample(2) }
+        switch scene {
+        case "first-open", "narrow-first-open", "large", "all-changes":
+            break
+        case "large-key-lines":
+            state.open(1)
+            state.depth = .keyLines
+        case "large-freshness-key-lines":
+            state.open(4)
+            state.depth = .keyLines
+        default:
             state.open(0)
             state.depth = scene == "full-depth" ? .context : .keyLines
         }
@@ -77,9 +96,7 @@ enum PrototypeCapture {
             state.submit()
         }
         if scene == "all-changes" {
-            state.onlyUncovered = true
-            state.filePath = state.sample.uncovered.first
-            state.inventoryOpen = true
+            state.openInventory(onlyUncovered: true)
         }
     }
 

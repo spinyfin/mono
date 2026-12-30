@@ -37,7 +37,7 @@ struct FeedbackPanel: View {
                     Text("Request a change").tag(true)
                 }.pickerStyle(.segmented)
                 Button("Try example") {
-                    state.draft = state.requestChange ? state.passage.request : state.passage.question
+                    state.draft = state.requestChange ? state.exampleRequest : state.exampleQuestion
                 }.font(.system(size: 11))
             }
             HStack(alignment: .bottom) {
@@ -47,7 +47,7 @@ struct FeedbackPanel: View {
                     .buttonStyle(.borderedProminent)
                     .disabled(state.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
-            Text("Replies are prewritten examples for this passage; they do not interpret your message.")
+            Text("Replies are prewritten examples; they do not interpret your message.")
                 .font(.system(size: 9)).foregroundStyle(.secondary)
         }.padding(14).background(ReviewStyle.paper)
     }

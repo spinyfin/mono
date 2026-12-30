@@ -30,14 +30,26 @@ enum DetailDepth: Int, CaseIterable, Identifiable {
     }
 }
 
+struct CodeLocation: Hashable {
+    let path: String
+    let side: DiffSide
+    let line: Int
+}
+
 struct FeedbackThread: Identifiable {
     let id = UUID()
     let sample: Int
-    let passage: String
+    let passage: String?
+    let location: CodeLocation?
     let anchor: String
     let text: String
     let response: String
     let revision: Bool
+}
+
+struct RevealRequest: Equatable {
+    let id = UUID()
+    let passage: String
 }
 
 @MainActor
@@ -55,20 +67,36 @@ final class ReviewState: ObservableObject {
     @Published var onlyUncovered = false
     @Published var query = ""
     @Published var feedbackAnchor: String?
+    @Published var feedbackLocation: CodeLocation?
     @Published var draft = ""
     @Published var requestChange = false
     @Published var threads: [FeedbackThread] = []
     @Published var linePickerOpen = false
     @Published var reviewed: Set<String> = []
+    @Published var revealRequest: RevealRequest?
+
+    var passageFrameObserver: (@MainActor (Int, CGRect) -> Void)?
 
     init(samples: [ReviewSample]) { self.samples = samples }
     var sample: ReviewSample { samples[sampleIndex] }
     var passage: Passage { sample.fixture.passages[selected] }
-    var showsDetail: Bool { detailOpen || (design == .follow && !detailDismissed) }
+    var showsDetail: Bool { detailOpen }
     var currentPath: String { filePath ?? passage.path }
     var fileDocument: DiffDocument { sample.files[currentPath] ?? sample.document }
+    var outsideSelectedPassage: Bool { filePath != nil && currentPath != passage.path }
+    var exampleQuestion: String {
+        outsideSelectedPassage ? "What is this file's role in the change?" : passage.question
+    }
+    var exampleRequest: String {
+        outsideSelectedPassage ? "Describe a change you would like in this file." : passage.request
+    }
     var currentThreads: [FeedbackThread] {
-        threads.filter { $0.sample == sample.id && $0.passage == passage.id }
+        if let feedbackLocation {
+            return threads.filter { $0.sample == sample.id && $0.location == feedbackLocation }
+        }
+        return threads.filter {
+            $0.sample == sample.id && $0.location == nil && $0.passage == passage.id
+        }
     }
 
     var cannedAnswer: String {
@@ -76,6 +104,11 @@ final class ReviewState: ObservableObject {
             return "This file is available in the complete patch but has no authored explanation in this demo. Your exact line anchor is retained here. This canned reply does not interpret the selected code."
         }
         return passage.answer
+    }
+
+    func showsOverlay(narrow: Bool) -> Bool {
+        guard detailOpen else { return false }
+        return narrow || design == .baseline
     }
 
     func chooseSample(_ index: Int) {
@@ -86,11 +119,19 @@ final class ReviewState: ObservableObject {
         detailDismissed = false
         inventoryOpen = false
         filePath = nil
+        onlyUncovered = false
         feedbackAnchor = nil
+        feedbackLocation = nil
         linePickerOpen = false
         draft = ""
         requestChange = false
         query = ""
+        revealRequest = nil
+    }
+
+    func openFromGuide(_ index: Int) {
+        open(index)
+        depth = .explanation
     }
 
     func open(_ index: Int) {
@@ -99,26 +140,73 @@ final class ReviewState: ObservableObject {
         detailOpen = true
         detailDismissed = false
         feedbackAnchor = nil
+        feedbackLocation = nil
         linePickerOpen = false
+    }
+
+    func stepPassage(_ delta: Int) {
+        let target = max(0, min(sample.fixture.passages.count - 1, selected + delta))
+        guard target != selected else { return }
+        open(target)
+        revealRequest = RevealRequest(passage: passage.id)
     }
 
     func comment(on anchor: String) {
         feedbackAnchor = anchor
+        feedbackLocation = nil
         detailOpen = true
+        detailDismissed = false
         draft = ""
+        linePickerOpen = false
+    }
+
+    func comment(onCode path: String, side: DiffSide, line: Int, text: String) {
+        feedbackLocation = CodeLocation(path: path, side: side, line: line)
+        let sideName = side == .old ? "old" : "new"
+        feedbackAnchor = "\(path) · \(sideName) line \(line) · \(text)"
+        detailOpen = true
+        detailDismissed = false
+        draft = ""
+        linePickerOpen = false
+    }
+
+    func closeDetail() {
+        detailOpen = false
+        detailDismissed = true
+    }
+
+    func openInventory(onlyUncovered: Bool) {
+        self.onlyUncovered = onlyUncovered
+        query = ""
+        inventoryOpen = true
+        filePath = (onlyUncovered ? sample.uncovered : sample.paths).first
+        feedbackAnchor = nil
+        feedbackLocation = nil
+        linePickerOpen = false
+    }
+
+    func selectFile(_ path: String) {
+        filePath = path
+        feedbackAnchor = nil
+        feedbackLocation = nil
         linePickerOpen = false
     }
 
     func closeInventory() {
         inventoryOpen = false
         filePath = nil
+        onlyUncovered = false
+        query = ""
         feedbackAnchor = nil
+        feedbackLocation = nil
         linePickerOpen = false
     }
 
     func submit() {
         guard !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        threads.append(FeedbackThread(sample: sample.id, passage: passage.id,
+        let location = feedbackLocation
+        threads.append(FeedbackThread(sample: sample.id,
+            passage: location == nil ? passage.id : nil, location: location,
             anchor: feedbackAnchor ?? "PR chat", text: draft,
             response: requestChange
                 ? "Demo revision queued on PR #\(sample.id). Your comment and its anchor are included in the revision brief. No real PR was changed."

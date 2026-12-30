@@ -14,6 +14,10 @@
       "context": "BossPaneModel supplies the coordinator's instructions. The new section explains how to write the note through the CLI, preserving still-current facts on each replacement. The engine can validate and deliver what is saved; it cannot infer a conversation's missing decisions from this prompt alone.",
       "path": "tools/boss/app-macos/Sources/Ghostty/BossPaneModel.swift",
       "key": "When to refresh it",
+      "keyRange": {
+        "start": 452,
+        "end": 468
+      },
       "question": "Is the note guaranteed to contain the latest decision?",
       "answer": "No. Updating it is a model instruction. The engine guarantees storage, validation, attribution and delivery of the saved note. A sudden exit before the model writes can still lose the newest conversational facts; the new session must treat the note as dated context.",
       "request": "Make the guide more explicit about decisions lost before the next handoff write."
@@ -27,6 +31,10 @@
       "context": "coordinator_handoff contains the storage helpers and pure brief composer. A metadata key stores the serialized record. Its writer token comes from the recorded coordinator session at write time; this is attribution to engine state, not independent authentication of the process that supplied the text.",
       "path": "tools/boss/engine/core/src/coordinator_handoff.rs",
       "key": "validate_handoff_body",
+      "keyRange": {
+        "start": 198,
+        "end": 218
+      },
       "question": "Does this keep a history of every note?",
       "answer": "No. Each accepted write replaces one metadata value. The record carries the latest note, timestamp and writer token. Validation rejects blank or oversized bodies before replacing it, so an invalid write preserves the last accepted note.",
       "request": "Show a specific example of an invalid write preserving the previous note."
@@ -40,6 +48,10 @@
       "context": "tmux hosts the terminal session, but a tmux session can remain after the conversation process exits. The lifecycle distinguishes a missing session from a dead process and passes a start reason to start_new. Healthy matching sessions are adopted; only fresh starts go through this brief preparation.",
       "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
       "key": "let previous = work_db",
+      "keyRange": {
+        "start": 698,
+        "end": 708
+      },
       "question": "Does restarting the engine always inject another brief?",
       "answer": "No. A surviving healthy conversation is adopted and retains its own context. The handoff is supplied on fresh coordinator launches, including replacement after a dead process or missing terminal session. The start reason explains which case happened.",
       "request": "Add a visible example contrasting adoption with a genuinely fresh conversation."
@@ -53,6 +65,10 @@
       "context": "prepare_session_start_brief reads the stored handoff and outgoing identity, composes text, and writes the file. start_new includes the returned shell-quoted prompt expression in the launch command. Audit events record preparation and an unwritable-brief outcome, making this path diagnosable.",
       "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
       "key": "could not write the session-start brief",
+      "keyRange": {
+        "start": 825,
+        "end": 841
+      },
       "question": "What happens if the brief file cannot be written?",
       "answer": "The helper returns an inline prompt that names the failure and directs the conversation to retrieve the saved note with the handoff command. It also records the failure outcome. The new session can still start, but it is not told that context was delivered successfully.",
       "request": "Add a regression that checks the inline fallback includes the file-write failure."
@@ -66,6 +82,10 @@
       "context": "The pure composer handles present, missing and unreadable storage states, then adds writer identity and start reason. First-ever creation has a benign no-handoff message. Missing context after an existing session is described as unavailable, so it cannot be mistaken for an intentional empty note.",
       "path": "tools/boss/engine/core/src/coordinator_handoff.rs",
       "key": "HANDOFF PRESENT (writer unknown)",
+      "keyRange": {
+        "start": 293,
+        "end": 310
+      },
       "question": "Is a matching writer enough to trust the facts?",
       "answer": "No. It establishes that the outgoing session wrote the note. Facts can change after the write. The brief includes timestamps and asks the incoming conversation to confirm time-sensitive claims before relying on them.",
       "request": "Emphasize that matching attribution does not certify factual freshness."
@@ -79,6 +99,10 @@
       "context": "The policy maps protocol requests to access tiers. Sanitization and denial tests are supporting changes visible in All changes. Keeping those files in the inventory lets the reviewer inspect enforcement separately from the narrative's main storage and launch path.",
       "path": "tools/boss/engine/worker-policy/src/policy.rs",
       "key": "SetCoordinatorHandoff",
+      "keyRange": {
+        "start": 434,
+        "end": 450
+      },
       "question": "Does the note authenticate its author?",
       "answer": "Not independently. The engine records the current coordinator token and uses the existing worker-tier access boundary. Attribution can distinguish sessions, but it is not a new proof that the process submitting the text is that coordinator.",
       "request": "Clarify the distinction between access control and session attribution in the command help."
@@ -92,6 +116,10 @@
       "context": "The lifecycle tests use fake tmux and temporary directories, so they can inspect the generated command and brief without starting a real coordinator. Handler tests separately verify replacement and rejected writes. Protocol round-trip tests and CLI wiring are available in the complete change inventory.",
       "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
       "key": "greyarea is shut down",
+      "keyRange": {
+        "start": 2125,
+        "end": 2145
+      },
       "question": "Does this prove the new conversation obeys the note?",
       "answer": "No. The fake lifecycle proves that the launch receives the saved fact with the right attribution. It does not run a live model or evaluate whether that model follows the note. Delivery and model behavior are separate claims.",
       "request": "Add a manual evaluation scenario for a reversed instruction surviving a restart."

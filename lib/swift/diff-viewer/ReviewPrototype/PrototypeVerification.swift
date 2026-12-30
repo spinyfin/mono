@@ -14,11 +14,28 @@ enum PrototypeVerification {
                 try require(key.files.flatMap(\.hunks).flatMap(\.lines).contains {
                     key.text(in: $0.byteRange)?.contains(passage.key) == true
                 }, "Key patch lost the selected code")
+                let keyLines = key.files.flatMap(\.hunks).flatMap(\.lines)
+                try require(keyLines.count <= 40, "Key patch is not a short excerpt for \(passage.id)")
+                try require(keyLines.compactMap(\.newLineNumber).allSatisfy {
+                    passage.keyRange.start <= $0 && $0 <= passage.keyRange.end
+                }, "Key patch line numbers escaped its requested range for \(passage.id)")
+                try require(keyLines.compactMap(\.newLineNumber).first == passage.keyRange.start,
+                            "Key patch starts at the wrong original line for \(passage.id)")
             }
             try require(!sample.uncovered.isEmpty, "Sample needs a real change beyond the prose")
             print("PR #\(sample.id): \(sample.paths.count) complete file patches, \(sample.fixture.passages.count) grounded passages")
         }
+
         state.chooseSample(1)
+        state.design = .follow
+        try require(!state.showsOverlay(narrow: true),
+                    "Narrow Follow along opened with the guide covered")
+        state.open(1)
+        try require(state.showsOverlay(narrow: true),
+                    "Narrow Follow along did not open on an explicit passage")
+        state.closeDetail()
+        try require(!state.showsOverlay(narrow: true),
+                    "The shared close path did not dismiss the narrow overlay")
         state.open(1)
         state.depth = .context
         state.comment(on: "Narrative · \(state.passage.title)")
@@ -43,10 +60,56 @@ enum PrototypeVerification {
         state.draft = "  "
         state.submit()
         try require(state.currentThreads.count == 2, "Blank feedback was accepted")
+
+        state.openFromGuide(2)
+        try require(state.depth == .explanation, "Opening from the guide kept the previous depth")
+        state.depth = .context
+        state.stepPassage(1)
+        try require(state.depth == .context, "Pane previous/next lost its depth")
+        state.stepPassage(-1)
+        try require(state.revealRequest?.passage == state.passage.id, "Pane previous/next did not request a reveal")
+
+        state.chooseSample(1)
+        state.openInventory(onlyUncovered: true)
+        let codePath = state.currentPath
+        try require(state.sample.uncovered.contains(codePath), "Filtered inventory did not select an uncovered file")
+        let codeDocument = state.fileDocument
+        guard let line = codeDocument.files.flatMap(\.hunks).flatMap(\.lines).first(where: {
+            $0.newLineNumber != nil
+        }), let lineNumber = line.newLineNumber else {
+            throw PrototypeError("Inventory code line not found")
+        }
+        let codeText = codeDocument.text(in: line.byteRange) ?? ""
+        state.comment(onCode: codePath, side: .new, line: lineNumber, text: codeText)
+        state.draft = "Keep this inventory note on its file and line."
+        state.submit()
+        guard let codeThread = state.currentThreads.first,
+              codeThread.location == CodeLocation(path: codePath, side: .new, line: lineNumber) else {
+            throw PrototypeError("Code feedback lost its structured location")
+        }
+        state.open(0)
+        try require(!state.currentThreads.contains { $0.id == codeThread.id },
+                    "Inventory code feedback followed the selected passage")
+        state.openInventory(onlyUncovered: false)
+        try require(state.query.isEmpty && !state.onlyUncovered
+                    && state.currentPath == state.sample.paths.first,
+                    "All-files entry did not reset the inventory filter")
+        state.selectFile(codePath)
+        state.comment(onCode: codePath, side: .new, line: lineNumber, text: codeText)
+        try require(state.currentThreads.contains { $0.id == codeThread.id },
+                    "Code feedback did not return to its file and line")
+        if let otherPath = state.sample.paths.first(where: { $0 != codePath }) {
+            state.selectFile(otherPath)
+            state.comment(onCode: otherPath, side: .new, line: lineNumber, text: "Other file")
+            try require(!state.currentThreads.contains { $0.id == codeThread.id },
+                        "Code feedback appeared under another file")
+        }
+        state.closeInventory()
+
         state.filePath = state.sample.uncovered.first
         state.inventoryOpen = true
         state.closeInventory()
         try require(state.currentPath == state.passage.path, "Inventory left unrelated code under the passage explanation")
-        print("PASS: fixture grounding, key/full patch parsing, anchored questions, revision routing, sample isolation, return navigation")
+        print("PASS: fixture grounding, short key excerpts, anchored questions, revision routing, sample isolation, return navigation")
     }
 }
