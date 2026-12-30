@@ -1,4 +1,5 @@
 import AppKit
+import ObjectiveC.runtime
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -120,13 +121,7 @@ struct CoordinatorChatComposerTextView: NSViewRepresentable {
         textView.font = .systemFont(ofSize: 13)
         textView.textColor = .labelColor
         textView.textContainerInset = NSSize(width: Self.horizontalInset, height: Self.verticalInset)
-        // A message beginning with a slash must reach the coordinator exactly as
-        // typed; automatic substitutions would rewrite quotes and dashes in it.
-        textView.isAutomaticQuoteSubstitutionEnabled = false
-        textView.isAutomaticDashSubstitutionEnabled = false
-        textView.isAutomaticTextReplacementEnabled = false
-        textView.isAutomaticSpellingCorrectionEnabled = false
-        textView.isAutomaticLinkDetectionEnabled = false
+        textView.disableAutomaticTextChecking()
         textView.isVerticallyResizable = true
         textView.isHorizontallyResizable = false
         textView.autoresizingMask = [.width]
@@ -203,12 +198,99 @@ struct CoordinatorChatComposerTextView: NSViewRepresentable {
 }
 
 /// Intercepts image paste and file drop so the composer can stage files
-/// without inserting graphics into the text view.
+/// without inserting graphics into the text view, and suppresses AppKit's
+/// `NSTextCheckingController` while automatic text checking is disabled.
+///
+/// Even when continuous spell checking, spelling correction, and text
+/// completion are disabled, `-[NSTextView didChangeText]` messages
+/// `[[self textCheckingController] didChangeTextInRange:]`, whose
+/// `_showCorrectionIndicatorUnderlines` calls `+[NSSpellChecker sharedSpellChecker]`
+/// synchronously on the main thread before checking whether any underline ranges
+/// exist. `-[NSSpellChecker init]` performs synchronous IPC to
+/// `com.apple.pbs.fetch_services`, `cfprefsd`, and `notifyd`, which can add a
+/// first-key wait.
 @MainActor
 final class CoordinatorChatComposerNSTextView: NSTextView {
+    private static let textCheckingControllerSelector = NSSelectorFromString("textCheckingController")
+    private static let superTextCheckingControllerIMP: (@convention(c) (NSTextView, Selector) -> NSTextCheckingController?)? = {
+        guard let method = class_getInstanceMethod(NSTextView.self, textCheckingControllerSelector) else {
+            return nil
+        }
+        return unsafeBitCast(
+            method_getImplementation(method),
+            to: (@convention(c) (NSTextView, Selector) -> NSTextCheckingController?).self
+        )
+    }()
+
     var imagePasteHandler: ((NSPasteboard) -> Void)?
 
     var pasteboardProvider: () -> NSPasteboard = { .general }
+
+    private var explicitTextCheckingRequested = false
+
+    /// Disables automatic substitutions, linguistic checking, and completions so
+    /// a slash-prefixed message reaches the coordinator verbatim and ordinary
+    /// typing does not allocate `NSTextCheckingController`. Inline predictions,
+    /// math completion, and Writing Tools are not explicitly disabled, but the
+    /// first two need a text-checking controller and therefore cannot produce
+    /// suggestions while `currentTextCheckingController()` returns nil.
+    func disableAutomaticTextChecking() {
+        isAutomaticQuoteSubstitutionEnabled = false
+        isAutomaticDashSubstitutionEnabled = false
+        isAutomaticTextReplacementEnabled = false
+        isAutomaticSpellingCorrectionEnabled = false
+        isAutomaticLinkDetectionEnabled = false
+        isAutomaticDataDetectionEnabled = false
+        isAutomaticTextCompletionEnabled = false
+        isContinuousSpellCheckingEnabled = false
+        isGrammarCheckingEnabled = false
+        enabledTextCheckingTypes = 0
+    }
+
+    var isTextCheckingActive: Bool {
+        explicitTextCheckingRequested
+            || isContinuousSpellCheckingEnabled
+            || isGrammarCheckingEnabled
+            || isAutomaticSpellingCorrectionEnabled
+            || isAutomaticTextReplacementEnabled
+            || isAutomaticQuoteSubstitutionEnabled
+            || isAutomaticDashSubstitutionEnabled
+            || isAutomaticLinkDetectionEnabled
+            || isAutomaticDataDetectionEnabled
+            || isAutomaticTextCompletionEnabled
+            || enabledTextCheckingTypes != 0
+    }
+
+    @objc(textCheckingController)
+    func currentTextCheckingController() -> NSTextCheckingController? {
+        guard isTextCheckingActive else { return nil }
+        return Self.superTextCheckingControllerIMP?(self, Self.textCheckingControllerSelector)
+    }
+
+    override func checkSpelling(_ sender: Any?) {
+        explicitTextCheckingRequested = true
+        super.checkSpelling(sender)
+    }
+
+    override func showGuessPanel(_ sender: Any?) {
+        explicitTextCheckingRequested = true
+        super.showGuessPanel(sender)
+    }
+
+    override func checkTextInDocument(_ sender: Any?) {
+        explicitTextCheckingRequested = true
+        super.checkTextInDocument(sender)
+    }
+
+    override func checkTextInSelection(_ sender: Any?) {
+        explicitTextCheckingRequested = true
+        super.checkTextInSelection(sender)
+    }
+
+    override func orderFrontSubstitutionsPanel(_ sender: Any?) {
+        explicitTextCheckingRequested = true
+        super.orderFrontSubstitutionsPanel(sender)
+    }
 
     override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
         if item.action == #selector(paste(_:)),
