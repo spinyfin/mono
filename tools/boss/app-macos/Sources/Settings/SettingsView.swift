@@ -416,9 +416,7 @@ struct BedrockConcurrencyNote: View {
 /// rendered beside the Bedrock concurrency status in Driver Traffic settings.
 struct BedrockMonthlyBudgetControl: View {
     @EnvironmentObject private var chatModel: ChatViewModel
-    @State private var limitDraft = ""
     @State private var error: String?
-    @State private var isEditing = false
 
     private var budget: BedrockMonthlyBudgetStatus? {
         chatModel.driverEffectiveRouting.bedrockBudget
@@ -442,21 +440,17 @@ struct BedrockMonthlyBudgetControl: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            HStack(spacing: 8) {
-                Text("Monthly limit (USD)")
-                TextField("200", text: $limitDraft, onEditingChanged: { editing in
-                    isEditing = editing
-                })
-                .labelsHidden()
-                .accessibilityLabel("Bedrock monthly limit in USD")
-                .textFieldStyle(.roundedBorder)
-                .frame(width: 96)
-                .monospacedDigit()
-                Button("Save") {
-                    save()
+            WholeDollarLimitField(
+                label: "Monthly limit (USD)",
+                placeholder: "200",
+                accessibilityLabel: "Bedrock monthly limit in USD",
+                limitUsd: budget?.limitUsd,
+                onSave: { chatModel.setBedrockMonthlyBudget(limitUsd: $0) },
+                onSync: { error = nil },
+                onInvalid: {
+                    error = "Enter a non-negative whole dollar amount (0 stops all new Bedrock launches)."
                 }
-                .disabled(parsedDraft == nil)
-            }
+            )
             if let error {
                 Text(error)
                     .font(.caption)
@@ -468,36 +462,6 @@ struct BedrockMonthlyBudgetControl: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.vertical, 2)
-        .onAppear { syncDraft(from: budget?.limitUsd) }
-        .onChange(of: budget?.limitUsd) { _, newValue in
-            if !isEditing {
-                syncDraft(from: newValue)
-            }
-        }
-    }
-
-    private var parsedDraft: Int? {
-        let trimmed = limitDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed.allSatisfy(\.isASCII), trimmed.allSatisfy(\.isNumber),
-              let value = Int(trimmed), value >= 0, value <= Int(UInt32.max) else {
-            return nil
-        }
-        return value
-    }
-
-    private func syncDraft(from limitUsd: Int?) {
-        limitDraft = limitUsd.map(String.init) ?? ""
-        error = nil
-    }
-
-    private func save() {
-        guard let value = parsedDraft else {
-            error = "Enter a non-negative whole dollar amount (0 stops all new Bedrock launches)."
-            return
-        }
-        error = nil
-        isEditing = false
-        chatModel.setBedrockMonthlyBudget(limitUsd: value)
     }
 
     private func statusColor(_ state: BedrockBudgetState) -> Color {

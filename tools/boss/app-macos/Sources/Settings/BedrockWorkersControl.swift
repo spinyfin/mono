@@ -61,15 +61,11 @@ private struct BedrockWorkersControl: View {
                 value: Binding(get: { state.setting.maxWorkers }, set: { onChange($0) }),
                 in: state.setting.range
             ) {
-                HStack(spacing: 8) {
-                    Circle()
-                        .fill(DriverSlug.bedrock.tint)
-                        .frame(width: 8, height: 8)
-                    Text("Bedrock maximum workers")
-                        .frame(minWidth: 168, alignment: .leading)
-                    Text("\(state.setting.maxWorkers)")
-                        .font(.body.monospacedDigit())
-                }
+                DriverMaxWorkersStepperLabel(
+                    tint: DriverSlug.bedrock.tint,
+                    title: "Bedrock maximum workers",
+                    value: state.setting.maxWorkers
+                )
             }
             .disabled(!state.isEditable)
             // The system's disabled stepper is barely distinguishable.

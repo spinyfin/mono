@@ -120,16 +120,16 @@ final class OpenRouterControlsTests: XCTestCase {
             state: .ok, resetsAtEpochS: 1_799_049_600)
         XCTAssertEqual(budget.estimateLines, ["None of it is estimated."])
 
-        budget.spendIncomplete = true
         budget.estimatedMicrousd = 310_000
         budget.reservedMicrousd = 500_000
         budget.unmeasuredRuns = 1
-        XCTAssertEqual(budget.spendLine, "Spent this week: at least $4.20 of $10.00")
+        XCTAssertEqual(budget.spendLine, "Spent this week: $4.20 of $10.00")
         XCTAssertEqual(budget.estimateLines, [
             "Includes $0.31 estimated for missing cost.",
             "Includes $0.50 reserved for 1 finished run with no reported data.",
         ])
 
+        budget.spendIncomplete = true
         budget.spentMicrousd = nil
         budget.limitUsd = nil
         budget.state = .unavailable

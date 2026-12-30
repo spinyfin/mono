@@ -646,6 +646,15 @@ final class DriverQuotaSectionTests: XCTestCase {
         XCTAssertFalse(held.explanationProse.text.contains("2027-01-04T00:00:00Z"), held.explanationProse.text)
         XCTAssertTrue(held.accessibilityValue.contains("Paused by weekly limit"))
 
+        let limitZero = DriverQuotaRow(
+            entry: entry, now: now, checking: false,
+            openrouterBudget: OpenRouterWeeklyBudgetStatus(
+                limitUsd: 0, spentMicrousd: 0, state: .limitReached,
+                reason: "OpenRouter weekly dollar limit is $0.00.", resetsAtEpochS: reset))
+        XCTAssertEqual(limitZero.statusText, "Paused by weekly limit")
+        XCTAssertTrue(limitZero.statusIsHold)
+        XCTAssertNil(limitZero.pauseUntil)
+
         let unavailable = DriverQuotaRow(
             entry: entry, now: now, checking: false,
             openrouterBudget: budget(
@@ -653,6 +662,7 @@ final class DriverQuotaSectionTests: XCTestCase {
                 reason: "Cannot establish OpenRouter weekly spend. Failing closed."))
         XCTAssertEqual(unavailable.statusText, "Paused")
         XCTAssertTrue(unavailable.statusIsHold)
+        XCTAssertNil(unavailable.pauseUntil)
         XCTAssertEqual(unavailable.explanation, "Cannot establish OpenRouter weekly spend. Failing closed.")
 
         let idle = DriverQuotaRow(

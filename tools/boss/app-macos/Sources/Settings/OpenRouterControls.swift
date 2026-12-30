@@ -66,15 +66,11 @@ private struct OpenRouterWorkersControl: View {
                 value: Binding(get: { setting.maxWorkers }, set: { chatModel.setOpenRouterMaxWorkers($0) }),
                 in: setting.range
             ) {
-                HStack(spacing: 8) {
-                    Circle()
-                        .fill(DriverSlug.openrouter.tint)
-                        .frame(width: 8, height: 8)
-                    Text("OpenRouter maximum workers")
-                        .frame(minWidth: 168, alignment: .leading)
-                    Text("\(setting.maxWorkers)")
-                        .font(.body.monospacedDigit())
-                }
+                DriverMaxWorkersStepperLabel(
+                    tint: DriverSlug.openrouter.tint,
+                    title: "OpenRouter maximum workers",
+                    value: setting.maxWorkers
+                )
             }
             .accessibilityLabel("OpenRouter maximum workers")
             .accessibilityValue("\(setting.maxWorkers)")
@@ -87,8 +83,6 @@ private struct OpenRouterWorkersControl: View {
 
 private struct OpenRouterWeeklyBudgetControl: View {
     @EnvironmentObject private var chatModel: ChatViewModel
-    @State private var limitDraft = ""
-    @State private var isEditing = false
 
     private var budget: OpenRouterWeeklyBudgetStatus? {
         chatModel.driverEffectiveRouting.openrouterBudget
@@ -116,31 +110,17 @@ private struct OpenRouterWeeklyBudgetControl: View {
                     .font(.caption)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            HStack(spacing: 8) {
-                Text("Weekly limit (USD)")
-                TextField("10", text: $limitDraft, onEditingChanged: { editing in
-                    isEditing = editing
-                })
-                .labelsHidden()
-                .accessibilityLabel("OpenRouter weekly limit in USD")
-                .textFieldStyle(.roundedBorder)
-                .frame(width: 96)
-                .monospacedDigit()
-                Button("Save") {
-                    save()
-                }
-                .disabled(parsedDraft == nil)
-            }
+            WholeDollarLimitField(
+                label: "Weekly limit (USD)",
+                placeholder: "10",
+                accessibilityLabel: "OpenRouter weekly limit in USD",
+                limitUsd: budget?.limitUsd,
+                onSave: { chatModel.setOpenRouterWeeklyBudget(limitUsd: $0) }
+            )
             Text("Whole dollars. Zero stops all new OpenRouter launches; there is no unlimited value. Runs already in progress finish, so spend can overshoot by the work in flight. The week starts Monday at midnight in the host's local time zone.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-        }
-        .onAppear { syncDraft(from: budget?.limitUsd) }
-        .onChange(of: budget?.limitUsd) { _, newValue in
-            if !isEditing {
-                syncDraft(from: newValue)
-            }
         }
     }
 
@@ -166,25 +146,6 @@ private struct OpenRouterWeeklyBudgetControl: View {
             .foregroundStyle(.secondary)
         }
         .fixedSize(horizontal: false, vertical: true)
-    }
-
-    private var parsedDraft: Int? {
-        let trimmed = limitDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed.allSatisfy(\.isASCII), trimmed.allSatisfy(\.isNumber),
-              let value = Int(trimmed), value <= Int(UInt32.max) else {
-            return nil
-        }
-        return value
-    }
-
-    private func syncDraft(from limitUsd: Int?) {
-        limitDraft = limitUsd.map(String.init) ?? ""
-    }
-
-    private func save() {
-        guard let value = parsedDraft else { return }
-        isEditing = false
-        chatModel.setOpenRouterWeeklyBudget(limitUsd: value)
     }
 
     private func statusColor(_ state: OpenRouterBudgetState) -> Color {

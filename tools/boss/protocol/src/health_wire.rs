@@ -130,7 +130,9 @@ pub enum ConditionKind {
     /// New Bedrock launches are held because the monthly dollar limit was reached
     /// or spend cannot be established (fail closed).
     BedrockBudgetHeld,
+    #[serde(rename = "openrouter_budget_near_limit")]
     OpenRouterBudgetNearLimit,
+    #[serde(rename = "openrouter_budget_held")]
     OpenRouterBudgetHeld,
 }
 
@@ -325,4 +327,22 @@ pub struct EngineHealthIssue {
     /// Multi-line body with the remediation steps (e.g. which env var
     /// to set and where to restart). The UI wraps and renders verbatim.
     pub body: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ConditionKind;
+
+    #[test]
+    fn openrouter_condition_kinds_serialize_as_str() {
+        for kind in [
+            ConditionKind::OpenRouterBudgetNearLimit,
+            ConditionKind::OpenRouterBudgetHeld,
+        ] {
+            let encoded = serde_json::to_value(kind).expect("serialize condition kind");
+            assert_eq!(encoded.as_str(), Some(kind.as_str()));
+            let decoded: ConditionKind = serde_json::from_value(encoded).expect("deserialize condition kind");
+            assert_eq!(decoded, kind);
+        }
+    }
 }
