@@ -476,7 +476,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(report.scanned, 1, "{target:?}: {report:?}");
-            assert_eq!(report.already_absent, 1, "{target:?}: {report:?}");
+            assert_eq!(report.deleted, 1, "{target:?}: {report:?}");
         }
     }
 
