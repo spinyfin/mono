@@ -2309,8 +2309,8 @@ fn insert_revision_row(
             target_attempt_id: input.ci_fix_target_attempt_id,
         },
     )?;
-    // `query_task` reads the trailing `parent_task_id` column (via
-    // `map_task_with_parent`), so the returned revision row already carries
+    // `query_task` reads the trailing `parent_task_id` column, so the
+    // returned revision row already carries
     // its parent linkage — callers (`create-revision --json`) can verify it
     // without a second lookup.
     let mut task = query_task(conn, &id)?.with_context(|| format!("missing revision after insert: {id}"))?;

@@ -978,6 +978,7 @@ mod signal_retirement;
 mod split_prerequisite_requests;
 mod split_prerequisite_resume;
 mod spoke;
+mod sql_helpers;
 mod status_reason;
 mod stuck_activity;
 mod stuck_report;
@@ -1240,6 +1241,7 @@ use ideas::list_ideas_in_tx;
 // Private on purpose: only the list-read submodules in this crate build these queries.
 use list_filter::ListFilterQuery;
 pub(crate) use query_ensure::{parse_epoch_opt, read_metadata_epoch};
+pub(crate) use sql_helpers::{UpdateBuilder, sql_table_mapper};
 
 // ---- test support and unit tests ----
 

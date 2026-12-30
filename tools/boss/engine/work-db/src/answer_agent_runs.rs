@@ -21,16 +21,6 @@ use crate::spoke_projection::{get_spoke_applied_write_on, record_application_on}
 pub const ANSWER_AGENT_NO_REPLY_BODY: &str = "I wasn't able to finish answering this question — the session ended before \
      posting a reply. Please try again, or answer directly.";
 
-/// Column list for every `answer_agent_runs` SELECT. Order must match
-/// [`map_answer_agent_run`]. `pub` so callers that already hold a
-/// connection (e.g. [`crate::answer_agent_runs::latest_answer_agent_run_for_comment_on`])
-/// can build the same SELECT without duplicating the column list.
-pub(crate) fn answer_agent_run_columns() -> &'static str {
-    "id, comment_id, artifact_kind, artifact_id, doc_version, thread_turn, \
-     status, execution_id, workspace_lease_id, reply_body, error_kind, created_at, completed_at, \
-     workspace_positioned"
-}
-
 /// The most recent answer-agent run for a comment (by `created_at`, then
 /// `id` as a stable tiebreak), on an already-open connection. Shared by
 /// [`WorkDb::latest_answer_agent_run_for_comment`] and by
@@ -41,9 +31,8 @@ pub(crate) fn latest_answer_agent_run_for_comment_on(
     conn: &Connection,
     comment_id: &str,
 ) -> Result<Option<AnswerAgentRun>> {
-    let cols = answer_agent_run_columns();
     let sql = format!(
-        "SELECT {cols} FROM answer_agent_runs WHERE comment_id = ?1 \
+        "SELECT {ANSWER_AGENT_RUN_COLUMNS} FROM answer_agent_runs WHERE comment_id = ?1 \
          ORDER BY created_at DESC, id DESC LIMIT 1"
     );
     conn.query_row(&sql, [comment_id], map_answer_agent_run)
@@ -59,9 +48,8 @@ pub(crate) fn latest_answer_agent_run_for_execution_on(
     conn: &Connection,
     execution_id: &str,
 ) -> Result<Option<AnswerAgentRun>> {
-    let cols = answer_agent_run_columns();
     let sql = format!(
-        "SELECT {cols} FROM answer_agent_runs WHERE execution_id = ?1 \
+        "SELECT {ANSWER_AGENT_RUN_COLUMNS} FROM answer_agent_runs WHERE execution_id = ?1 \
          ORDER BY created_at DESC, id DESC LIMIT 1"
     );
     conn.query_row(&sql, [execution_id], map_answer_agent_run)
@@ -89,8 +77,7 @@ pub(crate) fn complete_answer_agent_run_on(
     if n == 0 {
         bail!("answer-agent run {run_id} not found or already in a terminal state (expected running)");
     }
-    let cols = answer_agent_run_columns();
-    let sql = format!("SELECT {cols} FROM answer_agent_runs WHERE id = ?1");
+    let sql = format!("SELECT {ANSWER_AGENT_RUN_COLUMNS} FROM answer_agent_runs WHERE id = ?1");
     conn.query_row(&sql, [run_id], map_answer_agent_run).map_err(Into::into)
 }
 
@@ -127,8 +114,7 @@ impl WorkDb {
                 now,
             ],
         )?;
-        let cols = answer_agent_run_columns();
-        let sql = format!("SELECT {cols} FROM answer_agent_runs WHERE id = ?1");
+        let sql = format!("SELECT {ANSWER_AGENT_RUN_COLUMNS} FROM answer_agent_runs WHERE id = ?1");
         conn.query_row(&sql, [&id], map_answer_agent_run).map_err(Into::into)
     }
 
@@ -145,8 +131,7 @@ impl WorkDb {
         if n == 0 {
             bail!("answer-agent run {run_id} not found or already in a terminal state (expected running)");
         }
-        let cols = answer_agent_run_columns();
-        let sql = format!("SELECT {cols} FROM answer_agent_runs WHERE id = ?1");
+        let sql = format!("SELECT {ANSWER_AGENT_RUN_COLUMNS} FROM answer_agent_runs WHERE id = ?1");
         conn.query_row(&sql, [run_id], map_answer_agent_run).map_err(Into::into)
     }
 
@@ -165,8 +150,7 @@ impl WorkDb {
         if n == 0 {
             bail!("answer-agent run {run_id} not found, terminal, or bound to another execution");
         }
-        let cols = answer_agent_run_columns();
-        let sql = format!("SELECT {cols} FROM answer_agent_runs WHERE id = ?1");
+        let sql = format!("SELECT {ANSWER_AGENT_RUN_COLUMNS} FROM answer_agent_runs WHERE id = ?1");
         conn.query_row(&sql, [run_id], map_answer_agent_run).map_err(Into::into)
     }
 
@@ -189,9 +173,9 @@ impl WorkDb {
              WHERE execution_id = ?1 AND status = 'running'",
             params![execution_id, workspace_lease_id],
         )?;
-        let cols = answer_agent_run_columns();
-        let sql =
-            format!("SELECT {cols} FROM answer_agent_runs WHERE execution_id = ?1 AND status = 'running' LIMIT 1");
+        let sql = format!(
+            "SELECT {ANSWER_AGENT_RUN_COLUMNS} FROM answer_agent_runs WHERE execution_id = ?1 AND status = 'running' LIMIT 1"
+        );
         conn.query_row(&sql, [execution_id], map_answer_agent_run)
             .optional()
             .map_err(Into::into)
@@ -215,9 +199,9 @@ impl WorkDb {
              WHERE execution_id = ?1 AND status = 'running'",
             params![execution_id, positioned],
         )?;
-        let cols = answer_agent_run_columns();
-        let sql =
-            format!("SELECT {cols} FROM answer_agent_runs WHERE execution_id = ?1 AND status = 'running' LIMIT 1");
+        let sql = format!(
+            "SELECT {ANSWER_AGENT_RUN_COLUMNS} FROM answer_agent_runs WHERE execution_id = ?1 AND status = 'running' LIMIT 1"
+        );
         conn.query_row(&sql, [execution_id], map_answer_agent_run)
             .optional()
             .map_err(Into::into)
@@ -467,12 +451,8 @@ impl WorkDb {
 
     /// Fetch an answer-agent run by id.
     pub fn get_answer_agent_run(&self, run_id: &str) -> Result<Option<AnswerAgentRun>> {
-        let conn = self.connect()?;
-        let cols = answer_agent_run_columns();
-        let sql = format!("SELECT {cols} FROM answer_agent_runs WHERE id = ?1");
-        conn.query_row(&sql, [run_id], map_answer_agent_run)
-            .optional()
-            .map_err(Into::into)
+        let sql = format!("SELECT {ANSWER_AGENT_RUN_COLUMNS} FROM answer_agent_runs WHERE id = ?1");
+        self.query_opt(&sql, [run_id], map_answer_agent_run)
     }
 
     /// Every answer-agent run for a comment, oldest first — the full history
@@ -483,12 +463,10 @@ impl WorkDb {
     /// answer-agent runs has this comment had, and how did each end" without
     /// raw SQL against `answer_agent_runs`.
     pub fn list_answer_agent_runs_for_comment(&self, comment_id: &str) -> Result<Vec<AnswerAgentRun>> {
-        let conn = self.connect()?;
-        let cols = answer_agent_run_columns();
-        let sql = format!("SELECT {cols} FROM answer_agent_runs WHERE comment_id = ?1 ORDER BY created_at ASC, id ASC");
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map([comment_id], map_answer_agent_run)?;
-        collect_rows(rows)
+        let sql = format!(
+            "SELECT {ANSWER_AGENT_RUN_COLUMNS} FROM answer_agent_runs WHERE comment_id = ?1 ORDER BY created_at ASC, id ASC"
+        );
+        self.query_vec(&sql, [comment_id], map_answer_agent_run)
     }
 
     /// The most recent answer-agent run for a comment (by `created_at`, then
@@ -557,16 +535,14 @@ impl WorkDb {
     /// one row can match by construction: a fresh run is only ever created
     /// once the prior run for the same comment has left `running`.
     pub fn running_answer_agent_run_for_comment(&self, comment_id: &str) -> Result<Option<AnswerAgentRun>> {
-        let conn = self.connect()?;
-        let cols = answer_agent_run_columns();
-        let sql = format!("SELECT {cols} FROM answer_agent_runs WHERE comment_id = ?1 AND status = ?2 LIMIT 1");
-        conn.query_row(
+        let sql = format!(
+            "SELECT {ANSWER_AGENT_RUN_COLUMNS} FROM answer_agent_runs WHERE comment_id = ?1 AND status = ?2 LIMIT 1"
+        );
+        self.query_opt(
             &sql,
             params![comment_id, ANSWER_AGENT_RUN_STATUS_RUNNING],
             map_answer_agent_run,
         )
-        .optional()
-        .map_err(Into::into)
     }
 
     /// Recover a comment stuck `answering` whose answer-agent run ended

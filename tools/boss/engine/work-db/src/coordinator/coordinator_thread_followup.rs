@@ -47,8 +47,7 @@ impl WorkDb {
         before_ms: i64,
         limit: u32,
     ) -> Result<Vec<CoordinatorTurnExcerpt>> {
-        let conn = self.connect()?;
-        conn.prepare(&format!(
+        self.query_vec(&format!(
             "SELECT {TURN_COLUMNS} FROM coordinator_history_turns t
              WHERE t.turn_uid != ?2 AND t.started_at >= ?3 AND t.started_at <= ?4 AND t.owner_excerpt != ''
              AND (t.primary_product_id = ?1 OR EXISTS(
@@ -56,24 +55,16 @@ impl WorkDb {
              AND NOT EXISTS(
                 SELECT 1 FROM coordinator_thread_items i WHERE i.turn_uid = t.turn_uid AND i.tag_source != 'engine_notice')
              ORDER BY t.started_at DESC, t.turn_uid DESC LIMIT ?5"
-        ))?
-        .query_map(
-            params![product_id, exclude_turn_uid, since_ms, before_ms, limit.clamp(1, 50)],
-            map_turn,
-        )?
-        .collect::<rusqlite::Result<_>>()
-        .map_err(Into::into)
+        ), params![product_id, exclude_turn_uid, since_ms, before_ms, limit.clamp(1, 50)], map_turn)
     }
 
     /// Ids of every coordinator thread still carrying a `seed` placeholder title.
     pub fn coordinator_seed_thread_ids(&self) -> Result<Vec<String>> {
-        let conn = self.connect()?;
-        conn.prepare(
+        self.query_vec(
             "SELECT id FROM coordinator_threads WHERE title_source='seed' ORDER BY last_activity_at DESC, id DESC",
-        )?
-        .query_map([], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()
-        .map_err(Into::into)
+            [],
+            |r| r.get(0),
+        )
     }
 
     /// Exchanges already tagged to a thread, ignoring notices. Newest first
@@ -84,16 +75,16 @@ impl WorkDb {
         newest_first: bool,
         limit: u32,
     ) -> Result<Vec<CoordinatorTurnExcerpt>> {
-        let conn = self.connect()?;
-        conn.prepare(&format!(
-            "SELECT {TURN_COLUMNS} FROM coordinator_history_turns t
+        self.query_vec(
+            &format!(
+                "SELECT {TURN_COLUMNS} FROM coordinator_history_turns t
              WHERE t.turn_uid IN (SELECT turn_uid FROM coordinator_thread_items
                 WHERE thread_id = ?1 AND turn_uid IS NOT NULL AND tag_source != 'engine_notice')
              ORDER BY (CASE WHEN ?2 THEN -t.started_at ELSE t.started_at END), t.turn_uid LIMIT ?3"
-        ))?
-        .query_map(params![thread_id, newest_first, limit.clamp(1, 50)], map_turn)?
-        .collect::<rusqlite::Result<_>>()
-        .map_err(Into::into)
+            ),
+            params![thread_id, newest_first, limit.clamp(1, 50)],
+            map_turn,
+        )
     }
 
     /// Settle a generic `seed` title exactly once, either with the model's

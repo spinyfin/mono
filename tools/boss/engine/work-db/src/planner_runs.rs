@@ -53,24 +53,12 @@ pub struct PlannerRunPatch {
 
 // ---- mapper ----
 
-fn map_planner_run(row: &Row<'_>) -> rusqlite::Result<PlannerRun> {
-    Ok(PlannerRun {
-        id: row.get(0)?,
-        project_id: row.get(1)?,
-        product_id: row.get(2)?,
-        design_task_id: row.get(3)?,
-        caller: row.get(4)?,
-        doc_ref: row.get(5)?,
-        model: row.get(6)?,
-        input_summary: row.get(7)?,
-        raw_output: row.get(8)?,
-        effort_audit: row.get(9)?,
-        notes: row.get(10)?,
-        outcome: row.get(11)?,
-        result_summary: row.get(12)?,
-        created_at: row.get(13)?,
-        updated_at: row.get(14)?,
-    })
+sql_table_mapper! {
+    const SELECT_PLANNER_RUN from "planner_runs";
+    fn map_planner_run -> PlannerRun {
+        id, project_id, product_id, design_task_id, caller, doc_ref, model, input_summary, raw_output, effort_audit,
+        notes, outcome, result_summary, created_at, updated_at,
+    }
 }
 
 /// The latest settled (non-`running`) `planner_runs` row of every project in
@@ -108,11 +96,6 @@ pub(crate) fn latest_settled_planner_run_summaries(
     })?;
     rows.map(|r| r.map_err(Into::into)).collect()
 }
-
-const SELECT_PLANNER_RUN: &str = "SELECT id, project_id, product_id, design_task_id, caller,
-            doc_ref, model, input_summary, raw_output, effort_audit,
-            notes, outcome, result_summary, created_at, updated_at
-     FROM planner_runs";
 
 // ---- WorkDb accessors ----
 
@@ -264,40 +247,17 @@ impl WorkDb {
     /// Returns `Ok(Some(run))` with the post-update state, or `Ok(None)` if
     /// no row with `id` exists (stale call after a delete).
     pub fn update_planner_run(&self, id: &str, patch: PlannerRunPatch) -> Result<Option<PlannerRun>> {
-        let now = now_string();
-        let mut sets: Vec<String> = vec!["updated_at = ?1".to_owned()];
-        // We build the SET list dynamically. Param index 1 is `now`; the `id`
-        // for the WHERE clause will be assigned the next index after all SET
-        // params. We collect the boxed `ToSql` values separately.
-        let mut extra_params: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(now.clone())];
-
-        macro_rules! push_field {
-            ($field:expr, $col:literal) => {
-                if let Some(val) = $field {
-                    extra_params.push(Box::new(val));
-                    sets.push(format!("{} = ?{}", $col, extra_params.len()));
-                }
-            };
-        }
-
-        push_field!(patch.outcome, "outcome");
-        push_field!(patch.doc_ref, "doc_ref");
-        push_field!(patch.model, "model");
-        push_field!(patch.input_summary, "input_summary");
-        push_field!(patch.raw_output, "raw_output");
-        push_field!(patch.effort_audit, "effort_audit");
-        push_field!(patch.notes, "notes");
-        push_field!(patch.result_summary, "result_summary");
-
-        let id_idx = extra_params.len() + 1;
-        extra_params.push(Box::new(id.to_owned()));
-
-        let sql = format!("UPDATE planner_runs SET {} WHERE id = ?{}", sets.join(", "), id_idx,);
-        let params_refs: Vec<&dyn rusqlite::ToSql> = extra_params.iter().map(|p| p.as_ref()).collect();
-        let changed = {
-            let conn = self.connect()?;
-            conn.execute(&sql, params_refs.as_slice())?
-        };
+        let changed = UpdateBuilder::new("planner_runs")
+            .set("updated_at", now_string())
+            .set_opt("outcome", patch.outcome)
+            .set_opt("doc_ref", patch.doc_ref)
+            .set_opt("model", patch.model)
+            .set_opt("input_summary", patch.input_summary)
+            .set_opt("raw_output", patch.raw_output)
+            .set_opt("effort_audit", patch.effort_audit)
+            .set_opt("notes", patch.notes)
+            .set_opt("result_summary", patch.result_summary)
+            .execute_where_eq(&*self.connect()?, "id", id)?;
         if changed == 0 {
             return Ok(None);
         }
@@ -308,11 +268,8 @@ impl WorkDb {
     ///
     /// Returns `Ok(None)` when no row with `id` exists.
     pub fn get_planner_run(&self, id: &str) -> Result<Option<PlannerRun>> {
-        let conn = self.connect()?;
         let sql = format!("{SELECT_PLANNER_RUN} WHERE id = ?1");
-        conn.query_row(&sql, params![id], map_planner_run)
-            .optional()
-            .map_err(Into::into)
+        self.query_opt(&sql, params![id], map_planner_run)
     }
 
     /// Return all `planner_runs` rows for `project_id`, newest first.
@@ -320,15 +277,12 @@ impl WorkDb {
     /// Includes all outcomes — callers that only want live rows should filter
     /// on `outcome IN ('running','staged','applied')`.
     pub fn list_planner_runs_for_project(&self, project_id: &str) -> Result<Vec<PlannerRun>> {
-        let conn = self.connect()?;
         let sql = format!(
             "{SELECT_PLANNER_RUN}
              WHERE project_id = ?1
              ORDER BY created_at DESC, id DESC"
         );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![project_id], map_planner_run)?;
-        rows.map(|r| r.map_err(Into::into)).collect()
+        self.query_vec(&sql, params![project_id], map_planner_run)
     }
 
     /// Return the live `planner_runs` row for `project_id` — i.e. the row
@@ -339,14 +293,13 @@ impl WorkDb {
     /// has never been successfully populated (or the idempotency gate has
     /// been cleared for a re-plan).
     pub fn live_planner_run_for_project(&self, project_id: &str) -> Result<Option<PlannerRun>> {
-        let conn = self.connect()?;
         let sql = format!(
             "{SELECT_PLANNER_RUN}
              WHERE project_id = ?1
                AND outcome IN (?2, ?3, ?4)
              LIMIT 1"
         );
-        conn.query_row(
+        self.query_opt(
             &sql,
             params![
                 project_id,
@@ -356,8 +309,6 @@ impl WorkDb {
             ],
             map_planner_run,
         )
-        .optional()
-        .map_err(Into::into)
     }
 
     /// Delete the `planner_runs` row for `id`.
@@ -407,14 +358,13 @@ impl WorkDb {
     /// a stable, reviewable listing. Used by the undo path
     /// (`boss project unpopulate --run <id>`) and by Materializer tests.
     pub fn list_task_ids_for_planner_run(&self, planner_run_id: &str) -> Result<Vec<String>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
+        self.query_vec(
             "SELECT id FROM tasks
              WHERE planner_run_id = ?1 AND deleted_at IS NULL
              ORDER BY created_at ASC, id ASC",
-        )?;
-        let rows = stmt.query_map(params![planner_run_id], |row| row.get::<_, String>(0))?;
-        rows.map(|r| r.map_err(Into::into)).collect()
+            params![planner_run_id],
+            |row| row.get::<_, String>(0),
+        )
     }
 }
 

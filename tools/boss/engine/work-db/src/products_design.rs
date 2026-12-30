@@ -732,10 +732,8 @@ impl WorkDb {
     /// detector to decide between the populate-if-empty and branch-update
     /// paths on a PR-merged transition.
     pub fn task_doc_path(&self, task_id: &str) -> Result<Option<String>> {
-        let conn = self.connect()?;
-        let path: Option<String> = conn
-            .query_row("SELECT doc_path FROM tasks WHERE id = ?1", [task_id], |row| row.get(0))
-            .optional()?
+        let path: Option<String> = self
+            .query_opt("SELECT doc_path FROM tasks WHERE id = ?1", [task_id], |row| row.get(0))?
             .flatten();
         Ok(path)
     }
@@ -847,10 +845,11 @@ impl WorkDb {
     /// per commented-on doc) that scanning it beats trying to express repo
     /// equivalence in SQL.
     fn distinct_pr_doc_artifact_ids(&self) -> Result<Vec<String>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare("SELECT DISTINCT artifact_id FROM work_comments WHERE artifact_kind = 'pr_doc'")?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-        collect_rows(rows)
+        self.query_vec(
+            "SELECT DISTINCT artifact_id FROM work_comments WHERE artifact_kind = 'pr_doc'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
     }
 
     /// List `in_review` tasks whose doc-branch pointer is `NULL` and whose

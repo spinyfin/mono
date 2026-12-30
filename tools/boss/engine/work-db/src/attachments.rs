@@ -251,11 +251,8 @@ impl WorkDb {
     /// One attachment by id, including reclaimed tombstones — the evidence
     /// server needs the tombstone to explain a dead link rather than 404.
     pub fn get_work_attachment(&self, attachment_id: &str) -> Result<Option<WorkAttachment>> {
-        let conn = self.connect()?;
         let sql = format!("{SELECT_WORK_ATTACHMENT} WHERE id = ?1");
-        conn.query_row(&sql, params![attachment_id], map_work_attachment)
-            .optional()
-            .map_err(Into::into)
+        self.query_opt(&sql, params![attachment_id], map_work_attachment)
     }
 
     /// Every attachment for a work item, newest first, across all its
@@ -263,15 +260,12 @@ impl WorkDb {
     /// a revision chain produces several runs against one PR and the
     /// reviewer-facing question is "what evidence exists for this PR".
     pub fn list_work_attachments_for_work_item(&self, work_item_id: &str) -> Result<Vec<WorkAttachment>> {
-        let conn = self.connect()?;
         let sql = format!(
             "{SELECT_WORK_ATTACHMENT}
              WHERE work_item_id = ?1
              ORDER BY created_at DESC, id DESC"
         );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![work_item_id], map_work_attachment)?;
-        rows.map(|r| r.map_err(Into::into)).collect()
+        self.query_vec(&sql, params![work_item_id], map_work_attachment)
     }
 
     /// Every attachment across a chain root and every revision task in its
@@ -311,16 +305,13 @@ impl WorkDb {
     /// archived revisions: they have no R-number, so their screenshots would
     /// otherwise read as the original's.
     pub fn list_work_attachments_for_live_family(&self, chain_root_id: &str) -> Result<Vec<WorkAttachment>> {
-        let conn = self.connect()?;
         let sql = format!(
             "{LIVE_FAMILY_CTE}
              {SELECT_WORK_ATTACHMENT}
              WHERE work_item_id IN (SELECT id FROM family)
              ORDER BY created_at DESC, id DESC"
         );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![chain_root_id], map_work_attachment)?;
-        rows.map(|r| r.map_err(Into::into)).collect()
+        self.query_vec(&sql, params![chain_root_id], map_work_attachment)
     }
 
     /// Whether [`WorkDb::list_work_attachments_for_live_family`] would return
@@ -342,11 +333,8 @@ impl WorkDb {
     /// `bossctl attachments list`, which reads `state.db` directly and must
     /// work when the engine is wedged.
     pub fn list_all_work_attachments(&self) -> Result<Vec<WorkAttachment>> {
-        let conn = self.connect()?;
         let sql = format!("{SELECT_WORK_ATTACHMENT} ORDER BY created_at DESC, id DESC");
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map([], map_work_attachment)?;
-        rows.map(|r| r.map_err(Into::into)).collect()
+        self.query_vec(&sql, [], map_work_attachment)
     }
 
     /// Retention candidates: every not-yet-reclaimed attachment, with the

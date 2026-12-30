@@ -275,14 +275,12 @@ impl WorkDb {
 
     /// What the launch record holds for `execution_id`'s experiment arms.
     pub fn stored_experiment_arms(&self, execution_id: &str) -> Result<StoredExperimentArms> {
-        let conn = self.connect()?;
-        let (model, arms): (Option<String>, Option<String>) = conn
-            .query_row(
+        let (model, arms): (Option<String>, Option<String>) = self
+            .query_opt(
                 "SELECT model, experiment_arms FROM work_executions WHERE id = ?1",
                 [execution_id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?
+            )?
             .with_context(|| format!("execution {execution_id} not found reading its experiment arms"))?;
         // The same test the writer uses to tell a first launch from a later
         // one. An allocated driver with no model is not a launch.
@@ -343,12 +341,10 @@ impl WorkDb {
     /// or is not a `tasks` row (for example a product, project, automation, or
     /// comment).
     pub fn experiment_family_root_reasoning(&self, family_root_id: &str) -> Result<Option<ReasoningMode>> {
-        let conn = self.connect()?;
-        let raw: Option<String> = conn
-            .query_row("SELECT reasoning FROM tasks WHERE id = ?1", [family_root_id], |row| {
+        let raw: Option<String> = self
+            .query_opt("SELECT reasoning FROM tasks WHERE id = ?1", [family_root_id], |row| {
                 row.get(0)
-            })
-            .optional()?
+            })?
             .flatten();
         Ok(raw.as_deref().and_then(|s| s.parse::<ReasoningMode>().ok()))
     }
@@ -385,14 +381,11 @@ impl WorkDb {
     /// intentionally remain NULL; the marker stops every restart from opening
     /// every per-execution mirror and reloading all rotated dispatch segments.
     pub fn execution_effort_backfill_completed(&self) -> Result<bool> {
-        let conn = self.connect()?;
-        let value = conn
-            .query_row(
-                "SELECT value FROM metadata WHERE key = ?1",
-                [EXECUTION_EFFORT_BACKFILL_COMPLETION_KEY],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?;
+        let value = self.query_opt(
+            "SELECT value FROM metadata WHERE key = ?1",
+            [EXECUTION_EFFORT_BACKFILL_COMPLETION_KEY],
+            |row| row.get::<_, String>(0),
+        )?;
         Ok(value.as_deref() == Some(EXECUTION_AND_COORDINATOR_EFFORT_MIGRATION_ID))
     }
 

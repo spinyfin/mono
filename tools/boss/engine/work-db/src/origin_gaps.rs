@@ -521,21 +521,16 @@ impl WorkDb {
     }
 
     pub fn origin_gap(&self, id: &str) -> Result<Option<OriginGap>> {
-        let conn = self.connect()?;
-        Ok(conn
-            .query_row(&format!("{SELECT} WHERE id = ?1"), [id], map_gap)
-            .optional()?)
+        self.query_opt(&format!("{SELECT} WHERE id = ?1"), [id], map_gap)
     }
 
     /// Gaps recorded directly on this origin task, newest first.
     pub fn origin_gaps_for_origin(&self, origin_task_id: &str) -> Result<Vec<OriginGap>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(&format!(
-            "{SELECT} WHERE origin_task_id = ?1 ORDER BY created_at DESC, id DESC"
-        ))?;
-        Ok(stmt
-            .query_map([origin_task_id], map_gap)?
-            .collect::<rusqlite::Result<_>>()?)
+        self.query_vec(
+            &format!("{SELECT} WHERE origin_task_id = ?1 ORDER BY created_at DESC, id DESC"),
+            [origin_task_id],
+            map_gap,
+        )
     }
 
     /// Gaps across one chain, including revisions that recorded against it.

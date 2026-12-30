@@ -13,7 +13,7 @@ use anyhow::{Context, Result, bail};
 use boss_event_bus::Event;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 
-use super::WorkDb;
+use super::{WorkDb, sql_table_mapper};
 use crate::driver::driver_allocation::local_only_driver_host_placement_enabled;
 
 // ── Public types ─────────────────────────────────────────────────────────────
@@ -163,25 +163,14 @@ fn replace_auto_capabilities(conn: &Connection, host_id: &str, caps: &[String]) 
 impl WorkDb {
     pub fn list_hosts(&self) -> Result<Vec<Host>> {
         let conn = self.connect()?;
-        let mut stmt = conn.prepare(
-            "SELECT id, ssh_target, pool_size, enabled, last_seen_at, last_error_text, consecutive_failures, created_at
-             FROM hosts
-             ORDER BY created_at ASC, id ASC",
-        )?;
+        let mut stmt = conn.prepare(&format!("{SELECT_HOST} ORDER BY created_at ASC, id ASC"))?;
         let rows = stmt.query_map([], map_host)?;
         collect_rows(rows)
     }
 
     pub fn get_host(&self, id: &str) -> Result<Option<Host>> {
-        let conn = self.connect()?;
-        conn.query_row(
-            "SELECT id, ssh_target, pool_size, enabled, last_seen_at, last_error_text, consecutive_failures, created_at
-             FROM hosts WHERE id = ?1",
-            params![id],
-            map_host,
-        )
-        .optional()
-        .context("get_host query")
+        self.query_opt(&format!("{SELECT_HOST} WHERE id = ?1"), params![id], map_host)
+            .context("get_host query")
     }
 
     /// Insert a new non-local host. Returns an error if the id is `"local"` or
@@ -220,12 +209,7 @@ impl WorkDb {
         }
 
         let host = tx
-            .query_row(
-                "SELECT id, ssh_target, pool_size, enabled, last_seen_at, last_error_text, consecutive_failures, created_at
-                 FROM hosts WHERE id = ?1",
-                params![id],
-                map_host,
-            )
+            .query_row(&format!("{SELECT_HOST} WHERE id = ?1"), params![id], map_host)
             .context("add_host: re-query after insert")?;
 
         tx.commit()?;
@@ -440,13 +424,11 @@ impl WorkDb {
     /// Read an execution's `pinned_host_id` (the design's "pin escape
     /// hatch"). `None` when unpinned or on rows that predate the column.
     pub fn execution_pinned_host(&self, execution_id: &str) -> Result<Option<String>> {
-        let conn = self.connect()?;
-        conn.query_row(
+        self.query_opt(
             "SELECT pinned_host_id FROM work_executions WHERE id = ?1",
             params![execution_id],
             |r| r.get::<_, Option<String>>(0),
         )
-        .optional()
         .context("execution_pinned_host query")
         .map(Option::flatten)
     }
@@ -469,11 +451,9 @@ impl WorkDb {
     /// The host a `work_runs` row was attributed to. Used by tests and
     /// (later) the host-badge surface to confirm where a run executed.
     pub fn run_host(&self, run_id: &str) -> Result<Option<String>> {
-        let conn = self.connect()?;
-        conn.query_row("SELECT host_id FROM work_runs WHERE id = ?1", params![run_id], |r| {
+        self.query_opt("SELECT host_id FROM work_runs WHERE id = ?1", params![run_id], |r| {
             r.get::<_, String>(0)
         })
-        .optional()
         .context("run_host query")
     }
 
@@ -522,17 +502,11 @@ impl WorkDb {
 
 // ── Row mappers ───────────────────────────────────────────────────────────────
 
-fn map_host(row: &rusqlite::Row<'_>) -> rusqlite::Result<Host> {
-    Ok(Host {
-        id: row.get(0)?,
-        ssh_target: row.get(1)?,
-        pool_size: row.get(2)?,
-        enabled: row.get::<_, i64>(3)? != 0,
-        last_seen_at: row.get(4)?,
-        last_error_text: row.get(5)?,
-        consecutive_failures: row.get(6)?,
-        created_at: row.get(7)?,
-    })
+sql_table_mapper! {
+    const SELECT_HOST from "hosts";
+    fn map_host -> Host {
+        id, ssh_target, pool_size, enabled: flag, last_seen_at, last_error_text, consecutive_failures, created_at,
+    }
 }
 
 fn collect_rows<T>(rows: impl Iterator<Item = rusqlite::Result<T>>) -> Result<Vec<T>> {

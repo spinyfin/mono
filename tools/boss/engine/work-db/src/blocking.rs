@@ -12,19 +12,11 @@ type CiBudgetRow = (Option<i64>, i64, i64, Option<String>, Option<String>);
 /// All non-terminal (`pending` or `running`) `ci_remediations` rows for
 /// `work_item_id`, newest first (`created_at DESC, id DESC`).
 pub(crate) fn active_ci_remediations_in_tx(conn: &Connection, work_item_id: &str) -> Result<Vec<CiRemediation>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, product_id, work_item_id, pr_url, pr_number,
-                head_branch, head_sha_at_trigger, head_sha_after,
-                attempt_kind, consumes_budget, failed_checks,
-                triage_class, log_excerpt, status, failure_reason,
-                cube_lease_id, cube_workspace_id, worker_id,
-                created_at, started_at, finished_at,
-                failure_kind, before_commit_sha, revision_task_id, queue_base_sha, failure_detail
-         FROM ci_remediations
-         WHERE work_item_id = ?1
+    let mut stmt = conn.prepare(&format!(
+        "{SELECT_CI_REMEDIATION} WHERE work_item_id = ?1
            AND status IN ('pending', 'running')
-         ORDER BY created_at DESC, id DESC",
-    )?;
+         ORDER BY created_at DESC, id DESC"
+    ))?;
     let rows = stmt.query_map([work_item_id], map_ci_remediation)?;
     rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
 }
@@ -1210,8 +1202,7 @@ impl WorkDb {
     /// `maybe_clear_blocked` to drive the retire path even when
     /// `task_blocked_signals` is empty after a stale probe cleared the signal.
     pub fn task_blocked_reason(&self, work_item_id: &str) -> Result<Option<String>> {
-        let conn = self.connect()?;
-        conn.query_row(
+        self.query_opt(
             "SELECT blocked_reason FROM tasks
              WHERE id = ?1
                AND status = 'blocked'
@@ -1220,8 +1211,6 @@ impl WorkDb {
             params![work_item_id],
             |row| row.get::<_, String>(0),
         )
-        .optional()
-        .map_err(Into::into)
     }
 
     /// Read the current `ci_attempts_used` counter for a work item.
@@ -1424,22 +1413,13 @@ impl WorkDb {
         limit: Option<u32>,
     ) -> Result<Vec<CiRemediation>> {
         let conn = self.connect()?;
-        ListFilterQuery::new(
-            "SELECT id, product_id, work_item_id, pr_url, pr_number,
-                    head_branch, head_sha_at_trigger, head_sha_after,
-                    attempt_kind, consumes_budget, failed_checks,
-                    triage_class, log_excerpt, status, failure_reason,
-                    cube_lease_id, cube_workspace_id, worker_id,
-                    created_at, started_at, finished_at,
-                    failure_kind, before_commit_sha, revision_task_id, queue_base_sha, failure_detail
-             FROM ci_remediations WHERE 1=1",
-        )
-        .filter_product_id(product_id)
-        .filter_work_item_id(work_item_id)
-        .filter_status_in(statuses)
-        .order_by_created_desc()
-        .limit(limit)
-        .collect(&conn, map_ci_remediation)
+        ListFilterQuery::new(format!("{SELECT_CI_REMEDIATION} WHERE 1=1"))
+            .filter_product_id(product_id)
+            .filter_work_item_id(work_item_id)
+            .filter_status_in(statuses)
+            .order_by_created_desc()
+            .limit(limit)
+            .collect(&conn, map_ci_remediation)
     }
 
     /// User-facing `boss engine ci retry` action — design Phase 11

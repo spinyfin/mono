@@ -1358,9 +1358,9 @@ impl WorkDb {
     /// Mirrors `boss_engine::completion::worker_owns_turn_loop`, which is the
     /// gate the candidates then have to pass anyway.
     pub fn list_executions_pending_pr_detection(&self) -> Result<Vec<String>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(&format!(
-            "SELECT we.id
+        self.query_vec(
+            &format!(
+                "SELECT we.id
              FROM work_executions we
              JOIN tasks t ON t.id = we.work_item_id
              WHERE we.status IN ('running', 'waiting_human')
@@ -1376,9 +1376,10 @@ impl WorkDb {
                    WHERE p.execution_id = we.id AND p.kind = 'pr_created' AND p.state = 'applied'
                ))
              ORDER BY we.created_at ASC",
-        ))?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-        collect_rows(rows)
+            ),
+            [],
+            |row| row.get::<_, String>(0),
+        )
     }
 
     /// Return recently-terminal executions whose task is still `active`
@@ -1453,7 +1454,6 @@ impl WorkDb {
     /// result then deferred to an earlier covering pass. A `gave_up` ledger
     /// row does not count.
     pub fn list_tasks_with_stalled_reviewer(&self, stale_secs: u64) -> Result<Vec<(String, String, String, bool)>> {
-        let conn = self.connect()?;
         let cutoff = (boss_engine_utils::epoch_time::now_epoch_secs() as u64)
             .saturating_sub(stale_secs)
             .to_string();
@@ -1496,16 +1496,14 @@ impl WorkDb {
                )
              ORDER BY t.updated_at ASC"
         );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map([cutoff], |row| {
+        self.query_vec(&sql, [cutoff], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
                 row.get::<_, bool>(3)?,
             ))
-        })?;
-        collect_rows(rows)
+        })
     }
 
     /// Tasks held in `active` (PendingReview) with a bound PR that have no
@@ -2724,8 +2722,7 @@ impl WorkDb {
     /// the poller hasn't probed, comes back with every field `None` except
     /// `pr_url` if set.
     pub fn get_pr_status_snapshot(&self, work_item_id: &str) -> Result<Option<PrStatusSnapshot>> {
-        let conn = self.connect()?;
-        conn.query_row(
+        self.query_opt(
             "SELECT pr_url, pr_mergeable_state, pr_merge_state_status, pr_head_sha, pr_status_observed_at
              FROM tasks WHERE id = ?1 AND deleted_at IS NULL",
             params![work_item_id],
@@ -2739,7 +2736,6 @@ impl WorkDb {
                 })
             },
         )
-        .optional()
         .context("reading pr status snapshot")
     }
 
@@ -2871,14 +2867,12 @@ impl WorkDb {
     /// renumbered value and would otherwise be immediately overwritten
     /// (and republished) again every single pass.
     pub fn get_task_merge_queue_detail(&self, work_item_id: &str) -> Result<Option<String>> {
-        let conn = self.connect()?;
-        let detail = conn
-            .query_row(
+        let detail = self
+            .query_opt(
                 "SELECT merge_queue_detail FROM tasks WHERE id = ?1 AND deleted_at IS NULL",
                 params![work_item_id],
                 |row| row.get::<_, Option<String>>(0),
-            )
-            .optional()?
+            )?
             .flatten();
         Ok(detail)
     }

@@ -1789,36 +1789,32 @@ impl WorkDb {
                 .map(crate::fleet_episodes::event)
                 .transpose();
         }
-        let conn = self.connect()?;
-        conn.query_row(
+        self.query_opt(
             &format!("{GATEKEEPER_EVENT_SELECT} WHERE id = ?1"),
             [event_id],
             map_gatekeeper_event,
         )
-        .optional()
-        .map_err(Into::into)
     }
 
     /// Fetch the single active (`queued` / `evaluating`) gatekeeper event for
     /// `work_item_id`, if any.
     pub fn get_active_gatekeeper_event_for_item(&self, work_item_id: &str) -> Result<Option<GatekeeperEvent>> {
-        let conn = self.connect()?;
-        conn.query_row(
+        self.query_opt(
             &format!("{GATEKEEPER_EVENT_SELECT} WHERE work_item_id = ?1 AND state IN ('queued', 'evaluating') LIMIT 1"),
             [work_item_id],
             map_gatekeeper_event,
         )
-        .optional()
-        .map_err(Into::into)
     }
 
     /// List all `gatekeeper_events` rows for `work_item_id`, oldest first.
     pub fn list_gatekeeper_events_for_item(&self, work_item_id: &str) -> Result<Vec<GatekeeperEvent>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(&format!(
-            "{GATEKEEPER_EVENT_SELECT} WHERE work_item_id = ?1 ORDER BY CAST(created_at AS INTEGER) ASC, id ASC"
-        ))?;
-        collect_rows(stmt.query_map([work_item_id], map_gatekeeper_event)?)
+        self.query_vec(
+            &format!(
+                "{GATEKEEPER_EVENT_SELECT} WHERE work_item_id = ?1 ORDER BY CAST(created_at AS INTEGER) ASC, id ASC"
+            ),
+            [work_item_id],
+            map_gatekeeper_event,
+        )
     }
 
     /// Whether `work_item_id` (or its PR revision chain) has hit the
@@ -2481,13 +2477,15 @@ impl WorkDb {
             queued_bound_secs,
             evaluation_deadline_secs,
         )?;
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(&format!(
-            "{GATEKEEPER_EVENT_SELECT}
+        let active = self.query_vec(
+            &format!(
+                "{GATEKEEPER_EVENT_SELECT}
              WHERE state IN ('queued', 'evaluating')
              ORDER BY CAST(created_at AS INTEGER) ASC, id ASC"
-        ))?;
-        let active = collect_rows(stmt.query_map([], map_gatekeeper_event)?)?;
+            ),
+            [],
+            map_gatekeeper_event,
+        )?;
         let mut surviving_queued = Vec::new();
         let mut surviving_evaluating = Vec::new();
         for event in active {

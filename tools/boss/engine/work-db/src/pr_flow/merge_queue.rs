@@ -46,33 +46,37 @@ impl WorkDb {
     /// Cost follows the live queue, not the history of `tasks`: the partial
     /// index `tasks_merge_queue_live_idx` holds only those rows.
     pub fn list_work_item_ids_in_merge_queue(&self) -> Result<HashSet<String>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
-            "SELECT id FROM tasks INDEXED BY tasks_merge_queue_live_idx
+        Ok(self
+            .query_vec(
+                "SELECT id FROM tasks INDEXED BY tasks_merge_queue_live_idx
               WHERE merge_queue_state IS NOT NULL
                 AND status NOT IN ('done', 'archived')
                 AND deleted_at IS NULL",
-        )?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-        Ok(collect_rows(rows)?.into_iter().collect())
+                [],
+                |row| row.get::<_, String>(0),
+            )?
+            .into_iter()
+            .collect())
     }
 
     /// Live queue members whose standing request is automatic-origin.
     /// Restart reconciliation uses the origin index rather than scanning
     /// decision history.
     pub fn list_automatic_origin_merge_queue_work_item_ids(&self) -> Result<HashSet<String>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
-            "SELECT t.id FROM tasks t
+        Ok(self
+            .query_vec(
+                "SELECT t.id FROM tasks t
               JOIN merge_intents mi ON mi.work_item_id = t.id
              WHERE t.merge_queue_state IS NOT NULL
                AND t.status NOT IN ('done', 'archived')
                AND t.deleted_at IS NULL
                AND mi.status = 'active'
                AND mi.origin = 'automatic'",
-        )?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-        Ok(collect_rows(rows)?.into_iter().collect())
+                [],
+                |row| row.get::<_, String>(0),
+            )?
+            .into_iter()
+            .collect())
     }
 
     /// Overwrite `merge_queue_detail` for one task after a whole-queue
@@ -147,13 +151,11 @@ impl WorkDb {
         if repo.is_empty() || branch.is_empty() {
             return Ok(None);
         }
-        let conn = self.connect()?;
         let key = trunk_queue_url_key(repo, branch);
-        Ok(conn
-            .query_row("SELECT value FROM metadata WHERE key = ?1", params![key], |row| {
+        Ok(self
+            .query_opt("SELECT value FROM metadata WHERE key = ?1", params![key], |row| {
                 row.get::<_, String>(0)
-            })
-            .optional()?
+            })?
             .filter(|s| !s.is_empty()))
     }
 

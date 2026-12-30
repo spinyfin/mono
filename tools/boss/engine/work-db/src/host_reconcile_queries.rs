@@ -28,13 +28,8 @@ impl WorkDb {
     /// `enabled = 0` (`set_host_enabled(false)` / auto-disable).
     pub fn list_nonterminal_executions_on_offline_hosts(&self) -> Result<Vec<HostBoundExecution>> {
         let conn = self.connect()?;
-        let mut stmt = conn.prepare(
-            "SELECT e.id, e.work_item_id, e.kind, e.status, e.repo_remote_url, e.cube_repo_id, e.cube_lease_id,
-                    e.cube_workspace_id, e.workspace_path, e.priority, e.preferred_workspace_id,
-                    e.created_at, e.started_at, e.finished_at,
-                    e.pre_start_failure_count, e.dispatch_not_before, e.pr_url, e.pr_head_before, e.prefer_is_soft,
-                    e.worker_branch_prefix, e.transient_failure_count, e.allow_dirty, e.branch_naming,
-                    e.dispatch_wait_reason, e.dispatch_wait_since, e.driver_runtime_state, e.driver, e.model, e.effort_level, e.pr_head_after, e.last_error, e.superseded_by_pr, e.host_id, e.dispatch_wait_blocker_id, e.created_via, e.launch_failed, e.force_launched, e.operator_forced_admission, e.progression_disposition, e.completion_source,
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {EXECUTION_E_COLUMNS},
                     r.host_id, r.id
              FROM work_executions e
              JOIN work_runs r ON r.id = (
@@ -46,8 +41,8 @@ impl WorkDb {
                    NOT EXISTS (SELECT 1 FROM hosts h WHERE h.id = r.host_id)
                    OR EXISTS (SELECT 1 FROM hosts h WHERE h.id = r.host_id AND h.enabled = 0)
                )
-             ORDER BY e.created_at ASC, e.id ASC",
-        )?;
+             ORDER BY e.created_at ASC, e.id ASC"
+        ))?;
         let rows = stmt.query_map([], |row| {
             let execution = map_execution(row)?;
             Ok(HostBoundExecution {
@@ -72,9 +67,8 @@ impl WorkDb {
     /// the run is `local` or its host is still enabled, and when the
     /// execution has no run yet (nothing is bound).
     pub fn execution_bound_host_offline(&self, execution_id: &str) -> Result<bool> {
-        let conn = self.connect()?;
-        let offline: Option<i64> = conn
-            .query_row(
+        let offline: Option<i64> = self
+            .query_opt(
                 "SELECT CASE
                         WHEN r.host_id = 'local' THEN 0
                         WHEN NOT EXISTS (SELECT 1 FROM hosts h WHERE h.id = r.host_id) THEN 1
@@ -88,7 +82,6 @@ impl WorkDb {
                 params![execution_id],
                 |row| row.get(0),
             )
-            .optional()
             .context("execution_bound_host_offline query")?;
         Ok(offline.unwrap_or(0) != 0)
     }

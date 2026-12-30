@@ -25,7 +25,7 @@ use boss_protocol::{
     BLOCKED_REASON_WAITING_MAIN_CI, CREATED_VIA_CI_FIX_PREFIX, CreateExecutionInput, ExecutionKind, ExecutionStatus,
     MainRedClaim, ProposalKind, ProposalState, Task, TaskStatus, WorkExecution,
 };
-use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::*;
 
@@ -65,34 +65,14 @@ pub struct ResolvedMainRedWake {
     pub unblocked_parent_id: Option<String>,
 }
 
-fn map_wait_row(row: &Row<'_>) -> rusqlite::Result<CiMainRedWait> {
-    Ok(CiMainRedWait {
-        id: row.get(0)?,
-        work_item_id: row.get(1)?,
-        parent_work_item_id: row.get(2)?,
-        revision_task_id: row.get(3)?,
-        remediation_attempt_id: row.get(4)?,
-        repo_slug: row.get(5)?,
-        check_name: row.get(6)?,
-        claimed_main_sha: row.get(7)?,
-        failing_main_sha: row.get(8)?,
-        failing_main_build_url: row.get(9)?,
-        status: row.get(10)?,
-        created_at: row.get(11)?,
-        updated_at: row.get(12)?,
-        resolved_at: row.get(13)?,
-        resolved_main_sha: row.get(14)?,
-        resolved_main_build_url: row.get(15)?,
-        resume_execution_id: row.get(16)?,
-        probe_error_count: row.get(17)?,
-        unreadable_since: row.get(18)?,
-    })
+sql_table_mapper! {
+    const WAIT_SELECT_COLS columns;
+    fn map_wait_row -> CiMainRedWait {
+        id, work_item_id, parent_work_item_id, revision_task_id, remediation_attempt_id, repo_slug, check_name,
+        claimed_main_sha, failing_main_sha, failing_main_build_url, status, created_at, updated_at, resolved_at,
+        resolved_main_sha, resolved_main_build_url, resume_execution_id, probe_error_count, unreadable_since,
+    }
 }
-
-const WAIT_SELECT_COLS: &str = "id, work_item_id, parent_work_item_id, revision_task_id, \
-    remediation_attempt_id, repo_slug, check_name, claimed_main_sha, failing_main_sha, \
-    failing_main_build_url, status, created_at, updated_at, resolved_at, resolved_main_sha, \
-    resolved_main_build_url, resume_execution_id, probe_error_count, unreadable_since";
 
 const ACTIVE_WAIT_TASK_FILTER: &str = "status = 'waiting'
             AND EXISTS (
@@ -265,23 +245,20 @@ impl WorkDb {
     /// Read the structured [`MainRedClaim`] and summary from the latest applied
     /// `run_done` declaration on `execution_id`, if any.
     pub fn execution_main_red_claim(&self, execution_id: &str) -> Result<Option<(MainRedClaim, String)>> {
-        let conn = self.connect()?;
-        let payload_json: Option<String> = conn
-            .query_row(
-                "SELECT payload_json FROM worker_proposals
+        let payload_json: Option<String> = self.query_opt(
+            "SELECT payload_json FROM worker_proposals
                   WHERE execution_id = ?1
                     AND kind = ?2
                     AND state = ?3
                   ORDER BY id DESC
                   LIMIT 1",
-                params![
-                    execution_id,
-                    ProposalKind::RunDone.as_str(),
-                    ProposalState::Applied.as_str()
-                ],
-                |row| row.get(0),
-            )
-            .optional()?;
+            params![
+                execution_id,
+                ProposalKind::RunDone.as_str(),
+                ProposalState::Applied.as_str()
+            ],
+            |row| row.get(0),
+        )?;
         let Some(payload_json) = payload_json else {
             return Ok(None);
         };
@@ -305,8 +282,7 @@ impl WorkDb {
     /// Return the latest active `'waiting'` record for `(repo_slug, check_name)`,
     /// if `main` is currently tracked as red for that check.
     pub fn active_main_red_for_check(&self, repo_slug: &str, check_name: &str) -> Result<Option<CiMainRedWait>> {
-        let conn = self.connect()?;
-        conn.query_row(
+        self.query_opt(
             &format!(
                 "SELECT {WAIT_SELECT_COLS}
                    FROM ci_main_red_waits
@@ -319,29 +295,27 @@ impl WorkDb {
             params![repo_slug, check_name],
             map_wait_row,
         )
-        .optional()
-        .map_err(Into::into)
     }
 
     /// List all currently active `'waiting'` main-red wait rows.
     pub fn list_active_main_red_waits(&self) -> Result<Vec<CiMainRedWait>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {WAIT_SELECT_COLS}
+        self.query_vec(
+            &format!(
+                "SELECT {WAIT_SELECT_COLS}
                FROM ci_main_red_waits
               WHERE {ACTIVE_WAIT_TASK_FILTER}
               ORDER BY created_at ASC, id ASC"
-        ))?;
-        let rows = stmt.query_map([], map_wait_row)?;
-        collect_rows(rows)
+            ),
+            [],
+            map_wait_row,
+        )
     }
 
     /// The `'resolved'` wait whose resume execution is `execution_id`, if any.
     /// Only that dispatch is told `main` went green; later revisions on the
     /// same PR do not inherit the notice.
     pub fn resolved_main_red_wait_for_resume_execution(&self, execution_id: &str) -> Result<Option<CiMainRedWait>> {
-        let conn = self.connect()?;
-        conn.query_row(
+        self.query_opt(
             &format!(
                 "SELECT {WAIT_SELECT_COLS}
                    FROM ci_main_red_waits
@@ -352,8 +326,6 @@ impl WorkDb {
             [execution_id],
             map_wait_row,
         )
-        .optional()
-        .map_err(Into::into)
     }
 
     /// True when this repo/check recently fell back because main CI was

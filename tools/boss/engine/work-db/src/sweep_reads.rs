@@ -163,10 +163,8 @@ impl WorkDb {
     /// Used by PR-review recovery, which needs only the URL to ask GitHub
     /// whether the PR is still open.
     pub fn task_pr_url(&self, id: &str) -> Result<Option<String>> {
-        let conn = self.connect()?;
         let sql = format!("SELECT pr_url FROM tasks WHERE {VISIBLE_TASK_PREDICATE} AND id = ?1");
-        conn.query_row(&sql, params![id], |row| row.get::<_, Option<String>>(0))
-            .optional()?
+        self.query_opt(&sql, params![id], |row| row.get::<_, Option<String>>(0))?
             .with_context(|| format!("unknown task: {id}"))
     }
 
@@ -175,17 +173,14 @@ impl WorkDb {
     /// chain-serialized wait reason: the `T<n>` label, the name, and the
     /// chain root's `pr_url`.
     pub fn task_wait_label(&self, id: &str) -> Result<Option<TaskWaitLabel>> {
-        let conn = self.connect()?;
         let sql = format!("SELECT short_id, name, pr_url FROM tasks WHERE {VISIBLE_TASK_PREDICATE} AND id = ?1");
-        Ok(conn
-            .query_row(&sql, params![id], |row| {
-                Ok(TaskWaitLabel {
-                    short_id: row.get(0)?,
-                    name: row.get(1)?,
-                    pr_url: row.get(2)?,
-                })
+        self.query_opt(&sql, params![id], |row| {
+            Ok(TaskWaitLabel {
+                short_id: row.get(0)?,
+                name: row.get(1)?,
+                pr_url: row.get(2)?,
             })
-            .optional()?)
+        })
     }
 
     /// Terminal executions whose LATEST `work_runs` row ran on this host with
