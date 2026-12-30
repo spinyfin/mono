@@ -315,7 +315,6 @@ impl WorkDb {
         product_id: &str,
         since_epoch_secs: Option<i64>,
     ) -> Result<Vec<boss_protocol::EffortEscalation>> {
-        let conn = self.connect()?;
         let mut sql = String::from(
             "SELECT id, product_id, work_item_id, original_level, new_level, markers, rule_id, created_at
              FROM effort_escalations
@@ -327,14 +326,9 @@ impl WorkDb {
             params_vec.push(Box::new(since));
         }
         sql.push_str(" ORDER BY created_at DESC, id DESC");
-        let mut stmt = conn.prepare(&sql)?;
         let refs: Vec<&dyn rusqlite::ToSql> = params_vec.iter().map(|b| b.as_ref() as &dyn rusqlite::ToSql).collect();
-        let rows = stmt.query_map(refs.as_slice(), map_effort_escalation)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+
+        self.query_vec(&sql, refs.as_slice(), map_effort_escalation)
     }
 
     /// Project `(name, description)` for every active chore on
@@ -377,22 +371,17 @@ impl WorkDb {
     /// Most-recent execution for `work_item_id`, ordered by creation.
     /// `Ok(None)` when the work item has never had an execution.
     pub fn latest_execution_for_work_item(&self, work_item_id: &str) -> Result<Option<WorkExecution>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
-            "SELECT id, work_item_id, kind, status, repo_remote_url, cube_repo_id, cube_lease_id,
-                    cube_workspace_id, workspace_path, priority, preferred_workspace_id,
-                    created_at, started_at, finished_at,
-                    pre_start_failure_count, dispatch_not_before, pr_url, pr_head_before, prefer_is_soft, worker_branch_prefix, transient_failure_count, allow_dirty, branch_naming, dispatch_wait_reason, dispatch_wait_since, driver_runtime_state, driver, model, effort_level, pr_head_after, last_error, superseded_by_pr, host_id, dispatch_wait_blocker_id, created_via, launch_failed, force_launched, operator_forced_admission, progression_disposition, completion_source
+        self.query_opt(
+            &format!(
+                "SELECT {EXECUTION_BARE_COLUMNS}
              FROM work_executions
              WHERE work_item_id = ?1
              ORDER BY created_at DESC, id DESC
-             LIMIT 1",
-        )?;
-        let mut rows = stmt.query_map([work_item_id], map_execution)?;
-        match rows.next() {
-            Some(row) => Ok(Some(row?)),
-            None => Ok(None),
-        }
+             LIMIT 1"
+            ),
+            [work_item_id],
+            map_execution,
+        )
     }
 
     // ── External-ref methods ────────────────────────────────────────────
@@ -466,24 +455,22 @@ impl WorkDb {
     /// Returns an error if the work item does not exist or is soft-deleted.
     pub fn get_task_with_external_ref(&self, id: &str) -> Result<WorkItem> {
         let conn = self.connect()?;
-        let mut task = conn.query_row(
-            "SELECT id, product_id, project_id, kind, name, description, status, ordinal,
-                    pr_url, deleted_at, created_at, updated_at, autostart, last_status_actor,
-                    priority, created_via, blocked_reason, blocked_attempt_id, repo_remote_url,
-                    effort_level, model_override, ci_attempt_budget, ci_attempts_used, short_id,
-                    ci_required_state, review_required_state, ci_required_detail,
-                    review_required_detail, pr_state_polled_at, merge_queue_state, merge_queue_detail, driver, pr_mergeable_state, reasoning, review_cycle, last_reviewed_sha,
+        let mut task = conn
+            .query_row(
+                &format!(
+                    "SELECT {TASK_BASE_COLUMNS},
                     external_ref_kind, external_ref_canonical_id, external_ref_raw,
                     external_ref_synced_at, external_ref_unbound_at,
                     (SELECT view_json FROM open_operator_questions WHERE work_item_id = tasks.id) AS operator_question
              FROM tasks
-             WHERE id = ?1 AND deleted_at IS NULL",
-            [id],
-            map_task_with_external_ref,
-        )
-        .optional()
-        .map_err(anyhow::Error::from)?
-        .with_context(|| format!("work item not found or soft-deleted: {id}"))?;
+             WHERE id = ?1 AND deleted_at IS NULL"
+                ),
+                [id],
+                map_task,
+            )
+            .optional()
+            .map_err(anyhow::Error::from)?
+            .with_context(|| format!("work item not found or soft-deleted: {id}"))?;
         project_for_work_item_updated(&conn, &mut task, "get_task_with_external_ref");
         Ok(task_to_item(task))
     }
@@ -498,14 +485,9 @@ impl WorkDb {
     /// The returned `Task.external_ref` is populated, including a derived
     /// `web_url` (see [`derive_external_ref_web_url`]).
     pub fn find_by_external_ref(&self, kind: &str, canonical_id: &str) -> Result<Option<Task>> {
-        let conn = self.connect()?;
-        conn.query_row(
-            "SELECT id, product_id, project_id, kind, name, description, status, ordinal,
-                    pr_url, deleted_at, created_at, updated_at, autostart, last_status_actor,
-                    priority, created_via, blocked_reason, blocked_attempt_id, repo_remote_url,
-                    effort_level, model_override, ci_attempt_budget, ci_attempts_used, short_id,
-                    ci_required_state, review_required_state, ci_required_detail,
-                    review_required_detail, pr_state_polled_at, merge_queue_state, merge_queue_detail, driver, pr_mergeable_state, reasoning, review_cycle, last_reviewed_sha,
+        self.query_opt(
+            &format!(
+                "SELECT {TASK_BASE_COLUMNS},
                     external_ref_kind, external_ref_canonical_id, external_ref_raw,
                     external_ref_synced_at, external_ref_unbound_at,
                     (SELECT view_json FROM open_operator_questions WHERE work_item_id = tasks.id) AS operator_question
@@ -513,12 +495,11 @@ impl WorkDb {
              WHERE external_ref_kind          = ?1
                AND external_ref_canonical_id  = ?2
                AND external_ref_unbound_at   IS NULL
-               AND deleted_at               IS NULL",
+               AND deleted_at               IS NULL"
+            ),
             params![kind, canonical_id],
-            map_task_with_external_ref,
+            map_task,
         )
-        .optional()
-        .map_err(Into::into)
     }
 
     /// Return every task under `product_id` that has a non-null
@@ -665,19 +646,16 @@ impl WorkDb {
     /// The tuple is `(upstream_checksum, boss_checksum)` where each is a
     /// SHA-256 hex string computed by [`content_checksum`].
     pub fn reconciler_get_content_checksums(&self, work_item_id: &str) -> Result<Option<(String, String)>> {
-        let conn = self.connect()?;
-        let result = conn
-            .query_row(
-                "SELECT external_ref_upstream_checksum, external_ref_boss_checksum
+        let result = self.query_opt(
+            "SELECT external_ref_upstream_checksum, external_ref_boss_checksum
                  FROM tasks WHERE id = ?1 AND deleted_at IS NULL",
-                params![work_item_id],
-                |row| {
-                    let upstream: Option<String> = row.get(0)?;
-                    let boss: Option<String> = row.get(1)?;
-                    Ok(upstream.zip(boss))
-                },
-            )
-            .optional()?;
+            params![work_item_id],
+            |row| {
+                let upstream: Option<String> = row.get(0)?;
+                let boss: Option<String> = row.get(1)?;
+                Ok(upstream.zip(boss))
+            },
+        )?;
         Ok(result.flatten())
     }
 

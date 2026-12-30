@@ -797,14 +797,11 @@ impl WorkDb {
     /// errors. [`WorkDb::get_execution`] collapses both into `Err`, so this
     /// is the narrow optional-returning read the proposal verbs use.
     pub fn work_item_for_execution(&self, execution_id: &str) -> Result<Option<String>> {
-        let conn = self.connect()?;
-        conn.query_row(
+        self.query_opt(
             "SELECT work_item_id FROM work_executions WHERE id = ?1",
             params![execution_id],
             |row| row.get::<_, String>(0),
         )
-        .optional()
-        .map_err(Into::into)
     }
 
     /// Proposal counts for `execution_id` — total and for `kind`.
@@ -830,16 +827,13 @@ impl WorkDb {
         execution_id: &str,
         kind: ProposalKind,
     ) -> Result<Vec<WorkerProposal>> {
-        let conn = self.connect()?;
         let sql = format!(
             "{SELECT_WORKER_PROPOSAL}
              WHERE execution_id = ?1
                AND kind = ?2
              ORDER BY created_at DESC, id DESC"
         );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![execution_id, kind.as_str()], map_worker_proposal)?;
-        rows.map(|r| r.map_err(Into::into)).collect()
+        self.query_vec(&sql, params![execution_id, kind.as_str()], map_worker_proposal)
     }
 
     /// Coordinator-facing read: every `worker_proposals` row across the
@@ -859,7 +853,6 @@ impl WorkDb {
         state: Option<ProposalState>,
         limit: Option<usize>,
     ) -> Result<Vec<WorkerProposal>> {
-        let conn = self.connect()?;
         let sql = format!(
             "{SELECT_WORKER_PROPOSAL}
              WHERE (?1 IS NULL OR execution_id = ?1)
@@ -873,8 +866,8 @@ impl WorkDb {
         // spelled as the largest value SQLite's `LIMIT` will accept rather
         // than making the clause itself conditional.
         let limit_value = limit.map(|n| n as i64).unwrap_or(i64::MAX);
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(
+        self.query_vec(
+            &sql,
             params![
                 execution_id,
                 work_item_id,
@@ -883,8 +876,7 @@ impl WorkDb {
                 limit_value,
             ],
             map_worker_proposal,
-        )?;
-        rows.map(|r| r.map_err(Into::into)).collect()
+        )
     }
 
     /// Look up one `worker_proposals` row by id, returning `Ok(None)` when no
@@ -1039,14 +1031,12 @@ pub(crate) fn mark_followup_proposal_decided_in_tx(
 impl WorkDb {
     /// Read this execution's terminal `run_done` declaration, if the worker has made one.
     pub fn execution_run_done_outcome(&self, execution_id: &str) -> Result<Option<boss_protocol::RunDoneOutcome>> {
-        let conn = self.connect()?;
-        let stored: Option<String> = conn
-            .query_row(
+        let stored: Option<String> = self
+            .query_opt(
                 "SELECT run_done_outcome FROM work_executions WHERE id = ?1",
                 params![execution_id],
                 |row| row.get(0),
-            )
-            .optional()?
+            )?
             .flatten();
         let Some(stored) = stored.filter(|s| !s.is_empty()) else {
             return Ok(None);
@@ -1063,16 +1053,13 @@ impl WorkDb {
     /// Read the `superseded_by` PR reference from this execution's latest
     /// applied `run_done` proposal, if any.
     pub fn execution_run_done_superseded_by(&self, execution_id: &str) -> Result<Option<String>> {
-        let conn = self.connect()?;
-        let payload_json: Option<String> = conn
-            .query_row(
-                "SELECT payload_json FROM worker_proposals
+        let payload_json: Option<String> = self.query_opt(
+            "SELECT payload_json FROM worker_proposals
                  WHERE execution_id = ?1 AND kind = 'run_done' AND state = 'applied'
                  ORDER BY rowid DESC LIMIT 1",
-                params![execution_id],
-                |row| row.get(0),
-            )
-            .optional()?;
+            params![execution_id],
+            |row| row.get(0),
+        )?;
         let Some(payload_json) = payload_json else {
             return Ok(None);
         };
@@ -1171,14 +1158,12 @@ impl WorkDb {
 
     /// Whether the backstop stamped this execution as ending undeclared.
     pub fn execution_run_undeclared(&self, execution_id: &str) -> Result<bool> {
-        let conn = self.connect()?;
-        let at: Option<String> = conn
-            .query_row(
+        let at: Option<String> = self
+            .query_opt(
                 "SELECT run_undeclared_at FROM work_executions WHERE id = ?1",
                 params![execution_id],
                 |row| row.get(0),
-            )
-            .optional()?
+            )?
             .flatten();
         Ok(at.is_some_and(|s| !s.is_empty()))
     }

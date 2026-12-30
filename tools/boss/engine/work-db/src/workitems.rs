@@ -199,16 +199,11 @@ impl WorkDb {
     /// independently of a candidate set that may no longer include the
     /// execution.
     pub fn list_open_attention_items_of_kind(&self, kind: &str) -> Result<Vec<WorkAttentionItem>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
-            "SELECT id, execution_id, work_item_id, kind, status, title, body_markdown, created_at, resolved_at, converted_task_id
+        self.query_vec("SELECT id, execution_id, work_item_id, kind, status, title, body_markdown, created_at, resolved_at, converted_task_id
              FROM work_attention_items
              WHERE kind = ?1
                AND status = 'open'
-             ORDER BY created_at ASC, id ASC",
-        )?;
-        let rows = stmt.query_map([kind], map_attention_item)?;
-        collect_rows(rows)
+             ORDER BY created_at ASC, id ASC", [kind], map_attention_item)
     }
 
     pub fn list_attention_items(&self, execution_id: &str) -> Result<Vec<WorkAttentionItem>> {
@@ -1885,14 +1880,14 @@ impl WorkDb {
         // suffixes.
         let owners: Vec<Task> = {
             let mut stmt = conn.prepare(&format!(
-                "SELECT id, product_id, project_id, kind, name, description, status, ordinal, pr_url, deleted_at, created_at, updated_at, autostart, last_status_actor, priority, created_via, blocked_reason, blocked_attempt_id, repo_remote_url, effort_level, model_override, ci_attempt_budget, ci_attempts_used, short_id, ci_required_state, review_required_state, ci_required_detail, review_required_detail, pr_state_polled_at, merge_queue_state, merge_queue_detail, driver, pr_mergeable_state, reasoning, review_cycle, last_reviewed_sha, parent_task_id, (SELECT view_json FROM open_operator_questions WHERE work_item_id = tasks.id) AS operator_question
+                "SELECT {TASK_BASE_COLUMNS}, parent_task_id, (SELECT view_json FROM open_operator_questions WHERE work_item_id = tasks.id) AS operator_question
                  FROM tasks
                  WHERE pr_url IS NOT NULL AND pr_url != '' AND deleted_at IS NULL
                    AND {binds}
                  ORDER BY created_at ASC",
                 binds = super::review_scope_gate::binds_pr_lifecycle_sql("created_via"),
             ))?;
-            let rows = stmt.query_map([], map_task_with_parent)?;
+            let rows = stmt.query_map([], map_task)?;
             collect_rows(rows)?
                 .into_iter()
                 .filter(|task| task.pr_url.as_deref().and_then(super::pr_state::stored_pr_number) == Some(pr_number))
@@ -1954,11 +1949,10 @@ impl WorkDb {
         // a parent), and without the column bulk JSON cannot answer "what
         // are the children of X?" — the key is skip_serializing_if None, so
         // an unmapped field is indistinguishable from a genuine orphan.
-        // tags follow at index 37 (see map_task_with_tags).
         let mut tasks = if let Some(project_id) = project_id {
             ensure_project_belongs_to_product(&conn, project_id, product_id)?;
             let mut stmt = conn.prepare(&format!(
-                "SELECT id, product_id, project_id, kind, name, description, status, ordinal, pr_url, deleted_at, created_at, updated_at, autostart, last_status_actor, priority, created_via, blocked_reason, blocked_attempt_id, repo_remote_url, effort_level, model_override, ci_attempt_budget, ci_attempts_used, short_id, ci_required_state, review_required_state, ci_required_detail, review_required_detail, pr_state_polled_at, merge_queue_state, merge_queue_detail, driver, pr_mergeable_state, reasoning, review_cycle, last_reviewed_sha, parent_task_id, tags, parked_at, parked_by, parked_reason, parked_via, parked_until, (SELECT view_json FROM open_operator_questions WHERE work_item_id = tasks.id) AS operator_question
+                "SELECT {TASK_BASE_COLUMNS}, parent_task_id, tags, parked_at, parked_by, parked_reason, parked_via, parked_until, (SELECT view_json FROM open_operator_questions WHERE work_item_id = tasks.id) AS operator_question
                  FROM tasks
                  WHERE product_id = ?1 AND project_id = ?2 AND kind IN ({kind_clause}){deleted_clause} AND (?3 IS NULL OR id = ?3 OR short_id = ?4)
                  ORDER BY COALESCE(ordinal, 0) ASC, created_at ASC",
@@ -1970,12 +1964,12 @@ impl WorkDb {
                     selector,
                     selector.and_then(|s| s.parse::<i64>().ok())
                 ],
-                map_task_with_tags,
+                map_task,
             )?;
             collect_rows(rows)?
         } else {
             let mut stmt = conn.prepare(&format!(
-                "SELECT id, product_id, project_id, kind, name, description, status, ordinal, pr_url, deleted_at, created_at, updated_at, autostart, last_status_actor, priority, created_via, blocked_reason, blocked_attempt_id, repo_remote_url, effort_level, model_override, ci_attempt_budget, ci_attempts_used, short_id, ci_required_state, review_required_state, ci_required_detail, review_required_detail, pr_state_polled_at, merge_queue_state, merge_queue_detail, driver, pr_mergeable_state, reasoning, review_cycle, last_reviewed_sha, parent_task_id, tags, parked_at, parked_by, parked_reason, parked_via, parked_until, (SELECT view_json FROM open_operator_questions WHERE work_item_id = tasks.id) AS operator_question
+                "SELECT {TASK_BASE_COLUMNS}, parent_task_id, tags, parked_at, parked_by, parked_reason, parked_via, parked_until, (SELECT view_json FROM open_operator_questions WHERE work_item_id = tasks.id) AS operator_question
                  FROM tasks
                  WHERE product_id = ?1 AND kind IN ({kind_clause}){deleted_clause} AND (?3 IS NULL OR id = ?3 OR short_id = ?4)
                  ORDER BY COALESCE(ordinal, 0) ASC, created_at ASC",
@@ -1987,7 +1981,7 @@ impl WorkDb {
                     selector,
                     selector.and_then(|s| s.parse::<i64>().ok())
                 ],
-                map_task_with_tags,
+                map_task,
             )?;
             collect_rows(rows)?
         };
@@ -2014,12 +2008,9 @@ impl WorkDb {
     /// persisted settings (live-status disabled slot list, schema
     /// version, etc.) that don't deserve their own table.
     pub fn get_metadata(&self, key: &str) -> Result<Option<String>> {
-        let conn = self.connect()?;
-        let row = conn
-            .query_row("SELECT value FROM metadata WHERE key = ?1", params![key], |row| {
-                row.get::<_, String>(0)
-            })
-            .optional()?;
+        let row = self.query_opt("SELECT value FROM metadata WHERE key = ?1", params![key], |row| {
+            row.get::<_, String>(0)
+        })?;
         Ok(row)
     }
 
@@ -2044,14 +2035,11 @@ impl WorkDb {
     }
 
     pub fn get_pane_summary(&self, work_item_id: &str) -> Result<Option<(String, String)>> {
-        let conn = self.connect()?;
-        let row = conn
-            .query_row(
-                "SELECT summary, basis_hash FROM pane_summaries WHERE work_item_id = ?1",
-                params![work_item_id],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-            )
-            .optional()?;
+        let row = self.query_opt(
+            "SELECT summary, basis_hash FROM pane_summaries WHERE work_item_id = ?1",
+            params![work_item_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )?;
         Ok(row)
     }
 
@@ -2108,16 +2096,16 @@ impl WorkDb {
             ""
         };
         let mut stmt = conn.prepare(&format!(
-            "SELECT id, product_id, project_id, kind, name, description, status, ordinal, pr_url, deleted_at, created_at, updated_at, autostart, last_status_actor, priority, created_via, blocked_reason, blocked_attempt_id, repo_remote_url, effort_level, model_override, ci_attempt_budget, ci_attempts_used, short_id, ci_required_state, review_required_state, ci_required_detail, review_required_detail, pr_state_polled_at, merge_queue_state, merge_queue_detail, driver, pr_mergeable_state, reasoning, review_cycle, last_reviewed_sha, parent_task_id, origin_task_short_id, origin_pr_number, completed_at, tags, parked_at, parked_by, parked_reason, parked_via, parked_until, (SELECT view_json FROM open_operator_questions WHERE work_item_id = tasks.id) AS operator_question
+            "SELECT {TASK_BASE_COLUMNS}, parent_task_id, origin_task_short_id, origin_pr_number, completed_at, tags, parked_at, parked_by, parked_reason, parked_via, parked_until, (SELECT view_json FROM open_operator_questions WHERE work_item_id = tasks.id) AS operator_question
              FROM tasks
              WHERE product_id = ?1 AND kind = 'revision'{deleted_clause}{parent_clause}
              ORDER BY created_at ASC",
         ))?;
         let mut revisions: Vec<Task> = if let Some(parent_id) = parent_id.as_deref() {
-            let rows = stmt.query_map(params![product_id, parent_id], map_task_with_parent_provenance_and_tags)?;
+            let rows = stmt.query_map(params![product_id, parent_id], map_task)?;
             collect_rows(rows)?
         } else {
-            let rows = stmt.query_map([product_id], map_task_with_parent_provenance_and_tags)?;
+            let rows = stmt.query_map([product_id], map_task)?;
             collect_rows(rows)?
         };
         if let Some(filter) = dep_filter {
@@ -2145,12 +2133,12 @@ impl WorkDb {
         // See `list_tasks` for the include-deleted contract.
         let deleted_clause = if include_deleted { "" } else { " AND deleted_at IS NULL" };
         let mut stmt = conn.prepare(&format!(
-            "SELECT id, product_id, project_id, kind, name, description, status, ordinal, pr_url, deleted_at, created_at, updated_at, autostart, last_status_actor, priority, created_via, blocked_reason, blocked_attempt_id, repo_remote_url, effort_level, model_override, ci_attempt_budget, ci_attempts_used, short_id, ci_required_state, review_required_state, ci_required_detail, review_required_detail, pr_state_polled_at, merge_queue_state, merge_queue_detail, driver, pr_mergeable_state, reasoning, review_cycle, last_reviewed_sha, parent_task_id, origin_task_short_id, origin_pr_number, completed_at, tags, parked_at, parked_by, parked_reason, parked_via, parked_until, (SELECT view_json FROM open_operator_questions WHERE work_item_id = tasks.id) AS operator_question
+            "SELECT {TASK_BASE_COLUMNS}, parent_task_id, origin_task_short_id, origin_pr_number, completed_at, tags, parked_at, parked_by, parked_reason, parked_via, parked_until, (SELECT view_json FROM open_operator_questions WHERE work_item_id = tasks.id) AS operator_question
              FROM tasks
              WHERE product_id = ?1 AND (kind = 'chore' OR (kind = 'followup' AND project_id IS NULL)){deleted_clause}
              ORDER BY created_at ASC",
         ))?;
-        let rows = stmt.query_map([product_id], map_task_with_parent_provenance_and_tags)?;
+        let rows = stmt.query_map([product_id], map_task)?;
         let mut chores: Vec<Task> = collect_rows(rows)?;
         if let Some(filter) = dep_filter {
             apply_dep_filter(
@@ -2318,10 +2306,11 @@ impl WorkDb {
     ///   - `blocked_reason IS NULL AND last_status_actor = 'engine'`  — pre-backfill rows
     ///   - a request to wait on a task that has since finished (no edge yet)
     pub fn list_dependency_blocked_candidates(&self) -> Result<Vec<(String, i64)>> {
-        let conn = self.connect()?;
         let awaiting_finished_link = crate::blocked_handling::AWAITING_FINISHED_LINK_SQL;
-        let mut stmt = conn.prepare(&format!(
-            "SELECT id, CAST(updated_at AS INTEGER)
+
+        self.query_vec(
+            &format!(
+                "SELECT id, CAST(updated_at AS INTEGER)
              FROM tasks
              WHERE status = 'blocked'
                AND deleted_at IS NULL
@@ -2334,13 +2323,10 @@ impl WorkDb {
                    OR ({awaiting_finished_link})
                )
              ORDER BY updated_at ASC, id ASC"
-        ))?;
-        let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+            ),
+            [],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+        )
     }
 
     /// Check whether `work_item_id` has an obsolete prerequisite decision card

@@ -897,7 +897,7 @@ impl WorkDb {
                 "SELECT {} FROM work_executions we INDEXED BY work_executions_ready_idx
                  WHERE we.status IN ('queued', 'ready', 'claimed', 'waiting_dependency', 'waiting_review', 'waiting_merge')
                  ORDER BY we.created_at ASC, we.id ASC",
-                super::executions_runs::EXECUTION_COLUMNS
+                EXECUTION_COLUMNS
             ))?;
             let rows = stmt.query_map([], map_execution)?;
             collect_rows(rows)?
@@ -978,7 +978,7 @@ impl WorkDb {
                 columns = super::query_ensure::TASK_COLUMNS
             ))?;
             let rows = stmt.query_map([], |row| {
-                let task = map_task_with_parent_provenance_and_archived_reason(row)?;
+                let task = map_task(row)?;
                 let column = row.as_ref().column_count() - 2;
                 let latest: Option<String> = row.get(column)?;
                 let latest = latest

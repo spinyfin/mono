@@ -102,15 +102,13 @@ impl WorkDb {
     }
 
     pub fn coordinator_latent_turns(&self, target: &str) -> Result<Vec<String>> {
-        let conn = self.connect()?;
-        conn.prepare(
+        self.query_vec(
             "SELECT turn_uid FROM coordinator_history_turns
             WHERE EXISTS(SELECT 1 FROM json_each(latent_work_items_json) WHERE value=?1)
             ORDER BY started_at,turn_uid",
-        )?
-        .query_map([target], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()
-        .map_err(Into::into)
+            [target],
+            |r| r.get(0),
+        )
     }
 
     pub fn coordinator_turn_product(&self, turn: &str) -> Result<Option<(String, String)>> {
@@ -269,20 +267,16 @@ impl WorkDb {
     /// Threads a turn's own work kickoffs tagged. A replay must not mistake
     /// them for threads that existed before those kickoffs.
     pub fn coordinator_turn_kickoff_thread_ids(&self, turn: &str) -> Result<Vec<String>> {
-        let conn = self.connect()?;
-        conn.prepare(
+        self.query_vec(
             "SELECT DISTINCT thread_id FROM coordinator_thread_items
              WHERE turn_uid=?1 AND tag_source='engine_work_item' ORDER BY thread_id",
-        )?
-        .query_map([turn], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(Into::into)
+            [turn],
+            |r| r.get::<_, String>(0),
+        )
     }
 
     pub fn coordinator_turn_item_ids(&self, turns: &[String]) -> Result<Vec<String>> {
-        let conn = self.connect()?;
-        conn.prepare("SELECT item_uid FROM coordinator_history_items WHERE turn_uid IN (SELECT value FROM json_each(?1)) ORDER BY item_uid")?
-            .query_map([serde_json::to_string(turns)?], |r|r.get(0))?.collect::<rusqlite::Result<_>>().map_err(Into::into)
+        self.query_vec("SELECT item_uid FROM coordinator_history_items WHERE turn_uid IN (SELECT value FROM json_each(?1)) ORDER BY item_uid", [serde_json::to_string(turns)?], |r|r.get(0))
     }
 }
 

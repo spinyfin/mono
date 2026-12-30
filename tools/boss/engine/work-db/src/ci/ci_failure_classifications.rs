@@ -266,18 +266,15 @@ impl WorkDb {
         head_sha: &str,
         job_id: &str,
     ) -> Result<Option<CiFailureClassification>> {
-        let conn = self.connect()?;
-        Ok(conn
-            .query_row(
-                &format!(
-                    "SELECT {SELECT_COLUMNS}
+        self.query_opt(
+            &format!(
+                "SELECT {SELECT_COLUMNS}
                        FROM ci_failure_classifications
                       WHERE work_item_id = ?1 AND head_sha = ?2 AND job_id = ?3"
-                ),
-                params![work_item_id, head_sha, job_id],
-                map_row,
-            )
-            .optional()?)
+            ),
+            params![work_item_id, head_sha, job_id],
+            map_row,
+        )
     }
 
     /// Find the prior automatic infrastructure retry record that `job_id` is a
@@ -480,21 +477,19 @@ impl WorkDb {
         exclude_work_item_id: &str,
         limit: usize,
     ) -> Result<Vec<CiFailureClassification>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {SELECT_COLUMNS}
+        self.query_vec(
+            &format!(
+                "SELECT {SELECT_COLUMNS}
                FROM ci_failure_classifications
               WHERE product_id = ?1
                 AND check_name = ?2
                 AND work_item_id != ?3
               ORDER BY created_at DESC, id DESC
               LIMIT ?4"
-        ))?;
-        let rows = stmt.query_map(
+            ),
             params![product_id, check_name, exclude_work_item_id, limit as i64],
             map_row,
-        )?;
-        collect_rows(rows)
+        )
     }
 
     /// Refund the most recent budget-consuming CI-fix attempt whose follow-up

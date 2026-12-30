@@ -9,8 +9,7 @@ impl WorkDb {
     /// The exact current no-op that passed terminal-boundary validation.
     /// Recovery must carry this identity through every asynchronous check.
     pub fn ready_no_op_declaration_id(&self, execution_id: &str) -> Result<Option<String>> {
-        let conn = self.connect()?;
-        conn.query_row(
+        self.query_opt(
             "SELECT p.id FROM worker_proposals p JOIN work_executions e ON e.id = p.execution_id
              WHERE e.id = ?1 AND e.run_done_outcome = 'no_changes_needed'
                AND p.kind = 'run_done' AND p.state = 'applied' AND p.no_op_completion_ready = 1
@@ -18,15 +17,12 @@ impl WorkDb {
             [execution_id],
             |row| row.get(0),
         )
-        .optional()
-        .map_err(Into::into)
     }
 
     /// Identify the applied declaration that currently authorizes a no-op.
     /// Callers must revalidate this id in the terminal write transaction.
     pub fn current_no_op_declaration_id(&self, execution_id: &str) -> Result<Option<String>> {
-        let conn = self.connect()?;
-        conn.query_row(
+        self.query_opt(
             "SELECT p.id FROM worker_proposals p JOIN work_executions e ON e.id = p.execution_id
              WHERE e.id = ?1 AND e.run_done_outcome = 'no_changes_needed'
                AND p.kind = 'run_done' AND p.state = 'applied'
@@ -34,16 +30,13 @@ impl WorkDb {
             [execution_id],
             |row| row.get(0),
         )
-        .optional()
-        .map_err(Into::into)
     }
 
     /// Applied `run_done` that currently authorizes description-only
     /// origin-PR completion (`no_changes_needed` or `delivered` without a
     /// new PR). Callers must revalidate this id in the terminal write.
     pub fn current_pr_metadata_followup_declaration_id(&self, execution_id: &str) -> Result<Option<String>> {
-        let conn = self.connect()?;
-        conn.query_row(
+        self.query_opt(
             "SELECT p.id FROM worker_proposals p JOIN work_executions e ON e.id = p.execution_id
              WHERE e.id = ?1 AND e.run_done_outcome IN ('no_changes_needed', 'delivered')
                AND p.kind = 'run_done' AND p.state = 'applied'
@@ -51,15 +44,12 @@ impl WorkDb {
             [execution_id],
             |row| row.get(0),
         )
-        .optional()
-        .map_err(Into::into)
     }
 
     /// Identify the applied declaration behind this execution's current done
     /// stamp, whatever its outcome. `None` when nothing is stamped.
     pub fn current_run_done_declaration_id(&self, execution_id: &str) -> Result<Option<String>> {
-        let conn = self.connect()?;
-        conn.query_row(
+        self.query_opt(
             "SELECT p.id FROM worker_proposals p JOIN work_executions e ON e.id = p.execution_id
              WHERE e.id = ?1 AND e.run_done_outcome IS NOT NULL
                AND p.kind = 'run_done' AND p.state = 'applied'
@@ -67,8 +57,6 @@ impl WorkDb {
             [execution_id],
             |row| row.get(0),
         )
-        .optional()
-        .map_err(Into::into)
     }
 
     /// Consume a refused `no-changes-needed` declaration: clear the durable

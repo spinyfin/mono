@@ -56,14 +56,11 @@ impl WorkDb {
     /// owner has set `auto_pr_maintenance_enabled = 0`
     /// (`merge-conflict-handling-in-review.md` Q7 / Phase 6 #18).
     pub fn product_auto_pr_maintenance_enabled(&self, product_id: &str) -> Result<bool> {
-        let conn = self.connect()?;
-        let enabled: Option<i64> = conn
-            .query_row(
-                "SELECT auto_pr_maintenance_enabled FROM products WHERE id = ?1",
-                params![product_id],
-                |row| row.get(0),
-            )
-            .optional()?;
+        let enabled: Option<i64> = self.query_opt(
+            "SELECT auto_pr_maintenance_enabled FROM products WHERE id = ?1",
+            params![product_id],
+            |row| row.get(0),
+        )?;
         Ok(enabled.map(|v| v != 0).unwrap_or(true))
     }
 
@@ -109,13 +106,12 @@ impl WorkDb {
     /// handling for the PR indefinitely.
     pub fn has_live_conflict_revision_for_pr(&self, pr_url: &str) -> Result<bool> {
         let revisions: Vec<String> = {
-            let conn = self.connect()?;
-            let mut stmt = conn.prepare(
+            self.query_vec(
                 "SELECT DISTINCT revision_task_id FROM conflict_resolutions
                  WHERE pr_url = ?1 AND revision_task_id IS NOT NULL",
-            )?;
-            stmt.query_map(params![pr_url], |row| row.get(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?
+                params![pr_url],
+                |row| row.get(0),
+            )?
         };
         for revision in revisions {
             if self.is_conflict_revision_running_or_queued(&revision)? {
@@ -429,19 +425,17 @@ impl WorkDb {
     /// Returns `None` when no attempt has ever been recorded for this
     /// work item.
     pub fn latest_conflict_resolution_for_work_item(&self, work_item_id: &str) -> Result<Option<ConflictResolution>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {CONFLICT_RESOLUTION_COLUMNS}
+        self.query_opt(
+            &format!(
+                "SELECT {CONFLICT_RESOLUTION_COLUMNS}
              FROM conflict_resolutions
              WHERE work_item_id = ?1
              ORDER BY created_at DESC, id DESC
              LIMIT 1",
-        ))?;
-        let mut rows = stmt.query_map([work_item_id], map_conflict_resolution)?;
-        match rows.next() {
-            Some(row) => Ok(Some(row?)),
-            None => Ok(None),
-        }
+            ),
+            [work_item_id],
+            map_conflict_resolution,
+        )
     }
 
     /// Latest non-terminal attempt for `work_item_id`. Used by the
@@ -449,36 +443,35 @@ impl WorkDb {
     /// flight" and by the worker prompt composer to find the row to
     /// embed the diagnosis from.
     pub fn active_conflict_resolution_for_work_item(&self, work_item_id: &str) -> Result<Option<ConflictResolution>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {CONFLICT_RESOLUTION_COLUMNS}
+        self.query_opt(
+            &format!(
+                "SELECT {CONFLICT_RESOLUTION_COLUMNS}
              FROM conflict_resolutions
              WHERE work_item_id = ?1
                AND status IN ('pending', 'running')
              ORDER BY created_at DESC, id DESC
              LIMIT 1",
-        ))?;
-        let mut rows = stmt.query_map([work_item_id], map_conflict_resolution)?;
-        match rows.next() {
-            Some(row) => Ok(Some(row?)),
-            None => Ok(None),
-        }
+            ),
+            [work_item_id],
+            map_conflict_resolution,
+        )
     }
 
     /// Non-terminal conflict attempts for `work_item_id`, newest first.
     /// CI-watch uses the full list so an older live writer is not hidden
     /// by a newer pending row whose revision is already dead.
     pub fn active_conflict_resolutions_for_work_item(&self, work_item_id: &str) -> Result<Vec<ConflictResolution>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {CONFLICT_RESOLUTION_COLUMNS}
+        self.query_vec(
+            &format!(
+                "SELECT {CONFLICT_RESOLUTION_COLUMNS}
              FROM conflict_resolutions
              WHERE work_item_id = ?1
                AND status IN ('pending', 'running')
              ORDER BY created_at DESC, id DESC",
-        ))?;
-        let rows = stmt.query_map([work_item_id], map_conflict_resolution)?;
-        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+            ),
+            [work_item_id],
+            map_conflict_resolution,
+        )
     }
 
     /// True when this attempt still owns a worker or an in-flight mechanical

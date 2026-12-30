@@ -24,11 +24,6 @@ pub const AUTO_MERGE_STATUS_REVOKED: &str = "revoked";
 pub const AUTO_MERGE_STATUS_VETOED: &str = "vetoed";
 pub const AUTO_MERGE_STATUS_MERGED: &str = "merged";
 
-const DECISION_COLUMNS: &str = "id, work_item_id, pr_url, head_sha, base_sha, diff_digest,
-    policy_version, policy_digest, policy_bytes, criterion_results_json, verdict, category, reason,
-    evidence_refs_json, evaluator_session_id, evaluator_model, prompt_version, assessed_at, mode,
-    evidence_generation, created_at";
-
 /// Immutable assessment of one PR head under one policy digest.
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
 #[builder(on(String, into))]
@@ -191,60 +186,28 @@ pub struct AutoMergeLifecycleEvent {
     pub detail: Option<String>,
 }
 
-fn map_decision(row: &Row<'_>) -> rusqlite::Result<AutoMergeDecision> {
-    Ok(AutoMergeDecision {
-        id: row.get(0)?,
-        work_item_id: row.get(1)?,
-        pr_url: row.get(2)?,
-        head_sha: row.get(3)?,
-        base_sha: row.get(4)?,
-        diff_digest: row.get(5)?,
-        policy_version: row.get(6)?,
-        policy_digest: row.get(7)?,
-        policy_bytes: row.get(8)?,
-        criterion_results_json: row.get(9)?,
-        verdict: row.get(10)?,
-        category: row.get(11)?,
-        reason: row.get(12)?,
-        evidence_refs_json: row.get(13)?,
-        evaluator_session_id: row.get(14)?,
-        evaluator_model: row.get(15)?,
-        prompt_version: row.get(16)?,
-        assessed_at: row.get(17)?,
-        mode: row.get(18)?,
-        evidence_generation: row.get(19)?,
-        created_at: row.get(20)?,
-    })
+sql_table_mapper! {
+    const DECISION_COLUMNS columns;
+    fn map_decision -> AutoMergeDecision {
+        id, work_item_id, pr_url, head_sha, base_sha, diff_digest, policy_version, policy_digest, policy_bytes,
+        criterion_results_json, verdict, category, reason, evidence_refs_json, evaluator_session_id, evaluator_model,
+        prompt_version, assessed_at, mode, evidence_generation, created_at,
+    }
 }
 
-fn map_current(row: &Row<'_>) -> rusqlite::Result<AutoMergeCurrent> {
-    Ok(AutoMergeCurrent {
-        pr_url: row.get(0)?,
-        decision_id: row.get(1)?,
-        work_item_id: row.get(2)?,
-        status: row.get(3)?,
-        evidence_generation: row.get(4)?,
-        policy_digest: row.get(5)?,
-        head_sha: row.get(6)?,
-        intent_id: row.get(7)?,
-        updated_at: row.get(8)?,
-    })
+sql_table_mapper! {
+    const SELECT_CURRENT from "auto_merge_current";
+    fn map_current -> AutoMergeCurrent {
+        pr_url, decision_id, work_item_id, status, evidence_generation, policy_digest, head_sha, intent_id,
+        updated_at,
+    }
 }
 
-fn map_control(row: &Row<'_>) -> rusqlite::Result<AutoMergeControl> {
-    let active: i64 = row.get(4)?;
-    Ok(AutoMergeControl {
-        id: row.get(0)?,
-        scope_kind: row.get(1)?,
-        scope_key: row.get(2)?,
-        generation: row.get(3)?,
-        active: active != 0,
-        actor: row.get(5)?,
-        reason: row.get(6)?,
-        created_at: row.get(7)?,
-        cleared_at: row.get(8)?,
-        cleared_by: row.get(9)?,
-    })
+sql_table_mapper! {
+    const SELECT_CONTROL from "auto_merge_controls";
+    fn map_control -> AutoMergeControl {
+        id, scope_kind, scope_key, generation, active: flag, actor, reason, created_at, cleared_at, cleared_by,
+    }
 }
 
 fn canonicalize_pr(pr_url: &str) -> Result<String> {
@@ -295,24 +258,14 @@ fn query_decision_by_identity(
 }
 
 fn query_current(conn: &Connection, pr_url: &str) -> Result<Option<AutoMergeCurrent>> {
-    conn.query_row(
-        "SELECT pr_url, decision_id, work_item_id, status, evidence_generation, policy_digest,
-                head_sha, intent_id, updated_at
-         FROM auto_merge_current WHERE pr_url = ?1",
-        [pr_url],
-        map_current,
-    )
-    .optional()
-    .map_err(Into::into)
+    conn.query_row(&format!("{SELECT_CURRENT} WHERE pr_url = ?1"), [pr_url], map_current)
+        .optional()
+        .map_err(Into::into)
 }
 
 fn query_control(conn: &Connection, scope_kind: &str, scope_key: &str) -> Result<Option<AutoMergeControl>> {
     conn.query_row(
-        "SELECT id, scope_kind, scope_key, generation, active, actor, reason, created_at,
-                cleared_at, cleared_by
-         FROM auto_merge_controls
-         WHERE scope_kind = ?1 AND scope_key = ?2
-         ORDER BY generation DESC LIMIT 1",
+        &format!("{SELECT_CONTROL} WHERE scope_kind = ?1 AND scope_key = ?2 ORDER BY generation DESC LIMIT 1"),
         params![scope_kind, scope_key],
         map_control,
     )
@@ -568,16 +521,15 @@ impl WorkDb {
 
     /// Indexed active/current rows, so a restart scan does not read history.
     pub fn list_current_auto_merge(&self) -> Result<Vec<AutoMergeCurrent>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(&format!(
-            "SELECT pr_url, decision_id, work_item_id, status, evidence_generation, policy_digest,
-                    head_sha, intent_id, updated_at
-             FROM auto_merge_current
+        self.query_vec(
+            &format!(
+                "{SELECT_CURRENT}
              WHERE status IN ({ACTIVE_STATUSES_SQL})
              ORDER BY updated_at"
-        ))?;
-        let rows = stmt.query_map([], map_current)?;
-        collect_rows(rows)
+            ),
+            [],
+            map_current,
+        )
     }
 
     pub fn auto_merge_lifecycle(&self, decision_id: &str) -> Result<Vec<AutoMergeLifecycleEvent>> {
@@ -641,12 +593,9 @@ impl WorkDb {
     }
 
     pub fn merge_intent_origin(&self, intent_id: &str) -> Result<Option<String>> {
-        let conn = self.connect()?;
-        conn.query_row("SELECT origin FROM merge_intents WHERE id = ?1", [intent_id], |row| {
+        self.query_opt("SELECT origin FROM merge_intents WHERE id = ?1", [intent_id], |row| {
             row.get(0)
         })
-        .optional()
-        .map_err(Into::into)
     }
 
     pub fn invalidate_auto_merge_for_pr(&self, pr_url: &str, reason: &str, detail: Option<&str>) -> Result<bool> {

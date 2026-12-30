@@ -173,28 +173,14 @@ pub(crate) fn map_comment(row: &Row<'_>) -> rusqlite::Result<WorkComment> {
     })
 }
 
-/// Maps an `answer_agent_runs` row. Column order must match the SELECT in
-/// `work/answer_agent_runs.rs`:
-/// `id, comment_id, artifact_kind, artifact_id, doc_version, thread_turn,
-///  status, execution_id, workspace_lease_id, reply_body, error_kind, created_at,
-///  completed_at`.
-pub(crate) fn map_answer_agent_run(row: &Row<'_>) -> rusqlite::Result<AnswerAgentRun> {
-    Ok(AnswerAgentRun {
-        id: row.get(0)?,
-        comment_id: row.get(1)?,
-        artifact_kind: row.get(2)?,
-        artifact_id: row.get(3)?,
-        doc_version: row.get(4)?,
-        thread_turn: row.get(5)?,
-        status: row.get(6)?,
-        execution_id: row.get::<_, Option<String>>(7)?.filter(|s| !s.is_empty()),
-        workspace_lease_id: row.get::<_, Option<String>>(8)?.filter(|s| !s.is_empty()),
-        reply_body: row.get::<_, Option<String>>(9)?.filter(|s| !s.is_empty()),
-        error_kind: row.get::<_, Option<String>>(10)?.filter(|s| !s.is_empty()),
-        created_at: row.get(11)?,
-        completed_at: row.get::<_, Option<String>>(12)?.filter(|s| !s.is_empty()),
-        workspace_positioned: row.get::<_, Option<bool>>(13)?,
-    })
+sql_table_mapper! {
+    /// Column list for every `answer_agent_runs` SELECT.
+    pub(crate) const ANSWER_AGENT_RUN_COLUMNS columns;
+    pub(crate) fn map_answer_agent_run -> AnswerAgentRun {
+        id, comment_id, artifact_kind, artifact_id, doc_version, thread_turn, status, execution_id: nonempty,
+        workspace_lease_id: nonempty, reply_body: nonempty, error_kind: nonempty, created_at, completed_at: nonempty,
+        workspace_positioned,
+    }
 }
 
 /// Maps a `comment_thread_entries` row. Column order must match the SELECT
@@ -221,8 +207,24 @@ pub(crate) fn map_comment_thread_entry(row: &Row<'_>) -> rusqlite::Result<Commen
     })
 }
 
-/// Maps a task row whose SELECT includes the `operator_question` column; a
-/// SELECT that omits it is an error rather than a silent `None`.
+/// The columns every task SELECT starts with, in the order [`map_task`] reads
+/// them by index, for a statement whose `FROM` names `tasks` without an alias.
+/// A macro so `concat!` can extend it into a wider `const` list.
+macro_rules! task_base_columns {
+    () => {
+        "id, product_id, project_id, kind, name, description, status, ordinal, pr_url, deleted_at, created_at, updated_at, autostart, last_status_actor, priority, created_via, blocked_reason, blocked_attempt_id, repo_remote_url, effort_level, model_override, ci_attempt_budget, ci_attempts_used, short_id, ci_required_state, review_required_state, ci_required_detail, review_required_detail, pr_state_polled_at, merge_queue_state, merge_queue_detail, driver, pr_mergeable_state, reasoning, review_cycle, last_reviewed_sha"
+    };
+}
+pub(crate) use task_base_columns;
+
+/// [`task_base_columns!`] for a `format!`ed statement.
+pub(crate) const TASK_BASE_COLUMNS: &str = task_base_columns!();
+
+/// Maps a task row whose SELECT starts with [`task_base_columns!`] and
+/// includes the `operator_question` column; a SELECT that omits that one is an
+/// error rather than a silent `None`. Every other column after the base list
+/// is optional and read by name (see [`read_trailing_task_column`]), so one
+/// mapper serves every task SELECT whatever it appends and in whatever order.
 pub(crate) fn map_task(row: &Row<'_>) -> rusqlite::Result<Task> {
     let effort_raw: Option<String> = row.get(19)?;
     let effort_level = match effort_raw.as_deref() {
@@ -253,7 +255,7 @@ pub(crate) fn map_task(row: &Row<'_>) -> rusqlite::Result<Task> {
             || (status == TaskStatus::Blocked
                 && boss_engine_board_gesture::is_review_phase_blocked_reason(blocked_reason.as_deref())));
     let [parked_at, parked_by, parked_reason, parked_via] = parked_columns(row)?;
-    Ok(Task {
+    let mut task = Task {
         id: row.get(0)?,
         operator_question: {
             let index = row.as_ref().column_index("operator_question")?;
@@ -284,25 +286,23 @@ pub(crate) fn map_task(row: &Row<'_>) -> rusqlite::Result<Task> {
         updated_at: row.get(11)?,
         autostart: row.get::<_, i64>(12)? != 0,
         // Not in the base SELECT: list projections report false. Dispatch
-        // reads the persisted value through query_task's full mapper, so any
-        // future spawn path must not source a work item from a list query.
+        // reads the persisted value through query_task's full column list, so
+        // any future spawn path must not source a work item from a list query.
         design_reasoning_effort_xhigh: false,
         last_status_actor: row.get(13)?,
         priority: row.get(14)?,
         created_via: row.get(15)?,
         blocked_reason,
         blocked_attempt_id: row.get(17)?,
-        // Not part of the base 33-column SELECT; populated only by the
-        // extended mappers below (mirrors archived_reason/dispatch_failed_*).
+        // Not part of the base SELECT. This and every other field the
+        // literal leaves empty with no "derived" note is filled below by
+        // `read_trailing_task_column` when the caller's query appends the
+        // column of the same name.
         blocked_detail: None,
-        // Not part of the base 33-column SELECT; populated only by
-        // map_task_with_parent_provenance_and_archived_reason when the
-        // caller's query appends the trailing archival provenance columns.
         archived_by: None,
         archived_at: None,
         archived_reason: None,
-        // Critical-priority provenance: trailing columns on `query_task`'s
-        // wide SELECT only (`map_task_with_parent_provenance_and_archived_reason`).
+        // Critical-priority provenance: `query_task`'s wide SELECT only.
         critical_set_by: None,
         critical_set_at: None,
         // Parking: optional trailing columns, read by name (see `parked_columns`).
@@ -313,9 +313,6 @@ pub(crate) fn map_task(row: &Row<'_>) -> rusqlite::Result<Task> {
         parked_until: parked_until_column(row)?,
         repo_remote_url: row.get(18)?,
         effort_level,
-        // Effort provenance is not part of the base 33-column SELECT;
-        // populated only by the extended mappers below (same pattern as
-        // blocked_detail / deferred / tags).
         effort_matched_rule: None,
         effort_reasons: None,
         model_override: row.get::<_, Option<String>>(20)?.filter(|s| !s.is_empty()),
@@ -344,14 +341,8 @@ pub(crate) fn map_task(row: &Row<'_>) -> rusqlite::Result<Task> {
         conflict_resolution_deferred: false,
         // Derived from the audit ledger during board assembly.
         auto_stop_notice: None,
-        // Base task mapping leaves external_ref unset; map_task_with_external_ref
-        // populates it from columns 36-40.
         external_ref: None,
         parent_task_id: None,
-        // completed_at is not in the base task SELECT; extended
-        // mappers (map_task_with_parent_and_provenance and
-        // map_task_with_external_ref_parent_source_and_provenance) read it
-        // from the appended column in their respective SELECTs.
         completed_at: None,
         // Derived; never stored. Populated after mapping by
         // attach_revision_projections (get_work_tree and get_work_item).
@@ -368,8 +359,6 @@ pub(crate) fn map_task(row: &Row<'_>) -> rusqlite::Result<Task> {
         ci_continuation: None,
         // Derived; populated after mapping by attach_has_attachments_flag.
         has_attachments: false,
-        // Populated by map_task_with_source_automation_id when the SELECT
-        // includes that column; also by the single-item mapper below.
         source_automation_id: None,
         // review_cycle/last_reviewed_sha are appended right after
         // `reasoning` (index 33) in the base SELECT, i.e. indices 34-35.
@@ -418,26 +407,19 @@ pub(crate) fn map_task(row: &Row<'_>) -> rusqlite::Result<Task> {
         // Derived; populated after mapping by attach_review_guide_state.
         review_guide_eligible: None,
         review_guide_skip_reason: None,
-        // Followup provenance; populated by map_task_with_parent_and_provenance
-        // and map_task_with_external_ref_parent_source_and_provenance when the
-        // SELECT includes those columns. None in all standard query paths.
+        // Followup provenance.
         origin_task_short_id: None,
         origin_pr_number: None,
-        // Dispatch-failure surface; populated by
-        // map_task_with_parent_provenance_and_archived_reason and
-        // map_task_with_external_ref_parent_source_and_provenance when the
-        // SELECT includes the trailing dispatch_failed_* columns. None in
-        // all standard query paths.
+        // Dispatch-failure surface.
         dispatch_failed_reason: None,
         dispatch_failed_error: None,
         dispatch_failed_at: None,
         // Deferred (future-scope) classification. Like blocked_detail, this
-        // is a trailing column absent from the base SELECT: `false` here,
-        // populated only by the wide mappers whose SELECT appends the
-        // `deferred` column (single-item show + get_work_tree). Gating never
-        // reads it off the mapped struct — `work_item_is_deferred` does a
-        // targeted read — so a `false` here is display-only, never a
-        // dispatch decision.
+        // is a trailing column absent from the base SELECT: `false` unless
+        // the SELECT appends the `deferred` column (single-item show +
+        // get_work_tree). Gating never reads it off the mapped struct —
+        // `work_item_is_deferred` does a targeted read — so a `false` here
+        // is display-only, never a dispatch decision.
         deferred: false,
         // Human-driven classification. Same trailing-column pattern as
         // deferred; `work_item_is_human_driven` does a targeted read for
@@ -445,27 +427,52 @@ pub(crate) fn map_task(row: &Row<'_>) -> rusqlite::Result<Task> {
         human_driven: false,
         // Human close-out summary; trailing column on wide SELECTs only.
         completion_summary: None,
-        // Free-form kanban tags. Not part of the bare base SELECT; list
-        // surfaces that need them use [`map_task_with_tags`] /
-        // [`map_task_with_parent_provenance_and_tags`], and single-item /
-        // work-tree paths use the wider provenance mappers below.
+        // Free-form kanban tags. Not part of the bare base SELECT; the
+        // surfaces that need them append the `tags` column.
         tags: Vec::new(),
         // Derived; populated after mapping by work_provenance::attach.
         provenance: None,
-    })
+    };
+    for index in 0..row.as_ref().column_count() {
+        read_trailing_task_column(&mut task, row, index)?;
+    }
+    Ok(task)
 }
 
-/// Like [`map_task`] but also reads trailing `parent_task_id` (index 36)
-/// and `tags` (index 37). Used by [`crate::WorkDb::list_tasks`] so
-/// bulk `boss task list --json` matches the parentage and tags shape
-/// already returned by `task show`. Without `parent_task_id`, client-side
-/// filters like `select(.parent_task_id == …)` silently return empty
-/// (false negative for "has children?") because serde skips `None`.
-pub(crate) fn map_task_with_tags(row: &Row<'_>) -> rusqlite::Result<Task> {
-    let mut task = map_task(row)?;
-    task.parent_task_id = row.get::<_, Option<String>>(36)?.filter(|s| !s.is_empty());
-    task.tags = decode_task_tags(row.get::<_, Option<String>>(37)?)?;
-    Ok(task)
+/// Reads the column at `index` into the `Task` field of the same name when it
+/// is one of the optional columns a task SELECT may append. The base columns,
+/// the ones the literal in [`map_task`] already read by name (parking,
+/// `operator_question`, `merge_intent`) and the external-ref columns after
+/// `external_ref_kind` are left alone.
+fn read_trailing_task_column(task: &mut Task, row: &Row<'_>, index: usize) -> rusqlite::Result<()> {
+    let text = || Ok::<_, rusqlite::Error>(row.get::<_, Option<String>>(index)?.filter(|s| !s.is_empty()));
+    let flag = || Ok::<_, rusqlite::Error>(row.get::<_, i64>(index)? != 0);
+    match row.as_ref().column_name(index)? {
+        "parent_task_id" => task.parent_task_id = text()?,
+        "tags" => task.tags = decode_task_tags(row.get(index)?)?,
+        "source_automation_id" => task.source_automation_id = text()?,
+        "origin_task_short_id" => task.origin_task_short_id = row.get(index)?,
+        "origin_pr_number" => task.origin_pr_number = row.get(index)?,
+        "completed_at" => task.completed_at = text()?,
+        "archived_by" => task.archived_by = text()?,
+        "archived_at" => task.archived_at = text()?,
+        "archived_reason" => task.archived_reason = text()?,
+        "dispatch_failed_reason" => task.dispatch_failed_reason = text()?,
+        "dispatch_failed_error" => task.dispatch_failed_error = text()?,
+        "dispatch_failed_at" => task.dispatch_failed_at = text()?,
+        "blocked_detail" => task.blocked_detail = text()?,
+        "deferred" => task.deferred = flag()?,
+        "human_driven" => task.human_driven = flag()?,
+        "completion_summary" => task.completion_summary = text()?,
+        "effort_matched_rule" => task.effort_matched_rule = text()?,
+        "effort_reasons" => task.effort_reasons = text()?,
+        "external_ref_kind" => populate_external_ref_from_row(task, row, index)?,
+        "design_reasoning_effort_xhigh" => task.design_reasoning_effort_xhigh = flag()?,
+        "critical_set_by" => task.critical_set_by = text()?,
+        "critical_set_at" => task.critical_set_at = text()?,
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Decode the JSON array stored in `tasks.tags`. Empty/NULL/`[]` → empty
@@ -488,93 +495,8 @@ pub(crate) fn encode_task_tags(tags: &[String]) -> String {
     serde_json::to_string(tags).unwrap_or_else(|_| "[]".to_owned())
 }
 
-/// Like [`map_task`] but reads a trailing `source_automation_id` column
-/// at index 36 (after `review_cycle`/`last_reviewed_sha` at 34-35, which
-/// follow the `reasoning` column at 33). Used by
-/// `list_tasks_for_automation` so produced tasks carry their provenance
-/// on the wire.
-pub(crate) fn map_task_with_source_automation_id(row: &Row<'_>) -> rusqlite::Result<Task> {
-    let mut task = map_task(row)?;
-    task.source_automation_id = row.get::<_, Option<String>>(36)?.filter(|s| !s.is_empty());
-    Ok(task)
-}
-
-/// Like [`map_task`] but also reads a trailing `parent_task_id` column
-/// (index 36, i.e. appended right after `review_cycle`/`last_reviewed_sha`
-/// at 34-35). Used by `query_task` / `get_work_item_by_short_id`; the
-/// wider [`map_task_with_external_ref_and_parent`] reads `parent_task_id`
-/// from index 41 instead (after the external-ref columns at 36-40).
-pub(crate) fn map_task_with_parent(row: &Row<'_>) -> rusqlite::Result<Task> {
-    let mut task = map_task(row)?;
-    task.parent_task_id = row.get::<_, Option<String>>(36)?.filter(|s| !s.is_empty());
-    Ok(task)
-}
-
-/// Like [`map_task_with_parent`] but also reads `origin_task_short_id`
-/// (index 37), `origin_pr_number` (index 38), and `completed_at`
-/// (index 39). Used by `query_task`, `get_work_item_by_short_id`, and
-/// the list-path mappers that append further trailing columns after
-/// these provenance fields.
-pub(crate) fn map_task_with_parent_and_provenance(row: &Row<'_>) -> rusqlite::Result<Task> {
-    let mut task = map_task_with_parent(row)?;
-    task.origin_task_short_id = row.get(37)?;
-    task.origin_pr_number = row.get(38)?;
-    task.completed_at = row.get::<_, Option<String>>(39)?.filter(|s| !s.is_empty());
-    Ok(task)
-}
-
-/// Like [`map_task_with_parent_and_provenance`] but also reads a trailing
-/// `tags` column at index 40. Used by [`crate::WorkDb::list_chores`]
-/// and [`crate::WorkDb::list_revisions`] so bulk list JSON matches
-/// `task show` / `chore show`. Distinct from the wider
-/// [`map_task_with_parent_provenance_and_archived_reason`] path (tags at
-/// index 47 after archived/dispatch columns).
-pub(crate) fn map_task_with_parent_provenance_and_tags(row: &Row<'_>) -> rusqlite::Result<Task> {
-    let mut task = map_task_with_parent_and_provenance(row)?;
-    task.tags = decode_task_tags(row.get::<_, Option<String>>(40)?)?;
-    Ok(task)
-}
-
-/// Like [`map_task_with_parent_and_provenance`] but also reads a trailing
-/// `archived_by` / `archived_at` / `archived_reason` columns (40-42),
-/// `dispatch_failed_*` (43-45), `blocked_detail` (46), `deferred` (47),
-/// `tags` (48), `human_driven` (49), `completion_summary` (50),
-/// `effort_matched_rule` (51), `effort_reasons` (52), the external-ref
-/// columns (53-57), `source_automation_id` (58),
-/// `design_reasoning_effort_xhigh` (59), and the critical-priority
-/// provenance `critical_set_by` / `critical_set_at` (60-61). Used by `query_task`,
-/// which backs every single-item lookup (`boss task show`, `get_work_item`,
-/// `get_work_item_by_short_id`, `WorkItemUpdated`), so those surface complete archival provenance,
-/// the verbatim blocked-status detail, future-scope / human-driven
-/// classification, free-form kanban tags, any human close summary,
-/// effort-classification provenance, the bound tracker issue, and
-/// automation provenance.
-pub(crate) fn map_task_with_parent_provenance_and_archived_reason(row: &Row<'_>) -> rusqlite::Result<Task> {
-    let mut task = map_task_with_parent_and_provenance(row)?;
-    task.archived_by = row.get::<_, Option<String>>(40)?.filter(|s| !s.is_empty());
-    task.archived_at = row.get::<_, Option<String>>(41)?.filter(|s| !s.is_empty());
-    task.archived_reason = row.get::<_, Option<String>>(42)?.filter(|s| !s.is_empty());
-    task.dispatch_failed_reason = row.get::<_, Option<String>>(43)?.filter(|s| !s.is_empty());
-    task.dispatch_failed_error = row.get::<_, Option<String>>(44)?.filter(|s| !s.is_empty());
-    task.dispatch_failed_at = row.get::<_, Option<String>>(45)?.filter(|s| !s.is_empty());
-    task.blocked_detail = row.get::<_, Option<String>>(46)?.filter(|s| !s.is_empty());
-    task.deferred = row.get::<_, i64>(47)? != 0;
-    task.tags = decode_task_tags(row.get::<_, Option<String>>(48)?)?;
-    task.human_driven = row.get::<_, i64>(49)? != 0;
-    task.completion_summary = row.get::<_, Option<String>>(50)?.filter(|s| !s.is_empty());
-    task.effort_matched_rule = row.get::<_, Option<String>>(51)?.filter(|s| !s.is_empty());
-    task.effort_reasons = row.get::<_, Option<String>>(52)?.filter(|s| !s.is_empty());
-    populate_external_ref_from_row(&mut task, row, 53)?;
-    task.source_automation_id = row.get::<_, Option<String>>(58)?.filter(|s| !s.is_empty());
-    task.design_reasoning_effort_xhigh = row.get::<_, i64>(59)? != 0;
-    task.critical_set_by = row.get::<_, Option<String>>(60)?.filter(|s| !s.is_empty());
-    task.critical_set_at = row.get::<_, Option<String>>(61)?.filter(|s| !s.is_empty());
-    Ok(task)
-}
-
 /// Fill `Task.external_ref` from five consecutive SELECT columns starting
 /// at `kind_idx` (`kind`, `canonical_id`, `raw`, `synced_at`, `unbound_at`).
-/// Shared by the single-item mapper and [`map_task_with_external_ref`].
 fn populate_external_ref_from_row(task: &mut Task, row: &Row<'_>, kind_idx: usize) -> rusqlite::Result<()> {
     let kind: Option<String> = row.get(kind_idx)?;
     let canonical_id: Option<String> = row.get(kind_idx + 1)?;
@@ -608,136 +530,68 @@ pub(crate) fn derive_external_ref_web_url(kind: &str, canonical_id: &str) -> Str
     String::new()
 }
 
-/// Like [`map_task`] but reads columns 36-40 carrying the external-ref
-/// data and populates `Task.external_ref`. Used whenever the SELECT
-/// explicitly includes those columns (e.g. `get_work_tree`, `find_by_external_ref`).
-/// (Column 33 is `reasoning`, and 34-35 are `review_cycle`/`last_reviewed_sha`,
-/// all part of the base SELECT.)
-pub(crate) fn map_task_with_external_ref(row: &Row<'_>) -> rusqlite::Result<Task> {
-    let mut task = map_task(row)?;
-    populate_external_ref_from_row(&mut task, row, 36)?;
-    Ok(task)
-}
-
-/// Like [`map_task_with_external_ref`] but also reads column 41 carrying
-/// `parent_task_id`. Used in `get_work_tree` where the SELECT explicitly
-/// includes the external-ref columns (36-40) followed by `parent_task_id`.
-pub(crate) fn map_task_with_external_ref_and_parent(row: &Row<'_>) -> rusqlite::Result<Task> {
-    let mut task = map_task_with_external_ref(row)?;
-    task.parent_task_id = row.get::<_, Option<String>>(41)?.filter(|s| !s.is_empty());
-    Ok(task)
-}
-
-/// Like [`map_task_with_external_ref_and_parent`] but also reads column 42
-/// carrying `source_automation_id`. Used in `get_work_tree` so automation-
-/// produced tasks carry their provenance to the client (icon display + kanban
-/// filtering both key off this field).
-pub(crate) fn map_task_with_external_ref_parent_and_source_automation_id(row: &Row<'_>) -> rusqlite::Result<Task> {
-    let mut task = map_task_with_external_ref_and_parent(row)?;
-    task.source_automation_id = row.get::<_, Option<String>>(42)?.filter(|s| !s.is_empty());
-    Ok(task)
-}
-
-/// Like [`map_task_with_external_ref_parent_and_source_automation_id`] but
-/// also reads `origin_task_short_id` (index 43), `origin_pr_number`
-/// (index 44), `completed_at` (index 45), the trailing
-/// `dispatch_failed_reason` / `dispatch_failed_error` / `dispatch_failed_at`
-/// columns (indices 46-48), `blocked_detail` (index 49), `deferred`
-/// (index 50), `tags` (index 51), `human_driven` (index 52),
-/// `completion_summary` (index 53), `effort_matched_rule` (index 54), and
-/// `effort_reasons` (index 55). Used by `get_work_tree` for both
-/// task and chore queries, which append these columns at the end.
-pub(crate) fn map_task_with_external_ref_parent_source_and_provenance(row: &Row<'_>) -> rusqlite::Result<Task> {
-    let mut task = map_task_with_external_ref_parent_and_source_automation_id(row)?;
-    task.origin_task_short_id = row.get(43)?;
-    task.origin_pr_number = row.get(44)?;
-    task.completed_at = row.get::<_, Option<String>>(45)?.filter(|s| !s.is_empty());
-    task.dispatch_failed_reason = row.get::<_, Option<String>>(46)?.filter(|s| !s.is_empty());
-    task.dispatch_failed_error = row.get::<_, Option<String>>(47)?.filter(|s| !s.is_empty());
-    task.dispatch_failed_at = row.get::<_, Option<String>>(48)?.filter(|s| !s.is_empty());
-    task.blocked_detail = row.get::<_, Option<String>>(49)?.filter(|s| !s.is_empty());
-    task.deferred = row.get::<_, i64>(50)? != 0;
-    task.tags = decode_task_tags(row.get::<_, Option<String>>(51)?)?;
-    task.human_driven = row.get::<_, i64>(52)? != 0;
-    task.completion_summary = row.get::<_, Option<String>>(53)?.filter(|s| !s.is_empty());
-    task.effort_matched_rule = row.get::<_, Option<String>>(54)?.filter(|s| !s.is_empty());
-    task.effort_reasons = row.get::<_, Option<String>>(55)?.filter(|s| !s.is_empty());
-    Ok(task)
-}
-
-pub(crate) fn map_execution(row: &Row<'_>) -> rusqlite::Result<WorkExecution> {
-    let branch_naming: BranchNaming = deserialize_json_or_default(row.get::<_, Option<String>>(22)?.as_deref());
-    let kind_raw: String = row.get(2)?;
-    let kind = parse_text_column::<ExecutionKind>(2, &kind_raw)?;
-    let status_raw: String = row.get(3)?;
-    let status = parse_text_column::<ExecutionStatus>(3, &status_raw)?;
-    Ok(WorkExecution {
+sql_table_mapper! {
+    /// Column list [`map_execution`] reads, for a statement whose `FROM`
+    /// names `work_executions` without an alias.
+    pub(crate) const EXECUTION_BARE_COLUMNS columns;
+    /// Column list [`map_execution`] reads, qualified with the `we` alias.
+    pub(crate) const EXECUTION_COLUMNS columns "we.";
+    /// Column list [`map_execution`] reads, qualified with the `e` alias.
+    pub(crate) const EXECUTION_E_COLUMNS columns "e.";
+    pub(crate) fn map_execution -> WorkExecution {
+        id, work_item_id, kind: parsed, status: parsed, repo_remote_url, cube_repo_id, cube_lease_id,
+        cube_workspace_id, workspace_path, priority, preferred_workspace_id, created_at, started_at, finished_at,
+        pre_start_failure_count, dispatch_not_before, pr_url, pr_head_before, prefer_is_soft: flag,
+        worker_branch_prefix: nonempty, transient_failure_count, allow_dirty: flag,
+        branch_naming: (json_column_or_default), dispatch_wait_reason, dispatch_wait_since,
+        driver_runtime_state: (json_column_if_valid), driver: nonempty, model: nonempty,
+        effort_level: (parsed_column_if_set), pr_head_after, last_error: nonempty, superseded_by_pr: nonempty,
+        host_id: nonempty, dispatch_wait_blocker_id: nonempty, created_via: nonempty, launch_failed: flag,
+        force_launched: flag, operator_forced_admission: flag, progression_disposition: nonempty,
+        completion_source: nonempty,
+    } else {
         experiments: Default::default(),
-        id: row.get(0)?,
-        work_item_id: row.get(1)?,
         owning_task_id: None,
-        kind,
-        status,
-        repo_remote_url: row.get(4)?,
-        cube_repo_id: row.get(5)?,
-        cube_lease_id: row.get(6)?,
-        cube_workspace_id: row.get(7)?,
-        workspace_path: row.get(8)?,
-        priority: row.get(9)?,
-        preferred_workspace_id: row.get(10)?,
-        created_at: row.get(11)?,
-        started_at: row.get(12)?,
-        finished_at: row.get(13)?,
-        pre_start_failure_count: row.get(14)?,
-        dispatch_not_before: row.get(15)?,
-        pr_url: row.get(16)?,
-        pr_head_before: row.get(17)?,
-        prefer_is_soft: row.get::<_, i64>(18)? != 0,
-        worker_branch_prefix: row.get::<_, Option<String>>(19)?.filter(|s| !s.is_empty()),
-        transient_failure_count: row.get(20)?,
-        allow_dirty: row.get::<_, i64>(21)? != 0,
-        branch_naming,
-        dispatch_wait_reason: row.get(23)?,
-        dispatch_wait_since: row.get(24)?,
-        driver_runtime_state: row
-            .get::<_, Option<String>>(25)?
-            .and_then(|raw| serde_json::from_str::<boss_protocol::DriverRuntimeState>(&raw).ok()),
-        driver: row.get::<_, Option<String>>(26)?.filter(|s| !s.is_empty()),
-        model: row.get::<_, Option<String>>(27)?.filter(|s| !s.is_empty()),
-        effort_level: row
-            .get::<_, Option<String>>(28)?
-            .filter(|s| !s.is_empty())
-            .map(|raw| parse_text_column(28, &raw))
-            .transpose()?,
-        pr_head_after: row.get(29)?,
-        last_error: row.get::<_, Option<String>>(30)?.filter(|s| !s.is_empty()),
-        superseded_by_pr: row.get::<_, Option<String>>(31)?.filter(|s| !s.is_empty()),
-        host_id: row.get::<_, Option<String>>(32)?.filter(|s| !s.is_empty()),
-        dispatch_wait_blocker_id: row.get::<_, Option<String>>(33)?.filter(|s| !s.is_empty()),
-        created_via: row.get::<_, Option<String>>(34)?.filter(|s| !s.is_empty()),
-        launch_failed: row.get::<_, i64>(35)? != 0,
-        force_launched: row.get::<_, i64>(36)? != 0,
-        operator_forced_admission: row.get::<_, i64>(37)? != 0,
-        progression_disposition: row.get::<_, Option<String>>(38)?.filter(|s| !s.is_empty()),
-        completion_source: row.get::<_, Option<String>>(39)?.filter(|s| !s.is_empty()),
-    })
+    }
 }
 
-pub(crate) fn map_run(row: &Row<'_>) -> rusqlite::Result<WorkRun> {
-    Ok(WorkRun {
-        persona: row.get(11)?,
-        id: row.get(0)?,
-        execution_id: row.get(1)?,
-        agent_id: row.get(2)?,
-        status: row.get(3)?,
-        error_text: row.get(4)?,
-        result_summary: row.get(5)?,
-        transcript_path: row.get(6)?,
-        artifacts_path: row.get(7)?,
-        created_at: row.get(8)?,
-        started_at: row.get(9)?,
-        finished_at: row.get(10)?,
-    })
+/// A JSON text column, or `T::default()` when it is NULL or does not parse.
+fn json_column_or_default<T: serde::de::DeserializeOwned + Default>(
+    row: &Row<'_>,
+    index: usize,
+) -> rusqlite::Result<T> {
+    Ok(deserialize_json_or_default(
+        row.get::<_, Option<String>>(index)?.as_deref(),
+    ))
+}
+
+/// A JSON text column, or `None` when it is NULL or does not parse.
+fn json_column_if_valid<T: serde::de::DeserializeOwned>(row: &Row<'_>, index: usize) -> rusqlite::Result<Option<T>> {
+    Ok(row
+        .get::<_, Option<String>>(index)?
+        .and_then(|raw| serde_json::from_str(&raw).ok()))
+}
+
+/// A text column parsed into `T`; NULL and `''` are `None`, and a value that
+/// does not parse fails the read.
+fn parsed_column_if_set<T>(row: &Row<'_>, index: usize) -> rusqlite::Result<Option<T>>
+where
+    T: std::str::FromStr,
+    T::Err: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    row.get::<_, Option<String>>(index)?
+        .filter(|raw| !raw.is_empty())
+        .map(|raw| parse_text_column(index, &raw))
+        .transpose()
+}
+
+sql_table_mapper! {
+    /// `SELECT <every column [`map_run`] reads> FROM work_runs`.
+    pub(crate) const SELECT_RUN from "work_runs";
+    pub(crate) fn map_run -> WorkRun {
+        id, execution_id, agent_id, status, error_text, result_summary, transcript_path, artifacts_path, created_at,
+        started_at, finished_at, persona,
+    }
 }
 
 pub(crate) fn map_attention_item(row: &Row<'_>) -> rusqlite::Result<WorkAttentionItem> {
@@ -968,35 +822,15 @@ impl CiInFlightObservation {
     }
 }
 
-pub(crate) fn map_ci_remediation(row: &Row<'_>) -> rusqlite::Result<CiRemediation> {
-    Ok(CiRemediation {
-        id: row.get(0)?,
-        product_id: row.get(1)?,
-        work_item_id: row.get(2)?,
-        pr_url: row.get(3)?,
-        pr_number: row.get(4)?,
-        head_branch: row.get(5)?,
-        head_sha_at_trigger: row.get(6)?,
-        head_sha_after: row.get(7)?,
-        attempt_kind: row.get(8)?,
-        consumes_budget: row.get(9)?,
-        failed_checks: row.get(10)?,
-        triage_class: row.get(11)?,
-        log_excerpt: row.get(12)?,
-        status: row.get(13)?,
-        failure_reason: row.get(14)?,
-        cube_lease_id: row.get(15)?,
-        cube_workspace_id: row.get(16)?,
-        worker_id: row.get(17)?,
-        created_at: row.get(18)?,
-        started_at: row.get(19)?,
-        finished_at: row.get(20)?,
-        failure_kind: row.get(21)?,
-        before_commit_sha: row.get(22)?,
-        queue_base_sha: row.get(24)?,
-        revision_task_id: row.get(23)?,
-        failure_detail: row.get(25)?,
-    })
+sql_table_mapper! {
+    /// `SELECT <every column [`map_ci_remediation`] reads> FROM ci_remediations`.
+    pub(crate) const SELECT_CI_REMEDIATION from "ci_remediations";
+    pub(crate) fn map_ci_remediation -> CiRemediation {
+        id, product_id, work_item_id, pr_url, pr_number, head_branch, head_sha_at_trigger, head_sha_after,
+        attempt_kind, consumes_budget, failed_checks, triage_class, log_excerpt, status, failure_reason,
+        cube_lease_id, cube_workspace_id, worker_id, created_at, started_at, finished_at, failure_kind,
+        before_commit_sha, revision_task_id, queue_base_sha, failure_detail,
+    }
 }
 
 /// Map one `attention_groups` row into [`AttentionGroup`].
@@ -1072,17 +906,7 @@ pub(crate) fn map_attention(row: &Row<'_>) -> rusqlite::Result<Attention> {
 }
 
 pub(crate) fn query_ci_remediation(conn: &Connection, id: &str) -> Result<Option<CiRemediation>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, product_id, work_item_id, pr_url, pr_number,
-                head_branch, head_sha_at_trigger, head_sha_after,
-                attempt_kind, consumes_budget, failed_checks,
-                triage_class, log_excerpt, status, failure_reason,
-                cube_lease_id, cube_workspace_id, worker_id,
-                created_at, started_at, finished_at,
-                failure_kind, before_commit_sha, revision_task_id, queue_base_sha, failure_detail
-         FROM ci_remediations
-         WHERE id = ?1",
-    )?;
+    let mut stmt = conn.prepare(&format!("{SELECT_CI_REMEDIATION} WHERE id = ?1"))?;
     let row = stmt.query_row([id], map_ci_remediation).optional()?;
     Ok(row)
 }
@@ -1382,5 +1206,150 @@ mod tests {
             }
             other => panic!("expected FromSqlConversionFailure, got {other:?}"),
         }
+    }
+
+    /// A chore whose every trailing task column holds a distinct value.
+    fn chore_with_trailing_columns_set() -> (tempfile::TempDir, WorkDb, String) {
+        use crate::test_support::{create_test_chore_manual, create_test_product, open_db};
+
+        let (dir, db) = open_db();
+        let product = create_test_product(&db);
+        let chore = create_test_chore_manual(&db, &product.id, "layouts");
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET origin_task_short_id = 41, origin_pr_number = 42, completed_at = 'completed-at',
+                    archived_by = 'archived-by', archived_at = 'archived-at', archived_reason = 'archived-reason',
+                    dispatch_failed_reason = 'failed-reason', dispatch_failed_error = 'failed-error',
+                    dispatch_failed_at = 'failed-at', blocked_detail = 'blocked-detail', deferred = 1,
+                    tags = '[\"a\",\"b\"]', human_driven = 1, completion_summary = 'summary',
+                    effort_matched_rule = 'rule', effort_reasons = 'reasons', external_ref_kind = 'github',
+                    external_ref_canonical_id = 'acme/widgets#7', external_ref_raw = '{\"n\":7}',
+                    external_ref_synced_at = 'synced-at', external_ref_unbound_at = 'unbound-at',
+                    design_reasoning_effort_xhigh = 1, critical_set_by = 'critical-by',
+                    critical_set_at = 'critical-at', parked_at = 'parked-at', parked_by = 'parked-by',
+                    parked_reason = 'parked-reason', parked_via = 'parked-via', parked_until = 'parked-until'
+                 WHERE id = ?1",
+                [&chore.id],
+            )
+            .unwrap();
+        (dir, db, chore.id)
+    }
+
+    fn read_task(db: &WorkDb, id: &str, columns: &str) -> rusqlite::Result<Task> {
+        let conn = db.connect().unwrap();
+        conn.query_row(&format!("SELECT {columns} FROM tasks WHERE id = ?1"), [id], map_task)
+    }
+
+    /// [`TASK_COLUMNS`] with the order of its trailing columns reversed.
+    /// Columns the mapper reads as a run from the first one (`external_ref_*`,
+    /// `parked_*`) stay together and in order.
+    fn task_columns_with_trailing_order_reversed() -> String {
+        let mut columns: Vec<&str> = TASK_COLUMNS.split(", ").collect();
+        let mut runs: Vec<Vec<&str>> = Vec::new();
+        for column in columns.split_off(TASK_BASE_COLUMNS.split(", ").count()) {
+            let run = ["external_ref_", "parked_"]
+                .into_iter()
+                .find(|run| column.starts_with(run));
+            match runs.last_mut() {
+                Some(last) if run.is_some_and(|run| last[0].starts_with(run)) => last.push(column),
+                _ => runs.push(vec![column]),
+            }
+        }
+        columns.extend(runs.into_iter().rev().flatten());
+        columns.join(", ")
+    }
+
+    #[test]
+    fn task_mapper_reads_trailing_columns_wherever_the_select_puts_them() {
+        let (_dir, db, id) = chore_with_trailing_columns_set();
+
+        let task = read_task(&db, &id, TASK_COLUMNS).unwrap();
+        assert_eq!(task.tags, ["a", "b"]);
+        assert_eq!(task.origin_pr_number, Some(42));
+        assert_eq!(task.archived_reason.as_deref(), Some("archived-reason"));
+        assert_eq!(task.dispatch_failed_error.as_deref(), Some("failed-error"));
+        assert_eq!(task.critical_set_at.as_deref(), Some("critical-at"));
+        assert_eq!(task.parked_until.as_deref(), Some("parked-until"));
+        assert!(task.deferred && task.human_driven && task.design_reasoning_effort_xhigh);
+        let external_ref = task.external_ref.as_ref().expect("external ref is read");
+        assert_eq!(external_ref.canonical_id, "acme/widgets#7");
+        assert_eq!(external_ref.unbound_at.as_deref(), Some("unbound-at"));
+
+        let reordered = task_columns_with_trailing_order_reversed();
+        assert_ne!(reordered, TASK_COLUMNS);
+        assert_eq!(
+            format!("{:?}", read_task(&db, &id, &reordered).unwrap()),
+            format!("{task:?}")
+        );
+
+        // The board's list puts the external ref first and omits the archive
+        // and critical-priority columns; what it does select reads the same.
+        let board = read_task(&db, &id, crate::board_patch::BOARD_TASK_COLUMNS).unwrap();
+        assert_eq!(format!("{:?}", board.external_ref), format!("{:?}", task.external_ref));
+        assert_eq!(board.tags, task.tags);
+        assert_eq!(board.completed_at, task.completed_at);
+        assert_eq!(board.blocked_detail, task.blocked_detail);
+        assert_eq!(board.effort_reasons, task.effort_reasons);
+        assert_eq!(board.parked_via, task.parked_via);
+        assert_eq!(board.archived_reason, None);
+        assert_eq!(board.critical_set_by, None);
+    }
+
+    #[test]
+    fn task_mapper_leaves_columns_the_select_omits_empty() {
+        let (_dir, db, id) = chore_with_trailing_columns_set();
+
+        let task = read_task(&db, &id, &format!("{TASK_BASE_COLUMNS}, NULL AS operator_question")).unwrap();
+        assert_eq!(task.name, "layouts");
+        assert!(task.tags.is_empty());
+        assert!(task.external_ref.is_none());
+        assert_eq!(task.completed_at, None);
+        assert_eq!(task.parked_at, None);
+        assert!(!task.deferred);
+
+        // `operator_question` is the one trailing column every task read must select.
+        let missing = read_task(&db, &id, TASK_BASE_COLUMNS).unwrap_err();
+        assert!(matches!(missing, rusqlite::Error::InvalidColumnName(_)), "{missing:?}");
+    }
+
+    /// `ci_remediations` appended `revision_task_id` before `queue_base_sha`,
+    /// and all four trailing columns are nullable text, so a swapped read
+    /// would compile: check each lands in its own field.
+    #[test]
+    fn ci_remediation_mapper_reads_each_trailing_column_into_its_own_field() {
+        let (_dir, db) = crate::test_support::open_db();
+        let product = crate::test_support::create_test_product(&db);
+        let chore = crate::test_support::create_test_chore(&db, product.id.clone(), "Fix CI");
+        let input = CiRemediationInsertInput::builder()
+            .product_id(product.id)
+            .work_item_id(chore.id.clone())
+            .pr_url("https://github.com/acme/widgets/pull/7")
+            .pr_number(7)
+            .head_branch("fix")
+            .head_sha_at_trigger("head-at-trigger")
+            .attempt_kind("fix")
+            .consumes_budget(1)
+            .failed_checks("[]")
+            .failure_kind("merge_queue_rebounce")
+            .before_commit_sha("before-commit")
+            .build();
+        let attempt = db
+            .insert_ci_remediation_with_queue_base(input, Some("queue-base"))
+            .unwrap()
+            .unwrap();
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE ci_remediations SET revision_task_id = ?2, failure_detail = 'detail' WHERE id = ?1",
+            params![attempt.id, chore.id],
+        )
+        .unwrap();
+
+        let read = query_ci_remediation(&conn, &attempt.id).unwrap().unwrap();
+        assert_eq!(read.failure_kind.as_deref(), Some("merge_queue_rebounce"));
+        assert_eq!(read.before_commit_sha.as_deref(), Some("before-commit"));
+        assert_eq!(read.revision_task_id.as_deref(), Some(chore.id.as_str()));
+        assert_eq!(read.queue_base_sha.as_deref(), Some("queue-base"));
+        assert_eq!(read.failure_detail.as_deref(), Some("detail"));
     }
 }

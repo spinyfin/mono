@@ -137,7 +137,7 @@ mod tests {
                 .unwrap()
         };
 
-        let live_plan = plan_of(crate::dispatch_helpers::QUERY_LIVE_EXECUTION_FOR_WORK_ITEM_SQL);
+        let live_plan = plan_of(&crate::dispatch_helpers::QUERY_LIVE_EXECUTION_FOR_WORK_ITEM_SQL);
         assert!(
             live_plan
                 .iter()

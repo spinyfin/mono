@@ -179,9 +179,8 @@ fn declined_answer_text_grants_no_authorization() {
 /// A task whose `review_cycle` is a known non-zero value must serialise
 /// that real value through every mapper path, not the hardcoded `0`
 /// `map_task` used to return regardless of the stored column. Exercises
-/// both `get_work_item` (the `boss task show --json` path, via
-/// `map_task_with_parent_provenance_and_archived_reason`) and the plain
-/// `map_task` base reached by `list_tasks`.
+/// both `get_work_item` (the `boss task show --json` path, reading the full
+/// `TASK_COLUMNS` list) and the shorter list `list_tasks` selects.
 #[test]
 fn review_cycle_and_last_reviewed_sha_survive_through_task_show() {
     let (_tmp, db) = open_db();

@@ -101,7 +101,7 @@ fn load_off_board_family_members(conn: &Connection, tasks: &[Task], chores: &[Ta
     );
     let sql = family_members_sql();
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map([visible], map_task_with_external_ref_parent_source_and_provenance)?;
+    let rows = stmt.query_map([visible], map_task)?;
     collect_rows(rows)
 }
 

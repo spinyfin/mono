@@ -10,12 +10,6 @@ use super::*;
 /// Ledger id of the migration creating `paired_client_invites` and `paired_clients`.
 pub(crate) const MIGRATION_ID: &str = "20261223_0735_paired_clients";
 
-const INVITE_COLUMNS: &str = "invite_id, label, secret_sha256, created_at, expires_at, \
-    redeemed_at, redeemed_device_id, failed_attempts, locked_out_at";
-
-const CLIENT_COLUMNS: &str = "device_id, device_name, platform, token_sha256, created_at, \
-    last_seen_at, last_client_version, revoked_at";
-
 /// Idempotent schema migration creating pairing invite and paired-device tables.
 pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(
@@ -136,31 +130,20 @@ fn read_digest_32(row: &Row<'_>, idx: usize) -> rusqlite::Result<[u8; 32]> {
     })
 }
 
-fn map_invite(row: &Row<'_>) -> rusqlite::Result<PairedClientInvite> {
-    Ok(PairedClientInvite {
-        invite_id: row.get(0)?,
-        label: row.get(1)?,
-        secret_sha256: read_digest_32(row, 2)?,
-        created_at: row.get(3)?,
-        expires_at: row.get(4)?,
-        redeemed_at: row.get(5)?,
-        redeemed_device_id: row.get(6)?,
-        failed_attempts: row.get(7)?,
-        locked_out_at: row.get(8)?,
-    })
+sql_table_mapper! {
+    const INVITE_COLUMNS columns;
+    fn map_invite -> PairedClientInvite {
+        invite_id, label, secret_sha256: (read_digest_32), created_at, expires_at, redeemed_at, redeemed_device_id,
+        failed_attempts, locked_out_at,
+    }
 }
 
-fn map_client(row: &Row<'_>) -> rusqlite::Result<PairedClient> {
-    Ok(PairedClient {
-        device_id: row.get(0)?,
-        device_name: row.get(1)?,
-        platform: row.get(2)?,
-        token_sha256: read_digest_32(row, 3)?,
-        created_at: row.get(4)?,
-        last_seen_at: row.get(5)?,
-        last_client_version: row.get(6)?,
-        revoked_at: row.get(7)?,
-    })
+sql_table_mapper! {
+    const CLIENT_COLUMNS columns;
+    fn map_client -> PairedClient {
+        device_id, device_name, platform, token_sha256: (read_digest_32), created_at, last_seen_at,
+        last_client_version, revoked_at,
+    }
 }
 
 fn validate_non_empty(field: &str, value: &str) -> Result<()> {
@@ -245,14 +228,11 @@ impl WorkDb {
 
     /// Fetch a pairing invite by `invite_id`.
     pub fn get_paired_client_invite(&self, invite_id: &str) -> Result<Option<PairedClientInvite>> {
-        let conn = self.connect()?;
-        conn.query_row(
+        self.query_opt(
             &format!("SELECT {INVITE_COLUMNS} FROM paired_client_invites WHERE invite_id = ?1"),
             [invite_id],
             map_invite,
         )
-        .optional()
-        .map_err(Into::into)
     }
 
     /// Atomically redeem an invite matching `input.secret_sha256` and persist
@@ -346,7 +326,6 @@ impl WorkDb {
 
     /// List paired client devices, newest first.
     pub fn list_paired_clients(&self, include_revoked: bool) -> Result<Vec<PairedClient>> {
-        let conn = self.connect()?;
         let sql = if include_revoked {
             format!("SELECT {CLIENT_COLUMNS} FROM paired_clients ORDER BY created_at DESC, device_id ASC")
         } else {
@@ -356,21 +335,16 @@ impl WorkDb {
                   ORDER BY created_at DESC, device_id ASC"
             )
         };
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map([], map_client)?;
-        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+        self.query_vec(&sql, [], map_client)
     }
 
     /// Fetch one paired client device by `device_id`.
     pub fn get_paired_client(&self, device_id: &str) -> Result<Option<PairedClient>> {
-        let conn = self.connect()?;
-        conn.query_row(
+        self.query_opt(
             &format!("SELECT {CLIENT_COLUMNS} FROM paired_clients WHERE device_id = ?1"),
             [device_id],
             map_client,
         )
-        .optional()
-        .map_err(Into::into)
     }
 
     /// Update `last_seen_at` (and optionally `last_client_version`) for an

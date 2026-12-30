@@ -176,66 +176,34 @@ impl WorkDb {
         let conn = self.connect()?;
         let existing = query_automation(&conn, id).require("automation", id)?;
 
-        let now = now_string();
-
-        // Resolve trigger columns only when the trigger is being updated.
-        let (trigger_kind, trigger_config) = if let Some(ref trigger) = patch.trigger {
-            let (k, c) = automation_trigger_to_db(trigger)?;
-            (Some(k), Some(c))
-        } else {
-            (None, None)
-        };
-
-        // Build SET clauses dynamically so we only touch provided fields.
-        let mut sets: Vec<String> = vec!["updated_at = ?1".to_owned()];
-        let mut params_raw: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(now.clone())];
-        let mut idx = 2usize;
-
-        macro_rules! push_opt {
-            ($field:expr, $val:expr) => {
-                if let Some(v) = $val {
-                    sets.push(format!("{} = ?{idx}", $field));
-                    params_raw.push(Box::new(v));
-                    idx += 1;
-                }
-            };
-        }
-
-        push_opt!("name", patch.name.clone());
-        push_opt!(
-            "repo_remote_url",
-            canonicalize_repo_remote_url(patch.repo_remote_url.clone())
-        );
-        if let (Some(trigger_kind), Some(trigger_config)) = (trigger_kind, trigger_config) {
-            sets.push(format!("trigger_kind = ?{idx}"));
-            params_raw.push(Box::new(trigger_kind));
-            idx += 1;
-            sets.push(format!("trigger_config = ?{idx}"));
-            params_raw.push(Box::new(trigger_config));
-            idx += 1;
+        // Only the provided fields are written.
+        let mut update = UpdateBuilder::new("automations")
+            .set("updated_at", now_string())
+            .set_opt("name", patch.name.clone())
+            .set_opt(
+                "repo_remote_url",
+                canonicalize_repo_remote_url(patch.repo_remote_url.clone()),
+            );
+        if let Some(ref trigger) = patch.trigger {
+            let (trigger_kind, trigger_config) = automation_trigger_to_db(trigger)?;
             // Reset next_due_at so the scheduler recomputes the first occurrence
             // from the new cron expression instead of using a stale value from
             // the old schedule.
-            sets.push("next_due_at = NULL".to_owned());
+            update = update
+                .set("trigger_kind", trigger_kind)
+                .set("trigger_config", trigger_config)
+                .set("next_due_at", rusqlite::types::Null);
         }
-        push_opt!("standing_instruction", patch.standing_instruction.clone());
-        push_opt!("open_task_limit", patch.open_task_limit);
         // catch_up_window_secs: Option<Option<i64>> would be needed for
         // "clear to null", but AutomationPatch uses Option<i64> which means
         // "set to this value" (None = leave unchanged). Scheduler can still
         // fall back to the engine default if the column is NULL.
-        push_opt!("catch_up_window_secs", patch.catch_up_window_secs);
-        push_opt!("enabled", patch.enabled.map(|b| b as i64));
-
-        // id param goes at the end
-        params_raw.push(Box::new(existing.id.clone()));
-        let id_idx = idx;
-
-        let sql = format!("UPDATE automations SET {} WHERE id = ?{id_idx}", sets.join(", "));
-
-        let params_refs: Vec<&dyn rusqlite::ToSql> =
-            params_raw.iter().map(|b| b.as_ref() as &dyn rusqlite::ToSql).collect();
-        conn.execute(&sql, params_refs.as_slice())?;
+        update
+            .set_opt("standing_instruction", patch.standing_instruction.clone())
+            .set_opt("open_task_limit", patch.open_task_limit)
+            .set_opt("catch_up_window_secs", patch.catch_up_window_secs)
+            .set_opt("enabled", patch.enabled.map(|b| b as i64))
+            .execute_where_eq(&conn, "id", &existing.id)?;
 
         query_automation(&conn, id)?.with_context(|| format!("missing automation after update: {id}"))
     }
@@ -335,14 +303,8 @@ impl WorkDb {
         automation_id: &str,
         not_before_epoch: Option<i64>,
     ) -> Result<Option<boss_protocol::Task>> {
-        let conn = self.connect()?;
         let sql = format!(
-            "SELECT id, product_id, project_id, kind, name, description, status, ordinal,
-                    pr_url, deleted_at, created_at, updated_at, autostart, last_status_actor,
-                    priority, created_via, blocked_reason, blocked_attempt_id, repo_remote_url,
-                    effort_level, model_override, ci_attempt_budget, ci_attempts_used, short_id,
-                    ci_required_state, review_required_state, ci_required_detail,
-                    review_required_detail, pr_state_polled_at, merge_queue_state, merge_queue_detail, driver, pr_mergeable_state, reasoning, review_cycle, last_reviewed_sha,
+            "SELECT {TASK_BASE_COLUMNS},
                     source_automation_id,
                       (SELECT view_json FROM open_operator_questions WHERE work_item_id = tasks.id) AS operator_question
                FROM tasks
@@ -353,13 +315,7 @@ impl WorkDb {
               ORDER BY created_at DESC, id DESC
               LIMIT 1"
         );
-        conn.query_row(
-            &sql,
-            params![automation_id, not_before_epoch],
-            map_task_with_source_automation_id,
-        )
-        .optional()
-        .map_err(Into::into)
+        self.query_opt(&sql, params![automation_id, not_before_epoch], map_task)
     }
 
     /// Everything this automation is already tracking: open tasks, plus
@@ -379,7 +335,6 @@ impl WorkDb {
     /// closed siblings inform the agent's judgement rather than binding
     /// it.
     pub fn list_automation_sibling_tasks(&self, automation_id: &str) -> Result<Vec<AutomationSiblingTask>> {
-        let conn = self.connect()?;
         let cutoff = boss_engine_utils::epoch_time::now_epoch_secs() - SIBLING_RESOLVED_WINDOW_SECS;
         // Open rows always qualify however old they are — an ancient open
         // task is *more* worth surfacing, not less. Resolved rows are
@@ -402,16 +357,14 @@ impl WorkDb {
               ORDER BY (status IN ({OPEN_SIBLING_STATUSES})) DESC, CAST(created_at AS INTEGER) DESC, id DESC
               LIMIT ?3"
         );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![automation_id, cutoff, SIBLING_LIST_LIMIT], |row| {
+        self.query_vec(&sql, params![automation_id, cutoff, SIBLING_LIST_LIMIT], |row| {
             Ok(AutomationSiblingTask {
                 short_id: row.get::<_, Option<i64>>(0)?.unwrap_or(0),
                 name: row.get(1)?,
                 status: row.get(2)?,
                 pr_url: row.get(3)?,
             })
-        })?;
-        collect_rows(rows)
+        })
     }
 
     /// Every task the dedup gate turned away for this automation, newest
@@ -486,8 +439,7 @@ impl WorkDb {
     /// indexed row with no retry-chain collapsing, so `repeat_count` is `1`.
     /// Backs the last-run summary the engine attaches to automation pushes.
     pub fn latest_automation_run(&self, automation_id: &str) -> Result<Option<boss_protocol::AutomationRun>> {
-        let conn = self.connect()?;
-        conn.query_row(
+        self.query_opt(
             "SELECT id, automation_id, scheduled_for, started_at, finished_at,
                     triage_execution_id, outcome, produced_task_id, detail,
                     first_attempted_at
@@ -498,8 +450,6 @@ impl WorkDb {
             [automation_id],
             map_automation_run,
         )
-        .optional()
-        .map_err(Into::into)
     }
 
     /// The newest `automation_runs` row of every automation in a product that
@@ -510,8 +460,7 @@ impl WorkDb {
         &self,
         product_id: &str,
     ) -> Result<std::collections::HashMap<String, boss_protocol::AutomationRun>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
+        let runs: Vec<boss_protocol::AutomationRun> = self.query_vec(
             "SELECT r.id, r.automation_id, r.scheduled_for, r.started_at, r.finished_at,
                     r.triage_execution_id, r.outcome, r.produced_task_id, r.detail,
                     r.first_attempted_at
@@ -522,9 +471,9 @@ impl WorkDb {
                              ORDER BY r2.scheduled_for DESC, r2.started_at DESC
                              LIMIT 1)
               WHERE a.product_id = ?1",
+            [product_id],
+            map_automation_run,
         )?;
-        let rows = stmt.query_map([product_id], map_automation_run)?;
-        let runs: Vec<boss_protocol::AutomationRun> = collect_rows(rows)?;
         Ok(runs.into_iter().map(|run| (run.automation_id.clone(), run)).collect())
     }
 
@@ -534,21 +483,16 @@ impl WorkDb {
         let conn = self.connect()?;
         let _existing = query_automation(&conn, automation_id).require("automation", automation_id)?;
 
-        let mut stmt = conn.prepare(
-            "SELECT id, product_id, project_id, kind, name, description, status, ordinal,
-                    pr_url, deleted_at, created_at, updated_at, autostart, last_status_actor,
-                    priority, created_via, blocked_reason, blocked_attempt_id, repo_remote_url,
-                    effort_level, model_override, ci_attempt_budget, ci_attempts_used, short_id,
-                    ci_required_state, review_required_state, ci_required_detail,
-                    review_required_detail, pr_state_polled_at, merge_queue_state, merge_queue_detail, driver, pr_mergeable_state, reasoning, review_cycle, last_reviewed_sha,
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {TASK_BASE_COLUMNS},
                     source_automation_id,
                       (SELECT view_json FROM open_operator_questions WHERE work_item_id = tasks.id) AS operator_question
                FROM tasks
               WHERE source_automation_id = ?1
                 AND deleted_at IS NULL
-              ORDER BY created_at DESC",
-        )?;
-        let rows = stmt.query_map([automation_id], map_task_with_source_automation_id)?;
+              ORDER BY created_at DESC"
+        ))?;
+        let rows = stmt.query_map([automation_id], map_task)?;
         collect_rows(rows)
     }
 
@@ -564,13 +508,8 @@ impl WorkDb {
         let conn = self.connect()?;
         ensure_product_exists(&conn, product_id)?;
 
-        let mut stmt = conn.prepare(
-            "SELECT id, product_id, project_id, kind, name, description, status, ordinal,
-                    pr_url, deleted_at, created_at, updated_at, autostart, last_status_actor,
-                    priority, created_via, blocked_reason, blocked_attempt_id, repo_remote_url,
-                    effort_level, model_override, ci_attempt_budget, ci_attempts_used, short_id,
-                    ci_required_state, review_required_state, ci_required_detail,
-                    review_required_detail, pr_state_polled_at, merge_queue_state, merge_queue_detail, driver, pr_mergeable_state, reasoning, review_cycle, last_reviewed_sha,
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {TASK_BASE_COLUMNS},
                     source_automation_id,
                       (SELECT view_json FROM open_operator_questions WHERE work_item_id = tasks.id) AS operator_question
                FROM tasks
@@ -578,9 +517,9 @@ impl WorkDb {
                 AND source_automation_id IS NOT NULL
                 AND status IN ('todo', 'ready', 'active', 'in_review', 'blocked')
                 AND deleted_at IS NULL
-              ORDER BY created_at DESC",
-        )?;
-        let rows = stmt.query_map([product_id], map_task_with_source_automation_id)?;
+              ORDER BY created_at DESC"
+        ))?;
+        let rows = stmt.query_map([product_id], map_task)?;
         collect_rows(rows)
     }
 
@@ -602,13 +541,8 @@ impl WorkDb {
         let conn = self.connect()?;
         ensure_product_exists(&conn, product_id)?;
 
-        let mut stmt = conn.prepare(
-            "SELECT id, product_id, project_id, kind, name, description, status, ordinal,
-                    pr_url, deleted_at, created_at, updated_at, autostart, last_status_actor,
-                    priority, created_via, blocked_reason, blocked_attempt_id, repo_remote_url,
-                    effort_level, model_override, ci_attempt_budget, ci_attempts_used, short_id,
-                    ci_required_state, review_required_state, ci_required_detail,
-                    review_required_detail, pr_state_polled_at, merge_queue_state, merge_queue_detail, driver, pr_mergeable_state, reasoning, review_cycle, last_reviewed_sha,
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {TASK_BASE_COLUMNS},
                     source_automation_id,
                       (SELECT view_json FROM open_operator_questions WHERE work_item_id = tasks.id) AS operator_question
                FROM tasks
@@ -618,9 +552,9 @@ impl WorkDb {
                 AND pr_url IS NOT NULL AND pr_url != ''
                 AND CAST(updated_at AS INTEGER) >= ?2
                 AND deleted_at IS NULL
-              ORDER BY CAST(updated_at AS INTEGER) DESC",
-        )?;
-        let rows = stmt.query_map(params![product_id, since_epoch], map_task_with_source_automation_id)?;
+              ORDER BY CAST(updated_at AS INTEGER) DESC"
+        ))?;
+        let rows = stmt.query_map(params![product_id, since_epoch], map_task)?;
         collect_rows(rows)
     }
 
@@ -631,7 +565,6 @@ impl WorkDb {
     /// iteration. `now_epoch` is UTC seconds; `next_due_at` is stored as an
     /// epoch-seconds string, so the comparison casts it to INTEGER.
     pub fn list_due_automations(&self, now_epoch: i64) -> Result<Vec<boss_protocol::Automation>> {
-        let conn = self.connect()?;
         let sql = format!(
             "{AUTOMATION_SELECT}
               WHERE enabled = 1
@@ -639,9 +572,7 @@ impl WorkDb {
                 AND (next_due_at IS NULL OR CAST(next_due_at AS INTEGER) <= ?1)
               ORDER BY created_at ASC, id ASC"
         );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map([now_epoch], map_automation)?;
-        collect_rows(rows)
+        self.query_vec(&sql, [now_epoch], map_automation)
     }
 
     /// Initialise an automation's `next_due_at` (epoch seconds) without
@@ -704,8 +635,7 @@ impl WorkDb {
         automation_id: &str,
         scheduled_for_epoch: i64,
     ) -> Result<Option<boss_protocol::AutomationRun>> {
-        let conn = self.connect()?;
-        conn.query_row(
+        self.query_opt(
             "SELECT id, automation_id, scheduled_for, started_at, finished_at,
                     triage_execution_id, outcome, produced_task_id, detail,
                     first_attempted_at
@@ -714,8 +644,6 @@ impl WorkDb {
             params![automation_id, scheduled_for_epoch.to_string()],
             map_automation_run,
         )
-        .optional()
-        .map_err(Into::into)
     }
 
     /// Finalise any non-terminal held retries (`failed_will_retry`, never
@@ -958,8 +886,7 @@ impl WorkDb {
         &self,
         triage_execution_id: &str,
     ) -> Result<Option<boss_protocol::AutomationRun>> {
-        let conn = self.connect()?;
-        conn.query_row(
+        self.query_opt(
             "SELECT id, automation_id, scheduled_for, started_at, finished_at,
                     triage_execution_id, outcome, produced_task_id, detail,
                     first_attempted_at
@@ -970,8 +897,6 @@ impl WorkDb {
             [triage_execution_id],
             map_automation_run,
         )
-        .optional()
-        .map_err(Into::into)
     }
 
     /// Finalise the `automation_runs` row for a finished triage execution

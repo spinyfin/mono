@@ -1233,16 +1233,14 @@ impl WorkDb {
 
     /// Non-terminal executions currently attributed to `host_id`.
     pub fn live_execution_ids_for_host(&self, host_id: &str) -> Result<Vec<String>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
+        let rows = self.query_vec(
             "SELECT id FROM work_executions
              WHERE COALESCE(host_id, 'local') = ?1
                AND status IN ('running', 'waiting_human')
              ORDER BY started_at ASC, id ASC",
+            params![host_id],
+            |row| row.get(0),
         )?;
-        let rows = stmt
-            .query_map(params![host_id], |row| row.get(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 
@@ -1250,8 +1248,7 @@ impl WorkDb {
     /// evidence (`execution_start`, `execution_recovery`, or
     /// `execution_uncertain`) in `session_id`.
     pub fn live_execution_ids_missing_start_samples(&self, host_id: &str, session_id: &str) -> Result<Vec<String>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
+        let rows = self.query_vec(
             "SELECT we.id FROM work_executions we
              WHERE COALESCE(we.host_id, 'local') = ?1
                AND we.status IN ('running', 'waiting_human')
@@ -1262,31 +1259,27 @@ impl WorkDb {
                       AND s.trigger IN ('execution_start', 'execution_recovery', 'execution_uncertain')
                )
              ORDER BY we.started_at ASC, we.id ASC",
+            params![host_id, session_id],
+            |row| row.get(0),
         )?;
-        let rows = stmt
-            .query_map(params![host_id, session_id], |row| row.get(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 
     /// Clock samples in `[start, end]` for `query.host_id`, oldest first.
     pub fn list_host_clock_samples(&self, query: HostTimingWindowQuery) -> Result<Vec<StoredHostClockSample>> {
-        let conn = self.connect()?;
         let limit = clamp_window_limit(query.limit);
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {SAMPLE_COLUMNS} FROM host_clock_samples
+        let rows = self.query_vec(
+            &format!(
+                "SELECT {SAMPLE_COLUMNS} FROM host_clock_samples
              WHERE host_id = ?1
                AND wall_unix_ms >= ?2
                AND wall_unix_ms <= ?3
              ORDER BY wall_unix_ms ASC, id ASC
              LIMIT ?4"
-        ))?;
-        let rows = stmt
-            .query_map(
-                params![query.host_id, query.start_wall_unix_ms, query.end_wall_unix_ms, limit],
-                map_sample,
-            )?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+            ),
+            params![query.host_id, query.start_wall_unix_ms, query.end_wall_unix_ms, limit],
+            map_sample,
+        )?;
         Ok(rows)
     }
 

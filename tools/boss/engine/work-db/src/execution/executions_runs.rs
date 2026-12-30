@@ -95,9 +95,6 @@ impl ProviderLimitRequeue {
 mod pane_parked;
 mod provider_retry;
 
-/// Column list `map_execution` reads, qualified with the `we` alias.
-pub(crate) const EXECUTION_COLUMNS: &str = "we.id, we.work_item_id, we.kind, we.status, we.repo_remote_url, we.cube_repo_id, we.cube_lease_id, we.cube_workspace_id, we.workspace_path, we.priority, we.preferred_workspace_id, we.created_at, we.started_at, we.finished_at, we.pre_start_failure_count, we.dispatch_not_before, we.pr_url, we.pr_head_before, we.prefer_is_soft, we.worker_branch_prefix, we.transient_failure_count, we.allow_dirty, we.branch_naming, we.dispatch_wait_reason, we.dispatch_wait_since, we.driver_runtime_state, we.driver, we.model, we.effort_level, we.pr_head_after, we.last_error, we.superseded_by_pr, we.host_id, we.dispatch_wait_blocker_id, we.created_via, we.launch_failed, we.force_launched, we.operator_forced_admission, we.progression_disposition, we.completion_source";
-
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Mark an execution `cancelled` and stamp `finished_at`. Errors
@@ -994,8 +991,7 @@ impl WorkDb {
     /// sweep to read the worker's transcript tail (the ground-truth
     /// signal for whether it stalled on an API error).
     pub fn latest_transcript_path(&self, execution_id: &str) -> Result<Option<String>> {
-        let conn = self.connect()?;
-        conn.query_row(
+        self.query_opt(
             "SELECT transcript_path FROM work_runs
              WHERE execution_id = ?1 AND transcript_path IS NOT NULL
              ORDER BY created_at DESC, id DESC
@@ -1003,9 +999,7 @@ impl WorkDb {
             params![execution_id],
             |row| row.get::<_, Option<String>>(0),
         )
-        .optional()
         .map(Option::flatten)
-        .map_err(Into::into)
     }
 
     /// Raise a work-item-scoped attention item for `work_item_id` unless
@@ -1088,18 +1082,13 @@ impl WorkDb {
     /// tmux pane the execution still backs so the engine can
     /// release it in addition to the cube workspace.
     pub fn active_run_ids_for_execution(&self, execution_id: &str) -> Result<Vec<String>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
+        self.query_vec(
             "SELECT id FROM work_runs
              WHERE execution_id = ?1
                AND finished_at IS NULL",
-        )?;
-        let rows = stmt.query_map([execution_id], |row| row.get::<_, String>(0))?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+            [execution_id],
+            |row| row.get::<_, String>(0),
+        )
     }
 
     /// Build a map from `cube_lease_id` → `execution_id` for every
@@ -1161,7 +1150,6 @@ impl WorkDb {
     /// drain also exempts those critical rows from the interactive concurrency
     /// cap and an operator pause; see [`Self::list_critical_ready_execution_ids`].
     pub fn list_ready_executions(&self) -> Result<Vec<WorkExecution>> {
-        let conn = self.connect()?;
         // A progression run is ranked by how long its item has been stuck (the
         // sweep mints oldest-stuck first, and `created_at` then `id` keep that
         // order), not by the class of the item it is bound to: it competes only
@@ -1185,11 +1173,8 @@ impl WorkDb {
                    WHERE m.execution_id = we.id AND b.quota_parked_reason IS NOT NULL \
                ) \
              ORDER BY {order}",
-            EXECUTION_COLUMNS = EXECUTION_COLUMNS,
         );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![now], map_execution)?;
-        collect_rows(rows)
+        self.query_vec(&sql, params![now], map_execution)
     }
 
     /// Pre-dispatch executions the dispatcher is not walking right now: rows
@@ -1197,7 +1182,6 @@ impl WorkDb {
     /// their `dispatch_not_before` backoff window. The board shows these
     /// cards as queued without a dispatch position.
     pub fn list_unranked_pending_executions(&self) -> Result<Vec<WorkExecution>> {
-        let conn = self.connect()?;
         let now = boss_engine_utils::epoch_time::now_epoch_secs();
         let sql = format!(
             "SELECT {EXECUTION_COLUMNS} \
@@ -1208,9 +1192,7 @@ impl WorkDb {
                     AND CAST(we.dispatch_not_before AS INTEGER) > ?1) \
              ORDER BY we.created_at ASC, we.id ASC",
         );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![now], map_execution)?;
-        collect_rows(rows)
+        self.query_vec(&sql, params![now], map_execution)
     }
 
     /// The soonest future `dispatch_not_before` among `ready` rows, as epoch
@@ -1336,19 +1318,17 @@ impl WorkDb {
     /// empty at boot, which is the bug that produced the duplicate
     /// dispatch on 2026-05-07.
     pub fn list_in_flight_executions(&self) -> Result<Vec<WorkExecution>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
-            "SELECT id, work_item_id, kind, status, repo_remote_url, cube_repo_id, cube_lease_id,
-                    cube_workspace_id, workspace_path, priority, preferred_workspace_id,
-                    created_at, started_at, finished_at,
-                    pre_start_failure_count, dispatch_not_before, pr_url, pr_head_before, prefer_is_soft, worker_branch_prefix, transient_failure_count, allow_dirty, branch_naming, dispatch_wait_reason, dispatch_wait_since, driver_runtime_state, driver, model, effort_level, pr_head_after, last_error, superseded_by_pr, host_id, dispatch_wait_blocker_id, created_via, launch_failed, force_launched, operator_forced_admission, progression_disposition, completion_source
+        self.query_vec(
+            &format!(
+                "SELECT {EXECUTION_BARE_COLUMNS}
              FROM work_executions
              WHERE status NOT IN ('completed', 'failed', 'abandoned', 'cancelled', 'orphaned')
                AND cube_lease_id IS NOT NULL
-             ORDER BY created_at ASC, id ASC",
-        )?;
-        let rows = stmt.query_map([], map_execution)?;
-        collect_rows(rows)
+             ORDER BY created_at ASC, id ASC"
+            ),
+            [],
+            map_execution,
+        )
     }
 
     /// Local leftovers, including leases older than cube's TTL: expiry does
@@ -1358,12 +1338,9 @@ impl WorkDb {
     /// that still hold a lease, in the order returned; it is named because
     /// the planner otherwise fetches every finished execution by status.
     pub fn list_terminal_executions_holding_lease(&self) -> Result<Vec<WorkExecution>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
-            "SELECT id, work_item_id, kind, status, repo_remote_url, cube_repo_id, cube_lease_id,
-                    cube_workspace_id, workspace_path, priority, preferred_workspace_id,
-                    created_at, started_at, finished_at,
-                    pre_start_failure_count, dispatch_not_before, pr_url, pr_head_before, prefer_is_soft, worker_branch_prefix, transient_failure_count, allow_dirty, branch_naming, dispatch_wait_reason, dispatch_wait_since, driver_runtime_state, driver, model, effort_level, pr_head_after, last_error, superseded_by_pr, host_id, dispatch_wait_blocker_id, created_via, launch_failed, force_launched, operator_forced_admission, progression_disposition, completion_source
+        self.query_vec(
+            &format!(
+                "SELECT {EXECUTION_BARE_COLUMNS}
              FROM work_executions INDEXED BY work_executions_terminal_lease_idx
              WHERE status IN ('completed', 'failed', 'abandoned', 'cancelled', 'orphaned')
                AND cube_lease_id IS NOT NULL
@@ -1371,10 +1348,11 @@ impl WorkDb {
                AND COALESCE((SELECT r.host_id FROM work_runs r
                              WHERE r.execution_id = work_executions.id
                              ORDER BY r.created_at DESC, r.id DESC LIMIT 1), 'local') = 'local'
-             ORDER BY created_at DESC, id DESC LIMIT 100",
-        )?;
-        let rows = stmt.query_map([], map_execution)?;
-        collect_rows(rows)
+             ORDER BY created_at DESC, id DESC LIMIT 100"
+            ),
+            [],
+            map_execution,
+        )
     }
 
     /// Narrow index scan for design-doc resolution; no execution JSON or history payloads.
@@ -1409,23 +1387,21 @@ impl WorkDb {
     /// `cube_lease_id IS NOT NULL` — a row whose lease was already released
     /// but whose `workspace_path` lingers is still a valid candidate.
     pub fn list_non_terminal_executions_with_workspace(&self) -> Result<Vec<WorkExecution>> {
-        let conn = self.connect()?;
         // Read once a minute: unfinished executions are sought through the
         // status index rather than found by walking every execution.
         let unfinished = crate::recurring_read_indexes::unfinished_execution_statuses_sql();
-        let mut stmt = conn.prepare(&format!(
-            "SELECT id, work_item_id, kind, status, repo_remote_url, cube_repo_id, cube_lease_id,
-                    cube_workspace_id, workspace_path, priority, preferred_workspace_id,
-                    created_at, started_at, finished_at,
-                    pre_start_failure_count, dispatch_not_before, pr_url, pr_head_before, prefer_is_soft, worker_branch_prefix, transient_failure_count, allow_dirty, branch_naming, dispatch_wait_reason, dispatch_wait_since, driver_runtime_state, driver, model, effort_level, pr_head_after, last_error, superseded_by_pr, host_id, dispatch_wait_blocker_id, created_via, launch_failed, force_launched, operator_forced_admission, progression_disposition, completion_source
+        self.query_vec(
+            &format!(
+                "SELECT {EXECUTION_BARE_COLUMNS}
              FROM work_executions INDEXED BY work_executions_ready_idx
              WHERE status IN ({unfinished})
                AND workspace_path IS NOT NULL
                AND workspace_path != ''
              ORDER BY created_at ASC, id ASC",
-        ))?;
-        let rows = stmt.query_map([], map_execution)?;
-        collect_rows(rows)
+            ),
+            [],
+            map_execution,
+        )
     }
 
     /// Return every non-terminal `work_executions` row whose latest local
@@ -1441,15 +1417,12 @@ impl WorkDb {
     /// execution with a dead pid is reachable even when teardown cleared
     /// its workspace columns.
     pub fn list_non_terminal_executions_with_local_shell_pid(&self) -> Result<Vec<WorkExecution>> {
-        let conn = self.connect()?;
         // Read once a minute, through the status index: see
         // `list_non_terminal_executions_with_workspace`.
         let unfinished = crate::recurring_read_indexes::unfinished_execution_statuses_sql();
-        let mut stmt = conn.prepare(&format!(
-            "SELECT id, work_item_id, kind, status, repo_remote_url, cube_repo_id, cube_lease_id,
-                    cube_workspace_id, workspace_path, priority, preferred_workspace_id,
-                    created_at, started_at, finished_at,
-                    pre_start_failure_count, dispatch_not_before, pr_url, pr_head_before, prefer_is_soft, worker_branch_prefix, transient_failure_count, allow_dirty, branch_naming, dispatch_wait_reason, dispatch_wait_since, driver_runtime_state, driver, model, effort_level, pr_head_after, last_error, superseded_by_pr, host_id, dispatch_wait_blocker_id, created_via, launch_failed, force_launched, operator_forced_admission, progression_disposition, completion_source
+        self.query_vec(
+            &format!(
+                "SELECT {EXECUTION_BARE_COLUMNS}
              FROM work_executions INDEXED BY work_executions_ready_idx
              WHERE status IN ({unfinished})
                AND EXISTS (
@@ -1465,9 +1438,10 @@ impl WorkDb {
                      AND r.shell_pid > 0
                )
              ORDER BY created_at ASC, id ASC",
-        ))?;
-        let rows = stmt.query_map([], map_execution)?;
-        collect_rows(rows)
+            ),
+            [],
+            map_execution,
+        )
     }
 
     /// Return every non-terminal `revision_implementation` execution whose
@@ -1485,19 +1459,17 @@ impl WorkDb {
         let conn = self.connect()?;
         let revision_ids = collect_chain_revision_ids_including_deleted(&conn, chain_root_id)?;
         let mut executions = Vec::new();
-        for rev_id in &revision_ids {
-            let mut stmt = conn.prepare_cached(
-                "SELECT id, work_item_id, kind, status, repo_remote_url, cube_repo_id, cube_lease_id,
-                        cube_workspace_id, workspace_path, priority, preferred_workspace_id,
-                        created_at, started_at, finished_at,
-                        pre_start_failure_count, dispatch_not_before, pr_url, pr_head_before, prefer_is_soft, worker_branch_prefix, transient_failure_count, allow_dirty, branch_naming, dispatch_wait_reason, dispatch_wait_since, driver_runtime_state, driver, model, effort_level, pr_head_after, last_error, superseded_by_pr, host_id, dispatch_wait_blocker_id, created_via, launch_failed, force_launched, operator_forced_admission, progression_disposition, completion_source
+        let sql = format!(
+            "SELECT {EXECUTION_BARE_COLUMNS}
                  FROM work_executions
                  WHERE work_item_id = ?1
                    AND kind = 'revision_implementation'
                    AND status NOT IN ('completed', 'failed', 'abandoned', 'cancelled', 'orphaned')
                    AND cube_lease_id IS NOT NULL
-                 ORDER BY created_at ASC, id ASC",
-            )?;
+                 ORDER BY created_at ASC, id ASC"
+        );
+        for rev_id in &revision_ids {
+            let mut stmt = conn.prepare_cached(&sql)?;
             let rows = stmt.query_map([rev_id], map_execution)?;
             collect_rows(rows).map(|mut v| executions.append(&mut v))?;
         }
@@ -1512,13 +1484,7 @@ impl WorkDb {
         let root = query_task(&conn, chain_root_id)?;
         if let Some((root_short_id, product_id)) = root.and_then(|task| task.short_id.map(|id| (id, task.product_id))) {
             let sql = format!(
-                "SELECT e.id, e.work_item_id, e.kind, e.status, e.repo_remote_url, e.cube_repo_id,
-                        e.cube_lease_id, e.cube_workspace_id, e.workspace_path, e.priority,
-                        e.preferred_workspace_id, e.created_at, e.started_at, e.finished_at,
-                        e.pre_start_failure_count, e.dispatch_not_before, e.pr_url, e.pr_head_before,
-                        e.prefer_is_soft, e.worker_branch_prefix, e.transient_failure_count,
-                        e.allow_dirty, e.branch_naming, e.dispatch_wait_reason, e.dispatch_wait_since,
-                        e.driver_runtime_state, e.driver, e.model, e.effort_level, e.pr_head_after, e.last_error, e.superseded_by_pr, e.host_id, e.dispatch_wait_blocker_id, e.created_via, e.launch_failed, e.force_launched, e.operator_forced_admission, e.progression_disposition, e.completion_source
+                "SELECT {EXECUTION_E_COLUMNS}
                  FROM work_executions e
                  JOIN tasks t ON t.id = e.work_item_id
                  WHERE t.kind IN ('chore', 'followup')
@@ -1993,14 +1959,12 @@ impl WorkDb {
     /// pre-migration), or the stored JSON fails to parse (treated as
     /// absent so a corrupt blob cannot block teardown).
     pub fn get_driver_runtime_state(&self, execution_id: &str) -> Result<Option<boss_protocol::DriverRuntimeState>> {
-        let conn = self.connect()?;
-        let raw: Option<String> = conn
-            .query_row(
+        let raw: Option<String> = self
+            .query_opt(
                 "SELECT driver_runtime_state FROM work_executions WHERE id = ?1",
                 params![execution_id],
                 |row| row.get(0),
-            )
-            .optional()?
+            )?
             .flatten();
         Ok(raw.and_then(|s| serde_json::from_str::<boss_protocol::DriverRuntimeState>(&s).ok()))
     }
@@ -2011,33 +1975,29 @@ impl WorkDb {
     /// rows; the caller classifies liveness from `status`. Does not
     /// invent paths by scanning a provider home.
     pub fn list_executions_with_driver_runtime_state(&self) -> Result<Vec<WorkExecution>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
-            "SELECT id, work_item_id, kind, status, repo_remote_url, cube_repo_id, cube_lease_id,
-                    cube_workspace_id, workspace_path, priority, preferred_workspace_id,
-                    created_at, started_at, finished_at,
-                    pre_start_failure_count, dispatch_not_before, pr_url, pr_head_before, prefer_is_soft, worker_branch_prefix, transient_failure_count, allow_dirty, branch_naming, dispatch_wait_reason, dispatch_wait_since, driver_runtime_state, driver, model, effort_level, pr_head_after, last_error, superseded_by_pr, host_id, dispatch_wait_blocker_id, created_via, launch_failed, force_launched, operator_forced_admission, progression_disposition, completion_source
+        self.query_vec(
+            &format!(
+                "SELECT {EXECUTION_BARE_COLUMNS}
              FROM work_executions
              WHERE driver_runtime_state IS NOT NULL
                AND driver_runtime_state != ''
-             ORDER BY created_at ASC, id ASC",
-        )?;
-        let rows = stmt.query_map([], map_execution)?;
-        collect_rows(rows)
+             ORDER BY created_at ASC, id ASC"
+            ),
+            [],
+            map_execution,
+        )
     }
 
     /// Return `true` if `on_stop_inner` has been called at least once for
     /// this execution (i.e. the `stop_seen` flag is set). Returns `false`
     /// for unknown execution IDs (treat as not seen, gate stays closed).
     pub fn execution_stop_seen(&self, execution_id: &str) -> Result<bool> {
-        let conn = self.connect()?;
-        let seen: Option<i64> = conn
-            .query_row(
+        let seen: Option<i64> = self
+            .query_opt(
                 "SELECT stop_seen FROM work_executions WHERE id = ?1",
                 params![execution_id],
                 |row| row.get(0),
-            )
-            .optional()?
+            )?
             .flatten();
         Ok(seen.unwrap_or(0) != 0)
     }
@@ -2111,14 +2071,12 @@ impl WorkDb {
     /// or `None` if it has never been set (on_stop_inner has not yet observed
     /// a `Contributed` outcome for this execution).
     pub fn get_revision_stop_contributed_head(&self, execution_id: &str) -> Result<Option<String>> {
-        let conn = self.connect()?;
-        let head: Option<String> = conn
-            .query_row(
+        let head: Option<String> = self
+            .query_opt(
                 "SELECT revision_stop_contributed_head FROM work_executions WHERE id = ?1",
                 params![execution_id],
                 |row| row.get(0),
-            )
-            .optional()?
+            )?
             .flatten();
         Ok(head)
     }
@@ -2145,14 +2103,11 @@ impl WorkDb {
     /// execution that has never gone through that path (including
     /// pre-migration rows, which default to 0).
     pub fn execution_pr_head_baseline_absorbed(&self, execution_id: &str) -> Result<bool> {
-        let conn = self.connect()?;
-        let absorbed: Option<i64> = conn
-            .query_row(
-                "SELECT pr_head_baseline_absorbed FROM work_executions WHERE id = ?1",
-                params![execution_id],
-                |row| row.get(0),
-            )
-            .optional()?;
+        let absorbed: Option<i64> = self.query_opt(
+            "SELECT pr_head_baseline_absorbed FROM work_executions WHERE id = ?1",
+            params![execution_id],
+            |row| row.get(0),
+        )?;
         Ok(absorbed.unwrap_or(0) != 0)
     }
 
@@ -2180,14 +2135,12 @@ impl WorkDb {
     /// Read the PR body snapshot captured at run start, or `None` when no
     /// snapshot was taken (new-PR flow, fetch failure, pre-migration row).
     pub fn get_execution_pr_body_before(&self, execution_id: &str) -> Result<Option<String>> {
-        let conn = self.connect()?;
-        let body: Option<String> = conn
-            .query_row(
+        let body: Option<String> = self
+            .query_opt(
                 "SELECT pr_body_before FROM work_executions WHERE id = ?1",
                 params![execution_id],
                 |row| row.get(0),
-            )
-            .optional()?
+            )?
             .flatten();
         Ok(body)
     }
@@ -2212,14 +2165,12 @@ impl WorkDb {
     /// Read the PR title snapshot captured at run start, or `None` when no
     /// snapshot was taken (new-PR flow, fetch failure, pre-migration row).
     pub fn get_execution_pr_title_before(&self, execution_id: &str) -> Result<Option<String>> {
-        let conn = self.connect()?;
-        let title: Option<String> = conn
-            .query_row(
+        let title: Option<String> = self
+            .query_opt(
                 "SELECT pr_title_before FROM work_executions WHERE id = ?1",
                 params![execution_id],
                 |row| row.get(0),
-            )
-            .optional()?
+            )?
             .flatten();
         Ok(title)
     }
@@ -2250,14 +2201,12 @@ impl WorkDb {
     /// The merge poller consults this before finalizing a revision whose
     /// bound PR head never moved.
     pub fn execution_metadata_fix_confirmed(&self, execution_id: &str) -> Result<bool> {
-        let conn = self.connect()?;
-        let at: Option<String> = conn
-            .query_row(
+        let at: Option<String> = self
+            .query_opt(
                 "SELECT metadata_fix_confirmed_at FROM work_executions WHERE id = ?1",
                 params![execution_id],
                 |row| row.get(0),
-            )
-            .optional()?
+            )?
             .flatten();
         Ok(at.map(|s| !s.is_empty()).unwrap_or(false))
     }

@@ -1085,14 +1085,12 @@ impl WorkDb {
     /// 3-in-1h contract would not survive the move off `active` status onto
     /// `dispatch_failed_reason`.
     pub fn get_dispatch_failed_reason(&self, work_item_id: &str) -> Result<Option<String>> {
-        let conn = self.connect()?;
-        let reason: Option<String> = conn
-            .query_row(
+        let reason: Option<String> = self
+            .query_opt(
                 "SELECT dispatch_failed_reason FROM tasks WHERE id = ?1 AND deleted_at IS NULL",
                 params![work_item_id],
                 |row| row.get(0),
-            )
-            .optional()?
+            )?
             .flatten();
         Ok(reason)
     }
@@ -1425,8 +1423,7 @@ impl WorkDb {
     /// pool) are included — they're the canonical "queued ghost" the
     /// invariant is meant to catch.
     pub fn list_active_chores_without_live_run(&self) -> Result<Vec<String>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
+        self.query_vec(
             "SELECT t.id FROM tasks t
              WHERE t.status = 'active'
                AND t.deleted_at IS NULL
@@ -1435,13 +1432,9 @@ impl WorkDb {
                    WHERE we.work_item_id = t.id
                      AND we.status = 'running'
                )",
-        )?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+            [],
+            |row| row.get::<_, String>(0),
+        )
     }
 
     /// Return the work item ids that are candidates for orphan-active
@@ -1536,7 +1529,6 @@ impl WorkDb {
     /// query answer "has a fresh review been attempted since the last one
     /// died," not "is a pr_review the single most recent row of any kind."
     pub fn list_dead_pr_review_candidates(&self) -> Result<Vec<DeadPrReviewCandidate>> {
-        let conn = self.connect()?;
         let candidate_where = crate::review_verdicts::dead_pr_review_candidate_where_sql("t", "we", "we2");
         // Releasing a never-started batch abandons its leaves and removes
         // their membership rows. The deferred marker (part of `eligible`)
@@ -1552,8 +1544,8 @@ impl WorkDb {
              WHERE {candidate_where}
              ORDER BY t.updated_at ASC, t.id ASC"
         );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map([], |row| {
+
+        self.query_vec(&sql, [], |row| {
             let status: String = row.get(2)?;
             Ok(DeadPrReviewCandidate {
                 work_item_id: row.get(0)?,
@@ -1562,12 +1554,7 @@ impl WorkDb {
                     rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, e.into())
                 })?,
             })
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+        })
     }
 
     /// Count how many terminal executions (`orphaned`, `abandoned`,
@@ -1793,7 +1780,6 @@ impl WorkDb {
         work_item_id: &str,
         since_epoch_secs: i64,
     ) -> Result<Vec<String>> {
-        let conn = self.connect()?;
         let dead = crate::review_verdicts::dead_pr_review_attempt_sql("we");
         let sql = format!(
             "SELECT we.id FROM work_executions we
@@ -1804,9 +1790,9 @@ impl WorkDb {
                AND {dead}
              ORDER BY we.created_at DESC, we.id DESC"
         );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![work_item_id, since_epoch_secs], |row| row.get::<_, String>(0))?;
-        collect_rows(rows)
+        self.query_vec(&sql, params![work_item_id, since_epoch_secs], |row| {
+            row.get::<_, String>(0)
+        })
     }
 
     pub fn list_executions(&self, work_item_id: Option<&str>) -> Result<Vec<WorkExecution>> {
@@ -1816,15 +1802,12 @@ impl WorkDb {
             // tombstoned from active lists but must retain inspectable
             // provenance and execution context through `task show`.
             let _ = product_id_for_work_item_including_deleted(&conn, work_item_id)?;
-            let mut stmt = conn.prepare(
-                "SELECT id, work_item_id, kind, status, repo_remote_url, cube_repo_id, cube_lease_id,
-                        cube_workspace_id, workspace_path, priority, preferred_workspace_id,
-                        created_at, started_at, finished_at,
-                        pre_start_failure_count, dispatch_not_before, pr_url, pr_head_before, prefer_is_soft, worker_branch_prefix, transient_failure_count, allow_dirty, branch_naming, dispatch_wait_reason, dispatch_wait_since, driver_runtime_state, driver, model, effort_level, pr_head_after, last_error, superseded_by_pr, host_id, dispatch_wait_blocker_id, created_via, launch_failed, force_launched, operator_forced_admission, progression_disposition, completion_source
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {EXECUTION_BARE_COLUMNS}
                  FROM work_executions
                  WHERE work_item_id = ?1
-                 ORDER BY created_at ASC, id ASC",
-            )?;
+                 ORDER BY created_at ASC, id ASC"
+            ))?;
             let rows = stmt.query_map([work_item_id], map_execution)?;
             let mut executions = collect_rows(rows)?;
             executions.extend(review_guide_executions_for_task(&conn, work_item_id)?);
@@ -1832,14 +1815,11 @@ impl WorkDb {
             return Ok(executions);
         }
 
-        let mut stmt = conn.prepare(
-            "SELECT id, work_item_id, kind, status, repo_remote_url, cube_repo_id, cube_lease_id,
-                    cube_workspace_id, workspace_path, priority, preferred_workspace_id,
-                    created_at, started_at, finished_at,
-                    pre_start_failure_count, dispatch_not_before, pr_url, pr_head_before, prefer_is_soft, worker_branch_prefix, transient_failure_count, allow_dirty, branch_naming, dispatch_wait_reason, dispatch_wait_since, driver_runtime_state, driver, model, effort_level, pr_head_after, last_error, superseded_by_pr, host_id, dispatch_wait_blocker_id, created_via, launch_failed, force_launched, operator_forced_admission, progression_disposition, completion_source
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {EXECUTION_BARE_COLUMNS}
              FROM work_executions
-             ORDER BY created_at ASC, id ASC",
-        )?;
+             ORDER BY created_at ASC, id ASC"
+        ))?;
         let rows = stmt.query_map([], map_execution)?;
         collect_rows(rows)
     }
@@ -1855,14 +1835,11 @@ impl WorkDb {
 
         let mut all_executions = Vec::new();
         for task_id in &all_ids {
-            let mut stmt = conn.prepare(
-                "SELECT id, work_item_id, kind, status, repo_remote_url, cube_repo_id, cube_lease_id,
-                        cube_workspace_id, workspace_path, priority, preferred_workspace_id,
-                        created_at, started_at, finished_at,
-                        pre_start_failure_count, dispatch_not_before, pr_url, pr_head_before, prefer_is_soft, worker_branch_prefix, transient_failure_count, allow_dirty, branch_naming, dispatch_wait_reason, dispatch_wait_since, driver_runtime_state, driver, model, effort_level, pr_head_after, last_error, superseded_by_pr, host_id, dispatch_wait_blocker_id, created_via, launch_failed, force_launched, operator_forced_admission, progression_disposition, completion_source
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {EXECUTION_BARE_COLUMNS}
                  FROM work_executions
-                 WHERE work_item_id = ?1",
-            )?;
+                 WHERE work_item_id = ?1"
+            ))?;
             let rows = stmt.query_map([task_id], map_execution)?;
             all_executions.extend(collect_rows(rows)?);
         }
@@ -1949,14 +1926,11 @@ impl WorkDb {
     /// transient recovery and execution coordination use this to route
     /// host-specific operations, treating an absent value as local.
     pub fn execution_host_id(&self, execution_id: &str) -> Result<Option<String>> {
-        let conn = self.connect()?;
-        let host: Option<Option<String>> = conn
-            .query_row(
-                "SELECT host_id FROM work_executions WHERE id = ?1",
-                params![execution_id],
-                |row| row.get(0),
-            )
-            .optional()?;
+        let host: Option<Option<String>> = self.query_opt(
+            "SELECT host_id FROM work_executions WHERE id = ?1",
+            params![execution_id],
+            |row| row.get(0),
+        )?;
         Ok(host.flatten())
     }
 
@@ -1996,19 +1970,16 @@ impl WorkDb {
     /// Kind of the newest non-progression execution on `work_item_id`, including
     /// review-guide executions whose series root is that item.
     pub fn latest_non_progression_execution_kind(&self, work_item_id: &str) -> Result<Option<ExecutionKind>> {
-        let conn = self.connect()?;
         let ids = crate::review_recovery_eligibility::item_and_guide_execution_ids_sql("?1");
-        let kind: Option<String> = conn
-            .query_row(
-                &format!(
-                    "SELECT kind FROM work_executions
+        let kind: Option<String> = self.query_opt(
+            &format!(
+                "SELECT kind FROM work_executions
                      WHERE id IN ({ids}) AND kind <> 'progression'
                      ORDER BY created_at DESC, id DESC LIMIT 1"
-                ),
-                [work_item_id],
-                |row| row.get(0),
-            )
-            .optional()?;
+            ),
+            [work_item_id],
+            |row| row.get(0),
+        )?;
         kind.map(|kind| kind.parse().map_err(|err: String| anyhow::anyhow!(err)))
             .transpose()
     }
@@ -2030,18 +2001,15 @@ impl WorkDb {
         let Some(workspace_id) = execution.cube_workspace_id.as_deref().filter(|s| !s.is_empty()) else {
             return Ok(false);
         };
-        let conn = self.connect()?;
-        let newest_live: Option<String> = conn
-            .query_row(
-                "SELECT id FROM work_executions
+        let newest_live: Option<String> = self.query_opt(
+            "SELECT id FROM work_executions
                  WHERE cube_workspace_id = ?1
                    AND status IN ('running', 'waiting_human')
                  ORDER BY created_at DESC, id DESC
                  LIMIT 1",
-                rusqlite::params![workspace_id],
-                |row| row.get(0),
-            )
-            .optional()?;
+            rusqlite::params![workspace_id],
+            |row| row.get(0),
+        )?;
         Ok(matches!(newest_live, Some(id) if id != execution.id))
     }
 
@@ -2064,27 +2032,23 @@ impl WorkDb {
         work_item_id: &str,
         current_execution_id: &str,
     ) -> Result<Option<WorkExecution>> {
-        let conn = self.connect()?;
         // Find the single *latest* orphan regardless of `pr_url`, not the
         // latest pr-less one — if that latest orphan already has a `pr_url`,
         // the search stops there (the `task.pr_url` resume path owns it) and
         // must not fall through to an older, superseded pr-less orphan.
-        let latest_orphan: Option<WorkExecution> = conn
-            .query_row(
-                "SELECT id, work_item_id, kind, status, repo_remote_url, cube_repo_id, cube_lease_id,
-                        cube_workspace_id, workspace_path, priority, preferred_workspace_id,
-                        created_at, started_at, finished_at,
-                        pre_start_failure_count, dispatch_not_before, pr_url, pr_head_before, prefer_is_soft, worker_branch_prefix, transient_failure_count, allow_dirty, branch_naming, dispatch_wait_reason, dispatch_wait_since, driver_runtime_state, driver, model, effort_level, pr_head_after, last_error, superseded_by_pr, host_id, dispatch_wait_blocker_id, created_via, launch_failed, force_launched, operator_forced_admission, progression_disposition, completion_source
+        let latest_orphan: Option<WorkExecution> = self.query_opt(
+            &format!(
+                "SELECT {EXECUTION_BARE_COLUMNS}
                  FROM work_executions
                  WHERE work_item_id = ?1
                    AND id != ?2
                    AND status = 'orphaned'
                  ORDER BY created_at DESC, id DESC
-                 LIMIT 1",
-                rusqlite::params![work_item_id, current_execution_id],
-                map_execution,
-            )
-            .optional()?;
+                 LIMIT 1"
+            ),
+            rusqlite::params![work_item_id, current_execution_id],
+            map_execution,
+        )?;
         Ok(latest_orphan.filter(|orphan| orphan.pr_url.is_none()))
     }
 
@@ -2099,12 +2063,9 @@ impl WorkDb {
         work_item_id: &str,
         exclude_id: &str,
     ) -> Result<Option<WorkExecution>> {
-        let conn = self.connect()?;
-        conn.query_row(
-            "SELECT id, work_item_id, kind, status, repo_remote_url, cube_repo_id, cube_lease_id,
-                    cube_workspace_id, workspace_path, priority, preferred_workspace_id,
-                    created_at, started_at, finished_at,
-                    pre_start_failure_count, dispatch_not_before, pr_url, pr_head_before, prefer_is_soft, worker_branch_prefix, transient_failure_count, allow_dirty, branch_naming, dispatch_wait_reason, dispatch_wait_since, driver_runtime_state, driver, model, effort_level, pr_head_after, last_error, superseded_by_pr, host_id, dispatch_wait_blocker_id, created_via, launch_failed, force_launched, operator_forced_admission, progression_disposition, completion_source
+        self.query_opt(
+            &format!(
+                "SELECT {EXECUTION_BARE_COLUMNS}
              FROM work_executions
              WHERE work_item_id = ?1
                AND id != ?2
@@ -2114,12 +2075,11 @@ impl WorkDb {
                ))
                AND status IN ('running', 'waiting_human')
              ORDER BY created_at DESC, id DESC
-             LIMIT 1",
+             LIMIT 1"
+            ),
             rusqlite::params![work_item_id, exclude_id],
             map_execution,
         )
-        .optional()
-        .map_err(Into::into)
     }
 
     /// Return a live (`running` / `waiting_human`) execution belonging to
@@ -2279,15 +2239,14 @@ impl WorkDb {
             }
             let live: Option<WorkExecution> = conn
                 .query_row(
-                    "SELECT id, work_item_id, kind, status, repo_remote_url, cube_repo_id, cube_lease_id,
-                            cube_workspace_id, workspace_path, priority, preferred_workspace_id,
-                            created_at, started_at, finished_at,
-                            pre_start_failure_count, dispatch_not_before, pr_url, pr_head_before, prefer_is_soft, worker_branch_prefix, transient_failure_count, allow_dirty, branch_naming, dispatch_wait_reason, dispatch_wait_since, driver_runtime_state, driver, model, effort_level, pr_head_after, last_error, superseded_by_pr, host_id, dispatch_wait_blocker_id, created_via, launch_failed, force_launched, operator_forced_admission, progression_disposition, completion_source
+                    &format!(
+                        "SELECT {EXECUTION_BARE_COLUMNS}
                      FROM work_executions
                      WHERE work_item_id = ?1
                        AND status IN ('running', 'waiting_human')
                      ORDER BY created_at DESC, id DESC
-                     LIMIT 1",
+                     LIMIT 1"
+                    ),
                     rusqlite::params![member_id],
                     map_execution,
                 )
@@ -2315,16 +2274,13 @@ impl WorkDb {
         let member_ids = chain_member_ids_on(&conn, work_item_id)?;
         let mut writers = Vec::new();
         for member_id in &member_ids {
-            let mut statement = conn.prepare(
-                "SELECT id, work_item_id, kind, status, repo_remote_url, cube_repo_id, cube_lease_id,
-                        cube_workspace_id, workspace_path, priority, preferred_workspace_id,
-                        created_at, started_at, finished_at,
-                        pre_start_failure_count, dispatch_not_before, pr_url, pr_head_before, prefer_is_soft, worker_branch_prefix, transient_failure_count, allow_dirty, branch_naming, dispatch_wait_reason, dispatch_wait_since, driver_runtime_state, driver, model, effort_level, pr_head_after, last_error, superseded_by_pr, host_id, dispatch_wait_blocker_id, created_via, launch_failed, force_launched, operator_forced_admission, progression_disposition, completion_source
+            let mut statement = conn.prepare(&format!(
+                "SELECT {EXECUTION_BARE_COLUMNS}
                  FROM work_executions
                  WHERE work_item_id = ?1
                    AND status IN ('claimed', 'running', 'waiting_human')
-                 ORDER BY created_at DESC, id DESC",
-            )?;
+                 ORDER BY created_at DESC, id DESC"
+            ))?;
             let rows = statement.query_map(rusqlite::params![member_id], map_execution)?;
             for row in rows {
                 let execution = row?;
@@ -2652,10 +2608,7 @@ const REVIEW_GUIDE_EXECUTIONS_FOR_TASK_FROM: &str = "FROM work_executions we
 /// which remains the run's correct owner for dedup and finalize lookups.
 fn review_guide_executions_for_task(conn: &Connection, task_id: &str) -> Result<Vec<WorkExecution>> {
     let mut stmt = conn.prepare(&format!(
-        "SELECT we.id, we.work_item_id, we.kind, we.status, we.repo_remote_url, we.cube_repo_id, we.cube_lease_id,
-                we.cube_workspace_id, we.workspace_path, we.priority, we.preferred_workspace_id,
-                we.created_at, we.started_at, we.finished_at,
-                we.pre_start_failure_count, we.dispatch_not_before, we.pr_url, we.pr_head_before, we.prefer_is_soft, we.worker_branch_prefix, we.transient_failure_count, we.allow_dirty, we.branch_naming, we.dispatch_wait_reason, we.dispatch_wait_since, we.driver_runtime_state, we.driver, we.model, we.effort_level, we.pr_head_after, we.last_error, we.superseded_by_pr, we.host_id, we.dispatch_wait_blocker_id, we.created_via, we.launch_failed, we.force_launched, we.operator_forced_admission, we.progression_disposition, we.completion_source
+        "SELECT {EXECUTION_COLUMNS}
          {REVIEW_GUIDE_EXECUTIONS_FOR_TASK_FROM}",
     ))?;
     let rows = stmt.query_map([task_id], map_execution)?;

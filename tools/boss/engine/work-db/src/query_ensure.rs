@@ -102,17 +102,18 @@ pub fn query_project(conn: &Connection, id: &str) -> Result<Option<Project>> {
     stmt.query_row([id], map_project).optional().map_err(Into::into)
 }
 
-/// Column list `map_task_with_parent_provenance_and_archived_reason` reads,
-/// for a statement whose `FROM` names `tasks` without an alias.
-pub(crate) const TASK_COLUMNS: &str = "id, product_id, project_id, kind, name, description, status, ordinal, pr_url, deleted_at, created_at, updated_at, autostart, last_status_actor, priority, created_via, blocked_reason, blocked_attempt_id, repo_remote_url, effort_level, model_override, ci_attempt_budget, ci_attempts_used, short_id, ci_required_state, review_required_state, ci_required_detail, review_required_detail, pr_state_polled_at, merge_queue_state, merge_queue_detail, driver, pr_mergeable_state, reasoning, review_cycle, last_reviewed_sha, parent_task_id, origin_task_short_id, origin_pr_number, completed_at, archived_by, archived_at, archived_reason, dispatch_failed_reason, dispatch_failed_error, dispatch_failed_at, blocked_detail, deferred, tags, human_driven, completion_summary, effort_matched_rule, effort_reasons, external_ref_kind, external_ref_canonical_id, external_ref_raw, external_ref_synced_at, external_ref_unbound_at, source_automation_id, design_reasoning_effort_xhigh, critical_set_by, critical_set_at, parked_at, parked_by, parked_reason, parked_via, parked_until, (SELECT view_json FROM open_operator_questions WHERE work_item_id = tasks.id) AS operator_question, (SELECT view_json FROM card_merge_intents WHERE work_item_id = tasks.id) AS merge_intent";
+/// Every column `map_task` reads, for a statement whose `FROM` names `tasks`
+/// without an alias.
+pub(crate) const TASK_COLUMNS: &str = concat!(
+    task_base_columns!(),
+    ", parent_task_id, origin_task_short_id, origin_pr_number, completed_at, archived_by, archived_at, archived_reason, dispatch_failed_reason, dispatch_failed_error, dispatch_failed_at, blocked_detail, deferred, tags, human_driven, completion_summary, effort_matched_rule, effort_reasons, external_ref_kind, external_ref_canonical_id, external_ref_raw, external_ref_synced_at, external_ref_unbound_at, source_automation_id, design_reasoning_effort_xhigh, critical_set_by, critical_set_at, parked_at, parked_by, parked_reason, parked_via, parked_until, (SELECT view_json FROM open_operator_questions WHERE work_item_id = tasks.id) AS operator_question, (SELECT view_json FROM card_merge_intents WHERE work_item_id = tasks.id) AS merge_intent"
+);
 
 pub fn query_task(conn: &Connection, id: &str) -> Result<Option<Task>> {
     static SQL: std::sync::LazyLock<String> =
         std::sync::LazyLock::new(|| format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id = ?1"));
     let mut stmt = conn.prepare_cached(&SQL)?;
-    stmt.query_row([id], map_task_with_parent_provenance_and_archived_reason)
-        .optional()
-        .map_err(Into::into)
+    stmt.query_row([id], map_task).optional().map_err(Into::into)
 }
 
 /// [`query_task`] for every id in `ids`, read with one statement. Ids with no
@@ -125,31 +126,20 @@ pub(crate) fn query_tasks<S: AsRef<str>>(conn: &Connection, ids: &[S]) -> Result
         return Ok(Vec::new());
     }
     let mut stmt = conn.prepare_cached(&SQL)?;
-    let rows = stmt.query_map([id_array(ids)], map_task_with_parent_provenance_and_archived_reason)?;
+    let rows = stmt.query_map([id_array(ids)], map_task)?;
     collect_rows(rows)
 }
 
 pub(crate) fn query_execution(conn: &Connection, id: &str) -> Result<Option<WorkExecution>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT id, work_item_id, kind, status, repo_remote_url, cube_repo_id, cube_lease_id,
-                cube_workspace_id, workspace_path, priority, preferred_workspace_id,
-                created_at, started_at, finished_at,
-                pre_start_failure_count, dispatch_not_before, pr_url, pr_head_before, prefer_is_soft, worker_branch_prefix, transient_failure_count,
-                allow_dirty, branch_naming, dispatch_wait_reason, dispatch_wait_since, driver_runtime_state,
-                driver, model, effort_level, pr_head_after, last_error, superseded_by_pr, host_id, dispatch_wait_blocker_id, created_via, launch_failed, force_launched, operator_forced_admission, progression_disposition, completion_source
-         FROM work_executions
-         WHERE id = ?1",
-    )?;
+    static SQL: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| format!("SELECT {EXECUTION_BARE_COLUMNS} FROM work_executions WHERE id = ?1"));
+    let mut stmt = conn.prepare_cached(&SQL)?;
     stmt.query_row([id], map_execution).optional().map_err(Into::into)
 }
 
 pub(crate) fn query_run(conn: &Connection, id: &str) -> Result<Option<WorkRun>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT id, execution_id, agent_id, status, error_text, result_summary, transcript_path,
-                artifacts_path, created_at, started_at, finished_at, persona
-         FROM work_runs
-         WHERE id = ?1",
-    )?;
+    static SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| format!("{SELECT_RUN} WHERE id = ?1"));
+    let mut stmt = conn.prepare_cached(&SQL)?;
     stmt.query_row([id], map_run).optional().map_err(Into::into)
 }
 
@@ -172,7 +162,7 @@ pub(crate) fn query_attention_item(conn: &Connection, id: &str) -> Result<Option
 /// refusal stays with that function.
 pub(crate) fn list_reconcilable_tasks_for_product(conn: &Connection, product_id: &str) -> Result<Vec<Task>> {
     let mut stmt = conn.prepare(&format!(
-        "SELECT id, product_id, project_id, kind, name, description, status, ordinal, pr_url, deleted_at, created_at, updated_at, autostart, last_status_actor, priority, created_via, blocked_reason, blocked_attempt_id, repo_remote_url, effort_level, model_override, ci_attempt_budget, ci_attempts_used, short_id, ci_required_state, review_required_state, ci_required_detail, review_required_detail, pr_state_polled_at, merge_queue_state, merge_queue_detail, driver, pr_mergeable_state, reasoning, review_cycle, last_reviewed_sha, parked_at, parked_by, parked_reason, parked_via, parked_until, (SELECT view_json FROM open_operator_questions WHERE work_item_id = tasks.id) AS operator_question
+        "SELECT {TASK_BASE_COLUMNS}, parked_at, parked_by, parked_reason, parked_via, parked_until, (SELECT view_json FROM open_operator_questions WHERE work_item_id = tasks.id) AS operator_question
          FROM tasks INDEXED BY tasks_product_status_idx
          WHERE status IN ({}) AND deleted_at IS NULL AND product_id = ?1
            AND (status <> 'todo' OR autostart <> 0)

@@ -23,7 +23,10 @@ use boss_protocol::WorkRuntimePatchItem;
 
 /// Columns the board reads for every task and chore row. Shared by the tree
 /// queries and the patch query so a card cannot be read two different ways.
-pub(super) const BOARD_TASK_COLUMNS: &str = "id, product_id, project_id, kind, name, description, status, ordinal, pr_url, deleted_at, created_at, updated_at, autostart, last_status_actor, priority, created_via, blocked_reason, blocked_attempt_id, repo_remote_url, effort_level, model_override, ci_attempt_budget, ci_attempts_used, short_id, ci_required_state, review_required_state, ci_required_detail, review_required_detail, pr_state_polled_at, merge_queue_state, merge_queue_detail, driver, pr_mergeable_state, reasoning, review_cycle, last_reviewed_sha, external_ref_kind, external_ref_canonical_id, external_ref_raw, external_ref_synced_at, external_ref_unbound_at, parent_task_id, source_automation_id, origin_task_short_id, origin_pr_number, completed_at, dispatch_failed_reason, dispatch_failed_error, dispatch_failed_at, blocked_detail, deferred, tags, human_driven, completion_summary, effort_matched_rule, effort_reasons, parked_at, parked_by, parked_reason, parked_via, parked_until, (SELECT view_json FROM open_operator_questions WHERE work_item_id = tasks.id) AS operator_question, (SELECT view_json FROM card_merge_intents WHERE work_item_id = tasks.id) AS merge_intent";
+pub(super) const BOARD_TASK_COLUMNS: &str = concat!(
+    task_base_columns!(),
+    ", external_ref_kind, external_ref_canonical_id, external_ref_raw, external_ref_synced_at, external_ref_unbound_at, parent_task_id, source_automation_id, origin_task_short_id, origin_pr_number, completed_at, dispatch_failed_reason, dispatch_failed_error, dispatch_failed_at, blocked_detail, deferred, tags, human_driven, completion_summary, effort_matched_rule, effort_reasons, parked_at, parked_by, parked_reason, parked_via, parked_until, (SELECT view_json FROM open_operator_questions WHERE work_item_id = tasks.id) AS operator_question, (SELECT view_json FROM card_merge_intents WHERE work_item_id = tasks.id) AS merge_intent"
+);
 
 /// The board's tasks lane: every project-member kind plus chores and
 /// follow-ups carrying a project id.
@@ -78,7 +81,7 @@ impl Lane {
 /// The lane's cards for `product_id`, in board order.
 pub(super) fn read_lane(conn: &Connection, product_id: &str, lane: Lane) -> Result<Vec<Task>> {
     let mut stmt = conn.prepare(&lane.query())?;
-    let rows = stmt.query_map([product_id], map_task_with_external_ref_parent_source_and_provenance)?;
+    let rows = stmt.query_map([product_id], map_task)?;
     let mut cards = collect_rows(rows)?;
     // Ids are unique, so the order is total and stability buys nothing.
     cards.sort_unstable_by(lane.order());
@@ -103,10 +106,7 @@ pub(super) fn read_lanes_for_ids(
            AND id IN (SELECT value FROM json_each(?2))"
     );
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(
-        params![product_id, ids_json],
-        map_task_with_external_ref_parent_source_and_provenance,
-    )?;
+    let rows = stmt.query_map(params![product_id, ids_json], map_task)?;
     let cards = collect_rows(rows)?;
     let mut tasks = Vec::new();
     let mut chores = Vec::new();
@@ -375,10 +375,7 @@ pub(super) fn read_cards(
     let mut chores = Vec::new();
     {
         let mut stmt = conn.prepare(&select)?;
-        let rows = stmt.query_map(
-            params![product_id, serde_json::to_string(closure)?],
-            map_task_with_external_ref_parent_source_and_provenance,
-        )?;
+        let rows = stmt.query_map(params![product_id, serde_json::to_string(closure)?], map_task)?;
         for row in rows {
             let task = row?;
             if boss_board_projection::is_chore(&task) {

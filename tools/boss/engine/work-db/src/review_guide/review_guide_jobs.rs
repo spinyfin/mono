@@ -434,8 +434,7 @@ impl WorkDb {
     /// The attempt bound to `execution_id`, if any — the completion path's
     /// entry point from a driver `Stop`/terminal event back to durable state.
     pub fn pr_review_guide_attempt_for_execution(&self, execution_id: &str) -> Result<Option<PrReviewGuideAttempt>> {
-        let conn = self.connect()?;
-        conn.query_row(
+        self.query_opt(
             &format!(
                 "SELECT {} FROM pr_review_guide_attempts WHERE execution_id = ?1",
                 PR_REVIEW_GUIDE_ATTEMPT_COLUMNS
@@ -443,8 +442,6 @@ impl WorkDb {
             [execution_id],
             map_pr_review_guide_attempt,
         )
-        .optional()
-        .map_err(Into::into)
     }
 
     /// Transactionally fence and publish a successfully validated guide.
@@ -813,14 +810,15 @@ impl WorkDb {
     /// claims these in process; after an engine restart nothing holds a claim,
     /// so the same query hands them back to be run again.
     pub fn pending_single_call_pr_review_guide_attempts(&self) -> Result<Vec<PrReviewGuideAttempt>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {PR_REVIEW_GUIDE_ATTEMPT_COLUMNS} FROM pr_review_guide_attempts
+        self.query_vec(
+            &format!(
+                "SELECT {PR_REVIEW_GUIDE_ATTEMPT_COLUMNS} FROM pr_review_guide_attempts
              WHERE status = 'running' AND execution_id IS NULL AND driver = ?1
              ORDER BY created_at, id"
-        ))?;
-        let rows = stmt.query_map([boss_review_guide::SINGLE_CALL_DRIVER], map_pr_review_guide_attempt)?;
-        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+            ),
+            [boss_review_guide::SINGLE_CALL_DRIVER],
+            map_pr_review_guide_attempt,
+        )
     }
 
     /// Record the token usage of a single-call attempt. A call has no execution
@@ -1295,14 +1293,11 @@ impl WorkDb {
     }
 
     fn root_task_id_for_series(&self, series_id: &str) -> Result<Option<String>> {
-        let conn = self.connect()?;
-        conn.query_row(
+        self.query_opt(
             "SELECT root_task_id FROM pr_review_guide_source_series WHERE id = ?1",
             [series_id],
             |row| row.get(0),
         )
-        .optional()
-        .map_err(Into::into)
     }
 
     /// Resolve the root task id a review-guide series belongs to. A
@@ -1343,15 +1338,10 @@ impl WorkDb {
     /// RPC's content half, fetched only when the caller actually wants the
     /// Markdown (board/task-detail replies use the summary alone).
     pub fn get_pr_review_guide_version(&self, version_id: &str) -> Result<Option<PrReviewGuideVersion>> {
-        let conn = self.connect()?;
-        conn.query_row(
-            "SELECT id, series_id, comparison_id, attempt_id, markdown, raw_output, content_hash, prompt_version, generated_at
+        self.query_opt("SELECT id, series_id, comparison_id, attempt_id, markdown, raw_output, content_hash, prompt_version, generated_at
              FROM pr_review_guide_versions WHERE id = ?1",
             [version_id],
-            map_pr_review_guide_version,
-        )
-        .optional()
-        .map_err(Into::into)
+            map_pr_review_guide_version)
     }
 
     /// Idempotently create the next attempt for a series' current desired
@@ -1537,10 +1527,6 @@ fn classified_review_guide_terminal_reason(status: &ExecutionStatus) -> String {
     }
 }
 
-const PR_REVIEW_GUIDE_ATTEMPT_COLUMNS: &str = "id, series_id, comparison_id, request_epoch, ordinal, execution_id, \
-     status, prompt_version, driver, model, effort_value, error, retries, idempotency_token, created_at, started_at, finished_at, provider_usage_json, \
-     failed_pre_start, failed_by_build";
-
 fn query_pr_review_guide_attempt(conn: &Connection, attempt_id: &str) -> Result<Option<PrReviewGuideAttempt>> {
     conn.query_row(
         &format!("SELECT {PR_REVIEW_GUIDE_ATTEMPT_COLUMNS} FROM pr_review_guide_attempts WHERE id = ?1"),
@@ -1551,29 +1537,13 @@ fn query_pr_review_guide_attempt(conn: &Connection, attempt_id: &str) -> Result<
     .map_err(Into::into)
 }
 
-fn map_pr_review_guide_attempt(row: &Row<'_>) -> rusqlite::Result<PrReviewGuideAttempt> {
-    Ok(PrReviewGuideAttempt {
-        id: row.get(0)?,
-        series_id: row.get(1)?,
-        comparison_id: row.get(2)?,
-        request_epoch: row.get(3)?,
-        ordinal: row.get(4)?,
-        execution_id: row.get(5)?,
-        status: row.get(6)?,
-        prompt_version: row.get(7)?,
-        driver: row.get(8)?,
-        model: row.get(9)?,
-        effort_value: row.get(10)?,
-        error: row.get(11)?,
-        retries: row.get(12)?,
-        idempotency_token: row.get(13)?,
-        created_at: row.get(14)?,
-        started_at: row.get(15)?,
-        finished_at: row.get(16)?,
-        provider_usage_json: row.get(17)?,
-        failed_pre_start: row.get::<_, i64>(18)? != 0,
-        failed_by_build: row.get(19)?,
-    })
+sql_table_mapper! {
+    const PR_REVIEW_GUIDE_ATTEMPT_COLUMNS columns;
+    fn map_pr_review_guide_attempt -> PrReviewGuideAttempt {
+        id, series_id, comparison_id, request_epoch, ordinal, execution_id, status, prompt_version, driver, model,
+        effort_value, error, retries, idempotency_token, created_at, started_at, finished_at, provider_usage_json,
+        failed_pre_start: flag, failed_by_build,
+    }
 }
 
 fn map_pr_review_guide_version(row: &Row<'_>) -> rusqlite::Result<PrReviewGuideVersion> {
@@ -1908,15 +1878,16 @@ mod test_support {
         /// observation of the same comparison is a no-op, and a newer comparison
         /// must cancel these before admitting a replacement.
         pub fn live_pr_review_guide_attempts_for_series(&self, series_id: &str) -> Result<Vec<PrReviewGuideAttempt>> {
-            let conn = self.connect()?;
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {PR_REVIEW_GUIDE_ATTEMPT_COLUMNS} FROM pr_review_guide_attempts
+            self.query_vec(
+                &format!(
+                    "SELECT {PR_REVIEW_GUIDE_ATTEMPT_COLUMNS} FROM pr_review_guide_attempts
                  WHERE series_id = ?1
                    AND status NOT IN ('succeeded', 'failed', 'cancelled', 'superseded')
                  ORDER BY request_epoch DESC, created_at DESC, id DESC"
-            ))?;
-            let rows = stmt.query_map([series_id], map_pr_review_guide_attempt)?;
-            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+                ),
+                [series_id],
+                map_pr_review_guide_attempt,
+            )
         }
 
         /// Bind an attempt to the execution generating it, mark it running, and

@@ -34,7 +34,7 @@ pub(crate) fn load(
              (SELECT id FROM work_executions WHERE work_item_id = requested.value
                 AND kind != 'progression'
               ORDER BY created_at DESC, id DESC LIMIT 1))",
-        crate::executions_runs::EXECUTION_COLUMNS
+        EXECUTION_COLUMNS
     );
     let mut stmt = conn.prepare(&sql)?;
     let executions = collect_rows(stmt.query_map([serde_json::to_string(ids)?], map_execution)?)?;

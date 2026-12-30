@@ -123,13 +123,9 @@ impl WorkDb {
         let conn = self.connect()?;
         ensure_execution_exists(&conn, execution_id)?;
 
-        let mut stmt = conn.prepare(
-            "SELECT id, execution_id, agent_id, status, error_text, result_summary, transcript_path,
-                    artifacts_path, created_at, started_at, finished_at, persona
-             FROM work_runs
-             WHERE execution_id = ?1
-             ORDER BY created_at ASC, id ASC",
-        )?;
+        let mut stmt = conn.prepare(&format!(
+            "{SELECT_RUN} WHERE execution_id = ?1 ORDER BY created_at ASC, id ASC"
+        ))?;
         let rows = stmt.query_map([execution_id], map_run)?;
         collect_rows(rows)
     }
@@ -839,8 +835,7 @@ impl WorkDb {
     /// recency, and can return an older worker id while the pid probe
     /// follows the newer row.
     pub fn latest_local_agent_id_for_execution(&self, execution_id: &str) -> Result<Option<String>> {
-        let conn = self.connect()?;
-        conn.query_row(
+        self.query_opt(
             "SELECT agent_id FROM work_runs
              WHERE id = (
                  SELECT id FROM work_runs
@@ -851,8 +846,6 @@ impl WorkDb {
             params![execution_id],
             |row| row.get(0),
         )
-        .optional()
-        .map_err(Into::into)
     }
 
     /// Persist the remote worker pid onto the agent-session `work_runs` row
@@ -1049,20 +1042,17 @@ impl WorkDb {
         &self,
         execution_id: &str,
     ) -> Result<(Option<i64>, Option<i64>)> {
-        let conn = self.connect()?;
-        let snapshot = conn
-            .query_row(
-                "SELECT shell_pid, tmux_pane_pid FROM work_runs
+        let snapshot = self.query_opt(
+            "SELECT shell_pid, tmux_pane_pid FROM work_runs
                  WHERE id = (
                      SELECT id FROM work_runs
                      WHERE execution_id = ?1
                      ORDER BY created_at DESC, id DESC
                      LIMIT 1
                  ) AND host_id = 'local'",
-                params![execution_id],
-                |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?)),
-            )
-            .optional()?;
+            params![execution_id],
+            |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?)),
+        )?;
         Ok(snapshot.unwrap_or((None, None)))
     }
 
@@ -1154,9 +1144,8 @@ impl WorkDb {
         max_age_secs: i64,
         now_epoch_secs: i64,
     ) -> Result<Option<i64>> {
-        let conn = self.connect()?;
         let cutoff = now_epoch_secs - max_age_secs;
-        conn.query_row(
+        self.query_opt(
             "SELECT shell_pid FROM work_runs
              WHERE id = (
                  SELECT id FROM work_runs
@@ -1168,9 +1157,7 @@ impl WorkDb {
             params![execution_id, cutoff],
             |row| row.get::<_, Option<i64>>(0),
         )
-        .optional()
         .map(Option::flatten)
-        .map_err(Into::into)
     }
 
     /// The newest LOCAL worker process this work item ever recorded: the
@@ -1287,24 +1274,21 @@ impl WorkDb {
     /// teardown can ask whether a (possibly already terminal) remote worker
     /// is provably gone.
     pub fn latest_remote_run_for_execution(&self, execution_id: &str) -> Result<Option<RemoteRunHandle>> {
-        let conn = self.connect()?;
-        let handle = conn
-            .query_row(
-                "SELECT id, execution_id, host_id, remote_pid FROM work_runs
+        let handle = self.query_opt(
+            "SELECT id, execution_id, host_id, remote_pid FROM work_runs
                  WHERE execution_id = ?1
                  ORDER BY CASE WHEN finished_at IS NULL THEN 0 ELSE 1 END, created_at DESC, id DESC
                  LIMIT 1",
-                [execution_id],
-                |row| {
-                    Ok(RemoteRunHandle {
-                        run_id: row.get(0)?,
-                        execution_id: row.get(1)?,
-                        host_id: row.get(2)?,
-                        remote_pid: row.get(3)?,
-                    })
-                },
-            )
-            .optional()?;
+            [execution_id],
+            |row| {
+                Ok(RemoteRunHandle {
+                    run_id: row.get(0)?,
+                    execution_id: row.get(1)?,
+                    host_id: row.get(2)?,
+                    remote_pid: row.get(3)?,
+                })
+            },
+        )?;
         Ok(handle.filter(|handle| handle.host_id != "local"))
     }
 
@@ -1364,11 +1348,8 @@ impl WorkDb {
     /// crash after `tmux new-session` but before its confirmation write leaves
     /// precisely that recoverable signature.
     pub fn list_adoptable_tmux_runs(&self) -> Result<Vec<TmuxRunHandle>> {
-        let conn = self.connect()?;
         let sql = format!("{TMUX_RUN_SELECT} WHERE {TMUX_RUN_ADOPTABLE_PREDICATE} ORDER BY r.created_at ASC, r.id ASC");
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map([], map_tmux_run_handle)?;
-        collect_rows(rows)
+        self.query_vec(&sql, [], map_tmux_run_handle)
     }
 
     /// Find the durable tmux handle for one exact spawn token, regardless of
@@ -1381,8 +1362,7 @@ impl WorkDb {
     /// Terminal rows are deliberately returned too; their live-process
     /// contradiction is owned by `worker_readoption`.
     pub fn tmux_run_handle_for_spawn_token(&self, spawn_token: &str) -> Result<Option<TmuxRunHandle>> {
-        let conn = self.connect()?;
-        conn.query_row(
+        self.query_opt(
             "SELECT r.id, r.execution_id, r.agent_id, r.transcript_path,
                     r.tmux_server_label, r.tmux_session_name, r.tmux_spawn_token,
                     r.tmux_spawn_state, r.tmux_pane_pid
@@ -1394,13 +1374,10 @@ impl WorkDb {
             params![spawn_token],
             map_tmux_run_handle,
         )
-        .optional()
-        .map_err(Into::into)
     }
 
     /// Return the unfinished local tmux run, then the newest, for one live execution.
     pub fn tmux_run_for_execution(&self, execution_id: &str) -> Result<Option<TmuxRunHandle>> {
-        let conn = self.connect()?;
         let sql = format!(
             "{TMUX_RUN_SELECT} WHERE r.execution_id = ?1 AND {TMUX_RUN_ADOPTABLE_PREDICATE} \
              ORDER BY
@@ -1409,9 +1386,7 @@ impl WorkDb {
                r.id DESC
              LIMIT 1"
         );
-        conn.query_row(&sql, params![execution_id], map_tmux_run_handle)
-            .optional()
-            .map_err(Into::into)
+        self.query_opt(&sql, params![execution_id], map_tmux_run_handle)
     }
 
     /// Whether the newest run for `execution_id` was intended for tmux.
@@ -1420,8 +1395,7 @@ impl WorkDb {
     /// run missing identity must not inherit a prior run's tmux identity.
     /// `None` means no run row exists.
     pub fn latest_run_tmux_hosting_for_execution(&self, execution_id: &str) -> Result<Option<bool>> {
-        let conn = self.connect()?;
-        conn.query_row(
+        self.query_opt(
             "SELECT tmux_hosted FROM work_runs
              WHERE execution_id = ?1
              ORDER BY created_at DESC, id DESC
@@ -1429,8 +1403,6 @@ impl WorkDb {
             params![execution_id],
             |row| row.get::<_, bool>(0),
         )
-        .optional()
-        .map_err(Into::into)
     }
 
     /// Resolve the execution id behind a tmux spawn token, independent of the
@@ -1446,14 +1418,11 @@ impl WorkDb {
     /// at all, which the caller treats as out of scope (a leaked session for
     /// a separate sweep to reap).
     pub fn execution_id_for_tmux_spawn_token(&self, spawn_token: &str) -> Result<Option<String>> {
-        let conn = self.connect()?;
-        conn.query_row(
+        self.query_opt(
             "SELECT execution_id FROM work_runs WHERE tmux_spawn_token = ?1",
             params![spawn_token],
             |row| row.get(0),
         )
-        .optional()
-        .map_err(Into::into)
     }
 
     /// The tmux session identity durably recorded for `execution_id` — the
@@ -1481,8 +1450,7 @@ impl WorkDb {
     /// tmux-hosted" and "an earlier teardown already cleared the columns" —
     /// callers must treat both as nothing left to do.
     pub fn tmux_identity_for_execution(&self, execution_id: &str) -> Result<Option<TmuxIdentity>> {
-        let conn = self.connect()?;
-        conn.query_row(
+        self.query_opt(
             "SELECT tmux_server_label, tmux_session_name, tmux_spawn_token, tmux_pane_pid
              FROM work_runs
              WHERE execution_id = ?1 AND tmux_session_name IS NOT NULL AND tmux_spawn_token IS NOT NULL
@@ -1505,8 +1473,6 @@ impl WorkDb {
                 })
             },
         )
-        .optional()
-        .map_err(Into::into)
     }
 
     /// Clear the tmux identity columns once teardown has verified and
@@ -1636,8 +1602,7 @@ impl WorkDb {
     /// falls back to an older run's observation: a resumed run with no probe
     /// result must remain distinguishable from a prior run's clean exit.
     pub fn tmux_pane_observation_for_execution(&self, execution_id: &str) -> Result<Option<TmuxPaneObservationRecord>> {
-        let conn = self.connect()?;
-        conn.query_row(
+        self.query_opt(
             "SELECT tmux_pane_observation, tmux_observed_pane_dead,
                     tmux_observed_pane_dead_status, tmux_observed_session_name,
                     id, tmux_pane_observation_at
@@ -1667,9 +1632,7 @@ impl WorkDb {
                 }))
             },
         )
-        .optional()
-        .map(|observation| observation.flatten())
-        .map_err(Into::into)
+        .map(Option::flatten)
     }
 
     /// Stamp the actual pane-slot identity onto an existing run record.
