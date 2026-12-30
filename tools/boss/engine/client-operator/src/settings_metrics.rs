@@ -181,7 +181,7 @@ pub(crate) async fn get_host_load(
         .as_ref()
         .map(host_sample_to_proto);
     let samples = db
-        .host_load_samples_since(body.since_epoch_ms)
+        .host_load_samples_between(body.since_epoch_ms, body.until_epoch_ms)
         .map_err(internal)?
         .iter()
         .map(host_sample_to_proto)

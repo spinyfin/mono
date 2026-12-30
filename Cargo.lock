@@ -1251,6 +1251,7 @@ dependencies = [
  "anyhow",
  "axum",
  "bon",
+ "boss-engine-storage-values",
  "boss-engine-utils",
  "boss-protocol",
  "boss-task-scope",

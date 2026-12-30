@@ -223,6 +223,7 @@ async fn host_load_returns_latest_sample_and_series() {
     fixture.db.host_load_insert(&sample(100, 1.0)).unwrap();
     fixture.db.host_load_insert(&sample(300, 3.0)).unwrap();
     fixture.db.host_load_insert(&sample(200, 2.0)).unwrap();
+    fixture.db.host_load_insert(&sample(1_500, 4.0)).unwrap();
 
     let response = clients
         .hosts
@@ -236,7 +237,7 @@ async fn host_load_returns_latest_sample_and_series() {
         .await
         .unwrap()
         .into_inner();
-    assert_eq!(response.current.unwrap().ts_ms, 300);
+    assert_eq!(response.current.unwrap().ts_ms, 1_500);
     assert_eq!(
         response.samples.iter().map(|sample| sample.ts_ms).collect::<Vec<_>>(),
         [100, 200, 300]

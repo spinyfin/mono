@@ -2,7 +2,9 @@
 //!
 //! `bossctl {codex,grok,agy}-homes sweep` — never scans any interactive
 //! provider home. A running engine already sweeps on a schedule; these verbs
-//! are for cleanup between sweeps or while the engine is stopped.
+//! run a pass on demand through the running engine's client API (falling back
+//! to `state.db` only when its `client_operator_api` or
+//! `operator_retention_pass` switch is off).
 
 use std::path::PathBuf;
 

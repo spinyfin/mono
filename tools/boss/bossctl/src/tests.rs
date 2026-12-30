@@ -1132,37 +1132,23 @@ fn dispatch_concurrency_help_uses_current_pool_layout() {
 #[test]
 fn retention_help_prints_the_shared_default_policies() {
     use boss_engine_storage_values::retention_defaults as defaults;
-    assert_eq!(
-        defaults::execution::DEFAULT_MAX_AGE_SECS,
-        boss_engine::work::DEFAULT_RETENTION_MAX_AGE_SECS
+
+    let execution_days = format!(
+        "[default: {}]",
+        defaults::execution::DEFAULT_MAX_AGE_SECS / (24 * 60 * 60)
     );
-    assert_eq!(
-        defaults::execution::DEFAULT_KEEP_PER_WORK_ITEM,
-        boss_engine::work::DEFAULT_RETENTION_KEEP_PER_WORK_ITEM
-    );
-    assert_eq!(
-        defaults::attachments::DEFAULT_MAX_AGE_DAYS,
-        boss_engine::attachments::retention::DEFAULT_MAX_AGE_DAYS
-    );
-    assert_eq!(
-        defaults::attachments::DEFAULT_MAX_TOTAL_BYTES,
-        boss_engine::attachments::retention::DEFAULT_MAX_TOTAL_BYTES
-    );
-    assert_eq!(
-        defaults::home::DEFAULT_MAX_AGE_DAYS,
-        boss_engine::home_retention_sweep::DEFAULT_MAX_AGE_DAYS
-    );
-    assert_eq!(
-        defaults::home::DEFAULT_MAX_TOTAL_BYTES,
-        boss_engine::home_retention_sweep::DEFAULT_MAX_TOTAL_BYTES
-    );
+    let execution_keep = format!("[default: {}]", defaults::execution::DEFAULT_KEEP_PER_WORK_ITEM);
+    let attachment_days = format!("[default: {}]", defaults::attachments::DEFAULT_MAX_AGE_DAYS);
+    let attachment_bytes = format!("[default: {}]", defaults::attachments::DEFAULT_MAX_TOTAL_BYTES);
+    let home_days = format!("[default: {}]", defaults::home::DEFAULT_MAX_AGE_DAYS);
+    let home_bytes = format!("[default: {}]", defaults::home::DEFAULT_MAX_TOTAL_BYTES);
 
     let cases: &[(&[&str], &[&str])] = &[
-        (&["executions", "prune"], &["[default: 14]", "[default: 5]"]),
-        (&["attachments", "sweep"], &["[default: 90]", "[default: 1073741824]"]),
-        (&["codex-homes", "sweep"], &["[default: 14]", "[default: 524288000]"]),
-        (&["grok-homes", "sweep"], &["[default: 14]", "[default: 524288000]"]),
-        (&["agy-homes", "sweep"], &["[default: 14]", "[default: 524288000]"]),
+        (&["executions", "prune"], &[&execution_days, &execution_keep]),
+        (&["attachments", "sweep"], &[&attachment_days, &attachment_bytes]),
+        (&["codex-homes", "sweep"], &[&home_days, &home_bytes]),
+        (&["grok-homes", "sweep"], &[&home_days, &home_bytes]),
+        (&["agy-homes", "sweep"], &[&home_days, &home_bytes]),
     ];
     for (command, expected) in cases {
         let mut argv = vec!["bossctl"];

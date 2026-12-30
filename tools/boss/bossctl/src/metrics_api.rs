@@ -46,7 +46,11 @@ pub(crate) async fn list_metrics(
     prefix: Option<String>,
     live: bool,
 ) -> Result<Option<Vec<MetricLiveEntry>>> {
-    let api = ApiClient::connect_for_state(socket, state_root, PermissionHint::CoordinatorAllowed).await?;
+    let api = if live {
+        ApiClient::connect(socket, PermissionHint::CoordinatorAllowed).await?
+    } else {
+        ApiClient::connect_for_state(socket, state_root, PermissionHint::CoordinatorAllowed).await?
+    };
     let client = SettingsServiceClient::new(api.channel());
     match api
         .call_domain_outcome("/boss.client.v1.SettingsService/ListMetrics", || {

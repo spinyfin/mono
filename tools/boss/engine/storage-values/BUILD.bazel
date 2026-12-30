@@ -14,6 +14,7 @@ rust_library(
         "//tools/boss/cli:__pkg__",
         "//tools/boss/engine/app:__pkg__",
         "//tools/boss/engine/app-test-support:__pkg__",
+        "//tools/boss/engine/attachments:__pkg__",
         "//tools/boss/engine/bedrock-throttle:__pkg__",
         "//tools/boss/engine/completion:__pkg__",
         "//tools/boss/engine/core:__pkg__",

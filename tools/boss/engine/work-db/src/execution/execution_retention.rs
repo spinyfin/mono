@@ -88,11 +88,11 @@ const PRUNABLE_STATUSES_SQL: &str = "'abandoned', 'failed', 'orphaned', 'cancell
 /// Comfortably outlives the window an operator would plausibly need
 /// ("what happened to this task last week?") while still bounding the
 /// hot query path against a pre-spawn-abort storm.
-pub const DEFAULT_RETENTION_MAX_AGE_SECS: i64 = 14 * 24 * 60 * 60;
+pub use boss_engine_storage_values::retention_defaults::execution::DEFAULT_MAX_AGE_SECS as DEFAULT_RETENTION_MAX_AGE_SECS;
 
 /// Default diagnostics floor: always keep at least this many of the most
 /// recent eligible executions per work item, regardless of age.
-pub const DEFAULT_RETENTION_KEEP_PER_WORK_ITEM: u32 = 5;
+pub use boss_engine_storage_values::retention_defaults::execution::DEFAULT_KEEP_PER_WORK_ITEM as DEFAULT_RETENTION_KEEP_PER_WORK_ITEM;
 
 /// Retention bound for [`WorkDb::prune_terminal_executions`]. See the
 /// module doc for the exact semantics of the two fields together.

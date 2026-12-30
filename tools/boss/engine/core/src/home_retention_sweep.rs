@@ -31,10 +31,10 @@ use crate::work::WorkDb;
 pub const DEFAULT_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 /// Default retention window for terminal driver homes across all harnesses.
-pub const DEFAULT_MAX_AGE_DAYS: u64 = 14;
+pub use boss_engine_storage_values::retention_defaults::home::DEFAULT_MAX_AGE_DAYS;
 
 /// Default total-bytes backstop across retained terminal homes per harness.
-pub const DEFAULT_MAX_TOTAL_BYTES: u64 = 500 * 1024 * 1024;
+pub use boss_engine_storage_values::retention_defaults::home::DEFAULT_MAX_TOTAL_BYTES;
 
 /// Per-harness retention specification.
 #[derive(bon::Builder)]

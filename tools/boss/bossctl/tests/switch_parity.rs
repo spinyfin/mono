@@ -758,6 +758,43 @@ async fn live_metrics_and_reset_match_with_switch_on_and_off() {
 }
 
 #[tokio::test]
+async fn live_metrics_show_ignores_boss_db_path_with_switch_on_and_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let other_dir = tempfile::tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("state.db")).unwrap();
+    let other_db = other_dir.path().join("state.db");
+    let _other = WorkDb::open(&other_db).unwrap();
+    let engine = Engine::start(dir.path(), db.clone()).await;
+
+    let mut outputs = Vec::new();
+    for on in [true, false] {
+        seed_live_metrics(&engine);
+        engine.set_switch(on);
+        let output = bossctl(
+            &[
+                "--socket-path",
+                engine.frontend.to_str().unwrap(),
+                "--json",
+                "metrics",
+                "show",
+                "--live",
+                "demo.counter",
+            ],
+            &[("BOSS_DB_PATH", other_db.as_path())],
+        )
+        .await;
+        assert!(
+            output.status.success(),
+            "on={on}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        outputs.push(String::from_utf8_lossy(&output.stdout).into_owned());
+    }
+    assert_eq!(outputs[0], outputs[1]);
+    engine.stop().await;
+}
+
+#[tokio::test]
 async fn prune_and_sweeps_match_with_either_switch_off() {
     let dir = tempfile::tempdir().unwrap();
     let db = WorkDb::open(dir.path().join("state.db")).unwrap();

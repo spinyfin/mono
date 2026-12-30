@@ -43,10 +43,10 @@ use boss_protocol::AttachmentMediaType;
 /// Default retention window. Longer than the 14-day home-retention window
 /// because the artefacts are ~1000x smaller and local inspection may happen
 /// well after a run completes.
-pub const DEFAULT_MAX_AGE_DAYS: u64 = 90;
+pub use boss_engine_storage_values::retention_defaults::attachments::DEFAULT_MAX_AGE_DAYS;
 
 /// Default total-bytes backstop across retained blobs.
-pub const DEFAULT_MAX_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
+pub use boss_engine_storage_values::retention_defaults::attachments::DEFAULT_MAX_TOTAL_BYTES;
 
 /// Env var overriding [`DEFAULT_MAX_AGE_DAYS`].
 pub const MAX_AGE_DAYS_ENV: &str = "BOSS_ATTACHMENT_RETENTION_DAYS";

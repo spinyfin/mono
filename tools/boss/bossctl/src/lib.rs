@@ -245,12 +245,13 @@ enum Command {
     },
     /// Query and manage engine counter / gauge metrics.
     ///
-    /// `list` and `show` read `state.db` directly — they work even
-    /// when the engine is wedged (values may be up to 30s stale due
-    /// to the flush window). `show --live` bypasses the stale window
-    /// by reading in-memory atomics via engine RPC. `reset` always
-    /// goes through engine RPC so the in-memory atomic and the
-    /// database row are cleared in lockstep.
+    /// Every subcommand goes through the running engine's client API
+    /// (falling back to `state.db` only when the engine reports that
+    /// its `client_operator_api` switch is off). `list`, `show`,
+    /// `github`, and `host` return stored data (counter/gauge values
+    /// may be up to 30s stale due to the flush window); `show --live`
+    /// reads in-memory atomics directly, and `reset` clears both the
+    /// in-memory atomic and the database row in lockstep.
     Metrics {
         #[command(subcommand)]
         action: MetricsAction,
@@ -292,10 +293,11 @@ enum Command {
     ///
     /// `cancel` talks to the running engine and marks `queued` /
     /// `ready` / `waiting_dependency` rows `cancelled` so dispatch will
-    /// not spawn workers for moot work. `prune` is retention cleanup of
-    /// already-terminal rows and reads/writes `state.db` directly
-    /// (scoped to this install's state root — `--state-root`,
-    /// `BOSS_DB_PATH`, or `$HOME/Library/Application Support/Boss`).
+    /// not spawn workers for moot work. `prune` runs retention cleanup
+    /// of already-terminal rows through the running engine's client API
+    /// (falling back to `state.db` only when the engine reports that
+    /// its `client_operator_api` or `operator_retention_pass` switch is
+    /// off).
     Executions {
         #[command(subcommand)]
         action: ExecutionsAction,
@@ -307,8 +309,7 @@ enum Command {
     /// deletes a rollout because its cwd is under a cube workspace. Live
     /// (non-terminal) executions are never touched. A running engine already
     /// runs this on a background sweep (`home_retention_sweep`); this
-    /// verb is for on-demand cleanup between sweeps or while the engine is
-    /// stopped.
+    /// verb runs it on demand through the running engine's client API.
     CodexHomes {
         #[command(subcommand)]
         action: homes::HomesAction,
@@ -317,8 +318,8 @@ enum Command {
     /// policy. Mirrors `codex-homes` — see that verb's doc for the shared
     /// shape (only recorded roots are candidates, live executions are
     /// never touched, a running engine already sweeps on its own
-    /// schedule and this verb is for on-demand cleanup between sweeps or
-    /// while the engine is stopped).
+    /// schedule and this verb runs it on demand through the running
+    /// engine's client API).
     ///
     /// A Grok "home" is a run **container** holding both `grok-home/`
     /// (`GROK_HOME`) and `process-home/` (the scoped worker `HOME`); a
@@ -333,8 +334,8 @@ enum Command {
     /// retention policy. Mirrors `grok-homes` — see that verb's doc for the
     /// shared shape (only recorded roots are candidates, live executions
     /// are never touched, a running engine already sweeps on its own
-    /// schedule and this verb is for on-demand cleanup between sweeps or
-    /// while the engine is stopped).
+    /// schedule and this verb runs it on demand through the running
+    /// engine's client API).
     ///
     /// An `agy` "home" is a run **container** holding `process-home/` (the
     /// scoped worker `HOME`, with a SQLite conversation DB and a `brain/`
@@ -349,12 +350,12 @@ enum Command {
     /// Inspect and reclaim stored screenshot evidence (`boss attach`).
     ///
     /// `list` reads `state.db` directly (same resolution as
-    /// `metrics`/`hosts`), so it works even when the engine is wedged and is
+    /// `comments`/`hosts`), so it works even when the engine is wedged and is
     /// the way to find what is stored when the evidence HTTP surface is not
     /// running. `sweep` is on-demand retention: age window plus a
     /// total-bytes backstop, mirroring `codex-homes`/`grok-homes`. A running
-    /// engine already sweeps on its own schedule; this verb is for cleanup
-    /// between sweeps or while the engine is stopped.
+    /// engine already sweeps on its own schedule; this verb runs it on
+    /// demand through the running engine's client API.
     ///
     /// Reclaiming deletes the image bytes and leaves the row as a tombstone,
     /// so an evidence link in an already-merged PR body explains itself
@@ -1104,9 +1105,10 @@ enum ProposalsAction {
 #[derive(Subcommand, Debug)]
 enum MetricsAction {
     /// List all registered counters and gauges with current value and
-    /// last-update time. Reads `state.db` directly — works even when
-    /// the engine is wedged. Values may be up to 30s stale due to the
-    /// flush interval.
+    /// last-update time. Queries stored rows through the running
+    /// engine's client API (falling back to `state.db` only when its
+    /// `client_operator_api` switch is off). Values may be up to 30s
+    /// stale due to the flush interval.
     List {
         /// Filter to metrics whose name starts with this prefix
         /// (e.g. `pr_url_capture`).
@@ -1118,9 +1120,11 @@ enum MetricsAction {
         state_root: Option<PathBuf>,
     },
     /// Show one metric with its description, current value, and
-    /// metadata. Reads `state.db` directly by default; pass `--live`
-    /// to read the in-memory atomic via engine RPC (bypasses the 30s
-    /// flush-staleness window).
+    /// metadata. Queries stored rows through the running engine's
+    /// client API by default (falling back to `state.db` only when its
+    /// `client_operator_api` switch is off); pass `--live` to read the
+    /// in-memory atomic directly (bypasses the 30s flush-staleness
+    /// window).
     Show {
         /// The metric name (e.g.
         /// `pr_url_capture.primary_path.hit`).
@@ -1137,10 +1141,12 @@ enum MetricsAction {
     /// GitHub API usage attributed by subsystem: calls, quota units
     /// spent, and the implied hourly rate against the 5000/hour budget.
     ///
-    /// Reads the per-call `github_api_calls` rows in `state.db` directly
-    /// (same resolution as `metrics list`), which is what the `github_api.*`
-    /// counters cannot answer on their own: a counter is a monotonic
-    /// total, and the GitHub budget is a rate over a rolling hour.
+    /// Queries the per-call `github_api_calls` rows through the running
+    /// engine's client API (falling back to `state.db` only when its
+    /// `client_operator_api` switch is off), which is what the
+    /// `github_api.*` counters cannot answer on their own: a counter is
+    /// a monotonic total, and the GitHub budget is a rate over a
+    /// rolling hour.
     Github {
         /// Look back this many hours (default 24).
         #[arg(long, default_value_t = 24)]
@@ -1150,8 +1156,9 @@ enum MetricsAction {
         state_root: Option<PathBuf>,
     },
     /// Current host-load sample (load average, CPU, memory, swap) and the
-    /// retained series over a time window. Reads `state.db` directly, so
-    /// it works even when the engine is wedged. Text output is in local
+    /// retained series over a time window. Queries the running engine's
+    /// client API (falling back to `state.db` only when its
+    /// `client_operator_api` switch is off). Text output is in local
     /// time; `--json` carries UTC epoch milliseconds.
     Host {
         /// Look back this far: a number plus s/m/h/d (e.g. `30m`, `6h`,
@@ -1917,10 +1924,6 @@ pub(crate) fn open_state_db(state_root: Option<PathBuf>) -> Result<WorkDb> {
     WorkDb::open_existing(db_path).context("opening state.db")
 }
 
-/// `bossctl executions prune` — on-demand retention cleanup of terminal
-/// `work_executions` rows. Opens `state.db` directly via [`resolve_db_path`]
-/// (same resolution `metrics`/`hosts` use), so it is always scoped to this
-/// install's own state, never a cross-install sweep.
 fn print_executions_prune(
     json: bool,
     dry_run: bool,
@@ -1980,6 +1983,10 @@ fn executions_prune_from_db(
     Ok(())
 }
 
+/// `bossctl executions prune` — on-demand retention cleanup of terminal
+/// `work_executions` rows. Runs the pass through the running engine's client
+/// API; `state.db` is used only when the engine reports that
+/// `client_operator_api` or `operator_retention_pass` is off.
 async fn executions_prune(
     socket_path: &Option<String>,
     json: bool,
@@ -2065,9 +2072,6 @@ fn attachments_list(json: bool, state_root: Option<PathBuf>, work_item: Option<S
     Ok(())
 }
 
-/// `bossctl attachments sweep` — on-demand evidence retention. Mirrors
-/// [`homes::homes_sweep`]: same age + total-bytes policy shape, same
-/// `--dry-run`, same "a running engine already does this on a schedule".
 fn print_attachments_sweep(
     json: bool,
     dry_run: bool,
@@ -2152,6 +2156,11 @@ async fn attachments_sweep_from_db(
     Ok(())
 }
 
+/// `bossctl attachments sweep` — on-demand evidence retention. Mirrors
+/// [`homes::homes_sweep`]: same age + total-bytes policy shape, same
+/// `--dry-run`. Runs the pass through the running engine's client API;
+/// `state.db` is used only when the engine reports that
+/// `client_operator_api` or `operator_retention_pass` is off.
 async fn attachments_sweep(
     socket_path: &Option<String>,
     json: bool,
@@ -2497,7 +2506,6 @@ fn points_per_hour(points: i64, span_ms: i64) -> Option<f64> {
     Some(points as f64 * 3_600_000.0 / span_ms as f64)
 }
 
-/// Per-subsystem GitHub API attribution over a time window.
 fn render_github_usage(
     json: bool,
     hours: u32,
@@ -2634,6 +2642,9 @@ fn metrics_github_from_db(json: bool, state_root: Option<PathBuf>, hours: u32) -
     Ok(())
 }
 
+/// Per-subsystem GitHub API attribution over a time window. Queries the
+/// running engine's client API; `state.db` is used only when the engine
+/// reports that `client_operator_api` is off.
 async fn metrics_github(
     socket_path: &Option<String>,
     json: bool,

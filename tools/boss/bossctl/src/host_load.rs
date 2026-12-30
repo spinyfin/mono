@@ -1,10 +1,10 @@
 //! `bossctl metrics host` — the current host-load sample and the retained
 //! series over a time window.
 //!
-//! Reads `state.db` directly (same resolution as `metrics list`), so it
-//! works with the engine wedged. Storage is UTC epoch milliseconds; text
-//! output shows local time, and `--json` keeps the epoch milliseconds so
-//! it is unambiguous to a consumer in any timezone.
+//! Queries the running engine's client API (falling back to `state.db` only
+//! when its `client_operator_api` switch is off). Storage is UTC epoch
+//! milliseconds; text output shows local time, and `--json` keeps the epoch
+//! milliseconds so it is unambiguous to a consumer in any timezone.
 
 use std::path::PathBuf;
 
