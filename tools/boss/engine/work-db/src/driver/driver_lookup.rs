@@ -645,14 +645,29 @@ impl WorkDb {
     /// hop degrades to `None` rather than an error — see
     /// [`Self::answer_agent_driver_slug`] for why this must not fail.
     fn answer_agent_product_default_driver(&self, comment_id: &str) -> Option<String> {
-        let comment = self.get_comment(comment_id).ok().flatten()?;
-        let target = self
-            .resolve_feedback_target(&comment.artifact_kind, &comment.artifact_id)
+        let conn = self.connect().ok()?;
+        answer_agent_owner_product_on(&conn, comment_id)
             .ok()
-            .flatten()?;
-        let owner = self.get_work_item(target.owner_task_id()).ok()?;
-        self.get_product(owner.product_id()).ok().flatten()?.default_driver
+            .flatten()?
+            .default_driver
     }
+}
+
+/// The product owning the document `comment_id` was left on, which an answer
+/// agent for that comment runs under. `None` when a hop no longer resolves.
+pub(crate) fn answer_agent_owner_product_on(conn: &Connection, comment_id: &str) -> Result<Option<Product>> {
+    let Some(comment) = crate::comments::query_comment(conn, comment_id)? else {
+        return Ok(None);
+    };
+    let Some(target) =
+        crate::feedback_target::resolve_feedback_target_on(conn, &comment.artifact_kind, &comment.artifact_id)?
+    else {
+        return Ok(None);
+    };
+    let Some(owner) = query_task(conn, target.owner_task_id())?.filter(|task| task.deleted_at.is_none()) else {
+        return Ok(None);
+    };
+    query_product(conn, &owner.product_id)
 }
 
 #[cfg(test)]

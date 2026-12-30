@@ -20,4 +20,5 @@ mod pre_start_streak;
 mod progression_spawn;
 mod review_batch_dispatch;
 mod revision_gating;
+mod route_shadow;
 mod spawn_failures;

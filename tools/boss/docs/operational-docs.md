@@ -160,5 +160,9 @@
 - Kiro V3 agent and V2 removal (workers and the credit probe always launch
   `--v3` and ignore the host's own engine choice):
   [`tools/boss/docs/investigations/kiro-v3-agent-qualification.md`](investigations/kiro-v3-agent-qualification.md)
+- Router shadow decisions (what `router_shadow` records beside each legacy
+  driver decision, how to turn it off, where the rows are, and what a router
+  fault logs):
+  [`tools/boss/docs/router.md`](router.md)
 - Operator runbooks:
   [`tools/boss/docs/runbooks/`](runbooks/)

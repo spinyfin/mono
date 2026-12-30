@@ -554,6 +554,9 @@ pub struct WorkDb {
     /// See [`Self::usage_generation`].
     #[builder(default)]
     usage_generation: Arc<std::sync::atomic::AtomicU64>,
+    /// See [`Self::install_shadow_router`].
+    #[builder(default)]
+    route_shadow: Arc<std::sync::OnceLock<route_shadow::Installed>>,
 }
 
 impl Clone for WorkDb {
@@ -574,6 +577,7 @@ impl Clone for WorkDb {
             persona_metrics: Arc::clone(&self.persona_metrics),
             token_generator: Arc::clone(&self.token_generator),
             usage_generation: Arc::clone(&self.usage_generation),
+            route_shadow: Arc::clone(&self.route_shadow),
         }
     }
 }
@@ -960,6 +964,8 @@ mod revision_helpers;
 pub mod revision_rebase_policy;
 pub mod revision_sequencing;
 mod route_decisions;
+mod route_flags;
+mod route_shadow;
 mod run_provider_requests;
 mod run_report_limit;
 mod run_rows;
@@ -1194,6 +1200,8 @@ pub use route_decisions::{
     ROUTE_MODE_ENFORCE, ROUTE_MODE_SHADOW, RecordRouteDecisionInput, RecordRouteDecisionOutcome, RouteDecision,
     RouteDecisionFilter,
 };
+pub use route_flags::is_router_flag;
+pub use route_shadow::{ShadowRoute, ShadowRouteRequest, ShadowRouter};
 pub use run_report_limit::{RunReportLimit, RunReportLimitResolution};
 pub use run_rows::REDISPATCH_PID_TRUST_SECS;
 pub use schema_init::table_exists;

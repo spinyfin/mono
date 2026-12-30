@@ -23,7 +23,6 @@ const SAMPLE_FRESH_SECS: i64 = boss_work_db::DRIVER_QUOTA_SAMPLE_INTERVAL.as_sec
 
 /// Build a [`FleetSnapshot`] from stored probes, holds, launches and history.
 /// Reads inside one work-db transaction and does not contact any provider.
-/// Unused outside tests until shadow routing lands.
 pub fn load_fleet_snapshot(db: &WorkDb, now_epoch_s: i64) -> Result<FleetSnapshot> {
     Ok(map_fleet_snapshot(
         db.load_router_fleet_inputs(now_epoch_s)?,
@@ -31,7 +30,7 @@ pub fn load_fleet_snapshot(db: &WorkDb, now_epoch_s: i64) -> Result<FleetSnapsho
     ))
 }
 
-fn map_fleet_snapshot(inputs: RouterFleetInputs, now_epoch_s: i64) -> FleetSnapshot {
+pub(crate) fn map_fleet_snapshot(inputs: RouterFleetInputs, now_epoch_s: i64) -> FleetSnapshot {
     let mut drivers = BTreeMap::new();
     for slug in &DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
         drivers.insert(

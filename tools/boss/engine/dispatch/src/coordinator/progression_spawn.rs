@@ -190,6 +190,8 @@ impl ExecutionCoordinator {
                     .await;
             }
             Ok(outcome) => {
+                self.work_db
+                    .note_route_launch_outcome(&execution.id, boss_work_db::ROUTE_LAUNCH_OUTCOME_STARTED);
                 self.pre_start_streaks.record_success(&streak_key);
                 let run = match outcome.slot_id {
                     Some(slot_id) => self
@@ -296,6 +298,8 @@ impl ExecutionCoordinator {
                     error = %format!("{err:#}"),
                     "progression driver credentials unavailable; sign in on the host; preserving item retries"
                 );
+                self.work_db
+                    .note_route_launch_outcome(&execution.id, boss_work_db::ROUTE_LAUNCH_OUTCOME_FAILED_BEFORE_BRIEF);
                 self.dispatch_events
                     .emit(
                         DispatchEvent::new(Stage::SpawnFailed, DispatchOutcome::Error, &execution.id)
@@ -347,6 +351,8 @@ impl ExecutionCoordinator {
                 }
             }
             Err(err) => {
+                self.work_db
+                    .note_route_launch_outcome(&execution.id, boss_work_db::ROUTE_LAUNCH_OUTCOME_FAILED_BEFORE_BRIEF);
                 let err_detail = format!("{err:#}");
                 tracing::error!(
                     execution_id = %execution.id,
