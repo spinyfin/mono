@@ -203,8 +203,7 @@ private struct WindowContentView: View, @MainActor Equatable {
         .task(id: model.isConnected) {
             guard model.isConnected else { return }
             while !Task.isCancelled {
-                model.criticalPriorityRequests.removeAll { $0.expiresAt <= Date() }
-                model.engine.sendLine(["type": "list_critical_priority_requests"], reportIfDisconnected: false)
+                model.pollCriticalPriorityRequests()
                 do { try await Task.sleep(for: .seconds(5)) } catch { return }
             }
         }

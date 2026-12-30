@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import XCTest
 @testable import Boss
@@ -20,6 +21,25 @@ final class CriticalPriorityBannerTests: XCTestCase {
         model.applyEventForTest(.criticalPriorityResolved("unknown"))
         XCTAssertEqual(model.criticalPriorityRequests.count, 1)
         model.applyEventForTest(.criticalPriorityResolved("request"))
+        XCTAssertTrue(model.criticalPriorityRequests.isEmpty)
+    }
+
+    func testAPollOrReplyThatChangesNothingDoesNotPublishTheModel() throws {
+        let model = ChatViewModel(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
+        let request = try request()
+        model.applyEventForTest(.criticalPriorityRequests([request]))
+        var publishes = 0
+        let subscription = model.objectWillChange.sink { publishes += 1 }
+        defer { subscription.cancel() }
+
+        model.pollCriticalPriorityRequests(now: request.expiresAt.addingTimeInterval(-1))
+        model.applyEventForTest(.criticalPriorityRequests([request]))
+        model.applyEventForTest(.criticalPriorityResolved("unknown"))
+        XCTAssertEqual(publishes, 0)
+        XCTAssertEqual(model.criticalPriorityRequests, [request])
+
+        model.pollCriticalPriorityRequests(now: request.expiresAt)
+        XCTAssertEqual(publishes, 1)
         XCTAssertTrue(model.criticalPriorityRequests.isEmpty)
     }
 
