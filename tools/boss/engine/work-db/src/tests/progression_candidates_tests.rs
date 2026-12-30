@@ -1156,45 +1156,16 @@ fn an_earlier_runs_action_ends_a_later_runs_cooldown() {
 }
 
 #[test]
-fn unchanged_explicit_configuration_is_republished_after_the_reset() {
+fn unchanged_explicit_configuration_is_republished_when_the_report_is_missing() {
     let f = fixture();
     let settings = ProgressionSettings::builder().cooldown_secs(48 * HOUR).build();
     f.db.configure_progression_calibration(&settings).unwrap();
     f.db.calibrate_progression(now()).unwrap();
-    super::progression_events::migrate_reset_calibrated_cooldown(&f.db.connect().unwrap()).unwrap();
+    f.sql("DELETE FROM metadata WHERE key IN ('progression.cooldown_secs', 'progression.calibration')");
     f.db.configure_progression_calibration(&settings).unwrap();
     assert_eq!(
         f.db.get_metadata("progression.cooldown_secs").unwrap().as_deref(),
         Some("172800")
-    );
-}
-
-#[test]
-fn the_calibrated_cooldown_is_reset_to_the_default_by_the_migration() {
-    let f = fixture();
-    let id = f.stuck_chore("Calibrated cooldown");
-    // What an engine that calibrated the cooldown left behind.
-    f.sql(
-        "INSERT OR REPLACE INTO metadata(key, value) VALUES ('progression.cooldown_secs', '187680');
-         INSERT OR REPLACE INTO metadata(key, value) VALUES ('progression.calibration', '{}')",
-    );
-    finished_progression_run(&f, &id, ExecutionStatus::Completed, 7 * HOUR);
-    f.assert_candidate(&id, false);
-
-    {
-        let conn = f.db.connect().unwrap();
-        super::progression_events::migrate_reset_calibrated_cooldown(&conn).unwrap();
-    }
-    assert_eq!(f.db.get_metadata("progression.cooldown_secs").unwrap(), None);
-    assert_eq!(f.db.get_metadata("progression.calibration").unwrap(), None);
-    f.assert_candidate(&id, true);
-
-    // The next calibration publishes the default, not a measurement, and an
-    // explicit setting still wins.
-    f.db.calibrate_progression(now()).unwrap();
-    assert_eq!(
-        f.db.get_metadata("progression.cooldown_secs").unwrap().as_deref(),
-        Some("21600")
     );
 }
 

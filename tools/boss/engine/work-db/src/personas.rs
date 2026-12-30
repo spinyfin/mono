@@ -28,19 +28,6 @@ pub(super) fn new_metrics_registry() -> Arc<boss_metrics::Registry> {
     registry
 }
 
-pub(super) fn migrate(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "ALTER TABLE work_runs ADD COLUMN persona TEXT;
-         ALTER TABLE work_runs ADD COLUMN persona_lease_active INTEGER NOT NULL DEFAULT 0
-             CHECK (persona_lease_active IN (0, 1));
-         CREATE UNIQUE INDEX work_runs_live_persona ON work_runs(persona)
-             WHERE persona_lease_active = 1;
-         CREATE UNIQUE INDEX work_runs_execution_persona_lease ON work_runs(execution_id)
-             WHERE persona_lease_active = 1;",
-    )?;
-    Ok(())
-}
-
 /// Called inside the spawn/restoration transaction, after inserting the row.
 /// Returns whether this call allocated a new overflow lease.
 pub(super) fn allocate(conn: &Connection, run_id: &str) -> Result<bool> {

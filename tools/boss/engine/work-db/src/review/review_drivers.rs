@@ -1,5 +1,4 @@
-//! Persisted two-driver pre-merge reviewer pair and the `agy_reviewer` role
-//! CHECK migration.
+//! Persisted two-driver pre-merge reviewer pair.
 //!
 //! Dispatch reads this pair when minting a new pre-merge batch. Batches that
 //! are already collecting keep the members written at dispatch. Missing
@@ -17,60 +16,7 @@ use crate::WorkDb;
 /// for a new pair. Sorted for the RPC `eligible` list.
 const ELIGIBLE_REVIEW_DRIVERS: [&str; 3] = ["agy", "claude", "codex"];
 
-pub(crate) const AGY_REVIEWER_ROLE_MIGRATION_ID: &str = "20261130_1800_agy_reviewer_role";
-
 const METADATA_KEY_REVIEW_DRIVERS: &str = "review_drivers";
-
-const OLD_MEMBER_ROLE_CHECK: &str =
-    "role IN ('claude_reviewer', 'codex_reviewer', 'grok_reviewer', 'supervisor', 'post_merge_reviewer')";
-const NEW_MEMBER_ROLE_CHECK: &str = "role IN ('agy_reviewer', 'claude_reviewer', 'codex_reviewer', 'grok_reviewer', 'supervisor', 'post_merge_reviewer')";
-
-/// Rebuild `pr_review_batch_members` so its role CHECK accepts `agy_reviewer`
-/// while preserving rows, `pr_review_batch_members_batch_idx`, and the
-/// `board_changes_pr_review_batch_members_*` triggers.
-pub(crate) fn migrate_agy_reviewer_role(conn: &Connection) -> Result<()> {
-    let schema: String = conn.query_row(
-        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'pr_review_batch_members'",
-        [],
-        |row| row.get(0),
-    )?;
-    if !schema.contains(NEW_MEMBER_ROLE_CHECK) {
-        if !schema.contains(OLD_MEMBER_ROLE_CHECK) {
-            bail!("pr_review_batch_members role CHECK is not the expected constraint: {schema}");
-        }
-        let indexes = conn
-            .prepare(
-                "SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'pr_review_batch_members' AND sql IS NOT NULL",
-            )?
-            .query_map([], |row| row.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        // SQLite stores the name quoted once the table has been through an
-        // `ALTER TABLE ... RENAME`, so accept both spellings.
-        let renamed = [
-            "CREATE TABLE pr_review_batch_members",
-            "CREATE TABLE \"pr_review_batch_members\"",
-        ]
-        .iter()
-        .find_map(|head| {
-            schema
-                .starts_with(head)
-                .then(|| schema.replacen(head, "CREATE TABLE pr_review_batch_members_new", 1))
-        })
-        .ok_or_else(|| anyhow::anyhow!("pr_review_batch_members has an unexpected CREATE statement: {schema}"))?;
-        let new_schema = renamed.replace(OLD_MEMBER_ROLE_CHECK, NEW_MEMBER_ROLE_CHECK);
-        conn.execute_batch(&new_schema)?;
-        conn.execute_batch(
-            "INSERT INTO pr_review_batch_members_new SELECT * FROM pr_review_batch_members;
-             DROP TABLE pr_review_batch_members;
-             ALTER TABLE pr_review_batch_members_new RENAME TO pr_review_batch_members;",
-        )?;
-        for index in indexes {
-            conn.execute_batch(&index)?;
-        }
-    }
-    crate::board_projection_schema::migrate(conn)?;
-    Ok(())
-}
 
 pub fn eligible_review_drivers() -> Vec<String> {
     ELIGIBLE_REVIEW_DRIVERS.iter().map(|slug| (*slug).to_owned()).collect()

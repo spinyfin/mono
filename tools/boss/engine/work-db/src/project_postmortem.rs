@@ -28,65 +28,11 @@ pub(crate) const POSTMORTEM_DONE_WORK_SQL: &str = "SELECT name, pr_url FROM task
 
 /// The EXISTS the `project_postmortem_task_changed` trigger uses. Exposed so
 /// the plan test can `EXPLAIN` it; `OLD.project_id` is bound as `?1`.
+#[cfg(test)]
 pub(crate) const POSTMORTEM_TRIGGER_DONE_EXISTS_SQL: &str = "SELECT 1 FROM tasks INDEXED BY tasks_project_idx
                 WHERE project_id = ?1
                 AND kind IN ('project_task', 'investigation')
                 AND status = 'done' AND deleted_at IS NULL";
-
-pub(super) const TASK_CHANGED_TRIGGER_MIGRATION_ID: &str = "20261121_2100_postmortem_task_project_index";
-
-/// Recreates `project_postmortem_task_changed` so its EXISTS seeks the
-/// project's rows through `tasks_project_idx` instead of every `done` task.
-pub(crate) fn migrate_task_changed_trigger_project_index(conn: &Connection) -> Result<()> {
-    let exists = POSTMORTEM_TRIGGER_DONE_EXISTS_SQL.replace("?1", "OLD.project_id");
-    conn.execute_batch(&format!(
-        "DROP TRIGGER IF EXISTS project_postmortem_task_changed;
-        CREATE TRIGGER project_postmortem_task_changed
-        AFTER UPDATE OF status, project_id, deleted_at ON tasks
-        WHEN OLD.project_id IS NOT NULL AND OLD.deleted_at IS NULL
-          AND OLD.kind != 'design_postmortem'
-          AND (OLD.kind != 'design' OR EXISTS ({exists}))
-          AND OLD.status NOT IN ('done', 'archived')
-          AND (NEW.status IN ('done', 'archived') OR NEW.deleted_at IS NOT NULL
-               OR NEW.project_id IS NOT OLD.project_id)
-        BEGIN
-            INSERT OR IGNORE INTO project_postmortem_signals VALUES (OLD.project_id);
-        END;"
-    ))?;
-    Ok(())
-}
-
-pub(crate) fn migrate_project_postmortem_signals(conn: &Connection) -> Result<()> {
-    // Signals are written in the mutation's transaction, including direct SQL
-    // writers (merge reconciliation and cascade deletion). No historical rows
-    // are seeded: installing this feature must not backfill old projects.
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS project_postmortem_signals (
-            project_id TEXT PRIMARY KEY REFERENCES projects(id)
-        );
-        CREATE TRIGGER IF NOT EXISTS project_postmortem_task_changed
-        AFTER UPDATE OF status, project_id, deleted_at ON tasks
-        WHEN OLD.project_id IS NOT NULL AND OLD.deleted_at IS NULL
-          AND OLD.kind != 'design_postmortem'
-          AND (OLD.kind != 'design' OR EXISTS (
-              SELECT 1 FROM tasks WHERE project_id = OLD.project_id
-                AND kind IN ('project_task', 'investigation')
-                AND status = 'done' AND deleted_at IS NULL))
-          AND OLD.status NOT IN ('done', 'archived')
-          AND (NEW.status IN ('done', 'archived') OR NEW.deleted_at IS NOT NULL
-               OR NEW.project_id IS NOT OLD.project_id)
-        BEGIN
-            INSERT OR IGNORE INTO project_postmortem_signals VALUES (OLD.project_id);
-        END;
-        CREATE TRIGGER IF NOT EXISTS project_postmortem_project_done
-        AFTER UPDATE OF status ON projects
-        WHEN NEW.status = 'done' AND OLD.status != 'done'
-        BEGIN
-            INSERT OR IGNORE INTO project_postmortem_signals VALUES (NEW.id);
-        END;",
-    )?;
-    Ok(())
-}
 
 #[work_db_boundary::instrument]
 impl WorkDb {

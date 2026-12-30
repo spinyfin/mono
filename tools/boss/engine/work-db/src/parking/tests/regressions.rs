@@ -96,13 +96,6 @@ fn bulk_dispatch_skips_parked_and_human_rows_without_losing_other_work() {
 #[test]
 fn revision_keeps_direct_parent_stamp_after_project_unpark() {
     let (_dir, db, product) = fixture();
-    // Reproduce an already-deployed database whose original trigger exists.
-    let conn = db.connect_new().unwrap();
-    conn.execute_batch("DROP TRIGGER tasks_born_parked_in_parked_project;")
-        .unwrap();
-    conn.execute_batch(PARKING_MEMBERSHIP_TRIGGERS).unwrap();
-    migrate_membership(&conn).unwrap();
-    migrate_membership(&conn).unwrap();
     let project = project(&db, &product, "parked project");
     let parent = project_task(&db, &product, &project, "parent");
     park(&db, &project);

@@ -162,8 +162,6 @@ use boss_protocol::{
     parked_via_project,
 };
 
-pub(super) const MIGRATION_ID: &str = "20261104_0145_task_parking";
-
 /// Ledger basis: the owner parked a row directly.
 pub const BASIS_PARKED: &str = "parked";
 /// Ledger basis: the owner un-parked a row directly.
@@ -175,133 +173,6 @@ pub const BASIS_PROJECT_UNPARK_CASCADE: &str = "project_unpark_cascade";
 
 /// The reason recorded on a never-started execution cancelled by a park.
 pub const CANCEL_REASON_PARKED: &str = "parked";
-
-const PARKED_COLUMNS: [&str; 4] = ["parked_at", "parked_by", "parked_reason", "parked_via"];
-
-/// Rows that are parked because of a project are stamped by these triggers, so
-/// every insert path — the planner's auto-populate, a follow-up mint, `boss
-/// task create --project`, a revision — is covered without each one knowing
-/// about parking. The park time is the project's own: a child is "parked
-/// since" the owner decided, not since the child was created.
-const PARKING_MEMBERSHIP_TRIGGERS: &str = "
-CREATE TRIGGER IF NOT EXISTS tasks_born_parked_in_parked_project
-AFTER INSERT ON tasks
-WHEN NEW.parked_at IS NULL AND NEW.project_id IS NOT NULL
- AND EXISTS (SELECT 1 FROM projects WHERE id = NEW.project_id AND parked_at IS NOT NULL)
-BEGIN
-    UPDATE tasks SET
-        parked_at = (SELECT parked_at FROM projects WHERE id = NEW.project_id),
-        parked_by = (SELECT parked_by FROM projects WHERE id = NEW.project_id),
-        parked_reason = (SELECT parked_reason FROM projects WHERE id = NEW.project_id),
-        parked_via = 'project:' || NEW.project_id
-    WHERE id = NEW.id;
-END;
-CREATE TRIGGER IF NOT EXISTS tasks_park_follows_project_membership
-AFTER UPDATE OF project_id ON tasks
-WHEN NEW.project_id IS NOT OLD.project_id
-BEGIN
-    UPDATE tasks SET parked_at = NULL, parked_by = NULL, parked_reason = NULL, parked_via = NULL
-    WHERE id = NEW.id AND OLD.project_id IS NOT NULL AND parked_via = 'project:' || OLD.project_id;
-    UPDATE tasks SET
-        parked_at = (SELECT parked_at FROM projects WHERE id = NEW.project_id),
-        parked_by = (SELECT parked_by FROM projects WHERE id = NEW.project_id),
-        parked_reason = (SELECT parked_reason FROM projects WHERE id = NEW.project_id),
-        parked_via = 'project:' || NEW.project_id
-    WHERE id = NEW.id AND parked_at IS NULL AND NEW.project_id IS NOT NULL
-      AND EXISTS (SELECT 1 FROM projects WHERE id = NEW.project_id AND parked_at IS NOT NULL);
-END;
-CREATE TRIGGER IF NOT EXISTS tasks_born_parked_with_parked_parent
-AFTER INSERT ON tasks
-WHEN NEW.kind = 'revision' AND NEW.parked_at IS NULL AND NEW.parent_task_id IS NOT NULL
- AND EXISTS (
-    SELECT 1 FROM tasks parent
-    WHERE parent.id = NEW.parent_task_id
-      AND parent.parked_at IS NOT NULL
-      AND parent.status NOT IN ('done', 'archived')
- )
-BEGIN
-    UPDATE tasks SET
-        parked_at = (SELECT parked_at FROM tasks WHERE id = NEW.parent_task_id),
-        parked_by = (SELECT parked_by FROM tasks WHERE id = NEW.parent_task_id),
-        parked_reason = (SELECT parked_reason FROM tasks WHERE id = NEW.parent_task_id),
-        parked_via = (SELECT parked_via FROM tasks WHERE id = NEW.parent_task_id)
-    WHERE id = NEW.id;
-END;";
-
-/// Trigger SQL names only parking-owned tables, never `task_status_audit*`.
-/// SQLite re-parses every trigger on `ALTER TABLE`; a body that named the
-/// ledger would fail upgrade tests that drop those tables first.
-const PARKING_AUDIT_TRIGGERS: &str = "
-CREATE TABLE IF NOT EXISTS parking_audit_context (
-    singleton INTEGER PRIMARY KEY CHECK(singleton = 1) DEFAULT 1,
-    basis TEXT NOT NULL,
-    actor TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS parking_audit_sink (
-    work_item_id TEXT NOT NULL,
-    old_value TEXT,
-    new_value TEXT,
-    actor TEXT NOT NULL,
-    changed_at TEXT NOT NULL,
-    basis TEXT NOT NULL
-);
-CREATE TRIGGER IF NOT EXISTS parking_audit_parked_at
-AFTER UPDATE OF parked_at ON tasks
-WHEN OLD.parked_at IS NOT NEW.parked_at
-BEGIN
-    INSERT INTO parking_audit_sink (work_item_id, old_value, new_value, actor, changed_at, basis)
-    VALUES (
-        NEW.id, OLD.parked_at, NEW.parked_at,
-        COALESCE((SELECT actor FROM parking_audit_context), NEW.last_status_actor),
-        strftime('%s','now'),
-        COALESCE((SELECT basis FROM parking_audit_context), 'unattributed_write')
-    );
-END;";
-
-pub(super) fn migrate(conn: &Connection) -> Result<()> {
-    for table in ["tasks", "projects"] {
-        for column in PARKED_COLUMNS {
-            if !crate::schema_init::table_has_column(conn, table, column)? {
-                conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"))?;
-            }
-        }
-    }
-    conn.execute_batch(PARKING_AUDIT_TRIGGERS)?;
-    conn.execute_batch(PARKING_MEMBERSHIP_TRIGGERS)?;
-    Ok(())
-}
-
-/// Replace membership triggers on existing databases as well as fresh installs.
-pub(super) fn migrate_membership(conn: &Connection) -> Result<()> {
-    conn.execute_batch("DROP TRIGGER IF EXISTS tasks_born_parked_in_parked_project;")?;
-    conn.execute_batch(&PARKING_MEMBERSHIP_TRIGGERS.replacen(
-        "WHEN NEW.parked_at IS NULL AND NEW.project_id IS NOT NULL",
-        "WHEN NEW.parked_at IS NULL AND NEW.project_id IS NOT NULL
- AND NOT (NEW.kind = 'revision' AND EXISTS (
-    SELECT 1 FROM tasks p WHERE p.id = NEW.parent_task_id
-      AND p.parked_at IS NOT NULL AND p.status NOT IN ('done', 'archived')
- ))",
-        1,
-    ))?;
-    conn.execute_batch(
-        "
-CREATE TRIGGER IF NOT EXISTS tasks_reopened_in_parked_project
-AFTER UPDATE OF status, deleted_at ON tasks
-WHEN NEW.status NOT IN ('done', 'archived') AND NEW.deleted_at IS NULL
- AND (OLD.status IN ('done', 'archived') OR OLD.deleted_at IS NOT NULL)
- AND NEW.parked_at IS NULL
- AND EXISTS (SELECT 1 FROM projects WHERE id = NEW.project_id AND parked_at IS NOT NULL)
-BEGIN
-    UPDATE tasks SET
-        parked_at = (SELECT parked_at FROM projects WHERE id = NEW.project_id),
-        parked_by = (SELECT parked_by FROM projects WHERE id = NEW.project_id),
-        parked_reason = (SELECT parked_reason FROM projects WHERE id = NEW.project_id),
-        parked_via = 'project:' || NEW.project_id
-    WHERE id = NEW.id;
-END;",
-    )?;
-    Ok(())
-}
 
 /// True when `err` is SQLite's "no such table: {table}". Upgrade tests drop
 /// parking and ledger tables in-process before `ALTER TABLE` rewrite, so
@@ -1251,18 +1122,6 @@ mod tests {
             .into_iter()
             .find(|row| row.work_item_id == id)
             .map(|row| row.bucket)
-    }
-
-    #[test]
-    fn migration_is_idempotent_and_adds_columns_to_both_tables() {
-        let (_dir, db, _) = fixture();
-        let conn = db.connect().unwrap();
-        for table in ["tasks", "projects"] {
-            for column in PARKED_COLUMNS {
-                assert!(crate::schema_init::table_has_column(&conn, table, column).unwrap());
-            }
-        }
-        migrate(&conn).unwrap();
     }
 
     #[test]

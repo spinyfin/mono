@@ -8,49 +8,6 @@
 use super::*;
 use boss_engine_storage_values::driver_failure_streak::worker_kind_label_sql;
 
-pub(crate) fn migrate(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS post_start_islands (
-             id INTEGER PRIMARY KEY AUTOINCREMENT,
-             driver TEXT NOT NULL, worker_kind TEXT NOT NULL,
-             failures INTEGER NOT NULL DEFAULT 0, recent_items INTEGER NOT NULL DEFAULT 0,
-             distinct_items INTEGER NOT NULL DEFAULT 0
-         );
-         CREATE TABLE IF NOT EXISTS post_start_items (
-             island INTEGER NOT NULL REFERENCES post_start_islands(id),
-             work_item_id TEXT NOT NULL, failures INTEGER NOT NULL,
-             PRIMARY KEY(island, work_item_id)
-         );
-         CREATE TABLE IF NOT EXISTS post_start_pairs (
-             driver TEXT NOT NULL, worker_kind TEXT NOT NULL,
-             island INTEGER NOT NULL REFERENCES post_start_islands(id),
-             PRIMARY KEY(driver, worker_kind)
-         );
-         CREATE TABLE IF NOT EXISTS post_start_terminals (
-             sequence INTEGER PRIMARY KEY AUTOINCREMENT,
-             execution_id TEXT NOT NULL UNIQUE REFERENCES work_executions(id) ON DELETE CASCADE,
-             island INTEGER REFERENCES post_start_islands(id)
-         );
-         CREATE TABLE IF NOT EXISTS post_start_members (
-             execution_id TEXT PRIMARY KEY REFERENCES work_executions(id) ON DELETE CASCADE,
-             sequence INTEGER NOT NULL UNIQUE,
-             island INTEGER NOT NULL REFERENCES post_start_islands(id),
-             work_item_id TEXT NOT NULL, finish_epoch INTEGER NOT NULL
-         );
-         CREATE INDEX IF NOT EXISTS post_start_members_island ON post_start_members(island, sequence);",
-    )?;
-    refresh_triggers(conn)?;
-    // One-time upgrade replay. Older rows have only second-resolution finish
-    // times; new transitions use the sequence above, including same-second ones.
-    conn.execute_batch(
-        "INSERT OR IGNORE INTO post_start_terminals(execution_id)
-         SELECT id FROM work_executions
-         WHERE status IN ('completed', 'failed', 'orphaned', 'abandoned')
-         ORDER BY COALESCE(CAST(finished_at AS INTEGER), CAST(created_at AS INTEGER)), rowid;",
-    )?;
-    Ok(())
-}
-
 /// Refresh generated worker-kind cases on upgrade, including newly added
 /// execution kinds, without replaying or scanning terminal history.
 pub(crate) fn refresh_triggers(conn: &Connection) -> Result<()> {

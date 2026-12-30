@@ -21,52 +21,6 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::recurring_read_indexes::terminal_execution_statuses_sql;
 
-/// Ledger id of the migration that adds `work_runs.usage_updated_at` and its
-/// partial index so late post-finish usage updates remain visible to sparse
-/// quota captures.
-pub(super) const USAGE_UPDATED_AT_MIGRATION_ID: &str = "20261210_0241_work_runs_usage_updated_at";
-
-pub(super) fn migrate_usage_updated_at(conn: &Connection) -> Result<()> {
-    if !super::schema_init::table_has_column(conn, "work_runs", "usage_updated_at")? {
-        conn.execute_batch("ALTER TABLE work_runs ADD COLUMN usage_updated_at INTEGER;")?;
-    }
-    conn.execute_batch(
-        "CREATE INDEX IF NOT EXISTS work_runs_usage_updated_at_idx
-             ON work_runs(usage_updated_at)
-             WHERE usage_updated_at IS NOT NULL;",
-    )?;
-    Ok(())
-}
-
-pub(super) fn migrate(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS driver_quota_token_captures (
-             sample_id INTEGER PRIMARY KEY REFERENCES driver_quota_snapshots(id) ON DELETE CASCADE
-         );
-         CREATE TABLE IF NOT EXISTS driver_quota_token_capture_runs (
-             sample_id                INTEGER NOT NULL REFERENCES driver_quota_token_captures(sample_id) ON DELETE CASCADE,
-             run_id                   TEXT    NOT NULL,
-             input_tokens             INTEGER,
-             output_tokens            INTEGER,
-             cache_creation_tokens    INTEGER,
-             cache_creation_5m_tokens INTEGER,
-             cache_creation_1h_tokens INTEGER,
-             cache_read_tokens        INTEGER,
-             agent_active_ms          INTEGER,
-             usage_unavailable        INTEGER NOT NULL DEFAULT 0,
-             finished                 INTEGER NOT NULL DEFAULT 0,
-             PRIMARY KEY (sample_id, run_id)
-         ) WITHOUT ROWID;
-         CREATE INDEX IF NOT EXISTS work_runs_unfinished_idx
-             ON work_runs(execution_id, id)
-             WHERE finished_at IS NULL;
-         CREATE INDEX IF NOT EXISTS work_runs_finished_at_epoch_idx
-             ON work_runs(CAST(finished_at AS INTEGER))
-             WHERE finished_at IS NOT NULL;",
-    )?;
-    Ok(())
-}
-
 /// Candidate row read from `work_runs` before filtering to the target driver
 /// and suppressing unchanged finished runs.
 #[derive(Debug, Clone)]

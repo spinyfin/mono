@@ -7,42 +7,75 @@ use migrations::Migration;
 /// deleted. Every supported database records these ids without running them;
 /// they stay known so a database that applied them still opens.
 pub(super) const SQUASHED: &[&str] = &[
+    "00000000_0000_v033_postmortem_signals",
+    "00000000_0000_v034_operator_questions",
+    "00000000_0000_v036_question_summaries",
+    "00000000_0000_v037_personas",
     "00000000_0000_v051_ci_failure_identity",
     "20261009_1445_host_load_samples",
     "20261029_0420_sol_selection",
     "20261029_1430_critical_requests",
+    "20261029_1807_operator_question_stuck_classification",
     "20261030_0900_sol_default_full_share",
     "20261102_1500_conflict_architectural_mismatch",
     "20261102_2105_recovery_fresh_start",
+    "20261103_0501_preserved_execution_tip",
     "20261103_1800_execution_wait_history",
     "20261103_1800_operator_forced_admission",
+    "20261104_0145_task_parking",
+    "20261104_1700_workspace_lease_boundary",
+    "20261105_1200_workspace_lease_generation",
+    "20261106_1200_progression_grace_waived_at",
+    "20261106_1205_execution_created_via",
+    "20261106_1210_progression_candidate_views",
+    "20261107_0543_parking_membership",
     "20261107_0815_execution_bookmark_has_recovery_head",
+    "20261107_1730_progression_grace_waived_at",
+    "20261108_2100_parking_cancel_provenance",
     "20261109_0451_explicit_launch_focus",
     "20261109_1500_conflict_workspace_recovery",
     "20261109_1500_execution_bookmark_retire_prune_state",
+    "20261109_1930_preserved_archive_cleanup",
     "20261110_0755_legacy_store_cleanup",
+    "20261110_1600_progression_actions",
+    "20261110_1800_progression_ladder",
     "20261111_1900_conflict_resolution_deferral",
     "20261111_2350_four_way_driver_split",
     "20261112_0001_conflict_ladder_outcomes",
+    "20261113_0633_dispatch_failure_history",
     "20261115_0110_merge_evidence",
+    "20261117_0210_operator_question_dismissal",
+    "20261118_0918_board_runtime_epoch_run_finished",
     "20261118_1030_answer_proposed_edits",
     "20261118_1200_merge_confirmed_revisions",
     "20261118_1700_task_auto_stop_ack",
     "20261118_2035_merge_intents",
     "20261120_0657_merge_intent_dequeues",
+    "20261120_2240_progression_cooldown_reset",
     "20261121_2000_fold_launch_flags_into_shares",
+    "20261121_2100_postmortem_task_project_index",
+    "20261122_0423_reconcile_history",
+    "20261122_0630_work_db_periodic_sweep_indexes",
+    "20261122_1600_tasks_merge_queue_live_idx",
     "20261123_1625_ci_merge_rebases",
     "20261123_1830_work_runs_created_at_epoch_idx",
     "20261127_2035_coordinator_usage_slices",
     "20261127_2052_driver_quota_snapshots",
     "20261127_2130_execution_owner_task",
     "20261127_2200_pr_family_outcomes",
+    "20261127_2200_review_batch_single_reviewer",
     "20261127_2215_coordinator_usage_facts",
+    "20261127_2230_quota_token_captures",
     "20261127_2305_coordinator_usage_capture_state",
+    "20261128_0230_operator_question_dispositions",
     "20261128_0235_coordinator_usage_facts_typed_and_indexes",
     "20261130_1500_coordinator_usage_context_events",
     "20261130_1510_pr_review_finding_dispositions",
+    "20261130_1800_agy_reviewer_role",
     "20261130_1900_finding_disposition_confirmation_question",
+    "20261130_1940_work_runs_created_at_idx",
+    "20261130_1958_post_start_streak_state",
+    "20261130_2100_progression_network_verification",
     "20261201_0520_merge_intent_rearm",
     "20261201_2300_explicit_start_queue",
     "20261202_0725_attention_group_lifecycle_cleanup",
@@ -63,6 +96,7 @@ pub(super) const SQUASHED: &[&str] = &[
     "20261204_1824_background_coordinator_session_index",
     "20261204_1845_ci_remediations_board_journal",
     "20261204_2100_finding_decision_explanations",
+    "20261204_2230_review_batch_driver_park",
     "20261205_1800_coordinator_usage_kind",
     "20261205_2230_five_way_driver_split",
     "20261206_0051_finding_identity",
@@ -76,8 +110,10 @@ pub(super) const SQUASHED: &[&str] = &[
     "20261209_0022_auto_merge",
     "20261209_0145_auto_merge_decision_guards",
     "20261209_0251_merge_intent_revision_cause",
+    "20261209_2320_prerequisite_decision_state",
     "20261209_2358_execution_and_coordinator_effort",
     "20261210_0240_driver_quota_snapshot_windows",
+    "20261210_0241_work_runs_usage_updated_at",
     "20261210_0545_merge_intent_review_fix_hold",
     "20261211_0410_auto_merge_revision_hold",
     "20261211_2100_deferred_scope_triage",
@@ -86,16 +122,20 @@ pub(super) const SQUASHED: &[&str] = &[
     "20261212_0503_driver_quota_window_model_scope",
     "20261213_0340_major_deferred_scope_owner_gate",
     "20261213_0345_merge_intent_clear_dequeue_on_end",
+    "20261213_0500_origin_gaps",
     "20261213_2100_merge_intent_delta_review_hold",
     "20261213_2200_merge_github_retries",
     "20261214_0125_work_executions_experiment_duration_indexes",
     "20261214_0417_ci_remediations_revision_task_idx",
+    "20261214_0437_board_runtime_indexes",
     "20261214_0730_ci_main_red_waits",
     "20261214_1200_merge_intent_clear_conflict_dequeue_on_end",
+    "20261214_1200_progression_cooldown_event_indexes",
     "20261214_2120_merge_request_ended",
     "20261215_0200_friendly_merge_retry",
     "20261215_0930_merge_conflict_owed_fixes",
     "20261215_1827_driver_quota_credit_state",
+    "20261215_2258_review_driver_recovery",
     "20261216_2110_coordinator_thread_reconciliation",
     "20261217_1200_work_item_creation_triggers",
     "20261218_0700_execution_wait_resume",
@@ -121,38 +161,9 @@ pub(super) fn all() -> Vec<Migration> {
     // only for merge-conflict locality. The runner sorts by id.
     migrations.extend([
         Migration {
-            id: "00000000_0000_v033_postmortem_signals".into(),
-            apply: |conn| {
-                project_postmortem::migrate_project_postmortem_signals(conn)?;
-                Ok(())
-            },
-        },
-        Migration {
-            id: "00000000_0000_v034_operator_questions".into(),
-            apply: |conn| {
-                pr_flow::migrate_operator_questions(conn)?;
-                Ok(())
-            },
-        },
-        Migration {
             id: "00000000_0000_v035_restore_reports".into(),
             apply: |conn| {
                 conn.execute_batch("CREATE TABLE execution_restore_reports (execution_id TEXT PRIMARY KEY REFERENCES work_executions(id) ON DELETE CASCADE, report TEXT NOT NULL)")?;
-                Ok(())
-            },
-        },
-        Migration {
-            id: "00000000_0000_v036_question_summaries".into(),
-            apply: |conn| {
-                // Schema 36 refreshes existing question views with the declaring run's summary.
-                pr_flow::migrate_operator_questions(conn)?;
-                Ok(())
-            },
-        },
-        Migration {
-            id: "00000000_0000_v037_personas".into(),
-            apply: |conn| {
-                personas::migrate(conn)?;
                 Ok(())
             },
         },
@@ -342,10 +353,6 @@ pub(super) fn all() -> Vec<Migration> {
             },
         },
         Migration {
-            id: review_drivers::AGY_REVIEWER_ROLE_MIGRATION_ID.into(),
-            apply: review_drivers::migrate_agy_reviewer_role,
-        },
-        Migration {
             id: "20261201_0300_attention_bound_pr_at_raise".into(),
             apply: |conn| {
                 if !table_has_column(conn, "work_attention_items", "bound_pr_url_at_raise")? {
@@ -412,14 +419,6 @@ pub(super) fn all() -> Vec<Migration> {
                 )?;
                 Ok(())
             },
-        },
-        Migration {
-            id: "20261118_0918_board_runtime_epoch_run_finished".into(),
-            apply: queued_display::migrate,
-        },
-        Migration {
-            id: recurring_read_indexes::BOARD_RUNTIME_INDEXES_MIGRATION_ID.into(),
-            apply: recurring_read_indexes::migrate_board_runtime_indexes,
         },
         Migration {
             id: cancel_provenance::MIGRATION_ID.into(),
@@ -537,10 +536,6 @@ pub(super) fn all() -> Vec<Migration> {
             apply: crate::work_dependencies::cycle::migrate,
         },
         Migration {
-            id: "20261113_0633_dispatch_failure_history".into(),
-            apply: pre_start_failure::migrate_dispatch_failure_history,
-        },
-        Migration {
             id: driver_quota_history::WINDOW_AMOUNTS_MIGRATION_ID.into(),
             apply: driver_quota_history::migrate_window_amounts,
         },
@@ -578,10 +573,6 @@ pub(super) fn all() -> Vec<Migration> {
                 }
                 Ok(())
             },
-        },
-        Migration {
-            id: progression_candidates::EXECUTION_PROVENANCE_MIGRATION_ID.into(),
-            apply: progression_candidates::migrate_execution_provenance,
         },
         Migration {
             id: "20261214_1630_execution_excluded_workspaces".into(),
@@ -772,24 +763,12 @@ pub(super) fn all() -> Vec<Migration> {
             },
         },
         Migration {
-            id: "20261117_0210_operator_question_dismissal".into(),
-            apply: pr_flow::question_dismissal::migrate,
-        },
-        Migration {
-            id: operator_disposition::MIGRATION_ID.into(),
-            apply: operator_disposition::migrate,
-        },
-        Migration {
             id: question_dedup::MIGRATION_ID.into(),
             apply: question_dedup::migrate,
         },
         Migration {
             id: "20261203_0516_operator_question_promotion_notifications".into(),
             apply: question_dedup::migrate_promotion_notifications,
-        },
-        Migration {
-            id: pr_flow::OPERATOR_QUESTION_STUCK_CLASSIFICATION_MIGRATION_ID.into(),
-            apply: pr_flow::migrate_operator_question_stuck_classification,
         },
         Migration {
             id: "20261122_0745_operator_question_supersede_close".into(),
@@ -799,10 +778,6 @@ pub(super) fn all() -> Vec<Migration> {
                 }
                 Ok(())
             },
-        },
-        Migration {
-            id: crate::origin_gaps::MIGRATION_ID.into(),
-            apply: crate::origin_gaps::migrate,
         },
         Migration {
             id: crate::owed_nudges::DECLARATION_ID_MIGRATION_ID.into(),
@@ -821,28 +796,12 @@ pub(super) fn all() -> Vec<Migration> {
             apply: crate::park_wake::migrate,
         },
         Migration {
-            id: "20261108_2100_parking_cancel_provenance".into(),
-            apply: parking_reconcile::migrate_cancel_provenance,
-        },
-        Migration {
-            id: "20261107_0543_parking_membership".into(),
-            apply: parking::migrate_membership,
-        },
-        Migration {
             id: "20261215_1200_post_start_streak_intentional_outcomes".into(),
             apply: crate::post_start_streak::rebuild_intentional_outcomes,
         },
         Migration {
             id: "20261216_0332_post_start_streak_reset_boundaries".into(),
             apply: crate::post_start_streak::add_reset_boundaries,
-        },
-        Migration {
-            id: "20261130_1958_post_start_streak_state".into(),
-            apply: crate::post_start_streak::migrate,
-        },
-        Migration {
-            id: project_postmortem::TASK_CHANGED_TRIGGER_MIGRATION_ID.into(),
-            apply: project_postmortem::migrate_task_changed_trigger_project_index,
         },
         Migration {
             id: crate::ci_continuation::MIGRATION_ID.into(),
@@ -884,52 +843,8 @@ pub(super) fn all() -> Vec<Migration> {
             apply: pr_metadata_followup_baseline::migrate,
         },
         Migration {
-            id: "20261209_2320_prerequisite_decision_state".into(),
-            apply: crate::prerequisite_decisions::migrate,
-        },
-        Migration {
             id: "20261204_2310_preserve_gatekeeper_questions".into(),
             apply: schema_gatekeeper::migrate_preserve_questions,
-        },
-        Migration {
-            id: "20261109_1930_preserved_archive_cleanup".into(),
-            apply: preserved_cleanup::migrate_archive_cleanup,
-        },
-        Migration {
-            id: "20261103_0501_preserved_execution_tip".into(),
-            apply: preserved_work::migrate,
-        },
-        Migration {
-            id: progression_verbs::ACTIONS_MIGRATION_ID.into(),
-            apply: progression_verbs::migrate_actions,
-        },
-        Migration {
-            id: progression_candidates::VIEWS_MIGRATION_ID.into(),
-            apply: progression_candidates::migrate_views_noop,
-        },
-        Migration {
-            id: progression_events::COOLDOWN_EVENT_INDEXES_MIGRATION_ID.into(),
-            apply: progression_events::migrate_cooldown_event_indexes,
-        },
-        Migration {
-            id: progression_events::RESET_CALIBRATED_COOLDOWN_MIGRATION_ID.into(),
-            apply: progression_events::migrate_reset_calibrated_cooldown,
-        },
-        Migration {
-            id: progression_candidates::GRACE_COLUMN_MIGRATION_ID.into(),
-            apply: parking_reconcile::migrate,
-        },
-        Migration {
-            id: parking_reconcile::MIGRATION_ID.into(),
-            apply: parking_reconcile::migrate,
-        },
-        Migration {
-            id: progression_ladder::MIGRATION_ID.into(),
-            apply: progression_ladder::migrate,
-        },
-        Migration {
-            id: progression_network::MIGRATION_ID.into(),
-            apply: progression_network::migrate,
         },
         Migration {
             id: project_plans::EDITORIAL_REVIEW_MIGRATION_ID.into(),
@@ -963,14 +878,6 @@ pub(super) fn all() -> Vec<Migration> {
         Migration {
             id: crate::schema_provider_never_reached::MIGRATION_ID.into(),
             apply: crate::schema_provider_never_reached::migrate,
-        },
-        Migration {
-            id: "20261127_2230_quota_token_captures".into(),
-            apply: quota_token_captures::migrate,
-        },
-        Migration {
-            id: reconcile_history::MIGRATION_ID.into(),
-            apply: reconcile_history::migrate,
         },
         Migration {
             id: recurring_read_indexes::MIGRATION_ID.into(),
@@ -1010,18 +917,6 @@ pub(super) fn all() -> Vec<Migration> {
                 )?;
                 Ok(())
             },
-        },
-        Migration {
-            id: review_batch_quota::MIGRATION_ID.into(),
-            apply: review_batch_quota::migrate,
-        },
-        Migration {
-            id: review_batch_solo::REVIEW_BATCH_SINGLE_REVIEWER_MIGRATION_ID.into(),
-            apply: review_batch_solo::migrate_review_batch_single_reviewer,
-        },
-        Migration {
-            id: "20261215_2258_review_driver_recovery".into(),
-            apply: review::review_driver_recovery::migrate,
         },
         Migration {
             id: "20261214_2230_review_guide_doc_only_files".into(),
@@ -1143,10 +1038,6 @@ pub(super) fn all() -> Vec<Migration> {
             apply: task_status_audit::migrate_history_observations,
         },
         Migration {
-            id: parking::MIGRATION_ID.into(),
-            apply: parking::migrate,
-        },
-        Migration {
             id: task_status_audit::PR_OBSERVATION_MIGRATION_ID.into(),
             apply: task_status_audit::migrate_pr_observations,
         },
@@ -1157,10 +1048,6 @@ pub(super) fn all() -> Vec<Migration> {
         Migration {
             id: stuck_snapshot::MIGRATION_ID.into(),
             apply: stuck_snapshot::migrate,
-        },
-        Migration {
-            id: recurring_read_indexes::MERGE_QUEUE_INDEX_MIGRATION_ID.into(),
-            apply: recurring_read_indexes::migrate_merge_queue_index,
         },
         Migration {
             id: recurring_read_indexes::PRODUCT_STATUS_INDEX_MIGRATION_ID.into(),
@@ -1179,10 +1066,6 @@ pub(super) fn all() -> Vec<Migration> {
             apply: attachments::migrate_caption_replay_key,
         },
         Migration {
-            id: recurring_read_indexes::PERIODIC_SWEEP_MIGRATION_ID.into(),
-            apply: recurring_read_indexes::migrate_periodic_sweep,
-        },
-        Migration {
             id: "20261029_0735_work_executions_item_kind_status_finished_idx".into(),
             apply: |conn| {
                 conn.execute_batch(WORK_EXECUTIONS_ITEM_KIND_STATUS_FINISHED_INDEX)?;
@@ -1198,24 +1081,8 @@ pub(super) fn all() -> Vec<Migration> {
             apply: work_item_history_timestamps::migrate,
         },
         Migration {
-            id: recurring_read_indexes::WORK_RUNS_CREATED_AT_INDEX_MIGRATION_ID.into(),
-            apply: recurring_read_indexes::migrate_work_runs_created_at_index,
-        },
-        Migration {
-            id: quota_token_captures::USAGE_UPDATED_AT_MIGRATION_ID.into(),
-            apply: quota_token_captures::migrate_usage_updated_at,
-        },
-        Migration {
             id: "20261229_0431_worker_stops".into(),
             apply: execution::worker_stops::migrate,
-        },
-        Migration {
-            id: "20261104_1700_workspace_lease_boundary".into(),
-            apply: preserved_work::migrate_lease_boundary,
-        },
-        Migration {
-            id: "20261105_1200_workspace_lease_generation".into(),
-            apply: preserved_work::migrate_lease_generation,
         },
     ]);
     migrations

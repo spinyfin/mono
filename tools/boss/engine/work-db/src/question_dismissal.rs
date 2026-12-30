@@ -1,16 +1,6 @@
 //! Dismissal closes a question without granting any of its authorizations.
 use super::*;
 
-pub(crate) fn migrate(conn: &Connection) -> Result<()> {
-    // Dismissal is an attributed withdrawal, kept separately from answer_json.
-    // This additive migration preserves the existing status constraint, indexes,
-    // views and task-override trigger without rebuilding the question table.
-    if !crate::schema_init::table_has_column(conn, "operator_questions", "dismissal_json")? {
-        conn.execute_batch("ALTER TABLE operator_questions ADD COLUMN dismissal_json TEXT")?;
-    }
-    Ok(())
-}
-
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Close the selected question atomically with its human hold. A question id

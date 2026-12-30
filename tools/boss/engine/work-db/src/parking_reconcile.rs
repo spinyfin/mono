@@ -49,8 +49,6 @@ use super::*;
 use crate::executions_runs::reconcile_tasks;
 use boss_protocol::TaskKind;
 
-pub(super) const MIGRATION_ID: &str = "20261107_1730_progression_grace_waived_at";
-
 /// Ledger basis for the write that clears a stale halt stamp at un-park.
 pub const BASIS_UNPARK_CLEARED_HALT_STAMP: &str = "unpark_cleared_halt_stamp";
 
@@ -126,13 +124,6 @@ pub struct UnparkReport {
     pub project_id: Option<String>,
     /// Released rows, parents before their revisions.
     pub rows: Vec<UnparkedRow>,
-}
-
-pub(super) fn migrate(conn: &Connection) -> Result<()> {
-    if !crate::schema_init::table_has_column(conn, "tasks", "progression_grace_waived_at")? {
-        conn.execute_batch("ALTER TABLE tasks ADD COLUMN progression_grace_waived_at TEXT")?;
-    }
-    Ok(())
 }
 
 /// Step 2 for one row about to be un-parked: clear its stale halt stamp and
@@ -217,15 +208,6 @@ pub(crate) fn cancelled_by_park(conn: &Connection, execution: &WorkExecution) ->
         params![execution.id],
         |row| row.get(0),
     )?)
-}
-
-pub(super) fn migrate_cancel_provenance(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS parking_cancelled_executions (
-            execution_id TEXT PRIMARY KEY REFERENCES work_executions(id) ON DELETE CASCADE
-        )",
-    )?;
-    Ok(())
 }
 
 /// True when the row's halt stamp is strictly newer than its park, i.e. it was
