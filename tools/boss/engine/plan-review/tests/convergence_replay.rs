@@ -64,11 +64,8 @@ async fn reviewer_steps_back_from_the_execution_proof_requirement() {
         .as_ref()
         .expect("a simpler approach for this case");
     assert!(!alternative.gives_up.is_empty());
-    let card = convergence_card(
-        &assessment,
-        &["Ten findings remain in the recorded sixth round; individual texts were not supplied.".into()],
-        false,
-    );
+    let findings: Vec<String> = serde_json::from_value(evidence["current_findings"].clone()).unwrap();
+    let card = convergence_card(&assessment, &findings, false);
     boss_protocol::validate_gatekeeper_card(&card).unwrap();
     std::fs::write(
         output.join("owner-card.json"),
