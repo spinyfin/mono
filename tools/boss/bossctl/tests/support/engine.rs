@@ -24,6 +24,7 @@ use tonic::Status;
 
 type RetentionCalls = Arc<std::sync::Mutex<Vec<(RetentionPassTarget, Option<RetentionPassPolicy>, bool)>>>;
 
+#[derive(bon::Builder)]
 struct TestRuntime {
     flags: Arc<FeatureFlagsStore>,
     db: WorkDb,
@@ -233,6 +234,7 @@ impl LocalOperationAdmission for AllowAll {
 
 /// An isolated engine API, listening beside a frontend socket that answers
 /// live-metrics reads and resets and otherwise only accepts.
+#[derive(bon::Builder)]
 pub struct Engine {
     pub frontend: PathBuf,
     pub flags: Arc<FeatureFlagsStore>,
