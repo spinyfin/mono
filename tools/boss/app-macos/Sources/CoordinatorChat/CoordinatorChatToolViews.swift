@@ -75,7 +75,8 @@ enum CoordinatorChatToolTone: Equatable, Sendable {
 
 /// What a tool row shows, derived from the item so it can be tested without
 /// rendering.
-struct CoordinatorChatToolPresentation: Equatable, Sendable {
+/// Tool metadata without scanning or bounding input and output text.
+struct CoordinatorChatToolHeading: Equatable, Sendable {
     let title: String
     let kindLabel: String
     let kindIcon: String
@@ -90,8 +91,6 @@ struct CoordinatorChatToolPresentation: Equatable, Sendable {
     /// observed, so nothing here claims to recognise it.
     let notRunLabel: String?
     let toolName: String?
-    let input: CoordinatorChatBoundedText?
-    let output: CoordinatorChatBoundedText?
     let isNested: Bool
 
     init(_ tool: CoordinatorChatToolCallItem) {
@@ -101,8 +100,6 @@ struct CoordinatorChatToolPresentation: Equatable, Sendable {
         kindIcon = Self.icon(for: tool.toolKind)
         isNested = tool.parentToolCallId != nil
         toolName = tool.toolName.flatMap { $0.isEmpty ? nil : $0 }
-        input = Self.bounded(tool.input)
-        output = Self.bounded(tool.output)
 
         let notRun = tool.nonExecutionKind.flatMap { $0.isEmpty ? nil : $0 }
         notRunLabel = notRun.map { "Not run · \($0)" }
@@ -143,15 +140,6 @@ struct CoordinatorChatToolPresentation: Equatable, Sendable {
         }
     }
 
-    var isExpandable: Bool {
-        input != nil || output != nil || toolName != nil
-    }
-
-    private static func bounded(_ text: String?) -> CoordinatorChatBoundedText? {
-        guard let text, !text.isEmpty else { return nil }
-        return CoordinatorChatBoundedText(text)
-    }
-
     static func icon(for kind: CoordinatorChatToolKind) -> String {
         switch kind {
         case .read: "doc.text"
@@ -165,6 +153,41 @@ struct CoordinatorChatToolPresentation: Equatable, Sendable {
         case .switchMode: "arrow.left.arrow.right"
         case .other: "wrench.and.screwdriver"
         }
+    }
+}
+
+struct CoordinatorChatToolPresentation: Equatable, Sendable {
+    private let heading: CoordinatorChatToolHeading
+    let input: CoordinatorChatBoundedText?
+    let output: CoordinatorChatBoundedText?
+    var title: String { heading.title }
+    var kindLabel: String { heading.kindLabel }
+    var kindIcon: String { heading.kindIcon }
+    var statusLabel: String { heading.statusLabel }
+    var statusIcon: String { heading.statusIcon }
+    var tone: CoordinatorChatToolTone { heading.tone }
+    var isRunning: Bool { heading.isRunning }
+    var notRunLabel: String? { heading.notRunLabel }
+    var toolName: String? { heading.toolName }
+    var isNested: Bool { heading.isNested }
+
+    init(_ tool: CoordinatorChatToolCallItem) {
+        heading = CoordinatorChatToolHeading(tool)
+        input = Self.bounded(tool.input)
+        output = Self.bounded(tool.output)
+    }
+
+    var isExpandable: Bool {
+        input != nil || output != nil || toolName != nil
+    }
+
+    private static func bounded(_ text: String?) -> CoordinatorChatBoundedText? {
+        guard let text, !text.isEmpty else { return nil }
+        return CoordinatorChatBoundedText(text)
+    }
+
+    static func icon(for kind: CoordinatorChatToolKind) -> String {
+        CoordinatorChatToolHeading.icon(for: kind)
     }
 }
 

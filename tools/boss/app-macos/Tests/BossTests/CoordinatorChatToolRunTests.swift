@@ -1,3 +1,4 @@
+import AppKit
 import XCTest
 @testable import Boss
 
@@ -87,8 +88,26 @@ final class CoordinatorChatToolRunGroupingTests: XCTestCase {
             call("b", command: "rm -rf build", status: .failed, nonExecutionKind: "user-rejected"),
         ])
         let summary = rows.summaries[0]
-        XCTAssertEqual(summary.sentence, "Ran make and rm -rf build · 1 not run")
+        XCTAssertEqual(summary.sentence, "Ran make · 1 not run: rm -rf build")
         XCTAssertFalse(summary.segments.contains { $0.style == .failure })
+    }
+
+    func testRefusedCallsNeverClaimTheirActionsHappened() {
+        let refused = call("edit", kind: .edit, input: #"{"file_path":"a.rs"}"#,
+                           status: .failed, nonExecutionKind: "user-rejected", name: "Edit")
+        XCTAssertEqual(group([refused]).summaries[0].sentence, "1 not run: a.rs")
+        let mixed = group([call("ok", command: "pwd"), refused,
+                           call("no", command: "rm -rf build", status: .failed, nonExecutionKind: "aborted")])
+        XCTAssertEqual(mixed.summaries[0].sentence, "Ran pwd · 2 not run: a.rs, rm -rf build")
+    }
+
+    func testArchivedPendingAndRunningCallsAreUnfinished() {
+        for status in [CoordinatorChatToolStatus.pending, .inProgress] {
+            let unfinished = call("a", command: "make", status: status)
+            XCTAssertEqual(group([unfinished], live: false).summaries[0].sentence, "1 unfinished: make")
+            XCTAssertEqual(group([call("b", command: "pwd"), unfinished], live: false).summaries[0].sentence,
+                           "Ran pwd · 1 unfinished: make")
+        }
     }
 
     func testTheRunningLastCallKeepsItsOwnLineAfterTheSummary() {
@@ -278,6 +297,68 @@ final class CoordinatorChatToolRunModelTests: XCTestCase {
         XCTAssertEqual(model.displayTimeline.entries.map(\.id), ["gen:g:m", "gen:g:a"])
         XCTAssertEqual(model.displayEntryID(for: "gen:g:b"), "gen:g:a")
         XCTAssertEqual(model.displayEntryID(for: "gen:g:m"), "gen:g:m")
+    }
+
+    func testFoldedMemberJumpSettlesAndPreservesItsReadingAnchor() throws {
+        final class Document: NSView { override var isFlipped: Bool { true } }
+        let model = CoordinatorChatModel(publishInterval: .zero)
+        let items = [call("a", command: "pwd"), call("b", command: "ls")].enumerated().map { index, item in
+            CoordinatorChatItem(id: item.id, seq: UInt64(index + 1), updatedSeq: UInt64(index + 1),
+                                tsMs: 0, kind: item.kind)
+        }
+        model.loadFixture(generation: "g", items: items, state: .initial)
+        model.pendingScrollJump = .entry(id: "gen:g:b", alignTop: true)
+        let follow = CoordinatorChatFollowState()
+        follow.pauseFollowing()
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 300, height: 400))
+        scroll.documentView = Document(frame: NSRect(x: 0, y: 0, width: 300, height: 4000))
+        let observer = CoordinatorChatScrollLayoutCapture.Coordinator(follow: follow)
+        observer.attach(scroll)
+        defer { observer.attach(nil) }
+        observer.notePendingEntryJump(model.displayedScrollJump)
+        follow.noteRowFrame("gen:g:a", frame: CGRect(x: 0, y: 900, width: 300, height: 40))
+        model.pendingScrollJump = nil
+        observer.notePendingEntryJump(model.displayedScrollJump)
+        let settled = expectation(description: "jump settled")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) { settled.fulfill() }
+        wait(for: [settled], timeout: 2)
+        follow.prepareNativeDrawing?()
+        XCTAssertEqual(try XCTUnwrap(follow.savedReadingAnchor).rowID, "gen:g:a")
+        follow.noteRowFrame("gen:g:a", frame: CGRect(x: 0, y: 1100, width: 300, height: 40))
+        follow.prepareNativeDrawing?()
+        XCTAssertEqual(scroll.contentView.bounds.minY, 1100, accuracy: 0.5)
+    }
+
+    func testNestedCallsAndThoughtsKeepTheRunHeadersSavedPosition() throws {
+        let expansion = CoordinatorChatToolRunExpansion()
+        let follow = CoordinatorChatFollowState()
+        let control = CoordinatorChatTailFollowControl(state: follow)
+        follow.currentScrollOffset = { 100 }
+        follow.noteRowFrame("a", frame: CGRect(x: 0, y: 120, width: 300, height: 40))
+        let run = CoordinatorChatToolRun(id: "a", members: [
+            .init(id: "a", item: call("a", command: "pwd")),
+            .init(id: "t", item: thought("t")),
+        ], isFollowedByWork: false)
+        expansion.binding(forRun: run, control: control).wrappedValue = true
+        var restored: [(String, CoordinatorChatPreExpandPosition)] = []
+        follow.scheduleCollapseRestore = { restored.append(($0, $1)) }
+        follow.currentScrollOffset = { 700 }
+        for id in ["a", "t"] {
+            let binding = expansion.binding(forCall: id, entryID: run.id, control: control)
+            binding.wrappedValue = true
+            binding.wrappedValue = false
+            XCTAssertEqual(restored.last?.0, run.id)
+            XCTAssertEqual(restored.last?.1.offsetY, 700)
+            XCTAssertEqual(restored.last?.1.wasFollowing, false)
+        }
+        control.pauseFollowing()
+        expansion.showMore(run.id)
+        expansion.binding(forRun: run, control: control).wrappedValue = false
+        let header = try XCTUnwrap(restored.last)
+        XCTAssertEqual(header.0, run.id)
+        XCTAssertEqual(header.1.offsetY, 100)
+        XCTAssertEqual(header.1.rowViewportOffset, 20)
+        XCTAssertTrue(header.1.wasFollowing)
     }
 
     func testOpenedRunningCallStaysOpenWhenItFinishesAndFolds() {

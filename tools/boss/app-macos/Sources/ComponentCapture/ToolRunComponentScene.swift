@@ -8,7 +8,7 @@ enum ToolRunComponentScene {
         name: "tool-runs",
         summary: "Runs of tool calls in the coordinator chat and the worker pane, side by side",
         defaultSize: CGSize(width: 1040, height: 760),
-        states: ["runs", "long", "running", "permission", "expanded"]
+        states: ["runs", "long", "running", "permission", "expanded", "older", "unfinished", "refused"]
     ) { context in
         let fixture = Fixture(state: context.state ?? "runs")
         let paneSize = CGSize(width: (context.size.width - 1) / 2, height: context.size.height)
@@ -72,7 +72,7 @@ enum ToolRunComponentScene {
     private static func workerPane(_ fixture: Fixture, expanded: Bool) -> some View {
         let store = WorkerConversationStore()
         let snapshot = WorkerConversationSnapshot(
-            items: fixture.items, state: connection(fixture), runStatus: "running"
+            items: fixture.items, state: connection(fixture), hasOlder: fixture.hasOlder, runStatus: fixture.runStatus
         )
         store.transport = WorkerConversationTransport(requestPage: { [weak store] _, _ in
             let requestId = UUID().uuidString
@@ -95,12 +95,30 @@ enum ToolRunComponentScene {
     /// Builds one state's items, numbering them in the order they are added.
     private struct Fixture {
         private(set) var items: [CoordinatorChatItem] = []
+        private(set) var hasOlder = false
+        private(set) var runStatus = "running"
         private(set) var phase = CoordinatorChatConnectionPhase.idle
         /// Stamped moments ago, so elapsed times read like a live run.
         private let tsMs = UInt64(Date().timeIntervalSince1970 * 1000) - 90_000
 
         init(state: String) {
             switch state {
+            case "older":
+                for index in 0..<200 { run("echo \(index)") }
+                hasOlder = true
+            case "unfinished":
+                run("pwd")
+                run("bazel test //src:retry_test", status: .inProgress)
+                run("bazel build //src/...", status: .pending)
+                runStatus = "completed"
+                phase = .idle
+            case "refused":
+                tool("Edit src/retry.rs", .edit, name: "Edit", status: .failed,
+                     input: ["file_path": "src/retry.rs"], nonExecutionKind: "user-rejected")
+                say(.coordinator, "The edit was declined.")
+                run("pwd")
+                tool("rm -rf build", .execute, name: "Bash", status: .failed,
+                     input: ["command": "rm -rf build"], nonExecutionKind: "user-rejected")
             case "runs":
                 say(.operator, "Is the retry test still flaky?")
                 say(.coordinator, "I'll check the test and its history.")
@@ -203,7 +221,7 @@ enum ToolRunComponentScene {
         private mutating func tool(
             _ title: String, _ kind: CoordinatorChatToolKind, name: String,
             status: CoordinatorChatToolStatus = .completed, input: [String: String] = [:],
-            output: String? = nil, id: String? = nil
+            output: String? = nil, id: String? = nil, nonExecutionKind: String? = nil
         ) {
             let encoded = try? JSONSerialization.data(
                 withJSONObject: input, options: [.sortedKeys, .withoutEscapingSlashes]
@@ -211,7 +229,7 @@ enum ToolRunComponentScene {
             add("tool", .toolCall(CoordinatorChatToolCallItem(
                 toolCallId: id ?? "toolu_\(items.count)", blockedByAutoMode: false, status: status, title: title,
                 toolKind: kind, input: encoded.flatMap { String(data: $0, encoding: .utf8) },
-                nonExecutionKind: nil, output: output, parentToolCallId: nil, toolName: name
+                nonExecutionKind: nonExecutionKind, output: output, parentToolCallId: nil, toolName: name
             )))
         }
 

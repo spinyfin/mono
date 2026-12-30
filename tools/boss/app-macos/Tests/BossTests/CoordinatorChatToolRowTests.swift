@@ -27,6 +27,31 @@ final class CoordinatorChatToolRowTests: XCTestCase {
         )
     }
 
+    func testLightweightDescriptionsMatchFullPresentationWithLargePayloads() {
+        let payload = String(repeating: "Tool output line with a long body.\n", count: 300)
+        let calls = (0..<600).map { index in
+            makeTool(status: index.isMultiple(of: 2) ? .completed : .pending,
+                     title: "command \(index)", input: payload, output: payload,
+                     nonExecutionKind: index.isMultiple(of: 3) ? "user-rejected" : nil)
+        }
+        func measureDescriptions(_ describe: (CoordinatorChatToolCallItem) -> String) -> (String, TimeInterval) {
+            let start = Date()
+            var result = ""
+            for _ in 0..<10 { result = calls.map(describe).joined(separator: "; ") }
+            return (result, Date().timeIntervalSince(start))
+        }
+        let full = measureDescriptions {
+            let value = CoordinatorChatToolPresentation($0)
+            return "\(value.title), \(value.statusLabel)"
+        }
+        let light = measureDescriptions {
+            let value = CoordinatorChatToolHeading($0)
+            return "\(value.title), \(value.statusLabel)"
+        }
+        XCTAssertEqual(light.0, full.0)
+        print("Tool descriptions, 10 x 600 calls, same payloads: full=\(full.1)s heading=\(light.1)s")
+    }
+
     // MARK: - Status
 
     func testEachStatusHasItsOwnLabelIconAndTone() {

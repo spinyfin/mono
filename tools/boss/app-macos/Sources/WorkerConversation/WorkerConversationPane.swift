@@ -214,6 +214,17 @@ private struct WorkerConversationTimeline: View {
                                 .controlSize(.small)
                                 .frame(maxWidth: .infinity)
                         }
+                        if model.hasOlder, !model.isLoadingOlder {
+                            Button("Load earlier messages") {
+                                follow.pauseFollowing()
+                                model.loadOlderIfNeeded()
+                            }
+                            .buttonStyle(.plain)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity)
+                            .accessibilityIdentifier("worker-conversation-load-earlier")
+                        }
                         ForEach(model.visibleRows) { row in
                             WorkerConversationRowView(row: row)
                                 .equatable()

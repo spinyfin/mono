@@ -66,6 +66,47 @@ final class WorkerConversationScrollTests: XCTestCase {
         probe.willDraw = nil
     }
 
+    func testFoldedPageCanLoadEarlierMessagesWithoutScrolling() throws {
+        try AccessibilityTestHelpers.withAccessibilityTree {
+            var requestedBefore: [UInt64?] = []
+            let store = WorkerConversationStore()
+            store.transport = WorkerConversationTransport(requestPage: { _, before in
+                requestedBefore.append(before)
+                return before == nil ? "page" : "older"
+            })
+            let model = store.model(runId: "folded-history")
+            let calls = (2...201).map { index in
+                CoordinatorChatItem(id: "call-\(index)", seq: UInt64(index), updatedSeq: UInt64(index), tsMs: 0,
+                    kind: .toolCall(CoordinatorChatToolCallItem(
+                        toolCallId: "call-\(index)", blockedByAutoMode: false, status: .completed,
+                        title: "pwd", toolKind: .execute, input: nil, nonExecutionKind: nil,
+                        output: nil, parentToolCallId: nil, toolName: "Bash")))
+            }
+            let host = NSHostingView(rootView: WorkerConversationPane(store: store, runId: "folded-history", live: nil))
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 640),
+                                  styleMask: [.titled], backing: .buffered, defer: false)
+            window.contentView = host
+            defer { window.contentView = nil }
+            pump(host)
+            model.receivePage(WorkerConversationSnapshot(items: calls, hasOlder: true, runStatus: "running"),
+                              requestId: "page")
+            XCTAssertEqual(model.rows.count, 1)
+            pump(host)
+            let scroll = try XCTUnwrap(scrolls(host).max { overflow($0) < overflow($1) })
+            XCTAssertEqual(overflow(scroll), 0, accuracy: 1)
+            let button = try XCTUnwrap(AccessibilityTestHelpers.findIdentifier(
+                "worker-conversation-load-earlier", in: host))
+            XCTAssertTrue(AccessibilityTestHelpers.performPress(button))
+            pump(host)
+            XCTAssertEqual(requestedBefore.last!, 2)
+            model.receivePage(WorkerConversationSnapshot(items: [item(1)], hasOlder: false, runStatus: "running"),
+                              requestId: "older")
+            pump(host)
+            XCTAssertEqual(model.rows.first?.id, "reply-1")
+            XCTAssertNil(AccessibilityTestHelpers.findIdentifier("worker-conversation-load-earlier", in: host))
+        }
+    }
+
     private func item(_ index: Int) -> CoordinatorChatItem {
         CoordinatorChatItem(id: "reply-\(index)", seq: UInt64(index), updatedSeq: UInt64(index), tsMs: 0,
             kind: .message(CoordinatorChatMessageItem(role: .coordinator,

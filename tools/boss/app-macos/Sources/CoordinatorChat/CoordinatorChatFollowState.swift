@@ -189,11 +189,11 @@ final class CoordinatorChatFollowState {
 
     /// Records the viewport position before opening a collapsible message and
     /// pauses tail-follow so expanding does not jump past the revealed text.
-    func willExpandMessage(_ entryID: String?) {
+    func willExpandMessage(_ entryID: String?, expansionKey: String? = nil) {
         if let entryID {
             let offset = currentScrollOffset?() ?? geometry?.offsetY ?? 0
             let rowOffset = rowFrames[entryID].map { $0.minY - offset }
-            preExpandPositions[entryID] = CoordinatorChatPreExpandPosition(
+            preExpandPositions[expansionKey ?? entryID] = CoordinatorChatPreExpandPosition(
                 offsetY: offset,
                 rowViewportOffset: rowOffset,
                 wasFollowing: isFollowing
@@ -203,8 +203,8 @@ final class CoordinatorChatFollowState {
     }
 
     /// Restores the saved viewport position when closing a previously opened message.
-    func willCollapseMessage(_ entryID: String?) {
-        guard let entryID, let saved = preExpandPositions.removeValue(forKey: entryID) else { return }
+    func willCollapseMessage(_ entryID: String?, expansionKey: String? = nil) {
+        guard let entryID, let saved = preExpandPositions.removeValue(forKey: expansionKey ?? entryID) else { return }
         scheduleCollapseRestore?(entryID, saved)
     }
 
@@ -541,8 +541,8 @@ struct CoordinatorChatScrollGeometry: Equatable {
 struct CoordinatorChatTailFollowControl: Equatable, Sendable {
     private let id: ObjectIdentifier
     private let pause: @MainActor @Sendable () -> Void
-    private let willExpand: @MainActor @Sendable (String?) -> Void
-    private let willCollapse: @MainActor @Sendable (String?) -> Void
+    private let willExpand: @MainActor @Sendable (String?, String?) -> Void
+    private let willCollapse: @MainActor @Sendable (String?, String?) -> Void
     private let snapshot: @MainActor @Sendable () -> CoordinatorChatUnfilteredScrollSnapshot
     private let rowVisibility: @MainActor @Sendable (String, Bool) -> Void
     private let rowFrame: @MainActor @Sendable (String, CGRect?) -> Void
@@ -556,11 +556,11 @@ struct CoordinatorChatTailFollowControl: Equatable, Sendable {
         self.pause = { [weak state] in
             state?.pauseFollowing()
         }
-        self.willExpand = { [weak state] entryID in
-            state?.willExpandMessage(entryID)
+        self.willExpand = { [weak state] entryID, key in
+            state?.willExpandMessage(entryID, expansionKey: key)
         }
-        self.willCollapse = { [weak state] entryID in
-            state?.willCollapseMessage(entryID)
+        self.willCollapse = { [weak state] entryID, key in
+            state?.willCollapseMessage(entryID, expansionKey: key)
         }
         self.rowVisibility = { [weak state] id, isVisible in
             state?.noteRowVisibility(id, isVisible: isVisible)
@@ -587,13 +587,13 @@ struct CoordinatorChatTailFollowControl: Equatable, Sendable {
     }
 
     @MainActor
-    func willExpandMessage(_ entryID: String?) {
-        willExpand(entryID)
+    func willExpandMessage(_ entryID: String?, expansionKey: String? = nil) {
+        willExpand(entryID, expansionKey)
     }
 
     @MainActor
-    func willCollapseMessage(_ entryID: String?) {
-        willCollapse(entryID)
+    func willCollapseMessage(_ entryID: String?, expansionKey: String? = nil) {
+        willCollapse(entryID, expansionKey)
     }
 
     @MainActor

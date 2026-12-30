@@ -172,7 +172,7 @@ struct CoordinatorChatPanel: View {
                     historyPrependVersion: model.historyPrependVersion,
                     contentVersion: model.scrollVersion,
                     tailTargetID: currentTailRowTargetID,
-                    pendingEntryJump: model.pendingScrollJump,
+                    pendingEntryJump: model.displayedScrollJump,
                     canJumpToEntry: model.canJumpToTimelineEntry,
                     isSeekingEntry: model.seekingFullChatEntryID != nil
                 ))

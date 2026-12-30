@@ -263,15 +263,23 @@ struct CoordinatorChatToolRunSummary: Equatable, Sendable {
                 suffix.append(Segment(text: lead + name, style: .plain))
             }
         }
-        let notRun = calls.filter { !($0.nonExecutionKind ?? "").isEmpty }.count
-        if notRun > 0 {
-            suffix.append(Segment(text: " · ", style: .plain))
-            suffix.append(Segment(text: "\(notRun) not run", style: .notRun))
+        let notRun = calls.filter { !($0.nonExecutionKind ?? "").isEmpty }
+        let unfinished = calls.filter {
+            ($0.nonExecutionKind ?? "").isEmpty && ($0.status == .pending || $0.status == .inProgress)
         }
-
-        var segments = calls.count == 1
-            ? Self.loneCall(calls[0])
-            : Self.clauses(calls, room: Self.maxSentenceLength - Self.length(suffix))
+        let finished = calls.filter {
+            ($0.nonExecutionKind ?? "").isEmpty && $0.status != .pending && $0.status != .inProgress
+        }
+        var segments = finished.count == 1
+            ? Self.loneCall(finished[0])
+            : Self.clauses(finished, room: Self.maxSentenceLength - Self.length(suffix))
+        for (items, label, style) in [(notRun, "not run", Style.notRun), (unfinished, "unfinished", Style.notRun)] {
+            guard !items.isEmpty else { continue }
+            if !segments.isEmpty { segments.append(Segment(text: " · ", style: .plain)) }
+            segments.append(Segment(text: "\(items.count) \(label): ", style: style))
+            let names = items.map { Self.truncated(Self.target(Self.action($0), $0).name, to: Self.maxNameLength) }
+            segments.append(Segment(text: names.joined(separator: ", "), style: .plain))
+        }
         segments.append(contentsOf: suffix)
 
         if let first = segments.first {
@@ -388,7 +396,7 @@ struct CoordinatorChatToolRunSummary: Equatable, Sendable {
     /// distinct shell commands apart.
     private static func fullCommand(_ tool: CoordinatorChatToolCallItem) -> String {
         let command = CoordinatorChatToolInput.string(CoordinatorChatToolInput.fields(tool.input), "command")
-        return command ?? CoordinatorChatToolPresentation(tool).title
+        return command ?? CoordinatorChatToolHeading(tool).title
     }
 
     private static func firstLine(of text: String) -> String {
@@ -403,7 +411,7 @@ struct CoordinatorChatToolRunSummary: Equatable, Sendable {
     /// The title without its leading verb, for a call whose input was cut off
     /// or never sent: "Write src/clock.rs" names `src/clock.rs`.
     private static func titleSubject(_ tool: CoordinatorChatToolCallItem) -> String {
-        let title = CoordinatorChatToolPresentation(tool).title
+        let title = CoordinatorChatToolHeading(tool).title
         guard let space = title.firstIndex(of: " ") else { return title }
         let rest = title[space...].trimmingCharacters(in: CharacterSet(charactersIn: " `"))
         return rest.isEmpty ? title : rest
