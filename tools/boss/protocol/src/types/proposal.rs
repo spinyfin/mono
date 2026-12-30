@@ -2307,6 +2307,15 @@ impl OperatorChoiceOption {
         Self::new(label, ChoiceDisposition::Resume)
     }
 
+    pub fn resume_with_addendum(label: impl Into<String>, addendum: impl Into<String>) -> Self {
+        Self {
+            disposition: ChoiceDisposition::Resume,
+            label: label.into(),
+            addendum: Some(addendum.into()),
+            target: None,
+        }
+    }
+
     pub fn archive(label: impl Into<String>) -> Self {
         Self::new(label, ChoiceDisposition::Archive)
     }
