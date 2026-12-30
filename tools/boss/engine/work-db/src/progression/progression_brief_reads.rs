@@ -241,13 +241,18 @@ impl WorkDb {
         &self,
         work_item_ids: &[String],
     ) -> Result<Vec<(String, boss_protocol::WorkAttentionItem)>> {
-        let mut out = Vec::new();
-        for id in work_item_ids {
-            for item in self.query_vec("SELECT id, execution_id, work_item_id, kind, status, title, body_markdown, created_at, resolved_at, converted_task_id
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, execution_id, work_item_id, kind, status, title, body_markdown, created_at, resolved_at, converted_task_id
              FROM work_attention_items
              WHERE work_item_id = ?1
                 OR execution_id IN (SELECT id FROM work_executions WHERE work_item_id = ?1)
-             ORDER BY created_at ASC, id ASC", [id], crate::mappers::map_attention_item)? {
+             ORDER BY created_at ASC, id ASC",
+        )?;
+        let mut out = Vec::new();
+        for id in work_item_ids {
+            let rows = stmt.query_map([id], crate::mappers::map_attention_item)?;
+            for item in collect_rows(rows)? {
                 out.push((id.clone(), item));
             }
         }
