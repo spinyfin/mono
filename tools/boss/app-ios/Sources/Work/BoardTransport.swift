@@ -12,6 +12,7 @@ enum BoardCapabilities {
     static let mergeWhenReady = "merge-when-ready/1"
     static let workItemScreenshots = "work-item-screenshots/1"
     static let ownerQuestions = "owner-questions/1"
+    static let answerOwnerQuestions = "answer-owner-questions/1"
 }
 
 /// The screenshot stream ended early, skipped bytes, or did not add up.
@@ -102,6 +103,10 @@ protocol BoardTransport: Sendable {
         clientRequestID: String,
         expectedHeadSHA: String
     ) async throws -> Boss_Client_V1_MergeWhenReadyResponse
+    func answerOwnerQuestion(
+        questionID: String,
+        answer: Boss_Client_V1_OwnerQuestionAnswer
+    ) async throws -> Boss_Client_V1_AnswerOwnerQuestionResponse
 }
 
 extension BoardTransport {
@@ -140,6 +145,14 @@ extension BoardTransport {
     ) async throws -> Boss_Client_V1_MergeWhenReadyResponse {
         let _ = (workItemID, clientRequestID, expectedHeadSHA)
         throw RPCError(code: .unimplemented, message: "merge-when-ready/1 is not available")
+    }
+
+    func answerOwnerQuestion(
+        questionID: String,
+        answer: Boss_Client_V1_OwnerQuestionAnswer
+    ) async throws -> Boss_Client_V1_AnswerOwnerQuestionResponse {
+        let _ = (questionID, answer)
+        throw RPCError(code: .unimplemented, message: "answer-owner-questions/1 is not available")
     }
 }
 
@@ -244,6 +257,18 @@ struct LiveBoardTransport: BoardTransport {
         request.expectedHeadSha = expectedHeadSHA
         return try await channel.call(retry: .never) { [request] client in
             try await Boss_Client_V1_BoardService.Client(wrapping: client).mergeWhenReady(request)
+        }
+    }
+
+    func answerOwnerQuestion(
+        questionID: String,
+        answer: Boss_Client_V1_OwnerQuestionAnswer
+    ) async throws -> Boss_Client_V1_AnswerOwnerQuestionResponse {
+        var request = Boss_Client_V1_AnswerOwnerQuestionRequest()
+        request.questionID = questionID
+        request.answer = answer
+        return try await channel.call(retry: .never) { [request] client in
+            try await Boss_Client_V1_BoardService.Client(wrapping: client).answerOwnerQuestion(request)
         }
     }
 }

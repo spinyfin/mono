@@ -4,13 +4,14 @@ use super::*;
 use crate::app::review_guide::{ReviewGuideOpenObservation, record_review_guide_opened};
 use boss_client_grpc::auth_interceptor::LocalPeerClass;
 use boss_client_grpc::{
-    BoardChange, BoardRuntime, BoardWriteCaller, ClientMergeWhenReadyRequest, ClientMergeWhenReadyResponse,
-    ClientServer, ClientServerStart, EngineHealth, EngineStatus, NavigatorProductSnapshot, ProductSummary,
-    RunningServer, board_service, review_guide as client_review_guide,
+    BoardChange, BoardRuntime, BoardWriteCaller, ClientAnswerOwnerQuestionRequest, ClientAnswerOwnerQuestionResponse,
+    ClientMergeWhenReadyRequest, ClientMergeWhenReadyResponse, ClientServer, ClientServerStart, EngineHealth,
+    EngineStatus, NavigatorProductSnapshot, ProductSummary, RunningServer, board_service,
+    review_guide as client_review_guide,
 };
 use boss_feature_flags::{
-    CLIENT_MERGE_WHEN_READY_FLAG, CLIENT_OWNER_QUESTIONS_FLAG, CLIENT_REVIEW_GUIDE_FLAG,
-    CLIENT_WORK_ITEM_SCREENSHOTS_FLAG,
+    CLIENT_ANSWER_OWNER_QUESTIONS_FLAG, CLIENT_MERGE_WHEN_READY_FLAG, CLIENT_OWNER_QUESTIONS_FLAG,
+    CLIENT_REVIEW_GUIDE_FLAG, CLIENT_WORK_ITEM_SCREENSHOTS_FLAG,
 };
 use boss_work_db::MAIN_COORDINATOR_INSTANCE_ID;
 
@@ -209,6 +210,19 @@ impl BoardRuntime for AppBoardRuntime {
             });
             let mut item = board_service::work_item_from_task(&task, root_card);
             item.screenshots_available = runtime.screenshots_available(&task.id);
+            if runtime
+                .state
+                .feature_flags
+                .is_enabled(CLIENT_ANSWER_OWNER_QUESTIONS_FLAG)
+            {
+                for question in &mut full_owner_questions {
+                    crate::app::review::overlay_answer_confirmations(&runtime.state.work_db, question);
+                }
+            } else {
+                for question in &mut full_owner_questions {
+                    question.answer_choices.clear();
+                }
+            }
             item.owner_questions = full_owner_questions;
             if runtime.state.feature_flags.is_enabled(CLIENT_REVIEW_GUIDE_FLAG) {
                 let root_id = item.root_id.clone();
@@ -307,6 +321,19 @@ impl BoardRuntime for AppBoardRuntime {
                 crate::app::review::execute_phone_merge_when_ready(&state, &auth, caller, request_for_run).await
             })
             .await
+    }
+
+    async fn answer_owner_question(
+        &self,
+        caller: BoardWriteCaller,
+        request: ClientAnswerOwnerQuestionRequest,
+    ) -> Result<ClientAnswerOwnerQuestionResponse, Box<boss_client_grpc::Status>> {
+        if !self.state.feature_flags.is_enabled(CLIENT_ANSWER_OWNER_QUESTIONS_FLAG) {
+            return Err(Box::new(boss_client_grpc::Status::unimplemented(
+                "answer-owner-questions/1 is not available",
+            )));
+        }
+        crate::app::review::execute_phone_answer_owner_question(&self.state, caller, request).await
     }
 
     fn subscribe_board_changes(&self) -> tokio::sync::broadcast::Receiver<BoardChange> {
@@ -2716,6 +2743,9 @@ mod phone_merge_tests {
         assert!(!mac_merge_state.can_merge);
     }
 }
+
+#[cfg(test)]
+mod phone_answer_tests;
 
 /// The reaper's own rules are tested in `coordinator-instances`; this covers
 /// the app adapter those rules run against: the real chat service, handoff

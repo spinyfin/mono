@@ -47,9 +47,14 @@ pub use board_service::{
 };
 pub use boss_client_auth::ClientApiConfig as ApiConfig;
 pub use boss_protocol_client::v1::{
-    EngineHealth, EngineStatus, GetReviewGuideResponse as ClientReviewGuide, MergeOutcome as ClientMergeOutcome,
+    AnswerOwnerQuestionRequest as ClientAnswerOwnerQuestionRequest,
+    AnswerOwnerQuestionResponse as ClientAnswerOwnerQuestionResponse, EngineHealth, EngineStatus,
+    GetReviewGuideResponse as ClientReviewGuide, MergeOutcome as ClientMergeOutcome,
     MergeRefusalReason as ClientMergeRefusalReason, MergeWhenReadyRequest as ClientMergeWhenReadyRequest,
-    MergeWhenReadyResponse as ClientMergeWhenReadyResponse, ProductSummary, WorkItem as ClientWorkItem,
+    MergeWhenReadyResponse as ClientMergeWhenReadyResponse, OwnerQuestion as ClientOwnerQuestion,
+    OwnerQuestionAnswer as ClientOwnerQuestionAnswer, OwnerQuestionAnswerOutcome as ClientOwnerQuestionAnswerOutcome,
+    OwnerQuestionPerItemAnswer as ClientOwnerQuestionPerItemAnswer, ProductSummary, WorkItem as ClientWorkItem,
+    owner_question_answer as client_owner_question_answer,
 };
 pub use coordinator_service::{CoordinatorRuntime, InstanceSnapshot};
 pub use method_policy::{

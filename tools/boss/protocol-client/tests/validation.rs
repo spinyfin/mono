@@ -167,6 +167,44 @@ fn merge_when_ready_requires_work_item_retry_key_and_expected_head() {
 }
 
 #[test]
+fn answer_owner_question_requires_question_id_and_answer() {
+    let valid = v1::AnswerOwnerQuestionRequest {
+        question_id: "oq_1".into(),
+        answer: Some(v1::OwnerQuestionAnswer {
+            kind: Some(v1::owner_question_answer::Kind::YesNo(true)),
+        }),
+    };
+    valid.validate().unwrap();
+
+    let mut missing_id = valid.clone();
+    missing_id.question_id.clear();
+    assert_eq!(missing_id.validate(), Err(ValidationError::Missing("question_id")));
+
+    let mut missing_answer = valid.clone();
+    missing_answer.answer = None;
+    assert_eq!(missing_answer.validate(), Err(ValidationError::Missing("answer")));
+
+    let mut empty_choice = valid.clone();
+    empty_choice.answer = Some(v1::OwnerQuestionAnswer {
+        kind: Some(v1::owner_question_answer::Kind::Choice(String::new())),
+    });
+    assert_eq!(empty_choice.validate(), Err(ValidationError::Missing("answer.choice")));
+
+    let mut empty_per_item = valid;
+    empty_per_item.answer = Some(v1::OwnerQuestionAnswer {
+        kind: Some(v1::owner_question_answer::Kind::PerItem(
+            v1::OwnerQuestionPerItemAnswer {
+                choices: Default::default(),
+            },
+        )),
+    });
+    assert_eq!(
+        empty_per_item.validate(),
+        Err(ValidationError::Missing("answer.per_item.choices"))
+    );
+}
+
+#[test]
 fn stop_requires_a_generation_guard() {
     let mut stop = v1::StopTurnRequest {
         instance_id: "main".into(),

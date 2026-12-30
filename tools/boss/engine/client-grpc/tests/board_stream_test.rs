@@ -9,8 +9,8 @@ use boss_client_grpc::{
 };
 use boss_client_grpc_test_support::connect_unix;
 use boss_feature_flags::{
-    CLIENT_MERGE_WHEN_READY_FLAG, CLIENT_NETWORK_API_FLAG, CLIENT_OWNER_QUESTIONS_FLAG, CLIENT_REVIEW_GUIDE_FLAG,
-    CLIENT_WORK_ITEM_SCREENSHOTS_FLAG, FeatureFlagsStore,
+    CLIENT_ANSWER_OWNER_QUESTIONS_FLAG, CLIENT_MERGE_WHEN_READY_FLAG, CLIENT_NETWORK_API_FLAG,
+    CLIENT_OWNER_QUESTIONS_FLAG, CLIENT_REVIEW_GUIDE_FLAG, CLIENT_WORK_ITEM_SCREENSHOTS_FLAG, FeatureFlagsStore,
 };
 use boss_protocol_client::v1::{
     board_service_client::BoardServiceClient, session_service_client::SessionServiceClient, *,
@@ -43,6 +43,12 @@ struct GuideProbeState {
     opens: Vec<(String, bool)>,
 }
 
+#[derive(Default)]
+struct WriteProbeState {
+    merges: Vec<(BoardWriteCaller, MergeWhenReadyRequest)>,
+    answers: Vec<(BoardWriteCaller, AnswerOwnerQuestionRequest)>,
+}
+
 /// Fault injection and observation for snapshot loads, review-guide fetches, and merge requests.
 #[derive(Default)]
 struct LoadProbe {
@@ -51,7 +57,7 @@ struct LoadProbe {
     hold: tokio::sync::Mutex<()>,
     counts: Mutex<HashMap<String, usize>>,
     guides: Mutex<GuideProbeState>,
-    merges: Mutex<Vec<(BoardWriteCaller, MergeWhenReadyRequest)>>,
+    writes: Mutex<WriteProbeState>,
 }
 
 #[derive(Default)]
@@ -166,7 +172,11 @@ impl TestBoardRuntime {
     }
 
     fn merges(&self) -> Vec<(BoardWriteCaller, MergeWhenReadyRequest)> {
-        self.loading.merges.lock().unwrap().clone()
+        self.loading.writes.lock().unwrap().merges.clone()
+    }
+
+    fn answers(&self) -> Vec<(BoardWriteCaller, AnswerOwnerQuestionRequest)> {
+        self.loading.writes.lock().unwrap().answers.clone()
     }
 
     fn watched_events(&self) -> Vec<(String, bool)> {
@@ -273,7 +283,12 @@ impl BoardRuntime for TestBoardRuntime {
         caller: BoardWriteCaller,
         request: MergeWhenReadyRequest,
     ) -> Result<MergeWhenReadyResponse, Box<Status>> {
-        self.loading.merges.lock().unwrap().push((caller, request.clone()));
+        self.loading
+            .writes
+            .lock()
+            .unwrap()
+            .merges
+            .push((caller, request.clone()));
         if !self.items.lock().unwrap().contains_key(&request.work_item_id) {
             return Err(Status::not_found(format!("unknown work item: {}", request.work_item_id)).into());
         }
@@ -283,6 +298,25 @@ impl BoardRuntime for TestBoardRuntime {
             outcome: MergeOutcome::Accepted.into(),
             refusal_reason: MergeRefusalReason::Unspecified.into(),
             detail: "Merge requested.".into(),
+        })
+    }
+
+    async fn answer_owner_question(
+        &self,
+        caller: BoardWriteCaller,
+        request: AnswerOwnerQuestionRequest,
+    ) -> Result<AnswerOwnerQuestionResponse, Box<Status>> {
+        self.loading
+            .writes
+            .lock()
+            .unwrap()
+            .answers
+            .push((caller, request.clone()));
+        Ok(AnswerOwnerQuestionResponse {
+            question_id: request.question_id,
+            outcome: OwnerQuestionAnswerOutcome::Accepted.into(),
+            recorded_answer: request.answer,
+            detail: String::new(),
         })
     }
 
@@ -1834,6 +1868,122 @@ async fn merge_when_ready_denies_local_worker_peer_and_revoked_device() {
 }
 
 #[tokio::test]
+async fn answer_owner_question_denies_local_worker_peer_and_revoked_device() {
+    let (directory, db) = boss_work_db::test_support::open_db();
+    let store = ClientAuthStore::open(db).unwrap();
+    let flags = Arc::new(FeatureFlagsStore::new(directory.path().join("flags.toml")));
+    let (_status, receiver) = watch::channel(EngineStatus {
+        health: EngineHealth::Healthy as i32,
+        engine_version: "test-engine".into(),
+        ..Default::default()
+    });
+    let runtime = TestBoardRuntime::new();
+    let tls = directory.path().join("tls");
+    let server = ClientServer::start_with_coordinator(
+        ClientServerStart::builder()
+            .path(directory.path().join("engine.grpc.sock"))
+            .config(
+                ClientApiConfig::builder()
+                    .listen("127.0.0.1:0")
+                    .tls_dir(tls.clone())
+                    .build(),
+            )
+            .fixture(true)
+            .auth(store.clone())
+            .flags(flags)
+            .classify(Arc::new(|_| LocalPeerClass::Worker))
+            .status(receiver)
+            .board(runtime.clone())
+            .build(),
+    )
+    .await
+    .unwrap();
+    let mut worker_board = BoardServiceClient::new(connect_unix(&server.local_path).await);
+    let answer = AnswerOwnerQuestionRequest {
+        question_id: "oq_worker".into(),
+        answer: Some(OwnerQuestionAnswer {
+            kind: Some(owner_question_answer::Kind::YesNo(true)),
+        }),
+    };
+    let denied = worker_board
+        .answer_owner_question(request(answer.clone(), None))
+        .await
+        .unwrap_err();
+    assert_eq!(denied.code(), Code::PermissionDenied);
+    assert!(runtime.answers().is_empty());
+
+    let ca = std::fs::read(tls.join("ca.pem")).unwrap();
+    let remote = Endpoint::from_shared(format!("https://{}", server.remote_address.unwrap()))
+        .unwrap()
+        .tls_config(ClientTlsConfig::new().ca_certificate(Certificate::from_pem(ca)))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut remote_session = SessionServiceClient::new(remote.clone());
+    let mut remote_board = BoardServiceClient::new(remote);
+    let invite = store.create_invite("Phone", now_epoch_s()).unwrap();
+    let paired = remote_session
+        .redeem_pairing_token(RedeemPairingTokenRequest {
+            pairing_token: invite.secret.encode(),
+            device_name: "Phone".into(),
+            client_platform: "ios".into(),
+            client_version: "1".into(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    store.revoke_device(&paired.device_id, now_epoch_s()).unwrap();
+    let revoked = remote_board
+        .answer_owner_question(request(answer, Some(&paired.bearer_token)))
+        .await
+        .unwrap_err();
+    assert_eq!(revoked.code(), Code::Unauthenticated);
+    assert!(runtime.answers().is_empty());
+}
+
+#[tokio::test]
+async fn answer_owner_question_kill_switch_off_returns_unimplemented() {
+    let mut fixture = Fixture::start(None).await;
+    fixture.flags.set(CLIENT_ANSWER_OWNER_QUESTIONS_FLAG, false).unwrap();
+    let paired = fixture.pair().await;
+    let denied = fixture
+        .remote_board
+        .answer_owner_question(request(
+            AnswerOwnerQuestionRequest {
+                question_id: "oq_flag".into(),
+                answer: Some(OwnerQuestionAnswer {
+                    kind: Some(owner_question_answer::Kind::YesNo(true)),
+                }),
+            },
+            Some(&paired.bearer_token),
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(denied.code(), Code::Unimplemented);
+    assert!(fixture.runtime.answers().is_empty());
+}
+
+#[tokio::test]
+async fn answer_owner_question_missing_answer_is_invalid_argument() {
+    let mut fixture = Fixture::start(None).await;
+    let paired = fixture.pair().await;
+    let denied = fixture
+        .remote_board
+        .answer_owner_question(request(
+            AnswerOwnerQuestionRequest {
+                question_id: "oq_missing".into(),
+                answer: None,
+            },
+            Some(&paired.bearer_token),
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(denied.code(), Code::InvalidArgument);
+    assert!(fixture.runtime.answers().is_empty());
+}
+
+#[tokio::test]
 async fn dropping_screenshot_stream_stops_reading_and_releases_reader() {
     let mut fixture = Fixture::start(None).await;
     let byte_len = boss_protocol::ATTACHMENT_MAX_BYTES as usize;
@@ -1939,6 +2089,7 @@ async fn needs_attention_section_respects_old_client_filter_and_kill_switch() {
         provenance: None,
         storage_kind: Some("worker".into()),
         execution_id: None,
+        answer_choices: vec![],
     };
     let ready = card("r-1", NavigatorSection::Ready, "0-a", "Ready task");
     let mut asked = card("q-root", NavigatorSection::NeedsAttention, "0|100|q-root", "Asked task");

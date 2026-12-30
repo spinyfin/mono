@@ -26,6 +26,11 @@ pub const WORK_ITEM_SCREENSHOTS_CAPABILITY: &str = "work-item-screenshots/1";
 /// capability; older clients ignore it.
 pub const OWNER_QUESTIONS_CAPABILITY: &str = "owner-questions/1";
 
+/// Handshake capability for `BoardService.AnswerOwnerQuestion` and
+/// `OwnerQuestion.answer_choices`. Older engines omit it; older clients
+/// ignore it and keep showing questions as read-only.
+pub const ANSWER_OWNER_QUESTIONS_CAPABILITY: &str = "answer-owner-questions/1";
+
 /// Negotiate this release's epoch. Capabilities come from the implemented server,
 /// never from a static promise that every schema RPC is already implemented.
 /// An incompatible peer gets a readable rejection before version-specific checks.

@@ -24,6 +24,23 @@ use super::proposal::{OperatorAnswer, OperatorAnswerType};
 /// Key of the stored `run_done` payload that carries the bound actions.
 pub const ANSWER_ACTIONS_KEY: &str = "answer_actions";
 
+/// Decision cards whose answers do more than the chosen option's disposition
+/// says, so a client has to know the card to describe an answer's effect.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnswerCardKind {
+    /// The options carry the whole effect.
+    Plain,
+    /// The merge decision card: one choice approves and merges the pull
+    /// request, the other leaves it in review.
+    MergeDecision {
+        merge_label: &'static str,
+        leave_label: &'static str,
+    },
+    /// A follow-up proposal forwarded to the owner: "No" declines it and
+    /// archives its work, and for a design task the whole project.
+    ForwardedFollowup { design_project: bool },
+}
+
 /// A board change the engine applies as the owner when the option it is bound
 /// to is chosen. Ids are a canonical `task_…` id or a friendly short id; the
 /// engine resolves them, and every one must be inside the neighbourhood of the

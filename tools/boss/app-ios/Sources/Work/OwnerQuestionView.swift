@@ -106,10 +106,11 @@ enum OwnerQuestionFormatting {
 }
 
 /// Top section(s) of `WorkItemDetailSheet` showing resolved-while-open notices
-/// and one full read-only block per open question.
+/// and one full block per open question.
 struct OwnerQuestionsSectionsView: View {
     let questions: [Boss_Client_V1_OwnerQuestion]
     let resolvedTitles: [String]
+    var controller: AnswerOwnerQuestionController?
 
     var body: some View {
         if !resolvedTitles.isEmpty {
@@ -119,7 +120,7 @@ struct OwnerQuestionsSectionsView: View {
         }
         ForEach(Array(questions.enumerated()), id: \.element.questionID) { index, question in
             Section(sectionTitle(index: index, total: questions.count)) {
-                OwnerQuestionBlockView(question: question)
+                OwnerQuestionBlockView(question: question, controller: controller)
             }
         }
     }
@@ -160,10 +161,11 @@ private struct OwnerQuestionResolvedBannerView: View {
     }
 }
 
-/// Full read-only question block mirroring `OperatorQuestionFullView` and
+/// Full question block mirroring `OperatorQuestionFullView` and
 /// `OperatorQuestionContent` (`tools/boss/app-macos/Sources/WorkBoardCardOperatorQuestion.swift`).
 struct OwnerQuestionBlockView: View {
     let question: Boss_Client_V1_OwnerQuestion
+    var controller: AnswerOwnerQuestionController?
 
     @State private var showingTechnicalDetails = false
     @State private var showingOriginalQuestion = false
@@ -194,10 +196,7 @@ struct OwnerQuestionBlockView: View {
 
             optionsView
 
-            Label("Answer this question on your Mac.", systemImage: "laptopcomputer")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            answerStatusView
 
             if question.hasProvenance, question.provenance.hasOriginalQuestion {
                 let original = question.provenance.originalQuestion
@@ -302,6 +301,21 @@ struct OwnerQuestionBlockView: View {
         }
     }
 
+    private var canAnswer: Bool {
+        controller?.hasCapability == true
+    }
+
+    private var displayedAnswerLabels: [String] {
+        if !question.answerChoices.isEmpty {
+            return question.answerChoices.map(\.label)
+        }
+        if !question.choices.isEmpty {
+            return question.choices
+        }
+        let labels = OwnerQuestionFormatting.yesNoLabels(for: question)
+        return [labels.yes, labels.no]
+    }
+
     @ViewBuilder
     private var optionsView: some View {
         if !question.choiceItems.isEmpty {
@@ -310,33 +324,139 @@ struct OwnerQuestionBlockView: View {
                     OwnerQuestionItemRowView(
                         item: item,
                         subject: question.hasSubject ? question.subject : nil,
-                        choices: question.choices
+                        choices: question.choices,
+                        selectedChoice: controller?.selection(questionID: question.questionID, itemID: item.id),
+                        buttonsEnabled: controller?.buttonsEnabled(for: question.questionID) == true,
+                        onChoose: canAnswer
+                            ? { choice in controller?.setFindingChoice(questionID: question.questionID, itemID: item.id, choice: choice) }
+                            : nil
                     )
                 }
-                if question.bulkLabels.count == question.choices.count, !question.bulkLabels.isEmpty {
+                if canAnswer, let controller {
+                    if question.bulkLabels.count == question.choices.count, !question.bulkLabels.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(question.bulkLabels, id: \.self) { label in
+                                Button {
+                                    controller.chooseBulk(question, bulkLabel: label)
+                                } label: {
+                                    Text(label)
+                                        .font(.subheadline.weight(.semibold))
+                                        .frame(maxWidth: .infinity)
+                                }
+                                .buttonStyle(.bordered)
+                                .disabled(!controller.buttonsEnabled(for: question.questionID))
+                            }
+                        }
+                    }
+                    Button {
+                        controller.submitFindings(question)
+                    } label: {
+                        Text("Submit")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!controller.canSubmitFindings(question))
+                } else if question.bulkLabels.count == question.choices.count, !question.bulkLabels.isEmpty {
                     Text("Bulk choices on Mac: \(question.bulkLabels.joined(separator: " · "))")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-        } else if !question.choices.isEmpty {
-            let recommended = OwnerQuestionFormatting.recommendedChoice(for: question)
+        } else {
+            let recommended = question.kind == .yesNo || question.kind == .yesNoWait
+                || question.kind == .createPrerequisiteTask || question.kind == .linkPrerequisiteTask
+                ? OwnerQuestionFormatting.recommendedYesNo(for: question)
+                : OwnerQuestionFormatting.recommendedChoice(for: question)
             VStack(alignment: .leading, spacing: 6) {
                 sectionHeading("Options")
-                ForEach(Array(question.choices.enumerated()), id: \.offset) { _, choice in
-                    OwnerQuestionOptionRowView(label: choice, isRecommended: recommended == choice)
+                ForEach(displayedAnswerLabels, id: \.self) { label in
+                    if canAnswer, let controller {
+                        Button {
+                            controller.choose(question, label: label)
+                        } label: {
+                            OwnerQuestionOptionRowView(
+                                label: label,
+                                isRecommended: recommended == label,
+                                isSelected: false
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!controller.buttonsEnabled(for: question.questionID))
+                    } else {
+                        OwnerQuestionOptionRowView(label: label, isRecommended: recommended == label)
+                    }
                 }
             }
-        } else {
-            let labels = OwnerQuestionFormatting.yesNoLabels(for: question)
-            let recommended = OwnerQuestionFormatting.recommendedYesNo(for: question)
-            VStack(alignment: .leading, spacing: 6) {
-                sectionHeading("Options")
-                OwnerQuestionOptionRowView(label: labels.yes, isRecommended: recommended == labels.yes)
-                OwnerQuestionOptionRowView(label: labels.no, isRecommended: recommended == labels.no)
-            }
         }
+    }
+
+    @ViewBuilder
+    private var answerStatusView: some View {
+        if let controller {
+            switch controller.phase(for: question.questionID) {
+            case .idle:
+                if !controller.hasCapability {
+                    macHint
+                }
+            case .sending:
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Sending…")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            case .sent:
+                Label("Answer sent", systemImage: "checkmark.circle.fill")
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(.green)
+            case .failed(let message):
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(message)
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button("Try again") { controller.retry(question) }
+                        .font(.footnote.weight(.semibold))
+                }
+            case .connectionLost:
+                VStack(alignment: .leading, spacing: 6) {
+                    Label(
+                        "Lost the connection before Boss confirmed the answer. Checking whether it went through.",
+                        systemImage: "wifi.exclamationmark"
+                    )
+                    .font(.footnote)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                    Button("Try again") { controller.retry(question) }
+                        .font(.footnote.weight(.semibold))
+                }
+            case .alreadyAnswered(let recorded):
+                Label(
+                    recorded.map { "This question was already answered. Recorded answer: \($0)" }
+                        ?? "This was already answered on another device.",
+                    systemImage: "checkmark.circle"
+                )
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            case .noLongerOpen:
+                Label("This question is no longer open.", systemImage: "slash.circle")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        } else {
+            macHint
+        }
+    }
+
+    private var macHint: some View {
+        Label("Answer this question on your Mac.", systemImage: "laptopcomputer")
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     private func effectRow(_ title: String, _ text: String) -> some View {
@@ -428,6 +548,7 @@ private struct OwnerQuestionStoppedReasonView: View {
 private struct OwnerQuestionOptionRowView: View {
     let label: String
     let isRecommended: Bool
+    var isSelected: Bool = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
@@ -439,19 +560,28 @@ private struct OwnerQuestionOptionRowView: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(Color.accentColor)
             }
+            if isSelected {
+                Label("Selected", systemImage: "checkmark.circle.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Color.accentColor)
+            }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: 8)
-                .fill(isRecommended ? Color.accentColor.opacity(0.08) : Color.secondary.opacity(0.08))
+                .fill(
+                    isSelected
+                        ? Color.accentColor.opacity(0.16)
+                        : (isRecommended ? Color.accentColor.opacity(0.08) : Color.secondary.opacity(0.08))
+                )
         )
         .overlay(
             RoundedRectangle(cornerRadius: 8)
                 .strokeBorder(
-                    isRecommended ? Color.accentColor.opacity(0.6) : Color.secondary.opacity(0.25),
-                    lineWidth: isRecommended ? 1.5 : 1
+                    (isSelected || isRecommended) ? Color.accentColor.opacity(0.6) : Color.secondary.opacity(0.25),
+                    lineWidth: (isSelected || isRecommended) ? 1.5 : 1
                 )
         )
     }
@@ -589,6 +719,9 @@ private struct OwnerQuestionItemRowView: View {
     let item: Boss_Client_V1_OwnerQuestionChoiceItem
     let subject: Boss_Client_V1_OwnerQuestionSubject?
     let choices: [String]
+    var selectedChoice: String? = nil
+    var buttonsEnabled: Bool = false
+    var onChoose: ((String) -> Void)? = nil
 
     @State private var showingDetail = false
     @State private var showingEvidence = false
@@ -694,7 +827,25 @@ private struct OwnerQuestionItemRowView: View {
             }
             VStack(alignment: .leading, spacing: 4) {
                 ForEach(Array(choices.enumerated()), id: \.offset) { index, choice in
-                    OwnerQuestionOptionRowView(label: choice, isRecommended: effectiveRecommended == choice)
+                    if let onChoose {
+                        Button {
+                            onChoose(choice)
+                        } label: {
+                            OwnerQuestionOptionRowView(
+                                label: choice,
+                                isRecommended: effectiveRecommended == choice,
+                                isSelected: selectedChoice == choice
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!buttonsEnabled)
+                    } else {
+                        OwnerQuestionOptionRowView(
+                            label: choice,
+                            isRecommended: effectiveRecommended == choice,
+                            isSelected: selectedChoice == choice
+                        )
+                    }
                     if item.hasScopeDeferral {
                         let effect = index == 0 ? item.scopeDeferral.confirmEffect : item.scopeDeferral.rejectEffect
                         if !effect.isEmpty {

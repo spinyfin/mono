@@ -17,6 +17,10 @@ struct SimulatorCaptureFlags: Equatable, Sendable {
     var presentBackgroundAgentsSheet = false
     var expandedAgentSessionIDs: Set<String> = []
     var triggerMergeSubmission = false
+    var presentAnswerConfirmation = false
+    var triggerAnswerSubmission = false
+    var answerCapturePhase: AnswerOwnerQuestionController.Phase?
+    var perItemComplete = false
     var initialScrollPosition: CaptureScrollPosition?
     var presentScreenshotViewer = false
     var scrollScreenshots = false

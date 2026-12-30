@@ -9,7 +9,6 @@ use crate::app::handler_helpers::{BoardRefusal, board_dispatch_refusal, send_ref
 use boss_engine_board_gesture::{BoardRow, DropResolution, resolve_drop};
 
 use super::*;
-use std::future::Future;
 
 use boss_protocol::{BoardRefusalCode, WorkItemPatch};
 
@@ -178,141 +177,67 @@ pub(super) async fn handle_operator_question(ctx: Dispatch, req: FrontendRequest
     let dismissal_note = dismissal.as_ref().and_then(|(_, note)| note.clone());
     let verb = if is_dismissal { "dismiss" } else { "answer" };
     tracing::info!(%request_id, target_id = %id, verb, elapsed_ms = elapsed_ms(recv_instant), "operator answer handler entered");
-    let open_plan_escalation = if is_dismissal {
-        None
-    } else {
-        work_db.open_project_plan_escalation_for_target(&id).ok().flatten()
-    };
-    let answered_yes_no = match &answer {
-        Some(boss_protocol::OperatorAnswer::YesNo { value }) => Some(*value),
-        _ => None,
-    };
-    let escalation_decision = if is_dismissal {
-        None
-    } else {
-        open_plan_escalation
-            .as_ref()
-            .zip(answer.as_ref())
-            .and_then(|(escalation, answer)| escalation.decision_for_answer(answer))
-    };
-    let owner_approved_ci_rerun_enabled = server_state
-        .feature_flags
-        .is_enabled(boss_feature_flags::OWNER_APPROVED_CI_RERUN_FLAG);
-    let mut ci_rerun_touched_work_item_ids: Vec<String> = Vec::new();
-    if !is_dismissal && answered_yes_no == Some(true) {
-        let open_target = match work_db.find_open_operator_question_for_answer(&id) {
-            Ok(target) => target,
-            Err(err) => {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
-        };
-        if let Some((open_question, open_task)) = open_target
-            && let Some(spec) = open_question.ci_rerun_on_yes.clone()
+    if let Some(answer) = answer {
+        match super::operator_question_answer::answer_operator_question(
+            super::operator_question_answer::OperatorQuestionAnswerRequest::builder()
+                .server_state(server_state.clone())
+                .work_db(work_db.clone())
+                .target_id(id)
+                .answer(answer)
+                .actor(actor)
+                .provenance(provenance)
+                .suppress_start(suppress)
+                .request_id(request_id.clone())
+                .recv_instant(recv_instant)
+                .session_id(session_id.clone())
+                .build(),
+        )
+        .await
         {
-            if actor != boss_protocol::LAST_STATUS_ACTOR_HUMAN {
-                send_response(
-                    &sink,
-                    &request_id,
-                    FrontendEvent::OperatorQuestionError {
-                        error: boss_protocol::OperatorQuestionError::ValidationFailed {
-                            message: "Only the repo owner can approve a CI check re-run.".to_owned(),
-                        },
-                    },
-                );
-                return;
+            Ok(result) => {
+                let delivered = sink.enqueue_response_awaiting_delivery(FrontendEventEnvelope::response_with_revision(
+                    request_id.clone(),
+                    result.revision,
+                    FrontendEvent::WorkItemUpdated { item: result.item },
+                ));
+                tracing::info!(%request_id, verb, elapsed_ms = elapsed_ms(recv_instant), "operator answer reply enqueued");
+                boss_task_scope::spawn(async move {
+                    let written = delivered.await.unwrap_or(false);
+                    tracing::info!(%request_id, verb, written, elapsed_ms = elapsed_ms(recv_instant), "operator answer reply socket write completed");
+                });
             }
-            if owner_approved_ci_rerun_enabled
-                && open_task.status == boss_protocol::TaskStatus::Blocked
-                && open_task.blocked_reason.as_deref() == Some("awaiting_operator_answer")
-            {
-                match super::ci_jobs::execute_owner_approved_ci_rerun(
-                    &server_state,
-                    &work_db,
-                    &open_question,
-                    &spec,
-                    Some(&provenance),
-                )
-                .await
-                {
-                    Ok(super::ci_jobs::OwnerCiRerunOutcome::Executed { touched_work_item_ids }) => {
-                        ci_rerun_touched_work_item_ids = touched_work_item_ids;
-                    }
-                    Ok(super::ci_jobs::OwnerCiRerunOutcome::AlreadyAnswered) => {}
-                    Err(super::ci_jobs::OwnerCiRerunError::Validation(message)) => {
-                        send_response(
-                            &sink,
-                            &request_id,
-                            FrontendEvent::OperatorQuestionError {
-                                error: boss_protocol::OperatorQuestionError::ValidationFailed { message },
-                            },
-                        );
-                        return;
-                    }
-                    Err(super::ci_jobs::OwnerCiRerunError::Provider(err)) => {
-                        send_work_error(&sink, &request_id, &err);
-                        return;
-                    }
-                }
+            Err(super::operator_question_answer::OperatorQuestionAnswerError::Protocol(error)) => {
+                send_response(&sink, &request_id, FrontendEvent::OperatorQuestionError { error });
+            }
+            Err(
+                super::operator_question_answer::OperatorQuestionAnswerError::Work(err)
+                | super::operator_question_answer::OperatorQuestionAnswerError::CiRerunProvider(err),
+            ) => {
+                send_work_error(&sink, &request_id, &err);
             }
         }
+        return;
     }
     // Includes any wait for the shared connection; a wait or hold of 100 ms or
     // more also logs `work DB connection lock timing` with this request id.
     let write_started = Instant::now();
-    let result = if let Some((question_id, note)) = dismissal {
+    let result = {
+        let (question_id, note) = dismissal.expect("dismiss request");
         work_db.dismiss_operator_question_from(&id, question_id.as_deref(), note.as_deref(), actor, Some(&provenance))
-    } else {
-        work_db.answer_operator_question_with_flags(
-            &id,
-            answer.expect("answer request"),
-            server_state.pr_state_checker.as_ref(),
-            actor,
-            Some(&provenance),
-            boss_work_db::AnswerFlags {
-                suppress_start: suppress,
-                candidate_decisions: server_state.feature_flags.is_enabled("candidate_decisions"),
-                classified_routing: server_state
-                    .feature_flags
-                    .is_enabled("deferred_scope_classified_routing"),
-                owner_approved_ci_rerun: owner_approved_ci_rerun_enabled,
-                post_merge_pr_metadata_followup_completion: server_state
-                    .feature_flags
-                    .is_enabled(boss_feature_flags::POST_MERGE_PR_METADATA_FOLLOWUP_COMPLETION_FLAG),
-            },
-        )
     };
     let write_ms = elapsed_ms(write_started);
     match result {
         Ok(outcome) => {
             tracing::info!(%request_id, verb, elapsed_ms = write_ms, "operator answer durable write completed");
-            if let Some(escalation) = outcome
-                .dismissed_plan_escalation
-                .as_ref()
-                .or(open_plan_escalation.as_ref())
-            {
-                if let Some(decision) = escalation_decision {
-                    super::gatekeeper::deliver_project_plan_escalation_answer_feedback(
-                        &server_state,
-                        &work_db,
-                        escalation,
-                        decision,
-                    );
-                } else if is_dismissal {
-                    super::gatekeeper::deliver_project_plan_escalation_dismissal_feedback(
-                        &server_state,
-                        &work_db,
-                        escalation,
-                        dismissal_note.as_deref(),
-                    );
-                }
+            if let Some(escalation) = outcome.dismissed_plan_escalation.as_ref() {
+                super::gatekeeper::deliver_project_plan_escalation_dismissal_feedback(
+                    &server_state,
+                    &work_db,
+                    escalation,
+                    dismissal_note.as_deref(),
+                );
             }
             let item = outcome.item;
-            // An answer that archived the item (an owner `archive` disposition)
-            // frees both the latest execution's pane and any worker execution's
-            // pane/workspace lease (for example when a progression run raised
-            // the card after a failed worker run). Idempotent when already
-            // released, and a no-op for any item the answer left open.
             let release_ids = super::handler_helpers::terminal_chore_executions_to_release(&work_db, &item);
             if !release_ids.is_empty() {
                 let handler = server_state.completion_handler.clone();
@@ -322,9 +247,6 @@ pub(super) async fn handle_operator_question(ctx: Dispatch, req: FrontendRequest
                     }
                 });
             }
-            // A bound `stop-worker` cancelled the execution in the answer's
-            // transaction; the pane and workspace lease are released here, keyed
-            // by run id (the slot registry's key) and then by execution id.
             if !outcome.stopped_execution_ids.is_empty() {
                 let handler = server_state.completion_handler.clone();
                 let stopped: Vec<(String, Vec<String>)> = outcome
@@ -345,66 +267,18 @@ pub(super) async fn handle_operator_question(ctx: Dispatch, req: FrontendRequest
                 });
             }
             let product_id = item.product_id().to_string();
-            // A Yes on a prerequisite proposal also created (or linked) a
-            // task; the board must refresh that card too.
             let mut changed = vec![work_item_id(&item)];
             changed.extend(outcome.prerequisite_work_item_id);
             changed.extend(outcome.touched_work_item_ids);
-            changed.extend(ci_rerun_touched_work_item_ids);
             changed.sort();
             changed.dedup();
-            if let Some(dispatch_id) = outcome.dispatch_work_item_id {
-                let launch_started = Instant::now();
-                let coordinator = server_state.execution_coordinator.clone();
-                let launch_request_id = request_id.clone();
-                // The answer is committed and the execution it created or
-                // resumed is marked operator-forced. Launching is best-effort:
-                // when it cannot launch now (a writer is live on the PR, the
-                // pool is at its hard cap, preflight, a predecessor lease)
-                // the flag stays until the work is admitted or cancelled, and
-                // the drain dispatches it as operator-forced once it is ready.
-                //
-                // First poll takes the dispatch reservation on this task so
-                // the invalidation kick cannot defer the row as pool-exhausted
-                // first. Cube lease and pane spawn stay off the handler.
-                let mut launch = Box::pin(async move {
-                    match coordinator.launch_answered_work(&dispatch_id).await {
-                        Ok(worker) => tracing::info!(
-                            request_id = %launch_request_id,
-                            work_item_id = %dispatch_id,
-                            launched = worker.is_some(),
-                            elapsed_ms = elapsed_ms(launch_started),
-                            "operator answer: launched the work it created",
-                        ),
-                        Err(err) => tracing::warn!(
-                            request_id = %launch_request_id,
-                            work_item_id = %dispatch_id,
-                            error = %format!("{err:#}"),
-                            elapsed_ms = elapsed_ms(launch_started),
-                            "operator answer: could not launch the work it created; operator-forced admission is kept",
-                        ),
-                    }
-                });
-                let finished = std::future::poll_fn(|cx| match launch.as_mut().poll(cx) {
-                    std::task::Poll::Ready(()) => std::task::Poll::Ready(true),
-                    std::task::Poll::Pending => std::task::Poll::Ready(false),
-                })
-                .await;
-                if !finished {
-                    boss_work_db::db_diagnostics::spawn(launch);
-                }
-            }
             let publication_started = Instant::now();
             let revision = publish_work_invalidation(
                 &server_state,
                 &session_id,
                 &request_id,
                 vec![work_product_topic(&product_id)],
-                if is_dismissal {
-                    "operator_question_dismissed"
-                } else {
-                    "operator_question_answered"
-                },
+                "operator_question_dismissed",
                 Some(product_id),
                 changed,
             )

@@ -31,10 +31,14 @@ pub struct OperatorAnswerOutcome {
     /// force launch. An ordinary resume of a normally dispatched run leaves
     /// this unset so the scheduler applies the pause.
     pub dispatch_work_item_id: Option<String>,
+    /// True when this call recorded no new answer because the same answer was
+    /// already stored. Follow-on work is not started again.
+    #[builder(default)]
+    pub unchanged: bool,
 }
 
 impl OperatorAnswerOutcome {
     pub(crate) fn unchanged(item: WorkItem) -> Self {
-        Self::builder().item(item).build()
+        Self::builder().item(item).unchanged(true).build()
     }
 }

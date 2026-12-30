@@ -782,6 +782,7 @@ mod activity_feed;
 mod answer_actions;
 mod answer_agent_runs;
 mod answer_blocks;
+mod answer_card;
 mod attachments;
 mod attention_filing;
 mod attention_reconcile;

@@ -43,6 +43,18 @@ service BoardService {
   // without creating another request. `NOT_FOUND` is only for an unknown or
   // non-task work item.
   rpc MergeWhenReady(MergeWhenReadyRequest) returns (MergeWhenReadyResponse);
+  // Answer an open owner question by question id. Advertised as handshake
+  // capability "answer-owner-questions/1". Paired devices only; workers are
+  // always refused. The engine records the answer as the human owner and
+  // starts follow-on work even if the phone disconnects after sending.
+  //
+  // Outcomes are accepted, already answered (with the recorded answer), no
+  // longer open, or refused with a plain reason. Safe to repeat: the same
+  // answer twice succeeds with no second effect. A different answer after
+  // another device recorded one returns ALREADY_ANSWERED with that recorded
+  // answer. Confirmation marks travel on OwnerQuestion.answer_choices; the
+  // phone never infers them from wording.
+  rpc AnswerOwnerQuestion(AnswerOwnerQuestionRequest) returns (AnswerOwnerQuestionResponse);
   // List screenshot evidence for a task's whole revision family. Advertised as
   // handshake capability "work-item-screenshots/1". Metadata only; fetch the
   // image bytes with GetWorkItemScreenshot.
@@ -456,4 +468,44 @@ message OwnerQuestion {
   optional OwnerQuestionProvenance provenance = 17;
   optional string storage_kind = 18;
   optional string execution_id = 19;
+  // Engine-authored answer buttons. Labels are what the phone shows; the
+  // engine marks which answers need confirmation and names the effect.
+  // Empty when answering from the phone is not offered.
+  repeated OwnerQuestionAnswerChoice answer_choices = 20;
+}
+// One answer button the engine offers for an open owner question.
+message OwnerQuestionAnswerChoice {
+  string label = 1;
+  bool needs_confirmation = 2;
+  // Plain-language effect shown in the confirmation dialog. Empty when
+  // `needs_confirmation` is false.
+  string confirmation_effect = 3;
+}
+message OwnerQuestionPerItemAnswer {
+  // Finding id → offered choice label. Every listed finding must be present.
+  map<string, string> choices = 1;
+}
+message OwnerQuestionAnswer {
+  oneof kind {
+    bool yes_no = 1;
+    string choice = 2;
+    OwnerQuestionPerItemAnswer per_item = 3;
+  }
+}
+enum OwnerQuestionAnswerOutcome {
+  OWNER_QUESTION_ANSWER_OUTCOME_UNSPECIFIED = 0;
+  OWNER_QUESTION_ANSWER_OUTCOME_ACCEPTED = 1;
+  OWNER_QUESTION_ANSWER_OUTCOME_ALREADY_ANSWERED = 2;
+  OWNER_QUESTION_ANSWER_OUTCOME_NO_LONGER_OPEN = 3;
+  OWNER_QUESTION_ANSWER_OUTCOME_REFUSED = 4;
+}
+message AnswerOwnerQuestionRequest {
+  string question_id = 1;
+  OwnerQuestionAnswer answer = 2;
+}
+message AnswerOwnerQuestionResponse {
+  string question_id = 1;
+  OwnerQuestionAnswerOutcome outcome = 2;
+  optional OwnerQuestionAnswer recorded_answer = 3;
+  string detail = 4;
 }

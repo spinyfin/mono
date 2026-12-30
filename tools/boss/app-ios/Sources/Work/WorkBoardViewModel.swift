@@ -16,6 +16,7 @@ final class WorkBoardViewModel {
     private(set) var store: NavigatorStreamStore?
     private var mergeCapability = false
     private(set) var ownerQuestionsCapability = false
+    private var answerOwnerQuestionsCapability = false
     private var subscribedWithOwnerQuestions = false
     private(set) var products: [Boss_Client_V1_ProductSummary] = []
 
@@ -76,6 +77,11 @@ final class WorkBoardViewModel {
 
     var hasOwnerQuestions: Bool {
         ownerQuestionsCapability
+    }
+
+    /// Independent of `owner-questions/1`: questions stay visible when answering is off.
+    var hasAnswerOwnerQuestions: Bool {
+        answerOwnerQuestionsCapability
     }
 
     /// True only for cards carrying at least one real open owner question.
@@ -269,6 +275,19 @@ final class WorkBoardViewModel {
         await transport.hasCapability(BoardCapabilities.ownerQuestions)
     }
 
+    /// Whether the current engine advertised `answer-owner-questions/1`.
+    func hasAnswerOwnerQuestionsCapability() async -> Bool {
+        await transport.hasCapability(BoardCapabilities.answerOwnerQuestions)
+    }
+
+    /// Records an answer for an open question by question id.
+    func answerOwnerQuestion(
+        questionID: String,
+        answer: Boss_Client_V1_OwnerQuestionAnswer
+    ) async throws -> Boss_Client_V1_AnswerOwnerQuestionResponse {
+        try await transport.answerOwnerQuestion(questionID: questionID, answer: answer)
+    }
+
     /// Requests "Merge When Ready" for `workItemID` pinned to `expectedHeadSHA`.
     func mergeWhenReady(
         workItemID: String,
@@ -314,17 +333,20 @@ final class WorkBoardViewModel {
     func refreshCapabilities() async -> Bool {
         let merge = await transport.capabilityState(BoardCapabilities.mergeWhenReady)
         let questions = await transport.capabilityState(BoardCapabilities.ownerQuestions)
+        let answers = await transport.capabilityState(BoardCapabilities.answerOwnerQuestions)
         guard !Task.isCancelled else { return false }
-        guard merge != nil || questions != nil else { return false }
+        guard merge != nil || questions != nil || answers != nil else { return false }
         return applyCapabilities(
             merge: merge ?? mergeCapability,
-            ownerQuestions: questions ?? ownerQuestionsCapability
+            ownerQuestions: questions ?? ownerQuestionsCapability,
+            answerOwnerQuestions: answers ?? answerOwnerQuestionsCapability
         )
     }
 
     @discardableResult
-    private func applyCapabilities(merge: Bool, ownerQuestions: Bool) -> Bool {
+    private func applyCapabilities(merge: Bool, ownerQuestions: Bool, answerOwnerQuestions: Bool) -> Bool {
         mergeCapability = merge
+        answerOwnerQuestionsCapability = answerOwnerQuestions
         let changed = ownerQuestions != ownerQuestionsCapability
         ownerQuestionsCapability = ownerQuestions
         if isActive, let productID = selectedProductID, ownerQuestions != subscribedWithOwnerQuestions {
@@ -341,7 +363,8 @@ final class WorkBoardViewModel {
                 guard !Task.isCancelled, let self else { return }
                 self.applyCapabilities(
                     merge: capabilities.contains(BoardCapabilities.mergeWhenReady),
-                    ownerQuestions: capabilities.contains(BoardCapabilities.ownerQuestions)
+                    ownerQuestions: capabilities.contains(BoardCapabilities.ownerQuestions),
+                    answerOwnerQuestions: capabilities.contains(BoardCapabilities.answerOwnerQuestions)
                 )
             }
         }
@@ -389,6 +412,7 @@ final class WorkBoardViewModel {
         store = nil
         mergeCapability = false
         ownerQuestionsCapability = false
+        answerOwnerQuestionsCapability = false
         subscribedWithOwnerQuestions = false
     }
 }

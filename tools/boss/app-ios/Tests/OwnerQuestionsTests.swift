@@ -14,6 +14,13 @@ private final class DynamicQuestionTransport: BoardTransport, Sendable {
     private let capabilityContinuation = Mutex<AsyncStream<Set<String>>.Continuation?>(nil)
     private let frames: @Sendable ([Boss_Client_V1_NavigatorSection], StreamStore<NavigatorProjection>.Deliver) async throws -> Void
     private let capabilityHook: (@Sendable (String) async -> Void)?
+    private let answerCalls = Mutex<[String]>([])
+    private let answerOutcome = Mutex(Boss_Client_V1_OwnerQuestionAnswerOutcome.accepted)
+    private let answerError = Mutex<RPCError?>(nil)
+    private let holdAnswer = Mutex(false)
+    private let answers = Mutex<[Boss_Client_V1_OwnerQuestionAnswer]>([])
+    private let recordedAnswer = Mutex<Boss_Client_V1_OwnerQuestionAnswer?>(nil)
+    private let workItem = Mutex<Boss_Client_V1_WorkItem?>(nil)
 
     init(
         initialCapabilities: Set<String> = [],
@@ -29,6 +36,44 @@ private final class DynamicQuestionTransport: BoardTransport, Sendable {
 
     var recordedSections: [[Boss_Client_V1_NavigatorSection]] {
         requestedSections.withLock { $0 }
+    }
+
+    var recordedAnswerQuestionIDs: [String] {
+        answerCalls.withLock { $0 }
+    }
+
+    var sentAnswers: [Boss_Client_V1_OwnerQuestionAnswer] {
+        answers.withLock { $0 }
+    }
+
+    func setRecordedAnswer(_ answer: Boss_Client_V1_OwnerQuestionAnswer?) {
+        recordedAnswer.withLock { $0 = answer }
+    }
+
+    func setWorkItemOpenQuestions(_ questionIDs: [String]?) {
+        workItem.withLock { stored in
+            stored = questionIDs.map { ids in
+                var item = Boss_Client_V1_WorkItem()
+                item.ownerQuestions = ids.map { id in
+                    var question = Boss_Client_V1_OwnerQuestion()
+                    question.questionID = id
+                    return question
+                }
+                return item
+            }
+        }
+    }
+
+    func setAnswerOutcome(_ outcome: Boss_Client_V1_OwnerQuestionAnswerOutcome) {
+        answerOutcome.withLock { $0 = outcome }
+    }
+
+    func setAnswerError(_ error: RPCError?) {
+        answerError.withLock { $0 = error }
+    }
+
+    func setHoldAnswer(_ hold: Bool) {
+        holdAnswer.withLock { $0 = hold }
     }
 
     func setCapabilities(_ next: Set<String>) {
@@ -71,7 +116,31 @@ private final class DynamicQuestionTransport: BoardTransport, Sendable {
     }
 
     func getWorkItem(workItemID: String) async throws -> Boss_Client_V1_WorkItem {
+        if let item = workItem.withLock({ $0 }) {
+            return item
+        }
         throw RPCError(code: .notFound, message: "missing \(workItemID)")
+    }
+
+    func answerOwnerQuestion(
+        questionID: String,
+        answer: Boss_Client_V1_OwnerQuestionAnswer
+    ) async throws -> Boss_Client_V1_AnswerOwnerQuestionResponse {
+        answers.withLock { $0.append(answer) }
+        answerCalls.withLock { $0.append(questionID) }
+        if let error = answerError.withLock({ $0 }) {
+            throw error
+        }
+        if holdAnswer.withLock({ $0 }) {
+            try await Task.sleep(for: .seconds(60))
+        }
+        var response = Boss_Client_V1_AnswerOwnerQuestionResponse()
+        response.questionID = questionID
+        response.outcome = answerOutcome.withLock { $0 }
+        if let recorded = recordedAnswer.withLock({ $0 }) {
+            response.recordedAnswer = recorded
+        }
+        return response
     }
 }
 
@@ -381,6 +450,271 @@ final class OwnerQuestionsTests: XCTestCase {
         await model.load()
         XCTAssertEqual(model.displayedOwnerQuestions(capabilityConfirmed: true).count, 1)
         XCTAssertTrue(model.displayedResolvedTitles(capabilityConfirmed: true).isEmpty)
+    }
+
+    func testAnswerOwnerQuestionsCapabilityDoesNotHideQuestionsOrResubscribe() async throws {
+        let askedCard = navCard(
+            id: "root-q",
+            section: .needsAttention,
+            sortKey: "0|100|root-q",
+            questions: [questionSummary(id: "q-1")]
+        )
+        let transport = DynamicQuestionTransport(
+            initialCapabilities: [BoardCapabilities.ownerQuestions],
+            frames: { sections, deliver in
+                let cards = sections.contains(.needsAttention) ? [askedCard] : []
+                for frame in snapshotFrame(cards: cards) {
+                    guard await deliver(frame) else { return }
+                }
+                try await Task.sleep(for: .seconds(60))
+            }
+        )
+        let board = WorkBoardViewModel(selectionStore: MemoryProductSelectionStore(), transport: transport)
+        board.syncProducts([Boss_Client_V1_ProductSummary.with { $0.productID = "prod-a"; $0.name = "Alpha" }])
+        board.activate()
+        defer { board.stop() }
+
+        try await waitUntil { board.needsAttentionCards.map(\.rootID) == ["root-q"] }
+        XCTAssertFalse(board.hasAnswerOwnerQuestions)
+        let sectionsAfterQuestions = transport.recordedSections
+
+        transport.setCapabilities([BoardCapabilities.ownerQuestions, BoardCapabilities.answerOwnerQuestions])
+        try await waitUntil { board.hasAnswerOwnerQuestions }
+        XCTAssertEqual(board.needsAttentionCards.map(\.rootID), ["root-q"])
+        XCTAssertEqual(transport.recordedSections, sectionsAfterQuestions)
+
+        transport.setCapabilities([BoardCapabilities.ownerQuestions])
+        try await waitUntil { !board.hasAnswerOwnerQuestions }
+        XCTAssertEqual(board.needsAttentionCards.map(\.rootID), ["root-q"])
+        XCTAssertEqual(transport.recordedSections, sectionsAfterQuestions)
+    }
+
+    @MainActor
+    func testAnswerControllerSendsOnceAndMapsEngineOutcomes() async throws {
+        let transport = DynamicQuestionTransport(
+            initialCapabilities: [BoardCapabilities.ownerQuestions, BoardCapabilities.answerOwnerQuestions]
+        )
+        let board = WorkBoardViewModel(selectionStore: MemoryProductSelectionStore(), transport: transport)
+        board.syncProducts([Boss_Client_V1_ProductSummary.with { $0.productID = "prod-a"; $0.name = "Alpha" }])
+        board.activate()
+        defer { board.stop() }
+        try await waitUntil { board.hasAnswerOwnerQuestions }
+
+        let controller = AnswerOwnerQuestionController(rootID: "root-q", board: board)
+        controller.applyCapability(true)
+        var question = Boss_Client_V1_OwnerQuestion()
+        question.questionID = "oq-1"
+        question.kind = .yesNo
+        var yes = Boss_Client_V1_OwnerQuestionAnswerChoice()
+        yes.label = "Yes"
+        var no = Boss_Client_V1_OwnerQuestionAnswerChoice()
+        no.label = "No"
+        question.answerChoices = [yes, no]
+
+        controller.choose(question, label: "Yes")
+        try await waitUntil { controller.phase(for: "oq-1") == .sent }
+        XCTAssertEqual(transport.recordedAnswerQuestionIDs, ["oq-1"])
+
+        transport.setAnswerOutcome(.alreadyAnswered)
+        controller.applyCapturePhase(.idle, questionID: "oq-1")
+        controller.choose(question, label: "Yes")
+        try await waitUntil { controller.phase(for: "oq-1") == .alreadyAnswered(recorded: nil) }
+
+        transport.setAnswerOutcome(.noLongerOpen)
+        controller.applyCapturePhase(.idle, questionID: "oq-1")
+        controller.choose(question, label: "Yes")
+        try await waitUntil { controller.phase(for: "oq-1") == .noLongerOpen }
+
+        transport.setAnswerOutcome(.refused)
+        controller.applyCapturePhase(.idle, questionID: "oq-1")
+        controller.choose(question, label: "Yes")
+        try await waitUntil {
+            if case .failed = controller.phase(for: "oq-1") { return true }
+            return false
+        }
+
+        transport.setAnswerError(RPCError(code: .unavailable, message: "gone"))
+        controller.applyCapturePhase(.idle, questionID: "oq-1")
+        controller.choose(question, label: "Yes")
+        try await waitUntil { controller.phase(for: "oq-1") == .connectionLost }
+    }
+
+    @MainActor
+    private func makeAnswerController(
+        _ transport: DynamicQuestionTransport
+    ) -> AnswerOwnerQuestionController {
+        let board = WorkBoardViewModel(selectionStore: MemoryProductSelectionStore(), transport: transport)
+        let controller = AnswerOwnerQuestionController(rootID: "rev-1", board: board)
+        controller.applyCapability(true)
+        return controller
+    }
+
+    private func yesNoQuestion(confirms: Bool = false) -> Boss_Client_V1_OwnerQuestion {
+        var question = Boss_Client_V1_OwnerQuestion()
+        question.questionID = "oq-1"
+        question.kind = .yesNo
+        var yes = Boss_Client_V1_OwnerQuestionAnswerChoice()
+        yes.label = "Yes"
+        yes.needsConfirmation = confirms
+        yes.confirmationEffect = confirms ? "This merges the pull request." : ""
+        question.answerChoices = [yes]
+        return question
+    }
+
+    private func perItemQuestion() -> Boss_Client_V1_OwnerQuestion {
+        var question = Boss_Client_V1_OwnerQuestion()
+        question.questionID = "oq-1"
+        question.kind = .perItemChoice
+        question.choices = ["Fix", "Accept"]
+        question.bulkLabels = ["Fix all", "Accept all"]
+        question.choiceItems = ["a", "b"].map { id in
+            var item = Boss_Client_V1_OwnerQuestionChoiceItem()
+            item.id = id
+            item.label = id.uppercased()
+            return item
+        }
+        return question
+    }
+
+    func testDismissingTheDialogBeforeConfirmStillSendsExactlyOnce() async throws {
+        let transport = DynamicQuestionTransport()
+        let controller = makeAnswerController(transport)
+        controller.choose(yesNoQuestion(confirms: true), label: "Yes")
+        let pending = try XCTUnwrap(controller.pendingConfirmation)
+
+        controller.isShowingConfirmation = false
+        await controller.confirm(pending)
+        await controller.confirm(pending)
+
+        XCTAssertEqual(transport.recordedAnswerQuestionIDs, ["oq-1"])
+        XCTAssertEqual(controller.phase(for: "oq-1"), .sent)
+    }
+
+    func testLostReplyWithQuestionStillOpenReportsNotSaved() async throws {
+        let transport = DynamicQuestionTransport()
+        let controller = makeAnswerController(transport)
+        transport.setAnswerError(RPCError(code: .unavailable, message: "gone"))
+        controller.choose(yesNoQuestion(), label: "Yes")
+        try await waitUntil { controller.phase(for: "oq-1") == .connectionLost }
+
+        transport.setWorkItemOpenQuestions(["oq-1"])
+        await controller.reconcileAfterUnknownOutcome()
+
+        XCTAssertEqual(
+            controller.phase(for: "oq-1"),
+            .failed(AnswerOwnerQuestionController.notSavedMessage)
+        )
+        XCTAssertTrue(controller.buttonsEnabled(for: "oq-1"))
+    }
+
+    func testLostReplyWithQuestionGoneDoesNotClaimItWasSent() async throws {
+        let transport = DynamicQuestionTransport()
+        let controller = makeAnswerController(transport)
+        transport.setAnswerError(RPCError(code: .unavailable, message: "gone"))
+        transport.setWorkItemOpenQuestions([])
+        controller.choose(yesNoQuestion(), label: "Yes")
+
+        try await waitUntil { controller.phase(for: "oq-1") == .noLongerOpen }
+    }
+
+    func testQuestionLeavingTheStreamAfterLostReplyIsNotMarkedSent() async throws {
+        let transport = DynamicQuestionTransport()
+        let controller = makeAnswerController(transport)
+        transport.setAnswerError(RPCError(code: .unavailable, message: "gone"))
+        controller.choose(yesNoQuestion(), label: "Yes")
+        try await waitUntil { controller.phase(for: "oq-1") == .connectionLost }
+
+        controller.observeLiveQuestions([], streamCaughtUp: true)
+
+        XCTAssertEqual(controller.phase(for: "oq-1"), .noLongerOpen)
+    }
+
+    func testRetryResendsTheSameAnswerAndAMatchingRecordedAnswerCountsAsSent() async throws {
+        let transport = DynamicQuestionTransport()
+        let controller = makeAnswerController(transport)
+        let question = yesNoQuestion()
+        transport.setAnswerError(RPCError(code: .unavailable, message: "gone"))
+        controller.choose(question, label: "Yes")
+        try await waitUntil { controller.phase(for: "oq-1") == .connectionLost }
+
+        let first = try XCTUnwrap(transport.sentAnswers.first)
+        transport.setAnswerError(nil)
+        transport.setAnswerOutcome(.alreadyAnswered)
+        transport.setRecordedAnswer(first)
+        controller.retry(question)
+
+        try await waitUntil { controller.phase(for: "oq-1") == .sent }
+        XCTAssertEqual(transport.sentAnswers, [first, first])
+    }
+
+    func testADifferentRecordedAnswerIsNamed() async throws {
+        let transport = DynamicQuestionTransport()
+        let controller = makeAnswerController(transport)
+        var recorded = Boss_Client_V1_OwnerQuestionAnswer()
+        recorded.yesNo = false
+        transport.setAnswerOutcome(.alreadyAnswered)
+        transport.setRecordedAnswer(recorded)
+        controller.choose(yesNoQuestion(), label: "Yes")
+
+        try await waitUntil { controller.phase(for: "oq-1") == .alreadyAnswered(recorded: "No") }
+    }
+
+    func testSubmitFindingsStaysDisabledUntilEveryFindingHasAChoice() async throws {
+        let transport = DynamicQuestionTransport()
+        let controller = makeAnswerController(transport)
+        let question = perItemQuestion()
+
+        XCTAssertFalse(controller.canSubmitFindings(question))
+        controller.setFindingChoice(questionID: "oq-1", itemID: "a", choice: "Fix")
+        XCTAssertFalse(controller.canSubmitFindings(question))
+        controller.submitFindings(question)
+        XCTAssertEqual(controller.phase(for: "oq-1"), .idle)
+        controller.setFindingChoice(questionID: "oq-1", itemID: "b", choice: "Accept")
+        XCTAssertTrue(controller.canSubmitFindings(question))
+        controller.submitFindings(question)
+
+        try await waitUntil { controller.phase(for: "oq-1") == .sent }
+        XCTAssertEqual(transport.sentAnswers.map(\.perItem.choices), [["a": "Fix", "b": "Accept"]])
+    }
+
+    func testBulkButtonSendsItsChoiceForEveryFinding() async throws {
+        let transport = DynamicQuestionTransport()
+        let controller = makeAnswerController(transport)
+
+        controller.chooseBulk(perItemQuestion(), bulkLabel: "Accept all")
+
+        try await waitUntil { controller.phase(for: "oq-1") == .sent }
+        XCTAssertEqual(transport.sentAnswers.map(\.perItem.choices), [["a": "Accept", "b": "Accept"]])
+    }
+
+    func testAnswerControllerConfirmsOnlyWhenEngineMarksTheChoice() async throws {
+        let transport = DynamicQuestionTransport(
+            initialCapabilities: [BoardCapabilities.answerOwnerQuestions]
+        )
+        let board = WorkBoardViewModel(selectionStore: MemoryProductSelectionStore(), transport: transport)
+        let controller = AnswerOwnerQuestionController(rootID: "root-q", board: board)
+        controller.applyCapability(true)
+        var question = Boss_Client_V1_OwnerQuestion()
+        question.questionID = "oq-park"
+        question.kind = .multipleChoice
+        question.choices = ["Keep going", "Park it"]
+        var keep = Boss_Client_V1_OwnerQuestionAnswerChoice()
+        keep.label = "Keep going"
+        var park = Boss_Client_V1_OwnerQuestionAnswerChoice()
+        park.label = "Park it"
+        park.needsConfirmation = true
+        park.confirmationEffect = "This parks the work."
+        question.answerChoices = [keep, park]
+
+        controller.choose(question, label: "Keep going")
+        XCTAssertNil(controller.pendingConfirmation)
+        try await waitUntil { controller.phase(for: "oq-park") == .sent }
+        XCTAssertEqual(transport.recordedAnswerQuestionIDs, ["oq-park"])
+
+        controller.applyCapturePhase(.idle, questionID: "oq-park")
+        controller.choose(question, label: "Park it")
+        XCTAssertEqual(controller.pendingConfirmation?.message, "This parks the work.")
+        XCTAssertEqual(transport.recordedAnswerQuestionIDs.count, 1)
     }
 
     func testDetailModelRewordsResolvesAndRequeuesChangesDuringFetch() async throws {

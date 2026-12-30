@@ -69,6 +69,30 @@ required_fields! {
     WatchEngineStatusRequest {},
 }
 
+impl Validate for v1::AnswerOwnerQuestionRequest {
+    fn validate(&self) -> Result<(), ValidationError> {
+        required(&self.question_id, "question_id")?;
+        let Some(answer) = &self.answer else {
+            return Err(ValidationError::Missing("answer"));
+        };
+        match &answer.kind {
+            None => Err(ValidationError::Missing("answer")),
+            Some(v1::owner_question_answer::Kind::YesNo(_)) => Ok(()),
+            Some(v1::owner_question_answer::Kind::Choice(choice)) => required(choice, "answer.choice"),
+            Some(v1::owner_question_answer::Kind::PerItem(per_item)) => {
+                if per_item.choices.is_empty() {
+                    return Err(ValidationError::Missing("answer.per_item.choices"));
+                }
+                for (id, value) in &per_item.choices {
+                    required(id, "answer.per_item.choices")?;
+                    required(value, "answer.per_item.choices")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 impl Validate for v1::HandshakeRequest {
     fn validate(&self) -> Result<(), ValidationError> {
         crate::negotiate::validate_range(self)?;
