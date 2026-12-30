@@ -55,6 +55,12 @@ type AutomationTriageDecision = (&'static str, Option<String>, Option<String>);
 /// The `error_text` of a progression run that ended without declaring `done`.
 pub(super) const PROGRESSION_NO_DISPOSITION: &str = "no disposition";
 
+/// The terminal event a progression finalization publishes after its write.
+pub(super) enum ProgressionFinalizeOutcome {
+    Completed,
+    Failed { refresh_work_item: bool },
+}
+
 impl WorkerCompletionHandler {
     /// Proposal acknowledgement is the delivery boundary; no transcript is read.
     pub async fn finalize_submitted_review_guide(&self, execution_id: &str) -> StopOutcome {
@@ -738,6 +744,45 @@ impl WorkerCompletionHandler {
         .await
     }
 
+    /// Publish the common tail of a progression finalization: post-commit
+    /// attentions, worker teardown, the terminal event, and (for a completed run,
+    /// or an at-limit failure) the work-item board refresh.
+    pub(super) async fn finish_progression_publish(
+        &self,
+        execution: &crate::work::WorkExecution,
+        workspace_path: Option<&str>,
+        teardown: crate::teardown_registry::TeardownGuard,
+        attentions: Option<Vec<(boss_protocol::Attention, boss_protocol::AttentionGroup)>>,
+        outcome: ProgressionFinalizeOutcome,
+    ) {
+        if let Some(attentions) = attentions {
+            self.publisher.publish_attention_batch(&attentions).await;
+        }
+        self.finish_worker_teardown(
+            &execution.id,
+            &execution.work_item_id,
+            None,
+            workspace_path.map(std::path::Path::new),
+            "progression",
+            teardown,
+        )
+        .await;
+        let (status, reason, refresh_work_item) = match outcome {
+            ProgressionFinalizeOutcome::Completed => ("completed", "progression_completed", true),
+            ProgressionFinalizeOutcome::Failed { refresh_work_item } => {
+                ("failed", "progression_failed", refresh_work_item)
+            }
+        };
+        self.publisher
+            .publish(&execution.id, &execution.work_item_id, status, reason)
+            .await;
+        if refresh_work_item && let Ok(item) = self.work_db.get_work_item(&execution.work_item_id) {
+            self.publisher
+                .publish_work_item_changed(item.product_id(), &execution.work_item_id, reason)
+                .await;
+        }
+    }
+
     /// [`Self::finalize_progression`], also reached at declaration time and
     /// when the engine fails the run. `keep_worker_on_write_failure` says what
     /// a failed terminalizing write does. A declaration's finalize and a
@@ -786,9 +831,10 @@ impl WorkerCompletionHandler {
                 Err(err) => (Err(err), false),
             },
         };
+        let mut attentions = None;
         match finished {
             Ok(Some(completion)) => {
-                self.publisher.publish_attention_batch(&completion.attentions).await;
+                attentions = Some(completion.attentions);
             }
             Ok(None) => tracing::debug!(
                 execution_id = %execution.id,
@@ -805,33 +851,15 @@ impl WorkerCompletionHandler {
                 }
             }
         }
-        self.finish_worker_teardown(
-            &execution.id,
-            &execution.work_item_id,
-            None,
-            workspace_path.as_deref().map(std::path::Path::new),
-            "progression",
-            teardown,
-        )
-        .await;
-        self.publisher
-            .publish(
-                &execution.id,
-                &execution.work_item_id,
-                if failed { "failed" } else { "completed" },
-                if failed {
-                    "progression_failed"
-                } else {
-                    "progression_completed"
-                },
-            )
+        let outcome = if failed {
+            ProgressionFinalizeOutcome::Failed {
+                refresh_work_item: false,
+            }
+        } else {
+            ProgressionFinalizeOutcome::Completed
+        };
+        self.finish_progression_publish(execution, workspace_path.as_deref(), teardown, attentions, outcome)
             .await;
-        // An `asked` run parked the item on its question; refresh the board.
-        if !failed && let Ok(item) = self.work_db.get_work_item(&execution.work_item_id) {
-            self.publisher
-                .publish_work_item_changed(item.product_id(), &execution.work_item_id, "progression_completed")
-                .await;
-        }
         tracing::info!(
             execution_id = %execution.id,
             work_item_id = %execution.work_item_id,

@@ -23,6 +23,7 @@
 //! run has ended, so it needs nothing further from the worker and survives an
 //! engine restart. Every step is idempotent.
 
+use super::finalize_passes::ProgressionFinalizeOutcome;
 use super::*;
 use boss_protocol::{
     ChoiceDisposition, OperatorAnswerType, OperatorChoiceOption, OperatorQuestion, ProposalKind, ProposalState,
@@ -196,7 +197,7 @@ impl WorkerCompletionHandler {
                     .prepare_queue_ci_success(
                         &limit.execution_id,
                         payload_json,
-                        &boss_github::gh_runner::CommandGhRunner,
+                        self.queue_ci_github.as_ref(),
                         jobs.as_ref(),
                         self.feature_flags
                             .is_enabled(boss_feature_flags::QUEUE_CI_UNKEYED_JOB_RESOLUTION_FLAG),
@@ -206,6 +207,13 @@ impl WorkerCompletionHandler {
             None => Ok(None),
         };
         let ci = ci.map_err(|err| format!("{err:#}"));
+        let ci = match ci {
+            Ok(ci) => ci,
+            // Recording this as a proposal would persist a rejection under the
+            // stable idempotency key above, and every later sweep would replay
+            // it without giving the provider lookup another chance.
+            Err(err) => return Filed::Inconclusive(format!("The queue CI lookup failed: {err}")),
+        };
         let submitted = self.work_db.submit_worker_proposal_with_verified_ci(
             SubmitWorkerProposalInput {
                 execution_id: &limit.execution_id,
@@ -224,22 +232,19 @@ impl WorkerCompletionHandler {
                 engine_report_at_limit: true,
                 ..crate::proposal_flags::proposal_apply_flags(&self.feature_flags)
             },
-            ci.as_ref().map(Option::as_ref).map_err(String::as_str),
+            Ok(ci.as_ref()),
         );
-        match (submitted, ci) {
-            (Err(err), _) => Filed::Inconclusive(format!("The report could not be recorded: {err:#}")),
-            (Ok(Ok(submission)), ci) if submission.proposal.state == ProposalState::Rejected => {
+        match submitted {
+            Err(err) => Filed::Inconclusive(format!("The report could not be recorded: {err:#}")),
+            Ok(Ok(submission)) if submission.proposal.state == ProposalState::Rejected => {
                 let reason = submission
                     .proposal
                     .decision_reason
                     .unwrap_or_else(|| "The report was rejected without a reason.".to_owned());
-                match ci {
-                    Err(_) => Filed::Inconclusive(reason),
-                    Ok(_) => Filed::Refused(reason),
-                }
+                Filed::Refused(reason)
             }
-            (Ok(Ok(_)), _) => Filed::Accepted,
-            (Ok(Err(refusal)), _) => Filed::Refused(refusal.message),
+            Ok(Ok(_)) => Filed::Accepted,
+            Ok(Err(refusal)) => Filed::Refused(refusal.message),
         }
     }
 
@@ -327,12 +332,13 @@ impl WorkerCompletionHandler {
     ) {
         let workspace_path = execution.workspace_path.clone();
         let teardown = self.begin_teardown(&execution.id);
+        let mut attentions = None;
         match self
             .work_db
             .fail_progression_with_question_at_limit(&execution.id, detail, question)
         {
             Ok(Some(completion)) => {
-                self.publisher.publish_attention_batch(&completion.attentions).await;
+                attentions = Some(completion.attentions);
             }
             Ok(None) => tracing::debug!(
                 execution_id = %execution.id,
@@ -347,23 +353,16 @@ impl WorkerCompletionHandler {
                 return;
             }
         }
-        self.finish_worker_teardown(
-            &execution.id,
-            &execution.work_item_id,
-            None,
-            workspace_path.as_deref().map(std::path::Path::new),
-            "progression",
+        self.finish_progression_publish(
+            execution,
+            workspace_path.as_deref(),
             teardown,
+            attentions,
+            ProgressionFinalizeOutcome::Failed {
+                refresh_work_item: true,
+            },
         )
         .await;
-        self.publisher
-            .publish(&execution.id, &execution.work_item_id, "failed", "progression_failed")
-            .await;
-        if let Ok(item) = self.work_db.get_work_item(&execution.work_item_id) {
-            self.publisher
-                .publish_work_item_changed(item.product_id(), &execution.work_item_id, "progression_failed")
-                .await;
-        }
     }
 
     pub(super) fn report_limit_question(&self, limit: &RunReportLimit, reason: &str) -> OperatorQuestion {

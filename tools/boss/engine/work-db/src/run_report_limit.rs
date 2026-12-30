@@ -87,7 +87,7 @@ pub(crate) fn restart_allowance_in_tx(conn: &Connection, execution_id: &str) -> 
 }
 
 /// [`restart_allowance_in_tx`] for the live runs that receive a project plan's
-/// send-back: the run that submitted the plan, and any live run of the item
+/// outcome: the run that submitted the plan, and any live run of the item
 /// the feedback is addressed to.
 pub(crate) fn restart_allowance_for_plan_feedback_in_tx(
     conn: &Connection,

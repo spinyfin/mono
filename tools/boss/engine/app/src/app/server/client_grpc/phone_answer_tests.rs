@@ -9,7 +9,9 @@ use boss_client_grpc::{
     ClientOwnerQuestionAnswer, ClientOwnerQuestionAnswerOutcome, ClientOwnerQuestionPerItemAnswer,
     client_owner_question_answer,
 };
-use boss_engine_runtime::test_support::{create_ready_chore_execution, create_test_chore, create_test_product_named};
+use boss_engine_runtime::test_support::{
+    create_ready_chore_execution, create_test_chore, create_test_chore_manual, create_test_product_named,
+};
 use boss_protocol::{
     OperatorAnswer, OperatorAnswerType, OperatorChoiceItem, OperatorChoiceOption, OperatorQuestion,
     OperatorQuestionStatus,
@@ -103,7 +105,9 @@ struct SeededQuestion {
 
 fn park_with_question(state: &ServerState, name: &str, question: OperatorQuestion) -> SeededQuestion {
     let product = create_test_product_named(&state.work_db, &format!("Phone answer {name}"));
-    let chore = create_test_chore(&state.work_db, product.id, name);
+    // Manual start: an autostarting chore lets the background dispatcher race
+    // this fixture and terminalize the execution before it can be parked.
+    let chore = create_test_chore_manual(&state.work_db, product.id, name);
     let execution = create_ready_chore_execution(&state.work_db, chore.id.clone());
     let (execution, _run) = state
         .work_db

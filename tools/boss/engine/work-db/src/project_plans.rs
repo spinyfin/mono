@@ -2504,7 +2504,10 @@ pub(crate) fn resolve_project_plan_review_in_tx(
          WHERE id = ?1",
         params![event.id, disposition, decision_summary, question_id, now],
     )?;
-    if new_status == ProjectPlanReviewStatus::ChangesRequested {
+    if matches!(
+        new_status,
+        ProjectPlanReviewStatus::ChangesRequested | ProjectPlanReviewStatus::Approved
+    ) {
         crate::run_report_limit::restart_allowance_for_plan_feedback_in_tx(
             tx,
             &stored.submitted_execution_id,
@@ -2708,13 +2711,13 @@ pub(crate) fn answer_escalation_in_tx(
             |row| row.get(0),
         )
         .unwrap_or(false);
-    if !yes {
-        crate::run_report_limit::restart_allowance_for_plan_feedback_in_tx(
-            tx,
-            &stored.submitted_execution_id,
-            &target_work_item_id,
-        )?;
-    }
+    // Both send-backs and approvals let the live run continue, so each starts
+    // its report allowance again.
+    crate::run_report_limit::restart_allowance_for_plan_feedback_in_tx(
+        tx,
+        &stored.submitted_execution_id,
+        &target_work_item_id,
+    )?;
     // A stopped run is handled with the whole decision, brief included, so
     // that a restart appends it through the restart-after-answer path.
     if submitting_exec_live || !routed {

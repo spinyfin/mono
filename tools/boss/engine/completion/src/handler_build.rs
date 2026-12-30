@@ -46,6 +46,7 @@ impl WorkerCompletionHandler {
             branch_verifier: Arc::new(CommandBranchVerifier::new()),
             merge_queue_timeline: None,
             queue_ci_job_verifier: None,
+            queue_ci_github: Arc::new(boss_github::gh_runner::CommandGhRunner),
             branch_verifier_overridden: false,
             metrics: local_metrics,
             review_guide_waits: Default::default(),
@@ -657,6 +658,13 @@ impl WorkerCompletionHandler {
         verifier: Arc<dyn boss_work_db::queue_ci_success::QueueCiJobVerifier>,
     ) -> Self {
         self.queue_ci_job_verifier = Some(verifier);
+        self
+    }
+
+    /// Inject the GitHub reads used by queue-CI verification, so a test can
+    /// move from a transient provider failure to a successful lookup.
+    pub fn with_queue_ci_github(mut self, github: Arc<dyn boss_github::gh_runner::GhRunner>) -> Self {
+        self.queue_ci_github = github;
         self
     }
 
