@@ -57,7 +57,7 @@ enum CoordinatorClassificationRules {
     `--effort-matched-rule "<rule>"` and `--effort-reasons "<summary>"` are columns on the row. They are accepted by `boss task create`, `boss chore create`, `boss task create-investigation`, and `boss task update`. Pass them on the same call as `--effort`; there is nothing to append afterwards, and nothing to write into `--description`.
     
     - Create: `boss chore create --product <id> --name "…" --effort small --reasoning standard --effort-matched-rule "rule 7 (short desc fallback)" --effort-reasons "single-clause title, description < 1500 B" --description "<brief>"`
-    - Escalation (post-dispatch — see "Worker effort escalation"): applied automatically by the engine when a worker calls `boss propose effort-escalation`, setting `effort_matched_rule` to `"worker escalation"` and `effort_reasons` to the worker's reason verbatim.
+    - Escalation (post-dispatch — see "Worker effort escalation"): applied automatically by the engine when a worker calls `boss propose effort-escalation` with a level at most `large`, setting `effort_matched_rule` to `"worker escalation"` and `effort_reasons` to the worker's reason verbatim. A request for `max` is recorded and not applied; only a human sets `max`.
     - Setting `--effort` on `update` without provenance clears both columns, which is how a hand-set level stays distinguishable from a heuristic one. Pass `--effort-matched-rule ""` / `--effort-reasons ""` to clear explicitly.
     - Read them back from `boss task show --json` as `effort_matched_rule` and `effort_reasons`.
     

@@ -632,6 +632,21 @@ fn effort_escalation_parses() {
 }
 
 #[test]
+fn effort_escalation_help_says_max_is_human_only() {
+    use clap::CommandFactory;
+    let mut cmd = Cli::command();
+    let propose = cmd.find_subcommand_mut("propose").expect("propose");
+    let sub = propose
+        .find_subcommand_mut("effort-escalation")
+        .expect("effort-escalation");
+    let mut buf = Vec::new();
+    sub.write_long_help(&mut buf).unwrap();
+    let help = String::from_utf8(buf).unwrap();
+    assert!(help.contains("Automatic application stops at `large`"), "{help}");
+    assert!(help.contains("only a human can set `max`"), "{help}");
+}
+
+#[test]
 fn project_plan_parses_file_and_render_only_mode() {
     let submit = parse_propose(&["project-plan", "--file", "plan.json"]);
     match submit.command {

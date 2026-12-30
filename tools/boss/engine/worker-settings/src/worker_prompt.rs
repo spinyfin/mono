@@ -162,7 +162,8 @@ pub fn effort_escalation_directive(boss: &str) -> String {
          Call `{boss} propose effort-escalation --level <trivial|small|medium|large|max> --reason \"<why>\"` \
          when the assigned work needs a higher effort tier than it was classified at. \
          Submission is synchronous and validated immediately: the response states whether effort was applied or attention was filed. \
-         With `auto_apply_effort_escalation` enabled (the default), effort changes for work with an effort field apply immediately and release the run; the next dispatch uses the new effort. \
+         Automatic application stops at `large`. A request for `max` is recorded but does not change the stored effort or release the run: only a human can set `max`, and you should continue at the current level. \
+         With `auto_apply_effort_escalation` enabled (the default), effort changes up to `large` for work with an effort field apply immediately and release the run; the next dispatch uses the new effort. \
          When disabled, or for work without an effort field, the result is attention-only. \
          Read the returned decision to learn whether effort changed or the run was released. \
          Attention-only outcome: Submission does not change effort or release the run. \

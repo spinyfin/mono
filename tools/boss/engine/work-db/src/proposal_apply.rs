@@ -229,14 +229,9 @@ pub(super) fn apply_in_transaction(
 ) -> Result<ApplyDecision> {
     match kind {
         ProposalKind::Attention => apply_attention(tx, execution_id, payload_json).map(ApplyDecision::Applied),
-        ProposalKind::EffortEscalation => apply_effort_escalation(
-            tx,
-            execution_id,
-            payload_json,
-            proposal_id,
-            ctx.flags.background_coordinator,
-            ctx.flags.auto_apply_effort_escalation,
-        ),
+        ProposalKind::EffortEscalation => {
+            apply_effort_escalation(tx, execution_id, payload_json, proposal_id, ctx.flags)
+        }
         ProposalKind::Blocked => apply_blocked(
             tx,
             execution_id,
@@ -750,23 +745,29 @@ fn apply_attention(tx: &Transaction<'_>, execution_id: &str, payload_json: &str)
 
 /// `effort_escalation` proposal applier.
 ///
-/// When `auto_apply_effort_escalation_enabled` is `true` (default ON), the
-/// engine applies the escalation synchronously in this transaction:
+/// When `auto_apply_effort_escalation` is `true` (default ON), the engine
+/// applies the escalation synchronously in this transaction:
 /// 1. Updates the work item's `effort_level` with provenance
 ///    (`effort_matched_rule = "worker escalation"`, `effort_reasons` set to
 ///    the worker's reason verbatim).
 /// 2. Appends an `effort_escalations` audit row (recording original level,
 ///    new level, matched heuristic markers, and prior matched rule) and
 ///    stages an `effort_escalation_applied` engine-audit record.
-/// 3. For `requested_level == max` (human-reserved for planning), honours the
-///    escalation and files a prominent `effort_escalation_max_notice`
-///    attention item (distinct from `worker_escalation`, so it surfaces
-///    prominently without pausing auto-nudge or holding a worker slot).
-/// 4. Populates `decision_reason` telling the worker that the new effort
-///    level applies on next dispatch and that this run is being released.
+/// 3. Automatic application stops at `large` when
+///    `worker_effort_escalation_caps_at_large` is on (default). A request
+///    for `max` is recorded on the proposal, files a prominent
+///    `effort_escalation_max_notice` (distinct from `worker_escalation`, so
+///    it surfaces without pausing auto-nudge or holding a worker slot),
+///    leaves stored effort and the running execution unchanged, and tells
+///    the worker only a human can set `max`. Turning that flag off restores
+///    honouring worker `max` (update effort, notice, coordinator ingress,
+///    and run release).
+/// 4. Populates `decision_reason` telling the worker that an applied new
+///    effort level takes effect on next dispatch and that this run is being
+///    released, or that a `max` request was recorded without changing effort.
 ///
-/// When `auto_apply_effort_escalation_enabled` is `false` (runtime kill
-/// switch), preserves the prior behaviour: files an open `worker_escalation`
+/// When `auto_apply_effort_escalation` is `false` (runtime kill switch),
+/// preserves the prior behaviour: files an open `worker_escalation`
 /// attention item that pauses the auto-nudge loop until acknowledged.
 fn file_effort_escalation_attention(
     tx: &Transaction<'_>,
@@ -806,16 +807,76 @@ fn file_effort_escalation_attention(
     Ok(outcome)
 }
 
+/// Record a worker `max` request without changing stored effort or releasing
+/// the run. `max` is human-only while `worker_effort_escalation_caps_at_large`
+/// is on.
+fn record_human_only_max_request(
+    tx: &Transaction<'_>,
+    execution_id: &str,
+    payload: &EffortEscalationProposalPayload,
+    proposal_id: &str,
+    task: &boss_protocol::Task,
+    original_level: boss_protocol::EffortLevel,
+) -> Result<ApplyDecision> {
+    let label = boss_protocol::short_id_label(task.short_id).unwrap_or_else(|| task.id.clone());
+    let body = format!(
+        "Worker requested `max` for `{label}` ({name}); this was not applied.\n\n\
+         - work item: `{work_item_id}`\n\
+         - execution: `{execution_id}`\n\
+         - stored effort remains: `{original_level}`\n\
+         - proposal: `{proposal_id}`\n\n\
+         Reason (verbatim):\n\n{reason}\n\n\
+         `max` can only be set by a human (app or `--effort max`). The request is \
+         recorded here; the current run continues at `{original_level}`.",
+        name = task.name,
+        work_item_id = task.id,
+        reason = payload.reason,
+    );
+    let input = CreateAttentionItemInput::builder()
+        .execution_id(execution_id.to_owned())
+        .kind(EFFORT_ESCALATION_MAX_NOTICE_ATTENTION_KIND.to_owned())
+        .title(format!("Worker requested max for {label} (human-only; not applied)"))
+        .body_markdown(body)
+        .build();
+    let notice = crate::workitems::insert_attention_item_row(tx, &input)?;
+    let decision_reason = format!(
+        "`max` can only be set by a human. This request was recorded and is visible \
+         in the audit trail; the stored effort level stays `{original_level}` and this \
+         run continues. Continue the work at the current level."
+    );
+    let mut pending_events = PendingEvents::new();
+    pending_events.push_audit(
+        "effort_escalation_max_human_only",
+        serde_json::json!({
+            "proposal_id": proposal_id,
+            "execution_id": execution_id,
+            "work_item_id": task.id,
+            "product_id": task.product_id,
+            "original_level": original_level.as_str(),
+            "requested_level": payload.requested_level.as_str(),
+            "reason": payload.reason,
+            "max_notice_id": notice.id,
+        }),
+    );
+    Ok(ApplyDecision::Applied(ApplyOutcome {
+        applied_ref: Some(notice.id),
+        decision_reason: Some(decision_reason),
+        pending_events,
+        ..ApplyOutcome::default()
+    }))
+}
+
 fn apply_effort_escalation(
     tx: &Transaction<'_>,
     execution_id: &str,
     payload_json: &str,
     proposal_id: &str,
-    background_coordinator_enabled: bool,
-    auto_apply_effort_escalation_enabled: bool,
+    flags: super::proposals::ProposalApplyFlags,
 ) -> Result<ApplyDecision> {
     let payload: EffortEscalationProposalPayload =
         serde_json::from_str(payload_json).context("effort_escalation proposal payload_json did not deserialize")?;
+    let background_coordinator_enabled = flags.background_coordinator;
+    let auto_apply_effort_escalation_enabled = flags.auto_apply_effort_escalation;
 
     let execution = query_execution(tx, execution_id).require("execution", execution_id)?;
     let task = query_task(tx, &execution.work_item_id)?;
@@ -886,6 +947,9 @@ fn apply_effort_escalation(
     }
 
     let original_level = task.effort_level.unwrap_or(boss_protocol::EffortLevel::Small);
+    if payload.requested_level == boss_protocol::EffortLevel::Max && flags.worker_effort_escalation_caps_at_large {
+        return record_human_only_max_request(tx, execution_id, &payload, proposal_id, &task, original_level);
+    }
     let original_rule = task.effort_matched_rule.clone();
     let new_level = payload.requested_level;
     let now = now_string();

@@ -12,6 +12,11 @@ pub struct ProposalApplyFlags {
     pub bg_coordinator_followup_triage: bool,
     #[builder(default)]
     pub auto_apply_effort_escalation: bool,
+    /// Automatic worker effort application stops at `large`. A request for
+    /// `max` is recorded and the run continues. Defaults on to match the
+    /// registry; off restores honouring worker `max`.
+    #[builder(default = true)]
+    pub worker_effort_escalation_caps_at_large: bool,
     #[builder(default)]
     pub file_count_small_overage_allowance: bool,
     #[builder(default = true)]
