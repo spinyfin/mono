@@ -2,10 +2,8 @@
 
 use super::*;
 
-pub(super) async fn handle(ctx: Dispatch, req: FrontendRequest) {
-    let FrontendRequest::GetPrFileContents { query } = req else {
-        unreachable!()
-    };
+pub(super) async fn handle(ctx: Dispatch, req: rpc::GetPrFileContents) {
+    let rpc::GetPrFileContents { query } = req;
     if !ctx
         .server_state
         .feature_flags
@@ -127,7 +125,7 @@ mod tests {
             };
             handle(
                 ctx,
-                FrontendRequest::GetPrFileContents {
+                rpc::GetPrFileContents {
                     query: PrFileContentsQuery {
                         pr_url: url.into(),
                         base_sha: "base".into(),

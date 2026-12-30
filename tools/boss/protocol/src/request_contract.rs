@@ -359,8 +359,7 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         // controls, distinct from the worker's own result declarations.
         R::AbandonCiRemediation { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::AbandonConflictResolution { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
-        // Deferred work needs a proposal, not acceptance by its own author.
-        R::AcceptCandidate { .. } => ordered_replayable_human_only(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
+
         R::AcceptDeferredScopeAttention { .. } => ordered_unreplayable(
             WorkerAccess::Redirect(WorkerRedirect::DeferredScope),
             ProgressionAccess::Deny,
@@ -369,9 +368,7 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         // attentions have no worker-facing equivalent; denials point to the
         // blocked proposal escape hatch.
         R::ActionAttentionGroup { .. } => ordered_unreplayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
-        R::AddGatekeeperHumanGate { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
-        // Runtime mutations include hosts, execution creation/cancellation,
-        // pane input and subscriptions; the firehose must remain isolated.
+
         R::AddHost { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::AddHostTag { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::AnswerAttention { .. } => ordered_unreplayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
@@ -379,9 +376,7 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         // Other comment actions and planner/merge controls drive the operator's
         // workflow; the worker may reply, but cannot resolve or rewrite it.
         R::AnswerOperatorQuestion { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
-        // Operator diagnostics, editorial evaluation and label resolution
-        // drive coordinator workflows, rather than exposing work-model reads.
-        R::AuditProductEffort { .. } => bulk_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+
         R::CancelCapture { .. } => ordered_replayable(WorkerAccess::Allow, ProgressionAccess::Deny),
         R::CancelExecution { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
         // Submit and cancel are keyed by request UUID; upload chunks replay the
@@ -392,25 +387,7 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         R::CaptureWatch { .. } => ordered_replayable(WorkerAccess::Allow, ProgressionAccess::Deny),
         // CI classifications and marks are attempt-scoped worker declarations.
         R::ClassifyCiRemediation { .. } => ordered_unreplayable(WorkerAccess::Allow, ProgressionAccess::Deny),
-        R::ClearPredecessor { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
-        R::CommentsApproveEdit { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
-        // Creating, dismissing and editing comments drives the operator's workflow.
-        R::CommentsCreate { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
-        R::CommentsDismiss { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
-        R::CommentsDismissEdit { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
-        // The answer handler binds comment and run to the caller's execution.
-        R::CommentsPostAnswer { .. } => ordered_unreplayable(WorkerAccess::Allow, ProgressionAccess::Deny),
-        R::CommentsPostFollowup { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
-        // Grounded review dispositions are bound to the caller's revision run.
-        R::CommentsRecordGuideOutcome { .. } => ordered_unreplayable(WorkerAccess::Allow, ProgressionAccess::Deny),
-        R::CommentsResolve { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
-        R::CommentsReviseDoc { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
-        R::CommentsSetIntent { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
-        R::CommentsSetStatus { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
-        R::CommentsUpdateAnchor { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
-        // Fetch reads the conversation projection. Send, cancel and permission
-        // answers are app-only mutations and must not be replayed. The tier
-        // only excludes worker tiers; the handler enforces app-only.
+
         R::CoordinatorChat { operation } => match operation {
             CoordinatorChatOperation::Fetch { .. }
             | CoordinatorChatOperation::FetchHistory { .. }
@@ -428,23 +405,7 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
                 ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny)
             }
         },
-        // Consolidated CLI/coordinator threads RPC: read operations use the
-        // bulk lane and are replay-safe; mutations stay ordered and
-        // unreplayable. Refused to Worker and Progression here and to
-        // BackgroundCoordinator in background_confinement.rs.
-        R::CoordinatorThreads { operation } => match operation {
-            CoordinatorThreadsOperation::List { .. } | CoordinatorThreadsOperation::Show { .. } => {
-                bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny)
-            }
-            CoordinatorThreadsOperation::Tag { .. }
-            | CoordinatorThreadsOperation::Untag { .. }
-            | CoordinatorThreadsOperation::Rename { .. }
-            | CoordinatorThreadsOperation::Close { .. }
-            | CoordinatorThreadsOperation::Reopen { .. } => {
-                ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny)
-            }
-        },
-        // Attention writes must use the mediated human-attention proposal.
+
         R::CreateAttention { .. } => ordered_unreplayable(
             WorkerAccess::Redirect(WorkerRedirect::Attention),
             ProgressionAccess::Deny,
@@ -453,16 +414,13 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
             WorkerAccess::Redirect(WorkerRedirect::Attention),
             ProgressionAccess::Deny,
         ),
-        R::CreateAutomation { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
-        // Triage creates stay direct and provenance-checked; only outcome
-        // declarations are mediated (design §"Risks / open questions").
-        R::CreateAutomationTask { .. } => ordered_unreplayable(WorkerAccess::Allow, ProgressionAccess::Deny),
+
         R::CreateChore { input } => guarded_create(
             input.force_duplicate,
             WorkerAccess::Redirect(WorkerRedirect::FollowupTask),
             ProgressionAccess::Deny,
         ),
-        R::CreateDecision { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+
         R::CreateExecution { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::CreateInvestigation { input } => guarded_create(
             input.force_duplicate,
@@ -492,25 +450,19 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
             WorkerAccess::Redirect(WorkerRedirect::DeferredScope),
             ProgressionAccess::Deny,
         ),
-        // Operator controls over automations, attentions and work items.
-        R::DeleteAutomation { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+
         R::DeleteWorkItem { .. } => ordered_unreplayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
-        R::DisableAutomation { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+
         R::DismissAttention { .. } => ordered_unreplayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
         R::DismissOperatorQuestion { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
-        R::EnableAutomation { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+
         R::EngineResponse { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         // Admission evaluation exposes runtime dispatch policy.
         R::EvaluateDispatchAdmission { .. } => bulk_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::FeatureFlagCleanup { .. } => ordered_unreplayable_human_only(WorkerAccess::Runtime, ProgressionAccess::Deny),
-        R::FixNonBlockingReviewFindings { .. } => {
-            ordered_unreplayable_human_only(WorkerAccess::Coordinator, ProgressionAccess::Deny)
-        }
+
         R::FocusWorkerPane { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
-        R::FollowUpNonBlockingReviewFindings { .. } => {
-            ordered_unreplayable_human_only(WorkerAccess::Coordinator, ProgressionAccess::Deny)
-        }
-        R::GatekeeperBossBug { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+
         R::GenerateReviewGuide { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
         // Payload-dependent: a redelivery re-pushes the handoff.
         // The handoff contains the operator's standing instructions to the
@@ -546,17 +498,7 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
             ProgressionAccess::Allow,
             CoordinatorAccess::Allow,
         ),
-        // Read-only cached GitHub PR diff for the app / coordinator viewer.
-        // Takes an arbitrary PR URL (not peer-attributed to a worker's own
-        // execution), so workers and progression sessions stay denied.
-        R::GetPrDiff { .. } | R::GetPrFileContents { .. } => {
-            bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny)
-        }
-        // Payload-dependent: a refresh probe must not hold a bulk slot.
-        // Own-PR reads use peer pid → execution → work item, with a run_id
-        // cross-check, just like GetWorkerContext/GetPrBody. Refresh stays on
-        // the engine's bounded, rate-limited probe path; it grants no raw
-        // GitHub access to the caller.
+
         R::GetPrStatus { refresh, .. } => RequestContract::new(
             ReplayContract::Always,
             if *refresh {
@@ -568,17 +510,12 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
             ProgressionAccess::Allow,
             CoordinatorAccess::Allow,
         ),
-        // Auth, run control and external links are not worker actions.
-        R::GitHubAuthCancel => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
-        R::GitHubAuthDisconnect => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
-        R::GitHubAuthStart => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+
         R::GrantCiFixAttempt(_) => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::HoldRun { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::InterruptWorkerPane { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::KickPrReconcilers => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
-        R::LinkWorkItemExternalRef { .. } => ordered_unreplayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
-        // Priority confirmation: a worker cannot approve its own escalation.
-        R::ListCriticalPriorityRequests => ordered_replayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
+
         R::ListHostedPaneStatuses => live_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
         // Live worker state is runtime state. CI marks are attempt-scoped worker
         // declarations.
@@ -613,41 +550,29 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         R::RecheckPrChecks { .. } | R::RecheckWorkerLiveness { .. } => {
             ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny)
         }
-        // Effort changes require the explicit escalation proposal.
-        R::RecordEffortEscalation { .. } => ordered_unreplayable(
-            WorkerAccess::Redirect(WorkerRedirect::EffortEscalation),
-            ProgressionAccess::Deny,
-        ),
-        // Producer conflict telemetry is required by the merge-conflict
-        // worker instructions and attributed to the caller's execution.
+
         R::RecordProducerSideConflict { .. } => ordered_unreplayable(WorkerAccess::Allow, ProgressionAccess::Deny),
         R::RecreateCoordinator { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         // Registration establishes trust roots. Workers cannot repoint the
         // engine's notion of its app, capabilities or coordinator session.
         R::RegisterAppSession => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::RegisterCapabilities { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
-        R::RejectCandidate { .. } => ordered_unreplayable_human_only(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
+
         R::ReleaseHoldRun { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::ReleaseProject { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::ReleaseReviewTerminal { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::RemoveHost { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::RemoveHostTag { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
-        R::RepairMisfiledItem { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+
         R::ReportCoordinatorDraftState { .. } => {
             ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny)
         }
-        R::ReportSelectedProduct { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
-        R::RequestCriticalPriority { .. } => ordered_unreplayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
+
         R::RequestExecution { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::RequestWorkerPaneAttach { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
-        R::ResearchWorkspace { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
-        R::ResolveCriticalPriorityRequest { .. } => {
-            ordered_unreplayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny)
-        }
+
         R::ResolveExecutionLabels { .. } => bulk_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
-        R::ResolveGatekeeperEvent { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
-        // Restoring candidates and work items is a taxonomy change.
-        R::RestoreCandidate { .. } => ordered_unreplayable_human_only(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
+
         R::RestoreWorkItem { .. } => ordered_replayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
         // Runtime setters control dispatch, panes, hosts and engine config;
         // read access to model rows grants no authority over their execution.
@@ -657,8 +582,7 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         R::RetryConflictResolution { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::RetryReviewGuide { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::RevealWorkItem { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
-        R::RevokeDecision { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
-        R::RunAutomation { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+
         R::SendInputToWorker { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::SetAutomationPaused { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::SetBedrockMaxWorkers { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny)
@@ -683,21 +607,21 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         R::SetFeatureFlag { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny)
             .with_coordinator(CoordinatorAccess::InteractiveConditional),
         R::SetHostEnabled { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
-        R::SetLiveStatusEnabled { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+
         R::SetOffsiteBackup { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::SetOpenRouterMaxWorkers { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny)
             .with_coordinator(CoordinatorAccess::InteractiveConditional),
         R::SetOpenRouterWeeklyBudget { .. } => {
             ordered_replayable_human_only(WorkerAccess::Runtime, ProgressionAccess::Deny)
         }
-        R::SetProductExternalTracker { .. } => ordered_replayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
+
         R::SetReviewDrivers { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::SetSetting { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
         // Workers record their task's deliverable document.
         R::SetTaskDocPointer { .. } => ordered_replayable(WorkerAccess::Allow, ProgressionAccess::Deny),
         R::Shutdown { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::SpawnCapabilityRestored => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
-        R::StartProjectPostmortem { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+
         R::StopRun { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
         // Evidence is a sanctioned write, not a taxonomy edit needing judgment.
         // The handler confines the resolved path to the peer's own workspace
@@ -707,22 +631,12 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         // socket peer, so a payload cannot target another execution's work.
         R::SubmitProposal { .. } => ordered_replayable(WorkerAccess::Allow, ProgressionAccess::Allow),
         R::Subscribe { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
-        R::SupersedeDecision { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
-        R::SyncProductExternalTracker { .. } => {
-            ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny)
-        }
-        R::TriageFollowupProposal { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
-        R::TriggerPrReview { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
-        R::TrunkSetToken { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
-        R::UnlinkWorkItemExternalRef { .. } => ordered_unreplayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
+
         R::UnpopulateProject { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::UnsetFeatureFlag { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny)
             .with_coordinator(CoordinatorAccess::InteractiveConditional),
         R::Unsubscribe { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
-        R::UpdateAutomation { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
-        R::UpdateDispatchFocus { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
-        // Payload-dependent: the redirect names the propose verb that matches
-        // the field the worker was trying to set.
+
         R::UpdateWorkItem { patch, .. } => RequestContract::new(
             ReplayContract::Never,
             AdmissionLane::Ordered,
@@ -732,7 +646,7 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         ),
         R::WorkerPoolSummary => live_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::WorkspacePoolSummary => live_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
-        R::WriteGatekeeperNotes { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+
     }
 }
 

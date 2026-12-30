@@ -1020,7 +1020,10 @@ R::GetPrChecks {
             ProgressionAccess::Allow,
             CoordinatorAccess::Allow,
         ),
-R::GetPrDiff { .. } | R::GetPrFileContents { .. } => {
+R::GetPrDiff { .. } => {
+    bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny)
+},
+R::GetPrFileContents { .. } => {
     bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny)
 },
 R::GetPrStatus { refresh, .. } => RequestContract::new(

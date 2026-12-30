@@ -144,22 +144,49 @@ wrap_rpc!(review_guide {
     handle_get_review_guide_content,
     handle_retry_review_guide,
 });
-wrap_rpc!(automations {
-    handle_create_automation,
-    handle_list_automations,
-    handle_get_automation,
-    handle_update_automation,
-    handle_enable_automation,
-    handle_disable_automation,
-    handle_delete_automation,
-    handle_get_automation_open_task_count,
-    handle_list_editorial_actions,
-    handle_list_automation_runs,
-    handle_list_automation_dedup_suppressions,
-    handle_list_automation_tasks,
-    handle_run_automation,
-    handle_create_automation_task,
-});
+/// Fixture-only RPC forwarders for `crate::app::automations`.
+/// Typed production handlers unpack through `TryFrom<FrontendRequest>`.
+pub mod automations {
+    use super::super::Dispatch;
+    use boss_protocol::FrontendRequest;
+
+    macro_rules! wrap_typed {
+        ($fn:ident) => {
+            #[doc = concat!(
+                                        "Forwards `", stringify!($fn), "` to `crate::app::automations::",
+                                        stringify!($fn), "`. Same request/response contract as production. ",
+                                        "Fixture-only: shipped binaries must not call this."
+                                    )]
+            pub async fn $fn(ctx: Dispatch, req: FrontendRequest) {
+                crate::app::automations::$fn(
+                    ctx,
+                    req.try_into().unwrap_or_else(|got| {
+                        panic!(
+                            "automations::{} expected a matching request, got {got:?}",
+                            stringify!($fn)
+                        )
+                    }),
+                )
+                .await
+            }
+        };
+    }
+
+    wrap_typed!(handle_create_automation);
+    wrap_typed!(handle_list_automations);
+    wrap_typed!(handle_get_automation);
+    wrap_typed!(handle_update_automation);
+    wrap_typed!(handle_enable_automation);
+    wrap_typed!(handle_disable_automation);
+    wrap_typed!(handle_delete_automation);
+    wrap_typed!(handle_get_automation_open_task_count);
+    wrap_typed!(handle_list_editorial_actions);
+    wrap_typed!(handle_list_automation_runs);
+    wrap_typed!(handle_list_automation_dedup_suppressions);
+    wrap_typed!(handle_list_automation_tasks);
+    wrap_typed!(handle_run_automation);
+    wrap_typed!(handle_create_automation_task);
+}
 wrap_rpc!(conflict_rules {
     handle_get_conflict_rules
 });

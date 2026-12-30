@@ -2,7 +2,17 @@
 
 use super::*;
 
-pub(in crate::app) async fn handle_comments_proposed_edit(ctx: Dispatch, req: FrontendRequest) {
+pub(in crate::app) async fn handle_comments_approve_edit(ctx: Dispatch, req: rpc::CommentsApproveEdit) {
+    let rpc::CommentsApproveEdit { entry_id, instruction } = req;
+    handle_comments_proposed_edit(ctx, entry_id, instruction, true).await;
+}
+
+pub(in crate::app) async fn handle_comments_dismiss_edit(ctx: Dispatch, req: rpc::CommentsDismissEdit) {
+    let rpc::CommentsDismissEdit { entry_id } = req;
+    handle_comments_proposed_edit(ctx, entry_id, None, false).await;
+}
+
+async fn handle_comments_proposed_edit(ctx: Dispatch, entry_id: String, instruction: Option<String>, approve: bool) {
     let Dispatch {
         server_state,
         work_db,
@@ -22,11 +32,6 @@ pub(in crate::app) async fn handle_comments_proposed_edit(ctx: Dispatch, req: Fr
         );
         return;
     }
-    let (entry_id, instruction, approve) = match req {
-        FrontendRequest::CommentsApproveEdit { entry_id, instruction } => (entry_id, instruction, true),
-        FrontendRequest::CommentsDismissEdit { entry_id } => (entry_id, None, false),
-        _ => unreachable!(),
-    };
     let result = if approve {
         work_db
             .approve_proposed_edit(

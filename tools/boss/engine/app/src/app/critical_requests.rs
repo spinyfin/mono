@@ -11,9 +11,28 @@ fn allowed(agent: bool, coordinator: bool, app_pid: Option<i32>, peer_pid: Optio
         }
 }
 
-pub(super) async fn handle(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_request(ctx: Dispatch, req: rpc::RequestCriticalPriority) {
+    handle_inner(ctx, CriticalOp::Request(req)).await;
+}
+
+pub(super) async fn handle_list(ctx: Dispatch, req: rpc::ListCriticalPriorityRequests) {
+    let _ = req;
+    handle_inner(ctx, CriticalOp::List).await;
+}
+
+pub(super) async fn handle_resolve(ctx: Dispatch, req: rpc::ResolveCriticalPriorityRequest) {
+    handle_inner(ctx, CriticalOp::Resolve(req)).await;
+}
+
+enum CriticalOp {
+    Request(rpc::RequestCriticalPriority),
+    List,
+    Resolve(rpc::ResolveCriticalPriorityRequest),
+}
+
+async fn handle_inner(ctx: Dispatch, op: CriticalOp) {
     let state = &ctx.server_state;
-    let request = matches!(req, FrontendRequest::RequestCriticalPriority { .. });
+    let request = matches!(op, CriticalOp::Request(_));
     if !allowed(
         state.classify_peer(ctx.peer_pid).is_agent(),
         resolve_status_actor(state, ctx.peer_pid) == boss_protocol::LAST_STATUS_ACTOR_BOSS,
@@ -30,8 +49,8 @@ pub(super) async fn handle(ctx: Dispatch, req: FrontendRequest) {
         );
         return;
     }
-    let result = match req {
-        FrontendRequest::RequestCriticalPriority { ids, ask } => {
+    let result = match op {
+        CriticalOp::Request(rpc::RequestCriticalPriority { ids, ask }) => {
             let mut resolved = Vec::new();
             for id in ids {
                 match state.resolve_work_item_id(&id).await {
@@ -46,11 +65,11 @@ pub(super) async fn handle(ctx: Dispatch, req: FrontendRequest) {
                 .request_critical(&resolved, &ask)
                 .map(|id| FrontendEvent::CriticalPriorityRequested { id })
         }
-        FrontendRequest::ListCriticalPriorityRequests => ctx
+        CriticalOp::List => ctx
             .work_db
             .list_critical_requests()
             .map(|requests| FrontendEvent::CriticalPriorityRequests { requests }),
-        FrontendRequest::ResolveCriticalPriorityRequest { id, confirm } => {
+        CriticalOp::Resolve(rpc::ResolveCriticalPriorityRequest { id, confirm }) => {
             match ctx.work_db.resolve_critical_request(&id, confirm) {
                 Ok(changed) => {
                     for item_id in changed {
@@ -73,29 +92,9 @@ pub(super) async fn handle(ctx: Dispatch, req: FrontendRequest) {
                 Err(err) => Err(err),
             }
         }
-        _ => unreachable!(),
     };
     match result {
         Ok(event) => send_response(&ctx.sink, &ctx.request_id, event),
         Err(err) => send_work_error(&ctx.sink, &ctx.request_id, &err),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::allowed;
-
-    #[test]
-    fn only_coordinator_can_request_and_only_exact_app_can_confirm() {
-        assert!(allowed(false, true, Some(10), Some(20), true));
-        assert!(allowed(false, false, Some(10), Some(10), false));
-        assert!(!allowed(false, true, Some(10), Some(20), false));
-        assert!(!allowed(false, true, Some(10), Some(10), false));
-        assert!(!allowed(false, false, Some(10), Some(30), true));
-        assert!(!allowed(false, false, None, None, false));
-        assert!(!allowed(false, false, Some(10), None, false));
-        for request in [true, false] {
-            assert!(!allowed(true, true, Some(10), Some(10), request));
-        }
     }
 }

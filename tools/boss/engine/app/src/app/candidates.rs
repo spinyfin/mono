@@ -2,97 +2,141 @@
 use super::*;
 use boss_work_db::candidate_decisions::CandidatePlacementChoice;
 
-pub(super) async fn handle(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_list_candidates(ctx: Dispatch, req: rpc::ListCandidates) {
     let Dispatch {
-        server_state,
         work_db,
         sink,
         request_id,
-        session_id,
-        peer_pid,
         ..
     } = ctx;
-    if let FrontendRequest::ListCandidates { product_id } = req {
-        match work_db.list_candidates(&product_id).and_then(|candidates| {
-            candidates
-                .into_iter()
-                .map(|candidate| work_db.candidate_details(candidate))
-                .collect()
-        }) {
-            Ok(candidates) => send_response(
-                &sink,
-                &request_id,
-                FrontendEvent::CandidatesList { product_id, candidates },
-            ),
-            Err(err) => send_work_error(&sink, &request_id, &err),
-        }
-        return;
-    }
-    if !server_state.feature_flags.is_enabled("candidate_decisions") {
-        send_work_error(
+    let rpc::ListCandidates { product_id } = req;
+    match work_db.list_candidates(&product_id).and_then(|candidates| {
+        candidates
+            .into_iter()
+            .map(|candidate| work_db.candidate_details(candidate))
+            .collect()
+    }) {
+        Ok(candidates) => send_response(
             &sink,
             &request_id,
-            "Candidate decisions are disabled (candidate_decisions is off)",
-        );
+            FrontendEvent::CandidatesList { product_id, candidates },
+        ),
+        Err(err) => send_work_error(&sink, &request_id, &err),
+    }
+}
+
+fn decisions_enabled(ctx: &Dispatch) -> bool {
+    ctx.server_state.feature_flags.is_enabled("candidate_decisions")
+}
+
+fn refuse_disabled(ctx: &Dispatch) {
+    send_work_error(
+        &ctx.sink,
+        &ctx.request_id,
+        "Candidate decisions are disabled (candidate_decisions is off)",
+    );
+}
+
+async fn publish_decision(ctx: Dispatch, product_id: String, item_ids: Vec<String>, event: FrontendEvent) {
+    let Dispatch {
+        server_state,
+        sink,
+        request_id,
+        session_id,
+        ..
+    } = ctx;
+    publish_work_invalidation(
+        &server_state,
+        &session_id,
+        &request_id,
+        vec![work_product_topic(&product_id)],
+        "candidate_decided",
+        Some(product_id),
+        item_ids,
+    )
+    .await;
+    send_response(&sink, &request_id, event);
+}
+
+pub(super) async fn handle_accept_candidate(ctx: Dispatch, req: rpc::AcceptCandidate) {
+    if !decisions_enabled(&ctx) {
+        refuse_disabled(&ctx);
         return;
     }
-    let result = match req {
-        FrontendRequest::AcceptCandidate {
-            id,
+    let Dispatch {
+        server_state,
+        work_db,
+        peer_pid,
+        ..
+    } = &ctx;
+    let rpc::AcceptCandidate {
+        id,
+        no_project,
+        project_id,
+    } = req;
+    match work_db.accept_candidate_with_placement(
+        &id,
+        resolve_status_actor(server_state, *peer_pid),
+        server_state
+            .feature_flags
+            .is_enabled("deferred_scope_classified_routing"),
+        CandidatePlacementChoice {
             no_project,
-            project_id,
-        } => work_db
-            .accept_candidate_with_placement(
-                &id,
-                resolve_status_actor(&server_state, peer_pid),
-                server_state
-                    .feature_flags
-                    .is_enabled("deferred_scope_classified_routing"),
-                CandidatePlacementChoice {
-                    no_project,
-                    project_id: project_id.as_deref(),
+            project_id: project_id.as_deref(),
+        },
+    ) {
+        Ok(task) => {
+            publish_decision(
+                ctx,
+                task.product_id.clone(),
+                vec![task.id.clone()],
+                FrontendEvent::WorkItemCreated {
+                    item: boss_work_db::task_to_item(task),
                 },
             )
-            .map(|task| {
-                (
-                    task.product_id.clone(),
-                    vec![task.id.clone()],
-                    FrontendEvent::WorkItemCreated {
-                        item: boss_work_db::task_to_item(task),
-                    },
-                )
-            }),
-        FrontendRequest::RejectCandidate { id, reason } => work_db.reject_candidate(&id, reason).map(|candidate| {
-            (
+            .await;
+        }
+        Err(err) => send_work_error(&ctx.sink, &ctx.request_id, &err),
+    }
+}
+
+pub(super) async fn handle_reject_candidate(ctx: Dispatch, req: rpc::RejectCandidate) {
+    if !decisions_enabled(&ctx) {
+        refuse_disabled(&ctx);
+        return;
+    }
+    let rpc::RejectCandidate { id, reason } = req;
+    match ctx.work_db.reject_candidate(&id, reason) {
+        Ok(candidate) => {
+            publish_decision(
+                ctx,
                 candidate.candidate.product_id.clone(),
                 vec![],
                 FrontendEvent::CandidateUpdated { candidate },
-            )
-        }),
-        FrontendRequest::RestoreCandidate { id } => work_db.restore_candidate(&id).map(|candidate| {
-            (
-                candidate.candidate.product_id.clone(),
-                vec![],
-                FrontendEvent::CandidateUpdated { candidate },
-            )
-        }),
-        _ => unreachable!(),
-    };
-    match result {
-        Ok((product_id, item_ids, event)) => {
-            publish_work_invalidation(
-                &server_state,
-                &session_id,
-                &request_id,
-                vec![work_product_topic(&product_id)],
-                "candidate_decided",
-                Some(product_id),
-                item_ids,
             )
             .await;
-            send_response(&sink, &request_id, event);
         }
-        Err(err) => send_work_error(&sink, &request_id, &err),
+        Err(err) => send_work_error(&ctx.sink, &ctx.request_id, &err),
+    }
+}
+
+pub(super) async fn handle_restore_candidate(ctx: Dispatch, req: rpc::RestoreCandidate) {
+    if !decisions_enabled(&ctx) {
+        refuse_disabled(&ctx);
+        return;
+    }
+    let rpc::RestoreCandidate { id } = req;
+    match ctx.work_db.restore_candidate(&id) {
+        Ok(candidate) => {
+            publish_decision(
+                ctx,
+                candidate.candidate.product_id.clone(),
+                vec![],
+                FrontendEvent::CandidateUpdated { candidate },
+            )
+            .await;
+        }
+        Err(err) => send_work_error(&ctx.sink, &ctx.request_id, &err),
     }
 }
 
@@ -108,7 +152,7 @@ mod tests {
             shutdown,
             crate::app::frontend_metrics::test_registry(),
         ));
-        handle(
+        dispatch::dispatch_request(
             Dispatch {
                 server_state: state.clone(),
                 work_db: state.work_db.clone(),
@@ -120,6 +164,7 @@ mod tests {
                 decode_ms: 0.0,
             },
             request,
+            false,
         )
         .await;
         sink.next().await.expect("response").payload

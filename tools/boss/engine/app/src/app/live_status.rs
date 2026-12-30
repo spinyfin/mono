@@ -10,7 +10,7 @@
 
 use super::*;
 
-pub(super) async fn handle_set_live_status_enabled(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_set_live_status_enabled(ctx: Dispatch, req: rpc::SetLiveStatusEnabled) {
     let Dispatch {
         server_state,
         work_db,
@@ -18,9 +18,7 @@ pub(super) async fn handle_set_live_status_enabled(ctx: Dispatch, req: FrontendR
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::SetLiveStatusEnabled { slot_id, enabled } = req else {
-        unreachable!()
-    };
+    let rpc::SetLiveStatusEnabled { slot_id, enabled } = req;
     {
         server_state.live_status_manager.set_enabled(slot_id, enabled);
         if let Err(err) =
@@ -41,16 +39,13 @@ pub(super) async fn handle_set_live_status_enabled(ctx: Dispatch, req: FrontendR
     }
 }
 
-pub(super) async fn handle_list_live_status_disabled_slots(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_list_live_status_disabled_slots(ctx: Dispatch, _req: rpc::ListLiveStatusDisabledSlots) {
     let Dispatch {
         server_state,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::ListLiveStatusDisabledSlots = req else {
-        unreachable!()
-    };
     {
         let slot_ids = server_state.live_status_manager.disabled_snapshot();
         send_response(
@@ -61,7 +56,7 @@ pub(super) async fn handle_list_live_status_disabled_slots(ctx: Dispatch, req: F
     }
 }
 
-pub(super) async fn handle_debug_live_status_pipeline(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_debug_live_status_pipeline(ctx: Dispatch, _req: rpc::DebugLiveStatusPipeline) {
     let Dispatch {
         server_state,
         work_db,
@@ -69,9 +64,6 @@ pub(super) async fn handle_debug_live_status_pipeline(ctx: Dispatch, req: Fronte
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::DebugLiveStatusPipeline = req else {
-        unreachable!()
-    };
     {
         let report = build_live_status_debug_report(&server_state, &work_db);
         send_response(&sink, &request_id, FrontendEvent::LiveStatusDebugReportEvent { report });

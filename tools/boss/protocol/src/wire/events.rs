@@ -80,51 +80,10 @@ crate::rpc::rpc_events! {
 
     #[worker(passthrough)]
     AttentionItemUpdated { item: WorkAttentionItem },
-
-    /// Response to [`FrontendRequest::CreateAutomation`].
-    #[worker(passthrough)]
-    AutomationCreated {
-        automation: Automation,
-        /// Current open-task count for the automation, so the app need not follow up with `get_automation_open_task_count`.
-        /// Absent on old engines; the app then keeps what it already has.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        open_task_count: Option<i64>,
-        /// Newest `automation_runs` row (uncollapsed, so `repeat_count` is
-        /// `1`). Lets the app update a row's last-run summary in place
-        /// instead of asking for the whole run history after every push.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        last_run: Option<AutomationRun>,
-    },
-
-    /// Response to [`FrontendRequest::DeleteAutomation`].
-    #[worker(passthrough)]
-    AutomationDeleted { automation_id: String },
-
-    /// Response to [`FrontendRequest::RunAutomation`] when the fire was
-    /// accepted and enqueued.
-    #[worker(passthrough)]
-    AutomationRunEnqueued { automation_id: String },
     /// Snapshot of an `automation_runs` row. Used to surface individual
     /// run records over the wire (e.g. for future CLI `boss automation runs`).
     #[worker(passthrough)]
     AutomationRunResult { run: AutomationRun },
-
-    /// Response to [`FrontendRequest::UpdateAutomation`],
-    /// [`FrontendRequest::EnableAutomation`], or
-    /// [`FrontendRequest::DisableAutomation`].
-    #[worker(passthrough)]
-    AutomationUpdated {
-        automation: Automation,
-        /// Current open-task count for the automation, so the app need not follow up with `get_automation_open_task_count`.
-        /// Absent on old engines; the app then keeps what it already has.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        open_task_count: Option<i64>,
-        /// Newest `automation_runs` row (uncollapsed, so `repeat_count` is
-        /// `1`). Lets the app update a row's last-run summary in place
-        /// instead of asking for the whole run history after every push.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        last_run: Option<AutomationRun>,
-    },
     /// Progress of a cold board build for `product_id`, pushed on the
     /// product's work topic while a `GetWorkTree` full read runs. Purely
     /// informational: it never carries board state and is never a reply, so
@@ -146,9 +105,6 @@ crate::rpc::rpc_events! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bytes: Option<u64>,
     },
-
-    #[worker(passthrough)]
-    CandidateUpdated { candidate: crate::CandidateDetails },
 
     /// Local-fallback authorization. Never includes fleet secrets.
     #[worker(passthrough)]
@@ -404,23 +360,6 @@ crate::rpc::rpc_events! {
         live_sha: Option<String>,
     },
 
-    /// Reply to `comments_create` / `comments_dismiss` /
-    /// `comments_set_status` / `comments_update_anchor` / `comments_post_answer`.
-    #[worker(passthrough)]
-    CommentResult { comment: WorkComment },
-
-    /// Reply to `comments_resolve`: each active comment paired with its
-    /// resolution against the supplied plain text.
-    #[worker(passthrough)]
-    CommentsResolved {
-        artifact_kind: String,
-        artifact_id: String,
-        comments: Vec<ResolvedComment>,
-    },
-    /// Reply to `CommentsReviseDoc`.
-    #[worker(passthrough)]
-    CommentsReviseDocResult { outcome: ReviseDocOutcome },
-
     /// Activity-feed push: a conflict-resolution attempt terminated in
     /// `abandoned`. Distinct from `failed` in that the engine stepped
     /// away on purpose (PR closed, parent merged externally, manual
@@ -539,25 +478,6 @@ crate::rpc::rpc_events! {
     #[worker(passthrough)]
     CoordinatorRecreated,
 
-    /// Reply for [`FrontendRequest::CoordinatorThreads`].
-    #[worker(passthrough)]
-    CoordinatorThreadsResult { outcome: CoordinatorThreadsOutcome },
-
-    #[worker(passthrough)]
-    CriticalPriorityRequested { id: String },
-    #[worker(passthrough)]
-    CriticalPriorityRequests { requests: Vec<serde_json::Value> },
-    #[worker(passthrough)]
-    CriticalPriorityResolved { id: String },
-    /// Response to [`FrontendRequest::CreateDecision`].
-    #[worker(passthrough)]
-    DecisionCreated { decision: Decision },
-
-    /// Response to [`FrontendRequest::RevokeDecision`] or
-    /// [`FrontendRequest::SupersedeDecision`].
-    #[worker(passthrough)]
-    DecisionUpdated { decision: Decision },
-
     /// A dependency was refused because it closes a dispatch-gating cycle.
     #[worker(passthrough)]
     DependencyCycleRejected { error: crate::DependencyCycleError },
@@ -572,18 +492,6 @@ crate::rpc::rpc_events! {
     /// [`FrontendRequest::OpenDocument`].
     #[worker(passthrough)]
     DocumentOpened { path: String },
-
-    /// Response to [`FrontendRequest::AuditProductEffort`]. Carries
-    /// the per-marker under-classification analysis for one
-    /// product. Read-only snapshot; the engine recomputes from
-    /// scratch each call.
-    #[worker(passthrough)]
-    EffortAuditReport { report: crate::EffortAuditReport },
-    /// Response to [`FrontendRequest::RecordEffortEscalation`].
-    /// Carries the inserted row with engine-assigned `id` and
-    /// `created_at`.
-    #[worker(passthrough)]
-    EffortEscalationRecorded { event: crate::EffortEscalation },
 
     /// Response to [`FrontendRequest::GetEngineHealth`]: the engine's
     /// current user-visible configuration health. Empty `issues` means
@@ -660,14 +568,6 @@ crate::rpc::rpc_events! {
 
     #[worker(transform = execution_requested)]
     ExecutionRequested { execution: WorkExecution },
-
-    /// Response to [`FrontendRequest::SyncProductExternalTracker`].
-    /// Emitted when the engine begins the on-demand reconcile pass
-    /// for the named product. The pass runs synchronously; this event
-    /// is the "pass started" confirmation rather than a streaming
-    /// progress push.
-    #[worker(passthrough)]
-    ExternalTrackerSyncStarted { product_id: String },
     /// Cleanup preview or the existing/new chore to reveal. No runtime secrets.
     #[worker(passthrough)]
     FeatureFlagCleanup {
@@ -684,9 +584,6 @@ crate::rpc::rpc_events! {
     /// consumer-side checks.
     #[worker(passthrough)]
     FeatureFlagSet { name: String, enabled: bool },
-
-    #[worker(passthrough)]
-    GatekeeperNotesWritten,
 
     #[worker(passthrough)]
     GatekeeperRejected {
@@ -713,13 +610,6 @@ crate::rpc::rpc_events! {
     /// [`FrontendRequest::RemoveHostTag`]: the updated host snapshot.
     #[worker(passthrough)]
     HostUpdated { host: HostSnapshot },
-
-    /// Response to [`FrontendRequest::SetLiveStatusEnabled`]. Carries
-    /// the resulting enabled flag for the slot so the caller can
-    /// distinguish "applied" from "already in that state" if it
-    /// wants.
-    #[worker(passthrough)]
-    LiveStatusEnabledSet { slot_id: u8, enabled: bool },
     /// Response to [`FrontendRequest::OpenLiveWorkspaceTerminal`]: the
     /// work item has a live execution with an already-leased cube
     /// workspace at `workspace_path`. The app should open a Ghostty
@@ -780,36 +670,6 @@ crate::rpc::rpc_events! {
     #[worker(passthrough)]
     MetricsShowLiveResult { entry: Option<MetricLiveEntry> },
 
-    /// Response to [`FrontendRequest::FixNonBlockingReviewFindings`] or
-    /// [`FrontendRequest::FollowUpNonBlockingReviewFindings`]: newly routed and
-    /// already-routed finding IDs, created/existing destination items, and the
-    /// refreshed verdict-level routing summary.
-    #[worker(passthrough)]
-    NonBlockingReviewFindingsRouted {
-        work_item_id: String,
-        chain_root_id: String,
-        verdict_id: String,
-        head_sha: String,
-        action: NonBlockingFindingRouteAction,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        routed_finding_ids: Vec<String>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        already_routed_finding_ids: Vec<String>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        destinations: Vec<NonBlockingFindingDestination>,
-        summary: NonBlockingReviewRoutingSummary,
-    },
-    /// Typed refusal for non-blocking review finding reads/mutations (disabled
-    /// runtime switch, stale head, foreign verdict, invalid selection,
-    /// conflicting reroute, closed/merged PR).
-    #[worker(passthrough)]
-    NonBlockingReviewFindingsRoutingRejected {
-        work_item_id: String,
-        verdict_id: String,
-        reason: NonBlockingReviewRoutingRejectionReason,
-        message: String,
-    },
-
     /// Full open-decision snapshot on the global `work.decisions` topic.
     /// Sent at subscription and whenever the set or its display text changes.
     #[worker(passthrough)]
@@ -855,16 +715,6 @@ crate::rpc::rpc_events! {
     /// CI observation from the shared merge poller.
     #[worker(passthrough)]
     PrChecksResult { checks: PrChecksView },
-    /// Reply for [`FrontendRequest::GetPrDiff`]: read-only cached PR diff
-    /// snapshot fetched on demand from GitHub.
-    #[worker(passthrough)]
-    PrDiffResult { diff: crate::PrDiffView },
-    /// Operator recovery completed; this response is never broadcast to workers.
-    #[worker(passthrough)]
-    PredecessorCleared { message: String },
-    /// Requested old/new file contents at an immutable PR snapshot.
-    #[worker(passthrough)]
-    PrFileContentsResult { contents: crate::PrFileContents },
     /// Engine **finished** delivering an interrupting probe and is reporting
     /// what actually happened, answering a
     /// [`crate::FrontendRequest::ProbeRun`] with `interrupt: true`.
@@ -1007,10 +857,6 @@ crate::rpc::rpc_events! {
         resumed: Option<ProbeResumeEvidence>,
     },
 
-    /// Response to [`FrontendRequest::StartProjectPostmortem`].
-    #[worker(passthrough)]
-    ProjectPostmortemResult { task: Task, created: bool },
-
     /// Failure reply to any mediated worker submission —
     /// [`FrontendRequest::SubmitProposal`],
     /// [`FrontendRequest::ListProposals`],
@@ -1053,32 +899,6 @@ crate::rpc::rpc_events! {
     /// no-op).
     #[worker(passthrough)]
     PrReconcilersKicked { kicked: bool },
-    /// Reply for [`FrontendRequest::TriggerPrReview`]. Carries the
-    /// freshly-enqueued (or reused, if one was already queued) `pr_review`
-    /// execution, the work item it targets, and the PR URL under review.
-    ///
-    /// `execution` is always populated (one arbitrary leaf from the admitted
-    /// batch, for backward compatibility with the single-reviewer wire shape).
-    /// When batch admission ran, `batch_id` and `batch_generation` carry the
-    /// admitted batch's identity, `batch_execution_ids` carries every member
-    /// execution (not just the one leaf `execution` holds), and
-    /// `already_active` is `true` when an active batch already covered this
-    /// head and nothing new was started. All four remain absent/empty only for
-    /// historical payloads created before batch admission was unconditional.
-    #[worker(transform = pr_review_triggered)]
-    PrReviewTriggered {
-        execution: WorkExecution,
-        work_item_id: String,
-        pr_url: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        batch_id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        batch_generation: Option<i64>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        batch_execution_ids: Vec<String>,
-        #[serde(default)]
-        already_active: bool,
-    },
     /// Reply for [`FrontendRequest::GetPrStatus`]: the caller's own PR's
     /// mergeability as Boss last observed it (or, with `refresh: true` and
     /// budget available, a fresh on-demand probe).
@@ -1092,9 +912,6 @@ crate::rpc::rpc_events! {
         run_id: String,
         released: usize,
     },
-    /// Response to [`FrontendRequest::ResearchWorkspace`].
-    #[worker(passthrough)]
-    ResearchWorkspaceResult { outcome: crate::ResearchWorkspaceOutcome },
 
     /// Response to [`FrontendRequest::GenerateReviewGuide`] when the work
     /// item is not eligible for a review guide. A permanent, structured
@@ -1176,15 +993,6 @@ crate::rpc::rpc_events! {
     /// teardown to finish; teardown is asynchronous.
     #[worker(passthrough)]
     RunStopped { run_id: String },
-
-    /// Acknowledgement of [`FrontendRequest::ReportSelectedProduct`].
-    /// `accepted` is `false` when the reporting session is not the
-    /// registered app session, in which case the engine kept whatever
-    /// selection it already had. The app ignores this event; it exists
-    /// so the report is not silently swallowed and so tests can assert
-    /// the rejection.
-    #[worker(passthrough)]
-    SelectedProductReported { accepted: bool },
 
     /// Response to [`FrontendRequest::SetSetting`]: the engine has
     /// persisted the new value. The macOS Settings window uses this as

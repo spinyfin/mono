@@ -39,7 +39,7 @@ impl ResearchLeaseStore for WorkDbResearchLeases<'_> {
     }
 }
 
-pub(super) async fn handle_research_workspace(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_research_workspace(ctx: Dispatch, req: rpc::ResearchWorkspace) {
     let Dispatch {
         server_state,
         sink,
@@ -47,9 +47,7 @@ pub(super) async fn handle_research_workspace(ctx: Dispatch, req: FrontendReques
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::ResearchWorkspace { operation } = req else {
-        unreachable!()
-    };
+    let rpc::ResearchWorkspace { operation } = req;
 
     let peer_class = server_state.classify_peer(peer_pid);
     if matches!(
@@ -223,7 +221,7 @@ mod tests {
                 .recv_instant(Instant::now())
                 .decode_ms(0.0)
                 .build();
-            handle_research_workspace(dispatch, FrontendRequest::ResearchWorkspace { operation }).await;
+            handle_research_workspace(dispatch, rpc::ResearchWorkspace { operation }).await;
             self.sink.next().await.unwrap().payload
         }
     }

@@ -64,7 +64,15 @@ async fn approve(ctx: Dispatch, entry_id: &str) {
 }
 
 async fn handle_proposed_edit_request(ctx: Dispatch, req: FrontendRequest) {
-    proposed_edit::handle_comments_proposed_edit(ctx, req).await;
+    match req {
+        FrontendRequest::CommentsApproveEdit { entry_id, instruction } => {
+            proposed_edit::handle_comments_approve_edit(ctx, rpc::CommentsApproveEdit { entry_id, instruction }).await;
+        }
+        FrontendRequest::CommentsDismissEdit { entry_id } => {
+            proposed_edit::handle_comments_dismiss_edit(ctx, rpc::CommentsDismissEdit { entry_id }).await;
+        }
+        other => panic!("unexpected proposed-edit request: {other:?}"),
+    }
 }
 
 /// Subscribe a watcher session to every product's work topic.
