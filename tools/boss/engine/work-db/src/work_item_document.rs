@@ -113,11 +113,13 @@ mod tests {
         let product = create_product(&db);
         let id = with_doc(&db, &product, "merged plan");
         let pr_url = "https://github.com/test/repo/pull/42";
-        let mut conn = db.connect().unwrap();
-        conn.execute("UPDATE tasks SET pr_url = ?2 WHERE id = ?1", params![id, pr_url])
+        db.connect()
+            .unwrap()
+            .execute("UPDATE tasks SET pr_url = ?2 WHERE id = ?1", params![id, pr_url])
             .unwrap();
         assert_eq!(db.work_item_document_source(&id).unwrap(), resolved("feature/doc"));
 
+        let mut conn = db.connect().unwrap();
         let tx = conn.transaction().unwrap();
         assert!(crate::merge::merge_evidence::record_in_tx(&tx, &id, pr_url, "2026-12-29T00:00:00Z").unwrap());
         tx.commit().unwrap();
@@ -126,6 +128,7 @@ mod tests {
             .query_row("SELECT status FROM tasks WHERE id = ?1", [&id], |row| row.get(0))
             .unwrap();
         assert_eq!(status, "in_review");
+        drop(conn);
         assert_eq!(db.work_item_document_source(&id).unwrap(), resolved("HEAD"));
     }
 
