@@ -115,15 +115,17 @@ struct OperatorQuestionContent: View {
     var onShowDetails: (() -> Void)? = nil
 
     var stoppedReasonExpanded = false
+    var passagesExpanded = false
 
     private var isSummary: Bool { style == .summary }
 
     var body: some View {
+        let stuckPlan = question.stuckPlan
         VStack(alignment: .leading, spacing: 6) {
             if let subject = question.subject {
                 OperatorQuestionSubjectHeader(subject: subject, onOpenWorkItem: onOpenWorkItem)
             }
-            questionBody
+            questionBody(stuckPlan)
 
             if let condition = question.personConfirmation {
                 OperatorQuestionPersonConfirmationView(condition: condition, compact: isSummary)
@@ -151,13 +153,21 @@ struct OperatorQuestionContent: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("operator-question-error")
             }
+
+            // Below the answer buttons, so the decision and its choices are
+            // what the window opens on.
+            if !isSummary, let stuckPlan {
+                StuckPlanPassagesView(passages: stuckPlan.passages, expanded: passagesExpanded)
+            }
         }
     }
 
     @ViewBuilder
-    private var questionBody: some View {
+    private func questionBody(_ stuckPlan: StuckPlanQuestion?) -> some View {
         if isSummary {
-            summaryQuestionText
+            summaryQuestionText(stuckPlan)
+        } else if let stuckPlan {
+            StuckPlanDecisionView(plan: stuckPlan)
         } else if let explanation = FindingDecisionExplanation(question.explanation, choices: question.choices) {
             fullQuestionText
             FindingDecisionContent(explanation: explanation)
@@ -336,19 +346,22 @@ struct OperatorQuestionContent: View {
     /// Card-level prompt: the one-line question with no markdown syntax showing.
     /// When each finding has its own question, this is supporting context and
     /// the per-finding label is the headline. Tapping it opens the full question.
-    private var summaryQuestionText: some View {
+    /// A stuck-plan headline is already a short, complete question, so it is
+    /// never cut to the inline line limit.
+    private func summaryQuestionText(_ stuckPlan: StuckPlanQuestion?) -> some View {
         let perFinding = !question.choiceItems.isEmpty
-        return Text(OperatorQuestionSummaryText.attributed(question.text))
+        let text = stuckPlan?.headline ?? question.text
+        return Text(OperatorQuestionSummaryText.attributed(text))
             .font(perFinding ? .caption : .callout.weight(.medium))
             .foregroundStyle(perFinding ? .secondary : .primary)
             .multilineTextAlignment(.leading)
-            .lineLimit(OperatorQuestionPresentation.inlineLineLimit)
+            .lineLimit(stuckPlan == nil ? OperatorQuestionPresentation.inlineLineLimit : nil)
             .truncationMode(.tail)
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
             .onTapGesture { onShowDetails?() }
-            .help(onShowDetails == nil ? OperatorQuestionSummaryText.plain(question.text) : "Open the full question")
+            .help(onShowDetails == nil ? OperatorQuestionSummaryText.plain(text) : "Open the full question")
             .accessibilityIdentifier("operator-question-text")
     }
 
@@ -389,6 +402,10 @@ struct OperatorQuestionFullView: View {
     var onOpenWorkItem: ((String) -> Void)? = nil
     var onClose: (() -> Void)? = nil
     var stoppedReasonExpanded: Bool
+    var passagesExpanded: Bool
+    /// The sheet's height limit. Component capture raises it to show a whole
+    /// expanded question in one image.
+    var maxHeight: CGFloat
     @State private var showingTechnicalDetails = false
     @State private var showingOriginalQuestion = false
 
@@ -398,13 +415,17 @@ struct OperatorQuestionFullView: View {
         detailsExpanded: Bool = false,
         originalExpanded: Bool = false,
         stoppedReasonExpanded: Bool = false,
+        passagesExpanded: Bool = false,
+        maxHeight: CGFloat = OperatorQuestionFullView.size.height,
         onAnswer: ((OperatorAnswer) -> Void)? = nil,
         onDismiss: (() -> Void)? = nil,
         onOpenWorkItem: ((String) -> Void)? = nil,
         onClose: (() -> Void)? = nil
     ) {
+        self.maxHeight = maxHeight
         self.question = question
         self.stoppedReasonExpanded = stoppedReasonExpanded
+        self.passagesExpanded = passagesExpanded
         _itemAnswers = itemAnswers
         self.onAnswer = onAnswer
         self.onDismiss = onDismiss
@@ -440,7 +461,8 @@ struct OperatorQuestionFullView: View {
                         onAnswer: onAnswer,
                         onDismiss: onDismiss,
                         onOpenWorkItem: onOpenWorkItem,
-                        stoppedReasonExpanded: stoppedReasonExpanded
+                        stoppedReasonExpanded: stoppedReasonExpanded,
+                        passagesExpanded: passagesExpanded
                     )
                     if let provenance = question.provenance {
                         if let original = provenance.originalQuestion {
@@ -457,32 +479,9 @@ struct OperatorQuestionFullView: View {
                             .accessibilityIdentifier("operator-question-original")
                         }
                     }
-                    DisclosureGroup("Details", isExpanded: $showingTechnicalDetails) {
-                        VStack(alignment: .leading, spacing: 10) {
-                            if let details = OperatorQuestionExplanation(question.explanation, optionLabels: question.optionLabels, choices: question.choices)?.details {
-                                section("Technical details", details, markdown: true)
-                            }
-                            if let proposed = question.prerequisiteTask {
-                                if proposed.existing {
-                                    section("Existing task", proposed.name)
-                                    if let pullRequest = proposed.pullRequest, !pullRequest.isEmpty {
-                                        section("Pull request", pullRequest)
-                                    }
-                                } else if !proposed.confirmedByPerson {
-                                    section("Proposed task", proposed.name)
-                                    section("Proposed brief", proposed.brief, markdown: true)
-                                }
-                            }
-                            if question.provenance?.forwardedRewrite == true,
-                               let notes = question.provenance?.decisionSummary {
-                                section("Internal notes", notes, markdown: true)
-                            }
-                            if let summary = question.runSummary {
-                                section("Run summary", summary, markdown: true)
-                            }
-                        }
+                    if hasDetails {
+                        detailsDisclosure
                     }
-                    .disclosureGroupStyle(.fullRow)
                     if let asked = Self.askedLabel(question.askedAt) {
                         section("Asked", asked)
                             .help(FriendlyDate.absolute(question.askedAt) ?? "Time unavailable")
@@ -493,7 +492,50 @@ struct OperatorQuestionFullView: View {
             }
         }
         .frame(width: Self.size.width)
-        .frame(minHeight: 320, maxHeight: Self.size.height)
+        .frame(minHeight: 320, maxHeight: maxHeight)
+    }
+
+    /// The Details text not already shown above. A stuck plan's open findings
+    /// have their own section.
+    private var technicalDetails: String? {
+        if let stuckPlan = question.stuckPlan { return stuckPlan.otherDetails }
+        return OperatorQuestionExplanation(question.explanation, optionLabels: question.optionLabels, choices: question.choices)?.details
+    }
+
+    /// A stuck plan hides the disclosure when there is nothing left to put in it.
+    private var hasDetails: Bool {
+        question.stuckPlan == nil || technicalDetails != nil || question.prerequisiteTask != nil
+            || question.runSummary != nil
+            || (question.provenance?.forwardedRewrite == true && question.provenance?.decisionSummary != nil)
+    }
+
+    private var detailsDisclosure: some View {
+        DisclosureGroup("Details", isExpanded: $showingTechnicalDetails) {
+            VStack(alignment: .leading, spacing: 10) {
+                if let details = technicalDetails {
+                    section("Technical details", details, markdown: true)
+                }
+                if let proposed = question.prerequisiteTask {
+                    if proposed.existing {
+                        section("Existing task", proposed.name)
+                        if let pullRequest = proposed.pullRequest, !pullRequest.isEmpty {
+                            section("Pull request", pullRequest)
+                        }
+                    } else if !proposed.confirmedByPerson {
+                        section("Proposed task", proposed.name)
+                        section("Proposed brief", proposed.brief, markdown: true)
+                    }
+                }
+                if question.provenance?.forwardedRewrite == true,
+                   let notes = question.provenance?.decisionSummary {
+                    section("Internal notes", notes, markdown: true)
+                }
+                if let summary = question.runSummary {
+                    section("Run summary", summary, markdown: true)
+                }
+            }
+        }
+        .disclosureGroupStyle(.fullRow)
     }
 
     static func askedLabel(_ raw: String) -> String? {

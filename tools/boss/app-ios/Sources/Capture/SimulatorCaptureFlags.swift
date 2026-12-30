@@ -4,6 +4,9 @@ enum CaptureScrollPosition: Equatable, Sendable {
     case middle
     case end
     case screenshots
+    case planChoices
+    case planPassages
+    case planFindings
 }
 
 /// Presentation overrides the views read. Only Simulator screenshot fixtures
@@ -21,6 +24,7 @@ struct SimulatorCaptureFlags: Equatable, Sendable {
     var triggerAnswerSubmission = false
     var answerCapturePhase: AnswerOwnerQuestionController.Phase?
     var perItemComplete = false
+    var expandPlanPassages = false
     var initialScrollPosition: CaptureScrollPosition?
     var presentScreenshotViewer = false
     var scrollScreenshots = false

@@ -1088,6 +1088,12 @@ fn engine_requested_rounds_do_not_use_up_the_report_allowance() {
                     no_simpler_approach: Some(
                         "The existing approach is already minimal; clarify its implementation.".into(),
                     ),
+                    summary: Some(boss_protocol::ProjectPlanConvergenceSummary {
+                        cause: "The plan still lacks a requested detail.".into(),
+                        approach: None,
+                        gives_up: None,
+                        no_simpler_approach: Some("The approach is already minimal.".into()),
+                    }),
                 },
                 findings,
             }

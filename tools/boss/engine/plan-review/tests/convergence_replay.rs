@@ -2,7 +2,7 @@
 use std::time::Duration;
 
 use boss_claude_client::{CallConfig, resolve_api_key, send_messages_raw};
-use boss_plan_review::{convergence_card, guidance, validate_assessment};
+use boss_plan_review::{convergence_card, guidance, validate_assessment, validate_summary};
 use boss_protocol::ProjectPlanConvergence;
 use serde_json::json;
 
@@ -31,11 +31,12 @@ async fn reviewer_steps_back_from_the_execution_proof_requirement() {
                 "properties": {
                     "verdict":{"type":"string","enum":["escalate","request-changes","approve"]},
                     "assessment": {
-                        "type":"object", "required":["trend","cause","cost_assessment","simpler_approach","no_simpler_approach"],
+                        "type":"object", "required":["trend","cause","cost_assessment","simpler_approach","no_simpler_approach","summary"],
                         "properties": {
                             "trend":{"type":"string"},"cause":{"type":"string"},"cost_assessment":{"type":"string"},
                             "simpler_approach":{"anyOf":[{"type":"null"},{"type":"object","required":["description","gives_up","dropped_requirement"],"properties":{"description":{"type":"string"},"gives_up":{"type":"string"},"dropped_requirement":{"type":"string"}}}]},
-                            "no_simpler_approach":{"type":["string","null"]}
+                            "no_simpler_approach":{"type":["string","null"]},
+                            "summary":{"type":"object","required":["cause"],"properties":{"cause":{"type":"string"},"approach":{"type":["string","null"]},"gives_up":{"type":["string","null"]},"no_simpler_approach":{"type":["string","null"]}}}
                         }
                     }
                 }
@@ -59,6 +60,7 @@ async fn reviewer_steps_back_from_the_execution_proof_requirement() {
     assert_eq!(result["verdict"], "escalate");
     let assessment: ProjectPlanConvergence = serde_json::from_value(result["assessment"].clone()).unwrap();
     validate_assessment(&assessment).unwrap();
+    validate_summary(&assessment).unwrap();
     let alternative = assessment
         .simpler_approach
         .as_ref()

@@ -202,7 +202,16 @@ struct WorkItemDetailSheet: View {
 
     private func scrollCapture(_ proxy: ScrollViewProxy) {
         guard let target = captureScrollTarget else { return }
-        proxy.scrollTo(target, anchor: target == "work-detail-actions" ? .bottom : .center)
+        let anchor: UnitPoint =
+            if target == "work-detail-actions" || captureFlags.initialScrollPosition == .planChoices {
+                // The first passage at the bottom leaves the answer choices above it in view.
+                .bottom
+            } else if target.hasPrefix("owner-question-passage-") {
+                .top
+            } else {
+                .center
+            }
+        proxy.scrollTo(target, anchor: anchor)
     }
 
     private var ownerQuestionsVisible: Bool {
@@ -771,6 +780,12 @@ struct WorkItemDetailSheet: View {
         case .screenshots:
             try? await Task.sleep(for: .milliseconds(150))
             captureScrollTarget = "work-screenshots"
+        case .planChoices, .planPassages:
+            try? await Task.sleep(for: .milliseconds(300))
+            captureScrollTarget = OwnerQuestionStuckPlanPassageRow.scrollID(.cause)
+        case .planFindings:
+            try? await Task.sleep(for: .milliseconds(300))
+            captureScrollTarget = OwnerQuestionStuckPlanPassageRow.scrollID(.findings)
         case nil:
             break
         }

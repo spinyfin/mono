@@ -1,3 +1,4 @@
+import BossQuestionExplanation
 import BossTableLayout
 import Foundation
 import SwiftUI
@@ -13,11 +14,16 @@ struct ChatMarkdownText: View, Equatable {
     /// Repository documents link to other files by relative path, which the
     /// phone cannot open. Those links render as plain text.
     var plainTextUnopenableLinks: Bool = false
+    /// Question text keeps a single newline as a line break rather than
+    /// Markdown's joining space.
+    var preservesLineBreaks: Bool = false
 
     var body: some View {
         StructuredText(
             Self.displayedMarkdown(text, replaceUnservedImages: replaceUnservedImages),
-            parser: PhoneMarkdownParser(plainTextUnopenableLinks: plainTextUnopenableLinks)
+            parser: PhoneMarkdownParser(
+                plainTextUnopenableLinks: plainTextUnopenableLinks,
+                preservesLineBreaks: preservesLineBreaks)
         )
             .textual.textSelection(.enabled)
             .textual.codeBlockStyle(PhoneCodeBlockStyle())
@@ -40,9 +46,13 @@ struct ChatMarkdownText: View, Equatable {
 /// Images written in forms the source rewrite misses lose their URL too.
 struct PhoneMarkdownParser: MarkupParser {
     let plainTextUnopenableLinks: Bool
+    var preservesLineBreaks: Bool = false
 
     func attributedString(for input: String) throws -> AttributedString {
-        let parsed = try AttributedStringMarkdownParser(baseURL: nil).attributedString(for: input)
+        var parsed = try AttributedStringMarkdownParser(baseURL: nil).attributedString(for: input)
+        if preservesLineBreaks {
+            parsed = QuestionLineBreaks.preserving(parsed)
+        }
         return plainTextUnopenableLinks ? PhoneMarkdown.removingUnopenableLinks(parsed) : parsed
     }
 }
