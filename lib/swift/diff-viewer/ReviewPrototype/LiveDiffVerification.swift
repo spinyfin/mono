@@ -7,6 +7,12 @@ import SwiftUI
 /// so blocking that queue cannot masquerade as a successful direct view call.
 @MainActor
 final class LiveDiffVerification {
+    private static let pollInterval: TimeInterval = 0.05
+    private static let settleDeadline: Duration = .seconds(30)
+    private static let roundDeadline: Duration = .seconds(30)
+    private static let eventCount = 60
+    private static let totalRounds = 3
+
     let state: ReviewState
     let window: NSWindow
     let host: NSHostingView<ReviewScreen>
@@ -14,11 +20,13 @@ final class LiveDiffVerification {
     var valid = true
     var tick = 0
     var delivered = 0
+    var roundFinished = false
     var started = ContinuousClock.now
     var eventMS: [Double] = []
     var latencyMS: [Double] = []
     var initial: CGFloat = 0
     var timer: Timer?
+    var waitTimer: Timer?
 
     init(state: ReviewState) {
         self.state = state
@@ -37,9 +45,31 @@ final class LiveDiffVerification {
 
     static func start(state: ReviewState) {
         let probe = LiveDiffVerification(state: state)
-        Timer.scheduledTimer(withTimeInterval: 3, repeats: false) { _ in
-            MainActor.assumeIsolated { probe.begin() }
+        probe.waitUntilSettled(deadline: ContinuousClock.now + settleDeadline)
+    }
+
+    func waitUntilSettled(deadline: ContinuousClock.Instant) {
+        let timer = Timer(timeInterval: Self.pollInterval, repeats: true) { _ in
+            MainActor.assumeIsolated {
+                self.host.layoutSubtreeIfNeeded()
+                if let diff = Self.diffs(self.host).first {
+                    _ = diff.bitmap(scale: 1)
+                    if diff.isSettled {
+                        self.waitTimer?.invalidate()
+                        self.waitTimer = nil
+                        self.begin()
+                        return
+                    }
+                }
+                if ContinuousClock.now >= deadline {
+                    self.waitTimer?.invalidate()
+                    self.waitTimer = nil
+                    self.fail("Diff did not settle within \(Self.settleDeadline)")
+                }
+            }
         }
+        waitTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
 
     func begin() {
@@ -56,20 +86,30 @@ final class LiveDiffVerification {
         _ = diff.bitmap(scale: 1)
         tick = 0
         delivered = 0
+        roundFinished = false
         eventMS.removeAll()
         latencyMS.removeAll()
         initial = diff.scrollView.contentView.bounds.minY
         started = .now
+        let deadlineTimer = Timer(timeInterval: Self.roundDeadline / .seconds(1), repeats: false) { _ in
+            MainActor.assumeIsolated {
+                guard !self.roundFinished else { return }
+                self.timer?.invalidate()
+                self.timer = nil
+                self.waitTimer = nil
+                self.fail("Round \(self.round + 1) delivered only \(self.delivered) of \(Self.eventCount) events within \(Self.roundDeadline)")
+            }
+        }
+        waitTimer = deadlineTimer
+        RunLoop.main.add(deadlineTimer, forMode: .common)
         timer = Timer(timeInterval: 1.0 / 120, repeats: true) { _ in
             MainActor.assumeIsolated {
                 let posted = ContinuousClock.now
                 DispatchQueue.main.async { self.deliver(posted: posted) }
                 self.tick += 1
-                if self.tick == 60 {
+                if self.tick == Self.eventCount {
                     self.timer?.invalidate()
-                    Timer.scheduledTimer(withTimeInterval: 0.3, repeats: false) { _ in
-                        MainActor.assumeIsolated { self.finish() }
-                    }
+                    self.timer = nil
                 }
             }
         }
@@ -77,6 +117,7 @@ final class LiveDiffVerification {
     }
 
     func deliver(posted: ContinuousClock.Instant) {
+        guard !roundFinished else { return }
         guard let diff = Self.diffs(host).first else { fail("Diff disappeared") }
         let point = diff.convert(NSPoint(x: diff.bounds.midX, y: diff.bounds.midY), to: diff.superview)
         guard let target = diff.hitTest(point),
@@ -92,20 +133,27 @@ final class LiveDiffVerification {
         _ = diff.bitmap(scale: 1)
         eventMS.append((ContinuousClock.now - start) / .milliseconds(1))
         delivered += 1
+        if delivered == Self.eventCount {
+            finish()
+        }
     }
 
     func finish() {
+        guard !roundFinished else { return }
+        roundFinished = true
+        timer?.invalidate()
+        timer = nil
+        waitTimer?.invalidate()
+        waitTimer = nil
         guard let diff = Self.diffs(host).first else { fail("Diff disappeared") }
         let distance = diff.scrollView.contentView.bounds.minY - initial
         print("SCROLL: round=\(round + 1) posted=\(tick) delivered=\(delivered) elapsed_ms=\((ContinuousClock.now - started) / .milliseconds(1)) draw_event_ms=\(eventMS.reduce(0, +)) max_delivery_ms=\(latencyMS.max() ?? 0) distance_pt=\(distance)")
-        valid = valid && delivered == 60 && abs(distance - 720) < 1 && diff.syntaxSpanBytes > 0
+        valid = valid && delivered == Self.eventCount && abs(distance - 720) < 1 && diff.syntaxSpanBytes > 0
         round += 1
-        if round < 3 {
-            Timer.scheduledTimer(withTimeInterval: 0.3, repeats: false) { _ in
-                MainActor.assumeIsolated { self.beginRound() }
-            }
+        if round < Self.totalRounds {
+            DispatchQueue.main.async { self.beginRound() }
         } else {
-            guard valid else { fail("Expected 60 delivered events, 720 points, and coloured spans in every round") }
+            guard valid else { fail("Expected \(Self.eventCount) delivered events, 720 points, and coloured spans in every round") }
             exit(0)
         }
     }
