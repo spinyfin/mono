@@ -65,7 +65,7 @@ struct WorkItemDetailSheet: View {
                     onLoad: { await load() }
                 )
             )
-            .onChange(of: guideLoader.loadedWithoutGuide) { _, _ in
+            .onChange(of: lead) { _, _ in
                 Task { await loadLeadingDocumentIfNeeded() }
             }
     }
@@ -628,10 +628,7 @@ struct WorkItemDetailSheet: View {
     }
 
     private func loadLeadingDocumentIfNeeded() async {
-        guard lead == .document, documentLoader.markdown == nil, documentLoader.errorMessage == nil else {
-            return
-        }
-        await documentLoader.load()
+        await documentLoader.loadIfLeading(lead)
     }
 
     private func displayedGuideMarkdown(

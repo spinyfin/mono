@@ -17,6 +17,13 @@ final class WorkItemDocumentLoader {
         self.workItemID = workItemID
     }
 
+    /// Called when the leading content changes, including live moves to Ready.
+    /// Keep failures visible until the person explicitly retries.
+    func loadIfLeading(_ lead: WorkPresentation.DetailLead) async {
+        guard lead == .document, markdown == nil, errorMessage == nil else { return }
+        await load()
+    }
+
     /// Loads the document, or refreshes it. Ignored while a load is in flight.
     func load() async {
         guard !isLoading else { return }

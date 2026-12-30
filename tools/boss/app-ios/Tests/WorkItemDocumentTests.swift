@@ -162,6 +162,27 @@ final class WorkItemDocumentAssemblyTests: XCTestCase {
 
 @MainActor
 final class WorkItemDocumentLoaderTests: XCTestCase {
+    func testUnexpandedDocumentLoadsWhenAnOpenItemMovesToReady() async {
+        let transport = DocumentTransport([.success("# Design")])
+        let loader = WorkItemDocumentLoader(board: WorkBoardViewModel(transport: transport), workItemID: "item-1")
+
+        // The sheet opens in Working without expanding its document.
+        await loader.loadIfLeading(lead(.working))
+        XCTAssertTrue(transport.requestedIDs.isEmpty)
+        XCTAssertNil(loader.markdown)
+
+        // The live card changes section while the same sheet and loader stay open.
+        await loader.loadIfLeading(lead(.ready))
+        XCTAssertEqual(transport.requestedIDs, ["item-1"])
+        XCTAssertEqual(loader.markdown, "# Design")
+        XCTAssertNil(loader.errorMessage)
+        XCTAssertFalse(loader.isLoading)
+
+        await loader.loadIfLeading(lead(.working))
+        await loader.loadIfLeading(lead(.ready))
+        XCTAssertEqual(transport.requestedIDs, ["item-1"])
+    }
+
     func testDeletedDocumentShowsWhyAndRetryLoadsIt() async {
         let transport = DocumentTransport([
             .failure(RPCError(code: .failedPrecondition, message: "The file may have moved.")),
