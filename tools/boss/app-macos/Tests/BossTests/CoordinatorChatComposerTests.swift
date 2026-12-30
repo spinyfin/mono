@@ -106,9 +106,9 @@ final class CoordinatorChatComposerTests: XCTestCase {
         XCTAssertFalse(textView.isContinuousSpellCheckingEnabled)
         XCTAssertFalse(textView.isGrammarCheckingEnabled)
         XCTAssertEqual(textView.enabledTextCheckingTypes, 0)
-        XCTAssertEqual(textView.inlinePredictionType, .no)
-        XCTAssertEqual(textView.mathExpressionCompletionType, .no)
-        XCTAssertEqual(textView.writingToolsBehavior, .none)
+        XCTAssertEqual(textView.inlinePredictionType, .default)
+        XCTAssertEqual(textView.mathExpressionCompletionType, .default)
+        XCTAssertEqual(textView.writingToolsBehavior, .default)
         XCTAssertFalse(textView.isTextCheckingActive)
         XCTAssertNil(textView.currentTextCheckingController())
 
@@ -116,12 +116,26 @@ final class CoordinatorChatComposerTests: XCTestCase {
         host.layoutSubtreeIfNeeded()
         XCTAssertEqual(model.draft, "slash /command -- 'raw'")
         XCTAssertNil(textView.currentTextCheckingController())
+        XCTAssertEqual(textView.inlinePredictionType, .default)
+        XCTAssertEqual(textView.mathExpressionCompletionType, .default)
+        XCTAssertEqual(textView.writingToolsBehavior, .default)
 
         textView.selectAll(nil)
         textView.deleteBackward(nil)
         host.layoutSubtreeIfNeeded()
         XCTAssertEqual(model.draft, "")
         XCTAssertNil(textView.currentTextCheckingController())
+
+        if #available(macOS 15.2, *) {
+            let deadline = Date(timeIntervalSinceNow: 0.5)
+            while textView.writingToolsCoordinator == nil, Date() < deadline {
+                RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.01))
+            }
+            XCTAssertNotNil(
+                textView.writingToolsCoordinator,
+                "Writing Tools must remain available while textCheckingController is nil"
+            )
+        }
 
         textView.toggleContinuousSpellChecking(nil)
         XCTAssertTrue(textView.isContinuousSpellCheckingEnabled)

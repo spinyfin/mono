@@ -199,7 +199,7 @@ struct CoordinatorChatComposerTextView: NSViewRepresentable {
 
 /// Intercepts image paste and file drop so the composer can stage files
 /// without inserting graphics into the text view, and suppresses AppKit's
-/// `NSTextCheckingController` while all text-checking modes are disabled.
+/// `NSTextCheckingController` while automatic text checking is disabled.
 ///
 /// Even when continuous spell checking, spelling correction, and text
 /// completion are disabled, `-[NSTextView didChangeText]` messages
@@ -207,8 +207,10 @@ struct CoordinatorChatComposerTextView: NSViewRepresentable {
 /// `_showCorrectionIndicatorUnderlines` calls `+[NSSpellChecker sharedSpellChecker]`
 /// synchronously on the main thread before checking whether any underline ranges
 /// exist. `-[NSSpellChecker init]` performs synchronous IPC to
-/// `com.apple.pbs.fetch_services`, `cfprefsd`, and `notifyd`, stalling the first
-/// typed character whenever those services are cold or contended.
+/// `com.apple.pbs.fetch_services`, `cfprefsd`, and `notifyd`, which can add a
+/// first-key wait. The multi-second low-CPU stall this was investigated for was
+/// not reproduced or captured, so that initialization is a hypothesis for the
+/// stall, not a confirmed root cause.
 @MainActor
 final class CoordinatorChatComposerNSTextView: NSTextView {
     private static let textCheckingControllerSelector = NSSelectorFromString("textCheckingController")
@@ -228,10 +230,10 @@ final class CoordinatorChatComposerNSTextView: NSTextView {
 
     private var explicitTextCheckingRequested = false
 
-    /// Disables automatic substitutions, linguistic checking, completions,
-    /// inline predictions, and Writing Tools. A message beginning with a slash
-    /// must reach the coordinator verbatim, and automatic checking would pull in
-    /// `NSTextCheckingController` and `NSSpellChecker` on the first keystroke.
+    /// Disables automatic substitutions, linguistic checking, and completions so
+    /// a slash-prefixed message reaches the coordinator verbatim and ordinary
+    /// typing does not allocate `NSTextCheckingController`. Inline predictions,
+    /// math completion, and Writing Tools stay at their AppKit defaults.
     func disableAutomaticTextChecking() {
         isAutomaticQuoteSubstitutionEnabled = false
         isAutomaticDashSubstitutionEnabled = false
@@ -243,9 +245,6 @@ final class CoordinatorChatComposerNSTextView: NSTextView {
         isContinuousSpellCheckingEnabled = false
         isGrammarCheckingEnabled = false
         enabledTextCheckingTypes = 0
-        inlinePredictionType = .no
-        mathExpressionCompletionType = .no
-        writingToolsBehavior = .none
     }
 
     var isTextCheckingActive: Bool {

@@ -33,6 +33,9 @@ final class AppIdleTypingWatchdogTests: XCTestCase {
         XCTAssertTrue(window.makeFirstResponder(input))
         XCTAssertFalse(input.isTextCheckingActive)
         XCTAssertNil(input.currentTextCheckingController())
+        XCTAssertEqual(input.inlinePredictionType, .default)
+        XCTAssertEqual(input.mathExpressionCompletionType, .default)
+        XCTAssertEqual(input.writingToolsBehavior, .default)
         XCTAssertFalse(NSSpellChecker.sharedSpellCheckerExists)
 
         for character in "first keystroke and more" {
@@ -45,6 +48,16 @@ final class AppIdleTypingWatchdogTests: XCTestCase {
         host.layoutSubtreeIfNeeded()
 
         XCTAssertEqual(model.draft, "first keystroke and more")
+        if #available(macOS 15.2, *) {
+            let deadline = Date(timeIntervalSinceNow: 0.5)
+            while input.writingToolsCoordinator == nil, Date() < deadline {
+                RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.01))
+            }
+            XCTAssertNotNil(
+                input.writingToolsCoordinator,
+                "Writing Tools must remain available while textCheckingController is nil"
+            )
+        }
         XCTAssertFalse(
             NSSpellChecker.sharedSpellCheckerExists,
             "typing in the composer with text checking disabled must not initialize NSSpellChecker.shared"
