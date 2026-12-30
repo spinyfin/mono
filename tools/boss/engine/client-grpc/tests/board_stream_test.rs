@@ -10,7 +10,8 @@ use boss_client_grpc::{
 use boss_client_grpc_test_support::connect_unix;
 use boss_feature_flags::{
     CLIENT_ANSWER_OWNER_QUESTIONS_FLAG, CLIENT_MERGE_WHEN_READY_FLAG, CLIENT_NETWORK_API_FLAG,
-    CLIENT_OWNER_QUESTIONS_FLAG, CLIENT_REVIEW_GUIDE_FLAG, CLIENT_WORK_ITEM_SCREENSHOTS_FLAG, FeatureFlagsStore,
+    CLIENT_OWNER_QUESTIONS_FLAG, CLIENT_REVIEW_GUIDE_FLAG, CLIENT_WORK_ITEM_DOCUMENT_FLAG,
+    CLIENT_WORK_ITEM_SCREENSHOTS_FLAG, FeatureFlagsStore,
 };
 use boss_protocol_client::v1::{
     board_service_client::BoardServiceClient, session_service_client::SessionServiceClient, *,
@@ -37,9 +38,11 @@ struct WatchState {
     events: Vec<(String, bool)>,
 }
 
+/// Review guides and documents the board serves, and the guide opens it saw.
 #[derive(Default)]
 struct GuideProbeState {
     responses: HashMap<String, GetReviewGuideResponse>,
+    documents: HashMap<String, String>,
     opens: Vec<(String, bool)>,
 }
 
@@ -167,6 +170,15 @@ impl TestBoardRuntime {
             .insert(work_item_id.to_owned(), guide);
     }
 
+    fn set_document(&self, work_item_id: &str, markdown: String) {
+        self.loading
+            .guides
+            .lock()
+            .unwrap()
+            .documents
+            .insert(work_item_id.to_owned(), markdown);
+    }
+
     fn opens(&self) -> Vec<(String, bool)> {
         self.loading.guides.lock().unwrap().opens.clone()
     }
@@ -276,6 +288,17 @@ impl BoardRuntime for TestBoardRuntime {
             Box::new(std::io::Cursor::new(bytes))
         };
         Ok(ScreenshotContent { screenshot, reader })
+    }
+
+    async fn get_work_item_document(&self, work_item_id: &str) -> Result<String, Box<Status>> {
+        self.loading
+            .guides
+            .lock()
+            .unwrap()
+            .documents
+            .get(work_item_id)
+            .cloned()
+            .ok_or_else(|| boss_client_grpc::document::no_document(work_item_id))
     }
 
     async fn merge_when_ready(
@@ -1070,6 +1093,8 @@ async fn get_work_item_and_remote_auth_enforcement() {
         review_guide: None,
         screenshots_available: false,
         owner_questions: vec![],
+        document: None,
+        review_guide_absence_reason: None,
     });
 
     let item = fixture
@@ -1561,6 +1586,82 @@ async fn get_review_guide_stream_is_unimplemented_when_the_kill_switch_is_off() 
     assert!(fixture.runtime.opens().is_empty());
 }
 
+async fn read_document(client: &mut BoardServiceClient<Channel>, work_item_id: &str) -> Result<String, Box<Status>> {
+    let mut stream = client
+        .get_work_item_document_stream(request(
+            GetWorkItemDocumentRequest {
+                work_item_id: work_item_id.into(),
+            },
+            None,
+        ))
+        .await?
+        .into_inner();
+    let mut markdown = Vec::new();
+    while let Some(chunk) = stream.message().await? {
+        assert_eq!(chunk.offset, markdown.len() as u64);
+        markdown.extend_from_slice(&chunk.markdown);
+    }
+    Ok(String::from_utf8(markdown).expect("utf-8 document"))
+}
+
+#[tokio::test]
+async fn get_work_item_document_stream_delivers_a_document_above_the_unary_limit_whole() {
+    use boss_client_grpc::review_guide::MAX_REVIEW_GUIDE_MARKDOWN_BYTES;
+    let mut fixture = Fixture::start(None).await;
+    let markdown = "d".repeat(2 * MAX_REVIEW_GUIDE_MARKDOWN_BYTES);
+    fixture.runtime.set_document("task-1", markdown.clone());
+
+    assert_eq!(read_document(&mut fixture.board, "task-1").await.unwrap(), markdown);
+}
+
+#[tokio::test]
+async fn get_work_item_document_stream_refuses_bad_callers_and_requests() {
+    let mut fixture = Fixture::start(None).await;
+    let code = |result: Result<String, Box<Status>>| result.unwrap_err().code();
+
+    assert_eq!(
+        code(read_document(&mut fixture.remote_board, "task-1").await),
+        Code::Unauthenticated
+    );
+    assert_eq!(code(read_document(&mut fixture.board, "").await), Code::InvalidArgument);
+    assert_eq!(code(read_document(&mut fixture.board, "task-1").await), Code::NotFound);
+}
+
+#[tokio::test]
+async fn the_document_kill_switch_hides_the_fields_and_the_stream() {
+    let mut fixture = Fixture::start(None).await;
+    fixture.runtime.set_item(WorkItem {
+        work_item_id: "task-1".into(),
+        root_id: "task-1".into(),
+        product_id: "prod-1".into(),
+        document: Some(WorkItemDocument {
+            path: "docs/plan.md".into(),
+        }),
+        review_guide_absence_reason: Some("No review guide was written.".into()),
+        ..Default::default()
+    });
+    let get = || {
+        request(
+            GetWorkItemRequest {
+                work_item_id: "task-1".into(),
+            },
+            None,
+        )
+    };
+
+    let on = fixture.board.get_work_item(get()).await.unwrap().into_inner();
+    assert!(on.document.is_some() && on.review_guide_absence_reason.is_some());
+
+    fixture.flags.set(CLIENT_WORK_ITEM_DOCUMENT_FLAG, false).unwrap();
+    let off = fixture.board.get_work_item(get()).await.unwrap().into_inner();
+    assert_eq!(off.document, None);
+    assert_eq!(off.review_guide_absence_reason, None);
+    assert_eq!(
+        read_document(&mut fixture.board, "task-1").await.unwrap_err().code(),
+        Code::Unimplemented
+    );
+}
+
 #[tokio::test]
 async fn unknown_product_returns_not_found() {
     let mut fixture = Fixture::start(None).await;
@@ -1621,6 +1722,8 @@ async fn merge_when_ready_validates_authorizes_and_honors_kill_switch() {
         review_guide: None,
         screenshots_available: false,
         owner_questions: vec![],
+        document: None,
+        review_guide_absence_reason: None,
     });
 
     // Unauthenticated remote device is rejected.

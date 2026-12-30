@@ -993,6 +993,7 @@ pub mod utility_call_usage;
 mod wait_diagnostics;
 mod wait_root;
 pub mod work_dependencies;
+mod work_item_document;
 mod work_item_history;
 pub mod work_provenance;
 mod work_provenance_assembler;
@@ -1214,6 +1215,7 @@ pub use turn_timing::{
     TurnTimingProvider, TurnTimingStatus,
 };
 pub use unverified_local_workers::INTERRUPTED_SPAWN_REASON;
+pub use work_item_document::{DOC_ONLY_GUIDE_SKIP_REASON, WorkItemDocumentSource};
 
 // ---- crate-internal re-exports ----
 

@@ -5,11 +5,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use boss_client_auth::{InviteSecret, RedeemInviteInput, RedeemInviteResult};
 use boss_feature_flags::{
     CLIENT_ANSWER_OWNER_QUESTIONS_FLAG, CLIENT_MERGE_WHEN_READY_FLAG, CLIENT_OWNER_QUESTIONS_FLAG,
-    CLIENT_REVIEW_GUIDE_FLAG, CLIENT_WORK_ITEM_SCREENSHOTS_FLAG, COORDINATOR_CHAT_CLEAR_FLAG,
+    CLIENT_REVIEW_GUIDE_FLAG, CLIENT_WORK_ITEM_DOCUMENT_FLAG, CLIENT_WORK_ITEM_SCREENSHOTS_FLAG,
+    COORDINATOR_CHAT_CLEAR_FLAG,
 };
 use boss_protocol_client::negotiate::{
     ANSWER_OWNER_QUESTIONS_CAPABILITY, CHAT_CLEAR_CAPABILITY, MERGE_WHEN_READY_CAPABILITY, OWNER_QUESTIONS_CAPABILITY,
-    REVIEW_GUIDE_CAPABILITY, WORK_ITEM_SCREENSHOTS_CAPABILITY,
+    REVIEW_GUIDE_CAPABILITY, WORK_ITEM_DOCUMENT_CAPABILITY, WORK_ITEM_SCREENSHOTS_CAPABILITY,
 };
 use boss_protocol_client::{Validate, negotiate, v1::*};
 use boss_work_db::RevokePairedClientOutcome;
@@ -102,6 +103,9 @@ pub(crate) fn advertised_server_capabilities(flags: &boss_feature_flags::Feature
     }
     if flags.is_enabled(CLIENT_ANSWER_OWNER_QUESTIONS_FLAG) {
         capabilities.push(ANSWER_OWNER_QUESTIONS_CAPABILITY.to_owned());
+    }
+    if flags.is_enabled(CLIENT_WORK_ITEM_DOCUMENT_FLAG) {
+        capabilities.push(WORK_ITEM_DOCUMENT_CAPABILITY.to_owned());
     }
     capabilities
 }

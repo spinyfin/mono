@@ -46,6 +46,7 @@ struct FixtureBoardTransport: BoardTransport {
         BoardCapabilities.mergeWhenReady,
         BoardCapabilities.ownerQuestions,
         BoardCapabilities.answerOwnerQuestions,
+        BoardCapabilities.workItemDocument,
     ]
     var mergeBehavior: MergeBehavior = .unimplemented
     var answerBehavior: AnswerBehavior = .unimplemented
@@ -283,6 +284,14 @@ struct FixtureBoardTransport: BoardTransport {
             item.reviewGuide = summary
         }
         item.screenshotsAvailable = screenshotMode != .none
+        if let path = Self.documentPath(for: workItemID) {
+            var document = Boss_Client_V1_WorkItemDocument()
+            document.path = path
+            item.document = document
+        }
+        if let reason = Self.guideAbsenceReason(for: workItemID) {
+            item.reviewGuideAbsenceReason = reason
+        }
         return item
     }
 
@@ -588,6 +597,35 @@ struct FixtureBoardTransport: BoardTransport {
         guard let image = context.makeImage() else { return Data() }
         CGImageDestinationAddImage(destination, image, nil)
         return CGImageDestinationFinalize(destination) ? data as Data : Data()
+    }
+
+    func getWorkItemDocument(workItemID: String) async throws -> String {
+        guard workItemID == Self.documentRootID else {
+            throw RPCError(
+                code: .failedPrecondition,
+                message: "`spinyfin/mono` was not found at that path and ref. The file may have moved, "
+                    + "or the signed-in account cannot see a private repo by that name.")
+        }
+        return Self.documentMarkdown
+    }
+
+    static func documentPath(for workItemID: String) -> String? {
+        switch workItemID {
+        case documentRootID: "docs/designs/phone-board-reconnect.md"
+        case documentErrorRootID: "docs/investigations/stale-cards.md"
+        default: nil
+        }
+    }
+
+    static func guideAbsenceReason(for workItemID: String) -> String? {
+        switch workItemID {
+        case documentRootID, documentErrorRootID:
+            "No review guide was written because this pull request only changes documents."
+        case guideAbsentRootID:
+            "The review guide could not be written: the writer stopped before finishing."
+        default:
+            nil
+        }
     }
 
     static func fixtureCards(productID: String) -> [Boss_Client_V1_NavigatorCard] {
@@ -921,6 +959,45 @@ struct FixtureBoardTransport: BoardTransport {
                 mergeReadiness: "Merge: no conflicts",
                 mergeTone: "good",
                 merge: makeReadyMerge(sha: "445566778899")
+            ),
+            makeCard(
+                id: Self.documentRootID,
+                shortID: 1616,
+                title: "Design: reconnect handling for the phone board",
+                section: .ready,
+                sortKey: "0-0011",
+                reason: "Review",
+                prNumber: 5558,
+                ciStatus: "passing",
+                mergeReadiness: "Merge: no conflicts",
+                mergeTone: "good",
+                merge: makeReadyMerge(sha: "556677889900")
+            ),
+            makeCard(
+                id: Self.documentErrorRootID,
+                shortID: 1617,
+                title: "Investigate stale cards after the phone wakes",
+                section: .ready,
+                sortKey: "0-0012",
+                reason: "Review",
+                prNumber: 5559,
+                ciStatus: "passing",
+                mergeReadiness: "Merge: no conflicts",
+                mergeTone: "good",
+                merge: makeReadyMerge(sha: "667788990011")
+            ),
+            makeCard(
+                id: Self.guideAbsentRootID,
+                shortID: 1618,
+                title: "Record the board epoch in the reconnect log",
+                section: .ready,
+                sortKey: "0-0013",
+                reason: "Review",
+                prNumber: 5560,
+                ciStatus: "passing",
+                mergeReadiness: "Merge: no conflicts",
+                mergeTone: "good",
+                merge: makeReadyMerge(sha: "778899001122")
             ),
         ]
 
@@ -1264,6 +1341,9 @@ struct FixtureBoardTransport: BoardTransport {
             return []
         }
     }
+    static let documentRootID = "task-design-document"
+    static let documentErrorRootID = "task-document-error"
+    static let guideAbsentRootID = "task-guide-absent"
 
     static func summary(for workItemID: String) -> Boss_Client_V1_ReviewGuideSummary? {
         switch workItemID {
@@ -1316,6 +1396,36 @@ struct FixtureBoardTransport: BoardTransport {
             return nil
         }
     }
+
+    static let documentMarkdown: String = {
+        let opening = """
+            # Reconnect handling
+
+            The phone drops its stream when it sleeps. This design says what the board shows while it comes back.
+
+            | State | What the board shows | What it does next |
+            | --- | --- | --- |
+            | Connecting | The last snapshot, dimmed, with a banner naming the engine it is trying to reach. | Retries with backoff until the stream answers. |
+            | Caught up | Live cards. | Applies deltas as they arrive. |
+            | Unauthorized | The pairing screen. | Stops retrying until the phone is paired again. |
+
+            See the [client protocol](../../protocol-client/README.md) and the [gRPC guide](https://grpc.io/docs/).
+
+            ![State diagram](diagrams/reconnect.png)
+
+            ```swift
+            func backoff(attempt: Int) -> Duration { .seconds(min(30, 1 << attempt)) }
+            ```
+            """
+        let sections = (1...12).map { number in
+            """
+            ## Case \(number)
+
+            A phone that wakes after a long sleep asks for a fresh snapshot rather than replaying every delta it missed, so the board is correct after one round trip.
+            """
+        }
+        return ([opening] + sections).joined(separator: "\n\n")
+    }()
 
     static let longGuideMarkdown = """
         # Review guide

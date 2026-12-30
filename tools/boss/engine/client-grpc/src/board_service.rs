@@ -16,6 +16,7 @@ use tonic::{Request, Response, Status};
 
 use crate::auth_interceptor::{CallerIdentity, ClientAuthInterceptor, LocalPeerClass};
 use crate::coordinator_service::buffered_stream_with_shutdown;
+use crate::document::chunks_from_markdown;
 use crate::limits::ClientApiLimits;
 use crate::method_policy::MethodPolicy;
 use crate::owner_questions;
@@ -23,7 +24,7 @@ use crate::review_guide::{chunks_from_response, refuse_unary_oversize};
 use crate::stream_gate::{RemoteStreamGate, gated_replay};
 use boss_feature_flags::{
     CLIENT_ANSWER_OWNER_QUESTIONS_FLAG, CLIENT_MERGE_WHEN_READY_FLAG, CLIENT_OWNER_QUESTIONS_FLAG,
-    CLIENT_REVIEW_GUIDE_FLAG, CLIENT_WORK_ITEM_SCREENSHOTS_FLAG,
+    CLIENT_REVIEW_GUIDE_FLAG, CLIENT_WORK_ITEM_DOCUMENT_FLAG, CLIENT_WORK_ITEM_SCREENSHOTS_FLAG,
 };
 use boss_protocol_client::Validate;
 
@@ -49,6 +50,7 @@ pub(crate) const POLICIES: &[MethodPolicy] = &[
         local_access: crate::method_policy::LocalAccess::OperatorOnly("operator access required"),
         kill_switch: Some(CLIENT_WORK_ITEM_SCREENSHOTS_FLAG),
     },
+    MethodPolicy::operator_device_rpc("/boss.client.v1.BoardService/GetWorkItemDocumentStream"),
 ];
 
 /// One screenshot row, projected from `work_attachments` by the engine
@@ -141,6 +143,13 @@ pub trait BoardRuntime: Send + Sync {
     async fn get_review_guide(&self, work_item_id: &str, on_open: bool) -> Result<GetReviewGuideResponse, Box<Status>> {
         let _ = (work_item_id, on_open);
         Err(Status::unimplemented("review-guide/1 is not available").into())
+    }
+
+    /// Read the markdown of a work item's document. The engine chooses the
+    /// file; the caller names only the item.
+    async fn get_work_item_document(&self, work_item_id: &str) -> Result<String, Box<Status>> {
+        let _ = work_item_id;
+        Err(Status::unimplemented("work-item-document/1 is not available").into())
     }
 
     /// Execute `MergeWhenReady` through the shared engine merge path.
@@ -674,6 +683,22 @@ impl Boards {
             .get_review_guide(&input.work_item_id, input.on_open)
             .await
     }
+
+    async fn load_work_item_document(
+        &self,
+        mut request: Request<GetWorkItemDocumentRequest>,
+    ) -> Result<String, Box<Status>> {
+        let _caller = self.auth.authorize_operator(&mut request)?;
+        request
+            .get_ref()
+            .validate()
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        if !self.auth.flags.is_enabled(CLIENT_WORK_ITEM_DOCUMENT_FLAG) {
+            return Err(Status::unimplemented("work-item-document/1 is not available").into());
+        }
+        let input = request.into_inner();
+        self.hub()?.runtime().get_work_item_document(&input.work_item_id).await
+    }
 }
 
 #[tonic::async_trait]
@@ -835,6 +860,10 @@ impl board_service_server::BoardService for Boards {
         if !self.auth.flags.is_enabled(CLIENT_REVIEW_GUIDE_FLAG) {
             item.review_guide = None;
         }
+        if !self.auth.flags.is_enabled(CLIENT_WORK_ITEM_DOCUMENT_FLAG) {
+            item.document = None;
+            item.review_guide_absence_reason = None;
+        }
         if !self.auth.flags.is_enabled(CLIENT_MERGE_WHEN_READY_FLAG)
             && let Some(card) = item.card.as_mut()
         {
@@ -973,6 +1002,22 @@ impl board_service_server::BoardService for Boards {
                         break;
                     }
                 }
+            }
+        };
+        Ok(Response::new(Box::pin(stream)))
+    }
+
+    type GetWorkItemDocumentStreamStream = BoxStream<'static, Result<WorkItemDocumentChunk, Status>>;
+
+    async fn get_work_item_document_stream(
+        &self,
+        request: Request<GetWorkItemDocumentRequest>,
+    ) -> Result<Response<Self::GetWorkItemDocumentStreamStream>, Status> {
+        let markdown = self.load_work_item_document(request).await.map_err(|error| *error)?;
+        let chunks = chunks_from_markdown(markdown);
+        let stream = async_stream::try_stream! {
+            for chunk in chunks {
+                yield chunk;
             }
         };
         Ok(Response::new(Box::pin(stream)))
@@ -1370,6 +1415,8 @@ pub fn work_item_from_task(task: &boss_protocol::Task, root_card: Option<Navigat
         // chain. The generic mapper has no attachment-store authority.
         screenshots_available: false,
         owner_questions: Vec::new(),
+        document: None,
+        review_guide_absence_reason: None,
     }
 }
 

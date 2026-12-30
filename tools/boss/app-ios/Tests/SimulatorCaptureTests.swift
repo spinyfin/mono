@@ -56,6 +56,10 @@ final class SimulatorCaptureTests: XCTestCase {
         let none = SimulatorCapture(scene: .workDetailNoGuide)
         XCTAssertEqual(none.flags.presentWorkItemRootID, FixtureBoardTransport.noGuideRootID)
 
+        let document = SimulatorCapture(scene: .workDetailDocument)
+        XCTAssertEqual(document.flags.selectedTab, .ready)
+        XCTAssertEqual(document.flags.presentWorkItemRootID, FixtureBoardTransport.documentRootID)
+
         let confirm = SimulatorCapture.parse([
             "Boss", "--capture-scene", "work-detail-merge-confirmation",
         ])

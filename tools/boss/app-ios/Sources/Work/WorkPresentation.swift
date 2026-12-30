@@ -172,6 +172,7 @@ enum WorkPresentation {
     /// Which body the work-item sheet should lead with.
     enum DetailLead: Equatable, Sendable {
         case reviewGuide
+        case document
         case brief
     }
 
@@ -187,6 +188,60 @@ enum WorkPresentation {
             return .brief
         }
         return section == .ready ? .reviewGuide : .brief
+    }
+
+    /// What leads once the document is taken into account. A readable guide
+    /// wins; a Ready item without one leads with its document. `guideMissing`
+    /// is true when the engine turned out to have no guide to serve, whatever
+    /// the summary said.
+    static func detailLead(
+        section: Boss_Client_V1_NavigatorSection,
+        hasCapability: Bool,
+        summary: Boss_Client_V1_ReviewGuideSummary?,
+        guideMissing: Bool,
+        offersDocument: Bool
+    ) -> DetailLead {
+        let guideLead = detailLead(section: section, hasCapability: hasCapability, summary: summary)
+        if guideLead == .reviewGuide, !guideMissing {
+            return .reviewGuide
+        }
+        let hasGuide = hasCapability && hasReadableGuide(summary) && !guideMissing
+        return section == .ready && offersDocument && !hasGuide ? .document : .brief
+    }
+
+    /// A document is offered only by an engine that both names one on the item
+    /// and advertises that it can serve it.
+    static func offersDocument(hasCapability: Bool, item: Boss_Client_V1_WorkItem?) -> Bool {
+        hasCapability && item?.hasDocument == true
+    }
+
+    /// Why the item has no review guide, in the engine's words.
+    static func guideAbsenceReason(from item: Boss_Client_V1_WorkItem?) -> String? {
+        guard let item, item.hasReviewGuideAbsenceReason, !item.reviewGuideAbsenceReason.isEmpty else {
+            return nil
+        }
+        return item.reviewGuideAbsenceReason
+    }
+
+    /// Why the document could not be loaded, in plain words.
+    static func describeWorkItemDocument(_ error: any Error) -> String {
+        guard let rpc = error as? RPCError else {
+            return "Could not load the document."
+        }
+        switch rpc.code {
+        case .unimplemented:
+            return "This engine does not serve documents."
+        case .notFound:
+            return "This item no longer has a document."
+        case .unavailable, .resourceExhausted, .deadlineExceeded:
+            return "Could not reach the engine."
+        case .unauthenticated, .permissionDenied:
+            return "This iPhone is no longer authorized to view this document."
+        default:
+            // Engine messages quote names in backticks, which a plain label would show literally.
+            let message = rpc.message.replacingOccurrences(of: "`", with: "")
+            return message.isEmpty ? "Could not load the document." : message
+        }
     }
 
     static func isGuideWriting(_ summary: Boss_Client_V1_ReviewGuideSummary?) -> Bool {

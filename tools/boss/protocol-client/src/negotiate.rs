@@ -31,6 +31,10 @@ pub const OWNER_QUESTIONS_CAPABILITY: &str = "owner-questions/1";
 /// ignore it and keep showing questions as read-only.
 pub const ANSWER_OWNER_QUESTIONS_CAPABILITY: &str = "answer-owner-questions/1";
 
+/// `BoardService` work-item documents (`GetWorkItemDocumentStream`,
+/// `WorkItem.document`, `WorkItem.review_guide_absence_reason`).
+pub const WORK_ITEM_DOCUMENT_CAPABILITY: &str = "work-item-document/1";
+
 /// Negotiate this release's epoch. Capabilities come from the implemented server,
 /// never from a static promise that every schema RPC is already implemented.
 /// An incompatible peer gets a readable rejection before version-specific checks.

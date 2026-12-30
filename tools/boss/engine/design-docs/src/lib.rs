@@ -543,6 +543,46 @@ mod tests {
 
     const FLUNGE: &str = "git@github.com:brianduff/flunge.git";
 
+    #[tokio::test]
+    async fn an_uncached_read_returns_what_the_ref_holds_now() {
+        let source = Arc::new(FakeSource::default());
+        *source.blob.lock().unwrap() = "# one".to_owned();
+        let service = service(source.clone());
+        let read = || service.read_markdown_doc_uncached(FLUNGE, "docs/plan.md", "feature");
+
+        assert_eq!(read().await.unwrap(), "# one");
+        *source.blob.lock().unwrap() = "# two".to_owned();
+        assert_eq!(read().await.unwrap(), "# two");
+        assert_eq!(source.blob_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn an_uncached_read_of_a_deleted_or_renamed_document_says_so() {
+        let source = Arc::new(FakeSource::default());
+        *source.blob_error.lock().unwrap() = Some(TreeApiError {
+            kind: TreeApiErrorKind::NotFound,
+            message: "HTTP 404".to_owned(),
+        });
+        let reason = service(source)
+            .read_markdown_doc_uncached(FLUNGE, "docs/gone.md", "HEAD")
+            .await
+            .unwrap_err();
+
+        assert!(reason.contains("The file may have moved"), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn an_uncached_read_refuses_a_file_that_is_not_markdown() {
+        let source = Arc::new(FakeSource::default());
+        let reason = service(source.clone())
+            .read_markdown_doc_uncached(FLUNGE, "secrets.toml", "HEAD")
+            .await
+            .unwrap_err();
+
+        assert!(reason.contains("not a markdown file"), "{reason}");
+        assert_eq!(source.blob_calls.load(Ordering::SeqCst), 0);
+    }
+
     /// Build a service over `source`, keeping the caller's handle on the
     /// fake alive for assertions.
     fn service(source: Arc<FakeSource>) -> DesignDocsService {

@@ -47,7 +47,7 @@ fn project_review_guide_eligibility(
         let has_pr = task.pr_url.as_deref().is_some_and(|url| !url.trim().is_empty());
         task.review_guide_skip_reason =
             (is_root && doc_only && has_pr && task.review_guide_readable_version_id.is_none())
-                .then(|| "No guide: doc-only PR".to_owned());
+                .then(|| crate::DOC_ONLY_GUIDE_SKIP_REASON.to_owned());
     }
     Ok(())
 }
