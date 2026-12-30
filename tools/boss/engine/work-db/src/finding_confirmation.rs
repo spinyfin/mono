@@ -255,7 +255,7 @@ pub(crate) fn is_scope_confirmation_view(view: &OperatorQuestionView) -> bool {
     is_scope_answer_type(&view.answer_type)
 }
 
-fn is_scope_answer_type(answer_type: &OperatorAnswerType) -> bool {
+pub(crate) fn is_scope_answer_type(answer_type: &OperatorAnswerType) -> bool {
     is_per_item_scope_decision(answer_type)
         || [
             (CONFIRM_SCOPE, REJECT_SCOPE),

@@ -187,11 +187,17 @@ struct WorkItemDetailSheet: View {
     }
 
     private var displayedOwnerQuestions: [Boss_Client_V1_OwnerQuestion] {
-        detailModel.displayedOwnerQuestions(capabilityConfirmed: hasOwnerQuestionsCapability)
+        detailModel.displayedOwnerQuestions(
+            capabilityConfirmed: hasOwnerQuestionsCapability,
+            retaining: answerController.closedAttemptQuestions
+        )
     }
 
     private var displayedResolvedTitles: [String] {
-        detailModel.displayedResolvedTitles(capabilityConfirmed: hasOwnerQuestionsCapability)
+        detailModel.displayedResolvedTitles(
+            capabilityConfirmed: hasOwnerQuestionsCapability,
+            retaining: answerController.closedAttemptQuestions
+        )
     }
 
     private var displayCard: Boss_Client_V1_NavigatorCard {

@@ -58,16 +58,28 @@ final class WorkItemDetailOwnerQuestionsModel {
         self.isOwnerQuestionsEnabled = isOwnerQuestionsEnabled
     }
 
-    func displayedOwnerQuestions(capabilityConfirmed: Bool) -> [Boss_Client_V1_OwnerQuestion] {
+    /// `retained` questions stay on screen even once resolved or missing from
+    /// the latest fetch, and are left out of the resolved notice.
+    func displayedOwnerQuestions(
+        capabilityConfirmed: Bool,
+        retaining retained: [Boss_Client_V1_OwnerQuestion] = []
+    ) -> [Boss_Client_V1_OwnerQuestion] {
         guard capabilityConfirmed && isOwnerQuestionsEnabled() else { return [] }
         let current = workItem?.ownerQuestions ?? []
-        let resolvedIDs = Set(resolvedQuestions.map(\.id))
-        return current.filter { !resolvedIDs.contains($0.questionID) }
+        let retainedIDs = Set(retained.map(\.questionID))
+        let hiddenIDs = Set(resolvedQuestions.map(\.id)).subtracting(retainedIDs)
+        let currentIDs = Set(current.map(\.questionID))
+        return current.filter { !hiddenIDs.contains($0.questionID) }
+            + retained.filter { !currentIDs.contains($0.questionID) }
     }
 
-    func displayedResolvedTitles(capabilityConfirmed: Bool) -> [String] {
+    func displayedResolvedTitles(
+        capabilityConfirmed: Bool,
+        retaining retained: [Boss_Client_V1_OwnerQuestion] = []
+    ) -> [String] {
         guard capabilityConfirmed && isOwnerQuestionsEnabled() else { return [] }
-        return resolvedQuestions.map(\.title)
+        let retainedIDs = Set(retained.map(\.questionID))
+        return resolvedQuestions.filter { !retainedIDs.contains($0.id) }.map(\.title)
     }
 
     func clearOwnerQuestionsState() {

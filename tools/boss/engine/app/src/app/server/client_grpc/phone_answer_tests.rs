@@ -14,7 +14,9 @@ use boss_protocol::{
     OperatorAnswer, OperatorAnswerType, OperatorChoiceItem, OperatorChoiceOption, OperatorQuestion,
     OperatorQuestionStatus,
 };
-use boss_work_db::{FakePrStateChecker, PrOpenState, SCOPE_ACCEPT, SCOPE_FIX};
+use boss_work_db::{
+    CHOICE_FOLLOW_UP, CHOICE_IN_SCOPE, CHOICE_OUT_OF_SCOPE, FakePrStateChecker, PrOpenState, SCOPE_ACCEPT, SCOPE_FIX,
+};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -855,4 +857,151 @@ async fn confirmation_marks_come_from_the_engine_not_wording() {
     );
     assert!(mapped.answer_choices[1].needs_confirmation);
     assert_eq!(mapped.answer_choices[1].confirmation_effect, "This parks the work.");
+}
+
+fn first_finding() -> OperatorChoiceItem {
+    serde_json::from_value(serde_json::json!({"id": "F1", "label": "First"})).unwrap()
+}
+
+fn set_task_column(state: &ServerState, work_item_id: &str, assignment: &str, value: &str) {
+    state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute(
+            &format!("UPDATE tasks SET {assignment} = ?2 WHERE id = ?1"),
+            rusqlite::params![work_item_id, value],
+        )
+        .unwrap();
+}
+
+const ARCHIVES_FOLLOWUPS: &str = "This archives the follow-up tasks for the deferred work.";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scope_reject_choices_are_marked_as_archiving_followups() {
+    let _serial = begin_phone_answer_test().await;
+    let (state, runtime, _dir) = setup_runtime();
+
+    let per_item = park_with_question(
+        &state,
+        "Per finding",
+        OperatorQuestion {
+            text: "Which findings belong here?".into(),
+            explanation: "Need a decision.".into(),
+            answer_type: OperatorAnswerType::PerItemChoice {
+                items: vec![first_finding()],
+                choices: vec![SCOPE_FIX.into(), SCOPE_ACCEPT.into()],
+                bulk_labels: vec!["Fix all".into(), "Accept all".into()],
+                subject: None,
+            },
+        },
+    );
+    assert_eq!(
+        served_choices(&runtime, &per_item).await,
+        [
+            (SCOPE_FIX.to_owned(), true, ARCHIVES_FOLLOWUPS.to_owned()),
+            (SCOPE_ACCEPT.to_owned(), false, String::new()),
+        ]
+    );
+
+    let single = park_with_question(
+        &state,
+        "Single scope",
+        OperatorQuestion {
+            text: "Leave the cleanup out?".into(),
+            explanation: "Need a decision.".into(),
+            answer_type: OperatorAnswerType::MultipleChoice {
+                choices: vec!["Leave it out of this PR".into(), "Do it in this PR now".into()],
+                options: vec![
+                    OperatorChoiceOption::resume("Leave it out of this PR"),
+                    OperatorChoiceOption::resume("Do it in this PR now"),
+                ],
+                scope_deferral: None,
+            },
+        },
+    );
+    assert_eq!(
+        served_choices(&runtime, &single).await,
+        [
+            ("Leave it out of this PR".to_owned(), false, String::new()),
+            ("Do it in this PR now".to_owned(), true, ARCHIVES_FOLLOWUPS.to_owned()),
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scope_gate_choices_are_marked_when_a_merge_is_waiting() {
+    let _serial = begin_phone_answer_test().await;
+    let (state, runtime, _dir) = setup_runtime();
+    let product = create_test_product_named(&state.work_db, "Phone answer merge wait");
+    let root = create_test_chore(&state.work_db, product.id, "Cycle root");
+    let pr_url = "https://github.com/example/repo/pull/1";
+    set_task_column(&state, &root.id, "pr_url", pr_url);
+    set_task_column(&state, &root.id, "status", "in_review");
+
+    let gate = park_with_question(
+        &state,
+        "Scope gate",
+        OperatorQuestion {
+            text: "Are these findings in scope?".into(),
+            explanation: "Need a decision.".into(),
+            answer_type: OperatorAnswerType::PerItemChoice {
+                items: vec![first_finding()],
+                choices: vec![
+                    CHOICE_IN_SCOPE.into(),
+                    CHOICE_OUT_OF_SCOPE.into(),
+                    CHOICE_FOLLOW_UP.into(),
+                ],
+                bulk_labels: vec![],
+                subject: None,
+            },
+        },
+    );
+    set_task_column(
+        &state,
+        &gate.work_item_id,
+        "created_via",
+        &format!("pr_review:scope:{}:1", root.id),
+    );
+
+    let unmarked = served_choices(&runtime, &gate).await;
+    assert!(
+        unmarked.iter().all(|(_, needs_confirmation, _)| !needs_confirmation),
+        "nothing to merge yet: {unmarked:?}"
+    );
+
+    state.work_db.record_merge_intent(&root.id, pr_url, None).unwrap();
+    let effect = "If no finding stays in scope, the pull request can then merge.";
+    assert_eq!(
+        served_choices(&runtime, &gate).await,
+        [
+            (CHOICE_IN_SCOPE.to_owned(), false, String::new()),
+            (CHOICE_OUT_OF_SCOPE.to_owned(), true, effect.to_owned()),
+            (CHOICE_FOLLOW_UP.to_owned(), true, effect.to_owned()),
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn yes_that_completes_the_item_is_marked_as_closing_it() {
+    let _serial = begin_phone_answer_test().await;
+    let (state, runtime, _dir) = setup_runtime();
+    let seeded = park_with_question(&state, "Close on yes", yes_no_question("Is this finished?"));
+    state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE operator_questions SET complete_item_on_yes = 1 WHERE id = ?1",
+            [&seeded.question_id],
+        )
+        .unwrap();
+
+    assert_eq!(
+        served_choices(&runtime, &seeded).await,
+        [
+            ("Yes".to_owned(), true, "This closes the item.".to_owned()),
+            ("No".to_owned(), false, String::new()),
+        ]
+    );
 }

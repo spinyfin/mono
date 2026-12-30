@@ -442,8 +442,34 @@ pub(crate) fn stage_wait_satisfied_if_active_in_tx(
     reason: &str,
     head_sha: Option<&str>,
 ) -> Result<bool> {
-    if !crate::schema_init::table_exists(conn, "merge_intents")? {
+    let Some(wait) = active_wait(conn, work_item_id, head_sha)? else {
         return Ok(false);
+    };
+    pending.push(boss_event_bus::Event::MergeIntentWaitSatisfied {
+        work_item_id: wait.root_id,
+        pr_url: wait.pr_url,
+        reason: reason.to_owned(),
+        head_sha: wait.head_sha,
+    });
+    Ok(true)
+}
+
+/// A standing merge request that a satisfied wait would let proceed.
+pub(crate) struct ActiveMergeWait {
+    root_id: String,
+    pr_url: String,
+    head_sha: Option<String>,
+}
+
+/// The active merge intent bound to the PR of `work_item_id`'s revision chain
+/// root, if any. `head_sha` overrides the stored PR head.
+pub(crate) fn active_wait(
+    conn: &Connection,
+    work_item_id: &str,
+    head_sha: Option<&str>,
+) -> Result<Option<ActiveMergeWait>> {
+    if !crate::schema_init::table_exists(conn, "merge_intents")? {
+        return Ok(None);
     }
     let root_id = crate::chain_helpers::chain_root(conn, work_item_id)?;
     let requested_head = head_sha.map(str::trim).filter(|sha| !sha.is_empty());
@@ -463,19 +489,13 @@ pub(crate) fn stage_wait_satisfied_if_active_in_tx(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    let Some((pr_url, resolved_head)) = active else {
-        return Ok(false);
-    };
-    if pr_url.is_empty() {
-        return Ok(false);
-    }
-    pending.push(boss_event_bus::Event::MergeIntentWaitSatisfied {
-        work_item_id: root_id,
-        pr_url,
-        reason: reason.to_owned(),
-        head_sha: resolved_head,
-    });
-    Ok(true)
+    Ok(active
+        .filter(|(pr_url, _)| !pr_url.is_empty())
+        .map(|(pr_url, head_sha)| ActiveMergeWait {
+            root_id,
+            pr_url,
+            head_sha,
+        }))
 }
 
 /// Stage [`boss_event_bus::Event::MergeIntentWaitSatisfied`] when a pre-merge

@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use boss_client_grpc::owner_questions::{
-    apply_bound_action_confirmations, apply_card_confirmations, mark_answer_effects_unknown,
+    apply_bound_action_confirmations, apply_card_confirmations, apply_consequence_confirmations,
+    mark_answer_effects_unknown,
 };
 use boss_client_grpc::{
     BoardWriteCaller, ClientAnswerOwnerQuestionRequest, ClientAnswerOwnerQuestionResponse, ClientOwnerQuestion,
@@ -49,6 +50,7 @@ pub(crate) fn overlay_answer_confirmations(work_db: &boss_work_db::WorkDb, quest
         Ok(card) => {
             apply_card_confirmations(question, &card.kind);
             apply_bound_action_confirmations(question, &card.actions);
+            apply_consequence_confirmations(question, &card.consequences);
         }
         Err(err) => {
             tracing::warn!(

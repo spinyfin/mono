@@ -29,7 +29,7 @@ final class AnswerOwnerQuestionController {
         let answer: Boss_Client_V1_OwnerQuestionAnswer
     }
 
-    static let notSavedMessage = "Boss did not save your answer. Try again."
+    static let notSavedMessage = "Boss has not recorded your answer yet. You can try again."
 
     let rootID: String
     private let board: WorkBoardViewModel
@@ -62,6 +62,18 @@ final class AnswerOwnerQuestionController {
 
     func phase(for questionID: String) -> Phase {
         phases[questionID] ?? .idle
+    }
+
+    /// Questions an answer from this phone found already closed. Their block
+    /// holds the only account of what happened, so it stays on screen after
+    /// the live stream drops them.
+    var closedAttemptQuestions: [Boss_Client_V1_OwnerQuestion] {
+        phases.keys.sorted().compactMap { questionID in
+            switch phase(for: questionID) {
+            case .alreadyAnswered, .noLongerOpen: return sentQuestions[questionID]
+            case .idle, .sending, .sent, .failed, .connectionLost: return nil
+            }
+        }
     }
 
     func selection(questionID: String, itemID: String) -> String? {
