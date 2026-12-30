@@ -1754,10 +1754,15 @@ pub(crate) async fn run_task_executions(
     // shown beside them rather than derived from them.
     let field_audit = crate::work_cmds::field_audit_from_reply(
         client
-            .send_request(&FrontendRequest::ListTaskFieldAudit {
+            .call(rpc::ListTaskFieldAudit {
                 id: work_item_id.clone(),
             })
-            .await,
+            .await
+            .map(FrontendEvent::from)
+            .or_else(|err| match err {
+                boss_client::RpcCallError::Transport(err) => Err(err),
+                boss_client::RpcCallError::Reply(event) => Ok(*event),
+            }),
     );
     print_entity(
         ctx,
@@ -1873,20 +1878,18 @@ pub(crate) fn print_attention_groups_section(groups: &[AttentionGroup]) {
 
 pub(crate) async fn get_task_runtime(client: &mut BossClient, work_item_id: &str) -> Result<TaskRuntime, CliError> {
     match client
-        .send_request(&FrontendRequest::GetTaskRuntime {
+        .call(rpc::GetTaskRuntime {
             work_item_id: work_item_id.to_owned(),
         })
         .await
-        .map_err(CliError::internal)?
     {
-        FrontendEvent::TaskRuntimeResult { runtime } => Ok(runtime),
+        Ok(rpc::replies::TaskRuntimeResult { runtime }) => Ok(runtime),
         // Runtime state (panes, dispatch) is off-limits to workers; degrade to
         // an empty runtime so worker-tier `boss task show` still succeeds.
-        FrontendEvent::WorkerTierDenied { .. } => Ok(TaskRuntime::builder().work_item_id(work_item_id).build()),
-        FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
-            Err(CliError::application(message))
+        Err(boss_client::RpcCallError::Reply(event)) if matches!(*event, FrontendEvent::WorkerTierDenied { .. }) => {
+            Ok(TaskRuntime::builder().work_item_id(work_item_id).build())
         }
-        other => Err(unexpected_event("task runtime", &other)),
+        Err(err) => Err(CliError::rpc("task runtime", err)),
     }
 }
 
@@ -1923,11 +1926,15 @@ pub(crate) async fn list_execution_runs(
     let mut details = Vec::with_capacity(executions.len());
     for execution in executions {
         let event = client
-            .send_request(&FrontendRequest::ListRuns {
+            .call(rpc::ListRuns {
                 execution_id: execution.id.clone(),
             })
             .await
-            .map_err(CliError::internal)?;
+            .map(FrontendEvent::from)
+            .or_else(|err| match err {
+                boss_client::RpcCallError::Transport(err) => Err(CliError::internal(err)),
+                boss_client::RpcCallError::Reply(event) => Ok(*event),
+            })?;
         let listed = listed_runs_from_event(event)?;
         details.push(ExecutionRuns {
             execution: execution.clone(),

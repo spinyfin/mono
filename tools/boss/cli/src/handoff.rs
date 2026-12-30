@@ -493,12 +493,17 @@ async fn run_show(ctx: &RunContext, redeliver: bool) -> Result<(), CliError> {
     )?;
     let background_activity = gatekeeper_activity_from_reply(
         client
-            .send_request(&FrontendRequest::GetGatekeeperDigest {
+            .call(rpc::GetGatekeeperDigest {
                 product_id: None,
                 work_item_id: None,
                 limit: Some(10),
             })
-            .await,
+            .await
+            .map(FrontendEvent::from)
+            .or_else(|err| match err {
+                boss_client::RpcCallError::Transport(err) => Err(err),
+                boss_client::RpcCallError::Reply(event) => Ok(*event),
+            }),
     );
     let mut json_payload = serde_json::json!({
         "handoff": handoff,

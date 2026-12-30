@@ -379,49 +379,41 @@ pub(crate) async fn run_editorial_command(command: EditorialCommand, ctx: &RunCo
 pub(crate) async fn run_editorial_show(args: EditorialShowArgs, ctx: &RunContext) -> Result<(), CliError> {
     let mut client = connect_for_work(ctx).await?;
     let product = resolve_product(&mut client, Some(args.selector), ctx).await?;
-    let response = client
-        .send_request(&FrontendRequest::ListEditorialActions {
+    let rpc::replies::EditorialActionsList { actions, .. } = client
+        .call(rpc::ListEditorialActions {
             product_id: product.id.clone(),
             limit: args.limit,
         })
         .await
-        .map_err(CliError::internal)?;
-    match response {
-        FrontendEvent::EditorialActionsList { actions, .. } => {
-            let filtered: Vec<&EditorialAction> = if let Some(pr_num) = args.pr {
-                let suffix = format!("/{pr_num}");
-                actions
-                    .iter()
-                    .filter(|a| a.pr_url.as_deref().map(|u| u.ends_with(&suffix)).unwrap_or(false))
-                    .collect()
+        .map_err(|err| CliError::rpc("editorial show", err))?;
+    let filtered: Vec<&EditorialAction> = if let Some(pr_num) = args.pr {
+        let suffix = format!("/{pr_num}");
+        actions
+            .iter()
+            .filter(|a| a.pr_url.as_deref().map(|u| u.ends_with(&suffix)).unwrap_or(false))
+            .collect()
+    } else {
+        actions.iter().collect()
+    };
+    print_entity(
+        ctx,
+        &serde_json::json!({ "product_id": product.id, "actions": filtered }),
+        || {
+            if filtered.is_empty() {
+                if !ctx.quiet {
+                    println!("No editorial actions recorded for product {}.", product.slug);
+                }
             } else {
-                actions.iter().collect()
-            };
-            print_entity(
-                ctx,
-                &serde_json::json!({ "product_id": product.id, "actions": filtered }),
-                || {
-                    if filtered.is_empty() {
-                        if !ctx.quiet {
-                            println!("No editorial actions recorded for product {}.", product.slug);
-                        }
-                    } else {
-                        println!("Editorial actions for product {} ({}):", product.name, product.slug);
-                        for action in &filtered {
-                            let pr = action.pr_url.as_deref().unwrap_or("(no PR)");
-                            let first_reason_line = action.reason.lines().next().unwrap_or("");
-                            println!("  [{}] {} — {}", action.action, pr, first_reason_line);
-                            println!("    at {}", action.created_at);
-                        }
-                    }
-                },
-            )
-        }
-        FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
-            Err(CliError::application(message))
-        }
-        other => Err(unexpected_event("editorial show", &other)),
-    }
+                println!("Editorial actions for product {} ({}):", product.name, product.slug);
+                for action in &filtered {
+                    let pr = action.pr_url.as_deref().unwrap_or("(no PR)");
+                    let first_reason_line = action.reason.lines().next().unwrap_or("");
+                    println!("  [{}] {} — {}", action.action, pr, first_reason_line);
+                    println!("    at {}", action.created_at);
+                }
+            }
+        },
+    )
 }
 
 pub(crate) async fn run_editorial_test(args: EditorialTestArgs, ctx: &RunContext) -> Result<(), CliError> {

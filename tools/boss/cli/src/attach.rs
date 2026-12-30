@@ -20,7 +20,9 @@
 
 use std::path::PathBuf;
 
-use boss_protocol::{FrontendEvent, FrontendRequest, WorkAttachment, attachment_gallery_url, attachment_image_url};
+use boss_protocol::{
+    FrontendEvent, FrontendRequest, WorkAttachment, attachment_gallery_url, attachment_image_url, rpc,
+};
 use clap::Args;
 
 use crate::{
@@ -155,22 +157,12 @@ async fn run_attach_submit(ctx: &RunContext, path: PathBuf, caption: Option<Stri
 async fn run_attach_list(ctx: &RunContext) -> Result<(), CliError> {
     let run_id = require_run_id()?;
     let mut client = connect_for_work(ctx).await?;
-    let response = client
-        .send_request(&FrontendRequest::ListAttachments { run_id })
-        .await
-        .map_err(|err| {
-            CliError::engine_unavailable(format!("boss attach lost the engine connection mid-request: {err}"))
-        })?;
-
-    match response {
-        FrontendEvent::WorkerGatewayResult { status, value } => {
-            crate::propose::print_gateway_result(ctx, &status, &value)
-        }
-        FrontendEvent::AttachmentsList {
+    match client.call(rpc::ListAttachments { run_id }).await {
+        Ok(rpc::replies::AttachmentsList {
             work_item_id,
             attachments,
             evidence_base_url,
-        } => print_entity(
+        }) => print_entity(
             ctx,
             &serde_json::json!({
                 "work_item_id": work_item_id,
@@ -193,11 +185,19 @@ async fn run_attach_list(ctx: &RunContext) -> Result<(), CliError> {
                 }
             },
         ),
-        FrontendEvent::ProposalRejected { error } => Err(propose::render_proposal_rejection(None, error)),
-        FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
-            Err(CliError::application(message))
-        }
-        other => Err(unexpected_event("attach --list", &other)),
+        Err(boss_client::RpcCallError::Transport(err)) => Err(CliError::engine_unavailable(format!(
+            "boss attach lost the engine connection mid-request: {err}"
+        ))),
+        Err(boss_client::RpcCallError::Reply(event)) => match *event {
+            FrontendEvent::WorkerGatewayResult { status, value } => {
+                crate::propose::print_gateway_result(ctx, &status, &value)
+            }
+            FrontendEvent::ProposalRejected { error } => Err(propose::render_proposal_rejection(None, error)),
+            other => Err(CliError::rpc(
+                "attach --list",
+                boss_client::RpcCallError::Reply(Box::new(other)),
+            )),
+        },
     }
 }
 

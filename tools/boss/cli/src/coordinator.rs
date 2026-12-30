@@ -4,7 +4,7 @@
 
 use boss_protocol::{
     CoordinatorConversationPage, CoordinatorThreadExcerpt, CoordinatorThreadSummary, CoordinatorThreadsOperation,
-    CoordinatorThreadsOutcome, FrontendEvent, FrontendRequest, SelectedProductState,
+    CoordinatorThreadsOutcome, FrontendEvent, FrontendRequest, SelectedProductState, rpc,
 };
 use clap::{Args, Subcommand};
 
@@ -324,14 +324,14 @@ async fn run_thread_command(command: CoordinatorThreadCommand, ctx: &RunContext)
                 (Some(product.id), Some(label))
             } else {
                 match client
-                    .send_request(&FrontendRequest::GetSelectedProduct)
+                    .call(rpc::GetSelectedProduct)
                     .await
-                    .map_err(CliError::internal)?
+                    .map_err(|err| CliError::rpc("selected product", err))?
                 {
-                    FrontendEvent::SelectedProductResult {
+                    rpc::replies::SelectedProductResult {
                         state: SelectedProductState::Selected { product_id, slug, .. },
                     } => (Some(product_id), Some(slug)),
-                    FrontendEvent::SelectedProductResult { .. } => {
+                    rpc::replies::SelectedProductResult { .. } => {
                         if let Some(env_product) = crate::selector_scope::environment_product() {
                             let products = list_products(&mut client).await?;
                             let product = match_products(&products, &env_product)?;
@@ -341,11 +341,6 @@ async fn run_thread_command(command: CoordinatorThreadCommand, ctx: &RunContext)
                             (None, None)
                         }
                     }
-                    FrontendEvent::WorkerTierDenied { denial } => return Err(CliError::application(denial.message)),
-                    FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
-                        return Err(CliError::application(message));
-                    }
-                    other => return Err(unexpected_event("selected product", &other)),
                 }
             };
             let operation = CoordinatorThreadsOperation::List {

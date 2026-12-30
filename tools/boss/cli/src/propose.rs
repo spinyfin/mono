@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 
 use boss_protocol::{
     FrontendEvent, FrontendRequest, ProjectPlan, ProjectPlanProposalPayload, ProposalErrorCode, ProposalKind,
-    ProposalState, ProposalSubmissionError, RunDoneOutcome, WorkerProposal,
+    ProposalState, ProposalSubmissionError, RunDoneOutcome, WorkerProposal, rpc,
 };
 use clap::{Args, Subcommand, ValueEnum};
 
@@ -2154,21 +2154,11 @@ async fn run_propose_list(
 ) -> Result<(), CliError> {
     let run_id = require_run_id()?;
     let mut client = connect_for_work(ctx).await?;
-    let response = client
-        .send_request(&FrontendRequest::ListProposals { run_id, kind, state })
-        .await
-        .map_err(|err| {
-            CliError::engine_unavailable(format!("boss propose lost the engine connection mid-request: {err}"))
-        })?;
-
-    match response {
-        FrontendEvent::WorkerGatewayResult { status, value } => {
-            crate::propose::print_gateway_result(ctx, &status, &value)
-        }
-        FrontendEvent::ProposalsList {
+    match client.call(rpc::ListProposals { run_id, kind, state }).await {
+        Ok(rpc::replies::ProposalsList {
             work_item_id,
             proposals,
-        } => print_entity(
+        }) => print_entity(
             ctx,
             &serde_json::json!({ "work_item_id": work_item_id, "proposals": proposals }),
             || {
@@ -2196,11 +2186,19 @@ async fn run_propose_list(
                 }
             },
         ),
-        FrontendEvent::ProposalRejected { error } => Err(render_proposal_rejection(None, error)),
-        FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
-            Err(CliError::application(message))
-        }
-        other => Err(unexpected_event("propose --list", &other)),
+        Err(boss_client::RpcCallError::Transport(err)) => Err(CliError::engine_unavailable(format!(
+            "boss propose lost the engine connection mid-request: {err}"
+        ))),
+        Err(boss_client::RpcCallError::Reply(event)) => match *event {
+            FrontendEvent::WorkerGatewayResult { status, value } => {
+                crate::propose::print_gateway_result(ctx, &status, &value)
+            }
+            FrontendEvent::ProposalRejected { error } => Err(render_proposal_rejection(None, error)),
+            other => Err(CliError::rpc(
+                "propose --list",
+                boss_client::RpcCallError::Reply(Box::new(other)),
+            )),
+        },
     }
 }
 
