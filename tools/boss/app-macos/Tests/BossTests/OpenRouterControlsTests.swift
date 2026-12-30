@@ -22,7 +22,7 @@ final class OpenRouterControlsTests: XCTestCase {
             DriverTrafficSplit.decode(["grok": 0, "claude": 100, "codex": 0, "agy": 0]))
         XCTAssertEqual(split.openrouter, 0)
         XCTAssertEqual(DriverTrafficSplit.engineDefault.openrouter, 0)
-        XCTAssertNil(DriverTrafficSplit.decode(["grok": 0, "claude": 100, "codex": 0, "openrouter": "x"]))
+        XCTAssertNil(DriverTrafficSplit.decode(["grok": 0, "claude": 100, "codex": 0, "agy": 0, "openrouter": "x"]))
 
         var levels: [String: Any] = [
             "claude": "normal", "codex": "off", "grok": "off", "agy": "off",

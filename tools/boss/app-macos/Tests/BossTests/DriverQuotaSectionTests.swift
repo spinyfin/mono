@@ -623,6 +623,46 @@ final class DriverQuotaSectionTests: XCTestCase {
         XCTAssertFalse(line.contains("read "), "a fresh row must not carry a freshness note: \(line)")
     }
 
+    /// OpenRouter has no provider quota probe and no dispatch status, so the
+    /// quota row reads the weekly-limit hold from `openrouterBudget`.
+    func testOpenRouterQuotaRowHoldsFromWeeklyBudgetWithoutDispatch() {
+        let reset = 1_799_020_800
+        let now = Date(timeIntervalSince1970: 1_798_100_000)
+        let entry = DriverQuotaEntry(driver: "openrouter", observedAtEpochS: 0, outcome: .notTracked)
+        func budget(_ state: OpenRouterBudgetState, reason: String?) -> OpenRouterWeeklyBudgetStatus {
+            OpenRouterWeeklyBudgetStatus(
+                limitUsd: 10, spentMicrousd: 10_400_000, state: state,
+                reason: reason, resetsAtEpochS: reset)
+        }
+
+        let held = DriverQuotaRow(
+            entry: entry, now: now, checking: false,
+            openrouterBudget: budget(
+                .limitReached,
+                reason: "OpenRouter weekly dollar limit reached; resets 2027-01-04T00:00:00Z."))
+        XCTAssertEqual(held.statusText, "Paused by weekly limit")
+        XCTAssertTrue(held.statusIsHold)
+        XCTAssertEqual(held.pauseUntil, reset)
+        XCTAssertFalse(held.explanationProse.text.contains("2027-01-04T00:00:00Z"), held.explanationProse.text)
+        XCTAssertTrue(held.accessibilityValue.contains("Paused by weekly limit"))
+
+        let unavailable = DriverQuotaRow(
+            entry: entry, now: now, checking: false,
+            openrouterBudget: budget(
+                .unavailable,
+                reason: "Cannot establish OpenRouter weekly spend. Failing closed."))
+        XCTAssertEqual(unavailable.statusText, "Paused")
+        XCTAssertTrue(unavailable.statusIsHold)
+        XCTAssertEqual(unavailable.explanation, "Cannot establish OpenRouter weekly spend. Failing closed.")
+
+        let idle = DriverQuotaRow(
+            entry: entry, now: now, checking: false,
+            openrouterBudget: budget(.ok, reason: nil))
+        XCTAssertEqual(idle.statusText, "Not tracked")
+        XCTAssertFalse(idle.statusIsHold)
+        XCTAssertEqual(idle.explanation, "No worker cap is currently applied. Provider limits and routing rules still apply.")
+    }
+
     /// Bedrock has no quota to report, so its live cap stands in for the
     /// "Workers unknown" an unpaced row would otherwise show.
     func testUntrackedBedrockRowReportsItsConcurrencyCap() {

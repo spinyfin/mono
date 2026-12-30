@@ -192,14 +192,6 @@ enum OpenRouterSettingsComponentScene {
 
     private static func quotaColumn(_ variant: Variant) -> some View {
         let variantModel = model(variant, levels: true)
-        // A held limit also reaches the quota card, as a dispatch status.
-        if let held = variantModel.driverEffectiveRouting.openrouterBudget, held.state == .limitReached {
-            variantModel.driverQuota.dispatch = [
-                DriverDispatchStatus(
-                    driver: DriverSlug.openrouter.rawValue, state: .billingLimit,
-                    explanation: held.reason ?? "", untilEpochS: held.resetsAtEpochS),
-            ]
-        }
         return column(variant.title, model: variantModel) {
             DriverQuotaSection()
         }
