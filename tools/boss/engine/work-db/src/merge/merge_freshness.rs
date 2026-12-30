@@ -200,29 +200,23 @@ impl WorkDb {
     /// The head being rebased when any request's update of this PR is still
     /// running.
     pub fn running_merge_freshness_update_head(&self, work_item_id: &str, pr_url: &str) -> Result<Option<String>> {
-        Ok(self
-            .connect()?
-            .query_row(
-                "SELECT old_head_sha FROM merge_freshness_updates
+        self.query_opt(
+            "SELECT old_head_sha FROM merge_freshness_updates
                   WHERE work_item_id = ?1 AND pr_url = ?2 AND result = 'updating'",
-                params![work_item_id, pr_url],
-                |row| row.get(0),
-            )
-            .optional()?)
+            params![work_item_id, pr_url],
+            |row| row.get(0),
+        )
     }
 
     /// Whether the active request on this PR was made by a person, not by an
     /// engine automation. `None` when there is no active request.
     pub fn active_merge_intent_is_requested_by_person(&self, work_item_id: &str, pr_url: &str) -> Result<Option<bool>> {
-        Ok(self
-            .connect()?
-            .query_row(
-                "SELECT origin != ?3 FROM merge_intents
+        self.query_opt(
+            "SELECT origin != ?3 FROM merge_intents
                   WHERE work_item_id = ?1 AND pr_url = ?2 AND status = 'active'",
-                params![work_item_id, pr_url, MERGE_INTENT_ORIGIN_AUTOMATIC],
-                |row| row.get(0),
-            )
-            .optional()?)
+            params![work_item_id, pr_url, MERGE_INTENT_ORIGIN_AUTOMATIC],
+            |row| row.get(0),
+        )
     }
 
     /// Put `detail` on the card of the active request for this PR.

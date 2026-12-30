@@ -353,10 +353,7 @@ impl WorkDb {
     }
 
     pub fn get_candidate(&self, id: &str) -> Result<Option<CandidateTask>> {
-        Ok(self
-            .connect()?
-            .query_row(&format!("{SELECT} WHERE id = ?1"), [id], map_candidate)
-            .optional()?)
+        self.query_opt(&format!("{SELECT} WHERE id = ?1"), [id], map_candidate)
     }
 
     pub fn list_candidates(&self, product_id: &str) -> Result<Vec<CandidateTask>> {

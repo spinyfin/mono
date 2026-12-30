@@ -1818,32 +1818,24 @@ impl WorkDb {
         // canonical single-item projection (doc-link + derived flags).
         // Drop the connection guard before `get_work_item`: WorkDb
         // serializes on one mutex, and a nested connect would deadlock.
-        let task_id: Option<String> = {
-            let conn = self.connect()?;
-            conn.query_row(
-                "SELECT id FROM tasks
+        let task_id: Option<String> = self.query_opt(
+            "SELECT id FROM tasks
                  WHERE product_id = ?1 AND short_id = ?2
                    AND (deleted_at IS NULL OR status = 'archived')",
-                params![product_id, short_id],
-                |row| row.get(0),
-            )
-            .optional()?
-        };
+            params![product_id, short_id],
+            |row| row.get(0),
+        )?;
         if let Some(id) = task_id {
             return Ok(Some(self.get_work_item(&id)?));
         }
-        let conn = self.connect()?;
-        if let Some(project) = conn
-            .query_row(
-                "SELECT id, product_id, name, slug, description, goal, status, priority, created_at, updated_at, last_status_actor,
+        if let Some(project) = self.query_opt(
+            "SELECT id, product_id, name, slug, description, goal, status, priority, created_at, updated_at, last_status_actor,
                         design_doc_repo_remote_url, design_doc_branch, design_doc_path, short_id, status_basis, parked_at, parked_by, parked_reason, parked_via
                  FROM projects
                  WHERE product_id = ?1 AND short_id = ?2",
-                params![product_id, short_id],
-                map_project,
-            )
-            .optional()?
-        {
+            params![product_id, short_id],
+            map_project,
+        )? {
             return Ok(Some(WorkItem::Project(project)));
         }
         Ok(None)

@@ -958,16 +958,14 @@ impl WorkDb {
         known_live_execution_ids: &HashSet<String>,
         execution_is_alive: &dyn Fn(&str) -> bool,
     ) -> Result<usize> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {PR_REVIEW_GUIDE_ATTEMPT_COLUMNS} FROM pr_review_guide_attempts
+        let attempts = self.query_vec(
+            &format!(
+                "SELECT {PR_REVIEW_GUIDE_ATTEMPT_COLUMNS} FROM pr_review_guide_attempts
              WHERE status NOT IN ('succeeded', 'failed', 'cancelled', 'superseded')"
-        ))?;
-        let attempts = stmt
-            .query_map([], map_pr_review_guide_attempt)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        drop(stmt);
-        drop(conn);
+            ),
+            [],
+            map_pr_review_guide_attempt,
+        )?;
 
         let mut acted = 0usize;
         for attempt in attempts {
@@ -1202,10 +1200,8 @@ impl WorkDb {
             root_task_id: String,
             pr_url: String,
         }
-        let candidates = {
-            let conn = self.connect()?;
-            let mut stmt = conn.prepare(
-                "SELECT a.id, s.root_task_id, s.canonical_pr_url
+        let candidates = self.query_vec(
+            "SELECT a.id, s.root_task_id, s.canonical_pr_url
                  FROM pr_review_guide_attempts a
                  JOIN pr_review_guide_source_series s ON s.id = a.series_id
                  JOIN tasks t ON t.id = s.root_task_id
@@ -1227,16 +1223,15 @@ impl WorkDb {
                        WHERE v.series_id = a.series_id AND published.head_sha = c.head_sha
                    )
                  ORDER BY a.finished_at, a.id",
-            )?;
-            stmt.query_map(params![running_build, root_id], |row| {
+            params![running_build, root_id],
+            |row| {
                 Ok(Candidate {
                     attempt_id: row.get(0)?,
                     root_task_id: row.get(1)?,
                     pr_url: row.get(2)?,
                 })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-        };
+            },
+        )?;
 
         let mut report = ReviewGuideReenqueueReport {
             build: running_build.to_owned(),
