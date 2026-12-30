@@ -270,7 +270,7 @@ mod tests {
     use boss_protocol::{
         AttachmentMediaType, CreateChoreInput, CreateProductInput, DriverRuntimeState, RequestExecutionInput,
     };
-    use boss_work_db::SubmitAttachmentInput;
+    use boss_work_db::{SubmitAttachmentInput, WorkDbTestCreators};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
@@ -347,7 +347,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(dry.deleted, 1);
-        assert!(db.get_execution(&old_exec).unwrap().is_some());
+        assert!(db.get_execution(&old_exec).is_ok());
 
         let live = dispatch_retention_pass(
             &db,
@@ -363,8 +363,8 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(live.deleted, 1);
-        assert!(db.get_execution(&old_exec).unwrap().is_none());
-        assert!(db.get_execution(&fresh_exec).unwrap().is_some());
+        assert!(db.get_execution(&old_exec).is_err());
+        assert!(db.get_execution(&fresh_exec).is_ok());
 
         // Attachments: one old blob (reclaimed), one fresh blob (kept).
         let old_att_exec = seed_execution(&db, &chore_id, "completed", old, None);

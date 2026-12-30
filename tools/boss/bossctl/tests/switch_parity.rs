@@ -763,7 +763,7 @@ async fn live_metrics_show_ignores_boss_db_path_with_switch_on_and_off() {
     let other_dir = tempfile::tempdir().unwrap();
     let db = WorkDb::open(dir.path().join("state.db")).unwrap();
     let other_db = other_dir.path().join("state.db");
-    let _other = WorkDb::open(&other_db).unwrap();
+    let _other = WorkDb::open(other_db.clone()).unwrap();
     let engine = Engine::start(dir.path(), db.clone()).await;
 
     let mut outputs = Vec::new();
