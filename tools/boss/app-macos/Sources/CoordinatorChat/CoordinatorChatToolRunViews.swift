@@ -57,7 +57,8 @@ final class CoordinatorChatToolRunExpansion {
             get: { [self] in self.isCallOpen(id, default: fallback) },
             set: { [self] open in
                 setCoordinatorChatMessageExpanded(
-                    open, current: self.isCallOpen(id, default: fallback), entryID: scrollID, control: control
+                    open, current: self.isCallOpen(id, default: fallback), entryID: scrollID,
+                    expansionKey: entryID.map { "run-member:\($0):\(id)" }, control: control
                 ) { self.setCallOpen(id, $0) }
             }
         )
@@ -205,7 +206,7 @@ struct CoordinatorChatToolRunView: View {
     private var callDescriptions: String {
         run.members.compactMap { member -> String? in
             guard case let .toolCall(tool) = member.item.kind else { return nil }
-            let model = CoordinatorChatToolPresentation(tool)
+            let model = CoordinatorChatToolHeading(tool)
             return "\(model.title), \(model.statusLabel)"
         }
         .joined(separator: "; ")
@@ -226,7 +227,7 @@ struct CoordinatorChatToolRunView: View {
             }
             if listed.remaining > 0 {
                 Button("Show \(min(listed.remaining, CoordinatorChatToolRunExpansion.morePageSize)) more (\(listed.remaining) left)") {
-                    tailFollow?.willExpandMessage(run.id)
+                    tailFollow?.pauseFollowing()
                     expansion.showMore(run.id)
                 }
                 .buttonStyle(.plain)

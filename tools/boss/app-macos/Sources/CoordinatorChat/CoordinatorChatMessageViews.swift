@@ -170,12 +170,12 @@ struct CoordinatorChatItemRow: View, @MainActor Equatable {
 /// Shares expansion bookkeeping across compact rows and preview messages.
 @MainActor
 func setCoordinatorChatMessageExpanded(
-    _ next: Bool, current: Bool, entryID: String?,
+    _ next: Bool, current: Bool, entryID: String?, expansionKey: String? = nil,
     control: CoordinatorChatTailFollowControl?, update: (Bool) -> Void
 ) {
     guard next != current else { return }
-    if next { control?.willExpandMessage(entryID) }
-    else { control?.willCollapseMessage(entryID) }
+    if next { control?.willExpandMessage(entryID, expansionKey: expansionKey) }
+    else { control?.willCollapseMessage(entryID, expansionKey: expansionKey) }
     update(next)
 }
 
