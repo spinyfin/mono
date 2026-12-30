@@ -961,13 +961,8 @@ pub mod revision_sequencing;
 mod route_decisions;
 mod run_provider_requests;
 mod run_rows;
-mod schema_automation_provenance;
-mod schema_fleet_episodes;
-mod schema_gatekeeper;
 mod schema_gatekeeper_guard;
-mod schema_gatekeeper_withdrawal;
 mod schema_init;
-mod schema_provider_credits;
 mod schema_provider_never_reached;
 mod schema_provider_requests;
 mod semantic_progress;
@@ -983,7 +978,6 @@ pub mod sweep_handles;
 mod sweep_reads;
 mod task_insert;
 mod task_status_audit;
-mod task_status_backfill;
 mod task_targets;
 mod teardown_preservation_attention;
 mod terminal_run_closure;
@@ -998,7 +992,6 @@ mod wait_diagnostics;
 mod wait_root;
 pub mod work_dependencies;
 mod work_item_history;
-mod work_item_history_timestamps;
 pub mod work_provenance;
 mod work_provenance_assembler;
 mod workitems;
@@ -1261,5 +1254,7 @@ mod read_only_tests;
 mod sorted_lib_blocks_test;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod work_item_history_timestamp_tests;
 #[cfg(test)]
 mod work_provenance_tests;

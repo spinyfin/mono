@@ -9,17 +9,44 @@ use migrations::Migration;
 pub(super) const SQUASHED: &[&str] = &[
     "00000000_0000_v033_postmortem_signals",
     "00000000_0000_v034_operator_questions",
+    "00000000_0000_v035_restore_reports",
     "00000000_0000_v036_question_summaries",
     "00000000_0000_v037_personas",
+    "00000000_0000_v038_dispatch_wait_blocker",
+    "00000000_0000_v039_ancestry_rearm",
+    "00000000_0000_v040_queue_base",
+    "00000000_0000_v041_requeue_timestamp",
+    "00000000_0000_v042_guide_updates",
+    "00000000_0000_v043_recovery_bookmarks",
+    "00000000_0000_v044_pr_url_index",
+    "00000000_0000_v045_pr_updated_at",
+    "00000000_0000_v046_critical_provenance",
+    "00000000_0000_v047_in_flight_index",
+    "00000000_0000_v048_attention_index",
+    "00000000_0000_v049_runtime_epoch",
+    "00000000_0000_v050_semantic_turn",
     "00000000_0000_v051_ci_failure_identity",
+    "00000000_0000_v052_progression_neighbourhood",
+    "00000000_0000_v053_review_epoch",
+    "00000000_0000_v054_parent_kind_index",
+    "00000000_0000_v055_verdict_revision_index",
+    "00000000_0000_v056_board_projection",
+    "00000000_0000_v057_reserved",
+    "00000000_0000_v058_board_triggers",
+    "00000000_0000_v059_pr_anchor_rearm",
+    "00000000_0000_v060_bookmark_prune",
     "20261009_1445_host_load_samples",
+    "20261029_0314_task_status_audit",
     "20261029_0420_sol_selection",
+    "20261029_0735_work_executions_item_kind_status_finished_idx",
     "20261029_1430_critical_requests",
     "20261029_1807_operator_question_stuck_classification",
+    "20261029_1900_execution_waiting_human_history",
     "20261030_0900_sol_default_full_share",
     "20261102_1500_conflict_architectural_mismatch",
     "20261102_2105_recovery_fresh_start",
     "20261103_0501_preserved_execution_tip",
+    "20261103_1200_task_stuck_daily_snapshots",
     "20261103_1800_execution_wait_history",
     "20261103_1800_operator_forced_admission",
     "20261104_0145_task_parking",
@@ -28,39 +55,70 @@ pub(super) const SQUASHED: &[&str] = &[
     "20261106_1200_progression_grace_waived_at",
     "20261106_1205_execution_created_via",
     "20261106_1210_progression_candidate_views",
+    "20261106_1500_spoke_hub_assignments_and_outbox",
     "20261107_0543_parking_membership",
     "20261107_0815_execution_bookmark_has_recovery_head",
+    "20261107_1600_host_commands_run_idx",
     "20261107_1730_progression_grace_waived_at",
+    "20261108_2100_legacy_destination_claims",
     "20261108_2100_parking_cancel_provenance",
     "20261109_0451_explicit_launch_focus",
     "20261109_1500_conflict_workspace_recovery",
     "20261109_1500_execution_bookmark_retire_prune_state",
+    "20261109_1800_spoke_ingress_journal",
     "20261109_1930_preserved_archive_cleanup",
+    "20261110_0730_wait_input_invalidation",
     "20261110_0755_legacy_store_cleanup",
     "20261110_1600_progression_actions",
     "20261110_1800_progression_ladder",
+    "20261110_2300_prompt_confirmation",
     "20261111_1900_conflict_resolution_deferral",
     "20261111_2350_four_way_driver_split",
     "20261112_0001_conflict_ladder_outcomes",
+    "20261112_1400_spoke_projection",
+    "20261112_1900_spoke_turn_state",
+    "20261112_1900_task_deferred_audit",
+    "20261112_2315_spoke_applied_writes",
+    "20261112_2330_spoke_custody",
     "20261113_0633_dispatch_failure_history",
+    "20261114_1800_refresh_blocked_reason_audit_trigger",
     "20261115_0110_merge_evidence",
     "20261117_0210_operator_question_dismissal",
+    "20261117_0212_no_op_completion_ready",
+    "20261118_0258_execution_launch_failed",
+    "20261118_0600_execution_state_transitions",
     "20261118_0918_board_runtime_epoch_run_finished",
     "20261118_1030_answer_proposed_edits",
+    "20261118_1200_backfill_progression_launch_failed",
+    "20261118_1200_execution_force_launched",
     "20261118_1200_merge_confirmed_revisions",
+    "20261118_1530_execution_abandon_audit",
     "20261118_1700_task_auto_stop_ack",
     "20261118_2035_merge_intents",
     "20261120_0657_merge_intent_dequeues",
+    "20261120_1032_cancel_provenance_columns",
+    "20261120_1630_run_usage_unavailable",
     "20261120_2240_progression_cooldown_reset",
+    "20261121_1651_task_pr_observation_audit",
+    "20261121_1800_recurring_read_indexes",
+    "20261121_1800_refresh_blocked_reason_audit_trigger_merged_base",
     "20261121_2000_fold_launch_flags_into_shares",
     "20261121_2100_postmortem_task_project_index",
+    "20261122_0320_dependency_cycle_members",
     "20261122_0423_reconcile_history",
+    "20261122_0432_execution_allocation_model",
+    "20261122_0515_review_guide_retention_indexes",
+    "20261122_0615_execution_superseded_by_pr",
     "20261122_0630_work_db_periodic_sweep_indexes",
+    "20261122_0745_operator_question_supersede_close",
     "20261122_1600_tasks_merge_queue_live_idx",
+    "20261123_1622_review_guide_terminal_observations",
     "20261123_1625_ci_merge_rebases",
     "20261123_1830_work_runs_created_at_epoch_idx",
     "20261127_2035_coordinator_usage_slices",
+    "20261127_2050_execution_experiment_arms",
     "20261127_2052_driver_quota_snapshots",
+    "20261127_2052_run_context_shape",
     "20261127_2130_execution_owner_task",
     "20261127_2200_pr_family_outcomes",
     "20261127_2200_review_batch_single_reviewer",
@@ -69,34 +127,53 @@ pub(super) const SQUASHED: &[&str] = &[
     "20261127_2305_coordinator_usage_capture_state",
     "20261128_0230_operator_question_dispositions",
     "20261128_0235_coordinator_usage_facts_typed_and_indexes",
+    "20261128_2019_run_tool_classes",
     "20261130_1500_coordinator_usage_context_events",
     "20261130_1510_pr_review_finding_dispositions",
+    "20261130_1630_review_scope_decisions",
+    "20261130_1700_clear_local_dispatch_hold",
     "20261130_1800_agy_reviewer_role",
     "20261130_1900_finding_disposition_confirmation_question",
     "20261130_1940_work_runs_created_at_idx",
     "20261130_1958_post_start_streak_state",
     "20261130_2100_progression_network_verification",
+    "20261201_0200_resolve_unclearable_pr_base_attention",
+    "20261201_0300_attention_bound_pr_at_raise",
     "20261201_0520_merge_intent_rearm",
+    "20261201_0600_review_scope_decision_pr_links",
+    "20261201_1800_held_back_finding_ids",
     "20261201_2300_explicit_start_queue",
+    "20261202_0600_execution_provider_limit_cause",
     "20261202_0725_attention_group_lifecycle_cleanup",
+    "20261202_0725_operator_question_links",
+    "20261202_0929_review_scope_unbind_chores",
     "20261202_1300_attention_answer_actor",
     "20261202_1600_ci_repair_outcomes",
+    "20261202_1800_ci_failure_detail",
+    "20261202_1800_execution_owner_started_at",
     "20261202_1800_merge_blocking_board_journal",
     "20261202_2200_github_queue_departures",
     "20261203_0100_family_outcomes_first_green_at",
+    "20261203_0516_operator_question_promotion_notifications",
     "20261203_0643_execution_launch_evidence",
     "20261203_0653_run_experiment_matches",
+    "20261203_0721_pr_head_observation_generation",
     "20261203_1135_merge_repair_reviews",
+    "20261203_1612_provider_credits",
     "20261203_1757_merge_intent_audit",
     "20261203_1945_conflict_declared_blocker",
+    "20261203_2105_background_coordinator_gatekeeper",
     "20261204_0007_github_dequeue_identity",
     "20261204_0355_revision_ci_fix_target",
+    "20261204_0800_gatekeeper_mutation_context",
     "20261204_1729_execution_guardrails",
     "20261204_1815_launch_evidence_instructions_and_options",
     "20261204_1824_background_coordinator_session_index",
     "20261204_1845_ci_remediations_board_journal",
     "20261204_2100_finding_decision_explanations",
     "20261204_2230_review_batch_driver_park",
+    "20261204_2310_preserve_gatekeeper_questions",
+    "20261205_1800_ci_granted_attempt",
     "20261205_1800_coordinator_usage_kind",
     "20261205_2230_five_way_driver_split",
     "20261206_0051_finding_identity",
@@ -104,39 +181,71 @@ pub(super) const SQUASHED: &[&str] = &[
     "20261206_0415_work_executions_duration_window_idx",
     "20261206_0515_ci_failure_classifications",
     "20261206_0620_launch_evidence_instruction_channels",
+    "20261206_1600_gatekeeper_evaluation_attempts",
     "20261206_1730_file_count_small_overage_allowances",
+    "20261206_1919_gatekeeper_scoped_notes",
     "20261207_0015_migrate_deferred_scope_attentions",
+    "20261207_0028_gatekeeper_question_withdrawal",
     "20261207_0045_ci_coordinator_judgement",
     "20261209_0022_auto_merge",
     "20261209_0145_auto_merge_decision_guards",
     "20261209_0251_merge_intent_revision_cause",
+    "20261209_0415_gatekeeper_followup_proposals_trigger",
+    "20261209_0430_followup_materializations",
     "20261209_2320_prerequisite_decision_state",
     "20261209_2358_execution_and_coordinator_effort",
+    "20261210_0025_run_turn_timing",
     "20261210_0240_driver_quota_snapshot_windows",
     "20261210_0241_work_runs_usage_updated_at",
+    "20261210_0454_automation_provenance_survives_deletion",
     "20261210_0545_merge_intent_review_fix_hold",
+    "20261210_0817_board_doc_pointer_index",
     "20261211_0410_auto_merge_revision_hold",
+    "20261211_1948_candidate_tasks",
+    "20261211_2022_candidate_closures",
     "20261211_2100_deferred_scope_triage",
+    "20261211_2132_project_plan_proposals",
     "20261211_2345_candidate_review",
     "20261212_0236_driver_quota_window_summary",
     "20261212_0503_driver_quota_window_model_scope",
+    "20261212_1900_project_plan_editorial_review",
+    "20261213_0000_project_plan_review_attempts",
     "20261213_0340_major_deferred_scope_owner_gate",
     "20261213_0345_merge_intent_clear_dequeue_on_end",
     "20261213_0500_origin_gaps",
     "20261213_2100_merge_intent_delta_review_hold",
     "20261213_2200_merge_github_retries",
+    "20261214_0125_ci_observed_head_sha",
     "20261214_0125_work_executions_experiment_duration_indexes",
+    "20261214_0311_gatekeeper_scoped_notes_sources",
     "20261214_0417_ci_remediations_revision_task_idx",
     "20261214_0437_board_runtime_indexes",
+    "20261214_0710_route_decisions",
     "20261214_0730_ci_main_red_waits",
     "20261214_1200_merge_intent_clear_conflict_dequeue_on_end",
     "20261214_1200_progression_cooldown_event_indexes",
+    "20261214_1630_execution_excluded_workspaces",
+    "20261214_1920_task_history_observations",
+    "20261214_2000_work_item_creation_provenance",
     "20261214_2120_merge_request_ended",
+    "20261214_2230_review_guide_doc_only_files",
     "20261215_0200_friendly_merge_retry",
+    "20261215_0335_candidate_owner_final",
+    "20261215_0403_coordinator_history",
+    "20261215_0439_gatekeeper_provenance_journal",
+    "20261215_0535_work_item_history_timestamps",
+    "20261215_0600_operator_question_ci_rerun",
+    "20261215_0639_coordinator_threads",
     "20261215_0930_merge_conflict_owed_fixes",
+    "20261215_1200_post_start_streak_intentional_outcomes",
+    "20261215_1200_review_guide_terminal_disposition",
+    "20261215_1200_utility_call_usage",
+    "20261215_1609_fleet_episodes",
     "20261215_1827_driver_quota_credit_state",
     "20261215_2258_review_driver_recovery",
+    "20261216_0332_post_start_streak_reset_boundaries",
     "20261216_2110_coordinator_thread_reconciliation",
+    "20261216_2322_execution_completion_source",
     "20261217_1200_work_item_creation_triggers",
     "20261218_0700_execution_wait_resume",
     "20261218_1400_forwarded_question_rewrites",
@@ -156,188 +265,9 @@ pub(super) fn all() -> Vec<Migration> {
         id: (*id).into(),
         apply: |_| Ok(()),
     }));
-    // Frozen 00000000_0000_vNNN_* ids stay first in version order; named
-    // entries follow by the suffix after YYYYMMDD_HHMM_. Source order is
+    // Entries are ordered by the suffix after YYYYMMDD_HHMM_. Source order is
     // only for merge-conflict locality. The runner sorts by id.
     migrations.extend([
-        Migration {
-            id: "00000000_0000_v035_restore_reports".into(),
-            apply: |conn| {
-                conn.execute_batch("CREATE TABLE execution_restore_reports (execution_id TEXT PRIMARY KEY REFERENCES work_executions(id) ON DELETE CASCADE, report TEXT NOT NULL)")?;
-                Ok(())
-            },
-        },
-        Migration {
-            id: "00000000_0000_v038_dispatch_wait_blocker".into(),
-            apply: |conn| {
-                conn.execute_batch("ALTER TABLE work_executions ADD COLUMN dispatch_wait_blocker_id TEXT")?;
-                Ok(())
-            },
-        },
-        Migration {
-            id: "00000000_0000_v039_ancestry_rearm".into(),
-            apply: |conn| {
-                // Data only: restart items blocked by the false ancestry failure.
-                execution_recovery_rearm::migrate(conn, execution_recovery_rearm::is_false_not_descended_blocker)?;
-                Ok(())
-            },
-        },
-        Migration {
-            id: "00000000_0000_v040_queue_base".into(),
-            apply: |conn| {
-                conn.execute_batch("ALTER TABLE ci_remediations ADD COLUMN queue_base_sha TEXT")?;
-                Ok(())
-            },
-        },
-        Migration {
-            id: "00000000_0000_v041_requeue_timestamp".into(),
-            apply: |conn| {
-                conn.execute_batch("ALTER TABLE ci_remediations ADD COLUMN requeue_enqueued_at INTEGER")?;
-                Ok(())
-            },
-        },
-        Migration {
-            id: "00000000_0000_v042_guide_updates".into(),
-            apply: |conn| {
-                review_guide_jobs::guide_updates::migrate(conn)?;
-                Ok(())
-            },
-        },
-        Migration {
-            id: "00000000_0000_v043_recovery_bookmarks".into(),
-            apply: |conn| {
-                conn.execute_batch(EXECUTION_BOOKMARK_COLUMNS_43)?;
-                // Restart items wedged by baseline loss or diverged pointers.
-                execution_recovery_rearm::migrate(
-                    conn,
-                    boss_engine_recovery::execution_bookmark::is_legacy_reconcilable_blocker,
-                )?;
-                Ok(())
-            },
-        },
-        Migration {
-            id: "00000000_0000_v044_pr_url_index".into(),
-            apply: |conn| {
-                conn.execute_batch(TASKS_PR_URL_INDEX_SQL)?;
-                Ok(())
-            },
-        },
-        Migration {
-            id: "00000000_0000_v045_pr_updated_at".into(),
-            apply: |conn| {
-                conn.execute_batch(TASKS_PR_UPDATED_AT_45)?;
-                Ok(())
-            },
-        },
-        Migration {
-            id: "00000000_0000_v046_critical_provenance".into(),
-            apply: |conn| {
-                if !table_has_column(conn, "tasks", "critical_set_by")? {
-                    conn.execute_batch(TASKS_CRITICAL_PROVENANCE_46)?;
-                }
-                Ok(())
-            },
-        },
-        Migration {
-            id: "00000000_0000_v047_in_flight_index".into(),
-            apply: |conn| {
-                conn.execute_batch(IN_FLIGHT_WORKSPACES_INDEX_SQL)?;
-                Ok(())
-            },
-        },
-        Migration {
-            id: "00000000_0000_v048_attention_index".into(),
-            apply: |conn| {
-                conn.execute_batch(ATTENTION_OPEN_KIND_INDEX_SQL)?;
-                Ok(())
-            },
-        },
-        Migration {
-            id: "00000000_0000_v049_runtime_epoch".into(),
-            apply: |conn| {
-                conn.execute_batch(BOARD_RUNTIME_EPOCH_49)?;
-                Ok(())
-            },
-        },
-        Migration {
-            id: "00000000_0000_v050_semantic_turn".into(),
-            apply: |conn| {
-                if !table_has_column(conn, "work_runs", "semantic_turn_condition")? {
-                    conn.execute_batch(WORK_RUNS_SEMANTIC_TURN_CONDITION_50)?;
-                }
-                Ok(())
-            },
-        },
-        Migration {
-            id: "00000000_0000_v052_progression_neighbourhood".into(),
-            apply: |conn| {
-                if !table_has_column(conn, "work_executions", "progression_neighbourhood")? {
-                    conn.execute_batch("ALTER TABLE work_executions ADD COLUMN progression_neighbourhood TEXT")?;
-                }
-                Ok(())
-            },
-        },
-        Migration {
-            id: "00000000_0000_v053_review_epoch".into(),
-            apply: |conn| {
-                conn.execute_batch(BOARD_REVIEW_EPOCH_53)?;
-                Ok(())
-            },
-        },
-        Migration {
-            id: "00000000_0000_v054_parent_kind_index".into(),
-            apply: |conn| {
-                conn.execute_batch(TASKS_PARENT_KIND_INDEX_54)?;
-                Ok(())
-            },
-        },
-        Migration {
-            id: "00000000_0000_v055_verdict_revision_index".into(),
-            apply: |conn| {
-                conn.execute_batch(VERDICT_REVISION_INDEX_55)?;
-                Ok(())
-            },
-        },
-        Migration {
-            id: "00000000_0000_v056_board_projection".into(),
-            apply: |conn| {
-                board_projection_schema::migrate(conn)?;
-                Ok(())
-            },
-        },
-        Migration {
-            id: "00000000_0000_v057_reserved".into(),
-            apply: |_| {
-                // Version 57 had no separate schema step.
-                Ok(())
-            },
-        },
-        Migration {
-            id: "00000000_0000_v058_board_triggers".into(),
-            apply: |conn| {
-                board_projection_schema::refine_triggers(conn)?;
-                Ok(())
-            },
-        },
-        Migration {
-            id: "00000000_0000_v059_pr_anchor_rearm".into(),
-            apply: |conn| {
-                execution_recovery_rearm::migrate(
-                    conn,
-                    execution_recovery_rearm::is_legacy_pr_anchor_blocker,
-                )?;
-                Ok(())
-            },
-        },
-        Migration {
-            id: "00000000_0000_v060_bookmark_prune".into(),
-            apply: |conn| {
-                if !table_has_column(conn, "execution_bookmarks", "prune_checked_at")? {
-                    conn.execute_batch(EXECUTION_BOOKMARK_PRUNE_COLUMNS_60)?;
-                }
-                Ok(())
-            },
-        },
         Migration {
             id: boss_activity_ledger::MIGRATION_ID.into(),
             apply: |conn| {
@@ -353,15 +283,6 @@ pub(super) fn all() -> Vec<Migration> {
             },
         },
         Migration {
-            id: "20261201_0300_attention_bound_pr_at_raise".into(),
-            apply: |conn| {
-                if !table_has_column(conn, "work_attention_items", "bound_pr_url_at_raise")? {
-                    conn.execute_batch("ALTER TABLE work_attention_items ADD COLUMN bound_pr_url_at_raise TEXT")?;
-                }
-                Ok(())
-            },
-        },
-        Migration {
             id: "20261222_1440_attention_source_execution_id".into(),
             apply: |conn| {
                 if !table_has_column(conn, "work_attention_items", "source_execution_id")? {
@@ -373,30 +294,8 @@ pub(super) fn all() -> Vec<Migration> {
             },
         },
         Migration {
-            id: schema_automation_provenance::MIGRATION_ID.into(),
-            apply: schema_automation_provenance::migrate,
-        },
-        Migration {
             id: review_scope_gate::BACKFILL_MISSING_SCOPE_DECISIONS_MIGRATION_ID.into(),
             apply: review_scope_gate::migrate_backfill_missing_scope_decisions,
-        },
-        Migration {
-            id: "20261118_1200_backfill_progression_launch_failed".into(),
-            apply: |conn| {
-                // Runs that failed before the marker existed were classified by
-                // their pre-start count or missing start time; record that
-                // classification so the predicate no longer needs the count.
-                conn.execute_batch(
-                    "UPDATE work_executions SET launch_failed = 1
-                     WHERE kind = 'progression' AND status = 'failed' AND launch_failed = 0
-                       AND (pre_start_failure_count > 0 OR started_at IS NULL)",
-                )?;
-                Ok(())
-            },
-        },
-        Migration {
-            id: schema_gatekeeper::MIGRATION_ID.into(),
-            apply: schema_gatekeeper::migrate,
         },
         Migration {
             id: bedrock_budget::BEDROCK_DRIVER_INDEXES_MIGRATION_ID.into(),
@@ -411,89 +310,12 @@ pub(super) fn all() -> Vec<Migration> {
             apply: kiro_concurrency::migrate_bedrock_step_up_max_throttled_bps,
         },
         Migration {
-            id: "20261210_0817_board_doc_pointer_index".into(),
-            apply: |conn| {
-                conn.execute_batch(
-                    "CREATE INDEX IF NOT EXISTS idx_tasks_board_doc_pointer ON tasks(product_id, id)
-                     WHERE doc_path IS NOT NULL",
-                )?;
-                Ok(())
-            },
-        },
-        Migration {
-            id: cancel_provenance::MIGRATION_ID.into(),
-            apply: cancel_provenance::migrate,
-        },
-        Migration {
-            id: candidate_closures::MIGRATION_ID.into(),
-            apply: candidate_closures::migrate,
-        },
-        Migration {
-            id: "20261215_0335_candidate_owner_final".into(),
-            apply: |conn| {
-                if !table_has_column(conn, "candidate_tasks", "owner_final")? {
-                    conn.execute_batch(
-                        "ALTER TABLE candidate_tasks ADD COLUMN owner_final INTEGER NOT NULL DEFAULT 0 CHECK (owner_final IN (0, 1));",
-                    )?;
-                }
-                Ok(())
-            },
-        },
-        Migration {
-            id: candidate_tasks::MIGRATION_ID.into(),
-            apply: candidate_tasks::migrate,
-        },
-        Migration {
             id: crate::ci_continuation::NO_REPAIR_REASON_MIGRATION_ID.into(),
             apply: crate::ci_continuation::migrate_no_repair_reason,
         },
         Migration {
-            id: "20261202_1800_ci_failure_detail".into(),
-            apply: |conn| {
-                if !table_has_column(conn, "ci_remediations", "failure_detail")? {
-                    conn.execute_batch("ALTER TABLE ci_remediations ADD COLUMN failure_detail TEXT")?;
-                }
-                Ok(())
-            },
-        },
-        Migration {
-            id: "20261205_1800_ci_granted_attempt".into(),
-            apply: |conn| {
-                if !table_has_column(conn, "ci_remediations", "human_granted")? {
-                    conn.execute_batch(
-                        "ALTER TABLE ci_remediations ADD COLUMN human_granted INTEGER NOT NULL DEFAULT 0",
-                    )?;
-                }
-                Ok(())
-            },
-        },
-        Migration {
-            id: "20261214_0125_ci_observed_head_sha".into(),
-            apply: |conn| {
-                if !table_has_column(conn, "tasks", "ci_observed_head_sha")? {
-                    conn.execute_batch("ALTER TABLE tasks ADD COLUMN ci_observed_head_sha TEXT")?;
-                }
-                conn.execute_batch(
-                    "UPDATE tasks
-                        SET ci_observed_head_sha = pr_head_sha
-                      WHERE ci_observed_head_sha IS NULL
-                        AND NULLIF(TRIM(pr_head_sha), '') IS NOT NULL
-                        AND ci_required_state IS NOT NULL;",
-                )?;
-                Ok(())
-            },
-        },
-        Migration {
-            id: unverified_local_workers::CLEAR_LEGACY_HOLD_MIGRATION_ID.into(),
-            apply: unverified_local_workers::migrate_clear_legacy_dispatch_hold,
-        },
-        Migration {
             id: coordinator_chat_clear::MIGRATION_ID.into(),
             apply: coordinator_chat_clear::migrate,
-        },
-        Migration {
-            id: schema_coordinator_history::MIGRATION_ID.into(),
-            apply: schema_coordinator_history::migrate,
         },
         Migration {
             id: schema_coordinator_history_import_markers::MIGRATION_ID.into(),
@@ -528,14 +350,6 @@ pub(super) fn all() -> Vec<Migration> {
             apply: coordinator_threads::requests::migrate,
         },
         Migration {
-            id: schema_coordinator_threads::MIGRATION_ID.into(),
-            apply: schema_coordinator_threads::migrate,
-        },
-        Migration {
-            id: crate::work_dependencies::cycle::MIGRATION_ID.into(),
-            apply: crate::work_dependencies::cycle::migrate,
-        },
-        Migration {
             id: driver_quota_history::WINDOW_AMOUNTS_MIGRATION_ID.into(),
             apply: driver_quota_history::migrate_window_amounts,
         },
@@ -553,180 +367,12 @@ pub(super) fn all() -> Vec<Migration> {
             },
         },
         Migration {
-            id: task_status_audit::EXECUTION_ABANDON_MIGRATION_ID.into(),
-            apply: task_status_audit::migrate_execution_abandon,
-        },
-        Migration {
-            id: "20261122_0432_execution_allocation_model".into(),
-            apply: |conn| {
-                if !table_has_column(conn, "execution_driver_decisions", "model")? {
-                    conn.execute_batch("ALTER TABLE execution_driver_decisions ADD COLUMN model TEXT")?;
-                }
-                Ok(())
-            },
-        },
-        Migration {
-            id: "20261216_2322_execution_completion_source".into(),
-            apply: |conn| {
-                if !table_has_column(conn, "work_executions", "completion_source")? {
-                    conn.execute_batch("ALTER TABLE work_executions ADD COLUMN completion_source TEXT")?;
-                }
-                Ok(())
-            },
-        },
-        Migration {
-            id: "20261214_1630_execution_excluded_workspaces".into(),
-            apply: |conn| {
-                conn.execute_batch(
-                    "CREATE TABLE IF NOT EXISTS execution_excluded_workspaces (
-                        execution_id TEXT NOT NULL REFERENCES work_executions(id) ON DELETE CASCADE,
-                        workspace_id TEXT NOT NULL,
-                        created_at TEXT NOT NULL,
-                        PRIMARY KEY (execution_id, workspace_id)
-                    )",
-                )?;
-                Ok(())
-            },
-        },
-        Migration {
-            id: "20261127_2050_execution_experiment_arms".into(),
-            apply: |conn| {
-                if !table_has_column(conn, "work_executions", "experiment_arms")? {
-                    conn.execute_batch("ALTER TABLE work_executions ADD COLUMN experiment_arms TEXT")?;
-                }
-                Ok(())
-            },
-        },
-        Migration {
-            id: "20261118_1200_execution_force_launched".into(),
-            apply: |conn| {
-                if !table_has_column(conn, "work_executions", "force_launched")? {
-                    conn.execute_batch(
-                        "ALTER TABLE work_executions ADD COLUMN force_launched INTEGER NOT NULL DEFAULT 0",
-                    )?;
-                }
-                Ok(())
-            },
-        },
-        Migration {
-            id: "20261118_0258_execution_launch_failed".into(),
-            apply: |conn| {
-                if !table_has_column(conn, "work_executions", "launch_failed")? {
-                    conn.execute_batch(
-                        "ALTER TABLE work_executions ADD COLUMN launch_failed INTEGER NOT NULL DEFAULT 0",
-                    )?;
-                }
-                Ok(())
-            },
-        },
-        Migration {
-            id: "20261202_1800_execution_owner_started_at".into(),
-            apply: |conn| {
-                if !table_has_column(conn, "work_executions", "owner_started_at")? {
-                    conn.execute_batch("ALTER TABLE work_executions ADD COLUMN owner_started_at TEXT")?;
-                }
-                Ok(())
-            },
-        },
-        Migration {
-            id: "20261202_0600_execution_provider_limit_cause".into(),
-            apply: |conn| {
-                if !table_has_column(conn, "work_executions", "terminal_cause")? {
-                    conn.execute_batch("ALTER TABLE work_executions ADD COLUMN terminal_cause TEXT")?;
-                }
-                if !table_has_column(conn, "work_executions", "provider_resume_id")? {
-                    conn.execute_batch("ALTER TABLE work_executions ADD COLUMN provider_resume_id TEXT")?;
-                }
-                Ok(())
-            },
-        },
-        Migration {
             id: churn_split_exemption::MIGRATION_ID.into(),
             apply: churn_split_exemption::migrate,
         },
         Migration {
-            id: wait_diagnostics::MIGRATION_ID.into(),
-            apply: wait_diagnostics::migrate,
-        },
-        Migration {
-            id: "20261122_0615_execution_superseded_by_pr".into(),
-            apply: |conn| {
-                if !table_has_column(conn, "work_executions", "superseded_by_pr")? {
-                    conn.execute_batch("ALTER TABLE work_executions ADD COLUMN superseded_by_pr TEXT")?;
-                }
-                Ok(())
-            },
-        },
-        Migration {
-            id: "20261029_1900_execution_waiting_human_history".into(),
-            apply: stuck_report::migrate_wait_history,
-        },
-        Migration {
-            id: schema_fleet_episodes::MIGRATION_ID.into(),
-            apply: schema_fleet_episodes::migrate,
-        },
-        Migration {
-            id: schema_gatekeeper::FOLLOWUP_MATERIALIZATIONS_MIGRATION_ID.into(),
-            apply: schema_gatekeeper::migrate_followup_materializations,
-        },
-        Migration {
-            id: schema_gatekeeper::EVALUATION_ATTEMPTS_MIGRATION_ID.into(),
-            apply: schema_gatekeeper::migrate_evaluation_attempts,
-        },
-        Migration {
-            id: schema_gatekeeper::FOLLOWUP_PROPOSALS_TRIGGER_MIGRATION_ID.into(),
-            apply: schema_gatekeeper::migrate_followup_proposals_trigger,
-        },
-        Migration {
-            id: schema_gatekeeper_guard::MIGRATION_ID.into(),
-            apply: schema_gatekeeper_guard::migrate,
-        },
-        Migration {
-            id: "20261215_0439_gatekeeper_provenance_journal".into(),
-            apply: work_provenance::install_journal_triggers,
-        },
-        Migration {
-            id: schema_gatekeeper_withdrawal::MIGRATION_ID.into(),
-            apply: schema_gatekeeper_withdrawal::migrate,
-        },
-        Migration {
-            id: "20261206_1919_gatekeeper_scoped_notes".into(),
-            apply: |conn| {
-                // The old shared note mixed item-specific and session state;
-                // its scope cannot safely be inferred. Audit rows remain intact.
-                conn.execute("DELETE FROM metadata WHERE key = 'bg_coordinator.notes'", [])?;
-                Ok(())
-            },
-        },
-        Migration {
-            id: "20261214_0311_gatekeeper_scoped_notes_sources".into(),
-            apply: |conn| {
-                // Remove any attribution map left behind when the legacy shared note
-                // was cleared, without disturbing maps written for new `--session` notes.
-                conn.execute(
-                    "DELETE FROM metadata
-                     WHERE key = 'bg_coordinator.notes_event_ids'
-                       AND NOT EXISTS (SELECT 1 FROM metadata WHERE key = 'bg_coordinator.notes')",
-                    [],
-                )?;
-                Ok(())
-            },
-        },
-        Migration {
-            id: review_verdicts::HELD_BACK_FINDING_IDS_MIGRATION_ID.into(),
-            apply: review_verdicts::migrate_held_back_finding_ids,
-        },
-        Migration {
-            id: spoke_hub::RUN_INDEX_MIGRATION_ID.into(),
-            apply: spoke_hub::migrate_host_commands_run_idx,
-        },
-        Migration {
             id: host_timing::BRACKET_END_INDEX_MIGRATION_ID.into(),
             apply: host_timing::migrate_bracket_end_idx,
-        },
-        Migration {
-            id: spoke_hub::LEGACY_DESTINATION_MIGRATION_ID.into(),
-            apply: spoke_hub::migrate_legacy_destinations,
         },
         Migration {
             id: merge_freshness::MIGRATION_ID.into(),
@@ -741,43 +387,8 @@ pub(super) fn all() -> Vec<Migration> {
             apply: crate::merge_end_withdrawal::migrate,
         },
         Migration {
-            id: "20261117_0212_no_op_completion_ready".into(),
-            apply: |conn| {
-                if !table_has_column(conn, "worker_proposals", "no_op_completion_ready")? {
-                    conn.execute_batch("ALTER TABLE worker_proposals ADD COLUMN no_op_completion_ready INTEGER NOT NULL DEFAULT 0")?;
-                }
-                Ok(())
-            },
-        },
-        Migration {
             id: crate::review::non_blocking_finding_routing::MIGRATION_ID.into(),
             apply: crate::review::non_blocking_finding_routing::migrate,
-        },
-        Migration {
-            id: "20261215_0600_operator_question_ci_rerun".into(),
-            apply: |conn| {
-                if !table_has_column(conn, "operator_questions", "ci_rerun_json")? {
-                    conn.execute_batch("ALTER TABLE operator_questions ADD COLUMN ci_rerun_json TEXT")?;
-                }
-                Ok(())
-            },
-        },
-        Migration {
-            id: question_dedup::MIGRATION_ID.into(),
-            apply: question_dedup::migrate,
-        },
-        Migration {
-            id: "20261203_0516_operator_question_promotion_notifications".into(),
-            apply: question_dedup::migrate_promotion_notifications,
-        },
-        Migration {
-            id: "20261122_0745_operator_question_supersede_close".into(),
-            apply: |conn| {
-                if !table_has_column(conn, "operator_questions", "supersede_close_json")? {
-                    conn.execute_batch("ALTER TABLE operator_questions ADD COLUMN supersede_close_json TEXT")?;
-                }
-                Ok(())
-            },
         },
         Migration {
             id: crate::owed_nudges::DECLARATION_ID_MIGRATION_ID.into(),
@@ -794,14 +405,6 @@ pub(super) fn all() -> Vec<Migration> {
         Migration {
             id: crate::park_wake::MIGRATION_ID.into(),
             apply: crate::park_wake::migrate,
-        },
-        Migration {
-            id: "20261215_1200_post_start_streak_intentional_outcomes".into(),
-            apply: crate::post_start_streak::rebuild_intentional_outcomes,
-        },
-        Migration {
-            id: "20261216_0332_post_start_streak_reset_boundaries".into(),
-            apply: crate::post_start_streak::add_reset_boundaries,
         },
         Migration {
             id: crate::ci_continuation::MIGRATION_ID.into(),
@@ -824,152 +427,28 @@ pub(super) fn all() -> Vec<Migration> {
             apply: crate::pr_draft_state::migrate,
         },
         Migration {
-            id: "20261203_0721_pr_head_observation_generation".into(),
-            apply: |conn| {
-                if !table_has_column(conn, "tasks", "pr_head_observation_generation")? {
-                    conn.execute_batch("ALTER TABLE tasks ADD COLUMN pr_head_observation_generation INTEGER NOT NULL DEFAULT 0")?;
-                }
-                conn.execute_batch("CREATE TRIGGER IF NOT EXISTS tasks_pr_head_observation_generation
-                    AFTER UPDATE OF pr_head_sha, ci_required_state, pr_status_observed_at ON tasks
-                    BEGIN
-                        UPDATE tasks SET pr_head_observation_generation = pr_head_observation_generation + 1
-                        WHERE id = NEW.id;
-                    END;")?;
-                Ok(())
-            },
-        },
-        Migration {
             id: pr_metadata_followup_baseline::MIGRATION_ID.into(),
             apply: pr_metadata_followup_baseline::migrate,
-        },
-        Migration {
-            id: "20261204_2310_preserve_gatekeeper_questions".into(),
-            apply: schema_gatekeeper::migrate_preserve_questions,
-        },
-        Migration {
-            id: project_plans::EDITORIAL_REVIEW_MIGRATION_ID.into(),
-            apply: project_plans::migrate_editorial_review,
         },
         Migration {
             id: project_plans::MERGE_SIGNOFF_MIGRATION_ID.into(),
             apply: project_plans::migrate_merge_signoff,
         },
         Migration {
-            id: project_plans::MIGRATION_ID.into(),
-            apply: project_plans::migrate,
-        },
-        Migration {
-            id: project_plans::REVIEW_ATTEMPTS_MIGRATION_ID.into(),
-            apply: project_plans::migrate_review_attempts,
-        },
-        Migration {
-            id: "20261110_2300_prompt_confirmation".into(),
-            apply: |conn| {
-                if !table_has_column(conn, "work_runs", "prompt_confirmed")? {
-                    conn.execute_batch("ALTER TABLE work_runs ADD COLUMN prompt_confirmed INTEGER")?;
-                }
-                Ok(())
-            },
-        },
-        Migration {
-            id: crate::schema_provider_credits::MIGRATION_ID.into(),
-            apply: crate::schema_provider_credits::migrate,
-        },
-        Migration {
             id: crate::schema_provider_never_reached::MIGRATION_ID.into(),
             apply: crate::schema_provider_never_reached::migrate,
-        },
-        Migration {
-            id: recurring_read_indexes::MIGRATION_ID.into(),
-            apply: recurring_read_indexes::migrate,
-        },
-        Migration {
-            id: "20261114_1800_refresh_blocked_reason_audit_trigger".into(),
-            apply: |conn| {
-                conn.execute_batch("DROP TRIGGER IF EXISTS task_status_audit_update_blocked_reason")?;
-                task_status_audit::install_property_triggers(conn, "blocked_reason")
-            },
-        },
-        Migration {
-            id: "20261121_1800_refresh_blocked_reason_audit_trigger_merged_base".into(),
-            apply: |conn| {
-                conn.execute_batch("DROP TRIGGER IF EXISTS task_status_audit_update_blocked_reason")?;
-                task_status_audit::install_property_triggers(conn, "blocked_reason")
-            },
-        },
-        Migration {
-            id: "20261201_0200_resolve_unclearable_pr_base_attention".into(),
-            apply: |conn| {
-                // Rows an earlier sweep filed that no producer ever resolves:
-                // work-item-scoped `pr_base_refused` rows named `Cannot bind ...`
-                // and `pr_binding_repair` rows on tasks whose binding the sweep
-                // already cleared.
-                conn.execute(
-                    "UPDATE work_attention_items
-                     SET status = 'resolved', resolved_at = ?1
-                     WHERE status = 'open'
-                       AND ((kind = 'pr_base_refused'
-                             AND execution_id IS NULL
-                             AND body_markdown LIKE 'Cannot bind %')
-                         OR (kind = 'pr_binding_repair'
-                             AND work_item_id IN (SELECT id FROM tasks WHERE COALESCE(pr_url, '') = '')))",
-                    [now_string()],
-                )?;
-                Ok(())
-            },
-        },
-        Migration {
-            id: "20261214_2230_review_guide_doc_only_files".into(),
-            apply: |conn| {
-                if !table_has_column(conn, "pr_review_guide_source_comparisons", "doc_only")? {
-                    conn.execute_batch("ALTER TABLE pr_review_guide_source_comparisons ADD COLUMN doc_only INTEGER")?;
-                }
-                Ok(())
-            },
         },
         Migration {
             id: review_guide_rejected_replies::MIGRATION_ID.into(),
             apply: review_guide_rejected_replies::migrate,
         },
         Migration {
-            id: review_guide_sources::RETENTION_INDEXES_MIGRATION_ID.into(),
-            apply: review_guide_sources::migrate_retention_indexes,
-        },
-        Migration {
-            id: review_guide_jobs::TERMINAL_DISPOSITION_MIGRATION_ID.into(),
-            apply: review_guide_jobs::migrate_terminal_disposition,
-        },
-        Migration {
-            id: review_guide_jobs::TERMINAL_OBSERVATIONS_MIGRATION_ID.into(),
-            apply: review_guide_jobs::migrate_terminal_observations,
-        },
-        Migration {
             id: review_scope_gate::MERGE_HOLD_MIGRATION_ID.into(),
             apply: review_scope_gate::migrate_review_scope_decision_merge_hold,
         },
         Migration {
-            id: review_scope_gate::PR_LINKS_MIGRATION_ID.into(),
-            apply: review_scope_gate::migrate_review_scope_decision_pr_links,
-        },
-        Migration {
-            id: "20261130_1630_review_scope_decisions".into(),
-            apply: review_scope_gate::migrate_review_scope_decisions,
-        },
-        Migration {
-            id: "20261202_0929_review_scope_unbind_chores".into(),
-            apply: review_scope_gate::migrate_scope_chore_bindings,
-        },
-        Migration {
             id: "20261221_2321_review_skip_reason".into(),
             apply: crate::review_skip_policy::migrate_verdict_skip_reason,
-        },
-        Migration {
-            id: route_decisions::MIGRATION_ID.into(),
-            apply: route_decisions::migrate,
-        },
-        Migration {
-            id: run_rows::RUN_CONTEXT_SHAPE_MIGRATION_ID.into(),
-            apply: run_rows::migrate_run_context_shape,
         },
         Migration {
             id: crate::schema_provider_requests::MIGRATION_ID.into(),
@@ -980,105 +459,16 @@ pub(super) fn all() -> Vec<Migration> {
             apply: run_rows::migrate_run_readable_text_arrived,
         },
         Migration {
-            id: run_rows::RUN_TOOL_CLASSES_MIGRATION_ID.into(),
-            apply: run_rows::migrate_run_tool_classes,
-        },
-        Migration {
-            id: turn_timing::MIGRATION_ID.into(),
-            apply: turn_timing::migrate,
-        },
-        Migration {
-            id: "20261120_1630_run_usage_unavailable".into(),
-            apply: |conn| {
-                if !table_has_column(conn, "work_runs", "usage_unavailable")? {
-                    let sql = format!(
-                        "ALTER TABLE work_runs ADD COLUMN usage_unavailable TEXT DEFAULT '{}';
-                         UPDATE work_runs SET usage_unavailable = NULL WHERE input_tokens IS NOT NULL",
-                        boss_protocol::DEFAULT_NO_TOKEN_USAGE_REASON
-                    );
-                    conn.execute_batch(&sql)?;
-                }
-                Ok(())
-            },
-        },
-        Migration {
             id: "20261223_1700_scope_decision_board_invalidation".into(),
             apply: crate::review_waiting::migrate_scope_decision_invalidation,
-        },
-        Migration {
-            id: spoke_projection::APPLIED_WRITES_MIGRATION_ID.into(),
-            apply: spoke_projection::migrate_applied_writes,
-        },
-        Migration {
-            id: spoke_custody::MIGRATION_ID.into(),
-            apply: spoke_custody::migrate,
-        },
-        Migration {
-            id: spoke_hub::MIGRATION_ID.into(),
-            apply: spoke_hub::migrate,
-        },
-        Migration {
-            id: spoke_ingress::MIGRATION_ID.into(),
-            apply: spoke_ingress::migrate,
-        },
-        Migration {
-            id: spoke_projection::MIGRATION_ID.into(),
-            apply: spoke_projection::migrate,
-        },
-        Migration {
-            id: spoke_projection::TURN_STATE_MIGRATION_ID.into(),
-            apply: spoke_projection::migrate_turn_state,
-        },
-        Migration {
-            id: task_status_audit::DEFERRED_MIGRATION_ID.into(),
-            apply: task_status_audit::migrate_deferred,
-        },
-        Migration {
-            id: task_status_audit::HISTORY_OBSERVATION_MIGRATION_ID.into(),
-            apply: task_status_audit::migrate_history_observations,
-        },
-        Migration {
-            id: task_status_audit::PR_OBSERVATION_MIGRATION_ID.into(),
-            apply: task_status_audit::migrate_pr_observations,
-        },
-        Migration {
-            id: task_status_audit::MIGRATION_ID.into(),
-            apply: task_status_audit::migrate,
-        },
-        Migration {
-            id: stuck_snapshot::MIGRATION_ID.into(),
-            apply: stuck_snapshot::migrate,
         },
         Migration {
             id: recurring_read_indexes::PRODUCT_STATUS_INDEX_MIGRATION_ID.into(),
             apply: recurring_read_indexes::migrate_product_status_index,
         },
         Migration {
-            id: crate::utility_call_usage::MIGRATION_ID.into(),
-            apply: crate::utility_call_usage::migrate,
-        },
-        Migration {
-            id: "20261110_0730_wait_input_invalidation".into(),
-            apply: board_projection_schema::refine_triggers,
-        },
-        Migration {
             id: attachments::REPLAY_KEY_MIGRATION_ID.into(),
             apply: attachments::migrate_caption_replay_key,
-        },
-        Migration {
-            id: "20261029_0735_work_executions_item_kind_status_finished_idx".into(),
-            apply: |conn| {
-                conn.execute_batch(WORK_EXECUTIONS_ITEM_KIND_STATUS_FINISHED_INDEX)?;
-                Ok(())
-            },
-        },
-        Migration {
-            id: work_provenance::MIGRATION_ID.into(),
-            apply: work_provenance::migrate,
-        },
-        Migration {
-            id: work_item_history_timestamps::MIGRATION_ID.into(),
-            apply: work_item_history_timestamps::migrate,
         },
         Migration {
             id: "20261229_0431_worker_stops".into(),
@@ -1114,46 +504,6 @@ mod tests {
                 .unwrap();
             assert_eq!(remaining, 0);
         }
-    }
-
-    #[test]
-    fn force_launch_migration_preserves_existing_admissions() {
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE work_executions (id TEXT PRIMARY KEY); INSERT INTO work_executions VALUES ('existing')",
-        )
-        .unwrap();
-        let migration = super::all()
-            .into_iter()
-            .find(|migration| migration.id == "20261118_1200_execution_force_launched")
-            .unwrap();
-        (migration.apply)(&conn).unwrap();
-        let flag = || {
-            conn.query_row(
-                "SELECT force_launched FROM work_executions WHERE id = 'existing'",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap()
-        };
-        assert_eq!(flag(), 0, "existing admissions must remain ordinary");
-        conn.execute(
-            "UPDATE work_executions SET force_launched = 1 WHERE id = 'existing'",
-            [],
-        )
-        .unwrap();
-        (migration.apply)(&conn).unwrap();
-        assert_eq!(flag(), 1, "a restored stamp must survive migration replay");
-        conn.execute("INSERT INTO work_executions (id) VALUES ('new')", [])
-            .unwrap();
-        let new_flag: i64 = conn
-            .query_row(
-                "SELECT force_launched FROM work_executions WHERE id = 'new'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(new_flag, 0, "new admissions default to ordinary dispatch");
     }
 
     #[test]

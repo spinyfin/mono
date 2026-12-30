@@ -36,46 +36,11 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use super::WorkDb;
 
-/// Unique migration id for [`migrate`].
-pub(super) const MIGRATION_ID: &str = "20261215_1200_utility_call_usage";
-
 /// Provider id whose `input_tokens` exclude cache traffic (the net convention).
 const PROVIDER_ANTHROPIC: &str = "anthropic";
 
 /// Reason stored when a call reported no usage and the caller named none.
 pub const USAGE_MISSING_REASON: &str = "provider_usage_missing";
-
-pub(super) fn migrate(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS utility_call_usage (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            call_id TEXT NOT NULL UNIQUE,
-            utility_task TEXT NOT NULL,
-            provider TEXT NOT NULL,
-            model TEXT NOT NULL,
-            created_at INTEGER NOT NULL,
-            recorded_at INTEGER NOT NULL,
-            input_tokens INTEGER,
-            output_tokens INTEGER,
-            cache_read_tokens INTEGER,
-            cache_creation_tokens INTEGER,
-            cache_creation_5m_tokens INTEGER,
-            cache_creation_1h_tokens INTEGER,
-            usage_unavailable TEXT,
-            owner_task_id TEXT,
-            source_execution_id TEXT,
-            family_root_id TEXT,
-            experiment_arms TEXT
-        );
-        CREATE INDEX IF NOT EXISTS idx_utility_call_usage_created_at
-            ON utility_call_usage(created_at);
-        CREATE INDEX IF NOT EXISTS idx_utility_call_usage_owner
-            ON utility_call_usage(owner_task_id) WHERE owner_task_id IS NOT NULL;
-        CREATE INDEX IF NOT EXISTS idx_utility_call_usage_family
-            ON utility_call_usage(family_root_id) WHERE family_root_id IS NOT NULL;",
-    )?;
-    Ok(())
-}
 
 /// One provider response to record. Token fields are `None` when the provider
 /// did not report that class.

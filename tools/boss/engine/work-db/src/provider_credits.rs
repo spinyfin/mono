@@ -1,5 +1,5 @@
 //! Writes and reads of provider credits, a usage unit stored beside token
-//! classes and dollars and never inside them (see `schema_provider_credits`).
+//! classes and dollars and never inside them.
 //!
 //! Recording replaces by identity: the same run, session, turn and portion is
 //! one row, so a replay or a cumulative update overwrites instead of adding.

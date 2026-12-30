@@ -3,28 +3,6 @@ use crate::*;
 use boss_github::pr_url::canonical_pr_url;
 pub(crate) use boss_github::pr_url::same_pr as same_binding;
 
-pub(crate) fn install_journal_triggers(conn: &Connection) -> Result<()> {
-    // Older migrations rebuild board triggers before this table exists.
-    if !table_exists(conn, "pr_merge_evidence")? {
-        return Ok(());
-    }
-    for (operation, rows) in [
-        ("INSERT", "SELECT NEW.root_task_id"),
-        ("UPDATE", "SELECT OLD.root_task_id UNION SELECT NEW.root_task_id"),
-        ("DELETE", "SELECT OLD.root_task_id"),
-    ] {
-        conn.execute_batch(&format!(
-            "CREATE TRIGGER IF NOT EXISTS board_changes_pr_merge_evidence_{operation}
-             AFTER {operation} ON pr_merge_evidence BEGIN
-             INSERT INTO board_changes(item_id, source)
-             SELECT root_task_id, 'pr_merge_evidence'
-             FROM (WITH affected(root_task_id) AS ({rows}) SELECT root_task_id FROM affected);
-             END;"
-        ))?;
-    }
-    Ok(())
-}
-
 /// The first confirmed observation of this root's PR. This timestamp is
 /// observation time, not GitHub's merge time (the existing caller omits it).
 #[derive(Debug, Clone, PartialEq, Eq)]

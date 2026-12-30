@@ -2,12 +2,6 @@
 //! captures row values, including bulk updates, inside the writer's transaction.
 use super::*;
 
-pub(super) const MIGRATION_ID: &str = "20261029_0314_task_status_audit";
-pub(super) const DEFERRED_MIGRATION_ID: &str = "20261112_1900_task_deferred_audit";
-pub(super) const EXECUTION_ABANDON_MIGRATION_ID: &str = "20261118_1530_execution_abandon_audit";
-pub(super) const PR_OBSERVATION_MIGRATION_ID: &str = "20261121_1651_task_pr_observation_audit";
-pub(super) const HISTORY_OBSERVATION_MIGRATION_ID: &str = "20261214_1920_task_history_observations";
-
 /// `task_status_audit.property` recorded when a person opens a review guide.
 pub const REVIEW_GUIDE_VIEWED_PROPERTY: &str = "review_guide_viewed";
 
@@ -21,7 +15,9 @@ pub(crate) const EXECUTION_ABANDONED_PROPERTY: &str = "execution_abandoned";
 pub const RECONCILIATION_PROPERTY: &str = "reconciliation";
 
 /// Recorded in `reason_code` and `basis` for a write that reached the ledger
-/// without going through a helper in this module.
+/// without going through a helper in this module. The schema's triggers write
+/// this literal; the tests name it through this constant.
+#[cfg(test)]
 pub(crate) const UNATTRIBUTED_WRITE: &str = "unattributed_write";
 
 /// Basis (and therefore `reason_code`) of the ledger rows written when a
@@ -358,53 +354,6 @@ pub(crate) fn abandon<P: rusqlite::Params>(
     result
 }
 
-pub(super) fn migrate(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS task_status_audit (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            work_item_id TEXT NOT NULL,
-            property TEXT NOT NULL,
-            old_value TEXT,
-            new_value TEXT,
-            actor TEXT NOT NULL,
-            changed_at TEXT NOT NULL,
-            basis TEXT NOT NULL,
-            age_is_lower_bound INTEGER NOT NULL DEFAULT 0
-        );
-        CREATE INDEX IF NOT EXISTS task_status_audit_item_property
-            ON task_status_audit(work_item_id, property, id);
-        CREATE INDEX IF NOT EXISTS task_status_audit_item_event
-            ON task_status_audit(work_item_id, id);
-        CREATE TABLE IF NOT EXISTS task_status_audit_context (
-            singleton INTEGER PRIMARY KEY CHECK(singleton = 1) DEFAULT 1,
-            basis TEXT NOT NULL, actor TEXT NOT NULL
-        );",
-    )?;
-    super::task_status_backfill::backfill(conn)?;
-    for property in ["status", "blocked_reason", "dispatch_failed_reason", "autostart"] {
-        install_property_triggers(conn, property)?;
-    }
-    Ok(())
-}
-
-/// Start recording `tasks.deferred`. Deferring abandons pending executions, so
-/// who deferred an item and when it was cleared must be answerable. Items that
-/// predate the trigger get one baseline row so the first recorded change has
-/// something to be compared against; its age is a lower bound.
-pub(super) fn migrate_deferred(conn: &Connection) -> Result<()> {
-    conn.execute(
-        "INSERT INTO task_status_audit
-            (work_item_id, property, new_value, actor, changed_at, basis, age_is_lower_bound)
-         SELECT t.id, 'deferred', CAST(t.deferred AS TEXT), t.last_status_actor,
-                strftime('%s','now'), 'unknown_legacy', 1
-         FROM tasks t
-         WHERE NOT EXISTS (SELECT 1 FROM task_status_audit a
-                           WHERE a.work_item_id = t.id AND a.property = 'deferred')",
-        [],
-    )?;
-    install_property_triggers(conn, "deferred")
-}
-
 /// Owner deferral, PR/history observations, guide views, draft publication, and
 /// activity events do not change the report's task-state age.
 pub(crate) const REPORT_IGNORED_PROPERTIES: &str = concat!(
@@ -412,182 +361,6 @@ pub(crate) const REPORT_IGNORED_PROPERTIES: &str = concat!(
     boss_activity_ledger::property_sql_list!(),
     ")"
 );
-
-/// Record PR binding, PR head updates, and soft-delete/restore transitions for
-/// unified work-item history. Does not backfill legacy rows with synthetic
-/// timestamps: existing rows with unknown transition times remain unknown.
-pub(super) fn migrate_history_observations(conn: &Connection) -> Result<()> {
-    for property in ["pr_url", "pr_head_sha", "deleted_at"] {
-        install_non_null_insert_property_triggers(conn, property)?;
-    }
-    Ok(())
-}
-
-/// Like [`install_property_triggers`], but only fires the INSERT trigger when
-/// `NEW.<property> IS NOT NULL` so ordinary task creation does not emit empty
-/// placeholder rows.
-fn install_non_null_insert_property_triggers(conn: &Connection, property: &str) -> Result<()> {
-    let enriched = crate::schema_init::table_has_column(conn, "task_status_audit", "operation_id")?;
-    let (columns, values) = if enriched {
-        (
-            ", operation_id, reason_code".to_owned(),
-            format!(
-                ", (SELECT operation_id FROM task_status_audit_operation),
-                COALESCE((SELECT reason_code FROM task_status_audit_context),
-                    (SELECT substr(b, 1, instr(b || ' ', ' ') - 1)
-                     FROM (SELECT COALESCE((SELECT basis FROM task_status_audit_context), '{UNATTRIBUTED_WRITE}') AS b)))"
-            ),
-        )
-    } else {
-        (String::new(), String::new())
-    };
-    conn.execute_batch(&format!(
-        "CREATE TRIGGER IF NOT EXISTS task_status_audit_update_{property}
-         AFTER UPDATE OF {property} ON tasks
-         WHEN OLD.{property} IS NOT NEW.{property}
-         BEGIN
-            INSERT INTO task_status_audit
-                (work_item_id, property, old_value, new_value, actor, changed_at, basis{columns})
-            VALUES (NEW.id, '{property}', OLD.{property}, NEW.{property},
-                COALESCE((SELECT actor FROM task_status_audit_context), NEW.last_status_actor),
-                strftime('%s','now'),
-                COALESCE((SELECT basis FROM task_status_audit_context), '{UNATTRIBUTED_WRITE}'){values});
-         END;
-         CREATE TRIGGER IF NOT EXISTS task_status_audit_insert_{property}
-         AFTER INSERT ON tasks
-         WHEN NEW.{property} IS NOT NULL
-         BEGIN
-            INSERT INTO task_status_audit
-                (work_item_id, property, old_value, new_value, actor, changed_at, basis{columns})
-            VALUES (NEW.id, '{property}', NULL, NEW.{property},
-                COALESCE((SELECT actor FROM task_status_audit_context), NEW.last_status_actor),
-                strftime('%s','now'),
-                COALESCE((SELECT basis FROM task_status_audit_context), '{UNATTRIBUTED_WRITE}'){values});
-         END;"
-    ))?;
-    Ok(())
-}
-
-/// Record PR observations so progression can age the condition itself rather
-/// than the last unrelated task edit. Existing observations have unknown age.
-pub(super) fn migrate_pr_observations(conn: &Connection) -> Result<()> {
-    for property in ["pr_mergeable_state", "ci_required_state"] {
-        conn.execute_batch(&format!(
-            "INSERT INTO task_status_audit
-                (work_item_id, property, new_value, actor, changed_at, basis, age_is_lower_bound)
-             SELECT id, '{property}', {property}, 'engine', strftime('%s','now'), 'unknown_legacy', 1
-             FROM tasks t WHERE t.deleted_at IS NULL AND t.status NOT IN ('done', 'archived')
-               AND t.{property} IS NOT NULL
-               AND NOT EXISTS (SELECT 1 FROM task_status_audit a
-                               WHERE a.work_item_id = t.id AND a.property = '{property}');"
-        ))?;
-        install_property_triggers(conn, property)?;
-    }
-    Ok(())
-}
-
-/// Columns this module adds to the ledger for enriched history.
-const ENRICHED_COLUMNS: [(&str, &str); 8] = [
-    ("operation_id", "TEXT"),
-    ("reason_code", "TEXT"),
-    ("detail", "TEXT"),
-    ("execution_id", "TEXT"),
-    ("failure_stamp", "TEXT"),
-    ("failure_error", "TEXT"),
-    ("execution_ever_ran", "INTEGER"),
-    ("item_ever_ran", "INTEGER"),
-];
-
-/// Make the ledger carry abandonment history and operation correlation, then
-/// reinstall the recorders with the enriched shape. Rows recorded before this
-/// migration keep NULL in every added column: nothing is invented for a
-/// transition whose cause was never captured. Idempotent.
-pub(super) fn migrate_execution_abandon(conn: &Connection) -> Result<()> {
-    for (column, ty) in ENRICHED_COLUMNS {
-        if !crate::schema_init::table_has_column(conn, "task_status_audit", column)? {
-            conn.execute_batch(&format!("ALTER TABLE task_status_audit ADD COLUMN {column} {ty}"))?;
-        }
-    }
-    for column in ["reason_code", "detail"] {
-        if !crate::schema_init::table_has_column(conn, "task_status_audit_context", column)? {
-            conn.execute_batch(&format!(
-                "ALTER TABLE task_status_audit_context ADD COLUMN {column} TEXT"
-            ))?;
-        }
-    }
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS task_status_audit_operation (
-            singleton INTEGER PRIMARY KEY CHECK(singleton = 1) DEFAULT 1,
-            operation_id TEXT NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS task_status_audit_operation_id
-            ON task_status_audit(operation_id) WHERE operation_id IS NOT NULL;",
-    )?;
-    for property in [
-        "status",
-        "blocked_reason",
-        "dispatch_failed_reason",
-        "autostart",
-        "deferred",
-    ] {
-        conn.execute_batch(&format!(
-            "DROP TRIGGER IF EXISTS task_status_audit_insert_{property};
-             DROP TRIGGER IF EXISTS task_status_audit_update_{property};"
-        ))?;
-        install_property_triggers(conn, property)?;
-    }
-    install_abandon_trigger(conn)
-}
-
-/// Record every `work_executions` transition to `abandoned`, whichever writer
-/// made it. The writer's cause comes from the context [`abandon`] set; a write
-/// that did not set one records `unattributed_write`.
-fn install_abandon_trigger(conn: &Connection) -> Result<()> {
-    conn.execute_batch(&format!(
-        "DROP TRIGGER IF EXISTS task_status_audit_abandon_execution;
-         CREATE TRIGGER task_status_audit_abandon_execution
-         AFTER UPDATE OF status ON work_executions
-         WHEN NEW.status = 'abandoned' AND OLD.status IS NOT 'abandoned'
-         BEGIN
-            INSERT INTO task_status_audit
-                (work_item_id, property, old_value, new_value, actor, changed_at, basis,
-                 operation_id, reason_code, detail, execution_id, failure_stamp, failure_error,
-                 execution_ever_ran, item_ever_ran)
-            VALUES (NEW.work_item_id, '{EXECUTION_ABANDONED_PROPERTY}', OLD.status, 'abandoned',
-                COALESCE((SELECT actor FROM task_status_audit_context), 'engine'),
-                strftime('%s','now'),
-                COALESCE((SELECT basis FROM task_status_audit_context), '{UNATTRIBUTED_WRITE}'),
-                (SELECT operation_id FROM task_status_audit_operation),
-                COALESCE((SELECT reason_code FROM task_status_audit_context), '{UNATTRIBUTED_WRITE}'),
-                (SELECT detail FROM task_status_audit_context),
-                NEW.id,
-                (SELECT dispatch_failed_at FROM tasks WHERE id = NEW.work_item_id),
-                COALESCE(NEW.last_error, (SELECT dispatch_failed_error FROM tasks WHERE id = NEW.work_item_id)),
-                {EXECUTION_EVER_RAN_SQL},
-                {ITEM_EVER_RAN_SQL});
-         END;"
-    ))?;
-    Ok(())
-}
-
-/// SQL boolean: this execution had started or produced a run.
-const EXECUTION_EVER_RAN_SQL: &str =
-    "NEW.started_at IS NOT NULL OR EXISTS (SELECT 1 FROM work_runs WHERE execution_id = NEW.id)";
-
-/// SQL boolean: any execution of the item had started or produced a run.
-/// Uses the same "started or produced a run" definition as [`EXECUTION_EVER_RAN_SQL`].
-const ITEM_EVER_RAN_SQL: &str = "EXISTS (
-    SELECT 1 FROM work_executions we
-    WHERE we.work_item_id = NEW.work_item_id
-      AND (we.started_at IS NOT NULL
-           OR EXISTS (SELECT 1 FROM work_runs wr WHERE wr.execution_id = we.id)))";
-
-/// [`ITEM_EVER_RAN_SQL`] against a `tasks` trigger's `NEW.id`.
-const ITEM_EVER_RAN_ON_TASK_SQL: &str = "EXISTS (
-    SELECT 1 FROM work_executions we
-    WHERE we.work_item_id = NEW.id
-      AND (we.started_at IS NOT NULL
-           OR EXISTS (SELECT 1 FROM work_runs wr WHERE wr.execution_id = we.id)))";
 
 impl WorkDb {
     /// The recorded history of one task, oldest first: its `deferred` /
@@ -674,78 +447,4 @@ pub struct ReviewGuideViewedObservation<'a> {
     pub pr_url: Option<&'a str>,
     pub head_sha: Option<&'a str>,
     pub actor: &'a str,
-}
-
-/// Install the triggers that record every change to `tasks.<property>`.
-pub(super) fn install_property_triggers(conn: &Connection, property: &str) -> Result<()> {
-    // Repeated failure observations carry new provenance even when the
-    // displayed reason is unchanged. Ordinary unchanged updates do not
-    // restart the age clock.
-    let repeated = if property == "blocked_reason" {
-        let bases = super::pr_flow::WorkerFailureBasis::ALL
-            .iter()
-            .map(|basis| format!("'{}'", basis.as_str()))
-            .collect::<Vec<_>>()
-            .join(",");
-        format!(
-            "OR (NEW.blocked_reason = 'worker_failed' AND EXISTS (
-                SELECT 1 FROM task_status_audit_context WHERE basis IN ({bases})))"
-        )
-    } else if property == "dispatch_failed_reason" {
-        "OR (NEW.dispatch_failed_reason IS NOT NULL AND NEW.dispatch_failed_at IS NOT OLD.dispatch_failed_at)"
-            .to_owned()
-    } else {
-        String::new()
-    };
-    let enriched = crate::schema_init::table_has_column(conn, "task_status_audit", "operation_id")?;
-    // The extra columns every recorder fills once the ledger has them. The
-    // reason code defaults to the write helper's name, the first word of the
-    // basis (the rest is the socket caller's identity).
-    let (columns, values) = if enriched {
-        let ran = if matches!(property, "status" | "autostart" | "deferred") {
-            ITEM_EVER_RAN_ON_TASK_SQL
-        } else {
-            "NULL"
-        };
-        let failure = if matches!(property, "status" | "autostart" | "deferred") {
-            "NEW.dispatch_failed_at, NEW.dispatch_failed_error"
-        } else {
-            "NULL, NULL"
-        };
-        (
-            ", operation_id, reason_code, failure_stamp, failure_error, item_ever_ran".to_owned(),
-            format!(
-                ", (SELECT operation_id FROM task_status_audit_operation),
-                COALESCE((SELECT reason_code FROM task_status_audit_context),
-                    (SELECT substr(b, 1, instr(b || ' ', ' ') - 1)
-                     FROM (SELECT COALESCE((SELECT basis FROM task_status_audit_context), '{UNATTRIBUTED_WRITE}') AS b))),
-                {failure}, {ran}"
-            ),
-        )
-    } else {
-        (String::new(), String::new())
-    };
-    conn.execute_batch(&format!(
-        "CREATE TRIGGER IF NOT EXISTS task_status_audit_update_{property}
-         AFTER UPDATE OF {property} ON tasks
-         WHEN OLD.{property} IS NOT NEW.{property} {repeated}
-         BEGIN
-            INSERT INTO task_status_audit
-                (work_item_id, property, old_value, new_value, actor, changed_at, basis{columns})
-            VALUES (NEW.id, '{property}', OLD.{property}, NEW.{property},
-                COALESCE((SELECT actor FROM task_status_audit_context), NEW.last_status_actor),
-                strftime('%s','now'),
-                COALESCE((SELECT basis FROM task_status_audit_context), '{UNATTRIBUTED_WRITE}'){values});
-         END;
-         CREATE TRIGGER IF NOT EXISTS task_status_audit_insert_{property}
-         AFTER INSERT ON tasks BEGIN
-            INSERT INTO task_status_audit
-                (work_item_id, property, old_value, new_value, actor, changed_at, basis{columns})
-            VALUES (NEW.id, '{property}', NULL, NEW.{property},
-                COALESCE((SELECT actor FROM task_status_audit_context), NEW.last_status_actor),
-                strftime('%s','now'),
-                COALESCE((SELECT basis FROM task_status_audit_context), '{UNATTRIBUTED_WRITE}'){values});
-         END;"
-    ))?;
-    Ok(())
 }

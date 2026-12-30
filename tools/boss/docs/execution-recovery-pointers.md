@@ -28,7 +28,7 @@ Every consumer, by pointer (paths are repo-relative):
 **`boss-base/<exec>`**
 
 - Written by: leftover from earlier engines only. Nothing creates or moves it: dispatch `create_from` does not create it, and the engine no longer snapshots, restores or adopts pointers around rebases. Nothing checkpoints or heals it.
-- Read by: nothing. The rearm migration only parses the text of an old blocker that names it (`work-db/src/execution_recovery_rearm.rs`).
+- Read by: nothing.
 - What is actually needed: a baseline **commit id**, which the row records. `create_from` takes its floor from `inherited_base` (the restore report, or the positioned commit dispatch captured as `@-`), then the predecessor's recorded `base_commit` or `pr_head_before` (whichever still exists in the store), then `trunk()`, and it never walks `@`'s ancestry. The positioned commit is normally trunk, or an open task PR's head when recovery positioned there.
 
 **`boss-recovery/<exec>`**

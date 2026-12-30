@@ -1,40 +1,7 @@
 use super::*;
 
-/// Migration id for [`migrate_run_context_shape`].
-pub(super) const RUN_CONTEXT_SHAPE_MIGRATION_ID: &str = "20261127_2052_run_context_shape";
-
-/// Migration id for [`migrate_run_tool_classes`].
-pub(super) const RUN_TOOL_CLASSES_MIGRATION_ID: &str = "20261128_2019_run_tool_classes";
-
 /// Migration id for [`migrate_run_readable_text_arrived`].
 pub(super) const RUN_READABLE_TEXT_ARRIVED_MIGRATION_ID: &str = "20261226_1232_run_readable_text_arrived";
-
-/// Adds the nullable per-run context-shape columns. NULL means the driver's
-/// transcript did not expose the figure, so existing rows stay NULL: nothing
-/// is backfilled, and an old run is never presented as having zero compactions.
-pub(super) fn migrate_run_context_shape(conn: &Connection) -> Result<()> {
-    for column in [
-        "first_call_context_tokens",
-        "first_call_cache_write_tokens",
-        "peak_context_tokens",
-        "compactions",
-    ] {
-        if !crate::schema_init::table_has_column(conn, "work_runs", column)? {
-            conn.execute_batch(&format!("ALTER TABLE work_runs ADD COLUMN {column} INTEGER"))?;
-        }
-    }
-    Ok(())
-}
-
-/// Adds the nullable `work_runs.tool_calls_json` column storing per-run
-/// tool-call class counts, first-written result byte lengths, and poll timing
-/// sums. Existing rows stay NULL (never backfilled or coalesced to zero).
-pub(super) fn migrate_run_tool_classes(conn: &Connection) -> Result<()> {
-    if !crate::schema_init::table_has_column(conn, "work_runs", "tool_calls_json")? {
-        conn.execute_batch("ALTER TABLE work_runs ADD COLUMN tool_calls_json TEXT")?;
-    }
-    Ok(())
-}
 
 /// Adds the nullable `work_runs.readable_text_arrived` column (`0` when a run's
 /// primary transcript or ACP journal contained assistant activity with only

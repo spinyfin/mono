@@ -16,40 +16,7 @@ use anyhow::ensure;
 use sha2::{Digest, Sha256};
 
 use crate::query_ensure::RequireRow;
-use crate::schema_init::table_has_column;
 use crate::*;
-
-pub(crate) const TERMINAL_OBSERVATIONS_MIGRATION_ID: &str = "20261123_1622_review_guide_terminal_observations";
-
-pub(crate) fn migrate_terminal_observations(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS pr_review_guide_terminal_observations (
-            root_task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-            canonical_pr_url TEXT NOT NULL,
-            observed_at TEXT NOT NULL,
-            PRIMARY KEY (root_task_id, canonical_pr_url)
-         );",
-    )?;
-    if table_exists(conn, "pr_merge_evidence")? {
-        conn.execute(
-            "INSERT OR IGNORE INTO pr_review_guide_terminal_observations (root_task_id, canonical_pr_url, observed_at)
-             SELECT root_task_id, canonical_pr_url, observed_at FROM pr_merge_evidence",
-            [],
-        )?;
-    }
-    Ok(())
-}
-
-pub(crate) const TERMINAL_DISPOSITION_MIGRATION_ID: &str = "20261215_1200_review_guide_terminal_disposition";
-
-/// Rows recorded before this column existed stay NULL: how those PRs ended is
-/// not known.
-pub(crate) fn migrate_terminal_disposition(conn: &Connection) -> Result<()> {
-    if !table_has_column(conn, "pr_review_guide_terminal_observations", "disposition")? {
-        conn.execute_batch("ALTER TABLE pr_review_guide_terminal_observations ADD COLUMN disposition TEXT")?;
-    }
-    Ok(())
-}
 
 /// How a PR was seen to end, stored with its terminal observation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1984,34 +1951,6 @@ mod single_call_tests;
 /// Immutable starting points for incremental guide updates and revision attribution.
 pub mod guide_updates {
     use super::*;
-
-    pub fn migrate(conn: &Connection) -> Result<()> {
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS pr_review_guide_updates (
-            attempt_id TEXT PRIMARY KEY REFERENCES pr_review_guide_attempts(id) ON DELETE CASCADE,
-            previous_version_id TEXT NOT NULL REFERENCES pr_review_guide_versions(id) ON DELETE CASCADE
-         );
-         CREATE TABLE IF NOT EXISTS pr_review_guide_automatic_attempts (
-            attempt_id TEXT PRIMARY KEY REFERENCES pr_review_guide_attempts(id) ON DELETE CASCADE
-         );
-         CREATE TABLE IF NOT EXISTS pr_review_guide_revision_heads (
-            root_task_id TEXT NOT NULL,
-            pr_url TEXT NOT NULL,
-            head_sha TEXT NOT NULL,
-            revision_task_id TEXT NOT NULL,
-            observation_sequence INTEGER NOT NULL,
-            PRIMARY KEY(root_task_id, pr_url, head_sha)
-         );
-         CREATE TABLE IF NOT EXISTS pr_review_guide_head_ancestry (
-            root_task_id TEXT NOT NULL,
-            pr_url TEXT NOT NULL,
-            parent_sha TEXT NOT NULL,
-            child_sha TEXT NOT NULL,
-            PRIMARY KEY(root_task_id, pr_url, parent_sha, child_sha)
-         );",
-        )?;
-        Ok(())
-    }
 
     /// True for an automatic (revision-triggered or retried) attempt that would
     /// replace a readable guide while a revision in the root's chain is still

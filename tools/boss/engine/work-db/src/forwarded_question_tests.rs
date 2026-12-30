@@ -458,32 +458,6 @@ fn immutable_forwards_validate_submitted_rewrite_and_per_item_deferral_claims() 
 }
 
 #[test]
-fn plain_reinstall_keeps_forward_projection() {
-    let (_dir, db) = open_db();
-    let conn = db.connect().unwrap();
-    crate::schema_gatekeeper::install_open_operator_questions_view(&conn, None).unwrap();
-    let sql: String = conn
-        .query_row(
-            "SELECT sql FROM sqlite_master WHERE name = 'open_operator_questions'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert!(sql.contains("_forward_enabled"), "{sql}");
-    assert!(sql.contains("_forward_resolution"), "{sql}");
-    crate::schema_gatekeeper::install_open_operator_questions_view(&conn, Some("1 = 1")).unwrap();
-    let sql_again: String = conn
-        .query_row(
-            "SELECT sql FROM sqlite_master WHERE name = 'open_operator_questions'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert!(sql_again.contains("_forward_resolution"), "{sql_again}");
-    assert!(sql_again.contains("1 = 1"), "{sql_again}");
-}
-
-#[test]
 fn answering_a_forwarded_declared_incomplete_card_keeps_stored_question_json() {
     let (_dir, db) = open_db();
     let product = create_test_product(&db);

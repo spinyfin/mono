@@ -23,7 +23,6 @@ const MAX_CAPTURE_ATTEMPTS: i64 = 3;
 mod retention;
 pub(crate) use retention::SourceRetentionPolicy;
 use retention::packet_store_lock;
-pub(crate) use retention::{RETENTION_INDEXES_MIGRATION_ID, migrate_retention_indexes};
 
 /// The lifecycle seam that requested a source capture. Kept with the durable
 /// comparison row so diagnostics can tell an initial create observation from a

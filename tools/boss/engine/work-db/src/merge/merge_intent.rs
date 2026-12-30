@@ -297,25 +297,6 @@ pub(crate) fn prepare_merge_intent_for_review_revision_in_tx(
     Ok(true)
 }
 
-/// Board assembly reads `card_merge_intents`, so every write to the table is
-/// a board input change. `board_projection_schema::migrate` re-installs
-/// these whenever it rebuilds the journal triggers.
-pub(crate) fn install_journal_triggers(conn: &Connection) -> Result<()> {
-    // The journal's own migration runs before this table exists.
-    if !table_exists(conn, "merge_intents")? {
-        return Ok(());
-    }
-    for (operation, row) in [("INSERT", "NEW"), ("UPDATE", "NEW"), ("DELETE", "OLD")] {
-        conn.execute_batch(&format!(
-            "CREATE TRIGGER IF NOT EXISTS board_changes_merge_intents_{operation}
-             AFTER {operation} ON merge_intents BEGIN
-             INSERT INTO board_changes(item_id, source) VALUES ({row}.work_item_id, 'merge_intents');
-             END;"
-        ))?;
-    }
-    Ok(())
-}
-
 /// `Task::merge_intent` from a task row. The column is optional: a SELECT
 /// that does not feed a card or a single-item read omits it and reports no
 /// intent.

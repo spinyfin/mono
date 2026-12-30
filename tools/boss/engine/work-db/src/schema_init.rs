@@ -14,21 +14,10 @@ mod baseline;
 #[path = "schema_floor.rs"]
 mod floor;
 
-#[path = "schema_legacy_sql.rs"]
-mod legacy_sql;
-use legacy_sql::*;
-#[path = "schema_cancel_provenance.rs"]
-mod cancel_provenance;
-#[path = "schema_candidate_closures.rs"]
-pub(super) mod candidate_closures;
-#[path = "schema_candidate_tasks.rs"]
-pub(super) mod candidate_tasks;
 #[path = "schema_migrations.rs"]
 mod migrations;
 #[path = "schema_migration_registry.rs"]
 mod registry;
-#[path = "schema_coordinator_history.rs"]
-pub(super) mod schema_coordinator_history;
 #[path = "schema_coordinator_history_import_markers.rs"]
 pub(super) mod schema_coordinator_history_import_markers;
 #[path = "schema_coordinator_history_instance.rs"]
@@ -403,36 +392,6 @@ mod tests {
         assert!(
             has("DEFAULT_MEMSTATUS=0"),
             "every allocation takes the memory-accounting mutex: {options:?}"
-        );
-    }
-
-    #[test]
-    fn usage_migration_distinguishes_unknown_from_recorded_zero() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE work_runs(id TEXT, input_tokens INTEGER);
-            INSERT INTO work_runs VALUES ('missing', NULL), ('zero', 0), ('measured', 12)",
-        )
-        .unwrap();
-        let migration = registry::all()
-            .into_iter()
-            .find(|migration| migration.id == "20261120_1630_run_usage_unavailable")
-            .unwrap();
-        (migration.apply)(&conn).unwrap();
-        let rows: Vec<(String, Option<i64>, Option<String>)> = conn
-            .prepare("SELECT id, input_tokens, usage_unavailable FROM work_runs ORDER BY id")
-            .unwrap()
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        assert_eq!(
-            rows,
-            vec![
-                ("measured".into(), Some(12), None),
-                ("missing".into(), None, Some("No provider token usage observed".into())),
-                ("zero".into(), Some(0), None),
-            ]
         );
     }
 

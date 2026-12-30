@@ -13,8 +13,6 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 #[cfg(test)]
 mod tests;
 
-pub(crate) const MIGRATION_ID: &str = "20261122_0320_dependency_cycle_members";
-
 const CREATE_MEMBERS_TABLE: &str = "CREATE TABLE IF NOT EXISTS dependency_cycle_members (
     work_item_id TEXT PRIMARY KEY NOT NULL
 )";
@@ -22,11 +20,6 @@ const CREATE_MEMBERS_TABLE: &str = "CREATE TABLE IF NOT EXISTS dependency_cycle_
 /// Indexed lookup used by progression views and query-plan tests.
 pub(crate) fn members_sql() -> String {
     "SELECT work_item_id FROM dependency_cycle_members".into()
-}
-
-pub(crate) fn migrate(conn: &Connection) -> Result<()> {
-    conn.execute_batch(CREATE_MEMBERS_TABLE)?;
-    rebuild_members(conn)
 }
 
 /// Whether a graph repair touches stored cycle membership. Each endpoint is

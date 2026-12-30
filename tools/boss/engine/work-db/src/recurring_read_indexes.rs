@@ -21,8 +21,6 @@
 //! read-budget test that guards these reads.
 use super::{Connection, Result};
 
-pub(super) const MIGRATION_ID: &str = "20261121_1800_recurring_read_indexes";
-
 /// Live cards of one product by status, so the execution reconcile reads
 /// neither finished cards nor other products' cards under the write lock.
 /// The `autostart` predicate repeats a term of that query on purpose: a partial
@@ -65,6 +63,9 @@ pub(crate) fn terminal_execution_statuses_sql() -> String {
     execution_statuses_sql(true)
 }
 
+/// The indexes above. The schema baseline creates them; these statements are
+/// kept for the read-budget test, which rebuilds them on an analyzed database.
+#[cfg(test)]
 pub(super) const INDEXES_SQL: &str = "
     CREATE INDEX IF NOT EXISTS tasks_status_idx
         ON tasks(status, deleted_at);
@@ -90,6 +91,7 @@ pub(super) const INDEXES_SQL: &str = "
 /// Statistics for the new indexes only: each is read once, and the planner
 /// then knows how few rows a live status selects without waiting for the
 /// next whole-database `ANALYZE`.
+#[cfg(test)]
 const ANALYZE_SQL: &str = "
     ANALYZE tasks_status_idx;
     ANALYZE tasks_open_idx;
@@ -99,6 +101,7 @@ const ANALYZE_SQL: &str = "
     ANALYZE worker_proposals_undecided_idx;
     ANALYZE work_runs_local_shell_ended_idx;";
 
+#[cfg(test)]
 pub(super) fn migrate(conn: &Connection) -> Result<()> {
     apply_with_stat1_guard(conn, INDEXES_SQL, ANALYZE_SQL)
 }

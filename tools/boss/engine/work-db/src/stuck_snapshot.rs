@@ -3,18 +3,6 @@ use super::*;
 use crate::stuck_report::{apply_probes, build};
 use boss_protocol::StuckReport;
 
-pub(super) const MIGRATION_ID: &str = "20261103_1200_task_stuck_daily_snapshots";
-
-pub(super) fn migrate(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS task_stuck_daily_snapshots (
-            day INTEGER PRIMARY KEY,
-            report_json TEXT NOT NULL
-         );",
-    )?;
-    Ok(())
-}
-
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Return the stored report for `now`'s UTC day, sampling and storing one

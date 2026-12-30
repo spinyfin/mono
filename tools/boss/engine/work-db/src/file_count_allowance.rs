@@ -14,36 +14,6 @@ use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use crate::Result;
 use crate::schema_init::table_exists;
 
-/// Item-scoped `board_changes` triggers for `work_item_file_count_allowances`.
-/// Named `board_changes_*` so `board_projection_schema::refine_triggers`
-/// recreates them.
-pub(super) fn install_journal_triggers(conn: &Connection) -> Result<()> {
-    if table_exists(conn, "work_item_file_count_allowances")? && table_exists(conn, "board_changes")? {
-        conn.execute_batch(
-            "CREATE TRIGGER IF NOT EXISTS board_changes_work_item_file_count_allowances_INSERT
-             AFTER INSERT ON work_item_file_count_allowances BEGIN
-             INSERT INTO board_changes(item_id, source)
-             SELECT NEW.work_item_id, 'work_item_file_count_allowances' WHERE NEW.work_item_id IS NOT NULL;
-             END;
-             CREATE TRIGGER IF NOT EXISTS board_changes_work_item_file_count_allowances_UPDATE
-             AFTER UPDATE OF work_item_id, files, file_limit, execution_id, recorded_at ON work_item_file_count_allowances BEGIN
-             INSERT INTO board_changes(item_id, source)
-             SELECT value, 'work_item_file_count_allowances' FROM (
-               WITH affected(value) AS (
-                 SELECT OLD.work_item_id UNION SELECT NEW.work_item_id
-               ) SELECT value FROM affected
-             ) WHERE value IS NOT NULL;
-             END;
-             CREATE TRIGGER IF NOT EXISTS board_changes_work_item_file_count_allowances_DELETE
-             AFTER DELETE ON work_item_file_count_allowances BEGIN
-             INSERT INTO board_changes(item_id, source)
-             SELECT OLD.work_item_id, 'work_item_file_count_allowances' WHERE OLD.work_item_id IS NOT NULL;
-             END;",
-        )?;
-    }
-    Ok(())
-}
-
 /// Append a small-overage file-count allowance row for `work_item_id` inside
 /// the caller's transaction. When `work_item_id` is a `Revision`, also
 /// resolves its chain root and appends a matching row for the chain root so
@@ -237,7 +207,7 @@ mod tests {
     }
 
     #[test]
-    fn migration_creates_table_index_and_triggers_and_survives_refine() {
+    fn schema_creates_table_index_and_triggers() {
         let (_dir, db) = crate::test_support::open_db();
         let conn = db.connect().unwrap();
         assert!(table_exists(&conn, "work_item_file_count_allowances").unwrap());
@@ -251,7 +221,6 @@ mod tests {
             .unwrap();
         assert!(index_exists);
 
-        crate::board_projection_schema::refine_triggers(&conn).unwrap();
         let trigger_count: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'board_changes_work_item_file_count_allowances_%'",

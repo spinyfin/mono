@@ -25,8 +25,8 @@ use self::cards::{
 };
 pub use self::merge_signoff::DesignPlanMergePreflight;
 pub(crate) use self::merge_signoff::{
-    MERGE_SIGNOFF_MIGRATION_ID, attach_signoff, finalize_merge_approved_design_plan_in_tx, install_journal_triggers,
-    migrate_merge_signoff, project_plan_merge_approval_enabled,
+    MERGE_SIGNOFF_MIGRATION_ID, attach_signoff, finalize_merge_approved_design_plan_in_tx, migrate_merge_signoff,
+    project_plan_merge_approval_enabled,
 };
 use crate::event_publish::PendingEvents;
 use crate::gatekeeper_guard::{ACTOR, refuse};
@@ -39,9 +39,6 @@ use boss_protocol::{
     ProjectPlanReviewStatus, ProjectPlanReviewVerdict, ProjectPlanValidationContext,
 };
 
-pub(super) const MIGRATION_ID: &str = "20261211_2132_project_plan_proposals";
-pub(super) const EDITORIAL_REVIEW_MIGRATION_ID: &str = "20261212_1900_project_plan_editorial_review";
-pub(super) const REVIEW_ATTEMPTS_MIGRATION_ID: &str = "20261213_0000_project_plan_review_attempts";
 pub(crate) const PROJECT_PLAN_REVIEW_DELIVERY_METADATA_KEY: &str = "project_plan_review_delivery";
 
 pub(crate) use self::owner_decision::{

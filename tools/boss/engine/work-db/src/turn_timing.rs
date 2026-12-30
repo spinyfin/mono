@@ -17,8 +17,6 @@ use super::*;
 use crate::host_timing::{HostBracketWindows, StoredHostTimingBracket, WindowOverlap, classify_window_overlap};
 use crate::run_rows::resolve_run_id_for_execution_hooks;
 
-pub(crate) const MIGRATION_ID: &str = "20261210_0025_run_turn_timing";
-
 /// `metadata.key` stamped once when the turn-timing tables are created.
 pub const TURN_TIMING_SINCE_METADATA_KEY: &str = "turn_timing_since";
 
@@ -31,37 +29,6 @@ const TURN_OVERLAP_RESOLUTION_MS: u64 = 1_000;
 /// outside this bound and remains `Unknown` (partial-bracket ambiguity) or
 /// `Confirmed`.
 const CLEAN_READ_JITTER_CEILING_NS: u128 = 1_000_000;
-
-pub(crate) fn migrate(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS run_turn_timing_captures (
-            run_id               TEXT PRIMARY KEY NOT NULL REFERENCES work_runs(id) ON DELETE CASCADE,
-            subagents_incomplete INTEGER NOT NULL DEFAULT 0 CHECK (subagents_incomplete IN (0, 1)),
-            recorded_at          TEXT NOT NULL
-        ) WITHOUT ROWID;
-
-        CREATE TABLE IF NOT EXISTS run_turn_timings (
-            run_id              TEXT NOT NULL REFERENCES work_runs(id) ON DELETE CASCADE,
-            transcript_scope    TEXT NOT NULL DEFAULT '',
-            turn_id             TEXT NOT NULL CHECK (turn_id <> ''),
-            provider            TEXT NOT NULL CHECK (provider IN ('claude', 'codex')),
-            parent_turn_id      TEXT,
-            is_nested           INTEGER NOT NULL DEFAULT 0 CHECK (is_nested IN (0, 1)),
-            status              TEXT NOT NULL CHECK (status IN ('open', 'closed_measured', 'closed_untimed')),
-            duration_ms         INTEGER CHECK (duration_ms IS NULL OR duration_ms >= 0),
-            duration_source     TEXT NOT NULL CHECK (duration_source IN ('native', 'boundary_fallback', 'none')),
-            start_wall_unix_ms  INTEGER,
-            end_wall_unix_ms    INTEGER,
-            recorded_at         TEXT NOT NULL,
-            PRIMARY KEY (run_id, transcript_scope, turn_id)
-        ) WITHOUT ROWID;",
-    )?;
-    conn.execute(
-        "INSERT OR IGNORE INTO metadata (key, value) VALUES (?1, ?2)",
-        params![TURN_TIMING_SINCE_METADATA_KEY, now_string()],
-    )?;
-    Ok(())
-}
 
 pub use boss_engine_storage_values::turn_timing::{
     RunTurnTimingRecord, TurnDurationSource, TurnTimingProvider, TurnTimingStatus,
