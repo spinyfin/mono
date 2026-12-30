@@ -68,8 +68,8 @@ rust_test(
         ":client-operator",
         ":test_support",
         "//tools/boss/engine/client-auth",
-        "//tools/boss/engine/work-db:work_db_test_support",
         "//tools/boss/engine/host-load",
+        "//tools/boss/engine/work-db:work_db_test_support",
         "//tools/boss/protocol-client",
     ] + DEPS + all_crate_deps(
         cargo_only = True,

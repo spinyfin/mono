@@ -318,7 +318,6 @@ impl SettingsService for SettingsServiceImpl {
             .map_err(|error| *error)
     }
 
-
     async fn list_metrics(
         &self,
         request: Request<proto::ListMetricsRequest>,

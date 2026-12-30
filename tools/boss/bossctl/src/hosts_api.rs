@@ -263,6 +263,41 @@ mod tests {
                 ..Default::default()
             }))
         }
+
+        async fn list_metrics(
+            &self,
+            _request: Request<proto::ListMetricsRequest>,
+        ) -> Result<Response<proto::ListMetricsResponse>, Status> {
+            Err(Status::unimplemented("not used"))
+        }
+
+        async fn reset_metrics(
+            &self,
+            _request: Request<proto::ResetMetricsRequest>,
+        ) -> Result<Response<proto::ResetMetricsResponse>, Status> {
+            Err(Status::unimplemented("not used"))
+        }
+
+        async fn get_github_api_usage(
+            &self,
+            _request: Request<proto::GetGithubApiUsageRequest>,
+        ) -> Result<Response<proto::GetGithubApiUsageResponse>, Status> {
+            Err(Status::unimplemented("not used"))
+        }
+
+        async fn get_host_load(
+            &self,
+            _request: Request<proto::GetHostLoadRequest>,
+        ) -> Result<Response<proto::GetHostLoadResponse>, Status> {
+            Err(Status::unimplemented("not used"))
+        }
+
+        async fn run_retention_pass(
+            &self,
+            _request: Request<proto::RunRetentionPassRequest>,
+        ) -> Result<Response<proto::RunRetentionPassResponse>, Status> {
+            Err(Status::unimplemented("not used"))
+        }
     }
 
     #[tokio::test(start_paused = true)]

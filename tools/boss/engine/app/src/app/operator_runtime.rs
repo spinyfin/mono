@@ -89,6 +89,7 @@ impl OperatorRuntime for AppOperatorRuntime {
             Some(denial) => Err(Box::new(Status::permission_denied(denial.message))),
         }
     }
+
     async fn send_to_app(
         &self,
         request: EngineToAppRequest,
