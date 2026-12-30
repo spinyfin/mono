@@ -4,6 +4,7 @@
 use super::*;
 use crate::run_report_limit::{REPORT_LIMIT_DEADLINE_SECS, ReportLimitOutcome};
 use boss_protocol::{ExecutionStatus, OperatorQuestionStatus, ProposalErrorCode, ProposalKind};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const PR_URL: &str = "https://github.com/spinyfin/mono/pull/7001";
 
@@ -123,11 +124,169 @@ fn blocked() -> serde_json::Value {
     serde_json::json!({"outcome": "blocked", "summary": "cannot report the finished work"})
 }
 
+fn queue_ci_delivered() -> serde_json::Value {
+    serde_json::json!({
+        "outcome": "delivered",
+        "summary": "the queue fix is in the PR",
+        "queue_ci_evidence": {
+            "main_sha": "a".repeat(40),
+            "verified_head_sha": "b".repeat(40),
+            "queue_sha": "c".repeat(40),
+            "queue_base_sha": "d".repeat(40),
+            "runs": [],
+        },
+    })
+}
+
+fn add_queue_ci_failure(db: &WorkDb, product_id: &str, work_item_id: &str) {
+    let attempt = db
+        .insert_ci_remediation_with_queue_base(
+            crate::work::CiRemediationInsertInput {
+                product_id: product_id.to_owned(),
+                work_item_id: work_item_id.to_owned(),
+                pr_url: PR_URL.into(),
+                pr_number: 7001,
+                head_branch: "feature".into(),
+                head_sha_at_trigger: "b".repeat(40),
+                attempt_kind: "fix".into(),
+                consumes_budget: 1,
+                failed_checks: serde_json::json!([{
+                    "name": "buildkite/mono/bazel-build-test",
+                    "target_url": "https://buildkite.com/acme/mono/builds/1#failed",
+                    "job_key": "mono/bazel-build-test",
+                    "provider": "buildkite",
+                }])
+                .to_string(),
+                failure_kind: "merge_queue_rebounce".into(),
+                before_commit_sha: Some("c".repeat(40)),
+            },
+            Some(&"d".repeat(40)),
+        )
+        .unwrap()
+        .unwrap();
+    db.set_ci_remediation_revision_task_id(&attempt.id, work_item_id)
+        .unwrap();
+}
+
+/// GitHub is unavailable on the first lookup and healthy on the next.
+struct RecoveringQueueCi {
+    available: AtomicBool,
+}
+
+impl RecoveringQueueCi {
+    fn new() -> Self {
+        Self {
+            available: AtomicBool::new(false),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl boss_work_db::queue_ci_success::QueueCiJobVerifier for RecoveringQueueCi {
+    async fn verify_job(&self, _: &str, _: &str, _: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    async fn step_key(&self, _: &str, _: &str) -> anyhow::Result<Option<String>> {
+        Ok(Some("bazel-build-test".into()))
+    }
+}
+
+#[async_trait::async_trait]
+impl boss_github::gh_runner::GhRunner for RecoveringQueueCi {
+    async fn rest_get(
+        &self,
+        path: &str,
+        _: Option<&str>,
+    ) -> Result<boss_github::gh_runner::GhResponse, boss_github::gh_runner::GhRunnerError> {
+        if !self.available.load(Ordering::SeqCst) {
+            return Err(boss_github::gh_runner::GhRunnerError::transient("provider unavailable"));
+        }
+        let body = if path.contains("/pulls/") {
+            serde_json::json!({"state": "open", "base": {"ref": "main"}, "head": {"sha": "b".repeat(40)}})
+        } else if path.contains("/git/ref/") {
+            serde_json::json!({"object": {"sha": "a".repeat(40)}})
+        } else if path.contains("/compare/") {
+            serde_json::json!({"status": "ahead"})
+        } else if path.contains("/check-runs?") {
+            serde_json::json!({"check_runs": []})
+        } else {
+            assert!(path.contains("/status?"), "{path}");
+            serde_json::json!({"statuses": [{
+                "context": "buildkite/mono/bazel-build-test",
+                "state": "success",
+                "target_url": "https://buildkite.com/acme/mono/builds/2",
+            }]})
+        };
+        Ok(boss_github::gh_runner::GhResponse { body })
+    }
+
+    async fn graphql(
+        &self,
+        _: &str,
+        _: &[(&str, &str)],
+        _: Option<&str>,
+    ) -> Result<serde_json::Value, boss_github::gh_runner::GhRunnerError> {
+        panic!("unexpected GraphQL call")
+    }
+
+    async fn rest_patch(
+        &self,
+        _: &str,
+        _: &[(&str, &str)],
+        _: Option<&str>,
+    ) -> Result<boss_github::gh_runner::GhResponse, boss_github::gh_runner::GhRunnerError> {
+        panic!("verification must not mutate GitHub")
+    }
+
+    async fn rest_post(
+        &self,
+        _: &str,
+        _: &serde_json::Value,
+        _: Option<&str>,
+    ) -> Result<boss_github::gh_runner::GhResponse, boss_github::gh_runner::GhRunnerError> {
+        panic!("verification must not mutate GitHub")
+    }
+}
+
 #[tokio::test]
 async fn a_valid_deliverable_is_accepted_at_the_limit() {
     let run = LimitedRun::new();
     report_pr_created(run.db(), &run.execution_id, PR_URL);
     run.refuse(delivered());
+    assert_eq!(run.settle().await, ReportLimitOutcome::Ended);
+    assert_eq!(run.status(), ExecutionStatus::Completed);
+    assert_eq!(run.db().task_pr_url(&run.chore_id).unwrap().as_deref(), Some(PR_URL));
+    assert_eq!(run.open_questions(), 0);
+}
+
+#[tokio::test]
+async fn a_transient_queue_ci_lookup_failure_is_retried_instead_of_replayed() {
+    let mut run = LimitedRun::new();
+    let queue_ci = Arc::new(RecoveringQueueCi::new());
+    run.harness.handler.queue_ci_job_verifier = Some(queue_ci.clone());
+    run.harness.handler.queue_ci_github = queue_ci.clone();
+    add_queue_ci_failure(
+        run.db(),
+        run.db().get_work_item(&run.chore_id).unwrap().product_id(),
+        &run.chore_id,
+    );
+    report_pr_created(run.db(), &run.execution_id, PR_URL);
+    run.refuse(queue_ci_delivered());
+
+    assert_eq!(run.settle().await, ReportLimitOutcome::StillPending);
+    assert!(run.status().is_live());
+    let limit = run.db().pending_run_report_limit(&run.execution_id).unwrap().unwrap();
+    let key = format!("engine:report-limit:report:{}:{}", run.execution_id, limit.refused_at);
+    assert!(
+        run.db()
+            .find_worker_proposal_by_idempotency_key(&run.execution_id, &key)
+            .unwrap()
+            .is_none(),
+        "a failed CI lookup must not leave a rejection for the next sweep to replay"
+    );
+
+    queue_ci.available.store(true, Ordering::SeqCst);
     assert_eq!(run.settle().await, ReportLimitOutcome::Ended);
     assert_eq!(run.status(), ExecutionStatus::Completed);
     assert_eq!(run.db().task_pr_url(&run.chore_id).unwrap().as_deref(), Some(PR_URL));
@@ -145,8 +304,8 @@ async fn a_report_without_its_pull_request_ends_with_a_question() {
     run.assert_ended_with_one_question().await;
 }
 
-/// The incident: the worker fell back to `propose blocked`, whose attention
-/// holds back every other backstop, and then went quiet.
+/// A worker falls back to `propose blocked`, whose attention holds back every
+/// other backstop, and then does nothing.
 #[tokio::test]
 async fn an_unanswered_blocked_signal_does_not_keep_the_run_alive() {
     let mut run = LimitedRun::new();

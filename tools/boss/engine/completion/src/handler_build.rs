@@ -46,6 +46,7 @@ impl WorkerCompletionHandler {
             branch_verifier: Arc::new(CommandBranchVerifier::new()),
             merge_queue_timeline: None,
             queue_ci_job_verifier: None,
+            queue_ci_github: Arc::new(boss_github::gh_runner::CommandGhRunner),
             branch_verifier_overridden: false,
             metrics: local_metrics,
             review_guide_waits: Default::default(),

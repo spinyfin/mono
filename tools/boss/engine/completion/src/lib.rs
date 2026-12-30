@@ -1811,6 +1811,10 @@ pub struct WorkerCompletionHandler {
     merge_queue_timeline: Option<Arc<dyn MergeQueueTimeline>>,
     /// Verifies queue-CI evidence in a report the engine files at the limit.
     queue_ci_job_verifier: Option<Arc<dyn boss_work_db::queue_ci_success::QueueCiJobVerifier>>,
+    /// Reads the GitHub state behind that verification. Production uses the
+    /// `gh` CLI; tests can replace a transient provider failure with success.
+    #[builder(skip = Arc::new(boss_github::gh_runner::CommandGhRunner))]
+    queue_ci_github: Arc<dyn boss_github::gh_runner::GhRunner>,
     /// True after [`Self::with_branch_verifier`] replaces the default
     /// command verifier. Timeline application then leaves the injected
     /// verifier in place.
