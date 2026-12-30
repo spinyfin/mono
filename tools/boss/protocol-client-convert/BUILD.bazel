@@ -13,6 +13,7 @@ rust_library(
         "//tools/boss/engine/client-operator:__pkg__",
     ],
     deps = [
+        "//tools/boss/engine/host-load",
         "//tools/boss/protocol",
         "//tools/boss/protocol-client:protocol-client-operator",
     ],
@@ -24,6 +25,7 @@ rust_test(
     crate = ":protocol-client-convert",
     edition = "2024",
     deps = [
+        "//tools/boss/engine/host-load",
         "//tools/boss/protocol",
         "//tools/boss/protocol-client:protocol-client-operator",
     ],

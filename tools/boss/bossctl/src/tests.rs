@@ -1128,3 +1128,51 @@ fn dispatch_concurrency_help_uses_current_pool_layout() {
     assert!(!help.contains("Deck 4"), "{help}");
     assert!(!help.contains("main workers 9-32"), "{help}");
 }
+
+#[test]
+fn retention_help_prints_the_shared_default_policies() {
+    use boss_engine_storage_values::retention_defaults as defaults;
+    assert_eq!(
+        defaults::execution::DEFAULT_MAX_AGE_SECS,
+        boss_engine::work::DEFAULT_RETENTION_MAX_AGE_SECS
+    );
+    assert_eq!(
+        defaults::execution::DEFAULT_KEEP_PER_WORK_ITEM,
+        boss_engine::work::DEFAULT_RETENTION_KEEP_PER_WORK_ITEM
+    );
+    assert_eq!(
+        defaults::attachments::DEFAULT_MAX_AGE_DAYS,
+        boss_engine::attachments::retention::DEFAULT_MAX_AGE_DAYS
+    );
+    assert_eq!(
+        defaults::attachments::DEFAULT_MAX_TOTAL_BYTES,
+        boss_engine::attachments::retention::DEFAULT_MAX_TOTAL_BYTES
+    );
+    assert_eq!(
+        defaults::home::DEFAULT_MAX_AGE_DAYS,
+        boss_engine::home_retention_sweep::DEFAULT_MAX_AGE_DAYS
+    );
+    assert_eq!(
+        defaults::home::DEFAULT_MAX_TOTAL_BYTES,
+        boss_engine::home_retention_sweep::DEFAULT_MAX_TOTAL_BYTES
+    );
+
+    let cases: &[(&[&str], &[&str])] = &[
+        (&["executions", "prune"], &["[default: 14]", "[default: 5]"]),
+        (&["attachments", "sweep"], &["[default: 90]", "[default: 1073741824]"]),
+        (&["codex-homes", "sweep"], &["[default: 14]", "[default: 524288000]"]),
+        (&["grok-homes", "sweep"], &["[default: 14]", "[default: 524288000]"]),
+        (&["agy-homes", "sweep"], &["[default: 14]", "[default: 524288000]"]),
+    ];
+    for (command, expected) in cases {
+        let mut argv = vec!["bossctl"];
+        argv.extend_from_slice(command);
+        argv.push("--help");
+        let help = Cli::try_parse_from(argv)
+            .expect_err("--help should display help without dispatching")
+            .to_string();
+        for value in *expected {
+            assert!(help.contains(value), "{command:?} help missing {value}: {help}");
+        }
+    }
+}

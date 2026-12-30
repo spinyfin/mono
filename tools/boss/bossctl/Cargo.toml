@@ -18,6 +18,7 @@ boss-build-info = { path = "../build-info" }
 boss-client = { path = "../client" }
 boss-execution-contracts = { path = "../engine/execution-contracts" }
 boss-engine = { path = "../engine/core" }
+boss-engine-storage-values = { path = "../engine/storage-values" }
 boss-engine-utils = { path = "../engine/utils" }
 boss-github = { path = "../github" }
 boss-log-files = { path = "../log-files" }
@@ -41,6 +42,7 @@ boss-client-grpc = { path = "../engine/client-grpc" }
 boss-client-operator = { path = "../engine/client-operator" }
 boss-feature-flags = { path = "../engine/feature-flags" }
 boss-work-db-fixtures = { path = "../engine/work-db-fixtures" }
+rusqlite = { workspace = true }
 tempfile = { workspace = true }
 tokio-stream = { workspace = true, features = ["net"] }
 tokio = { workspace = true, features = ["test-util"] }

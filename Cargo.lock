@@ -746,6 +746,7 @@ dependencies = [
  "bon",
  "boss-client-auth",
  "boss-client-grpc",
+ "boss-engine-host-load",
  "boss-feature-flags",
  "boss-protocol",
  "boss-protocol-client",
@@ -755,6 +756,7 @@ dependencies = [
  "hyper-util",
  "prost",
  "prost-types",
+ "rusqlite",
  "serde_json",
  "tempfile",
  "tokio",
@@ -2819,6 +2821,7 @@ dependencies = [
 name = "boss-protocol-client-convert"
 version = "0.1.0"
 dependencies = [
+ "boss-engine-host-load",
  "boss-protocol",
  "boss-protocol-client",
 ]
@@ -3612,6 +3615,7 @@ dependencies = [
  "boss-client-grpc",
  "boss-client-operator",
  "boss-engine",
+ "boss-engine-storage-values",
  "boss-engine-utils",
  "boss-execution-contracts",
  "boss-feature-flags",
@@ -3628,6 +3632,7 @@ dependencies = [
  "prost",
  "prost-types",
  "qrcode",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",

@@ -54,7 +54,7 @@ impl crate::sweep_loop::SweepOutcome for ExecutionRetentionSweepOutcome {
 pub fn spawn_loop(work_db: Arc<WorkDb>, interval: Duration) -> tokio::task::JoinHandle<()> {
     crate::sweep_loop::spawn_sweep_loop(interval, move || {
         let work_db = Arc::clone(&work_db);
-        async move { run_one_pass(work_db.as_ref()).await }
+        async move { crate::retention_pass::run_serialized(run_one_pass(work_db.as_ref())).await }
     })
 }
 

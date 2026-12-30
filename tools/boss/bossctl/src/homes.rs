@@ -9,9 +9,11 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::Subcommand;
 
-use boss_engine::home_retention_sweep::{DEFAULT_MAX_AGE_DAYS, DEFAULT_MAX_TOTAL_BYTES};
+use boss_engine::driver_home_retention::RetentionPolicy;
+use boss_engine::home_retention_sweep::{self, HomeRetentionSweepOutcome};
 
 use crate::open_state_db;
+use crate::retention_api;
 
 #[derive(Subcommand, Debug)]
 pub enum HomesAction {
@@ -21,11 +23,11 @@ pub enum HomesAction {
     Sweep {
         /// Only reclaim homes whose execution age anchor (`finished_at`,
         /// else `created_at`) is older than this many days.
-        #[arg(long, default_value_t = DEFAULT_MAX_AGE_DAYS)]
+        #[arg(long, default_value_t = boss_engine_storage_values::retention_defaults::home::DEFAULT_MAX_AGE_DAYS)]
         older_than_days: u64,
         /// Total-bytes backstop across retained terminal homes: once
         /// exceeded, the oldest are reclaimed first regardless of age.
-        #[arg(long, default_value_t = DEFAULT_MAX_TOTAL_BYTES)]
+        #[arg(long, default_value_t = boss_engine_storage_values::retention_defaults::home::DEFAULT_MAX_TOTAL_BYTES)]
         max_total_bytes: u64,
         /// Preview what would be deleted without deleting anything.
         #[arg(long)]
@@ -36,25 +38,86 @@ pub enum HomesAction {
     },
 }
 
+fn api_target(harness: &str) -> Option<retention_api::RetentionTarget> {
+    match harness {
+        boss_engine::driver::HARNESS_CODEX => Some(retention_api::RetentionTarget::CodexHomes),
+        boss_engine::driver::HARNESS_GROK => Some(retention_api::RetentionTarget::GrokHomes),
+        boss_engine::driver::HARNESS_AGY => Some(retention_api::RetentionTarget::AgyHomes),
+        _ => None,
+    }
+}
+
 /// Shared handler for `bossctl {codex,grok,agy}-homes sweep`.
 pub async fn homes_sweep(
     harness: &str,
+    socket_path: &Option<String>,
     json: bool,
     state_root: Option<PathBuf>,
     older_than_days: u64,
     max_total_bytes: u64,
     dry_run: bool,
 ) -> Result<()> {
-    let spec = boss_engine::home_retention_sweep::spec_for_harness(harness)
+    let spec = home_retention_sweep::spec_for_harness(harness)
         .ok_or_else(|| anyhow::anyhow!("unknown home retention harness: {harness}"))?;
+    let target =
+        api_target(harness).ok_or_else(|| anyhow::anyhow!("no typed retention operation for harness: {harness}"))?;
+    let policy = retention_api::RetentionPolicy {
+        max_age_secs: older_than_days.saturating_mul(24 * 60 * 60).min(i64::MAX as u64) as i64,
+        max_total_bytes,
+        keep_per_work_item: 0,
+    };
+    if let Some(report) =
+        retention_api::run_retention_pass(socket_path, state_root.as_deref(), target, policy, dry_run).await?
+    {
+        let outcome = HomeRetentionSweepOutcome {
+            scanned: report.scanned,
+            deleted: report.deleted,
+            deleted_bytes: report.deleted_bytes,
+            skipped_live: report.skipped_live,
+            kept_in_policy: report.kept_in_policy,
+            errors: report.errors,
+            already_absent: report.already_absent,
+            kept_for_transcripts: report.kept_for_transcripts,
+            kept_for_transcripts_bytes: report.kept_for_transcripts_bytes,
+        };
+        print_home_sweep(
+            spec.display_label,
+            json,
+            dry_run,
+            older_than_days,
+            max_total_bytes,
+            &outcome,
+        );
+        return Ok(());
+    }
+
     let db = open_state_db(state_root)?;
-    let policy = boss_engine::driver_home_retention::RetentionPolicy::new(
+    let policy = RetentionPolicy::new(
         std::time::Duration::from_secs(older_than_days.saturating_mul(24 * 60 * 60)),
         max_total_bytes,
     );
-    let outcome = boss_engine::home_retention_sweep::run_harness_pass_with_policy(&db, spec, &policy, dry_run).await;
+    let outcome = home_retention_sweep::run_harness_pass_with_policy(&db, spec, &policy, dry_run).await;
+    print_home_sweep(
+        spec.display_label,
+        json,
+        dry_run,
+        older_than_days,
+        max_total_bytes,
+        &outcome,
+    );
+    Ok(())
+}
+
+fn print_home_sweep(
+    display_label: &str,
+    json: bool,
+    dry_run: bool,
+    older_than_days: u64,
+    max_total_bytes: u64,
+    outcome: &HomeRetentionSweepOutcome,
+) {
     if json {
-        let mut output = serde_json::to_value(&outcome).expect("sweep counts serialize");
+        let mut output = serde_json::to_value(outcome).expect("sweep counts serialize");
         output["dry_run"] = dry_run.into();
         output["older_than_days"] = older_than_days.into();
         output["max_total_bytes"] = max_total_bytes.into();
@@ -64,7 +127,7 @@ pub async fn homes_sweep(
         println!(
             "{action} {} recorded {} home(s) ({} bytes); scanned={}, skipped_live={}, kept_in_policy={}, already_absent={}, errors={}, kept_for_transcripts={}, kept_for_transcripts_bytes={}",
             outcome.deleted,
-            spec.display_label,
+            display_label,
             outcome.deleted_bytes,
             outcome.scanned,
             outcome.skipped_live,
@@ -75,5 +138,4 @@ pub async fn homes_sweep(
             outcome.kept_for_transcripts_bytes
         );
     }
-    Ok(())
 }

@@ -39,10 +39,12 @@ mod hosts;
 mod hosts_api;
 mod live_status_display;
 mod merge_clicks;
+mod metrics_api;
 mod openrouter_concurrency;
 mod pause;
 mod probe;
 mod proposals;
+mod retention_api;
 mod review;
 mod review_views;
 mod selected_product;
@@ -1218,11 +1220,11 @@ enum ExecutionsAction {
     Prune {
         /// Only prune rows whose `created_at` is more than this many days
         /// old.
-        #[arg(long, default_value_t = boss_engine::work::DEFAULT_RETENTION_MAX_AGE_SECS / (24 * 60 * 60))]
+        #[arg(long, default_value_t = boss_engine_storage_values::retention_defaults::execution::DEFAULT_MAX_AGE_SECS / (24 * 60 * 60))]
         older_than_days: i64,
         /// Always keep at least this many of the most recent eligible
         /// executions per work item, regardless of age.
-        #[arg(long, default_value_t = boss_engine::work::DEFAULT_RETENTION_KEEP_PER_WORK_ITEM)]
+        #[arg(long, default_value_t = boss_engine_storage_values::retention_defaults::execution::DEFAULT_KEEP_PER_WORK_ITEM)]
         keep_per_work_item: u32,
         /// Preview what would be deleted without deleting anything.
         #[arg(long)]
@@ -1250,11 +1252,11 @@ enum AttachmentsAction {
     /// insert leaves behind). Live executions' evidence is never touched.
     Sweep {
         /// Only reclaim attachments created more than this many days ago.
-        #[arg(long, default_value_t = boss_engine::attachments::retention::DEFAULT_MAX_AGE_DAYS)]
+        #[arg(long, default_value_t = boss_engine_storage_values::retention_defaults::attachments::DEFAULT_MAX_AGE_DAYS)]
         older_than_days: u64,
         /// Total-bytes backstop across retained evidence: once exceeded, the
         /// oldest is reclaimed first regardless of age.
-        #[arg(long, default_value_t = boss_engine::attachments::retention::DEFAULT_MAX_TOTAL_BYTES)]
+        #[arg(long, default_value_t = boss_engine_storage_values::retention_defaults::attachments::DEFAULT_MAX_TOTAL_BYTES)]
         max_total_bytes: u64,
         /// Preview what would be reclaimed without changing anything.
         #[arg(long)]
@@ -1604,22 +1606,16 @@ async fn dispatch(cli: Cli) -> Result<()> {
         } => pause::automation_state(&cli.socket_path, cli.json).await,
         Command::Metrics {
             action: MetricsAction::List { prefix, state_root },
-        } => metrics_list(cli.json, state_root, prefix.as_deref()),
+        } => metrics_list(&cli.socket_path, cli.json, state_root, prefix.as_deref()).await,
         Command::Metrics {
             action: MetricsAction::Show { name, live, state_root },
-        } => {
-            if live {
-                metrics_show_live(&cli.socket_path, cli.json, name).await
-            } else {
-                metrics_show(cli.json, state_root, &name)
-            }
-        }
+        } => metrics_show(&cli.socket_path, cli.json, state_root, &name, live).await,
         Command::Metrics {
             action: MetricsAction::Github { hours, state_root },
-        } => metrics_github(cli.json, state_root, hours),
+        } => metrics_github(&cli.socket_path, cli.json, state_root, hours).await,
         Command::Metrics {
             action: MetricsAction::Host { window, state_root },
-        } => host_load::host_load(cli.json, state_root, &window),
+        } => host_load::host_load(&cli.socket_path, cli.json, state_root, &window).await,
         Command::Metrics {
             action: MetricsAction::Reset { name, all },
         } => {
@@ -1697,7 +1693,17 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     dry_run,
                     state_root,
                 },
-        } => executions_prune(cli.json, state_root, older_than_days, keep_per_work_item, dry_run),
+        } => {
+            executions_prune(
+                &cli.socket_path,
+                cli.json,
+                state_root,
+                older_than_days,
+                keep_per_work_item,
+                dry_run,
+            )
+            .await
+        }
         Command::CodexHomes {
             action:
                 homes::HomesAction::Sweep {
@@ -1709,6 +1715,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
         } => {
             homes::homes_sweep(
                 boss_engine::driver::HARNESS_CODEX,
+                &cli.socket_path,
                 cli.json,
                 state_root,
                 older_than_days,
@@ -1728,6 +1735,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
         } => {
             homes::homes_sweep(
                 boss_engine::driver::HARNESS_GROK,
+                &cli.socket_path,
                 cli.json,
                 state_root,
                 older_than_days,
@@ -1747,6 +1755,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
         } => {
             homes::homes_sweep(
                 boss_engine::driver::HARNESS_AGY,
+                &cli.socket_path,
                 cli.json,
                 state_root,
                 older_than_days,
@@ -1766,7 +1775,17 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     dry_run,
                     state_root,
                 },
-        } => attachments_sweep(cli.json, state_root, older_than_days, max_total_bytes, dry_run).await,
+        } => {
+            attachments_sweep(
+                &cli.socket_path,
+                cli.json,
+                state_root,
+                older_than_days,
+                max_total_bytes,
+                dry_run,
+            )
+            .await
+        }
         Command::Comments {
             action:
                 comments::CommentsAction::List {
@@ -1902,7 +1921,39 @@ pub(crate) fn open_state_db(state_root: Option<PathBuf>) -> Result<WorkDb> {
 /// `work_executions` rows. Opens `state.db` directly via [`resolve_db_path`]
 /// (same resolution `metrics`/`hosts` use), so it is always scoped to this
 /// install's own state, never a cross-install sweep.
-fn executions_prune(
+fn print_executions_prune(
+    json: bool,
+    dry_run: bool,
+    older_than_days: i64,
+    keep_per_work_item: u32,
+    deleted: u64,
+    driver_homes_reclaimed: u64,
+) {
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "deleted": deleted,
+                "driver_homes_reclaimed": driver_homes_reclaimed,
+                "dry_run": dry_run,
+                "older_than_days": older_than_days,
+                "keep_per_work_item": keep_per_work_item,
+            })
+        );
+    } else if dry_run {
+        println!(
+            "would delete {} terminal execution row(s) older than {}d (keeping {} most recent per work item)",
+            deleted, older_than_days, keep_per_work_item
+        );
+    } else {
+        println!(
+            "deleted {} terminal execution row(s) older than {}d (kept {} most recent per work item); reclaimed {} driver home(s)",
+            deleted, older_than_days, keep_per_work_item, driver_homes_reclaimed
+        );
+    }
+}
+
+fn executions_prune_from_db(
     json: bool,
     state_root: Option<PathBuf>,
     older_than_days: i64,
@@ -1918,30 +1969,50 @@ fn executions_prune(
     let outcome = db
         .prune_terminal_executions(policy, now_epoch, dry_run)
         .context("pruning terminal executions")?;
-
-    if json {
-        println!(
-            "{}",
-            serde_json::json!({
-                "deleted": outcome.deleted,
-                "driver_homes_reclaimed": outcome.driver_homes_reclaimed,
-                "dry_run": dry_run,
-                "older_than_days": older_than_days,
-                "keep_per_work_item": keep_per_work_item,
-            })
-        );
-    } else if dry_run {
-        println!(
-            "would delete {} terminal execution row(s) older than {}d (keeping {} most recent per work item)",
-            outcome.deleted, older_than_days, keep_per_work_item
-        );
-    } else {
-        println!(
-            "deleted {} terminal execution row(s) older than {}d (kept {} most recent per work item); reclaimed {} driver home(s)",
-            outcome.deleted, older_than_days, keep_per_work_item, outcome.driver_homes_reclaimed
-        );
-    }
+    print_executions_prune(
+        json,
+        dry_run,
+        older_than_days,
+        keep_per_work_item,
+        outcome.deleted,
+        outcome.driver_homes_reclaimed,
+    );
     Ok(())
+}
+
+async fn executions_prune(
+    socket_path: &Option<String>,
+    json: bool,
+    state_root: Option<PathBuf>,
+    older_than_days: i64,
+    keep_per_work_item: u32,
+    dry_run: bool,
+) -> Result<()> {
+    let policy = retention_api::RetentionPolicy {
+        max_age_secs: older_than_days.saturating_mul(24 * 60 * 60),
+        max_total_bytes: 0,
+        keep_per_work_item,
+    };
+    if let Some(report) = retention_api::run_retention_pass(
+        socket_path,
+        state_root.as_deref(),
+        retention_api::RetentionTarget::Executions,
+        policy,
+        dry_run,
+    )
+    .await?
+    {
+        print_executions_prune(
+            json,
+            dry_run,
+            older_than_days,
+            keep_per_work_item,
+            report.deleted,
+            report.driver_homes_reclaimed,
+        );
+        return Ok(());
+    }
+    executions_prune_from_db(json, state_root, older_than_days, keep_per_work_item, dry_run)
 }
 
 /// `bossctl attachments list` — stored screenshot evidence, newest first.
@@ -1997,26 +2068,13 @@ fn attachments_list(json: bool, state_root: Option<PathBuf>, work_item: Option<S
 /// `bossctl attachments sweep` — on-demand evidence retention. Mirrors
 /// [`homes::homes_sweep`]: same age + total-bytes policy shape, same
 /// `--dry-run`, same "a running engine already does this on a schedule".
-async fn attachments_sweep(
+fn print_attachments_sweep(
     json: bool,
-    state_root: Option<PathBuf>,
+    dry_run: bool,
     older_than_days: u64,
     max_total_bytes: u64,
-    dry_run: bool,
-) -> Result<()> {
-    let store_root = resolve_db_path(state_root.clone())?
-        .parent()
-        .map(Path::to_path_buf)
-        .ok_or_else(|| anyhow::anyhow!("cannot resolve the Boss state root from the state.db path"))?;
-    let db = open_state_db(state_root)?;
-    let store = boss_engine::attachments::AttachmentStore::under_state_root(&store_root);
-    let policy = boss_engine::attachments::AttachmentRetentionPolicy::new(
-        std::time::Duration::from_secs(older_than_days.saturating_mul(24 * 60 * 60)),
-        max_total_bytes,
-    );
-    let outcome =
-        boss_engine::attachment_retention_sweep::run_one_pass_with_policy(&db, &store, &policy, dry_run).await;
-
+    outcome: &boss_protocol_client_operator::v1::RetentionReport,
+) {
     if json {
         println!(
             "{}",
@@ -2058,7 +2116,68 @@ async fn attachments_sweep(
             outcome.errors
         );
     }
+}
+
+async fn attachments_sweep_from_db(
+    json: bool,
+    state_root: Option<PathBuf>,
+    older_than_days: u64,
+    max_total_bytes: u64,
+    dry_run: bool,
+) -> Result<()> {
+    let store_root = resolve_db_path(state_root.clone())?
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| anyhow::anyhow!("cannot resolve the Boss state root from the state.db path"))?;
+    let db = open_state_db(state_root)?;
+    let store = boss_engine::attachments::AttachmentStore::under_state_root(&store_root);
+    let policy = boss_engine::attachments::AttachmentRetentionPolicy::new(
+        std::time::Duration::from_secs(older_than_days.saturating_mul(24 * 60 * 60)),
+        max_total_bytes,
+    );
+    let outcome =
+        boss_engine::attachment_retention_sweep::run_one_pass_with_policy(&db, &store, &policy, dry_run).await;
+    let report = boss_protocol_client_operator::v1::RetentionReport {
+        scanned: outcome.scanned,
+        reclaimed_rows: outcome.reclaimed_rows,
+        deleted_blobs: outcome.deleted_blobs,
+        reclaimed_bytes: outcome.reclaimed_bytes,
+        skipped_live: outcome.skipped_live,
+        kept_in_policy: outcome.kept_in_policy,
+        orphans_deleted: outcome.orphans_deleted,
+        errors: outcome.errors,
+        ..Default::default()
+    };
+    print_attachments_sweep(json, dry_run, older_than_days, max_total_bytes, &report);
     Ok(())
+}
+
+async fn attachments_sweep(
+    socket_path: &Option<String>,
+    json: bool,
+    state_root: Option<PathBuf>,
+    older_than_days: u64,
+    max_total_bytes: u64,
+    dry_run: bool,
+) -> Result<()> {
+    let policy = retention_api::RetentionPolicy {
+        max_age_secs: older_than_days.saturating_mul(24 * 60 * 60).min(i64::MAX as u64) as i64,
+        max_total_bytes,
+        keep_per_work_item: 0,
+    };
+    if let Some(report) = retention_api::run_retention_pass(
+        socket_path,
+        state_root.as_deref(),
+        retention_api::RetentionTarget::Attachments,
+        policy,
+        dry_run,
+    )
+    .await?
+    {
+        print_attachments_sweep(json, dry_run, older_than_days, max_total_bytes, &report);
+        return Ok(());
+    }
+    attachments_sweep_from_db(json, state_root, older_than_days, max_total_bytes, dry_run).await
 }
 
 /// Format a millisecond timestamp as a human-friendly relative age
@@ -2151,11 +2270,23 @@ fn print_metric_row_short(row: &MetricRow, now_ms: u128, name_width: usize) {
     );
 }
 
-fn metrics_list(json: bool, state_root: Option<PathBuf>, prefix: Option<&str>) -> Result<()> {
-    let db_path = resolve_db_path(state_root)?;
-    let rows = load_metric_rows(db_path, prefix)?;
-    let now = now_epoch_ms();
+fn metric_row_from_live(entry: MetricLiveEntry) -> MetricRow {
+    let kind = match entry.kind.as_str() {
+        "counter" => "counter",
+        _ => "gauge",
+    };
+    MetricRow::builder()
+        .name(entry.name)
+        .description(entry.description)
+        .kind(kind)
+        .value(entry.value)
+        .timestamp_ms(entry.timestamp_ms)
+        .stale(entry.stale)
+        .build()
+}
 
+fn print_metric_rows(json: bool, rows: Vec<MetricRow>) {
+    let now = now_epoch_ms();
     if json {
         let entries: Vec<serde_json::Value> = rows
             .iter()
@@ -2179,15 +2310,33 @@ fn metrics_list(json: bool, state_root: Option<PathBuf>, prefix: Option<&str>) -
             print_metric_row_short(row, now, name_width);
         }
     }
+}
+
+fn metrics_list_from_db(json: bool, state_root: Option<PathBuf>, prefix: Option<&str>) -> Result<()> {
+    let db_path = resolve_db_path(state_root)?;
+    let rows = load_metric_rows(db_path, prefix)?;
+    print_metric_rows(json, rows);
     Ok(())
 }
 
-fn metrics_show(json: bool, state_root: Option<PathBuf>, name: &str) -> Result<()> {
-    let db_path = resolve_db_path(state_root)?;
-    let rows = load_metric_rows(db_path, None)?;
-    let now = now_epoch_ms();
+async fn metrics_list(
+    socket_path: &Option<String>,
+    json: bool,
+    state_root: Option<PathBuf>,
+    prefix: Option<&str>,
+) -> Result<()> {
+    if let Some(entries) =
+        metrics_api::list_metrics(socket_path, state_root.as_deref(), prefix.map(str::to_owned), false).await?
+    {
+        let rows = entries.into_iter().map(metric_row_from_live).collect();
+        print_metric_rows(json, rows);
+        return Ok(());
+    }
+    metrics_list_from_db(json, state_root, prefix)
+}
 
-    let row = rows.iter().find(|r| r.name == name);
+fn print_stored_metric_show(json: bool, name: &str, row: Option<&MetricRow>) {
+    let now = now_epoch_ms();
     match row {
         None => {
             if json {
@@ -2227,7 +2376,42 @@ fn metrics_show(json: bool, state_root: Option<PathBuf>, name: &str) -> Result<(
             }
         }
     }
+}
+
+fn metrics_show_from_db(json: bool, state_root: Option<PathBuf>, name: &str) -> Result<()> {
+    let db_path = resolve_db_path(state_root)?;
+    let rows = load_metric_rows(db_path, None)?;
+    let row = rows.iter().find(|r| r.name == name);
+    print_stored_metric_show(json, name, row);
     Ok(())
+}
+
+async fn metrics_show(
+    socket_path: &Option<String>,
+    json: bool,
+    state_root: Option<PathBuf>,
+    name: &str,
+    live: bool,
+) -> Result<()> {
+    // `--live` has always ignored `--state-root`; keep that contract.
+    let api_state_root = if live { None } else { state_root.as_deref() };
+    if let Some(entries) = metrics_api::list_metrics(socket_path, api_state_root, Some(name.to_owned()), live).await? {
+        if live {
+            let entry = entries.into_iter().find(|entry| entry.name == name);
+            print_metric_live_entry(json, name, entry.as_ref());
+        } else {
+            let row = entries
+                .into_iter()
+                .find(|entry| entry.name == name)
+                .map(metric_row_from_live);
+            print_stored_metric_show(json, name, row.as_ref());
+        }
+        return Ok(());
+    }
+    if live {
+        return metrics_show_live(socket_path, json, name.to_owned()).await;
+    }
+    metrics_show_from_db(json, state_root, name)
 }
 
 async fn metrics_show_live(socket_path: &Option<String>, json: bool, name: String) -> Result<()> {
@@ -2314,21 +2498,13 @@ fn points_per_hour(points: i64, span_ms: i64) -> Option<f64> {
 }
 
 /// Per-subsystem GitHub API attribution over a time window.
-fn metrics_github(json: bool, state_root: Option<PathBuf>, hours: u32) -> Result<()> {
-    let db_path = resolve_db_path(state_root)?;
-    let db = WorkDb::open_existing(db_path).context("opening state.db")?;
-    let since_ms = now_epoch_ms() as i64 - (hours as i64) * 3_600_000;
-
-    let buckets = db
-        .github_api_usage_by_caller(since_ms)
-        .context("reading github_api_calls from state.db")?;
-    let window = db
-        .github_api_usage_window(since_ms)
-        .context("reading github_api_calls window from state.db")?;
-    // A single sample spans zero time; treat the observed span as at
-    // least the gap between first and last row.
-    let span_ms = window.map(|(min, max)| max - min).unwrap_or(0);
-
+fn render_github_usage(
+    json: bool,
+    hours: u32,
+    since_ms: i64,
+    span_ms: i64,
+    buckets: Vec<metrics_api::GithubUsageBucket>,
+) {
     if json {
         let entries: Vec<serde_json::Value> = buckets
             .iter()
@@ -2354,12 +2530,12 @@ fn metrics_github(json: bool, state_root: Option<PathBuf>, hours: u32) -> Result
                 "usage": entries,
             })
         );
-        return Ok(());
+        return;
     }
 
     if buckets.is_empty() {
         println!("no github_api_calls rows in the last {hours}h (engine may not have made a call yet)");
-        return Ok(());
+        return;
     }
 
     let span_hours = span_ms as f64 / 3_600_000.0;
@@ -2427,10 +2603,82 @@ fn metrics_github(json: bool, state_root: Option<PathBuf>, hours: u32) -> Result
              as calls but contributes 0 units, so the rates above are a lower bound.",
         );
     }
+}
+
+fn metrics_github_from_db(json: bool, state_root: Option<PathBuf>, hours: u32) -> Result<()> {
+    let db_path = resolve_db_path(state_root)?;
+    let db = WorkDb::open_existing(db_path).context("opening state.db")?;
+    let since_ms = now_epoch_ms() as i64 - (hours as i64) * 3_600_000;
+
+    let buckets = db
+        .github_api_usage_by_caller(since_ms)
+        .context("reading github_api_calls from state.db")?
+        .into_iter()
+        .map(|bucket| metrics_api::GithubUsageBucket {
+            caller: bucket.caller,
+            api: bucket.api,
+            calls: bucket.calls,
+            points: bucket.points,
+            calls_without_reading: bucket.calls_without_reading,
+            errors: bucket.errors,
+            rate_limited: bucket.rate_limited,
+        })
+        .collect();
+    let window = db
+        .github_api_usage_window(since_ms)
+        .context("reading github_api_calls window from state.db")?;
+    // A single sample spans zero time; treat the observed span as at
+    // least the gap between first and last row.
+    let span_ms = window.map(|(min, max)| max - min).unwrap_or(0);
+    render_github_usage(json, hours, since_ms, span_ms, buckets);
     Ok(())
 }
 
-async fn metrics_reset(socket_path: &Option<String>, json: bool, name: Option<String>) -> Result<()> {
+async fn metrics_github(
+    socket_path: &Option<String>,
+    json: bool,
+    state_root: Option<PathBuf>,
+    hours: u32,
+) -> Result<()> {
+    let since_ms = now_epoch_ms() as i64 - (hours as i64) * 3_600_000;
+    if let Some(reply) = metrics_api::github_usage(socket_path, state_root.as_deref(), since_ms).await? {
+        render_github_usage(json, hours, reply.since_epoch_ms, reply.observed_span_ms, reply.buckets);
+        return Ok(());
+    }
+    metrics_github_from_db(json, state_root, hours)
+}
+
+fn print_metrics_reset(json: bool, name: &Option<String>, counters_reset: u64, gauges_reset: u64) {
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "status": "reset",
+                "name": name,
+                "counters_reset": counters_reset,
+                "gauges_reset": gauges_reset,
+            })
+        );
+    } else {
+        match name {
+            Some(n) => {
+                if counters_reset == 0 && gauges_reset == 0 {
+                    println!("metric not found: {n}");
+                } else {
+                    println!("reset {n} ({} counter(s), {} gauge(s))", counters_reset, gauges_reset);
+                }
+            }
+            None => {
+                println!(
+                    "reset all metrics ({} counter(s), {} gauge(s))",
+                    counters_reset, gauges_reset
+                );
+            }
+        }
+    }
+}
+
+async fn metrics_reset_legacy(socket_path: &Option<String>, json: bool, name: Option<String>) -> Result<()> {
     let mut client = connect(socket_path).await?;
     let response = client
         .send_request(&FrontendRequest::MetricsReset { name: name.clone() })
@@ -2442,33 +2690,7 @@ async fn metrics_reset(socket_path: &Option<String>, json: bool, name: Option<St
             counters_reset,
             gauges_reset,
         } => {
-            if json {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "status": "reset",
-                        "name": returned_name,
-                        "counters_reset": counters_reset,
-                        "gauges_reset": gauges_reset,
-                    })
-                );
-            } else {
-                match &name {
-                    Some(n) => {
-                        if counters_reset == 0 && gauges_reset == 0 {
-                            println!("metric not found: {n}");
-                        } else {
-                            println!("reset {n} ({} counter(s), {} gauge(s))", counters_reset, gauges_reset);
-                        }
-                    }
-                    None => {
-                        println!(
-                            "reset all metrics ({} counter(s), {} gauge(s))",
-                            counters_reset, gauges_reset
-                        );
-                    }
-                }
-            }
+            print_metrics_reset(json, &returned_name, counters_reset, gauges_reset);
             Ok(())
         }
         FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
@@ -2476,6 +2698,16 @@ async fn metrics_reset(socket_path: &Option<String>, json: bool, name: Option<St
         }
         other => bail!("engine returned unexpected response: {other:?}"),
     }
+}
+
+async fn metrics_reset(socket_path: &Option<String>, json: bool, name: Option<String>) -> Result<()> {
+    if let Some((returned_name, counters_reset, gauges_reset)) =
+        metrics_api::reset_metrics(socket_path, name.clone()).await?
+    {
+        print_metrics_reset(json, &returned_name, counters_reset, gauges_reset);
+        return Ok(());
+    }
+    metrics_reset_legacy(socket_path, json, name).await
 }
 
 /// One-shot diagnostic snapshot of the live-status pipeline. Mirrors

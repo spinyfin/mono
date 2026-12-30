@@ -57,6 +57,10 @@ The engine runs SSH/SCP provisioning for `hosts add` and `hosts probe`, using it
 
 Both runtime switches default on: turning `client_operator_api` off selects the previous database implementation for all hosts commands; turning `operator_host_provisioning` off selects terminal provisioning for add/probe only. These fallbacks require an explicit disabled-by-flag response from the engine.
 
+`metrics list|show|github|host|reset`, `executions prune`, `attachments sweep`, and `codex-homes|grok-homes|agy-homes sweep` also use the typed local engine API. The engine reads and resets its own metrics and runs each on-demand retention pass itself, serialized with the hourly passes. These commands now need a responding engine; an unavailable API or an older engine without the operation is an error, not a reason to open the database. `--state-root` selects the engine in that directory (except `metrics show --live` and `metrics reset`, which keep their socket-only behaviour).
+
+Turning `client_operator_api` off selects every command's previous implementation: the database for the metrics reads, prune and sweeps, and the older socket for `metrics show --live` and `metrics reset`. Turning `operator_retention_pass` off makes the engine answer `RunRetentionPass` as disabled-by-flag, so only prune and the sweeps run in `bossctl` as before. Both fallbacks require the explicit disabled-by-flag response.
+
 `devices` sets up the engine's Tailscale listener (`enable-listener`,
 `disable-listener`) and pairs, lists and revokes client devices (`pair`,
 `list`, `revoke <id>`). Unlike most verbs it is for the operator's own
