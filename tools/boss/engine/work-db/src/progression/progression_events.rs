@@ -1,5 +1,4 @@
-//! What ends a progression run's cooldown early, and the one-off reset of the
-//! calibrated cooldown value that predates it.
+//! What ends a progression run's cooldown early.
 //!
 //! The cooldown in [`crate::progression_candidates`] is a *fallback*: how long
 //! an item waits for progression to look again when nothing has happened. Two

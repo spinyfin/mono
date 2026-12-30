@@ -653,11 +653,36 @@ fn plan_of(conn: &rusqlite::Connection, sql: &str) -> Vec<String> {
         .unwrap()
 }
 
+fn normalized_sql(sql: &str) -> String {
+    sql.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The plan below explains a copy of the trigger's EXISTS text, so tie it back
+/// to the live trigger before relying on it.
+fn assert_postmortem_trigger_uses_plan_constant(conn: &rusqlite::Connection) {
+    let trigger_sql: String = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master
+             WHERE type = 'trigger' AND name = 'project_postmortem_task_changed'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let expected =
+        normalized_sql(&crate::project_postmortem::POSTMORTEM_TRIGGER_DONE_EXISTS_SQL.replace("?1", "OLD.project_id"));
+    let actual = normalized_sql(&trigger_sql);
+    assert!(
+        actual.contains(&expected),
+        "project_postmortem_task_changed no longer contains the SQL the plan test explains:\nexpected: {expected}\nactual: {actual}"
+    );
+}
+
 /// Project-scoped postmortem reads must seek `tasks_project_idx` under every
 /// statistics regime. `tasks_status_idx` would otherwise be a candidate for
 /// `status = 'done'` and walk every done task instead of one project.
 fn assert_postmortem_plans(label: &str, db: &WorkDb) {
     let conn = db.connect().unwrap();
+    assert_postmortem_trigger_uses_plan_constant(&conn);
     for (name, sql) in [
         ("latest", crate::project_postmortem::POSTMORTEM_LATEST_SQL),
         ("live open", crate::project_postmortem::POSTMORTEM_LIVE_OPEN_SQL),

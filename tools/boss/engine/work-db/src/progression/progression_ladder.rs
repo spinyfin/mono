@@ -1111,8 +1111,8 @@ pub(crate) struct LadderAnswerEffect {
 
 /// Apply the owner's answer to the engine's question, in the answer's
 /// transaction, dispatching on structured [`boss_protocol::ChoiceDisposition`]
-/// only (stored cards without `options` were repaired below the schema floor). See the
-/// module documentation for each choice.
+/// only; a card without `options` cannot be answered. See the module
+/// documentation for each choice.
 pub(crate) fn answer_in_tx(
     pending: &mut PendingEvents,
     tx: &Connection,
