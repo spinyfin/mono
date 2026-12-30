@@ -111,38 +111,31 @@ pub struct SubmitAttachmentOutcome {
     pub already_stored: bool,
 }
 
-const SELECT_WORK_ATTACHMENT: &str = "SELECT id, execution_id, work_item_id, caption, content_digest,
-            media_type, pixel_width, pixel_height, size_bytes, source_name,
-            created_at, reclaimed_at
-     FROM work_attachments";
+sql_table_mapper! {
+    const SELECT_WORK_ATTACHMENT from "work_attachments";
+    fn map_work_attachment -> WorkAttachment {
+        id, execution_id, work_item_id, caption, content_digest, media_type: (attachment_media_type_column),
+        pixel_width: (u32_column), pixel_height: (u32_column), size_bytes: (u64_column), source_name, created_at,
+        reclaimed_at,
+    }
+}
 
-/// Map a `work_attachments` row positionally from the `SELECT` above, per the
-/// DB-mapper convention: adding a column without mapping it is a compile
-/// error rather than a silent omission.
-///
 /// `media_type` is stored as TEXT with no `CHECK` (matching every sibling
 /// table's enum-as-TEXT convention). An unparseable value is a corrupt row,
 /// and failing the read is deliberate — coercing it to a default would mean
 /// serving a JPEG with `Content-Type: image/png`.
-fn map_work_attachment(row: &Row<'_>) -> rusqlite::Result<WorkAttachment> {
-    let media_raw: String = row.get(5)?;
-    let media_type = media_raw
+fn attachment_media_type_column(row: &Row<'_>, index: usize) -> rusqlite::Result<AttachmentMediaType> {
+    row.get::<_, String>(index)?
         .parse::<AttachmentMediaType>()
-        .map_err(|err| rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, err.into()))?;
-    Ok(WorkAttachment {
-        id: row.get(0)?,
-        execution_id: row.get(1)?,
-        work_item_id: row.get(2)?,
-        caption: row.get(3)?,
-        content_digest: row.get(4)?,
-        media_type,
-        pixel_width: row.get::<_, i64>(6)?.max(0) as u32,
-        pixel_height: row.get::<_, i64>(7)?.max(0) as u32,
-        size_bytes: row.get::<_, i64>(8)?.max(0) as u64,
-        source_name: row.get(9)?,
-        created_at: row.get(10)?,
-        reclaimed_at: row.get(11)?,
-    })
+        .map_err(|err| rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, err.into()))
+}
+
+fn u32_column(row: &Row<'_>, index: usize) -> rusqlite::Result<u32> {
+    Ok(row.get::<_, i64>(index)?.max(0) as u32)
+}
+
+fn u64_column(row: &Row<'_>, index: usize) -> rusqlite::Result<u64> {
+    Ok(row.get::<_, i64>(index)?.max(0) as u64)
 }
 
 fn find_by_replay_key(

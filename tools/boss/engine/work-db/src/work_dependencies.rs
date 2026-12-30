@@ -19,6 +19,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use boss_protocol::WorkItemDependency;
 
+use crate::sql_table_mapper;
+
 /// The edge type that gates dispatch. Storage permits other values
 /// for forward compatibility (`relates-to`, `duplicates`, …) but the
 /// dispatcher only reads `blocks` rows: [`gating_prereqs_for`] and
@@ -214,12 +216,12 @@ fn followup_of_root(conn: &Connection, id: &str, root_id: &str) -> Result<bool> 
 /// when a row is being deleted and the engine needs to cascade
 /// edge cleanup (Q10: deleted prerequisite drops edges).
 pub fn list_edges_touching(conn: &Connection, work_item_id: &str) -> Result<Vec<WorkItemDependency>> {
-    let mut stmt = conn.prepare(
-        "SELECT dependent_id, prerequisite_id, relation, created_at
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {WORK_ITEM_DEPENDENCY_COLUMNS}
          FROM work_item_dependencies
          WHERE dependent_id = ?1 OR prerequisite_id = ?1
-         ORDER BY created_at ASC, dependent_id ASC, prerequisite_id ASC",
-    )?;
+         ORDER BY created_at ASC, dependent_id ASC, prerequisite_id ASC"
+    ))?;
     let rows = stmt.query_map([work_item_id], map_edge)?;
     let mut out = Vec::new();
     for row in rows {
@@ -238,9 +240,11 @@ pub fn prerequisites_of(
 ) -> Result<Vec<WorkItemDependency>> {
     edges_for(
         conn,
-        "SELECT dependent_id, prerequisite_id, relation, created_at
+        &format!(
+            "SELECT {WORK_ITEM_DEPENDENCY_COLUMNS}
          FROM work_item_dependencies
-         WHERE dependent_id = ?1",
+         WHERE dependent_id = ?1"
+        ),
         work_item_id,
         relation,
         "prerequisite_id",
@@ -252,9 +256,11 @@ pub fn prerequisites_of(
 pub fn dependents_of(conn: &Connection, work_item_id: &str, relation: Option<&str>) -> Result<Vec<WorkItemDependency>> {
     edges_for(
         conn,
-        "SELECT dependent_id, prerequisite_id, relation, created_at
+        &format!(
+            "SELECT {WORK_ITEM_DEPENDENCY_COLUMNS}
          FROM work_item_dependencies
-         WHERE prerequisite_id = ?1",
+         WHERE prerequisite_id = ?1"
+        ),
         work_item_id,
         relation,
         "dependent_id",
@@ -295,9 +301,11 @@ pub fn query_edge(
     relation: &str,
 ) -> Result<Option<WorkItemDependency>> {
     conn.query_row(
-        "SELECT dependent_id, prerequisite_id, relation, created_at
+        &format!(
+            "SELECT {WORK_ITEM_DEPENDENCY_COLUMNS}
          FROM work_item_dependencies
-         WHERE dependent_id = ?1 AND prerequisite_id = ?2 AND relation = ?3",
+         WHERE dependent_id = ?1 AND prerequisite_id = ?2 AND relation = ?3"
+        ),
         params![dependent_id, prerequisite_id, relation],
         map_edge,
     )
@@ -312,13 +320,11 @@ pub fn would_create_cycle(conn: &Connection, dependent_id: &str, prerequisite_id
     Ok(cycle::path(conn, dependent_id, prerequisite_id)?.is_some())
 }
 
-fn map_edge(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkItemDependency> {
-    Ok(WorkItemDependency {
-        dependent_id: row.get(0)?,
-        prerequisite_id: row.get(1)?,
-        relation: row.get(2)?,
-        created_at: row.get(3)?,
-    })
+sql_table_mapper! {
+    const WORK_ITEM_DEPENDENCY_COLUMNS columns;
+    fn map_edge -> WorkItemDependency {
+        dependent_id, prerequisite_id, relation, created_at,
+    }
 }
 
 /// Whether `status` counts as a "satisfied" prerequisite for the

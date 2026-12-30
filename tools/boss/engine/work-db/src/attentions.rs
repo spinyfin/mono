@@ -25,20 +25,7 @@ use super::proposals::mark_followup_proposal_decided_in_tx;
 use super::*;
 use std::collections::HashSet;
 
-/// Canonical column order for `attention_groups` SELECTs. Must stay in
-/// lockstep with [`map_attention_group`].
-const GROUP_COLS: &str = "id, product_id, short_id, kind, \
-     association_project_id, association_task_id, source_kind, source_task_id, \
-     source_run_id, source_doc_path, source_doc_repo_remote_url, source_doc_branch, \
-     grouping_key, generation, state, produced_artifact_kind, produced_artifact_ref, \
-     created_at, actioned_at, dismissed_at, dismissed_reason";
-
-/// Canonical column order for `attentions` SELECTs. Must stay in lockstep
-/// with [`map_attention`].
-const ATTN_COLS: &str = "id, group_id, ordinal, source_anchor, answer_state, \
-     created_at, answered_at, question_type, prompt_text, choice_options, answer, \
-     proposed_name, proposed_description, proposed_effort, proposed_work_kind, \
-     rationale, confidence_source, score, linked_work_item_id, source_proposal_id, answer_actor";
+use crate::mappers::{ATTENTION_COLUMNS as ATTN_COLS, ATTENTION_GROUP_COLUMNS as GROUP_COLS};
 
 /// A group in `actioned`/`dismissed` is terminal: members can no longer be
 /// changed and new attentions for the same key form a fresh generation.

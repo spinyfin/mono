@@ -9,13 +9,13 @@ use boss_engine_storage_values::{
     StructuredHandoffSnapshot, V1CarryoverState, carryover_write_marker,
 };
 use boss_protocol::SharedFactKind;
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use super::coordinator_handoff_store::{
     HANDOFF_METADATA_KEY, LAST_V2_MIRROR_WRITE_ID_KEY, MAIN_WORKING_NOTES_ARCHIVE_KEY, MAIN_WORKING_NOTES_KEY,
     V1_ARCHIVE_METADATA_KEY, V1_CARRYOVER_METADATA_KEY, V1_CARRYOVER_STATE_KEY, private_reset_notes_metadata_key,
 };
-use crate::WorkDb;
+use crate::{WorkDb, sql_table_mapper};
 
 /// Independent migration id for `coordinator_shared_facts` and `coordinator_fact_cursors`.
 pub(crate) const MIGRATION_ID: &str = "20261228_1656_coordinator_shared_facts";
@@ -211,33 +211,13 @@ fn delete_meta(tx: &Transaction<'_>, key: &str) -> Result<()> {
     Ok(())
 }
 
-fn map_shared_fact(row: &Row<'_>) -> rusqlite::Result<SharedFact> {
-    let kind_raw: String = row.get(1)?;
-    let kind = kind_raw.parse::<SharedFactKind>().map_err(|err| {
-        rusqlite::Error::FromSqlConversionFailure(1, rusqlite::types::Type::Text, Box::new(std::io::Error::other(err)))
-    })?;
-    Ok(SharedFact {
-        id: row.get(0)?,
-        kind,
-        product_id: row.get(2)?,
-        body: row.get(3)?,
-        revision: row.get(4)?,
-        updated_seq: row.get(5)?,
-        created_at: row.get(6)?,
-        updated_at: row.get(7)?,
-        created_by_instance: row.get(8)?,
-        updated_by_instance: row.get(9)?,
-        updated_by_spawn_token: row.get(10)?,
-        expires_at: row.get(11)?,
-        removed_at: row.get(12)?,
-        removed_by_instance: row.get(13)?,
-        removal_reason: row.get(14)?,
-    })
+sql_table_mapper! {
+    const FACT_SELECT from "coordinator_shared_facts";
+    fn map_shared_fact -> SharedFact {
+        id, kind: parsed, product_id, body, revision, updated_seq, created_at, updated_at, created_by_instance,
+        updated_by_instance, updated_by_spawn_token, expires_at, removed_at, removed_by_instance, removal_reason,
+    }
 }
-
-const FACT_SELECT: &str = "SELECT id, kind, product_id, body, revision, updated_seq, created_at, updated_at, \
-     created_by_instance, updated_by_instance, updated_by_spawn_token, expires_at, removed_at, \
-     removed_by_instance, removal_reason FROM coordinator_shared_facts";
 
 fn current_max_seq_in_tx(tx: &Transaction<'_>) -> Result<i64> {
     let stored_next = get_meta(tx, SHARED_FACTS_NEXT_SEQ_KEY)?
@@ -1342,12 +1322,11 @@ impl WorkDb {
     /// Return all rows in `coordinator_shared_facts` (including soft-removed tombstones), for diagnostics/tests.
     #[cfg(test)]
     pub(crate) fn all_shared_fact_rows(&self) -> Result<Vec<SharedFact>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(&format!("{FACT_SELECT} ORDER BY updated_seq ASC, id ASC"))?;
-        let rows = stmt
-            .query_map([], map_shared_fact)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
+        self.query_vec(
+            &format!("{FACT_SELECT} ORDER BY updated_seq ASC, id ASC"),
+            [],
+            map_shared_fact,
+        )
     }
 }
 

@@ -15,7 +15,7 @@ use boss_engine_storage_values::work_item_history::{
 };
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 
-use crate::WorkDb;
+use crate::{WorkDb, sql_table_mapper};
 
 pub(crate) const TASK_SELECT_COLS: &str = "id, short_id, name, kind, status, blocked_reason, parent_task_id,
     created_at, updated_at, completed_at, deleted_at, archived_at, archived_by, archived_reason,
@@ -73,24 +73,12 @@ pub(crate) fn map_history_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<Hist
     })
 }
 
-pub(crate) fn map_history_audit_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryAuditRow> {
-    let lower_bound: i64 = row.get(8)?;
-    Ok(HistoryAuditRow {
-        id: row.get(0)?,
-        work_item_id: row.get(1)?,
-        property: row.get(2)?,
-        old_value: row.get(3)?,
-        new_value: row.get(4)?,
-        actor: row.get(5)?,
-        changed_at: row.get(6)?,
-        basis: row.get(7)?,
-        age_is_lower_bound: lower_bound != 0,
-        reason_code: row.get(9)?,
-        detail: row.get(10)?,
-        operation_id: row.get(11)?,
-        execution_id: row.get(12)?,
-        failure_error: row.get(13)?,
-    })
+sql_table_mapper! {
+    const HISTORY_AUDIT_COLUMNS columns;
+    pub(crate) fn map_history_audit_row -> HistoryAuditRow {
+        id, work_item_id, property, old_value, new_value, actor, changed_at, basis, age_is_lower_bound: flag,
+        reason_code, detail, operation_id, execution_id, failure_error,
+    }
 }
 
 fn placeholders(count: usize) -> String {
@@ -255,8 +243,7 @@ fn load_audit_rows(conn: &Connection, family_ids: &[String]) -> Result<Vec<Histo
     }
     let ph = placeholders(family_ids.len());
     let sql = format!(
-        "SELECT id, work_item_id, property, old_value, new_value, actor, changed_at, basis,
-                age_is_lower_bound, reason_code, detail, operation_id, execution_id, failure_error
+        "SELECT {HISTORY_AUDIT_COLUMNS}
          FROM task_status_audit
          WHERE work_item_id IN ({ph})
            AND property IN (

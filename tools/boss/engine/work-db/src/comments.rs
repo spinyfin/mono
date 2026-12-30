@@ -222,8 +222,11 @@ impl WorkDb {
 
     /// Fetch a single comment by id.
     pub fn get_comment(&self, comment_id: &str) -> Result<Option<WorkComment>> {
-        let conn = self.connect()?;
-        query_comment(&conn, comment_id)
+        self.query_opt(
+            &format!("SELECT {COMMENT_COLUMNS} FROM work_comments WHERE id = ?1"),
+            [comment_id],
+            map_comment,
+        )
     }
 
     /// [`Self::list_comments`], with each comment paired with its

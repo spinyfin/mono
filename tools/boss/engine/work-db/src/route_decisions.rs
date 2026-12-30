@@ -33,9 +33,15 @@ pub const ROUTE_MODE_ENFORCE: &str = "enforce";
 pub const ROUTE_LAUNCH_OUTCOME_STARTED: &str = "started";
 pub const ROUTE_LAUNCH_OUTCOME_FAILED_BEFORE_BRIEF: &str = "failed_before_brief";
 
-const COLUMNS: &str = "id, execution_id, decided_at, mode, policy_digest, work_class, band, tier, \
-    chosen_driver, chosen_model, chosen_effort, basis, legacy_driver, wait_reason, \
-    next_eligible_at, launch_outcome, trial_key, trial_arm, snapshot_json";
+sql_table_mapper! {
+    const SELECT_ROUTE_DECISION from "route_decisions";
+    const COLUMNS columns;
+    fn map_row -> RouteDecision {
+        id, execution_id, decided_at, mode, policy_digest, work_class, band, tier, chosen_driver, chosen_model,
+        chosen_effort, basis, legacy_driver, wait_reason, next_eligible_at, launch_outcome, trial_key, trial_arm,
+        snapshot_json,
+    }
+}
 
 /// One stored routing decision row.
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
@@ -178,30 +184,6 @@ pub struct RouteDecisionFilter {
     /// [`DEFAULT_ROUTE_DECISION_LIST_LIMIT`]; capped at
     /// [`MAX_ROUTE_DECISION_LIST_LIMIT`]).
     pub limit: Option<u32>,
-}
-
-fn map_row(row: &Row<'_>) -> rusqlite::Result<RouteDecision> {
-    Ok(RouteDecision {
-        id: row.get(0)?,
-        execution_id: row.get(1)?,
-        decided_at: row.get(2)?,
-        mode: row.get(3)?,
-        policy_digest: row.get(4)?,
-        work_class: row.get(5)?,
-        band: row.get(6)?,
-        tier: row.get(7)?,
-        chosen_driver: row.get(8)?,
-        chosen_model: row.get(9)?,
-        chosen_effort: row.get(10)?,
-        basis: row.get(11)?,
-        legacy_driver: row.get(12)?,
-        wait_reason: row.get(13)?,
-        next_eligible_at: row.get(14)?,
-        launch_outcome: row.get(15)?,
-        trial_key: row.get(16)?,
-        trial_arm: row.get(17)?,
-        snapshot_json: row.get(18)?,
-    })
 }
 
 fn validate_non_empty(field: &str, value: &str) -> Result<()> {
@@ -389,21 +371,20 @@ impl WorkDb {
     /// Return all recorded decisions for one execution, oldest first
     /// (`ORDER BY id ASC`).
     pub fn list_route_decisions_for_execution(&self, execution_id: &str) -> Result<Vec<RouteDecision>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {COLUMNS}
-               FROM route_decisions
-              WHERE execution_id = ?1
-              ORDER BY id ASC"
-        ))?;
-        let rows = stmt.query_map([execution_id], map_row)?;
-        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+        self.query_vec(
+            &format!("{SELECT_ROUTE_DECISION} WHERE execution_id = ?1 ORDER BY id ASC"),
+            [execution_id],
+            map_row,
+        )
     }
 
     /// Return the most recent decision for one execution, if any.
     pub fn latest_route_decision_for_execution(&self, execution_id: &str) -> Result<Option<RouteDecision>> {
-        let conn = self.connect()?;
-        latest_for_execution_on(&conn, execution_id)
+        self.query_opt(
+            &format!("{SELECT_ROUTE_DECISION} WHERE execution_id = ?1 ORDER BY id DESC LIMIT 1"),
+            [execution_id],
+            map_row,
+        )
     }
 
     /// List decisions matching `filter`, newest first

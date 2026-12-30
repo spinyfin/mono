@@ -59,34 +59,20 @@ pub struct CiFailureClassificationPatch {
     pub refunded_attempt_id: Option<String>,
 }
 
-const SELECT_COLUMNS: &str = "id, work_item_id, pr_url, head_sha, check_name, build_id, job_id, host, \
-    verdict, decision, matched_signature, signal_label, log_excerpt, retry_job_id, \
-    retry_source_job_id, prior_host, retry_host, same_host_retry, refunded_attempt_id, created_at";
+sql_table_mapper! {
+    const SELECT_COLUMNS columns;
+    const SELECT_COLUMNS_C columns "c.";
+    fn map_classification_row -> CiFailureClassification {
+        id, work_item_id, pr_url, head_sha, check_name, build_id, job_id, host, verdict, decision, matched_signature,
+        signal_label, log_excerpt, retry_job_id, retry_source_job_id, prior_host, retry_host, same_host_retry: flag,
+        refunded_attempt_id, created_at,
+    } else {
+        display_summary: None,
+    }
+}
 
 fn map_row(row: &Row<'_>) -> rusqlite::Result<CiFailureClassification> {
-    let mut item = CiFailureClassification {
-        id: row.get(0)?,
-        work_item_id: row.get(1)?,
-        pr_url: row.get(2)?,
-        head_sha: row.get(3)?,
-        check_name: row.get(4)?,
-        build_id: row.get(5)?,
-        job_id: row.get(6)?,
-        host: row.get(7)?,
-        verdict: row.get(8)?,
-        decision: row.get(9)?,
-        matched_signature: row.get(10)?,
-        signal_label: row.get(11)?,
-        log_excerpt: row.get(12)?,
-        retry_job_id: row.get(13)?,
-        retry_source_job_id: row.get(14)?,
-        prior_host: row.get(15)?,
-        retry_host: row.get(16)?,
-        same_host_retry: row.get::<_, i64>(17)? != 0,
-        refunded_attempt_id: row.get(18)?,
-        display_summary: None,
-        created_at: row.get(19)?,
-    };
+    let mut item = map_classification_row(row)?;
     item.display_summary = Some(item.format_summary());
     Ok(item)
 }
@@ -118,18 +104,18 @@ pub(crate) fn attach(conn: &Connection, tasks: &mut [Task], chores: &mut [Task],
     let Ok(ids_json) = serde_json::to_string(&ids) else {
         return;
     };
-    const SQL: &str = "SELECT c.id, c.work_item_id, c.pr_url, c.head_sha, c.check_name, c.build_id, c.job_id, c.host,
-                c.verdict, c.decision, c.matched_signature, c.signal_label, c.log_excerpt, c.retry_job_id,
-                c.retry_source_job_id, c.prior_host, c.retry_host, c.same_host_retry, c.refunded_attempt_id, c.created_at
+    let sql = format!(
+        "SELECT {SELECT_COLUMNS_C}
            FROM (SELECT DISTINCT value AS id FROM json_each(?1)) r
            CROSS JOIN tasks t ON t.id = r.id
            CROSS JOIN ci_failure_classifications c ON c.work_item_id = t.id
           WHERE (NULLIF(t.pr_head_sha, '') IS NULL
                  OR c.head_sha = t.pr_head_sha
                  OR c.decision IN ('extra_attempt_granted', 'attempt_refunded'))
-          ORDER BY c.work_item_id, c.created_at DESC, c.id DESC";
+          ORDER BY c.work_item_id, c.created_at DESC, c.id DESC"
+    );
     let result: Result<HashMap<String, Vec<CiFailureClassification>>> = (|| {
-        let mut stmt = conn.prepare(SQL)?;
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map([&ids_json], map_row)?;
         let mut by_item: HashMap<String, Vec<CiFailureClassification>> = HashMap::new();
         for row in rows {

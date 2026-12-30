@@ -89,28 +89,28 @@ impl WorkDb {
         limit: Option<u32>,
         pr_url_filter: Option<&str>,
     ) -> Result<Vec<boss_protocol::EditorialAction>> {
-        let conn = self.connect()?;
         let cap = limit.unwrap_or(LIST_EDITORIAL_ACTIONS_DEFAULT_LIMIT) as i64;
-        let rows = if let Some(pr_url) = pr_url_filter {
-            let mut stmt = conn.prepare(
+        if let Some(pr_url) = pr_url_filter {
+            self.query_vec(
                 "SELECT id, product_id, execution_id, pr_url, tool_command, action, reason, created_at
                    FROM editorial_actions
                   WHERE product_id = ?1 AND pr_url = ?2
                   ORDER BY created_at DESC, id DESC
                   LIMIT ?3",
-            )?;
-            collect_rows(stmt.query_map(params![product_id, pr_url, cap], map_editorial_action)?)?
+                params![product_id, pr_url, cap],
+                map_editorial_action,
+            )
         } else {
-            let mut stmt = conn.prepare(
+            self.query_vec(
                 "SELECT id, product_id, execution_id, pr_url, tool_command, action, reason, created_at
                    FROM editorial_actions
                   WHERE product_id = ?1
                   ORDER BY created_at DESC, id DESC
                   LIMIT ?2",
-            )?;
-            collect_rows(stmt.query_map(params![product_id, cap], map_editorial_action)?)?
-        };
-        Ok(rows)
+                params![product_id, cap],
+                map_editorial_action,
+            )
+        }
     }
 }
 

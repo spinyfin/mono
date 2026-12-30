@@ -315,11 +315,7 @@ impl WorkDb {
         product_id: &str,
         since_epoch_secs: Option<i64>,
     ) -> Result<Vec<boss_protocol::EffortEscalation>> {
-        let mut sql = String::from(
-            "SELECT id, product_id, work_item_id, original_level, new_level, markers, rule_id, created_at
-             FROM effort_escalations
-             WHERE product_id = ?1",
-        );
+        let mut sql = format!("{SELECT_EFFORT_ESCALATION} WHERE product_id = ?1");
         let mut params_vec: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(product_id.to_owned())];
         if let Some(since) = since_epoch_secs {
             sql.push_str(" AND CAST(created_at AS INTEGER) >= ?");

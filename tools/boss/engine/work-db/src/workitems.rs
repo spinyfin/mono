@@ -199,23 +199,27 @@ impl WorkDb {
     /// independently of a candidate set that may no longer include the
     /// execution.
     pub fn list_open_attention_items_of_kind(&self, kind: &str) -> Result<Vec<WorkAttentionItem>> {
-        self.query_vec("SELECT id, execution_id, work_item_id, kind, status, title, body_markdown, created_at, resolved_at, converted_task_id
-             FROM work_attention_items
+        self.query_vec(
+            &format!(
+                "{SELECT_ATTENTION_ITEM}
              WHERE kind = ?1
                AND status = 'open'
-             ORDER BY created_at ASC, id ASC", [kind], map_attention_item)
+             ORDER BY created_at ASC, id ASC"
+            ),
+            [kind],
+            map_attention_item,
+        )
     }
 
     pub fn list_attention_items(&self, execution_id: &str) -> Result<Vec<WorkAttentionItem>> {
         let conn = self.connect()?;
         ensure_execution_exists(&conn, execution_id)?;
 
-        let mut stmt = conn.prepare(
-            "SELECT id, execution_id, work_item_id, kind, status, title, body_markdown, created_at, resolved_at, converted_task_id
-             FROM work_attention_items
+        let mut stmt = conn.prepare(&format!(
+            "{SELECT_ATTENTION_ITEM}
              WHERE execution_id = ?1
-             ORDER BY created_at ASC, id ASC",
-        )?;
+             ORDER BY created_at ASC, id ASC"
+        ))?;
         let rows = stmt.query_map([execution_id], map_attention_item)?;
         collect_rows(rows)
     }

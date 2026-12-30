@@ -57,20 +57,12 @@ pub struct ResolvedAmbiguousClassification {
     pub reason: String,
 }
 
-fn map_extra_attempt(row: &Row<'_>) -> rusqlite::Result<CiCoordinatorExtraAttempt> {
-    Ok(CiCoordinatorExtraAttempt {
-        id: row.get(0)?,
-        product_id: row.get(1)?,
-        work_item_id: row.get(2)?,
-        pr_url: row.get(3)?,
-        head_sha: row.get(4)?,
-        gatekeeper_event_id: row.get(5)?,
-        granted: row.get::<_, i64>(6)? != 0,
-        focus: row.get(7)?,
-        reason: row.get(8)?,
-        consumed_attempt_id: row.get(9)?,
-        created_at: row.get(10)?,
-    })
+sql_table_mapper! {
+    const SELECT_EXTRA_ATTEMPT from "ci_coordinator_extra_attempts";
+    fn map_extra_attempt -> CiCoordinatorExtraAttempt {
+        id, product_id, work_item_id, pr_url, head_sha, gatekeeper_event_id, granted: flag, focus, reason,
+        consumed_attempt_id, created_at,
+    }
 }
 
 pub(crate) fn has_granted_extra_attempt_in_tx(conn: &Connection, work_item_id: &str, pr_url: &str) -> Result<bool> {
@@ -113,10 +105,7 @@ pub(crate) fn record_extra_attempt_in_tx(
         ],
     )?;
     Ok(conn.query_row(
-        "SELECT id, product_id, work_item_id, pr_url, head_sha, gatekeeper_event_id,
-                granted, focus, reason, consumed_attempt_id, created_at
-           FROM ci_coordinator_extra_attempts
-          WHERE id = ?1",
+        &format!("{SELECT_EXTRA_ATTEMPT} WHERE id = ?1"),
         [&id],
         map_extra_attempt,
     )?)

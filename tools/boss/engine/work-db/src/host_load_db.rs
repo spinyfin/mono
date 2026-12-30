@@ -14,31 +14,14 @@ use boss_engine_host_load::{HostSample, SampleStore};
 
 use super::*;
 
-const COLUMNS: &str = "ts_ms, logical_cpus, load_avg_1m, load_avg_5m, load_avg_15m, \
-     cpu_busy_pct, cpu_user_pct, cpu_system_pct, cpu_idle_pct, \
-     mem_total_bytes, mem_used_bytes, mem_compressor_bytes, mem_free_bytes, mem_available_bytes, \
-     mem_pressure_level_pct, swap_total_bytes, swap_used_bytes";
-
-fn map_sample(row: &Row<'_>) -> rusqlite::Result<HostSample> {
-    Ok(HostSample {
-        ts_ms: row.get(0)?,
-        logical_cpus: row.get(1)?,
-        load_avg_1m: row.get(2)?,
-        load_avg_5m: row.get(3)?,
-        load_avg_15m: row.get(4)?,
-        cpu_busy_pct: row.get(5)?,
-        cpu_user_pct: row.get(6)?,
-        cpu_system_pct: row.get(7)?,
-        cpu_idle_pct: row.get(8)?,
-        mem_total_bytes: row.get(9)?,
-        mem_used_bytes: row.get(10)?,
-        mem_compressor_bytes: row.get(11)?,
-        mem_free_bytes: row.get(12)?,
-        mem_available_bytes: row.get(13)?,
-        mem_pressure_level_pct: row.get(14)?,
-        swap_total_bytes: row.get(15)?,
-        swap_used_bytes: row.get(16)?,
-    })
+sql_table_mapper! {
+    const COLUMNS columns;
+    const SELECT_HOST_SAMPLE from "host_load_samples";
+    fn map_sample -> HostSample {
+        ts_ms, logical_cpus, load_avg_1m, load_avg_5m, load_avg_15m, cpu_busy_pct, cpu_user_pct, cpu_system_pct,
+        cpu_idle_pct, mem_total_bytes, mem_used_bytes, mem_compressor_bytes, mem_free_bytes, mem_available_bytes,
+        mem_pressure_level_pct, swap_total_bytes, swap_used_bytes,
+    }
 }
 
 impl SampleStore for WorkDb {
@@ -93,26 +76,20 @@ impl WorkDb {
 
     /// Samples at or after `since_ms`, oldest first.
     pub fn host_load_samples_since(&self, since_ms: i64) -> Result<Vec<HostSample>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {COLUMNS} FROM host_load_samples WHERE ts_ms >= ?1 ORDER BY ts_ms ASC"
-        ))?;
-        let rows = stmt
-            .query_map([since_ms], map_sample)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
+        self.query_vec(
+            &format!("{SELECT_HOST_SAMPLE} WHERE ts_ms >= ?1 ORDER BY ts_ms ASC"),
+            [since_ms],
+            map_sample,
+        )
     }
 
     /// The most recent sample, if any have been recorded.
     pub fn host_load_latest(&self) -> Result<Option<HostSample>> {
-        let conn = self.connect()?;
-        Ok(conn
-            .query_row(
-                &format!("SELECT {COLUMNS} FROM host_load_samples ORDER BY ts_ms DESC LIMIT 1"),
-                [],
-                map_sample,
-            )
-            .optional()?)
+        self.query_opt(
+            &format!("{SELECT_HOST_SAMPLE} ORDER BY ts_ms DESC LIMIT 1"),
+            [],
+            map_sample,
+        )
     }
 }
 
