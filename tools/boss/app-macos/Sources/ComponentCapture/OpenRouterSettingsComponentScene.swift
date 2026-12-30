@@ -33,7 +33,7 @@ enum OpenRouterSettingsComponentScene {
             "estimated_microusd": estimated,
             "reserved_microusd": reserved,
             "unmeasured_runs": unmeasured,
-            "spend_incomplete": estimated + reserved > 0 || state == "unavailable",
+            "spend_incomplete": state == "unavailable",
             "state": state,
             "held": state == "limit_reached" || state == "unavailable",
             // Monday 2027-01-04, 00:00 UTC.
@@ -75,7 +75,7 @@ enum OpenRouterSettingsComponentScene {
         [
             Variant(
                 title: "Spend partly estimated",
-                budget: budget(spent: 6_150_000, estimated: 750_000, reserved: 1_000_000, unmeasured: 1)),
+                budget: budget(spent: 6_150_000, estimated: 750_000, reserved: 500_000, unmeasured: 1)),
             Variant(
                 title: "Spend unavailable",
                 budget: budget(

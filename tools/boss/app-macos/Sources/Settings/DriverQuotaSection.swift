@@ -650,7 +650,11 @@ struct DriverQuotaRow: View {
         if let dispatch, dispatch.state.holdsDispatch {
             return dispatch.untilEpochS
         }
-        return openrouterBudgetHold?.resetsAtEpochS
+        guard let budget = openrouterBudgetHold,
+              budget.state == .limitReached,
+              budget.limitUsd != 0
+        else { return nil }
+        return budget.resetsAtEpochS
     }
 
     var statusIsHold: Bool {
