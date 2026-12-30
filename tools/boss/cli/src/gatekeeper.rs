@@ -1,9 +1,10 @@
 //! Inspect and resolve the engine's background question evaluations.
 use crate::{CliError, RunContext, connect_for_work, print_entity, unexpected_event};
 use boss_protocol::{
-    CandidateRejectReason, CandidateReviewVerdict, CiCoordinatorClassification, FollowupMemberOverride, FrontendEvent,
-    FrontendRequest, GatekeeperFollowupAction, GatekeeperResolution, GatekeeperSplitPiece, GatekeeperSplitPlan,
-    OperatorAnswer, OperatorAnswerType, OperatorQuestion, ProjectPlanReviewVerdict,
+    CandidateRejectReason, CandidateReviewVerdict, CiCoordinatorClassification, FollowupMemberOverride, FollowupPart,
+    FrontendEvent, FrontendRequest, GatekeeperFollowupAction, GatekeeperResolution, GatekeeperSplitPiece,
+    GatekeeperSplitPlan, OperatorAnswer, OperatorAnswerType, OperatorQuestion, ProjectPlanReviewVerdict,
+    ProposedOutcome,
 };
 use clap::{Args, Subcommand, ValueEnum};
 
@@ -295,6 +296,16 @@ pub(crate) struct ResolveArgs {
     /// Closed-set reject reason for `--outcome candidate-review --verdict reject`.
     #[arg(long)]
     reason: Option<String>,
+    /// What you propose for left-out work kept by `--outcome candidate-review`.
+    #[arg(long = "follow-up", value_parser = ["file", "drop"])]
+    follow_up: Option<String>,
+    /// JSON list of `{title, brief, fits_one_pr}` correcting or splitting a
+    /// `--follow-up file` proposal; omit to confirm the proposed one.
+    #[arg(long = "parts-file")]
+    parts_file: Option<std::path::PathBuf>,
+    /// Why `--follow-up drop` proposes dropping; omit to confirm a proposed drop.
+    #[arg(long = "drop-reason")]
+    drop_reason: Option<String>,
     /// JSON outcome with situation, decision, reason, and actions (a list of Markdown strings).
     #[arg(long)]
     summary: Option<String>,
@@ -403,6 +414,35 @@ fn parse_bool_choice(raw: &str, flag: &str) -> Result<bool, CliError> {
     }
 }
 
+/// The `--follow-up` outcome. Without parts or a reason it confirms what is
+/// already proposed.
+fn follow_up_outcome(
+    follow_up: Option<&str>,
+    parts_file: Option<std::path::PathBuf>,
+    drop_reason: Option<String>,
+) -> Result<Option<Box<ProposedOutcome>>, CliError> {
+    let outcome = match follow_up {
+        Some("file") if drop_reason.is_none() => {
+            let parts = match parts_file {
+                Some(path) => serde_json::from_str::<Vec<FollowupPart>>(&read_file(&path)?)
+                    .map_err(|error| CliError::usage(format!("Invalid parts JSON: {error}")))?,
+                None => Vec::new(),
+            };
+            ProposedOutcome::File { parts }
+        }
+        Some("drop") if parts_file.is_none() => ProposedOutcome::Drop {
+            reason: drop_reason.unwrap_or_default(),
+        },
+        None if parts_file.is_none() && drop_reason.is_none() => return Ok(None),
+        _ => {
+            return Err(CliError::usage(
+                "--parts-file needs --follow-up file; --drop-reason needs --follow-up drop.",
+            ));
+        }
+    };
+    Ok(Some(Box::new(outcome)))
+}
+
 impl ResolveArgs {
     fn request(self) -> Result<FrontendRequest, CliError> {
         let raw_outcome = match (self.summary, self.summary_file) {
@@ -427,6 +467,13 @@ impl ResolveArgs {
             || self.size_reason.is_some()
             || !self.scope_decisions.is_empty()
             || self.scope_decisions_file.is_some();
+        if (self.follow_up.is_some() || self.parts_file.is_some() || self.drop_reason.is_some())
+            && !matches!(self.outcome, Outcome::CandidateReview)
+        {
+            return Err(CliError::usage(
+                "--follow-up, --parts-file and --drop-reason only apply to --outcome candidate-review.",
+            ));
+        }
         if self.convergence_file.is_some() && !matches!(self.outcome, Outcome::ProjectPlanReview) {
             return Err(CliError::usage(
                 "--convergence-file requires --outcome project-plan-review.",
@@ -508,10 +555,16 @@ impl ResolveArgs {
                     }
                     None
                 };
-                GatekeeperResolution::CandidateReview {
-                    verdict,
-                    reason,
-                    question,
+                match follow_up_outcome(self.follow_up.as_deref(), self.parts_file, self.drop_reason)? {
+                    None => GatekeeperResolution::CandidateReview {
+                        verdict,
+                        reason,
+                        question,
+                    },
+                    Some(follow_up) if verdict == CandidateReviewVerdict::Keep => {
+                        GatekeeperResolution::CandidateKeep { follow_up }
+                    }
+                    Some(_) => return Err(CliError::usage("Only KEEP takes --follow-up")),
                 }
             }
             Outcome::ProjectPlanReview => {

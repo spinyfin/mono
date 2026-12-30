@@ -895,6 +895,7 @@ mod ingress_writer;
 mod insert_helpers;
 mod kiro_concurrency;
 mod launch_evidence;
+mod left_out_work;
 mod legacy_store_cleanup;
 mod list_filter;
 pub mod lock_stats;

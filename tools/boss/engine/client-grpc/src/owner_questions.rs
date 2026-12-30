@@ -365,8 +365,21 @@ pub fn apply_card_confirmations(question: &mut OwnerQuestion, card: &AnswerCardK
 
 /// Overlay what else the answer transaction does for particular answers.
 pub fn apply_consequence_confirmations(question: &mut OwnerQuestion, consequences: &[(String, AnswerConsequence)]) {
+    // A card that states what each choice does is the only source for that:
+    // the general follow-up wording would be false on it.
+    let card_states_effects = question
+        .scope_deferral
+        .iter()
+        .chain(
+            question
+                .choice_items
+                .iter()
+                .filter_map(|item| item.scope_deferral.as_ref()),
+        )
+        .any(|scope| !scope.choice_effects.is_empty());
     for (answer, consequence) in consequences {
         let effect = match consequence {
+            AnswerConsequence::ArchivesFollowups if card_states_effects => continue,
             AnswerConsequence::ArchivesFollowups => EFFECT_ARCHIVE_FOLLOWUPS,
             AnswerConsequence::AllowsMerge => EFFECT_ALLOWS_MERGE,
             AnswerConsequence::ClosesItem => EFFECT_CLOSE_ITEM,
@@ -567,6 +580,7 @@ fn map_scope_deferral(status: &ScopeDeferralStatus) -> OwnerQuestionScopeDeferra
         reject_effect: status.reject_effect.clone(),
         archived_task_ids: status.archived_task_ids.clone(),
         records: status.records.iter().map(map_scope_deferral_record).collect(),
+        choice_effects: status.choice_effects.clone(),
     }
 }
 

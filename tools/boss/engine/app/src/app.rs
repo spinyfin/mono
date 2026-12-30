@@ -1515,6 +1515,8 @@ impl ServerState {
         work_db.set_deferred_scope_classified_routing(
             feature_flags.is_enabled(boss_feature_flags::DEFERRED_SCOPE_CLASSIFIED_ROUTING_FLAG),
         )?;
+        work_db
+            .set_left_out_work_outcomes(feature_flags.is_enabled(boss_feature_flags::LEFT_OUT_WORK_OUTCOMES_FLAG))?;
         boss_engine_merge_poller::set_merge_mutation_rate_limit_guard_enabled(
             feature_flags.is_enabled(boss_feature_flags::MERGE_MUTATION_RATE_LIMIT_GUARD_FLAG),
         );

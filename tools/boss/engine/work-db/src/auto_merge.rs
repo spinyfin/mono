@@ -481,9 +481,11 @@ fn task_is_admissible(conn: &Connection, decision: &AutoMergeDecision) -> Result
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    Ok(facts.is_some_and(|(url, admissible)| {
+    let admissible = facts.is_some_and(|(url, admissible)| {
         admissible && url.as_deref().and_then(canonical_pr_url).as_deref() == Some(decision.pr_url.as_str())
-    }))
+    });
+    // Work left out of the PR is filed or dropped before it merges.
+    Ok(admissible && !crate::left_out_work::holds_merge(conn, &decision.work_item_id)?)
 }
 
 fn observation_facts(conn: &Connection, work_item_id: &str) -> Result<(Option<String>, i64)> {

@@ -80,7 +80,7 @@ pub(crate) fn operator_question_lines(record: &OperatorQuestionRecord) -> Vec<St
     } = &q.answer_type
     {
         if let Some(deferral) = scope_deferral {
-            lines.extend(scope_deferral_lines(deferral, "  "));
+            lines.extend(scope_deferral_lines(deferral, choices, "  "));
         }
         lines.push("  Options:".into());
         if options.len() == choices.len() {
@@ -145,7 +145,7 @@ pub(crate) fn operator_question_lines(record: &OperatorQuestionRecord) -> Vec<St
                 lines.push(format!("      {label}: {url}"));
             }
             if let Some(status) = &item.scope_deferral {
-                lines.extend(scope_deferral_lines(status, "      "));
+                lines.extend(scope_deferral_lines(status, choices, "      "));
             }
         }
         lines.push("  Options per item:".into());
@@ -182,7 +182,7 @@ pub(crate) fn operator_question_lines(record: &OperatorQuestionRecord) -> Vec<St
 
 /// What a scope decision gives up, what tracks it and what each answer does.
 /// Shared by whole-card and per-finding questions.
-fn scope_deferral_lines(deferral: &ScopeDeferralStatus, indent: &str) -> Vec<String> {
+fn scope_deferral_lines(deferral: &ScopeDeferralStatus, choices: &[String], indent: &str) -> Vec<String> {
     let mut lines = Vec::new();
     if deferral.required_by_original_brief {
         lines.push(format!("{indent}Notice: The original brief required this."));
@@ -207,9 +207,15 @@ fn scope_deferral_lines(deferral: &ScopeDeferralStatus, indent: &str) -> Vec<Str
             ));
         }
     }
-    lines.push(format!("{indent}Confirm effect: {}", deferral.confirm_effect));
-    if let Some(reject_effect) = deferral.reject_effect.as_deref() {
-        lines.push(format!("{indent}Reject effect: {reject_effect}"));
+    if !choices.is_empty() && deferral.choice_effects.len() == choices.len() {
+        for (choice, effect) in choices.iter().zip(&deferral.choice_effects) {
+            lines.push(format!("{indent}{choice}: {effect}"));
+        }
+    } else {
+        lines.push(format!("{indent}Confirm effect: {}", deferral.confirm_effect));
+        if let Some(reject_effect) = deferral.reject_effect.as_deref() {
+            lines.push(format!("{indent}Reject effect: {reject_effect}"));
+        }
     }
     if !deferral.archived_task_ids.is_empty() {
         lines.push(format!(

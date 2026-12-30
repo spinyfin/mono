@@ -63,6 +63,40 @@ fn check_duplicate(conn: &Connection, candidate: &CandidateTask) -> Result<()> {
     Ok(())
 }
 
+/// Reopen a rejected or lapsed candidate on the owner's say-so. The caller
+/// checks that the candidate is closed.
+pub(crate) fn reopen_candidate_in_transaction(
+    pending: &mut PendingEvents,
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+) -> Result<()> {
+    let candidate = get_candidate_in_tx(tx, id)?.context("candidate not found")?;
+    if candidate.state == "kept" {
+        // A lapsed candidate that was already kept preserves its Keep verdict
+        // and review audit so it remains acceptable even when its origins were deleted.
+        tx.execute(
+            "UPDATE candidate_tasks SET closure_reason = NULL, duplicate_task_id = NULL,
+             owner_final = 1, updated_at = ?2 WHERE id = ?1",
+            params![id, now_string()],
+        )?;
+    } else {
+        crate::candidate_review::finish_candidate_review_in_transaction(
+            pending,
+            tx,
+            id,
+            "Candidate restored",
+            "candidate_restored",
+        )?;
+        tx.execute(
+            "UPDATE candidate_tasks SET state = 'unreviewed', rejection_reason = NULL, rejected_at = NULL,
+             closure_reason = NULL, duplicate_task_id = NULL, owner_final = 1, updated_at = ?2 WHERE id = ?1",
+            params![id, now_string()],
+        )?;
+        tx.execute("DELETE FROM candidate_reviews WHERE candidate_id = ?1", [id])?;
+    }
+    Ok(())
+}
+
 /// Where the accepter wants a candidate placed. The default follows the
 /// origin's project; the two fields are mutually exclusive.
 #[derive(Debug, Clone, Copy, Default)]
@@ -310,29 +344,7 @@ impl WorkDb {
         active_product(&tx, &candidate)?;
         check_duplicate(&tx, &candidate)?;
         let mut pending = PendingEvents::new();
-        if candidate.state == "kept" {
-            // A lapsed candidate that was already kept preserves its Keep verdict
-            // and review audit so it remains acceptable even when its origins were deleted.
-            tx.execute(
-                "UPDATE candidate_tasks SET closure_reason = NULL, duplicate_task_id = NULL,
-                 owner_final = 1, updated_at = ?2 WHERE id = ?1",
-                params![id, now_string()],
-            )?;
-        } else {
-            crate::candidate_review::finish_candidate_review_in_transaction(
-                &mut pending,
-                &tx,
-                id,
-                "Candidate restored",
-                "candidate_restored",
-            )?;
-            tx.execute(
-                "UPDATE candidate_tasks SET state = 'unreviewed', rejection_reason = NULL, rejected_at = NULL,
-                 closure_reason = NULL, duplicate_task_id = NULL, owner_final = 1, updated_at = ?2 WHERE id = ?1",
-                params![id, now_string()],
-            )?;
-            tx.execute("DELETE FROM candidate_reviews WHERE candidate_id = ?1", [id])?;
-        }
+        reopen_candidate_in_transaction(&mut pending, &tx, id)?;
         crate::deferred_scope_tracking::refresh_candidate_notices(&tx, id)?;
         let result = details(&tx, get_candidate_in_tx(&tx, id)?.context("candidate not found")?)?;
         for origin in &result.origins {

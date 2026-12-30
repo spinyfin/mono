@@ -438,6 +438,33 @@ pub(super) async fn execute_merge_when_ready(input: MergeExecutionInput) {
                 return;
             }
         };
+        match work_db.check_left_out_work_before_merge(&work_item_id) {
+            Ok(false) => {}
+            Ok(true) => {
+                refuse_merge_when_ready_typed(
+                    &sink,
+                    &request_id,
+                    &work_item_id,
+                    ClientMergeRefusalReason::OpenQuestion,
+                    "Decide what happens to the work left out of this PR before merging.".to_owned(),
+                );
+                return;
+            }
+            Err(err) => {
+                merge_storage_error(
+                    &sink,
+                    &request_id,
+                    &work_item_id,
+                    merge_error(
+                        &work_item_id,
+                        pr_url.as_deref(),
+                        "Left-out work could not be checked; try again.",
+                        &err,
+                    ),
+                );
+                return;
+            }
+        }
         let is_conflict_blocked = task_status == TaskStatus::Blocked
             && blocked_reason.as_deref() == Some("merge_conflict")
             && pr_mergeable_state.as_deref() != Some("mergeable");

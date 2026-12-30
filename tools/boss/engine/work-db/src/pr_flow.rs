@@ -651,6 +651,9 @@ impl WorkDb {
 
         let updated_execution = query_execution(&tx, execution_id).require("execution", execution_id)?;
         let updated_task = query_task(&tx, &work_item_id).require("task", &work_item_id)?;
+        if !stale_merge {
+            crate::left_out_work::raise_leftover_in_tx(&mut pending, &tx, &work_item_id, &now)?;
+        }
         stage_execution_terminal(&mut pending, &tx, execution_id, &work_item_id)?;
         commit_and_publish(tx, pending, &self.event_bus)?;
         Ok(Some(WorkerPrCompletion {
@@ -920,6 +923,7 @@ impl WorkDb {
                 None,
             )?;
         }
+        crate::left_out_work::raise_leftover_in_tx(&mut pending, &tx, &work_item_id, &now)?;
         stage_execution_terminal(&mut pending, &tx, execution_id, &work_item_id)?;
         commit_and_publish(tx, pending, &self.event_bus)?;
         Ok(Some(WorkerPrCompletion {
@@ -2176,6 +2180,7 @@ impl WorkDb {
             params![task.id, pr_url, now, merged_head_sha],
         )?;
         crate::deferred_scope_owner_gate::raise_pending_major_deferrals_in_tx(&tx, &mut pending, &origin_id)?;
+        crate::left_out_work::raise_leftover_in_tx(&mut pending, &tx, &origin_id, &now)?;
         cascade_dependents_after_prereq_status_change(&mut pending, &tx, &task.id, "done", &now)?;
         // merge_order sequencing (direction 2): order the pair. Any in-flight
         // merge_order sibling of this just-merged task is now the "later" side

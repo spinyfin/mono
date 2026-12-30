@@ -418,7 +418,7 @@ fn bg_coordinator_pure_scope_confirmation_never_claims_repo_owner_acceptance() {
     let binding = evaluate_event(&db, &rev.id);
 
     let mut choices = std::collections::BTreeMap::new();
-    choices.insert("F1".to_owned(), crate::finding_confirmation::SCOPE_ACCEPT.to_owned());
+    choices.insert("F1".to_owned(), boss_protocol::LEFT_OUT_FILE.to_owned());
     db.resolve_gatekeeper_event(
         &binding,
         "Accepted low-severity scope deferral.",

@@ -12,7 +12,12 @@ use boss_protocol::{OperatorAnswerType, OperatorQuestion};
 /// around each model call.
 pub const EXPLAIN_DEADLINE_SECS: i64 = 120;
 
-pub(crate) fn enqueue(conn: &Connection, question_id: &str, _question: &OperatorQuestion) -> Result<()> {
+pub(crate) fn enqueue(conn: &Connection, question_id: &str, question: &OperatorQuestion) -> Result<()> {
+    // A left-out card already says what each choice does, and recommends the
+    // proposed outcome. A rewritten explanation could contradict both.
+    if super::left_out_work::is_left_out_card(&question.answer_type) {
+        return Ok(());
+    }
     conn.execute(
         "UPDATE operator_questions
          SET original_question_json = COALESCE(original_question_json, question_json)
@@ -137,7 +142,9 @@ impl WorkDb {
             let is_scope = task
                 .created_via
                 .starts_with(super::review_scope_gate::CREATED_VIA_PREFIX);
-            if !is_scope && !super::finding_confirmation::is_confirmation_decision(&question) {
+            if (!is_scope && !super::finding_confirmation::is_confirmation_decision(&question))
+                || super::left_out_work::is_left_out_card(&question.answer_type)
+            {
                 continue;
             }
             tx.execute(

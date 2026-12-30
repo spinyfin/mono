@@ -374,6 +374,15 @@ struct ScopeDeferralStatus: Hashable {
     var rejectEffect: String? = nil
     var archivedTaskIDs: [String] = []
     var records: [ScopeDeferralRecord] = []
+    /// What each card choice does, in choice order.
+    var choiceEffects: [String] = []
+
+    /// What the choice at `index` of `count` does. Older cards state only the
+    /// confirm and reject effects.
+    func effect(ofChoiceAt index: Int, count: Int) -> String? {
+        if choiceEffects.count == count { return choiceEffects[index] }
+        return index == 0 ? confirmEffect : rejectEffect
+    }
 
     static func parse(_ value: Any?) -> ScopeDeferralStatus? {
         guard let dict = value as? [String: Any],
@@ -404,7 +413,8 @@ struct ScopeDeferralStatus: Hashable {
             confirmEffect: confirmEffect,
             rejectEffect: (dict["reject_effect"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
             archivedTaskIDs: (dict["archived_task_ids"] as? [String]) ?? [],
-            records: records
+            records: records,
+            choiceEffects: (dict["choice_effects"] as? [String]) ?? []
         )
     }
 }

@@ -228,6 +228,12 @@ pub enum GatekeeperResolution {
         #[serde(default)]
         question: Option<Box<super::proposal::OperatorQuestion>>,
     },
+    /// KEEP on a `candidate_review` event for left-out work, confirming or
+    /// correcting what becomes of it. A plain KEEP is refused for a
+    /// deferred-scope suggestion whose origin PR is still open.
+    CandidateKeep {
+        follow_up: Box<super::candidate::ProposedOutcome>,
+    },
     ProjectPlanReview {
         verdict: crate::ProjectPlanReviewVerdict,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]

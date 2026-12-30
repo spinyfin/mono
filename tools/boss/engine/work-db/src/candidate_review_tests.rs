@@ -1069,12 +1069,14 @@ fn restored_rejected_candidate_is_owner_final_and_excluded_from_review_enqueue()
     db.set_bg_coordinator_available(true).unwrap();
     db.enqueue_candidate_reviews().unwrap();
     let binding = claim(&db, &origin);
+    // The coordinator may not drop left-out work on its own judgment, so it
+    // rejects this one as already done.
     db.resolve_gatekeeper_event(
         &binding,
-        "Too small",
+        "Already done",
         GatekeeperResolution::CandidateReview {
             verdict: Verdict::Reject,
-            reason: Some(boss_protocol::CandidateRejectReason::TooSmall),
+            reason: Some(boss_protocol::CandidateRejectReason::AlreadyDone),
             question: None,
         },
     )
@@ -1102,6 +1104,8 @@ fn restored_rejected_candidate_is_owner_final_and_excluded_from_review_enqueue()
 fn raise_yes_on_deferral_candidate_creates_task_with_origin_dependency_and_respects_kill_switch() {
     // With candidate_decisions enabled, Raise-Yes creates the task with origin-chain dependency.
     let (_dir, db) = open_db();
+    // The coordinator only raises left-out work with left_out_work_outcomes off.
+    db.set_left_out_work_outcomes(false).unwrap();
     let product = create_product(&db);
     let origin = create_active_chore(&db, &product, "Inspect parser");
     let candidate_id = match db
@@ -1266,4 +1270,100 @@ fn raise_yes_on_duplicate_closed_candidate_closes_card_and_reports_existing_task
         )
         .unwrap();
     assert_eq!(owner_decision.as_deref(), Some("YES"));
+}
+
+#[test]
+fn left_out_work_on_an_open_item_is_kept_only_with_a_follow_up_that_fits() {
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    let origin = create_active_chore(&db, &product, "Move the readers");
+    let execution = create_execution_started_now(&db, &origin);
+    let deferral = serde_json::to_string(
+        &boss_protocol::DeferredScopeProposalPayload::builder()
+            .category(boss_protocol::DeferredScopeCategory::Later)
+            .summary("Move the remaining readers")
+            .reason("Too much for one PR")
+            .build(),
+    )
+    .unwrap();
+    let id = db
+        .submit_worker_proposal_with_apply_flags(
+            SubmitWorkerProposalInput {
+                execution_id: &execution,
+                work_item_id: &origin,
+                kind: ProposalKind::DeferredScope,
+                payload_json: &deferral,
+                idempotency_key: "later-readers",
+            },
+            flags(),
+        )
+        .unwrap()
+        .unwrap()
+        .proposal
+        .applied_ref
+        .unwrap();
+    let binding = claim(&db, &origin);
+    let refused = |resolution: GatekeeperResolution| {
+        db.resolve_gatekeeper_event(&binding, "Reviewed", resolution)
+            .unwrap_err()
+            .to_string()
+    };
+    let keep = |follow_up: boss_protocol::ProposedOutcome| GatekeeperResolution::CandidateKeep {
+        follow_up: Box::new(follow_up),
+    };
+    let part = |title: &str, fits_one_pr: bool| boss_protocol::FollowupPart {
+        title: title.into(),
+        brief: format!("{title} as described."),
+        fits_one_pr,
+    };
+
+    let error = refused(raise_resolution());
+    assert!(error.contains("--follow-up"), "{error}");
+    let error = refused(GatekeeperResolution::CandidateReview {
+        verdict: Verdict::Keep,
+        reason: None,
+        question: None,
+    });
+    assert!(error.contains("KEEP needs --follow-up"), "{error}");
+    let error = refused(keep(boss_protocol::ProposedOutcome::File {
+        parts: vec![part("Move every reader", false)],
+    }));
+    assert!(error.contains("fits one PR"), "{error}");
+
+    db.resolve_gatekeeper_event(
+        &binding,
+        "Split in two",
+        keep(boss_protocol::ProposedOutcome::File {
+            parts: vec![
+                part("Move the report readers", true),
+                part("Move the export readers", true),
+            ],
+        }),
+    )
+    .unwrap();
+    assert_eq!(candidate(&db, &id).state, "kept");
+
+    // The owner's choice files the split the review settled on.
+    db.connect()
+        .unwrap()
+        .execute("UPDATE work_executions SET status = 'running'", [])
+        .unwrap();
+    db.record_worker_pr_completion(
+        &execution,
+        "https://github.com/spinyfin/mono/pull/92",
+        None,
+        None,
+        WorkerPrCompletionTarget::InReview,
+        None,
+    )
+    .unwrap();
+    let question = db.list_operator_questions(&origin).unwrap().remove(0).question;
+    db.answer_operator_question(
+        &question.id,
+        boss_protocol::OperatorAnswer::PerItemChoice {
+            choices: [(id.clone(), boss_protocol::LEFT_OUT_FILE.to_owned())].into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(task_count(&db, &product), 3);
 }

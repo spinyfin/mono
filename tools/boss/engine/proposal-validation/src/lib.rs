@@ -184,6 +184,7 @@ pub fn validate_payload_with_options(
                     reader.claim("blocker_kind");
                     reader.claim("unblock_condition");
                     reader.claim("question");
+                    reader.claim("proposed_outcome");
                     (None, None, None)
                 }
                 Some(DeferredScopeCategory::Later) => {
@@ -232,9 +233,20 @@ pub fn validate_payload_with_options(
                     reader.error(field, problem);
                 }
             }
+            let proposed_outcome = match category {
+                Some(DeferredScopeCategory::Later) => reader.proposed_outcome("proposed_outcome"),
+                Some(DeferredScopeCategory::Blocked) => {
+                    if reader.raw("proposed_outcome").is_some() {
+                        reader.error("proposed_outcome", "only valid when `category` is `later`");
+                    }
+                    None
+                }
+                None => None,
+            };
             reader.finish()?;
             to_json(&DeferredScopeProposalPayload {
                 category,
+                proposed_outcome,
                 blocker_kind,
                 finding,
                 question,
@@ -1599,6 +1611,33 @@ impl<'a> PayloadReader<'a> {
     fn optional_text(&mut self, field: &'static str, max_chars: usize) -> Option<String> {
         let value = self.raw(field)?;
         self.text_from(field, value, max_chars)
+    }
+
+    /// Whether left-out `later` work should be filed or dropped.
+    fn proposed_outcome(&mut self, field: &'static str) -> Option<boss_protocol::ProposedOutcome> {
+        let value = self.raw(field)?;
+        let outcome = match serde_json::from_value::<boss_protocol::ProposedOutcome>(value.clone()) {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                self.error(field, format!("expected a `file` or `drop` outcome: {err}"));
+                return None;
+            }
+        };
+        if let Err(problem) = outcome.validate() {
+            self.error(field, problem);
+            return None;
+        }
+        let too_long = match &outcome {
+            boss_protocol::ProposedOutcome::File { parts } => parts.iter().any(|part| {
+                part.title.chars().count() > MAX_SHORT_FIELD_CHARS || part.brief.chars().count() > MAX_LONG_FIELD_CHARS
+            }),
+            boss_protocol::ProposedOutcome::Drop { reason } => reason.chars().count() > MAX_SHORT_FIELD_CHARS,
+        };
+        if too_long {
+            self.error(field, "a title, brief or reason is too long");
+            return None;
+        }
+        Some(outcome)
     }
 
     fn text_from(&mut self, field: &str, value: &Value, max_chars: usize) -> Option<String> {

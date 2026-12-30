@@ -678,6 +678,11 @@ pub(super) fn apply_item_answer_in_tx(
     {
         return Ok(ItemAnswerEffect::default());
     }
+    // Saved left-out work is decided the same way: only work records change,
+    // unless the owner asked for it to be done in this PR.
+    if ctx.is_canonical && crate::left_out_work::is_leftover_question(tx, &question.question.id)? {
+        return crate::left_out_work::answer_in_tx(pending, tx, task, question, ctx);
+    }
     let forwarded_followup_card = ctx.is_canonical && is_forwarded_followup_card(tx, &task.id, &question.question.id)?;
     let mut effect = ItemAnswerEffect::default();
     let mut archive_reason = None;

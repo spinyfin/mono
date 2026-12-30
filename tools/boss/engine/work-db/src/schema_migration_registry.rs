@@ -383,6 +383,10 @@ pub(super) fn all() -> Vec<Migration> {
             apply: host_timing::migrate_bracket_end_idx,
         },
         Migration {
+            id: "20261230_0600_left_out_proposed_outcome".into(),
+            apply: crate::left_out_work::migrate_proposed_outcome,
+        },
+        Migration {
             id: merge_freshness::MIGRATION_ID.into(),
             apply: merge_freshness::migrate,
         },

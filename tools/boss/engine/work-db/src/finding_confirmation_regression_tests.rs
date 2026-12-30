@@ -32,6 +32,12 @@ pub(super) fn followups(db: &WorkDb, task: &str) -> Vec<Task> {
     chain_followups(&conn, &root).unwrap()
 }
 
+/// How many work items answering a left-out work card filed.
+fn filed_by_answer(db: &WorkDb) -> i64 {
+    let count = "SELECT COUNT(*) FROM tasks WHERE created_via LIKE 'candidate:%' AND deleted_at IS NULL";
+    db.connect().unwrap().query_row(count, [], |row| row.get(0)).unwrap()
+}
+
 /// Leave the recorded scope dispositions with nothing scheduled to do the work.
 pub(super) fn drop_scope_followups(db: &WorkDb) {
     db.connect()
@@ -94,7 +100,6 @@ fn answered_scope_and_mixed_findings_survive_redispatch_and_repeated_proposals()
         db.record_worker_awaiting_operator_answer(&execution, "needs owner", &question)
             .unwrap();
         let question_id = db.list_operator_questions(&task).unwrap()[0].question.id.clone();
-        let accept_label = if count == 1 { SCOPE_ACCEPT } else { MIXED_ACCEPT };
         db.answer_operator_question(
             &question_id,
             OperatorAnswer::PerItemChoice {
@@ -102,9 +107,15 @@ fn answered_scope_and_mixed_findings_survive_redispatch_and_repeated_proposals()
                     .findings
                     .iter()
                     .map(|finding| {
+                        // A deferral is filed; a confirmed rejection has nothing to file.
+                        let choice = if finding.required_resolution.is_some() {
+                            LEFT_OUT_FILE
+                        } else {
+                            LEFT_OUT_DROP
+                        };
                         (
                             finding.id.clone().expect("fixture findings have ids"),
-                            accept_label.to_owned(),
+                            choice.to_owned(),
                         )
                     })
                     .collect(),
@@ -215,7 +226,7 @@ fn pending_scope_does_not_trigger_a_below_majority_rejection_in_either_order() {
         db.answer_operator_question(
             &question.id,
             OperatorAnswer::PerItemChoice {
-                choices: BTreeMap::from([("f_1".into(), SCOPE_ACCEPT.into())]),
+                choices: BTreeMap::from([("f_1".into(), LEFT_OUT_FILE.into())]),
             },
         )
         .unwrap();
@@ -754,7 +765,7 @@ fn mixed_scope_and_rejection_answers_independently_and_records_deferral() {
     db.answer_operator_question(
         &stored.id,
         OperatorAnswer::PerItemChoice {
-            choices: BTreeMap::from([("f_1".into(), MIXED_ACCEPT.into()), ("f_2".into(), SCOPE_FIX.into())]),
+            choices: BTreeMap::from([("f_1".into(), LEFT_OUT_FILE.into()), ("f_2".into(), SCOPE_FIX.into())]),
         },
     )
     .unwrap();
@@ -775,10 +786,7 @@ fn mixed_scope_and_rejection_answers_independently_and_records_deferral() {
     assert!(only_required.contains("f_2"), "{only_required}");
     assert!(!only_required.contains("f_1"), "{only_required}");
     assert!(accepted_section.contains("f_1"), "{accepted_section}");
-    assert!(
-        followups(&db, &task).is_empty(),
-        "scope_disposition without an explicit classified deferral creates no unclassified task"
-    );
+    assert_eq!(filed_by_answer(&db), 1, "the chosen follow-up is filed once");
 }
 
 #[test]
@@ -830,7 +838,7 @@ fn duplicate_scope_rows_coalesce_to_one_item_and_one_deferral() {
     db.answer_operator_question(
         &stored.question.id,
         OperatorAnswer::PerItemChoice {
-            choices: BTreeMap::from([("f_1".into(), SCOPE_ACCEPT.into())]),
+            choices: BTreeMap::from([("f_1".into(), LEFT_OUT_FILE.into())]),
         },
     )
     .unwrap();
@@ -839,7 +847,7 @@ fn duplicate_scope_rows_coalesce_to_one_item_and_one_deferral() {
         rows.iter()
             .all(|row| row.owner_answer.as_deref() == Some(ANSWER_CONFIRMED))
     );
-    assert!(followups(&db, &task).is_empty());
+    assert_eq!(filed_by_answer(&db), 1);
 }
 
 #[test]
@@ -918,7 +926,10 @@ fn mixed_all_accept_distinguishes_deferred_scope_from_confirmed_rejections() {
     db.answer_operator_question(
         &stored.id,
         OperatorAnswer::PerItemChoice {
-            choices: BTreeMap::from([("f_1".into(), MIXED_ACCEPT.into()), ("f_2".into(), MIXED_ACCEPT.into())]),
+            choices: BTreeMap::from([
+                ("f_1".into(), LEFT_OUT_FILE.into()),
+                ("f_2".into(), LEFT_OUT_DROP.into()),
+            ]),
         },
     )
     .unwrap();
@@ -974,7 +985,10 @@ fn evidence_lookup_error_rolls_back_owner_answer() {
         .answer_operator_question(
             &stored.id,
             OperatorAnswer::PerItemChoice {
-                choices: BTreeMap::from([("f_1".into(), MIXED_ACCEPT.into()), ("f_2".into(), MIXED_ACCEPT.into())]),
+                choices: BTreeMap::from([
+                    ("f_1".into(), LEFT_OUT_FILE.into()),
+                    ("f_2".into(), LEFT_OUT_DROP.into()),
+                ]),
             },
         )
         .unwrap_err();
@@ -1937,7 +1951,7 @@ fn per_finding_cards_refresh_tracking_and_archive_only_rejected_records() {
     db.answer_operator_question(
         &initial.question.id,
         OperatorAnswer::PerItemChoice {
-            choices: BTreeMap::from([("C1".into(), SCOPE_FIX.into()), ("C2".into(), SCOPE_ACCEPT.into())]),
+            choices: BTreeMap::from([("C1".into(), SCOPE_FIX.into()), ("C2".into(), LEFT_OUT_FILE.into())]),
         },
     )
     .unwrap();
@@ -2173,7 +2187,7 @@ fn legacy_scope_gatekeeper_ingress(db: &WorkDb, execution: &str, question: &Oper
 
 #[test]
 fn scope_disposition_requires_owner_confirmation() {
-    for choice in [SCOPE_ACCEPT, SCOPE_FIX] {
+    for choice in [LEFT_OUT_FILE, SCOPE_FIX] {
         let mut review = high_deferred_scope(true);
         review.findings[0].severity = ReviewFindingSeverity::Medium;
         let (db, revision_id, execution_id, _) = fixture_for_review("scope-owner", &review);
@@ -2261,8 +2275,8 @@ fn scope_disposition_requires_owner_confirmation() {
         else {
             panic!("scope confirmation must be a structured PerItemChoice");
         };
-        assert_eq!(choices, &[SCOPE_ACCEPT, SCOPE_FIX]);
-        assert_eq!(bulk_labels, &[SCOPE_BULK_ACCEPT_ALL, SCOPE_BULK_FIX_ALL]);
+        assert_eq!(choices, &[LEFT_OUT_FILE, LEFT_OUT_DROP, SCOPE_FIX]);
+        assert_eq!(bulk_labels, &["File all", "Drop all", SCOPE_BULK_FIX_ALL]);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].id, "C1");
         assert_eq!(items[0].severity.as_deref(), Some("medium"));
@@ -2307,7 +2321,7 @@ fn scope_disposition_requires_owner_confirmation() {
         let row = &db.list_finding_dispositions_for_work_item(&revision_id).unwrap()[0];
         assert_eq!(
             row.owner_answer.as_deref(),
-            Some(if choice == SCOPE_ACCEPT {
+            Some(if choice == LEFT_OUT_FILE {
                 ANSWER_CONFIRMED
             } else {
                 ANSWER_OVERTURNED
@@ -2316,7 +2330,7 @@ fn scope_disposition_requires_owner_confirmation() {
         let task = query_task(&db.connect().unwrap(), &revision_id).unwrap().unwrap();
         assert_eq!(
             task.status,
-            if choice == SCOPE_ACCEPT {
+            if choice == LEFT_OUT_FILE {
                 TaskStatus::InReview
             } else {
                 TaskStatus::Todo
@@ -2326,8 +2340,8 @@ fn scope_disposition_requires_owner_confirmation() {
         assert!(task.description.contains(choice));
         assert!(followups(&db, &revision_id).is_empty());
         let cand = db.get_candidate(&candidate_id).unwrap().unwrap();
-        if choice == SCOPE_ACCEPT {
-            assert_eq!(cand.state, "unreviewed");
+        if choice == LEFT_OUT_FILE {
+            assert!(cand.accepted_task_id.is_some(), "the chosen follow-up is filed");
             assert!(task.description.contains(crate::deferred_scope::DEFERRED_SCOPE_MARKER));
         } else {
             assert_eq!(cand.state, "rejected", "rejected scope retires its candidate");
@@ -2472,26 +2486,25 @@ fn two_finding_scope_decision_mixed_and_all_accept_answers() {
         else {
             panic!("expected canonical PerItemChoice, got {:?}", stored.answer_type);
         };
-        assert_eq!(choices, &[SCOPE_ACCEPT, SCOPE_FIX]);
-        assert_eq!(bulk_labels, &[SCOPE_BULK_ACCEPT_ALL, SCOPE_BULK_FIX_ALL]);
+        assert_eq!(choices, &[LEFT_OUT_FILE, LEFT_OUT_DROP, SCOPE_FIX]);
+        assert_eq!(bulk_labels, &["File all", "Drop all", SCOPE_BULK_FIX_ALL]);
         assert_eq!(subject.as_ref().and_then(|s| s.pr_number), Some(4315));
         assert_eq!(items.len(), 2);
 
-        // C2: high, automatable locally -> recommends Fix in this PR; links to the PR page.
+        // C2: high, nothing proposes dropping it -> recommends filing; links to the PR page.
         assert_eq!(items[0].id, "C2");
         assert_eq!(items[0].severity.as_deref(), Some("high"));
         assert!(items[0].label.contains("Full-stack gaps"));
         assert!(items[0].summary.as_deref().unwrap().contains("Integration tests skip"));
         assert!(items[0].evidence.as_deref().unwrap().contains("src/coordinator.rs:42"));
-        assert_eq!(items[0].recommended_choice.as_deref(), Some(SCOPE_FIX));
-        assert!(items[0].recommendation.as_deref().unwrap().contains("Automatable"));
+        assert_eq!(items[0].recommended_choice.as_deref(), Some(LEFT_OUT_FILE));
         assert_eq!(
             items[0].source_url.as_deref(),
             Some("https://github.com/spinyfin/mono/pull/4315")
         );
         assert_eq!(items[0].source_label.as_deref(), Some("PR #4315"));
 
-        // C3: high, production calibration -> recommends Accept; links directly to review comment URL.
+        // C3: high, recommends filing; links directly to review comment URL.
         assert_eq!(items[1].id, "C3");
         assert_eq!(items[1].severity.as_deref(), Some("high"));
         assert!(items[1].label.contains("Production calibration snapshot"));
@@ -2503,25 +2516,18 @@ fn two_finding_scope_decision_mixed_and_all_accept_answers() {
                 .contains("live production database")
         );
         assert!(items[1].evidence.as_deref().unwrap().contains("live production data"));
-        assert_eq!(items[1].recommended_choice.as_deref(), Some(SCOPE_ACCEPT));
-        assert!(
-            items[1]
-                .recommendation
-                .as_deref()
-                .unwrap()
-                .contains("requires production data")
-        );
+        assert_eq!(items[1].recommended_choice.as_deref(), Some(LEFT_OUT_FILE));
         assert_eq!(
             items[1].source_url.as_deref(),
             Some("https://github.com/spinyfin/mono/pull/4315#discussion_r987654")
         );
         assert_eq!(items[1].source_label.as_deref(), Some("Review comment"));
 
-        // Answer: fix C2 in PR, accept leaving C3 out.
+        // Answer: fix C2 in PR, leave C3 out and file it.
         db.answer_operator_question(
             &stored.id,
             OperatorAnswer::PerItemChoice {
-                choices: BTreeMap::from([("C2".into(), SCOPE_FIX.into()), ("C3".into(), SCOPE_ACCEPT.into())]),
+                choices: BTreeMap::from([("C2".into(), SCOPE_FIX.into()), ("C3".into(), LEFT_OUT_FILE.into())]),
             },
         )
         .unwrap();
@@ -2565,7 +2571,7 @@ fn two_finding_scope_decision_mixed_and_all_accept_answers() {
         );
     }
 
-    // Case 2: All-accept via bulk convenience label `"Accept all"` on a recovered in_review revision.
+    // Case 2: File-all via the bulk convenience label `"File all"` on a recovered in_review revision.
     {
         let review = two_scope_review();
         let (db, revision_id, execution_id, _) = fixture_for_review("all-accept-bulk", &review);
@@ -2601,11 +2607,11 @@ fn two_finding_scope_decision_mixed_and_all_accept_answers() {
         db.reconcile_stale_attention_signals().unwrap();
         let stored = &db.list_operator_questions(&revision_id).unwrap()[0].question;
 
-        // Existing single-choice bulk CLI path folds `"Accept all"` into per-item accept for both.
+        // Existing single-choice bulk CLI path folds `"File all"` into a per-item choice for both.
         db.answer_operator_question(
             &stored.id,
             OperatorAnswer::MultipleChoice {
-                value: SCOPE_BULK_ACCEPT_ALL.into(),
+                value: "File all".into(),
             },
         )
         .unwrap();

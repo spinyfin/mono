@@ -1242,7 +1242,8 @@ pub(crate) fn raise_pending_major_deferrals_after_question_close(
     work_item_id: &str,
 ) -> Result<()> {
     let origin_id = crate::chain_helpers::chain_root(conn, work_item_id)?;
-    raise_pending_major_deferrals_in_tx(conn, pending, &origin_id)
+    raise_pending_major_deferrals_in_tx(conn, pending, &origin_id)?;
+    crate::left_out_work::raise_leftover_in_tx(pending, conn, &origin_id, &now_string())
 }
 
 /// File a follow-up for every recorded remaining slice when a merge is about

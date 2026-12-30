@@ -1339,7 +1339,7 @@ mod tests {
         db.answer_operator_question(
             &question.question.id,
             boss_protocol::OperatorAnswer::PerItemChoice {
-                choices: std::collections::BTreeMap::from([("C1".into(), "Accept: leave out of this PR".into())]),
+                choices: std::collections::BTreeMap::from([("C1".into(), boss_protocol::LEFT_OUT_FILE.into())]),
             },
         )
         .unwrap();

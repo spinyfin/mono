@@ -47,6 +47,12 @@ impl WorkDb {
             }
             .into());
         }
+        if crate::left_out_work::is_leftover_question(&tx, &question.question.id)? {
+            return Err(OperatorQuestionError::ValidationFailed {
+                message: "choose what happens to the left-out work; this question cannot be dismissed".into(),
+            }
+            .into());
+        }
         let candidate_raise = crate::candidate_review::is_open_raise_question(&tx, &question.question.id)?;
         let origin_gap = crate::origin_gaps::is_open_gap_question(&tx, &question.question.id)?;
         let plan_escalation = crate::project_plans::is_open_plan_escalation_question(&tx, &question.question.id)?;

@@ -573,6 +573,10 @@ pub struct DeferredScopeProposalPayload {
     /// What external change or action would unblock a `Blocked` deferral.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unblock_condition: Option<String>,
+    /// Whether `Later` work should be filed or dropped. The engine proposes
+    /// filing it when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposed_outcome: Option<super::candidate::ProposedOutcome>,
 }
 
 /// Collapse whitespace and quotes for single-line audit marker fields.
@@ -2068,6 +2072,11 @@ pub struct ScopeDeferralStatus {
     /// Plain-language statement of what clicking Reject does to any linked follow-up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reject_effect: Option<String>,
+    /// What each card choice does, in the order of the card's choices. Empty on
+    /// two-choice cards, which use `confirm_effect` and `reject_effect`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub choice_effects: Vec<String>,
     /// Follow-up work item ids (`task_…`) archived when Reject overturned the deferral.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[builder(default)]

@@ -591,6 +591,36 @@ pub(crate) struct DeferredScopeArgs {
     #[command(flatten)]
     explanation_source: DeferredScopeExplanationSource,
 
+    /// What you propose for `--category later` work: `file` it as follow-up or
+    /// `drop` it. The repo owner decides; nothing is filed or dropped by this.
+    /// Without it, a follow-up built from `--summary` and `--reason` is proposed.
+    #[arg(long, value_parser = ["file", "drop"])]
+    outcome: Option<String>,
+
+    /// Title of the proposed follow-up (`--outcome file`).
+    #[arg(long = "follow-up-title", value_name = "TITLE")]
+    follow_up_title: Option<String>,
+
+    /// Description of the proposed follow-up, executable without other context.
+    #[arg(
+        long = "follow-up-description",
+        value_name = "TEXT",
+        conflicts_with = "follow_up_description_file"
+    )]
+    follow_up_description: Option<String>,
+
+    /// Path to a file containing the follow-up description.
+    #[arg(long = "follow-up-description-file", value_name = "PATH")]
+    follow_up_description_file: Option<PathBuf>,
+
+    /// Whether the proposed follow-up fits one PR (`yes` unless stated).
+    #[arg(long = "fits-one-pr", value_parser = ["yes", "no"])]
+    fits_one_pr: Option<String>,
+
+    /// Why the work should be dropped (`--outcome drop`).
+    #[arg(long = "drop-reason", value_name = "WHY")]
+    drop_reason: Option<String>,
+
     #[command(flatten)]
     common: IdempotencyArgs,
 }
@@ -1579,6 +1609,60 @@ fn payload_for(command: ProposeCommand) -> Result<(ProposalKind, serde_json::Val
     })
 }
 
+/// The outcome a `later` declaration proposes, if it states one.
+fn proposed_outcome_from_args(args: &DeferredScopeArgs) -> Result<Option<boss_protocol::ProposedOutcome>, CliError> {
+    use boss_protocol::{FollowupPart, ProposedOutcome};
+
+    let has_file_flags = args.follow_up_title.is_some()
+        || args.follow_up_description.is_some()
+        || args.follow_up_description_file.is_some()
+        || args.fits_one_pr.is_some();
+    let outcome = match args.outcome.as_deref() {
+        Some("file") => {
+            if args.drop_reason.is_some() {
+                return Err(CliError::usage("--drop-reason only applies to --outcome drop"));
+            }
+            let brief = match (&args.follow_up_description, &args.follow_up_description_file) {
+                (Some(brief), _) => Some(brief.clone()),
+                (None, Some(path)) => Some(read_text_path("follow-up-description-file", path)?),
+                (None, None) => None,
+            };
+            let (Some(title), Some(brief)) = (args.follow_up_title.clone(), brief) else {
+                return Err(CliError::usage(
+                    "--outcome file requires --follow-up-title and --follow-up-description (or --follow-up-description-file)",
+                ));
+            };
+            ProposedOutcome::File {
+                parts: vec![FollowupPart {
+                    title,
+                    brief,
+                    fits_one_pr: args.fits_one_pr.as_deref() != Some("no"),
+                }],
+            }
+        }
+        Some(_) => {
+            if has_file_flags {
+                return Err(CliError::usage("follow-up flags only apply to --outcome file"));
+            }
+            let reason = args
+                .drop_reason
+                .clone()
+                .ok_or_else(|| CliError::usage("--outcome drop requires --drop-reason"))?;
+            ProposedOutcome::Drop { reason }
+        }
+        None => {
+            if has_file_flags || args.drop_reason.is_some() {
+                return Err(CliError::usage(
+                    "follow-up and drop flags require --outcome file or drop",
+                ));
+            }
+            return Ok(None);
+        }
+    };
+    outcome.validate().map_err(CliError::usage)?;
+    Ok(Some(outcome))
+}
+
 fn deferred_scope_payload_from_args(
     args: DeferredScopeArgs,
 ) -> Result<boss_protocol::DeferredScopeProposalPayload, CliError> {
@@ -1604,6 +1688,13 @@ fn deferred_scope_payload_from_args(
         || !args.dispositions.is_empty()
         || raw_explanation.is_some();
 
+    let proposed_outcome = proposed_outcome_from_args(&args)?;
+    if category == DeferredScopeCategory::Blocked && proposed_outcome.is_some() {
+        return Err(CliError::usage(
+            "--outcome and follow-up flags only apply when --category is later",
+        ));
+    }
+
     match category {
         DeferredScopeCategory::Later => {
             if args.blocker_kind.is_some() || args.unblock.is_some() || has_question_flags {
@@ -1615,6 +1706,7 @@ fn deferred_scope_payload_from_args(
                 category: Some(category),
                 blocker_kind: None,
                 finding: args.finding,
+                proposed_outcome,
                 question: None,
                 reason: args.reason,
                 summary: args.summary,
@@ -1692,6 +1784,7 @@ fn deferred_scope_payload_from_args(
                 category: Some(category),
                 blocker_kind: Some(blocker_kind),
                 finding: args.finding,
+                proposed_outcome: None,
                 question,
                 reason: args.reason,
                 summary: args.summary,

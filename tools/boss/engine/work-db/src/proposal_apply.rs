@@ -1393,6 +1393,7 @@ Marker (verbatim):
             match crate::candidate_tasks::intake_candidate_in_transaction(tx, &intake)? {
                 crate::candidate_tasks::CandidateIntakeOutcome::Created(id)
                 | crate::candidate_tasks::CandidateIntakeOutcome::Merged(id) => {
+                    crate::left_out_work::store_proposed_outcome(tx, &id, &payload)?;
                     if flags.background_coordinator {
                         crate::candidate_review::enqueue_candidate_review_in_transaction(tx, &id, Some(execution_id))?;
                     }

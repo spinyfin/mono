@@ -1171,9 +1171,12 @@ pub(crate) fn deferred_scope_directive() -> String {
      If you consciously decide to narrow scope — implement part of what was asked and \
      deliberately leave a piece undone rather than doing it — call `\"$BOSS_BIN\" propose \
      deferred-scope` once per deferred item during the run, with an explicit `--category`:\n\n\
-     - `--category later`: a coherent, worker-executable unit that can run in a later PR. Stored \
-       as a candidate for reviewer triage before any task is created (and gated on this PR's \
-       chain if kept).\n\
+     - `--category later`: a coherent, worker-executable unit that can run in a later PR. Also \
+       say what you propose becomes of it: `--outcome file` with `--follow-up-title`, a \
+       `--follow-up-description` (or `--follow-up-description-file`) another worker can execute cold, and \
+       `--fits-one-pr <yes|no>`; or `--outcome drop --drop-reason \"<why it is not worth \
+       doing>\"`. This is a proposal that is reviewed and decided later: declaring the work \
+       files nothing, so never write that a follow-up exists or will start.\n\
      - `--category blocked`: work this run could not perform because of missing access, \
        credentials, hardware/environment, an owner-only decision, or another external constraint. \
        Never creates a task or candidate; requires `--blocker-kind \
@@ -1183,7 +1186,7 @@ pub(crate) fn deferred_scope_directive() -> String {
        `--explanation-file`).\n\n\
      Examples:\n\n\
      ```\n\
-     \"$BOSS_BIN\" propose deferred-scope --category later --summary \"wiring for the third data source\" --reason \"separate ingestion pipeline; kept out of this wiring-only PR\"\n\
+     \"$BOSS_BIN\" propose deferred-scope --category later --summary \"wiring for the third data source\" --reason \"separate ingestion pipeline; kept out of this wiring-only PR\" --outcome file --follow-up-title \"Wire up the third data source\" --follow-up-description \"Connect the third data source to the ingestion pipeline and cover it with tests.\" --fits-one-pr yes\n\
      \"$BOSS_BIN\" propose deferred-scope --category blocked --blocker-kind access --unblock \"grant read access to the staging cluster\" --summary \"live staging latency measurement\" --reason \"worker sandbox has no staging cluster access\"\n\
      ```\n\n\
      Submission is synchronous and validated immediately — missing `--category` or incomplete \

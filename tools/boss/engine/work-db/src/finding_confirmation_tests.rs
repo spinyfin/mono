@@ -6,8 +6,8 @@ use boss_pr_review::{
     ReviewResult,
 };
 use boss_protocol::{
-    FindingDisposition, FindingDispositionProposalPayload, OperatorAnswer, OperatorChoiceOption, ProposalKind,
-    ProposalState, RunDoneOutcome, RunDoneProposalPayload,
+    FindingDisposition, FindingDispositionProposalPayload, FollowupPart, LEFT_OUT_DROP, LEFT_OUT_FILE, OperatorAnswer,
+    OperatorChoiceOption, ProposalKind, ProposalState, ProposedOutcome, RunDoneOutcome, RunDoneProposalPayload,
 };
 
 pub(super) fn medium_findings(count: usize) -> ReviewResult {
@@ -966,7 +966,7 @@ fn per_finding_scope_card_goes_to_the_coordinator_through_propose_done() {
             "The follow-up covers it.",
             boss_protocol::GatekeeperResolution::Answer {
                 answer: Some(OperatorAnswer::MultipleChoice {
-                    value: format!("C1={SCOPE_ACCEPT}"),
+                    value: format!("C1={}", if tracked { LEFT_OUT_FILE } else { LEFT_OUT_DROP }),
                 }),
             },
         );
@@ -1228,4 +1228,276 @@ fn mixed_scope_records_describe_owned_archival_candidate_removal_and_existing_ta
     assert!(reject.contains("archives \"Chain follow-up\" with the reason recorded"));
     assert!(reject.contains("removes this PR's deferral for \"Saved remainder\""));
     assert!(reject.contains("Independently owned task \"Existing owner task\" remains open."));
+}
+
+const LEFT_OUT_PR: &str = "https://github.com/org/repo/pull/42";
+
+/// An item whose worker saved three pieces of `later` work that no review
+/// finding covers: one too big for a single PR, one proposed as a drop, and one
+/// with no proposed outcome.
+#[derive(bon::Builder)]
+#[builder(on(String, into))]
+struct Leftovers {
+    dir: tempfile::TempDir,
+    db: WorkDb,
+    origin: String,
+    execution: String,
+    split: String,
+    dropped: String,
+    plain: String,
+}
+
+fn leftovers() -> Leftovers {
+    let (dir, db) = crate::test_support::open_db();
+    let product = crate::test_support::create_product(&db);
+    let origin = crate::test_support::create_active_chore(&db, &product, "Move the readers");
+    let execution = crate::test_support::create_execution_started_now(&db, &origin);
+    db.connect()
+        .unwrap()
+        .execute("UPDATE work_executions SET status = 'running'", [])
+        .unwrap();
+    let defer = |summary: &str, outcome: Option<ProposedOutcome>| {
+        let payload = boss_protocol::DeferredScopeProposalPayload::builder()
+            .category(boss_protocol::DeferredScopeCategory::Later)
+            .summary(summary)
+            .reason("Kept this PR focused")
+            .maybe_proposed_outcome(outcome)
+            .build();
+        db.submit_worker_proposal(SubmitWorkerProposalInput {
+            execution_id: &execution,
+            work_item_id: &origin,
+            kind: ProposalKind::DeferredScope,
+            payload_json: &serde_json::to_string(&payload).unwrap(),
+            idempotency_key: summary,
+        })
+        .unwrap()
+        .unwrap()
+        .proposal
+        .applied_ref
+        .unwrap()
+    };
+    let part = |title: &str| FollowupPart {
+        title: title.into(),
+        brief: format!("{title} as described."),
+        fits_one_pr: true,
+    };
+    let split = defer(
+        "Move the remaining readers",
+        Some(ProposedOutcome::File {
+            parts: vec![part("Move the report readers"), part("Move the export readers")],
+        }),
+    );
+    let dropped = defer(
+        "Keep the old alias",
+        Some(ProposedOutcome::Drop {
+            reason: "Nothing calls it".into(),
+        }),
+    );
+    let plain = defer("Cover the empty case", None);
+    Leftovers::builder()
+        .dir(dir)
+        .db(db)
+        .origin(origin)
+        .execution(execution)
+        .split(split)
+        .dropped(dropped)
+        .plain(plain)
+        .build()
+}
+
+fn deliver(fixture: &Leftovers) {
+    fixture
+        .db
+        .record_worker_pr_completion(
+            &fixture.execution,
+            LEFT_OUT_PR,
+            None,
+            None,
+            WorkerPrCompletionTarget::InReview,
+            None,
+        )
+        .unwrap();
+}
+
+fn per_item(answers: &[(&str, &str)]) -> OperatorAnswer {
+    OperatorAnswer::PerItemChoice {
+        choices: answers
+            .iter()
+            .map(|(item, choice)| (item.to_string(), choice.to_string()))
+            .collect(),
+    }
+}
+
+/// Live tasks whose `created_via` matches, oldest first.
+fn created_via(db: &WorkDb, pattern: &str) -> Vec<Task> {
+    let conn = db.connect().unwrap();
+    let ids = conn
+        .prepare("SELECT id FROM tasks WHERE created_via LIKE ?1 AND deleted_at IS NULL ORDER BY rowid")
+        .unwrap()
+        .query_map([pattern], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    ids.iter().map(|id| query_task(&conn, id).unwrap().unwrap()).collect()
+}
+
+fn blockers(db: &WorkDb, task: &str) -> Vec<String> {
+    db.connect()
+        .unwrap()
+        .prepare("SELECT prerequisite_id FROM work_item_dependencies WHERE dependent_id = ?1 AND relation = 'blocks'")
+        .unwrap()
+        .query_map([task], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+}
+
+#[test]
+fn saved_later_work_with_no_card_gets_one_whose_three_choices_each_decide_it() {
+    let fixture = leftovers();
+    let db = &fixture.db;
+    assert!(
+        db.list_operator_questions(&fixture.origin).unwrap().is_empty(),
+        "no card while the PR is still being written"
+    );
+
+    deliver(&fixture);
+
+    assert!(db.check_left_out_work_before_merge(&fixture.origin).unwrap());
+    let mut questions = db.list_operator_questions(&fixture.origin).unwrap();
+    assert_eq!(questions.len(), 1, "checking again must not raise a second card");
+    let question = questions.remove(0).question;
+    let OperatorAnswerType::PerItemChoice { items, choices, .. } = &question.answer_type else {
+        panic!("expected a per-item card, got {:?}", question.answer_type);
+    };
+    assert_eq!(choices, &[LEFT_OUT_FILE, LEFT_OUT_DROP, SCOPE_FIX]);
+    let recommended: BTreeMap<&str, &str> = items
+        .iter()
+        .map(|item| (item.id.as_str(), item.recommended_choice.as_deref().unwrap()))
+        .collect();
+    assert_eq!(recommended[fixture.split.as_str()], LEFT_OUT_FILE);
+    assert_eq!(recommended[fixture.dropped.as_str()], LEFT_OUT_DROP);
+    assert_eq!(recommended[fixture.plain.as_str()], LEFT_OUT_FILE);
+    let split_item = items.iter().find(|item| item.id == fixture.split).unwrap();
+    let file_effect = &split_item.scope_deferral.as_ref().unwrap().choice_effects[0];
+    assert!(
+        file_effect.contains("Move the report readers") && file_effect.contains("Move the export readers"),
+        "{file_effect}"
+    );
+    assert!(created_via(db, "candidate:%").is_empty(), "asking files nothing");
+
+    let answer = per_item(&[
+        (&fixture.split, LEFT_OUT_FILE),
+        (&fixture.dropped, LEFT_OUT_DROP),
+        (&fixture.plain, SCOPE_FIX),
+    ]);
+    let open_pr = crate::pr_state::StaticPrStateChecker(crate::pr_state::PrOpenState::Open);
+    db.answer_operator_question_with(&question.id, answer.clone(), &open_pr)
+        .unwrap();
+
+    let filed = created_via(db, "candidate:%");
+    let names: Vec<&str> = filed.iter().map(|task| task.name.as_str()).collect();
+    assert_eq!(names, ["Move the report readers", "Move the export readers"]);
+    assert_eq!(blockers(db, &filed[0].id), std::slice::from_ref(&fixture.origin));
+    assert!(blockers(db, &filed[1].id).contains(&filed[0].id));
+    assert!(
+        filed
+            .iter()
+            .all(|task| task.status == TaskStatus::Blocked && task.autostart)
+    );
+    let split = db.get_candidate(&fixture.split).unwrap().unwrap();
+    assert_eq!(split.accepted_task_id.as_deref(), Some(filed[0].id.as_str()));
+    assert_eq!(db.get_candidate(&fixture.dropped).unwrap().unwrap().state, "rejected");
+    assert_eq!(created_via(db, "left-out-fix:%").len(), 1);
+
+    // Answering again changes nothing, and nothing is left to ask.
+    let _ = db.answer_operator_question_with(&question.id, answer, &open_pr);
+    assert_eq!(created_via(db, "candidate:%").len(), 2);
+    assert_eq!(created_via(db, "left-out-fix:%").len(), 1);
+    assert!(!db.check_left_out_work_before_merge(&fixture.origin).unwrap());
+    assert_eq!(db.list_operator_questions(&fixture.origin).unwrap().len(), 1);
+
+    // The first follow-up is released by the merge; the next one still waits.
+    db.mark_chore_pr_merged(&fixture.origin, LEFT_OUT_PR).unwrap();
+    let filed = created_via(db, "candidate:%");
+    assert_ne!(filed[0].status, TaskStatus::Blocked);
+    assert_eq!(filed[1].status, TaskStatus::Blocked);
+}
+
+#[test]
+fn an_answer_interrupted_by_a_restart_files_each_follow_up_once() {
+    let fixture = leftovers();
+    deliver(&fixture);
+    let answer = per_item(&[
+        (&fixture.split, LEFT_OUT_FILE),
+        (&fixture.dropped, LEFT_OUT_FILE),
+        (&fixture.plain, LEFT_OUT_FILE),
+    ]);
+    let Leftovers { dir, db, origin, .. } = fixture;
+    let question_id = db.list_operator_questions(&origin).unwrap()[0].question.id.clone();
+    db.connect()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER stop_engine BEFORE UPDATE ON operator_questions
+             BEGIN SELECT RAISE(ABORT, 'engine stopped'); END",
+        )
+        .unwrap();
+    db.answer_operator_question(&question_id, answer.clone()).unwrap_err();
+    assert!(
+        created_via(&db, "candidate:%").is_empty(),
+        "filing rolls back with the answer"
+    );
+    db.connect().unwrap().execute_batch("DROP TRIGGER stop_engine").unwrap();
+    drop(db);
+
+    let db = WorkDb::open_existing(dir.path().join("state.db")).unwrap();
+    db.answer_operator_question(&question_id, answer.clone()).unwrap();
+    assert_eq!(created_via(&db, "candidate:%").len(), 4);
+    drop(db);
+
+    let db = WorkDb::open_existing(dir.path().join("state.db")).unwrap();
+    let _ = db.answer_operator_question(&question_id, answer);
+    assert_eq!(created_via(&db, "candidate:%").len(), 4);
+}
+
+#[test]
+fn with_the_flag_off_nothing_new_is_asked_and_two_choice_cards_answer_as_before() {
+    let fixture = leftovers();
+    fixture.db.set_left_out_work_outcomes(false).unwrap();
+    deliver(&fixture);
+    assert!(!fixture.db.check_left_out_work_before_merge(&fixture.origin).unwrap());
+    assert!(fixture.db.list_operator_questions(&fixture.origin).unwrap().is_empty());
+
+    let mut review = medium_findings(2);
+    review.findings[0].required_resolution = Some(ReviewFindingResolution::ScopeDisposition);
+    review.findings[0].resolution_rationale = Some("Cite mono#3780 and src/lib.rs:42.".into());
+    review.findings[1].severity = ReviewFindingSeverity::High;
+    let (db, task, execution, _) = fixture_for_review("left-out-flag-off", &review);
+    db.set_left_out_work_outcomes(false).unwrap();
+    dispose(&db, &task, &execution, "f_1", FindingDisposition::ScopeDisposition).unwrap();
+    dispose(&db, &task, &execution, "f_2", FindingDisposition::RejectedPremise).unwrap();
+    let conn = db.connect().unwrap();
+    let (owed, titles) = owed_rejections(&conn, &task).unwrap();
+    let subject = resolve_question_subject(&conn, &task).unwrap();
+    let question = build_decision_question(&owed, &titles, subject);
+    drop(conn);
+    run_done(&db, &task, &execution, RunDoneOutcome::Blocked, Some(question.clone())).unwrap();
+    db.record_worker_awaiting_operator_answer(&execution, "needs owner", &question)
+        .unwrap();
+    let stored = db.list_operator_questions(&task).unwrap().remove(0).question;
+    let OperatorAnswerType::PerItemChoice { choices, .. } = &stored.answer_type else {
+        panic!("expected a per-item card, got {:?}", stored.answer_type);
+    };
+    assert_eq!(choices, &[MIXED_ACCEPT, SCOPE_FIX]);
+
+    // Stored cards keep their meaning when the flag comes back on.
+    db.set_left_out_work_outcomes(true).unwrap();
+    db.answer_operator_question(&stored.id, per_item(&[("f_1", MIXED_ACCEPT), ("f_2", MIXED_ACCEPT)]))
+        .unwrap();
+    let rows = db.list_finding_dispositions_for_work_item(&task).unwrap();
+    assert!(
+        rows.iter()
+            .all(|row| row.owner_answer.as_deref() == Some(ANSWER_CONFIRMED))
+    );
+    assert!(created_via(&db, "candidate:%").is_empty());
 }
