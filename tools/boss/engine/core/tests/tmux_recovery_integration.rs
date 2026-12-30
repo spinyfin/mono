@@ -208,7 +208,7 @@ async fn observed_death_stops_a_worker_started_tmux_server_and_its_pane_job() ->
             .repo_remote_url("https://example.invalid/escaped-tmux.git")
             .build(),
     )?;
-    let chore = work_db.create_chore(
+    let chore = work_db.fixture_chore(
         CreateChoreInput::builder()
             .product_id(product.id)
             .name("leave a tmux server behind")
