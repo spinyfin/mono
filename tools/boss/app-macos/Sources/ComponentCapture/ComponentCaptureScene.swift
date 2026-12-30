@@ -94,6 +94,8 @@ struct ComponentCaptureScene {
 enum ComponentCaptureRegistry {
     static let scenes: [ComponentCaptureScene] = [
         PanelLayoutComponentScene.scene,
+        CompositorStatusComponentScene.scene,
+        CompositorControlsComponentScene.scene,
         CoordinatorDriverComponentScene.scene,
         CoordinatorStatusSummaryComponentScene.scene,
         PRDiffComponentScene.scene,

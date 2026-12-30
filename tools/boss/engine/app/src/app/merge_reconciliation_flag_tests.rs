@@ -7,6 +7,13 @@ async fn cli_kill_switch_changes_reach_the_registered_app_without_reconnect() {
 }
 
 #[tokio::test]
+async fn cli_compositor_switches_reach_mounted_views_without_reconnect() {
+    assert_cli_switch_reaches_app(boss_feature_flags::MACOS_EXPLICIT_SHADOW_PATHS_FLAG).await;
+    assert_cli_switch_reaches_app(boss_feature_flags::MACOS_STATIC_PROGRESS_FLAG).await;
+    assert_cli_switch_reaches_app(boss_feature_flags::MACOS_SUSPEND_HIDDEN_ANIMATIONS_FLAG).await;
+}
+
+#[tokio::test]
 async fn cli_native_diff_switch_changes_reach_open_surfaces_without_reconnect() {
     assert_cli_switch_reaches_app(boss_feature_flags::NATIVE_DIFF_VIEWER_FLAG).await;
 }

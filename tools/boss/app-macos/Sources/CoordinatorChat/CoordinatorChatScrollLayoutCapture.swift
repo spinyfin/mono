@@ -976,6 +976,7 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
                 follow.pendingTailRealizationID = nil
                 follow.noteProgrammaticAnchorAdjustment(geometry)
                 applySynchronousPinnedFollowIfNeeded(reason: "tailRealized")
+                follow.layoutChanged?()
                 return
             }
             let previous = lastKnownGeometry

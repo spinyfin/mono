@@ -1316,6 +1316,27 @@ swift_library(
     deps = [":boss_mac_app_lib"],
 )
 
+# Inspect real mounted SwiftUI/AppKit layers without ever presenting a window.
+macos_unit_test(
+    name = "CompositorDiagnosticsTests",
+    size = "medium",
+    env = XCODE_TEST_ENV,
+    minimum_os_version = "15.0",
+    runner = "//tools/test-sandbox:macos_direct_test_runner",
+    deps = [":compositor_diagnostics_tests_lib"],
+)
+
+swift_library(
+    name = "compositor_diagnostics_tests_lib",
+    testonly = True,
+    srcs = ["Tests/EngineIntegration/CompositorDiagnosticsTests.swift"],
+    module_name = "CompositorDiagnosticsTests",
+    deps = [
+        ":boss_mac_app_lib",
+        "//tools/boss/app-macos/Sources/UpdateCore",
+    ],
+)
+
 # Lets a test that hosts a window fail with the error its own body threw.
 swift_library(
     name = "thrown_error_reporting",

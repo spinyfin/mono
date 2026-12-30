@@ -781,6 +781,14 @@ public final class UpdateModel: ObservableObject {
         await awaitStaging()
     }
 
+    /// Test hook: present a toast without running a check, so window tests can
+    /// mount ``UpdateStatusToast`` in the real content view.
+    public func setManualCheckFeedbackForTesting(_ feedback: ManualUpdateFeedback?) {
+        toastDismissTask?.cancel()
+        toastDismissTask = nil
+        manualCheckFeedback = feedback
+    }
+
     // MARK: - Scheduler
 
     private func startPolling() {

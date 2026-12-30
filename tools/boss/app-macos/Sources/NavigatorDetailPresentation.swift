@@ -310,6 +310,7 @@ struct NavigatorDetailTabs: View {
         ZStack(alignment: .topLeading) {
             ForEach(Self.retainedSlots.filter { $0 == tab || retained.contains($0) }, id: \.self) { retainedSlot in
                 slot(retainedSlot)
+                    .compositorSurface(visible: tab == retainedSlot)
                     .opacity(tab == retainedSlot ? 1 : 0)
                     .allowsHitTesting(tab == retainedSlot)
                     .disabled(tab != retainedSlot)

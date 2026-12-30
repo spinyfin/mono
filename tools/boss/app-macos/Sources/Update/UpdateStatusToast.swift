@@ -16,7 +16,7 @@ struct UpdateStatusToast: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
-        .shadow(color: .black.opacity(0.15), radius: 8, y: 2)
+        .compositorShadow(opacity: 0.15, radius: 8, y: 2, cornerRadius: 10)
     }
 
     @ViewBuilder
