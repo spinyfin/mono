@@ -1,0 +1,29 @@
+load("@bazel_skylib//rules:common_settings.bzl", "bool_flag")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+# Off by default. `profile.sh` turns it on for one build so that a Rust target
+# which opts in (see defs.bzl) accepts the compiler's unstable `-Z` profiling
+# flags. With it off, an opted-in target's action is unchanged.
+bool_flag(
+    name = "enabled",
+    build_setting_default = False,
+)
+
+config_setting(
+    name = "is_enabled",
+    flag_values = {":enabled": "true"},
+    # `rust_test` and `rust_binary` are symbolic macros, so the `select` in
+    # defs.bzl is resolved from the package that defines them, whichever
+    # package the opted-in target lives in.
+    visibility = ["@rules_rust//rust:__pkg__"],
+)
+
+sh_test(
+    name = "profile_tools_test",
+    size = "small",
+    srcs = ["profile_tools_test.py"],
+    data = [
+        "action_times.py",
+        "summarize_self_profile.py",
+    ],
+)
