@@ -244,25 +244,6 @@ struct CoordinatorChatToolRunSummary: Equatable, Sendable {
             }
         }
 
-        var suffix: [Segment] = []
-        if thoughts > 0 {
-            suffix.append(Segment(text: ", thought", style: .plain))
-            if thoughts > 1 {
-                suffix.append(Segment(text: " ", style: .plain))
-                suffix.append(Segment(text: "\(thoughts)", style: .count))
-                suffix.append(Segment(text: " times", style: .plain))
-            }
-        }
-        let failed = calls.filter(Self.isFailed)
-        if !failed.isEmpty {
-            suffix.append(Segment(text: " · ", style: .plain))
-            suffix.append(Segment(text: "\(failed.count) failed", style: .failure))
-            if calls.count > 1, !run.isFollowedByWork, let last = calls.last, Self.isFailed(last) {
-                let lead = failed.count == 1 ? ": " : ", last: "
-                let name = Self.truncated(Self.callName(last), to: Self.maxFailedNameLength)
-                suffix.append(Segment(text: lead + name, style: .plain))
-            }
-        }
         let notRun = calls.filter { !($0.nonExecutionKind ?? "").isEmpty }
         let unfinished = calls.filter {
             ($0.nonExecutionKind ?? "").isEmpty && ($0.status == .pending || $0.status == .inProgress)
@@ -270,17 +251,60 @@ struct CoordinatorChatToolRunSummary: Equatable, Sendable {
         let finished = calls.filter {
             ($0.nonExecutionKind ?? "").isEmpty && $0.status != .pending && $0.status != .inProgress
         }
-        var segments = finished.count == 1
-            ? Self.loneCall(finished[0])
-            : Self.clauses(finished, room: Self.maxSentenceLength - Self.length(suffix))
-        for (items, label, style) in [(notRun, "not run", Style.notRun), (unfinished, "unfinished", Style.notRun)] {
-            guard !items.isEmpty else { continue }
-            if !segments.isEmpty { segments.append(Segment(text: " · ", style: .plain)) }
-            segments.append(Segment(text: "\(items.count) \(label): ", style: style))
-            let names = items.map { Self.truncated(Self.target(Self.action($0), $0).name, to: Self.maxNameLength) }
-            segments.append(Segment(text: names.joined(separator: ", "), style: .plain))
+        let lists = [(calls: notRun, label: "not run"), (calls: unfinished, label: "unfinished")]
+            .filter { !$0.calls.isEmpty }
+
+        // What follows the finished calls. It goes ahead of the name lists, so
+        // that none of it reads as one of their entries.
+        var suffix: [Segment] = []
+        if thoughts > 0 {
+            suffix.append(Segment(text: finished.isEmpty ? "thought" : ", thought", style: .plain))
+            if thoughts > 1 {
+                suffix.append(Segment(text: " ", style: .plain))
+                suffix.append(Segment(text: "\(thoughts)", style: .count))
+                suffix.append(Segment(text: " times", style: .plain))
+            }
         }
+        let failed = finished.filter(Self.isFailed)
+        if !failed.isEmpty {
+            suffix.append(Segment(text: " · ", style: .plain))
+            suffix.append(Segment(text: "\(failed.count) failed", style: .failure))
+            if calls.count > 1, !run.isFollowedByWork, let last = calls.last, Self.isFailed(last) {
+                let lead = failed.count == 1 ? ": " : ", last: "
+                // A shorter name leaves room for the lists that follow.
+                let limit = lists.isEmpty ? Self.maxFailedNameLength : Self.maxNameLength
+                let name = Self.truncated(Self.callName(last), to: limit)
+                suffix.append(Segment(text: lead + name, style: .plain))
+            }
+        }
+
+        // The room each list needs to name one call and count the rest.
+        let reserved = lists.reduce(0) { total, list in
+            let first = Self.listName(list.calls[0]).count
+            let more = list.calls.count > 1 ? Self.moreText(list.calls.count - 1).count : 0
+            return total + " · \(list.calls.count) \(list.label): ".count + first + more
+        }
+        // A lone call is named at any length; beside others it may be counted.
+        var segments = calls.count == 1 && finished.count == 1
+            ? Self.loneCall(finished[0])
+            : Self.clauses(finished, room: Self.maxSentenceLength - Self.length(suffix) - reserved)
         segments.append(contentsOf: suffix)
+
+        var room = Self.maxSentenceLength - Self.length(segments) - reserved
+        for list in lists {
+            if !segments.isEmpty { segments.append(Segment(text: " · ", style: .plain)) }
+            segments.append(Segment(text: "\(list.calls.count) \(list.label): ", style: .notRun))
+            var names = [Self.listName(list.calls[0])]
+            for tool in list.calls.dropFirst() {
+                let name = Self.listName(tool)
+                guard name.count + 2 <= room else { break }
+                room -= name.count + 2
+                names.append(name)
+            }
+            let more = list.calls.count - names.count
+            let text = names.joined(separator: ", ") + (more > 0 ? Self.moreText(more) : "")
+            segments.append(Segment(text: text, style: .plain))
+        }
 
         if let first = segments.first {
             let capitalized = first.text.prefix(1).uppercased() + first.text.dropFirst()
@@ -288,6 +312,16 @@ struct CoordinatorChatToolRunSummary: Equatable, Sendable {
         }
         self.segments = segments
     }
+
+    /// How a call that did not run, or never finished, is listed.
+    private static func listName(_ tool: CoordinatorChatToolCallItem) -> String {
+        let action = action(tool)
+        // A tool's name alone does not say which of its calls this was.
+        let name = action == .other ? callName(tool) : firstLine(of: target(action, tool).name)
+        return truncated(name, to: maxNameLength)
+    }
+
+    private static func moreText(_ count: Int) -> String { ", +\(count) more" }
 
     private static func clauses(_ calls: [CoordinatorChatToolCallItem], room: Int) -> [Segment] {
         let grouped = Dictionary(grouping: calls, by: action)

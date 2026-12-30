@@ -73,8 +73,6 @@ enum CoordinatorChatToolTone: Equatable, Sendable {
     }
 }
 
-/// What a tool row shows, derived from the item so it can be tested without
-/// rendering.
 /// Tool metadata without scanning or bounding input and output text.
 struct CoordinatorChatToolHeading: Equatable, Sendable {
     let title: String
@@ -156,6 +154,8 @@ struct CoordinatorChatToolHeading: Equatable, Sendable {
     }
 }
 
+/// What a tool row shows, derived from the item so it can be tested without
+/// rendering.
 struct CoordinatorChatToolPresentation: Equatable, Sendable {
     private let heading: CoordinatorChatToolHeading
     let input: CoordinatorChatBoundedText?

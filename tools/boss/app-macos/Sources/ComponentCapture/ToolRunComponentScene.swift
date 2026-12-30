@@ -8,7 +8,7 @@ enum ToolRunComponentScene {
         name: "tool-runs",
         summary: "Runs of tool calls in the coordinator chat and the worker pane, side by side",
         defaultSize: CGSize(width: 1040, height: 760),
-        states: ["runs", "long", "running", "permission", "expanded", "older", "unfinished", "refused"]
+        states: ["runs", "long", "running", "permission", "expanded", "older", "unfinished", "refused", "crowded"]
     ) { context in
         let fixture = Fixture(state: context.state ?? "runs")
         let paneSize = CGSize(width: (context.size.width - 1) / 2, height: context.size.height)
@@ -119,6 +119,21 @@ enum ToolRunComponentScene {
                 run("pwd")
                 tool("rm -rf build", .execute, name: "Bash", status: .failed,
                      input: ["command": "rm -rf build"], nonExecutionKind: "user-rejected")
+            case "crowded":
+                say(.operator, "Where did the sweep get to?")
+                thought("Check which targets never reported.")
+                for index in 0..<12 { run("bazel test //src:module_\(index)_test", status: .inProgress) }
+                say(.coordinator, "Those never finished. The cleanup was declined.")
+                run("bazel test //src/... --test_output=errors --runs_per_test=100 --flaky_test_attempts=1")
+                tool("rm -rf build", .execute, name: "Bash", status: .failed,
+                     input: ["command": "rm -rf build"], nonExecutionKind: "user-rejected")
+                say(.coordinator, "Neither fetch ran either.")
+                thought("The pages are not needed.")
+                for page in ["retries", "clocks"] {
+                    tool("Fetch https://example.com/\(page)", .fetch, name: "WebFetch", status: .failed,
+                         nonExecutionKind: "user-rejected")
+                }
+                runStatus = "completed"
             case "runs":
                 say(.operator, "Is the retry test still flaky?")
                 say(.coordinator, "I'll check the test and its history.")

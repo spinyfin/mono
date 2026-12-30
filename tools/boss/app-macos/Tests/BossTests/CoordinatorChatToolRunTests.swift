@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 import XCTest
 @testable import Boss
 
@@ -108,6 +109,52 @@ final class CoordinatorChatToolRunGroupingTests: XCTestCase {
             XCTAssertEqual(group([call("b", command: "pwd"), unfinished], live: false).summaries[0].sentence,
                            "Ran pwd · 1 unfinished: make")
         }
+    }
+
+    func testALongListOfUnfinishedCallsIsCountedPastWhatFits() {
+        let items = [call("ok", command: "pwd"), call("bad", command: "make", status: .failed), thought("t")]
+            + (0..<12).map { call("u\($0)", command: "bazel test //src:t\($0)", status: .inProgress) }
+        XCTAssertEqual(
+            group(items, live: false).summaries[0].sentence,
+            "Ran pwd and make, thought · 1 failed · 12 unfinished: bazel test //src:t0, +11 more"
+        )
+    }
+
+    func testALongFinishedCommandIsCountedBesideARefusedCall() {
+        let long = "bazel test //src/... --test_output=errors --runs_per_test=100 --flaky_test_attempts=1"
+        let refused = call("no", command: "rm -rf build", status: .failed, nonExecutionKind: "user-rejected")
+        XCTAssertEqual(
+            group([call("long", command: long), refused]).summaries[0].sentence,
+            "Ran 1 shell command · 1 not run: rm -rf build"
+        )
+        XCTAssertEqual(group([call("long", command: long)]).summaries[0].sentence, "Ran \(long)")
+    }
+
+    func testThoughtsAreNotReadAsCallsThatDidNotRun() {
+        let refused = call("no", command: "rm -rf build", status: .failed, nonExecutionKind: "user-rejected")
+        XCTAssertEqual(
+            group([call("ok", command: "pwd"), refused, thought("t")], tailCovered: true).summaries[0].sentence,
+            "Ran pwd, thought · 1 not run: rm -rf build"
+        )
+        XCTAssertEqual(
+            group([refused, thought("t")], tailCovered: true).summaries[0].sentence,
+            "Thought · 1 not run: rm -rf build"
+        )
+        XCTAssertEqual(
+            group([thought("t1"), refused, thought("t2")], tailCovered: true).summaries[0].sentence,
+            "Thought 2 times · 1 not run: rm -rf build"
+        )
+    }
+
+    func testRefusedFetchesAreNamedByTheirTargets() {
+        let fetches = ["a", "b"].map {
+            call($0, kind: .fetch, title: "Fetch https://\($0).example", status: .failed,
+                 nonExecutionKind: "user-rejected", name: "WebFetch")
+        }
+        XCTAssertEqual(
+            group(fetches).summaries[0].sentence,
+            "2 not run: Fetch https://a.example, Fetch https://b.example"
+        )
     }
 
     func testTheRunningLastCallKeepsItsOwnLineAfterTheSummary() {
@@ -299,34 +346,41 @@ final class CoordinatorChatToolRunModelTests: XCTestCase {
         XCTAssertEqual(model.displayEntryID(for: "gen:g:m"), "gen:g:m")
     }
 
-    func testFoldedMemberJumpSettlesAndPreservesItsReadingAnchor() throws {
-        final class Document: NSView { override var isFlipped: Bool { true } }
+    func testThePanelSettlesAJumpToAFoldedMember() throws {
         let model = CoordinatorChatModel(publishInterval: .zero)
-        let items = [call("a", command: "pwd"), call("b", command: "ls")].enumerated().map { index, item in
+        let items = (0..<30).map { message("before\($0)") }
+            + [call("a", command: "pwd"), call("b", command: "ls")]
+            + (0..<30).map { message("after\($0)") }
+        model.loadFixture(generation: "g", items: items.enumerated().map { index, item in
             CoordinatorChatItem(id: item.id, seq: UInt64(index + 1), updatedSeq: UInt64(index + 1),
                                 tsMs: 0, kind: item.kind)
+        }, state: .initial)
+        let host = NSHostingView(rootView: HostedCoordinatorChatPanel(model: model))
+        host.sizingOptions = []
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 620),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.close() }
+        func settle(until condition: () -> Bool) {
+            let deadline = Date().addingTimeInterval(5)
+            repeat {
+                host.layoutSubtreeIfNeeded()
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            } while !condition() && Date() < deadline
         }
-        model.loadFixture(generation: "g", items: items, state: .initial)
+        let follow = model.followState
+        settle { follow.rowFrames["gen:g:after29"] != nil }
+        settle { false }
+
         model.pendingScrollJump = .entry(id: "gen:g:b", alignTop: true)
-        let follow = CoordinatorChatFollowState()
-        follow.pauseFollowing()
-        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 300, height: 400))
-        scroll.documentView = Document(frame: NSRect(x: 0, y: 0, width: 300, height: 4000))
-        let observer = CoordinatorChatScrollLayoutCapture.Coordinator(follow: follow)
-        observer.attach(scroll)
-        defer { observer.attach(nil) }
-        observer.notePendingEntryJump(model.displayedScrollJump)
-        follow.noteRowFrame("gen:g:a", frame: CGRect(x: 0, y: 900, width: 300, height: 40))
-        model.pendingScrollJump = nil
-        observer.notePendingEntryJump(model.displayedScrollJump)
-        let settled = expectation(description: "jump settled")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) { settled.fulfill() }
-        wait(for: [settled], timeout: 2)
-        follow.prepareNativeDrawing?()
-        XCTAssertEqual(try XCTUnwrap(follow.savedReadingAnchor).rowID, "gen:g:a")
-        follow.noteRowFrame("gen:g:a", frame: CGRect(x: 0, y: 1100, width: 300, height: 40))
-        follow.prepareNativeDrawing?()
-        XCTAssertEqual(scroll.contentView.bounds.minY, 1100, accuracy: 0.5)
+        settle { follow.savedReadingAnchor?.rowID == "gen:g:a" }
+
+        XCTAssertNil(model.pendingScrollJump)
+        XCTAssertEqual(follow.savedReadingAnchor?.rowID, "gen:g:a")
+        let scroll = try XCTUnwrap(CoordinatorChatFollowFixture.findScroll(in: host))
+        let run = try XCTUnwrap(follow.rowFrames["gen:g:a"])
+        XCTAssertEqual(run.minY, scroll.contentView.bounds.minY, accuracy: 1)
     }
 
     func testNestedCallsAndThoughtsKeepTheRunHeadersSavedPosition() throws {
