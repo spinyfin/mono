@@ -9,9 +9,7 @@ use boss_engine_app::app::test_api::{
     self, Credentials, ServerStateOverrides, SessionEndReason, TestServer as InnerTestServer,
 };
 use boss_engine_app_test_support::credentials::MemoryCredentialStore;
-use boss_engine_live_worker_state::LiveWorkerStateRegistry;
 use boss_engine_runtime::config::RuntimeConfig;
-use boss_engine_runtime::worker_registry::WorkerRegistry;
 use boss_protocol::{EngineToAppResponse, FrontendRequest};
 use boss_work_db::WorkDb;
 use tokio::net::UnixStream;
