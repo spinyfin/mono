@@ -470,9 +470,30 @@ impl WorkDb {
                 }));
             }
 
-            let counts = count_proposals_in_tx(&tx, input.execution_id, input.kind)?;
-            if let Err(refusal) = check_rate_caps(input.kind, counts) {
-                return Ok(Err(refusal));
+            if flags.engine_report_at_limit {
+                if !crate::run_report_limit::is_pending_in_tx(&tx, input.execution_id)? {
+                    return Ok(Err(ProposalSubmissionError::new(
+                        ProposalErrorCode::NotAccepted,
+                        "this run is no longer waiting for the engine to settle a refused completion report",
+                    )));
+                }
+            } else {
+                let counts = count_proposals_in_tx(&tx, input.execution_id, input.kind)?;
+                if let Err(refusal) = check_rate_caps(input.kind, counts) {
+                    if input.kind != ProposalKind::RunDone || !flags.run_report_limit_resolution {
+                        return Ok(Err(refusal));
+                    }
+                    // The refusal and the engine's duty to end the run commit
+                    // together, so a crash right after it cannot strand the run.
+                    crate::run_report_limit::record_in_tx(
+                        &tx,
+                        input.execution_id,
+                        input.work_item_id,
+                        input.payload_json,
+                    )?;
+                    tx.commit()?;
+                    return Ok(Err(crate::run_report_limit::settled_by_engine(refusal)));
+                }
             }
 
             let id = next_id("prp");
@@ -945,6 +966,9 @@ const IN_FLIGHT_ONLY_PROPOSAL_KINDS: [ProposalKind; 2] = [ProposalKind::EffortEs
 /// *submit*, so a proposal that was later rejected or expired still consumed
 /// a slot. Anything else would let a loop that keeps getting rejected keep
 /// proposing forever — exactly the runaway the cap exists to bound.
+///
+/// Rows made before the engine last sent the run back for more work are not
+/// counted; see [`crate::run_report_limit`].
 pub(super) fn count_proposals_in_tx(
     conn: &Connection,
     execution_id: &str,
@@ -953,6 +977,7 @@ pub(super) fn count_proposals_in_tx(
     let (total, for_kind): (i64, i64) = conn.query_row(
         "SELECT COUNT(*), COALESCE(SUM(kind = ?2), 0)
          FROM worker_proposals WHERE execution_id = ?1
+           AND allowance_retired = 0
            AND NOT (kind = 'project_plan' AND state = 'superseded')",
         params![execution_id, kind.as_str()],
         |row| Ok((row.get(0)?, row.get(1)?)),

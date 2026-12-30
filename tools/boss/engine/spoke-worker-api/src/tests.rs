@@ -2150,3 +2150,56 @@ fn spoke_reply_deadline_adds_margin_beyond_the_hub_timeout() {
     );
     assert_eq!(crate::spoke_reply_deadline_secs(None), 2);
 }
+
+/// The hub owns the submission limit. The spoke only bounds what the hub has
+/// not answered, so answered reports never keep a later one from the hub.
+#[tokio::test]
+async fn only_unanswered_reports_count_against_the_local_limit() {
+    let root = tempfile::tempdir().unwrap();
+    let execution = execution(root.path());
+    let gateway = open(root.path());
+    save(&gateway, &execution);
+    let socket = root.path().join("worker.sock");
+    let task = server(&gateway, &socket);
+    let report = |n: usize| {
+        let summary = format!("Attempt {n}");
+        let socket = socket.clone();
+        async move {
+            cli(
+                &socket,
+                "execution",
+                &["propose", "done", "--outcome", "delivered", "--summary", &summary],
+            )
+            .await
+        }
+    };
+    let limit = boss_protocol::PROPOSAL_CAP_PER_KIND_PER_EXECUTION;
+    let mut ids = Vec::new();
+    for n in 0..limit {
+        let queued = success(report(n).await);
+        ids.push(queued["value"]["receipt"]["id"].as_str().unwrap().to_owned());
+    }
+    let refused = report(limit).await;
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("has not answered these yet"), "{stderr}");
+    assert!(!stderr.contains("propose done"), "{stderr}");
+
+    for id in ids {
+        gateway
+            .apply(&command(
+                &identity(&execution),
+                command::Body::ProposalDecision(v1::ProposalDecision {
+                    proposal_id: id,
+                    code: v1::ResultCode::Rejected as i32,
+                    reason: "plan findings".into(),
+                    result_json: serde_json::to_vec(&serde_json::json!({"message": "plan findings"})).unwrap(),
+                }),
+            ))
+            .unwrap();
+    }
+    let queued = success(report(limit).await);
+    assert_eq!(queued["status"], "queued");
+    task.abort();
+    let _ = task.await;
+}

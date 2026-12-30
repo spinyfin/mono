@@ -2471,6 +2471,8 @@ mod run_done_close;
 #[cfg(test)]
 mod run_done_stuck;
 #[cfg(test)]
+mod run_report_limit;
+#[cfg(test)]
 mod status_ledger;
 #[cfg(test)]
 mod t10;

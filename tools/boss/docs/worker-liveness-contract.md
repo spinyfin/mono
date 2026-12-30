@@ -403,6 +403,19 @@ For rollback, `bossctl flags set worker_terminal_protocol false` restores legacy
 
 Acceptance coverage runs the real `boss` executable against private engine sockets with kernel peer attribution and the production submission, database and finalization handlers. GitHub, workspace and pane collaborators are deterministic. The registry drives Claude, Codex, Bedrock, Grok, Agy, Agy third-party and Kiro cases, including actual written rules in both brief sizes and Codex polling guidance. Primary, revision, no-change and blocked cases, all sixteen flag combinations, refusal/retry, duplicate reports and restored engine state are covered by `app_test`'s `worker_terminal_protocol` tests. This is isolated protocol acceptance, not live model-provider or SSH-host certification; Goose and OpenCode are not registered drivers. `runner_test` covers real brief composition, and `completion_test` covers proposal consumption, contribution checks and the nudge backstop. Inference recovery remains a separate compatibility path. PR artifact/prose readers now require the rollback policy described below.
 
+### The completion-report limit ends a run, it does not strand it
+
+A run may submit 8 proposals of one kind and 32 in total before the engine treats it as a loop. The allowance starts again whenever the engine or the owner sends the same run back for more work: plan review findings, the owner sending a plan back, a dismissed plan, a task-update notice, or a message to the worker. Nudges do not restart it, and neither does an engine restart. For a remote worker the hub owns the count; the spoke only bounds what the hub has not answered yet.
+
+A completion report refused at the limit is recorded in `run_report_limits`, in the transaction that refuses it. The engine then settles the run itself, with no further step from the worker:
+
+- It checks the refused report under all the other rules. If the deliverable is valid, the report is accepted and the run finishes normally.
+- Otherwise the run ends as blocked with a question to the owner, and its slot is released.
+- If the check cannot be completed (a database or GitHub error), the pending-finalize sweep retries it every 30 seconds. After 5 minutes the run ends with the question anyway.
+- An operator hold, or a plan waiting for the owner's decision, postpones the deadline.
+
+An open worker-blocked attention does not hold this back, although it does hold back the nudge and stuck-run backstops. `run_report_limit_resolution` (default on) is the kill switch: off, a report at the limit is refused and nothing else happens.
+
 ### PR report retirement and compatibility window
 
 `proposal_only_pr_reports` defaults on and takes effect only while `worker_terminal_protocol` is on. Completion ignores PR artifacts and driver final-message PR prose, skips remote collection of `PrUrl`, and ignores legacy-origin candidates staged before a live toggle. Shared review, triage and follow-up structured outputs are unchanged. Hook observations and cold PR discovery retain their separate recovery policy; disabling self-reported readers does not retire inference.

@@ -396,6 +396,15 @@ impl ObservationApplier for ServerApplier {
         let Ok(state) = self.state() else {
             return;
         };
+        if decision.code != ResultCode::Ok as i32 {
+            // The refusal may be the report limit's. That ends the run, whether
+            // or not the spoke is reachable; any other refusal is a no-op here.
+            let state = state.clone();
+            let execution_id = decision.execution_id.to_owned();
+            boss_task_scope::spawn(async move {
+                state.completion_handler.settle_run_at_report_limit(&execution_id).await;
+            });
+        }
         let held = {
             let mut pending = self
                 .pending_finish
@@ -580,10 +589,11 @@ fn rejected(error: &ProposalSubmissionError) -> Decision {
 
 fn rejected_for_kind(kind: ProposalKind, error: &ProposalSubmissionError) -> Decision {
     let mut decision = rejected(error);
-    if kind == ProposalKind::RunDone
-        && error.code == ProposalErrorCode::NotAccepted
-        && error.message == boss_engine_completion::MISSING_PR_CREATED_REPORT_REFUSAL
-    {
+    let missing_pr_report = error.code == ProposalErrorCode::NotAccepted
+        && error.message == boss_engine_completion::MISSING_PR_CREATED_REPORT_REFUSAL;
+    // The limit starts again when the run is sent back for more work, so the
+    // same report may be accepted later.
+    if kind == ProposalKind::RunDone && (missing_pr_report || error.code == ProposalErrorCode::RateLimited) {
         decision.result["retryable"] = json!(true);
     }
     decision

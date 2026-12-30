@@ -488,3 +488,58 @@ async fn unreadable_proposals_keep_existing_transient_handling() {
         "declaration must remain stamped so Stop/recheck can finalize once readable"
     );
 }
+
+/// The whole path a stranded worker took, through the real CLI: a refusal that
+/// names no command the limit also refuses, then an end the owner can see
+/// although the worker does nothing more.
+#[tokio::test]
+async fn a_worker_refused_at_the_report_limit_is_ended_with_an_owner_question() {
+    let (fx, _verifier) = verified_fixture();
+    let state = &fx.server_state;
+    let socket = fx._dir.path().join("engine.sock");
+    let _server = listen(state.clone(), &socket);
+    state.work_db.use_up_run_reports_for_test(&fx.execution_id).unwrap();
+
+    let refused = cli(
+        &socket,
+        &fx.execution_id,
+        &["done", "--outcome", "delivered", "--summary", "Published PR"],
+    )
+    .await;
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("The engine is settling this run itself"), "{stderr}");
+    assert!(!stderr.contains("propose done"), "{stderr}");
+
+    await_terminal(state, &fx.execution_id).await;
+    let work_item = state.work_db.get_execution(&fx.execution_id).unwrap().work_item_id;
+    let open = state
+        .work_db
+        .list_operator_questions(&work_item)
+        .unwrap()
+        .into_iter()
+        .filter(|question| question.status == boss_protocol::OperatorQuestionStatus::Open)
+        .count();
+    assert_eq!(open, 1);
+}
+
+#[tokio::test]
+async fn a_worker_refused_at_the_report_limit_with_its_pull_request_reported_reaches_review() {
+    let (fx, _verifier) = verified_fixture();
+    let state = &fx.server_state;
+    boss_engine_completion::tests::report_pr_created(&state.work_db, &fx.execution_id, PR_URL);
+    state.work_db.use_up_run_reports_for_test(&fx.execution_id).unwrap();
+    let error = rejected(
+        submit(
+            &fx,
+            ProposalKind::RunDone,
+            json!({"outcome": "delivered", "summary": "Done"}),
+        )
+        .await,
+    );
+    assert_eq!(error.code, ProposalErrorCode::RateLimited);
+    assert_eq!(
+        await_terminal(state, &fx.execution_id).await,
+        boss_protocol::ExecutionStatus::Completed
+    );
+}

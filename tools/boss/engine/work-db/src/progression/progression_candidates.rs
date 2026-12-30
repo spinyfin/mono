@@ -1818,6 +1818,72 @@ impl WorkDb {
         commit_and_publish(tx, pending, &self.event_bus)?;
         Ok(Some(updated))
     }
+
+    /// End a progression execution that hit its completion-report limit when
+    /// its normal blocked declaration could not be recorded: open `question`
+    /// and park the item on it (unless the item already has an open/pending
+    /// question or another live/pending execution), then fail the execution
+    /// in the same transaction.
+    pub fn fail_progression_with_question_at_limit(
+        &self,
+        execution_id: &str,
+        result_summary: &str,
+        question: &boss_protocol::OperatorQuestion,
+    ) -> Result<Option<ProgressionCompletion>> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let execution = query_execution(&tx, execution_id).require("execution", execution_id)?;
+        if execution.status.is_terminal() || execution.kind.holds_cube_lease() {
+            return Ok(None);
+        }
+        let mut pending = PendingEvents::new();
+        let mut attentions = Vec::new();
+        let has_other_question: bool = tx.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM operator_questions
+                 WHERE work_item_id = ?1 AND status IN ('open', 'pending_gatekeeper')
+                   AND COALESCE(execution_id, '') <> ?2
+             ) OR EXISTS(
+                 SELECT 1 FROM operator_question_links
+                 WHERE work_item_id = ?1 AND status = 'open'
+                   AND COALESCE(execution_id, '') <> ?2
+             )",
+            params![execution.work_item_id, execution_id],
+            |row| row.get(0),
+        )?;
+        let has_live_work =
+            crate::progression_verbs::live_or_pending_execution(&tx, &execution.work_item_id)?.is_some();
+        if !has_other_question && !has_live_work {
+            crate::run_report_limit::open_question_at_limit_in_tx(&tx, execution_id, question, &mut attentions)?;
+            let has_open_for_run: bool = tx.query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM operator_questions
+                     WHERE execution_id = ?1 AND status IN ('open', 'pending_gatekeeper')
+                 ) OR EXISTS(
+                     SELECT 1 FROM operator_question_links
+                     WHERE execution_id = ?1 AND status = 'open'
+                 )",
+                [execution_id],
+                |row| row.get(0),
+            )?;
+            if has_open_for_run {
+                crate::progression_done::park_awaiting_answer(
+                    &tx,
+                    &execution.work_item_id,
+                    &question.text,
+                    "report_limit_progression_question",
+                )?;
+                stage_task_board_change(&mut pending, &tx, &execution.work_item_id)?;
+            }
+        }
+        let updated = fail_progression_in_transaction(&tx, execution_id, result_summary)?;
+        stage_execution_terminal(&mut pending, &tx, execution_id, &updated.work_item_id)?;
+        commit_and_publish(tx, pending, &self.event_bus)?;
+        Ok(Some(ProgressionCompletion {
+            execution: updated,
+            attentions,
+        }))
+    }
 }
 
 /// Shared failure writes for driver failures and atomic deadline finalization.

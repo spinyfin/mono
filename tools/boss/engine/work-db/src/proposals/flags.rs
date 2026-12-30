@@ -39,6 +39,14 @@ pub struct ProposalApplyFlags {
     /// finding, not only each finding. Defaults on to match the registry.
     #[builder(default = true)]
     pub review_required_change_accounting: bool,
+    /// Record a completion report refused at the submission limit, so the
+    /// engine ends the run itself. Defaults on to match the registry.
+    #[builder(default = true)]
+    pub run_report_limit_resolution: bool,
+    /// The engine is filing this report for a run at its submission limit.
+    /// The caps do not apply, but only while that limit record is pending.
+    #[builder(default)]
+    pub engine_report_at_limit: bool,
 }
 
 impl Default for ProposalApplyFlags {

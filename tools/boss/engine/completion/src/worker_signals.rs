@@ -575,6 +575,13 @@ impl WorkerCompletionHandler {
     /// A leftover worker blocker on a primary run that already has delivery
     /// the PR finalizer would accept is not this hold: it must not veto
     /// completion authority, the declaration ask, or unanswered-ask close.
+    ///
+    /// The one bounded reason is a completion report refused at the
+    /// submission limit: the worker can add nothing, and
+    /// [`Self::settle_run_at_report_limit`] ends the run within minutes. That
+    /// path never consults this function, so an open signal, including the
+    /// `boss propose blocked` a refused worker falls back to, cannot keep a
+    /// run at the limit alive.
     pub(super) fn unresolved_worker_signal_reason(&self, execution: &crate::work::WorkExecution) -> Option<String> {
         self.try_unresolved_worker_signal_reason(execution).ok().flatten()
     }
@@ -583,6 +590,11 @@ impl WorkerCompletionHandler {
         &self,
         execution: &crate::work::WorkExecution,
     ) -> anyhow::Result<Option<String>> {
+        if self.settles_runs_at_report_limit() && self.work_db.pending_run_report_limit(&execution.id)?.is_some() {
+            return Ok(Some(
+                "the engine is settling this run after refusing its completion report at the limit".to_owned(),
+            ));
+        }
         let items = self.work_db.list_attention_items(&execution.id)?;
         let open: Vec<&str> = items
             .iter()

@@ -19,6 +19,8 @@ use prost::Message;
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::Ordering;
 
+mod report_limit;
+
 const HOST: &str = "spoke";
 const PR_URL: &str = "https://github.com/example/repo/pull/9";
 

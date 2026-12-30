@@ -1008,3 +1008,110 @@ mod convergence_tests;
 mod owner_decision_tests;
 
 mod repository_tests;
+
+/// Plan review, not the worker, decides how many reports a design run makes.
+/// More than eight engine-requested rounds, including two owner send-backs,
+/// must still end in an accepted report, with one report per round.
+#[test]
+fn engine_requested_rounds_do_not_use_up_the_report_allowance() {
+    let (_dir, db, design, execution) = fixture();
+    let review = |n: usize, verdict| {
+        let binding = claim_review_event(&db, &design);
+        let findings = match verdict {
+            ProjectPlanReviewVerdict::RequestChanges => vec![format!("Finding {n}.")],
+            _ => vec![],
+        };
+        let current = db.project_plan_for_design_task(&design).unwrap().unwrap();
+        let resolution = if verdict == ProjectPlanReviewVerdict::RequestChanges
+            && current.review.round >= DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS
+        {
+            GatekeeperResolution::ProjectPlanConvergenceEscalation {
+                assessment: boss_protocol::ProjectPlanConvergence {
+                    trend: "The current finding remains unresolved.".into(),
+                    cause: "The plan still lacks the requested implementation detail.".into(),
+                    cost_assessment: "Another revision can supply the missing detail without expanding scope.".into(),
+                    simpler_approach: None,
+                    no_simpler_approach: Some(
+                        "The existing approach is already minimal; clarify its implementation.".into(),
+                    ),
+                },
+                findings,
+            }
+        } else {
+            GatekeeperResolution::ProjectPlanReview {
+                verdict,
+                findings,
+                question: None,
+            }
+        };
+        db.resolve_structured_gatekeeper_event(&binding, &review_outcome("Reviewed."), resolution)
+            .unwrap();
+    };
+    let mut reports = 0;
+    let mut round = 0;
+    let mut send_backs = 0;
+    for set in 0..3 {
+        let rounds_in_set = if set < 2 {
+            DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS
+        } else {
+            DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS - 1
+        };
+        for _ in 0..rounds_in_set {
+            round += 1;
+            submit_with_bg(
+                &db,
+                &design,
+                &execution,
+                &plan(&format!("Try {round}")),
+                &format!("p-{round}"),
+            );
+            let done = submit_run_done_delivered(&db, &execution, &format!("done-{round}"));
+            assert_eq!(done.state, ProposalState::Rejected, "round {round}: {done:?}");
+            assert!(
+                done.decision_reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains("still awaiting background coordinator editorial review")),
+                "round {round}: {done:?}"
+            );
+            reports += 1;
+            review(round, ProjectPlanReviewVerdict::RequestChanges);
+        }
+        if set < 2 {
+            let question = db
+                .project_plan_for_design_task(&design)
+                .unwrap()
+                .unwrap()
+                .review
+                .escalation_question_id
+                .unwrap();
+            db.answer_operator_question_from(
+                &question,
+                boss_protocol::OperatorAnswer::MultipleChoice {
+                    value: boss_plan_review::SEND_BACK.into(),
+                },
+                db.pr_state_checker.as_ref(),
+                "human",
+                None,
+                false,
+            )
+            .unwrap();
+            send_backs += 1;
+        }
+    }
+    assert_eq!(send_backs, 2);
+
+    round += 1;
+    submit_with_bg(&db, &design, &execution, &plan("Final"), "p-final");
+    review(round, ProjectPlanReviewVerdict::Approve);
+    let accepted = submit_run_done_delivered(&db, &execution, "done-final");
+    reports += 1;
+    assert_eq!(accepted.state, ProposalState::Applied, "{accepted:?}");
+    assert!(
+        round > boss_protocol::PROPOSAL_CAP_PER_KIND_PER_EXECUTION,
+        "rounds={round}"
+    );
+    assert!(
+        reports > boss_protocol::PROPOSAL_CAP_PER_KIND_PER_EXECUTION,
+        "reports={reports}"
+    );
+}

@@ -1323,21 +1323,7 @@ impl Gateway {
                     }
                 }
                 if !state.proposals.iter().any(|p| p.id == queued.id)
-                    && let Err(error) = validation::check_rate_caps(
-                        kind,
-                        ProposalCounts {
-                            total: state
-                                .proposals
-                                .iter()
-                                .filter(|p| !is_run_write(&p.kind) && p.kind != "project_plan")
-                                .count(),
-                            for_kind: if kind == ProposalKind::ProjectPlan {
-                                0
-                            } else {
-                                state.proposals.iter().filter(|p| p.kind == kind.as_str()).count()
-                            },
-                        },
-                    )
+                    && let Err(error) = check_undecided_caps(&journal, &identity(execution), &state, kind)?
                 {
                     return Ok(FrontendEvent::ProposalRejected { error });
                 }
@@ -1350,25 +1336,7 @@ impl Gateway {
         let result = self.enqueue(
             execution,
             queued,
-            |state| {
-                // Run-scoped writes have their own bounds; they never spend the
-                // proposal budget.
-                validation::check_rate_caps(
-                    kind,
-                    ProposalCounts {
-                        total: state
-                            .proposals
-                            .iter()
-                            .filter(|p| !is_run_write(&p.kind) && p.kind != "project_plan")
-                            .count(),
-                        for_kind: if kind == ProposalKind::ProjectPlan {
-                            0
-                        } else {
-                            state.proposals.iter().filter(|p| p.kind == kind.as_str()).count()
-                        },
-                    },
-                )
-            },
+            |journal, state| check_undecided_caps(journal, &identity(execution), state, kind),
             Some(watermark),
             stamp,
         )?;
@@ -1646,16 +1614,16 @@ impl Gateway {
         self.enqueue(
             execution,
             queued,
-            move |state| {
+            move |_, state| {
                 let for_label = state.proposals.iter().filter(|p| p.kind == label).count();
                 let total = state.proposals.iter().filter(|p| is_run_write(&p.kind)).count();
                 if for_label >= limit || total >= RUN_WRITE_CAP {
-                    return Err(ProposalSubmissionError::new(
+                    return Ok(Err(ProposalSubmissionError::new(
                         ProposalErrorCode::RateLimited,
                         format!("this execution has reached its {label} submission cap"),
-                    ));
+                    )));
                 }
-                Ok(())
+                Ok(Ok(()))
             },
             None,
             stamp,
@@ -1669,7 +1637,7 @@ impl Gateway {
         &self,
         execution: &ExecutionRecord,
         queued: Queued,
-        caps: impl Fn(&State) -> std::result::Result<(), ProposalSubmissionError>,
+        caps: impl Fn(&Journal, &State) -> Result<std::result::Result<(), ProposalSubmissionError>>,
         watermark: Option<Result<(String, u64)>>,
         stamp: &v1::Stamp,
     ) -> Result<FrontendEvent> {
@@ -1712,7 +1680,7 @@ impl Gateway {
             state.superseded.extend(superseded);
             state.proposals = current;
         }
-        if let Err(error) = caps(&state) {
+        if let Err(error) = caps(&journal, &state)? {
             return Ok(FrontendEvent::ProposalRejected { error });
         }
         let mut observations = Vec::new();
@@ -1790,6 +1758,48 @@ fn late_method(journal: &Journal, run: &v1::Run, request_id: &str) -> Result<Opt
         }
     }
     Ok(None)
+}
+
+/// Bound the proposals this run has queued and the hub has not answered.
+///
+/// The hub owns the submission caps: it knows when a run was sent back for more
+/// work, which starts its allowance again, and it ends a run refused at the
+/// limit. A second lifetime count here would refuse reports the hub accepts and
+/// keep it from ever hearing about the ones it must act on. So an answered
+/// proposal no longer counts. Run-scoped writes have their own bounds, and
+/// project plans are bounded by the hub's review rounds.
+fn check_undecided_caps(
+    journal: &Journal,
+    run: &v1::Run,
+    state: &State,
+    kind: ProposalKind,
+) -> Result<std::result::Result<(), ProposalSubmissionError>> {
+    Ok(
+        validation::check_rate_caps(kind, count_undecided(journal, run, state, kind)?).map_err(|mut error| {
+            error.message.push_str(
+                "\nThe engine has not answered these yet. Wait for its answers before you submit another: repeat an \
+                 earlier command unchanged to read its answer.",
+            );
+            error
+        }),
+    )
+}
+
+fn count_undecided(journal: &Journal, run: &v1::Run, state: &State, kind: ProposalKind) -> Result<ProposalCounts> {
+    let mut counts = ProposalCounts { total: 0, for_kind: 0 };
+    for receipt in &state.proposals {
+        if is_run_write(&receipt.kind)
+            || receipt.kind == ProposalKind::ProjectPlan.as_str()
+            || journal.source(run, &decision_key(&receipt.id))?.is_some()
+        {
+            continue;
+        }
+        counts.total += 1;
+        if receipt.kind == kind.as_str() {
+            counts.for_kind += 1;
+        }
+    }
+    Ok(counts)
 }
 
 fn is_retryable_rejection(decision: &Value) -> bool {

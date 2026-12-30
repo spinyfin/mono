@@ -2504,6 +2504,13 @@ pub(crate) fn resolve_project_plan_review_in_tx(
          WHERE id = ?1",
         params![event.id, disposition, decision_summary, question_id, now],
     )?;
+    if new_status == ProjectPlanReviewStatus::ChangesRequested {
+        crate::run_report_limit::restart_allowance_for_plan_feedback_in_tx(
+            tx,
+            &stored.submitted_execution_id,
+            &target_work_item_id,
+        )?;
+    }
     sync_project_plan_proposal_decision_reason_in_tx(tx, &event.work_item_id)?;
     stage_task_board_change(pending, tx, &event.work_item_id)?;
     if target_work_item_id != event.work_item_id {
@@ -2701,6 +2708,13 @@ pub(crate) fn answer_escalation_in_tx(
             |row| row.get(0),
         )
         .unwrap_or(false);
+    if !yes {
+        crate::run_report_limit::restart_allowance_for_plan_feedback_in_tx(
+            tx,
+            &stored.submitted_execution_id,
+            &target_work_item_id,
+        )?;
+    }
     // A stopped run is handled with the whole decision, brief included, so
     // that a restart appends it through the restart-after-answer path.
     if submitting_exec_live || !routed {
@@ -2826,6 +2840,11 @@ pub(crate) fn dismiss_escalation_in_tx(
              updated_at = ?3
          WHERE design_task_id = ?1",
         params![design_task_id, summary, now, actor, history_json],
+    )?;
+    crate::run_report_limit::restart_allowance_for_plan_feedback_in_tx(
+        tx,
+        &stored.submitted_execution_id,
+        &target_work_item_id,
     )?;
     sync_project_plan_proposal_decision_reason_in_tx(tx, &design_task_id)?;
     Ok(true)

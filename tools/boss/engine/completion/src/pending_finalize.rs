@@ -63,7 +63,7 @@ pub(crate) struct PrBaseRefusalPark {
 pub use boss_engine_storage_values::attention_kinds::RUN_DONE_FINALIZE_STUCK_ATTENTION_KIND;
 
 /// Result of one [`WorkerCompletionHandler::sweep_pending_finalizes`] pass.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq, bon::Builder)]
 pub struct PendingFinalizeSweepOutcome {
     /// Stamped declarations that reached a terminal state through durable recovery.
     pub finalized: usize,
@@ -73,6 +73,10 @@ pub struct PendingFinalizeSweepOutcome {
     pub no_ops_finalized: usize,
     /// Retained no-op completions still failing.
     pub no_ops_still_pending: usize,
+    /// Runs refused at the completion-report limit that this pass ended.
+    pub limits_settled: usize,
+    /// Runs refused at the completion-report limit that are still live.
+    pub limits_still_pending: usize,
 }
 
 /// Whether a finalize attempt ended the in-process retry loop: anything except
@@ -193,8 +197,9 @@ impl WorkerCompletionHandler {
     /// execution whose delivered/blocked or validated no-op declaration was stamped at or
     /// before `declared_at_or_before` (epoch seconds; the grace keeps the pass
     /// off the submission path's own in-flight finalize and ack delivery), and
-    /// retry every retained `no-changes-needed` write. Each attempt takes the
-    /// per-execution boundary lock and is idempotent.
+    /// retry every retained `no-changes-needed` write. Runs refused at the
+    /// completion-report limit are settled in the same pass. Each attempt takes
+    /// the per-execution boundary lock and is idempotent.
     pub async fn sweep_pending_finalizes(&self, declared_at_or_before: i64) -> PendingFinalizeSweepOutcome {
         let mut outcome = PendingFinalizeSweepOutcome::default();
         if self.feature_flags.worker_terminal_policy().run_done {
@@ -243,6 +248,9 @@ impl WorkerCompletionHandler {
         let (finalized, pending) = self.retry_pending_no_op_completions().await;
         outcome.no_ops_finalized = finalized;
         outcome.no_ops_still_pending = pending;
+        let (settled, pending) = on_heap(|| self.sweep_runs_at_report_limit(declared_at_or_before)).await;
+        outcome.limits_settled = settled;
+        outcome.limits_still_pending = pending;
         outcome
     }
 

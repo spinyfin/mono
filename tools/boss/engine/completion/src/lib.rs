@@ -120,6 +120,7 @@ mod owed_nudge;
 pub mod postmortem_followups;
 pub mod pr_url_capture;
 pub mod proposal_channel_error;
+pub mod proposal_flags;
 pub mod reconcile_audit;
 pub mod recovery;
 pub mod remote_host;
@@ -129,6 +130,7 @@ pub mod run_done_backstop;
 mod run_done_close;
 mod run_done_gate;
 mod run_done_stuck;
+mod run_report_limit;
 pub mod teardown_registry;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
@@ -179,6 +181,7 @@ mod remediation;
 mod revision_review_hold;
 mod run_done_declaration;
 pub use run_done_declaration::MISSING_PR_CREATED_REPORT_REFUSAL;
+pub use run_report_limit::{REPORT_LIMIT_DEADLINE_SECS, ReportLimitOutcome};
 mod signal_hold;
 mod stop;
 mod teardown;
@@ -1806,6 +1809,8 @@ pub struct WorkerCompletionHandler {
     /// Stored independently so [`Self::with_merge_queue_timeline`] cannot
     /// replace a verifier installed via [`Self::with_branch_verifier`].
     merge_queue_timeline: Option<Arc<dyn MergeQueueTimeline>>,
+    /// Verifies queue-CI evidence in a report the engine files at the limit.
+    queue_ci_job_verifier: Option<Arc<dyn boss_work_db::queue_ci_success::QueueCiJobVerifier>>,
     /// True after [`Self::with_branch_verifier`] replaces the default
     /// command verifier. Timeline application then leaves the injected
     /// verifier in place.

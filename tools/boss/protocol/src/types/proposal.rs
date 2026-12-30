@@ -1331,9 +1331,11 @@ pub enum ProposalErrorCode {
     ValidationFailed,
     /// A per-execution rate cap is exhausted
     /// ([`PROPOSAL_CAP_TOTAL_PER_EXECUTION`] /
-    /// [`PROPOSAL_CAP_PER_KIND_PER_EXECUTION`]). Remediation: none in-run —
-    /// this is runaway-loop protection, and the caps are generous enough
-    /// that hitting one means something is looping.
+    /// [`PROPOSAL_CAP_PER_KIND_PER_EXECUTION`]). This is runaway-loop
+    /// protection, and the count starts again whenever the engine sends the
+    /// run back for more work, so hitting a cap means something is looping.
+    /// Remediation: none in-run. When the refused proposal is a completion
+    /// report, the engine ends the run itself.
     RateLimited,
     /// The connection has no local socket peer pid, so the engine cannot
     /// derive who is proposing. v1 scopes the proposal API to local workers
@@ -1488,7 +1490,8 @@ impl std::error::Error for ProposalSubmissionError {}
 ///
 /// Deliberately generous: per design §"Transport and authn", "the goal is
 /// runaway-loop protection and attribution, not scarcity". A run that files
-/// 32 proposals is looping, not working.
+/// 32 proposals is looping, not working. Submissions made before the engine
+/// last sent the run back for more work do not count.
 pub const PROPOSAL_CAP_TOTAL_PER_EXECUTION: usize = 32;
 
 /// Maximum proposals of any single kind one execution may submit. Bounds a

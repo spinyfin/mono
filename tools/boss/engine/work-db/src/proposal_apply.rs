@@ -1987,8 +1987,10 @@ fn apply_run_done(
             let bypass_gatekeeper =
                 is_confirmation && !super::finding_confirmation::is_pure_scope_confirmation_decision(question);
             // A repeat of an already-rerun brief skips dedup and the coordinator.
+            // So does the engine's own ending of a run at its submission limit.
             let owner_only = payload.outcome == boss_protocol::RunDoneOutcome::Blocked
-                && crate::declared_incomplete::repeat_needs_owner(tx, &execution.work_item_id)?;
+                && (flags.engine_report_at_limit
+                    || crate::declared_incomplete::repeat_needs_owner(tx, &execution.work_item_id)?);
             // Non-worker engine gates (rejected-finding confirmation, over-limit split,
             // conflict mismatch) bypass the background coordinator; pure scope-disposition
             // questions route through the background coordinator first.

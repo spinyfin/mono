@@ -1165,6 +1165,14 @@ impl WorkDb {
                     &mut preserved_attentions,
                 )?;
             }
+            if let (Some(question), None) = (question, auto_split) {
+                crate::run_report_limit::open_question_at_limit_in_tx(
+                    &tx,
+                    execution_id,
+                    question,
+                    &mut preserved_attentions,
+                )?;
+            }
             let pending_gatekeeper = crate::gatekeeper::execution_has_pending_gatekeeper_question(&tx, execution_id)?;
             let preserved_unparkable =
                 crate::gatekeeper::execution_has_preserved_unparkable_question(&tx, execution_id)?;

@@ -972,6 +972,49 @@ impl WorkerCompletionHandler {
         execution: &crate::work::WorkExecution,
         reason: &str,
     ) -> StopOutcome {
+        if self.settles_runs_at_report_limit() {
+            match self.work_db.pending_run_report_limit(&execution.id) {
+                Ok(Some(limit)) => {
+                    let detail = format!(
+                        "Execution `{}` declared `boss propose done --outcome delivered`, but {reason} \
+                         The run reached its limit of completion reports, so the engine ended it with a question.",
+                        execution.id
+                    );
+                    let question = self.report_limit_question(&limit, reason);
+                    if !self
+                        .finalize_worker_failure_or_question(
+                            execution,
+                            &detail,
+                            Some(&question),
+                            WorkerFailureBasis::DeliveredWithoutPr,
+                        )
+                        .await
+                    {
+                        return StopOutcome::DbError;
+                    }
+                    if let Err(err) = self
+                        .work_db
+                        .close_run_report_limit(&execution.id, boss_work_db::RunReportLimitResolution::RunEnded)
+                    {
+                        tracing::warn!(
+                            execution_id = %execution.id,
+                            ?err,
+                            "run_done finalize (delivered, no PR, report limit): failed to close limit record",
+                        );
+                    }
+                    return StopOutcome::RunDoneDeclaredWithoutDelivery { detail };
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::error!(
+                        execution_id = %execution.id,
+                        ?err,
+                        "run_done finalize (delivered, no PR): failed to check pending report limit",
+                    );
+                    return StopOutcome::DbError;
+                }
+            }
+        }
         let detail = format!(
             "Execution `{}` declared `boss propose done --outcome delivered`, but {reason} The \
              declaration is still terminal: the run has ended and its slot and lease are released. \

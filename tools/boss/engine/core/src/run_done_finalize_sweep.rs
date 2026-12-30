@@ -35,6 +35,8 @@ impl crate::sweep_loop::SweepOutcome for PendingFinalizeSweepOutcome {
             still_pending = self.still_pending,
             no_ops_finalized = self.no_ops_finalized,
             no_ops_still_pending = self.no_ops_still_pending,
+            limits_settled = self.limits_settled,
+            limits_still_pending = self.limits_still_pending,
             "run_done finalize sweep: re-ran finalize for declared-done executions that were still live",
         );
     }
