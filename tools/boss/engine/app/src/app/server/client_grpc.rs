@@ -6,8 +6,8 @@ use boss_client_grpc::auth_interceptor::LocalPeerClass;
 use boss_client_grpc::{
     BoardChange, BoardRuntime, BoardWriteCaller, ClientAnswerOwnerQuestionRequest, ClientAnswerOwnerQuestionResponse,
     ClientMergeWhenReadyRequest, ClientMergeWhenReadyResponse, ClientServer, ClientServerStart, EngineHealth,
-    EngineStatus, NavigatorProductSnapshot, ProductSummary, RunningServer, board_service,
-    document as client_document, review_guide as client_review_guide,
+    EngineStatus, NavigatorProductSnapshot, ProductSummary, RunningServer, board_service, document as client_document,
+    review_guide as client_review_guide,
 };
 use boss_feature_flags::{
     CLIENT_ANSWER_OWNER_QUESTIONS_FLAG, CLIENT_MERGE_WHEN_READY_FLAG, CLIENT_OWNER_QUESTIONS_FLAG,
