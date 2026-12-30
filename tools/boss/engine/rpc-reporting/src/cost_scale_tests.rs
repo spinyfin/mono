@@ -23,14 +23,17 @@ async fn experiment_comparison_rpc_at_scale() {
             .request_id(label)
             .build();
         let start = Instant::now();
-        handle_get_experiment_outcomes(
+        boss_rpc_handler_context::respond(
             dispatch,
-            FrontendRequest::GetExperimentOutcomes {
+            (FrontendRequest::GetExperimentOutcomes {
                 experiment: Some("claude_lean_environment_v2".into()),
                 since_epoch_s: since,
                 until_epoch_s: None,
                 reached_stage: false,
-            },
+            })
+            .try_into()
+            .unwrap(),
+            handle_get_experiment_outcomes,
         )
         .await;
         sink.close();

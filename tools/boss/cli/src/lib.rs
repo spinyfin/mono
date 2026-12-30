@@ -85,9 +85,7 @@ pub(crate) use boss_protocol::WorkAttentionItem;
 pub(crate) use boss_protocol::WorkComment;
 pub(crate) use boss_protocol::WorkExecution;
 pub(crate) use boss_protocol::WorkItem;
-pub(crate) use boss_protocol::WorkItemDependency;
 pub(crate) use boss_protocol::WorkItemDependencyDetail;
-pub(crate) use boss_protocol::WorkItemDependencyView;
 pub(crate) use boss_protocol::WorkItemPatch;
 pub(crate) use boss_protocol::{RunsListReport, TopCostReport};
 pub(crate) use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
@@ -164,6 +162,8 @@ macro_rules! rpc_call {
         rpc_call!(@run $client, $req, $label, $happy => Ok($value))
     };
 }
+
+use boss_protocol::rpc;
 
 mod activity_cmds;
 mod automation_cmds;
@@ -275,6 +275,19 @@ impl From<boss_cli_capture::CaptureError> for CliError {
 }
 
 impl CliError {
+    pub(crate) fn rpc(context: &str, error: boss_client::RpcCallError) -> Self {
+        match error {
+            boss_client::RpcCallError::Transport(error) => Self::internal(error),
+            boss_client::RpcCallError::Reply(event) => match *event {
+                FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
+                    Self::application(message)
+                }
+                FrontendEvent::DependencyCycleRejected { error } => Self::application(error.to_string()),
+                other => unexpected_event(context, &other),
+            },
+        }
+    }
+
     pub(crate) fn internal(err: impl Into<anyhow::Error>) -> Self {
         let err = err.into();
         // A transport failure that survived the client's retry policy is an

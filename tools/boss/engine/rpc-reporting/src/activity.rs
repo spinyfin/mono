@@ -3,60 +3,41 @@
 
 use super::*;
 
-pub async fn handle_get_activity_feed(ctx: Dispatch, req: FrontendRequest) {
-    let Dispatch {
-        services,
-        work_db,
-        sink,
-        request_id,
-        ..
-    } = ctx;
-    let FrontendRequest::GetActivityFeed {
+pub async fn handle_get_activity_feed(ctx: Dispatch, req: rpc::GetActivityFeed) -> RpcResult<replies::ActivityFeed> {
+    let Dispatch { services, work_db, .. } = ctx;
+    let rpc::GetActivityFeed {
         product,
         kinds,
         importance,
         limit,
         cursor,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
 
     if !services
         .feature_flags()
         .is_enabled(boss_feature_flags::ACTIVITY_FEED_FLAG)
     {
-        return send_work_error(&sink, &request_id, "activity feed is disabled (`activity_feed` is off)");
+        anyhow::bail!("activity feed is disabled (`activity_feed` is off)");
     }
 
     let product_id = match product {
-        Some(selector) => match work_db.resolve_product_selector(&selector) {
-            Ok(id) => Some(id),
-            Err(err) => return send_work_error(&sink, &request_id, &err),
-        },
+        Some(selector) => Some(work_db.resolve_product_selector(&selector)?),
         None => None,
     };
 
     let before = match cursor {
         Some(cursor) if cursor.epoch_id != boss_work_item_history::ACTIVITY_CURSOR_EPOCH => {
-            return send_work_error(
-                &sink,
-                &request_id,
-                "activity cursor is from a different ledger epoch; restart from the first page",
-            );
+            anyhow::bail!("activity cursor is from a different ledger epoch; restart from the first page");
         }
         Some(cursor) => Some(cursor.seq),
         None => None,
     };
 
-    let snapshot = match work_db.activity_feed_snapshot(
+    let snapshot = work_db.activity_feed_snapshot(
         before,
         boss_work_db::ACTIVITY_SCAN_LIMIT,
         boss_work_db::ACTIVITY_CONTEXT_LIMIT,
-    ) {
-        Ok(snapshot) => snapshot,
-        Err(err) => return send_work_error(&sink, &request_id, &err),
-    };
+    )?;
     let query = boss_protocol::ActivityFeedQuery {
         product_id,
         kinds,
@@ -64,7 +45,7 @@ pub async fn handle_get_activity_feed(ctx: Dispatch, req: FrontendRequest) {
         limit: limit.unwrap_or(50) as usize,
     };
     let feed = boss_work_item_history::build_activity_feed(&snapshot, &query);
-    send_response(&sink, &request_id, FrontendEvent::ActivityFeed { feed: Box::new(feed) });
+    Ok(replies::ActivityFeed { feed: Box::new(feed) })
 }
 
 #[cfg(test)]
@@ -81,7 +62,7 @@ mod tests {
             .request_id("req_activity")
             .session_id("sess_activity")
             .build();
-        handle_get_activity_feed(ctx, req).await;
+        boss_rpc_handler_context::respond(ctx, (req).try_into().unwrap(), handle_get_activity_feed).await;
         sink.close();
         sink.next().await.expect("expected one response event").payload
     }

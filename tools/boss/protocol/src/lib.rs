@@ -23,6 +23,7 @@ mod metrics_wire;
 pub mod planner;
 mod queued_dispatch;
 mod request_contract;
+pub mod rpc;
 mod tmux_worker_status;
 mod types;
 mod wire;

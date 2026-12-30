@@ -7,7 +7,7 @@
 
 use super::*;
 
-pub async fn handle_create_product(ctx: Dispatch, req: FrontendRequest) {
+pub async fn handle_create_product(ctx: Dispatch, req: rpc::CreateProduct) {
     let Dispatch {
         services,
         work_db,
@@ -16,9 +16,7 @@ pub async fn handle_create_product(ctx: Dispatch, req: FrontendRequest) {
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::CreateProduct { input } = req else {
-        unreachable!()
-    };
+    let rpc::CreateProduct { input } = req;
     match work_db.create_product(input) {
         Ok(product) => {
             let item = WorkItem::Product(product);
@@ -40,7 +38,7 @@ pub async fn handle_create_product(ctx: Dispatch, req: FrontendRequest) {
     }
 }
 
-pub async fn handle_list_products(ctx: Dispatch, req: FrontendRequest) {
+pub async fn handle_list_products(ctx: Dispatch, req: rpc::ListProducts) {
     let Dispatch {
         services,
         work_db,
@@ -48,9 +46,7 @@ pub async fn handle_list_products(ctx: Dispatch, req: FrontendRequest) {
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::ListProducts = req else {
-        unreachable!()
-    };
+    let rpc::ListProducts = req;
     match work_db.list_products() {
         Ok(products) => {
             send_response_with_revision(
@@ -66,7 +62,7 @@ pub async fn handle_list_products(ctx: Dispatch, req: FrontendRequest) {
     }
 }
 
-pub async fn handle_set_product_default_model(ctx: Dispatch, req: FrontendRequest) {
+pub async fn handle_set_product_default_model(ctx: Dispatch, req: rpc::SetProductDefaultModel) {
     let Dispatch {
         services,
         work_db,
@@ -75,9 +71,7 @@ pub async fn handle_set_product_default_model(ctx: Dispatch, req: FrontendReques
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::SetProductDefaultModel { product_id, model } = req else {
-        unreachable!()
-    };
+    let rpc::SetProductDefaultModel { product_id, model } = req;
     {
         match work_db.set_product_default_model(&product_id, model.as_deref()) {
             Ok(product) => {
@@ -100,7 +94,7 @@ pub async fn handle_set_product_default_model(ctx: Dispatch, req: FrontendReques
     }
 }
 
-pub async fn handle_set_product_default_driver(ctx: Dispatch, req: FrontendRequest) {
+pub async fn handle_set_product_default_driver(ctx: Dispatch, req: rpc::SetProductDefaultDriver) {
     let Dispatch {
         services,
         work_db,
@@ -109,9 +103,7 @@ pub async fn handle_set_product_default_driver(ctx: Dispatch, req: FrontendReque
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::SetProductDefaultDriver { product_id, driver } = req else {
-        unreachable!()
-    };
+    let rpc::SetProductDefaultDriver { product_id, driver } = req;
     {
         match work_db.set_product_default_driver(&product_id, driver.as_deref()) {
             Ok(product) => {
@@ -134,7 +126,7 @@ pub async fn handle_set_product_default_driver(ctx: Dispatch, req: FrontendReque
     }
 }
 
-pub async fn handle_set_product_merge_mechanism(ctx: Dispatch, req: FrontendRequest) {
+pub async fn handle_set_product_merge_mechanism(ctx: Dispatch, req: rpc::SetProductMergeMechanism) {
     let Dispatch {
         services,
         work_db,
@@ -143,9 +135,7 @@ pub async fn handle_set_product_merge_mechanism(ctx: Dispatch, req: FrontendRequ
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::SetProductMergeMechanism { product_id, mechanism } = req else {
-        unreachable!()
-    };
+    let rpc::SetProductMergeMechanism { product_id, mechanism } = req;
     {
         match work_db.set_product_merge_mechanism(&product_id, mechanism.as_deref()) {
             Ok(product) => {
@@ -168,7 +158,7 @@ pub async fn handle_set_product_merge_mechanism(ctx: Dispatch, req: FrontendRequ
     }
 }
 
-pub async fn handle_set_product_editorial_rules(ctx: Dispatch, req: FrontendRequest) {
+pub async fn handle_set_product_editorial_rules(ctx: Dispatch, req: rpc::SetProductEditorialRules) {
     let Dispatch {
         services,
         work_db,
@@ -177,9 +167,7 @@ pub async fn handle_set_product_editorial_rules(ctx: Dispatch, req: FrontendRequ
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::SetProductEditorialRules { input } = req else {
-        unreachable!()
-    };
+    let rpc::SetProductEditorialRules { input } = req;
     {
         match work_db.set_product_editorial_rules(&input.product_id, input.rules.as_ref()) {
             Ok(product) => {
@@ -202,21 +190,18 @@ pub async fn handle_set_product_editorial_rules(ctx: Dispatch, req: FrontendRequ
     }
 }
 
-pub async fn handle_evaluate_editorial_rules(ctx: Dispatch, req: FrontendRequest) {
+pub async fn handle_evaluate_editorial_rules(ctx: Dispatch, req: rpc::EvaluateEditorialRules) {
     let Dispatch {
         work_db,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::EvaluateEditorialRules {
+    let rpc::EvaluateEditorialRules {
         product_id,
         body,
         title,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
 
     let product = match work_db.get_product(&product_id) {
         Ok(Some(p)) => p,

@@ -329,20 +329,14 @@ pub(crate) async fn run_cost_command(command: CostCommand, ctx: &RunContext) -> 
     let mut client = connect_for_work(ctx).await?;
     match command {
         CostCommand::Sol => {
-            let response = client
-                .send_request(&FrontendRequest::GetSolComparisonReport {
+            let report = client
+                .call(rpc::GetSolComparisonReport {
                     since_epoch_s: None,
                     until_epoch_s: None,
                 })
                 .await
-                .map_err(CliError::internal)?;
-            let report = match response {
-                FrontendEvent::SolComparisonReport { report } => report,
-                FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
-                    return Err(CliError::application(message));
-                }
-                other => return Err(unexpected_event("cost sol", &other)),
-            };
+                .map_err(|error| CliError::rpc("cost sol", error))?
+                .report;
             print_entity(ctx, &serde_json::json!({"report": report}), || {
                 for arm in &report.arms {
                     println!(
@@ -368,22 +362,16 @@ pub(crate) async fn run_cost_command(command: CostCommand, ctx: &RunContext) -> 
                 return Err(CliError::usage("--reached-stage requires an experiment key"));
             }
             let (since_epoch_s, until_epoch_s) = resolve_optional_window(args.since.as_deref(), args.until.as_deref())?;
-            let response = client
-                .send_request(&FrontendRequest::GetExperimentOutcomes {
+            let report = client
+                .call(rpc::GetExperimentOutcomes {
                     experiment: args.key,
                     since_epoch_s,
                     until_epoch_s,
                     reached_stage: args.reached_stage,
                 })
                 .await
-                .map_err(CliError::internal)?;
-            let report = match response {
-                FrontendEvent::ExperimentOutcomesReport { report } => report,
-                FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
-                    return Err(CliError::application(message));
-                }
-                other => return Err(unexpected_event("cost experiment", &other)),
-            };
+                .map_err(|error| CliError::rpc("cost experiment", error))?
+                .report;
             let tz = resolve_display_tz(args.utc);
             print_entity(ctx, &serde_json::json!({ "report": report }), || {
                 for line in experiment_outcome_lines(&report, &tz) {
@@ -393,21 +381,15 @@ pub(crate) async fn run_cost_command(command: CostCommand, ctx: &RunContext) -> 
         }
         CostCommand::Task(args) => {
             let task_id = resolve_leaf_work_item_id(&mut client, ctx, &args.id, args.product).await?;
-            let response = client
-                .send_request(&FrontendRequest::GetWorkItemCostReport {
+            let report = client
+                .call(rpc::GetWorkItemCostReport {
                     work_item_id: task_id,
                     estimate_usd: args.usd,
                     include_revisions: false,
                 })
                 .await
-                .map_err(CliError::internal)?;
-            let report = match response {
-                FrontendEvent::WorkItemCostReport { report } => report,
-                FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
-                    return Err(CliError::application(message));
-                }
-                other => return Err(unexpected_event("cost task", &other)),
-            };
+                .map_err(|error| CliError::rpc("cost task", error))?
+                .report;
             let tz = resolve_display_tz(args.utc);
             print_entity(ctx, &serde_json::json!({ "report": report }), || {
                 print_task_cost_report(&report, &tz)
@@ -415,21 +397,15 @@ pub(crate) async fn run_cost_command(command: CostCommand, ctx: &RunContext) -> 
         }
         CostCommand::Window(args) => {
             let (since_epoch_s, until_epoch_s) = resolve_window(&args.since, args.until.as_deref())?;
-            let response = client
-                .send_request(&FrontendRequest::GetCostWindowReport {
+            let report = client
+                .call(rpc::GetCostWindowReport {
                     since_epoch_s,
                     until_epoch_s,
                     estimate_usd: args.usd,
                 })
                 .await
-                .map_err(CliError::internal)?;
-            let report = match response {
-                FrontendEvent::CostWindowReport { report } => report,
-                FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
-                    return Err(CliError::application(message));
-                }
-                other => return Err(unexpected_event("cost window", &other)),
-            };
+                .map_err(|error| CliError::rpc("cost window", error))?
+                .report;
             let tz = resolve_display_tz(args.utc);
             print_entity(ctx, &serde_json::json!({ "report": report }), || {
                 print_window_cost_report(&report, &tz)
@@ -437,19 +413,13 @@ pub(crate) async fn run_cost_command(command: CostCommand, ctx: &RunContext) -> 
         }
         CostCommand::Quota(args) => run_cost_quota_command(&mut client, args, ctx).await,
         CostCommand::QuotaWeights(args) => {
-            let response = client
-                .send_request(&FrontendRequest::GetQuotaCalibration {
+            let report = client
+                .call(rpc::GetQuotaCalibration {
                     recompute: args.recompute,
                 })
                 .await
-                .map_err(CliError::internal)?;
-            let report = match response {
-                FrontendEvent::QuotaCalibrationResult { report } => report,
-                FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
-                    return Err(CliError::application(message));
-                }
-                other => return Err(unexpected_event("cost quota-weights", &other)),
-            };
+                .map_err(|error| CliError::rpc("cost quota-weights", error))?
+                .report;
             let tz = resolve_display_tz(args.utc);
             print_entity(ctx, &serde_json::json!({ "report": report }), || {
                 quota_weights::print_quota_weights(&report, &tz)
@@ -457,29 +427,21 @@ pub(crate) async fn run_cost_command(command: CostCommand, ctx: &RunContext) -> 
         }
         CostCommand::Rows(args) => {
             let (since_epoch_s, until_epoch_s) = resolve_window(&args.since, args.until.as_deref())?;
-            let response = client
-                .send_request(&FrontendRequest::GetTokenUsageRows(
-                    boss_protocol::TokenUsageRowsRequest {
-                        time_zone: None,
-                        since_epoch_s,
-                        until_epoch_s,
-                        filters: args.filters.clone(),
-                        experiment: args.experiment.clone(),
-                        group_by: args.group_by.clone(),
-                        roll_up_revisions: !args.no_roll_up,
-                        estimate_usd: args.usd,
-                        page: None,
-                    },
-                ))
+            let report = client
+                .call(rpc::GetTokenUsageRows(boss_protocol::TokenUsageRowsRequest {
+                    time_zone: None,
+                    since_epoch_s,
+                    until_epoch_s,
+                    filters: args.filters.clone(),
+                    experiment: args.experiment.clone(),
+                    group_by: args.group_by.clone(),
+                    roll_up_revisions: !args.no_roll_up,
+                    estimate_usd: args.usd,
+                    page: None,
+                }))
                 .await
-                .map_err(CliError::internal)?;
-            let report = match response {
-                FrontendEvent::TokenUsageRows { report } => report,
-                FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
-                    return Err(CliError::application(message));
-                }
-                other => return Err(unexpected_event("cost rows", &other)),
-            };
+                .map_err(|error| CliError::rpc("cost rows", error))?
+                .report;
             let tz = resolve_display_tz(args.utc);
             print_entity(ctx, &serde_json::json!({ "report": report }), || {
                 print_usage_rows_report(&report, args.depth, args.usd, &tz)
@@ -487,28 +449,20 @@ pub(crate) async fn run_cost_command(command: CostCommand, ctx: &RunContext) -> 
         }
         CostCommand::Series(args) => {
             let (since_epoch_s, until_epoch_s) = resolve_window(&args.since, args.until.as_deref())?;
-            let response = client
-                .send_request(&FrontendRequest::GetTokenUsageSeries(
-                    boss_protocol::TokenUsageSeriesRequest {
-                        time_zone: None,
-                        since_epoch_s,
-                        until_epoch_s,
-                        bucket: args.bucket,
-                        experiment: args.experiment.clone(),
-                        group_by: args.group_by,
-                        filters: args.filters.clone(),
-                        estimate_usd: args.usd,
-                    },
-                ))
+            let report = client
+                .call(rpc::GetTokenUsageSeries(boss_protocol::TokenUsageSeriesRequest {
+                    time_zone: None,
+                    since_epoch_s,
+                    until_epoch_s,
+                    bucket: args.bucket,
+                    experiment: args.experiment.clone(),
+                    group_by: args.group_by,
+                    filters: args.filters.clone(),
+                    estimate_usd: args.usd,
+                }))
                 .await
-                .map_err(CliError::internal)?;
-            let report = match response {
-                FrontendEvent::TokenUsageSeries { report } => report,
-                FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
-                    return Err(CliError::application(message));
-                }
-                other => return Err(unexpected_event("cost series", &other)),
-            };
+                .map_err(|error| CliError::rpc("cost series", error))?
+                .report;
             let tz = resolve_display_tz(args.utc);
             print_entity(ctx, &serde_json::json!({ "report": report }), || {
                 print_usage_series_report(&report, args.usd, &tz)
@@ -517,23 +471,15 @@ pub(crate) async fn run_cost_command(command: CostCommand, ctx: &RunContext) -> 
         CostCommand::Waste(args) => run_cost_waste_command(&mut client, args, ctx).await,
         CostCommand::ReviewYield(args) => {
             let (since_epoch_s, until_epoch_s) = resolve_window(&args.since, args.until.as_deref())?;
-            let response = client
-                .send_request(&FrontendRequest::GetReviewYieldReport(
-                    boss_protocol::ReviewYieldRequest {
-                        since_epoch_s,
-                        until_epoch_s,
-                        experiment: args.experiment.clone(),
-                    },
-                ))
+            let report = client
+                .call(rpc::GetReviewYieldReport(boss_protocol::ReviewYieldRequest {
+                    since_epoch_s,
+                    until_epoch_s,
+                    experiment: args.experiment.clone(),
+                }))
                 .await
-                .map_err(CliError::internal)?;
-            let report = match response {
-                FrontendEvent::ReviewYieldReport { report } => report,
-                FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
-                    return Err(CliError::application(message));
-                }
-                other => return Err(unexpected_event("cost review-yield", &other)),
-            };
+                .map_err(|error| CliError::rpc("cost review-yield", error))?
+                .report;
             let tz = resolve_display_tz(args.utc);
             print_entity(ctx, &serde_json::json!({ "report": report }), || {
                 crate::cost_review_yield::print_review_yield_report(&report, &tz)
@@ -541,22 +487,16 @@ pub(crate) async fn run_cost_command(command: CostCommand, ctx: &RunContext) -> 
         }
         CostCommand::Top(args) => {
             let (since_epoch_s, until_epoch_s) = resolve_window(&args.since, args.until.as_deref())?;
-            let response = client
-                .send_request(&FrontendRequest::GetTopCostConsumers {
+            let report = client
+                .call(rpc::GetTopCostConsumers {
                     since_epoch_s,
                     until_epoch_s,
                     limit: args.limit,
                     estimate_usd: args.usd,
                 })
                 .await
-                .map_err(CliError::internal)?;
-            let report = match response {
-                FrontendEvent::TopCostConsumers { report } => report,
-                FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
-                    return Err(CliError::application(message));
-                }
-                other => return Err(unexpected_event("cost top", &other)),
-            };
+                .map_err(|error| CliError::rpc("cost top", error))?
+                .report;
             let tz = resolve_display_tz(args.utc);
             print_entity(ctx, &serde_json::json!({ "report": report }), || {
                 print_top_cost_report(&report, &tz)
@@ -621,8 +561,8 @@ pub(crate) async fn run_runs_command(command: RunsCommand, ctx: &RunContext) -> 
             };
             let (since_epoch_s, until_epoch_s) =
                 resolve_runs_list_window(args.since.as_deref(), args.until.as_deref(), work_item_id.is_some())?;
-            let response = client
-                .send_request(&FrontendRequest::GetRunHistory(boss_protocol::GetRunHistoryRequest {
+            let report = client
+                .call(rpc::GetRunHistory(boss_protocol::GetRunHistoryRequest {
                     since_epoch_s,
                     until_epoch_s,
                     driver: args.driver,
@@ -632,14 +572,8 @@ pub(crate) async fn run_runs_command(command: RunsCommand, ctx: &RunContext) -> 
                     limit: args.limit,
                 }))
                 .await
-                .map_err(CliError::internal)?;
-            let report = match response {
-                FrontendEvent::RunHistory { report } => report,
-                FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
-                    return Err(CliError::application(message));
-                }
-                other => return Err(unexpected_event("runs list", &other)),
-            };
+                .map_err(|error| CliError::rpc("runs list", error))?
+                .report;
             let tz = resolve_display_tz(args.utc);
             print_entity(ctx, &serde_json::json!({ "report": report }), || {
                 print_runs_list_report(&report, &tz)

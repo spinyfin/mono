@@ -729,13 +729,15 @@ async fn creating_a_project_without_autostart_records_the_socket_caller() {
     let sink = make_session_sink();
     projects::handle_create_project(
         dispatch(&state, &sink, "req-create-project").into_catalog(),
-        FrontendRequest::CreateProject {
+        (FrontendRequest::CreateProject {
             input: CreateProjectInput::builder()
                 .product_id(product.id.clone())
                 .name("Staged")
                 .autostart(false)
                 .build(),
-        },
+        })
+        .try_into()
+        .unwrap(),
     )
     .await;
     sink.close();
@@ -775,13 +777,15 @@ async fn graduating_an_idea_to_a_chore_records_the_socket_caller() {
     let sink = make_session_sink();
     ideas::handle_graduate_idea(
         dispatch(&state, &sink, "req-graduate-chore").into_catalog(),
-        FrontendRequest::GraduateIdea {
+        (FrontendRequest::GraduateIdea {
             id: idea.id,
             target: IdeaGraduationKind::Chore,
             name: None,
             effort_level: None,
             reasoning: None,
-        },
+        })
+        .try_into()
+        .unwrap(),
     )
     .await;
     sink.close();
@@ -818,13 +822,15 @@ async fn graduating_an_idea_to_a_project_records_the_socket_caller() {
     let sink = make_session_sink();
     ideas::handle_graduate_idea(
         dispatch(&state, &sink, "req-graduate-project").into_catalog(),
-        FrontendRequest::GraduateIdea {
+        (FrontendRequest::GraduateIdea {
             id: idea.id,
             target: IdeaGraduationKind::Project,
             name: None,
             effort_level: None,
             reasoning: None,
-        },
+        })
+        .try_into()
+        .unwrap(),
     )
     .await;
     sink.close();

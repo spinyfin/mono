@@ -11,7 +11,7 @@ use boss_protocol::BoardRefusalCode;
 #[cfg(test)]
 mod design_reader_tests;
 
-pub async fn handle_list_projects(ctx: Dispatch, req: FrontendRequest) {
+pub async fn handle_list_projects(ctx: Dispatch, req: rpc::ListProjects) {
     let Dispatch {
         services,
         work_db,
@@ -19,9 +19,7 @@ pub async fn handle_list_projects(ctx: Dispatch, req: FrontendRequest) {
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::ListProjects { product_id, dep_filter } = req else {
-        unreachable!()
-    };
+    let rpc::ListProjects { product_id, dep_filter } = req;
     {
         match work_db.list_projects(&product_id, dep_filter.as_ref()) {
             Ok(projects) => {
@@ -39,7 +37,7 @@ pub async fn handle_list_projects(ctx: Dispatch, req: FrontendRequest) {
     }
 }
 
-pub async fn handle_create_project(ctx: Dispatch, req: FrontendRequest) {
+pub async fn handle_create_project(ctx: Dispatch, req: rpc::CreateProject) {
     let Dispatch {
         services,
         work_db,
@@ -49,9 +47,7 @@ pub async fn handle_create_project(ctx: Dispatch, req: FrontendRequest) {
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::CreateProject { input } = req else {
-        unreachable!()
-    };
+    let rpc::CreateProject { input } = req;
     let provenance = services
         .clone()
         .resolve_write_basis(peer_pid, &session_id, &request_id, "rpc:create_project")
@@ -85,7 +81,7 @@ pub async fn handle_create_project(ctx: Dispatch, req: FrontendRequest) {
     }
 }
 
-pub async fn handle_reorder_project_tasks(ctx: Dispatch, req: FrontendRequest) {
+pub async fn handle_reorder_project_tasks(ctx: Dispatch, req: rpc::ReorderProjectTasks) {
     let Dispatch {
         services,
         work_db,
@@ -94,14 +90,11 @@ pub async fn handle_reorder_project_tasks(ctx: Dispatch, req: FrontendRequest) {
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::ReorderProjectTasks {
+    let rpc::ReorderProjectTasks {
         project_id,
         task_ids,
         moved_task_id,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     match work_db.get_work_item(&project_id) {
         Ok(project_item) => match work_db.reorder_project_tasks(&project_id, &task_ids) {
             Ok(()) => {
@@ -157,7 +150,7 @@ fn send_reorder_error(sink: &SessionSink, request_id: &str, moved_task_id: Optio
     );
 }
 
-pub async fn handle_set_project_design_doc(ctx: Dispatch, req: FrontendRequest) {
+pub async fn handle_set_project_design_doc(ctx: Dispatch, req: rpc::SetProjectDesignDoc) {
     let Dispatch {
         services,
         work_db,
@@ -166,9 +159,7 @@ pub async fn handle_set_project_design_doc(ctx: Dispatch, req: FrontendRequest) 
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::SetProjectDesignDoc { input } = req else {
-        unreachable!()
-    };
+    let rpc::SetProjectDesignDoc { input } = req;
     {
         match work_db.set_project_design_doc(input) {
             Ok(project) => {
@@ -191,17 +182,12 @@ pub async fn handle_set_project_design_doc(ctx: Dispatch, req: FrontendRequest) 
     }
 }
 
-pub async fn handle_resolve_project_design_doc(ctx: Dispatch, req: FrontendRequest) {
-    let Dispatch {
-        services,
-        work_db,
-        sink,
-        request_id,
-        ..
-    } = ctx;
-    let FrontendRequest::ResolveProjectDesignDoc { project_id } = req else {
-        unreachable!()
-    };
+pub async fn handle_resolve_project_design_doc(
+    ctx: Dispatch,
+    req: rpc::ResolveProjectDesignDoc,
+) -> RpcResult<replies::ProjectDesignDocResolved> {
+    let Dispatch { services, work_db, .. } = ctx;
+    let rpc::ResolveProjectDesignDoc { project_id } = req;
     // Build a (repo_remote_url -> workspace_path) lookup so the
     // resolver can hand the open dispatcher an absolute
     // workspace path for `$EDITOR` / renderer fast-path.
@@ -222,8 +208,6 @@ pub async fn handle_resolve_project_design_doc(ctx: Dispatch, req: FrontendReque
     } else {
         work_db.resolve_project_design_doc(&project_id, lookup)
     };
-    match result {
-        Ok(output) => send_response(&sink, &request_id, FrontendEvent::ProjectDesignDocResolved { output }),
-        Err(err) => send_work_error(&sink, &request_id, &err),
-    }
+    let output = result?;
+    Ok(replies::ProjectDesignDocResolved { output })
 }

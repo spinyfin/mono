@@ -92,10 +92,11 @@ pub(crate) async fn run(command: CandidateCommand, ctx: &RunContext) -> Result<(
     match command {
         CandidateCommand::List { product } => {
             let product = resolve_product(&mut client, product, ctx).await?;
-            let candidates = rpc_call!(
-                client, FrontendRequest::ListCandidates { product_id: product.id }, "candidate list",
-                FrontendEvent::CandidatesList { candidates, .. } => candidates,
-            )?;
+            let candidates = client
+                .call(rpc::ListCandidates { product_id: product.id })
+                .await
+                .map_err(|err| CliError::rpc("candidate list", err))?
+                .candidates;
             print_entity(ctx, &serde_json::json!({ "candidates": candidates }), || {
                 if candidates.is_empty() {
                     println!("No candidates.");

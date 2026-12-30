@@ -178,29 +178,22 @@ impl Drop for RevalidationGuard {
     }
 }
 
-pub async fn handle_list_product_design_docs(ctx: Dispatch, req: FrontendRequest) {
-    let Dispatch {
-        services,
-        work_db,
-        sink,
-        request_id,
-        ..
-    } = ctx;
-    let FrontendRequest::ListProductDesignDocs { product_id, refresh } = req else {
-        unreachable!()
-    };
+pub async fn handle_list_product_design_docs(
+    ctx: Dispatch,
+    req: rpc::ListProductDesignDocs,
+) -> RpcResult<replies::ProductDesignDocsList> {
+    let Dispatch { services, work_db, .. } = ctx;
+    let rpc::ListProductDesignDocs { product_id, refresh } = req;
 
     // The repo comes from the product row's `repo_remote_url`, never
     // from the product's name.
     let product = match work_db.get_product(&product_id) {
         Ok(Some(product)) => product,
         Ok(None) => {
-            send_work_error(&sink, &request_id, format!("product `{product_id}` not found"));
-            return;
+            return Err(anyhow::anyhow!("product `{product_id}` not found"));
         }
         Err(err) => {
-            send_work_error(&sink, &request_id, &err);
-            return;
+            return Err(anyhow::anyhow!("{}", err));
         }
     };
 
@@ -210,28 +203,21 @@ pub async fn handle_list_product_design_docs(ctx: Dispatch, req: FrontendRequest
         .design_docs()
         .list_markdown_docs(product.repo_remote_url.as_deref(), refresh)
         .await;
-    send_response(
-        &sink,
-        &request_id,
-        FrontendEvent::ProductDesignDocsList { product_id, state },
-    );
+    Ok(replies::ProductDesignDocsList { product_id, state })
 }
 
-pub async fn handle_get_product_design_doc(ctx: Dispatch, req: FrontendRequest) {
+pub async fn handle_get_product_design_doc(ctx: Dispatch, req: rpc::GetProductDesignDoc) {
     let Dispatch {
         services,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::GetProductDesignDoc {
+    let rpc::GetProductDesignDoc {
         repo_remote_url,
         path,
         git_ref,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
 
     let design_docs = services.design_docs().clone();
     let registry = services.design_doc_revalidation().clone();

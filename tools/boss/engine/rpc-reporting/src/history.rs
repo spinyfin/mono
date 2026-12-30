@@ -3,42 +3,26 @@
 
 use super::*;
 
-pub async fn handle_get_work_item_history(ctx: Dispatch, req: FrontendRequest) {
-    let Dispatch {
-        services,
-        work_db,
-        sink,
-        request_id,
-        ..
-    } = ctx;
-    let FrontendRequest::GetWorkItemHistory {
+pub async fn handle_get_work_item_history(
+    ctx: Dispatch,
+    req: rpc::GetWorkItemHistory,
+) -> RpcResult<replies::WorkItemHistory> {
+    let Dispatch { services, work_db, .. } = ctx;
+    let rpc::GetWorkItemHistory {
         work_item_id,
         estimate_usd,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
 
     if !services
         .feature_flags()
         .is_enabled(boss_feature_flags::WORK_ITEM_HISTORY_RPC_FLAG)
     {
-        return send_work_error(
-            &sink,
-            &request_id,
-            "work-item history RPC is disabled (`work_item_history_rpc` is off)",
-        );
+        anyhow::bail!("work-item history RPC is disabled (`work_item_history_rpc` is off)");
     }
 
-    let resolved_id = match services.resolve_work_item_id(&work_item_id).await {
-        Ok(id) => id,
-        Err(err) => return send_work_error(&sink, &request_id, &err),
-    };
+    let resolved_id = services.resolve_work_item_id(&work_item_id).await?;
 
-    let snapshot = match work_db.work_item_history_snapshot(&resolved_id) {
-        Ok(snapshot) => snapshot,
-        Err(err) => return send_work_error(&sink, &request_id, &err),
-    };
+    let snapshot = work_db.work_item_history_snapshot(&resolved_id)?;
 
     let generated_at_epoch_s = boss_engine_utils::epoch_time::now_epoch_secs();
     let attempt_story = services
@@ -56,13 +40,9 @@ pub async fn handle_get_work_item_history(ctx: Dispatch, req: FrontendRequest) {
             plain_timeline,
         },
     );
-    send_response(
-        &sink,
-        &request_id,
-        FrontendEvent::WorkItemHistory {
-            history: Box::new(history),
-        },
-    );
+    Ok(replies::WorkItemHistory {
+        history: Box::new(history),
+    })
 }
 
 #[cfg(test)]
@@ -79,7 +59,7 @@ mod tests {
             .request_id("req_hist")
             .session_id("sess_hist")
             .build();
-        handle_get_work_item_history(ctx, req).await;
+        boss_rpc_handler_context::respond(ctx, (req).try_into().unwrap(), handle_get_work_item_history).await;
         sink.close();
         sink.next().await.expect("expected one response event").payload
     }

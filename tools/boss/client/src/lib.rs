@@ -15,6 +15,8 @@ pub mod merge_click_history;
 pub use boss_engine_handoff as handoff;
 mod replay;
 mod retry;
+mod rpc;
+pub use rpc::RpcCallError;
 #[cfg(test)]
 mod retry_tests;
 pub mod stuck_report;

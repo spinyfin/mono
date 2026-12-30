@@ -7,7 +7,7 @@
 
 use super::*;
 
-pub async fn handle_add_dependency(ctx: Dispatch, req: FrontendRequest) {
+pub async fn handle_add_dependency(ctx: Dispatch, req: rpc::AddDependency) {
     let Dispatch {
         services,
         work_db,
@@ -16,9 +16,7 @@ pub async fn handle_add_dependency(ctx: Dispatch, req: FrontendRequest) {
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::AddDependency { mut input } = req else {
-        unreachable!()
-    };
+    let rpc::AddDependency { mut input } = req;
     input.dependent = match services.resolve_work_item_id(&input.dependent).await {
         Ok(id) => id,
         Err(err) => {
@@ -101,7 +99,7 @@ pub async fn handle_add_dependency(ctx: Dispatch, req: FrontendRequest) {
     }
 }
 
-pub async fn handle_remove_dependency(ctx: Dispatch, req: FrontendRequest) {
+pub async fn handle_remove_dependency(ctx: Dispatch, req: rpc::RemoveDependency) {
     let Dispatch {
         services,
         work_db,
@@ -110,9 +108,7 @@ pub async fn handle_remove_dependency(ctx: Dispatch, req: FrontendRequest) {
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::RemoveDependency { mut input } = req else {
-        unreachable!()
-    };
+    let rpc::RemoveDependency { mut input } = req;
     input.dependent = match services.resolve_work_item_id(&input.dependent).await {
         Ok(id) => id,
         Err(err) => {
@@ -176,36 +172,19 @@ pub async fn handle_remove_dependency(ctx: Dispatch, req: FrontendRequest) {
     }
 }
 
-pub async fn handle_list_dependencies(ctx: Dispatch, req: FrontendRequest) {
-    let Dispatch {
-        work_db,
-        sink,
-        request_id,
-        ..
-    } = ctx;
-    let FrontendRequest::ListDependencies { input } = req else {
-        unreachable!()
-    };
-    match work_db.list_dependencies(input) {
-        Ok(view) => send_response(&sink, &request_id, FrontendEvent::DependencyList { view }),
-        Err(err) => send_work_error(&sink, &request_id, &err),
-    }
+pub async fn handle_list_dependencies(ctx: Dispatch, req: rpc::ListDependencies) -> RpcResult<replies::DependencyList> {
+    let rpc::ListDependencies { input } = req;
+    let view = ctx.work_db.list_dependencies(input)?;
+    Ok(replies::DependencyList { view })
 }
 
-pub async fn handle_list_dependencies_detailed(ctx: Dispatch, req: FrontendRequest) {
-    let Dispatch {
-        work_db,
-        sink,
-        request_id,
-        ..
-    } = ctx;
-    let FrontendRequest::ListDependenciesDetailed { input } = req else {
-        unreachable!()
-    };
+pub async fn handle_list_dependencies_detailed(
+    ctx: Dispatch,
+    req: rpc::ListDependenciesDetailed,
+) -> RpcResult<replies::DependencyDetail> {
+    let rpc::ListDependenciesDetailed { input } = req;
     {
-        match work_db.list_dependencies_detailed(input) {
-            Ok(detail) => send_response(&sink, &request_id, FrontendEvent::DependencyDetail { detail }),
-            Err(err) => send_work_error(&sink, &request_id, &err),
-        }
+        let detail = ctx.work_db.list_dependencies_detailed(input)?;
+        Ok(replies::DependencyDetail { detail })
     }
 }
