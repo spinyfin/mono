@@ -208,9 +208,7 @@ struct CoordinatorChatComposerTextView: NSViewRepresentable {
 /// synchronously on the main thread before checking whether any underline ranges
 /// exist. `-[NSSpellChecker init]` performs synchronous IPC to
 /// `com.apple.pbs.fetch_services`, `cfprefsd`, and `notifyd`, which can add a
-/// first-key wait. The multi-second low-CPU stall this was investigated for was
-/// not reproduced or captured, so that initialization is a hypothesis for the
-/// stall, not a confirmed root cause.
+/// first-key wait.
 @MainActor
 final class CoordinatorChatComposerNSTextView: NSTextView {
     private static let textCheckingControllerSelector = NSSelectorFromString("textCheckingController")
@@ -233,7 +231,9 @@ final class CoordinatorChatComposerNSTextView: NSTextView {
     /// Disables automatic substitutions, linguistic checking, and completions so
     /// a slash-prefixed message reaches the coordinator verbatim and ordinary
     /// typing does not allocate `NSTextCheckingController`. Inline predictions,
-    /// math completion, and Writing Tools stay at their AppKit defaults.
+    /// math completion, and Writing Tools are not explicitly disabled, but the
+    /// first two need a text-checking controller and therefore cannot produce
+    /// suggestions while `currentTextCheckingController()` returns nil.
     func disableAutomaticTextChecking() {
         isAutomaticQuoteSubstitutionEnabled = false
         isAutomaticDashSubstitutionEnabled = false
