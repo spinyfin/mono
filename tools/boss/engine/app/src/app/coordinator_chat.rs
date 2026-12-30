@@ -28,6 +28,19 @@ use std::path::PathBuf;
 
 pub(super) mod clear;
 
+/// Values a `CoordinatorSpawn` borrows that are computed per launch.
+#[derive(bon::Builder)]
+#[builder(on(String, into))]
+struct CoordinatorSpawnInputs {
+    chat_ctx: ChatLaunchContext,
+    claude_home_override: Option<PathBuf>,
+    launch_experiments: crate::app::sessions::CoordinatorLaunchExperiments,
+    desired_model: String,
+    desired_effort: String,
+    backend: CoordinatorBackend,
+    engine_prompt_render: bool,
+}
+
 /// Answer while there is no chat service and no recorded startup/runtime error.
 const NOT_RUNNING: &str = "the chat backend is not running";
 
@@ -77,17 +90,14 @@ pub struct CoordinatorChatSlot {
     /// to the terminal backend.
     pub failure_reason: Option<String>,
     /// Test-only overrides merged into `coordinator_chat_launch_context`.
-    #[cfg(any(test, feature = "test-support"))]
     pub test_launch_overrides: Option<ChatLaunchContext>,
     /// Test-only Claude config home override for memory-symlink tests.
-    #[cfg(any(test, feature = "test-support"))]
     pub test_claude_home_override: Option<PathBuf>,
     /// Product selected in the app at `CoordinatorChatOperation::Send` time,
     /// keyed by `client_message_id`, for live history attribution.
     #[builder(skip)]
     pub(crate) send_products: super::coordinator_history::SendAttributionTracker,
     /// Test-only transcript source overrides for startup history import tests.
-    #[cfg(any(test, feature = "test-support"))]
     pub test_history_import_override: Option<super::coordinator_history::HistoryImportSourceOverrides>,
 }
 
@@ -362,6 +372,105 @@ impl ServerState {
         }
     }
 
+    #[doc(alias = "fixture_control")]
+    pub(super) fn ensure_coordinator_session_directory_for_instance(
+        self: &Arc<Self>,
+        instance_id: &CoordinatorInstanceId,
+        tmux: &boss_tmux::Tmux,
+        guard: &tokio::sync::MutexGuard<'_, ()>,
+    ) -> anyhow::Result<PathBuf> {
+        let id_str = instance_id.as_id_string().to_owned();
+        let paths = self.coordinator_instance_paths(instance_id)?;
+        let inputs = self.coordinator_spawn_inputs(instance_id, &id_str, &paths, guard);
+        self.coordinator_spawn(&inputs, &id_str, tmux, &paths)
+            .ensure_session_directory()?;
+        Ok(paths.working_directory)
+    }
+
+    fn coordinator_spawn_inputs(
+        self: &Arc<Self>,
+        instance_id: &CoordinatorInstanceId,
+        id_str: &str,
+        paths: &CoordinatorInstancePaths,
+        guard: &tokio::sync::MutexGuard<'_, ()>,
+    ) -> CoordinatorSpawnInputs {
+        CoordinatorSpawnInputs::builder()
+            .chat_ctx(self.coordinator_chat_launch_context_for_instance(id_str, guard, paths))
+            .maybe_claude_home_override(self.coordinator_claude_home_override(id_str))
+            .launch_experiments(crate::app::sessions::coordinator_launch_experiments(
+                &self.feature_flags,
+            ))
+            .desired_model(self.effective_coordinator_model())
+            .desired_effort(self.effective_coordinator_effort())
+            .backend(self.coordinator_backend_for_instance(instance_id))
+            .engine_prompt_render(self.coordinator_engine_prompt_render(instance_id))
+            .build()
+    }
+
+    /// The one place an instance's [`CoordinatorSpawn`] is assembled.
+    ///
+    /// [`CoordinatorSpawn`]: boss_engine_runtime::coordinator_tmux::CoordinatorSpawn
+    fn coordinator_spawn<'a>(
+        &'a self,
+        inputs: &'a CoordinatorSpawnInputs,
+        id_str: &'a str,
+        tmux: &'a boss_tmux::Tmux,
+        paths: &'a CoordinatorInstancePaths,
+    ) -> boss_engine_runtime::coordinator_tmux::CoordinatorSpawn<'a> {
+        boss_engine_runtime::coordinator_tmux::CoordinatorSpawn::builder()
+            .work_db(self.work_db.as_ref())
+            .tmux(tmux)
+            .create_tmux(tmux)
+            .instance_id(id_str)
+            .session_name(&paths.session_name)
+            .model(&inputs.desired_model)
+            .effort(&inputs.desired_effort)
+            .working_directory(&paths.working_directory)
+            .main_working_directory(&paths.main_working_directory)
+            .maybe_claude_home_override(inputs.claude_home_override.as_deref())
+            .version_probe(&boss_engine_runtime::coordinator_tmux::RealClaudeVersionProbe)
+            .design_docs(&self.design_docs)
+            .maybe_engine_socket_path(self.coordinator_engine_socket())
+            .maybe_app_pid(self.current_app_pid())
+            .experiment_arms(inputs.launch_experiments.experiment_arms.as_str())
+            .maybe_auto_compact_window(inputs.launch_experiments.auto_compact_window)
+            .backend(inputs.backend)
+            .chat(&inputs.chat_ctx)
+            .engine_prompt_render(inputs.engine_prompt_render)
+            .direct_developer_mode(self.settings.is_enabled("coordinator.direct_developer_mode"))
+            .structured_handoff_enabled(
+                self.feature_flags
+                    .is_enabled(boss_feature_flags::COORDINATOR_STRUCTURED_HANDOFF_FLAG),
+            )
+            .build()
+    }
+
+    fn coordinator_claude_home_override(&self, id_str: &str) -> Option<PathBuf> {
+        self.coordinator
+            .chat
+            .lock()
+            .expect("coordinator_chat lock")
+            .slot(id_str)
+            .and_then(|slot| slot.test_claude_home_override.clone())
+    }
+
+    fn coordinator_backend_for_instance(&self, instance_id: &CoordinatorInstanceId) -> CoordinatorBackend {
+        if instance_id.is_main() {
+            self.coordinator_desired_backend()
+        } else {
+            CoordinatorBackend::Chat
+        }
+    }
+
+    fn coordinator_engine_prompt_render(&self, instance_id: &CoordinatorInstanceId) -> bool {
+        if instance_id.is_main() {
+            self.feature_flags
+                .is_enabled(boss_feature_flags::ENGINE_COORDINATOR_PROMPT_RENDER_FLAG)
+        } else {
+            true
+        }
+    }
+
     async fn run_coordinator_instance_lifecycle(
         self: &Arc<Self>,
         instance_id: &CoordinatorInstanceId,
@@ -372,62 +481,8 @@ impl ServerState {
         guard: &tokio::sync::MutexGuard<'_, ()>,
     ) -> anyhow::Result<boss_engine_runtime::coordinator_tmux::CoordinatorLifecycleOutcome> {
         self.require_active_paired_device(instance_id)?;
-        let chat_ctx = self.coordinator_chat_launch_context_for_instance(id_str, guard, paths);
-        let claude_home_override = {
-            #[cfg(any(test, feature = "test-support"))]
-            {
-                self.coordinator
-                    .chat
-                    .lock()
-                    .expect("coordinator_chat lock")
-                    .slot(id_str)
-                    .and_then(|slot| slot.test_claude_home_override.clone())
-            }
-            #[cfg(not(any(test, feature = "test-support")))]
-            {
-                None::<PathBuf>
-            }
-        };
-        let launch_experiments = crate::app::sessions::coordinator_launch_experiments(&self.feature_flags);
-        let desired_model = self.effective_coordinator_model();
-        let desired_effort = self.effective_coordinator_effort();
-        let backend = if instance_id.is_main() {
-            self.coordinator_desired_backend()
-        } else {
-            CoordinatorBackend::Chat
-        };
-        let engine_prompt_render = if instance_id.is_main() {
-            self.feature_flags
-                .is_enabled(boss_feature_flags::ENGINE_COORDINATOR_PROMPT_RENDER_FLAG)
-        } else {
-            true
-        };
-        let spawn = boss_engine_runtime::coordinator_tmux::CoordinatorSpawn::builder()
-            .work_db(self.work_db.as_ref())
-            .tmux(tmux)
-            .create_tmux(tmux)
-            .instance_id(id_str)
-            .session_name(&paths.session_name)
-            .model(&desired_model)
-            .effort(&desired_effort)
-            .working_directory(&paths.working_directory)
-            .main_working_directory(&paths.main_working_directory)
-            .maybe_claude_home_override(claude_home_override.as_deref())
-            .version_probe(&boss_engine_runtime::coordinator_tmux::RealClaudeVersionProbe)
-            .design_docs(&self.design_docs)
-            .maybe_engine_socket_path(self.coordinator_engine_socket())
-            .maybe_app_pid(self.current_app_pid())
-            .experiment_arms(launch_experiments.experiment_arms.as_str())
-            .maybe_auto_compact_window(launch_experiments.auto_compact_window)
-            .backend(backend)
-            .chat(&chat_ctx)
-            .engine_prompt_render(engine_prompt_render)
-            .direct_developer_mode(self.settings.is_enabled("coordinator.direct_developer_mode"))
-            .structured_handoff_enabled(
-                self.feature_flags
-                    .is_enabled(boss_feature_flags::COORDINATOR_STRUCTURED_HANDOFF_FLAG),
-            )
-            .build();
+        let inputs = self.coordinator_spawn_inputs(instance_id, id_str, paths, guard);
+        let spawn = self.coordinator_spawn(&inputs, id_str, tmux, paths);
         let outcome = match &lifecycle {
             CoordinatorInstanceLifecycle::Ensure => {
                 boss_engine_runtime::coordinator_tmux::ensure_for_attach_with_chat(&spawn).await
@@ -468,7 +523,7 @@ impl ServerState {
                 Ok(outcome)
             }
             Err(error) => {
-                if backend == CoordinatorBackend::Chat {
+                if inputs.backend == CoordinatorBackend::Chat {
                     self.record_coordinator_chat_failure_for_instance(
                         id_str,
                         format!("{error:#}"),
@@ -718,19 +773,16 @@ impl ServerState {
     }
 
     pub(super) fn coordinator_chat_store_root_for_instance(&self, instance_id: &str) -> Option<PathBuf> {
-        #[cfg(any(test, feature = "test-support"))]
+        if let Some(root) = self
+            .coordinator
+            .chat
+            .lock()
+            .expect("coordinator_chat lock")
+            .slot(instance_id)
+            .and_then(|slot| slot.test_launch_overrides.as_ref())
+            .and_then(|overrides| overrides.generation_store_root_override.clone())
         {
-            if let Some(root) = self
-                .coordinator
-                .chat
-                .lock()
-                .expect("coordinator_chat lock")
-                .slot(instance_id)
-                .and_then(|slot| slot.test_launch_overrides.as_ref())
-                .and_then(|overrides| overrides.generation_store_root_override.clone())
-            {
-                return Some(root);
-            }
+            return Some(root);
         }
         if instance_id != MAIN_COORDINATOR_INSTANCE_ID {
             let parsed = CoordinatorInstanceId::parse(instance_id).ok()?;
@@ -758,7 +810,7 @@ impl ServerState {
     }
 
     /// Makes `backend` the chat service the `CoordinatorChat` RPC talks to.
-    #[cfg(any(test, feature = "test-support"))]
+    #[doc(alias = "fixture_control")]
     pub(super) fn set_coordinator_chat(&self, backend: Option<Arc<dyn ChatBackend>>) {
         let mut registry = self.coordinator.chat.lock().expect("coordinator_chat lock");
         let slot = registry.main_mut();
@@ -772,12 +824,12 @@ impl ServerState {
 
     /// Installs a live [`ChatService`] directly for reset/handoff tests without
     /// spawning the topic forwarder.
-    #[cfg(any(test, feature = "test-support"))]
+    #[doc(alias = "fixture_control")]
     pub(super) fn set_live_coordinator_chat_service(&self, service: Option<ChatService>) {
         self.set_live_coordinator_chat_service_for_instance(MAIN_COORDINATOR_INSTANCE_ID, service);
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[doc(alias = "fixture_control")]
     pub(super) fn set_live_coordinator_chat_service_for_instance(
         &self,
         instance_id: &str,
@@ -794,7 +846,7 @@ impl ServerState {
 
     /// Per-instance form of [`Self::set_test_chat_launch_overrides`], which also
     /// pins the Claude config home used for the shared-memory symlink.
-    #[cfg(any(test, feature = "test-support"))]
+    #[doc(alias = "fixture_control")]
     pub(super) fn set_test_instance_launch_overrides(
         &self,
         instance_id: &str,
@@ -809,7 +861,7 @@ impl ServerState {
 
     /// Overrides chat launch settings (preflight, host socket, generation store)
     /// for in-process chat lifecycle tests.
-    #[cfg(any(test, feature = "test-support"))]
+    #[doc(alias = "fixture_control")]
     pub(super) fn set_test_chat_launch_overrides(&self, overrides: Option<ChatLaunchContext>) {
         self.coordinator
             .chat
@@ -867,10 +919,7 @@ impl ServerState {
         let (live_service, test_overrides) = {
             let registry = self.coordinator.chat.lock().expect("coordinator_chat lock");
             let slot = registry.slot(instance_id);
-            #[cfg(any(test, feature = "test-support"))]
             let overrides = slot.and_then(|s| s.test_launch_overrides.clone());
-            #[cfg(not(any(test, feature = "test-support")))]
-            let overrides: Option<ChatLaunchContext> = None;
             (slot.and_then(|s| s.live_service.clone()), overrides)
         };
         let pending_auth = self.coordinator.authorization_delivery_pending.clone();
@@ -1211,7 +1260,7 @@ impl ServerState {
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[doc(alias = "fixture_control")]
 pub(super) async fn forward_chat_service_events(
     server_state: Arc<ServerState>,
     service: ChatService,

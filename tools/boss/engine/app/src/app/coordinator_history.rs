@@ -85,7 +85,6 @@ impl SendAttributionTracker {
 /// Optional explicit transcript source overrides used by tests so tests never
 /// read from the host user's `$HOME/.claude` or `$HOME/.codex`.
 #[derive(Clone, Default)]
-#[cfg(any(test, feature = "test-support"))]
 pub struct HistoryImportSourceOverrides {
     pub claude_projects_dir: Option<PathBuf>,
     pub codex_homes: Vec<(PathBuf, Option<PathBuf>)>,
@@ -143,7 +142,7 @@ pub(super) fn coordinator_chat_media_root(server_state: &ServerState) -> Option<
 /// Snapshot current session provenance (`driver`, `spawn_token`,
 /// `CoordinatorStartReason`, `handoff_write_id`, `started_at_ms`) when a live
 /// `ChatService` is installed or adopted.
-#[cfg(any(test, feature = "test-support"))]
+#[doc(alias = "fixture_control")]
 pub(super) fn live_session_metadata(server_state: &ServerState, generation_id: &str) -> CoordinatorHistorySessionInput {
     live_session_metadata_for_instance(server_state, boss_work_db::MAIN_COORDINATOR_INSTANCE_ID, generation_id)
 }
@@ -755,7 +754,7 @@ fn load_known_secrets_fail_closed(work_db: &WorkDb) -> Result<CredentialRedactor
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[doc(alias = "fixture_control")]
 pub fn archive_live_items_blocking(
     work_db: &WorkDb,
     redactor: &dyn ConversationRedactor,
@@ -842,7 +841,7 @@ pub(super) async fn spawn_startup_history_import(
 
 /// Execute one idempotent import pass across surviving chat generations,
 /// Claude Code transcripts, and Codex rollouts.
-#[cfg(any(test, feature = "test-support"))]
+#[doc(alias = "fixture_control")]
 pub(super) async fn run_startup_history_import(
     server_state: &ServerState,
     is_test_fixture: bool,
@@ -874,7 +873,6 @@ async fn capture_startup_history(server_state: &ServerState, is_test_fixture: bo
         .live_coordinator_chat_service()
         .map(|svc| svc.generation_id().to_owned());
 
-    #[cfg(any(test, feature = "test-support"))]
     let test_overrides = server_state
         .coordinator
         .chat
@@ -882,21 +880,11 @@ async fn capture_startup_history(server_state: &ServerState, is_test_fixture: bo
         .expect("coordinator_chat lock")
         .main()
         .and_then(|slot| slot.test_history_import_override.clone());
-    #[cfg(not(any(test, feature = "test-support")))]
-    let test_overrides: Option<()> = None;
 
-    let (claude_dir, codex_homes) = {
-        #[cfg(any(test, feature = "test-support"))]
-        if let Some(overrides) = test_overrides {
-            (overrides.claude_projects_dir, overrides.codex_homes)
-        } else {
-            resolve_default_transcript_sources(server_state, is_test_fixture)
-        }
-        #[cfg(not(any(test, feature = "test-support")))]
-        {
-            let _ = test_overrides;
-            resolve_default_transcript_sources(server_state, is_test_fixture)
-        }
+    let (claude_dir, codex_homes) = if let Some(overrides) = test_overrides {
+        (overrides.claude_projects_dir, overrides.codex_homes)
+    } else {
+        resolve_default_transcript_sources(server_state, is_test_fixture)
     };
 
     let threads_enabled = server_state
@@ -1075,7 +1063,7 @@ fn capture_history_inventory(sources: &HistoryImportSources<'_>) -> HistoryInven
 }
 
 /// Capture and import in one step.
-#[cfg(any(test, feature = "test-support"))]
+#[doc(alias = "fixture_control")]
 pub fn import_sources_blocking(
     work_db: &WorkDb,
     redactor: &dyn ConversationRedactor,

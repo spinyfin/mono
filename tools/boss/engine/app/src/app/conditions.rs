@@ -150,7 +150,7 @@ pub(super) fn record_fleet_episodes(server_state: &ServerState) -> anyhow::Resul
     )
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[doc(alias = "fixture_control")]
 pub(super) fn build_current_conditions(server_state: &ServerState) -> Vec<EngineCondition> {
     build_current_conditions_with_availability(server_state, None)
 }

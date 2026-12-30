@@ -10,12 +10,32 @@ SYMBOL_PATTERN = re.compile(
     r"\b(?:__fixture_control|LiveWorkerFixtureControl|RunCostFixtureControl|"
     r"CoordinatorFixtureControl|BuildInfoFixtureControl)\b"
 )
+APP_TEST_API_PATTERN = re.compile(
+    r"\b(?:test_api|TestServer|TestPane|TestTmux|TestCoordinator)\b"
+)
+APP_GLOB_REEXPORT = re.compile(r"pub\s+use\s+boss_engine_app::app::\*")
+CORE_TEST_API_PATTERN = re.compile(r"\bboss_engine::app::test_api\b")
 PROVIDERS = {
     "live-worker-state/src/lib.rs": "LiveWorkerFixtureControl",
     "core/src/run_cost_adapter.rs": "RunCostFixtureControl",
     "dispatch/src/coordinator.rs": "CoordinatorFixtureControl",
     "worker-settings/src/build_info.rs": "BuildInfoFixtureControl",
 }
+APP_TEST_API_PROVIDER = "app/src/app.rs"
+APP_TEST_API_IMPL_PREFIX = "app/src/app/test_api/"
+# engine_lib visibility packages. A new visibility entry must be added here
+# and wired into the py_test `data` attribute, or the graph check fails.
+ENGINE_LIB_CONSUMER_ROOTS = {
+    "//tools/boss/bossctl:__pkg__": "tools/boss/bossctl",
+    "//tools/boss/cli:__pkg__": "tools/boss/cli",
+    "//tools/boss/client:__pkg__": "tools/boss/client",
+    "//tools/boss/engine/spawn-setup-probe:__pkg__": "tools/boss/engine/spawn-setup-probe",
+}
+ENGINE_LIB_VISIBILITY = re.compile(
+    r'name\s*=\s*"engine_lib".*?visibility\s*=\s*\[(?P<body>[^\]]*)\]',
+    re.DOTALL,
+)
+VISIBILITY_LABEL = re.compile(r'"([^"]+)"')
 # Preserve offsets while removing comments and literals so braces inside them
 # cannot extend an approved item's range into a following production function.
 # Match char and byte-char literals before strings so `'"'` cannot start a
@@ -28,45 +48,256 @@ LEXEMES = re.compile(
 ITEM = re.compile(
     r'(?P<attrs>(?:\s*\#\[[^\]]*\])*)\s*'
     r'(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?'
-    r'(?P<kind>fn|struct|impl|mod)\s+(?P<name>\w+)'
+    r'(?P<kind>fn|struct|impl|mod|use|type)\s+(?P<name>\w+)'
 )
+CFG_TEST_MOD = re.compile(
+    r'\#\[cfg\((?:test|any\(test,\s*feature\s*=\s*"test-support"\))\)\]\s*'
+    r'(?:\#\[path\s*=\s*"(?P<path>[^"]+)"\]\s*)?'
+    r'(?:pub(?:\([^)]*\))?\s+)?mod\s+(?P<name>\w+)\s*(?P<delim>[;{])'
+)
+INNER_MOD_DECL = re.compile(r"\bmod\s+(?P<inner>\w+)\s*;")
+PATH_ATTR_MOD = re.compile(r'\#\[path\s*=\s*"(?P<path>[^"]+)"\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*;')
+FIXTURE_CONTROL_ATTR = re.compile(r'#\[doc\(alias\s*=\s*"fixture_control"\)\]')
 
 
-def violations(source: str, relative: str) -> list[int]:
-    if not SYMBOL_PATTERN.search(source):
-        return []
-    code = LEXEMES.sub(lambda m: re.sub(r"[^\n]", " ", m.group()), source)
-    approved = []
+def _blank_lexemes(source: str) -> str:
+    return LEXEMES.sub(lambda m: re.sub(r"[^\n]", " ", m.group()), source)
+
+
+def _find_violations(
+    source: str,
+    code: str,
+    pattern: re.Pattern[str],
+    approved: list[tuple[int, int]],
+) -> list[int]:
+    return [
+        code.count("\n", 0, match.start()) + 1
+        for match in pattern.finditer(code)
+        if not any(start <= match.start() < end for start, end in approved)
+    ]
+
+
+def collect_fixture_control_names(source: str) -> set[str]:
+    """Names of functions whose definition carries `#[doc(alias = "fixture_control")]`."""
+    code = _blank_lexemes(source)
+    names: set[str] = set()
+    for match in ITEM.finditer(code):
+        if match["kind"] != "fn":
+            continue
+        attrs = source[match.start():match.start("kind")]
+        if FIXTURE_CONTROL_ATTR.search(attrs):
+            names.add(match["name"])
+    return names
+
+
+def _approved_spans(
+    source: str,
+    code: str,
+    relative: str,
+    cfg_test_files: frozenset[str],
+) -> tuple[list[tuple[int, int]], list[tuple[int, int]], list[tuple[int, int]]]:
+    approved_symbols: list[tuple[int, int]] = []
+    approved_test_api: list[tuple[int, int]] = []
+    approved_fixture: list[tuple[int, int]] = []
     handle = PROVIDERS.get(relative)
+    is_app_provider = relative == APP_TEST_API_PROVIDER
+    is_test_api_impl = relative.startswith(APP_TEST_API_IMPL_PREFIX)
+    is_cfg_test_file = relative in cfg_test_files
+    if is_test_api_impl or is_cfg_test_file:
+        whole = (0, len(code))
+        approved_test_api.append(whole)
+        approved_fixture.append(whole)
     for match in ITEM.finditer(code):
         # Read attributes from the original text: literals have been blanked.
         attrs = source[match.start():match.start("kind")]
         test_only = bool(re.search(r'#\[cfg\((?:test|any\(test,\s*feature\s*=\s*"test-support"\))\)\]', attrs))
+        fixture_def = match["kind"] == "fn" and bool(FIXTURE_CONTROL_ATTR.search(attrs))
         seam = handle and (
             (match["kind"] in ("struct", "impl") and match["name"] == handle)
             or (match["kind"] == "fn" and match["name"] == "__fixture_control"
                 and "#[doc(hidden)]" in attrs)
         )
-        if not (test_only or seam):
+        test_api_decl = (
+            is_app_provider
+            and match["kind"] == "mod"
+            and match["name"] == "test_api"
+            and "#[doc(hidden)]" in attrs
+        )
+        if not (test_only or seam or test_api_decl or fixture_def):
             continue
         opening = code.find("{", match.end())
         semicolon = code.find(";", match.end())
         if semicolon >= 0 and (opening < 0 or semicolon < opening):
-            approved.append((match.start(), semicolon + 1))
+            span = (match.start(), semicolon + 1)
+        elif test_api_decl:
+            # Inline `mod test_api { ... }` is never exempted; only the
+            # `#[doc(hidden)] pub mod test_api;` declaration is.
             continue
-        if opening < 0:
+        elif opening >= 0:
+            depth = 1
+            end = opening + 1
+            while end < len(code) and depth:
+                depth += (code[end] == "{") - (code[end] == "}")
+                end += 1
+            span = (match.start(), end)
+        else:
             continue
-        depth = 1
-        end = opening + 1
-        while end < len(code) and depth:
-            depth += (code[end] == "{") - (code[end] == "}")
-            end += 1
-        approved.append((match.start(), end))
-    return [
-        code.count("\n", 0, match.start()) + 1
-        for match in SYMBOL_PATTERN.finditer(code)
-        if not any(start <= match.start() < end for start, end in approved)
-    ]
+        if test_only or seam:
+            approved_symbols.append(span)
+        if test_only or test_api_decl:
+            approved_test_api.append(span)
+        if test_only or fixture_def:
+            approved_fixture.append(span)
+    return approved_symbols, approved_test_api, approved_fixture
+
+
+def _fixture_name_pattern(fixture_names: frozenset[str]) -> re.Pattern[str] | None:
+    if not fixture_names:
+        return None
+    names = sorted(fixture_names, key=len, reverse=True)
+    return re.compile(r"\b(?:" + "|".join(re.escape(n) for n in names) + r")\b")
+
+
+def violations(
+    source: str,
+    relative: str,
+    cfg_test_files: frozenset[str] = frozenset(),
+    fixture_names: frozenset[str] = frozenset(),
+    fixture_pattern: re.Pattern[str] | None = None,
+) -> list[int]:
+    check_symbols = bool(SYMBOL_PATTERN.search(source))
+    is_test_api_impl = relative.startswith(APP_TEST_API_IMPL_PREFIX)
+    is_cfg_test_file = relative in cfg_test_files
+    check_test_api = (
+        not is_test_api_impl
+        and not is_cfg_test_file
+        and bool(
+            APP_TEST_API_PATTERN.search(source)
+            or APP_GLOB_REEXPORT.search(source)
+            or CORE_TEST_API_PATTERN.search(source)
+        )
+    )
+    check_fixture = (
+        bool(fixture_names)
+        and not is_test_api_impl
+        and not is_cfg_test_file
+        and any(name in source for name in fixture_names)
+    )
+    if not (check_symbols or check_test_api or check_fixture):
+        return []
+    code = _blank_lexemes(source)
+    approved_symbols, approved_test_api, approved_fixture = _approved_spans(
+        source, code, relative, cfg_test_files,
+    )
+    lines: set[int] = set()
+    if check_symbols:
+        lines.update(_find_violations(source, code, SYMBOL_PATTERN, approved_symbols))
+    if check_test_api:
+        lines.update(_find_violations(source, code, APP_TEST_API_PATTERN, approved_test_api))
+        lines.update(_find_violations(source, code, APP_GLOB_REEXPORT, approved_test_api))
+        lines.update(_find_violations(source, code, CORE_TEST_API_PATTERN, approved_test_api))
+    if check_fixture:
+        pattern = fixture_pattern or _fixture_name_pattern(fixture_names)
+        if pattern is not None:
+            lines.update(_find_violations(source, code, pattern, approved_fixture))
+    return sorted(lines)
+
+
+def _cfg_test_mod_matches(source: str, code: str):
+    """Yield CFG_TEST_MOD matches that are not inside comments or string literals."""
+    for match in CFG_TEST_MOD.finditer(source):
+        blanked = code[match.start():match.end()]
+        if "mod" not in blanked:
+            continue
+        yield match
+
+
+def _collect_cfg_test_files(engine: Path, packages: list[str]) -> frozenset[str]:
+    """Discover submodule files whose parent file explicitly gates them with cfg(test)."""
+    allowed: set[str] = set()
+    queue: list[Path] = []
+    for package in packages:
+        for path in sorted((engine / package / "src").rglob("*.rs")):
+            text = path.read_text()
+            if "cfg(" not in text or "mod " not in text:
+                continue
+            code = _blank_lexemes(text)
+            for match in _cfg_test_mod_matches(text, code):
+                name = match["name"]
+                if match["delim"] == ";":
+                    stem_dir = (
+                        path.parent
+                        if path.name in ("lib.rs", "main.rs", "mod.rs")
+                        else path.with_suffix("")
+                    )
+                    explicit_path = match["path"]
+                    candidates = (
+                        (path.parent / explicit_path, stem_dir / explicit_path)
+                        if explicit_path
+                        else (stem_dir / f"{name}.rs", stem_dir / name / "mod.rs")
+                    )
+                    for candidate in candidates:
+                        if candidate.is_file():
+                            rel = candidate.relative_to(engine).as_posix()
+                            if rel not in allowed:
+                                allowed.add(rel)
+                                queue.append(candidate)
+                else:
+                    opening = match.end() - 1
+                    depth = 1
+                    end = opening + 1
+                    while end < len(code) and depth:
+                        depth += (code[end] == "{") - (code[end] == "}")
+                        end += 1
+                    body = code[opening:end]
+                    stem_dir = path.with_suffix("") / name
+                    for inner in INNER_MOD_DECL.finditer(body):
+                        sub = inner["inner"]
+                        for candidate in (stem_dir / f"{sub}.rs", stem_dir / sub / "mod.rs"):
+                            if candidate.is_file():
+                                rel = candidate.relative_to(engine).as_posix()
+                                if rel not in allowed:
+                                    allowed.add(rel)
+                                    queue.append(candidate)
+    # Any `.rs` file inside a cfg(test)-gated submodule directory (e.g.
+    # `app/src/app/tests/**`) inherits the parent module's cfg(test) gate,
+    # as does any sibling file linked via `#[path = "..."]` from a cfg(test) file.
+    idx = 0
+    while idx < len(queue):
+        path = queue[idx]
+        idx += 1
+        if path.name == "mod.rs":
+            for child in path.parent.rglob("*.rs"):
+                allowed.add(child.relative_to(engine).as_posix())
+        else:
+            sub_dir = path.with_suffix("")
+            if sub_dir.is_dir():
+                for child in sub_dir.rglob("*.rs"):
+                    allowed.add(child.relative_to(engine).as_posix())
+        text = path.read_text()
+        if "#[path" in text:
+            code = _blank_lexemes(text)
+            for pmatch in PATH_ATTR_MOD.finditer(text):
+                if "mod" not in code[pmatch.start():pmatch.end()]:
+                    continue
+                candidate = path.parent / pmatch["path"]
+                if candidate.is_file():
+                    rel = candidate.relative_to(engine).as_posix()
+                    if rel not in allowed:
+                        allowed.add(rel)
+                        queue.append(candidate)
+    return frozenset(allowed)
+
+
+def _engine_lib_visibility_labels(build_text: str) -> list[str]:
+    match = ENGINE_LIB_VISIBILITY.search(build_text)
+    if not match:
+        return []
+    return VISIBILITY_LABEL.findall(match["body"])
+
+
+def _workspace_root() -> Path:
+    return Path(os.environ.get("TEST_SRCDIR", ".")) / os.environ.get("TEST_WORKSPACE", "_main")
 
 
 class BoundaryRegressionTests(unittest.TestCase):
@@ -109,6 +340,136 @@ class BoundaryRegressionTests(unittest.TestCase):
         fn ordinary() { capture.__fixture_control(); }
         ''', 'core/src/other.rs'), [3])
 
+    def test_app_test_api_declaration_requires_doc_hidden(self):
+        self.assertEqual(violations(
+            '#[doc(hidden)]\npub mod test_api;\n',
+            'app/src/app.rs',
+        ), [])
+        self.assertEqual(violations(
+            'pub mod test_api;\n',
+            'app/src/app.rs',
+        ), [1])
+
+    def test_app_test_api_alias_and_reexport_are_rejected(self):
+        self.assertEqual(violations(
+            'use boss_engine_app::app::test_api as hidden_api;\n',
+            'core/src/facade.rs',
+        ), [1])
+        self.assertEqual(violations(
+            'pub use boss_engine_app::app::test_api::TestServer;\n',
+            'core/src/facade.rs',
+        ), [1])
+        self.assertEqual(violations(
+            'pub use test_api::TestServer;\n',
+            'app/src/app.rs',
+        ), [1])
+
+    def test_app_test_api_ordinary_functions_in_consumer_and_provider_are_rejected(self):
+        self.assertEqual(violations(
+            'fn ordinary() { boss_engine_app::app::test_api::build_engine_health_report(&s); }\n',
+            'core/src/other.rs',
+        ), [1])
+        self.assertEqual(violations(
+            'fn ordinary() { crate::app::test_api::TestServer::new(); }\n',
+            'app/src/app/server.rs',
+        ), [1])
+
+    def test_app_test_api_test_only_imports_are_allowed(self):
+        self.assertEqual(violations('''#[cfg(test)]
+        use boss_engine_app::app::test_api::TestServer;
+        #[cfg(test)]
+        mod tests {
+            use crate::app::test_api as api;
+            fn helper() { api::TestServer::new(); }
+        }
+        ''', 'core/src/other.rs'), [])
+
+    def test_glob_reexport_of_app_module_is_rejected(self):
+        self.assertEqual(violations(
+            'pub use boss_engine_app::app::*;\n',
+            'core/bootstrap.rs',
+        ), [1])
+
+    def test_core_facade_test_api_import_alias_and_call_are_rejected(self):
+        self.assertEqual(violations(
+            'use boss_engine::app::test_api::TestServer;\n',
+            'tools/boss/bossctl/src/lib.rs',
+        ), [1])
+        self.assertEqual(violations(
+            'use boss_engine::app::test_api as fixtures;\n',
+            'tools/boss/cli/src/lib.rs',
+        ), [1])
+        self.assertEqual(violations(
+            'fn ordinary() { let _ = boss_engine::app::test_api::TestServer::from_config_with_credentials; }\n',
+            'tools/boss/engine/spawn-setup-probe/src/main.rs',
+        ), [1])
+
+    def test_marked_fixture_control_ordinary_call_is_rejected(self):
+        source = '''#[doc(alias = "fixture_control")]
+        pub(super) fn pop_pending_probe(&self, run_id: &str) -> Option<PendingProbe> {
+            None
+        }
+        fn ordinary(state: &ServerState) {
+            let _ = self.pop_pending_probe("run");
+        }
+        '''
+        names = frozenset(collect_fixture_control_names(source))
+        self.assertEqual(names, {"pop_pending_probe"})
+        self.assertEqual(violations(source, "app/src/app/probes.rs", fixture_names=names), [6])
+
+    def test_marked_fixture_control_cfg_test_call_is_allowed(self):
+        source = '''#[doc(alias = "fixture_control")]
+        pub(super) fn pop_pending_probe(&self, run_id: &str) -> Option<PendingProbe> {
+            None
+        }
+        #[cfg(test)]
+        fn helper(state: &ServerState) {
+            let _ = self.pop_pending_probe("run");
+        }
+        '''
+        names = frozenset(collect_fixture_control_names(source))
+        self.assertEqual(violations(source, "app/src/app/probes.rs", fixture_names=names), [])
+
+    def test_cfg_any_test_support_mod_matches_original_text(self):
+        source = '''#[cfg(any(test, feature = "test-support"))]
+mod fixture_helpers;
+'''
+        code = _blank_lexemes(source)
+        self.assertIsNone(CFG_TEST_MOD.search(code))
+        matches = list(_cfg_test_mod_matches(source, code))
+        self.assertEqual(len(matches), 1)
+        self.assertEqual(matches[0]["name"], "fixture_helpers")
+
+    def test_cfg_any_test_support_mod_in_comment_is_ignored(self):
+        source = '''// #[cfg(any(test, feature = "test-support"))]
+// mod fixture_helpers;
+fn production() {}
+'''
+        code = _blank_lexemes(source)
+        self.assertEqual(list(_cfg_test_mod_matches(source, code)), [])
+
+
+def _collect_fixture_control_names_from_app(engine: Path) -> frozenset[str]:
+    names: set[str] = set()
+    for path in sorted((engine / "app" / "src").rglob("*.rs")):
+        names.update(collect_fixture_control_names(path.read_text()))
+    return frozenset(names)
+
+
+def _scan_file(
+    path: Path,
+    relative: str,
+    cfg_test_files: frozenset[str],
+    fixture_names: frozenset[str],
+    fixture_pattern: re.Pattern[str] | None,
+) -> list[str]:
+    return [
+        f"{relative}:{line}"
+        for line in violations(
+            path.read_text(), relative, cfg_test_files, fixture_names, fixture_pattern
+        )
+    ]
+
 
 def main() -> int:
     packages = sys.argv[1:]
@@ -120,8 +481,15 @@ def main() -> int:
     )
     if not result.wasSuccessful():
         return 1
-    root = Path(os.environ.get("TEST_SRCDIR", ".")) / os.environ.get("TEST_WORKSPACE", "_main")
+    root = _workspace_root()
     engine = root / "tools/boss/engine"
+    cfg_test_files = _collect_cfg_test_files(engine, packages)
+    fixture_names = _collect_fixture_control_names_from_app(engine)
+    if not fixture_names:
+        print("ERROR: no #[doc(alias = \"fixture_control\")] markers found in app/src", file=sys.stderr)
+        return 1
+    fixture_pattern = _fixture_name_pattern(fixture_names)
+
     failures = []
     scanned = 0
     for package in packages:
@@ -133,11 +501,57 @@ def main() -> int:
         for path in paths:
             relative = path.relative_to(engine).as_posix()
             scanned += 1
-            failures.extend(f"{relative}:{line}" for line in violations(path.read_text(), relative))
+            failures.extend(_scan_file(path, relative, cfg_test_files, fixture_names, fixture_pattern))
+
+    bootstrap = engine / "core" / "bootstrap.rs"
+    if not bootstrap.is_file():
+        print("ERROR: missing core/bootstrap.rs", file=sys.stderr)
+        return 1
+    scanned += 1
+    failures.extend(
+        _scan_file(bootstrap, "core/bootstrap.rs", cfg_test_files, fixture_names, fixture_pattern)
+    )
+
+    build_text = (engine / "core" / "BUILD.bazel").read_text()
+    labels = _engine_lib_visibility_labels(build_text)
+    if not labels:
+        print("ERROR: could not parse engine_lib visibility from core/BUILD.bazel", file=sys.stderr)
+        return 1
+    unknown = [label for label in labels if label not in ENGINE_LIB_CONSUMER_ROOTS]
+    if unknown:
+        print(
+            "ERROR: engine_lib visibility packages missing from ENGINE_LIB_CONSUMER_ROOTS: "
+            + ", ".join(unknown),
+            file=sys.stderr,
+        )
+        return 1
+    stale = [label for label in ENGINE_LIB_CONSUMER_ROOTS if label not in labels]
+    if stale:
+        print(
+            "ERROR: ENGINE_LIB_CONSUMER_ROOTS entries not in engine_lib visibility: "
+            + ", ".join(stale),
+            file=sys.stderr,
+        )
+        return 1
+    for label, rel in ENGINE_LIB_CONSUMER_ROOTS.items():
+        src = root / rel / "src"
+        paths = sorted(src.rglob("*.rs")) if src.is_dir() else []
+        if not paths:
+            print(f"ERROR: missing sources for engine_lib consumer {label} at {rel}/src", file=sys.stderr)
+            return 1
+        print(f"Checking consumer {rel}: {len(paths)} source files", flush=True)
+        for path in paths:
+            relative = path.relative_to(root).as_posix()
+            scanned += 1
+            failures.extend(_scan_file(path, relative, cfg_test_files, fixture_names, fixture_pattern))
     if failures:
         print("Production fixture-control references:\n" + "\n".join(failures), file=sys.stderr)
         return 1
-    print(f"OK: scanned {scanned} Rust sources, including provider bodies")
+    print(
+        f"OK: scanned {scanned} Rust sources, including provider bodies, "
+        f"core/bootstrap.rs, and {len(ENGINE_LIB_CONSUMER_ROOTS)} engine_lib consumers; "
+        f"{len(fixture_names)} marked fixture-control names"
+    )
     return 0
 
 

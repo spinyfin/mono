@@ -9,6 +9,12 @@ load(
 
 exports_files(["Cargo.toml"])
 
+filegroup(
+    name = "srcs",
+    srcs = glob(["src/**/*.rs"]),
+    visibility = ["//tools/boss/engine/service-fixture-adapters:__pkg__"],
+)
+
 rust_library(
     name = "client",
     srcs = glob(["src/**/*.rs"]),
