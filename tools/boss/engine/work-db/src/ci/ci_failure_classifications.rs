@@ -377,22 +377,23 @@ impl WorkDb {
         work_item_id: &str,
         head_sha: &str,
     ) -> Result<Vec<(CiFailureClassification, Option<String>)>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {SELECT_COLUMNS}, provider_url
+        self.query_vec(
+            &format!(
+                "SELECT {SELECT_COLUMNS}, provider_url
                FROM ci_failure_classifications
               WHERE work_item_id = ?1
                 AND head_sha = ?2
                 AND decision IN ('pending_retry', 'retried', 'retried_and_refunded')
                 AND retry_host IS NULL
               ORDER BY created_at DESC, id DESC"
-        ))?;
-        let rows = stmt.query_map(params![work_item_id, head_sha], |row| {
-            let item = map_row(row)?;
-            let url: Option<String> = row.get(20)?;
-            Ok((item, url))
-        })?;
-        collect_rows(rows)
+            ),
+            params![work_item_id, head_sha],
+            |row| {
+                let item = map_row(row)?;
+                let url: Option<String> = row.get(20)?;
+                Ok((item, url))
+            },
+        )
     }
 
     /// List recorded CI failure classifications for `work_item_id`, freshest first.
@@ -414,8 +415,7 @@ impl WorkDb {
     /// `c.head_sha`, `ci_required_state` reaches `'success'`, or
     /// `ci_required_detail` lists active checks that no longer include `c.check_name`.
     pub fn list_active_ci_infra_classifications(&self) -> Result<Vec<CiFailureClassification>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
+        let rows = self.query_vec(
             "SELECT c.id, c.work_item_id, c.pr_url, c.head_sha, c.check_name, c.build_id, c.job_id, c.host,
                     c.verdict, c.decision, c.matched_signature, c.signal_label, c.log_excerpt, c.retry_job_id,
                     c.retry_source_job_id, c.prior_host, c.retry_host, c.same_host_retry, c.refunded_attempt_id,
@@ -438,20 +438,18 @@ impl WorkDb {
                 AND (NULLIF(t.pr_head_sha, '') IS NULL OR c.head_sha = t.pr_head_sha)
                 AND COALESCE(t.ci_required_state, '') != 'success'
               ORDER BY c.created_at DESC, c.id DESC",
+            [],
+            |row| {
+                let item = map_row(row)?;
+                let ci_detail: Option<String> = row.get(20)?;
+                Ok((item, ci_detail))
+            },
         )?;
-        let rows = stmt.query_map([], |row| {
-            let item = map_row(row)?;
-            let ci_detail: Option<String> = row.get(20)?;
-            Ok((item, ci_detail))
-        })?;
-        let mut active = Vec::new();
-        for row in rows {
-            let (item, ci_detail) = row?;
-            if check_still_present_in_detail(&item.check_name, ci_detail.as_deref()) {
-                active.push(item);
-            }
-        }
-        Ok(active)
+        Ok(rows
+            .into_iter()
+            .filter(|(item, ci_detail)| check_still_present_in_detail(&item.check_name, ci_detail.as_deref()))
+            .map(|(item, _)| item)
+            .collect())
     }
 
     /// Recent classifications recorded for `check_name` across other PRs in the
@@ -651,8 +649,7 @@ impl WorkDb {
         work_item_id: &str,
         head_sha: Option<&str>,
     ) -> Result<Vec<(String, String, String)>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
+        self.query_vec(
             "SELECT check_name, job_id, provider_url
                FROM ci_failure_classifications
               WHERE work_item_id = ?1
@@ -661,15 +658,15 @@ impl WorkDb {
                 AND TRIM(provider_url) != ''
               ORDER BY created_at DESC, id DESC
               LIMIT 10",
-        )?;
-        let rows = stmt.query_map(params![work_item_id, head_sha], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })?;
-        collect_rows(rows)
+            params![work_item_id, head_sha],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )
     }
 }
 

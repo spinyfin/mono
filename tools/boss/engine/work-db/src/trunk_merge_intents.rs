@@ -186,11 +186,8 @@ impl WorkDb {
 
     /// The active `trunk_merge_intents` row for `work_item_id`, if any.
     pub fn get_active_trunk_merge_intent(&self, work_item_id: &str) -> Result<Option<TrunkMergeIntent>> {
-        self.query_opt(
-            &format!("{SELECT_TRUNK_MERGE_INTENT} WHERE work_item_id = ?1 AND status = 'active'"),
-            params![work_item_id],
-            map_trunk_merge_intent,
-        )
+        let conn = self.connect()?;
+        query_active_trunk_merge_intent(&conn, work_item_id)
     }
 
     /// Flip an active intent to [`TRUNK_INTENT_AWAITING_RESUBMIT`] when its
@@ -224,10 +221,10 @@ impl WorkDb {
     /// Trunk's own affordance was enumerated by nobody and its eviction was
     /// remediated by nobody. Adopted rows join this list on equal terms.
     pub fn list_active_trunk_merge_intents(&self) -> Result<Vec<ActiveTrunkMergeIntent>> {
-        let conn = self.connect()?;
         let ended_cards = crate::merge_end_withdrawal::ENABLED_SQL;
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {TRUNK_MERGE_INTENT_I_COLUMNS},
+        self.query_vec(
+            &format!(
+                "SELECT {TRUNK_MERGE_INTENT_I_COLUMNS},
                     t.product_id, t.status, t.deleted_at IS NOT NULL
              FROM trunk_merge_intents i
              JOIN tasks t ON t.id = i.work_item_id
@@ -236,16 +233,17 @@ impl WorkDb {
                  OR (i.last_trunk_state = '{TRUNK_INTENT_WITHDRAW}' AND {ended_cards})
                  OR i.last_trunk_state = '{TRUNK_INTENT_HELD_FOR_REVIEW}')
              ORDER BY i.created_at ASC, i.id ASC"
-        ))?;
-        let rows = stmt.query_map([], |row| {
-            Ok(ActiveTrunkMergeIntent {
-                intent: map_trunk_merge_intent(row)?,
-                product_id: row.get(13)?,
-                task_status: row.get(14)?,
-                task_deleted: row.get(15)?,
-            })
-        })?;
-        collect_rows(rows)
+            ),
+            [],
+            |row| {
+                Ok(ActiveTrunkMergeIntent {
+                    intent: map_trunk_merge_intent(row)?,
+                    product_id: row.get(13)?,
+                    task_status: row.get(14)?,
+                    task_deleted: row.get(15)?,
+                })
+            },
+        )
     }
 
     /// Whether this exact Trunk queue *episode* — identified by the PR head

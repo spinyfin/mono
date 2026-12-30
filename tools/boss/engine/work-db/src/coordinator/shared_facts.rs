@@ -1117,25 +1117,21 @@ impl WorkDb {
 
     /// Read a consumer's durable cursor only when it matches `spawn_token`.
     pub fn coordinator_fact_cursor(&self, consumer_id: &str, spawn_token: &str) -> Result<Option<SharedFactCursor>> {
-        let conn = self.connect()?;
-        let row: Option<SharedFactCursor> = conn
-            .query_row(
-                "SELECT consumer_id, spawn_token, last_seen_seq, last_seen_carryover_write_id, last_delivered_at
+        self.query_opt(
+            "SELECT consumer_id, spawn_token, last_seen_seq, last_seen_carryover_write_id, last_delivered_at
                  FROM coordinator_fact_cursors
                  WHERE consumer_id = ?1 AND spawn_token = ?2",
-                params![consumer_id, spawn_token],
-                |row| {
-                    Ok(SharedFactCursor {
-                        consumer_id: row.get(0)?,
-                        spawn_token: row.get(1)?,
-                        last_seen_seq: row.get(2)?,
-                        last_seen_carryover_write_id: row.get(3)?,
-                        last_delivered_at: row.get(4)?,
-                    })
-                },
-            )
-            .optional()?;
-        Ok(row)
+            params![consumer_id, spawn_token],
+            |row| {
+                Ok(SharedFactCursor {
+                    consumer_id: row.get(0)?,
+                    spawn_token: row.get(1)?,
+                    last_seen_seq: row.get(2)?,
+                    last_seen_carryover_write_id: row.get(3)?,
+                    last_delivered_at: row.get(4)?,
+                })
+            },
+        )
     }
 
     /// Compute pending fact mutations, newly expired entries, and carry-over

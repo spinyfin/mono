@@ -28,18 +28,15 @@ impl WorkDb {
         &self,
         execution_id: &str,
     ) -> Result<(String, boss_protocol::EditorialRules, Option<String>)> {
-        let conn = self.connect()?;
-        let row: Option<(String, Option<String>, Option<String>)> = conn
-            .query_row(
-                "SELECT p.id, p.editorial_rules, e.workspace_path
+        let row: Option<(String, Option<String>, Option<String>)> = self.query_opt(
+            "SELECT p.id, p.editorial_rules, e.workspace_path
                    FROM work_executions e
                    JOIN tasks t ON t.id = e.work_item_id
                    JOIN products p ON p.id = t.product_id
                   WHERE e.id = ?1",
-                [execution_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()?;
+            [execution_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
         let (product_id, rules_json, workspace_path) = row.unwrap_or_default();
         let rules = rules_json
             .as_deref()

@@ -419,10 +419,8 @@ impl WorkDb {
         work_item_id: &str,
         pr_url: &str,
     ) -> Result<Option<CiCoordinatorExtraAttempt>> {
-        let conn = self.connect()?;
-        Ok(conn
-            .query_row(
-                "SELECT id, product_id, work_item_id, pr_url, head_sha, gatekeeper_event_id,
+        self.query_opt(
+            "SELECT id, product_id, work_item_id, pr_url, head_sha, gatekeeper_event_id,
                         granted, focus, reason, consumed_attempt_id, created_at
                    FROM ci_coordinator_extra_attempts
                   WHERE work_item_id = ?1
@@ -432,17 +430,15 @@ impl WorkDb {
                         SELECT 1 FROM ci_remediations c WHERE c.id = consumed_attempt_id
                           AND c.revision_task_id IS NULL AND c.status IN ('pending', 'running')
                     ))",
-                params![work_item_id, pr_url],
-                map_extra_attempt,
-            )
-            .optional()?)
+            params![work_item_id, pr_url],
+            map_extra_attempt,
+        )
     }
 
     /// Grants whose remediation row is reserved but has no revision yet: the
     /// dispatch was interrupted between the two.
     pub fn list_reserved_coordinator_extra_attempts(&self) -> Result<Vec<CiCoordinatorExtraAttempt>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
+        self.query_vec(
             "SELECT g.id, g.product_id, g.work_item_id, g.pr_url, g.head_sha, g.gatekeeper_event_id,
                     g.granted, g.focus, g.reason, g.consumed_attempt_id, g.created_at
                FROM ci_coordinator_extra_attempts g
@@ -450,8 +446,9 @@ impl WorkDb {
               WHERE g.granted = 1
                 AND c.revision_task_id IS NULL
                 AND c.status IN ('pending', 'running')",
-        )?;
-        collect_rows(stmt.query_map([], map_extra_attempt)?)
+            [],
+            map_extra_attempt,
+        )
     }
 
     /// Atomically consume a coordinator-granted extra attempt and insert its

@@ -371,24 +371,23 @@ impl WorkDb {
     /// first. See [`AutomationDedupSuppression`] for why a gate whose
     /// whole effect is an absence needs a reader.
     pub fn list_automation_dedup_suppressions(&self, automation_id: &str) -> Result<Vec<AutomationDedupSuppression>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
+        self.query_vec(
             "SELECT automation_id, surviving_task_id, attempted_name, matched_on, match_key, created_at
                FROM automation_dedup_suppressions
               WHERE automation_id = ?1
               ORDER BY CAST(created_at AS INTEGER) DESC, id DESC",
-        )?;
-        let rows = stmt.query_map([automation_id], |row| {
-            Ok(AutomationDedupSuppression {
-                automation_id: row.get(0)?,
-                surviving_task_id: row.get(1)?,
-                attempted_name: row.get(2)?,
-                matched_on: row.get(3)?,
-                match_key: row.get(4)?,
-                created_at: row.get(5)?,
-            })
-        })?;
-        collect_rows(rows)
+            [automation_id],
+            |row| {
+                Ok(AutomationDedupSuppression {
+                    automation_id: row.get(0)?,
+                    surviving_task_id: row.get(1)?,
+                    attempted_name: row.get(2)?,
+                    matched_on: row.get(3)?,
+                    match_key: row.get(4)?,
+                    created_at: row.get(5)?,
+                })
+            },
+        )
     }
 
     /// Raw rows examined per [`list_automation_runs`] call, before

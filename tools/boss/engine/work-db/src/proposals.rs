@@ -130,17 +130,6 @@ sql_table_mapper! {
     }
 }
 
-fn optional_parsed_column<T>(row: &Row<'_>, index: usize) -> rusqlite::Result<Option<T>>
-where
-    T: std::str::FromStr,
-    T::Err: Into<Box<dyn std::error::Error + Send + Sync>>,
-{
-    match row.get::<_, Option<String>>(index)? {
-        Some(raw) => crate::mappers::parse_text_column(index, &raw).map(Some),
-        None => Ok(None),
-    }
-}
-
 /// Fetch the row for `(execution_id, idempotency_key)` — the replay lookup.
 pub(super) fn find_by_idempotency_key(
     conn: &Connection,
@@ -1061,8 +1050,7 @@ impl WorkDb {
         &self,
         declared_at_or_before: i64,
     ) -> Result<Vec<(String, boss_protocol::RunDoneOutcome)>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
+        let rows = self.query_vec(
             "SELECT e.id, e.run_done_outcome FROM work_executions e
              WHERE e.status IN ('running', 'waiting_human')
                AND (e.run_done_outcome IN ('delivered', 'blocked')
@@ -1072,18 +1060,13 @@ impl WorkDb {
                AND run_done_declared_at IS NOT NULL
                AND CAST(run_done_declared_at AS INTEGER) <= ?1
              ORDER BY id",
+            [declared_at_or_before],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
         )?;
-        let rows = stmt.query_map([declared_at_or_before], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
-        let mut pending = Vec::new();
-        for row in rows {
-            let (id, outcome) = row?;
-            if let Ok(outcome) = outcome.parse::<boss_protocol::RunDoneOutcome>() {
-                pending.push((id, outcome));
-            }
-        }
-        Ok(pending)
+        Ok(rows
+            .into_iter()
+            .filter_map(|(id, outcome)| Some((id, outcome.parse::<boss_protocol::RunDoneOutcome>().ok()?)))
+            .collect())
     }
 
     /// Persist terminal validation before attempting the no-op completion

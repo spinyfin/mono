@@ -380,11 +380,8 @@ impl WorkDb {
 
     /// Return the most recent decision for one execution, if any.
     pub fn latest_route_decision_for_execution(&self, execution_id: &str) -> Result<Option<RouteDecision>> {
-        self.query_opt(
-            &format!("{SELECT_ROUTE_DECISION} WHERE execution_id = ?1 ORDER BY id DESC LIMIT 1"),
-            [execution_id],
-            map_row,
-        )
+        let conn = self.connect()?;
+        latest_for_execution_on(&conn, execution_id)
     }
 
     /// List decisions matching `filter`, newest first
@@ -442,10 +439,7 @@ impl WorkDb {
         bind.push(Value::Integer(i64::from(limit)));
         sql.push_str(&format!(" ORDER BY decided_at DESC, id DESC LIMIT ?{}", bind.len()));
 
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(bind.iter()), map_row)?;
-        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+        self.query_vec(&sql, rusqlite::params_from_iter(bind.iter()), map_row)
     }
 
     /// Clear `snapshot_json` on every decision strictly older than

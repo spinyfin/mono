@@ -360,11 +360,11 @@ impl WorkDb {
     }
 
     pub fn list_candidates(&self, product_id: &str) -> Result<Vec<CandidateTask>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(&format!("{SELECT} WHERE product_id = ?1 ORDER BY created_at, id"))?;
-        Ok(stmt
-            .query_map([product_id], map_candidate)?
-            .collect::<rusqlite::Result<_>>()?)
+        self.query_vec(
+            &format!("{SELECT} WHERE product_id = ?1 ORDER BY created_at, id"),
+            [product_id],
+            map_candidate,
+        )
     }
 
     pub fn candidate_origins(&self, id: &str) -> Result<Vec<CandidateOrigin>> {

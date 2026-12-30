@@ -915,8 +915,7 @@ impl WorkDb {
         &self,
         product_id: &str,
     ) -> Result<Vec<DeferredScopeAttention>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
+        self.query_vec(
             "SELECT ai.id, ai.execution_id, ai.work_item_id, ai.kind, ai.status, ai.title, ai.body_markdown,
                     ai.created_at, ai.resolved_at, ai.converted_task_id, we.work_item_id
              FROM work_attention_items ai
@@ -927,8 +926,6 @@ impl WorkDb {
                AND ai.kind = ?2
                AND ai.status = 'open'
              ORDER BY ai.created_at ASC, ai.id ASC",
-        )?;
-        let rows = stmt.query_map(
             params![
                 product_id,
                 boss_engine_storage_values::attention_kinds::DEFERRED_SCOPE_ATTENTION_KIND
@@ -939,8 +936,7 @@ impl WorkDb {
                     source_work_item_id: row.get(10)?,
                 })
             },
-        )?;
-        collect_rows(rows)
+        )
     }
 
     pub fn update_work_item(&self, id: &str, patch: WorkItemPatch) -> Result<WorkItem> {

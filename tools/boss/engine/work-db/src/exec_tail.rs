@@ -333,25 +333,20 @@ impl WorkDb {
     /// non-chore kinds — the audit is a per-product chore-corpus
     /// snapshot, not a cross-kind scan.
     pub fn list_chores_for_audit(&self, product_id: &str) -> Result<Vec<boss_engine_storage_values::ChoreForAudit>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
+        self.query_vec(
             "SELECT name, description
              FROM tasks
              WHERE product_id = ?1
                AND kind = 'chore'
                AND deleted_at IS NULL",
-        )?;
-        let rows = stmt.query_map([product_id], |row| {
-            Ok(boss_engine_storage_values::ChoreForAudit {
-                name: row.get(0)?,
-                description: row.get(1)?,
-            })
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+            [product_id],
+            |row| {
+                Ok(boss_engine_storage_values::ChoreForAudit {
+                    name: row.get(0)?,
+                    description: row.get(1)?,
+                })
+            },
+        )
     }
 
     /// Most-recent execution doing `work_item_id`'s own work: every kind
@@ -507,42 +502,42 @@ impl WorkDb {
     ///
     /// Soft-deleted tasks are excluded.
     pub fn list_external_refs_for_product(&self, product_id: &str) -> Result<Vec<(String, StoredExternalRef)>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
+        let rows = self.query_vec(
             "SELECT id, external_ref_kind, external_ref_canonical_id,
                     external_ref_raw, external_ref_synced_at, external_ref_unbound_at
              FROM tasks
              WHERE product_id                = ?1
                AND external_ref_canonical_id IS NOT NULL
                AND deleted_at               IS NULL",
+            [product_id],
+            |row| {
+                let raw_json: Option<String> = row.get(3)?;
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    raw_json,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                ))
+            },
         )?;
-        let rows = stmt.query_map([product_id], |row| {
-            let raw_json: Option<String> = row.get(3)?;
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                raw_json,
-                row.get::<_, Option<String>>(4)?,
-                row.get::<_, Option<String>>(5)?,
-            ))
-        })?;
-        let mut result = Vec::new();
-        for row in rows {
-            let (id, kind, canonical_id, raw_json, synced_at, unbound_at) = row?;
-            let raw: serde_json::Value = deserialize_json_or_default(raw_json.as_deref());
-            result.push((
-                id,
-                StoredExternalRef {
-                    kind,
-                    canonical_id,
-                    raw,
-                    synced_at,
-                    unbound_at,
-                },
-            ));
-        }
-        Ok(result)
+        Ok(rows
+            .into_iter()
+            .map(|(id, kind, canonical_id, raw_json, synced_at, unbound_at)| {
+                let raw: serde_json::Value = deserialize_json_or_default(raw_json.as_deref());
+                (
+                    id,
+                    StoredExternalRef {
+                        kind,
+                        canonical_id,
+                        raw,
+                        synced_at,
+                        unbound_at,
+                    },
+                )
+            })
+            .collect())
     }
 
     /// Bump `external_ref_synced_at` to the current time for a work item.

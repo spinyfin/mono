@@ -180,17 +180,6 @@ sql_table_mapper! {
     }
 }
 
-fn optional_parsed_column<T>(row: &Row<'_>, index: usize) -> rusqlite::Result<Option<T>>
-where
-    T: std::str::FromStr,
-    T::Err: Into<Box<dyn std::error::Error + Send + Sync>>,
-{
-    match row.get::<_, Option<String>>(index)? {
-        Some(raw) => crate::mappers::parse_text_column(index, &raw).map(Some),
-        None => Ok(None),
-    }
-}
-
 fn evaluation_attempts_column(row: &Row<'_>, index: usize) -> rusqlite::Result<u32> {
     Ok(u32::try_from(row.get::<_, i64>(index)?.max(0)).unwrap_or(u32::MAX))
 }

@@ -33,6 +33,19 @@ where
     })
 }
 
+/// Decode a nullable enum-as-TEXT column: NULL is `None`, and any stored
+/// value, including `''`, must parse.
+pub(crate) fn optional_parsed_column<T>(row: &Row<'_>, index: usize) -> rusqlite::Result<Option<T>>
+where
+    T: std::str::FromStr,
+    T::Err: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    match row.get::<_, Option<String>>(index)? {
+        Some(raw) => parse_text_column(index, &raw).map(Some),
+        None => Ok(None),
+    }
+}
+
 /// Deserialize an optional JSON text column into `T`, falling back to
 /// `T::default()` when the column is NULL or the JSON fails to parse.
 /// Centralizes the `as_deref().and_then(from_str).unwrap_or_default()`
