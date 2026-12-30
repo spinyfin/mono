@@ -81,6 +81,60 @@ final class CoordinatorChatComposerTests: XCTestCase {
     }
 
     @MainActor
+    func testDisablesAutomaticTextCheckingUntilExplicitlyEnabled() throws {
+        let (model, host, rawTextView) = try hostedComposer()
+        let window = NSWindow(
+            contentRect: host.frame,
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.close() }
+        host.layoutSubtreeIfNeeded()
+
+        let textView = try XCTUnwrap(rawTextView as? CoordinatorChatComposerNSTextView)
+        XCTAssertTrue(window.makeFirstResponder(textView))
+        XCTAssertFalse(textView.isAutomaticQuoteSubstitutionEnabled)
+        XCTAssertFalse(textView.isAutomaticDashSubstitutionEnabled)
+        XCTAssertFalse(textView.isAutomaticTextReplacementEnabled)
+        XCTAssertFalse(textView.isAutomaticSpellingCorrectionEnabled)
+        XCTAssertFalse(textView.isAutomaticLinkDetectionEnabled)
+        XCTAssertFalse(textView.isAutomaticDataDetectionEnabled)
+        XCTAssertFalse(textView.isAutomaticTextCompletionEnabled)
+        XCTAssertFalse(textView.isContinuousSpellCheckingEnabled)
+        XCTAssertFalse(textView.isGrammarCheckingEnabled)
+        XCTAssertEqual(textView.enabledTextCheckingTypes, 0)
+        XCTAssertEqual(textView.inlinePredictionType, .no)
+        XCTAssertEqual(textView.mathExpressionCompletionType, .no)
+        XCTAssertEqual(textView.writingToolsBehavior, .none)
+        XCTAssertFalse(textView.isTextCheckingActive)
+        XCTAssertNil(textView.currentTextCheckingController())
+
+        textView.insertText("slash /command -- 'raw'", replacementRange: textView.selectedRange())
+        host.layoutSubtreeIfNeeded()
+        XCTAssertEqual(model.draft, "slash /command -- 'raw'")
+        XCTAssertNil(textView.currentTextCheckingController())
+
+        textView.selectAll(nil)
+        textView.deleteBackward(nil)
+        host.layoutSubtreeIfNeeded()
+        XCTAssertEqual(model.draft, "")
+        XCTAssertNil(textView.currentTextCheckingController())
+
+        textView.toggleContinuousSpellChecking(nil)
+        XCTAssertTrue(textView.isContinuousSpellCheckingEnabled)
+        XCTAssertTrue(textView.isTextCheckingActive)
+        XCTAssertNotNil(textView.currentTextCheckingController())
+
+        textView.toggleContinuousSpellChecking(nil)
+        XCTAssertFalse(textView.isContinuousSpellCheckingEnabled)
+        XCTAssertFalse(textView.isTextCheckingActive)
+        XCTAssertNil(textView.currentTextCheckingController())
+    }
+
+    @MainActor
     private func hostedComposer() throws -> (CoordinatorChatModel, NSHostingView<some View>, NSTextView) {
         let model = CoordinatorChatModel()
         let host = NSHostingView(rootView: CoordinatorChatComposer(model: model).frame(maxHeight: .infinity, alignment: .bottom))

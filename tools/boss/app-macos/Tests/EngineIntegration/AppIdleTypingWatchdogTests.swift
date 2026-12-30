@@ -1,10 +1,56 @@
+import AppKit
 import Foundation
 import os
+import SwiftUI
 import XCTest
 @testable import Boss
 
 @MainActor
 final class AppIdleTypingWatchdogTests: XCTestCase {
+    func testComposerTypingDoesNotInitializeSharedSpellChecker() throws {
+        XCTAssertFalse(
+            NSSpellChecker.sharedSpellCheckerExists,
+            "fresh watchdog test process must start before NSSpellChecker is initialized"
+        )
+        let model = CoordinatorChatModel()
+        let host = NSHostingView(
+            rootView: CoordinatorChatComposer(model: model)
+                .frame(maxHeight: .infinity, alignment: .bottom)
+        )
+        host.frame = NSRect(x: 0, y: 0, width: 420, height: 240)
+        let window = NSWindow(
+            contentRect: host.frame,
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.close() }
+        host.layoutSubtreeIfNeeded()
+
+        let input = try XCTUnwrap(CoordinatorChatPerformanceFixture.textView(in: host))
+        XCTAssertTrue(window.makeFirstResponder(input))
+        XCTAssertFalse(input.isTextCheckingActive)
+        XCTAssertNil(input.currentTextCheckingController())
+        XCTAssertFalse(NSSpellChecker.sharedSpellCheckerExists)
+
+        for character in "first keystroke and more" {
+            input.insertText(String(character), replacementRange: input.selectedRange())
+            host.layoutSubtreeIfNeeded()
+        }
+        input.setSelectedRange(NSRange(location: 5, length: 0))
+        input.insertNewlineIgnoringFieldEditor(nil)
+        input.deleteBackward(nil)
+        host.layoutSubtreeIfNeeded()
+
+        XCTAssertEqual(model.draft, "first keystroke and more")
+        XCTAssertFalse(
+            NSSpellChecker.sharedSpellCheckerExists,
+            "typing in the composer with text checking disabled must not initialize NSSpellChecker.shared"
+        )
+    }
+
     func testBlockedKeyCapturesInsertAndLayoutWhileWaiting() {
         for phase in ["insert", "layout"] {
             let release = DispatchSemaphore(value: 0)
