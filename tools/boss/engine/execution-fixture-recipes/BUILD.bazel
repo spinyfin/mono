@@ -11,6 +11,7 @@ rust_library(
     edition = "2024",
     visibility = [
         "//tools/boss/engine/app-test-fakes:__pkg__",
+        "//tools/boss/engine/completion-service-fixtures:__pkg__",
         "//tools/boss/engine/core:__pkg__",
         "//tools/boss/engine/execution-contracts:__pkg__",
         "//tools/boss/engine/service-fixture-adapters:__pkg__",

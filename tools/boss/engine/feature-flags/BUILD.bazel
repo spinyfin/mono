@@ -124,6 +124,7 @@ rust_library(
         "//tools/boss/engine/client-grpc:__pkg__",
         "//tools/boss/engine/client-operator:__pkg__",
         "//tools/boss/engine/completion:__pkg__",
+        "//tools/boss/engine/completion-service-fixtures:__pkg__",
         "//tools/boss/engine/core:__pkg__",
         "//tools/boss/engine/cost-report:__pkg__",
         "//tools/boss/engine/dispatch:__pkg__",

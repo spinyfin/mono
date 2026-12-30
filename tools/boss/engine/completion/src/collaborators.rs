@@ -57,25 +57,8 @@ impl CompletionCollaborators {
     /// Test builds only, so production wiring cannot reach for them by accident.
     #[cfg(any(test, feature = "test-support"))]
     pub fn noop() -> Self {
-        struct RefuseGuides;
-        impl ReviewGuideValidation for RefuseGuides {
-            fn validate_at_workspace(
-                &self,
-                _: &WorkDb,
-                _: &str,
-                _: &str,
-                _: &SourcePacket,
-                _: ConciseCheckPolicy,
-            ) -> Result<boss_review_guide::ValidatedGuide> {
-                anyhow::bail!("review-guide validation is not wired in this fixture")
-            }
-        }
-        let detection = Arc::new(boss_observation_contracts::NoopDocDetection);
-        Self {
-            design_detection: detection.clone(),
-            attentions_detection: detection,
-            review_guide_validation: Arc::new(RefuseGuides),
-            workspace_occupancy: Arc::new(crate::workspace_lease_release::EmptyOccupancy),
-        }
+        use crate::workspace_lease_release::EmptyOccupancy;
+
+        ::boss_completion_fixture_recipes::noop_completion_collaborators!()
     }
 }

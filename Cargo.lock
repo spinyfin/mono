@@ -793,6 +793,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "boss-completion-fixture-recipes"
+version = "0.1.0"
+
+[[package]]
+name = "boss-completion-service-fixtures"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "bon",
+ "boss-completion-fixture-recipes",
+ "boss-engine-completion",
+ "boss-engine-recovery",
+ "boss-execution-contracts",
+ "boss-execution-fixture-recipes",
+ "boss-feature-flags",
+ "boss-host-execution",
+ "boss-observation-contracts",
+ "boss-pr-review-sources",
+ "boss-protocol",
+ "boss-review-guide",
+ "boss-work-db",
+ "boss-work-db-test-support",
+ "git-utils",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "boss-conflict-diagnosis"
 version = "0.1.0"
 dependencies = [
@@ -1349,6 +1379,7 @@ dependencies = [
  "boss-ci-log-reader",
  "boss-claude-client",
  "boss-command-runner",
+ "boss-completion-fixture-recipes",
  "boss-dispatch-events",
  "boss-engine-driver",
  "boss-engine-effort",

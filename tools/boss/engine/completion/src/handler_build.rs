@@ -736,8 +736,8 @@ impl WorkerCompletionHandler {
     /// Override the clock the auto-nudge debounce guard
     /// ([`crate::nudge_breaker::MIN_RENUDGE_INTERVAL`]) reads. See the
     /// `now_fn` field doc. `app.rs` does not need to call this — the
-    /// default real wall clock is correct for production.
-    #[cfg(any(test, feature = "test-support"))]
+    /// default real wall clock is correct for production. Public so test
+    /// facades linked against the production library can inject a clock.
     pub fn with_now_fn(mut self, now_fn: Arc<dyn Fn() -> std::time::Instant + Send + Sync>) -> Self {
         self.now_fn = now_fn;
         self
