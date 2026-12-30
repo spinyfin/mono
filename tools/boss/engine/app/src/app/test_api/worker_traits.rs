@@ -12,7 +12,7 @@ use crate::app::*;
 /// opaque `TestServer` wrapper. Both `app::test_api::TestServer` and
 /// `boss_engine_app_fixtures::TestServer` invoke this macro so every trait
 /// method list lives in one place and defaulted methods cannot silently drift.
-#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
 #[macro_export]
 macro_rules! forward_test_server_runtime_traits {
     ($target:ty, $self:ident => $delegate:expr) => {
