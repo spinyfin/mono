@@ -15,21 +15,8 @@
 
 use std::path::{Path, PathBuf};
 
-/// Where Claude Code roots its per-user temp directory. It honours no
-/// `TMPDIR`; `/tmp` resolves to `/private/tmp` on macOS.
-const CLAUDE_TMP: &str = "/tmp";
-
-/// The scratch trees of the Claude Code sessions started in `workspace` by
-/// this user. Empty when the path cannot name one (relative, not UTF-8, or
-/// with no alphanumeric character to tell it from another directory).
-pub fn claude_scratchpad_roots(workspace: &Path) -> Vec<PathBuf> {
-    // SAFETY: geteuid has no preconditions.
-    let uid = unsafe { libc::geteuid() };
-    claude_scratchpad_roots_in(Path::new(CLAUDE_TMP), uid, workspace)
-}
-
-/// [`claude_scratchpad_roots`] under an explicit temp directory and user, for
-/// tests that must not touch the shared one.
+/// Scratch trees for sessions started in `workspace`, under an explicit temp
+/// directory and user. Empty for relative, non-UTF-8 or ambiguous paths.
 pub fn claude_scratchpad_roots_in(tmp: &Path, uid: u32, workspace: &Path) -> Vec<PathBuf> {
     let base = crate::canonical(tmp).join(format!("claude-{uid}"));
     let mut roots = Vec::new();
@@ -86,7 +73,7 @@ mod tests {
         assert_eq!(slug(Path::new("relative/ws")), None);
         assert_eq!(slug(Path::new("/")), None);
         assert_eq!(slug(Path::new("/./..")), None);
-        assert!(claude_scratchpad_roots(Path::new("ws")).is_empty());
+        assert!(claude_scratchpad_roots_in(Path::new("/tmp"), 501, Path::new("ws")).is_empty());
     }
 
     /// A resolved, empty directory private to one test.

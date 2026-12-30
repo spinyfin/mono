@@ -5,7 +5,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use workspace_procs::{ReapReport, Scope, WorkspaceProcessTable, reap};
+use workspace_procs::{ReapReport, Scope, SpareReason, WorkspaceProcessTable, reap};
 
 use crate::app::errors::{CubeError, Result};
 use crate::audit;
@@ -122,20 +122,25 @@ fn ensure_scope(
     scope: &Scope,
 ) -> std::result::Result<ReapReport, Box<RemovalRefusal>> {
     let report = sweep_scope(table, workspace_id, scope, SweepPhase::Remove);
-    if report.is_clean() {
+    let siblings = sibling_summary(&report);
+    if report.is_clean() && siblings.is_empty() {
         return Ok(report);
     }
     // Named survivors are a known hazard; an inspection failure with none is
     // an unverified directory, which reads differently and is retried.
     let verification_error = report.verification_error();
     let error = match &verification_error {
-        Some(error) if report.survivors.is_empty() => CubeError::WorkspaceUnverified {
+        Some(error) if report.survivors.is_empty() && siblings.is_empty() => CubeError::WorkspaceUnverified {
             path: workspace_path.to_path_buf(),
             error: error.clone(),
         },
         _ => CubeError::WorkspaceBusy {
             path: workspace_path.to_path_buf(),
-            processes: report.survivor_summary(),
+            processes: [report.survivor_summary(), siblings]
+                .into_iter()
+                .filter(|summary| !summary.is_empty())
+                .collect::<Vec<_>>()
+                .join(", "),
         },
     };
     Err(Box::new(RemovalRefusal { error, report }))
@@ -271,10 +276,22 @@ pub(super) fn is_occupied(report: &ReapReport) -> bool {
     !report.survivors.is_empty()
 }
 
+/// Caller siblings remain alive deliberately, but still prevent directory removal.
+fn sibling_summary(report: &ReapReport) -> String {
+    report
+        .spared
+        .iter()
+        .filter(|spared| spared.reason == SpareReason::SweeperSibling)
+        .map(|spared| format!("{} ({})", spared.process.pid, spared.process.command))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Whether the sweep did anything worth an audit line.
 pub(super) fn sweep_is_noteworthy(report: &ReapReport, phase: SweepPhase) -> bool {
     !report.signalled.is_empty()
         || !report.survivors.is_empty()
+        || !sibling_summary(report).is_empty()
         || (phase == SweepPhase::Remove && !report.spared.is_empty())
         || report.error.is_some()
         || (phase == SweepPhase::Remove && !report.unknown_cwd.is_empty())
@@ -338,7 +355,7 @@ pub(super) fn audit_sweep(
         repo = repo,
         workspace_id = workspace_id,
         phase = phase,
-        refused = !sweep.is_clean(),
+        refused = !sweep.is_clean() || !sibling_summary(sweep).is_empty(),
         processes = sweep_json(sweep),
     );
 }
@@ -622,6 +639,29 @@ mod verification_tests {
         let report = ensure_staged_removal(&table, "ws", &staged, &original, |_| {}).unwrap();
         assert_eq!(report.killed_pids(), vec![40]);
     }
+    #[test]
+    fn caller_sibling_is_audited_and_blocks_removal_without_being_signalled() {
+        let table = StaticProcessTable::new(
+            vec![
+                fake_process(900, 901, "cube", Some("/elsewhere")),
+                fake_process(901, 1, "shell", Some("/elsewhere")),
+                fake_process(902, 901, "loop", Some("/pool/test")),
+                fake_process(903, 901, "helper", Some("/elsewhere")),
+            ],
+            900,
+        );
+        let released = sweep_workspace_processes(&table, "test", Path::new("/pool/test"), SweepPhase::Release);
+        assert!(released.is_clean());
+        assert!(sweep_is_noteworthy(&released, SweepPhase::Release));
+        assert_eq!(sweep_json(&released)["spared"][0]["pid"], 902);
+        let refusal = ensure_no_live_processes(&table, "test", Path::new("/pool/test")).unwrap_err();
+        assert!(matches!(refusal.error, CubeError::WorkspaceBusy { .. }));
+        assert!(refusal.to_string().contains("902 (loop)"));
+        assert!(!refusal.to_string().contains("903"));
+        assert!(table.is_alive(902));
+        assert!(table.signals().is_empty());
+    }
+
     #[test]
     fn spared_server_is_noteworthy_on_removal() {
         let mut server = fake_process(60, 1, "java", Some("/pool/test"));

@@ -1,5 +1,5 @@
 //! Reap descendants and workspace occupants, including re-parented tools.
-//! Escalation follows captured identities; only Bazel servers are spared.
+//! Escalation follows captured identities; Bazel servers and caller siblings are spared.
 
 pub mod bazel;
 #[cfg(target_os = "macos")]
@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 pub use process_table::{
     LiveProcess, Signal, SystemWorkspaceProcessTable, WorkspaceProcessTable, boot_micros, current_euid,
 };
-pub use scratchpad::{claude_scratchpad_roots, claude_scratchpad_roots_in};
+pub use scratchpad::claude_scratchpad_roots_in;
 
 /// Bound on an ancestry walk; the launcher chain between a pane shell and a
 /// tool's own subprocesses is a dozen deep at most.
@@ -91,11 +91,13 @@ impl Ownership {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SpareReason {
     BazelServer,
+    SweeperSibling,
 }
 
 impl SpareReason {
     pub fn describe(&self) -> String {
         match self {
+            Self::SweeperSibling => "sweeper sibling (left to the caller)".to_owned(),
             Self::BazelServer => "bazel server (left to its idle timeout)".to_owned(),
         }
     }
@@ -270,9 +272,6 @@ pub fn scan_processes(table: &dyn WorkspaceProcessTable, processes: &[LiveProces
         }
         let chain = ancestry(process.pid, &by_pid);
         let descendant_root = chain.iter().find(|p| roots.contains(p)).copied();
-        if descendant_root.is_none() && helper_parent == Some(process.ppid) {
-            continue;
-        }
         let ownership = if let Some(root) = descendant_root {
             Ownership::Descendant { root }
         } else if let Some(inside) = process
@@ -284,7 +283,11 @@ pub fn scan_processes(table: &dyn WorkspaceProcessTable, processes: &[LiveProces
         } else {
             continue;
         };
-        let reason = server_pids.contains(&process.pid).then_some(SpareReason::BazelServer);
+        let reason = if descendant_root.is_none() && helper_parent == Some(process.ppid) {
+            Some(SpareReason::SweeperSibling)
+        } else {
+            server_pids.contains(&process.pid).then_some(SpareReason::BazelServer)
+        };
         match reason {
             Some(reason) => spared.push(SparedProcess {
                 process: process.clone(),

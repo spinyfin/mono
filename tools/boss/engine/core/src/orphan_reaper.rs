@@ -1087,7 +1087,7 @@ fn record_worker_process_enforce(
     now_micros: u64,
     outcome: &mut OrphanReaperOutcome,
 ) {
-    let surviving: HashSet<u32> = cleanup.remaining.iter().copied().collect();
+    let surviving: HashSet<u32> = cleanup.remaining.iter().chain(&cleanup.unknown).copied().collect();
     let sigkilled: HashSet<u32> = cleanup.killed.iter().copied().collect();
     let mut all_pids: BTreeSet<u32> = BTreeSet::new();
     all_pids.extend(cleanup.terminated.iter().copied());

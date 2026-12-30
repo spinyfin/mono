@@ -27,18 +27,6 @@ pub fn arguments(pid: u32) -> Option<Vec<String>> {
     read_procargs2(pid, parse_arguments)
 }
 
-/// Read one named environment variable of `pid`, without retaining or logging
-/// any other environment entry. Returns `None` when the OS hides the process's
-/// environment (another user's process, an Apple platform binary, or an exited
-/// pid) or when `key` is unset.
-#[cfg(target_os = "macos")]
-pub fn environment_value(pid: u32, key: &str) -> Option<String> {
-    if key.is_empty() || key.contains('=') {
-        return None;
-    }
-    read_procargs2(pid, |buffer| parse_environment_value(buffer, key))
-}
-
 #[cfg(target_os = "macos")]
 fn read_procargs2<T>(pid: u32, parse: impl FnOnce(&[u8]) -> Option<T>) -> Option<T> {
     // `kern.argmax` is fixed for the life of the boot; read it once rather
@@ -108,32 +96,6 @@ fn parse_arguments(buffer: &[u8]) -> Option<Vec<String>> {
     Some(command)
 }
 
-#[cfg(target_os = "macos")]
-fn parse_environment_value(buffer: &[u8], key: &str) -> Option<String> {
-    let (argc, rest) = buffer.split_at_checked(size_of::<c_int>())?;
-    let argc = usize::try_from(c_int::from_ne_bytes(argc.try_into().ok()?)).ok()?;
-    if argc == 0 {
-        return None;
-    }
-    let path_end = rest.iter().position(|byte| *byte == 0)?;
-    let rest = &rest[path_end..];
-    let args_start = rest.iter().position(|byte| *byte != 0)?;
-    let mut entries = rest[args_start..].split(|byte| *byte == 0);
-    for _ in 0..argc {
-        entries.next()?;
-    }
-    let prefix = format!("{key}=");
-    for entry in entries {
-        if entry.is_empty() {
-            continue;
-        }
-        if let Some(value) = entry.strip_prefix(prefix.as_bytes()) {
-            return Some(String::from_utf8_lossy(value).into_owned());
-        }
-    }
-    None
-}
-
 #[cfg(target_os = "linux")]
 pub fn arguments(pid: u32) -> Option<Vec<String>> {
     let bytes = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
@@ -145,26 +107,8 @@ pub fn arguments(pid: u32) -> Option<Vec<String>> {
     (!command.is_empty()).then_some(command)
 }
 
-#[cfg(target_os = "linux")]
-pub fn environment_value(pid: u32, key: &str) -> Option<String> {
-    if key.is_empty() || key.contains('=') {
-        return None;
-    }
-    let bytes = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
-    let prefix = format!("{key}=");
-    bytes
-        .split(|byte| *byte == 0)
-        .find_map(|entry| entry.strip_prefix(prefix.as_bytes()))
-        .map(|value| String::from_utf8_lossy(value).into_owned())
-}
-
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn arguments(_pid: u32) -> Option<Vec<String>> {
-    None
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub fn environment_value(_pid: u32, _key: &str) -> Option<String> {
     None
 }
 
@@ -180,12 +124,6 @@ mod tests {
             parse_arguments(&buffer).unwrap(),
             vec!["/bin/sh", "-c", "BOSS_RUN_ID=in_argv"]
         );
-        assert_eq!(
-            parse_environment_value(&buffer, "BOSS_RUN_ID").as_deref(),
-            Some("exec_42"),
-            "must read environment entries after argc, never argv strings"
-        );
-        assert_eq!(parse_environment_value(&buffer, "MISSING"), None);
         buffer.truncate(8);
         assert!(parse_arguments(&buffer).is_none());
         assert!(parse_arguments(&[]).is_none());

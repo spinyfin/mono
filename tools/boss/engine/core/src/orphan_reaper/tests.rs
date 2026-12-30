@@ -1077,6 +1077,23 @@ fn liveness_query_error_fails_closed_and_treats_worker_pid_as_alive() {
 }
 
 #[test]
+fn delegated_cleanup_counts_unreadable_signalled_pids_as_survivors() {
+    let cleanup = boss_worker_processes::Cleanup::builder()
+        .terminated(vec![40, 41])
+        .killed(vec![41, 42])
+        .remaining(vec![43])
+        .occupants(vec![])
+        .unknown(vec![40, 42, 99])
+        .owners(Default::default())
+        .elapsed_ms(0)
+        .build();
+    let mut outcome = OrphanReaperOutcome::default();
+    record_worker_process_enforce(&cleanup, "run", "ws", "finished run", |_| None, 0, &mut outcome);
+    assert_eq!(outcome.surviving_pids, vec![40, 42, 43]);
+    assert_eq!(outcome.killed_pids, vec![41]);
+}
+
+#[test]
 fn failed_escalation_scan_and_uninspectable_snapshot_count_as_surviving() {
     struct FailingVerifyTable {
         cand: LiveProcess,

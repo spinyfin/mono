@@ -383,6 +383,14 @@ fn sibling_helpers_are_protected_but_pane_roots_and_orphans_are_owned() {
     let report = reap(&table, &scope, Duration::ZERO).unwrap();
     assert_eq!(report.killed_pids(), vec![100, 101, 400]);
     assert!(table.is_alive(902), "the caller's sibling helper survives");
+    assert_eq!(
+        report
+            .spared
+            .iter()
+            .map(|p| (p.process.pid, &p.reason))
+            .collect::<Vec<_>>(),
+        vec![(902, &SpareReason::SweeperSibling)]
+    );
     assert!(report.is_clean());
 }
 
