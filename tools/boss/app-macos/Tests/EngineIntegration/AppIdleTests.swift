@@ -82,13 +82,19 @@ private struct IdleCPUSample {
 
     /// The nonzero deterministic work counters of each sample, on one line.
     static func counters(_ samples: [IdleCPUSample]) -> String {
+        samples.enumerated().map { index, sample in "sample\(index + 1)\(counters(of: sample.result))" }
+            .joined(separator: " ")
+    }
+
+    /// The nonzero deterministic work counters of one measurement. A failed
+    /// count names the work that shared its window, such as a model publish
+    /// that no engine event caused.
+    static func counters(of result: [String: Double]) -> String {
         let measured = Set(processKeys + ["seconds", "main_cpu_percent", "main_awake_percent"])
-        return samples.enumerated().map { index, sample in
-            let work = sample.result.filter { !measured.contains($0.key) && $0.value != 0 }
-                .sorted { $0.key < $1.key }
-                .map { "\($0.key)=\(format($0.value))" }
-            return "sample\(index + 1){\(work.joined(separator: ","))}"
-        }.joined(separator: " ")
+        let work = result.filter { !measured.contains($0.key) && $0.value != 0 }
+            .sorted { $0.key < $1.key }
+            .map { "\($0.key)=\(format($0.value))" }
+        return "{\(work.joined(separator: ","))}"
     }
 
     private static func format(_ value: Double) -> String { String(format: "%.2f", value) }
@@ -101,6 +107,27 @@ final class AppIdleTests: XCTestCase {
     func testAgentsBecomeIdle() async throws { try await check(.agents) }
     func testCoordinatorBecomesIdle() async throws { try await check(.coordinator) }
 
+    /// The connected window polls for critical-priority requests every five
+    /// seconds, so a tick can land inside any event's window. A tick that
+    /// changes nothing must add no work there: it used to publish the model,
+    /// which rebuilt the navigator chrome and laid the window out once more
+    /// than a worker update is allowed.
+    func testAnUnchangedCriticalPriorityPollAddsNoWorkToAWorkerUpdate() async throws {
+        let scenario = BossIdleScenario()
+        defer { scenario.close() }
+        try await scenario.show(.navigator)
+        _ = try await scenario.measureSingleUpdates(revision: 1)
+        let results = try await scenario.measureSingleUpdates(revision: 2) {
+            scenario.model.pollCriticalPriorityRequests()
+        }
+        let worker = try XCTUnwrap(results.first)
+        let counters = IdleCPUSample.counters(of: worker)
+        print("IDLE_POLL navigator event 0 \(counters)")
+        XCTAssertEqual(worker["navigator_modelPublish", default: 0], 0, "navigator_modelPublish counters: \(counters)")
+        XCTAssertLessThanOrEqual(worker["window_layout", default: 0], IdleBudget.eventLayouts,
+            "window_layout counters: \(counters)")
+    }
+
     private func check(_ surface: BossIdleScenario.Surface) async throws {
         let scenario = BossIdleScenario()
         defer { scenario.close() }
@@ -109,20 +136,28 @@ final class AppIdleTests: XCTestCase {
             let result = try await scenario.measure(surface, changing: changing, seconds: IdleBudget.seconds)
             let label = "\(surface.rawValue)-\(phase)"
             print("IDLE_PERF \(label) \(result)")
+            // Every message names its metric and lists the window's other work.
+            let named = { (metric: String) in "\(label) \(metric) counters: \(IdleCPUSample.counters(of: result))" }
             let updates = changing == true
             XCTAssertLessThanOrEqual(try XCTUnwrap(result["main_cpu_percent"]),
-                updates ? IdleBudget.updateCPUPercent : IdleBudget.quietCPUPercent, label)
+                updates ? IdleBudget.updateCPUPercent : IdleBudget.quietCPUPercent, named("main_cpu_percent"))
             XCTAssertLessThanOrEqual(try XCTUnwrap(result["main_awake_percent"]),
-                updates ? IdleBudget.updateAwakePercent : IdleBudget.quietAwakePercent, label)
+                updates ? IdleBudget.updateAwakePercent : IdleBudget.quietAwakePercent, named("main_awake_percent"))
             if !updates {
                 XCTAssertLessThanOrEqual(result["window_layout", default: 0],
-                    changing == nil ? IdleBudget.quietLayouts : IdleBudget.unchangedLayouts, label)
-                XCTAssertEqual(result["transcript_build", default: 0], 0, label)
-                XCTAssertEqual(result["navigator_boardLayoutBuild", default: 0], 0, label)
+                    changing == nil ? IdleBudget.quietLayouts : IdleBudget.unchangedLayouts, named("window_layout"))
+                XCTAssertEqual(result["transcript_build", default: 0], 0, named("transcript_build"))
+                XCTAssertEqual(result["navigator_boardLayoutBuild", default: 0], 0, named("navigator_boardLayoutBuild"))
+            }
+            if changing == nil {
+                // Nothing reaches a quiet app, so nothing may publish its model.
+                // A periodic publish seen here will sooner or later land in one
+                // event's window below and be counted against that event.
+                XCTAssertEqual(result["navigator_modelPublish", default: 0], 0, named("navigator_modelPublish"))
             }
             if changing != nil {
-                XCTAssertGreaterThanOrEqual(try XCTUnwrap(result["offered_batches"]), 20, label)
-                XCTAssertEqual(result["engine_events"], result["offered_batches"].map { $0 * 3 }, label)
+                XCTAssertGreaterThanOrEqual(try XCTUnwrap(result["offered_batches"]), 20, named("offered_batches"))
+                XCTAssertEqual(result["engine_events"], result["offered_batches"].map { $0 * 3 }, named("engine_events"))
             }
         }
         var samplesByEvent: [Int: [IdleCPUSample]] = [:]
@@ -130,17 +165,18 @@ final class AppIdleTests: XCTestCase {
             for (index, result) in try await scenario.measureSingleUpdates(revision: sample).enumerated() {
                 let label = "\(surface.rawValue) event \(index) sample \(sample)"
                 print("IDLE_EVENT \(label) \(result)")
-                XCTAssertEqual(result["engine_events"], 1, label)
-                if index == 0 { XCTAssertEqual(result["grid_sync"], 1, label) }
+                let named = { (metric: String) in "\(label) \(metric) counters: \(IdleCPUSample.counters(of: result))" }
+                XCTAssertEqual(result["engine_events"], 1, named("engine_events"))
+                if index == 0 { XCTAssertEqual(result["grid_sync"], 1, named("grid_sync")) }
                 let cpuMilliseconds = try XCTUnwrap(result["main_cpu_percent"]) * XCTUnwrap(result["seconds"]) * 10
                 samplesByEvent[index, default: []].append(
                     IdleCPUSample(cpuMilliseconds: cpuMilliseconds, result: result))
-                XCTAssertLessThanOrEqual(result["window_layout", default: 0], IdleBudget.eventLayouts, label)
+                XCTAssertLessThanOrEqual(result["window_layout", default: 0], IdleBudget.eventLayouts, named("window_layout"))
                 for counter in ["window_body", "chat_body", "agents_body", "agent_slot_body", "card_body", "navigator_navigatorBody", "navigator_rowBody"] {
-                    XCTAssertLessThanOrEqual(result[counter, default: 0], IdleBudget.eventBodies, "\(label) \(counter)")
+                    XCTAssertLessThanOrEqual(result[counter, default: 0], IdleBudget.eventBodies, named(counter))
                 }
-                XCTAssertEqual(result["transcript_build", default: 0], 0, label)
-                XCTAssertEqual(result["grid_date_parse", default: 0], 0, label)
+                XCTAssertEqual(result["transcript_build", default: 0], 0, named("transcript_build"))
+                XCTAssertEqual(result["grid_date_parse", default: 0], 0, named("grid_date_parse"))
             }
         }
         for index in samplesByEvent.keys.sorted() {

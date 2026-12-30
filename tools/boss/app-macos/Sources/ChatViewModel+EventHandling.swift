@@ -64,9 +64,9 @@ extension ChatViewModel {
         case .operatorDecisionSnapshot(let questions):
             reviewNotifier.applyDecisionSnapshot(questions)
         case .criticalPriorityRequests(let requests):
-            criticalPriorityRequests = requests
+            replaceCriticalPriorityRequests(requests)
         case .criticalPriorityResolved(let id):
-            criticalPriorityRequests.removeAll { $0.id == id }
+            replaceCriticalPriorityRequests(criticalPriorityRequests.filter { $0.id != id })
         case .prDiffResult(let diff, let requestID):
             prDiffs.receive(diff, requestID: requestID)
         case .prFileContentsResult(let contents, let requestID):
