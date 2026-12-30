@@ -472,7 +472,7 @@ mod tests {
             RetentionPassTarget::GrokHomes,
             RetentionPassTarget::AgyHomes,
         ] {
-            let report = dispatch_retention_pass(&db, &store, target, home_policy.clone(), true)
+            let report = dispatch_retention_pass(&db, &store, target, home_policy, true)
                 .await
                 .unwrap();
             assert_eq!(report.scanned, 1, "{target:?}: {report:?}");
