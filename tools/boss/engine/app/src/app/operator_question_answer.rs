@@ -159,6 +159,11 @@ pub(crate) async fn answer_operator_question(
             }
             let unchanged = outcome.unchanged;
             let item = outcome.item;
+            // An answer that archived the item (an owner `archive` disposition)
+            // frees both the latest execution's pane and any worker execution's
+            // pane/workspace lease (for example when a progression run raised
+            // the card after a failed worker run). Idempotent when already
+            // released, and a no-op for any item the answer left open.
             let release_ids = super::handler_helpers::terminal_chore_executions_to_release(&work_db, &item);
             if !release_ids.is_empty() {
                 let handler = server_state.completion_handler.clone();
@@ -168,6 +173,9 @@ pub(crate) async fn answer_operator_question(
                     }
                 });
             }
+            // A bound `stop-worker` cancelled the execution in the answer's
+            // transaction; the pane and workspace lease are released here, keyed
+            // by run id (the slot registry's key) and then by execution id.
             if !outcome.stopped_execution_ids.is_empty() {
                 let handler = server_state.completion_handler.clone();
                 let stopped: Vec<(String, Vec<String>)> = outcome
@@ -188,6 +196,8 @@ pub(crate) async fn answer_operator_question(
                 });
             }
             let product_id = item.product_id().to_string();
+            // A Yes on a prerequisite proposal also created (or linked) a
+            // task; the board must refresh that card too.
             let mut changed = vec![work_item_id(&item)];
             changed.extend(outcome.prerequisite_work_item_id);
             changed.extend(outcome.touched_work_item_ids);
@@ -198,6 +208,13 @@ pub(crate) async fn answer_operator_question(
                 let launch_started = Instant::now();
                 let coordinator = server_state.execution_coordinator.clone();
                 let launch_request_id = request_id.clone();
+                // The answer is committed and the execution it created or
+                // resumed is marked operator-forced. Launching is best-effort:
+                // when it cannot launch now (a writer is live on the PR, the
+                // pool is at its hard cap, preflight, a predecessor lease)
+                // the flag stays until the work is admitted or cancelled, and
+                // the drain dispatches it as operator-forced once it is ready.
+                //
                 let mut launch = Box::pin(async move {
                     match coordinator.launch_answered_work(&dispatch_id).await {
                         Ok(worker) => tracing::info!(

@@ -10,6 +10,8 @@
 
 use std::collections::BTreeSet;
 
+use boss_work_db::AnswerConsequence;
+
 use boss_protocol::{
     AnswerAction, AnswerCardKind, AnswerOptionLabels, ChoiceDisposition, OperatorAnswerType, OperatorChoiceItem,
     OperatorQuestionOriginalSnapshot, OperatorQuestionProvenance, OperatorQuestionProvenanceOrigin,
@@ -284,6 +286,9 @@ const EFFECT_FORCE_MERGE: &str = "This runs the conflict fix again, resolving th
 const EFFECT_REWRITE_ONTO_BASE: &str = "This archives the parked conflict fix and starts a rewrite on the new base.";
 const EFFECT_DECLINE_FOLLOWUP: &str = "This declines the follow-up and archives its task.";
 const EFFECT_DECLINE_DESIGN_FOLLOWUP: &str = "This declines the follow-up and archives its whole project.";
+const EFFECT_ARCHIVE_FOLLOWUPS: &str = "This archives the follow-up tasks for the deferred work.";
+const EFFECT_ALLOWS_MERGE: &str = "If no finding stays in scope, the pull request can then merge.";
+const EFFECT_CLOSE_ITEM: &str = "This closes the item.";
 const EFFECT_UNKNOWN: &str = "Boss could not check what this answer does.";
 pub(crate) const EFFECT_STOP_WORKER: &str = "This stops the worker.";
 pub(crate) const EFFECT_FILE_COUNT: &str = "This grants an exception to the file-count limit.";
@@ -354,6 +359,20 @@ pub fn apply_card_confirmations(question: &mut OwnerQuestion, card: &AnswerCardK
             for label in labels_for_bound_answer(question, "no") {
                 upsert_choice(question, &label, effect);
             }
+        }
+    }
+}
+
+/// Overlay what else the answer transaction does for particular answers.
+pub fn apply_consequence_confirmations(question: &mut OwnerQuestion, consequences: &[(String, AnswerConsequence)]) {
+    for (answer, consequence) in consequences {
+        let effect = match consequence {
+            AnswerConsequence::ArchivesFollowups => EFFECT_ARCHIVE_FOLLOWUPS,
+            AnswerConsequence::AllowsMerge => EFFECT_ALLOWS_MERGE,
+            AnswerConsequence::ClosesItem => EFFECT_CLOSE_ITEM,
+        };
+        for label in labels_for_bound_answer(question, answer) {
+            upsert_choice(question, &label, effect);
         }
     }
 }

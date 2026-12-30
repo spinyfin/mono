@@ -1008,6 +1008,7 @@ mod workitems;
 // ---- local re-exports ----
 
 pub use activity_feed::{ACTIVITY_CONTEXT_LIMIT, ACTIVITY_SCAN_LIMIT};
+pub use answer_card::{AnswerCard, AnswerConsequence};
 pub use attachments::{SubmitAttachmentInput, SubmitAttachmentOutcome};
 pub use attention_filing::reraise_open_work_item_attention;
 // Exported for core's attention_lifecycle; its references to this helper use plain

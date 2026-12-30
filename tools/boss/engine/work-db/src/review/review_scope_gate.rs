@@ -701,7 +701,7 @@ fn findings_from_decision_description(description: &str) -> Result<Vec<Consolida
     serde_json::from_str(json.trim()).context("scope-gate chore findings JSON")
 }
 
-fn parse_cycle_root_from_created_via(created_via: &str) -> Option<&str> {
+pub(crate) fn parse_cycle_root_from_created_via(created_via: &str) -> Option<&str> {
     let rest = created_via.strip_prefix(CREATED_VIA_PREFIX)?;
     rest.rsplit_once(':').map(|(cycle_root_id, _)| cycle_root_id)
 }

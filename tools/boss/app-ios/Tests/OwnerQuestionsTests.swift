@@ -659,6 +659,41 @@ final class OwnerQuestionsTests: XCTestCase {
         try await waitUntil { controller.phase(for: "oq-1") == .alreadyAnswered(recorded: "No") }
     }
 
+    func testClosedAnswerAttemptStaysOnScreenAfterTheStreamDropsTheQuestion() async throws {
+        let transport = DynamicQuestionTransport()
+        let controller = makeAnswerController(transport)
+        var question = yesNoQuestion()
+        question.text = "Ship it?"
+        var item = Boss_Client_V1_WorkItem()
+        item.ownerQuestions = [question]
+        let live = Mutex([questionSummary(id: "oq-1", text: "Ship it?")])
+        let fetched = Mutex(item)
+        let model = WorkItemDetailOwnerQuestionsModel(
+            fetchWorkItem: { fetched.withLock { $0 } },
+            liveSummaries: { live.withLock { $0 } },
+            isStreamLiveAndCaughtUp: { true },
+            isOwnerQuestionsEnabled: { true }
+        )
+        await model.load()
+        var recorded = Boss_Client_V1_OwnerQuestionAnswer()
+        recorded.yesNo = false
+        transport.setAnswerOutcome(.alreadyAnswered)
+        transport.setRecordedAnswer(recorded)
+        controller.choose(question, label: "Yes")
+        try await waitUntil { controller.phase(for: "oq-1") == .alreadyAnswered(recorded: "No") }
+
+        live.withLock { $0 = [] }
+        fetched.withLock { $0.ownerQuestions = [] }
+        await model.performRefreshNow()
+
+        let retained = controller.closedAttemptQuestions
+        XCTAssertEqual(
+            model.displayedOwnerQuestions(capabilityConfirmed: true, retaining: retained).map(\.questionID),
+            ["oq-1"]
+        )
+        XCTAssertTrue(model.displayedResolvedTitles(capabilityConfirmed: true, retaining: retained).isEmpty)
+    }
+
     func testSubmitFindingsStaysDisabledUntilEveryFindingHasAChoice() async throws {
         let transport = DynamicQuestionTransport()
         let controller = makeAnswerController(transport)
