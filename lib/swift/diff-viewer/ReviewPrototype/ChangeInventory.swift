@@ -43,11 +43,11 @@ struct ChangeInventory: View {
             TextField("Find a file…", text: $state.query).textFieldStyle(.roundedBorder)
             Toggle("Beyond the guide only", isOn: Binding(
                 get: { state.onlyUncovered },
-                set: { state.openInventory(onlyUncovered: $0) }
+                set: { state.setInventoryFilter(onlyUncovered: $0) }
             )).font(.system(size: 12))
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 5) {
-                    ForEach(paths, id: \.self) { path in
+                    ForEach(state.listedPaths, id: \.self) { path in
                         Button { state.selectFile(path) } label: {
                             VStack(alignment: .leading, spacing: 5) {
                                 Text(path.components(separatedBy: "/").last ?? path)
@@ -63,10 +63,10 @@ struct ChangeInventory: View {
                                             in: RoundedRectangle(cornerRadius: 8))
                         }.buttonStyle(.plain)
                     }
-                    if paths.isEmpty { Text("No files match this filter.").font(.system(size: 12)).foregroundStyle(.secondary) }
+                    if state.listedPaths.isEmpty { Text("No files match this filter.").font(.system(size: 12)).foregroundStyle(.secondary) }
                 }
             }
-            Text("\(paths.count) of \(state.sample.paths.count) files · all original hunks")
+            Text("\(state.listedPaths.count) of \(state.sample.paths.count) files · all original hunks")
                 .font(.system(size: 10)).foregroundStyle(.secondary)
         }.padding(14)
     }
@@ -87,10 +87,5 @@ struct ChangeInventory: View {
                 .overlay { if state.linePickerOpen { LinePicker(state: state) } }
             if state.feedbackAnchor != nil { FeedbackPanel(state: state) }
         }
-    }
-
-    private var paths: [String] {
-        (state.onlyUncovered ? state.sample.uncovered : state.sample.paths)
-            .filter { state.query.isEmpty || $0.localizedCaseInsensitiveContains(state.query) }
     }
 }

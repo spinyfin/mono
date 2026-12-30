@@ -25,7 +25,7 @@ struct DetailPanel: View {
                         Label(presentation == .margin ? "Close card" : "Back to guide", systemImage: "xmark")
                     }.buttonStyle(.plain).font(.system(size: 11)).keyboardShortcut(.escape, modifiers: [])
                 }
-            }.padding(18)
+            }.padding(18).background(ChromeReporter(state: state, name: "header")).layoutPriority(1)
             HStack {
                 Button { state.stepPassage(-1) } label: { Image(systemName: "chevron.left") }
                     .disabled(state.selected == 0)
@@ -37,9 +37,9 @@ struct DetailPanel: View {
                 Button { state.comment(on: "PR chat · \(state.passage.title)") } label: {
                     Label("Ask", systemImage: "bubble.left.and.bubble.right")
                 }
-            }.buttonStyle(.plain).padding(.horizontal, 18)
+            }.buttonStyle(.plain).padding(.horizontal, 18).layoutPriority(1)
             Text(state.passage.title).font(.system(size: ReviewStyle.headingSize, weight: .semibold))
-                .padding(.horizontal, 18).padding(.vertical, 12)
+                .padding(.horizontal, 18).padding(.vertical, 12).layoutPriority(1)
             HStack(spacing: 4) {
                 ForEach(DetailDepth.allCases) { depth in
                     Button { state.depth = depth } label: {
@@ -50,9 +50,10 @@ struct DetailPanel: View {
                                         in: RoundedRectangle(cornerRadius: 6))
                     }.buttonStyle(.plain)
                 }
-            }.padding(.horizontal, 14).padding(.bottom, 12)
+            }.padding(.horizontal, 14).padding(.bottom, 12).layoutPriority(1)
             Divider()
             content
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             Divider()
             HStack {
                 Button("← Shallower") {
@@ -62,7 +63,7 @@ struct DetailPanel: View {
                 Button(state.depth == .context ? "Back to why" : "Go deeper →") {
                     state.depth = DetailDepth(rawValue: (state.depth.rawValue + 1) % DetailDepth.allCases.count) ?? .explanation
                 }
-            }.buttonStyle(.plain).font(.system(size: 12)).padding(14)
+            }.buttonStyle(.plain).font(.system(size: 12)).padding(14).layoutPriority(1)
             if state.feedbackAnchor != nil {
                 Divider()
                 FeedbackPanel(state: state)
@@ -106,7 +107,7 @@ struct DetailPanel: View {
                                 state.comment(on: "Context · \(state.passage.title)")
                             }.buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(ReviewStyle.accent)
                         }.padding(18)
-                    }.frame(maxHeight: state.feedbackAnchor == nil ? 230 : 140)
+                    }.frame(maxHeight: .infinity)
                 } else {
                     Text(state.passage.summary).font(.system(size: 13)).padding(14)
                 }
@@ -121,7 +122,7 @@ struct DetailPanel: View {
                          ? state.sample.keyLines[state.passage.id] ?? state.fileDocument : state.fileDocument,
                          theme: colorScheme == .dark ? .dark : .light,
                          highlighter: ReviewStyle.highlighter)
-                    .frame(minHeight: 130, maxHeight: .infinity)
+                    .frame(minHeight: 0, maxHeight: .infinity)
                     .overlay {
                         if state.linePickerOpen { LinePicker(state: state) }
                     }
@@ -149,13 +150,18 @@ struct LinePicker: View {
                             state.comment(onCode: state.currentPath, side: line.side,
                                           line: line.number, text: line.text)
                         } label: {
+                            let commented = state.hasComment(on: state.currentPath, side: line.side, line: line.number)
                             HStack(alignment: .top) {
                                 Text("\(line.side == .old ? "old" : "new") \(line.number)")
                                     .frame(width: 72, alignment: .trailing)
                                     .foregroundStyle(.secondary)
                                 Text(line.text).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
+                                if commented {
+                                    Image(systemName: "text.bubble.fill").foregroundStyle(ReviewStyle.accent)
+                                }
                             }.font(.system(size: 11, design: .monospaced)).padding(6)
-                                .background(ReviewStyle.accent.opacity(0.06), in: RoundedRectangle(cornerRadius: 4))
+                                .background(ReviewStyle.accent.opacity(commented ? 0.16 : 0.06),
+                                            in: RoundedRectangle(cornerRadius: 4))
                         }.buttonStyle(.plain)
                     }
                     if lines.isEmpty { Text("No matching lines").foregroundStyle(.secondary) }
@@ -172,6 +178,22 @@ struct LinePicker: View {
             guard let number = line.kind == .deletion ? line.oldLineNumber : line.newLineNumber else { return nil }
             guard search.isEmpty || text.localizedCaseInsensitiveContains(search) || String(number).contains(search) else { return nil }
             return (side, number, text)
+        }
+    }
+}
+
+struct ChromeReporter: View {
+    @ObservedObject var state: ReviewState
+    let name: String
+
+    var body: some View {
+        GeometryReader { proxy in
+            let frame = proxy.frame(in: .named("review"))
+            Color.clear
+                .onAppear { state.chromeFrameObserver?(name, frame) }
+                .onChange(of: frame) { _, newFrame in
+                    state.chromeFrameObserver?(name, newFrame)
+                }
         }
     }
 }

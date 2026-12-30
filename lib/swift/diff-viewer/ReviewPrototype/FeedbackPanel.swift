@@ -29,26 +29,31 @@ struct FeedbackPanel: View {
                                 .background(ReviewStyle.accent.opacity(0.07), in: RoundedRectangle(cornerRadius: 8))
                         }
                     }
-                }.frame(height: 150)
+                }.frame(minHeight: 88, maxHeight: 150)
             }
-            HStack {
-                Picker("Intent", selection: $state.requestChange) {
-                    Text("Ask a question").tag(false)
-                    Text("Request a change").tag(true)
-                }.pickerStyle(.segmented)
-                Button("Try example") {
-                    state.draft = state.requestChange ? state.exampleRequest : state.exampleQuestion
-                }.font(.system(size: 11))
+            VStack(alignment: .leading, spacing: 9) {
+                HStack {
+                    Picker("Intent", selection: $state.requestChange) {
+                        Text("Ask a question").tag(false)
+                        Text("Request a change").tag(true)
+                    }.pickerStyle(.segmented)
+                    Button("Try example") {
+                        state.draft = state.requestChange ? state.exampleRequest : state.exampleQuestion
+                    }.font(.system(size: 11))
+                }
+                HStack(alignment: .bottom) {
+                    TextField(state.requestChange ? "Describe the change…" : "Ask about this change…", text: $state.draft, axis: .vertical)
+                        .lineLimit(1...3).textFieldStyle(.roundedBorder).font(.system(size: 12))
+                    Button(state.requestChange ? "Queue revision" : "Ask") { state.submit() }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(state.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                Text("Replies are prewritten examples; they do not interpret your message.")
+                    .font(.system(size: 9)).foregroundStyle(.secondary)
             }
-            HStack(alignment: .bottom) {
-                TextField(state.requestChange ? "Describe the change…" : "Ask about this change…", text: $state.draft, axis: .vertical)
-                    .lineLimit(1...3).textFieldStyle(.roundedBorder).font(.system(size: 12))
-                Button(state.requestChange ? "Queue revision" : "Ask") { state.submit() }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(state.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-            Text("Replies are prewritten examples; they do not interpret your message.")
-                .font(.system(size: 9)).foregroundStyle(.secondary)
+            .background(ChromeReporter(state: state, name: "composer"))
+            .layoutPriority(1)
         }.padding(14).background(ReviewStyle.paper)
+            .frame(maxHeight: state.currentThreads.isEmpty ? nil : .infinity)
     }
 }

@@ -13,6 +13,8 @@ enum ReviewStyle {
     static let accent = Color(red: 0.08, green: 0.48, blue: 0.47)
     static let paper = Color(nsColor: .textBackgroundColor)
     static let surface = Color(nsColor: .windowBackgroundColor)
+    static let marginCardWidth: CGFloat = 440
+    static let marginCardHeight: CGFloat = 560
 }
 
 struct ReviewScreen: View {
@@ -54,6 +56,7 @@ struct ReviewScreen: View {
                         DetailPanel(state: state, presentation: .overlay)
                             .frame(width: compact ? geometry.size.width - 24
                                    : min(610, geometry.size.width * 0.46))
+                            .frame(maxHeight: .infinity, alignment: .top)
                             .background(ReviewStyle.paper)
                             .clipShape(RoundedRectangle(cornerRadius: 14))
                             .overlay(RoundedRectangle(cornerRadius: 14).stroke(.quaternary))
@@ -71,6 +74,7 @@ struct ReviewScreen: View {
                 .font(.system(size: 11)).foregroundStyle(.secondary).padding(.horizontal, 20).padding(.vertical, 8)
             }
             .background(ReviewStyle.paper)
+            .coordinateSpace(.named("review"))
         }
         .tint(ReviewStyle.accent)
         .preferredColorScheme(state.appearance == "Dark" ? .dark : .light)
@@ -167,6 +171,10 @@ struct GuideReader: View {
                     }.buttonStyle(.bordered).padding(.vertical, 10)
                     Text(state.sample.fixture.guideSource)
                         .font(.system(size: 11)).foregroundStyle(.secondary).frame(maxWidth: ReviewStyle.proseWidth, alignment: .leading)
+                    if margin && state.detailOpen {
+                        Color.clear.frame(height: ReviewStyle.marginCardHeight)
+                            .accessibilityHidden(true)
+                    }
                 }
                 .frame(maxWidth: margin ? .infinity : ReviewStyle.proseWidth, alignment: .leading)
                 .padding(.horizontal, 30).padding(.vertical, 32)
@@ -176,10 +184,15 @@ struct GuideReader: View {
             .onChange(of: state.sampleIndex) { _, _ in
                 reader.scrollTo(introductionID, anchor: .top)
             }
+            .onAppear {
+                if let request = state.revealRequest, paneBesideGuide || margin {
+                    reader.scrollTo(request.passage, anchor: .top)
+                }
+            }
             .onChange(of: state.revealRequest) { _, request in
                 guard let request, paneBesideGuide || margin else { return }
                 withAnimation(.easeInOut(duration: 0.2)) {
-                    reader.scrollTo(request.passage, anchor: nil)
+                    reader.scrollTo(request.passage, anchor: .top)
                 }
             }
         }
@@ -220,12 +233,9 @@ struct GuideReader: View {
                     state.openFromGuide(index)
                     state.comment(on: "Guide · \(passage.title)")
                 } label: { Label("Comment", systemImage: "text.bubble") }
-                if !state.threads.filter({
-                    $0.sample == state.sample.id && $0.location == nil && $0.passage == passage.id
-                }).isEmpty {
+                if let thread = state.passageThreads(passage.id).last {
                     Button("View conversation") {
-                        state.openFromGuide(index)
-                        state.feedbackAnchor = "Guide · \(passage.title)"
+                        state.openConversation(thread)
                     }
                 }
             }.font(.system(size: 12)).buttonStyle(.plain).foregroundStyle(ReviewStyle.accent)
@@ -261,11 +271,12 @@ struct GuideReader: View {
         .overlay(alignment: .topLeading) {
             if expanded {
                 DetailPanel(state: state, presentation: .margin)
-                    .frame(width: 440, height: 560)
+                    .frame(width: ReviewStyle.marginCardWidth, height: ReviewStyle.marginCardHeight, alignment: .top)
                     .background(ReviewStyle.paper)
                     .clipShape(RoundedRectangle(cornerRadius: 12))
                     .overlay(RoundedRectangle(cornerRadius: 12).stroke(.quaternary))
                     .shadow(color: .black.opacity(0.18), radius: 18, x: 0, y: 8)
+                    .background(ChromeReporter(state: state, name: "card"))
             }
         }
         .frame(width: 250, alignment: .topLeading)

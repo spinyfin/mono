@@ -76,6 +76,7 @@ final class ReviewState: ObservableObject {
     @Published var revealRequest: RevealRequest?
 
     var passageFrameObserver: (@MainActor (Int, CGRect) -> Void)?
+    var chromeFrameObserver: (@MainActor (String, CGRect) -> Void)?
 
     init(samples: [ReviewSample]) { self.samples = samples }
     var sample: ReviewSample { samples[sampleIndex] }
@@ -96,6 +97,21 @@ final class ReviewState: ObservableObject {
         }
         return threads.filter {
             $0.sample == sample.id && $0.location == nil && $0.passage == passage.id
+        }
+    }
+
+    var listedPaths: [String] {
+        (onlyUncovered ? sample.uncovered : sample.paths)
+            .filter { query.isEmpty || $0.localizedCaseInsensitiveContains(query) }
+    }
+
+    func passageThreads(_ passageId: String) -> [FeedbackThread] {
+        threads.filter { $0.sample == sample.id && $0.passage == passageId }
+    }
+
+    func hasComment(on path: String, side: DiffSide, line: Int) -> Bool {
+        threads.contains {
+            $0.sample == sample.id && $0.location == CodeLocation(path: path, side: side, line: line)
         }
     }
 
@@ -170,6 +186,30 @@ final class ReviewState: ObservableObject {
         linePickerOpen = false
     }
 
+    func openConversation(_ thread: FeedbackThread) {
+        if let passageId = thread.passage,
+           let index = sample.fixture.passages.firstIndex(where: { $0.id == passageId }) {
+            selected = index
+            detailOpen = true
+            detailDismissed = false
+            inventoryOpen = false
+            linePickerOpen = false
+            if let location = thread.location {
+                filePath = location.path
+                depth = .keyLines
+            } else {
+                filePath = nil
+                depth = .explanation
+            }
+        } else if let location = thread.location {
+            inventoryOpen = true
+            filePath = location.path
+            linePickerOpen = false
+        }
+        feedbackAnchor = thread.anchor
+        feedbackLocation = thread.location
+    }
+
     func closeDetail() {
         detailOpen = false
         detailDismissed = true
@@ -183,6 +223,16 @@ final class ReviewState: ObservableObject {
         feedbackAnchor = nil
         feedbackLocation = nil
         linePickerOpen = false
+    }
+
+    func setInventoryFilter(onlyUncovered: Bool) {
+        self.onlyUncovered = onlyUncovered
+        if !listedPaths.contains(currentPath) {
+            filePath = listedPaths.first
+            feedbackAnchor = nil
+            feedbackLocation = nil
+            linePickerOpen = false
+        }
     }
 
     func selectFile(_ path: String) {
@@ -206,7 +256,7 @@ final class ReviewState: ObservableObject {
         guard !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         let location = feedbackLocation
         threads.append(FeedbackThread(sample: sample.id,
-            passage: location == nil ? passage.id : nil, location: location,
+            passage: inventoryOpen ? nil : passage.id, location: location,
             anchor: feedbackAnchor ?? "PR chat", text: draft,
             response: requestChange
                 ? "Demo revision queued on PR #\(sample.id). Your comment and its anchor are included in the revision brief. No real PR was changed."

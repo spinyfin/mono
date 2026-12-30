@@ -85,9 +85,11 @@ enum PrototypeCapture {
         case "large-key-lines":
             state.open(1)
             state.depth = .keyLines
+            state.revealRequest = RevealRequest(passage: state.passage.id)
         case "large-freshness-key-lines":
             state.open(4)
             state.depth = .keyLines
+            state.revealRequest = RevealRequest(passage: state.passage.id)
         default:
             state.open(0)
             state.depth = scene == "full-depth" ? .context : .keyLines
@@ -104,10 +106,11 @@ enum PrototypeCapture {
     }
 
     static func render(_ state: ReviewState, size: NSSize) async throws -> NSBitmapImageRep {
-        try await render(ReviewScreen(state: state), size: size, dark: state.appearance == "Dark")
+        try await render(ReviewScreen(state: state), size: size, dark: state.appearance == "Dark",
+                         extraSettle: state.revealRequest != nil)
     }
 
-    static func render<V: View>(_ view: V, size: NSSize, dark: Bool) async throws -> NSBitmapImageRep {
+    static func render<V: View>(_ view: V, size: NSSize, dark: Bool, extraSettle: Bool = false) async throws -> NSBitmapImageRep {
         let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
         NSApplication.shared.appearance = appearance
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.titled], backing: .buffered, defer: false)
@@ -128,6 +131,12 @@ enum PrototypeCapture {
             let bitmap = try bitmap(size: size)
             appearance?.performAsCurrentDrawingAppearance { host.cacheDisplay(in: host.bounds, to: bitmap) }
             quietPasses = diffViews(host).allSatisfy(\.isSettled) ? quietPasses + 1 : 0
+        }
+        if extraSettle {
+            for _ in 0..<6 {
+                try await Task.sleep(for: .milliseconds(80))
+                host.layoutSubtreeIfNeeded()
+            }
         }
         let result = try bitmap(size: size)
         appearance?.performAsCurrentDrawingAppearance { host.cacheDisplay(in: host.bounds, to: result) }

@@ -106,10 +106,62 @@ enum PrototypeVerification {
         }
         state.closeInventory()
 
+        state.chooseSample(1)
+        state.openInventory(onlyUncovered: false)
+        guard let covered = state.sample.paths.first(where: { !state.sample.uncovered.contains($0) }) else {
+            throw PrototypeError("Sample has no guide-linked file")
+        }
+        state.selectFile(covered)
+        state.query = "/"
+        state.comment(on: "Inventory · \(covered)")
+        state.setInventoryFilter(onlyUncovered: true)
+        try require(state.query == "/", "Inventory filter cleared the search text")
+        try require(state.currentPath != covered, "Covered file stayed selected after hiding guide-linked files")
+        try require(state.listedPaths.contains(state.currentPath),
+                    "Filter left a file that is not in the list")
+        try require(state.feedbackAnchor == nil, "Conversation stayed open on a file that left the list")
+        let uncovered = state.sample.uncovered[0]
+        state.setInventoryFilter(onlyUncovered: false)
+        state.selectFile(uncovered)
+        state.query = "/"
+        state.comment(on: "Inventory · \(uncovered)")
+        state.setInventoryFilter(onlyUncovered: true)
+        try require(state.query == "/", "Inventory filter cleared the search text")
+        try require(state.currentPath == uncovered, "Still-listed file lost its selection")
+        try require(state.feedbackAnchor != nil, "Conversation on a still-listed file was closed")
+        state.closeInventory()
+
+        state.chooseSample(1)
+        state.open(0)
+        let keyDocument = state.sample.keyLines[state.passage.id]!
+        guard let codeLine = keyDocument.files.flatMap(\.hunks).flatMap(\.lines).first(where: {
+            $0.kind == .addition && keyDocument.text(in: $0.byteRange)?.contains(state.passage.key) == true
+        }), let codeLineNumber = codeLine.newLineNumber else {
+            throw PrototypeError("Passage key line not found")
+        }
+        let codeLineText = keyDocument.text(in: codeLine.byteRange) ?? ""
+        state.comment(onCode: state.passage.path, side: .new, line: codeLineNumber, text: codeLineText)
+        state.draft = "Keep a way back to this line."
+        state.submit()
+        guard let lineThread = state.currentThreads.last else {
+            throw PrototypeError("Code conversation was not recorded")
+        }
+        state.closeDetail()
+        state.feedbackAnchor = nil
+        state.feedbackLocation = nil
+        try require(state.passageThreads(state.passage.id).contains { $0.id == lineThread.id },
+                    "Code conversation left its passage")
+        try require(state.hasComment(on: state.passage.path, side: .new, line: codeLineNumber),
+                    "Line picker lost the commented line")
+        state.openConversation(lineThread)
+        try require(state.detailOpen && state.feedbackLocation == lineThread.location,
+                    "View conversation did not reopen the code location")
+        state.closeDetail()
+
         state.filePath = state.sample.uncovered.first
         state.inventoryOpen = true
         state.closeInventory()
         try require(state.currentPath == state.passage.path, "Inventory left unrelated code under the passage explanation")
-        print("PASS: fixture grounding, short key excerpts, anchored questions, revision routing, sample isolation, return navigation")
+        print("PASS: fixture grounding, short key excerpts, anchored questions, revision routing, sample isolation, return navigation, inventory filter, code-conversation return")
     }
 }
