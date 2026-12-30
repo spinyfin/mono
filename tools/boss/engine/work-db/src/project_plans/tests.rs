@@ -1021,16 +1021,31 @@ fn engine_requested_rounds_do_not_use_up_the_report_allowance() {
             ProjectPlanReviewVerdict::RequestChanges => vec![format!("Finding {n}.")],
             _ => vec![],
         };
-        db.resolve_structured_gatekeeper_event(
-            &binding,
-            &review_outcome("Reviewed."),
+        let current = db.project_plan_for_design_task(&design).unwrap().unwrap();
+        let resolution = if verdict == ProjectPlanReviewVerdict::RequestChanges
+            && current.review.round >= DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS
+        {
+            GatekeeperResolution::ProjectPlanConvergenceEscalation {
+                assessment: boss_protocol::ProjectPlanConvergence {
+                    trend: "The current finding remains unresolved.".into(),
+                    cause: "The plan still lacks the requested implementation detail.".into(),
+                    cost_assessment: "Another revision can supply the missing detail without expanding scope.".into(),
+                    simpler_approach: None,
+                    no_simpler_approach: Some(
+                        "The existing approach is already minimal; clarify its implementation.".into(),
+                    ),
+                },
+                findings,
+            }
+        } else {
             GatekeeperResolution::ProjectPlanReview {
                 verdict,
                 findings,
                 question: None,
-            },
-        )
-        .unwrap();
+            }
+        };
+        db.resolve_structured_gatekeeper_event(&binding, &review_outcome("Reviewed."), resolution)
+            .unwrap();
     };
     let mut reports = 0;
     let mut round = 0;
@@ -1071,7 +1086,9 @@ fn engine_requested_rounds_do_not_use_up_the_report_allowance() {
                 .unwrap();
             db.answer_operator_question_from(
                 &question,
-                boss_protocol::OperatorAnswer::YesNo { value: false },
+                boss_protocol::OperatorAnswer::MultipleChoice {
+                    value: boss_plan_review::SEND_BACK.into(),
+                },
                 db.pr_state_checker.as_ref(),
                 "human",
                 None,
