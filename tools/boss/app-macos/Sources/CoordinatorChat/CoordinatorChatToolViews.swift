@@ -170,14 +170,28 @@ struct CoordinatorChatToolPresentation: Equatable, Sendable {
 
 // MARK: - Tool Row
 
-/// One tool call: title, kind, status and a spinner while it runs, expanding to
-/// its bounded input and output.
+/// One tool call as a compact line: title, and a status only when there is
+/// something to say, expanding to its bounded input and output.
 struct CoordinatorChatToolRow: View {
     let tool: CoordinatorChatToolCallItem
     var isNested: Bool? = nil
+    /// When the call started. Given for a call still running in front of the
+    /// reader, to show how long it has been.
+    var startedAtMs: UInt64? = nil
+    /// Open state kept by the conversation; the row keeps its own without it.
+    var expansion: Binding<Bool>? = nil
+    /// Listed under a run or an agent, where calls pack tighter.
+    var isListed = false
+
+    /// Vertical padding of a call, or a run of calls, that is a transcript row
+    /// of its own. The lazy transcript estimates the rows it has not built from
+    /// the ones it has, and shorter rows here left long transcripts blank at the
+    /// tail after a reply (`testAppendedMarkdownRepliesRemainVisibleWithoutResize`).
+    static let rowPadding: CGFloat = 7
+    static let listedPadding: CGFloat = 2
 
     @Environment(\.coordinatorChatDetailsStartExpanded) private var startsExpanded
-    @State private var isExpanded = false
+    @State private var localExpanded = false
 
     private var presentation: CoordinatorChatToolPresentation {
         CoordinatorChatToolPresentation(tool)
@@ -185,8 +199,9 @@ struct CoordinatorChatToolRow: View {
 
     var body: some View {
         let model = presentation
+        let isExpanded = expansion ?? $localExpanded
         VStack(alignment: .leading, spacing: 0) {
-            FullRowDisclosureHeader(isExpanded: $isExpanded, isExpandable: model.isExpandable) {
+            FullRowDisclosureHeader(isExpanded: isExpanded, isExpandable: model.isExpandable) {
                 header(model)
                     .contentShape(Rectangle())
             }
@@ -194,56 +209,60 @@ struct CoordinatorChatToolRow: View {
             .accessibilityIdentifier("coordinator-chat-tool-row")
             .accessibilityLabel("\(model.title), \(model.kindLabel), \(model.statusLabel)")
 
-            if isExpanded {
+            if isExpanded.wrappedValue {
                 CoordinatorChatToolDetails(model: model)
-                    .padding(.top, 6)
+                    .padding(.leading, 16)
+                    .padding(.vertical, 4)
             }
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 7)
+        .padding(.vertical, isListed ? Self.listedPadding : Self.rowPadding)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(Color.secondary.opacity(0.07))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .stroke(model.tone.color.opacity(model.tone == .neutral ? 0.16 : 0.30), lineWidth: 1)
-        )
         .padding(.leading, (isNested ?? model.isNested) ? 16 : 0)
         .onAppear {
-            if startsExpanded, model.isExpandable { isExpanded = true }
+            if expansion == nil, startsExpanded, model.isExpandable { localExpanded = true }
         }
     }
 
     private func header(_ model: CoordinatorChatToolPresentation) -> some View {
         HStack(spacing: 6) {
             Image(systemName: model.kindIcon)
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .font(.caption2)
+                .foregroundStyle(model.isRunning ? Color.accentColor : .secondary)
+                .frame(width: 14)
                 .help(model.kindLabel)
             Text(model.title)
-                .font(.system(.caption, design: .monospaced).weight(.medium))
-                .foregroundStyle(.primary)
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .truncationMode(.middle)
             Spacer(minLength: 6)
-            if model.isRunning {
-                ProgressView()
-                    .controlSize(.mini)
-                    .scaleEffect(0.7)
-                    .frame(width: 14, height: 14)
-                    .accessibilityIdentifier("coordinator-chat-tool-running")
-            } else {
-                Image(systemName: model.statusIcon)
-                    .font(.caption)
-                    .foregroundStyle(model.tone.color)
-            }
-            Text(model.statusLabel)
-                .font(.caption2)
-                .foregroundStyle(model.tone == .neutral ? Color.secondary : model.tone.color)
-                .lineLimit(1)
+            status(model)
         }
+    }
+
+    /// A finished call that worked says nothing. The running one counts its
+    /// time once a second; nothing here animates.
+    @ViewBuilder
+    private func status(_ model: CoordinatorChatToolPresentation) -> some View {
+        if model.isRunning, let startedAtMs {
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                let seconds = max(0, context.date.timeIntervalSince1970 - Double(startedAtMs) / 1_000)
+                statusText("running · \(CoordinatorChatAgentItem.formatDuration(seconds: UInt64(seconds)))", model)
+                    .monospacedDigit()
+            }
+            .accessibilityIdentifier("coordinator-chat-tool-running")
+        } else if model.tone != .success {
+            statusText(model.statusLabel, model)
+        }
+    }
+
+    private func statusText(_ text: String, _ model: CoordinatorChatToolPresentation) -> some View {
+        Text(text)
+            .font(.caption2)
+            .foregroundStyle(model.tone == .neutral || model.tone == .active ? Color.secondary : model.tone.color)
+            .lineLimit(1)
+            .fixedSize()
     }
 }
 
@@ -343,17 +362,22 @@ struct CoordinatorChatBoundedBlock: View {
 /// agent sent no text.
 struct CoordinatorChatThoughtRow: View {
     let thought: CoordinatorChatThoughtItem
+    /// Open state kept by the conversation; the row keeps its own without it.
+    var expansion: Binding<Bool>? = nil
+    /// Listed under a run, where it packs tighter.
+    var isListed = false
 
     @Environment(\.coordinatorChatDetailsStartExpanded) private var startsExpanded
-    @State private var isExpanded = false
+    @State private var localExpanded = false
 
     private var hasText: Bool {
         !thought.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            FullRowDisclosureHeader(isExpanded: $isExpanded, isExpandable: hasText) {
+        let isExpanded = expansion ?? $localExpanded
+        return VStack(alignment: .leading, spacing: 0) {
+            FullRowDisclosureHeader(isExpanded: isExpanded, isExpandable: hasText) {
                 HStack(spacing: 6) {
                     Image(systemName: "sparkles")
                         .font(.caption)
@@ -369,7 +393,7 @@ struct CoordinatorChatThoughtRow: View {
             .buttonStyle(.plain)
             .accessibilityIdentifier("coordinator-chat-thought-row")
 
-            if isExpanded, hasText {
+            if isExpanded.wrappedValue, hasText {
                 Text(thought.text)
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -379,10 +403,10 @@ struct CoordinatorChatThoughtRow: View {
             }
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 6)
+        .padding(.vertical, isListed ? CoordinatorChatToolRow.listedPadding : 6)
         .frame(maxWidth: .infinity, alignment: .leading)
         .onAppear {
-            if startsExpanded, hasText { isExpanded = true }
+            if expansion == nil, startsExpanded, hasText { localExpanded = true }
         }
     }
 }

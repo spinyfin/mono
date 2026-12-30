@@ -268,6 +268,7 @@ private struct WorkerConversationTimeline: View {
             }
         }
         .environment(\.coordinatorChatTailFollowControl, CoordinatorChatTailFollowControl(state: follow))
+        .environment(\.coordinatorChatToolRunExpansion, model.toolRunExpansion)
     }
 }
 
@@ -279,7 +280,7 @@ private struct WorkerConversationRowView: View, @MainActor Equatable {
         if row.isBrief, case let .message(message) = row.item.kind {
             WorkerConversationBrief(text: message.text)
         } else {
-            CoordinatorChatItemRow(item: row.item, agentItems: row.agentItems)
+            CoordinatorChatItemRow(item: row.item, agentItems: row.agentItems, toolRun: row.toolRun)
         }
     }
 }

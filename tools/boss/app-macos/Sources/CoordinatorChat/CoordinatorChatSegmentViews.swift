@@ -229,6 +229,7 @@ struct CoordinatorChatTimelineRowView: View, @MainActor Equatable {
                     item: timelineItem.item,
                     entryID: timelineItem.id,
                     agentItems: row.agentItems,
+                    toolRun: timelineItem.toolRun,
                     peerAgent: row.peerAgent,
                     coordinatorIsWaiting: row.coordinatorIsWaiting,
                     generation: row.generation,

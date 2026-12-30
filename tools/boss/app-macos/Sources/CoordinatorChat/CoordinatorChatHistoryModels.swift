@@ -127,6 +127,9 @@ struct CoordinatorChatTimelineItem: Identifiable, Equatable, Sendable {
     let generationId: String?
     let item: CoordinatorChatItem
     let isLive: Bool
+    /// Set in the display timeline when this entry stands for a folded run of
+    /// calls; `item` is then the member whose id the run took.
+    var toolRun: CoordinatorChatToolRun? = nil
 }
 
 /// One row in the cross-session coordinator chat timeline: a session-boundary

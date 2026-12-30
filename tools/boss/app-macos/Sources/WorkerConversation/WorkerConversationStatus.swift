@@ -38,9 +38,14 @@ struct WorkerConversationStatus: Equatable {
         "orphaned": (.failed, "Orphaned: the worker process was lost"),
     ]
 
+    /// Whether the engine has recorded the run as over.
+    static func hasEnded(runStatus: String?) -> Bool {
+        runStatus.map { terminalRunStatuses[$0] != nil } ?? false
+    }
+
     /// Whether nothing more can be sent to the run.
     static func runIsOver(_ input: Input) -> Bool {
-        if let runStatus = input.runStatus, terminalRunStatuses[runStatus] != nil { return true }
+        if hasEnded(runStatus: input.runStatus) { return true }
         return input.live == nil || input.live?.activity == .terminated
     }
 

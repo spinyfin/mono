@@ -9,9 +9,16 @@ import Textual
 /// body evaluation and markdown reparsing for completed rows while a later
 /// coordinator reply streams.
 struct CoordinatorChatItemRow: View, @MainActor Equatable {
+    @Environment(\.coordinatorChatToolRunExpansion) private var toolRunExpansion
+    @Environment(\.coordinatorChatDetailsStartExpanded) private var startsExpanded
+    @Environment(\.coordinatorChatTailFollowControl) private var tailFollow
+
     let item: CoordinatorChatItem
     var entryID: String? = nil
     var agentItems: [CoordinatorChatItem] = []
+    /// Set when this row stands for a folded run of calls; `item` is then the
+    /// member whose id the run took.
+    var toolRun: CoordinatorChatToolRun? = nil
     var peerAgent: CoordinatorChatAgentItem? = nil
     var coordinatorIsWaiting = false
     var generation: String? = nil
@@ -33,6 +40,7 @@ struct CoordinatorChatItemRow: View, @MainActor Equatable {
         guard lhs.item == rhs.item
             && lhs.entryID == rhs.entryID
             && lhs.agentItems == rhs.agentItems
+            && lhs.toolRun == rhs.toolRun
             && lhs.peerAgent?.sessionId == rhs.peerAgent?.sessionId
             && lhs.peerAgent?.name == rhs.peerAgent?.name
             && lhs.coordinatorIsWaiting == rhs.coordinatorIsWaiting
@@ -59,7 +67,26 @@ struct CoordinatorChatItemRow: View, @MainActor Equatable {
         )
     }
 
+    @ViewBuilder
     var body: some View {
+        if let toolRun {
+            CoordinatorChatToolRunView(run: toolRun)
+                .modifier(activityJumpStrip)
+        } else {
+            itemBody
+        }
+    }
+
+    private func pinnedExpansion() -> Binding<Bool>? {
+        toolRunExpansion?.binding(
+            forCall: entryID ?? item.id,
+            default: startsExpanded,
+            control: tailFollow
+        )
+    }
+
+    @ViewBuilder
+    private var itemBody: some View {
         switch item.kind {
         case let .message(message):
             CoordinatorChatMessageCard(
@@ -101,13 +128,20 @@ struct CoordinatorChatItemRow: View, @MainActor Equatable {
                 if let agent = CoordinatorChatAgentItem.legacy(tool) {
                     CoordinatorChatAgentRow(item: item, agent: agent, items: agentItems, coordinatorIsWaiting: coordinatorIsWaiting)
                 } else {
-                    CoordinatorChatToolRow(tool: tool)
+                    CoordinatorChatToolRow(
+                        tool: tool,
+                        startedAtMs: item.tsMs,
+                        expansion: pinnedExpansion()
+                    )
                 }
             }
             .modifier(activityJumpStrip)
         case let .thought(thought):
-            CoordinatorChatThoughtRow(thought: thought)
-                .modifier(activityJumpStrip)
+            CoordinatorChatThoughtRow(
+                thought: thought,
+                expansion: pinnedExpansion()
+            )
+            .modifier(activityJumpStrip)
         case let .permissionRequest(request):
             CoordinatorChatPermissionCard(
                 request: request,

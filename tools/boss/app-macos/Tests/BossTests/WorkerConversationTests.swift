@@ -156,6 +156,22 @@ final class WorkerConversationModelTests: XCTestCase {
         XCTAssertEqual(model.interruptStatus, .failed(reason: "no such pane"))
     }
 
+    func testStreamedCallsJoinOneRunAndAFinishedRunFoldsWhatNeverFinished() {
+        let engine = FakeConversationEngine()
+        let model = loadedModel(engine, items: [shellCall("a", seq: 1), shellCall("b", seq: 2, status: .inProgress)])
+        XCTAssertEqual(model.rows.map(\.id), ["a", "b"])
+        XCTAssertEqual(model.rows.map { $0.toolRun?.members.count }, [1, nil])
+
+        model.receiveUpdate(WorkerConversationSnapshot(items: [shellCall("b", seq: 2)]))
+        XCTAssertEqual(model.rows.map(\.id), ["a"])
+        XCTAssertEqual(model.rows.map { $0.toolRun?.members.count }, [2])
+
+        model.receiveUpdate(WorkerConversationSnapshot(items: [shellCall("c", seq: 3, status: .inProgress)]))
+        XCTAssertEqual(model.rows.map(\.id), ["a", "c"])
+        model.receiveUpdate(WorkerConversationSnapshot(runStatus: "completed"))
+        XCTAssertEqual(model.rows.map { $0.toolRun?.members.count }, [3])
+    }
+
     private func loadedModel(
         _ engine: FakeConversationEngine, items: [CoordinatorChatItem]
     ) -> WorkerConversationModel {
@@ -405,6 +421,18 @@ private func message(
         id: id, seq: seq, updatedSeq: seq, tsMs: 0,
         kind: .message(CoordinatorChatMessageItem(
             role: role, text: text, clientMessageId: nil, messageId: nil, sender: nil
+        ))
+    )
+}
+
+private func shellCall(
+    _ id: String, seq: UInt64, status: CoordinatorChatToolStatus = .completed
+) -> CoordinatorChatItem {
+    CoordinatorChatItem(
+        id: id, seq: seq, updatedSeq: seq, tsMs: 0,
+        kind: .toolCall(CoordinatorChatToolCallItem(
+            toolCallId: id, blockedByAutoMode: false, status: status, title: "ls", toolKind: .execute,
+            input: nil, nonExecutionKind: nil, output: nil, parentToolCallId: nil, toolName: "Bash"
         ))
     )
 }
