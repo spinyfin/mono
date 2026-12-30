@@ -134,3 +134,37 @@ fn malformed_epoch_ranges_cannot_negotiate() {
         assert!(handshake(&request(min, max), "engine", &[]).is_err());
     }
 }
+
+#[test]
+fn pre_document_app_reads_brief_and_review_guide_from_new_work_item() {
+    // A frozen wire probe for the fields the older app actually displays.
+    #[derive(Clone, PartialEq, Message)]
+    struct OldWorkItem {
+        #[prost(string, tag = "1")]
+        work_item_id: String,
+        #[prost(string, tag = "5")]
+        description_markdown: String,
+        #[prost(message, optional, tag = "9")]
+        review_guide: Option<v1::ReviewGuideSummary>,
+    }
+    let guide = v1::ReviewGuideSummary {
+        state: v1::ReviewGuideState::Ready.into(),
+        readable_version_id: Some("reviewed-version".into()),
+        current: true,
+    };
+    let new = v1::WorkItem {
+        work_item_id: "item-1".into(),
+        description_markdown: "# Original brief".into(),
+        review_guide: Some(guide.clone()),
+        document: Some(v1::WorkItemDocument {
+            path: "docs/design.md".into(),
+        }),
+        review_guide_absence_reason: Some("No guide: doc-only PR".into()),
+        ..Default::default()
+    };
+
+    let old = OldWorkItem::decode(new.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(old.work_item_id, "item-1");
+    assert_eq!(old.description_markdown, "# Original brief");
+    assert_eq!(old.review_guide, Some(guide));
+}

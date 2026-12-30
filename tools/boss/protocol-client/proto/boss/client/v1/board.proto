@@ -62,6 +62,21 @@ service BoardService {
   // Stream one screenshot's bytes in 64 KiB chunks, metadata first. The
   // screenshot must belong to the requested work item's revision family.
   rpc GetWorkItemScreenshot(GetWorkItemScreenshotRequest) returns (stream WorkItemScreenshotChunk);
+  // Markdown of the document attached to a work item, in chunks. Advertised as
+  // handshake capability "work-item-document/1". Fetch when showing a work-item
+  // detail whose `WorkItem.document` is set.
+  //
+  // The request names a work item only: the engine picks the repository, path
+  // and ref from the item's document link, reading the pull request's head
+  // while the item is open and the default branch once it is done. A revision
+  // resolves to its chain root. The engine reads the file on each call and
+  // keeps no copy.
+  //
+  // `NOT_FOUND` is for an unknown or non-task work item and for an item with no
+  // document. `FAILED_PRECONDITION` means the item has a document that could
+  // not be read; the status message says why, in words meant for a person, and
+  // the call may be retried.
+  rpc GetWorkItemDocumentStream(GetWorkItemDocumentRequest) returns (stream WorkItemDocumentChunk);
 }
 enum NavigatorSection {
   NAVIGATOR_SECTION_UNSPECIFIED = 0;
@@ -145,6 +160,24 @@ message WorkItem {
   // Full open owner questions across this item's family when the engine
   // advertises "owner-questions/1". Ordered oldest asked_at first, then id.
   repeated OwnerQuestion owner_questions = 11;
+  // Present when the engine advertises "work-item-document/1" and this item has
+  // a document link. Omits the body; fetch it with GetWorkItemDocumentStream.
+  optional WorkItemDocument document = 12;
+  // Why there is no readable review guide, as a sentence to show. Present only
+  // when the engine has recorded a reason and advertises "work-item-document/1".
+  optional string review_guide_absence_reason = 13;
+}
+// The document attached to a work item. `path` is for display; no request
+// accepts it.
+message WorkItemDocument { string path = 1; }
+message GetWorkItemDocumentRequest { string work_item_id = 1; }
+// One fragment of GetWorkItemDocumentStream. `markdown` bytes are contiguous
+// from offset 0 through eof.
+message WorkItemDocumentChunk {
+  uint64 markdown_byte_len = 1; // Set on the first chunk.
+  uint64 offset = 2; // Contiguous byte offset, starting at zero.
+  bytes markdown = 3; // UTF-8 fragment; empty for an empty document.
+  bool eof = 4; // Final chunk; total must equal markdown_byte_len.
 }
 // Stored series lifecycle. `UNSPECIFIED` is the protobuf zero value and
 // also the mapping for an unrecognised stored string. `NONE` means the

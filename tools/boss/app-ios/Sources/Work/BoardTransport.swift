@@ -5,14 +5,17 @@ import GRPCCore
 
 /// Handshake capabilities advertised by `BoardService`: review guides
 /// (`GetReviewGuide` / `GetReviewGuideStream`, `WorkItem.review_guide`),
-/// Merge When Ready, and open owner questions (`NAVIGATOR_SECTION_NEEDS_ATTENTION`,
-/// `NavigatorCard.owner_questions`, `WorkItem.owner_questions`).
+/// Merge When Ready, open owner questions (`NAVIGATOR_SECTION_NEEDS_ATTENTION`,
+/// `NavigatorCard.owner_questions`, `WorkItem.owner_questions`), answering
+/// those questions (`AnswerOwnerQuestion`), and work item documents
+/// (`GetWorkItemDocumentStream`, `WorkItem.document`).
 enum BoardCapabilities {
     static let reviewGuide = "review-guide/1"
     static let mergeWhenReady = "merge-when-ready/1"
     static let workItemScreenshots = "work-item-screenshots/1"
     static let ownerQuestions = "owner-questions/1"
     static let answerOwnerQuestions = "answer-owner-questions/1"
+    static let workItemDocument = "work-item-document/1"
 }
 
 /// The screenshot stream ended early, skipped bytes, or did not add up.
@@ -82,6 +85,34 @@ struct ReviewGuideAssembly {
     }
 }
 
+/// The document stream ended early, skipped bytes, or did not add up.
+struct IncompleteWorkItemDocument: Error {}
+
+/// Joins a `GetWorkItemDocumentStream`, refusing anything but the whole document.
+struct WorkItemDocumentAssembly {
+    private var data = Data()
+    private var byteLength: UInt64?
+    private var reachedEnd = false
+
+    mutating func append(_ chunk: Boss_Client_V1_WorkItemDocumentChunk) throws {
+        guard chunk.offset == UInt64(data.count) else { throw IncompleteWorkItemDocument() }
+        if byteLength == nil {
+            byteLength = chunk.markdownByteLen
+        }
+        data.append(chunk.markdown)
+        reachedEnd = chunk.eof
+    }
+
+    func markdown() throws -> String {
+        guard reachedEnd, let byteLength, byteLength == UInt64(data.count),
+            let markdown = String(data: data, encoding: .utf8)
+        else {
+            throw IncompleteWorkItemDocument()
+        }
+        return markdown
+    }
+}
+
 /// The read-only board calls the In Progress and Ready to Merge tabs make.
 /// A protocol so tests and Simulator fixtures can stand in for a paired engine.
 protocol BoardTransport: Sendable {
@@ -98,6 +129,7 @@ protocol BoardTransport: Sendable {
     func getReviewGuide(workItemID: String, onOpen: Bool) async throws -> Boss_Client_V1_GetReviewGuideResponse
     func listWorkItemScreenshots(workItemID: String) async throws -> Boss_Client_V1_ListWorkItemScreenshotsResponse
     func workItemScreenshotData(workItemID: String, screenshotID: String) async throws -> Data
+    func getWorkItemDocument(workItemID: String) async throws -> String
     func mergeWhenReady(
         workItemID: String,
         clientRequestID: String,
@@ -136,6 +168,11 @@ extension BoardTransport {
     func workItemScreenshotData(workItemID: String, screenshotID: String) async throws -> Data {
         let _ = (workItemID, screenshotID)
         throw RPCError(code: .unimplemented, message: "work-item-screenshots/1 is not available")
+    }
+
+    func getWorkItemDocument(workItemID: String) async throws -> String {
+        let _ = workItemID
+        throw RPCError(code: .unimplemented, message: "work-item-document/1 is not available")
     }
 
     func mergeWhenReady(
@@ -242,6 +279,21 @@ struct LiveBoardTransport: BoardTransport {
                         try assembly.append(chunk)
                     }
                     return try assembly.image()
+                }
+        }
+    }
+
+    func getWorkItemDocument(workItemID: String) async throws -> String {
+        var request = Boss_Client_V1_GetWorkItemDocumentRequest()
+        request.workItemID = workItemID
+        return try await channel.call(retry: .interactive) { [request] client in
+            try await Boss_Client_V1_BoardService.Client(wrapping: client)
+                .getWorkItemDocumentStream(request) { response in
+                    var assembly = WorkItemDocumentAssembly()
+                    for try await chunk in response.messages {
+                        try assembly.append(chunk)
+                    }
+                    return try assembly.markdown()
                 }
         }
     }

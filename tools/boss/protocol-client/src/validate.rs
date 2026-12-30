@@ -62,6 +62,7 @@ required_fields! {
     GetReviewGuideRequest { work_item_id },
     ListWorkItemScreenshotsRequest { work_item_id },
     GetWorkItemScreenshotRequest { work_item_id, screenshot_id },
+    GetWorkItemDocumentRequest { work_item_id },
     MergeWhenReadyRequest { work_item_id, client_request_id, expected_head_sha },
     Cursor { epoch_id },
     ListInstancesRequest {},

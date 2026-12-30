@@ -3,7 +3,8 @@ import SwiftUI
 
 /// Compact read-only sheet showing `GetWorkItem` details, a Safari PR link,
 /// and a one-tap "Ask Coordinator" shortcut. Ready items with a readable
-/// review guide lead with that guide under a compact header.
+/// review guide lead with that guide under a compact header; Ready items with
+/// a document and no guide lead with the document the same way.
 struct WorkItemDetailSheet: View {
     let card: Boss_Client_V1_NavigatorCard
     let board: WorkBoardViewModel
@@ -20,6 +21,9 @@ struct WorkItemDetailSheet: View {
     @State private var screenshotViewer: ScreenshotViewerPresentation?
     @State private var hasOwnerQuestionsCapability = false
     @State private var guideLoader: ReviewGuideLoader
+    @State private var hasDocumentCapability = false
+    @State private var documentLoader: WorkItemDocumentLoader
+    @State private var secondaryDocumentExpanded = false
     @State private var mergeController: MergeWhenReadyController
     @State private var answerController: AnswerOwnerQuestionController
     @State private var secondaryGuideExpanded = false
@@ -35,6 +39,7 @@ struct WorkItemDetailSheet: View {
         self.onAskCoordinator = onAskCoordinator
         _detailModel = State(initialValue: WorkItemDetailOwnerQuestionsModel(board: board, rootID: card.rootID))
         _guideLoader = State(initialValue: ReviewGuideLoader(board: board, workItemID: card.rootID))
+        _documentLoader = State(initialValue: WorkItemDocumentLoader(board: board, workItemID: card.rootID))
         _mergeController = State(initialValue: MergeWhenReadyController(card: card, board: board))
         _answerController = State(initialValue: AnswerOwnerQuestionController(rootID: card.rootID, board: board))
     }
@@ -60,6 +65,9 @@ struct WorkItemDetailSheet: View {
                     onLoad: { await load() }
                 )
             )
+            .onChange(of: lead) { _, _ in
+                Task { await loadLeadingDocumentIfNeeded() }
+            }
     }
 
     @ViewBuilder
@@ -142,7 +150,7 @@ struct WorkItemDetailSheet: View {
                     }
                     .padding(.vertical, 4)
                 }
-            } else if leadsWithGuide {
+            } else if lead == .reviewGuide {
                 compactHeaderSection
                 mergeDetailSection
                 screenshotsSection
@@ -150,6 +158,16 @@ struct WorkItemDetailSheet: View {
                     generatingSection
                 }
                 guideSection
+                collapsedBriefSection
+            } else if lead == .document {
+                compactHeaderSection
+                mergeDetailSection
+                screenshotsSection
+                if WorkPresentation.isGuideWriting(summary) {
+                    generatingSection
+                }
+                absenceReasonSection
+                documentSection
                 collapsedBriefSection
             } else {
                 headerSection
@@ -161,13 +179,18 @@ struct WorkItemDetailSheet: View {
                 if WorkPresentation.isGuideWriting(summary) {
                     generatingSection
                 }
-                if WorkPresentation.isGuideFailedWithoutVersion(summary) {
+                if absenceReason != nil {
+                    absenceReasonSection
+                } else if WorkPresentation.isGuideFailedWithoutVersion(summary) {
                     failedSection
                 }
                 screenshotsSection
                 briefSection
                 if offersSecondaryGuide {
                     secondaryGuideSection
+                }
+                if offersDocument {
+                    secondaryDocumentSection
                 }
             }
             actionsSection
@@ -229,18 +252,27 @@ struct WorkItemDetailSheet: View {
     }
 
     /// The guide leads only while the engine still serves one: if the load
-    /// succeeded with no guide, the brief layout takes over.
-    private var leadsWithGuide: Bool {
-        !guideLoader.loadedWithoutGuide
-            && WorkPresentation.detailLead(
-                section: displayCard.section,
-                hasCapability: hasCapability,
-                summary: summary
-            ) == .reviewGuide
+    /// succeeded with no guide, the document or brief layout takes over.
+    private var lead: WorkPresentation.DetailLead {
+        WorkPresentation.detailLead(
+            section: displayCard.section,
+            hasCapability: hasCapability,
+            summary: summary,
+            guideMissing: guideLoader.loadedWithoutGuide,
+            offersDocument: offersDocument
+        )
+    }
+
+    private var offersDocument: Bool {
+        WorkPresentation.offersDocument(hasCapability: hasDocumentCapability, item: workItem)
+    }
+
+    private var absenceReason: String? {
+        WorkPresentation.guideAbsenceReason(from: workItem)
     }
 
     private var offersSecondaryGuide: Bool {
-        !leadsWithGuide
+        lead != .reviewGuide
             && WorkPresentation.hasReadableGuide(summary)
             && hasCapability
     }
@@ -535,6 +567,70 @@ struct WorkItemDetailSheet: View {
         }
     }
 
+    @ViewBuilder private var absenceReasonSection: some View {
+        if let absenceReason {
+            Section {
+                Text(absenceReason)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
+        }
+    }
+
+    private var documentSection: some View {
+        Section("Document") {
+            documentBody
+        }
+    }
+
+    private var secondaryDocumentSection: some View {
+        Section {
+            DisclosureGroup("Document", isExpanded: $secondaryDocumentExpanded) {
+                documentBody
+            }
+            .onChange(of: secondaryDocumentExpanded) { _, expanded in
+                guard expanded else { return }
+                Task { await documentLoader.load() }
+            }
+        }
+    }
+
+    @ViewBuilder private var documentBody: some View {
+        if let markdown = documentLoader.markdown {
+            if markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Text("The document is empty.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            } else {
+                ChatMarkdownText(text: markdown, replaceUnservedImages: true, plainTextUnopenableLinks: true)
+                    .padding(.vertical, 4)
+            }
+        } else if let documentError = documentLoader.errorMessage {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(documentError)
+                    .font(.subheadline)
+                    .foregroundStyle(.red)
+                Button("Retry") {
+                    Task { await documentLoader.load() }
+                }
+            }
+            .padding(.vertical, 4)
+        } else {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("Loading document…")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.vertical, 4)
+        }
+    }
+
+    private func loadLeadingDocumentIfNeeded() async {
+        await documentLoader.loadIfLeading(lead)
+    }
+
     private func displayedGuideMarkdown(
         _ guide: Boss_Client_V1_ReviewGuide,
         findings: Boss_Client_V1_ReviewGuideFindings?
@@ -615,6 +711,7 @@ struct WorkItemDetailSheet: View {
             screenshotCapability = await board.hasWorkItemScreenshotsCapability()
             hasOwnerQuestionsCapability = await board.hasOwnerQuestionsCapability()
             answerController.applyCapability(await board.hasAnswerOwnerQuestionsCapability())
+            hasDocumentCapability = await board.hasWorkItemDocumentCapability()
             mergeController.applyLoaded(workItem: fetched, hasCapability: mergeCapable)
             let shouldLoadScreenshots = WorkPresentation.screenshotLoadDecision(
                 hasCapability: screenshotCapability,
@@ -636,6 +733,9 @@ struct WorkItemDetailSheet: View {
             }()
             async let guideTask: Void = {
                 if shouldLoadGuide { await guideLoader.load() }
+                // Fetched after any guide load, which can change what leads, and
+                // off the screenshot path; merge readiness is already applied.
+                await loadLeadingDocumentIfNeeded()
             }()
             _ = await (screenshotsTask, guideTask)
         }

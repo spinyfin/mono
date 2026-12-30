@@ -10,9 +10,15 @@ struct ChatMarkdownText: View, Equatable {
     /// Review-guide markdown cannot fetch URL images on the phone API.
     /// Chat replies keep Textual's default image loader.
     var replaceUnservedImages: Bool = false
+    /// Repository documents link to other files by relative path, which the
+    /// phone cannot open. Those links render as plain text.
+    var plainTextUnopenableLinks: Bool = false
 
     var body: some View {
-        StructuredText(markdown: Self.displayedMarkdown(text, replaceUnservedImages: replaceUnservedImages))
+        StructuredText(
+            Self.displayedMarkdown(text, replaceUnservedImages: replaceUnservedImages),
+            parser: PhoneMarkdownParser(plainTextUnopenableLinks: plainTextUnopenableLinks)
+        )
             .textual.textSelection(.enabled)
             .textual.codeBlockStyle(PhoneCodeBlockStyle())
             .textual.tableStyle(PhoneTableStyle())
@@ -29,10 +35,34 @@ struct ChatMarkdownText: View, Equatable {
     }
 }
 
+/// Textual's Markdown parser, optionally leaving only what a phone can open:
+/// web and mail links stay, anything else keeps its text and loses the link.
+/// Images written in forms the source rewrite misses lose their URL too.
+struct PhoneMarkdownParser: MarkupParser {
+    let plainTextUnopenableLinks: Bool
+
+    func attributedString(for input: String) throws -> AttributedString {
+        let parsed = try AttributedStringMarkdownParser(baseURL: nil).attributedString(for: input)
+        return plainTextUnopenableLinks ? PhoneMarkdown.removingUnopenableLinks(parsed) : parsed
+    }
+}
+
 /// `![alt](url)` and `![alt](url "title")` become visible text. Serving the
 /// bytes is out of scope for the phone API. Fenced blocks and inline code
 /// keep the literal syntax so chat and review-guide samples stay intact.
 enum PhoneMarkdown {
+    static func removingUnopenableLinks(_ source: AttributedString) -> AttributedString {
+        source
+            .transformingAttributes(\.link) { link in
+                if let url = link.value, !["http", "https", "mailto"].contains(url.scheme?.lowercased() ?? "") {
+                    link.value = nil
+                }
+            }
+            .transformingAttributes(\.imageURL) { image in
+                image.value = nil
+            }
+    }
+
     static func replacingUnservedImages(_ source: String) -> String {
         let protected = protectedCodeRanges(in: source)
         let pattern = #"!\[([^\]]*)\]\(([^)\s]+)(?:\s+\"([^\"]*)\")?\)"#

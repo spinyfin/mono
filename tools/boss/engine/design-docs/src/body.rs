@@ -26,6 +26,29 @@ pub(crate) const FETCH_RETRY: RetryPolicy = RetryPolicy::new(
 );
 
 impl DesignDocsService {
+    /// Read one markdown document from GitHub without consulting or filling
+    /// the body cache, for callers that must show what the ref holds now and
+    /// keep no copy. The error is a sentence a person can act on.
+    pub async fn read_markdown_doc_uncached(
+        &self,
+        repo_remote_url: &str,
+        path: &str,
+        git_ref: &str,
+    ) -> Result<String, String> {
+        if !is_markdown_path(path) {
+            return Err(format!("`{path}` is not a markdown file."));
+        }
+        let Ok((owner, repo)) = git_utils::repo_slug::parse_github_owner_repo(repo_remote_url) else {
+            return Err(format!("`{repo_remote_url}` is not a github.com remote."));
+        };
+        match self.fetch_with_retry(owner, repo, path, git_ref, None).await {
+            Ok(FetchOk::Body { text, .. }) => Ok(text),
+            // No If-None-Match was sent, so GitHub cannot answer "unchanged".
+            Ok(FetchOk::NotModified) => Err("GitHub did not return the document. Retry.".to_owned()),
+            Err(err) => Err(describe_doc_failure(&format!("{owner}/{repo}"), &err)),
+        }
+    }
+
     /// Immediate payload for an open: cache hit if one exists, otherwise
     /// a blocking fetch. Never waits on a revalidation round trip when
     /// a cached copy is already in hand.

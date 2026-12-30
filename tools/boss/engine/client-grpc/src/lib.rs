@@ -4,6 +4,7 @@ pub mod auth_interceptor;
 pub mod board_service;
 mod coordinator_mapping;
 pub mod coordinator_service;
+pub mod document;
 pub mod limits;
 pub mod merge_status;
 pub mod method_policy;

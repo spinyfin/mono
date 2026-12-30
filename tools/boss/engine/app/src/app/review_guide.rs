@@ -118,7 +118,7 @@ struct ReviewGuideIneligible {
 
 impl std::fmt::Display for ReviewGuideIneligible {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("No guide: doc-only PR")
+        f.write_str(boss_work_db::DOC_ONLY_GUIDE_SKIP_REASON)
     }
 }
 

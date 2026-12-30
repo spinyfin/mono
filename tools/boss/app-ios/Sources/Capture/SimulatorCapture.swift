@@ -100,6 +100,9 @@ final class SimulatorCapture {
         case workDetailScreenshotImageFailed = "work-detail-screenshot-image-failed"
         case workDetailScreenshotRemoved = "work-detail-screenshot-removed"
         case workDetailFullSizeScroll = "work-detail-full-size-scroll"
+        case workDetailDocument = "work-detail-document"
+        case workDetailDocumentError = "work-detail-document-error"
+        case workDetailGuideAbsent = "work-detail-guide-absent"
     }
 
     let scene: Scene
@@ -127,7 +130,8 @@ final class SimulatorCapture {
             .workDetailScreenshotViewer, .workDetailScreenshotLoading,
             .workDetailScreenshotFailed, .workDetailScreenshotImageLoading,
             .workDetailScreenshotImageFailed, .workDetailScreenshotRemoved,
-            .workDetailFullSizeScroll:
+            .workDetailFullSizeScroll,
+            .workDetailDocument, .workDetailDocumentError, .workDetailGuideAbsent:
             tab = .ready
         default: tab = .chat
         }
@@ -161,6 +165,9 @@ final class SimulatorCapture {
         case .questionLinkPrereq: presentedRoot = FixtureBoardTransport.questionLinkPrereqRootID
         case .questionPreparing: presentedRoot = FixtureBoardTransport.questionPreparingRootID
         case .questionResolved: presentedRoot = FixtureBoardTransport.questionResolvedRootID
+        case .workDetailDocument: presentedRoot = FixtureBoardTransport.documentRootID
+        case .workDetailDocumentError: presentedRoot = FixtureBoardTransport.documentErrorRootID
+        case .workDetailGuideAbsent: presentedRoot = FixtureBoardTransport.guideAbsentRootID
         default: presentedRoot = nil
         }
         let scrollPosition: CaptureScrollPosition?
@@ -248,6 +255,7 @@ final class SimulatorCapture {
                 BoardCapabilities.reviewGuide,
                 BoardCapabilities.mergeWhenReady,
                 BoardCapabilities.workItemScreenshots,
+                BoardCapabilities.workItemDocument,
             ]
         case .questionAnsweringOff:
             boardCapabilities = [
@@ -263,6 +271,7 @@ final class SimulatorCapture {
                 BoardCapabilities.ownerQuestions,
                 BoardCapabilities.answerOwnerQuestions,
                 BoardCapabilities.workItemScreenshots,
+                BoardCapabilities.workItemDocument,
             ]
         }
         let mergeBehavior: FixtureBoardTransport.MergeBehavior
@@ -434,7 +443,8 @@ final class SimulatorCapture {
             .questionYesNo, .questionYesNoWait, .questionMultipleChoice, .questionPerItemChoice,
             .questionPerItemComplete, .questionCreatePrereq, .questionLinkPrereq, .questionPreparing,
             .questionResolved, .questionConfirmation, .questionSending, .questionFailed,
-            .questionConnectionLost, .questionAlreadyAnswered, .questionNoLongerOpen, .questionAnsweringOff:
+            .questionConnectionLost, .questionAlreadyAnswered, .questionNoLongerOpen, .questionAnsweringOff,
+            .workDetailDocument, .workDetailDocumentError, .workDetailGuideAbsent:
             true
         default:
             false
@@ -464,7 +474,8 @@ final class SimulatorCapture {
             .workDetailScreenshotViewer, .workDetailScreenshotLoading,
             .workDetailScreenshotFailed, .workDetailScreenshotImageLoading,
             .workDetailScreenshotImageFailed, .workDetailScreenshotRemoved,
-            .workDetailFullSizeScroll:
+            .workDetailFullSizeScroll,
+            .workDetailDocument, .workDetailDocumentError, .workDetailGuideAbsent:
             true
         case .pairingFresh, .pairingExpired, .qrScanner:
             false
@@ -494,7 +505,8 @@ final class SimulatorCapture {
             .workDetailScreenshotViewer, .workDetailScreenshotLoading,
             .workDetailScreenshotFailed, .workDetailScreenshotImageLoading,
             .workDetailScreenshotImageFailed, .workDetailScreenshotRemoved,
-            .workDetailFullSizeScroll:
+            .workDetailFullSizeScroll,
+            .workDetailDocument, .workDetailDocumentError, .workDetailGuideAbsent:
             true
         case .pairingFresh, .pairingExpired, .pairingLoadFailed, .qrScanner:
             false
@@ -562,7 +574,8 @@ final class SimulatorCapture {
             .workDetailScreenshotViewer, .workDetailScreenshotLoading,
             .workDetailScreenshotFailed, .workDetailScreenshotImageLoading,
             .workDetailScreenshotImageFailed, .workDetailScreenshotRemoved,
-            .workDetailFullSizeScroll:
+            .workDetailFullSizeScroll,
+            .workDetailDocument, .workDetailDocumentError, .workDetailGuideAbsent:
             model.connectionStatus == .live
         default:
             true

@@ -265,6 +265,16 @@ final class WorkBoardViewModel {
         ShareableScreenshot.clearTemporaryDirectory()
     }
 
+    /// Whether the current engine advertised `work-item-document/1` in Handshake.
+    func hasWorkItemDocumentCapability() async -> Bool {
+        await transport.hasCapability(BoardCapabilities.workItemDocument)
+    }
+
+    /// The markdown of the item's document, which the engine reads on request.
+    func loadWorkItemDocument(workItemID: String) async throws -> String {
+        try await transport.getWorkItemDocument(workItemID: workItemID)
+    }
+
     /// Whether the current engine advertised `merge-when-ready/1` in Handshake.
     func hasMergeWhenReadyCapability() async -> Bool {
         await transport.hasCapability(BoardCapabilities.mergeWhenReady)

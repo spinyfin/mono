@@ -6,14 +6,14 @@ use boss_client_grpc::auth_interceptor::LocalPeerClass;
 use boss_client_grpc::{
     BoardChange, BoardRuntime, BoardWriteCaller, ClientAnswerOwnerQuestionRequest, ClientAnswerOwnerQuestionResponse,
     ClientMergeWhenReadyRequest, ClientMergeWhenReadyResponse, ClientServer, ClientServerStart, EngineHealth,
-    EngineStatus, NavigatorProductSnapshot, ProductSummary, RunningServer, board_service,
+    EngineStatus, NavigatorProductSnapshot, ProductSummary, RunningServer, board_service, document as client_document,
     review_guide as client_review_guide,
 };
 use boss_feature_flags::{
     CLIENT_ANSWER_OWNER_QUESTIONS_FLAG, CLIENT_MERGE_WHEN_READY_FLAG, CLIENT_OWNER_QUESTIONS_FLAG,
-    CLIENT_REVIEW_GUIDE_FLAG, CLIENT_WORK_ITEM_SCREENSHOTS_FLAG,
+    CLIENT_REVIEW_GUIDE_FLAG, CLIENT_WORK_ITEM_DOCUMENT_FLAG, CLIENT_WORK_ITEM_SCREENSHOTS_FLAG,
 };
-use boss_work_db::MAIN_COORDINATOR_INSTANCE_ID;
+use boss_work_db::{MAIN_COORDINATOR_INSTANCE_ID, WorkItemDocumentSource};
 
 const BOARD_CHANGE_CHANNEL_CAPACITY: usize = 1024;
 
@@ -66,6 +66,34 @@ impl AppBoardRuntime {
                 tracing::error!(%error, product_id, "failed to load board projection for client gRPC");
                 Box::new(boss_client_grpc::Status::internal("board projection is unavailable"))
             })
+    }
+}
+
+impl AppBoardRuntime {
+    /// Name the item's document, and why it has no review guide. Both are
+    /// facts about the chain root, so a revision shows its root's.
+    fn attach_document(&self, item: &mut boss_client_grpc::ClientWorkItem, task: &boss_protocol::Task) {
+        let root = if item.root_id == task.id {
+            Ok(boss_protocol::WorkItem::Task(task.clone()))
+        } else {
+            self.state.work_db.get_work_item(&item.root_id)
+        };
+        let loaded = root.and_then(|root| {
+            let source = self.state.work_db.work_item_document_source(&item.root_id)?;
+            Ok((root, source))
+        });
+        match loaded {
+            Ok((boss_protocol::WorkItem::Task(root) | boss_protocol::WorkItem::Chore(root), source)) => {
+                client_document::attach_work_item_document(item, source.as_ref(), &root);
+            }
+            Ok(_) => {}
+            Err(error) => tracing::warn!(
+                root_task_id = %item.root_id,
+                work_item_id = %item.work_item_id,
+                %error,
+                "work item document unavailable for phone client"
+            ),
+        }
     }
 }
 
@@ -238,6 +266,9 @@ impl BoardRuntime for AppBoardRuntime {
                     }
                 }
             }
+            if runtime.state.feature_flags.is_enabled(CLIENT_WORK_ITEM_DOCUMENT_FLAG) {
+                runtime.attach_document(&mut item, &task);
+            }
             Ok(item)
         })
         .await
@@ -297,6 +328,42 @@ impl BoardRuntime for AppBoardRuntime {
         screenshot_id: &str,
     ) -> Result<board_service::ScreenshotContent, Box<boss_client_grpc::Status>> {
         self.get_screenshot(work_item_id, screenshot_id).await
+    }
+
+    async fn get_work_item_document(&self, work_item_id: &str) -> Result<String, Box<boss_client_grpc::Status>> {
+        if !self.state.feature_flags.is_enabled(CLIENT_WORK_ITEM_DOCUMENT_FLAG) {
+            return Err(Box::new(boss_client_grpc::Status::unimplemented(
+                "work-item-document/1 is not available",
+            )));
+        }
+        let state = self.state.clone();
+        let id = work_item_id.to_owned();
+        let source = tokio::task::spawn_blocking(move || state.work_db.work_item_document_source(&id))
+            .await
+            .map_err(|error| Box::new(boss_client_grpc::Status::internal(error.to_string())))?
+            .map_err(|error| {
+                tracing::error!(%error, work_item_id, "failed to resolve work item document");
+                Box::new(boss_client_grpc::Status::internal("work item storage is unavailable"))
+            })?;
+        match source {
+            None => Err(client_document::no_document(work_item_id)),
+            Some(WorkItemDocumentSource::Broken { reason }) => {
+                tracing::warn!(work_item_id, %reason, "work item document link is broken");
+                Err(client_document::unreadable(
+                    "This item has a document, but no repository is set to read it from.",
+                ))
+            }
+            Some(WorkItemDocumentSource::Resolved {
+                repo_remote_url,
+                path,
+                git_ref,
+            }) => self
+                .state
+                .design_docs
+                .read_markdown_doc_uncached(&repo_remote_url, &path, &git_ref)
+                .await
+                .map_err(client_document::unreadable),
+        }
     }
 
     async fn merge_when_ready(
@@ -1125,6 +1192,44 @@ mod board_runtime_tests {
         );
         assert!(summary.current);
         assert!(summary.readable_version_id.is_some());
+    }
+
+    #[tokio::test]
+    async fn phone_document_is_named_on_the_item_and_fetched_fresh_on_each_read() {
+        use boss_work_db::test_support::{create_active_chore, create_product};
+        let source = boss_rpc_work_catalog::design_docs::test_source::FakeSource::new();
+        let (state, _dir) = crate::app::tests::test_server_state_with_overrides(
+            ServerStateOverrides::builder()
+                .design_docs(Arc::new(boss_engine_design_docs::DesignDocsService::with_source(
+                    source.clone(),
+                )))
+                .build(),
+        );
+        let (runtime, _changes_tx, _watch_rx) = test_runtime(&state);
+        let product_id = create_product(&state.work_db);
+        let plain = create_active_chore(&state.work_db, &product_id, "no document");
+        let chore = create_active_chore(&state.work_db, &product_id, "writes a document");
+        state
+            .work_db
+            .set_task_doc_pointer(&chore, None, Some("boss/exec_x"), Some("docs/a.md"))
+            .unwrap();
+
+        let item = runtime.get_work_item(&chore).await.unwrap();
+        assert_eq!(item.document.expect("document").path, "docs/a.md");
+        assert_eq!(runtime.get_work_item_document(&chore).await.unwrap(), "# doc");
+        assert_eq!(runtime.get_work_item_document(&chore).await.unwrap(), "# doc");
+        assert_eq!(source.blob_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        assert_eq!(runtime.get_work_item(&plain).await.unwrap().document, None);
+        for id in [plain.as_str(), product_id.as_str(), "task_missing"] {
+            let status = runtime.get_work_item_document(id).await.unwrap_err();
+            assert_eq!(status.code(), tonic::Code::NotFound, "{id}");
+        }
+
+        state.feature_flags.set(CLIENT_WORK_ITEM_DOCUMENT_FLAG, false).unwrap();
+        assert_eq!(runtime.get_work_item(&chore).await.unwrap().document, None);
+        let status = runtime.get_work_item_document(&chore).await.unwrap_err();
+        assert_eq!(status.code(), tonic::Code::Unimplemented);
     }
 
     #[tokio::test]
