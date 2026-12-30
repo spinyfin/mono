@@ -85,19 +85,12 @@ server_state_fields! {
     background,
     published_queued_dispatch,
     live_status_manager,
-    #[cfg(any(test, feature = "test-support"))]
     grok_teardown_settle_window_override,
-    #[cfg(any(test, feature = "test-support"))]
     grok_teardown_lookup_budget_override,
-    #[cfg(any(test, feature = "test-support"))]
     grok_teardown_first_poll_budget_override,
-    #[cfg(any(test, feature = "test-support"))]
     grok_lookup_gate,
-    #[cfg(any(test, feature = "test-support"))]
     grok_first_poll_gate,
-    #[cfg(any(test, feature = "test-support"))]
     grok_teardown_settle_diag,
-    #[cfg(any(test, feature = "test-support"))]
     grok_ingest_gate,
     agent_jsonl_progress_manager,
     acp_workers,
