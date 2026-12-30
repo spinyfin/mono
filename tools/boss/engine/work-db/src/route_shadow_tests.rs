@@ -474,3 +474,114 @@ fn the_legacy_reason_and_split_are_kept_for_comparison() {
     );
     assert_eq!(snapshot["legacy"]["split_at_decision"], split);
 }
+
+#[test]
+fn repeated_claim_retries_and_unchanged_refresh_do_not_rerun_shadow_router() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = Arc::clone(&calls);
+    install(&db, move |_| {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(chosen())
+    });
+    let task = chore(&db, "retry-loop");
+    let id = create_ready_chore_execution(&db, task.id).id;
+    db.flush_route_shadow();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // Simulate the scheduler's claim/defer/release retry loop.
+    for _ in 0..20 {
+        let claim = db.claim_execution_for_dispatch(&id).unwrap();
+        assert_eq!(claim, DispatchClaimOutcome::Won);
+        let _ = db.refresh_execution_driver_decision(&id).unwrap();
+        db.release_dispatch_claim(&id).unwrap();
+    }
+    db.flush_route_shadow();
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "unchanged claim/refresh retries must not invoke the shadow router"
+    );
+    assert_eq!(db.list_route_decisions_for_execution(&id).unwrap().len(), 1);
+
+    // A real change to the legacy decision triggers a new shadow evaluation.
+    let current_driver = db
+        .get_execution_driver_decision(&id)
+        .unwrap()
+        .and_then(|d| d.driver)
+        .unwrap();
+    let mut split = boss_protocol::DriverTrafficSplit {
+        claude: 50,
+        codex: 50,
+        grok: 0,
+        agy: 0,
+        agy_3p: 0,
+        kiro: 0,
+        bedrock: 0,
+        openrouter: 0,
+    };
+    if current_driver == "claude" {
+        split.claude = 0;
+        split.codex = 100;
+    } else {
+        split.claude = 100;
+        split.codex = 0;
+    }
+    db.set_driver_traffic_split(split).unwrap();
+    let _ = db.refresh_execution_driver_decision(&id).unwrap();
+    db.flush_route_shadow();
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "a changed legacy decision must trigger a new shadow evaluation"
+    );
+}
+
+#[test]
+fn pending_marks_coalesce_duplicates_and_record_drops_when_full() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let (started_tx, started_rx) = channel::<()>();
+    let (release_tx, release_rx) = channel::<()>();
+    let started_tx = Mutex::new(Some(started_tx));
+    let release_rx = Mutex::new(release_rx);
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = Arc::clone(&calls);
+    install(&db, move |_| {
+        if let Some(tx) = started_tx.lock().unwrap().take() {
+            let _ = tx.send(());
+            let _ = release_rx.lock().unwrap().recv();
+        }
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(chosen())
+    });
+
+    let blocker = chore(&db, "blocker");
+    let blocker_id = create(&db, &blocker.id, ExecutionKind::ChoreImplementation);
+    // Wait until the worker is blocked inside the first call.
+    started_rx.recv().unwrap();
+
+    // Repeated marks for the same execution coalesce without dropping.
+    let conn = db.connect().unwrap();
+    for _ in 0..(MAX_PENDING_DECISIONS * 2) {
+        mark_decision(&conn, &blocker_id);
+    }
+    // Fill the remaining slots with distinct execution ids, then overflow by 25.
+    let overflow = 25_usize;
+    let remaining_slots = MAX_PENDING_DECISIONS - 1;
+    for i in 0..(remaining_slots + overflow) {
+        mark_decision(&conn, &format!("exec_overflow_{i}"));
+    }
+    drop(conn);
+
+    // Release the worker and flush so all queued marks and drop accounting settle.
+    release_tx.send(()).unwrap();
+    db.flush_route_shadow();
+
+    assert_eq!(
+        db.persona_metrics.counter_value("router_shadow_marks_dropped"),
+        Some(overflow as u64),
+        "dropped decision marks must be recorded in the counter"
+    );
+    // Only the initial blocker call plus its coalesced repeat actually exist in DB.
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+}

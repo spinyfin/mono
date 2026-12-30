@@ -65,6 +65,12 @@ pub struct RouterFleetFinished {
 }
 
 impl RouterFleetInputs {
+    /// Executions counted in Kiro or Bedrock concurrency occupancy, keyed by
+    /// execution id with the driver slug whose slot each holds.
+    pub fn concurrency_slots(&self) -> &BTreeMap<String, String> {
+        &self.concurrency_slots
+    }
+
     /// The fleet as `execution_id` sees it when it is admitted: without itself,
     /// so a claimed row can fill the slot it already holds. A read made before
     /// the row was live holds nothing to remove.

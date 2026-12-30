@@ -1204,7 +1204,7 @@ pub use route_decisions::{
     RouteDecisionFilter,
 };
 pub use route_flags::is_router_flag;
-pub use route_shadow::{ShadowRoute, ShadowRouteRequest, ShadowRouter};
+pub use route_shadow::{PreparedShadowFleet, ShadowRoute, ShadowRouteRequest, ShadowRouter};
 pub use run_report_limit::{RunReportLimit, RunReportLimitResolution};
 pub use run_rows::REDISPATCH_PID_TRUST_SECS;
 pub use schema_init::table_exists;

@@ -1,0 +1,539 @@
+//! History-indexed fleet snapshot preparation so repeated shadow routing
+//! decisions against the same loaded inputs avoid rescanning finished runs or
+//! cloning quota history.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Mutex, PoisonError};
+
+use boss_engine_router::{AllowanceId, DriverState, FleetSnapshot, Hold};
+use boss_protocol::{
+    DRIVER_SLUG_AGY_3P, DRIVER_SLUG_BEDROCK, DRIVER_SLUG_KIRO, DRIVER_SLUG_OPENROUTER, DriverQuotaEntry,
+    DriverTrafficSplit,
+};
+use boss_work_db::{CLI_ADMISSION_RETRY_SECS, RouterFleetFinished, RouterFleetInputs};
+
+use crate::snapshot::{
+    allowance_for, apply_credential_holds, apply_quota_holds, apply_running_and_demand, build_burn_intervals,
+    concurrency_cap, credit_coverage, driver_enabled, group_samples_by_driver, overlap, populate_driver_windows,
+};
+
+pub(crate) const DRIVER_COUNT: usize = DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER.len();
+
+pub(crate) fn driver_index(slug: &str) -> Option<usize> {
+    DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER
+        .iter()
+        .position(|candidate| *candidate == slug)
+}
+
+/// Piecewise-linear cumulative worker-seconds curve for one driver's finished
+/// executions. Built once in `O(R log R)` and queried in `O(log R)`.
+#[derive(Debug, Default)]
+pub(crate) struct DriverFinishedIndex {
+    /// Sorted, strictly increasing event timestamps.
+    times: Vec<i64>,
+    /// Active worker count on `[times[i], times[i + 1])`. Zero at the last entry.
+    active: Vec<u64>,
+    /// Exact cumulative worker-seconds on `(-inf, times[i]]` in `u128`.
+    cumulative: Vec<u128>,
+}
+
+impl DriverFinishedIndex {
+    pub(crate) fn build(runs: &[&RouterFleetFinished]) -> Self {
+        if runs.is_empty() {
+            return Self::default();
+        }
+        let mut events: Vec<(i64, i64)> = Vec::with_capacity(runs.len() * 2);
+        for row in runs {
+            if row.finished_at_epoch_s <= row.started_at_epoch_s {
+                continue;
+            }
+            events.push((row.started_at_epoch_s, 1));
+            events.push((row.finished_at_epoch_s, -1));
+        }
+        if events.is_empty() {
+            return Self::default();
+        }
+        events.sort_unstable_by_key(|&(t, _)| t);
+
+        let mut times = Vec::with_capacity(events.len());
+        let mut active = Vec::with_capacity(events.len());
+        let mut cumulative = Vec::with_capacity(events.len());
+
+        let mut cur_active: i64 = 0;
+        let mut cum: u128 = 0;
+        let mut prev_t: Option<i64> = None;
+
+        let mut idx = 0;
+        while idx < events.len() {
+            let t = events[idx].0;
+            let mut delta: i64 = 0;
+            while idx < events.len() && events[idx].0 == t {
+                delta += events[idx].1;
+                idx += 1;
+            }
+            if let Some(pt) = prev_t {
+                let dt = (t as i128 - pt as i128) as u128;
+                cum = cum.saturating_add(dt.saturating_mul(cur_active as u128));
+            }
+            cur_active += delta;
+            debug_assert!(cur_active >= 0);
+            times.push(t);
+            active.push(cur_active as u64);
+            cumulative.push(cum);
+            prev_t = Some(t);
+        }
+
+        Self {
+            times,
+            active,
+            cumulative,
+        }
+    }
+
+    /// Cumulative worker-seconds on `(-inf, t]`.
+    fn prefix_sum(&self, t: i64) -> u128 {
+        let pos = self.times.partition_point(|&et| et <= t);
+        if pos == 0 {
+            return 0;
+        }
+        let i = pos - 1;
+        let dt = (t as i128 - self.times[i] as i128) as u128;
+        self.cumulative[i].saturating_add(dt.saturating_mul(u128::from(self.active[i])))
+    }
+
+    /// Total overlap in seconds of all indexed finished runs with `[start, end]`.
+    pub(crate) fn overlap(&self, start: i64, end: i64) -> u64 {
+        if start >= end || self.times.is_empty() {
+            return 0;
+        }
+        let diff = self.prefix_sum(end).saturating_sub(self.prefix_sum(start));
+        u64::try_from(diff).unwrap_or(u64::MAX)
+    }
+}
+
+/// Group finished runs by driver index and build a [`DriverFinishedIndex`] for
+/// each driver in one pass.
+pub(crate) fn build_finished_indices(finished: &[RouterFleetFinished]) -> [DriverFinishedIndex; DRIVER_COUNT] {
+    let mut grouped: [Vec<&RouterFleetFinished>; DRIVER_COUNT] = std::array::from_fn(|_| Vec::new());
+    for row in finished {
+        if let Some(di) = driver_index(row.driver.as_str()) {
+            grouped[di].push(row);
+        }
+    }
+    std::array::from_fn(|di| DriverFinishedIndex::build(&grouped[di]))
+}
+
+#[derive(Debug)]
+struct LiveRun {
+    execution_id: String,
+    started_at: i64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BurnRef {
+    end_epoch_s: i64,
+    start_epoch_s: i64,
+    interval_idx: usize,
+    is_auxiliary: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ConcurrencySlot {
+    Kiro,
+    Bedrock,
+}
+
+#[derive(Debug)]
+struct MutableSnapshot {
+    snapshot: FleetSnapshot,
+    /// Burn interval indices patched for the previously excluded execution,
+    /// restored from `all_live_burn` on the next call.
+    dirty_intervals: Vec<usize>,
+}
+
+struct HistoryIndex {
+    finished_indices: [DriverFinishedIndex; DRIVER_COUNT],
+    live_by_driver: [Vec<LiveRun>; DRIVER_COUNT],
+    live_driver_by_exec: HashMap<String, usize>,
+    base_running: [u32; DRIVER_COUNT],
+    samples_by_driver: [Vec<DriverQuotaEntry>; DRIVER_COUNT],
+}
+
+struct ConcurrencyInputs {
+    kiro: Option<(u32, u32, Option<String>)>,
+    bedrock: Option<(u32, u32, Option<String>)>,
+    openrouter_max_workers: u32,
+    slots: HashMap<String, ConcurrencySlot>,
+}
+
+struct BurnIndex {
+    /// Burn interval references per driver, sorted by `end_epoch_s` ascending.
+    by_driver_by_end: [Vec<BurnRef>; DRIVER_COUNT],
+    /// Finished-only burn totals for intervals that overlap at least one live run
+    /// (used only if an `all_live` total saturated at `u64::MAX`).
+    finished_only: HashMap<usize, (u64, u64)>,
+    /// All-live burn totals for every interval overlapped by any live run.
+    all_live: HashMap<usize, (u64, u64)>,
+}
+
+struct HoldInputs {
+    base: [Vec<Hold>; DRIVER_COUNT],
+    cli_refusals: [Option<String>; DRIVER_COUNT],
+}
+
+/// Precomputed fleet snapshot state built once per loaded [`RouterFleetInputs`].
+///
+/// Reusing this across shadow routing decisions avoids cloning quota history,
+/// rescanning finished runs, and reallocating burn intervals on every decision.
+pub(crate) struct PreparedFleetSnapshot {
+    history: HistoryIndex,
+    holds: HoldInputs,
+    concurrency: ConcurrencyInputs,
+    burn: BurnIndex,
+    mutable: Mutex<MutableSnapshot>,
+}
+
+impl PreparedFleetSnapshot {
+    pub(crate) fn new(inputs: &RouterFleetInputs) -> Self {
+        let finished_indices = build_finished_indices(&inputs.finished);
+
+        let mut live_by_driver: [Vec<LiveRun>; DRIVER_COUNT] = std::array::from_fn(|_| Vec::new());
+        let mut live_driver_by_exec = HashMap::with_capacity(inputs.live.len());
+        let mut base_running = [0_u32; DRIVER_COUNT];
+        for row in &inputs.live {
+            if let Some(di) = driver_index(row.driver.as_str()) {
+                base_running[di] = base_running[di].saturating_add(1);
+                live_driver_by_exec.insert(row.execution_id.clone(), di);
+                if let Some(started_at) = row.started_at_epoch_s {
+                    live_by_driver[di].push(LiveRun {
+                        execution_id: row.execution_id.clone(),
+                        started_at,
+                    });
+                }
+            }
+        }
+
+        let mut samples_by_driver: [Vec<DriverQuotaEntry>; DRIVER_COUNT] = std::array::from_fn(|_| Vec::new());
+        for sample in &inputs.quota_samples {
+            if let Some(di) = driver_index(sample.driver.as_str()) {
+                samples_by_driver[di].push(sample.clone());
+            }
+        }
+
+        let mut base_drivers = BTreeMap::new();
+        for slug in &DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
+            base_drivers.insert(
+                (*slug).to_owned(),
+                DriverState {
+                    enabled: driver_enabled(inputs, slug),
+                    credit_coverage: credit_coverage(inputs, slug),
+                    ..DriverState::default()
+                },
+            );
+        }
+        apply_quota_holds(&mut base_drivers, inputs);
+        apply_credential_holds(&mut base_drivers, inputs);
+        apply_running_and_demand(&mut base_drivers, inputs);
+
+        let base_holds: [Vec<Hold>; DRIVER_COUNT] = std::array::from_fn(|di| {
+            let slug = DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER[di];
+            base_drivers
+                .get(slug)
+                .map(|state| state.holds.clone())
+                .unwrap_or_default()
+        });
+        let cli_refusals: [Option<String>; DRIVER_COUNT] = std::array::from_fn(|di| {
+            let slug = DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER[di];
+            inputs.cli_refusals.get(slug).cloned()
+        });
+
+        let kiro_concurrency = inputs
+            .kiro_concurrency
+            .as_ref()
+            .map(|kiro| (kiro.limit, kiro.occupancy, Some(kiro.last_signal.clone())));
+        let bedrock_concurrency = inputs
+            .bedrock_concurrency
+            .as_ref()
+            .map(|bedrock| (bedrock.limit, bedrock.occupancy, bedrock.last_signal.clone()));
+        let concurrency_slots = inputs
+            .concurrency_slots()
+            .iter()
+            .filter_map(|(exec_id, driver)| match driver.as_str() {
+                DRIVER_SLUG_KIRO => Some((exec_id.clone(), ConcurrencySlot::Kiro)),
+                DRIVER_SLUG_BEDROCK => Some((exec_id.clone(), ConcurrencySlot::Bedrock)),
+                _ => None,
+            })
+            .collect();
+
+        // Build finished-only burn intervals once.
+        let sample_refs = group_samples_by_driver(&inputs.quota_samples);
+        let mut burn_intervals = build_burn_intervals(&sample_refs, |driver, start, end| {
+            driver_index(driver).map_or(0, |di| finished_indices[di].overlap(start, end))
+        });
+
+        // Index burn intervals by driver and end_epoch_s for fast live updates.
+        let mut burn_by_driver_by_end: [Vec<BurnRef>; DRIVER_COUNT] = std::array::from_fn(|_| Vec::new());
+        let agy_3p_idx = driver_index(DRIVER_SLUG_AGY_3P);
+        for (interval_idx, interval) in burn_intervals.iter().enumerate() {
+            if let Some(native_slug) = native_driver_for_allowance(interval.allowance)
+                && let Some(di) = driver_index(native_slug)
+            {
+                burn_by_driver_by_end[di].push(BurnRef {
+                    end_epoch_s: interval.end_epoch_s,
+                    start_epoch_s: interval.start_epoch_s,
+                    interval_idx,
+                    is_auxiliary: false,
+                });
+            }
+            if interval.allowance == AllowanceId::Gemini
+                && let Some(di) = agy_3p_idx
+            {
+                burn_by_driver_by_end[di].push(BurnRef {
+                    end_epoch_s: interval.end_epoch_s,
+                    start_epoch_s: interval.start_epoch_s,
+                    interval_idx,
+                    is_auxiliary: true,
+                });
+            }
+        }
+        for refs in &mut burn_by_driver_by_end {
+            refs.sort_unstable_by_key(|r| r.end_epoch_s);
+        }
+
+        // Apply all live runs once and remember finished-only and all-live totals
+        // for the intervals actually overlapped by any live run.
+        let mut finished_only_burn: HashMap<usize, (u64, u64)> = HashMap::new();
+        let mut all_live_burn: HashMap<usize, (u64, u64)> = HashMap::new();
+        for (di, runs) in live_by_driver.iter().enumerate() {
+            if runs.is_empty() {
+                continue;
+            }
+            let refs = &burn_by_driver_by_end[di];
+            for run in runs {
+                let first = refs.partition_point(|r| r.end_epoch_s <= run.started_at);
+                for br in &refs[first..] {
+                    let add = overlap(run.started_at, br.end_epoch_s, br.start_epoch_s, br.end_epoch_s);
+                    if add == 0 {
+                        continue;
+                    }
+                    let interval = &mut burn_intervals[br.interval_idx];
+                    finished_only_burn
+                        .entry(br.interval_idx)
+                        .or_insert((interval.native_worker_seconds, interval.auxiliary_worker_seconds));
+                    if br.is_auxiliary {
+                        interval.auxiliary_worker_seconds = interval.auxiliary_worker_seconds.saturating_add(add);
+                    } else {
+                        interval.native_worker_seconds = interval.native_worker_seconds.saturating_add(add);
+                    }
+                    all_live_burn.insert(
+                        br.interval_idx,
+                        (interval.native_worker_seconds, interval.auxiliary_worker_seconds),
+                    );
+                }
+            }
+        }
+
+        let snapshot = FleetSnapshot {
+            drivers: base_drivers,
+            now_epoch_s: 0,
+            admission: Default::default(),
+            burn_intervals,
+        };
+
+        Self {
+            history: HistoryIndex {
+                finished_indices,
+                live_by_driver,
+                live_driver_by_exec,
+                base_running,
+                samples_by_driver,
+            },
+            holds: HoldInputs {
+                base: base_holds,
+                cli_refusals,
+            },
+            concurrency: ConcurrencyInputs {
+                kiro: kiro_concurrency,
+                bedrock: bedrock_concurrency,
+                openrouter_max_workers: inputs.openrouter_max_workers,
+                slots: concurrency_slots,
+            },
+            burn: BurnIndex {
+                by_driver_by_end: burn_by_driver_by_end,
+                finished_only: finished_only_burn,
+                all_live: all_live_burn,
+            },
+            mutable: Mutex::new(MutableSnapshot {
+                snapshot,
+                dirty_intervals: Vec::new(),
+            }),
+        }
+    }
+
+    /// Update the reusable [`FleetSnapshot`] in place for `(excluding_execution,
+    /// now_epoch_s)` and run `f` against it without cloning history.
+    pub(crate) fn with_snapshot<R>(
+        &self,
+        excluding_execution: &str,
+        now_epoch_s: i64,
+        f: impl FnOnce(&FleetSnapshot) -> R,
+    ) -> R {
+        let mut guard = self.mutable.lock().unwrap_or_else(PoisonError::into_inner);
+        let MutableSnapshot {
+            snapshot,
+            dirty_intervals,
+        } = &mut *guard;
+
+        // Restore any burn intervals modified by the previous excluded execution.
+        for idx in dirty_intervals.drain(..) {
+            if let Some(&(native, auxiliary)) = self.burn.all_live.get(&idx) {
+                let interval = &mut snapshot.burn_intervals[idx];
+                interval.native_worker_seconds = native;
+                interval.auxiliary_worker_seconds = auxiliary;
+            }
+        }
+
+        // Remove only the excluded live run's contribution from its overlapping
+        // burn intervals.
+        let excluded_driver = self.history.live_driver_by_exec.get(excluding_execution).copied();
+        if let Some(di) = excluded_driver
+            && let Some(run) = self.history.live_by_driver[di]
+                .iter()
+                .find(|r| r.execution_id == excluding_execution)
+        {
+            let refs = &self.burn.by_driver_by_end[di];
+            let first = refs.partition_point(|r| r.end_epoch_s <= run.started_at);
+            for br in &refs[first..] {
+                let sub = overlap(run.started_at, br.end_epoch_s, br.start_epoch_s, br.end_epoch_s);
+                if sub == 0 {
+                    continue;
+                }
+                let interval = &mut snapshot.burn_intervals[br.interval_idx];
+                if br.is_auxiliary {
+                    if interval.auxiliary_worker_seconds == u64::MAX {
+                        let base = self.burn.finished_only.get(&br.interval_idx).map_or(0, |&(_, aux)| aux);
+                        interval.auxiliary_worker_seconds = base.saturating_add(self.live_worker_seconds_excluding(
+                            di,
+                            br.start_epoch_s,
+                            br.end_epoch_s,
+                            excluding_execution,
+                        ));
+                    } else {
+                        interval.auxiliary_worker_seconds = interval.auxiliary_worker_seconds.saturating_sub(sub);
+                    }
+                } else if interval.native_worker_seconds == u64::MAX {
+                    let base = self.burn.finished_only.get(&br.interval_idx).map_or(0, |&(nat, _)| nat);
+                    interval.native_worker_seconds = base.saturating_add(self.live_worker_seconds_excluding(
+                        di,
+                        br.start_epoch_s,
+                        br.end_epoch_s,
+                        excluding_execution,
+                    ));
+                } else {
+                    interval.native_worker_seconds = interval.native_worker_seconds.saturating_sub(sub);
+                }
+                dirty_intervals.push(br.interval_idx);
+            }
+        }
+
+        let excluded_slot = self.concurrency.slots.get(excluding_execution).copied();
+        snapshot.now_epoch_s = now_epoch_s;
+
+        for (di, slug) in DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER.iter().enumerate() {
+            let Some(state) = snapshot.drivers.get_mut(*slug) else {
+                continue;
+            };
+            state.running = if excluded_driver == Some(di) {
+                self.history.base_running[di].saturating_sub(1)
+            } else {
+                self.history.base_running[di]
+            };
+
+            state.holds.clear();
+            state.holds.extend_from_slice(&self.holds.base[di]);
+            if let Some(reason) = &self.holds.cli_refusals[di] {
+                state.holds.push(Hold {
+                    reason: reason.clone(),
+                    next_eligible_at: Some(now_epoch_s.saturating_add(CLI_ADMISSION_RETRY_SECS)),
+                });
+            }
+
+            populate_driver_windows(
+                state,
+                slug,
+                &self.history.samples_by_driver[di],
+                now_epoch_s,
+                |driver, start, end| self.worker_seconds(driver, start, end, excluding_execution),
+            );
+
+            match *slug {
+                DRIVER_SLUG_KIRO => {
+                    state.concurrency = self.concurrency.kiro.as_ref().map(|(limit, occupancy, signal)| {
+                        let occ = if matches!(excluded_slot, Some(ConcurrencySlot::Kiro)) {
+                            occupancy.saturating_sub(1)
+                        } else {
+                            *occupancy
+                        };
+                        concurrency_cap("Kiro", *limit, occ, signal.clone(), now_epoch_s)
+                    });
+                }
+                DRIVER_SLUG_BEDROCK => {
+                    state.concurrency = self.concurrency.bedrock.as_ref().map(|(limit, occupancy, signal)| {
+                        let occ = if matches!(excluded_slot, Some(ConcurrencySlot::Bedrock)) {
+                            occupancy.saturating_sub(1)
+                        } else {
+                            *occupancy
+                        };
+                        concurrency_cap("Bedrock", *limit, occ, signal.clone(), now_epoch_s)
+                    });
+                }
+                DRIVER_SLUG_OPENROUTER => {
+                    state.concurrency = Some(concurrency_cap(
+                        "OpenRouter",
+                        self.concurrency.openrouter_max_workers,
+                        state.running,
+                        None,
+                        now_epoch_s,
+                    ));
+                }
+                _ => {}
+            }
+        }
+
+        f(snapshot)
+    }
+
+    fn worker_seconds(&self, driver: &str, start: i64, end: i64, excluding_execution: &str) -> u64 {
+        if start >= end {
+            return 0;
+        }
+        let Some(di) = driver_index(driver) else {
+            return 0;
+        };
+        let finished = self.history.finished_indices[di].overlap(start, end);
+        let live = self.live_worker_seconds_excluding(di, start, end, excluding_execution);
+        finished.saturating_add(live)
+    }
+
+    fn live_worker_seconds_excluding(&self, di: usize, start: i64, end: i64, excluding_execution: &str) -> u64 {
+        let mut seconds = 0_u64;
+        for run in &self.history.live_by_driver[di] {
+            if run.execution_id == excluding_execution {
+                continue;
+            }
+            seconds = seconds.saturating_add(overlap(run.started_at, end, start, end));
+        }
+        seconds
+    }
+}
+
+fn native_driver_for_allowance(allowance: AllowanceId) -> Option<&'static str> {
+    DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER
+        .iter()
+        .copied()
+        .find(|slug| allowance_for(slug) == Some(allowance))
+}
+
+#[cfg(test)]
+#[path = "prepared_tests.rs"]
+mod tests;
