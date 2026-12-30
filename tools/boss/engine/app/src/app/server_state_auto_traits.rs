@@ -103,7 +103,7 @@ server_state_fields! {
     acp_workers,
     dispatcher_stats,
     transcript_path_cache,
-    agy_background_tasks,
+    background_tasks,
     hung_workers,
     hung_probe_states,
     run_cost_capture,
