@@ -10,8 +10,7 @@
 use std::process::Stdio;
 use std::time::Instant;
 
-use anyhow::Result;
-
+#[cfg(test)]
 use crate::work::WorkDb;
 pub use crate::work::{HOST_HEALTH_FAILURE_THRESHOLD, Host, HostCapability, HostHealthOutcome};
 
