@@ -12,16 +12,16 @@
 //!
 //! Invalidation is data-driven: SQLite triggers on `tasks`,
 //! `pr_review_verdicts`, `work_executions` and `worker_proposals` bump the
-//! written item's epoch and its parent's inside the writer's transaction
-//! (`schema_init`'s schema 53), so a write from any connection or process is
-//! seen, and the reader folds the epochs in the same snapshot as the data it
-//! would otherwise recompute from. Each key contains sorted member IDs and
-//! epochs from the same full SQL family as the projection, including archived
-//! and deleted revisions, plus any findings revision a family verdict still
-//! names after that revision has left the family. Membership and epoch
-//! changes both invalidate it. The key read seeds owners from the bound ids
-//! and walks children through `idx_tasks_parent_kind_id` (schema 54) so a
-//! warm pass does not fetch `tasks` rows.
+//! written item's epoch and its parent's inside the writer's transaction (see
+//! the `board_review_epoch` triggers in `schema_baseline_sql_a.sql`), so a
+//! write from any connection or process is seen, and the reader folds the
+//! epochs in the same snapshot as the data it would otherwise recompute from.
+//! Each key contains sorted member IDs and epochs from the same full SQL family
+//! as the projection, including archived and deleted revisions, plus any
+//! findings revision a family verdict still names after that revision has left
+//! the family. Membership and epoch changes both invalidate it. The key read
+//! seeds owners from the bound ids and walks children through
+//! `idx_tasks_parent_kind_id` so a warm pass does not fetch `tasks` rows.
 //!
 //! Inputs that are not epoch-covered stay outside the cache: whether a
 //! review is running or queued is derived per pass from live executions, and

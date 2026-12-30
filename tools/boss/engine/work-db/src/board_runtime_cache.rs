@@ -8,8 +8,9 @@
 //!
 //! Invalidation is data-driven, not call-site driven: SQLite triggers on
 //! `work_executions` and `work_runs` bump the owning item's epoch inside the
-//! same transaction as the write (see `schema_init`'s schema 49), so a write
-//! from any connection or process is seen, and an assembly reads the epochs in
+//! same transaction as the write (see the `board_runtime_epoch` triggers in
+//! `schema_baseline_sql_a.sql`), so a write from any connection or process is
+//! seen, and an assembly reads the epochs in
 //! the same read snapshot as the data it would have computed from. An entry is
 //! reusable only on an exact epoch match.
 //!

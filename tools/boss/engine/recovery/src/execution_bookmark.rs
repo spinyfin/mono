@@ -73,19 +73,6 @@ impl std::fmt::Display for PointerIntegrityError {
 
 impl std::error::Error for PointerIntegrityError {}
 
-/// The message the retired lineage check reported, followed by
-/// ` boss-base/<execution id>`. Kept only so a stored work-item blocker written
-/// by an earlier engine can still be recognised exactly.
-pub const NOT_DESCENDED_MESSAGE: &str = "preserved execution pointer is not descended from its engine-created baseline";
-
-/// The sentence the retired divergence check reported, preceded by
-/// `preserved pointers <recovery> and <publication> `. Legacy blocker recognition only.
-pub const DIVERGED_MESSAGE: &str = "diverged; refusing to drop either history";
-
-/// The sentence a bookmark that does not resolve reports, preceded by
-/// `recovery bookmark <name> ` and followed by `; found <n>`.
-pub const UNRESOLVED_MESSAGE: &str = "must resolve to exactly one change";
-
 pub fn pointer_integrity_error(message: impl Into<String>) -> anyhow::Error {
     pointer_integrity_error_of(PointerIntegrityKind::Other, message)
 }
@@ -112,39 +99,6 @@ pub fn pointer_integrity_kind(error: &anyhow::Error) -> Option<PointerIntegrityK
 
 fn is_execution_id(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
-}
-
-/// Recognise a work-item blocker written by the engine before pointer
-/// reconciliation existed, in exactly one of its three shapes:
-///
-/// - `<NOT_DESCENDED_MESSAGE> boss-base/<execution id>`
-/// - `preserved pointers boss-recovery/<id> and boss/<id> <DIVERGED_MESSAGE>`
-/// - `recovery bookmark boss-base/<id> <UNRESOLVED_MESSAGE>; found 0`
-///
-/// Items blocked with any of these can run again now that dispatch
-/// reconciles them against the pointers the engine recorded; anything else
-/// (missing or conflicted heads, a foreign store, a precise not-contained
-/// report) was handled by later migrations, including the archive-and-start-
-/// fresh migration. Exact shapes only: a trailing context or a changed wording is not recognised.
-pub fn is_legacy_reconcilable_blocker(detail: &str) -> bool {
-    if let Some(rest) = detail.strip_prefix(NOT_DESCENDED_MESSAGE)
-        && let Some(id) = rest.strip_prefix(" boss-base/exec_")
-    {
-        return is_execution_id(id);
-    }
-    if let Some(rest) = detail.strip_prefix("preserved pointers boss-recovery/exec_")
-        && let Some(rest) = rest.strip_suffix(DIVERGED_MESSAGE)
-        && let Some((recovery, publication)) = rest.split_once(" and boss/exec_")
-        && let Some(publication) = publication.strip_suffix(' ')
-    {
-        return is_execution_id(recovery) && recovery == publication;
-    }
-    if let Some(rest) = detail.strip_prefix("recovery bookmark boss-base/exec_")
-        && let Some(id) = rest.strip_suffix(&format!(" {UNRESOLVED_MESSAGE}; found 0"))
-    {
-        return is_execution_id(id);
-    }
-    false
 }
 
 /// The requested PR base branch cannot be resolved to a commit (no such remote

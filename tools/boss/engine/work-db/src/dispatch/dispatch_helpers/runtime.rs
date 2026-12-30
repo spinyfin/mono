@@ -141,7 +141,7 @@ pub struct ComputedRuntime {
 /// The one implementation of the per-item runtime projection. `now` is read
 /// once by the caller and used for every time comparison so the result and its
 /// `expires_at` agree. The inputs it reads, and what versions each one for the
-/// board runtime cache (`board_runtime_epoch`, schema 49):
+/// board runtime cache (`board_runtime_epoch`):
 /// - the item's `work_executions` rows: any insert, update or delete;
 /// - the chosen execution's latest `work_runs` row: insert, delete, or an
 ///   update of `status`, `execution_id`, `created_at` or `finished_at`;

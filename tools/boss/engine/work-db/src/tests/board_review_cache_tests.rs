@@ -391,8 +391,8 @@ fn chain_leaving_the_board_falls_back_to_the_sql_walk() {
     assert_eq!(card.ai_review_state.as_deref(), Some("reviewed_clean_pending"));
 }
 
-/// The schema 53 triggers: every projection input bumps the written item and
-/// its parent inside the write, and non-input columns bump nothing.
+/// The `board_review_epoch` triggers: every projection input bumps the written
+/// item and its parent inside the write, and non-input columns bump nothing.
 #[test]
 fn review_epoch_triggers_cover_every_projection_input() {
     let board = Board::new("review-epoch-triggers");
