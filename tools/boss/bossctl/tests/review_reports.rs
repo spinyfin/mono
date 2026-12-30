@@ -2,7 +2,7 @@
 //! `bossctl review live-batches --reports`, and `bossctl review report <id>`.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
 use boss_engine::work::{
     CreateChoreInput, CreateExecutionInput, CreateProductInput, ExecutionKind, ExecutionStatus, ReviewBatchCreateInput,
@@ -13,32 +13,15 @@ use boss_protocol::{
     ReviewClassification, ReviewLanguageBucket, ReviewProfile,
 };
 use boss_work_db_fixtures::WorkDbFixtures;
+use bossctl_test_support::engine::{Engine, bossctl};
 
-struct ScratchDir(PathBuf);
-
-impl ScratchDir {
-    fn new(label: &str) -> Self {
-        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("bossctl-review-reports-{label}-{}-{id}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
+async fn run_bossctl(args: &[&str]) -> Output {
+    bossctl(args, &[]).await
 }
 
-impl Drop for ScratchDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn run_bossctl(args: &[&str]) -> Output {
-    let bin = std::env::var("BOSSCTL_TEST_BINARY").expect("BOSSCTL_TEST_BINARY must be set");
-    Command::new(bin).args(args).output().unwrap()
+/// The engine these reads ask, serving the seeded database in `state_root`.
+async fn start_engine(state_root: &Path) -> Engine {
+    Engine::start(state_root, WorkDb::open(state_root.join("state.db")).unwrap()).await
 }
 
 fn sample_classification() -> ReviewClassification {
@@ -58,7 +41,7 @@ fn sample_classification() -> ReviewClassification {
 #[derive(bon::Builder)]
 #[builder(on(String, into))]
 struct PartialBatchFixture {
-    _scratch: ScratchDir,
+    _scratch: tempfile::TempDir,
     state_root: PathBuf,
     work_item_id: String,
     batch_id: String,
@@ -69,8 +52,8 @@ struct PartialBatchFixture {
     stored_report: serde_json::Value,
 }
 
-fn seed_partial_batch(label: &str) -> PartialBatchFixture {
-    let scratch = ScratchDir::new(label);
+fn seed_partial_batch() -> PartialBatchFixture {
+    let scratch = tempfile::tempdir().unwrap();
     let state_root = scratch.path().to_path_buf();
     let db = WorkDb::open(state_root.join("state.db")).unwrap();
 
@@ -231,9 +214,10 @@ fn seed_partial_batch(label: &str) -> PartialBatchFixture {
         .build()
 }
 
-#[test]
-fn review_batches_and_live_batches_with_reports_handle_partial_batches() {
-    let fixture = seed_partial_batch("partial");
+#[tokio::test]
+async fn review_batches_and_live_batches_with_reports_handle_partial_batches() {
+    let fixture = seed_partial_batch();
+    let _engine = start_engine(&fixture.state_root).await;
     let state_root = fixture.state_root.to_str().unwrap();
 
     // Default `review batches --json` (without `--reports`) keeps member objects unchanged.
@@ -244,7 +228,8 @@ fn review_batches_and_live_batches_with_reports_handle_partial_batches() {
         &fixture.work_item_id,
         "--state-root",
         state_root,
-    ]);
+    ])
+    .await;
     assert!(
         default_json_out.status.success(),
         "stderr: {}",
@@ -265,7 +250,8 @@ fn review_batches_and_live_batches_with_reports_handle_partial_batches() {
         "--reports",
         "--state-root",
         state_root,
-    ]);
+    ])
+    .await;
     assert!(
         human_out.status.success(),
         "stderr: {}",
@@ -314,7 +300,8 @@ fn review_batches_and_live_batches_with_reports_handle_partial_batches() {
         "--reports",
         "--state-root",
         state_root,
-    ]);
+    ])
+    .await;
     assert!(
         json_out.status.success(),
         "stderr: {}",
@@ -338,7 +325,8 @@ fn review_batches_and_live_batches_with_reports_handle_partial_batches() {
         "--reports",
         "--state-root",
         state_root,
-    ]);
+    ])
+    .await;
     assert!(
         live_out.status.success(),
         "stderr: {}",
@@ -360,13 +348,14 @@ fn review_batches_and_live_batches_with_reports_handle_partial_batches() {
     assert_eq!(live_codex["report"], fixture.stored_report);
 }
 
-#[test]
-fn review_report_resolves_proposal_id_and_member_id_and_emits_verbatim_json() {
-    let fixture = seed_partial_batch("direct-lookup");
+#[tokio::test]
+async fn review_report_resolves_proposal_id_and_member_id_and_emits_verbatim_json() {
+    let fixture = seed_partial_batch();
+    let _engine = start_engine(&fixture.state_root).await;
     let state_root = fixture.state_root.to_str().unwrap();
 
     for lookup_id in [&fixture.report_proposal_id, &fixture.reported_member_id] {
-        let human_out = run_bossctl(&["review", "report", lookup_id, "--state-root", state_root]);
+        let human_out = run_bossctl(&["review", "report", lookup_id, "--state-root", state_root]).await;
         assert!(
             human_out.status.success(),
             "lookup {lookup_id} failed; stderr: {}",
@@ -396,7 +385,7 @@ fn review_report_resolves_proposal_id_and_member_id_and_emits_verbatim_json() {
             "{stdout}"
         );
 
-        let json_out = run_bossctl(&["--json", "review", "report", lookup_id, "--state-root", state_root]);
+        let json_out = run_bossctl(&["--json", "review", "report", lookup_id, "--state-root", state_root]).await;
         assert!(
             json_out.status.success(),
             "json lookup {lookup_id} failed; stderr: {}",
@@ -407,9 +396,9 @@ fn review_report_resolves_proposal_id_and_member_id_and_emits_verbatim_json() {
     }
 }
 
-#[test]
-fn review_report_and_batches_handle_completed_batch_with_empty_findings() {
-    let scratch = ScratchDir::new("empty-findings");
+#[tokio::test]
+async fn review_report_and_batches_handle_completed_batch_with_empty_findings() {
+    let scratch = tempfile::tempdir().unwrap();
     let state_root = scratch.path().to_path_buf();
     let db = WorkDb::open(state_root.join("state.db")).unwrap();
 
@@ -511,6 +500,8 @@ fn review_report_and_batches_handle_completed_batch_with_empty_findings() {
     let state_root_str = state_root.to_str().unwrap();
 
     // `review batches --reports` on completed batch with empty findings.
+    let _engine = start_engine(&state_root).await;
+
     let batches_out = run_bossctl(&[
         "review",
         "batches",
@@ -518,7 +509,8 @@ fn review_report_and_batches_handle_completed_batch_with_empty_findings() {
         "--reports",
         "--state-root",
         state_root_str,
-    ]);
+    ])
+    .await;
     assert!(
         batches_out.status.success(),
         "stderr: {}",
@@ -540,7 +532,7 @@ fn review_report_and_batches_handle_completed_batch_with_empty_findings() {
 
     // `review report <member-id>` (human) and `--json` (verbatim).
     let member_id = &members[0].id;
-    let report_out = run_bossctl(&["review", "report", member_id, "--state-root", state_root_str]);
+    let report_out = run_bossctl(&["review", "report", member_id, "--state-root", state_root_str]).await;
     assert!(
         report_out.status.success(),
         "stderr: {}",
@@ -557,7 +549,8 @@ fn review_report_and_batches_handle_completed_batch_with_empty_findings() {
         &proposal_id,
         "--state-root",
         state_root_str,
-    ]);
+    ])
+    .await;
     assert!(
         report_json_out.status.success(),
         "stderr: {}",
@@ -568,9 +561,10 @@ fn review_report_and_batches_handle_completed_batch_with_empty_findings() {
     assert_eq!(parsed["findings"], serde_json::json!([]));
 }
 
-#[test]
-fn review_report_errors_cleanly_on_pending_member_wrong_kind_or_unknown_id() {
-    let fixture = seed_partial_batch("errors");
+#[tokio::test]
+async fn review_report_errors_cleanly_on_pending_member_wrong_kind_or_unknown_id() {
+    let fixture = seed_partial_batch();
+    let _engine = start_engine(&fixture.state_root).await;
     let state_root = fixture.state_root.to_str().unwrap();
 
     let pending_out = run_bossctl(&[
@@ -579,7 +573,8 @@ fn review_report_errors_cleanly_on_pending_member_wrong_kind_or_unknown_id() {
         &fixture.pending_member_id,
         "--state-root",
         state_root,
-    ]);
+    ])
+    .await;
     assert!(!pending_out.status.success());
     let pending_err = String::from_utf8(pending_out.stderr).unwrap();
     assert!(
@@ -593,7 +588,8 @@ fn review_report_errors_cleanly_on_pending_member_wrong_kind_or_unknown_id() {
         &fixture.blocked_proposal_id,
         "--state-root",
         state_root,
-    ]);
+    ])
+    .await;
     assert!(!wrong_kind_out.status.success());
     let wrong_kind_err = String::from_utf8(wrong_kind_out.stderr).unwrap();
     assert!(
@@ -601,7 +597,7 @@ fn review_report_errors_cleanly_on_pending_member_wrong_kind_or_unknown_id() {
         "unexpected stderr: {wrong_kind_err}"
     );
 
-    let missing_out = run_bossctl(&["review", "report", "prp_does_not_exist", "--state-root", state_root]);
+    let missing_out = run_bossctl(&["review", "report", "prp_does_not_exist", "--state-root", state_root]).await;
     assert!(!missing_out.status.success());
     let missing_err = String::from_utf8(missing_out.stderr).unwrap();
     assert!(

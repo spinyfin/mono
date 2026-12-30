@@ -39,6 +39,49 @@ impl fmt::Display for ConvertError {
 
 impl std::error::Error for ConvertError {}
 
+/// Defines both directions of a domain enum's mapping from one variant list.
+/// The match on the domain value is exhaustive, so a new variant fails to
+/// compile until it is listed; the protobuf zero value is never accepted.
+macro_rules! proto_enum {
+    ($to:ident, $from:ident, $domain:ident, $proto:ident, [$($variant:ident),+ $(,)?]) => {
+        pub fn $to(value: $domain) -> boss_protocol_client_operator::v1::$proto {
+            match value {
+                $($domain::$variant => boss_protocol_client_operator::v1::$proto::$variant,)+
+            }
+        }
+
+        pub fn $from(value: i32) -> Result<$domain, $crate::ConvertError> {
+            match boss_protocol_client_operator::v1::$proto::try_from(value) {
+                $(Ok(boss_protocol_client_operator::v1::$proto::$variant) => Ok($domain::$variant),)+
+                Ok(boss_protocol_client_operator::v1::$proto::Unspecified) | Err(_) => {
+                    Err($crate::ConvertError::UnknownEnum {
+                        name: stringify!($proto),
+                        value,
+                    })
+                }
+            }
+        }
+    };
+}
+
+pub mod comments;
+pub mod review;
+
+/// Every non-zero value the protobuf enum declares must map to a domain value
+/// and back to itself.
+#[cfg(test)]
+pub(crate) fn assert_enum_round_trips<D, P: TryFrom<i32> + Into<i32>>(
+    from: fn(i32) -> Result<D, ConvertError>,
+    to: fn(D) -> P,
+) {
+    assert!(from(0).is_err(), "the unspecified value must be refused");
+    let declared = (1..).take_while(|value| P::try_from(*value).is_ok());
+    for value in declared {
+        let domain = from(value).expect("declared value converts");
+        assert_eq!(to(domain).into(), value);
+    }
+}
+
 fn u64_to_usize(field: &'static str, value: u64) -> Result<usize, ConvertError> {
     usize::try_from(value).map_err(|_| ConvertError::OutOfRange { field, value })
 }

@@ -88,6 +88,10 @@ fn is_retry_safe(level: IdempotencyLevel) -> bool {
     matches!(level, IdempotencyLevel::NoSideEffects | IdempotencyLevel::Idempotent)
 }
 
+/// Largest reply a list read accepts: the engine's frame limit, above the
+/// client library's 4 MiB default.
+pub(crate) const MAX_REPLY_BYTES: usize = 32 * 1024 * 1024;
+
 /// The engine serves `<stem>.grpc.sock` beside its `<stem>.sock` frontend socket.
 pub(crate) fn grpc_socket_path(frontend_socket: &Path) -> PathBuf {
     frontend_socket.with_extension("grpc.sock")
@@ -324,6 +328,30 @@ impl ApiClient {
     pub(crate) fn explain_call_status(&self, method_path: &str, status: Status) -> anyhow::Error {
         let level = method_idempotency(method_path);
         self.explain_for_method(method_path, level, status)
+    }
+
+    /// [`Self::call_outcome`] for a read that used to come from `state.db`.
+    /// `Ok(None)` means the engine has the operation switched off, so the
+    /// caller reads the database itself. A refusal of the request is a message
+    /// meant for the operator, shown as it stands.
+    pub(crate) async fn read<T, F, Fut>(&self, method_path: &str, call: F) -> Result<Option<T>>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<T, Status>>,
+    {
+        match self.call_outcome_with_status(method_path, call).await {
+            Ok(ApiCallOutcome::Ok(value)) => Ok(Some(value)),
+            Ok(ApiCallOutcome::DisabledByFlag { .. }) => Ok(None),
+            Err(status)
+                if matches!(
+                    status.code(),
+                    Code::NotFound | Code::InvalidArgument | Code::FailedPrecondition
+                ) =>
+            {
+                Err(anyhow!("{}", status.message()))
+            }
+            Err(status) => Err(self.explain_call_status(method_path, *status)),
+        }
     }
 
     /// Convenience wrapper for operations with no fallback path.

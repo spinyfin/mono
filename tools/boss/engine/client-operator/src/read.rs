@@ -1,0 +1,61 @@
+//! What the operator reads share: their caller policy, running the database
+//! work off the async threads, and how a failure is reported.
+
+use std::fmt::Display;
+use std::sync::Arc;
+
+use boss_client_grpc::{AuthMode, LocalAccess, MethodPolicy};
+use boss_feature_flags::CLIENT_OPERATOR_API_FLAG;
+use boss_protocol::CoordinatorAccess;
+use boss_work_db::WorkDb;
+use tonic::{Response, Status};
+
+use crate::OperatorRuntime;
+
+/// The policy of a local-only read that the coordinator may make.
+pub(crate) const fn read_policy(path: &'static str) -> MethodPolicy {
+    MethodPolicy {
+        path,
+        auth_mode: AuthMode::Standard,
+        device_allowed: false,
+        local_access: LocalAccess::CoordinatorPolicy {
+            access: CoordinatorAccess::Allow,
+            is_read: true,
+        },
+        kill_switch: Some(CLIENT_OPERATOR_API_FLAG),
+    }
+}
+
+/// Run one read against its own database connection on a blocking thread.
+/// The error stays boxed to keep it under clippy's `result_large_err` limit;
+/// handlers unbox it at the wire boundary.
+pub(crate) async fn read<T: Send + 'static>(
+    runtime: &Arc<dyn OperatorRuntime>,
+    query: impl FnOnce(WorkDb) -> Result<T, Box<Status>> + Send + 'static,
+) -> Result<Response<T>, Box<Status>> {
+    let runtime = runtime.clone();
+    let response = tokio::task::spawn_blocking(move || query(runtime.read_db()?))
+        .await
+        .map_err(|error| Status::internal(error.to_string()))??;
+    Ok(Response::new(response))
+}
+
+/// Reports stored state that could not be read as `context: cause chain`.
+pub(crate) fn read_failed<E: Display>(context: &'static str) -> impl FnOnce(E) -> Box<Status> {
+    move |error| {
+        tracing::error!("operator read failed: {context}: {error:#}");
+        Box::new(Status::internal(format!("{context}: {error:#}")))
+    }
+}
+
+/// Resolve a canonical or friendly work-item reference.
+pub(crate) fn resolve_work_item(db: &WorkDb, reference: &str) -> Result<String, Box<Status>> {
+    db.resolve_work_item_ref_strict(reference).map_err(|error| {
+        let message = error.to_string();
+        if message.contains(boss_protocol::WORK_ITEM_ID_NOT_FOUND_MARKER) {
+            Box::new(Status::not_found(message))
+        } else {
+            Box::new(Status::invalid_argument(message))
+        }
+    })
+}
