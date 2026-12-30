@@ -1,0 +1,152 @@
+{
+  "additions": 1784,
+  "baseRefOid": "97db22f5bb3fcb02dc105cf6973cc57de3810104",
+  "changedFiles": 24,
+  "deletions": 210,
+  "files": [
+    { "path": "AGENTS.md", "additions": 4, "deletions": 0, "changeType": "MODIFIED" },
+    {
+      "path": "tools/boss/app-macos/Sources/Ghostty/BossPaneModel.swift",
+      "additions": 36,
+      "deletions": 0,
+      "changeType": "MODIFIED"
+    },
+    {
+      "path": "tools/boss/cli/src/commands.rs",
+      "additions": 12,
+      "deletions": 0,
+      "changeType": "MODIFIED"
+    },
+    {
+      "path": "tools/boss/cli/src/handoff.rs",
+      "additions": 117,
+      "deletions": 0,
+      "changeType": "ADDED"
+    },
+    {
+      "path": "tools/boss/cli/src/main.rs",
+      "additions": 5,
+      "deletions": 0,
+      "changeType": "MODIFIED"
+    },
+    {
+      "path": "tools/boss/docs/coordinator-session-handoff.md",
+      "additions": 101,
+      "deletions": 0,
+      "changeType": "ADDED"
+    },
+    {
+      "path": "tools/boss/engine/core/src/app.rs",
+      "additions": 7,
+      "deletions": 0,
+      "changeType": "MODIFIED"
+    },
+    {
+      "path": "tools/boss/engine/core/src/app/coordinator_handoff.rs",
+      "additions": 130,
+      "deletions": 0,
+      "changeType": "ADDED"
+    },
+    {
+      "path": "tools/boss/engine/core/src/app/server.rs",
+      "additions": 8,
+      "deletions": 8,
+      "changeType": "MODIFIED"
+    },
+    {
+      "path": "tools/boss/engine/core/src/app/sessions.rs",
+      "additions": 17,
+      "deletions": 14,
+      "changeType": "MODIFIED"
+    },
+    {
+      "path": "tools/boss/engine/core/src/app/tests.rs",
+      "additions": 1,
+      "deletions": 0,
+      "changeType": "MODIFIED"
+    },
+    {
+      "path": "tools/boss/engine/core/src/app/tests/coordinator_handoff.rs",
+      "additions": 147,
+      "deletions": 0,
+      "changeType": "ADDED"
+    },
+    {
+      "path": "tools/boss/engine/core/src/coordinator_handoff.rs",
+      "additions": 594,
+      "deletions": 0,
+      "changeType": "ADDED"
+    },
+    {
+      "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
+      "additions": 458,
+      "deletions": 170,
+      "changeType": "MODIFIED"
+    },
+    {
+      "path": "tools/boss/engine/core/src/lib.rs",
+      "additions": 1,
+      "deletions": 0,
+      "changeType": "MODIFIED"
+    },
+    {
+      "path": "tools/boss/engine/core/src/work/coordinator_tmux.rs",
+      "additions": 26,
+      "deletions": 5,
+      "changeType": "MODIFIED"
+    },
+    {
+      "path": "tools/boss/engine/worker-policy/src/policy.rs",
+      "additions": 7,
+      "deletions": 0,
+      "changeType": "MODIFIED"
+    },
+    {
+      "path": "tools/boss/engine/worker-policy/src/sanitize.rs",
+      "additions": 2,
+      "deletions": 0,
+      "changeType": "MODIFIED"
+    },
+    {
+      "path": "tools/boss/engine/worker-policy/src/tests.rs",
+      "additions": 4,
+      "deletions": 0,
+      "changeType": "MODIFIED"
+    },
+    {
+      "path": "tools/boss/protocol/src/types.rs",
+      "additions": 2,
+      "deletions": 0,
+      "changeType": "MODIFIED"
+    },
+    {
+      "path": "tools/boss/protocol/src/types/coordinator_handoff.rs",
+      "additions": 33,
+      "deletions": 0,
+      "changeType": "ADDED"
+    },
+    {
+      "path": "tools/boss/protocol/src/wire.rs",
+      "additions": 34,
+      "deletions": 13,
+      "changeType": "MODIFIED"
+    },
+    {
+      "path": "tools/boss/protocol/src/wire/events.rs",
+      "additions": 11,
+      "deletions": 0,
+      "changeType": "MODIFIED"
+    },
+    {
+      "path": "tools/boss/protocol/src/wire/frontend_event_wire_tests.rs",
+      "additions": 27,
+      "deletions": 0,
+      "changeType": "MODIFIED"
+    }
+  ],
+  "headRefOid": "725bd759480d416ffffcd39c32ab5fa99d3acc97",
+  "mergeCommit": { "oid": "1a72257051e9d7f6d7303dcd4b676e8077600d43" },
+  "mergedAt": "2026-09-03T05:12:32Z",
+  "number": 2860,
+  "title": "boss: coordinator session handoff across restarts"
+}

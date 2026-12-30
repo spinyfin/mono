@@ -1,0 +1,42 @@
+diff --git a/tools/boss/engine/app/src/app/engine_meta.rs b/tools/boss/engine/app/src/app/engine_meta.rs
+index 3a70deef7d..6bc6f68213 100644
+--- a/tools/boss/engine/app/src/app/engine_meta.rs
++++ b/tools/boss/engine/app/src/app/engine_meta.rs
+@@ -1366,6 +1366,7 @@ async fn push_app_consumed_flag(server_state: &ServerState, name: &str) {
+             | boss_feature_flags::NATIVE_DIFF_VIEWER_FLAG
+             | boss_feature_flags::MERGE_CLICK_HISTORY_FLAG
+             | boss_feature_flags::COORDINATOR_CHAT_BOTTOM_VISIBILITY_FLAG
++            | boss_feature_flags::COORDINATOR_CHAT_AGENT_STATUS_CLOCK_FLAG
+             | boss_feature_flags::COALESCE_REJECTED_WORK_TREE_REFETCH_FLAG
+     ) {
+         server_state
+diff --git a/tools/boss/engine/app/src/app/merge_reconciliation_flag_tests.rs b/tools/boss/engine/app/src/app/merge_reconciliation_flag_tests.rs
+index eedcb078b1..f3caaf0d84 100644
+--- a/tools/boss/engine/app/src/app/merge_reconciliation_flag_tests.rs
++++ b/tools/boss/engine/app/src/app/merge_reconciliation_flag_tests.rs
+@@ -21,6 +21,11 @@ async fn cli_chat_bottom_visibility_switch_reaches_open_chat_without_reconnect()
+     assert_cli_switch_reaches_app(boss_feature_flags::COORDINATOR_CHAT_BOTTOM_VISIBILITY_FLAG).await;
+ }
+ 
++#[tokio::test]
++async fn cli_agent_status_clock_switch_reaches_open_surfaces_without_reconnect() {
++    assert_cli_switch_reaches_app(boss_feature_flags::COORDINATOR_CHAT_AGENT_STATUS_CLOCK_FLAG).await;
++}
++
+ #[tokio::test]
+ async fn cli_coalesce_rejected_work_tree_refetch_switch_reaches_the_registered_app() {
+     assert_cli_switch_reaches_app(boss_feature_flags::COALESCE_REJECTED_WORK_TREE_REFETCH_FLAG).await;
+diff --git a/tools/boss/engine/feature-flags/src/flags/coordinator_chat_agent_status_clock.rs b/tools/boss/engine/feature-flags/src/flags/coordinator_chat_agent_status_clock.rs
+index ad2d399b45..ac742fe373 100644
+--- a/tools/boss/engine/feature-flags/src/flags/coordinator_chat_agent_status_clock.rs
++++ b/tools/boss/engine/feature-flags/src/flags/coordinator_chat_agent_status_clock.rs
+@@ -7,7 +7,8 @@ pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
+     name: COORDINATOR_CHAT_AGENT_STATUS_CLOCK_FLAG,
+     description: "Update running coordinator agent elapsed-time labels on a shared one-second clock \
+          independent of the transcript's SwiftUI animation schedule. DEFAULT ON. \
+-         Turn off to restore TimelineView in open chat panels. Both paths update once per second.",
++         Turn off to restore TimelineView in open chat panels and worker conversation panes. \
++         Both paths update once per second.",
+     category: "app",
+     default_enabled: true,
+     capability_id: None,

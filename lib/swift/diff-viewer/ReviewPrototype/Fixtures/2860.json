@@ -1,0 +1,100 @@
+{
+  "number": 2860,
+  "size": "Large",
+  "title": "Carry the conversation through a restart",
+  "introduction": "A replacement coordinator should not forget the decisions made minutes earlier. This change gives each fresh conversation a dated handoff from its predecessor, with uncertainty made explicit.",
+  "guideSource": "Adapted by hand from tools/boss/docs/evaluations/automatic-pr-review-guides/runs/2026-11-18/mono-2860/guide-production.md; checked against the merged PR diff.",
+  "passages": [
+    {
+      "id": "rolling",
+      "title": "Save context while the conversation is still alive",
+      "prose": "The coordinator is the long-running conversation through which the owner directs work. After it restarts, earlier decisions can disappear from its context. A machine reported as shut down can look available again; an instruction the owner reversed can return in a new brief.\n\nThe new handoff is a rolling note of facts, decisions, unfinished threads, and prohibitions. The coordinator is asked to update it when those things change. Waiting until shutdown would miss the abrupt exits this feature needs to survive.",
+      "summary": "Keep a rolling note instead of relying on shutdown.",
+      "explanation": "The prompt now asks for a replacement note during ordinary conversation and before acknowledging a restart. This improves the chance that the latest decision is already durable when a process disappears. It is still an instruction to the model, not a guarantee enforced by the engine.",
+      "context": "BossPaneModel supplies the coordinator's instructions. The new section explains how to write the note through the CLI, preserving still-current facts on each replacement. The engine can validate and deliver what is saved; it cannot infer a conversation's missing decisions from this prompt alone.",
+      "path": "tools/boss/app-macos/Sources/Ghostty/BossPaneModel.swift",
+      "key": "When to refresh it",
+      "question": "Is the note guaranteed to contain the latest decision?",
+      "answer": "No. Updating it is a model instruction. The engine guarantees storage, validation, attribution and delivery of the saved note. A sudden exit before the model writes can still lose the newest conversational facts; the new session must treat the note as dated context.",
+      "request": "Make the guide more explicit about decisions lost before the next handoff write."
+    },
+    {
+      "id": "storage",
+      "title": "Replace one bounded note, and name unreadable state",
+      "prose": "The command sends the note to the engine, which trims it, rejects blank or oversized text, and replaces one value in the existing metadata store. The record includes the write time and the recorded coordinator's launch identity. There is no growing transcript archive in this path.\n\nReading distinguishes a missing note from a note that cannot be decoded. That distinction matters to the next conversation: unreadable context is a failure to surface, not evidence that nothing needed to be remembered.",
+      "summary": "Validate and replace one durable, attributed note.",
+      "explanation": "A 16 KiB boundary keeps the handoff a brief rather than an unbounded history. Invalid writes leave the previous note available. The separate unreadable state prevents a decoding or storage problem from silently turning into an empty successful response.",
+      "context": "coordinator_handoff contains the storage helpers and pure brief composer. A metadata key stores the serialized record. Its writer token comes from the recorded coordinator session at write time; this is attribution to engine state, not independent authentication of the process that supplied the text.",
+      "path": "tools/boss/engine/core/src/coordinator_handoff.rs",
+      "key": "validate_handoff_body",
+      "question": "Does this keep a history of every note?",
+      "answer": "No. Each accepted write replaces one metadata value. The record carries the latest note, timestamp and writer token. Validation rejects blank or oversized bodies before replacing it, so an invalid write preserves the last accepted note.",
+      "request": "Show a specific example of an invalid write preserving the previous note."
+    },
+    {
+      "id": "identity",
+      "title": "Remember who is leaving before recording who arrives",
+      "prose": "A launch token identifies one coordinator session. To tell whether the outgoing session wrote the note, the engine must keep that session's identity before storing the replacement's token. Otherwise, a current handoff could be mistaken for an older one.\n\nThe fresh-session path now captures the previous record first, then composes a brief for the new launch. A conversation that survives an engine restart follows adoption instead and keeps its existing context; it does not receive another handoff.",
+      "summary": "Capture the previous identity before the new launch.",
+      "explanation": "The ordering makes attribution meaningful. Comparing the saved note's writer against the new launch token would always make a predecessor's note look old. Preserving the outgoing record lets the composer distinguish a note from the session that just ended from one left by an earlier conversation.",
+      "context": "tmux hosts the terminal session, but a tmux session can remain after the conversation process exits. The lifecycle distinguishes a missing session from a dead process and passes a start reason to start_new. Healthy matching sessions are adopted; only fresh starts go through this brief preparation.",
+      "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
+      "key": "let previous = work_db",
+      "question": "Does restarting the engine always inject another brief?",
+      "answer": "No. A surviving healthy conversation is adopted and retains its own context. The handoff is supplied on fresh coordinator launches, including replacement after a dead process or missing terminal session. The start reason explains which case happened.",
+      "request": "Add a visible example contrasting adoption with a genuinely fresh conversation."
+    },
+    {
+      "id": "delivery",
+      "title": "Make the brief the first prompt, not a file to discover",
+      "prose": "The engine writes a dated session-start brief and passes its contents as the new process's initial prompt. The incoming model does not need to discover a file or receive simulated keystrokes after launch. The brief explains why the session started and what context is available.\n\nIf writing that file fails, the launch still receives an inline notice naming the failure and pointing to the handoff command. The failure is visible rather than leaving an apparently ordinary, context-free conversation.",
+      "summary": "Deliver context at launch, with an explicit failure notice.",
+      "explanation": "Using the initial prompt places the handoff at the start of the new conversation. The fallback preserves an actionable explanation when the filesystem cannot accept the brief. Neither path proves the model will follow every instruction; they establish delivery of the context or the reason it is unavailable.",
+      "context": "prepare_session_start_brief reads the stored handoff and outgoing identity, composes text, and writes the file. start_new includes the returned shell-quoted prompt expression in the launch command. Audit events record preparation and an unwritable-brief outcome, making this path diagnosable.",
+      "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
+      "key": "could not write the session-start brief",
+      "question": "What happens if the brief file cannot be written?",
+      "answer": "The helper returns an inline prompt that names the failure and directs the conversation to retrieve the saved note with the handoff command. It also records the failure outcome. The new session can still start, but it is not told that context was delivered successfully.",
+      "request": "Add a regression that checks the inline fallback includes the file-write failure."
+    },
+    {
+      "id": "freshness",
+      "title": "Present does not mean still true",
+      "prose": "The brief compares the note's writer token with the outgoing session. A match says who wrote it; it does not certify that every fact remains current. A known different writer is labeled stale. An empty writer or missing previous record is labeled unknown rather than making up a history.\n\nAbsolute timestamps and relative ages make the gap visible. The incoming conversation is instructed to explain uncertainty and confirm time-sensitive facts before acting on them.",
+      "summary": "Separate a current writer, an old writer, and an unknown one.",
+      "explanation": "Freshness is based on identity, not a guessed age threshold. A three-minute-old note from an older session may miss a crucial reversal; an older note may still contain useful facts. The labels expose provenance while leaving the owner and conversation to reassess the facts themselves.",
+      "context": "The pure composer handles present, missing and unreadable storage states, then adds writer identity and start reason. First-ever creation has a benign no-handoff message. Missing context after an existing session is described as unavailable, so it cannot be mistaken for an intentional empty note.",
+      "path": "tools/boss/engine/core/src/coordinator_handoff.rs",
+      "key": "HANDOFF PRESENT (writer unknown)",
+      "question": "Is a matching writer enough to trust the facts?",
+      "answer": "No. It establishes that the outgoing session wrote the note. Facts can change after the write. The brief includes timestamps and asks the incoming conversation to confirm time-sensitive claims before relying on them.",
+      "request": "Emphasize that matching attribution does not certify factual freshness."
+    },
+    {
+      "id": "permissions",
+      "title": "Keep worker access at the existing boundary",
+      "prose": "The new read and write requests are marked coordinator-only in the worker policy. That reuses the existing connection-tier gate rather than creating a new permission mechanism. Ordinary non-worker connections remain governed by the existing behavior.\n\nThis is a useful place to inspect scope: the policy classification protects against worker access while that gate is enabled. It should not be described as a new independently authenticated writer identity.",
+      "summary": "Classify both commands at the worker-policy boundary.",
+      "explanation": "Both requests join the coordinator-only branch, so a worker-classified connection cannot use them when the existing tier gate is enabled. The change does not replace the connection classifier. That is why the recorded writer token should be understood as session attribution, not proof of who submitted the text.",
+      "context": "The policy maps protocol requests to access tiers. Sanitization and denial tests are supporting changes visible in All changes. Keeping those files in the inventory lets the reviewer inspect enforcement separately from the narrative's main storage and launch path.",
+      "path": "tools/boss/engine/worker-policy/src/policy.rs",
+      "key": "SetCoordinatorHandoff",
+      "question": "Does the note authenticate its author?",
+      "answer": "Not independently. The engine records the current coordinator token and uses the existing worker-tier access boundary. Attribution can distinguish sessions, but it is not a new proof that the process submitting the text is that coordinator.",
+      "request": "Clarify the distinction between access control and session attribution in the command help."
+    },
+    {
+      "id": "tests",
+      "title": "Follow one fact all the way through a restart",
+      "prose": "The lifecycle example saves a note saying a host is shut down, then simulates a dead conversation inside a surviving terminal session. The replacement gets a new launch token and a brief containing that fact, attributed to the session that just ended.\n\nOther tests cover stale, missing and corrupt notes, plus validation and handler round trips. These checks establish delivery and labeling. They do not exercise a live model's response to the handoff, which remains a separate behavioral boundary.",
+      "summary": "Verify the brief carries a saved fact into a fresh launch.",
+      "explanation": "The test crosses the lifecycle boundary that originally lost context: saved note, outgoing session, replacement launch, incoming brief. Checking the fact and the attribution label together catches both missing delivery and the subtle ordering mistake that could mark a current note stale.",
+      "context": "The lifecycle tests use fake tmux and temporary directories, so they can inspect the generated command and brief without starting a real coordinator. Handler tests separately verify replacement and rejected writes. Protocol round-trip tests and CLI wiring are available in the complete change inventory.",
+      "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
+      "key": "greyarea is shut down",
+      "question": "Does this prove the new conversation obeys the note?",
+      "answer": "No. The fake lifecycle proves that the launch receives the saved fact with the right attribution. It does not run a live model or evaluate whether that model follows the note. Delivery and model behavior are separate claims.",
+      "request": "Add a manual evaluation scenario for a reversed instruction surviving a restart."
+    }
+  ]
+}

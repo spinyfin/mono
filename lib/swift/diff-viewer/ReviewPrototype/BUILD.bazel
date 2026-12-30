@@ -1,0 +1,40 @@
+load("@build_bazel_rules_apple//apple:macos.bzl", "macos_command_line_application")
+load("@build_bazel_rules_swift//swift:swift.bzl", "swift_library")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+package(
+    default_visibility = ["//visibility:private"],
+    features = ["swift.treat_warnings_as_errors"],
+)
+
+macos_command_line_application(
+    name = "review_prototype",
+    minimum_os_version = "14.0",
+    deps = [":prototype_lib"],
+)
+
+swift_library(
+    name = "prototype_lib",
+    srcs = glob(["*.swift"]),
+    copts = [
+        "-swift-version",
+        "6",
+        "-strict-concurrency=complete",
+    ],
+    data = glob(["Fixtures/*"]),
+    module_name = "ReviewPrototype",
+    deps = [
+        "//lib/swift/diff-viewer/Sources/DiffHighlighting",
+        "//lib/swift/diff-viewer/Sources/DiffModel",
+        "//lib/swift/diff-viewer/Sources/DiffViewer",
+    ],
+)
+
+sh_test(
+    name = "prototype_test",
+    size = "small",
+    srcs = ["prototype_test.sh"],
+    args = ["$(rootpath :review_prototype)"],
+    data = [":review_prototype"] + glob(["Fixtures/*"]),
+    target_compatible_with = ["@platforms//os:macos"],
+)

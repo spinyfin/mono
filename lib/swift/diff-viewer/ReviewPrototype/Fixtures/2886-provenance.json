@@ -1,0 +1,37 @@
+{
+  "additions": 82,
+  "baseRefOid": "6f8ca35153d0fcae9aea5e9852894ea549989ca0",
+  "changedFiles": 4,
+  "deletions": 19,
+  "files": [
+    {
+      "path": "tools/boss/app-macos/Sources/EngineProcessController.swift",
+      "additions": 23,
+      "deletions": 12,
+      "changeType": "MODIFIED"
+    },
+    {
+      "path": "tools/boss/app-macos/Sources/EngineSupervisor.swift",
+      "additions": 12,
+      "deletions": 0,
+      "changeType": "MODIFIED"
+    },
+    {
+      "path": "tools/boss/app-macos/Tests/BossTests/BossCaptureTests.swift",
+      "additions": 24,
+      "deletions": 4,
+      "changeType": "MODIFIED"
+    },
+    {
+      "path": "tools/boss/app-macos/Tests/BossTests/EngineRestartPolicyTests.swift",
+      "additions": 23,
+      "deletions": 3,
+      "changeType": "MODIFIED"
+    }
+  ],
+  "headRefOid": "68e51b6cfd5cb8ccac6473273d04d57fe972d7a4",
+  "mergeCommit": { "oid": "3509ff79dc4f51a441b13973390955491e4a76ce" },
+  "mergedAt": "2026-09-03T17:57:20Z",
+  "number": 2886,
+  "title": "Preserve healthy engines on inconclusive checks"
+}
