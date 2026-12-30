@@ -452,7 +452,10 @@ mod tests {
         let agy_state = AgyRuntimeState::builder()
             .process_home(PathBuf::from("/tmp/nonexistent-agy/process-home"))
             .control_dir(PathBuf::from("/tmp/nonexistent-agy/control"))
-            .rules_root(PathBuf::from("/tmp/nonexistent-agy/rules-root"))
+            .session_settings_path(PathBuf::from("/tmp/nonexistent-agy/control/session-settings.json"))
+            .log_file(PathBuf::from("/tmp/nonexistent-agy/control/agy.log"))
+            .workspace_path(PathBuf::from("/tmp/ws"))
+            .agy_binary(PathBuf::from("/tmp/agy"))
             .build()
             .to_driver_runtime_state();
         seed_execution(&db, &chore_id, "completed", old, Some(&codex_state));
