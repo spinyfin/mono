@@ -134,6 +134,12 @@ final class CoordinatorChatToolRunExpansion {
     }
 }
 
+extension CoordinatorChatToolRunExpansion: Equatable {
+    nonisolated static func == (lhs: CoordinatorChatToolRunExpansion, rhs: CoordinatorChatToolRunExpansion) -> Bool {
+        lhs === rhs
+    }
+}
+
 private struct CoordinatorChatToolRunExpansionKey: EnvironmentKey {
     static let defaultValue: CoordinatorChatToolRunExpansion? = nil
 }

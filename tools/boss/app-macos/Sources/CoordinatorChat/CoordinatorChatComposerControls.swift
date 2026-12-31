@@ -14,6 +14,7 @@ struct CoordinatorChatComposerField: View {
     let onSend: () -> Void
     let onStop: () -> Bool
     var onImages: (NSPasteboard) -> Void = { _ in }
+    var onEditorTextChange: ((String, Bool) -> Void)? = nil
     var accessibilityIdentifier = "coordinator-chat-composer"
     var accessibilityLabel = "Message the coordinator"
 
@@ -24,6 +25,7 @@ struct CoordinatorChatComposerField: View {
                 onSend: onSend,
                 onStop: onStop,
                 onImages: onImages,
+                onEditorTextChange: onEditorTextChange,
                 accessibilityIdentifier: accessibilityIdentifier,
                 accessibilityLabel: accessibilityLabel
             )

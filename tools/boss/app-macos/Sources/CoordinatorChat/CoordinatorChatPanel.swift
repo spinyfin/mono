@@ -14,23 +14,39 @@ import SwiftUI
 /// by the conversation (pending, queued, failed), a status row with context
 /// usage and Stop, and the composer. Typing with transcript text selected
 /// quotes it into the composer.
-struct CoordinatorChatPanel: View {
-    @Environment(\.coordinatorChatRenderProbe) private var renderProbe
-    @ObservedObject var model: CoordinatorChatModel
+struct CoordinatorChatPanel: View, @MainActor Equatable {
+    let model: CoordinatorChatModel
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.model === rhs.model
+    }
+
+    var body: some View {
+        CoordinatorChatPanelContent(model: model)
+            .environment(\.coordinatorChatTailFollowControl, CoordinatorChatTailFollowControl(state: model.followState))
+            .environment(\.coordinatorChatToolRunExpansion, model.toolRunExpansion)
+            .environment(\.openURL, OpenURLAction { [weak model] url in
+                if let workItemID = CoordinatorChatLinks.workItemID(from: url) {
+                    model?.requestRevealWorkItem(workItemID)
+                    return .handled
+                }
+                return .systemAction
+            })
+            .bossMarkdown()
+    }
+}
+
+private struct CoordinatorChatPanelContent: View {
+    let model: CoordinatorChatModel
 
     private var follow: CoordinatorChatFollowState { model.followState }
 
-    private static let bottomAnchorID = "coordinator-chat-bottom"
-    private static let bottomPadding: CGFloat = 12
-    private static let rowSpacing: CGFloat = 10
-
     var body: some View {
-        let _ = AppIdleMeasurement.active?.work["chat_body", default: 0] += 1
-        let _ = renderProbe.map { $0.panelEvaluations += 1 }
+        let chrome = model.viewSlices.chrome
         VStack(spacing: 0) {
             CoordinatorThreadsPane(
                 threads: model.threads,
-                selectedThreadID: model.activeFilterThreadID,
+                selectedThreadID: chrome.activeThreadFilter?.id ?? model.activeFilterThreadID,
                 onSelectThread: { thread in
                     model.selectThreadFilter(
                         thread.id,
@@ -40,26 +56,22 @@ struct CoordinatorChatPanel: View {
                 onReveal: { model.requestRevealWorkItem($0) }
             )
 
-            if let filter = model.activeThreadFilter {
+            if let filter = chrome.activeThreadFilter {
                 threadFilterBanner(filter)
                 Divider()
             }
 
-            if model.revealErrorMessage != nil || !model.revealChoices.isEmpty {
-                revealErrorBanner
+            if chrome.revealErrorMessage != nil || !chrome.revealChoices.isEmpty {
+                revealErrorBanner(chrome: chrome)
                 Divider()
             }
 
-            if model.activeFilterThreadID == nil
-                && model.timelineEntries.isEmpty
-                && model.visibleStreamingDisplay == nil
-                && model.visibleOutgoing.isEmpty
-            {
-                if let failureReason = model.failureReason {
+            if !chrome.showsConversationList {
+                if let failureCard = chrome.emptyFailureCard {
                     ScrollView {
                         CoordinatorChatFailureCardView(
-                            state: failureCardState(reason: failureReason),
-                            actions: segmentActions
+                            state: failureCard,
+                            actions: CoordinatorChatConversationView.makeSegmentActions(model: model)
                         )
                         .padding(14)
                     }
@@ -68,18 +80,19 @@ struct CoordinatorChatPanel: View {
                     VStack(spacing: 0) {
                         // A failed initial history fetch leaves the transcript
                         // empty; keep its Retry control reachable.
-                        if model.historyLoadError != nil || model.canShowEarlierMessages {
-                            historyPaginationHeader
+                        if chrome.showsEmptyPaginationHeader {
+                            CoordinatorChatPaginationHeaderView(model: model)
                                 .padding(.horizontal, 12)
                         }
-                        emptyOrStartingState
+                        emptyOrStartingState(chrome: chrome)
                     }
                 }
             } else {
-                conversationList
+                CoordinatorChatConversationView(model: model)
+                    .equatable()
             }
 
-            if model.offFilterPendingPermissionEntryID != nil {
+            if chrome.offFilterPendingPermissionEntryID != nil {
                 offFilterPermissionBanner
             }
 
@@ -94,365 +107,25 @@ struct CoordinatorChatPanel: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .textBackgroundColor))
-        .environment(\.coordinatorChatAgentStatusClock, model.usesAgentStatusClock)
-        .environment(\.coordinatorChatTailFollowControl, CoordinatorChatTailFollowControl(state: follow))
-        .environment(\.coordinatorChatToolRunExpansion, model.toolRunExpansion)
-        .environment(\.openURL, OpenURLAction { url in
-            if let workItemID = CoordinatorChatLinks.workItemID(from: url) {
-                model.requestRevealWorkItem(workItemID)
-                return .handled
-            }
-            return .systemAction
-        })
-    }
-
-    // MARK: - Conversation List
-
-    private var conversationList: some View {
-        let waitingAgentIds = Set(model.waitingAgents.map(\.sessionId))
-        let showsJumpToLatest = model.reconcilesBottomVisibility ? !follow.isBottomVisible : !follow.isFollowing
-        let segments = model.timelineSegments
-        let lazyTailID: String? = if case .lazy? = segments.last {
-            segments.last?.id
-        } else {
-            nil
-        }
-        let tailState = currentLiveTailState
-        let actions = segmentActions
-        return ZStack(alignment: .bottomTrailing) {
-            ScrollView {
-                // Oversized messages must keep their measured height; the
-                // rows between them are virtualized. See the segment type.
-                VStack(alignment: .leading, spacing: 0) {
-                    VStack(alignment: .leading, spacing: Self.rowSpacing) {
-                        historyPaginationHeader
-                        filteredHistoryPlaceholderRow
-
-                        ForEach(segments) { segment in
-                            switch segment {
-                            case let .mounted(entry):
-                                CoordinatorChatTimelineRowView(
-                                    row: renderedRow(for: entry, waitingAgentIds: waitingAgentIds),
-                                    onAnswerPermission: actions.onAnswerPermission,
-                                    onSelectThread: actions.onSelectThread,
-                                    onShowInFullChat: actions.onShowInFullChat,
-                                    onSetMessageExpanded: actions.onSetMessageExpanded
-                                )
-                                .equatable()
-                            case let .lazy(entries, anchorAtEnd, measuresTrailingRows):
-                                CoordinatorChatLazySegmentView(
-                                    segmentID: segment.id,
-                                    anchorAtEnd: anchorAtEnd,
-                                    rowSpacing: Self.rowSpacing,
-                                    rows: entries.map { renderedRow(for: $0, waitingAgentIds: waitingAgentIds) },
-                                    liveTail: segment.id == lazyTailID ? tailState : nil,
-                                    measuresTrailingRows: measuresTrailingRows,
-                                    actions: actions
-                                )
-                                .equatable()
-                            }
-                        }
-
-                        if lazyTailID == nil, let tailState {
-                            CoordinatorChatLiveTailView(state: tailState, actions: actions)
-                        }
-                    }
-                    .padding([.top, .horizontal], 12)
-                    .padding(.bottom, Self.bottomPadding)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                    // Place the bottom marker after the transcript padding so
-                    // marker-based and edge-based bottom scrolls land on the
-                    // same offset instead of jumping by 12 points.
-                    bottomAnchor(height: 1)
-                }
-                .coordinateSpace(.named(CoordinatorChatRowFrameProbe.coordinateSpace))
-                .background(CoordinatorChatScrollLayoutCapture(
-                    follow: follow,
-                    historyPrependVersion: model.historyPrependVersion,
-                    contentVersion: model.scrollVersion,
-                    tailTargetID: currentTailRowTargetID,
-                    pendingEntryJump: model.displayedScrollJump,
-                    canJumpToEntry: model.canJumpToTimelineEntry,
-                    isSeekingEntry: model.seekingFullChatEntryID != nil
-                ))
-                .background(CoordinatorChatSelectionQuoteCapture())
-            }
-            // Markdown blocks own rich selection via `.textual.textSelection(.enabled)`
-            // and plain-text rows opt in on their leaf `Text` views; applying a second
-            // SwiftUI `.textSelection(.enabled)` on the outer ScrollView nests two
-            // selection containers over every markdown block.
-            .modifier(CoordinatorChatScrollFollowing(
-                follow: follow,
-                bottomTarget: Self.bottomAnchorID,
-                appendedMessageTarget: appendedMessageTarget,
-                contentVersion: model.scrollVersion,
-                sendVersion: model.sendScrollVersion,
-                pendingJump: model.displayedScrollJump,
-                canJumpToEntry: { model.canJumpToTimelineEntry($0) },
-                onJumpConsumed: { model.consumeScrollJump() },
-                onNearTop: { model.loadOlderHistoryIfNeeded() },
-                onFollowStateChanged: { model.noteViewportFollowing($0) }
-            ))
-            .onAppear {
-                follow.visibleAnchorResolver = { ids in
-                    model.firstVisibleDurableEntryID(in: ids)
-                }
-            }
-
-            if showsJumpToLatest {
-                CoordinatorChatJumpToLatestButton(labelPadding: CGSize(width: 10, height: 6)) {
-                    follow.pinToBottom()
-                }
-                .padding(12)
-                .help("Scroll to the latest coordinator activity and resume tail-follow")
-                .accessibilityIdentifier("coordinator-chat-jump-to-latest")
-            }
-        }
-    }
-
-    private var appendedMessageTarget: String? {
-        guard model.visibleStreamingDisplay == nil, model.visibleOutgoing.isEmpty, model.failureReason == nil,
-              case let .item(entry)? = model.timelineEntries.last,
-              entry.isLive, case .message = entry.item.kind else { return nil }
-        return entry.id
-    }
-
-    private var currentTailRowTargetID: String? {
-        if model.failureReason != nil {
-            return "coordinator-chat-failure"
-        }
-        if let lastOutgoing = model.visibleOutgoing.last {
-            return "outgoing-\(lastOutgoing.clientMessageId)"
-        }
-        if let streaming = model.visibleStreamingDisplay {
-            return "streaming-\(streaming.itemId)"
-        }
-        return model.displayTimeline.entries.last?.id
-    }
-
-    /// Keep streaming replies and pending sends in the final lazy run so
-    /// SwiftUI places them after its realized rows. As siblings of the run,
-    /// they were positioned using its estimated height and could overlap a
-    /// completed markdown reply that grew after its initial layout.
-    private var currentLiveTailState: CoordinatorChatLiveTailState? {
-        let state = CoordinatorChatLiveTailState(
-            streamingDisplay: model.visibleStreamingDisplay,
-            outgoing: model.visibleOutgoing,
-            queuedMessageLabel: model.queuedMessageLabel,
-            failureCard: model.failureReason.map(failureCardState(reason:))
-        )
-        return state.isEmpty ? nil : state
-    }
-
-    private func failureCardState(reason: String) -> CoordinatorChatFailureCardState {
-        CoordinatorChatFailureCardState(
-            reason: reason,
-            isTimelineEmpty: model.timelineEntries.isEmpty,
-            isUnauthenticated: model.connectionState.authState == .unauthenticated,
-            isCodexTarget: model.isCodexTarget,
-            isRecoveringDriverFailure: model.isRecoveringDriverFailure,
-            isSwitchingToTerminal: model.isSwitchingToTerminal,
-            isConnected: model.isConnected
-        )
-    }
-
-    private var segmentActions: CoordinatorChatSegmentActions {
-        CoordinatorChatSegmentActions(
-            onAnswerPermission: { requestId, optionId in
-                model.answerPermission(requestId: requestId, optionId: optionId)
-            },
-            onCancelQueuedMessage: { model.cancelQueuedMessage(clientMessageId: $0) },
-            onRetrySend: { clientMessageId in
-                model.retrySend(clientMessageId: clientMessageId)
-            },
-            onEditFailedSend: { clientMessageId in
-                model.editFailedSend(clientMessageId: clientMessageId)
-            },
-            onDismissFailedSend: { clientMessageId in
-                model.dismissFailedSend(clientMessageId: clientMessageId)
-            },
-            onRetryCoordinatorStart: {
-                model.requestRetryCoordinatorStart()
-            },
-            onReturnToClaudeCoordinator: {
-                model.requestReturnToClaudeCoordinator()
-            },
-            onSwitchToTerminalCoordinator: {
-                model.requestSwitchToTerminalCoordinator()
-            },
-            onSelectThread: { threadId, entryId in
-                model.selectThreadFilter(
-                    threadId,
-                    unfilteredSnapshot: follow.captureScrollSnapshot(fallbackEntryID: entryId)
-                )
-            },
-            onShowInFullChat: { entryId in
-                model.showInFullChat(itemUid: entryId)
-            },
-            onSetMessageExpanded: { entryId, expanded in
-                model.setMessageExpanded(entryId, expanded)
-            }
-        )
-    }
-
-    /// Keep the scroll target outside the lazy run so its bottom edge tracks
-    /// the document edge, including the transcript padding.
-    private func bottomAnchor(height: CGFloat) -> some View {
-        Color.clear
-            .frame(height: height)
-            .modifier(CoordinatorChatRowFrameProbe(id: Self.bottomAnchorID, tracksScrollAnchor: false))
-            .id(Self.bottomAnchorID)
-    }
-
-    @ViewBuilder
-    private var filteredHistoryPlaceholderRow: some View {
-        switch model.filteredHistoryPlaceholder {
-        case .loading:
-            HStack(spacing: 6) {
-                ProgressView()
-                    .controlSize(.mini)
-                Text("Loading messages…")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 4)
-            .accessibilityIdentifier("coordinator-chat-filter-loading")
-        case .empty:
-            Text("No messages in this thread")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 12)
-                .accessibilityIdentifier("coordinator-chat-filter-empty")
-        case nil:
-            EmptyView()
-        }
-    }
-
-    @ViewBuilder
-    private var historyPaginationHeader: some View {
-        if model.isLoadingOlderHistory {
-            HStack(spacing: 6) {
-                ProgressView()
-                    .controlSize(.mini)
-                Text("Loading earlier messages…")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 4)
-            .accessibilityIdentifier("coordinator-chat-history-loading")
-        } else if let error = model.historyLoadError {
-            HStack(spacing: 8) {
-                Image(systemName: "exclamationmark.triangle")
-                    .font(.caption2)
-                    .foregroundStyle(.orange)
-                Text(error)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-                Button("Retry") {
-                    follow.pauseFollowing()
-                    _ = model.retryOlderHistoryLoad()
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 4)
-            .accessibilityIdentifier("coordinator-chat-history-error")
-        } else if model.hasMoreHistory {
-            HStack {
-                Spacer()
-                Button {
-                    follow.pauseFollowing()
-                    _ = model.loadOlderHistoryIfNeeded()
-                } label: {
-                    Label("Load earlier messages", systemImage: "clock.arrow.circlepath")
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .background(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(Color.secondary.opacity(0.08))
-                        )
-                }
-                .buttonStyle(.plain)
-                .disabled(!model.isConnected)
-                .accessibilityIdentifier("coordinator-chat-load-earlier")
-                Spacer()
-            }
-            .padding(.vertical, 2)
-        } else {
-            CoordinatorChatShowEarlierButton(model: model)
-        }
-    }
-
-    private func renderedRow(
-        for entry: CoordinatorChatTimelineEntry,
-        waitingAgentIds: Set<String>
-    ) -> CoordinatorChatRenderedTimelineRow {
-        guard case let .item(timelineItem) = entry else {
-            return CoordinatorChatRenderedTimelineRow(
-                entry: entry,
-                liveAgentBox: nil,
-                agentItems: [],
-                peerAgent: nil,
-                coordinatorIsWaiting: false,
-                generation: nil,
-                permissionAnswer: nil,
-                canAnswerPermission: false
-            )
-        }
-        let liveAgentBox = timelineItem.isLive ? model.liveAgentBox(for: timelineItem.item) : nil
-        return CoordinatorChatRenderedTimelineRow(
-            entry: entry,
-            liveAgentBox: liveAgentBox,
-            agentItems: liveAgentBox == nil ? model.agentDescendants(of: timelineItem) : [],
-            peerAgent: model.peerAgent(for: timelineItem),
-            coordinatorIsWaiting: timelineItem.isLive
-                && (timelineItem.item.agent.map { waitingAgentIds.contains($0.sessionId) } ?? false),
-            generation: timelineItem.generationId ?? (timelineItem.isLive ? model.generation : nil),
-            permissionAnswer: timelineItem.isLive ? permissionAnswer(for: timelineItem.item) : nil,
-            canAnswerPermission: timelineItem.isLive && canAnswerPermission(for: timelineItem.item),
-            threadBadges: model.threadBadges(for: timelineItem),
-            showsJumpToFullChat: model.activeFilterThreadID != nil,
-            isMessageExpanded: model.messageExpansionOverride(for: timelineItem.id)
-        )
-    }
-
-    private func permissionAnswer(for item: CoordinatorChatItem) -> CoordinatorChatPermissionAnswerState? {
-        guard case let .permissionRequest(request) = item.kind else { return nil }
-        return model.permissionAnswers[request.requestId]
-    }
-
-    /// Connectivity is only meaningful for permission cards. Passing the live
-    /// flag to every row would make `.equatable()` miss for the whole transcript
-    /// whenever the connection flips.
-    private func canAnswerPermission(for item: CoordinatorChatItem) -> Bool {
-        guard case .permissionRequest = item.kind else { return false }
-        return model.canAnswerPermission
+        .environment(\.coordinatorChatAgentStatusClock, chrome.usesAgentStatusClock)
     }
 
     // MARK: - Empty / Starting State
 
-    private var emptyOrStartingState: some View {
+    private func emptyOrStartingState(chrome: CoordinatorChatChromeSlice) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                if model.isConnected {
+                if chrome.isConnected {
                     ProgressView().controlSize(.small)
                 } else {
                     Image(systemName: "bolt.slash")
                         .foregroundStyle(.secondary)
                 }
-                Text(emptyHeadline)
+                Text(chrome.emptyHeadline)
                     .font(.callout.weight(.medium))
                     .foregroundStyle(.primary)
             }
-            Text(emptySubtitle)
+            Text(chrome.emptySubtitle)
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -460,32 +133,6 @@ struct CoordinatorChatPanel: View {
         }
         .padding(14)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-    }
-
-    private var emptyHeadline: String {
-        if !model.isConnected {
-            return "Disconnected from engine"
-        }
-        if model.isLoadingBacklog {
-            return "Loading coordinator conversation…"
-        }
-        switch model.connectionState.phase {
-        case .starting, .initializing:
-            return "Starting coordinator…"
-        case .working:
-            return "Coordinator is working…"
-        case .waitingForPermission:
-            return "Waiting for permission"
-        case .idle, .failed, .unknown:
-            return "Waiting for coordinator brief…"
-        }
-    }
-
-    private var emptySubtitle: String {
-        if !model.isConnected {
-            return "Conversation updates will resume automatically when the engine reconnects."
-        }
-        return "The session-start brief and the coordinator's reply will appear here."
     }
 
     // MARK: - Thread Filter Banners
@@ -545,14 +192,14 @@ struct CoordinatorChatPanel: View {
 
     // MARK: - Inline Reveal Error Banner
 
-    private var revealErrorBanner: some View {
+    private func revealErrorBanner(chrome: CoordinatorChatChromeSlice) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 6) {
                 Image(systemName: "exclamationmark.circle.fill")
                     .font(.caption)
                     .foregroundStyle(.orange)
                     .padding(.top, 1)
-                Text(model.revealErrorMessage ?? "This id exists in more than one product — which one?")
+                Text(chrome.revealErrorMessage ?? "This id exists in more than one product — which one?")
                     .font(.caption)
                     .foregroundStyle(.primary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -568,9 +215,9 @@ struct CoordinatorChatPanel: View {
                 .buttonStyle(.plain)
                 .help("Dismiss")
             }
-            if !model.revealChoices.isEmpty {
+            if !chrome.revealChoices.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
-                    ForEach(model.revealChoices) { choice in
+                    ForEach(chrome.revealChoices) { choice in
                         Button {
                             model.requestRevealWorkItem(choice.id)
                         } label: {
@@ -599,5 +246,334 @@ struct CoordinatorChatPanel: View {
         .padding(.vertical, 6)
         .background(Color.orange.opacity(0.10))
         .accessibilityIdentifier("coordinator-chat-reveal-banner")
+    }
+}
+
+/// Owns the transcript `ScrollView` and `CoordinatorChatScrollFollowing`
+/// without observing `CoordinatorChatModel`, so streaming deltas, status
+/// updates, and appended rows never reconstruct `ScrollView` or dirty
+/// `TransformScrollStorageEnvironment` across existing mounted messages.
+private struct CoordinatorChatConversationView: View, @MainActor Equatable {
+    let model: CoordinatorChatModel
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.model === rhs.model
+    }
+
+    private static let bottomAnchorID = "coordinator-chat-bottom"
+    private static let bottomPadding: CGFloat = 12
+    fileprivate static let rowSpacing: CGFloat = 10
+
+    var body: some View {
+        let follow = model.followState
+        let actions = Self.makeSegmentActions(model: model)
+        ZStack(alignment: .bottomTrailing) {
+            ScrollView {
+                // Oversized messages must keep their measured height; the
+                // rows between them are virtualized. See the segment type.
+                VStack(alignment: .leading, spacing: 0) {
+                    VStack(alignment: .leading, spacing: Self.rowSpacing) {
+                        CoordinatorChatPaginationHeaderView(model: model)
+                        CoordinatorChatFilteredPlaceholderView(model: model)
+                        CoordinatorChatTranscriptSegmentsView(model: model, actions: actions)
+                    }
+                    .padding([.top, .horizontal], 12)
+                    .padding(.bottom, Self.bottomPadding)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    // Place the bottom marker after the transcript padding so
+                    // marker-based and edge-based bottom scrolls land on the
+                    // same offset instead of jumping by 12 points.
+                    bottomAnchor(height: 1)
+                }
+                .coordinateSpace(.named(CoordinatorChatRowFrameProbe.coordinateSpace))
+                .background(CoordinatorChatScrollLayoutCapture(
+                    follow: follow,
+                    historyPrependVersion: model.historyPrependVersion,
+                    contentVersion: model.scrollVersion,
+                    tailTargetID: model.currentTailRowTargetID,
+                    pendingEntryJump: model.displayedScrollJump,
+                    canJumpToEntry: model.canJumpToTimelineEntry,
+                    isSeekingEntry: model.seekingFullChatEntryID != nil
+                ))
+                .background(CoordinatorChatSelectionQuoteCapture())
+            }
+            // Markdown blocks own rich selection via `.textual.textSelection(.enabled)`
+            // and plain-text rows opt in on their leaf `Text` views; applying a second
+            // SwiftUI `.textSelection(.enabled)` on the outer ScrollView nests two
+            // selection containers over every markdown block.
+            .modifier(CoordinatorChatScrollFollowing(
+                follow: follow,
+                bottomTarget: Self.bottomAnchorID,
+                appendedMessageTarget: model.currentAppendedMessageTarget,
+                contentVersion: model.scrollVersion,
+                sendVersion: model.sendScrollVersion,
+                pendingJump: model.displayedScrollJump,
+                canJumpToEntry: { model.canJumpToTimelineEntry($0) },
+                onJumpConsumed: { model.consumeScrollJump() },
+                onNearTop: { model.loadOlderHistoryIfNeeded() },
+                onFollowStateChanged: { model.noteViewportFollowing($0) }
+            ))
+            .onAppear {
+                follow.visibleAnchorResolver = { ids in
+                    model.firstVisibleDurableEntryID(in: ids)
+                }
+            }
+
+            CoordinatorChatJumpToLatestOverlay(model: model)
+        }
+    }
+
+    private func bottomAnchor(height: CGFloat) -> some View {
+        Color.clear
+            .frame(height: height)
+            .modifier(CoordinatorChatRowFrameProbe(id: Self.bottomAnchorID, tracksScrollAnchor: false))
+            .id(Self.bottomAnchorID)
+    }
+
+    static func makeSegmentActions(model: CoordinatorChatModel) -> CoordinatorChatSegmentActions {
+        let follow = model.followState
+        return CoordinatorChatSegmentActions(
+            onAnswerPermission: { requestId, optionId in
+                model.answerPermission(requestId: requestId, optionId: optionId)
+            },
+            onCancelQueuedMessage: { model.cancelQueuedMessage(clientMessageId: $0) },
+            onRetrySend: { clientMessageId in
+                model.retrySend(clientMessageId: clientMessageId)
+            },
+            onEditFailedSend: { clientMessageId in
+                model.editFailedSend(clientMessageId: clientMessageId)
+            },
+            onDismissFailedSend: { clientMessageId in
+                model.dismissFailedSend(clientMessageId: clientMessageId)
+            },
+            onRetryCoordinatorStart: {
+                model.requestRetryCoordinatorStart()
+            },
+            onReturnToClaudeCoordinator: {
+                model.requestReturnToClaudeCoordinator()
+            },
+            onSwitchToTerminalCoordinator: {
+                model.requestSwitchToTerminalCoordinator()
+            },
+            onSelectThread: { threadId, entryId in
+                model.selectThreadFilter(
+                    threadId,
+                    unfilteredSnapshot: follow.captureScrollSnapshot(fallbackEntryID: entryId)
+                )
+            },
+            onShowInFullChat: { entryId in
+                model.showInFullChat(itemUid: entryId)
+            },
+            onSetMessageExpanded: { entryId, expanded in
+                model.setMessageExpanded(entryId, expanded)
+            }
+        )
+    }
+}
+
+private struct CoordinatorChatJumpToLatestOverlay: View {
+    let model: CoordinatorChatModel
+
+    var body: some View {
+        let follow = model.followState
+        let reconcilesBottom = model.viewSlices.chrome.reconcilesBottomVisibility
+        let showsJumpToLatest = reconcilesBottom ? !follow.isBottomVisible : !follow.isFollowing
+        if showsJumpToLatest {
+            CoordinatorChatJumpToLatestButton(labelPadding: CGSize(width: 10, height: 6)) {
+                follow.pinToBottom()
+            }
+            .padding(12)
+            .help("Scroll to the latest coordinator activity and resume tail-follow")
+            .accessibilityIdentifier("coordinator-chat-jump-to-latest")
+        }
+    }
+}
+
+private struct CoordinatorChatFilteredPlaceholderView: View {
+    let model: CoordinatorChatModel
+
+    var body: some View {
+        switch model.viewSlices.pagination.filteredHistoryPlaceholder {
+        case .loading:
+            HStack(spacing: 6) {
+                ProgressView()
+                    .controlSize(.mini)
+                Text("Loading messages…")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 4)
+            .accessibilityIdentifier("coordinator-chat-filter-loading")
+        case .empty:
+            Text("No messages in this thread")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 12)
+                .accessibilityIdentifier("coordinator-chat-filter-empty")
+        case nil:
+            EmptyView()
+        }
+    }
+}
+
+private struct CoordinatorChatPaginationHeaderView: View {
+    let model: CoordinatorChatModel
+
+    var body: some View {
+        let pagination = model.viewSlices.pagination
+        let follow = model.followState
+        if pagination.isLoadingOlderHistory {
+            HStack(spacing: 6) {
+                ProgressView()
+                    .controlSize(.mini)
+                Text("Loading earlier messages…")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 4)
+            .accessibilityIdentifier("coordinator-chat-history-loading")
+        } else if let error = pagination.historyLoadError {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                Text(error)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                Button("Retry") {
+                    follow.pauseFollowing()
+                    _ = model.retryOlderHistoryLoad()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 4)
+            .accessibilityIdentifier("coordinator-chat-history-error")
+        } else if pagination.hasMoreHistory {
+            HStack {
+                Spacer()
+                Button {
+                    follow.pauseFollowing()
+                    _ = model.loadOlderHistoryIfNeeded()
+                } label: {
+                    Label("Load earlier messages", systemImage: "clock.arrow.circlepath")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(Color.secondary.opacity(0.08))
+                        )
+                }
+                .buttonStyle(.plain)
+                .disabled(!pagination.isConnected)
+                .accessibilityIdentifier("coordinator-chat-load-earlier")
+                Spacer()
+            }
+            .padding(.vertical, 2)
+        } else {
+            CoordinatorChatShowEarlierButton(model: model)
+        }
+    }
+}
+
+private struct CoordinatorChatTranscriptSegmentsView: View {
+    @Environment(\.coordinatorChatRenderProbe) private var renderProbe
+    let model: CoordinatorChatModel
+    let actions: CoordinatorChatSegmentActions
+
+    var body: some View {
+        let _ = model.viewSlices.transcriptRevision
+        let _ = AppIdleMeasurement.active?.work["chat_body", default: 0] += 1
+        let _ = renderProbe.map { $0.panelEvaluations += 1 }
+        let waitingAgentIds = Set(model.waitingAgents.map(\.sessionId))
+        let segments = model.timelineSegments
+        let _ = model.syncScrollCaptureState()
+        let lazyTailID: String? = if case .lazy? = segments.last {
+            segments.last?.id
+        } else {
+            nil
+        }
+        ForEach(segments) { segment in
+            switch segment {
+            case let .mounted(entry):
+                CoordinatorChatTimelineRowView(
+                    row: renderedRow(for: entry, waitingAgentIds: waitingAgentIds),
+                    onAnswerPermission: actions.onAnswerPermission,
+                    onSelectThread: actions.onSelectThread,
+                    onShowInFullChat: actions.onShowInFullChat,
+                    onSetMessageExpanded: actions.onSetMessageExpanded
+                )
+                .equatable()
+            case let .lazy(entries, anchorAtEnd, measuresTrailingRows):
+                CoordinatorChatLazySegmentView(
+                    segmentID: segment.id,
+                    anchorAtEnd: anchorAtEnd,
+                    rowSpacing: CoordinatorChatConversationView.rowSpacing,
+                    rows: entries.map { renderedRow(for: $0, waitingAgentIds: waitingAgentIds) },
+                    liveTailBox: segment.id == lazyTailID ? model.liveTailBox : nil,
+                    measuresTrailingRows: measuresTrailingRows,
+                    actions: actions
+                )
+                .equatable()
+            }
+        }
+
+        if lazyTailID == nil {
+            CoordinatorChatLiveTailHost(box: model.liveTailBox, actions: actions)
+        }
+    }
+
+    private func renderedRow(
+        for entry: CoordinatorChatTimelineEntry,
+        waitingAgentIds: Set<String>
+    ) -> CoordinatorChatRenderedTimelineRow {
+        guard case let .item(timelineItem) = entry else {
+            return CoordinatorChatRenderedTimelineRow(
+                entry: entry,
+                liveAgentBox: nil,
+                agentItems: [],
+                peerAgent: nil,
+                coordinatorIsWaiting: false,
+                generation: nil,
+                permissionAnswer: nil,
+                canAnswerPermission: false
+            )
+        }
+        let liveAgentBox = timelineItem.isLive ? model.liveAgentBox(for: timelineItem.item) : nil
+        return CoordinatorChatRenderedTimelineRow(
+            entry: entry,
+            liveAgentBox: liveAgentBox,
+            agentItems: liveAgentBox == nil ? model.agentDescendants(of: timelineItem) : [],
+            peerAgent: model.peerAgent(for: timelineItem),
+            coordinatorIsWaiting: timelineItem.isLive
+                && (timelineItem.item.agent.map { waitingAgentIds.contains($0.sessionId) } ?? false),
+            generation: timelineItem.generationId ?? (timelineItem.isLive ? model.generation : nil),
+            permissionAnswer: timelineItem.isLive ? permissionAnswer(for: timelineItem.item) : nil,
+            canAnswerPermission: timelineItem.isLive && canAnswerPermission(for: timelineItem.item),
+            threadBadges: model.threadBadges(for: timelineItem),
+            showsJumpToFullChat: model.activeFilterThreadID != nil,
+            isMessageExpanded: model.messageExpansionOverride(for: timelineItem.id)
+        )
+    }
+
+    private func permissionAnswer(for item: CoordinatorChatItem) -> CoordinatorChatPermissionAnswerState? {
+        guard case let .permissionRequest(request) = item.kind else { return nil }
+        return model.permissionAnswers[request.requestId]
+    }
+
+    /// Connectivity is only meaningful for permission cards. Passing the live
+    /// flag to every row would make `.equatable()` miss for the whole transcript
+    /// whenever the connection flips.
+    private func canAnswerPermission(for item: CoordinatorChatItem) -> Bool {
+        guard case .permissionRequest = item.kind else { return false }
+        return model.canAnswerPermission
     }
 }

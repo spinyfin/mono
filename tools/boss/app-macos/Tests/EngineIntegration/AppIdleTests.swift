@@ -1,4 +1,5 @@
 import os
+import ThrownErrorReporting
 import XCTest
 @testable import Boss
 
@@ -28,6 +29,10 @@ private enum IdleBudget {
     static let eventCPUMilliseconds = 40.0
     static let eventLayouts = 3.0
     static let eventBodies = 2.0
+    // One changing chat event or window activation may lay out the chat panel
+    // and settle scroll position without looping or stalling keystrokes.
+    static let chatEventLayouts = 4.0
+    static let chatSingleLayoutMaxMilliseconds = 100.0
 }
 
 /// One budgeted event sample, kept so a CI log shows what was measured and on
@@ -102,10 +107,10 @@ private struct IdleCPUSample {
 
 @MainActor
 final class AppIdleTests: XCTestCase {
-    func testKanbanBecomesIdle() async throws { try await check(.kanban) }
-    func testNavigatorBecomesIdle() async throws { try await check(.navigator) }
-    func testAgentsBecomeIdle() async throws { try await check(.agents) }
-    func testCoordinatorBecomesIdle() async throws { try await check(.coordinator) }
+    func testKanbanBecomesIdle() async { await reportingThrownError { try await check(.kanban) } }
+    func testNavigatorBecomesIdle() async { await reportingThrownError { try await check(.navigator) } }
+    func testAgentsBecomeIdle() async { await reportingThrownError { try await check(.agents) } }
+    func testCoordinatorBecomesIdle() async { await reportingThrownError { try await check(.coordinator) } }
 
     /// The connected window polls for critical-priority requests every five
     /// seconds, so a tick can land inside any event's window. A tick that
@@ -189,6 +194,18 @@ final class AppIdleTests: XCTestCase {
                 "\(line) counters: \(IdleCPUSample.counters(samples))")
         }
         if surface == .coordinator {
+            let largeMessages = scenario.model.coordinatorChat.items.compactMap { item -> CoordinatorChatMessageItem? in
+                if case let .message(message) = item.kind, message.text.utf8.count > 4 * 1024 { return message }
+                return nil
+            }
+            XCTAssertGreaterThanOrEqual(largeMessages.count, 25, "Expected many >4 KB messages in coordinator transcript")
+            let chatEvents = try await scenario.measureChatLayoutEvents()
+            for event in chatEvents {
+                let detail = "\(event.line) counters: \(IdleCPUSample.counters(of: event.result))"
+                XCTAssertEqual(event.scrollInLayout, 0, detail)
+                XCTAssertLessThanOrEqual(event.chatLayouts, IdleBudget.chatEventLayouts, detail)
+                XCTAssertLessThanOrEqual(event.chatLayoutMaxMs, IdleBudget.chatSingleLayoutMaxMilliseconds, detail)
+            }
             // Opt-in reproduction inputs (see the app README). CI sets neither.
             let environment = ProcessInfo.processInfo.environment
             let forceQueued = environment["BOSS_IDLE_FORCE_QUEUED"] == "1"
@@ -198,9 +215,13 @@ final class AppIdleTests: XCTestCase {
             let typing = try await scenario.measureTyping(forceQueued: forceQueued)
             hogs.stop()
             print("IDLE_TYPING \(typing.metrics)")
-            XCTAssertGreaterThanOrEqual(Double(typing.inputs), 20, typing.failureDetails)
-            XCTAssertLessThanOrEqual(typing.p95Ms, IdleBudget.inputP95Milliseconds, typing.failureDetails)
-            XCTAssertLessThanOrEqual(typing.maxMs, IdleBudget.inputMaxMilliseconds, typing.failureDetails)
+            print("IDLE_TYPING_COUNTERS \(IdleCPUSample.counters(of: typing.counters))")
+            let typingDetails = "\(typing.failureDetails)\ncounters: \(IdleCPUSample.counters(of: typing.counters))"
+            XCTAssertGreaterThanOrEqual(Double(typing.inputs), 20, typingDetails)
+            XCTAssertEqual(typing.counters["chat_scroll_in_layout", default: 0], 0, typingDetails)
+            XCTAssertLessThanOrEqual(typing.p95Ms, IdleBudget.inputP95Milliseconds, typingDetails)
+            XCTAssertLessThanOrEqual(typing.maxMs, IdleBudget.inputMaxMilliseconds, typingDetails)
+            XCTAssertLessThanOrEqual(typing.chatLayoutMaxMs, IdleBudget.chatSingleLayoutMaxMilliseconds, typingDetails)
         }
     }
 }

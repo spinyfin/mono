@@ -1,5 +1,13 @@
 import AppKit
+import Dispatch
 import SwiftUI
+
+/// Tracks whether execution is currently inside `AppIdleHostingView.layout()`
+/// for the coordinator chat surface, for non-intrusive diagnostic counters.
+@MainActor
+enum AppIdleLayoutScope {
+    fileprivate(set) static var chatLayoutDepth = 0
+}
 
 /// Counts actual AppKit work without publishing observed state. The generic
 /// root identifies the two isolated panels without adding a SwiftUI input.
@@ -29,6 +37,9 @@ final class AppIdleHostingView<Content: View>: NSHostingView<Content> {
     }
 
     override func layout() {
+        let isChat = surface == "chat"
+        if isChat { AppIdleLayoutScope.chatLayoutDepth += 1 }
+        defer { if isChat { AppIdleLayoutScope.chatLayoutDepth -= 1 } }
         guard let probe = AppIdleMeasurement.active else {
             super.layout()
             return
@@ -45,10 +56,20 @@ final class AppIdleHostingView<Content: View>: NSHostingView<Content> {
     private func measure<Result>(_ operation: String, probe: AppIdleMeasurement, body: () -> Result) -> Result {
         let key = "\(surface)_\(operation)"
         probe.work[key + "_count", default: 0] += 1
+        let wallStart = DispatchTime.now().uptimeNanoseconds
         let start = try? AppIdleMeasurement.cpuSeconds()
         let result = body()
+        let wallMs = Double(DispatchTime.now().uptimeNanoseconds - wallStart) / 1_000_000
         let elapsed = AppIdleThreadCPU.milliseconds(from: start, to: try? AppIdleMeasurement.cpuSeconds())
-        if elapsed >= 0 { probe.durations[key + "_cpu_ms", default: 0] += elapsed }
+        probe.durations[key + "_ms", default: 0] += wallMs
+        probe.recordMaximum(key + "_max_ms", wallMs)
+        if elapsed >= 0 {
+            probe.durations[key + "_cpu_ms", default: 0] += elapsed
+            probe.recordMaximum(key + "_max_cpu_ms", elapsed)
+        }
+        if surface == "chat", operation == "layout" {
+            probe.recordChatLayoutPass(wallMs: wallMs, cpuMs: elapsed)
+        }
         return result
     }
 }

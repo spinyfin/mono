@@ -230,7 +230,7 @@ private struct WorkerConversationTimeline: View {
                             WorkerConversationRowView(row: row)
                                 .equatable()
                                 .modifier(CoordinatorChatRowFrameProbe(id: row.id))
-                                .modifier(CoordinatorChatRowVisibility(entryID: row.id))
+                                .modifier(CoordinatorChatRowTextTracking(entryID: row.id))
                                 .id(row.id)
                         }
                         if let streaming = model.streaming {

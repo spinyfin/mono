@@ -50,6 +50,24 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
                     wakeLazyAnchorRow(rowID, anchor: anchor, offsetY: offsetY)
                 }
                 follow.releaseRealizedAnchorRow = { position = ScrollPosition(idType: String.self) }
+                follow.onContentVersionChanged = { next, nextAppendedTarget, nextJump in
+                    latestContentVersion = next
+                    if let nextJump {
+                        applyJump(nextJump)
+                        return
+                    }
+                    guard follow.shouldFollowLayout else { return }
+                    pendingMessageTarget = nextAppendedTarget
+                    requestTarget(trigger: "content", resetToTarget: true)
+                }
+                follow.onSendVersionChanged = { next in
+                    latestSendVersion = next
+                    requestTarget(trigger: "send", resetToTarget: true)
+                }
+                follow.onPendingJumpChanged = { jump in
+                    guard let jump else { return }
+                    applyJump(jump)
+                }
                 follow.rowFramesDidUpdate?()
                 follow.renderProbe = renderProbe
                 renderProbe?.isFollowing = { follow.isFollowing }
@@ -67,6 +85,9 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
                         // view never flashes minY = 0 while waiting for async catch-up.
                         position.scrollTo(id: bottomTarget, anchor: .bottom)
                     }
+                } else if follow.shouldFollowLayout {
+                    pendingMessageTarget = appendedMessageTarget
+                    requestTarget(trigger: "appear", resetToTarget: true)
                 }
             }
             .onDisappear {
@@ -74,6 +95,9 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
                 follow.layoutChanged = nil
                 follow.positionReadingAnchorRow = nil
                 follow.releaseRealizedAnchorRow = nil
+                follow.onContentVersionChanged = nil
+                follow.onSendVersionChanged = nil
+                follow.onPendingJumpChanged = nil
                 follow.renderProbe = nil
                 renderProbe?.isFollowing = nil
                 renderProbe?.scrollToEdge = nil
@@ -111,7 +135,7 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
                 }
                 onFollowStateChanged(isFollowing)
             }
-            .onChange(of: contentVersion, initial: true) { _, next in
+            .onChange(of: contentVersion) { _, next in
                 latestContentVersion = next
                 if let pendingJump {
                     applyJump(pendingJump)
@@ -175,20 +199,30 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
             catchUpAtMeasuredEdge = false
         }
         follow.scheduleCatchUpIfNeeded {
-            renderProbe?.scrollCommands += 1
             if let messageTarget = pendingMessageTarget {
                 // Realize an initial or completed reply before following the
                 // marker outside its lazy run. Measured anchors stabilize the
                 // run's height, but a marker-only initial scroll can still leave
                 // lazy markdown unselectable during scrollback.
                 pendingMessageTarget = nil
+                if !pendingEdgeCatchUp,
+                   follow.reconcileSettledFollow?() == true
+                {
+                    return
+                }
+                renderProbe?.scrollCommands += 1
                 follow.pendingTailRealizationID = messageTarget
                 follow.trace("scroll caller=ScrollFollowing trigger=\(trigger) version=\(latestContentVersion) anchor=message:\(messageTarget)")
                 position.scrollTo(id: messageTarget, anchor: .bottom)
             } else if followsMeasuredEdge {
+                renderProbe?.scrollCommands += 1
                 follow.trace("scroll caller=ScrollFollowing trigger=\(trigger) version=\(latestContentVersion) anchor=edge")
                 position.scrollTo(edge: .bottom)
             } else {
+                if !pendingEdgeCatchUp, follow.reconcileSettledFollow?() == true {
+                    return
+                }
+                renderProbe?.scrollCommands += 1
                 // ScrollPosition dedups equal targets; alternate the anchor so
                 // every catch-up request is a distinct value and is not lost.
                 alternateBottomAnchor.toggle()

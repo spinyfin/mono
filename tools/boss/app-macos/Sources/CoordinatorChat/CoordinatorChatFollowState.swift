@@ -1,5 +1,6 @@
 import AppKit
 import Observation
+import os
 import SwiftUI
 import Textual
 
@@ -23,6 +24,245 @@ struct CoordinatorChatReadingAnchor: Equatable, Sendable {
     let offsetFromSegmentTop: CGFloat?
     let segmentMinYAtCapture: CGFloat?
     let segmentHeightAtCapture: CGFloat?
+}
+
+/// Per-row observable visibility state driven by `NSScrollView` clip bounds so
+/// off-screen mounted rows can disable Textual layout tracking, unmount nested
+/// horizontal scroll containers, and freeze already-measured off-screen
+/// markdown segments at their exact measured heights without registering
+/// SwiftUI `.onScrollVisibilityChange` observers across the transcript.
+@MainActor
+@Observable
+final class CoordinatorChatRowVisibilityBox {
+    var isVisible: Bool
+    var offscreenFreezeRevision: UInt64 = 0
+
+    init(isVisible: Bool) {
+        self.isVisible = isVisible
+    }
+}
+
+/// Caches exact measured heights of parsed `CoordinatorChatMarkdownBlockView`
+/// segments per proposed column width and Dynamic Type size so off-screen
+/// mounted transcript rows can shed their ~1,000-node `StructuredText` /
+/// `EnvironmentBox` subtrees while preserving sub-pixel identical layout height.
+final class CoordinatorChatMarkdownSizeCache: Sendable {
+    struct SegmentKey: Hashable, Sendable {
+        let segmentSource: String
+        let allowCodeBlockCopy: Bool
+        let dynamicTypeSize: DynamicTypeSize
+        let halfPointWidth: Int
+    }
+
+    struct BlockIdentity: Hashable, Sendable {
+        let blockMarkdown: String
+        let allowCodeBlockCopy: Bool
+    }
+
+    private struct Storage: Sendable {
+        var segmentHeights: [SegmentKey: CGFloat] = [:]
+        var pendingTableHeights: [SegmentKey: CGFloat] = [:]
+        var widthsByDocHalfWidth: [Int: [BlockIdentity: Int]] = [:]
+        var latestHalfWidths: [BlockIdentity: Int] = [:]
+        var documentHalfPointWidth: Int = 0
+        var retireScheduled = false
+        var onOffscreenMeasurementRecorded: (@MainActor @Sendable () -> Void)?
+    }
+
+    private let storage = OSAllocatedUnfairLock(initialState: Storage())
+
+    static func halfPointWidth(_ width: CGFloat) -> Int {
+        Int((width * 2).rounded())
+    }
+
+    func setOnOffscreenMeasurementRecorded(_ handler: (@MainActor @Sendable () -> Void)?) {
+        storage.withLock { $0.onOffscreenMeasurementRecorded = handler }
+    }
+
+    func updateDocumentWidth(_ width: CGFloat) {
+        guard width > 1 else { return }
+        let next = Self.halfPointWidth(width)
+        let shouldRetire = storage.withLock { state -> Bool in
+            guard state.documentHalfPointWidth != next else { return false }
+            let hadPrevious = state.documentHalfPointWidth > 0
+            state.documentHalfPointWidth = next
+            if hadPrevious {
+                state.latestHalfWidths.removeAll()
+                return true
+            }
+            return false
+        }
+        if shouldRetire {
+            scheduleOffscreenRetireIfNeeded()
+        }
+    }
+
+    func recordSegment(
+        height: CGFloat,
+        segmentSource: String,
+        blockMarkdown: String,
+        allowCodeBlockCopy: Bool,
+        dynamicTypeSize: DynamicTypeSize,
+        proposedWidth: CGFloat,
+        isOffscreen: Bool,
+        mayContainTable: Bool
+    ) {
+        guard proposedWidth > 1 else { return }
+        let isBlank = segmentSource.dropFirst(2).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        guard height > 1 || isBlank else { return }
+
+        let halfWidth = Self.halfPointWidth(proposedWidth)
+        let blockID = BlockIdentity(
+            blockMarkdown: blockMarkdown,
+            allowCodeBlockCopy: allowCodeBlockCopy
+        )
+        let segKey = SegmentKey(
+            segmentSource: segmentSource,
+            allowCodeBlockCopy: allowCodeBlockCopy,
+            dynamicTypeSize: dynamicTypeSize,
+            halfPointWidth: halfWidth
+        )
+        let shouldRetire = storage.withLock { state -> Bool in
+            state.latestHalfWidths[blockID] = halfWidth
+            if state.documentHalfPointWidth > 0 {
+                state.widthsByDocHalfWidth[state.documentHalfPointWidth, default: [:]][blockID] = halfWidth
+            }
+            if !isOffscreen && mayContainTable {
+                if let pending = state.pendingTableHeights[segKey], abs(pending - height) < 0.5 {
+                    state.segmentHeights[segKey] = height
+                } else {
+                    state.pendingTableHeights[segKey] = height
+                }
+                return false
+            }
+            let previous = state.segmentHeights.updateValue(height, forKey: segKey)
+            state.pendingTableHeights[segKey] = height
+            return isOffscreen && (previous == nil || abs((previous ?? 0) - height) >= 0.5)
+        }
+        if shouldRetire {
+            scheduleOffscreenRetireIfNeeded()
+        }
+    }
+
+    func frozenBlockSize(
+        markdown: String,
+        allowCodeBlockCopy: Bool,
+        dynamicTypeSize: DynamicTypeSize,
+        segmentSources: [String],
+        spacing: CGFloat
+    ) -> (halfPointWidth: Int, height: CGFloat)? {
+        guard !segmentSources.isEmpty else { return nil }
+        let blockID = BlockIdentity(
+            blockMarkdown: markdown,
+            allowCodeBlockCopy: allowCodeBlockCopy
+        )
+        return storage.withLock { state in
+            let resolvedHalfWidth: Int?
+            if state.documentHalfPointWidth > 0 {
+                resolvedHalfWidth = state.widthsByDocHalfWidth[state.documentHalfPointWidth]?[blockID]
+                    ?? state.latestHalfWidths[blockID]
+            } else {
+                resolvedHalfWidth = state.latestHalfWidths[blockID]
+            }
+            guard let halfWidth = resolvedHalfWidth, halfWidth > 2 else { return nil }
+            return Self.totalHeightLocked(
+                state: state,
+                segmentSources: segmentSources,
+                allowCodeBlockCopy: allowCodeBlockCopy,
+                dynamicTypeSize: dynamicTypeSize,
+                halfPointWidth: halfWidth,
+                spacing: spacing
+            ).map { (halfWidth, $0) }
+        }
+    }
+
+    func totalHeight(
+        segmentSources: [String],
+        allowCodeBlockCopy: Bool,
+        dynamicTypeSize: DynamicTypeSize,
+        halfPointWidth: Int,
+        spacing: CGFloat
+    ) -> CGFloat? {
+        storage.withLock { state in
+            Self.totalHeightLocked(
+                state: state,
+                segmentSources: segmentSources,
+                allowCodeBlockCopy: allowCodeBlockCopy,
+                dynamicTypeSize: dynamicTypeSize,
+                halfPointWidth: halfPointWidth,
+                spacing: spacing
+            )
+        }
+    }
+
+    private static func totalHeightLocked(
+        state: Storage,
+        segmentSources: [String],
+        allowCodeBlockCopy: Bool,
+        dynamicTypeSize: DynamicTypeSize,
+        halfPointWidth: Int,
+        spacing: CGFloat
+    ) -> CGFloat? {
+        guard halfPointWidth > 2, !segmentSources.isEmpty else { return nil }
+        var total: CGFloat = 0
+        for source in segmentSources {
+            let key = SegmentKey(
+                segmentSource: source,
+                allowCodeBlockCopy: allowCodeBlockCopy,
+                dynamicTypeSize: dynamicTypeSize,
+                halfPointWidth: halfPointWidth
+            )
+            guard let segHeight = state.segmentHeights[key] else { return nil }
+            total += segHeight
+        }
+        total += spacing * CGFloat(max(0, segmentSources.count - 1))
+        return total
+    }
+
+    func noteFrozenWidthMismatch(
+        blockMarkdown: String,
+        allowCodeBlockCopy: Bool,
+        actualHalfPointWidth: Int
+    ) {
+        let blockID = BlockIdentity(
+            blockMarkdown: blockMarkdown,
+            allowCodeBlockCopy: allowCodeBlockCopy
+        )
+        storage.withLock { state in
+            state.latestHalfWidths[blockID] = actualHalfPointWidth
+            if state.documentHalfPointWidth > 0 {
+                state.widthsByDocHalfWidth[state.documentHalfPointWidth, default: [:]][blockID] = actualHalfPointWidth
+            }
+        }
+        scheduleOffscreenRetireIfNeeded()
+    }
+
+    func scheduleOffscreenRetireIfNeeded() {
+        let shouldDispatch = storage.withLock { state -> Bool in
+            guard !state.retireScheduled else { return false }
+            state.retireScheduled = true
+            return true
+        }
+        guard shouldDispatch else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let callback = self.storage.withLock { state -> (@MainActor @Sendable () -> Void)? in
+                state.retireScheduled = false
+                return state.onOffscreenMeasurementRecorded
+            }
+            callback?()
+        }
+    }
+
+    func clear() {
+        storage.withLock { state in
+            state.segmentHeights.removeAll()
+            state.pendingTableHeights.removeAll()
+            state.widthsByDocHalfWidth.removeAll()
+            state.latestHalfWidths.removeAll()
+            state.documentHalfPointWidth = 0
+        }
+    }
 }
 
 /// Keep scroll intent separate from distance to the bottom: streamed text,
@@ -58,7 +298,11 @@ final class CoordinatorChatFollowState {
     @ObservationIgnored var currentScrollOffset: (@MainActor () -> CGFloat?)?
     @ObservationIgnored var scheduleCollapseRestore: (@MainActor (String, CoordinatorChatPreExpandPosition) -> Void)?
     @ObservationIgnored let nativeRows = CoordinatorChatNativeRowGeometry()
+    @ObservationIgnored let nativeSegments = CoordinatorChatNativeRowGeometry()
+    @ObservationIgnored weak var nativeDocumentView: NSView?
+    @ObservationIgnored let markdownSizeCache = CoordinatorChatMarkdownSizeCache()
     @ObservationIgnored var prepareNativeDrawing: (@MainActor () -> Void)?
+    @ObservationIgnored var reconcileSettledFollow: (@MainActor () -> Bool)?
     @ObservationIgnored var nativeRowGeometryDidUpdate: (@MainActor (String) -> Void)?
     @ObservationIgnored var rowFrameDidReport: (@MainActor (String) -> Void)?
     @ObservationIgnored var userScrollDidEnd: (@MainActor () -> Void)?
@@ -68,6 +312,10 @@ final class CoordinatorChatFollowState {
     @ObservationIgnored var cancelExplicitEntryJump: (@MainActor () -> Void)?
     @ObservationIgnored var releaseRealizedAnchorRow: (@MainActor () -> Void)?
     @ObservationIgnored var positionReadingAnchorRow: (@MainActor (String, UnitPoint?, CGFloat) -> Void)?
+    @ObservationIgnored var onContentVersionChanged: (@MainActor (UInt64, String?, CoordinatorChatScrollJump?) -> Void)?
+    @ObservationIgnored var onSendVersionChanged: (@MainActor (UInt64) -> Void)?
+    @ObservationIgnored var onPendingJumpChanged: (@MainActor (CoordinatorChatScrollJump?) -> Void)?
+    @ObservationIgnored var onScrollCaptureStateChanged: (@MainActor (UInt64, UInt64, String?, CoordinatorChatScrollJump?, Bool) -> Void)?
     @ObservationIgnored weak var renderProbe: CoordinatorChatRenderProbe?
     @ObservationIgnored private var geometry: CoordinatorChatScrollGeometry?
     @ObservationIgnored private var nonUserBaseline: CoordinatorChatScrollGeometry?
@@ -80,10 +328,52 @@ final class CoordinatorChatFollowState {
     @ObservationIgnored private var explicitJumpScheduled = false
     @ObservationIgnored private var pendingExplicitJump: (@MainActor () -> Void)?
     @ObservationIgnored private(set) var visibleEntryIDs: Set<String> = []
+    @ObservationIgnored private(set) var textTrackingEntryIDs: Set<String> = []
+    @ObservationIgnored private var rowVisibilityBoxes: [String: CoordinatorChatRowVisibilityBox] = [:]
+    @ObservationIgnored private var hasAttachedViewport = false
+    @ObservationIgnored private var hasSyncedViewportVisibility = false
+    @ObservationIgnored private var configuredMarkdownSizeCache = false
     @ObservationIgnored var visibleAnchorResolver: (@MainActor (Set<String>) -> String?)?
-    @ObservationIgnored private(set) var rowFrames: [String: CGRect] = [:]
-    @ObservationIgnored private(set) var segmentFrames: [String: CGRect] = [:]
+    @ObservationIgnored private var storedRowFrames: [String: CGRect] = [:]
+    @ObservationIgnored private var storedSegmentFrames: [String: CGRect] = [:]
     @ObservationIgnored private var preExpandPositions: [String: CoordinatorChatPreExpandPosition] = [:]
+
+    var rowFrames: [String: CGRect] {
+        guard let doc = nativeDocumentView, nativeRows.hasBeenUsed else {
+            return storedRowFrames
+        }
+        if storedRowFrames.isEmpty {
+            return nativeRows.frames(in: doc)
+        }
+        var merged = storedRowFrames
+        for (id, frame) in nativeRows.frames(in: doc) {
+            merged[id] = frame
+        }
+        return merged
+    }
+
+    var segmentFrames: [String: CGRect] {
+        guard let doc = nativeDocumentView, nativeSegments.hasBeenUsed else {
+            return storedSegmentFrames
+        }
+        if storedSegmentFrames.isEmpty {
+            return nativeSegments.frames(in: doc)
+        }
+        var merged = storedSegmentFrames
+        for (id, frame) in nativeSegments.frames(in: doc) {
+            merged[id] = frame
+        }
+        return merged
+    }
+
+    func rowFrame(for id: String) -> CGRect? {
+        if let doc = nativeDocumentView, nativeRows.hasBeenUsed,
+           let frame = nativeRows.frame(id, in: doc)
+        {
+            return frame
+        }
+        return storedRowFrames[id]
+    }
     /// Preserved across `CoordinatorChatPanel` unmount/remount (e.g. panel collapse).
     @ObservationIgnored var needsRemountScrollRestore = false
     @ObservationIgnored var savedDetachedOffsetY: CGFloat?
@@ -126,6 +416,14 @@ final class CoordinatorChatFollowState {
         catchUpScheduled = false
         explicitJumpScheduled = false
         preExpandPositions.removeAll()
+        storedRowFrames.removeAll()
+        storedSegmentFrames.removeAll()
+        visibleEntryIDs.removeAll()
+        textTrackingEntryIDs.removeAll()
+        rowVisibilityBoxes.removeAll()
+        markdownSizeCache.clear()
+        hasAttachedViewport = false
+        hasSyncedViewportVisibility = false
         needsRemountScrollRestore = false
         savedDetachedOffsetY = nil
         savedReadingAnchor = nil
@@ -162,7 +460,7 @@ final class CoordinatorChatFollowState {
     func noteRowFrame(_ id: String, frame: CGRect?) {
         let shouldNotify = !isFollowing || !preExpandPositions.isEmpty
         if let frame {
-            let previous = rowFrames.updateValue(frame, forKey: id)
+            let previous = storedRowFrames.updateValue(frame, forKey: id)
             rowFrameDidReport?(id)
             if previous == nil, isFollowing {
                 tailRowDidRealize?(id)
@@ -170,7 +468,7 @@ final class CoordinatorChatFollowState {
             if shouldNotify, previous != frame {
                 rowFramesDidUpdate?()
             }
-        } else if rowFrames.removeValue(forKey: id) != nil, shouldNotify {
+        } else if storedRowFrames.removeValue(forKey: id) != nil, shouldNotify {
             rowFramesDidUpdate?()
         }
     }
@@ -178,11 +476,11 @@ final class CoordinatorChatFollowState {
     func noteSegmentFrame(_ id: String, frame: CGRect?) {
         let shouldNotify = !isFollowing || !preExpandPositions.isEmpty
         if let frame {
-            let previous = segmentFrames.updateValue(frame, forKey: id)
+            let previous = storedSegmentFrames.updateValue(frame, forKey: id)
             if shouldNotify, previous != frame {
                 rowFramesDidUpdate?()
             }
-        } else if segmentFrames.removeValue(forKey: id) != nil, shouldNotify {
+        } else if storedSegmentFrames.removeValue(forKey: id) != nil, shouldNotify {
             rowFramesDidUpdate?()
         }
     }
@@ -192,7 +490,7 @@ final class CoordinatorChatFollowState {
     func willExpandMessage(_ entryID: String?, expansionKey: String? = nil) {
         if let entryID {
             let offset = currentScrollOffset?() ?? geometry?.offsetY ?? 0
-            let rowOffset = rowFrames[entryID].map { $0.minY - offset }
+            let rowOffset = rowFrame(for: entryID).map { $0.minY - offset }
             preExpandPositions[expansionKey ?? entryID] = CoordinatorChatPreExpandPosition(
                 offsetY: offset,
                 rowViewportOffset: rowOffset,
@@ -220,6 +518,78 @@ final class CoordinatorChatFollowState {
             visibleEntryIDs.insert(id)
         } else {
             visibleEntryIDs.remove(id)
+        }
+    }
+
+    private func ensureMarkdownSizeCacheConfigured() {
+        guard !configuredMarkdownSizeCache else { return }
+        configuredMarkdownSizeCache = true
+        markdownSizeCache.setOnOffscreenMeasurementRecorded { [weak self] in
+            self?.bumpOffscreenFreezeRevision()
+        }
+    }
+
+    func bumpOffscreenFreezeRevision() {
+        for (_, box) in rowVisibilityBoxes where !box.isVisible {
+            box.offscreenFreezeRevision &+= 1
+        }
+    }
+
+    func noteViewportAttached(_ attached: Bool, document: NSView? = nil) {
+        ensureMarkdownSizeCacheConfigured()
+        hasAttachedViewport = attached
+        nativeDocumentView = attached ? document : nil
+        if let width = document?.frame.width, width > 1 {
+            markdownSizeCache.updateDocumentWidth(width)
+        }
+        if !attached {
+            hasSyncedViewportVisibility = false
+        }
+    }
+
+    func rowVisibilityBox(for id: String) -> CoordinatorChatRowVisibilityBox {
+        ensureMarkdownSizeCacheConfigured()
+        if let existing = rowVisibilityBoxes[id] {
+            return existing
+        }
+        let initial = !hasSyncedViewportVisibility || textTrackingEntryIDs.contains(id)
+        let box = CoordinatorChatRowVisibilityBox(isVisible: initial)
+        rowVisibilityBoxes[id] = box
+        return box
+    }
+
+    func updateViewportVisibility(
+        visible: Set<String>,
+        enteringTracking: Set<String>,
+        stayingTracking: Set<String>
+    ) {
+        ensureMarkdownSizeCacheConfigured()
+        hasAttachedViewport = true
+        visibleEntryIDs = visible
+        var nextTracking = enteringTracking
+        for id in textTrackingEntryIDs where stayingTracking.contains(id) {
+            nextTracking.insert(id)
+        }
+        if !hasSyncedViewportVisibility {
+            hasSyncedViewportVisibility = true
+            textTrackingEntryIDs = nextTracking
+            for (id, box) in rowVisibilityBoxes {
+                let next = nextTracking.contains(id)
+                if box.isVisible != next {
+                    box.isVisible = next
+                }
+            }
+            return
+        }
+        guard nextTracking != textTrackingEntryIDs else { return }
+        let changed = textTrackingEntryIDs.symmetricDifference(nextTracking)
+        textTrackingEntryIDs = nextTracking
+        for id in changed {
+            guard let box = rowVisibilityBoxes[id] else { continue }
+            let next = nextTracking.contains(id)
+            if box.isVisible != next {
+                box.isVisible = next
+            }
         }
     }
 
@@ -549,9 +919,12 @@ struct CoordinatorChatTailFollowControl: Equatable, Sendable {
     private let willCollapse: @MainActor @Sendable (String?, String?) -> Void
     private let snapshot: @MainActor @Sendable () -> CoordinatorChatUnfilteredScrollSnapshot
     private let rowVisibility: @MainActor @Sendable (String, Bool) -> Void
+    private let rowVisibilityBoxLookup: @MainActor @Sendable (String) -> CoordinatorChatRowVisibilityBox?
+    private let sizeCacheLookup: @MainActor @Sendable () -> CoordinatorChatMarkdownSizeCache?
     private let rowFrame: @MainActor @Sendable (String, CGRect?) -> Void
     private let segmentFrame: @MainActor @Sendable (String, CGRect?) -> Void
     private let nativeRow: @MainActor @Sendable (String, NSView, Bool) -> Void
+    private let nativeSegment: @MainActor @Sendable (String, NSView, Bool) -> Void
     private let prepareDrawing: @MainActor @Sendable () -> Void
 
     @MainActor
@@ -569,6 +942,12 @@ struct CoordinatorChatTailFollowControl: Equatable, Sendable {
         self.rowVisibility = { [weak state] id, isVisible in
             state?.noteRowVisibility(id, isVisible: isVisible)
         }
+        self.rowVisibilityBoxLookup = { [weak state] id in
+            state?.rowVisibilityBox(for: id)
+        }
+        self.sizeCacheLookup = { [weak state] in
+            state?.markdownSizeCache
+        }
         self.rowFrame = { [weak state] id, frame in
             state?.noteRowFrame(id, frame: frame)
         }
@@ -578,6 +957,9 @@ struct CoordinatorChatTailFollowControl: Equatable, Sendable {
         self.nativeRow = { [weak state] id, view, mounted in
             state?.nativeRows.note(id, view: view, mounted: mounted)
             state?.nativeRowGeometryDidUpdate?(id)
+        }
+        self.nativeSegment = { [weak state] id, view, mounted in
+            state?.nativeSegments.note(id, view: view, mounted: mounted)
         }
         self.prepareDrawing = { [weak state] in state?.prepareNativeDrawing?() }
         self.snapshot = { [weak state] in
@@ -611,6 +993,16 @@ struct CoordinatorChatTailFollowControl: Equatable, Sendable {
     }
 
     @MainActor
+    func rowVisibilityBox(for entryID: String) -> CoordinatorChatRowVisibilityBox? {
+        rowVisibilityBoxLookup(entryID)
+    }
+
+    @MainActor
+    var markdownSizeCache: CoordinatorChatMarkdownSizeCache? {
+        sizeCacheLookup()
+    }
+
+    @MainActor
     func noteRowFrame(_ entryID: String, frame: CGRect?) {
         rowFrame(entryID, frame)
     }
@@ -626,6 +1018,11 @@ struct CoordinatorChatTailFollowControl: Equatable, Sendable {
     }
 
     @MainActor
+    func noteNativeSegment(_ segmentID: String, view: NSView, mounted: Bool) {
+        nativeSegment(segmentID, view, mounted)
+    }
+
+    @MainActor
     func prepareForDrawing() { prepareDrawing() }
 
     static func == (lhs: Self, rhs: Self) -> Bool {
@@ -633,45 +1030,43 @@ struct CoordinatorChatTailFollowControl: Equatable, Sendable {
     }
 }
 
-/// Reports a timeline row's viewport visibility, so entering a thread filter
-/// can remember which row the reader was on. Scroll-target visibility cannot
-/// do this: rows nested inside the transcript's stacks are not scroll targets.
-struct CoordinatorChatRowVisibility: ViewModifier {
+private struct CoordinatorChatOffscreenFreezeRevisionKey: EnvironmentKey {
+    static let defaultValue: UInt64 = 0
+}
+
+extension EnvironmentValues {
+    var coordinatorChatOffscreenFreezeRevision: UInt64 {
+        get { self[CoordinatorChatOffscreenFreezeRevisionKey.self] }
+        set { self[CoordinatorChatOffscreenFreezeRevisionKey.self] = newValue }
+    }
+}
+
+/// Keeps a row's text ready for selection and mounts horizontal scroll/copy
+/// chrome only while the row is in or near the scroll viewport.
+///
+/// Driven by `CoordinatorChatScrollLayoutCapture` from `NSScrollView` clip
+/// bounds rather than SwiftUI `.onScrollVisibilityChange`, which otherwise
+/// invalidates `TransformScrollStorageEnvironment` across every mounted row on
+/// each scroll or content-height update.
+struct CoordinatorChatRowTextTracking: ViewModifier {
+    @Environment(\.coordinatorChatRenderProbe) private var renderProbe
     @Environment(\.coordinatorChatTailFollowControl) private var control
     let entryID: String
 
     func body(content: Content) -> some View {
-        content
-            // A small threshold, so a row much taller than the viewport still
-            // counts while the reader is inside it.
-            .onScrollVisibilityChange(threshold: 0.01) { isVisible in
-                control?.noteRowVisibility(entryID, isVisible: isVisible)
-            }
-            .onDisappear { control?.noteRowVisibility(entryID, isVisible: false) }
-    }
-}
-
-/// Keeps a row's text ready for selection only while the row is on screen.
-/// Every mounted row moves when the transcript follows its tail, and SwiftUI
-/// resolves the text layout of each moved row that tracks it, which made one
-/// streamed chunk cost more the longer the transcript was. A row that holds a
-/// selection keeps tracking off screen.
-struct CoordinatorChatRowTextTracking: ViewModifier {
-    @Environment(\.coordinatorChatRenderProbe) private var renderProbe
-    let entryID: String
-    @State private var isVisible = false
-
-    func body(content: Content) -> some View {
+        let box = control?.rowVisibilityBox(for: entryID)
+        let isVisible = box?.isVisible ?? true
+        let freezeRevision = box?.offscreenFreezeRevision ?? 0
         content
             .textual.textSelectionTracksLayout(isVisible)
-            // Any visible part counts, even of a row hundreds of screens tall.
-            .onScrollVisibilityChange(threshold: 0.0001) { note($0, "visible=\($0)") }
-            .onDisappear { note(false, "disappeared") }
-    }
-
-    private func note(_ visible: Bool, _ report: @autoclosure () -> String) {
-        isVisible = visible
-        renderProbe?.rowTextVisibility[entryID, default: []].append(report())
+            .environment(\.bossMarkdownViewportActive, isVisible)
+            .environment(\.coordinatorChatOffscreenFreezeRevision, freezeRevision)
+            .onChange(of: isVisible, initial: true) { _, visible in
+                renderProbe?.rowTextVisibility[entryID, default: []].append("visible=\(visible)")
+            }
+            .onDisappear {
+                renderProbe?.rowTextVisibility[entryID, default: []].append("disappeared")
+            }
     }
 }
 

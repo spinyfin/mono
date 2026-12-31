@@ -113,7 +113,7 @@ struct CoordinatorChatLazySegmentView: View, @MainActor Equatable {
     let anchorAtEnd: Bool
     let rowSpacing: CGFloat
     let rows: [CoordinatorChatRenderedTimelineRow]
-    let liveTail: CoordinatorChatLiveTailState?
+    var liveTailBox: CoordinatorChatLiveTailBox? = nil
     var measuresTrailingRows = false
     var actions: CoordinatorChatSegmentActions
 
@@ -123,7 +123,7 @@ struct CoordinatorChatLazySegmentView: View, @MainActor Equatable {
             && lhs.measuresTrailingRows == rhs.measuresTrailingRows
             && lhs.rowSpacing == rhs.rowSpacing
             && lhs.rows == rhs.rows
-            && lhs.liveTail == rhs.liveTail
+            && lhs.liveTailBox === rhs.liveTailBox
     }
 
     var body: some View {
@@ -147,13 +147,13 @@ struct CoordinatorChatLazySegmentView: View, @MainActor Equatable {
                     rowView(row)
                 }
             }
-            if !lazyRows.isEmpty || (!anchorAtEnd && liveTail != nil) {
+            if !lazyRows.isEmpty || (!anchorAtEnd && liveTailBox != nil) {
                 LazyVStack(alignment: .leading, spacing: rowSpacing) {
                     ForEach(lazyRows) { row in
                         rowView(row)
                     }
-                    if !anchorAtEnd, let liveTail {
-                        CoordinatorChatLiveTailView(state: liveTail, actions: actions)
+                    if !anchorAtEnd, let liveTailBox {
+                        CoordinatorChatLiveTailHost(box: liveTailBox, actions: actions)
                     }
                 }
             }
@@ -166,8 +166,8 @@ struct CoordinatorChatLazySegmentView: View, @MainActor Equatable {
                 ForEach(rows.suffix(measuredCount)) { row in
                     rowView(row)
                 }
-                if let liveTail {
-                    CoordinatorChatLiveTailView(state: liveTail, actions: actions)
+                if let liveTailBox {
+                    CoordinatorChatLiveTailHost(box: liveTailBox, actions: actions)
                 }
             }
         }
@@ -222,7 +222,6 @@ struct CoordinatorChatTimelineRowView: View, @MainActor Equatable {
                 ))
                 .modifier(CoordinatorChatRowFrameProbe(id: row.entry.id))
                 .modifier(CoordinatorChatRowTextTracking(entryID: row.entry.id))
-                .modifier(CoordinatorChatRowVisibility(entryID: row.entry.id))
                 .id(row.entry.id)
             } else {
                 CoordinatorChatItemRow(
@@ -246,7 +245,6 @@ struct CoordinatorChatTimelineRowView: View, @MainActor Equatable {
                 .equatable()
                 .modifier(CoordinatorChatRowFrameProbe(id: row.entry.id))
                 .modifier(CoordinatorChatRowTextTracking(entryID: row.entry.id))
-                .modifier(CoordinatorChatRowVisibility(entryID: row.entry.id))
                 .id(row.entry.id)
             }
         }
@@ -264,6 +262,19 @@ private struct CoordinatorChatLiveAgentItemRow: View {
             items: box.descendants,
             coordinatorIsWaiting: coordinatorIsWaiting
         )
+    }
+}
+
+/// Narrow `@Observable` observer so streaming deltas only re-evaluate the live
+/// tail rather than the enclosing `LazyVStack` or `ScrollView`.
+struct CoordinatorChatLiveTailHost: View {
+    let box: CoordinatorChatLiveTailBox
+    var actions: CoordinatorChatSegmentActions
+
+    var body: some View {
+        if let state = box.state {
+            CoordinatorChatLiveTailView(state: state, actions: actions)
+        }
     }
 }
 

@@ -50,10 +50,10 @@ extension CoordinatorChatModel {
 /// Sits in the status row. Unlike resetting the coordinator, this only tidies
 /// what the chat shows, so it asks for no confirmation.
 struct CoordinatorChatClearButton: View {
-    @ObservedObject var model: CoordinatorChatModel
+    let model: CoordinatorChatModel
 
     var body: some View {
-        if model.canClearChat {
+        if model.viewSlices.status.canClearChat {
             Button {
                 model.clearChat()
             } label: {
@@ -70,10 +70,10 @@ struct CoordinatorChatClearButton: View {
 
 /// Undoes a clear, from the top of the chat.
 struct CoordinatorChatShowEarlierButton: View {
-    @ObservedObject var model: CoordinatorChatModel
+    let model: CoordinatorChatModel
 
     var body: some View {
-        if model.canShowEarlierMessages {
+        if model.viewSlices.pagination.canShowEarlierMessages {
             Button {
                 model.showEarlierMessages()
             } label: {

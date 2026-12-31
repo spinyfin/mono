@@ -313,7 +313,7 @@ struct CoordinatorChatBackgroundAgentRowView: View {
 /// The clickable "N background agents running" text. Shows a pointing-hand
 /// cursor and a hover highlight, and opens the popover anchored to itself.
 struct CoordinatorChatRunningAgentsButton: View {
-    @ObservedObject var model: CoordinatorChatModel
+    let model: CoordinatorChatModel
     /// The status row's running-agents text; nil when nothing is running.
     let label: String?
     @State private var isPresented = false
