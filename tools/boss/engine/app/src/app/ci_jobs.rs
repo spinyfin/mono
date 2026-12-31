@@ -20,7 +20,7 @@ use boss_ci_log_reader::{
 use boss_github::{CiProvider, RequiredCheckFailure, pr_url};
 use boss_protocol::{
     CiFailureClassification, CiJobFailureClassification, CiJobLogExcerpt, CiJobRetryReceipt, CiJobTargetDetail,
-    FrontendEvent, FrontendRequest, GatekeeperActionKind, GatekeeperRefusal, GatekeeperResolution,
+    FrontendEvent, GatekeeperActionKind, GatekeeperRefusal, GatekeeperResolution,
 };
 use boss_work_db::gatekeeper_guard::{GatekeeperBinding, GatekeeperError};
 use tokio::sync::Mutex;
