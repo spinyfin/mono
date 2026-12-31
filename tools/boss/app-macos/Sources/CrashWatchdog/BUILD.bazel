@@ -21,6 +21,7 @@ swift_library(
     module_name = "CrashWatchdog",
     visibility = [
         "//tools/boss/app-macos:__pkg__",
+        "//tools/boss/app-macos/RunbookPrototype:__pkg__",
         "//tools/boss/app-macos/Tests/CrashWatchdog:__pkg__",
     ],
 )
