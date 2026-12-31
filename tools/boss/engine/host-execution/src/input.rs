@@ -13,9 +13,21 @@ pub async fn provision(
     run_id: &str,
     kind: boss_engine_driver::ExecutionWorkspaceKind,
 ) -> Result<Option<DriverRuntimeState>> {
+    provision_for_model(driver, workspace, prompt_utf8, run_id, kind, None).await
+}
+
+/// Variant of [`provision`] that passes the resolved model selected by dispatch.
+pub async fn provision_for_model(
+    driver: &dyn AgentDriver,
+    workspace: &Path,
+    prompt_utf8: &[u8],
+    run_id: &str,
+    kind: boss_engine_driver::ExecutionWorkspaceKind,
+    model: Option<&str>,
+) -> Result<Option<DriverRuntimeState>> {
     let prompt = std::str::from_utf8(prompt_utf8).context("initial prompt must be UTF-8")?;
     driver
-        .provision_workspace_with_kind(workspace, prompt, run_id, kind)
+        .provision_workspace_for_model(workspace, prompt, run_id, kind, model)
         .await
 }
 

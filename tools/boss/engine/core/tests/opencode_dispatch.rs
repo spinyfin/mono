@@ -30,20 +30,25 @@ use opencode_dispatch::{assertions::*, cube::TemporaryWorkspace};
 enum Provider {
     Bedrock,
     OpenRouter,
+    OpenRouterErgo,
 }
 
 impl Provider {
     fn driver(self) -> &'static str {
         match self {
             Self::Bedrock => "bedrock",
-            Self::OpenRouter => "openrouter",
+            Self::OpenRouter | Self::OpenRouterErgo => "openrouter",
         }
+    }
+
+    fn is_openrouter(self) -> bool {
+        matches!(self, Self::OpenRouter | Self::OpenRouterErgo)
     }
 
     fn mock_binary_env(self) -> &'static str {
         match self {
             Self::Bedrock => "BOSS_MOCK_BEDROCK_BIN",
-            Self::OpenRouter => "BOSS_MOCK_OPENROUTER_BIN",
+            Self::OpenRouter | Self::OpenRouterErgo => "BOSS_MOCK_OPENROUTER_BIN",
         }
     }
 
@@ -51,14 +56,31 @@ impl Provider {
     fn secret(self) -> &'static str {
         match self {
             Self::Bedrock => "FAKE_CONTRACT_SECRET",
-            Self::OpenRouter => "FAKE_OPENROUTER_SECRET",
+            Self::OpenRouter | Self::OpenRouterErgo => "FAKE_OPENROUTER_SECRET",
         }
     }
 
     fn model(self) -> &'static str {
         match self {
             Self::Bedrock => "global.amazon.ergo-1.0",
-            Self::OpenRouter => boss_engine_driver::opencode::openrouter_models::MODEL,
+            Self::OpenRouter => boss_engine_driver::opencode::openrouter_models::DEEPSEEK_FLASH_MODEL,
+            Self::OpenRouterErgo => boss_engine_driver::opencode::openrouter_models::ERGO_MODEL,
+        }
+    }
+
+    fn expected_serving_provider(self) -> &'static str {
+        match self {
+            Self::OpenRouterErgo => "InferenceNet",
+            Self::OpenRouter => "Morph",
+            Self::Bedrock => "",
+        }
+    }
+
+    fn expected_cost_nanos_per_request(self) -> i64 {
+        match self {
+            Self::OpenRouterErgo => 225_000,
+            Self::OpenRouter => 123_450,
+            Self::Bedrock => 0,
         }
     }
 }
@@ -121,8 +143,9 @@ fn fresh_opencode_dispatch_reports_progress_and_completes_turn() -> Result<()> {
     unsafe {
         std::env::remove_var("BOSS_EVENTS_SOCKET");
     }
-    for provider in [Provider::Bedrock, Provider::OpenRouter] {
-        run_provider(provider, &tmux).with_context(|| format!("{} dispatch", provider.driver()))?;
+    for provider in [Provider::Bedrock, Provider::OpenRouter, Provider::OpenRouterErgo] {
+        run_provider(provider, &tmux)
+            .with_context(|| format!("{} ({}) dispatch", provider.driver(), provider.model()))?;
     }
     Ok(())
 }
@@ -141,13 +164,12 @@ fn run_provider(provider: Provider, tmux: &Path) -> Result<()> {
         String::from_utf8_lossy(&initialized.stderr)
     );
     let mock_state = root.join("mock.json");
-    let _mock = Process(
-        Command::new(binary(provider.mock_binary_env())?)
-            .args(["--scenario", "brief", "--state-file"])
-            .arg(&mock_state)
-            .stdin(Stdio::null())
-            .spawn()?,
-    );
+    let mut mock_cmd = Command::new(binary(provider.mock_binary_env())?);
+    mock_cmd.args(["--scenario", "brief", "--state-file"]).arg(&mock_state);
+    if provider == Provider::OpenRouterErgo {
+        mock_cmd.args(["--model", "ergo"]);
+    }
+    let _mock = Process(mock_cmd.stdin(Stdio::null()).spawn()?);
     let token = root.join("token");
     fs::write(&token, provider.secret())?;
     let _home = home_override(root);
@@ -165,7 +187,8 @@ fn run_provider(provider: Provider, tmux: &Path) -> Result<()> {
             let peer: serde_json::Value = serde_json::from_slice(&fs::read(&mock_state)?)?;
             let endpoint = peer["endpoint"].as_str().context("mock endpoint")?;
             let _bedrock = (provider == Provider::Bedrock).then(|| bedrock_inputs_override(&token, Some(endpoint)));
-            let _openrouter = (provider == Provider::OpenRouter)
+            let _openrouter = provider
+                .is_openrouter()
                 .then(|| openrouter::openrouter_inputs_override(&token, Some(endpoint)));
             dispatch(provider, root, &workspace, &mock_state, tmux).await
         })
@@ -270,7 +293,8 @@ async fn exercise(provider: Provider, socket: &Path, db_path: &Path, root: &Path
             .product_id(&product.id)
             .name("Reply with contract complete")
             .autostart(false)
-            .maybe_driver((provider == Provider::OpenRouter).then(|| provider.driver()))
+            .maybe_driver(provider.is_openrouter().then(|| provider.driver()))
+            .maybe_model_override((provider == Provider::OpenRouterErgo).then(|| provider.model()))
             .build(),
     )?;
     let mut client = BossClient::connect_socket(socket.to_str().context("socket")?).await?;
@@ -315,7 +339,7 @@ async fn exercise(provider: Provider, socket: &Path, db_path: &Path, root: &Path
     );
     match provider {
         Provider::Bedrock => assert_model_request(mock_state)?,
-        Provider::OpenRouter => assert_openrouter_request(mock_state)?,
+        Provider::OpenRouter | Provider::OpenRouterErgo => assert_openrouter_request(mock_state)?,
     }
     let transcript = db
         .transcript_path_for_execution(&execution.id)?
@@ -338,9 +362,15 @@ async fn exercise(provider: Provider, socket: &Path, db_path: &Path, root: &Path
         db.get_run_progress_session_identity(&execution.id)?.is_some(),
         "engine did not observe SessionStart"
     );
-    if provider == Provider::OpenRouter {
+    if provider.is_openrouter() {
         // Capture runs behind the turn boundary, so wait for it to catch up.
-        while let Err(mismatch) = assert_recorded_openrouter_run(&db, &execution.id, mock_state) {
+        while let Err(mismatch) = assert_recorded_openrouter_run(
+            &db,
+            &execution.id,
+            mock_state,
+            provider.expected_serving_provider(),
+            provider.expected_cost_nanos_per_request(),
+        ) {
             ensure!(tokio::time::Instant::now() < deadline, "{mismatch:#}");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }

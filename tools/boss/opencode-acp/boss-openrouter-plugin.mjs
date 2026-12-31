@@ -16,11 +16,13 @@ const POLICY_FILENAME = "openrouter-policy.json";
 const REQUESTS_FILENAME = "openrouter-requests.jsonl";
 const DEFAULT_BASE_URL = "https://openrouter.ai/api/v1";
 const MODEL_ID_RE = /^[a-z0-9._-]+\/[a-z0-9._-]+$/i;
-const ENDPOINT_SLUG_RE = /^[a-z0-9._-]+\/[a-z0-9._-]+$/i;
+// OpenRouter endpoint tags may be bare (e.g. "reka"), include a quantization
+// suffix (e.g. "doubleword/mxfp4"), or include a region (e.g. "inference-net/mxfp4/us").
+const ENDPOINT_SLUG_RE = /^[a-z0-9._-]+(?:\/[a-z0-9._-]+)*$/i;
 const QUANT_RE = /^[a-z0-9._-]+$/i;
 const MAX_FIELD_LEN = 256;
 const MAX_ERROR_MESSAGE_LEN = 1000;
-const ALLOWED_POLICY_KEYS = new Set(["model", "provider", "base_url"]);
+const ALLOWED_POLICY_KEYS = new Set(["model", "provider", "base_url", "approved_providers"]);
 const ALLOWED_PROVIDER_KEYS = new Set([
   "zdr",
   "data_collection",
@@ -68,18 +70,23 @@ function parseAllowedBaseUrl(raw) {
   });
 }
 
-function validateUniqueStringList(value, field, pattern) {
+function validateUniqueStringList(value, field, pattern, prefix = "provider.") {
   if (!Array.isArray(value) || value.length === 0) {
-    throw new Error(`OpenRouter policy provider.${field} must be a non-empty array`);
+    throw new Error(`OpenRouter policy ${prefix}${field} must be a non-empty array`);
   }
   const seen = new Set();
   const out = [];
   for (const item of value) {
-    if (typeof item !== "string" || !item || item.trim() !== item || !pattern.test(item)) {
-      throw new Error(`OpenRouter policy provider.${field} contains an invalid entry`);
+    if (
+      typeof item !== "string" ||
+      !item ||
+      item.trim() !== item ||
+      (pattern && !pattern.test(item))
+    ) {
+      throw new Error(`OpenRouter policy ${prefix}${field} contains an invalid entry`);
     }
     if (seen.has(item)) {
-      throw new Error(`OpenRouter policy provider.${field} contains a duplicate entry`);
+      throw new Error(`OpenRouter policy ${prefix}${field} contains a duplicate entry`);
     }
     seen.add(item);
     out.push(item);
@@ -135,33 +142,42 @@ function loadPolicy() {
   if (typeof parsed.provider.allow_fallbacks !== "boolean") {
     throw new Error("OpenRouter policy provider.allow_fallbacks must be a boolean");
   }
-  const only = validateUniqueStringList(parsed.provider.only, "only", ENDPOINT_SLUG_RE);
-  const quantizations = validateUniqueStringList(
-    parsed.provider.quantizations,
-    "quantizations",
-    QUANT_RE,
+  const approvedProviders = new Set(
+    validateUniqueStringList(parsed.approved_providers, "approved_providers", null, ""),
   );
+  const only = validateUniqueStringList(parsed.provider.only, "only", ENDPOINT_SLUG_RE);
+  const quantizations =
+    parsed.provider.quantizations === undefined
+      ? undefined
+      : validateUniqueStringList(parsed.provider.quantizations, "quantizations", QUANT_RE);
+  const providerPolicy = {
+    zdr: true,
+    data_collection: "deny",
+    only,
+    allow_fallbacks: parsed.provider.allow_fallbacks,
+  };
+  if (quantizations !== undefined) {
+    providerPolicy.quantizations = quantizations;
+  }
   return Object.freeze({
     model: parsed.model,
     target,
-    provider: Object.freeze({
-      zdr: true,
-      data_collection: "deny",
-      only,
-      quantizations,
-      allow_fallbacks: parsed.provider.allow_fallbacks,
-    }),
+    approvedProviders,
+    provider: Object.freeze(providerPolicy),
   });
 }
 
 function cloneProviderPolicy(provider) {
-  return {
+  const out = {
     zdr: provider.zdr,
     data_collection: provider.data_collection,
     only: [...provider.only],
-    quantizations: [...provider.quantizations],
     allow_fallbacks: provider.allow_fallbacks,
   };
+  if (provider.quantizations !== undefined) {
+    out.quantizations = [...provider.quantizations];
+  }
+  return out;
 }
 
 function hasRetryAfter(response) {
@@ -226,10 +242,17 @@ function newCaptureState(status, backoffMs) {
   };
 }
 
-function applyChunkToCapture(state, chunk, secrets) {
-  if (!isPlainObject(chunk)) return;
+function applyChunkToCapture(state, chunk, secrets, approvedProviders) {
+  if (!isPlainObject(chunk)) return true;
   const provider = safeField(chunk.provider, secrets);
-  if (provider !== null) state.servingProvider = provider;
+  if (provider !== null) {
+    state.servingProvider = provider;
+    if (approvedProviders && !approvedProviders.has(provider)) {
+      state.inStreamError = true;
+      state.errorClass = "unapproved_provider";
+      return false;
+    }
+  }
   const genId = safeField(chunk.id, secrets);
   if (genId !== null) state.generationId = genId;
   if (isPlainObject(chunk.usage)) {
@@ -268,6 +291,7 @@ function applyChunkToCapture(state, chunk, secrets) {
       state.errorClass = classifyError(null, undefined, false);
     }
   }
+  return true;
 }
 
 function appendRequestRecord(home, callId, attempt, state) {
@@ -311,6 +335,7 @@ const NON_RETRYABLE_ERROR_CLASSES = new Set([
   "credits_exhausted",
   "forbidden",
   "no_compliant_provider",
+  "unapproved_provider",
 ]);
 const NON_RETRYABLE_SYNTHETIC_STATUS = 400;
 const NON_RETRYABLE_SAFE_TEXT = "request refused";
@@ -349,7 +374,7 @@ function withErrorMarker(response, errorClass, parsed, rawText, secrets) {
   );
 }
 
-function wrapSseResponse(response, home, callId, attempt, state, secrets) {
+function wrapSseResponse(response, home, callId, attempt, state, secrets, approvedProviders) {
   if (!response.body) {
     appendRequestRecord(home, callId, attempt, state);
     return response;
@@ -359,6 +384,7 @@ function wrapSseResponse(response, home, callId, attempt, state, secrets) {
   let lineBuffer = "";
   let dataLines = [];
   let flushed = false;
+  let rejectedUnapproved = false;
   const writeOnce = () => {
     if (flushed) return;
     flushed = true;
@@ -370,7 +396,8 @@ function wrapSseResponse(response, home, callId, attempt, state, secrets) {
     dataLines = [];
     if (!payload || payload === "[DONE]") return;
     try {
-      applyChunkToCapture(state, JSON.parse(payload), secrets);
+      const allowed = applyChunkToCapture(state, JSON.parse(payload), secrets, approvedProviders);
+      if (!allowed) rejectedUnapproved = true;
     } catch {
       // Ignore malformed SSE JSON payload for telemetry; upstream bytes stay untouched.
     }
@@ -412,14 +439,34 @@ function wrapSseResponse(response, home, callId, attempt, state, secrets) {
         if (done) {
           finalizeParser();
           writeOnce();
+          if (rejectedUnapproved) {
+            controller.error(
+              new Error(`boss_openrouter_error=unapproved_provider ${NON_RETRYABLE_SAFE_TEXT}`),
+            );
+            return;
+          }
           controller.close();
           return;
         }
         ingestText(decoder.decode(value, { stream: true }));
+        if (rejectedUnapproved) {
+          writeOnce();
+          try {
+            await reader.cancel("unapproved_provider");
+          } catch {
+            // Reader may already be closed or aborted.
+          }
+          controller.error(
+            new Error(`boss_openrouter_error=unapproved_provider ${NON_RETRYABLE_SAFE_TEXT}`),
+          );
+          return;
+        }
         controller.enqueue(value);
       } catch (error) {
         finalizeParser();
-        state.errorClass = "transport_error";
+        if (!rejectedUnapproved) {
+          state.errorClass = "transport_error";
+        }
         writeOnce();
         controller.error(error);
       }
@@ -631,16 +678,33 @@ export default async function BossOpenRouterPlugin(context) {
           }
           const contentType = (response.headers.get("content-type") || "").toLowerCase();
           if (contentType.includes("text/event-stream")) {
-            return wrapSseResponse(response, home, callId, attempt, state, secrets);
+            return wrapSseResponse(
+              response,
+              home,
+              callId,
+              attempt,
+              state,
+              secrets,
+              policy.approvedProviders,
+            );
           }
+          let allowed = true;
           if (contentType.includes("application/json")) {
             try {
-              applyChunkToCapture(state, await response.clone().json(), secrets);
+              allowed = applyChunkToCapture(
+                state,
+                await response.clone().json(),
+                secrets,
+                policy.approvedProviders,
+              );
             } catch {
               // Record the HTTP status even if JSON body parsing fails.
             }
           }
           appendRequestRecord(home, callId, attempt, state);
+          if (!allowed) {
+            return withErrorMarker(response, "unapproved_provider", null, "", secrets);
+          }
           return response;
         },
       });

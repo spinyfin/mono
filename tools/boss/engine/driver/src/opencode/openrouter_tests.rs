@@ -36,13 +36,18 @@ async fn openrouter_home_keeps_policy_credentials_and_telemetry_separate() {
     );
     assert!(config["provider"].get("amazon-bedrock").is_none());
     let policy = read_json("openrouter-policy.json");
-    assert_eq!(policy["model"], openrouter_models::MODEL);
+    assert_eq!(policy["model"], openrouter_models::DEEPSEEK_FLASH_MODEL);
+    assert_eq!(
+        policy["approved_providers"],
+        serde_json::json!(openrouter_models::DEEPSEEK_FLASH.approved_provider_names())
+    );
     assert_eq!(policy["provider"]["zdr"], true);
     assert_eq!(policy["provider"]["data_collection"], "deny");
     assert_eq!(
         policy["provider"]["only"],
-        serde_json::json!(openrouter_models::DEEPSEEK_FLASH.endpoints)
+        serde_json::json!(openrouter_models::DEEPSEEK_FLASH.endpoint_tags())
     );
+    assert_eq!(policy["provider"]["quantizations"], serde_json::json!(["fp8"]));
     assert!(policy["provider"].get("order").is_none());
     let secret = home.join("openrouter-key");
     assert_eq!(std::fs::read_to_string(&secret).unwrap(), "OPENROUTER_TEST_CANARY");
@@ -63,6 +68,10 @@ async fn openrouter_home_keeps_policy_credentials_and_telemetry_separate() {
     let launch = driver
         .acp_worker_launch(Some(&runtime), "openrouter-home", &workspace)
         .unwrap();
+    assert_eq!(
+        launch.session_config.expected_model_option.as_deref(),
+        Some(openrouter_models::DEEPSEEK_FLASH_MODEL_OPTION)
+    );
     assert!(launch.throttle_events_path().is_none());
     match driver.pane_conversation("openrouter-home").unwrap() {
         PaneConversation::ConversationFeed {
@@ -95,6 +104,7 @@ fn openrouter_errors_hold_for_thirty_minutes_without_echoing_provider_text() {
         ("credits_exhausted", "402"),
         ("rate_limited", "429"),
         ("no_compliant_provider", "zero-data-retention"),
+        ("unapproved_provider", "unapproved provider"),
         ("forbidden", "403"),
     ] {
         let text = format!("APIError: boss_openrouter_error={class} secret-canary");
@@ -176,4 +186,118 @@ fn openrouter_inputs_do_not_resolve_bedrock_credentials_or_endpoints() {
         openrouter_models::API_BASE_URL
     );
     assert!(!openrouter_models::accepts_model("deepseek/deepseek-v4.1-flash"));
+    assert!(!openrouter_models::accepts_model("global.amazon.ergo-1.0"));
+    assert!(openrouter_models::accepts_model(openrouter_models::ERGO_MODEL));
+    assert!(openrouter_models::accepts_model(openrouter_models::ERGO_MODEL_OPTION));
+}
+
+#[tokio::test]
+async fn openrouter_ergo_provisions_model_policy_and_expected_model_option() {
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = tmp.path().join("workspace");
+    let host = tmp.path().join("host");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&host).unwrap();
+    let key = tmp.path().join("key");
+    std::fs::write(&key, "OPENROUTER_ERGO_CANARY\n").unwrap();
+    let options = OpencodeProvisionOptions::builder()
+        .homes_root(tmp.path().join("homes"))
+        .transcripts_root(tmp.path().join("transcripts"))
+        .host_home(host)
+        .token_file(key)
+        .bedrock_endpoint("http://127.0.0.1:18004/api/v1")
+        .build();
+    let driver = OpencodeBedrockDriver::with_profile_options(&OPENROUTER_PROFILE, options);
+
+    // Unsupported/undated models are refused before provisioning.
+    for bad in ["deepseek/deepseek-v4.1-flash", "global.amazon.ergo-1.0"] {
+        assert!(
+            driver
+                .provision_workspace_for_model(
+                    &workspace,
+                    "brief",
+                    "bad-model",
+                    ExecutionWorkspaceKind::Cube,
+                    Some(bad)
+                )
+                .await
+                .is_err(),
+            "expected refusal for {bad}"
+        );
+    }
+
+    let runtime = driver
+        .provision_workspace_for_model(
+            &workspace,
+            "brief",
+            "openrouter-ergo",
+            ExecutionWorkspaceKind::Cube,
+            Some(openrouter_models::ERGO_MODEL),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let state = OpencodeRuntimeState::from_driver_runtime_state(&runtime).unwrap();
+    let read_json = |file: &str| -> Value {
+        serde_json::from_slice(&std::fs::read(state.opencode_home.join(file)).unwrap()).unwrap()
+    };
+
+    let config = read_json("xdg/config/opencode/opencode.json");
+    assert_eq!(config["model"], openrouter_models::ERGO_MODEL_OPTION);
+    assert_eq!(config["small_model"], openrouter_models::ERGO_MODEL_OPTION);
+    assert_eq!(
+        config["provider"]["openrouter"]["models"][openrouter_models::ERGO_MODEL]["limit"]["context"],
+        1_048_568
+    );
+    assert_eq!(
+        config["provider"]["openrouter"]["models"][openrouter_models::ERGO_MODEL]["limit"]["output"],
+        128_000
+    );
+
+    let policy = read_json("openrouter-policy.json");
+    assert_eq!(policy["model"], openrouter_models::ERGO_MODEL);
+    assert_eq!(policy["provider"]["zdr"], true);
+    assert_eq!(policy["provider"]["data_collection"], "deny");
+    assert_eq!(
+        policy["provider"]["quantizations"],
+        serde_json::json!(["fp4", "mxfp4", "unknown"])
+    );
+    assert!(policy["provider"].get("order").is_none());
+    let tags = openrouter_models::ERGO.endpoint_tags();
+    assert!(tags.len() >= 3);
+    assert!(!tags.contains(&"akashml/fp4"));
+    assert!(!tags.contains(&"chutes/mxfp4"));
+    assert!(!tags.contains(&"amazon-bedrock/us"));
+    assert_eq!(policy["provider"]["only"], serde_json::json!(tags));
+    assert_eq!(
+        policy["approved_providers"],
+        serde_json::json!(openrouter_models::ERGO.approved_provider_names())
+    );
+    assert!(
+        openrouter_models::ERGO
+            .endpoints
+            .iter()
+            .filter(|endpoint| endpoint.precision.is_none())
+            .count()
+            >= 2,
+        "expected unstated-precision hosts Reka and Amazon Bedrock"
+    );
+
+    let launch = driver
+        .acp_worker_launch(Some(&runtime), "openrouter-ergo", &workspace)
+        .unwrap();
+    assert_eq!(
+        launch.session_config.expected_model_option.as_deref(),
+        Some(openrouter_models::ERGO_MODEL_OPTION)
+    );
+    // Restart readoption with persisted JSON preserves model_option.
+    let reparsed = OpencodeRuntimeState::from_driver_runtime_state(&runtime).unwrap();
+    assert_eq!(
+        reparsed.model_option.as_deref(),
+        Some(openrouter_models::ERGO_MODEL_OPTION)
+    );
+    driver
+        .teardown_workspace(Some(&workspace), "openrouter-ergo", Some(&runtime))
+        .await
+        .unwrap();
 }

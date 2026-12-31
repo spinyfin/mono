@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::DriverRuntimeState;
 
-use super::profile::{BEDROCK_PROFILE, OpencodeProviderProfile};
+use super::profile::{BEDROCK_PROFILE, OpencodeModelSpec, OpencodeProviderProfile};
 
 pub const HOMES_ROOT_ENV: &str = "BOSS_OPENCODE_HOMES_ROOT";
 
@@ -40,6 +40,11 @@ pub struct OpencodeRuntimeState {
     #[serde(default)]
     pub usage_jsonl_path: Option<PathBuf>,
     pub session_id: Option<String>,
+    /// The opencode model option provisioned into `opencode.json` (for example
+    /// `openrouter/amazon/ergo-1.0`). Absent on states written before
+    /// multi-model OpenRouter support, which default to the profile's model.
+    #[serde(default)]
+    pub model_option: Option<String>,
 }
 
 impl OpencodeRuntimeState {
@@ -106,6 +111,15 @@ pub(crate) fn provision_for(
     workspace: &Path,
     run_id: &str,
 ) -> anyhow::Result<OpencodeRuntimeState> {
+    provision_for_model(profile, workspace, run_id, None)
+}
+
+pub(crate) fn provision_for_model(
+    profile: &OpencodeProviderProfile,
+    workspace: &Path,
+    run_id: &str,
+    model: Option<&str>,
+) -> anyhow::Result<OpencodeRuntimeState> {
     let token = (profile.read_credential)().ok_or_else(|| missing_credential(profile))?;
     provision_home(
         profile,
@@ -114,6 +128,7 @@ pub(crate) fn provision_for(
         run_id,
         &token,
         &ProvisionContext::resolve(profile)?,
+        model,
     )
 }
 
@@ -133,6 +148,16 @@ pub(crate) fn provision_with_for(
     run_id: &str,
     options: &OpencodeProvisionOptions,
 ) -> anyhow::Result<OpencodeRuntimeState> {
+    provision_with_for_model(profile, workspace, run_id, options, None)
+}
+
+pub(crate) fn provision_with_for_model(
+    profile: &OpencodeProviderProfile,
+    workspace: &Path,
+    run_id: &str,
+    options: &OpencodeProvisionOptions,
+    model: Option<&str>,
+) -> anyhow::Result<OpencodeRuntimeState> {
     let token = (profile.read_credential_from)(&options.token_file).ok_or_else(|| missing_credential(profile))?;
     let context = ProvisionContext {
         host_tools: crate::scoped_home::HostToolPaths::from_isolated_home(&options.host_home),
@@ -141,7 +166,7 @@ pub(crate) fn provision_with_for(
         scoped_socket_homes_root: Some(options.homes_root.clone()),
         endpoint_override: options.bedrock_endpoint.clone(),
     };
-    provision_home(profile, &options.homes_root, workspace, run_id, &token, &context)
+    provision_home(profile, &options.homes_root, workspace, run_id, &token, &context, model)
 }
 
 fn missing_credential(profile: &OpencodeProviderProfile) -> crate::DriverCredentialsUnavailable {
@@ -153,6 +178,32 @@ fn missing_credential(profile: &OpencodeProviderProfile) -> crate::DriverCredent
     crate::DriverCredentialsUnavailable::new(profile.slug, message)
 }
 
+fn resolve_openrouter_model(model: Option<&str>) -> anyhow::Result<&'static super::openrouter_models::OpenRouterModel> {
+    match model {
+        None => Ok(&super::openrouter_models::DEEPSEEK_FLASH),
+        Some(requested) => super::openrouter_models::find(requested)
+            .ok_or_else(|| anyhow::anyhow!("unsupported OpenRouter model {requested:?}")),
+    }
+}
+
+fn resolve_model_spec<'a>(
+    profile: &'a OpencodeProviderProfile,
+    openrouter_model: Option<&'static super::openrouter_models::OpenRouterModel>,
+    requested: Option<&str>,
+) -> anyhow::Result<&'a OpencodeModelSpec> {
+    if let Some(model) = openrouter_model {
+        return Ok(&model.spec);
+    }
+    if let Some(model) = requested {
+        ensure!(
+            profile.descriptor.model_menu.accepts_model(model),
+            "unsupported {} model {model:?}",
+            profile.label
+        );
+    }
+    Ok(&profile.model)
+}
+
 fn provision_home(
     profile: &OpencodeProviderProfile,
     root: &Path,
@@ -160,7 +211,12 @@ fn provision_home(
     run_id: &str,
     token: &str,
     context: &ProvisionContext,
+    requested_model: Option<&str>,
 ) -> anyhow::Result<OpencodeRuntimeState> {
+    let openrouter_model = (profile.slug == boss_protocol::DRIVER_SLUG_OPENROUTER)
+        .then(|| resolve_openrouter_model(requested_model))
+        .transpose()?;
+    let model_spec = resolve_model_spec(profile, openrouter_model, requested_model)?;
     let home = home_for_run_in(root, run_id)?;
     ensure!(home.is_absolute(), "opencode homes root must be absolute");
     fs::create_dir_all(root)?;
@@ -186,12 +242,22 @@ fn provision_home(
         &home,
         workspace,
         sessions.join("acp-journal.jsonl"),
+        model_spec.option,
     );
     crate::initial_prompt::write_private(
         &home.join(RUNTIME_STATE_FILE),
         &serde_json::to_vec(&state).context("serializing opencode runtime state")?,
     )?;
-    let result = provision_in_with(profile, &home, workspace, run_id, token, context);
+    let result = provision_in_with(
+        profile,
+        &home,
+        workspace,
+        run_id,
+        token,
+        context,
+        openrouter_model,
+        model_spec,
+    );
     if result.is_err() {
         let _ = reclaim_in(root, &home);
     }
@@ -206,6 +272,7 @@ fn runtime_state_for_in(
     home: &Path,
     workspace: &Path,
     journal_path: PathBuf,
+    model_option: &str,
 ) -> OpencodeRuntimeState {
     // Watch the real durable sessions directory alongside `acp-journal.jsonl`,
     // not `<home>/sessions/usage.jsonl`: `<home>/sessions` is a symlink, which
@@ -218,6 +285,7 @@ fn runtime_state_for_in(
         .socket_path(socket_path_in(scoped_homes_root, home))
         .journal_path(journal_path)
         .usage_jsonl_path(usage_jsonl_path)
+        .model_option(model_option)
         .build()
 }
 
@@ -367,9 +435,12 @@ pub(super) fn provision_in(
         run_id,
         token,
         &ProvisionContext::resolve(&BEDROCK_PROFILE)?,
+        None,
+        &BEDROCK_PROFILE.model,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn provision_in_with(
     profile: &OpencodeProviderProfile,
     home: &Path,
@@ -377,6 +448,8 @@ fn provision_in_with(
     run_id: &str,
     token: &str,
     context: &ProvisionContext,
+    openrouter_model: Option<&'static super::openrouter_models::OpenRouterModel>,
+    model_spec: &OpencodeModelSpec,
 ) -> anyhow::Result<OpencodeRuntimeState> {
     let host_tools = &context.host_tools;
     for leaf in ["home", "xdg/config/opencode", "xdg/data", "xdg/cache", "xdg/state"] {
@@ -398,17 +471,21 @@ fn provision_in_with(
     crate::initial_prompt::write_private(&home.join(profile.credential_filename), token.as_bytes())?;
     crate::initial_prompt::write_private(&home.join(profile.shared_plugin_filename), profile.shared_plugin_bytes)?;
     crate::initial_prompt::write_private(&home.join(profile.plugin_filename), profile.plugin_bytes)?;
-    if profile.slug == boss_protocol::DRIVER_SLUG_OPENROUTER {
+    if let Some(model) = openrouter_model {
         crate::initial_prompt::write_private(
             &home.join("openrouter-policy.json"),
-            &serde_json::to_vec_pretty(&super::openrouter_models::policy(context.endpoint_override.as_deref()))?,
+            &serde_json::to_vec_pretty(&super::openrouter_models::policy_for(
+                model,
+                context.endpoint_override.as_deref(),
+            ))?,
         )?;
     }
     let config = home.join("xdg/config/opencode");
     crate::initial_prompt::write_private(
         &config.join("opencode.json"),
-        &serde_json::to_vec_pretty(&super::config::render_with_endpoint_for(
+        &serde_json::to_vec_pretty(&super::config::render_with_endpoint_and_model(
             profile,
+            model_spec,
             home,
             context.endpoint_override.as_deref(),
         ))?,
@@ -436,6 +513,7 @@ fn provision_in_with(
         home,
         workspace,
         sessions.join("acp-journal.jsonl"),
+        model_spec.option,
     ))
 }
 

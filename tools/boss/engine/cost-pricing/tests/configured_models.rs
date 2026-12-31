@@ -13,8 +13,12 @@ use boss_protocol::{EffortLevel, ReasoningMode, ReviewModelTier};
 /// Ids that deliberately have no price row.
 const UNPRICED: &[(&str, &str)] = &[
     (
-        boss_engine_driver::opencode::openrouter_models::MODEL,
-        "OpenRouter reports actual cost per request; provider-dependent prices exclude the card-credit purchase fee",
+        boss_engine_driver::opencode::openrouter_models::DEEPSEEK_FLASH_MODEL,
+        "OpenRouter reports actual cost per request; provider-dependent prices exclude the 5.5% card-credit purchase fee",
+    ),
+    (
+        boss_engine_driver::opencode::openrouter_models::ERGO_MODEL,
+        "OpenRouter reports actual cost per request; provider-dependent prices exclude the 5.5% card-credit purchase fee",
     ),
     (kiro::KIRO_ERGO_MODEL, "Kiro bills provider credits, not tokens"),
     (kiro::KIRO_SONNET_MODEL, "Kiro bills provider credits, not tokens"),
@@ -81,6 +85,11 @@ fn configured_models() -> BTreeSet<&'static str> {
     // Ids dispatched or accepted outside the menu selectors.
     ids.insert(codex::SOL_MODEL);
     ids.extend(kiro::QUALIFIED_KIRO_MODELS);
+    ids.extend(
+        boss_engine_driver::opencode::openrouter_models::ALL_MODELS
+            .iter()
+            .copied(),
+    );
     ids.extend(agy::catalogue_families());
     // A bare family alias (`opus`) names no version; every versioned id is
     // hyphenated.

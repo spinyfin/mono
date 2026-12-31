@@ -29,7 +29,10 @@ fn failure_message(text: &str) -> Option<&'static str> {
         "credits_exhausted" => Some("OpenRouter credits are exhausted (402). Add credits to the OpenRouter account."),
         "rate_limited" => Some("OpenRouter is throttling requests (429). The driver will retry in 30 minutes."),
         "no_compliant_provider" => Some(
-            "OpenRouter has no available provider satisfying the approved fp8 and zero-data-retention policy. Privacy restrictions remain enforced.",
+            "OpenRouter has no available provider satisfying the approved host, precision and zero-data-retention policy. Privacy restrictions remain enforced.",
+        ),
+        "unapproved_provider" => Some(
+            "OpenRouter routed a response to an unapproved provider. The response was refused to enforce the approved-host and zero-data-retention policy.",
         ),
         "forbidden" => Some("OpenRouter refused access (403). Check the account and key permissions."),
         _ => None,
