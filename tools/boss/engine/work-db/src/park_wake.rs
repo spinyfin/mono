@@ -628,14 +628,11 @@ impl WorkDb {
     /// transaction that re-reads the row, so a repeated or concurrent call
     /// wakes nothing twice, and one bad row does not hold back the rest.
     pub fn wake_due_parks(&self, now: i64) -> Result<Vec<WokenPark>> {
-        let due: Vec<String> = self
-            .connect()?
-            .prepare(&format!(
-                "SELECT id FROM tasks WHERE {PENDING_WAKE} AND CAST(parked_until AS INTEGER) <= ?1
-                 ORDER BY CAST(parked_until AS INTEGER), id"
-            ))?
-            .query_map([now], |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
+        let sql = format!(
+            "SELECT id FROM tasks WHERE {PENDING_WAKE} AND CAST(parked_until AS INTEGER) <= ?1
+             ORDER BY CAST(parked_until AS INTEGER), id"
+        );
+        let due: Vec<String> = self.query_vec(&sql, [now], |row| row.get(0))?;
         let mut woken = Vec::new();
         for id in due {
             match self.wake_park(&id, now) {

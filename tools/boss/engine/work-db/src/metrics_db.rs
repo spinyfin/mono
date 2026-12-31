@@ -1,5 +1,32 @@
 use super::*;
 
+fn counter_value(row: &Row<'_>, index: usize) -> rusqlite::Result<u64> {
+    // Counters round-trip as raw bits so monotonic u64 values above i64::MAX
+    // (theoretical only — see design §"Bounded memory and disk cost") survive
+    // the encode/decode.
+    Ok(row.get::<_, i64>(index)? as u64)
+}
+
+sql_table_mapper! {
+    const SELECT_METRICS_COUNTER from "metrics_counter";
+    fn map_metrics_counter -> MetricsCounterRow {
+        name,
+        value: (counter_value),
+        updated_at_ms,
+        description,
+    }
+}
+
+sql_table_mapper! {
+    const SELECT_METRICS_GAUGE from "metrics_gauge";
+    fn map_metrics_gauge -> MetricsGaugeRow {
+        name,
+        value,
+        observed_at_ms,
+        description,
+    }
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Load every persisted counter and gauge row for the
@@ -7,33 +34,14 @@ impl WorkDb {
     /// (the caller is `metrics::seed_from_db`, which doesn't care).
     pub fn metrics_load_all(&self) -> Result<(Vec<MetricsCounterRow>, Vec<MetricsGaugeRow>)> {
         let conn = self.connect()?;
-        let mut counter_stmt = conn.prepare("SELECT name, value, updated_at_ms, description FROM metrics_counter")?;
+        let mut counter_stmt = conn.prepare(SELECT_METRICS_COUNTER)?;
         let counters: Vec<MetricsCounterRow> = counter_stmt
-            .query_map([], |row| {
-                let value_i64: i64 = row.get(1)?;
-                Ok(MetricsCounterRow {
-                    name: row.get(0)?,
-                    // Counters round-trip as raw bits so monotonic
-                    // u64 values above i64::MAX (theoretical only —
-                    // see design §"Bounded memory and disk cost")
-                    // survive the encode/decode.
-                    value: value_i64 as u64,
-                    updated_at_ms: row.get(2)?,
-                    description: row.get(3)?,
-                })
-            })?
+            .query_map([], map_metrics_counter)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
-        let mut gauge_stmt = conn.prepare("SELECT name, value, observed_at_ms, description FROM metrics_gauge")?;
+        let mut gauge_stmt = conn.prepare(SELECT_METRICS_GAUGE)?;
         let gauges: Vec<MetricsGaugeRow> = gauge_stmt
-            .query_map([], |row| {
-                Ok(MetricsGaugeRow {
-                    name: row.get(0)?,
-                    value: row.get(1)?,
-                    observed_at_ms: row.get(2)?,
-                    description: row.get(3)?,
-                })
-            })?
+            .query_map([], map_metrics_gauge)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
         Ok((counters, gauges))

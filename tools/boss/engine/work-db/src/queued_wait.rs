@@ -558,17 +558,16 @@ fn collect_dispatch_failures(conn: &Connection, execution: &WorkExecution) -> Re
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut failures = Vec::new();
+    sql_table_mapper! {
+        const DISPATCH_FAILURE_ATTEMPT_COLUMNS columns;
+        fn map_dispatch_failure_attempt -> DispatchFailureAttempt { error_text, happened_at }
+    }
     for (id, last_error, finished, created, run_error, run_finished) in rows {
-        let mut starts = conn.prepare_cached(
-            "SELECT error_text, happened_at FROM dispatch_start_failures WHERE execution_id = ?1 ORDER BY rowid",
-        )?;
+        let mut starts = conn.prepare_cached(&format!(
+            "SELECT {DISPATCH_FAILURE_ATTEMPT_COLUMNS} FROM dispatch_start_failures WHERE execution_id = ?1 ORDER BY rowid"
+        ))?;
         let recorded = starts
-            .query_map([&id], |row| {
-                Ok(DispatchFailureAttempt {
-                    error_text: row.get(0)?,
-                    happened_at: row.get(1)?,
-                })
-            })?
+            .query_map([&id], map_dispatch_failure_attempt)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         failures.extend(recorded);
         if id == current_execution_id {

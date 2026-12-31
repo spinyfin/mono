@@ -362,23 +362,34 @@ pub(crate) const REPORT_IGNORED_PROPERTIES: &str = concat!(
     ")"
 );
 
+use boss_protocol::TaskFieldAuditRow;
+
+sql_table_mapper! {
+    const TASK_FIELD_AUDIT_COLUMNS columns;
+    fn map_task_field_audit_row -> TaskFieldAuditRow {
+        property, old_value, new_value, actor, basis, changed_at, age_is_lower_bound: flag,
+        reason_code, detail, operation_id, execution_id, failure_stamp, failure_error,
+        execution_ever_ran, item_ever_ran,
+    }
+}
+
 impl WorkDb {
     /// The recorded history of one task, oldest first: its `deferred` /
     /// `autostart` changes, reconciliation notes, every execution abandonment,
     /// `merge_intent` lifecycle events, and the status moves that happened in
     /// the same operation as a flag change or abandonment.
-    pub fn list_task_field_audit(&self, work_item_id: &str) -> Result<Vec<boss_protocol::TaskFieldAuditRow>> {
+    pub fn list_task_field_audit(&self, work_item_id: &str) -> Result<Vec<TaskFieldAuditRow>> {
         self.query_vec(
-            "SELECT property, old_value, new_value, actor, basis, changed_at, age_is_lower_bound,
-                    reason_code, detail, operation_id, execution_id, failure_stamp, failure_error,
-                    execution_ever_ran, item_ever_ran
-             FROM task_status_audit a
-             WHERE work_item_id = ?1
-               AND (property = ?5 OR property = 'merge_intent' OR property IN (?2, ?3, ?4)
-                    OR (property = 'status' AND operation_id IS NOT NULL AND operation_id IN (
-                        SELECT operation_id FROM task_status_audit
-                        WHERE work_item_id = ?1 AND property IN (?2, ?3, ?4))))
-             ORDER BY id",
+            &format!(
+                "SELECT {TASK_FIELD_AUDIT_COLUMNS}
+                 FROM task_status_audit a
+                 WHERE work_item_id = ?1
+                   AND (property = ?5 OR property = 'merge_intent' OR property IN (?2, ?3, ?4)
+                        OR (property = 'status' AND operation_id IS NOT NULL AND operation_id IN (
+                            SELECT operation_id FROM task_status_audit
+                            WHERE work_item_id = ?1 AND property IN (?2, ?3, ?4))))
+                 ORDER BY id"
+            ),
             params![
                 work_item_id,
                 FLAG_PROPERTIES[0],
@@ -386,25 +397,7 @@ impl WorkDb {
                 EXECUTION_ABANDONED_PROPERTY,
                 RECONCILIATION_PROPERTY
             ],
-            |row| {
-                Ok(boss_protocol::TaskFieldAuditRow {
-                    property: row.get(0)?,
-                    old_value: row.get(1)?,
-                    new_value: row.get(2)?,
-                    actor: row.get(3)?,
-                    basis: row.get(4)?,
-                    changed_at: row.get(5)?,
-                    age_is_lower_bound: row.get(6)?,
-                    reason_code: row.get(7)?,
-                    detail: row.get(8)?,
-                    operation_id: row.get(9)?,
-                    execution_id: row.get(10)?,
-                    failure_stamp: row.get(11)?,
-                    failure_error: row.get(12)?,
-                    execution_ever_ran: row.get(13)?,
-                    item_ever_ran: row.get(14)?,
-                })
-            },
+            map_task_field_audit_row,
         )
     }
 

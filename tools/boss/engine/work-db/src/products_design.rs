@@ -878,10 +878,10 @@ impl WorkDb {
         &self,
         include_doc_only: bool,
     ) -> Result<Vec<DocBranchBackfillCandidate>> {
-        let sql = // Project-level design-doc pointer (separate from per-task
-            // `doc_*`). Kind filter here is the project-design mechanism,
-            // not the deleted per-task-doc kind gate.
-            "SELECT t.id, t.product_id, t.project_id, t.pr_url
+        // Project-level design-doc pointer (separate from per-task `doc_*`).
+        // Kind filter here is the project-design mechanism, not the deleted
+        // per-task-doc kind gate.
+        let sql = "SELECT t.id, t.product_id, t.project_id, t.pr_url
              FROM tasks t
              JOIN projects p ON t.project_id = p.id
              WHERE t.kind = 'design'
