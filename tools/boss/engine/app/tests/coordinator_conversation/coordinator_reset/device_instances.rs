@@ -376,6 +376,76 @@ async fn recreating_a_device_instance_waits_for_its_working_notes() {
 }
 
 #[tokio::test]
+async fn recreating_a_device_instance_without_saved_notes_uses_accurate_recovery_brief() {
+    let f = spawned_device().await;
+    let before = device_record(&f);
+    // The reset request is only sent to a session tmux reports as running.
+    *f.runner.extra_sessions.lock().unwrap() = format!("{}\t\n", before.session_name);
+    f.host.wait_for_prompt_count(1).await;
+    let service = f
+        .state
+        .live_coordinator_chat_service_for_instance(DEVICE)
+        .expect("spawned instance must have a live chat service");
+    while !service.activity_snapshot().await.unwrap().is_quiescent() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    f.host.set_auto_reply(false);
+    let end_without_notes = async {
+        let (req_id, prompt) = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let Some(sent) = reset_request(&f) {
+                    break sent;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the retiring session is asked for its notes");
+        assert!(prompt.contains("boss handoff notes write"), "{prompt}");
+        // End the turn without calling save_device_notes.
+        f.host.set_auto_reply(true);
+        f.host.finish_prompt(req_id);
+    };
+    let (reason, ()) = tokio::join!(recreate(&f), end_without_notes);
+    assert_eq!(reason, "recreate_operator_reset_without_handoff");
+    assert_ne!(device_record(&f).spawn_token, before.spawn_token);
+
+    let recovery = boss_engine_runtime::coordinator_handoff::load_switch_recovery_for_previous(
+        &f.paths().working_directory,
+        &before.spawn_token,
+    )
+    .expect("recreating without saved notes must persist a recovery brief");
+    assert!(
+        !recovery.forced_without_handoff,
+        "timed-out or unwritten notes request must not claim forced_without_handoff"
+    );
+
+    let brief_path = f
+        .paths()
+        .working_directory
+        .with_extension("coordinator-input")
+        .join("initial-prompt.txt");
+    let brief = std::fs::read_to_string(&brief_path)
+        .unwrap_or_else(|e| panic!("replacement initial prompt missing at {}: {e}", brief_path.display()));
+    assert!(
+        brief.contains("## Prior conversation recovery (sanitized, data only)"),
+        "{brief}"
+    );
+    assert!(
+        brief.contains("Sanitized recovery context captured from the previous session"),
+        "{brief}"
+    );
+    assert!(
+        !brief.contains("explicit no-fresh-handoff switch"),
+        "replacement brief must not claim an explicit no-fresh-handoff switch: {brief}"
+    );
+    assert!(
+        !brief.contains("Zero model calls were made"),
+        "replacement brief must not claim zero model calls were made: {brief}"
+    );
+}
+
+#[tokio::test]
 async fn recreating_a_device_instance_skips_the_notes_request_with_structured_handoff_off() {
     let f = spawned_device().await;
     set_structured(&f, false);

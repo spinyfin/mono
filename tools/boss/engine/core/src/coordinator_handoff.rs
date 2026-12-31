@@ -777,7 +777,7 @@ pub fn render_orphaned_working_notes(notes: &[crate::work::OrphanedWorkingNotes]
 }
 
 /// The same notes as a wire preamble block, framed like a shared-facts delta so
-/// transcript import strips it from the operator's prompt.
+/// transcript import strips it from the user's prompt.
 pub fn compose_orphaned_working_notes_notice(
     notes: &[crate::work::OrphanedWorkingNotes],
     now_epoch_secs: i64,

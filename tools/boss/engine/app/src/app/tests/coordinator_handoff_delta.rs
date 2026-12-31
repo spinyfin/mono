@@ -1242,3 +1242,28 @@ async fn revoked_phone_notes_reach_main_once_on_its_next_operator_turn() {
     assert!(!second.contains("- phone was mid rollout"), "{second}");
     state.shutdown_coordinator_chat().await;
 }
+
+#[tokio::test]
+async fn revoked_phone_notes_stay_pending_when_structured_handoff_is_off() {
+    let (state, dir) = test_server_state();
+    let main = spawn_live_session(&state, dir.path(), "main", "main-orphan-off-tok", true).await;
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    state
+        .work_db
+        .set_coordinator_reset_notes("- phone note stays pending", "phone-tok", "device:lost", now)
+        .unwrap();
+    state
+        .work_db
+        .hand_over_revoked_device_notes("device:lost", None, true, now)
+        .unwrap();
+    state
+        .feature_flags
+        .set(boss_feature_flags::COORDINATOR_STRUCTURED_HANDOFF_FLAG, false)
+        .unwrap();
+
+    send_operator_message(&main.service, "first", "status?").await;
+    let first = main.host.wait_for_prompt_count(1).await[0].1.clone();
+    assert!(!first.contains("- phone note stays pending"), "{first}");
+    assert_eq!(state.work_db.pending_orphaned_working_notes().unwrap().len(), 1);
+    state.shutdown_coordinator_chat().await;
+}

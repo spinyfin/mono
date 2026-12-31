@@ -937,4 +937,45 @@ mod tests {
         );
         assert!(prompt.contains("WORKING NOTES: NONE"), "{prompt}");
     }
+
+    #[test]
+    fn orphaned_working_notes_are_suppressed_with_structured_handoff_off() {
+        let db = boss_work_db::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap();
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        db.set_coordinator_reset_notes("- phone note while off", "tok-phone", "device:lost", now)
+            .unwrap();
+        db.hand_over_revoked_device_notes("device:lost", None, true, now)
+            .unwrap();
+
+        let mut brief = String::new();
+        let keys = append_orphaned_working_notes(&mut brief, &db, crate::work::MAIN_COORDINATOR_INSTANCE_ID, false);
+        assert!(keys.is_empty(), "flag-off must not return delivery keys");
+        assert!(!brief.contains("- phone note while off"), "{brief}");
+        assert_eq!(db.pending_orphaned_working_notes().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn orphaned_working_notes_are_included_once_in_main_brief_and_deleted() {
+        let db = boss_work_db::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap();
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        db.set_coordinator_reset_notes("- phone note for main", "tok-phone", "device:lost", now)
+            .unwrap();
+        db.hand_over_revoked_device_notes("device:lost", None, true, now)
+            .unwrap();
+
+        let mut brief = String::new();
+        let keys = append_orphaned_working_notes(&mut brief, &db, crate::work::MAIN_COORDINATOR_INSTANCE_ID, true);
+        assert_eq!(keys.len(), 1);
+        assert!(brief.contains("## Notes from revoked phones"), "{brief}");
+        assert!(brief.contains("- phone note for main"), "{brief}");
+
+        db.delete_delivered_orphaned_notes(&keys).unwrap();
+        assert!(db.pending_orphaned_working_notes().unwrap().is_empty());
+
+        let mut second_brief = String::new();
+        let second_keys =
+            append_orphaned_working_notes(&mut second_brief, &db, crate::work::MAIN_COORDINATOR_INSTANCE_ID, true);
+        assert!(second_keys.is_empty());
+        assert!(!second_brief.contains("- phone note for main"), "{second_brief}");
+    }
 }

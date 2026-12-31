@@ -107,7 +107,7 @@ pub(in crate::app) struct DeviceRecreate<'a> {
 /// Give the retiring phone session a bounded chance to save its notes, then
 /// freeze it and persist a recovery brief for its replacement when the notes
 /// are missing or work was interrupted. Never refuses the recreate over a
-/// failed handoff: the operator has already asked for a new session.
+/// failed handoff: the recreate has already been requested.
 ///
 /// Must be called without the instance lock held.
 pub(in crate::app) async fn prepare_device_recreate<'a>(
@@ -147,7 +147,10 @@ pub(in crate::app) async fn prepare_device_recreate<'a>(
     )
     .await;
     let written = match outcome {
-        Ok(outcome) => matches!(outcome, HandoffWaitOutcome::Written),
+        Ok(outcome) => matches!(
+            outcome,
+            HandoffWaitOutcome::Written | HandoffWaitOutcome::TurnStillActive
+        ),
         Err(error) => {
             tracing::warn!(instance_id, error = %format!("{error:#}"), "phone coordinator notes request failed");
             false
@@ -195,7 +198,7 @@ pub(in crate::app) async fn prepare_device_recreate<'a>(
                 .previous_spawn_token(&record.spawn_token)
                 .source_driver(record.driver)
                 .target_driver(server_state.snapshot_coordinator_target(false).driver)
-                .forced_without_handoff(!written)
+                .forced_without_handoff(false)
                 .maybe_prep(prep.as_ref())
                 .build(),
         )
