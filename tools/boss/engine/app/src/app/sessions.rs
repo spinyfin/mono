@@ -206,8 +206,8 @@ fn coordinator_record_matches_expected_token(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct CoordinatorTargetSnapshot {
-    driver: boss_work_db::CoordinatorDriver,
+pub(super) struct CoordinatorTargetSnapshot {
+    pub(super) driver: boss_work_db::CoordinatorDriver,
     backend: boss_protocol::CoordinatorBackend,
     model: String,
     effort: String,
@@ -276,7 +276,7 @@ impl ServerState {
         }
     }
 
-    fn snapshot_coordinator_target(&self, auto_upgrade: bool) -> CoordinatorTargetSnapshot {
+    pub(super) fn snapshot_coordinator_target(&self, auto_upgrade: bool) -> CoordinatorTargetSnapshot {
         let backend = if auto_upgrade {
             boss_protocol::CoordinatorBackend::Chat
         } else {
@@ -1734,12 +1734,15 @@ async fn replace_coordinator_through_handoff(
         if needs_recovery_brief {
             let build_res = persist_switch_recovery_brief(
                 server_state,
-                working_directory,
-                expected_spawn_token,
-                source_driver,
-                current_target.driver,
-                force_without_handoff,
-                prep.as_ref(),
+                SwitchRecoveryRequest::builder()
+                    .instance_id(boss_work_db::MAIN_COORDINATOR_INSTANCE_ID)
+                    .working_directory(working_directory)
+                    .previous_spawn_token(expected_spawn_token)
+                    .source_driver(source_driver)
+                    .target_driver(current_target.driver)
+                    .forced_without_handoff(force_without_handoff)
+                    .maybe_prep(prep.as_ref())
+                    .build(),
             )
             .await;
             if let Err(error) = build_res {
@@ -1961,16 +1964,35 @@ fn operator_replacement_error(failure: ReplacementFailure) -> anyhow::Error {
     }
 }
 
-async fn persist_switch_recovery_brief(
-    server_state: &Arc<ServerState>,
-    working_directory: &std::path::Path,
-    previous_spawn_token: &str,
+/// The session being replaced, for [`persist_switch_recovery_brief`].
+#[derive(bon::Builder)]
+pub(super) struct SwitchRecoveryRequest<'a> {
+    instance_id: &'a str,
+    working_directory: &'a std::path::Path,
+    previous_spawn_token: &'a str,
     source_driver: boss_work_db::CoordinatorDriver,
     target_driver: boss_work_db::CoordinatorDriver,
     forced_without_handoff: bool,
-    prep: Option<&boss_engine_coordinator_chat::service::ReplacementPreparation>,
+    prep: Option<&'a boss_engine_coordinator_chat::service::ReplacementPreparation>,
+}
+
+pub(super) async fn persist_switch_recovery_brief(
+    server_state: &Arc<ServerState>,
+    request: SwitchRecoveryRequest<'_>,
 ) -> anyhow::Result<()> {
-    let known_secrets = match server_state.work_db.coordinator_handoff_authorization() {
+    let SwitchRecoveryRequest {
+        instance_id,
+        working_directory,
+        previous_spawn_token,
+        source_driver,
+        target_driver,
+        forced_without_handoff,
+        prep,
+    } = request;
+    let known_secrets = match server_state
+        .work_db
+        .coordinator_handoff_authorization_for_instance(instance_id)
+    {
         Ok(Some(secret)) => boss_engine_coordinator_chat::CredentialRedactor::new(secret),
         Ok(None) => boss_engine_coordinator_chat::CredentialRedactor::none(),
         Err(err) => {
@@ -1979,7 +2001,7 @@ async fn persist_switch_recovery_brief(
     };
     let mut generations = Vec::new();
     let skip_gen_id = prep.map(|p| p.generation_id.clone());
-    if let Some(store_root) = server_state.coordinator_chat_store_root() {
+    if let Some(store_root) = server_state.coordinator_chat_store_root_for_instance(instance_id) {
         let store = boss_engine_coordinator_chat::GenerationStore::new(store_root);
         let secrets = known_secrets.clone();
         let archived = tokio::task::spawn_blocking(move || {

@@ -750,6 +750,48 @@ pub fn compose_structured_handoff_delta(
     }
 }
 
+/// Working notes handed over from revoked phones, as `main` reads them. Body
+/// lines are indented so no line of a note can pass for a wire delta marker.
+pub fn render_orphaned_working_notes(notes: &[crate::work::OrphanedWorkingNotes], now_epoch_secs: i64) -> String {
+    let mut out = String::new();
+    for note in notes {
+        let label: String = note
+            .device_label
+            .as_deref()
+            .unwrap_or(&note.instance_id)
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect();
+        out.push_str(&format!(
+            "Revoked phone \"{label}\" left private working notes (written {}). They are delivered once; record \
+             anything still true with `boss handoff fact add`.\n",
+            when(note.written_at, now_epoch_secs)
+        ));
+        for line in note.body.lines() {
+            out.push_str("  ");
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// The same notes as a wire preamble block, framed like a shared-facts delta so
+/// transcript import strips it from the operator's prompt.
+pub fn compose_orphaned_working_notes_notice(
+    notes: &[crate::work::OrphanedWorkingNotes],
+    now_epoch_secs: i64,
+) -> String {
+    let prefix = boss_engine_coordinator_chat::STRUCTURED_HANDOFF_DELTA_PREFIX;
+    let begin = boss_engine_coordinator_chat::STRUCTURED_DELTA_BEGIN_MARKER;
+    let end = boss_engine_coordinator_chat::STRUCTURED_DELTA_END_MARKER;
+    let footer = boss_engine_coordinator_chat::SIBLING_HANDOFF_DELTA_FOOTER;
+    format!(
+        "{prefix} revoked-phone notes]{begin}{}{end}{footer}",
+        render_orphaned_working_notes(notes, now_epoch_secs).trim_end()
+    )
+}
+
 /// Render active shared facts, unretired v1 carry-over, and optional instance
 /// reset notes for a start brief.
 pub fn render_structured_handoff_section(
@@ -814,6 +856,13 @@ pub fn render_structured_handoff_section(
     }
     if include_working_notes {
         match &snapshot.working_notes {
+            HandoffState::Present(notes) if notes.body.is_empty() => {
+                out.push_str(&format!(
+                    "\n## Session notes (private to this instance)\n\nWORKING NOTES: NONE (confirmed {}: nothing \
+                     to carry over).\n",
+                    when(notes.written_at, now_epoch_secs)
+                ));
+            }
             HandoffState::Present(notes) => {
                 let written = when(notes.written_at, now_epoch_secs);
                 let by_previous = previous.is_some_and(|(tok, _)| !tok.is_empty() && tok == notes.writer_spawn_token);

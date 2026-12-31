@@ -1210,3 +1210,35 @@ async fn dispatch_handoff(state: &Arc<ServerState>, session: &LiveSession, reque
     sink.close();
     sink.next().await.expect("handler must reply").payload
 }
+
+#[tokio::test]
+async fn revoked_phone_notes_reach_main_once_on_its_next_operator_turn() {
+    let (state, dir) = test_server_state();
+    let main = spawn_live_session(&state, dir.path(), "main", "main-orphan-tok", true).await;
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    state
+        .work_db
+        .set_coordinator_reset_notes("- phone was mid rollout", "phone-tok", "device:lost", now)
+        .unwrap();
+    state
+        .work_db
+        .hand_over_revoked_device_notes("device:lost", None, true, now)
+        .unwrap();
+
+    send_operator_message(&main.service, "first", "status?").await;
+    let first = main.host.wait_for_prompt_count(1).await[0].1.clone();
+    assert!(first.contains("- phone was mid rollout"), "{first}");
+    assert_eq!(boss_engine_coordinator_chat::strip_wire_header(&first), "status?");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !state.work_db.pending_orphaned_working_notes().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("delivered notes are deleted");
+
+    send_operator_message(&main.service, "second", "and now?").await;
+    let second = main.host.wait_for_prompt_count(2).await[1].1.clone();
+    assert!(!second.contains("- phone was mid rollout"), "{second}");
+    state.shutdown_coordinator_chat().await;
+}

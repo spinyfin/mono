@@ -160,14 +160,19 @@ pub(crate) fn handoff_request_prompt_for_reason(
     handoff_request_prompt_inner(request_id, authorization, reason, form, false, false)
 }
 
-fn idle_reap_handoff_request_prompt(request_id: &str, authorization: &str, form: HandoffWriteForm) -> String {
+fn idle_reap_handoff_request_prompt(
+    request_id: &str,
+    authorization: &str,
+    form: HandoffWriteForm,
+    structured_handoff_enabled: bool,
+) -> String {
     handoff_request_prompt_inner(
         request_id,
         authorization,
         CoordinatorRecreateReason::AutoUpgrade,
         form,
         true,
-        false,
+        structured_handoff_enabled,
     )
 }
 
@@ -191,10 +196,17 @@ fn handoff_request_prompt_inner(
             | CoordinatorRecreateReason::AutoUpgrade => "Boss is about to reset this session on a user request.",
         }
     };
-    let action = if structured_handoff_enabled && !idle_reap {
+    let action = if structured_handoff_enabled {
+        let flush_facts = if idle_reap {
+            String::new()
+        } else {
+            format!(
+                "flush any unrecorded shared facts via `boss handoff fact add|update|remove --authorization {authorization} ...`, then "
+            )
+        };
         format!(
-            "flush any unrecorded shared facts via `boss handoff fact add|update|remove --authorization {authorization} ...`, then save only this session's private reset notes with `{command}`",
-            command = form.command(authorization),
+            "{flush_facts}save only this session's private reset notes with `{command}` (4 KiB cap; pass `--none` in place of the notes if there is nothing to carry over)",
+            command = form.notes_command(authorization),
         )
     } else {
         format!(
@@ -372,6 +384,7 @@ pub async fn request_and_wait(request: HandoffRequest<'_>) -> Result<HandoffWait
             &pending.0,
             &authorization,
             HandoffWriteForm::for_driver(record.driver, codex_inline_handoff_write),
+            structured_handoff_enabled,
         )
     } else {
         handoff_request_prompt_inner(

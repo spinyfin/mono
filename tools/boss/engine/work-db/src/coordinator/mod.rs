@@ -10,6 +10,7 @@ pub(crate) mod coordinator_threads;
 pub(crate) mod coordinator_tmux;
 pub mod coordinator_usage;
 pub(crate) mod shared_facts;
+pub(crate) mod working_notes;
 
 pub use coordinator_guidance_cache::{
     COORDINATOR_GUIDANCE_CACHE_NAMESPACE, CachedGuidance, REPO_BOSS_GUIDANCE_CACHE_NAMESPACE,
@@ -46,4 +47,8 @@ pub use shared_facts::{
     AddSharedFactInput, BG_COORDINATOR_CONSUMER_ID, RemoveSharedFactInput, RetireLegacyOutcome,
     SHARED_FACTS_NEXT_SEQ_KEY, SharedFactRemoveOutcome, SharedFactWriteOutcome, StructuredHandoffCursorAdvance,
     UpdateSharedFactInput, V1ReconcileOutcome,
+};
+pub use working_notes::{
+    DEVICE_WORKING_NOTES_RETENTION_SECS, MAX_WORKING_NOTES_BYTES, OrphanedWorkingNotes, RevokedNotesOutcome,
+    validate_working_notes_body,
 };

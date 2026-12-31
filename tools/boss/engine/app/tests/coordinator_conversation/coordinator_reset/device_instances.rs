@@ -15,7 +15,7 @@ struct DeviceFixture {
     state: TestServer,
     runner: Arc<LiveCoordinatorRunner>,
     temp: tempfile::TempDir,
-    _host: MockHost,
+    host: MockHost,
 }
 
 impl DeviceFixture {
@@ -50,6 +50,7 @@ fn server(root: &Path, runner: &Arc<LiveCoordinatorRunner>) -> TestServer {
         ServerStateOverrides::builder()
             .coordinator_tmux(tmux(root, runner))
             .coordinator_working_directory(root.join("boss-session"))
+            .coordinator_handoff_timeout(Duration::from_secs(10))
             .build(),
     )
     .unwrap();
@@ -93,7 +94,7 @@ async fn spawned_device() -> DeviceFixture {
         state,
         runner,
         temp,
-        _host: host,
+        host,
     }
 }
 
@@ -277,38 +278,19 @@ async fn ensure_refuses_after_the_paired_device_is_revoked() {
     );
 }
 
-#[tokio::test]
-async fn recreating_a_device_instance_keeps_metadata_and_changes_generation() {
-    let f = spawned_device().await;
-    let instance = CoordinatorInstanceId::parse(DEVICE).unwrap();
-    let before = f
-        .state
-        .work_db
-        .coordinator_tmux_record_for_instance(DEVICE)
-        .unwrap()
-        .expect("spawned instance must have a tmux record");
+/// Recreates the device instance and returns the replacement's start reason.
+async fn recreate(f: &DeviceFixture) -> String {
     let generation = f
         .state
         .live_coordinator_chat_service_for_instance(DEVICE)
         .expect("spawned instance must have a live chat service")
         .generation_id()
         .to_owned();
+    let instance = CoordinatorInstanceId::parse(DEVICE).unwrap();
     f.state
         .recreate_coordinator_instance(&instance, &generation)
         .await
         .unwrap();
-    let after = f
-        .state
-        .work_db
-        .coordinator_tmux_record_for_instance(DEVICE)
-        .unwrap()
-        .expect("recreate must not clear instance metadata");
-    assert_ne!(after.spawn_token, before.spawn_token);
-    assert_eq!(
-        after.pending_start_reason.as_deref(),
-        Some("recreate_operator_reset_without_handoff"),
-        "no handoff is requested for a device instance"
-    );
     let new_generation = f
         .state
         .live_coordinator_chat_service_for_instance(DEVICE)
@@ -316,4 +298,108 @@ async fn recreating_a_device_instance_keeps_metadata_and_changes_generation() {
         .generation_id()
         .to_owned();
     assert_ne!(new_generation, generation);
+    device_record(f)
+        .pending_start_reason
+        .expect("recreate records a reason")
+}
+
+fn device_record(f: &DeviceFixture) -> boss_work_db::CoordinatorTmuxRecord {
+    f.state
+        .work_db
+        .coordinator_tmux_record_for_instance(DEVICE)
+        .unwrap()
+        .expect("instance must have a tmux record")
+}
+
+/// The reset-notes request sent to the retiring session, if any.
+fn reset_request(f: &DeviceFixture) -> Option<(i64, String)> {
+    f.host
+        .sent_prompts()
+        .into_iter()
+        .find(|(_, prompt)| prompt.contains("boss handoff verify"))
+}
+
+fn save_device_notes(f: &DeviceFixture, body: &str) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    f.state
+        .work_db
+        .set_coordinator_reset_notes(body, &device_record(f).spawn_token, DEVICE, i64::try_from(now).unwrap())
+        .unwrap();
+}
+
+fn set_structured(f: &DeviceFixture, enabled: bool) {
+    f.state
+        .feature_flags
+        .set(boss_feature_flags::COORDINATOR_STRUCTURED_HANDOFF_FLAG, enabled)
+        .unwrap();
+}
+
+#[tokio::test]
+async fn recreating_a_device_instance_waits_for_its_working_notes() {
+    let f = spawned_device().await;
+    let before = device_record(&f);
+    // The reset request is only sent to a session tmux reports as running.
+    *f.runner.extra_sessions.lock().unwrap() = format!("{}\t\n", before.session_name);
+    // Let the start brief's turn end, then hold the request's turn open so the
+    // notes are saved while it runs.
+    f.host.wait_for_prompt_count(1).await;
+    let service = f
+        .state
+        .live_coordinator_chat_service_for_instance(DEVICE)
+        .expect("spawned instance must have a live chat service");
+    while !service.activity_snapshot().await.unwrap().is_quiescent() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    f.host.set_auto_reply(false);
+    let save_when_asked = async {
+        let (req_id, prompt) = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let Some(sent) = reset_request(&f) {
+                    break sent;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the retiring session is asked for its notes");
+        assert!(prompt.contains("boss handoff notes write"), "{prompt}");
+        save_device_notes(&f, "- half way through the phone task");
+        f.host.set_auto_reply(true);
+        f.host.finish_prompt(req_id);
+    };
+    let (reason, ()) = tokio::join!(recreate(&f), save_when_asked);
+    assert_eq!(reason, "recreate_operator_reset");
+    assert_ne!(device_record(&f).spawn_token, before.spawn_token);
+}
+
+#[tokio::test]
+async fn recreating_a_device_instance_skips_the_notes_request_with_structured_handoff_off() {
+    let f = spawned_device().await;
+    set_structured(&f, false);
+    assert_eq!(recreate(&f).await, "recreate_operator_reset_without_handoff");
+    assert_eq!(reset_request(&f), None, "the retiring session must not be asked");
+}
+
+#[tokio::test]
+async fn revoking_a_device_hands_its_notes_to_main_only_with_structured_handoff_on() {
+    for structured in [true, false] {
+        let f = spawned_device().await;
+        set_structured(&f, structured);
+        save_device_notes(&f, "- phone scratch");
+        f.state.work_db.revoke_paired_client(DEVICE_ID, 2_000).unwrap();
+        f.state
+            .stop_coordinator_instance(&CoordinatorInstanceId::parse(DEVICE).unwrap())
+            .await
+            .unwrap();
+
+        let pending = f.state.work_db.pending_orphaned_working_notes().unwrap();
+        assert_eq!(pending.len(), usize::from(structured), "structured={structured}");
+        if let Some(notes) = pending.first() {
+            assert_eq!(notes.instance_id, DEVICE);
+            assert!(notes.body.contains("- phone scratch"));
+        }
+    }
 }

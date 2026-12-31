@@ -59,6 +59,18 @@ impl HandoffWriteForm {
         }
     }
 
+    /// The command that saves this session's own working notes, used in place
+    /// of [`Self::command`] while structured handoff is on. The inline form
+    /// keeps the same placeholder so [`Self::instructions`] applies to both.
+    pub fn notes_command(self, authorization: &str) -> String {
+        match self {
+            Self::Stdin => format!("boss handoff notes write --authorization {authorization} -"),
+            Self::InlineText => {
+                format!("boss handoff notes write --authorization {authorization} --text '{INLINE_TEXT_PLACEHOLDER}'")
+            }
+        }
+    }
+
     /// Guidance that follows the command in an engine message: how to quote
     /// the brief for the inline form, nothing for stdin.
     pub fn instructions(self) -> &'static str {

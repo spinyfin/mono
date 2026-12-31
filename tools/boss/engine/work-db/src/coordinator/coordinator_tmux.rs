@@ -71,7 +71,7 @@ const PREVIOUS_SPAWNED_AT_SUFFIX: &str = "tmux_previous_spawned_at";
 /// SessionMissing (or a confirmed reset as a missing session).
 const PENDING_START_REASON_SUFFIX: &str = "tmux_pending_start_reason";
 
-fn instance_metadata_key(instance_id: &str, suffix: &str) -> String {
+pub(crate) fn instance_metadata_key(instance_id: &str, suffix: &str) -> String {
     if instance_id == MAIN_COORDINATOR_INSTANCE_ID {
         format!("coordinator.{suffix}")
     } else {
