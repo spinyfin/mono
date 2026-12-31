@@ -2,7 +2,7 @@
 use boss_client_auth::RedeemInviteInput;
 use boss_client_grpc::{BoardWriteCaller, ClientMergeWhenReadyRequest};
 use boss_client_grpc::{ClientMergeOutcome, ClientMergeRefusalReason};
-use boss_engine_app::app::test_api::{
+use boss_engine_app_fixtures::{
     ServerStateOverrides, TestBoardRuntime, TestServer, make_session_sink, test_server_state_with_overrides,
 };
 use boss_engine_runtime::merge_when_ready::{DirectMergeExecutor, DirectMergeSuccess, MergeFailure};

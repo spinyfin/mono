@@ -1494,7 +1494,7 @@ final class MergeWhenReadyControllerTests: XCTestCase {
         XCTAssertEqual(confirmation.expectedHeadSHA, "new-head")
         await controller.confirmMerge(confirmation)
         XCTAssertEqual(transport.recordedMergeCalls.count, 1)
-        XCTAssertEqual(transport.recordedMergeCalls.first?.expectedHeadSha, "new-head")
+        XCTAssertEqual(transport.recordedMergeCalls.first?.expectedHeadSHA, "new-head")
         board.stop()
     }
 

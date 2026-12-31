@@ -692,6 +692,7 @@ rust_test(
 _PHONE_MERGE_DEPS = [
     "//tools/boss/protocol-client",
     "//tools/boss/engine/execution-contracts:execution_contracts_test_support",
+    "//tools/boss/engine/app-fixtures",
     ":app_test_support",
     "//tools/boss/engine/client-auth",
     "//tools/boss/engine/client-grpc",
