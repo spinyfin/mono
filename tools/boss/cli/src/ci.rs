@@ -6,9 +6,9 @@
 //! reviews or fixes) and identifies it from the socket peer; `BOSS_RUN_ID` is
 //! passed along when set, and is absent outside a worker session.
 
-use boss_protocol::{CiJobLogExcerpt, FrontendEvent, FrontendRequest};
+use boss_protocol::{CiJobLogExcerpt, rpc};
 
-use crate::{CiCommand, CiLogArgs, CliError, RunContext, connect_for_work, print_entity, unexpected_event};
+use crate::{CiCommand, CiLogArgs, CliError, RunContext, connect_for_work, print_entity};
 
 pub(crate) async fn run_ci_command(command: CiCommand, ctx: &RunContext) -> Result<(), CliError> {
     match command {
@@ -19,21 +19,17 @@ pub(crate) async fn run_ci_command(command: CiCommand, ctx: &RunContext) -> Resu
 async fn run_ci_log_command(ctx: &RunContext, args: CiLogArgs) -> Result<(), CliError> {
     let request = log_request(std::env::var("BOSS_RUN_ID").ok(), args);
     let mut client = connect_for_work(ctx).await?;
-    let response = client.send_request(&request).await.map_err(|err| {
-        CliError::engine_unavailable(format!("boss ci log lost the engine connection mid-request: {err}"))
-    })?;
-
-    match response {
-        FrontendEvent::CiJobLog { log } => print_ci_log(ctx, &log),
-        FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
-            Err(CliError::application(message))
-        }
-        other => Err(unexpected_event("ci log", &other)),
+    match client.call(request).await {
+        Ok(rpc::replies::CiJobLog { log }) => print_ci_log(ctx, &log),
+        Err(boss_client::RpcCallError::Transport(err)) => Err(CliError::engine_unavailable(format!(
+            "boss ci log lost the engine connection mid-request: {err}"
+        ))),
+        Err(err) => Err(CliError::rpc("ci log", err)),
     }
 }
 
-fn log_request(run_id: Option<String>, args: CiLogArgs) -> FrontendRequest {
-    FrontendRequest::ReadCiJobLog {
+fn log_request(run_id: Option<String>, args: CiLogArgs) -> rpc::ReadCiJobLog {
+    rpc::ReadCiJobLog {
         run_id: run_id.filter(|id| !id.trim().is_empty()),
         pr: args.pr,
         job: args.job,
@@ -66,25 +62,16 @@ mod tests {
             Some("exec_1".into()),
             parse(&["boss", "ci", "log", "--pr", "42", "--job", "job-test"]),
         );
-        let FrontendRequest::ReadCiJobLog { run_id, pr, job } = request else {
-            panic!("expected ReadCiJobLog");
-        };
-        assert_eq!(run_id.as_deref(), Some("exec_1"));
-        assert_eq!(pr, "42");
-        assert_eq!(job.as_deref(), Some("job-test"));
+        assert_eq!(request.run_id.as_deref(), Some("exec_1"));
+        assert_eq!(request.pr, "42");
+        assert_eq!(request.job.as_deref(), Some("job-test"));
     }
 
     #[test]
     fn blank_run_id_is_not_sent() {
         let request = log_request(Some("  ".into()), parse(&["boss", "ci", "log", "--pr", "42"]));
-        assert!(matches!(
-            request,
-            FrontendRequest::ReadCiJobLog {
-                run_id: None,
-                job: None,
-                ..
-            }
-        ));
+        assert!(request.run_id.is_none());
+        assert!(request.job.is_none());
     }
 
     #[test]

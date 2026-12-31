@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 use std::io::{self, Write};
 
 use boss_client::BossClient;
-use boss_protocol::{FrontendEvent, FrontendRequest, Product, Task};
+use boss_protocol::{Product, Task, rpc};
 use git_utils::repo_slug::{parse_github_slug, short_name_for};
 
 use crate::CliError;
@@ -164,8 +164,8 @@ async fn list_all_work_items_for_product(client: &mut BossClient, product_id: &s
 }
 
 async fn send_list_tasks(client: &mut BossClient, product_id: &str) -> Result<Vec<Task>, CliError> {
-    match client
-        .send_request(&FrontendRequest::ListTasks {
+    let rpc::replies::TasksList { tasks, .. } = client
+        .call(rpc::ListTasks {
             query: Default::default(),
             product_id: product_id.to_owned(),
             project_id: None,
@@ -173,38 +173,20 @@ async fn send_list_tasks(client: &mut BossClient, product_id: &str) -> Result<Ve
             include_deleted: false,
         })
         .await
-        .map_err(CliError::internal)?
-    {
-        FrontendEvent::TasksList { tasks, .. } => Ok(tasks),
-        FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
-            Err(CliError::application(message))
-        }
-        other => Err(CliError::internal(anyhow::anyhow!(
-            "unexpected engine event for tasks list during repo resolution: {}",
-            serde_json::to_string(&other).unwrap_or_else(|_| "<unserializable>".to_owned())
-        ))),
-    }
+        .map_err(|err| CliError::rpc("tasks list during repo resolution", err))?;
+    Ok(tasks)
 }
 
 async fn send_list_chores(client: &mut BossClient, product_id: &str) -> Result<Vec<Task>, CliError> {
-    match client
-        .send_request(&FrontendRequest::ListChores {
+    let rpc::replies::ChoresList { chores, .. } = client
+        .call(rpc::ListChores {
             product_id: product_id.to_owned(),
             dep_filter: None,
             include_deleted: false,
         })
         .await
-        .map_err(CliError::internal)?
-    {
-        FrontendEvent::ChoresList { chores, .. } => Ok(chores),
-        FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
-            Err(CliError::application(message))
-        }
-        other => Err(CliError::internal(anyhow::anyhow!(
-            "unexpected engine event for chores list during repo resolution: {}",
-            serde_json::to_string(&other).unwrap_or_else(|_| "<unserializable>".to_owned())
-        ))),
-    }
+        .map_err(|err| CliError::rpc("chores list during repo resolution", err))?;
+    Ok(chores)
 }
 
 /// Empirical known-repo set for a product: distinct, non-empty repo

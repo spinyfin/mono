@@ -12,13 +12,12 @@
 //! Design: `tools/boss/docs/designs/worker-proposal-api-replace-fragile-worker-to-engine-seams.md`
 //! §"Read-only model access and the exposure boundary".
 
-use boss_protocol::{FrontendEvent, FrontendRequest, WorkerContextBundle};
+use boss_protocol::{WorkerContextBundle, rpc};
 
 use crate::propose::{print_proposals_table, render_proposal_rejection};
 use crate::{
     CliError, RunContext, connect_for_work, format_dependency_section, new_dynamic_table,
     print_attention_groups_section, print_entity, print_project_details, print_table, print_task_details,
-    unexpected_event,
 };
 
 /// Read this worker session's execution id. See `propose::require_run_id`
@@ -37,20 +36,18 @@ fn require_run_id() -> Result<String, CliError> {
 pub(crate) async fn run_context_command(ctx: &RunContext) -> Result<(), CliError> {
     let run_id = require_run_id()?;
     let mut client = connect_for_work(ctx).await?;
-    let response = client
-        .send_request(&FrontendRequest::GetWorkerContext { run_id })
-        .await
-        .map_err(|err| {
-            CliError::engine_unavailable(format!("boss context lost the engine connection mid-request: {err}"))
-        })?;
-
-    match response {
-        FrontendEvent::WorkerContextResult { bundle } => print_entity(ctx, &bundle, || print_bundle_human(&bundle)),
-        FrontendEvent::ProposalRejected { error } => Err(render_proposal_rejection(None, error)),
-        FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
-            Err(CliError::application(message))
-        }
-        other => Err(unexpected_event("context", &other)),
+    match client.call(rpc::GetWorkerContext { run_id }).await {
+        Ok(rpc::replies::WorkerContextResult { bundle }) => print_entity(ctx, &bundle, || print_bundle_human(&bundle)),
+        Err(boss_client::RpcCallError::Transport(err)) => Err(CliError::engine_unavailable(format!(
+            "boss context lost the engine connection mid-request: {err}"
+        ))),
+        Err(boss_client::RpcCallError::Reply(event)) => match *event {
+            boss_protocol::FrontendEvent::ProposalRejected { error } => Err(render_proposal_rejection(None, error)),
+            other => Err(CliError::rpc(
+                "context",
+                boss_client::RpcCallError::Reply(Box::new(other)),
+            )),
+        },
     }
 }
 

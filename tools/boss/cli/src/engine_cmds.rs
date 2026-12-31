@@ -180,9 +180,13 @@ pub(crate) async fn run_engine_trunk_set_token(ctx: &RunContext) -> Result<(), C
 pub(crate) async fn run_engine_trunk_status(ctx: &RunContext) -> Result<(), CliError> {
     let mut client = connect_for_work(ctx).await?;
     let response = client
-        .send_request(&FrontendRequest::TrunkStatus)
+        .call(rpc::TrunkStatus)
         .await
-        .map_err(CliError::internal)?;
+        .map(FrontendEvent::from)
+        .or_else(|err| match err {
+            boss_client::RpcCallError::Transport(err) => Err(CliError::internal(err)),
+            boss_client::RpcCallError::Reply(event) => Ok(*event),
+        })?;
     print_trunk_status_response(ctx, response)
 }
 
@@ -428,46 +432,30 @@ pub(crate) async fn run_engine_ci_command(command: EngineCiCommand, ctx: &RunCon
             };
             let work_item_id =
                 resolve_optional_work_item_filter(&mut client, args.work_item, product_id.as_deref()).await?;
-            let response = client
-                .send_request(&FrontendRequest::ListCiRemediations {
+            let rpc::replies::CiRemediationsList { attempts } = client
+                .call(rpc::ListCiRemediations {
                     product_id,
                     status: args.status.clone(),
                     work_item_id,
                     limit,
                 })
                 .await
-                .map_err(CliError::internal)?;
-            match response {
-                FrontendEvent::CiRemediationsList { attempts } => {
-                    print_entity(ctx, &serde_json::json!({ "attempts": attempts }), || {
-                        print_ci_remediations_table(&attempts)
-                    })
-                }
-                FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
-                    Err(CliError::application(message))
-                }
-                other => Err(unexpected_event("ci list", &other)),
-            }
+                .map_err(|err| CliError::rpc("ci list", err))?;
+            print_entity(ctx, &serde_json::json!({ "attempts": attempts }), || {
+                print_ci_remediations_table(&attempts)
+            })
         }
         EngineCiCommand::Show(args) => {
             let mut client = connect_for_work(ctx).await?;
-            let response = client
-                .send_request(&FrontendRequest::GetCiRemediation {
+            let rpc::replies::CiRemediation { attempt } = client
+                .call(rpc::GetCiRemediation {
                     attempt_id: args.attempt_id.clone(),
                 })
                 .await
-                .map_err(CliError::internal)?;
-            match response {
-                FrontendEvent::CiRemediation { attempt } => {
-                    print_entity(ctx, &serde_json::json!({ "attempt": attempt }), || {
-                        print_ci_remediation_detail(&attempt)
-                    })
-                }
-                FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
-                    Err(CliError::application(message))
-                }
-                other => Err(unexpected_event("ci show", &other)),
-            }
+                .map_err(|err| CliError::rpc("ci show", err))?;
+            print_entity(ctx, &serde_json::json!({ "attempt": attempt }), || {
+                print_ci_remediation_detail(&attempt)
+            })
         }
         EngineCiCommand::Retry(args) => {
             let mut client = connect_for_work(ctx).await?;
@@ -531,25 +519,17 @@ pub(crate) async fn run_engine_ci_command(command: EngineCiCommand, ctx: &RunCon
         EngineCiCommand::Budget { command } => match command {
             EngineCiBudgetCommand::Show(args) => {
                 let mut client = connect_for_work(ctx).await?;
-                let response = client
-                    .send_request(&FrontendRequest::GetCiBudget {
+                let rpc::replies::CiBudget { budget } = client
+                    .call(rpc::GetCiBudget {
                         work_item_id: args.work_item_id.clone(),
                     })
                     .await
-                    .map_err(CliError::internal)?;
-                match response {
-                    FrontendEvent::CiBudget { budget } => {
-                        print_entity(ctx, &serde_json::json!({ "budget": budget }), || {
-                            if !ctx.quiet {
-                                print_ci_budget_snapshot(&budget);
-                            }
-                        })
+                    .map_err(|err| CliError::rpc("ci budget show", err))?;
+                print_entity(ctx, &serde_json::json!({ "budget": budget }), || {
+                    if !ctx.quiet {
+                        print_ci_budget_snapshot(&budget);
                     }
-                    FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
-                        Err(CliError::application(message))
-                    }
-                    other => Err(unexpected_event("ci budget show", &other)),
-                }
+                })
             }
             EngineCiBudgetCommand::Set(args) => {
                 if args.budget.is_none() && !args.clear {
@@ -602,8 +582,11 @@ pub(crate) async fn run_engine_attempts_command(
             let work_item_id =
                 resolve_optional_work_item_filter(&mut client, args.work_item, product_id.as_deref()).await?;
             let include_background_work = args.background;
-            let response = client
-                .send_request(&FrontendRequest::ListEngineAttempts {
+            let rpc::replies::EngineAttemptsList {
+                attempts,
+                background_work,
+            } = client
+                .call(rpc::ListEngineAttempts {
                     open_prs_only: false,
                     kinds: args.kind.clone(),
                     product_id,
@@ -613,40 +596,29 @@ pub(crate) async fn run_engine_attempts_command(
                     include_background_work,
                 })
                 .await
-                .map_err(CliError::internal)?;
-            match response {
-                FrontendEvent::EngineAttemptsList {
-                    attempts,
-                    background_work,
-                } => {
-                    // Omit `background_work` unless `--background` opted in.
-                    // The engine still returns an empty array when the flag
-                    // is off; echoing that as JSON would look like a live
-                    // empty snapshot. Human history stays the attempts
-                    // table only unless the flag also renders the snapshot.
-                    let json_value = if include_background_work {
-                        serde_json::json!({
-                            "attempts": attempts,
-                            "background_work": background_work,
-                        })
-                    } else {
-                        serde_json::json!({
-                            "attempts": attempts,
-                        })
-                    };
-                    print_entity(ctx, &json_value, || {
-                        if include_background_work {
-                            print_background_work(&background_work);
-                            println!();
-                        }
-                        print_engine_attempts_table(&attempts)
-                    })
+                .map_err(|err| CliError::rpc("attempts list", err))?;
+            // Omit `background_work` unless `--background` opted in.
+            // The engine still returns an empty array when the flag
+            // is off; echoing that as JSON would look like a live
+            // empty snapshot. Human history stays the attempts
+            // table only unless the flag also renders the snapshot.
+            let json_value = if include_background_work {
+                serde_json::json!({
+                    "attempts": attempts,
+                    "background_work": background_work,
+                })
+            } else {
+                serde_json::json!({
+                    "attempts": attempts,
+                })
+            };
+            print_entity(ctx, &json_value, || {
+                if include_background_work {
+                    print_background_work(&background_work);
+                    println!();
                 }
-                FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
-                    Err(CliError::application(message))
-                }
-                other => Err(unexpected_event("attempts list", &other)),
-            }
+                print_engine_attempts_table(&attempts)
+            })
         }
     }
 }
@@ -672,46 +644,30 @@ pub(crate) async fn run_engine_conflicts_command(
             };
             let work_item_id =
                 resolve_optional_work_item_filter(&mut client, args.work_item, product_id.as_deref()).await?;
-            let response = client
-                .send_request(&FrontendRequest::ListConflictResolutions {
+            let rpc::replies::ConflictResolutionsList { attempts } = client
+                .call(rpc::ListConflictResolutions {
                     product_id,
                     status: args.status.clone(),
                     work_item_id,
                     limit,
                 })
                 .await
-                .map_err(CliError::internal)?;
-            match response {
-                FrontendEvent::ConflictResolutionsList { attempts } => {
-                    print_entity(ctx, &serde_json::json!({ "attempts": attempts }), || {
-                        print_conflict_resolutions_table(&attempts)
-                    })
-                }
-                FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
-                    Err(CliError::application(message))
-                }
-                other => Err(unexpected_event("conflicts list", &other)),
-            }
+                .map_err(|err| CliError::rpc("conflicts list", err))?;
+            print_entity(ctx, &serde_json::json!({ "attempts": attempts }), || {
+                print_conflict_resolutions_table(&attempts)
+            })
         }
         EngineConflictsCommand::Show(args) => {
             let mut client = connect_for_work(ctx).await?;
-            let response = client
-                .send_request(&FrontendRequest::GetConflictResolution {
+            let rpc::replies::ConflictResolution { attempt } = client
+                .call(rpc::GetConflictResolution {
                     attempt_id: args.attempt_id.clone(),
                 })
                 .await
-                .map_err(CliError::internal)?;
-            match response {
-                FrontendEvent::ConflictResolution { attempt } => {
-                    print_entity(ctx, &serde_json::json!({ "attempt": attempt }), || {
-                        print_conflict_resolution_detail(&attempt)
-                    })
-                }
-                FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
-                    Err(CliError::application(message))
-                }
-                other => Err(unexpected_event("conflicts show", &other)),
-            }
+                .map_err(|err| CliError::rpc("conflicts show", err))?;
+            print_entity(ctx, &serde_json::json!({ "attempt": attempt }), || {
+                print_conflict_resolution_detail(&attempt)
+            })
         }
         EngineConflictsCommand::Retry(args) => {
             let mut client = connect_for_work(ctx).await?;
@@ -856,16 +812,8 @@ pub(crate) async fn run_engine_conflicts_command(
         EngineConflictsCommand::Rules => {
             let run_id = crate::pr::require_run_id()?;
             let mut client = connect_for_work(ctx).await?;
-            let response = client
-                .send_request(&FrontendRequest::GetConflictRules { run_id, refresh: false })
-                .await
-                .map_err(|err| {
-                    CliError::engine_unavailable(format!(
-                        "boss engine conflicts rules lost the engine connection mid-request: {err}"
-                    ))
-                })?;
-            match response {
-                FrontendEvent::ConflictRulesResult { rules, .. } => print_entity(ctx, &rules, || {
+            match client.call(rpc::GetConflictRules { run_id, refresh: false }).await {
+                Ok(rpc::replies::ConflictRulesResult { rules, .. }) => print_entity(ctx, &rules, || {
                     println!(
                         "{} recipe(s), {} keep-both rule(s)",
                         rules.recipes.len(),
@@ -883,13 +831,18 @@ pub(crate) async fn run_engine_conflicts_command(
                         println!("keep-both {}: {}", rule.name, rule.glob);
                     }
                 }),
-                FrontendEvent::ProposalRejected { error } => {
-                    Err(crate::propose::render_proposal_rejection(None, error))
-                }
-                FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
-                    Err(CliError::application(message))
-                }
-                other => Err(unexpected_event("conflicts rules", &other)),
+                Err(boss_client::RpcCallError::Transport(err)) => Err(CliError::engine_unavailable(format!(
+                    "boss engine conflicts rules lost the engine connection mid-request: {err}"
+                ))),
+                Err(boss_client::RpcCallError::Reply(event)) => match *event {
+                    FrontendEvent::ProposalRejected { error } => {
+                        Err(crate::propose::render_proposal_rejection(None, error))
+                    }
+                    other => Err(CliError::rpc(
+                        "conflicts rules",
+                        boss_client::RpcCallError::Reply(Box::new(other)),
+                    )),
+                },
             }
         }
         EngineConflictsCommand::ResolveRebase(args) => {
@@ -946,24 +899,16 @@ pub(crate) async fn run_engine_conflicts_command(
         EngineConflictsCommand::Hotspots(args) => {
             let mut client = connect_for_work(ctx).await?;
             let product = resolve_product(&mut client, args.product.clone(), ctx).await?;
-            let response = client
-                .send_request(&FrontendRequest::GetConflictHotspots {
+            let rpc::replies::ConflictHotspots { report } = client
+                .call(rpc::GetConflictHotspots {
                     product_id: product.id.clone(),
                     top: args.top,
                 })
                 .await
-                .map_err(CliError::internal)?;
-            match response {
-                FrontendEvent::ConflictHotspots { report } => {
-                    print_entity(ctx, &serde_json::json!({ "report": report }), || {
-                        print_conflict_hotspot_report(&report)
-                    })
-                }
-                FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
-                    Err(CliError::application(message))
-                }
-                other => Err(unexpected_event("conflicts hotspots", &other)),
-            }
+                .map_err(|err| CliError::rpc("conflicts hotspots", err))?;
+            print_entity(ctx, &serde_json::json!({ "report": report }), || {
+                print_conflict_hotspot_report(&report)
+            })
         }
     }
 }

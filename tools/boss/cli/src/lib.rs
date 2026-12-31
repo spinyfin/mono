@@ -140,17 +140,10 @@ macro_rules! rpc_call {
     (@run $client:expr, $req:expr, $label:expr, $happy:pat => $result:expr) => {
         match $client.send_request(&$req).await.map_err(CliError::internal)? {
             $happy => $result,
-            FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
-                Err(CliError::application(message))
-            }
-            FrontendEvent::DependencyCycleRejected { error } => Err(CliError::application(error.to_string())),
-            // Worker-tier refusal. Handled in the shared macro rather than
-            // per verb because any verb can draw one: the engine's gate runs
-            // before dispatch and applies to the whole surface. The denial's
-            // own message already names the refused verb and the `boss
-            // propose …` to use instead, so it renders as-is.
-            FrontendEvent::WorkerTierDenied { denial } => Err(CliError::application(denial.message)),
-            other => Err(unexpected_event($label, &other)),
+            other => Err(CliError::rpc(
+                $label,
+                boss_client::RpcCallError::Reply(Box::new(other)),
+            )),
         }
     };
     // Happy arm already yields a `Result`; return it unchanged.
