@@ -18,10 +18,7 @@ use std::time::{Duration, Instant};
 use reqwest::{Method, StatusCode};
 use tracing::warn;
 
-use crate::http_retry::{
-    AttemptFailure, FailureKind, RetrySettings, SendOutcome, failure_from_body, failure_from_http, failure_from_send,
-    parse_retry_after, retry_loop,
-};
+use http_retry::{RetrySettings, SendOutcome, retry_loop, send_attempt};
 
 /// Three attempts: the original plus two retries. Each request uses the 30 s
 /// [`GITHUB_API_TIMEOUT`]; backoff is 1 s then 2 s (jittered), and a
@@ -141,15 +138,22 @@ pub(crate) async fn github_request(client: &reqwest::Client, call: GithubCall<'_
     let outcome = retry_loop(
         &settings,
         |_attempt, timeout| {
-            send_once(
-                client,
-                call.method.clone(),
-                call.url,
-                call.token,
-                timeout,
-                call.extra_headers,
-                call.body.clone(),
-            )
+            let is_write = call.method != Method::GET;
+            let mut request = client
+                .request(call.method.clone(), call.url)
+                .timeout(timeout)
+                .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+                .header(reqwest::header::USER_AGENT, "checkleft-cli");
+            for (name, value) in call.extra_headers {
+                request = request.header(*name, *value);
+            }
+            if let Some(token) = call.token.filter(|token| !token.trim().is_empty()) {
+                request = request.bearer_auth(token);
+            }
+            if let Some(body) = call.body.clone() {
+                request = request.body(body);
+            }
+            send_attempt(request, is_write)
         },
         |notice| {
             warn!(
@@ -169,57 +173,6 @@ pub(crate) async fn github_request(client: &reqwest::Client, call: GithubCall<'_
         SendOutcome::Transport { error, .. } => GithubOutcome::Transport { error },
         SendOutcome::Body { error, .. } => GithubOutcome::Body { error },
         SendOutcome::Http { status, body, .. } => GithubOutcome::Http { status, body },
-    }
-}
-
-async fn send_once(
-    client: &reqwest::Client,
-    method: Method,
-    url: &str,
-    token: Option<&str>,
-    timeout: Duration,
-    extra_headers: &[(&str, &str)],
-    body: Option<Vec<u8>>,
-) -> Result<Vec<u8>, AttemptFailure> {
-    let is_write = method != Method::GET;
-    let mut request = client
-        .request(method, url)
-        .timeout(timeout)
-        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
-        .header(reqwest::header::USER_AGENT, "checkleft-cli");
-    for (name, value) in extra_headers {
-        request = request.header(*name, *value);
-    }
-    if let Some(token) = token.filter(|token| !token.trim().is_empty()) {
-        request = request.bearer_auth(token);
-    }
-    if let Some(body) = body {
-        request = request.body(body);
-    }
-
-    let response = match request.send().await {
-        Ok(response) => response,
-        Err(error) => return Err(failure_from_send(error)),
-    };
-
-    let retry_after = parse_retry_after(response.headers());
-    let status = response.status();
-    if !status.is_success() {
-        let body = response.bytes().await.unwrap_or_default().to_vec();
-        return Err(failure_from_http(status, body, retry_after, false));
-    }
-
-    match response.bytes().await {
-        Ok(bytes) => Ok(bytes.to_vec()),
-        // GitHub already accepted a write (2xx); replaying it would duplicate
-        // the check-run or SARIF upload, so a failed body read is final.
-        Err(error) if is_write => Err(AttemptFailure {
-            cause: format!("response body error after accepted write: {error}"),
-            kind: FailureKind::Body(error),
-            retryable: false,
-            retry_after: None,
-        }),
-        Err(error) => Err(failure_from_body(error)),
     }
 }
 
@@ -311,7 +264,7 @@ mod tests {
     }
 
     async fn get_with(server: &MockServer, timeout: Duration, retry: GithubRetryPolicy) -> GithubOutcome {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        http_retry::ensure_rustls_provider();
         let client = reqwest::Client::builder().timeout(timeout).build().expect("client");
         github_get(
             &client,

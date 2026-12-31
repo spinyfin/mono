@@ -396,27 +396,22 @@ pub async fn send_messages_raw(
     body: &Value,
     config: &CallConfig,
 ) -> Result<MessagesResponse, ClaudeError> {
-    let attempts = config.retry.max_attempts.max(1);
-    for attempt in 1..=attempts {
-        match call_once(api_key, body, config).await {
-            Ok(response) => return Ok(response),
-            Err(err) if err.is_retryable() && attempt < attempts => {
-                let delay = boss_http_retry::backoff_delay(&config.retry, attempt);
-                tracing::warn!(
-                    attempt,
-                    max_attempts = attempts,
-                    backoff_ms = delay.as_millis() as u64,
-                    err = %err,
-                    "claude_client: transient failure; retrying",
-                );
-                if !delay.is_zero() {
-                    tokio::time::sleep(delay).await;
-                }
-            }
-            Err(err) => return Err(err),
-        }
-    }
-    unreachable!("retry loop always returns on the final attempt")
+    boss_http_retry::retry_typed(
+        config.retry.max_attempts,
+        |_attempt| call_once(api_key, body, config),
+        ClaudeError::is_retryable,
+        |_err, attempt| boss_http_retry::backoff_delay(&config.retry, attempt),
+        |attempt, max_attempts, err, delay| {
+            tracing::warn!(
+                attempt,
+                max_attempts,
+                backoff_ms = delay.as_millis() as u64,
+                err = %err,
+                "claude_client: transient failure; retrying",
+            );
+        },
+    )
+    .await
 }
 
 /// One round trip: POST the body and parse the response.

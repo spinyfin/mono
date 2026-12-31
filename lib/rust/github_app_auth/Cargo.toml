@@ -1,0 +1,22 @@
+[package]
+name = "spinyfin-github-app-auth"
+version = "0.1.0"
+edition.workspace = true
+license = "Apache-2.0"
+description = "Shared GitHub App RS256 JWT signing and installation token exchange"
+
+[lib]
+name = "github_app_auth"
+
+[dependencies]
+anyhow = { workspace = true }
+jsonwebtoken = { workspace = true, features = ["rust_crypto"] }
+reqwest = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+spinyfin-http-retry = { path = "../http_retry", version = "0.1.0" }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["full"] }
+wiremock = { workspace = true }

@@ -18,6 +18,7 @@ name = "release"
 path = "src/main.rs"
 
 [dependencies]
+spinyfin-http-retry = { path = "../../lib/rust/http_retry", version = "0.1.0" }
 http-upload = { path = "../../lib/rust/http_upload" }
 anyhow = { workspace = true }
 chrono = { workspace = true }
@@ -27,7 +28,6 @@ git_changelog = { path = "../changelog" }
 release-process = { path = "../../lib/rust/release_process" }
 r2-client = { path = "../r2-client" }
 reqwest = { workspace = true, features = ["stream"] }
-rustls = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

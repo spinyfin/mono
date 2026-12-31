@@ -23,6 +23,8 @@ rust_library(
     ],
     deps = [
         "//lib/rust/git_utils",
+        "//lib/rust/github_app_auth",
+        "//lib/rust/http_retry",
         "//tools/boss/command-runner",
         "//tools/boss/gh_telemetry",
         "//tools/boss/pr-reference",
@@ -44,6 +46,8 @@ rust_test(
     },
     deps = [
         "//lib/rust/git_utils",
+        "//lib/rust/github_app_auth",
+        "//lib/rust/http_retry",
         "//tools/boss/command-runner",
         "//tools/boss/gh_telemetry",
         "//tools/boss/pr-reference",

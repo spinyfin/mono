@@ -5,4 +5,4 @@ edition.workspace = true
 workspace = "../../.."
 
 [dependencies]
-fastrand = { workspace = true }
+spinyfin-backoff = { path = "../../../lib/rust/backoff", version = "0.1.0" }

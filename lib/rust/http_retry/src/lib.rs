@@ -1,20 +1,95 @@
-//! Shared retrying HTTP client helpers.
+//! Shared HTTP retry loop, exponential backoff, `Retry-After` parsing, and
+//! process-wide `rustls` crypto provider initialization.
 //!
-//! One attempt loop, budget, backoff, jitter, `Retry-After` parsing, and
-//! typed failure classification. [`get_bytes_with_retry`] is the generic GET
-//! used by config and Node downloads; GitHub REST calls are a thin adapter
-//! on the same loop. Checkleft keeps its own backoff and jitter rather than
-//! using `boss-backoff` / `boss-http-retry` because it ships as a standalone
-//! crates.io crate.
+//! Used by `boss-http-retry`, `boss-github`, `checkleft`,
+//! `spinyfin-github-app-auth`, and `release` so the retry loop (backed by
+//! [`backon`]), `Retry-After` parsing, and `rustls` `OnceLock` setup live in
+//! one place. Backoff and jitter math live in `spinyfin_backoff` and are
+//! re-exported here.
 
-use std::collections::hash_map::RandomState;
+use std::cell::{Cell, RefCell};
 use std::future::Future;
-use std::hash::{BuildHasher, Hasher};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Result, bail};
+use backon::{ExponentialBuilder, Retryable};
 use reqwest::StatusCode;
+pub use spinyfin_backoff::{exponential_delay, jitter_at};
 use tracing::info;
+
+/// Install the process-wide `rustls` ring crypto provider exactly once.
+///
+/// The workspace pins `reqwest` to `rustls-no-provider`, so a default crypto
+/// provider must be installed before the first TLS handshake or
+/// `Client::build` panics. `install_default` errors if one is already set —
+/// ignoring that makes repeated calls safe.
+pub fn ensure_rustls_provider() {
+    static INIT: OnceLock<()> = OnceLock::new();
+    INIT.get_or_init(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
+/// Process-wide `reqwest::Client` with no default timeout and redirects
+/// disabled.
+///
+/// Callers apply their own per-request timeout so one pooled client serves
+/// callers with very different budgets. Redirects are disabled so auth headers
+/// are never forwarded to another host and 3xx responses surface explicitly.
+pub fn http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        ensure_rustls_provider();
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("reqwest::Client::build should not fail with default config")
+    })
+}
+
+/// How many attempts to make and how long to back off between them. Backoff
+/// is exponential (`base_backoff * 2^(attempt-1)`), capped at `max_backoff`.
+#[derive(Debug, Clone, Copy)]
+pub struct RetryPolicy {
+    /// Total attempts, `>= 1`. `1` means no retry.
+    pub max_attempts: u32,
+    /// Backoff before the first retry; doubles for each subsequent retry.
+    pub base_backoff: Duration,
+    /// Upper bound on any single backoff.
+    pub max_backoff: Duration,
+}
+
+impl RetryPolicy {
+    /// One attempt, no retry.
+    pub const NONE: RetryPolicy = RetryPolicy {
+        max_attempts: 1,
+        base_backoff: Duration::ZERO,
+        max_backoff: Duration::ZERO,
+    };
+
+    pub const fn new(max_attempts: u32, base_backoff: Duration, max_backoff: Duration) -> Self {
+        Self {
+            max_attempts,
+            base_backoff,
+            max_backoff,
+        }
+    }
+}
+
+/// Backoff before the `attempt + 1`th try (1-based `attempt`), exponential
+/// and capped at `policy.max_backoff`. Not jittered — callers that want jitter
+/// apply [`jitter`] on top.
+pub fn backoff_delay(policy: &RetryPolicy, attempt: u32) -> Duration {
+    exponential_delay(policy.base_backoff, policy.max_backoff, attempt.saturating_sub(1))
+}
+
+/// Jitter `delay` by +/-25%. A zero delay is never jittered into a nonzero
+/// wait, so [`RetryPolicy::NONE`] stays instant.
+pub fn jitter(delay: Duration) -> Duration {
+    spinyfin_backoff::jitter(delay, 0.75, 1.25)
+}
 
 /// Retry policy for [`get_bytes_with_retry`].
 pub struct GetRetryPolicy<'a> {
@@ -35,10 +110,10 @@ pub struct GetRetryPolicy<'a> {
 /// Cap on one backoff sleep for the generic GET, including a server-supplied
 /// `Retry-After`, so a hostile or misconfigured server cannot stall a fetch
 /// for hours when no overall budget is set.
-pub(crate) const GET_MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
+pub const GET_MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 
-/// Settings for [`retry_loop`]. GitHub REST and generic GET both map into this.
-pub(crate) struct RetrySettings<'a> {
+/// Settings for [`retry_loop`] and [`retry_loop_detailed`].
+pub struct RetrySettings<'a> {
     pub max_attempts: u32,
     pub base_delay: Duration,
     /// Cap on a single backoff sleep, including a server-supplied `Retry-After`.
@@ -51,7 +126,7 @@ pub(crate) struct RetrySettings<'a> {
 }
 
 impl<'a> RetrySettings<'a> {
-    pub(crate) fn from_get(policy: &'a GetRetryPolicy<'a>) -> Self {
+    pub fn from_get(policy: &'a GetRetryPolicy<'a>) -> Self {
         Self {
             max_attempts: policy.max_attempts,
             base_delay: policy.base_delay,
@@ -71,7 +146,7 @@ pub fn is_retryable_http_status(status: StatusCode) -> bool {
 /// Classified failure of one HTTP attempt, before the retry loop fills in the
 /// attempt count.
 #[derive(Debug)]
-pub(crate) struct AttemptFailure {
+pub struct AttemptFailure {
     pub kind: FailureKind,
     pub retryable: bool,
     pub retry_after: Option<Duration>,
@@ -79,7 +154,7 @@ pub(crate) struct AttemptFailure {
 }
 
 #[derive(Debug)]
-pub(crate) enum FailureKind {
+pub enum FailureKind {
     Timeout,
     Transport(reqwest::Error),
     Body(reqwest::Error),
@@ -98,7 +173,7 @@ impl AttemptFailure {
 
 /// Final classified result after retries have been applied.
 #[derive(Debug)]
-pub(crate) enum SendOutcome {
+pub enum SendOutcome {
     Success(Vec<u8>),
     Timeout {
         attempts: u32,
@@ -118,14 +193,14 @@ pub(crate) enum SendOutcome {
     },
 }
 
-pub(crate) struct RetryNotice<'a> {
+pub struct RetryNotice<'a> {
     pub attempt: u32,
     pub max_attempts: u32,
     pub cause: &'a str,
     pub delay: Duration,
 }
 
-pub(crate) fn failure_from_send(error: reqwest::Error) -> AttemptFailure {
+pub fn failure_from_send(error: reqwest::Error) -> AttemptFailure {
     if error.is_timeout() {
         return AttemptFailure {
             kind: FailureKind::Timeout,
@@ -145,7 +220,7 @@ pub(crate) fn failure_from_send(error: reqwest::Error) -> AttemptFailure {
     }
 }
 
-pub(crate) fn failure_from_body(error: reqwest::Error) -> AttemptFailure {
+pub fn failure_from_body(error: reqwest::Error) -> AttemptFailure {
     if error.is_timeout() {
         return AttemptFailure {
             kind: FailureKind::Timeout,
@@ -163,7 +238,7 @@ pub(crate) fn failure_from_body(error: reqwest::Error) -> AttemptFailure {
     }
 }
 
-pub(crate) fn failure_from_http(
+pub fn failure_from_http(
     status: StatusCode,
     body: Vec<u8>,
     retry_after: Option<Duration>,
@@ -183,7 +258,7 @@ pub(crate) fn failure_from_http(
 /// RFC 850 and asctime forms RFC 9110 requires recipients to accept). A past
 /// HTTP-date is a zero delay (retry immediately). An unparseable value is
 /// ignored.
-pub(crate) fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+pub fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
     let value = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?.trim();
     if let Ok(seconds) = value.parse::<u64>() {
         return Some(Duration::from_secs(seconds));
@@ -192,34 +267,88 @@ pub(crate) fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<
     Some(when.duration_since(SystemTime::now()).unwrap_or(Duration::ZERO))
 }
 
-/// +/- 25% jitter from OS-seeded `RandomState`. A zero delay stays zero.
-pub(crate) fn jitter(delay: Duration) -> Duration {
-    if delay.is_zero() {
-        return delay;
-    }
-    let unit = (RandomState::new().build_hasher().finish() as f64) / (u64::MAX as f64);
-    delay.mul_f64(0.75 + 0.5 * unit)
+pub fn retry_delay(settings: &RetrySettings<'_>, attempt: u32, failure: &AttemptFailure) -> Duration {
+    compute_delay(settings, attempt, failure.retry_after, failure.not_found())
 }
 
-pub(crate) fn retry_delay(settings: &RetrySettings<'_>, attempt: u32, failure: &AttemptFailure) -> Duration {
-    if let Some(retry_after) = failure.retry_after {
+fn compute_delay(
+    settings: &RetrySettings<'_>,
+    attempt: u32,
+    retry_after: Option<Duration>,
+    not_found: bool,
+) -> Duration {
+    if let Some(retry_after) = retry_after {
         return retry_after.min(settings.max_delay);
     }
-    let base = if failure.not_found() {
+    let base = if not_found {
         settings.not_found_base_delay.unwrap_or(settings.base_delay)
     } else {
         settings.base_delay
     };
-    let exponential = base.saturating_mul(2_u32.saturating_pow(attempt.saturating_sub(1)));
-    let capped = exponential.min(settings.max_delay);
+    let capped = exponential_delay(base, settings.max_delay, attempt.saturating_sub(1));
     if settings.jitter { jitter(capped) } else { capped }
 }
 
+struct AttemptMeta {
+    retryable: bool,
+    retry_after: Option<Duration>,
+    not_found: bool,
+    cause: String,
+    budget_stopped: bool,
+}
+
+/// Run `attempt_fn` (1-based attempt index) up to `max_attempts` using
+/// [`backon::ExponentialBuilder`] for loop control, letting typed callers
+/// supply their own retry predicate, delay schedule, and retry callback.
+///
+/// The returned future is `Send` when the caller's closures and attempt future
+/// are `Send`.
+pub async fn retry_typed<T, E, F, Fut>(
+    max_attempts: u32,
+    mut attempt_fn: F,
+    mut should_retry: impl FnMut(&E) -> bool,
+    mut delay_for: impl FnMut(&E, u32) -> Duration,
+    mut on_retry: impl FnMut(u32, u32, &E, Duration),
+) -> std::result::Result<T, E>
+where
+    F: FnMut(u32) -> Fut,
+    Fut: Future<Output = std::result::Result<T, E>>,
+{
+    let max_attempts = max_attempts.max(1);
+    let backoff = ExponentialBuilder::new()
+        .with_min_delay(Duration::from_millis(1))
+        .with_max_delay(Duration::from_secs(60))
+        .with_max_times(max_attempts.saturating_sub(1) as usize);
+
+    let attempts = AtomicU32::new(0);
+
+    (|| {
+        let attempt = attempts.fetch_add(1, Ordering::Relaxed) + 1;
+        attempt_fn(attempt)
+    })
+    .retry(backoff)
+    .when(|err: &E| should_retry(err))
+    .adjust(|err: &E, candidate: Option<Duration>| {
+        let _ = candidate?;
+        Some(delay_for(err, attempts.load(Ordering::Relaxed)))
+    })
+    .notify(|err: &E, delay: Duration| {
+        on_retry(attempts.load(Ordering::Relaxed), max_attempts, err, delay);
+    })
+    .sleep(|delay: Duration| async move {
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+    })
+    .await
+}
+
 /// Run `send_once` up to `max_attempts`, honouring budget, `Retry-After`, and
-/// jittered exponential backoff. If no attempt succeeded and at least one
-/// timed out, the outcome is [`SendOutcome::Timeout`] even when a later
-/// attempt failed for a different retryable reason.
-pub(crate) async fn retry_loop<F, Fut>(
+/// jittered exponential backoff via [`backon::ExponentialBuilder`]. If no
+/// attempt succeeded and at least one timed out, the outcome is
+/// [`SendOutcome::Timeout`] even when a later attempt failed for a different
+/// retryable reason.
+pub async fn retry_loop<F, Fut>(
     settings: &RetrySettings<'_>,
     send_once: F,
     on_retry: impl FnMut(RetryNotice<'_>),
@@ -234,9 +363,9 @@ where
 /// Like [`retry_loop`], also reporting whether the loop stopped early because
 /// the overall budget ran out (rather than a non-retryable failure or the
 /// attempt limit).
-pub(crate) async fn retry_loop_detailed<F, Fut>(
+pub async fn retry_loop_detailed<F, Fut>(
     settings: &RetrySettings<'_>,
-    mut send_once: F,
+    send_once: F,
     mut on_retry: impl FnMut(RetryNotice<'_>),
 ) -> (SendOutcome, bool)
 where
@@ -244,49 +373,91 @@ where
     Fut: Future<Output = Result<Vec<u8>, AttemptFailure>>,
 {
     let max_attempts = settings.max_attempts.max(1);
-    let mut last: Option<AttemptFailure> = None;
-    let mut saw_timeout = false;
-    let mut attempts = 0;
-    let mut budget_stopped = false;
+    let backoff = ExponentialBuilder::new()
+        .with_min_delay(settings.base_delay)
+        .with_max_delay(settings.max_delay)
+        .with_max_times(max_attempts.saturating_sub(1) as usize);
 
-    for attempt in 1..=max_attempts {
-        if remaining_budget(settings).is_some_and(|remaining| remaining.is_zero() && attempt > 1) {
-            budget_stopped = true;
-            break;
+    let send_once = RefCell::new(send_once);
+    let last = RefCell::new(None::<AttemptFailure>);
+    let attempts = Cell::new(0u32);
+    let saw_timeout = Cell::new(false);
+    let budget_stopped = Cell::new(false);
+
+    let result = (|| {
+        let send_once = &send_once;
+        let last = &last;
+        let attempts = &attempts;
+        let saw_timeout = &saw_timeout;
+        async move {
+            let next_attempt = attempts.get() + 1;
+            if remaining_budget(settings).is_some_and(|remaining| remaining.is_zero() && next_attempt > 1) {
+                return Err(AttemptMeta {
+                    retryable: false,
+                    retry_after: None,
+                    not_found: false,
+                    cause: String::new(),
+                    budget_stopped: true,
+                });
+            }
+            attempts.set(next_attempt);
+            let timeout = attempt_timeout(settings);
+            let fut = (send_once.borrow_mut())(next_attempt, timeout);
+            match fut.await {
+                Ok(bytes) => Ok(bytes),
+                Err(failure) => {
+                    if failure.timed_out() {
+                        saw_timeout.set(true);
+                    }
+                    let meta = AttemptMeta {
+                        retryable: failure.retryable,
+                        retry_after: failure.retry_after,
+                        not_found: failure.not_found(),
+                        cause: failure.cause.clone(),
+                        budget_stopped: false,
+                    };
+                    *last.borrow_mut() = Some(failure);
+                    Err(meta)
+                }
+            }
         }
-        attempts = attempt;
-        let timeout = attempt_timeout(settings);
-        let failure = match send_once(attempt, timeout).await {
-            Ok(bytes) => return (SendOutcome::Success(bytes), false),
-            Err(failure) => failure,
-        };
-        if failure.timed_out() {
-            saw_timeout = true;
-        }
-        if !failure.retryable || attempt == max_attempts {
-            last = Some(failure);
-            break;
-        }
-        let delay = retry_delay(settings, attempt, &failure);
+    })
+    .retry(backoff)
+    .when(|meta: &AttemptMeta| meta.retryable)
+    .adjust(|meta: &AttemptMeta, candidate: Option<Duration>| {
+        // Use `backon` for attempt counting and loop control, but compute the
+        // wait via exact integer doubling to avoid `f32` drift (e.g.
+        // 200.000003ms for 100ms * 2).
+        let _ = candidate?;
+        let delay = compute_delay(settings, attempts.get(), meta.retry_after, meta.not_found);
         if remaining_budget(settings).is_some_and(|remaining| remaining <= delay) {
-            last = Some(failure);
-            budget_stopped = true;
-            break;
+            budget_stopped.set(true);
+            return None;
         }
-        let cause = failure.cause.clone();
+        Some(delay)
+    })
+    .notify(|meta: &AttemptMeta, delay: Duration| {
         on_retry(RetryNotice {
-            attempt,
+            attempt: attempts.get(),
             max_attempts,
-            cause: &cause,
+            cause: &meta.cause,
             delay,
         });
-        last = Some(failure);
+    })
+    .sleep(|delay: Duration| async move {
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
         }
-    }
+    })
+    .await;
 
-    (finish(last, attempts, saw_timeout), budget_stopped)
+    match result {
+        Ok(bytes) => (SendOutcome::Success(bytes), false),
+        Err(meta) => {
+            let stopped = budget_stopped.get() || meta.budget_stopped;
+            (finish(last.into_inner(), attempts.get(), saw_timeout.get()), stopped)
+        }
+    }
 }
 
 fn remaining_budget(settings: &RetrySettings<'_>) -> Option<Duration> {
@@ -309,8 +480,8 @@ fn finish(last: Option<AttemptFailure>, attempts: u32, saw_timeout: bool) -> Sen
         return SendOutcome::Timeout { attempts };
     }
     match last {
-        None => SendOutcome::Timeout { attempts },
-        Some(AttemptFailure {
+        None
+        | Some(AttemptFailure {
             kind: FailureKind::Timeout,
             ..
         }) => SendOutcome::Timeout { attempts },
@@ -349,7 +520,7 @@ pub async fn get_bytes_with_retry(
             }
             async move {
                 info!(url = %url, attempt, max_attempts = policy.max_attempts, "fetching {what}");
-                send_get_once(request, what, retry_not_found).await
+                send_attempt_inner(request, false, retry_not_found.then_some(what)).await
             }
         },
         |_| {},
@@ -395,18 +566,21 @@ fn get_retry_error(message: String, attempts: u32, max_attempts: u32, deadline_e
     }
 }
 
-async fn send_get_once(
+async fn send_attempt_inner(
     request: reqwest::RequestBuilder,
-    what: &str,
-    retry_not_found: bool,
+    accepted_write_body_is_final: bool,
+    not_found_what: Option<&str>,
 ) -> Result<Vec<u8>, AttemptFailure> {
+    let retry_not_found = not_found_what.is_some();
     let response = match request.send().await {
         Ok(response) => response,
         Err(error) => return Err(failure_from_send(error)),
     };
     let retry_after = parse_retry_after(response.headers());
     let status = response.status();
-    if status == StatusCode::NOT_FOUND && retry_not_found {
+    if status == StatusCode::NOT_FOUND
+        && let Some(what) = not_found_what
+    {
         let _ = response.bytes().await;
         let mut failure = failure_from_http(status, Vec::new(), retry_after, true);
         failure.cause = format!("{what} returned 404 Not Found");
@@ -418,18 +592,36 @@ async fn send_get_once(
     }
     match response.bytes().await {
         Ok(bytes) => Ok(bytes.to_vec()),
+        Err(error) if accepted_write_body_is_final => Err(AttemptFailure {
+            cause: format!("response body error after accepted write: {error}"),
+            kind: FailureKind::Body(error),
+            retryable: false,
+            retry_after: None,
+        }),
         Err(error) => Err(failure_from_body(error)),
     }
 }
 
+/// Send one HTTP request and classify transport, status, `Retry-After`, and
+/// body-read outcomes. When `accepted_write_body_is_final` is `true`, a body
+/// read failure after a 2xx response is marked non-retryable so a write that
+/// the server already accepted is not replayed.
+pub async fn send_attempt(
+    request: reqwest::RequestBuilder,
+    accepted_write_body_is_final: bool,
+) -> Result<Vec<u8>, AttemptFailure> {
+    send_attempt_inner(request, accepted_write_body_is_final, None).await
+}
+
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::time::{Duration, Instant, UNIX_EPOCH};
 
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    use super::{GetRetryPolicy, RetrySettings, get_bytes_with_retry, jitter, parse_retry_after, retry_delay};
+    use super::*;
 
     fn url(server: &MockServer) -> reqwest::Url {
         format!("{}/file", server.uri()).parse().expect("url")
@@ -439,15 +631,64 @@ mod tests {
         GetRetryPolicy {
             max_attempts: 3,
             base_delay: Duration::from_millis(5),
-            max_delay: super::GET_MAX_RETRY_DELAY,
+            max_delay: GET_MAX_RETRY_DELAY,
             not_found_base_delay,
             remaining: None,
         }
     }
 
     fn client() -> reqwest::Client {
-        crate::vcs::ensure_rustls_provider();
+        ensure_rustls_provider();
         reqwest::Client::new()
+    }
+
+    #[test]
+    fn backoff_is_exponential_and_capped() {
+        let policy = RetryPolicy::new(6, Duration::from_millis(100), Duration::from_millis(1000));
+        assert_eq!(backoff_delay(&policy, 1), Duration::from_millis(100));
+        assert_eq!(backoff_delay(&policy, 2), Duration::from_millis(200));
+        assert_eq!(backoff_delay(&policy, 3), Duration::from_millis(400));
+        assert_eq!(backoff_delay(&policy, 5), Duration::from_millis(1000));
+        assert_eq!(
+            exponential_delay(Duration::from_millis(100), Duration::from_millis(1000), 500),
+            Duration::from_millis(1000)
+        );
+    }
+
+    #[test]
+    fn jitter_stays_within_plus_minus_25_percent() {
+        assert_eq!(jitter(Duration::ZERO), Duration::ZERO);
+        let base = Duration::from_millis(100);
+        for _ in 0..100 {
+            let jittered = jitter(base);
+            assert!(
+                jittered >= Duration::from_millis(75) && jittered <= Duration::from_millis(125),
+                "{jittered:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_typed_future_is_send() {
+        fn assert_send<F: Future + Send>(f: F) -> F {
+            f
+        }
+        let result = assert_send(retry_typed(
+            2,
+            |attempt| async move { if attempt == 1 { Err("transient") } else { Ok(42) } },
+            |err| *err == "transient",
+            |_err, _attempt| Duration::ZERO,
+            |_attempt, _max, _err, _delay| {},
+        ))
+        .await;
+        assert_eq!(result, Ok(42));
+    }
+
+    #[test]
+    fn http_client_returns_the_same_singleton() {
+        let a = http_client() as *const reqwest::Client;
+        let b = http_client() as *const reqwest::Client;
+        assert_eq!(a, b);
     }
 
     #[test]
@@ -481,8 +722,6 @@ mod tests {
             "future HTTP-date should be far away, got {delay:?}"
         );
 
-        // RFC 9110 also requires recipients to accept the obsolete RFC 850 and
-        // asctime HTTP-date forms.
         headers.insert(
             reqwest::header::RETRY_AFTER,
             "Sunday, 06-Nov-94 08:49:37 GMT".parse().expect("header"),
@@ -507,9 +746,9 @@ mod tests {
             remaining: None,
             request_timeout: None,
         };
-        let failure = super::AttemptFailure {
-            kind: super::FailureKind::Http {
-                status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
+        let failure = AttemptFailure {
+            kind: FailureKind::Http {
+                status: StatusCode::SERVICE_UNAVAILABLE,
                 body: Vec::new(),
             },
             retryable: true,
@@ -519,23 +758,8 @@ mod tests {
         assert_eq!(retry_delay(&settings, 1, &failure), Duration::from_secs(8));
     }
 
-    #[test]
-    fn jitter_stays_within_plus_minus_25_percent() {
-        let base = Duration::from_millis(100);
-        for _ in 0..64 {
-            let jittered = jitter(base);
-            assert!(
-                jittered >= Duration::from_millis(75) && jittered <= Duration::from_millis(125),
-                "{jittered:?}"
-            );
-        }
-        assert_eq!(jitter(Duration::ZERO), Duration::ZERO);
-    }
-
     #[tokio::test]
     async fn budget_exhausted_at_loop_top_does_not_count_unsent_attempt() {
-        use std::cell::Cell;
-
         // `remaining` is consulted three times on a successful first iteration
         // (top-of-loop check, per-attempt timeout, delay check) and then at
         // the top of the next iteration. Return a positive budget for those
@@ -561,13 +785,13 @@ mod tests {
             request_timeout: Some(Duration::from_millis(10)),
         };
         let sends = Cell::new(0);
-        let (outcome, budget_stopped) = super::retry_loop_detailed(
+        let (outcome, budget_stopped) = retry_loop_detailed(
             &settings,
             |_attempt, _timeout| {
                 sends.set(sends.get() + 1);
                 async {
-                    Err(super::AttemptFailure {
-                        kind: super::FailureKind::Timeout,
+                    Err(AttemptFailure {
+                        kind: FailureKind::Timeout,
                         retryable: true,
                         retry_after: Some(Duration::ZERO),
                         cause: "timed out".to_owned(),
@@ -583,7 +807,7 @@ mod tests {
         );
         assert_eq!(sends.get(), 1, "only the first request is sent");
         match outcome {
-            super::SendOutcome::Timeout { attempts } => {
+            SendOutcome::Timeout { attempts } => {
                 assert_eq!(
                     attempts,
                     sends.get(),
@@ -596,8 +820,6 @@ mod tests {
 
     #[tokio::test]
     async fn timeout_then_retryable_http_reports_timeout_after_all_attempts() {
-        use std::cell::Cell;
-
         let n = Cell::new(0);
         let settings = RetrySettings {
             max_attempts: 3,
@@ -608,26 +830,21 @@ mod tests {
             remaining: None,
             request_timeout: Some(Duration::from_secs(1)),
         };
-        let outcome = super::retry_loop(
+        let outcome = retry_loop(
             &settings,
             |_attempt, _timeout| {
                 n.set(n.get() + 1);
                 let kind = n.get();
                 async move {
                     if kind == 1 {
-                        Err(super::AttemptFailure {
-                            kind: super::FailureKind::Timeout,
+                        Err(AttemptFailure {
+                            kind: FailureKind::Timeout,
                             retryable: true,
                             retry_after: None,
                             cause: "timed out".to_owned(),
                         })
                     } else {
-                        Err(super::failure_from_http(
-                            reqwest::StatusCode::BAD_GATEWAY,
-                            Vec::new(),
-                            None,
-                            false,
-                        ))
+                        Err(failure_from_http(StatusCode::BAD_GATEWAY, Vec::new(), None, false))
                     }
                 }
             },
@@ -635,7 +852,7 @@ mod tests {
         )
         .await;
         assert!(
-            matches!(outcome, super::SendOutcome::Timeout { attempts: 3 }),
+            matches!(outcome, SendOutcome::Timeout { attempts: 3 }),
             "mixed timeout then 502 must stay a timeout, got {outcome:?}"
         );
         assert_eq!(n.get(), 3);
@@ -667,8 +884,6 @@ mod tests {
             .mount(&server)
             .await;
 
-        // The first retry delay (60 s) exceeds the budget (5 s), so the loop
-        // stops after one attempt without depending on request timing.
         let remaining = || Duration::from_secs(5);
         let policy = GetRetryPolicy {
             base_delay: Duration::from_secs(60),
@@ -713,17 +928,13 @@ mod tests {
     fn generic_get_caps_retry_after_without_budget() {
         let policy = policy(None);
         let settings = RetrySettings::from_get(&policy);
-        let failure = super::failure_from_http(
-            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+        let failure = failure_from_http(
+            StatusCode::SERVICE_UNAVAILABLE,
             Vec::new(),
             Some(Duration::from_secs(3600)),
             false,
         );
-        assert_eq!(
-            retry_delay(&settings, 1, &failure),
-            super::GET_MAX_RETRY_DELAY,
-            "an uncapped Retry-After must not stall a budgetless GET"
-        );
+        assert_eq!(retry_delay(&settings, 1, &failure), GET_MAX_RETRY_DELAY);
     }
 
     #[tokio::test]
@@ -808,14 +1019,14 @@ mod tests {
             request_timeout: None,
         };
         let mut attempts = 0;
-        let (outcome, budget_stopped) = super::retry_loop_detailed(
+        let (outcome, budget_stopped) = retry_loop_detailed(
             &settings,
             |_attempt, _timeout| {
                 attempts += 1;
                 async {
-                    Err(super::AttemptFailure {
-                        kind: super::FailureKind::Http {
-                            status: reqwest::StatusCode::BAD_REQUEST,
+                    Err(AttemptFailure {
+                        kind: FailureKind::Http {
+                            status: StatusCode::BAD_REQUEST,
                             body: Vec::new(),
                         },
                         retryable: false,
@@ -833,10 +1044,10 @@ mod tests {
             "a non-retryable failure with budget remaining must not be budget-stopped"
         );
         match outcome {
-            super::SendOutcome::Http {
+            SendOutcome::Http {
                 status, attempts: 1, ..
             } => {
-                assert_eq!(status, reqwest::StatusCode::BAD_REQUEST);
+                assert_eq!(status, StatusCode::BAD_REQUEST);
             }
             other => panic!("expected HTTP 400 after one attempt, got {other:?}"),
         }
@@ -877,8 +1088,6 @@ mod tests {
             remaining: Some(&remaining),
             ..policy(None)
         };
-        // Retry-After 3600s is far past the 80ms remaining budget, so the loop
-        // must stop after one attempt rather than sleeping for an hour.
         let started = Instant::now();
         let error = get_bytes_with_retry(&client(), &url(&server), "thing", &policy)
             .await

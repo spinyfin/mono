@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::time::Instant;
 
-use crate::http_runtime::{ensure_rustls_provider, tokio_runtime};
+use crate::http_runtime::tokio_runtime;
 
 /// Authentication is deliberately excluded from Debug and progress output.
 pub struct UploadRequest {
@@ -26,7 +26,7 @@ pub fn upload_once(request: &UploadRequest) -> Result<(), String> {
 }
 
 async fn transfer(request: &UploadRequest) -> Result<(), String> {
-    ensure_rustls_provider();
+    http_retry::ensure_rustls_provider();
     let file = tokio::fs::File::open(&request.source)
         .await
         .map_err(|error| format!("open upload: {error}"))?;

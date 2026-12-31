@@ -42,17 +42,16 @@ console = { workspace = true }
 directories = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
 globset = { workspace = true }
+spinyfin-github-app-auth = { path = "../../lib/rust/github_app_auth", version = "0.1.0" }
+spinyfin-http-retry = { path = "../../lib/rust/http_retry", version = "0.1.0" }
 jaq-core = { workspace = true }
 jaq-interpret = { workspace = true }
 jaq-parse = { workspace = true }
 hashbrown = { workspace = true }
 flate2 = { workspace = true }
-httpdate = "1.0.3"
-jsonwebtoken = { workspace = true }
 rayon = { workspace = true }
 regex = { workspace = true }
 reqwest = { workspace = true }
-rustls = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
@@ -83,8 +82,6 @@ wasmtime-wasi = { workspace = true }
 
 [dev-dependencies]
 filetime = "0.2"
-rand = { workspace = true }
-rsa = { workspace = true }
 test-git = { path = "../../lib/rust/test_git" }
 wat = { workspace = true }
 wiremock = { workspace = true }

@@ -1,0 +1,38 @@
+load("@mono_crates_rs//spinyfin-github-app-auth:data.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:private"])
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "github_app_auth",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "github_app_auth",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = [
+        "//tools/boss/github:__pkg__",
+        "//tools/checkleft:__pkg__",
+    ],
+    deps = [
+        "//lib/rust/http_retry",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)
+
+rust_test(
+    name = "github_app_auth_test",
+    size = "small",
+    compile_data = glob(["src/test_fixtures/**"]),
+    crate = ":github_app_auth",
+    deps = [
+        "//lib/rust/http_retry",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)

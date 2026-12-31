@@ -1,5 +1,4 @@
 use std::io::Write as _;
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -51,13 +50,6 @@ fn gzip_and_base64(data: &[u8]) -> anyhow::Result<String> {
     Ok(base64::engine::general_purpose::STANDARD.encode(&compressed))
 }
 
-fn ensure_rustls_provider() {
-    static INIT: OnceLock<()> = OnceLock::new();
-    INIT.get_or_init(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    });
-}
-
 /// Upload a SARIF 2.1.0 document to GitHub code scanning.
 ///
 /// Non-fatal: auth/API failures are logged as warnings and the function returns
@@ -92,7 +84,7 @@ async fn upload_sarif_with(
         }
     };
 
-    ensure_rustls_provider();
+    http_retry::ensure_rustls_provider();
 
     let client = match reqwest::Client::builder().timeout(timeout).build() {
         Ok(c) => c,

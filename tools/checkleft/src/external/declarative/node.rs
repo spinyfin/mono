@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 
 use crate::external::timeout::{CheckDeadline, output_with_timeout};
-use crate::http_retry::{GET_MAX_RETRY_DELAY, GetRetryPolicy, get_bytes_with_retry};
+use http_retry::{GET_MAX_RETRY_DELAY, GetRetryPolicy, get_bytes_with_retry};
 
 const VERSION: &str = "24.8.0";
 
@@ -70,7 +70,7 @@ pub(super) fn provision(check_id: &str, deadline: CheckDeadline) -> Result<PathB
     let bytes = std::thread::scope(|scope| {
         scope
             .spawn(|| -> Result<Vec<u8>> {
-                let _ = rustls::crypto::ring::default_provider().install_default();
+                http_retry::ensure_rustls_provider();
                 tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()?
