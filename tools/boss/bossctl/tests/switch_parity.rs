@@ -4,12 +4,15 @@
 
 use std::path::{Path, PathBuf};
 
+use boss_engine::attachments::{AttachmentStore, IngestedImage};
+use boss_engine::driver::codex::{CodexRuntimeState, codex_homes_root};
 use boss_engine::work::{
-    CreateExecutionInput, CreateProductInput, ExecutionKind, ExecutionStatus, SubmitWorkerProposalInput, WorkDb,
+    CreateExecutionInput, CreateProductInput, ExecutionKind, ExecutionStatus, SubmitAttachmentInput,
+    SubmitWorkerProposalInput, WorkDb,
 };
 use boss_protocol::{
-    Confidence, CreateChoreInput, CreateProjectInput, EffortLevel, MetricLiveEntry, ProjectPlan, ProjectPlanEntry,
-    ProjectPlanProposalPayload, ProposalKind, ProposalState, RequestExecutionInput, TaskKind,
+    AttachmentMediaType, Confidence, CreateChoreInput, CreateProjectInput, EffortLevel, MetricLiveEntry, ProjectPlan,
+    ProjectPlanEntry, ProjectPlanProposalPayload, ProposalKind, ProposalState, RequestExecutionInput, TaskKind,
 };
 use boss_work_db_fixtures::WorkDbFixtures;
 use bossctl_test_support::engine::{Engine, bind_dummy_frontend, bossctl, bossctl_with_home};
@@ -651,6 +654,81 @@ fn seed_old_execution(db: &WorkDb, label: &str) {
         .unwrap();
 }
 
+/// Seed one attachment and one Codex driver home that the default sweep
+/// policies consider expired. The returned guard owns the home directory.
+fn seed_sweepable_data(db: &WorkDb, state_root: &Path) -> tempfile::TempDir {
+    let product = db
+        .create_product(
+            CreateProductInput::builder()
+                .name("Retention sweeps")
+                .repo_remote_url("git@github.com:spinyfin/mono.git")
+                .build(),
+        )
+        .unwrap();
+    let task = db
+        .fixture_chore(
+            CreateChoreInput::builder()
+                .product_id(product.id)
+                .name("Old sweepable data")
+                .autostart(false)
+                .build(),
+        )
+        .unwrap();
+    let execution = db
+        .request_execution(RequestExecutionInput::builder().work_item_id(task.id.clone()).build())
+        .unwrap();
+
+    // The CLI subprocess and the in-process engine share TMPDIR, so both
+    // accept a home under this root.
+    let homes_root = codex_homes_root();
+    std::fs::create_dir_all(&homes_root).unwrap();
+    let home = tempfile::tempdir_in(homes_root).unwrap();
+    std::fs::write(home.path().join("history.jsonl"), b"history").unwrap();
+    let state = CodexRuntimeState {
+        codex_home: home.path().to_path_buf(),
+        auth_source_path: state_root.join("auth.json"),
+        auth_fingerprint: "fingerprint".into(),
+        auth_policy: "SnapshotWithRefreshAdoption".into(),
+    }
+    .to_driver_runtime_state();
+    db.set_driver_runtime_state(&execution.id, Some(&state)).unwrap();
+
+    let attachment = db
+        .submit_work_attachment(SubmitAttachmentInput {
+            execution_id: &execution.id,
+            work_item_id: &task.id,
+            image: &IngestedImage {
+                content_digest: "expired_digest".into(),
+                media_type: AttachmentMediaType::Png,
+                pixel_width: 10,
+                pixel_height: 10,
+                size_bytes: 4,
+                source_name: "shot.png".into(),
+            },
+            caption: "",
+        })
+        .unwrap()
+        .unwrap()
+        .attachment;
+    AttachmentStore::under_state_root(state_root)
+        .write_blob("expired_digest", AttachmentMediaType::Png, b"data")
+        .unwrap();
+    let connection = db.connect().unwrap();
+    connection
+        .execute(
+            "UPDATE work_executions SET status = 'abandoned', created_at = '1', finished_at = '1', started_at = NULL WHERE id = ?1",
+            [&execution.id],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "UPDATE work_attachments SET created_at = '1' WHERE id = ?1",
+            [&attachment.id],
+        )
+        .unwrap();
+    home
+}
+
 async fn run_cli(frontend: &Path, args: &[&str], json: bool) -> std::process::Output {
     let mut all = vec!["--socket-path", frontend.to_str().unwrap()];
     if json {
@@ -799,6 +877,7 @@ async fn prune_and_sweeps_match_with_either_switch_off() {
     let dir = tempfile::tempdir().unwrap();
     let db = WorkDb::open(dir.path().join("state.db")).unwrap();
     seed_old_execution(&db, "prune");
+    let _codex_home = seed_sweepable_data(&db, dir.path());
     let engine = Engine::start(dir.path(), db).await;
 
     let commands: &[&[&str]] = &[
@@ -822,11 +901,20 @@ async fn prune_and_sweeps_match_with_either_switch_off() {
                 String::from_utf8_lossy(&on.stderr)
             );
             assert_eq!(engine.retention_calls.lock().unwrap().len(), before + 1);
-            if command[0] == "executions" {
-                assert!(
-                    String::from_utf8_lossy(&on.stdout).contains("1"),
-                    "the seeded old execution must be counted"
-                );
+            if json {
+                let report: serde_json::Value = serde_json::from_slice(&on.stdout).unwrap();
+                let nonzero: &[&str] = match command[0] {
+                    "executions" => &["deleted"],
+                    "attachments" => &["scanned", "reclaimed_rows", "reclaimed_bytes"],
+                    "codex-homes" => &["scanned", "deleted", "deleted_bytes"],
+                    _ => &[],
+                };
+                for field in nonzero {
+                    assert!(
+                        report[field].as_u64().is_some_and(|count| count > 0),
+                        "{command:?}: {field} must count the seeded data: {report}"
+                    );
+                }
             }
 
             for off_switch in ["client_operator_api", "operator_retention_pass"] {
