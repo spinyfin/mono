@@ -1,8 +1,8 @@
 # Independently compiled Boss tests need shared fixture libraries and smaller production owners
 
 - Date: 2026-12-15.
-- Status: proposed; this document changes no executable behavior.
-- Source inspected: `bd49b194`, with 310 app Rust files and 469 runtime Rust files.
+- Status: implemented; ordinary-CI acceptance is measured with unmet criteria recorded in the [acceptance report](../investigations/engine-crate-split-acceptance.md).
+- Source inspected: `bd49b194`, with 310 app Rust files and 469 runtime Rust files; final acceptance source `aaafb55cab463fb8eb062f92c7ca0d099834b4bd`.
 - Related: [original engine extraction](split-engine-core-for-build-incrementality.md), [credential dependency cuts](shorten-the-boss-engine-s-rust-build-critical-path.md), and [native test sharding](../../../../docs/investigations/rust-test-sharding-engine-lib-test.md).
 
 The central bet is that separately compiled test suites, sharing compiled fixtures rather than production source, will reduce both the longest Rust action and repeated compiler work. Library extraction is also necessary: replacing a large test action with a long production-library → fixture → test chain would merely move the bottleneck.
@@ -10,6 +10,8 @@ The central bet is that separately compiled test suites, sharing compiled fixtur
 ## Verdict
 
 Split the public-behavior suites first, extract narrowly owned runtime and app libraries alongside that work, and retain private tests with their implementation owners. Introduce a failing source-ownership and size ratchet before the migration, not a warning after it. Keep the existing cache, compiler settings, sandbox, native execution shards, and credential boundaries.
+
+**Implementation update (2026-12-31):** the suite/library migrations landed. The proposed ownership/growth-budget guard did not land and was dropped by repo-owner decision on 2026-12-18; no ceilings or replacement guard exist. Ordinary-CI acceptance is measured in the [acceptance report](../investigations/engine-crate-split-acceptance.md). The broad 100-job cohort misses the 8/18-minute targets, while the owner-approved shortened six-job final sample is directionally better but insufficient. WorkDb/protocol edits remain the residual bottleneck.
 
 Move each crate's and test suite's sources into that crate's own folder in the same PR that creates it. Compilation ownership is the cache boundary, and a predictable source layout is the ownership boundary: do not leave files in the old tree and compile them through filegroups, `#[path]`, `include!`, or `exclude` lists. A mechanical file move may exceed the changed-file limit; record `BYPASS_CHANGE_FILE_COUNT=Mechanical refactor: <what moved>` in the row. Content changes beyond the move go in their own PR.
 
@@ -19,7 +21,7 @@ Move each crate's and test suite's sources into that crate's own folder in the s
 - Stop a test-only edit from changing production Rustc inputs; stop a focused library edit from rebuilding unrelated sibling libraries.
 - Reduce the cost of unavoidable WorkDb/protocol invalidation without claiming those real dependencies can all disappear.
 - Preserve test membership, assertions, platform coverage, jj compatibility twins, fixture behavior, transaction boundaries, and engine behavior.
-- Enforce a continuing bound on compilation units so new capabilities cannot silently accumulate in app/runtime again.
+- ~~Enforce a continuing bound on compilation units so new capabilities cannot silently accumulate in app/runtime again.~~ Dropped by repo-owner decision on 2026-12-18; no budget check or ceilings were created.
 
 ## Non-goals
 
@@ -163,7 +165,9 @@ flowchart TD
 
 Arrows mean compile dependencies. Fixture variants use the same shape with consistent type identities. A test edit changes its suite, not the production inputs; a shared storage edit may still rebuild both test families.
 
-### Enforced regrowth guard
+### Enforced regrowth guard (historical; dropped)
+
+> **Status update (2026-12-31):** this guard was never implemented. The repo owner dropped the compilation-ownership growth-budget check on 2026-12-18. Do not create `compilation_budgets.json`, ceilings, or a replacement guard from this section. The text below is retained only as historical design rationale.
 
 Add a mandatory Bazel architecture test, reusing the `genquery`/compile-attribute walker precedent in `core/tests/credential_compile_boundary_test.py`. Refactor reusable graph parsing only as needed; do not build an unrelated graph framework. Feed it declared source files and graph outputs; never start nested Bazel in a hermetic test.
 
@@ -187,6 +191,8 @@ The v1 targets are **PR p50 ≤8 minutes and p90 ≤18 minutes**, compared with 
 For matched Linux jobs additionally target at least a 30% reduction in the measured build critical-path p50 and at least a 20% reduction in total uncached Rustc-plus-Clippy execution seconds for shared-dependency edits. Do not promise a universal tail bound under oversubscription. Report both the complete job population and a prespecified matched-load/platform cohort; missing the full-population target remains visible even if the matched cohort improves.
 
 Use the first 100 qualifying post-migration PR jobs over at least seven days, comparing a frozen pre-migration cohort with the same inclusion rules. Record sample sizes per action; if there are fewer than 20 misses for a target, report its timing sample as insufficient instead of treating a cached run as a zero-second compile. Keep failures, retries and load strata visible. Obtain that evidence through ordinary CI, without new cache-busting edits or synthetic key changes.
+
+**Observed acceptance (2026-12-31):** the [acceptance report](../investigations/engine-crate-split-acceptance.md) freezes a 100-job broad post-suite cohort and a six-job post-final-fixture cohort. The broad cohort spans eight days and misses PR p50/p90 at 723.083/2,045.602 s. Its largest Linux Rustc median is `app:app_test` at 233.243 s. The owner-approved shortened final sample is six Linux WorkDb/protocol jobs: job p50/p90 327.603/427.975 s and largest action 93.662 s, but only four successful misses and no Darwin/leaf/test-only coverage make it insufficient. WorkDb/protocol worker-seconds rise 24.6% in the broad cohort; leaf edits drive most of the observed cache benefit. The strict sample is shorter than seven days and smaller than 100 jobs, so all unmet criteria remain explicit.
 
 Per-PR structural acceptance uses genuine configured `aquery` inputs plus ordinary builds/tests: a moved-test edit affects only its suite/support; a queue implementation edit does not rebuild runtime/settings; a WorkDb edit leaves proved storage-independent owners reusable; a protocol edit may invalidate legitimate consumers. Existing feature flags, credential boundaries and runtime behavior stay unchanged. Run affected tests, the full required Clippy target set, and `bin/checkleft run`; final acceptance runs `bazel test //tools/boss/engine/...` with the repository sandbox.
 
@@ -275,7 +281,6 @@ Likely changed files:
 - `tools/boss/engine/core/tests/compile_graph.py`
 - `tools/boss/engine/core/tests/compilation_ownership_test.py`
 - `tools/boss/engine/core/tests/compilation_ownership_test.sh`
-- `tools/boss/engine/core/tests/compilation_budgets.json`
 - `tools/boss/build-analysis/source_ownership.rs`
 - `tools/boss/build-analysis/BUILD.bazel`
 - `tools/boss/build-analysis/Cargo.toml`
@@ -317,7 +322,6 @@ Likely changed files:
 - `tools/boss/engine/engine-test-support/src/lib.rs`
 - `Cargo.toml`
 - `Cargo.lock`
-- `tools/boss/engine/core/tests/compilation_budgets.json`
 - `tools/boss/engine/core/BUILD.bazel`
 - `tools/boss/engine/core/runtime.bzl`
 - `tools/boss/engine/core/src/lib.rs`
@@ -366,7 +370,6 @@ Likely changed files:
 - `tools/boss/engine/frontend-session/src/**/*.rs` (~8 files)
 - `Cargo.toml`
 - `Cargo.lock`
-- `tools/boss/engine/core/tests/compilation_budgets.json`
 - `tools/boss/engine/app/BUILD.bazel`
 - `tools/boss/engine/app/src/app.rs`
 - `tools/boss/engine/app/src/app/tests.rs`
@@ -416,7 +419,6 @@ Likely changed files:
 - `tools/boss/engine/app/src/app/tests.rs`
 - `tools/boss/engine/app/src/app/test_api.rs`
 - `tools/boss/engine/app-test-support/src/lib.rs`
-- `tools/boss/engine/core/tests/compilation_budgets.json`
 
 Estimated size: ~44 files / ~1250 changed lines
 
@@ -460,7 +462,6 @@ Likely changed files:
 - `tools/boss/engine/app/src/app/tests.rs`
 - `tools/boss/engine/app/src/app/test_api.rs`
 - `tools/boss/engine/app-test-support/src/lib.rs`
-- `tools/boss/engine/core/tests/compilation_budgets.json`
 
 Estimated size: ~44 files / ~950 changed lines
 
@@ -503,7 +504,6 @@ Likely changed files:
 - `tools/boss/engine/core/runtime.bzl`
 - `tools/boss/engine/core/src/lib.rs`
 - `tools/boss/engine/engine-test-support/src/lib.rs`
-- `tools/boss/engine/core/tests/compilation_budgets.json`
 
 Estimated size: ~39 files / ~1200 changed lines
 
@@ -547,7 +547,6 @@ Likely changed files:
 - `tools/boss/engine/app/src/app/tests.rs`
 - `tools/boss/engine/app/src/app/test_api.rs`
 - `tools/boss/engine/app-test-support/src/lib.rs`
-- `tools/boss/engine/core/tests/compilation_budgets.json`
 
 Estimated size: ~40 files / ~1100 changed lines
 
@@ -587,7 +586,6 @@ Likely changed files:
 - `tools/boss/engine/app/src/app/tests.rs`
 - `tools/boss/engine/app/src/app/test_api.rs`
 - `tools/boss/engine/app-test-support/src/lib.rs`
-- `tools/boss/engine/core/tests/compilation_budgets.json`
 
 Estimated size: ~22 files / ~650 changed lines
 
@@ -627,7 +625,6 @@ Likely changed files:
 - `tools/boss/engine/app/src/app/tests.rs`
 - `tools/boss/engine/app/src/app/test_api.rs`
 - `tools/boss/engine/app-test-support/src/lib.rs`
-- `tools/boss/engine/core/tests/compilation_budgets.json`
 
 Estimated size: ~25 files / ~700 changed lines
 
@@ -672,7 +669,6 @@ Likely changed files:
 - `tools/boss/engine/rpc-work-catalog/src/**/*.rs` (~5 files)
 - `Cargo.toml`
 - `Cargo.lock`
-- `tools/boss/engine/core/tests/compilation_budgets.json`
 - `tools/boss/engine/app/BUILD.bazel`
 - `tools/boss/engine/app/Cargo.toml`
 - `tools/boss/engine/app/src/app.rs`
@@ -723,7 +719,6 @@ Likely changed files:
 - `tools/boss/engine/core/runtime.bzl`
 - `tools/boss/engine/core/src/lib.rs`
 - `tools/boss/engine/engine-test-support/src/lib.rs`
-- `tools/boss/engine/core/tests/compilation_budgets.json`
 
 Estimated size: ~35 files / ~900 changed lines
 
@@ -765,7 +760,6 @@ Likely changed files:
 - `tools/boss/engine/coordinator-usage/src/**/*.rs` (~7 files)
 - `Cargo.toml`
 - `Cargo.lock`
-- `tools/boss/engine/core/tests/compilation_budgets.json`
 - `tools/boss/engine/core/BUILD.bazel`
 - `tools/boss/engine/core/runtime.bzl`
 - `tools/boss/engine/core/runtime/Cargo.toml`
@@ -811,7 +805,6 @@ Likely changed files:
 - `tools/boss/engine/worker-settings/src/**/*.rs` (~27 files)
 - `Cargo.toml`
 - `Cargo.lock`
-- `tools/boss/engine/core/tests/compilation_budgets.json`
 - `tools/boss/engine/core/BUILD.bazel`
 - `tools/boss/engine/core/runtime.bzl`
 - `tools/boss/engine/core/runtime/Cargo.toml`
@@ -859,7 +852,6 @@ Likely changed files:
 - `tools/boss/engine/core/runtime.bzl`
 - `tools/boss/engine/core/src/lib.rs`
 - `tools/boss/engine/engine-test-support/src/lib.rs`
-- `tools/boss/engine/core/tests/compilation_budgets.json`
 - `tools/boss/engine/core/src/conflict_watch.rs`
 
 Estimated size: ~28 files / ~850 changed lines
@@ -899,7 +891,6 @@ Likely changed files:
 - `tools/boss/engine/live-status-runtime/src/**/*.rs` (~5 files)
 - `Cargo.toml`
 - `Cargo.lock`
-- `tools/boss/engine/core/tests/compilation_budgets.json`
 - `tools/boss/engine/core/BUILD.bazel`
 - `tools/boss/engine/core/runtime.bzl`
 - `tools/boss/engine/core/runtime/Cargo.toml`
@@ -955,7 +946,6 @@ Likely changed files:
 - `tools/boss/engine/core/runtime.bzl`
 - `tools/boss/engine/core/src/lib.rs`
 - `tools/boss/engine/engine-test-support/src/lib.rs`
-- `tools/boss/engine/core/tests/compilation_budgets.json`
 
 Estimated size: ~25 files / ~650 changed lines
 
@@ -997,7 +987,6 @@ Likely changed files:
 - `tools/boss/engine/rpc-read-admission/src/**/*.rs` (~7 files)
 - `Cargo.toml`
 - `Cargo.lock`
-- `tools/boss/engine/core/tests/compilation_budgets.json`
 - `tools/boss/engine/app/BUILD.bazel`
 - `tools/boss/engine/app/Cargo.toml`
 - `tools/boss/engine/app/src/app.rs`
@@ -1026,7 +1015,7 @@ Dependencies: Enforce engine compilation ownership and growth budgets
 
 Goal served: "Cut the Boss engine's CI critical path and worker CPU"; this row decides whether that happened.
 
-Replay the baseline collector on the first 100 qualifying PR jobs over at least seven days after the last suite or library row merges, with no special cache settings or synthetic key changes. Compare full and matched cohorts, all remaining Rustc/Clippy variants, cache coverage, worker-seconds and measured critical paths. In the same report, reconcile source-derived test names from before and after the split on Linux and Darwin, set the final ceilings, and remove source declarations and fixture hooks the census proves have no owner. Do not delete tests. Open the PR once the CI sample is complete. Record missed targets plainly and update the design if a residual owner is still the bottleneck.
+Replay the baseline collector on the first 100 qualifying PR jobs over at least seven days after the last suite or library row merges, with no special cache settings or synthetic key changes. Compare full and matched cohorts, all remaining Rustc/Clippy variants, cache coverage, worker-seconds and measured critical paths. In the same report, reconcile source-derived test names from before and after the split on Linux and Darwin, record that the compilation ceilings were dropped and must not be recreated, and remove source declarations and fixture hooks the census proves have no owner. Do not delete tests. Open the PR once the CI sample is complete. Record missed targets plainly and update the design if a residual owner is still the bottleneck.
 
 Projected effect: 0 additional compiler seconds saved; this checks the cumulative goals of PR p50 ≤8 minutes, p90 ≤18 minutes and largest Linux engine Rustc median ≤100 seconds against ordinary CI. Report changes by WorkDb/protocol, leaf and test-only edit classes rather than attributing all wins to narrower invalidation.
 
@@ -1035,8 +1024,8 @@ Task kind: project_task
 Major deliverables:
 
 1. Before/after CI evidence against the 8/18-minute job targets and the 100-second largest-action target, with sample sizes, queueing, retries and unknown cache observations.
-2. Whole-engine test-name reconciliation, final reduced ceilings and removal of stale declarations, with full engine test and Clippy results.
-3. Updated design identifying observed gains and unmet criteria.
+2. Whole-engine test-name reconciliation and removal of stale declarations/fixture hooks with no owner, with full engine test and Clippy results. No test deletion or compilation ceilings.
+3. Updated design identifying observed gains and unmet criteria, including the dropped growth-budget guard.
 
 Likely changed files:
 
@@ -1046,7 +1035,6 @@ Likely changed files:
 - `tools/boss/engine/app/BUILD.bazel`
 - `tools/boss/engine/app/src/app.rs`
 - `tools/boss/engine/app/src/app/tests.rs`
-- `tools/boss/engine/core/tests/compilation_budgets.json`
 - `tools/boss/engine/engine-test-support/src/lib.rs`
 - `tools/boss/engine/app-test-support/src/lib.rs`
 - `tools/boss/docs/investigations/engine-crate-split-acceptance.md`
@@ -1054,7 +1042,7 @@ Likely changed files:
 
 Estimated size: ~11 files / ~1200 changed lines
 
-Reasoning: Merged from the separate ownership audit and CI measurement: both write one acceptance report, and the required guard already checks ownership on every earlier PR. Files: nine wiring and budget files, the report and this design.
+Reasoning: Merged from the separate ownership audit and CI measurement: both write one acceptance report. Files: the report and this design, plus any source/fixture declaration the final census proves ownerless. The actual acceptance change removes one orphaned app test fixture file; earlier split PRs made the BUILD and fixture changes. No budget file exists or was added.
 
 Scope: in-scope
 
