@@ -5,32 +5,18 @@
 
 use super::*;
 
-/// Column list shared by every `ideas` SELECT. Order must match [`map_idea`].
-const IDEA_COLUMNS: &str = "id, short_id, product_id, name, body, status, graduated_to_id, \
-     created_via, created_at, updated_at";
-
-fn map_idea(row: &Row<'_>) -> rusqlite::Result<Idea> {
-    let status_raw: String = row.get(5)?;
-    let status = status_raw
-        .parse::<IdeaStatus>()
-        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, e.into()))?;
-    Ok(Idea {
-        id: row.get(0)?,
-        short_id: row.get(1)?,
-        product_id: row.get(2)?,
-        name: row.get(3)?,
-        body: row.get(4)?,
-        status,
-        graduated_to_id: row.get::<_, Option<String>>(6)?.filter(|s| !s.is_empty()),
-        created_via: row.get(7)?,
-        created_at: row.get(8)?,
-        updated_at: row.get(9)?,
-    })
+sql_table_mapper! {
+    const SELECT_IDEA from "ideas";
+    fn map_idea -> Idea {
+        id, short_id, product_id, name, body, status: parsed, graduated_to_id: nonempty, created_via, created_at,
+        updated_at,
+    }
 }
 
 fn query_idea(conn: &Connection, id: &str) -> Result<Option<Idea>> {
-    let sql = format!("SELECT {IDEA_COLUMNS} FROM ideas WHERE id = ?1");
-    conn.query_row(&sql, [id], map_idea).optional().map_err(Into::into)
+    conn.query_row(&format!("{SELECT_IDEA} WHERE id = ?1"), [id], map_idea)
+        .optional()
+        .map_err(Into::into)
 }
 
 /// List ideas for a product against an existing connection, newest first.
@@ -40,7 +26,7 @@ fn query_idea(conn: &Connection, id: &str) -> Result<Option<Idea>> {
 /// product-scoped entity uses), which already holds the shared connection
 /// guard and cannot re-enter `self.connect()` to call the public method.
 pub(crate) fn list_ideas_in_tx(conn: &Connection, product_id: &str, status: Option<IdeaStatus>) -> Result<Vec<Idea>> {
-    let mut sql = format!("SELECT {IDEA_COLUMNS} FROM ideas WHERE product_id = ?1");
+    let mut sql = format!("{SELECT_IDEA} WHERE product_id = ?1");
     if status.is_some() {
         sql.push_str(" AND status = ?2");
     }
@@ -98,15 +84,14 @@ impl WorkDb {
 
     /// Fetch a single idea by canonical id.
     pub fn get_idea(&self, id: &str) -> Result<Option<Idea>> {
-        let conn = self.connect()?;
-        query_idea(&conn, id)
+        self.query_opt(&format!("{SELECT_IDEA} WHERE id = ?1"), [id], map_idea)
     }
 
     /// Fetch an idea by per-product `I<n>` short id.
     pub fn get_idea_by_short_id(&self, product_id: &str, short_id: i64) -> Result<Option<Idea>> {
         let conn = self.connect()?;
         ensure_product_exists(&conn, product_id)?;
-        let sql = format!("SELECT {IDEA_COLUMNS} FROM ideas WHERE product_id = ?1 AND short_id = ?2");
+        let sql = format!("{SELECT_IDEA} WHERE product_id = ?1 AND short_id = ?2");
         conn.query_row(&sql, params![product_id, short_id], map_idea)
             .optional()
             .map_err(Into::into)

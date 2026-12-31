@@ -1,5 +1,8 @@
 use super::*;
-use boss_protocol::{OperatorQuestion, OperatorQuestionRecord, OperatorQuestionStatus, OperatorQuestionView};
+use boss_protocol::{
+    AutomationRun, EffortEscalation, OperatorQuestion, OperatorQuestionRecord, OperatorQuestionStatus,
+    OperatorQuestionView,
+};
 
 pub(crate) fn collect_rows<T>(
     rows: rusqlite::MappedRows<'_, impl FnMut(&Row<'_>) -> rusqlite::Result<T>>,
@@ -30,6 +33,19 @@ where
     })
 }
 
+/// Decode a nullable enum-as-TEXT column: NULL is `None`, and any stored
+/// value, including `''`, must parse.
+pub(crate) fn optional_parsed_column<T>(row: &Row<'_>, index: usize) -> rusqlite::Result<Option<T>>
+where
+    T: std::str::FromStr,
+    T::Err: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    match row.get::<_, Option<String>>(index)? {
+        Some(raw) => parse_text_column(index, &raw).map(Some),
+        None => Ok(None),
+    }
+}
+
 /// Deserialize an optional JSON text column into `T`, falling back to
 /// `T::default()` when the column is NULL or the JSON fails to parse.
 /// Centralizes the `as_deref().and_then(from_str).unwrap_or_default()`
@@ -40,37 +56,15 @@ pub(crate) fn deserialize_json_or_default<T: serde::de::DeserializeOwned + Defau
     json.and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default()
 }
 
-pub fn map_product(row: &Row<'_>) -> rusqlite::Result<Product> {
-    let external_tracker_kind: Option<String> = row.get::<_, Option<String>>(10)?.filter(|s| !s.is_empty());
-    let external_tracker_config: Option<serde_json::Value> = row
-        .get::<_, Option<String>>(11)?
-        .and_then(|s| serde_json::from_str(&s).ok());
-    Ok(Product {
-        id: row.get(0)?,
-        name: row.get(1)?,
-        slug: row.get(2)?,
-        description: row.get(3)?,
-        repo_remote_url: row.get(4)?,
-        design_repo: row.get::<_, Option<String>>(12)?.filter(|s| !s.is_empty()),
-        docs_repo: row.get::<_, Option<String>>(13)?.filter(|s| !s.is_empty()),
-        worker_branch_prefix: row.get::<_, Option<String>>(14)?.filter(|s| !s.is_empty()),
-        status: row.get(5)?,
-        created_at: row.get(6)?,
-        updated_at: row.get(7)?,
-        default_model: row.get::<_, Option<String>>(8)?.filter(|s| !s.is_empty()),
-        dispatch_preamble: row.get::<_, Option<String>>(9)?.filter(|s| !s.is_empty()),
-        external_tracker_kind,
-        external_tracker_config,
-        editorial_rules: row
-            .get::<_, Option<String>>(15)?
-            .as_deref()
-            .and_then(|s| serde_json::from_str(s).ok()),
-        default_driver: row.get::<_, Option<String>>(16)?.filter(|s| !s.is_empty()),
-        merge_mechanism: row.get::<_, Option<String>>(17)?.filter(|s| !s.is_empty()),
-        design_guidance: row.get::<_, Option<String>>(18)?.filter(|s| !s.is_empty()),
-        last_status_actor: row.get::<_, Option<String>>(19)?.filter(|s| !s.is_empty()),
-        status_basis: row.get::<_, Option<String>>(20)?.filter(|s| !s.is_empty()),
-    })
+sql_table_mapper! {
+    pub(crate) const SELECT_PRODUCT from "products";
+    pub fn map_product -> Product {
+        id, name, slug, description, repo_remote_url, status, created_at, updated_at, default_model: nonempty,
+        dispatch_preamble: nonempty, external_tracker_kind: nonempty, external_tracker_config: (json_column_if_valid),
+        design_repo: nonempty, docs_repo: nonempty, worker_branch_prefix: nonempty,
+        editorial_rules: (json_column_if_valid), default_driver: nonempty, merge_mechanism: nonempty,
+        design_guidance: nonempty, last_status_actor: nonempty, status_basis: nonempty,
+    }
 }
 
 /// The four parking columns (`parked_at`, `parked_by`, `parked_reason`,
@@ -183,28 +177,25 @@ sql_table_mapper! {
     }
 }
 
-/// Maps a `comment_thread_entries` row. Column order must match the SELECT
-/// in `work/comment_thread_entries.rs`:
-/// `id, comment_id, entry_kind, author, body, revise_task_id,
-///  answer_agent_run_id, created_at, proposed_edit`.
-pub(crate) fn map_comment_thread_entry(row: &Row<'_>) -> rusqlite::Result<CommentThreadEntry> {
-    Ok(CommentThreadEntry {
-        id: row.get(0)?,
-        comment_id: row.get(1)?,
-        entry_kind: row.get(2)?,
-        author: row.get(3)?,
-        body: row.get(4)?,
-        revise_task_id: row.get::<_, Option<String>>(5)?.filter(|s| !s.is_empty()),
-        answer_agent_run_id: row.get::<_, Option<String>>(6)?.filter(|s| !s.is_empty()),
-        created_at: row.get(7)?,
-        proposed_edit: row
-            .get::<_, Option<String>>(8)?
-            .filter(|raw| !raw.is_empty())
-            // A corrupt optional proposal must not hide the answer or the
-            // rest of the thread. It cannot be approved without hydration.
-            .and_then(|raw| serde_json::from_str::<boss_protocol::AnswerProposedEdit>(&raw).ok())
-            .filter(|stored| crate::comment_thread_entries::validate_proposal(&stored.proposal).is_ok()),
-    })
+sql_table_mapper! {
+    /// Column list for every `comment_thread_entries` SELECT.
+    pub(crate) const COMMENT_THREAD_ENTRY_COLUMNS columns;
+    pub(crate) fn map_comment_thread_entry -> CommentThreadEntry {
+        id, comment_id, entry_kind, author, body, revise_task_id: nonempty, answer_agent_run_id: nonempty, created_at,
+        proposed_edit: (proposed_edit_column),
+    }
+}
+
+/// A corrupt optional proposal must not hide the answer or the rest of the
+/// thread. It cannot be approved without hydration.
+fn proposed_edit_column(row: &Row<'_>, index: usize) -> rusqlite::Result<Option<boss_protocol::AnswerProposedEdit>> {
+    Ok(row
+        .get::<_, Option<String>>(index)?
+        .filter(|raw| !raw.is_empty())
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .filter(|stored: &boss_protocol::AnswerProposedEdit| {
+            crate::comment_thread_entries::validate_proposal(&stored.proposal).is_ok()
+        }))
 }
 
 /// The columns every task SELECT starts with, in the order [`map_task`] reads
@@ -594,105 +585,48 @@ sql_table_mapper! {
     }
 }
 
-pub(crate) fn map_attention_item(row: &Row<'_>) -> rusqlite::Result<WorkAttentionItem> {
-    Ok(WorkAttentionItem {
-        id: row.get(0)?,
-        execution_id: row.get(1)?,
-        work_item_id: row.get(2)?,
-        kind: row.get(3)?,
-        status: row.get(4)?,
-        title: row.get(5)?,
-        body_markdown: row.get(6)?,
-        created_at: row.get(7)?,
-        resolved_at: row.get(8)?,
-        converted_task_id: row.get(9)?,
-    })
-}
-
-pub(crate) fn map_effort_escalation(row: &Row<'_>) -> rusqlite::Result<boss_protocol::EffortEscalation> {
-    let id: String = row.get(0)?;
-    let product_id: String = row.get(1)?;
-    let work_item_id: String = row.get(2)?;
-    let original_level_str: String = row.get(3)?;
-    let new_level_str: String = row.get(4)?;
-    let markers_json: String = row.get(5)?;
-    let rule_id: Option<String> = row.get(6)?;
-    let created_at: String = row.get(7)?;
-    // Both level columns and the markers JSON were validated at
-    // insert time; on read we treat schema-level corruption as a
-    // row-level error so an unexpected value doesn't silently
-    // poison the audit.
-    let original_level = parse_text_column::<boss_protocol::EffortLevel>(3, &original_level_str)?;
-    let new_level = parse_text_column::<boss_protocol::EffortLevel>(4, &new_level_str)?;
-    let markers: Vec<String> = serde_json::from_str(&markers_json)
-        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, e.into()))?;
-    Ok(boss_protocol::EffortEscalation {
-        id,
-        product_id,
-        work_item_id,
-        original_level,
-        new_level,
-        markers,
-        rule_id,
-        created_at,
-    })
-}
-
-pub(crate) fn map_conflict_resolution(row: &Row<'_>) -> rusqlite::Result<ConflictResolution> {
-    Ok(ConflictResolution {
-        id: row.get(0)?,
-        product_id: row.get(1)?,
-        work_item_id: row.get(2)?,
-        pr_url: row.get(3)?,
-        pr_number: row.get(4)?,
-        head_branch: row.get(5)?,
-        base_branch: row.get(6)?,
-        base_sha_at_trigger: row.get(7)?,
-        head_sha_before: row.get(8)?,
-        head_sha_after: row.get(9)?,
-        status: row.get(10)?,
-        failure_reason: row.get(11)?,
-        cube_lease_id: row.get(12)?,
-        cube_workspace_id: row.get(13)?,
-        worker_id: row.get(14)?,
-        conflict_diagnosis: row.get(15)?,
-        created_at: row.get(16)?,
-        started_at: row.get(17)?,
-        finished_at: row.get(18)?,
-        revision_task_id: row.get(19)?,
-        event_source: row.get(20)?,
-        conflict_class: row.get(21)?,
-        resolved_by_rung: row.get(22)?,
-        mechanical_rung_in_flight: row.get(23)?,
-        mismatch_exit_barred: row.get::<_, i64>(24)? != 0,
-        deferral_arm: row.get(25)?,
-        deferral_end_reason: row.get(26)?,
-        ladder_outcomes: parse_ladder_outcomes(row.get(27)?)?,
-        ladder_reason: row.get(28)?,
-    })
-}
-
-fn parse_ladder_outcomes(raw: Option<String>) -> rusqlite::Result<Option<Vec<boss_protocol::LadderDecision>>> {
-    match raw {
-        None => Ok(None),
-        Some(s) if s.trim().is_empty() => Ok(None),
-        Some(s) => serde_json::from_str(&s)
-            .map(Some)
-            .map_err(|err| rusqlite::Error::FromSqlConversionFailure(27, rusqlite::types::Type::Text, Box::new(err))),
+sql_table_mapper! {
+    pub(crate) const SELECT_ATTENTION_ITEM from "work_attention_items";
+    pub(crate) fn map_attention_item -> WorkAttentionItem {
+        id, execution_id, work_item_id, kind, status, title, body_markdown, created_at, resolved_at, converted_task_id,
     }
 }
 
-/// Canonical `conflict_resolutions` column list, in the order every
-/// mapper/query in this module expects. Centralised so the growing
-/// telemetry tail (`event_source`, `conflict_class`, `resolved_by_rung`,
-/// the deferral columns, the ladder columns) only needs updating in one place.
-pub const CONFLICT_RESOLUTION_COLUMNS: &str =
-    "id, product_id, work_item_id, pr_url, pr_number, head_branch, base_branch,
-                base_sha_at_trigger, head_sha_before, head_sha_after, status, failure_reason,
-                cube_lease_id, cube_workspace_id, worker_id, conflict_diagnosis,
-                created_at, started_at, finished_at, revision_task_id,
-                event_source, conflict_class, resolved_by_rung, mechanical_rung_in_flight,
-                mismatch_exit_barred, deferral_arm, deferral_end_reason, ladder_outcomes, ladder_reason";
+sql_table_mapper! {
+    pub(crate) const SELECT_EFFORT_ESCALATION from "effort_escalations";
+    pub(crate) fn map_effort_escalation -> EffortEscalation {
+        id, product_id, work_item_id, original_level: parsed, new_level: parsed, markers: (json_column), rule_id,
+        created_at,
+    }
+}
+
+sql_table_mapper! {
+    /// Canonical `conflict_resolutions` column list, in the order every
+    /// mapper/query in this module expects.
+    pub const CONFLICT_RESOLUTION_COLUMNS columns;
+    pub(crate) fn map_conflict_resolution -> ConflictResolution {
+        id, product_id, work_item_id, pr_url, pr_number, head_branch, base_branch, base_sha_at_trigger, head_sha_before,
+        head_sha_after, status, failure_reason, cube_lease_id, cube_workspace_id, worker_id, conflict_diagnosis,
+        created_at, started_at, finished_at, revision_task_id, event_source, conflict_class, resolved_by_rung,
+        mechanical_rung_in_flight, mismatch_exit_barred: flag, deferral_arm, deferral_end_reason,
+        ladder_outcomes: (ladder_outcomes_column), ladder_reason,
+    }
+}
+
+fn json_column<T: serde::de::DeserializeOwned>(row: &Row<'_>, index: usize) -> rusqlite::Result<T> {
+    serde_json::from_str(&row.get::<_, String>(index)?)
+        .map_err(|err| rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, err.into()))
+}
+
+fn ladder_outcomes_column(row: &Row<'_>, index: usize) -> rusqlite::Result<Option<Vec<boss_protocol::LadderDecision>>> {
+    match row.get::<_, Option<String>>(index)? {
+        None => Ok(None),
+        Some(raw) if raw.trim().is_empty() => Ok(None),
+        Some(raw) => serde_json::from_str(&raw).map(Some).map_err(|err| {
+            rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, Box::new(err))
+        }),
+    }
+}
 
 pub(crate) fn query_conflict_resolution(conn: &Connection, id: &str) -> Result<Option<ConflictResolution>> {
     let mut stmt = conn.prepare(&format!(
@@ -833,76 +767,23 @@ sql_table_mapper! {
     }
 }
 
-/// Map one `attention_groups` row into [`AttentionGroup`].
-///
-/// Column order must match the canonical SELECT used by all attention-group
-/// queries:
-/// `id(0), product_id(1), short_id(2), kind(3),
-///  association_project_id(4), association_task_id(5),
-///  source_kind(6), source_task_id(7), source_run_id(8),
-///  source_doc_path(9), source_doc_repo_remote_url(10), source_doc_branch(11),
-///  grouping_key(12), generation(13), state(14),
-///  produced_artifact_kind(15), produced_artifact_ref(16),
-///  created_at(17), actioned_at(18), dismissed_at(19), dismissed_reason(20)`.
-pub(crate) fn map_attention_group(row: &Row<'_>) -> rusqlite::Result<AttentionGroup> {
-    Ok(AttentionGroup {
-        id: row.get(0)?,
-        product_id: row.get(1)?,
-        short_id: row.get(2)?,
-        kind: row.get(3)?,
-        association_project_id: row.get(4)?,
-        association_task_id: row.get(5)?,
-        source_kind: row.get(6)?,
-        source_task_id: row.get(7)?,
-        source_run_id: row.get(8)?,
-        source_doc_path: row.get(9)?,
-        source_doc_repo_remote_url: row.get(10)?,
-        source_doc_branch: row.get(11)?,
-        grouping_key: row.get(12)?,
-        generation: row.get(13)?,
-        state: row.get(14)?,
-        produced_artifact_kind: row.get::<_, Option<String>>(15)?.filter(|s| !s.is_empty()),
-        produced_artifact_ref: row.get::<_, Option<String>>(16)?.filter(|s| !s.is_empty()),
-        created_at: row.get(17)?,
-        actioned_at: row.get(18)?,
-        dismissed_at: row.get(19)?,
-        dismissed_reason: row.get::<_, Option<String>>(20)?.filter(|s| !s.is_empty()),
-    })
+sql_table_mapper! {
+    pub(crate) const ATTENTION_GROUP_COLUMNS columns;
+    pub(crate) fn map_attention_group -> AttentionGroup {
+        id, product_id, short_id, kind, association_project_id, association_task_id, source_kind, source_task_id,
+        source_run_id, source_doc_path, source_doc_repo_remote_url, source_doc_branch, grouping_key, generation, state,
+        produced_artifact_kind: nonempty, produced_artifact_ref: nonempty, created_at, actioned_at, dismissed_at,
+        dismissed_reason: nonempty,
+    }
 }
 
-/// Map one `attentions` row into [`Attention`].
-///
-/// Column order must match the canonical SELECT:
-/// `id(0), group_id(1), ordinal(2), source_anchor(3),
-///  answer_state(4), created_at(5), answered_at(6),
-///  question_type(7), prompt_text(8), choice_options(9), answer(10),
-///  proposed_name(11), proposed_description(12), proposed_effort(13),
-///  proposed_work_kind(14), rationale(15), confidence_source(16),
-///  score(17), linked_work_item_id(18), source_proposal_id(19)`.
-pub(crate) fn map_attention(row: &Row<'_>) -> rusqlite::Result<Attention> {
-    Ok(Attention {
-        id: row.get(0)?,
-        group_id: row.get(1)?,
-        ordinal: row.get(2)?,
-        source_anchor: row.get(3)?,
-        answer_state: row.get(4)?,
-        created_at: row.get(5)?,
-        answered_at: row.get(6)?,
-        question_type: row.get(7)?,
-        prompt_text: row.get(8)?,
-        choice_options: row.get(9)?,
-        answer: row.get(10)?,
-        proposed_name: row.get(11)?,
-        proposed_description: row.get(12)?,
-        proposed_effort: row.get::<_, Option<String>>(13)?.filter(|s| !s.is_empty()),
-        proposed_work_kind: row.get(14)?,
-        rationale: row.get(15)?,
-        confidence_source: row.get(16)?,
-        score: row.get(17)?,
-        linked_work_item_id: row.get(18)?,
-        source_proposal_id: row.get(19)?,
-        answer_actor: row.get(20)?,
-    })
+sql_table_mapper! {
+    pub(crate) const ATTENTION_COLUMNS columns;
+    pub(crate) fn map_attention -> Attention {
+        id, group_id, ordinal, source_anchor, answer_state, created_at, answered_at, question_type, prompt_text,
+        choice_options, answer, proposed_name, proposed_description, proposed_effort: nonempty, proposed_work_kind,
+        rationale, confidence_source, score, linked_work_item_id, source_proposal_id, answer_actor,
+    }
 }
 
 pub(crate) fn query_ci_remediation(conn: &Connection, id: &str) -> Result<Option<CiRemediation>> {
@@ -1007,24 +888,15 @@ pub(crate) fn map_automation(row: &Row<'_>) -> rusqlite::Result<boss_protocol::A
     })
 }
 
-/// Map a row from the canonical `automation_runs` SELECT column order:
-/// 0 id, 1 automation_id, 2 scheduled_for, 3 started_at, 4 finished_at,
-/// 5 triage_execution_id, 6 outcome, 7 produced_task_id, 8 detail,
-/// 9 first_attempted_at
-pub(crate) fn map_automation_run(row: &Row<'_>) -> rusqlite::Result<boss_protocol::AutomationRun> {
-    Ok(boss_protocol::AutomationRun {
-        id: row.get(0)?,
-        automation_id: row.get(1)?,
-        scheduled_for: row.get(2)?,
-        started_at: row.get(3)?,
-        finished_at: row.get::<_, Option<String>>(4)?.filter(|s| !s.is_empty()),
-        triage_execution_id: row.get::<_, Option<String>>(5)?.filter(|s| !s.is_empty()),
-        outcome: row.get(6)?,
-        produced_task_id: row.get::<_, Option<String>>(7)?.filter(|s| !s.is_empty()),
-        detail: row.get::<_, Option<String>>(8)?.filter(|s| !s.is_empty()),
-        first_attempted_at: row.get::<_, Option<String>>(9)?.filter(|s| !s.is_empty()),
+sql_table_mapper! {
+    pub(crate) const SELECT_AUTOMATION_RUN from "automation_runs";
+    pub(crate) const AUTOMATION_RUN_R_COLUMNS columns "r.";
+    pub(crate) fn map_automation_run -> AutomationRun {
+        id, automation_id, scheduled_for, started_at, finished_at: nonempty, triage_execution_id: nonempty, outcome,
+        produced_task_id: nonempty, detail: nonempty, first_attempted_at: nonempty,
+    } else {
         repeat_count: 1,
-    })
+    }
 }
 
 pub(super) fn map_question(row: &Row<'_>) -> rusqlite::Result<OperatorQuestionRecord> {

@@ -25,20 +25,7 @@ use super::proposals::mark_followup_proposal_decided_in_tx;
 use super::*;
 use std::collections::HashSet;
 
-/// Canonical column order for `attention_groups` SELECTs. Must stay in
-/// lockstep with [`map_attention_group`].
-const GROUP_COLS: &str = "id, product_id, short_id, kind, \
-     association_project_id, association_task_id, source_kind, source_task_id, \
-     source_run_id, source_doc_path, source_doc_repo_remote_url, source_doc_branch, \
-     grouping_key, generation, state, produced_artifact_kind, produced_artifact_ref, \
-     created_at, actioned_at, dismissed_at, dismissed_reason";
-
-/// Canonical column order for `attentions` SELECTs. Must stay in lockstep
-/// with [`map_attention`].
-const ATTN_COLS: &str = "id, group_id, ordinal, source_anchor, answer_state, \
-     created_at, answered_at, question_type, prompt_text, choice_options, answer, \
-     proposed_name, proposed_description, proposed_effort, proposed_work_kind, \
-     rationale, confidence_source, score, linked_work_item_id, source_proposal_id, answer_actor";
+use crate::mappers::{ATTENTION_COLUMNS as ATTN_COLS, ATTENTION_GROUP_COLUMNS as GROUP_COLS};
 
 /// A group in `actioned`/`dismissed` is terminal: members can no longer be
 /// changed and new attentions for the same key form a fresh generation.
@@ -486,14 +473,14 @@ impl WorkDb {
 
     /// Read candidates without acquiring a database write lock.
     pub fn resolved_question_group_ids(&self) -> Result<Vec<String>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
+        self.query_vec(
             "SELECT g.id FROM attention_groups g
              WHERE g.kind = 'question' AND g.state IN ('open', 'partially_answered')
              AND EXISTS (SELECT 1 FROM attentions a WHERE a.group_id = g.id AND a.answer_state = 'answered')
              AND NOT EXISTS (SELECT 1 FROM attentions a WHERE a.group_id = g.id AND a.answer_state = 'open')",
-        )?;
-        collect_rows(stmt.query_map([], |row| row.get(0))?)
+            [],
+            |row| row.get(0),
+        )
     }
 
     /// Recovery may exercise owner authority only when every answer came from the owner.
@@ -2149,21 +2136,12 @@ pub struct InsertAttentionMergeInput {
     pub edits_applied: Option<String>,
 }
 
-fn map_attention_merge(row: &Row<'_>) -> rusqlite::Result<AttentionMerge> {
-    Ok(AttentionMerge {
-        id: row.get(0)?,
-        canonical_attention_id: row.get(1)?,
-        canonical_work_item_id: row.get(2)?,
-        product_id: row.get(3)?,
-        trigger: row.get(4)?,
-        duplicate_attention_id: row.get(5)?,
-        candidate_summary: row.get(6)?,
-        candidate_source: row.get(7)?,
-        model: row.get(8)?,
-        decision_rationale: row.get(9)?,
-        edits_applied: row.get(10)?,
-        created_at: row.get(11)?,
-    })
+sql_table_mapper! {
+    const SELECT_ATTENTION_MERGE from "attention_merges";
+    fn map_attention_merge -> AttentionMerge {
+        id, canonical_attention_id, canonical_work_item_id, product_id, trigger, duplicate_attention_id,
+        candidate_summary, candidate_source, model, decision_rationale, edits_applied, created_at,
+    }
 }
 
 #[work_db_boundary::instrument]
@@ -2212,17 +2190,11 @@ impl WorkDb {
     /// ordered chronologically. Used to render the merge-provenance affordance
     /// in the Notifications UI ("folded N duplicate reports").
     pub fn list_attention_merges_for_canonical(&self, canonical_attention_id: &str) -> Result<Vec<AttentionMerge>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
-            "SELECT id, canonical_attention_id, canonical_work_item_id,
-                    product_id, trigger, duplicate_attention_id,
-                    candidate_summary, candidate_source, model,
-                    decision_rationale, edits_applied, created_at
-             FROM attention_merges
-             WHERE canonical_attention_id = ?1
-             ORDER BY created_at ASC",
-        )?;
-        collect_rows(stmt.query_map([canonical_attention_id], map_attention_merge)?)
+        self.query_vec(
+            &format!("{SELECT_ATTENTION_MERGE} WHERE canonical_attention_id = ?1 ORDER BY created_at ASC"),
+            [canonical_attention_id],
+            map_attention_merge,
+        )
     }
 
     /// Count `attention_merges` rows whose `canonical_work_item_id` matches

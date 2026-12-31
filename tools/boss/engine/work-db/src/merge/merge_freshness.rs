@@ -129,25 +129,16 @@ pub struct MergeFreshnessFinish {
     pub card_detail: Option<String>,
 }
 
-const COLUMNS: &str = "merge_intent_id, work_item_id, pr_url, base_branch, old_head_sha, old_base_sha, \
-    old_base_committed_at, behind_by, new_head_sha, new_base_sha, result, created_at, finished_at";
+sql_table_mapper! {
+    const SELECT_MERGE_FRESHNESS_UPDATE from "merge_freshness_updates";
+    fn map_update -> MergeFreshnessUpdate {
+        merge_intent_id, work_item_id, pr_url, base_branch, old_head_sha, old_base_sha, old_base_committed_at,
+        behind_by, new_head_sha, new_base_sha, result: (result_column), created_at, finished_at,
+    }
+}
 
-fn map_update(row: &rusqlite::Row<'_>) -> rusqlite::Result<MergeFreshnessUpdate> {
-    Ok(MergeFreshnessUpdate {
-        merge_intent_id: row.get(0)?,
-        work_item_id: row.get(1)?,
-        pr_url: row.get(2)?,
-        base_branch: row.get(3)?,
-        old_head_sha: row.get(4)?,
-        old_base_sha: row.get(5)?,
-        old_base_committed_at: row.get(6)?,
-        behind_by: row.get(7)?,
-        new_head_sha: row.get(8)?,
-        new_base_sha: row.get(9)?,
-        result: MergeFreshnessResult::parse(&row.get::<_, String>(10)?),
-        created_at: row.get(11)?,
-        finished_at: row.get(12)?,
-    })
+fn result_column(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<MergeFreshnessResult> {
+    Ok(MergeFreshnessResult::parse(&row.get::<_, String>(index)?))
 }
 
 /// Restore the ordinary waiting text on a request still showing update text.
@@ -199,42 +190,33 @@ pub(crate) fn update_produced_head_in(conn: &Connection, intent: &MergeIntent, h
 impl WorkDb {
     /// The update recorded for one merge request.
     pub fn merge_freshness_update(&self, merge_intent_id: &str) -> Result<Option<MergeFreshnessUpdate>> {
-        Ok(self
-            .connect()?
-            .query_row(
-                &format!("SELECT {COLUMNS} FROM merge_freshness_updates WHERE merge_intent_id = ?1"),
-                [merge_intent_id],
-                map_update,
-            )
-            .optional()?)
+        self.query_opt(
+            &format!("{SELECT_MERGE_FRESHNESS_UPDATE} WHERE merge_intent_id = ?1"),
+            [merge_intent_id],
+            map_update,
+        )
     }
 
     /// The head being rebased when any request's update of this PR is still
     /// running.
     pub fn running_merge_freshness_update_head(&self, work_item_id: &str, pr_url: &str) -> Result<Option<String>> {
-        Ok(self
-            .connect()?
-            .query_row(
-                "SELECT old_head_sha FROM merge_freshness_updates
+        self.query_opt(
+            "SELECT old_head_sha FROM merge_freshness_updates
                   WHERE work_item_id = ?1 AND pr_url = ?2 AND result = 'updating'",
-                params![work_item_id, pr_url],
-                |row| row.get(0),
-            )
-            .optional()?)
+            params![work_item_id, pr_url],
+            |row| row.get(0),
+        )
     }
 
     /// Whether the active request on this PR was made by a person, not by an
     /// engine automation. `None` when there is no active request.
     pub fn active_merge_intent_is_requested_by_person(&self, work_item_id: &str, pr_url: &str) -> Result<Option<bool>> {
-        Ok(self
-            .connect()?
-            .query_row(
-                "SELECT origin != ?3 FROM merge_intents
+        self.query_opt(
+            "SELECT origin != ?3 FROM merge_intents
                   WHERE work_item_id = ?1 AND pr_url = ?2 AND status = 'active'",
-                params![work_item_id, pr_url, MERGE_INTENT_ORIGIN_AUTOMATIC],
-                |row| row.get(0),
-            )
-            .optional()?)
+            params![work_item_id, pr_url, MERGE_INTENT_ORIGIN_AUTOMATIC],
+            |row| row.get(0),
+        )
     }
 
     /// Put `detail` on the card of the active request for this PR.

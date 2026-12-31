@@ -96,8 +96,7 @@ impl WorkDb {
     /// `dispatch_failed_reason` write that set a value), deduplicated and
     /// returned newest first. Writes to other properties never crowd these out.
     pub fn list_recent_status_audit(&self, work_item_id: &str, limit: i64) -> Result<Vec<StatusAuditRow>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
+        self.query_vec(
             "SELECT property, old_value, new_value, actor, basis, changed_at
              FROM task_status_audit
              WHERE id IN (
@@ -113,18 +112,18 @@ impl WorkDb {
                        AND new_value IS NOT NULL
                      ORDER BY id DESC LIMIT 1))
              ORDER BY id DESC",
-        )?;
-        let rows = stmt.query_map(params![work_item_id, limit], |row| {
-            Ok(StatusAuditRow {
-                property: row.get(0)?,
-                old_value: row.get(1)?,
-                new_value: row.get(2)?,
-                actor: row.get(3)?,
-                basis: row.get(4)?,
-                changed_at: row.get(5)?,
-            })
-        })?;
-        collect_rows(rows)
+            params![work_item_id, limit],
+            |row| {
+                Ok(StatusAuditRow {
+                    property: row.get(0)?,
+                    old_value: row.get(1)?,
+                    new_value: row.get(2)?,
+                    actor: row.get(3)?,
+                    basis: row.get(4)?,
+                    changed_at: row.get(5)?,
+                })
+            },
+        )
     }
 
     /// Latest `task_status_audit.basis` for `property` on this item.
@@ -179,9 +178,9 @@ impl WorkDb {
         product_id: &str,
         exclude_work_item_id: &str,
     ) -> Result<Vec<ProductPrCiSnapshot>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(&format!(
-            "SELECT id, name, pr_url, status, ci_required_state, ci_required_detail
+        self.query_vec(
+            &format!(
+                "SELECT id, name, pr_url, status, ci_required_state, ci_required_detail
              FROM tasks
              WHERE product_id = ?1
                AND id != ?2
@@ -194,19 +193,20 @@ impl WorkDb {
                         > CAST(strftime('%s','now') AS INTEGER) - 7 * 86400)
                )
              ORDER BY updated_at DESC, id DESC",
-            crate::review_scope_gate::binds_pr_lifecycle_sql("created_via")
-        ))?;
-        let rows = stmt.query_map(params![product_id, exclude_work_item_id], |row| {
-            Ok(ProductPrCiSnapshot {
-                work_item_id: row.get(0)?,
-                name: row.get(1)?,
-                pr_url: row.get(2)?,
-                status: row.get(3)?,
-                ci_required_state: row.get(4)?,
-                ci_required_detail: row.get(5)?,
-            })
-        })?;
-        collect_rows(rows)
+                crate::review_scope_gate::binds_pr_lifecycle_sql("created_via")
+            ),
+            params![product_id, exclude_work_item_id],
+            |row| {
+                Ok(ProductPrCiSnapshot {
+                    work_item_id: row.get(0)?,
+                    name: row.get(1)?,
+                    pr_url: row.get(2)?,
+                    status: row.get(3)?,
+                    ci_required_state: row.get(4)?,
+                    ci_required_detail: row.get(5)?,
+                })
+            },
+        )
     }
 
     /// Revisions plus precursors minted with `created_via LIKE 'progression:%'`
@@ -242,13 +242,12 @@ impl WorkDb {
         work_item_ids: &[String],
     ) -> Result<Vec<(String, boss_protocol::WorkAttentionItem)>> {
         let conn = self.connect()?;
-        let mut stmt = conn.prepare(
-            "SELECT id, execution_id, work_item_id, kind, status, title, body_markdown, created_at, resolved_at, converted_task_id
-             FROM work_attention_items
+        let mut stmt = conn.prepare(&format!(
+            "{SELECT_ATTENTION_ITEM}
              WHERE work_item_id = ?1
                 OR execution_id IN (SELECT id FROM work_executions WHERE work_item_id = ?1)
-             ORDER BY created_at ASC, id ASC",
-        )?;
+             ORDER BY created_at ASC, id ASC"
+        ))?;
         let mut out = Vec::new();
         for id in work_item_ids {
             let rows = stmt.query_map([id], crate::mappers::map_attention_item)?;

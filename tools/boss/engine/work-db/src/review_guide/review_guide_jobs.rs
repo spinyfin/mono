@@ -958,16 +958,14 @@ impl WorkDb {
         known_live_execution_ids: &HashSet<String>,
         execution_is_alive: &dyn Fn(&str) -> bool,
     ) -> Result<usize> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {PR_REVIEW_GUIDE_ATTEMPT_COLUMNS} FROM pr_review_guide_attempts
+        let attempts = self.query_vec(
+            &format!(
+                "SELECT {PR_REVIEW_GUIDE_ATTEMPT_COLUMNS} FROM pr_review_guide_attempts
              WHERE status NOT IN ('succeeded', 'failed', 'cancelled', 'superseded')"
-        ))?;
-        let attempts = stmt
-            .query_map([], map_pr_review_guide_attempt)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        drop(stmt);
-        drop(conn);
+            ),
+            [],
+            map_pr_review_guide_attempt,
+        )?;
 
         let mut acted = 0usize;
         for attempt in attempts {
@@ -1202,10 +1200,8 @@ impl WorkDb {
             root_task_id: String,
             pr_url: String,
         }
-        let candidates = {
-            let conn = self.connect()?;
-            let mut stmt = conn.prepare(
-                "SELECT a.id, s.root_task_id, s.canonical_pr_url
+        let candidates = self.query_vec(
+            "SELECT a.id, s.root_task_id, s.canonical_pr_url
                  FROM pr_review_guide_attempts a
                  JOIN pr_review_guide_source_series s ON s.id = a.series_id
                  JOIN tasks t ON t.id = s.root_task_id
@@ -1227,16 +1223,15 @@ impl WorkDb {
                        WHERE v.series_id = a.series_id AND published.head_sha = c.head_sha
                    )
                  ORDER BY a.finished_at, a.id",
-            )?;
-            stmt.query_map(params![running_build, root_id], |row| {
+            params![running_build, root_id],
+            |row| {
                 Ok(Candidate {
                     attempt_id: row.get(0)?,
                     root_task_id: row.get(1)?,
                     pr_url: row.get(2)?,
                 })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-        };
+            },
+        )?;
 
         let mut report = ReviewGuideReenqueueReport {
             build: running_build.to_owned(),
@@ -1338,10 +1333,11 @@ impl WorkDb {
     /// RPC's content half, fetched only when the caller actually wants the
     /// Markdown (board/task-detail replies use the summary alone).
     pub fn get_pr_review_guide_version(&self, version_id: &str) -> Result<Option<PrReviewGuideVersion>> {
-        self.query_opt("SELECT id, series_id, comparison_id, attempt_id, markdown, raw_output, content_hash, prompt_version, generated_at
-             FROM pr_review_guide_versions WHERE id = ?1",
+        self.query_opt(
+            &format!("{SELECT_PR_REVIEW_GUIDE_VERSION} WHERE id = ?1"),
             [version_id],
-            map_pr_review_guide_version)
+            map_pr_review_guide_version,
+        )
     }
 
     /// Idempotently create the next attempt for a series' current desired
@@ -1546,18 +1542,11 @@ sql_table_mapper! {
     }
 }
 
-fn map_pr_review_guide_version(row: &Row<'_>) -> rusqlite::Result<PrReviewGuideVersion> {
-    Ok(PrReviewGuideVersion {
-        id: row.get(0)?,
-        series_id: row.get(1)?,
-        comparison_id: row.get(2)?,
-        attempt_id: row.get(3)?,
-        markdown: row.get(4)?,
-        raw_output: row.get(5)?,
-        content_hash: row.get(6)?,
-        prompt_version: row.get(7)?,
-        generated_at: row.get(8)?,
-    })
+sql_table_mapper! {
+    const SELECT_PR_REVIEW_GUIDE_VERSION from "pr_review_guide_versions";
+    fn map_pr_review_guide_version -> PrReviewGuideVersion {
+        id, series_id, comparison_id, attempt_id, markdown, raw_output, content_hash, prompt_version, generated_at,
+    }
 }
 
 fn insert_review_guide_execution(

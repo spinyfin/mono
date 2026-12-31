@@ -371,24 +371,23 @@ impl WorkDb {
     /// first. See [`AutomationDedupSuppression`] for why a gate whose
     /// whole effect is an absence needs a reader.
     pub fn list_automation_dedup_suppressions(&self, automation_id: &str) -> Result<Vec<AutomationDedupSuppression>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
+        self.query_vec(
             "SELECT automation_id, surviving_task_id, attempted_name, matched_on, match_key, created_at
                FROM automation_dedup_suppressions
               WHERE automation_id = ?1
               ORDER BY CAST(created_at AS INTEGER) DESC, id DESC",
-        )?;
-        let rows = stmt.query_map([automation_id], |row| {
-            Ok(AutomationDedupSuppression {
-                automation_id: row.get(0)?,
-                surviving_task_id: row.get(1)?,
-                attempted_name: row.get(2)?,
-                matched_on: row.get(3)?,
-                match_key: row.get(4)?,
-                created_at: row.get(5)?,
-            })
-        })?;
-        collect_rows(rows)
+            [automation_id],
+            |row| {
+                Ok(AutomationDedupSuppression {
+                    automation_id: row.get(0)?,
+                    surviving_task_id: row.get(1)?,
+                    attempted_name: row.get(2)?,
+                    matched_on: row.get(3)?,
+                    match_key: row.get(4)?,
+                    created_at: row.get(5)?,
+                })
+            },
+        )
     }
 
     /// Raw rows examined per [`list_automation_runs`] call, before
@@ -413,15 +412,12 @@ impl WorkDb {
         let conn = self.connect()?;
         let _existing = query_automation(&conn, automation_id).require("automation", automation_id)?;
 
-        let mut stmt = conn.prepare(
-            "SELECT id, automation_id, scheduled_for, started_at, finished_at,
-                    triage_execution_id, outcome, produced_task_id, detail,
-                    first_attempted_at
-               FROM automation_runs
+        let mut stmt = conn.prepare(&format!(
+            "{SELECT_AUTOMATION_RUN}
               WHERE automation_id = ?1
               ORDER BY scheduled_for DESC, started_at DESC
-              LIMIT ?2",
-        )?;
+              LIMIT ?2"
+        ))?;
         let rows = stmt.query_map(
             params![automation_id, Self::AUTOMATION_RUNS_RAW_FETCH_LIMIT],
             map_automation_run,
@@ -440,13 +436,12 @@ impl WorkDb {
     /// Backs the last-run summary the engine attaches to automation pushes.
     pub fn latest_automation_run(&self, automation_id: &str) -> Result<Option<boss_protocol::AutomationRun>> {
         self.query_opt(
-            "SELECT id, automation_id, scheduled_for, started_at, finished_at,
-                    triage_execution_id, outcome, produced_task_id, detail,
-                    first_attempted_at
-               FROM automation_runs
+            &format!(
+                "{SELECT_AUTOMATION_RUN}
               WHERE automation_id = ?1
               ORDER BY scheduled_for DESC, started_at DESC
-              LIMIT 1",
+              LIMIT 1"
+            ),
             [automation_id],
             map_automation_run,
         )
@@ -461,16 +456,16 @@ impl WorkDb {
         product_id: &str,
     ) -> Result<std::collections::HashMap<String, boss_protocol::AutomationRun>> {
         let runs: Vec<boss_protocol::AutomationRun> = self.query_vec(
-            "SELECT r.id, r.automation_id, r.scheduled_for, r.started_at, r.finished_at,
-                    r.triage_execution_id, r.outcome, r.produced_task_id, r.detail,
-                    r.first_attempted_at
+            &format!(
+                "SELECT {AUTOMATION_RUN_R_COLUMNS}
                FROM automations a
                JOIN automation_runs r
                  ON r.id = (SELECT r2.id FROM automation_runs r2
                              WHERE r2.automation_id = a.id
                              ORDER BY r2.scheduled_for DESC, r2.started_at DESC
                              LIMIT 1)
-              WHERE a.product_id = ?1",
+              WHERE a.product_id = ?1"
+            ),
             [product_id],
             map_automation_run,
         )?;
@@ -636,11 +631,10 @@ impl WorkDb {
         scheduled_for_epoch: i64,
     ) -> Result<Option<boss_protocol::AutomationRun>> {
         self.query_opt(
-            "SELECT id, automation_id, scheduled_for, started_at, finished_at,
-                    triage_execution_id, outcome, produced_task_id, detail,
-                    first_attempted_at
-               FROM automation_runs
-              WHERE automation_id = ?1 AND scheduled_for = ?2",
+            &format!(
+                "{SELECT_AUTOMATION_RUN}
+              WHERE automation_id = ?1 AND scheduled_for = ?2"
+            ),
             params![automation_id, scheduled_for_epoch.to_string()],
             map_automation_run,
         )
@@ -887,13 +881,12 @@ impl WorkDb {
         triage_execution_id: &str,
     ) -> Result<Option<boss_protocol::AutomationRun>> {
         self.query_opt(
-            "SELECT id, automation_id, scheduled_for, started_at, finished_at,
-                    triage_execution_id, outcome, produced_task_id, detail,
-                    first_attempted_at
-               FROM automation_runs
+            &format!(
+                "{SELECT_AUTOMATION_RUN}
               WHERE triage_execution_id = ?1
               ORDER BY scheduled_for DESC, started_at DESC
-              LIMIT 1",
+              LIMIT 1"
+            ),
             [triage_execution_id],
             map_automation_run,
         )

@@ -160,66 +160,28 @@ pub fn task_description_sha256(description: &str) -> String {
     format!("{:x}", Sha256::digest(description.as_bytes()))
 }
 
-pub(crate) const GATEKEEPER_EVENT_SELECT: &str = "
-SELECT id, work_item_id, product_id, execution_id, proposal_id, operator_question_id,
-       trigger_kind, original_payload_json, task_snapshot_updated_at, task_description_sha256,
-       state, disposition, decision_summary, result_question_id, coordinator_spawn_token,
-       created_at, started_at, resolved_at, evaluation_attempts
-FROM gatekeeper_events";
-
-pub(crate) fn map_gatekeeper_event(row: &Row<'_>) -> rusqlite::Result<GatekeeperEvent> {
-    let trigger_raw: String = row.get(6)?;
-    let trigger_kind: GatekeeperTriggerKind = trigger_raw
-        .parse()
-        .map_err(|err: String| rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, err.into()))?;
-    let state_raw: String = row.get(10)?;
-    let state: GatekeeperEventState = state_raw.parse().map_err(|err: String| {
-        rusqlite::Error::FromSqlConversionFailure(10, rusqlite::types::Type::Text, err.into())
-    })?;
-    let disposition = row
-        .get::<_, Option<String>>(11)?
-        .map(|raw| {
-            raw.parse::<GatekeeperDisposition>().map_err(|err: String| {
-                rusqlite::Error::FromSqlConversionFailure(11, rusqlite::types::Type::Text, err.into())
-            })
-        })
-        .transpose()?;
-    Ok(GatekeeperEvent::builder()
-        .id(row.get::<_, String>(0)?)
-        .work_item_id(row.get::<_, String>(1)?)
-        .product_id(row.get::<_, String>(2)?)
-        .execution_id(row.get::<_, String>(3)?)
-        .maybe_proposal_id(row.get::<_, Option<String>>(4)?)
-        .maybe_operator_question_id(row.get::<_, Option<String>>(5)?)
-        .trigger_kind(trigger_kind)
-        .original_payload_json(row.get::<_, String>(7)?)
-        .task_snapshot_updated_at(row.get::<_, String>(8)?)
-        .task_description_sha256(row.get::<_, String>(9)?)
-        .state(state)
-        .maybe_disposition(disposition)
-        .maybe_decision_summary(row.get::<_, Option<String>>(12)?)
-        .maybe_result_question_id(row.get::<_, Option<String>>(13)?)
-        .maybe_coordinator_spawn_token(row.get::<_, Option<String>>(14)?)
-        .created_at(row.get::<_, String>(15)?)
-        .maybe_started_at(row.get::<_, Option<String>>(16)?)
-        .maybe_resolved_at(row.get::<_, Option<String>>(17)?)
-        .evaluation_attempts(u32::try_from(row.get::<_, i64>(18)?.max(0)).unwrap_or(u32::MAX))
-        .build())
+sql_table_mapper! {
+    pub(crate) const GATEKEEPER_EVENT_SELECT from "gatekeeper_events";
+    pub(crate) fn map_gatekeeper_event -> GatekeeperEvent {
+        id, work_item_id, product_id, execution_id, proposal_id, operator_question_id, trigger_kind: parsed,
+        original_payload_json, task_snapshot_updated_at, task_description_sha256, state: parsed,
+        disposition: (optional_parsed_column), decision_summary, result_question_id, coordinator_spawn_token,
+        created_at, started_at, resolved_at, evaluation_attempts: (evaluation_attempts_column),
+    } else {
+        subject: None,
+    }
 }
 
-pub(crate) fn map_gatekeeper_action(row: &Row<'_>) -> rusqlite::Result<GatekeeperAction> {
-    let kind_raw: String = row.get(2)?;
-    let action_kind: GatekeeperActionKind = kind_raw
-        .parse()
-        .map_err(|err: String| rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, err.into()))?;
-    Ok(GatekeeperAction::builder()
-        .id(row.get::<_, String>(0)?)
-        .gatekeeper_event_id(row.get::<_, String>(1)?)
-        .action_kind(action_kind)
-        .target_id(row.get::<_, String>(3)?)
-        .detail_json(row.get::<_, String>(4)?)
-        .created_at(row.get::<_, String>(5)?)
-        .build())
+sql_table_mapper! {
+    pub(crate) const GATEKEEPER_ACTION_SELECT from "gatekeeper_actions";
+    pub(crate) const GATEKEEPER_ACTION_COLUMNS columns;
+    pub(crate) fn map_gatekeeper_action -> GatekeeperAction {
+        id, gatekeeper_event_id, action_kind: parsed, target_id, detail_json, created_at,
+    }
+}
+
+fn evaluation_attempts_column(row: &Row<'_>, index: usize) -> rusqlite::Result<u32> {
+    Ok(u32::try_from(row.get::<_, i64>(index)?.max(0)).unwrap_or(u32::MAX))
 }
 
 /// Collect `work_item_id`, its revision-chain root, and all revisions in the
@@ -1850,21 +1812,24 @@ impl WorkDb {
     /// first.
     pub fn list_gatekeeper_actions_for_event(&self, gatekeeper_event_id: &str) -> Result<Vec<GatekeeperAction>> {
         if crate::fleet_episodes::is_fleet_event(gatekeeper_event_id) {
-            let conn = self.connect()?;
-            let mut stmt = conn.prepare(
-                "SELECT id, gatekeeper_event_id, action_kind, target_id, detail_json, created_at
-                FROM fleet_episode_actions WHERE gatekeeper_event_id = ?1 ORDER BY created_at, rowid",
-            )?;
-            return collect_rows(stmt.query_map([gatekeeper_event_id], map_gatekeeper_action)?);
+            return self.query_vec(
+                &format!(
+                    "SELECT {GATEKEEPER_ACTION_COLUMNS}
+                    FROM fleet_episode_actions WHERE gatekeeper_event_id = ?1 ORDER BY created_at, rowid"
+                ),
+                [gatekeeper_event_id],
+                map_gatekeeper_action,
+            );
         }
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
-            "SELECT id, gatekeeper_event_id, action_kind, target_id, detail_json, created_at
-             FROM gatekeeper_actions
+        self.query_vec(
+            &format!(
+                "{GATEKEEPER_ACTION_SELECT}
              WHERE gatekeeper_event_id = ?1
-             ORDER BY CAST(created_at AS INTEGER) ASC, id ASC",
-        )?;
-        collect_rows(stmt.query_map([gatekeeper_event_id], map_gatekeeper_action)?)
+             ORDER BY CAST(created_at AS INTEGER) ASC, id ASC"
+            ),
+            [gatekeeper_event_id],
+            map_gatekeeper_action,
+        )
     }
 
     /// Transition a `queued` gatekeeper event into `evaluating`, capturing the

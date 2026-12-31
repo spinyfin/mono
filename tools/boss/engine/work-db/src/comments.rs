@@ -222,8 +222,11 @@ impl WorkDb {
 
     /// Fetch a single comment by id.
     pub fn get_comment(&self, comment_id: &str) -> Result<Option<WorkComment>> {
-        let conn = self.connect()?;
-        query_comment(&conn, comment_id)
+        self.query_opt(
+            &format!("SELECT {COMMENT_COLUMNS} FROM work_comments WHERE id = ?1"),
+            [comment_id],
+            map_comment,
+        )
     }
 
     /// [`Self::list_comments`], with each comment paired with its
@@ -762,15 +765,12 @@ impl WorkDb {
     /// keyed on the in-memory live-worker registry (empty after a restart), so
     /// it reads the durable comment rows instead.
     pub fn list_answering_comments(&self) -> Result<Vec<WorkComment>> {
-        let conn = self.connect()?;
         let sql = format!(
             "SELECT {COMMENT_COLUMNS} FROM work_comments
              WHERE status = ?1
              ORDER BY updated_at ASC, id ASC"
         );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![COMMENT_STATUS_ANSWERING], map_comment)?;
-        collect_rows(rows)
+        self.query_vec(&sql, params![COMMENT_STATUS_ANSWERING], map_comment)
     }
 
     /// Persist a renderer-supplied re-anchor (the `comments_update_anchor`

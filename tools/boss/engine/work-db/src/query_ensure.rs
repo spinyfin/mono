@@ -84,11 +84,8 @@ pub(crate) fn resolve_execution_branch_naming(conn: &Connection, work_item_id: &
 }
 
 pub fn query_product(conn: &Connection, id: &str) -> Result<Option<Product>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT id, name, slug, description, repo_remote_url, status, created_at, updated_at, default_model, dispatch_preamble, external_tracker_kind, external_tracker_config, design_repo, docs_repo, worker_branch_prefix, editorial_rules, default_driver, merge_mechanism, design_guidance, last_status_actor, status_basis
-         FROM products
-         WHERE id = ?1",
-    )?;
+    static SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| format!("{SELECT_PRODUCT} WHERE id = ?1"));
+    let mut stmt = conn.prepare_cached(&SQL)?;
     stmt.query_row([id], map_product).optional().map_err(Into::into)
 }
 
@@ -144,11 +141,9 @@ pub(crate) fn query_run(conn: &Connection, id: &str) -> Result<Option<WorkRun>> 
 }
 
 pub(crate) fn query_attention_item(conn: &Connection, id: &str) -> Result<Option<WorkAttentionItem>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT id, execution_id, work_item_id, kind, status, title, body_markdown, created_at, resolved_at, converted_task_id
-         FROM work_attention_items
-         WHERE id = ?1",
-    )?;
+    static SQL: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| format!("{SELECT_ATTENTION_ITEM} WHERE id = ?1"));
+    let mut stmt = conn.prepare_cached(&SQL)?;
     stmt.query_row([id], map_attention_item).optional().map_err(Into::into)
 }
 

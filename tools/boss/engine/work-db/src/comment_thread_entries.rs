@@ -22,7 +22,7 @@ use boss_protocol::{AnswerProposedEdit, ProposedEditInput, ProposedEditState};
 /// [`crate::comment_thread_entries::list_comment_thread_entries_on`]) can build the
 /// same SELECT without duplicating the column list.
 pub(crate) fn comment_thread_entry_columns() -> &'static str {
-    "id, comment_id, entry_kind, author, body, revise_task_id, answer_agent_run_id, created_at, proposed_edit"
+    COMMENT_THREAD_ENTRY_COLUMNS
 }
 
 /// Append a thread entry on an already-open connection. Shared by

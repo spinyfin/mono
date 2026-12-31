@@ -122,45 +122,12 @@ pub use flags::ProposalApplyFlags;
 
 // ---- mapper ----
 
-pub(super) const SELECT_WORKER_PROPOSAL: &str = "SELECT id, execution_id, work_item_id, kind, payload_json,
-            idempotency_key, state, decided_by, decision_reason, applied_ref,
-            created_at, decided_at
-     FROM worker_proposals";
-
-/// Map a `worker_proposals` row, per the DB-mapper convention: every column
-/// is read positionally from the `SELECT` above, so adding a column without
-/// mapping it is a compile error rather than a silent omission.
-///
-/// `kind` / `state` / `decided_by` are stored as TEXT with no `CHECK`
-/// constraint (matching every sibling table's enum-as-TEXT convention), so
-/// an unparseable value is a corrupt row rather than a normal case. Failing
-/// the read is deliberate: silently coercing an unknown kind to a default
-/// would mean the apply pipeline later acts on a proposal that says
-/// something else.
-pub(super) fn map_worker_proposal(row: &Row<'_>) -> rusqlite::Result<WorkerProposal> {
-    fn parse_column<T: std::str::FromStr<Err = String>>(raw: &str, index: usize) -> rusqlite::Result<T> {
-        raw.parse::<T>()
-            .map_err(|err| rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, err.into()))
+sql_table_mapper! {
+    pub(super) const SELECT_WORKER_PROPOSAL from "worker_proposals";
+    pub(super) fn map_worker_proposal -> WorkerProposal {
+        id, execution_id, work_item_id, kind: parsed, payload_json, idempotency_key, state: parsed,
+        decided_by: (optional_parsed_column), decision_reason, applied_ref, created_at, decided_at,
     }
-
-    let kind_raw: String = row.get(3)?;
-    let state_raw: String = row.get(6)?;
-    let decided_by_raw: Option<String> = row.get(7)?;
-
-    Ok(WorkerProposal {
-        id: row.get(0)?,
-        execution_id: row.get(1)?,
-        work_item_id: row.get(2)?,
-        kind: parse_column(&kind_raw, 3)?,
-        payload_json: row.get(4)?,
-        idempotency_key: row.get(5)?,
-        state: parse_column(&state_raw, 6)?,
-        decided_by: decided_by_raw.map(|raw| parse_column(&raw, 7)).transpose()?,
-        decision_reason: row.get(8)?,
-        applied_ref: row.get(9)?,
-        created_at: row.get(10)?,
-        decided_at: row.get(11)?,
-    })
 }
 
 /// Fetch the row for `(execution_id, idempotency_key)` — the replay lookup.
@@ -1083,8 +1050,7 @@ impl WorkDb {
         &self,
         declared_at_or_before: i64,
     ) -> Result<Vec<(String, boss_protocol::RunDoneOutcome)>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
+        let rows = self.query_vec(
             "SELECT e.id, e.run_done_outcome FROM work_executions e
              WHERE e.status IN ('running', 'waiting_human')
                AND (e.run_done_outcome IN ('delivered', 'blocked')
@@ -1094,18 +1060,13 @@ impl WorkDb {
                AND run_done_declared_at IS NOT NULL
                AND CAST(run_done_declared_at AS INTEGER) <= ?1
              ORDER BY id",
+            [declared_at_or_before],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
         )?;
-        let rows = stmt.query_map([declared_at_or_before], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
-        let mut pending = Vec::new();
-        for row in rows {
-            let (id, outcome) = row?;
-            if let Ok(outcome) = outcome.parse::<boss_protocol::RunDoneOutcome>() {
-                pending.push((id, outcome));
-            }
-        }
-        Ok(pending)
+        Ok(rows
+            .into_iter()
+            .filter_map(|(id, outcome)| Some((id, outcome.parse::<boss_protocol::RunDoneOutcome>().ok()?)))
+            .collect())
     }
 
     /// Persist terminal validation before attempting the no-op completion
