@@ -303,6 +303,35 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
             && probe.head_ref_oid.is_some()
             && existing.head_sha_before == probe.head_ref_oid
         {
+            if server_state.feature_flags.is_enabled(boss_feature_flags::CLIENT_MERGE_WHEN_READY_FLAG) {
+                match work_db.merge_preparation(&work_item_id) {
+                    Ok(Some(preparation)) if preparation.failure.is_some() => {
+                        refuse_merge_when_ready_typed(
+                            &sink,
+                            &request_id,
+                            &work_item_id,
+                            boss_client_grpc::ClientMergeRefusalReason::GithubRefused,
+                            "GitHub still reports the previous PR commit; wait for the updated commit to appear, then try merging again.".to_owned(),
+                        );
+                        return;
+                    }
+                    Err(err) => {
+                        merge_storage_error(
+                            &sink,
+                            &request_id,
+                            &work_item_id,
+                            merge_error(
+                                &work_item_id,
+                                Some(&pr_url),
+                                super::review::MERGE_REQUEST_SAVE_FAILED,
+                                &err,
+                            ),
+                        );
+                        return;
+                    }
+                    Ok(_) => {}
+                }
+            }
             merge_already_requested(
                 &sink,
                 &request_id,

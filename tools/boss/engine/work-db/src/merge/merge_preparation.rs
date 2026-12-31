@@ -48,6 +48,11 @@ pub(crate) fn load_on(conn: &Connection, root_ids: &[String]) -> Result<HashMap<
 
 #[work_db_boundary::instrument]
 impl WorkDb {
+    /// Read the preparation bound to the item's current PR.
+    pub fn merge_preparation(&self, work_item_id: &str) -> Result<Option<MergePreparation>> {
+        Ok(load_on(&*self.connect()?, &[work_item_id.to_owned()])?.remove(work_item_id))
+    }
+
     /// Persist progress before acknowledging a request. A fresh id separates a
     /// retry from the previous dropped-out request on every connected device.
     pub fn begin_merge_preparation(&self, work_item_id: &str, pr_url: &str, detail: &str) -> Result<bool> {

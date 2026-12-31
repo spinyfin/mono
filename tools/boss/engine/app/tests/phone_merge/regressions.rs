@@ -304,3 +304,43 @@ async fn parked_conflict_revision_is_retryable_on_card_and_both_transports() {
         assert_eq!(progress.waiting_on, i32::from(MergeWaitReason::ConflictResolution));
     }
 }
+
+#[tokio::test]
+async fn failed_head_wait_retry_is_refused_until_github_observes_the_push() {
+    let (state, runtime, _dir) = setup_runtime_with_executor(ScriptedDirectMergeExecutor::new());
+    let product = create_test_product_with_repo(&state.work_db, "head-wait", Some("git@github.com:spinyfin/mono.git"));
+    let root = seed_ready_chore(&state.work_db, &product.id, 605, Some("sha-repair"));
+    let pr = "https://github.com/spinyfin/mono/pull/605";
+    state.work_db.mark_chore_blocked_ci_failure(&root, pr, None).unwrap();
+    state
+        .work_db
+        .record_ci_merge_rebase(&root, pr, "main", Some("sha-repair"), None)
+        .unwrap();
+    state
+        .work_db
+        .begin_merge_preparation(&root, pr, "Updating the PR.")
+        .unwrap();
+    state
+        .work_db
+        .fail_merge_preparation(
+            &root,
+            pr,
+            boss_work_db::MergePreparationFailure::HeadWait,
+            "GitHub has not picked up the updated PR yet.",
+        )
+        .unwrap();
+    let before = runtime.get_work_item(&root).await.unwrap().card.unwrap().merge.unwrap();
+    let reply = runtime
+        .merge_when_ready(
+            pair_ios_caller(&runtime),
+            request(&root, "retry-head-wait", "sha-repair"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.outcome, i32::from(ClientMergeOutcome::Refused));
+    assert_eq!(reply.refusal_reason, i32::from(ClientMergeRefusalReason::GithubRefused));
+    assert!(reply.detail.contains("previous PR commit"));
+    let after = runtime.get_work_item(&root).await.unwrap().card.unwrap().merge.unwrap();
+    assert_eq!(after.state, i32::from(MergeState::DroppedOut));
+    assert_eq!(after.attempt_id, before.attempt_id);
+}

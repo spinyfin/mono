@@ -5,6 +5,7 @@ import SwiftUI
 enum MergeRequestErrorComponentScene {
     private struct Fixture: Decodable {
         let message: String
+        let acceptedAction: String?
     }
 
     static let scene = ComponentCaptureScene(
@@ -25,7 +26,13 @@ enum MergeRequestErrorComponentScene {
             )
             model.taskIndexByID = [task.id: task]
             model.mergeRequestIDsByTaskID[task.id] = "merge-request"
-            model.applyEventForTest(.workError(message: fixture.message, requestId: "merge-request"))
+            if let action = fixture.acceptedAction {
+                model.applyEventForTest(.mergeWhenReadyAccepted(
+                    workItemID: task.id, requestID: "merge-request", prURL: task.prURL!, action: action
+                ))
+            } else {
+                model.applyEventForTest(.workError(message: fixture.message, requestId: "merge-request"))
+            }
             return AnyView(VStack(alignment: .leading, spacing: 20) {
                 Text(task.name).font(.headline)
                 WorkItemMergeAction(model: model, task: task, surface: "capture", showsFeedback: true)
