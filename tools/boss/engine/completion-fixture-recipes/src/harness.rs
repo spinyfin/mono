@@ -110,7 +110,7 @@ macro_rules! completion_test_harness {
         }
 
         /// Auto-advancing fake clock for the auto-nudge debounce guard
-        /// ((`MIN_RENUDGE_INTERVAL`)). Each call to the
+        /// (`MIN_RENUDGE_INTERVAL`). Each call to the
         /// returned closure yields a timestamp comfortably past the previous
         /// one, so a test that calls `on_stop` several times in a tight loop —
         /// the standard way this suite exercises the circuit breaker's *count*
