@@ -411,16 +411,14 @@ fn ci_stalled_condition(stall: &CiStallState) -> EngineCondition {
         .build()
 }
 
-pub(super) async fn handle_get_conditions(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_get_conditions(ctx: Dispatch, req: rpc::GetConditions) {
     let Dispatch {
         server_state,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::GetConditions = req else {
-        unreachable!()
-    };
+    let rpc::GetConditions = req;
     let enabled = conditions_feed_enabled(&server_state);
     let post_start = match if enabled {
         server_state.read_post_start_streaks().await

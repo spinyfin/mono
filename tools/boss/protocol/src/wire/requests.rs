@@ -9,13 +9,6 @@ mod requests_tail;
 use requests_tail::remaining_requests;
 
 remaining_requests! {
-    /// Manually abandon a non-terminal CI remediation attempt, distinct from
-    /// worker-facing `MarkCiRemediationFailed`. Already-terminal attempts
-    /// return [`FrontendEvent::WorkError`].
-    AbandonCiRemediation {
-        attempt_id: String,
-        reason: String,
-    },
 
     /// Manually abandon a non-terminal conflict attempt with the supplied
     /// reason (PR closed, parent merged externally, or manual override).
@@ -24,33 +17,6 @@ remaining_requests! {
     AbandonConflictResolution {
         attempt_id: String,
         reason: String,
-    },
-
-    /// Accept an open `deferred_scope` item with no followup task.
-    AcceptDeferredScopeAttention {
-        id: String,
-    },
-
-    /// Action an open/partially-answered attention group — produce the
-    /// downstream artifact (one revision, one design task, or a batch
-    /// of new tasks) and transition the group to `actioned`. Replies
-    /// with [`FrontendEvent::AttentionGroupActioned`].
-    ActionAttentionGroup {
-        /// Group id (`atg_…`) or `A<n>` short id.
-        id: String,
-        /// When `true`, mark every unanswered member as `skipped`
-        /// before actioning so the caller doesn't need to touch every
-        /// row explicitly.
-        #[serde(default)]
-        skip_unanswered: bool,
-        /// Per-member edits to apply before task creation, keyed by
-        /// member (`atn_…`) id — the "filed-with-modifications" /
-        /// re-parenting half of the accept gesture. Ignored for `question`
-        /// groups (only `followup` groups produce per-member artifacts).
-        /// An id with no matching accepted member is silently ignored: it
-        /// can name a member the caller skipped in the same call.
-        #[serde(default)]
-        member_overrides: HashMap<String, FollowupMemberOverride>,
     },
 
     /// Register a new remote SSH host. The engine stores the row, then
@@ -76,43 +42,6 @@ remaining_requests! {
     AddHostTag {
         host_id: String,
         tag: String,
-    },
-
-    /// Record the human's answer for one attention member (`atn_…`).
-    /// Replies with [`FrontendEvent::AttentionGroupUpdated`] carrying
-    /// the group's updated state.
-    AnswerAttention {
-        /// The individual attention id (`atn_…`).
-        id: String,
-        /// The captured answer. Shape depends on the attention's
-        /// `question_type`: `"yes"`/`"no"` for `yes_no`; the chosen
-        /// value for `multiple_choice`; free text for `prompt`.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        answer: Option<String>,
-        /// Mark this member `skipped` rather than `answered`.
-        #[serde(default)]
-        skip: bool,
-        /// Mark this member `dismissed` without answering.
-        #[serde(default)]
-        dismiss: bool,
-    },
-
-    /// Answer a blocked worker's question by question id or task selector.
-    AnswerOperatorQuestion {
-        id: String,
-        answer: crate::OperatorAnswer,
-        /// Record the answer without requesting an explicit start or launching
-        /// the answered work; the scheduler dispatches it under its normal
-        /// pause and admission rules (`boss task answer --no-autostart`).
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        suppress_start: bool,
-    },
-
-    /// Worker → engine: cancel a capture job this execution owns.
-    /// Idempotent: a terminal cancelled job is returned again.
-    CancelCapture {
-        run_id: String,
-        request_id: String,
     },
 
     /// Cancel a non-terminal execution. Marks the execution row
@@ -142,83 +71,6 @@ remaining_requests! {
         queued_only: bool,
     },
 
-    /// Worker → engine: submit a remote capture job, or authorize a local
-    /// fallback after a matching remote-unavailable result.
-    ///
-    /// Idempotent by `request_id`. The engine derives worker and workspace
-    /// identity from the authenticated connection; `run_id` is a cross-check.
-    /// A local-fallback authorization never returns fleet secrets and never
-    /// launches an app.
-    CaptureSubmit {
-        run_id: String,
-        request_id: String,
-        /// Canonical repository slug (`owner/repo`) or the product remote URL.
-        repository: String,
-        commit_sha: String,
-        #[serde(default)]
-        source: crate::CaptureSourceKind,
-        plan_json: String,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        selected_states: Vec<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        required_render_profile: Option<String>,
-        wait_timeout_ms: u64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        build_timeout_ms: Option<u64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        capture_timeout_ms: Option<u64>,
-        output_dir: String,
-        /// When set, authorize a local run against this prior remote-unavailable
-        /// request instead of admitting a new remote job.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        local_after_unavailable: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        tree_digest: Option<String>,
-        /// Workspace-source overlay assembled by [`Self::CaptureUploadSourceChunk`].
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        upload_id: Option<String>,
-    },
-
-    /// Worker → engine: one bounded workspace-overlay chunk. Decoded size is
-    /// at most [`crate::MAX_CAPTURE_CHUNK_BYTES`]. Replay of the same offset
-    /// with the same bytes is idempotent.
-    CaptureUploadSourceChunk {
-        run_id: String,
-        request_id: String,
-        upload_id: String,
-        offset: u64,
-        data_base64: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        manifest_json: Option<String>,
-        #[serde(default)]
-        eof: bool,
-    },
-
-    /// Worker → engine: wait once for the next capture-job cursor advance or
-    /// a terminal state, then reply. Not a stream.
-    CaptureWatch {
-        run_id: String,
-        request_id: String,
-        #[serde(default)]
-        cursor: u64,
-        timeout_ms: u64,
-    },
-
-    /// Worker → engine marker: record the worker's
-    /// post-log triage decision on a `ci_remediations` attempt.
-    /// Canonical values: `tractable`, `flaky_or_infra`, `unfixable`.
-    /// Pure metadata column on the attempt row; no state-machine
-    /// effect — the worker still calls `mark-failed` (`unfixable` /
-    /// give up), `mark-retriggered` (`flaky_or_infra` → re-ran),
-    /// or simply pushes (`tractable` → fix landed) to drive the
-    /// terminal status.
-    ClassifyCiRemediation {
-        attempt_id: String,
-        triage_class: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        queue_ci_evidence: Option<crate::QueueCiEvidence>,
-    },
-
     /// App-only coordinator chat: send a message, cancel the in-flight turn,
     /// answer a permission request, or fetch items after a sequence number.
     /// The operation sits flat beside `type` under `op`; see
@@ -229,106 +81,14 @@ remaining_requests! {
         operation: CoordinatorChatOperation,
     },
 
-    /// Create a new attention (question or followup member). The engine
-    /// finds or creates the owning group based on the association and
-    /// source fields in the input. Replies with
-    /// [`FrontendEvent::AttentionCreated`].
-    CreateAttention {
-        /// Boxed so `FrontendRequest` stays within clippy's
-        /// `large_enum_variant` budget; serde output is identical.
-        #[serde(flatten)]
-        input: Box<CreateAttentionInput>,
-    },
-
-    CreateAttentionItem {
-        #[serde(flatten)]
-        input: CreateAttentionItemInput,
-    },
-
-    CreateChore {
-        #[serde(flatten)]
-        input: CreateChoreInput,
-    },
-
     CreateExecution {
         #[serde(flatten)]
         input: CreateExecutionInput,
     },
 
-    /// Create a `kind = 'investigation'` task. Parallel to
-    /// `CreateChore` but uses `investigation` kind and supports an
-    /// optional `project_id`. Workers dispatched against investigation
-    /// tasks receive a doc-output prelude and open PRs against the
-    /// product's `docs_repo` or `BOSS_USER_DOCS_REPO`.
-    CreateInvestigation {
-        #[serde(flatten)]
-        input: CreateInvestigationInput,
-    },
-
-    /// Batch create N chores in one engine round-trip. See
-    /// `CreateManyTasks` for atomicity semantics.
-    CreateManyChores {
-        #[serde(flatten)]
-        input: CreateManyChoresInput,
-    },
-
-    /// Batch create N tasks in one engine round-trip. Atomic: the
-    /// whole batch is wrapped in a single sqlite transaction and
-    /// rolled back on the first per-item failure. Replies with
-    /// `WorkItemsCreated` carrying the full list of inserted rows.
-    CreateManyTasks {
-        #[serde(flatten)]
-        input: CreateManyTasksInput,
-    },
-
-    /// Create a `kind = 'revision'` task bound to an existing parent task
-    /// whose PR is open and unmerged. The worker's deliverable is a new
-    /// commit on the parent's PR branch — no new PR is opened. Mirrors
-    /// `CreateInvestigation` in structure.
-    CreateRevision {
-        #[serde(flatten)]
-        input: CreateRevisionInput,
-    },
-
     CreateRun {
         #[serde(flatten)]
         input: CreateRunInput,
-    },
-
-    CreateTask {
-        #[serde(flatten)]
-        input: CreateTaskInput,
-    },
-
-    /// File a followup task from an open `deferred_scope` item, prefilled
-    /// from its `summary`/`reason` plus source-task/PR provenance.
-    CreateTaskFromDeferredScopeAttention {
-        attention_id: String,
-    },
-
-    DeleteWorkItem {
-        id: String,
-    },
-
-    /// Dismiss an attention group or a single member without producing a
-    /// downstream artifact. Accepts both `atg_…` group ids and `atn_…`
-    /// member ids; the engine discriminates by prefix. Replies with
-    /// [`FrontendEvent::AttentionGroupUpdated`].
-    DismissAttention {
-        /// `atg_…` to dismiss the whole group; `atn_…` to dismiss one
-        /// member.
-        id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        reason: Option<String>,
-    },
-
-    /// Close an open question without applying any answer effects.
-    DismissOperatorQuestion {
-        id: String,
-        #[serde(default)]
-        question_id: Option<String>,
-        #[serde(default)]
-        note: Option<String>,
     },
 
     /// App's reply to a previous `FrontendEvent::EngineRequest`.
@@ -353,16 +113,6 @@ remaining_requests! {
     /// `docs/designs/operator-forced-dispatch-while-dispatch-is-paused.md`.
     EvaluateDispatchAdmission {
         work_item_id: String,
-    },
-
-    /// Preview a flag cleanup, or file it with an explicit permanent value.
-    /// App-local flags report their observed value; engine flags never trust it.
-    FeatureFlagCleanup {
-        name: String,
-        #[serde(default)]
-        keep_enabled: Option<bool>,
-        #[serde(default)]
-        app_local_enabled: Option<bool>,
     },
 
     /// Boss-tier RPC: bring the worker pane hosting `run_id` to the
@@ -404,29 +154,6 @@ remaining_requests! {
         #[serde(default)]
         redeliver: bool,
     },
-
-    /// Snapshot of the engine's user-visible configuration health and active
-    /// operational conditions; replies with [`FrontendEvent::EngineHealthResult`].
-    GetEngineHealth,
-
-    /// One-shot read of the pool sizes and coordinator model the engine
-    /// pushes as [`FrontendEvent::EnginePoolConfig`] at session
-    /// registration. Read-only and idempotent; replies with that same
-    /// event, correlated by request id. The app sends it on
-    /// `resync_required`, because the registration push is uncorrelated
-    /// and can be evicted from the session queue.
-    GetEnginePoolConfig,
-
-    /// Ask the engine to identify itself. Replies with
-    /// [`FrontendEvent::EngineVersionResult`] carrying the stamped
-    /// Boss version, build SHA, build time, and binary-content
-    /// fingerprint of the running engine binary. Used by the macOS app
-    /// on attach to detect whether the running engine matches the
-    /// app's bundled engine; if they differ the app stops the old
-    /// engine and spawns the new one from the bundle, ensuring the
-    /// user always gets the version that shipped with the app they
-    /// launched.
-    GetEngineVersion,
 
     /// Worker → engine: the caller's own PR's CI checks from the shared
     /// merge-poller observation, never a per-worker GitHub fetch.
@@ -480,8 +207,6 @@ remaining_requests! {
         refresh: bool,
     },
 
-    /// Grant one extra CI-fix attempt after automatic repair is exhausted.
-    GrantCiFixAttempt(crate::GrantCiFixAttempt),
     /// Boss-tier RPC: place an explicit hold on the live run
     /// `run_id`, exempting it from the idle-park
     /// ([`crate::LiveWorkerState`]'s owning
@@ -509,15 +234,6 @@ remaining_requests! {
     InterruptWorkerPane {
         run_id: String,
     },
-
-    /// App sends this when its window becomes active (user switching back
-    /// from another app, e.g. after reviewing a PR on GitHub). The engine
-    /// schedules an immediate pass of every PR-state reconciler so the
-    /// kanban reflects upstream changes without waiting for the next
-    /// periodic tick. Engine-side quiescing (15 s window) prevents
-    /// repeated GitHub API calls on rapid focus-toggle events.
-    /// Replies with [`FrontendEvent::PrReconcilersKicked`].
-    KickPrReconcilers,
 
     /// Read-only query: every slot the app currently hosts a session in,
     /// classified against the engine's live registry AND its durable
@@ -550,79 +266,6 @@ remaining_requests! {
     /// Subscribers can also listen on the `worker.live_states` topic
     /// for push updates whenever any slot's state changes.
     ListWorkerLiveStates,
-
-    /// Worker → engine marker: flip a non-terminal
-    /// `ci_remediations` attempt to `failed` with a reason. Mirrors
-    /// [`Self::MarkConflictResolutionFailed`] — the worker calls
-    /// this when it classifies the failure as `unfixable` (or
-    /// otherwise gives up without pushing). The parent stays
-    /// `blocked: ci_failure`.
-    MarkCiRemediationFailed {
-        attempt_id: String,
-        reason: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        queue_ci_evidence: Option<crate::QueueCiEvidence>,
-    },
-
-    /// Worker → engine, *validated* terminal signal: "there is no CI
-    /// to fix — the PR's required checks are already green." CLI:
-    /// `boss engine ci mark-noop --attempt-id <cir_…> [--observed-sha
-    /// <sha>] [--reason <r>]`. Unlike other `Mark*` verbs, the engine
-    /// does NOT take the worker's word: it re-probes LIVE CI for the
-    /// PR's CURRENT head SHA (the merge-poller's `gh pr view …
-    /// statusCheckRollup` source) and only honors the claim when
-    /// every required check is verified passing on that exact SHA.
-    /// Verified-green retires the attempt and unblocks the parent
-    /// ([`FrontendEvent::CiRemediationNoopValidated`]); red/pending
-    /// (or a moved SHA) rejects and keeps the row actionable
-    /// ([`FrontendEvent::CiRemediationNoopRejected`]).
-    ///
-    /// `observed_sha` is advisory only — the verdict always re-derives
-    /// from the live head SHA. `reason` is free-form (default `already_green`).
-    MarkCiRemediationNoop {
-        attempt_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        observed_sha: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        reason: Option<String>,
-    },
-
-    /// Worker → engine marker: record that the worker
-    /// re-triggered the failing build via the per-provider CLI
-    /// (`bk build retry` / `gh run rerun --failed`). `new_id` is the
-    /// provider-emitted identifier for the new run/build (Buildkite
-    /// returns a fresh build id; GHA reuses the original run id).
-    /// The engine stamps it as a debug breadcrumb; the merge-poller's
-    /// CI probe observes the re-run's outcome on the next sweep.
-    /// `retrigger`-kind attempts stay `running` after this call
-    /// because their terminal status is set by the next probe; no
-    /// status flip happens here.
-    MarkCiRemediationRetriggered {
-        attempt_id: String,
-        new_id: String,
-    },
-
-    /// Worker → engine, *validated* terminal signal: the worker claims it
-    /// rebased onto base HEAD, force-pushed, and CI came back green
-    /// without changing any code. Unlike a trust-the-worker marker, the
-    /// engine does NOT honor this claim on say-so: it independently
-    /// re-probes LIVE CI for the PR's CURRENT head SHA (the same gate
-    /// [`Self::MarkCiRemediationNoop`] uses) and only flips the attempt
-    /// to `succeeded` — with `consumes_budget = 0`, refunding the
-    /// detection-side `ci_attempts_used` bump, and publishing
-    /// `CiRemediationSucceeded` — when every required check is verified
-    /// passing on that exact SHA
-    /// ([`FrontendEvent::CiRemediationSucceededViaRebase`]). A claim made
-    /// before the re-run has settled (still pending) or on a head that is
-    /// actually red is rejected with the live status and the row stays
-    /// actionable — no budget refund, no auto-merge re-arm, no
-    /// `CiRemediationSucceeded` event
-    /// ([`FrontendEvent::CiRemediationSucceededViaRebaseRejected`]).
-    /// Idempotent — a second call on the already-`succeeded` row echoes
-    /// the existing receipt without re-probing.
-    MarkCiRemediationSucceededViaRebase {
-        attempt_id: String,
-    },
 
     /// Worker-facing escape hatch for the merge-conflict resolution
     /// flow: flip a `conflict_resolutions` attempt to `failed` with a
@@ -675,91 +318,6 @@ remaining_requests! {
         design_plan_consent: Option<crate::DesignPlanMergeConsent>,
     },
 
-    /// Bulk snapshot of every registered counter and gauge, bypassing
-    /// the 30s flush-staleness window. Used by the macOS app's Metrics
-    /// debug pane to render a full listing in one round-trip instead of
-    /// one `MetricsShowLive` call per metric. Replies with
-    /// [`FrontendEvent::MetricsListLiveResult`]. Includes stale
-    /// (rehydrated from `state.db` but no current handle) entries so
-    /// the pane can surface historical counters that no longer exist in
-    /// the running binary.
-    MetricsListLive,
-
-    /// Reset one or all counter / gauge values to zero — both
-    /// in-memory and in `state.db` — in a single atomic step.
-    /// `name = None` means "reset everything". Routes through engine
-    /// RPC so the in-memory atomic and the database row are cleared in
-    /// lockstep; a direct SQLite write would leave the atomic stale
-    /// until the next flush. Replies with
-    /// [`FrontendEvent::MetricsResetDone`].
-    MetricsReset {
-        name: Option<String>,
-    },
-
-    /// Read a single metric's current in-memory value, bypassing the
-    /// 30s flush-staleness window. Used by `bossctl metrics show
-    /// --live`. The engine replies with
-    /// [`FrontendEvent::MetricsShowLiveResult`]; `entry` is `None`
-    /// when no counter or gauge with `name` is registered.
-    MetricsShowLive {
-        name: String,
-    },
-
-    /// A kanban drag-and-drop landed on the board. The app reports *where*
-    /// the card was dropped ([`BoardDropTarget`] — column, plus the group
-    /// within it when the drop landed on one); the engine decides what that
-    /// drop *means*.
-    ///
-    /// This exists because a status patch cannot express a drop. Both board
-    /// levels are derived from engine state, so the same drop is a reorder or
-    /// a transition depending on where the card already was — and the app,
-    /// which sees only the layout, cannot tell the two apart. Concretely: an
-    /// `in_review` row whose PR is in a merge queue renders in the Done
-    /// column's "Merging" group, so "dropped on Done" says nothing about
-    /// whether that row is finished. See the `boss-engine-board-gesture`
-    /// crate docs for the whole argument.
-    ///
-    /// The engine resolves the drop against the row's own derived board
-    /// position and then applies at most one of: nothing (a reorder), a
-    /// status transition, or an autostart change. Replies with
-    /// [`FrontendEvent::WorkItemUpdated`] carrying the row as it stands
-    /// afterwards — unchanged, for a reorder — or
-    /// [`FrontendEvent::WorkError`] when the drop names no meaningful
-    /// gesture.
-    ///
-    /// This is the drag path only. An *explicit* status choice (the work
-    /// card popover's "Move" buttons, `boss chore update --status`) still
-    /// goes through [`FrontendRequest::UpdateWorkItem`], where "set this
-    /// status" is exactly what the caller meant and no inference is needed.
-    MoveWorkItemOnBoard {
-        id: String,
-        target: BoardDropTarget,
-        /// Set when the app confirmed a pause-only override dialog for this
-        /// drop (see `EvaluateDispatchAdmission` /
-        /// `docs/designs/operator-forced-dispatch-while-dispatch-is-paused.md`).
-        /// Only meaningful when this drop resolves to a transition that
-        /// would request execution; ignored otherwise. Entry-point
-        /// provenance is implicitly `app_drag` for every request on this
-        /// RPC, so it is not repeated on the wire here.
-        #[serde(default)]
-        bypass_dispatch_pause: bool,
-        /// The pause `paused_since_epoch_s` generation the app observed
-        /// from `EvaluateDispatchAdmission` before showing the confirmation
-        /// — `None` when `bypass_dispatch_pause` is `false`. See
-        /// [`RequestExecutionInput::observed_pause_since_epoch_s`] for the
-        /// staleness contract this feeds.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        observed_pause_since_epoch_s: Option<u64>,
-        /// An explicit status choice (the work-card popover's Move buttons)
-        /// for a card the board already shows in the target column — e.g.
-        /// unblocking a blocked card from its own column. Bypasses drop
-        /// resolution (which reads a same-column drop as a reorder) and
-        /// applies this status through the same patch path, so refusals still
-        /// return as [`FrontendEvent::WorkItemRefused`].
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        explicit_status: Option<crate::TaskStatus>,
-    },
-
     /// Boss-tier RPC: ask the macOS app to open `path` (an absolute or
     /// caller-cwd-relative markdown file, resolved to absolute by the
     /// `bossctl open` caller before it reaches the wire) in the same
@@ -796,33 +354,6 @@ remaining_requests! {
     /// [`FrontendEvent::WorkError`] on failure.
     OpenReviewTerminal {
         work_item_id: String,
-    },
-
-    ParkWorkItem {
-        id: String,
-        parked: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        reason: Option<String>,
-        /// Set, move or remove the date the engine un-parks the item on.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        wake: Option<ParkWake>,
-    },
-
-    /// Materialise a worker-submitted project plan. When no plan exists, an
-    /// explicit request routes recovery to a design worker. `dry_run` only
-    /// validates the stored plan and never creates work. `force` allows
-    /// additive materialisation beside existing tasks; `cap` overrides the
-    /// task-count guardrail. Replies with [`FrontendEvent::PlanProjectResult`].
-    PlanProject {
-        project_id: String,
-        #[serde(default)]
-        force: bool,
-        #[serde(default)]
-        dry_run: bool,
-        /// Override the planner task cap. `None` (or omitted) uses the
-        /// engine default (`DEFAULT_MAX_TASKS`). Maps from CLI `--cap`.
-        #[serde(default)]
-        cap: Option<usize>,
     },
 
     /// Boss-tier RPC: queue a probe prompt for `run_id` and deliver it at the

@@ -373,7 +373,7 @@ pub fn maybe_rotate_coordinator_for_context_size_at(
 /// Fixture-only forwarder of the production `handle_set_setting` operation. Shipped binaries must
 /// not call this.
 pub async fn handle_set_setting(ctx: Dispatch, req: FrontendRequest) {
-    crate::app::engine_meta::handle_set_setting(ctx, req).await;
+    crate::app::engine_meta::handle_set_setting(ctx, req.try_into().expect("matching typed request")).await;
 }
 
 /// Fixture-only forwarder of the production `handle_get_coordinator_conversation` operation.
@@ -391,7 +391,7 @@ pub async fn handle_report_coordinator_draft_state(ctx: Dispatch, req: FrontendR
 /// Fixture-only forwarder of the production `handle_read_ci_job_log` operation. Shipped binaries
 /// must not call this.
 pub async fn handle_read_ci_job_log(ctx: Dispatch, req: FrontendRequest) {
-    crate::app::ci_jobs::handle_read_ci_job_log(ctx, req).await;
+    crate::app::ci_jobs::handle_read_ci_job_log(ctx, req.try_into().expect("matching typed request")).await;
 }
 
 /// Fixture-only forwarder of the production `evaluate_idle_auto_upgrade_at` operation. Shipped

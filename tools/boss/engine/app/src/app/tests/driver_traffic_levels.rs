@@ -1,7 +1,6 @@
 use super::*;
 use boss_protocol::{
-    DRIVER_SLUG_BEDROCK, DRIVER_SLUG_CLAUDE, DriverTrafficLevel, DriverTrafficLevels, DriverTrafficSplit,
-    FrontendEvent, FrontendRequest,
+    DRIVER_SLUG_BEDROCK, DRIVER_SLUG_CLAUDE, DriverTrafficLevel, DriverTrafficLevels, DriverTrafficSplit, FrontendEvent,
 };
 
 fn dispatch(state: &Arc<ServerState>, sink: Arc<SessionSink>, request_id: &str) -> Dispatch {
@@ -59,7 +58,7 @@ async fn get_includes_custom_levels_status_without_rewriting_the_split() {
     let caller = make_session_sink();
     crate::app::engine_meta::handle_get_driver_traffic_split(
         dispatch(&state, caller.clone(), "get-levels"),
-        FrontendRequest::GetDriverTrafficSplit,
+        boss_protocol::rpc::GetDriverTrafficSplit,
     )
     .await;
     match next_event(&caller, Some("get-levels")).await {
@@ -92,7 +91,7 @@ async fn set_level_replies_and_publishes_the_converted_split() {
 
     crate::app::engine_meta::handle_set_driver_traffic_level(
         dispatch(&state, caller.clone(), "set-level"),
-        FrontendRequest::SetDriverTrafficLevel {
+        boss_protocol::rpc::SetDriverTrafficLevel {
             driver: DRIVER_SLUG_BEDROCK.to_owned(),
             level: DriverTrafficLevel::ALittle,
         },
@@ -136,7 +135,7 @@ async fn preview_replies_without_persisting_or_publishing() {
 
     crate::app::engine_meta::handle_preview_driver_traffic_level(
         dispatch(&state, caller.clone(), "preview-level"),
-        FrontendRequest::PreviewDriverTrafficLevel {
+        boss_protocol::rpc::PreviewDriverTrafficLevel {
             driver: DRIVER_SLUG_BEDROCK.to_owned(),
             level: DriverTrafficLevel::ALittle,
         },
@@ -168,7 +167,7 @@ async fn last_on_off_is_a_work_error() {
     let caller = make_session_sink();
     crate::app::engine_meta::handle_set_driver_traffic_level(
         dispatch(&state, caller.clone(), "last-on"),
-        FrontendRequest::SetDriverTrafficLevel {
+        boss_protocol::rpc::SetDriverTrafficLevel {
             driver: DRIVER_SLUG_CLAUDE.to_owned(),
             level: DriverTrafficLevel::Off,
         },
@@ -202,7 +201,7 @@ async fn flag_off_leaves_the_saved_split_and_exact_percentage_sets_working() {
     let caller = make_session_sink();
     crate::app::engine_meta::handle_set_driver_traffic_split(
         dispatch(&state, caller.clone(), "set-split"),
-        FrontendRequest::SetDriverTrafficSplit { split: next },
+        boss_protocol::rpc::SetDriverTrafficSplit { split: next },
     )
     .await;
     match next_event(&caller, Some("set-split")).await {
@@ -216,7 +215,7 @@ async fn flag_off_leaves_the_saved_split_and_exact_percentage_sets_working() {
 
     crate::app::engine_meta::handle_set_driver_traffic_level(
         dispatch(&state, caller.clone(), "set-level"),
-        FrontendRequest::SetDriverTrafficLevel {
+        boss_protocol::rpc::SetDriverTrafficLevel {
             driver: DRIVER_SLUG_BEDROCK.to_owned(),
             level: DriverTrafficLevel::ALittle,
         },
@@ -232,7 +231,7 @@ async fn flag_off_leaves_the_saved_split_and_exact_percentage_sets_working() {
 
     crate::app::engine_meta::handle_preview_driver_traffic_level(
         dispatch(&state, caller.clone(), "preview-level"),
-        FrontendRequest::PreviewDriverTrafficLevel {
+        boss_protocol::rpc::PreviewDriverTrafficLevel {
             driver: DRIVER_SLUG_BEDROCK.to_owned(),
             level: DriverTrafficLevel::ALittle,
         },

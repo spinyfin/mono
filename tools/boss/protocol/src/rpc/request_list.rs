@@ -1,10 +1,20 @@
-//! Request half of [`super`] `define_rpcs!` declarations.
-//! Kept in its own file so `rpc` stays under the repo file-size limit.
+//! First alphabetic partition of typed RPC requests.
 
 macro_rules! rpc_request_list {
     ($($replies:tt)*) => {
-        boss_protocol_macros::define_rpcs! {
+        $crate::rpc::request_list_tail::rpc_request_list_tail! {
         {
+// Retry/abandon, automation configuration and decisions are operator
+// controls, distinct from the worker's own result declarations.
+#[rpc(reply = CiRemediationMarkedAbandoned, contract = ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny), background = false)]
+/// Manually abandon a non-terminal CI remediation attempt, distinct from
+/// worker-facing `MarkCiRemediationFailed`. Already-terminal attempts
+/// return [`FrontendEvent::WorkError`].
+AbandonCiRemediation {
+    attempt_id: String,
+    reason: String,
+},
+
 // Deferred work needs a proposal, not acceptance by its own author.
 #[rpc(reply = WorkItemCreated, contract = ordered_replayable_human_only(WorkerAccess::Taxonomy, ProgressionAccess::Deny), background = false)]
 /// Create a Backlog task from a candidate. Repeated acceptance returns the same task.
@@ -16,6 +26,41 @@ AcceptCandidate {
     /// Place the task in this project instead of the origin's.
     #[serde(default)]
     project_id: Option<String>,
+},
+
+#[rpc(reply = AttentionItemUpdated, contract = ordered_unreplayable(
+            WorkerAccess::Redirect(WorkerRedirect::DeferredScope),
+            ProgressionAccess::Deny,
+        ), background = false)]
+/// Accept an open `deferred_scope` item with no followup task.
+AcceptDeferredScopeAttention {
+    id: String,
+},
+
+// Structural edits, dependency surgery and actions on others'
+// attentions have no worker-facing equivalent; denials point to the
+// blocked proposal escape hatch.
+#[rpc(reply = AttentionGroupActioned, contract = ordered_unreplayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny), background = false)]
+/// Action an open/partially-answered attention group — produce the
+/// downstream artifact (one revision, one design task, or a batch
+/// of new tasks) and transition the group to `actioned`. Replies
+/// with [`FrontendEvent::AttentionGroupActioned`].
+ActionAttentionGroup {
+    /// Group id (`atg_…`) or `A<n>` short id.
+    id: String,
+    /// When `true`, mark every unanswered member as `skipped`
+    /// before actioning so the caller doesn't need to touch every
+    /// row explicitly.
+    #[serde(default)]
+    skip_unanswered: bool,
+    /// Per-member edits to apply before task creation, keyed by
+    /// member (`atn_…`) id — the "filed-with-modifications" /
+    /// re-parenting half of the accept gesture. Ignored for `question`
+    /// groups (only `followup` groups produce per-member artifacts).
+    /// An id with no matching accepted member is silently ignored: it
+    /// can name a member the caller skipped in the same call.
+    #[serde(default)]
+    member_overrides: HashMap<String, FollowupMemberOverride>,
 },
 
 // Structural taxonomy changes have no direct worker route. This also covers
@@ -45,6 +90,41 @@ AddGatekeeperHumanGate {
     brief: String,
 },
 
+#[rpc(reply = AttentionGroupUpdated, contract = ordered_unreplayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny), background = false)]
+/// Record the human's answer for one attention member (`atn_…`).
+/// Replies with [`FrontendEvent::AttentionGroupUpdated`] carrying
+/// the group's updated state.
+AnswerAttention {
+    /// The individual attention id (`atn_…`).
+    id: String,
+    /// The captured answer. Shape depends on the attention's
+    /// `question_type`: `"yes"`/`"no"` for `yes_no`; the chosen
+    /// value for `multiple_choice`; free text for `prompt`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    answer: Option<String>,
+    /// Mark this member `skipped` rather than `answered`.
+    #[serde(default)]
+    skip: bool,
+    /// Mark this member `dismissed` without answering.
+    #[serde(default)]
+    dismiss: bool,
+},
+
+// An answer is operator authorization; a worker cannot grant its own.
+// Other comment actions and planner/merge controls drive the operator's
+// workflow; the worker may reply, but cannot resolve or rewrite it.
+#[rpc(reply = WorkItemUpdated, contract = ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny), background = false)]
+/// Answer a blocked worker's question by question id or task selector.
+AnswerOperatorQuestion {
+    id: String,
+    answer: crate::OperatorAnswer,
+    /// Record the answer without requesting an explicit start or launching
+    /// the answered work; the scheduler dispatches it under its normal
+    /// pause and admission rules (`boss task answer --no-autostart`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    suppress_start: bool,
+},
+
 // Operator diagnostics, editorial evaluation and label resolution
 // drive coordinator workflows, rather than exposing work-model reads.
 #[rpc(reply = EffortAuditReport, contract = bulk_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny), background = false)]
@@ -62,11 +142,104 @@ AuditProductEffort {
     window_days: Option<u32>,
 },
 
+#[rpc(reply = CaptureJob, contract = ordered_replayable(WorkerAccess::Allow, ProgressionAccess::Deny), background = false)]
+/// Worker → engine: cancel a capture job this execution owns.
+/// Idempotent: a terminal cancelled job is returned again.
+CancelCapture {
+    run_id: String,
+    request_id: String,
+},
+
 // Capture status and watch are job-scoped reads.
 #[rpc(reply = CaptureJob, contract = bulk_read(WorkerAccess::Allow, ProgressionAccess::Deny), background = false)]
 /// Worker → engine: read the durable state of a capture job this
 /// execution owns. Host identity is omitted from the reply.
 CaptureStatus { run_id: String, request_id: String },
+
+// Submit and cancel are keyed by request UUID; upload chunks replay the
+// same offset.
+#[rpc(reply = [CaptureJob, CaptureLocalFallbackAuthorized], contract = ordered_replayable(WorkerAccess::Allow, ProgressionAccess::Deny), background = false)]
+/// Worker → engine: submit a remote capture job, or authorize a local
+/// fallback after a matching remote-unavailable result.
+///
+/// Idempotent by `request_id`. The engine derives worker and workspace
+/// identity from the authenticated connection; `run_id` is a cross-check.
+/// A local-fallback authorization never returns fleet secrets and never
+/// launches an app.
+CaptureSubmit {
+    run_id: String,
+    request_id: String,
+    /// Canonical repository slug (`owner/repo`) or the product remote URL.
+    repository: String,
+    commit_sha: String,
+    #[serde(default)]
+    source: crate::CaptureSourceKind,
+    plan_json: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    selected_states: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    required_render_profile: Option<String>,
+    wait_timeout_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    build_timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    capture_timeout_ms: Option<u64>,
+    output_dir: String,
+    /// When set, authorize a local run against this prior remote-unavailable
+    /// request instead of admitting a new remote job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_after_unavailable: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tree_digest: Option<String>,
+    /// Workspace-source overlay assembled by [`Self::CaptureUploadSourceChunk`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    upload_id: Option<String>,
+},
+
+#[rpc(reply = CaptureSourceChunkAccepted, contract = ordered_replayable(WorkerAccess::Allow, ProgressionAccess::Deny), background = false)]
+/// Worker → engine: one bounded workspace-overlay chunk. Decoded size is
+/// at most [`crate::MAX_CAPTURE_CHUNK_BYTES`]. Replay of the same offset
+/// with the same bytes is idempotent.
+CaptureUploadSourceChunk {
+    run_id: String,
+    request_id: String,
+    upload_id: String,
+    offset: u64,
+    data_base64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    manifest_json: Option<String>,
+    #[serde(default)]
+    eof: bool,
+},
+
+// A bounded network wait must not retain a bulk slot/query connection.
+#[rpc(reply = CaptureJob, contract = ordered_replayable(WorkerAccess::Allow, ProgressionAccess::Deny), background = false)]
+/// Worker → engine: wait once for the next capture-job cursor advance or
+/// a terminal state, then reply. Not a stream.
+CaptureWatch {
+    run_id: String,
+    request_id: String,
+    #[serde(default)]
+    cursor: u64,
+    timeout_ms: u64,
+},
+
+// CI classifications and marks are attempt-scoped worker declarations.
+#[rpc(reply = CiRemediationClassified, contract = ordered_unreplayable(WorkerAccess::Allow, ProgressionAccess::Deny), background = false)]
+/// Worker → engine marker: record the worker's
+/// post-log triage decision on a `ci_remediations` attempt.
+/// Canonical values: `tractable`, `flaky_or_infra`, `unfixable`.
+/// Pure metadata column on the attempt row; no state-machine
+/// effect — the worker still calls `mark-failed` (`unfixable` /
+/// give up), `mark-retriggered` (`flaky_or_infra` → re-ran),
+/// or simply pushes (`tractable` → fix landed) to drive the
+/// terminal status.
+ClassifyCiRemediation {
+    attempt_id: String,
+    triage_class: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    queue_ci_evidence: Option<crate::QueueCiEvidence>,
+},
 
 #[rpc(reply = PredecessorCleared, contract = ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny), background = false)]
 /// Operator-only recovery of a ready execution held on predecessor preservation.
@@ -247,10 +420,6 @@ CommentsUpdateAnchor {
     plain_text_projection_version: i64,
 },
 
-// Consolidated CLI/coordinator threads RPC: read operations use the
-// bulk lane and are replay-safe; mutations stay ordered and
-// unreplayable. Refused to Worker and Progression here and to
-// BackgroundCoordinator in background_confinement.rs.
 #[rpc(reply = CoordinatorThreadsResult, contract = match operation {
             CoordinatorThreadsOperation::List { .. } | CoordinatorThreadsOperation::Show { .. } => {
                 bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny)
@@ -271,6 +440,31 @@ CommentsUpdateAnchor {
 CoordinatorThreads {
     #[serde(flatten)]
     operation: CoordinatorThreadsOperation,
+},
+
+// Attention writes must use the mediated human-attention proposal.
+#[rpc(reply = AttentionCreated, contract = ordered_unreplayable(
+            WorkerAccess::Redirect(WorkerRedirect::Attention),
+            ProgressionAccess::Deny,
+        ), background = false)]
+/// Create a new attention (question or followup member). The engine
+/// finds or creates the owning group based on the association and
+/// source fields in the input. Replies with
+/// [`FrontendEvent::AttentionCreated`].
+CreateAttention {
+    /// Boxed so `FrontendRequest` stays within clippy's
+    /// `large_enum_variant` budget; serde output is identical.
+    #[serde(flatten)]
+    input: Box<CreateAttentionInput>,
+},
+
+#[rpc(reply = AttentionItemCreated, contract = ordered_unreplayable(
+            WorkerAccess::Redirect(WorkerRedirect::Attention),
+            ProgressionAccess::Deny,
+        ), background = false)]
+CreateAttentionItem {
+    #[serde(flatten)]
+    input: CreateAttentionItemInput,
 },
 
 #[rpc(reply = AutomationCreated, contract = ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny), background = false)]
@@ -314,6 +508,16 @@ CreateAutomationTask {
     target_symbols: Vec<String>,
 },
 
+#[rpc(reply = WorkItemCreated, contract = guarded_create(
+            input.force_duplicate,
+            WorkerAccess::Redirect(WorkerRedirect::FollowupTask),
+            ProgressionAccess::Deny,
+        ), background = false, bind = input)]
+CreateChore {
+    #[serde(flatten)]
+    input: CreateChoreInput,
+},
+
 #[rpc(reply = DecisionCreated, contract = ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny), background = false)]
 /// Record a product-scoped decision (`wontfix` / `decided`).
 /// Replies with [`FrontendEvent::DecisionCreated`].
@@ -331,6 +535,45 @@ CreateIdea {
     input: CreateIdeaInput,
 },
 
+#[rpc(reply = WorkItemCreated, contract = guarded_create(
+            input.force_duplicate,
+            WorkerAccess::Redirect(WorkerRedirect::FollowupTask),
+            ProgressionAccess::Deny,
+        ), background = false, bind = input)]
+/// Create a `kind = 'investigation'` task. Parallel to
+/// `CreateChore` but uses `investigation` kind and supports an
+/// optional `project_id`. Workers dispatched against investigation
+/// tasks receive a doc-output prelude and open PRs against the
+/// product's `docs_repo` or `BOSS_USER_DOCS_REPO`.
+CreateInvestigation {
+    #[serde(flatten)]
+    input: CreateInvestigationInput,
+},
+
+#[rpc(reply = WorkItemsCreated, contract = ordered_unreplayable(
+            WorkerAccess::Redirect(WorkerRedirect::FollowupTask),
+            ProgressionAccess::Deny,
+        ), background = false)]
+/// Batch create N chores in one engine round-trip. See
+/// `CreateManyTasks` for atomicity semantics.
+CreateManyChores {
+    #[serde(flatten)]
+    input: CreateManyChoresInput,
+},
+
+#[rpc(reply = WorkItemsCreated, contract = ordered_unreplayable(
+            WorkerAccess::Redirect(WorkerRedirect::FollowupTask),
+            ProgressionAccess::Deny,
+        ), background = false)]
+/// Batch create N tasks in one engine round-trip. Atomic: the
+/// whole batch is wrapped in a single sqlite transaction and
+/// rolled back on the first per-item failure. Replies with
+/// `WorkItemsCreated` carrying the full list of inserted rows.
+CreateManyTasks {
+    #[serde(flatten)]
+    input: CreateManyTasksInput,
+},
+
 #[rpc(reply = WorkItemCreated, contract = ordered_unreplayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny), background = false)]
 CreateProduct {
     #[serde(flatten)]
@@ -341,6 +584,40 @@ CreateProduct {
 CreateProject {
     #[serde(flatten)]
     input: CreateProjectInput,
+},
+
+#[rpc(reply = WorkItemCreated, contract = ordered_unreplayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny), background = false)]
+/// Create a `kind = 'revision'` task bound to an existing parent task
+/// whose PR is open and unmerged. The worker's deliverable is a new
+/// commit on the parent's PR branch — no new PR is opened. Mirrors
+/// `CreateInvestigation` in structure.
+CreateRevision {
+    #[serde(flatten)]
+    input: CreateRevisionInput,
+},
+
+// Payload-dependent: the duplicate guard is off under `force_duplicate`.
+// Worker/progression do not follow that flag.
+// New work goes through followup-task proposals, including CreateManyChores
+// and CreateManyTasks; workers cannot directly expand the work taxonomy.
+#[rpc(reply = WorkItemCreated, contract = guarded_create(
+            input.force_duplicate,
+            WorkerAccess::Redirect(WorkerRedirect::FollowupTask),
+            ProgressionAccess::Deny,
+        ), background = false, bind = input)]
+CreateTask {
+    #[serde(flatten)]
+    input: CreateTaskInput,
+},
+
+#[rpc(reply = AttentionItemConverted, contract = ordered_unreplayable(
+            WorkerAccess::Redirect(WorkerRedirect::DeferredScope),
+            ProgressionAccess::Deny,
+        ), background = false)]
+/// File a followup task from an open `deferred_scope` item, prefilled
+/// from its `summary`/`reason` plus source-task/PR provenance.
+CreateTaskFromDeferredScopeAttention {
+    attention_id: String,
 },
 
 // Runtime reads stay isolated (design §"Non-goals").
@@ -364,11 +641,39 @@ DeleteAutomation {
 /// Permanently delete an idea. Replies with [`FrontendEvent::IdeaDeleted`].
 DeleteIdea { id: String },
 
+#[rpc(reply = WorkItemDeleted, contract = ordered_unreplayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny), background = false)]
+DeleteWorkItem {
+    id: String,
+},
+
 #[rpc(reply = AutomationUpdated, contract = ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny), background = false)]
 /// Set `enabled = false` on an automation. Idempotent.
 /// Replies with [`FrontendEvent::AutomationUpdated`].
 DisableAutomation {
     id: String,
+},
+
+#[rpc(reply = AttentionGroupUpdated, contract = ordered_unreplayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny), background = false)]
+/// Dismiss an attention group or a single member without producing a
+/// downstream artifact. Accepts both `atg_…` group ids and `atn_…`
+/// member ids; the engine discriminates by prefix. Replies with
+/// [`FrontendEvent::AttentionGroupUpdated`].
+DismissAttention {
+    /// `atg_…` to dismiss the whole group; `atn_…` to dismiss one
+    /// member.
+    id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+},
+
+#[rpc(reply = WorkItemUpdated, contract = ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny), background = false)]
+/// Close an open question without applying any answer effects.
+DismissOperatorQuestion {
+    id: String,
+    #[serde(default)]
+    question_id: Option<String>,
+    #[serde(default)]
+    note: Option<String>,
 },
 
 // A job-scoped read of a capture result, open to workers like capture status.
@@ -425,6 +730,17 @@ ExecutionTranscript {
     execution_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     run_id: Option<String>,
+},
+
+#[rpc(reply = FeatureFlagCleanup, contract = ordered_unreplayable_human_only(WorkerAccess::Runtime, ProgressionAccess::Deny), background = false)]
+/// Preview a flag cleanup, or file it with an explicit permanent value.
+/// App-local flags report their observed value; engine flags never trust it.
+FeatureFlagCleanup {
+    name: String,
+    #[serde(default)]
+    keep_enabled: Option<bool>,
+    #[serde(default)]
+    app_local_enabled: Option<bool>,
 },
 
 #[rpc(reply = WorkItemsByPrResult, contract = bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow), background = true)]
@@ -683,6 +999,34 @@ GetDriverQuotaUsage {
 /// [`FrontendEvent::DriverTrafficSplitResult`].
 GetDriverTrafficSplit,
 
+// Engine health and pool configuration are runtime state.
+#[rpc(reply = EngineHealthResult, contract = live_read(WorkerAccess::Runtime, ProgressionAccess::Deny), background = true)]
+/// Snapshot of the engine's user-visible configuration health and active
+/// operational conditions; replies with [`FrontendEvent::EngineHealthResult`].
+GetEngineHealth,
+
+#[rpc(reply = EnginePoolConfig, contract = live_read(WorkerAccess::Runtime, ProgressionAccess::Deny), background = true)]
+/// One-shot read of the pool sizes and coordinator model the engine
+/// pushes as [`FrontendEvent::EnginePoolConfig`] at session
+/// registration. Read-only and idempotent; replies with that same
+/// event, correlated by request id. The app sends it on
+/// `resync_required`, because the registration push is uncorrelated
+/// and can be evicted from the session queue.
+GetEnginePoolConfig,
+
+// Engine version permits version-skew diagnosis without runtime state.
+#[rpc(reply = EngineVersionResult, contract = live_read(WorkerAccess::Allow, ProgressionAccess::Allow), background = true)]
+/// Ask the engine to identify itself. Replies with
+/// [`FrontendEvent::EngineVersionResult`] carrying the stamped
+/// Boss version, build SHA, build time, and binary-content
+/// fingerprint of the running engine binary. Used by the macOS app
+/// on attach to detect whether the running engine matches the
+/// app's bundled engine; if they differ the app stops the old
+/// engine and spawns the new one from the bundle, ensuring the
+/// user always gets the version that shipped with the app they
+/// launched.
+GetEngineVersion,
+
 // GetExecution/ListExecutions intentionally expose sibling model rows: status,
 // PR bindings and timestamps, while the outbound sanitizer strips transcript
 // paths and other runtime fields.
@@ -725,9 +1069,6 @@ GetExperimentOutcomes {
     reached_stage: bool,
 },
 
-// Work-item-scoped finding dispositions are part of `boss task show` (same read
-// boundary as `ListOperatorQuestions` / `ListTaskFieldAudit`); aggregate
-// reports without a `work_item_id` stay Coordinator-only.
 #[rpc(reply = FindingDispositionReport, contract = {
             if filter.work_item_id.is_some() {
                 bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow)
@@ -1087,942 +1428,8 @@ GetWorkItemHistory {
 #[rpc(reply = WorkRepositoryUrls, contract = bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow), background = true)]
 /// Repository choices without fetching historical cards.
 GetWorkRepositoryUrls { product_id: String },
-
-#[rpc(reply = WorkRuntimePatch, contract = bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow), background = true)]
-/// Re-read a few cards of one product without assembling its board. The
-/// reply ([`FrontendEvent::WorkRuntimePatch`]) carries each named card
-/// and the other members of its revision chain (their derived flags
-/// depend on each other), each projected as `GetWorkTree` projects it,
-/// plus its `TaskRuntime`, all from one database snapshot. Ids that are
-/// not live cards of the product (deleted, archived, moved to another
-/// product) come back in `absent` rather than as an error. Backs the
-/// app's handling of a runtime-class [`InvalidationClass`] push.
-GetWorkRuntimePatch { product_id: String, item_ids: Vec<String> },
-
-#[rpc(reply = [WorkTree, WorkTreeUpdate], contract = bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow), background = true)]
-GetWorkTree {
-    product_id: String,
-    /// Opt in to session-local snapshot/delta replies.
-    #[serde(default)]
-    delta: bool,
-    /// App-side per-product population-fetch sequence number. Purely a correlation id: the macOS app mints a 1-based
-    /// per-product `fetch_seq` for every `GetWorkTree` it issues and
-    /// stamps it on its `population-timing-*.jsonl` lines. Propagating
-    /// it here lets the engine stamp the same value on its
-    /// `engine-population-timing-*.jsonl` segment events, so the two
-    /// sides can be joined on `(product_id, fetch_seq)` for one fetch.
-    /// Optional for backward compatibility: older app builds omit it
-    /// and the engine falls back to its own envelope `request_id`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    fetch_seq: Option<i64>,
-    /// Optional selective Done-section loading contract; when omitted, returns the full board tree.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    done_sections: Option<crate::DoneSectionSelection>,
-},
-
-// Auth, run control and external links are not worker actions.
-#[rpc(reply = GitHubAuthState, contract = ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny), background = false)]
-/// Abort an in-progress device-flow authorization. The engine
-/// stops the poll loop and transitions to `Disconnected`. No-op
-/// if no flow is in progress.
-GitHubAuthCancel,
-
-#[rpc(reply = GitHubAuthState, contract = ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny), background = false)]
-/// Delete the stored OAuth token and return to `Disconnected`.
-/// The deletion is local only (no server-side revocation).
-GitHubAuthDisconnect,
-
-#[rpc(reply = GitHubAuthState, contract = ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny), background = false)]
-/// Begin the GitHub OAuth device-flow authorization for github.com.
-/// The engine starts the flow, requests a device code, and pushes
-/// [`FrontendEvent::GitHubAuthState`] events as the flow advances.
-/// If a flow is already in progress this is a no-op.
-GitHubAuthStart,
-
-#[rpc(reply = GitHubAuthState, contract = bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny), background = true)]
-/// Request the current GitHub auth state. The engine replies
-/// immediately with a [`FrontendEvent::GitHubAuthState`] push
-/// reflecting the latest known state.
-GitHubAuthStatus,
-
-#[rpc(reply = IdeaGraduated, contract = ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny), background = false)]
-/// Graduate a `draft` idea into a chore or project: a thin,
-/// deterministic wrapper — not a general promote/convert mechanism —
-/// that inserts the target row and flips the idea to `graduated` with
-/// `graduated_to_id` set, in one transaction. Graduating to a project
-/// puts the idea's markdown into the auto-minted design seed task's
-/// description, born `autostart = false` so the gesture never silently
-/// dispatches a design worker. `effort_level` / `reasoning` apply only
-/// to `target = chore` (a project's design task has no such knobs) —
-/// supplying either with `target = project` is a `WorkError`. `name`
-/// overrides the idea's own name as the produced row's title; `None`
-/// reuses the idea's name. Refuses (`WorkError`) unless the idea is
-/// currently `draft`. Replies with [`FrontendEvent::IdeaGraduated`].
-GraduateIdea {
-    id: String,
-    target: IdeaGraduationKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    effort_level: Option<crate::EffortLevel>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    reasoning: Option<crate::ReasoningMode>,
-},
-
-#[rpc(reply = WorkItemUpdated, contract = ordered_unreplayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny), background = false)]
-/// Manually link a work item to a specific upstream tracker issue.
-/// The engine stores `kind`/`canonical_id` on the row; `raw` and
-/// `web_url` are populated on the next reconcile tick via
-/// `fetch_item`. Replies with [`FrontendEvent::WorkItemUpdated`]
-/// carrying the updated row, or [`FrontendEvent::WorkError`] if the
-/// work item or tracker kind is not found.
-LinkWorkItemExternalRef {
-    #[serde(flatten)]
-    input: LinkExternalRefInput,
-},
-
-#[rpc(reply = AnswerAgentRunsList, contract = bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow), background = true)]
-/// Read-only: every `answer_agent_runs` row for a comment, oldest
-/// first. Backs `boss comment runs` (and is the answer-agent half of
-/// `boss comment show`). Replies with
-/// [`FrontendEvent::AnswerAgentRunsList`], or
-/// [`FrontendEvent::WorkError`] when the comment id is unknown.
-ListAnswerAgentRuns { comment_id: String },
-
-// Peer-attributed evidence listing resolves the caller's own execution.
-#[rpc(reply = AttachmentsList, contract = bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow), background = true)]
-/// Worker → engine, read-only: every `work_attachments` row filed
-/// against the caller's own work item, **across executions**, newest
-/// first.
-///
-/// Scope is the work item, not the execution, for the same reason
-/// [`FrontendRequest::ListProposals`] is: a revision chain produces several runs
-/// against one work item, and the local-inspection question is "what
-/// evidence exists for this work item", not "what did this one run
-/// render". The caller
-/// cannot widen the scope — the work item is derived from the socket
-/// peer's attributed execution, never from a field on this request.
-///
-/// `run_id` is the caller's own `BOSS_RUN_ID` and is a **cross-check,
-/// not a credential** — see [`FrontendRequest::SubmitProposal`]. Replies with
-/// [`FrontendEvent::AttachmentsList`], or
-/// [`FrontendEvent::ProposalRejected`] when attribution fails.
-ListAttachments { run_id: String },
-
-// Unscoped app listing names any work item; workers already have the
-// peer-attributed ListAttachments surface for their own evidence.
-#[rpc(reply = AttachmentsList, contract = bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny), background = true)]
-/// App-facing, read-only counterpart of [`FrontendRequest::ListAttachments`]: every
-/// `work_attachments` row for `work_item_id`, newest first, including
-/// reclaimed tombstones.
-///
-/// `ListAttachments` resolves its caller from the socket peer, which
-/// only works for a worker's own run — the app is not a registered
-/// worker run, so it needs a verb that names the work item explicitly,
-/// exactly as [`FrontendRequest::ListExecutions`] does for execution history.
-///
-/// When `include_revision_chain` is `true` and `work_item_id` names a
-/// chain root, the response also includes every revision task's own
-/// attachments — the screenshot viewer's grouped "Original" / "R1" /
-/// "R2" display needs the whole chain in one call. Replies with
-/// [`FrontendEvent::AttachmentsList`].
-ListAttachmentsForWorkItem {
-    work_item_id: String,
-    #[serde(default)]
-    include_revision_chain: bool,
-},
-
-#[rpc(reply = AttentionGroupsList, contract = bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow), background = true)]
-/// List attention groups for a product, with optional filters.
-/// Replies with [`FrontendEvent::AttentionGroupsList`].
-ListAttentionGroups {
-    product_id: String,
-    /// Filter to groups associated with this project.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    project_id: Option<String>,
-    /// Filter to groups associated with this task.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    task_id: Option<String>,
-    /// Filter by kind (`"question"` | `"followup"`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    kind: Option<String>,
-    /// Filter by state. Defaults to open + partially_answered when
-    /// `None`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    state: Option<String>,
-},
-
-#[rpc(reply = AttentionItemsList, contract = bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow), background = true)]
-ListAttentionItems { execution_id: String },
-
-#[rpc(reply = AttentionItemsForWorkItemList, contract = bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow), background = true)]
-ListAttentionItemsForWorkItem { work_item_id: String },
-
-#[rpc(reply = AttentionMergesList, contract = bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny), background = true)]
-/// List the `attention_merges` provenance rows recorded against one
-/// canonical `Attention` id — every fold that was reconciled into it.
-/// Feeds the Notifications UI's merge-provenance affordance ("edited by
-/// merge" marker + "folded N duplicate reports" detail). Replies with
-/// [`FrontendEvent::AttentionMergesList`].
-ListAttentionMerges { attention_id: String },
-
-#[rpc(reply = AutomationDedupSuppressionsList, contract = bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny), background = true)]
-/// List the `automation_dedup_suppressions` trace for an automation,
-/// newest first — every candidate task the dedup gate refused because
-/// an open sibling already tracked the finding. Replies with
-/// [`FrontendEvent::AutomationDedupSuppressionsList`].
-ListAutomationDedupSuppressions { automation_id: String },
-
-#[rpc(reply = AutomationRunsList, contract = bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny), background = true)]
-/// List the `automation_runs` history for an automation, newest first.
-/// Replies with [`FrontendEvent::AutomationRunsList`].
-ListAutomationRuns { automation_id: String },
-
-#[rpc(reply = AutomationsList, contract = bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny), background = true)]
-/// List all automations for a product, ordered `created_at ASC`.
-/// Replies with [`FrontendEvent::AutomationsList`].
-ListAutomations { product_id: String },
-
-#[rpc(reply = AutomationTasksList, contract = bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny), background = true)]
-/// List tasks that were produced by a specific automation
-/// (`tasks.source_automation_id = automation_id`), ordered by
-/// `created_at DESC`. Replies with [`FrontendEvent::AutomationTasksList`].
-ListAutomationTasks { automation_id: String },
-
-#[rpc(reply = CandidatesList, contract = bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny), background = true)]
-/// List all candidates, including closed candidates that the owner can restore.
-ListCandidates { product_id: String },
-
-#[rpc(reply = ChoresList, contract = bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow), background = true)]
-ListChores {
-    product_id: String,
-    /// Dependency filter. See [`FrontendRequest::ListProjects`].
-    #[serde(default)]
-    dep_filter: Option<DependencyFilter>,
-    /// See [`FrontendRequest::ListTasks::include_deleted`].
-    #[serde(default)]
-    include_deleted: bool,
-},
-
-#[rpc(reply = CiRemediationsList, contract = bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny), background = true)]
-/// Read-only: list `ci_remediations` rows. The CLI surface is
-/// `boss engine ci list`. Filters are AND-ed;
-/// an empty `status` list matches every status. Ordering is
-/// `created_at DESC, id DESC` so the freshest attempt is first.
-ListCiRemediations {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    product_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    status: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    work_item_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    limit: Option<u32>,
-},
-
-#[rpc(reply = ConflictResolutionsList, contract = bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny), background = true)]
-/// Read-only: list `conflict_resolutions` rows. The CLI surface is
-/// `boss engine conflicts list`. Filters are
-/// AND-ed; an empty `status` list matches every status. Ordering is
-/// `created_at DESC, id DESC` so the freshest attempt is first.
-ListConflictResolutions {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    product_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    status: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    work_item_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    limit: Option<u32>,
-},
-
-// BOSS_COORDINATOR.md is coordinator-facing by construction, keeping
-// coordinator instructions out of worker context.
-#[rpc(reply = CoordinatorGuidanceList, contract = bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny), background = true)]
-/// Read-only, coordinator-only: each product's `BOSS_COORDINATOR.md`
-/// (see [`CoordinatorGuidanceView`]) read from GitHub at the default
-/// branch's current HEAD. Backs `boss guidance show`. `product_id`
-/// narrows to one product; `None` covers every non-archived product.
-/// Every outcome — loaded, missing, over the size cap, fetch failed,
-/// no repo — is reported per product; a GitHub failure is a
-/// [`crate::CoordinatorGuidanceState::Failed`] entry, never an omission.
-/// Replies with [`FrontendEvent::CoordinatorGuidanceList`]; an unknown
-/// `product_id` is a [`FrontendEvent::WorkError`].
-ListCoordinatorGuidance {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    product_id: Option<String>,
-},
-
-// Priority confirmation: a worker cannot approve its own escalation.
-#[rpc(reply = CriticalPriorityRequests, contract = ordered_replayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny), background = false)]
-/// Pending critical-priority confirmations, visible only to the app.
-ListCriticalPriorityRequests,
-
-#[rpc(reply = DecisionsList, contract = bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow), background = true)]
-/// List product-scoped decision records, newest first. By default
-/// only `active` rows are returned; set `include_inactive` to also
-/// include `superseded` / `revoked`. Replies with
-/// [`FrontendEvent::DecisionsList`].
-ListDecisions {
-    product_id: String,
-    #[serde(default)]
-    include_inactive: bool,
-},
-
-#[rpc(reply = DeferredScopeAttentionsList, contract = bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow), background = true)]
-/// List every open `deferred_scope` item across a product, paired with
-/// the id of the work item whose execution recorded it.
-ListDeferredScopeAttentions { product_id: String },
-
-#[rpc(reply = DependencyList, contract = bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow), background = true)]
-/// Return the prerequisite and/or dependent edges for one work
-/// item. `direction` defaults to `both`.
-ListDependencies {
-    #[serde(flatten)]
-    input: ListDependenciesInput,
-},
-
-#[rpc(reply = DependencyDetail, contract = bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow), background = true)]
-/// Resolved counterpart of [`FrontendRequest::ListDependencies`]: returns
-/// the same incoming / outgoing split, but each entry carries the
-/// peer's status and name already joined in. Used by `boss
-/// <kind> show` so the human / JSON renderer needs one round-trip
-/// instead of N+1.
-ListDependenciesDetailed {
-    #[serde(flatten)]
-    input: ListDependenciesInput,
-},
-
-#[rpc(reply = EditorialActionsList, contract = bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny), background = true)]
-/// List recorded editorial-action audit rows for a product, ordered
-/// `created_at DESC` (freshest first). `limit` caps the result set;
-/// defaults to 50 when absent. Returns
-/// [`FrontendEvent::EditorialActionsList`].
-ListEditorialActions {
-    product_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    limit: Option<u32>,
-},
-
-#[rpc(reply = EngineAttemptsList, contract = bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny), background = true)]
-/// Read-only: list rows from any of the three attempt subsystems
-/// (`conflict_resolutions`, `rebase_attempts`, `ci_remediations`),
-/// projected through the [`EngineAttemptListEntry`] shape with a
-/// `kind` discriminator.
-///
-/// `kinds` is the set of `kind` values to include; an empty vec
-/// matches all three. `status` is AND-ed across all included
-/// kinds (each row is filtered by its own table's `status`
-/// column). Ordering: `created_at DESC` across the merged set.
-///
-/// `include_background_work` (default `false`) additionally
-/// populates [`FrontendEvent::EngineAttemptsList`]'s
-/// `background_work` snapshot — the "Background task visibility"
-/// toolbar badge (design
-/// `background-task-visibility-toolbar-affordance-for-engine-background-work.md`).
-/// It is independent of `kinds`/`status`/`work_item_id`, which
-/// filter only the `attempts` list. `limit: Some(0)` is the
-/// background-only polling form: `attempts` comes back empty
-/// while `background_work` is still populated when requested, so
-/// a five-second poller does not re-fetch attempt history it
-/// already has.
-ListEngineAttempts {
-    /// Recover card state for current PRs, without reading history or blobs.
-    #[serde(default)]
-    open_prs_only: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    kinds: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    product_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    status: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    work_item_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    limit: Option<u32>,
-    #[serde(default)]
-    include_background_work: bool,
-},
-
-#[rpc(reply = ExecutionsList, contract = bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow), background = true)]
-ListExecutions {
-    work_item_id: Option<String>,
-    /// When `true` and `work_item_id` names a chain root, the
-    /// response includes executions from every revision task in
-    /// the chain as well as the root's own executions.
-    #[serde(default)]
-    include_revision_chain: bool,
-},
-
-#[rpc(reply = FeatureFlagsList, contract = bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny), background = true)]
-/// Snapshot of every registered engine feature flag and its current
-/// value. Backs the macOS app's Feature Flags debug pane (incident
-/// 001 AI #5) and `bossctl flags list`. Replies with
-/// [`FrontendEvent::FeatureFlagsList`]. Read-only; no side effects.
-ListFeatureFlags,
-
-#[rpc(reply = HostsList, contract = bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny), background = true)]
-/// All registered hosts with their enabled state and capabilities.
-/// Includes the built-in `local` host. Replies with
-/// [`FrontendEvent::HostsList`].
-ListHosts,
-
-#[rpc(reply = IdeasList, contract = bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny), background = true)]
-/// List ideas for a product, newest first. `status` filters to one
-/// lifecycle state (draft / graduated / archived); `None` returns
-/// every idea regardless of status. Replies with
-/// [`FrontendEvent::IdeasList`].
-ListIdeas {
-    product_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    status: Option<crate::IdeaStatus>,
-},
-
-#[rpc(reply = LiveStatusDisabledSlotsList, contract = bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny), background = true)]
-/// Snapshot of which slots currently have the live-status
-/// summarizer disabled. The UI uses this to render the toggle
-/// state on the Agents-tab worker row.
-ListLiveStatusDisabledSlots,
-
-#[rpc(reply = OperatorQuestionsList, contract = bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow), background = true)]
-/// Open and historical questions requiring a decision for a task.
-ListOperatorQuestions { id: String },
-
-#[rpc(reply = PlannerRunsList, contract = bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny), background = true)]
-/// All `planner_runs` audit rows for a project, newest first. Backs
-/// `boss project plan-runs <project>`, an audit view of auto-populate
-/// invocations. See
-/// `tools/boss/docs/designs/auto-populate-project-tasks-on-design-pr-merge.md`
-/// §"Durable audit trail". Replies with [`FrontendEvent::PlannerRunsList`].
-ListPlannerRuns { project_id: String },
-
-#[rpc(reply = ProductDesignDocsList, contract = bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow), background = true)]
-/// Read-only: list the markdown files at HEAD of the repo
-/// configured on `product_id`, for the Designs tab.
-///
-/// The engine resolves the repo from the product's
-/// `repo_remote_url` (never from its name), reads the tree from
-/// GitHub, and classifies the outcome into
-/// [`DesignDocTreeState`] so the UI never has to interpret a raw
-/// GitHub error. No local checkout is consulted at any point.
-///
-/// The engine keeps a per-repo listing cache validated against the
-/// repo's current HEAD sha on every call, so a normal request is
-/// cheap but never stale. `refresh` additionally evicts the cached
-/// entry (including the memoised default branch) before resolving —
-/// it is the "reload" affordance, not a staleness workaround.
-/// Replies with [`FrontendEvent::ProductDesignDocsList`].
-ListProductDesignDocs {
-    product_id: String,
-    #[serde(default)]
-    refresh: bool,
-},
-
-#[rpc(reply = ProductsList, contract = bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow), background = true)]
-ListProducts,
-
-#[rpc(reply = ProjectsList, contract = bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow), background = true)]
-ListProjects {
-    product_id: String,
-    /// Restricts the returned list to
-    /// rows that match a dependency-graph predicate before any
-    /// CLI-side filters (status / match / id). Omit to leave the list
-    /// unrestricted by dependencies.
-    #[serde(default)]
-    dep_filter: Option<DependencyFilter>,
-},
-
-// Proposal reads independently re-derive the execution from the peer.
-#[rpc(reply = ProposalsList, contract = bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow), background = true)]
-/// Worker → engine, read-only: every `worker_proposals` row filed
-/// against the caller's own work item, **across executions**, with its
-/// current disposition (`state`, `decision_reason`, `applied_ref`).
-///
-/// Scope is the work item, not the execution, deliberately: a resumed or
-/// successor run must be able to see "rejected: duplicate of an existing
-/// task" from a prior execution and adjust, rather than re-proposing
-/// into the same wall (dispositions must be visible across executions,
-/// not just in-run — see
-/// `tools/boss/docs/designs/worker-proposal-api-replace-fragile-worker-to-engine-seams.md`).
-/// The caller cannot widen the scope — the work item is derived from
-/// the socket peer's attributed execution, never from a field on this
-/// request.
-///
-/// `run_id` is the caller's own `BOSS_RUN_ID` (i.e. `work_executions.id`)
-/// and is a **cross-check, not a credential** — see [`FrontendRequest::SubmitProposal`].
-/// Replies with [`FrontendEvent::ProposalsList`], or
-/// [`FrontendEvent::ProposalRejected`] when attribution fails.
-ListProposals {
-    run_id: String,
-    /// Restrict to one kind. `None` returns every kind.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    kind: Option<ProposalKind>,
-    /// Restrict to one disposition. `None` returns every state,
-    /// including `rejected` / `expired` history — which is the point of
-    /// the verb.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    state: Option<ProposalState>,
-},
-
-#[rpc(reply = RevisionsList, contract = bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow), background = true)]
-/// Read-only: enumerate `kind = 'revision'` rows for a product.
-/// Revisions are also returned by [`FrontendRequest::ListTasks`]; this request
-/// remains the dedicated bulk path that can scope to a single parent
-/// via `parent_id`. Replies with [`FrontendEvent::RevisionsList`].
-ListRevisions {
-    product_id: String,
-    /// Dependency filter. See [`FrontendRequest::ListProjects`].
-    #[serde(default)]
-    dep_filter: Option<DependencyFilter>,
-    /// Restrict results to revisions whose `parent_task_id` matches this
-    /// canonical task id. When absent, all revisions in the product are
-    /// returned.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    parent_id: Option<String>,
-    /// See [`FrontendRequest::ListTasks::include_deleted`].
-    #[serde(default)]
-    include_deleted: bool,
-},
-
-// GetRun/ListRuns require own-execution scoping at the connection gate.
-#[rpc(reply = RunsList, contract = bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow), background = true)]
-ListRuns { execution_id: String },
-
-#[rpc(reply = TaskFieldAuditList, contract = bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow), background = true)]
-/// Every recorded change to a task's `deferred` and `autostart` flags,
-/// oldest first, each with its actor and basis. Backs the
-/// `field_audit` key of `boss task show --json`. Replies with
-/// [`FrontendEvent::TaskFieldAuditList`].
-ListTaskFieldAudit { id: String },
-
-#[rpc(reply = TasksList, contract = bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow), background = true)]
-ListTasks {
-    #[serde(default)]
-    query: TaskListQuery,
-    product_id: String,
-    project_id: Option<String>,
-    /// Dependency filter. See [`FrontendRequest::ListProjects`].
-    #[serde(default)]
-    dep_filter: Option<DependencyFilter>,
-    /// When `true`, soft-deleted rows (`deleted_at IS NOT NULL`) are
-    /// included so a tombstoned task can be found and restored.
-    /// Defaults to `false` — pre-existing callers omit the field and
-    /// keep the historical live-only view.
-    #[serde(default)]
-    include_deleted: bool,
-},
-
-#[rpc(reply = DriverTrafficSplitResult, contract = bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny), background = true)]
-/// Preview one driver's traffic level without persisting. Replies with
-/// [`FrontendEvent::DriverTrafficSplitResult`] whose flattened levels
-/// status has `preview = true`. Does not publish on
-/// `TOPIC_DRIVER_TRAFFIC_SPLIT`. The last driver that is on cannot be
-/// previewed as Off.
-PreviewDriverTrafficLevel { driver: String, level: DriverTrafficLevel },
-
-#[rpc(reply = ExecutionQueryResult, contract = bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny), background = false)]
-/// Read-only cross-item execution filtering and count cross-tabs.
-QueryExecutions { query: crate::ExecutionQuery },
-
-#[rpc(reply = CiJobLog, contract = bulk_read(WorkerAccess::Allow, ProgressionAccess::Deny), background = true)]
-    /// `bossctl ci log`. Replies with [`crate::CiJobLogExcerpt`].
-    ReadCiJobLog {
-        /// The calling worker's run id (`boss ci log`), confining the
-        /// read to that run's own PR. `None` from non-worker callers.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        run_id: Option<String>,
-        /// A PR reference; workers may also pass a bare number.
-        pr: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        job: Option<String>,
-    },
-
-// Effort changes require the explicit escalation proposal.
-#[rpc(reply = EffortEscalationRecorded, contract = ordered_unreplayable( WorkerAccess::Redirect(WorkerRedirect::EffortEscalation), ProgressionAccess::Deny, ), background = false)]
-/// Append an effort-level escalation event. The engine assigns `id`
-/// and `created_at`; the caller passes the original and new levels
-/// and the markers recorded against the row at creation.
-/// Replies with [`FrontendEvent::EffortEscalationRecorded`].
-RecordEffortEscalation {
-    work_item_id: String,
-    original_level: crate::EffortLevel,
-    new_level: crate::EffortLevel,
-    markers: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    rule_id: Option<String>,
-},
-
-#[rpc(reply = CandidateUpdated, contract = ordered_unreplayable_human_only(WorkerAccess::Taxonomy, ProgressionAccess::Deny), background = false)]
-/// Close a candidate without creating work.
-RejectCandidate {
-    id: String,
-    reason: Option<crate::CandidateRejectReason>,
-},
-
-#[rpc(reply = DependencyRemoved, contract = ordered_unreplayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny), background = false)]
-/// Drop the `(dependent, prerequisite, relation)` edge. No-op if
-/// the edge does not exist (mirrors `boss <kind> delete` on an
-/// already-archived row).
-RemoveDependency {
-    #[serde(flatten)]
-    input: RemoveDependencyInput,
-},
-
-#[rpc(reply = ProjectTasksReordered, contract = ordered_unreplayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny), background = false)]
-ReorderProjectTasks {
-    project_id: String,
-    task_ids: Vec<String>,
-    /// The card the user moved, set by the board's Move Up/Down. When
-    /// present a refusal comes back as [`FrontendEvent::WorkItemRefused`]
-    /// naming this card; when absent (the CLI) it is a plain `WorkError`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    moved_task_id: Option<String>,
-},
-
-#[rpc(reply = WorkItemCreated, contract = ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny), background = false)]
-/// Background coordinator only: replace an item filed in the wrong product with one in the product that owns
-/// the named repository (or the named product), in one transaction. The replacement carries the brief,
-/// effort, reasoning and autostart setting; dependency edges move to it (new edge first, then the old one is
-/// removed); open worker questions on the old item close and it is archived with a reason naming the
-/// replacement. Refused when the old item has a live run or a pull request. Replies with
-/// [`FrontendEvent::WorkItemCreated`] for the replacement.
-RepairMisfiledItem {
-    event_id: String,
-    item_id: String,
-    #[serde(default)]
-    product_id: Option<String>,
-    #[serde(default)]
-    target_repo: Option<String>,
-    reason: String,
-},
-
-#[rpc(reply = SelectedProductReported, contract = ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny), background = false)]
-/// App reports which product its chooser is now set to, so the
-/// engine — not the app, and not a coordinator-side cache — is the
-/// system of record for the current selection. `product_id` is
-/// `None` when nothing is selected (the app cleared its chooser,
-/// e.g. after the selected product was archived).
-///
-/// Sent on every selection change and once on (re)connect, so a
-/// restarted engine relearns the selection from the app rather than
-/// persisting it. The engine holds it in memory for the lifetime of
-/// the reporting app session and drops it when that session goes
-/// away — a stale selection from a dead app would be exactly the
-/// confident-but-wrong answer [`Self::GetSelectedProduct`] exists to
-/// prevent.
-///
-/// Only the registered app session may call this: it is a report of
-/// UI state, not a way to set it. A report from any other session is
-/// rejected, so no CLI can steer the chooser through this path.
-ReportSelectedProduct {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    product_id: Option<String>,
-},
-
-#[rpc(reply = CriticalPriorityRequested, contract = ordered_unreplayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny), background = false)]
-/// Coordinator proposal only; confirmation requires the pinned app process.
-RequestCriticalPriority {
-    ids: Vec<String>,
-    ask: String,
-},
-
-#[rpc(reply = ResearchWorkspaceResult, contract = ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny), background = false)]
-/// Interactive coordinator and user research workspace lease/release
-/// (`bossctl workspace lease` / `bossctl workspace release`). The
-/// operation sits flat beside `type` under `op`; see
-/// [`crate::ResearchWorkspaceOperation`]. Refused to `Worker`,
-/// `Progression`, and `BackgroundCoordinator`. Replies with
-/// [`FrontendEvent::ResearchWorkspaceResult`].
-ResearchWorkspace {
-    #[serde(flatten)]
-    operation: crate::ResearchWorkspaceOperation,
-},
-
-#[rpc(reply = CriticalPriorityResolved, contract = { ordered_unreplayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny) }, background = false)]
-/// Consume an unexpired request after an app confirmation or denial.
-ResolveCriticalPriorityRequest {
-    id: String,
-    confirm: bool,
-},
-
-#[rpc(reply = GatekeeperEvent, contract = ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny), background = false)]
-ResolveGatekeeperEvent {
-    event_id: String,
-    outcome: crate::GatekeeperOutcome,
-    resolution: crate::GatekeeperResolution,
-},
-
-// Resolving a project's own design document has the same read-only authority as
-// GetProductDesignDoc/ListProductDesignDocs.
-#[rpc(reply = ProjectDesignDocResolved, contract = bulk_unreplayable(WorkerAccess::Allow, ProgressionAccess::Allow), background = false)]
-/// Read-only: resolve a project's design-doc pointer into the
-/// structured [`ResolveProjectDesignDocOutput`] the UI consumes.
-/// Engine-side this is `WorkDb::resolve_project_design_doc`
-/// composed with a cheap check against the engine's in-flight
-/// execution list to populate
-/// [`ProjectDesignDocState::Resolved::workspace_path`].
-/// No DB writes; no topic events.
-ResolveProjectDesignDoc { project_id: String },
-
-// Restoring candidates and work items is a taxonomy change.
-#[rpc(reply = CandidateUpdated, contract = ordered_unreplayable_human_only(WorkerAccess::Taxonomy, ProgressionAccess::Deny), background = false)]
-/// Reopen a rejected or lapsed candidate for review.
-RestoreCandidate { id: String },
-
-#[rpc(reply = DecisionUpdated, contract = ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny), background = false)]
-/// Mark an active decision as `revoked` (no longer in force, no
-/// successor). Idempotent when already revoked. Replies with
-/// [`FrontendEvent::DecisionUpdated`].
-RevokeDecision {
-    id: String,
-},
-
-#[rpc(reply = AutomationRunEnqueued, contract = ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny), background = false)]
-/// Enqueue an out-of-schedule triage fire for an automation.
-/// `force = true` bypasses the open-task cap. Replies with
-/// [`FrontendEvent::AutomationRunEnqueued`] when the fire was accepted,
-/// or [`FrontendEvent::WorkError`] if the cap gate blocks it (and
-/// `force` was not set).
-RunAutomation {
-    automation_id: String,
-    force: bool,
-},
-
-#[rpc(reply = LiveStatusEnabledSet, contract = ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny), background = false)]
-/// Per-slot toggle for the live-status summarizer. When
-/// `enabled = false`, the engine stops calling the summarizer for
-/// `slot_id` and clears any existing `live_status`; the UI falls
-/// back to the static pane_summary. Persisted in the engine
-/// metadata table so the choice survives engine restarts.
-/// Idempotent — toggling to the current state is a benign no-op.
-SetLiveStatusEnabled {
-    slot_id: u8,
-    enabled: bool,
-},
-
-#[rpc(reply = WorkItemUpdated, contract = ordered_replayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny), background = false)]
-/// Set (or clear) a product's `default_driver`. `driver` is a
-/// driver slug stored verbatim; `None` clears the column (the
-/// engine resolves `NULL` to `"claude"`). The engine does NOT
-/// validate the slug — driver registration is engine-side.
-/// Returns the updated product wrapped in `WorkItemUpdated`.
-SetProductDefaultDriver {
-    product_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    driver: Option<String>,
-},
-
-#[rpc(reply = WorkItemUpdated, contract = ordered_replayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny), background = false)]
-/// Set (or clear) a product's `default_model` per the
-/// effort-and-model-estimation design (PR #370). `model` is a
-/// claude model slug stored verbatim; `None` clears the column.
-/// The engine does NOT validate the slug — claude is the source
-/// of truth on what `--model` accepts (design §Q3). Returns the
-/// updated product wrapped in `WorkItemUpdated`.
-SetProductDefaultModel {
-    product_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    model: Option<String>,
-},
-
-#[rpc(reply = WorkItemUpdated, contract = ordered_replayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny), background = false)]
-/// Set (or clear) a product's editorial rules. `rules = None` in
-/// the input clears the stored blob; the product reverts to the
-/// engine defaults (strip known Boss identifiers, no template
-/// enforcement). Returns [`FrontendEvent::WorkItemUpdated`] carrying
-/// the updated product row, or [`FrontendEvent::WorkError`] if the
-/// product is not found.
-SetProductEditorialRules {
-    #[serde(flatten)]
-    input: SetProductEditorialRulesInput,
-},
-
-#[rpc(reply = WorkItemUpdated, contract = ordered_replayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny), background = false)]
-/// Bind (or unbind) an external tracker on a product. When `unset`
-/// is `true`, both `external_tracker_kind` and
-/// `external_tracker_config` are cleared. Otherwise both `kind` and
-/// `config` must be present; the engine passes `config` through the
-/// tracker impl's `validate_config` before persisting. Replies with
-/// [`FrontendEvent::WorkItemUpdated`] carrying the updated product
-/// row, or [`FrontendEvent::WorkError`] on validation failure.
-SetProductExternalTracker {
-    #[serde(flatten)]
-    input: SetProductExternalTrackerInput,
-},
-
-#[rpc(reply = WorkItemUpdated, contract = ordered_replayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny), background = false)]
-/// Set (or clear) a product's `merge_mechanism` (per the Trunk
-/// merge-queue integration design's "Per-product merge mechanism"
-/// setting). `mechanism` is the raw setting string (`"direct"` /
-/// `"trunk_queue"`); `None` clears the column, which resolves to
-/// `direct`. The engine validates the value against
-/// `MergeMechanism::parse` and rejects unknown values. Returns the
-/// updated product wrapped in `WorkItemUpdated`.
-SetProductMergeMechanism {
-    product_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    mechanism: Option<String>,
-},
-
-// Design workers record where they wrote the project deliverable, explicitly
-// permitted by the design's worker-tier verb policy.
-#[rpc(reply = WorkItemUpdated, contract = ordered_replayable(WorkerAccess::Allow, ProgressionAccess::Deny), background = false)]
-/// Set (or clear) a project's design-doc pointer. Persists the
-/// three `projects.design_doc_*` columns per
-/// [`SetProjectDesignDocInput`]'s semantics and replies with the
-/// updated `Project` row wrapped in a `WorkItemUpdated` event —
-/// same shape `UpdateWorkItem` returns for any other property
-/// edit, so existing kanban subscribers refresh without special
-/// casing. Publishes a `work_invalidated` topic event on the
-/// project's product so other connected clients see the change.
-SetProjectDesignDoc {
-    #[serde(flatten)]
-    input: SetProjectDesignDocInput,
-},
-
-#[rpc(reply = ProjectPostmortemResult, contract = ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny), background = false)]
-/// Start a complete project's postmortem, or return the existing one.
-/// Refuses while open tasks or planning remain.
-StartProjectPostmortem {
-    project_id: String,
-},
-
-#[rpc(reply = DecisionUpdated, contract = ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny), background = false)]
-/// Mark an active decision as `superseded` by a successor decision.
-/// Both ids must be on the same product; the successor must be
-/// `active`. Replies with [`FrontendEvent::DecisionUpdated`] carrying
-/// the superseded (predecessor) row.
-SupersedeDecision {
-    id: String,
-    successor_id: String,
-},
-
-#[rpc(reply = ExternalTrackerSyncStarted, contract = { ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny) }, background = false)]
-/// Trigger an immediate reconcile pass for a single product's external
-/// tracker binding. Runs the same per-product logic as the periodic
-/// loop but synchronously in response to an explicit request. Useful
-/// for `boss product sync-external-tracker <selector>`. Replies with
-/// [`FrontendEvent::ExternalTrackerSyncStarted`] when the pass starts,
-/// or [`FrontendEvent::WorkError`] if the product has no binding.
-SyncProductExternalTracker {
-    product_id: String,
-},
-
-// Runtime reads stay isolated (design §"Non-goals"). Transcripts are especially
-// sensitive: they could expose another worker's session.
-#[rpc(reply = RunTranscriptTail, contract = bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny), background = true)]
-/// Tail the most recent transcript chunk for `run_id` (`exec_*` or `run_*` id; `bossctl agents transcript`
-/// passes the execution id, programmatic callers may pass the `work_runs` id). Resolves the transcript path via
-/// the dispatcher's in-memory cache, falling back to either DB namespace, and returns trailing `lines` raw JSONL.
-///
-/// Error shapes (all `WorkError`, distinguishable by message prefix so callers can branch):
-/// - `transcript not yet available for run <id>: …` — known and live, but no hook has carried a `transcript_path`
-///   yet; transient, retry in a few seconds (distinguishes a buffering live worker from an unknown id).
-/// - `run <id> has no transcript path recorded` — known and terminal, never persisted a transcript path.
-/// - `unknown run: <id>` — no live entry and no DB row matches.
-TailRunTranscript { run_id: String, lines: usize },
-
-#[rpc(reply = GatekeeperEvent, contract = ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny), background = false)]
-/// Background coordinator only: accept (optionally with edits), reject with a recorded reason, or forward as a
-/// human card one pending member (`atn_…` or `prp_…`) of an evaluating `followup_proposals` gatekeeper event.
-/// Replies with [`FrontendEvent::GatekeeperEvent`].
-TriageFollowupProposal {
-    event_id: String,
-    member_id: String,
-    action: crate::GatekeeperFollowupAction,
-},
-
-#[rpc(reply = PrReviewTriggered, contract = ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny), background = false)]
-/// Re-fire the automated review pipeline for a PR on demand (`bossctl review start --pr <n>`). Enqueues a fresh
-/// `pr_review` execution against the work item bound to `pr_number` (the same path `pr_review_recovery` uses),
-/// useful for post-hoc review after a dead reviewer or deliberate re-review after new commits. `repo`
-/// disambiguates when the same PR number exists in multiple repos (mirrors `FindWorkItemsByPr`). Replies with
-/// [`FrontendEvent::PrReviewTriggered`], or `WorkError` if unbound/ambiguous, no open PR, terminal, or live.
-TriggerPrReview {
-    pr_number: i64,
-    #[serde(default)]
-    repo: Option<String>,
-},
-
-#[rpc(reply = TrunkStatus, contract = ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny), background = false)]
-/// Store the Trunk org API token provisioned by `boss engine trunk set-token` (read from stdin/prompt, never
-/// argv). Persisted to the OS keychain; never logged or written to the DB/repo. Replies with
-/// [`FrontendEvent::TrunkStatus`].
-TrunkSetToken {
-    token: String,
-},
-
-#[rpc(reply = TrunkStatus, contract = bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny), background = true)]
-/// Report whether a Trunk org API token is configured (env override or keychain). Once a `trunk_queue`-mechanism
-/// product exists, also carries a live `getQueue` smoke-check result in `queue_check`. Replies with
-/// [`FrontendEvent::TrunkStatus`].
-TrunkStatus,
-
-#[rpc(reply = WorkItemUpdated, contract = ordered_unreplayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny), background = false)]
-/// Remove the external-tracker binding from a work item. Clears the
-/// `external_ref_*` columns without touching other fields. Replies with
-/// [`FrontendEvent::WorkItemUpdated`] carrying the updated row, or
-/// [`FrontendEvent::WorkError`] if the work item is not found.
-UnlinkWorkItemExternalRef {
-    work_item_id: String,
-},
-
-#[rpc(reply = AutomationUpdated, contract = ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny), background = false)]
-/// Apply an `AutomationPatch` to an automation. `None` fields are left unchanged. Replies with [`FrontendEvent::AutomationUpdated`].
-UpdateAutomation {
-    id: String,
-    patch: AutomationPatch,
-},
-
-#[rpc(reply = DispatchFocusResult, contract = ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny), background = false)]
-/// Persist the dispatch focus set and immediately reschedule eligible work.
-/// Non-empty sets enable focus mode; `Clear` takes no targets.
-/// Targets accept project/product ids, short ids, or product slugs; any
-/// unresolved target rejects the entire request without changes.
-/// Replies with [`FrontendEvent::DispatchFocusResult`] or [`FrontendEvent::WorkError`].
-UpdateDispatchFocus {
-    action: DispatchFocusAction,
-    #[serde(default)]
-    targets: Vec<String>,
-},
-
-#[rpc(reply = IdeaUpdated, contract = ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny), background = false)]
-/// Apply an `IdeaPatch` to an idea. `None` fields are left unchanged. Replies with [`FrontendEvent::IdeaUpdated`].
-UpdateIdea { id: String, patch: IdeaPatch },
-
-#[rpc(reply = CoordinatorResetRequestStatus, contract = bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny), background = false)]
-/// Verify a pending inbox message for its expected purpose and current
-/// coordinator generation. Reset ids expire when the reset ends; authorization
-/// ids expire at turn end, after the coalesce bound, on delivery failure, confirmation timeout, or session replacement.
-/// Replies with [`FrontendEvent::CoordinatorResetRequestStatus`].
-VerifyCoordinatorResetRequest {
-    request_id: String,
-    /// False for reset requests, true for credential deliveries.
-    #[serde(default)]
-    authorization: bool,
-},
-
-#[rpc(reply = WorkerConversation, contract = bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny), background = false)]
-/// A page of a worker run's conversation, newest first page when `before_seq` is absent. For live
-/// updates, subscribe to [`worker_conversation_topic`](crate::worker_conversation_topic) first. App only.
-/// Replies with [`FrontendEvent::WorkerConversation`].
-WorkerConversation {
-    run_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    before_seq: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    limit: Option<u32>,
-},
-
-#[rpc(reply = GatekeeperNotesWritten, contract = ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny), background = false)]
-WriteGatekeeperNotes {
-    #[serde(flatten)]
-    input: crate::WriteGatekeeperNotesInput,
-},
         }
-        {
-            $($replies)*
-        }
+        { $($replies)* }
         }
     };
 }

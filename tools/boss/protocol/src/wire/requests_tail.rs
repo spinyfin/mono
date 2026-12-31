@@ -74,17 +74,6 @@ macro_rules! remaining_requests {
             /// flow to this session only.
             RegisterAppSession,
 
-            /// App reports the capability IDs compiled into this build. The
-            /// engine updates its in-memory capability registry so the flag
-            /// system can detect when a flag is enabled but its backing
-            /// capability is absent. Sent once per session immediately after
-            /// [`Self::RegisterAppSession`] is acknowledged. Replies with
-            /// [`FrontendEvent::FeatureFlagsList`] so the flag pane
-            /// immediately reflects accurate `capability_present` state.
-            RegisterCapabilities {
-                capability_ids: Vec<String>,
-            },
-
             /// Boss-tier RPC: release a previously-placed [`Self::HoldRun`] hold
             /// on `run_id`, restoring the idle-park/auto-reap sweeps' normal
             /// behavior for it. Idempotent — releasing a run with no hold in
@@ -92,17 +81,6 @@ macro_rules! remaining_requests {
             /// release-hold`. Replies with [`FrontendEvent::RunHoldReleased`].
             ReleaseHoldRun {
                 run_id: String,
-            },
-
-            /// Release a project's staged auto-populate batch (design
-            /// §"Operator review checkpoint"): flips `autostart = true` on every
-            /// non-deleted task tagged with the project's live `planner_runs`
-            /// row (`outcome = 'staged'`), so the normal dispatcher picks them up
-            /// on its next pass. Errors if there is no staged run for the
-            /// project (nothing to release, or it was already released).
-            /// Replies with [`FrontendEvent::ReleaseProjectResult`].
-            ReleaseProject {
-                project_id: String,
             },
 
             /// App notifies the engine that a review terminal window has closed
@@ -168,17 +146,6 @@ macro_rules! remaining_requests {
                 execution_ids: Vec<String>,
             },
 
-            /// Inverse of [`Self::DeleteWorkItem`]: clear the `deleted_at`
-            /// tombstone on a soft-deleted task, making it visible again. The
-            /// `id` accepts a canonical `task_…` id or a friendly short id
-            /// (`T<n>`); the engine resolves the friendly form against
-            /// soft-deleted rows too, so a tombstoned task is still findable.
-            /// Idempotent — restoring an already-live row succeeds as a no-op.
-            /// Replies with [`FrontendEvent::WorkItemRestored`] on success.
-            RestoreWorkItem {
-                id: String,
-            },
-
             /// Boss-only break-glass RPC: instruct the app to tear down
             /// whatever pane is hosted in `slot_id` and free the slot in the
             /// app's own bookkeeping — WITHOUT resolving through a run id.
@@ -206,27 +173,6 @@ macro_rules! remaining_requests {
                 slot_id: u8,
             },
 
-            /// `bossctl ci retry`. Replies with [`crate::CiJobRetryReceipt`].
-            RetryCiJob {
-                pr: String,
-                #[serde(default)]
-                job: String,
-                reason: String,
-            },
-
-            /// User-facing reset for an `in_review` PR that has been blocked
-            /// by the CI auto-fix flow. Accepts either a work-item id or a
-            /// `ci_remediations` attempt id (the engine resolves an attempt id
-            /// to its parent's `work_item_id`). Resets `tasks.ci_attempts_used`
-            /// to 0 and, when the parent is `blocked: ci_failure_exhausted`,
-            /// flips it back to `in_review` so the next merge-poller sweep
-            /// re-fires the auto-fix path.
-            RetryCiRemediation {
-                /// Either a `ci_remediations` attempt id (`cir_…`) or a
-                /// work-item id. The engine handles both shapes.
-                selector: String,
-            },
-
             /// Reset a terminal-failure attempt back to `pending` so the
             /// dispatcher re-spawns a worker. Valid for rows whose status
             /// is `failed` or `abandoned`; calling on a non-terminal row
@@ -252,18 +198,6 @@ macro_rules! remaining_requests {
                 idempotency_token: Option<String>,
             },
 
-            /// Scroll the macOS kanban to a work item and highlight its card. Repeated
-            /// calls re-pulse without overlapping animations. Accepts canonical ids,
-            /// product-qualified short ids, or bare short ids. Bare ids must be unique
-            /// across products or resolved by the conversation; viewed product and
-            /// item status never break ties. Replies with [`FrontendEvent::WorkItemRevealed`],
-            /// [`FrontendEvent::WorkItemRevealAmbiguous`] for remaining cross-product ties,
-            /// or [`FrontendEvent::WorkError`] for missing/deleted items, an unavailable
-            /// app, or an unknown id format.
-            RevealWorkItem {
-                id: String,
-            },
-
             /// Boss-tier RPC: write `text` into the worker pane hosting
             /// `run_id` as if the user typed it. Resolves `run_id → slot_id`
             /// via the worker registry and delivers through tmux `send-keys`.
@@ -272,73 +206,6 @@ macro_rules! remaining_requests {
             SendInputToWorker {
                 run_id: String,
                 text: String,
-            },
-
-            /// Pause or resume automation-originated activity. When `paused = true`
-            /// the engine holds NEW automation activity: the automation scheduler
-            /// (and `bossctl` / `boss automation run`'s manual fire) stop starting
-            /// triage passes, and `drain_ready_queue` stops claiming executions
-            /// bound for the automation pool (both fresh triage executions and
-            /// tasks a triage worker produces) until a subsequent
-            /// `SetAutomationPaused { paused: false, .. }` call. Already-running
-            /// automation workers are NOT interrupted — they complete normally,
-            /// including recording whatever task their triage decision produces.
-            /// The flag is persisted to `state.db` so it survives an engine
-            /// restart. Idempotent: pausing while already paused (or resuming
-            /// while already running) is a no-op.
-            ///
-            /// `reason` is **required** when `paused = true` — the engine rejects
-            /// a missing or empty reason with [`FrontendEvent::WorkError`] rather
-            /// than falling back to a default, so automation can never be paused
-            /// anonymously. Ignored when `paused = false`; resuming always clears
-            /// any previously-stored reason. `bossctl automation pause` also
-            /// requires `--reason` client-side (clap rejects the invocation
-            /// outright when it is omitted) — no default is synthesized at
-            /// either layer.
-            ///
-            /// Independent of [`FrontendRequest::SetDispatchPaused`]: a dispatch
-            /// pause already holds automation-pool *spawns* (automation rows are
-            /// not exempt from it, same as main-pool rows) but does not stop the
-            /// automation scheduler from creating new triage executions — they
-            /// just queue `ready` until dispatch resumes. This flag additionally
-            /// stops those triage passes from starting in the first place, which
-            /// matters when the goal is curbing runaway automation-produced work
-            /// items rather than just throttling dispatch. Toggling one flag never
-            /// changes the other. Replies with [`FrontendEvent::AutomationStateResult`].
-            SetAutomationPaused {
-                paused: bool,
-                #[serde(default, skip_serializing_if = "Option::is_none")]
-                reason: Option<String>,
-            },
-
-            /// Set the largest number of concurrent Bedrock workers the
-            /// adaptive limit may reach. Not the live limit, which still starts
-            /// at 1 and has to earn each step. The engine refuses values outside
-            /// `1..=upper_bound` of [`crate::BedrockMaxWorkersSetting`] and
-            /// replies with [`crate::FrontendEvent::DriverTrafficSplitResult`].
-            SetBedrockMaxWorkers { max_workers: u32 },
-
-            /// Set the monthly Bedrock dollar limit in whole US dollars (`0` blocks
-            /// all new Bedrock launches; there is no unlimited value). Replies with
-            /// [`FrontendEvent::DriverTrafficSplitResult`] including the live
-            /// `bedrock_budget` snapshot.
-            SetBedrockMonthlyBudget {
-                limit_usd: u32,
-            },
-
-            /// Set (or clear) a work item's per-PR `tasks.ci_attempt_budget`
-            /// override. Pass `Some(n)` (clamped server-side to `0..=10`) or
-            /// `None` (clear → product default applies). Backs
-            /// `boss engine ci budget set`.
-            SetCiBudget {
-                work_item_id: String,
-                #[serde(default, skip_serializing_if = "Option::is_none")]
-                budget: Option<i64>,
-            },
-
-            /// Human engine setting, independent of the six-way driver allocation.
-            SetCodexSolPercentage {
-                percentage: u8,
             },
 
             /// Replace the coordinator session handoff with `body`. Written by the
@@ -373,206 +240,12 @@ macro_rules! remaining_requests {
                 mutation: Option<crate::types::CoordinatorHandoffMutation>,
             },
 
-            /// Set the interactive-pool concurrency cap that `drain_ready_queue`
-            /// enforces separately from the underlying 32-slot interactive pool
-            /// (legacy slots 1–16 and 45–60; see `MAX_CONCURRENT_INTERACTIVE_WORKERS`).
-            /// `limit` must be at least 1 — `0` is rejected with
-            /// [`FrontendEvent::WorkError`], since it would wedge all mainline
-            /// dispatch with no error surface; values above `MAX_WORKER_POOL_SIZE`
-            /// (there are no backing slots or panes above that) are clamped down to
-            /// it. Persisted to `state.db` so it survives an engine restart.
-            /// Raising the cap kicks the scheduler so newly-available capacity is
-            /// used immediately rather than sitting idle until the next
-            /// naturally-triggered drain pass; lowering it takes effect on the very
-            /// next drain pass, since the cap check is re-read live on every pass.
-            /// Spilled automation counts toward this cap exactly like mainline work
-            /// (see `claim_worker_spill`); the review pool is NOT gated by it and
-            /// keeps dispatching from its own pool regardless. Replies with
-            /// [`FrontendEvent::DispatchConcurrencyResult`] or
-            /// [`FrontendEvent::WorkError`] when `limit == 0`.
-            SetDispatchConcurrency {
-                limit: usize,
-            },
-
-            /// Pause or resume global dispatch. When `paused = true` the engine
-            /// stops dispatching new executions from every source (auto-dispatch,
-            /// reconciliation, dependency-gate-clear, manual start) until a
-            /// subsequent `SetDispatchPaused { paused: false, .. }` call.
-            /// Already-running executions are NOT interrupted — they complete
-            /// normally. The flag is persisted to `state.db` so it survives an
-            /// engine restart. Idempotent: pausing while already paused (or
-            /// resuming while already running) is a no-op.
-            ///
-            /// `reason` is **required** when `paused = true` — the engine rejects
-            /// a missing or empty reason with [`FrontendEvent::WorkError`] rather
-            /// than falling back to a default, so dispatch can never be paused
-            /// anonymously (this is what
-            /// [`crate::PauseReason`] enforces at the engine layer). Ignored when
-            /// `paused = false`; resuming always clears any previously-stored
-            /// reason, so a later pause never inherits a stale one. `bossctl
-            /// dispatch pause` also requires `--reason` client-side (clap rejects
-            /// the invocation outright when it is omitted) — no default is
-            /// synthesized at either layer. Programmatic pausers (e.g. the
-            /// spawn-capability circuit breaker) always supply their own specific
-            /// reason.
-            ///
-            /// Independent of [`FrontendRequest::SetAutomationPaused`]: this pause
-            /// already holds automation-pool executions from claiming a slot (they
-            /// are not exempt, same as main-pool rows) but does NOT stop the
-            /// automation scheduler from creating new triage executions or a
-            /// running triage worker from recording a produced task — those keep
-            /// queueing and drain once dispatch resumes. Pausing dispatch never
-            /// sets or implies the automation-pause flag, and vice versa. Replies
-            /// with [`FrontendEvent::DispatchStateResult`].
-            ///
-            /// `scope` chooses what the pause holds (see [`DispatchPauseScope`]).
-            /// Absent means the default, [`DispatchPauseScope::NewWork`]: new work is
-            /// held and PR-review / review-guide executions stay exempt.
-            /// [`DispatchPauseScope::AllSpawns`] holds every pool, reviews included —
-            /// for when the spawn path itself is suspect. Ignored when
-            /// `paused = false`.
-            SetDispatchPaused {
-                paused: bool,
-                #[serde(default, skip_serializing_if = "Option::is_none")]
-                reason: Option<String>,
-                #[serde(default, skip_serializing_if = "Option::is_none")]
-                scope: Option<DispatchPauseScope>,
-            },
-
-            /// Override driver pacing. Replies with [`crate::FrontendEvent::DriverTrafficSplitResult`].
-            SetDriverPacingOverride {
-                driver: String,
-                #[serde(default)]
-                override_mode: crate::types::DriverPacingOverride,
-            },
-
-            /// Set one driver's traffic level (Off / A little / Normal / A lot).
-            /// The engine converts the full set of levels into percentages,
-            /// persists both, and replies with
-            /// [`FrontendEvent::DriverTrafficSplitResult`]. Changing one
-            /// driver's level never changes another driver's level. The last
-            /// driver that is on cannot be set to Off. Setting exact
-            /// percentages through [`Self::SetDriverTrafficSplit`] returns to
-            /// a custom split.
-            SetDriverTrafficLevel {
-                driver: String,
-                level: DriverTrafficLevel,
-            },
-
-            /// Set the driver traffic split: how eligible `standard`-reasoning
-            /// implementation work (`task_implementation`, `chore_implementation`,
-            /// `revision_implementation`) is allocated across six shares for the
-            /// `grok`, `claude`, `codex`, `agy`, `agy-3p`, and `kiro` slugs.
-            ///
-            /// The six shares must sum to exactly 100. A split that does not is
-            /// **rejected** with [`FrontendEvent::WorkError`] — never clamped,
-            /// redistributed, or normalised into something valid-looking. Up to five
-            /// shares may be `0`, and a share of `0` sends that driver
-            /// literally nothing — 0% is off for allocated work. Explicit per-item
-            /// or product pins still route to a driver at 0%.
-            ///
-            /// Persisted to `state.db` as a single value, so an edit is one atomic
-            /// write no concurrent dispatch can observe half-applied, and it
-            /// survives an engine restart. Applies to executions created from this
-            /// point on only — an execution already dispatched keeps whatever
-            /// driver it was recorded with at creation time; nothing live is
-            /// reassigned. Assignment within the eligible slice is a deterministic
-            /// hash of the work item's own id against the split's boundaries, not a
-            /// per-attempt coin flip, so the same row under the same split always
-            /// lands on the same driver. Changing the split moves the boundaries
-            /// and therefore reallocates some not-yet-dispatched rows, which is
-            /// intended. An explicit `--driver` on a row, or a product's
-            /// `default_driver`, always wins over the split.
-            /// Replies with [`FrontendEvent::DriverTrafficSplitResult`].
-            SetDriverTrafficSplit {
-                split: DriverTrafficSplit,
-            },
-
-            /// Set an experiment's existing flag pair atomically. Replies with
-            /// `FeatureFlagsList`, including effective lane/prerequisite status.
-            SetExperimentState {
-                name: String,
-                state: String,
-            },
-
-            /// Toggle one feature flag on or off. The engine updates the
-            /// in-memory map and rewrites the on-disk file atomically; the
-            /// new value is visible to consumer-side `is_enabled` calls the
-            /// moment this request returns. The reply
-            /// ([`FrontendEvent::FeatureFlagSet`]) confirms the persisted
-            /// state and is the round-trip "the engine has reloaded" signal
-            /// the debug pane uses to render the toggle as committed.
-            /// `source` names the surface making the change (default: the app).
-            SetFeatureFlag {
-                name: String,
-                enabled: bool,
-                #[serde(default, skip_serializing_if = "Option::is_none")]
-                source: Option<String>,
-            },
-
             /// Enable or disable a registered host. Disabled hosts receive no
             /// new work dispatches. Replies with [`FrontendEvent::HostUpdated`]
             /// on success or [`FrontendEvent::Error`] when the id is unknown.
             SetHostEnabled {
                 id: String,
                 enabled: bool,
-            },
-
-            /// Replace the `[backup.offsite]` off-machine backup configuration.
-            /// The engine validates (an enabled config needs an absolute
-            /// `destination`; retention cannot be 0/0), persists to
-            /// `settings.toml` atomically, and replies with
-            /// [`FrontendEvent::OffsiteBackupSettings`] carrying the saved
-            /// values. The engine reads this section at startup, so a change
-            /// takes effect on the next engine restart.
-            SetOffsiteBackup {
-                enabled: bool,
-                #[serde(default)]
-                destination: Option<String>,
-                keep_hourly: u32,
-                keep_daily: u32,
-            },
-
-            /// Set the largest number of concurrent OpenRouter workers
-            /// (default 1). Work over the maximum waits; lowering it stops no
-            /// running worker. The engine refuses values outside
-            /// `1..=upper_bound` of [`crate::OpenRouterMaxWorkersSetting`] and
-            /// replies with [`crate::FrontendEvent::DriverTrafficSplitResult`].
-            SetOpenRouterMaxWorkers { max_workers: u32 },
-
-            SetOpenRouterWeeklyBudget {
-                limit_usd: u32,
-            },
-
-            /// Persist two distinct registered review-capable drivers for newly dispatched pre-merge batches. Batches
-            /// already collecting keep their persisted members. Replies with [`FrontendEvent::ReviewDriversResult`].
-            SetReviewDrivers {
-                drivers: ReviewDrivers,
-            },
-
-            /// Set one per-installation setting: `enabled` for booleans, `value` for strings, `int_value` for integers.
-            /// `settings.toml` is written atomically before the [`FrontendEvent::SettingSet`] reply confirms the
-            /// persisted value.
-            SetSetting {
-                key: String,
-                #[serde(default, skip_serializing_if = "Option::is_none")]
-                enabled: Option<bool>,
-                #[serde(default, skip_serializing_if = "Option::is_none")]
-                value: Option<String>,
-                #[serde(default, skip_serializing_if = "Option::is_none")]
-                int_value: Option<i64>,
-            },
-            /// Set (or clear) a task's per-task doc pointer. Independent of
-            /// `kind` — any leaf work item may carry one. Persists the three
-            /// `tasks.doc_*` columns per [`SetTaskDocPointerInput`]'s semantics
-            /// and replies with the updated `Task` row wrapped in a
-            /// `WorkItemUpdated` event — same shape `UpdateWorkItem` returns.
-            /// Publishes a `work_invalidated` topic event on the task's product
-            /// so other connected clients see the change (and `get_work_tree`
-            /// re-resolves `doc_link_state`).
-            SetTaskDocPointer {
-                #[serde(flatten)]
-                input: SetTaskDocPointerInput,
             },
 
             /// Token-authenticated shutdown. The engine writes a random token
@@ -613,139 +286,14 @@ macro_rules! remaining_requests {
                 run_id: String,
             },
 
-            /// Worker → engine: store one image for the worker's own verification and
-            /// local inspection,
-            /// synchronously validated and copied into the engine's blob store
-            /// before the reply.
-            ///
-            /// **The worker submits a path, not bytes.** The engine opens the file
-            /// itself, which keeps a multi-megabyte PNG off the socket and makes the
-            /// stored bytes the ones actually on disk rather than a re-encoding. That
-            /// only works because worker and engine share a machine — the same
-            /// local-peer constraint the proposal API already carries, and the same
-            /// [`ProposalErrorCode::NoLocalPeer`] refusal for a caller that does not.
-            ///
-            /// Because the engine reads a path the *worker* chose, the path is
-            /// confined: it must resolve inside the attributed execution's cube
-            /// workspace or under a system temp dir, and the bytes must be a real PNG
-            /// or JPEG by magic number. A worker cannot use this verb to pull an
-            /// arbitrary file into an HTTP-served store.
-            ///
-            /// Validated against the caps in `boss_protocol::types::attachment`
-            /// (size, pixel dimensions, per-execution and per-work-item counts).
-            /// Every violation is a **loud** typed refusal — nothing is downscaled,
-            /// truncated, or silently dropped.
-            ///
-            /// Idempotent on `(execution_id, content_digest, caption)`:
-            /// resubmitting the same image with the same caption inside one
-            /// run returns the existing row with `already_stored: true` rather
-            /// than duplicating it, so a retried command is safe. Submitting
-            /// the same image with a different caption creates its own row
-            /// sharing the single stored blob.
-            ///
-            /// Replies with [`FrontendEvent::AttachmentStored`] or
-            /// [`FrontendEvent::ProposalRejected`].
-            SubmitAttachment {
-                run_id: String,
-                /// Path to the image, as the worker sees it. Absolute, or relative to
-                /// the engine's cwd — which is almost never what a worker means, so
-                /// the CLI absolutises it against the worker's cwd before sending.
-                path: String,
-                /// One line on what the image shows. Optional but strongly
-                /// encouraged: it is the caption the gallery renders, and "what am I
-                /// looking at" is the local inspector's first question.
-                #[serde(default, skip_serializing_if = "Option::is_none")]
-                caption: Option<String>,
-            },
-
-            /// Worker → engine: submit one typed proposal, synchronously validated
-            /// and persisted before the reply.
-            ///
-            /// This is the mediated replacement for the marker/fenced-block seams.
-            /// Its defining property is that a malformed submission comes back as a
-            /// typed, field-level [`FrontendEvent::ProposalRejected`] *while the
-            /// worker is still running*, so it can fix and retry — rather than
-            /// failing a transcript scrape at Stop, when nothing can be done about it.
-            ///
-            /// **Attribution is verified identity.** The engine derives which
-            /// execution is proposing from the socket peer's pid (walked up to a
-            /// registered worker run), never from a field on this request.
-            /// `run_id` — the caller's own `BOSS_RUN_ID`, i.e. `work_executions.id` —
-            /// is a **cross-check, not a credential**: the engine rejects when it
-            /// disagrees with the peer-resolved run, which catches a misconfigured
-            /// env or a command copy-pasted between worker panes. A connection with
-            /// no local peer pid (a remote SSH worker) is rejected outright in v1.
-            ///
-            /// **Idempotent** on `(execution_id, idempotency_key)`: a resubmission
-            /// returns the existing row with `already_submitted: true` rather than
-            /// erroring or duplicating, so a retried command and a resumed run are
-            /// both safe. Omit `idempotency_key` and the engine derives one from the
-            /// execution id, kind, and a content hash of the canonicalised payload.
-            ///
-            /// Rate-capped per execution (32 total, 8 per kind) — runaway-loop
-            /// protection, not scarcity. Replies with
-            /// [`FrontendEvent::ProposalSubmitted`] or
-            /// [`FrontendEvent::ProposalRejected`].
-            SubmitProposal {
-                run_id: String,
-                kind: ProposalKind,
-                /// The kind-matched payload object (see the per-kind payload structs
-                /// in `boss_protocol::types::proposal`). Carried as raw JSON rather
-                /// than a typed enum so validation happens in the engine, where a
-                /// missing/misspelled/mistyped key becomes a per-field complaint
-                /// instead of one positional serde error at the wire boundary.
-                payload: serde_json::Value,
-                #[serde(default, skip_serializing_if = "Option::is_none")]
-                idempotency_key: Option<String>,
-            },
-
             Subscribe {
                 topics: Vec<String>,
-            },
-
-            /// Undo an auto-populate batch (design §"Undo / rollback"):
-            /// soft-deletes every task tagged with `run_id`'s `planner_runs.id`
-            /// that has no execution yet (i.e. was never released and
-            /// dispatched), and deletes the `planner_runs` row itself — clearing
-            /// the per-project idempotency gate so a corrected re-plan can run.
-            /// Tasks that already have an execution are preserved and included
-            /// in the response for explicit follow-up.
-            /// Replies with [`FrontendEvent::UnpopulateProjectResult`].
-            UnpopulateProject {
-                project_id: String,
-                /// The `planner_runs.id` (`run_…`) to undo.
-                run_id: String,
-            },
-
-            /// Remove the explicit override for one feature flag so it reads its
-            /// registry default again. The engine updates the in-memory map and
-            /// rewrites the on-disk file atomically; when the flag has no override
-            /// the request is a no-op without rewriting the file. Replies with
-            /// [`FrontendEvent::FeatureFlagSet`] carrying the effective value now
-            /// in force. `source` names the surface making the change (default:
-            /// the app).
-            UnsetFeatureFlag {
-                name: String,
-                #[serde(default, skip_serializing_if = "Option::is_none")]
-                source: Option<String>,
             },
 
             Unsubscribe {
                 topics: Vec<String>,
             },
 
-            UpdateWorkItem {
-                id: String,
-                /// Boxed so `FrontendRequest` stays within clippy's
-                /// `large_enum_variant` budget; serde output is identical.
-                patch: Box<WorkItemPatch>,
-            },
-
-            /// Read-only worker-pool claim snapshot. See [`FrontendEvent::WorkerPoolSummaryResult`].
-            WorkerPoolSummary,
-
-            /// Read-only cube workspace-pool snapshot. See [`FrontendEvent::WorkspacePoolSummaryResult`].
-            WorkspacePoolSummary,
 }
     };
 }

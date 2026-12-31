@@ -21,65 +21,6 @@ crate::rpc::rpc_events! {
     #[worker(passthrough)]
     AppSessionRegistered,
 
-    /// Success reply to [`FrontendRequest::SubmitAttachment`]: the bytes are
-    /// in the engine's content-addressed store and the row is durable.
-    ///
-    /// `already_stored` distinguishes "this call ingested the image" from "an
-    /// identical image with the same caption was already stored for this
-    /// execution and this call was a no-op". Both are successes — replay
-    /// safety is the point.
-    ///
-    /// `evidence_base_url` is the origin the evidence HTTP surface is served
-    /// on (`http://127.0.0.1:<port>`). `None` means the surface is disabled
-    /// or failed to bind, which is exactly when a caller must **not** invent
-    /// a URL — the image is stored and inspectable via `bossctl attachments`,
-    /// but there is no local gallery link to follow until the surface binds.
-    #[worker(passthrough)]
-    AttachmentStored {
-        attachment: WorkAttachment,
-        already_stored: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        evidence_base_url: Option<String>,
-    },
-    /// Reply for [`FrontendRequest::CreateAttention`]. Also pushed as a
-    /// live-update event on the owning product's work-tree topic so the
-    /// Notifications window and doc viewer update without polling.
-    #[worker(passthrough)]
-    AttentionCreated {
-        attention: Attention,
-        group: AttentionGroup,
-    },
-    /// Pushed after [`FrontendRequest::ActionAttentionGroup`] succeeds.
-    /// Carries the group in its terminal `actioned` state plus the
-    /// produced artifact reference so the UI can render a jump link.
-    /// `members` are the group's now-terminal rows.
-    #[worker(passthrough)]
-    AttentionGroupActioned {
-        group: AttentionGroup,
-        #[serde(default)]
-        members: Vec<Attention>,
-    },
-
-    /// Pushed whenever a group's state or a member's answer_state
-    /// changes (e.g. after [`FrontendRequest::AnswerAttention`] or
-    /// [`FrontendRequest::DismissAttention`]). `members` carries the
-    /// group's refreshed rows so the UI reflects the new answer states.
-    #[worker(passthrough)]
-    AttentionGroupUpdated {
-        group: AttentionGroup,
-        #[serde(default)]
-        members: Vec<Attention>,
-    },
-    /// `task` is the followup filed from the source `deferred_scope` item.
-    /// Boxed: an inline `Task` here would make this variant far larger than
-    /// its siblings (clippy::large_enum_variant) — serializes identically.
-    #[worker(passthrough)]
-    AttentionItemConverted { item: WorkAttentionItem, task: Box<Task> },
-    #[worker(passthrough)]
-    AttentionItemCreated { item: WorkAttentionItem },
-
-    #[worker(passthrough)]
-    AttentionItemUpdated { item: WorkAttentionItem },
     /// Snapshot of an `automation_runs` row. Used to surface individual
     /// run records over the wire (e.g. for future CLI `boss automation runs`).
     #[worker(passthrough)]
@@ -106,23 +47,10 @@ crate::rpc::rpc_events! {
         bytes: Option<u64>,
     },
 
-    /// Local-fallback authorization. Never includes fleet secrets.
-    #[worker(passthrough)]
-    CaptureLocalFallbackAuthorized {
-        authorization: crate::CaptureLocalFallbackAuthorization,
-    },
     /// Typed capture refusal. Fleet secrets are never included.
     #[worker(passthrough)]
     CaptureRefused { refusal: crate::CaptureRefusal },
 
-    /// Acknowledgement of one accepted source-upload chunk.
-    #[worker(passthrough)]
-    CaptureSourceChunkAccepted { ack: crate::CaptureSourceChunkAck },
-
-    /// Response to [`FrontendRequest::SetCiBudget`]: the post-update
-    /// snapshot of the work item's CI budget.
-    #[worker(passthrough)]
-    CiBudgetUpdated { budget: CiBudgetSnapshot },
     /// Activity-feed push: the engine observed the parent PR back at
     /// CI clean and cleared the `blocked: ci_failure` status, but there
     /// was no active remediation attempt to retire (the prior attempt was
@@ -144,19 +72,7 @@ crate::rpc::rpc_events! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         attempt: Option<EngineAttemptListEntry>,
     },
-    /// Response to [`FrontendRequest::GrantCiFixAttempt`]: the granted
-    /// attempt, the spawned revision id, and the parent's CI budget after
-    /// the extra attempt was charged.
-    #[worker(passthrough)]
-    CiFixAttemptGranted {
-        work_item_id: String,
-        attempt: CiRemediation,
-        revision_task_id: String,
-        budget: CiBudgetSnapshot,
-    },
 
-    #[worker(passthrough)]
-    CiJobRetried { receipt: crate::CiJobRetryReceipt },
     /// Soft alert (design §Phase 12 #39): a PR's required CI has been
     /// `InFlight` continuously for the duration named in `level`
     /// without producing a definitive result — most commonly because
@@ -188,11 +104,7 @@ crate::rpc::rpc_events! {
         pr_url: String,
         failure_reason: String,
     },
-    /// Response to [`FrontendRequest::ClassifyCiRemediation`]: the
-    /// `ci_remediations` row after the `triage_class` column has been
-    /// stamped.
-    #[worker(passthrough)]
-    CiRemediationClassified { attempt: CiRemediation },
+
     /// Activity-feed push: the engine has given up auto-fixing this
     /// PR's CI. The parent is now `blocked: ci_failure_exhausted` and
     /// the user is the next actor — typically via
@@ -238,69 +150,6 @@ crate::rpc::rpc_events! {
         pr_url: String,
         new_run_id: String,
     },
-    /// Response to [`FrontendRequest::AbandonCiRemediation`]: the row
-    /// after the flip to `abandoned`.
-    #[worker(passthrough)]
-    CiRemediationMarkedAbandoned { attempt: CiRemediation },
-    /// Response to [`FrontendRequest::MarkCiRemediationFailed`]: the
-    /// row after the flip to `failed`.
-    #[worker(passthrough)]
-    CiRemediationMarkedFailed { attempt: CiRemediation },
-    /// REJECTED response to [`FrontendRequest::MarkCiRemediationNoop`]:
-    /// the engine re-probed live CI and did NOT find it green on the
-    /// PR's current head SHA (`live_sha`). `status` is a human-readable
-    /// description of what the probe actually saw (failing checks,
-    /// still-pending, PR closed). The attempt row is untouched and
-    /// stays actionable — the worker has not escaped the failure. The
-    /// CLI surfaces this as a non-zero exit so the receipt is an
-    /// honest pass/fail.
-    #[worker(passthrough)]
-    CiRemediationNoopRejected {
-        attempt_id: String,
-        work_item_id: String,
-        pr_url: String,
-        status: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        live_sha: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        observed_sha: Option<String>,
-    },
-    /// HONORED response to [`FrontendRequest::MarkCiRemediationNoop`]:
-    /// the engine independently re-probed live CI and verified every
-    /// required check passing on `validated_sha` (the PR's current
-    /// head SHA at probe time). The attempt has been flipped to
-    /// `succeeded` and the parent unblocked out of the remediation
-    /// loop. `observed_sha` echoes what the worker reported, so the
-    /// CLI can note when the head advanced and the engine re-validated
-    /// against the new SHA.
-    #[worker(passthrough)]
-    CiRemediationNoopValidated {
-        attempt: CiRemediation,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        validated_sha: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        observed_sha: Option<String>,
-    },
-    /// Response to [`FrontendRequest::MarkCiRemediationRetriggered`]:
-    /// the row after the engine logged the retrigger. `new_id` echoes
-    /// the provider id the worker passed in for the CLI's "marker
-    /// recorded" line.
-    #[worker(passthrough)]
-    CiRemediationRetriggered { attempt: CiRemediation, new_id: String },
-    /// Response to [`FrontendRequest::RetryCiRemediation`]: the parent
-    /// work item's CI budget after the retry path ran. Echoes the
-    /// `work_item_id` the engine resolved (so a caller that passed an
-    /// attempt id can confirm the parent). `was_exhausted` indicates
-    /// whether the parent was in `blocked: ci_failure_exhausted` at
-    /// the time of the call (and is now back at `in_review`); `false`
-    /// means the parent wasn't exhausted and the retry was a counter
-    /// reset only.
-    #[worker(passthrough)]
-    CiRemediationRetryDone {
-        work_item_id: String,
-        budget: CiBudgetSnapshot,
-        was_exhausted: bool,
-    },
 
     /// Activity-feed push: a fresh CI-remediation attempt has been
     /// created for an in-review PR (design §"CI worker spawn",
@@ -326,38 +175,6 @@ crate::rpc::rpc_events! {
         work_item_id: String,
         attempt_id: String,
         pr_url: String,
-    },
-    /// HONORED response to
-    /// [`FrontendRequest::MarkCiRemediationSucceededViaRebase`]: the
-    /// engine independently re-probed live CI and verified every
-    /// required check passing on the PR's current head SHA before
-    /// flipping the row. `budget_refunded` reports whether the engine
-    /// decremented `tasks.ci_attempts_used` — `false` when the attempt
-    /// was a `retrigger` (which didn't consume budget to begin with) or
-    /// when the row was already terminal (idempotent echo).
-    #[worker(passthrough)]
-    CiRemediationSucceededViaRebase {
-        attempt: CiRemediation,
-        budget_refunded: bool,
-    },
-    /// REJECTED response to
-    /// [`FrontendRequest::MarkCiRemediationSucceededViaRebase`]: the
-    /// engine re-probed live CI and did NOT find it green on the PR's
-    /// current head SHA (`live_sha`). `status` is a human-readable
-    /// description of what the probe actually saw (failing checks,
-    /// still-pending, PR closed). The attempt row is untouched and
-    /// stays actionable — no budget refund, no `CiRemediationSucceeded`
-    /// event. The CLI surfaces this as a non-zero exit so the receipt is
-    /// an honest pass/fail (a worker calling this verb
-    /// before CI has settled must get a rejection, not a recorded lie).
-    #[worker(passthrough)]
-    CiRemediationSucceededViaRebaseRejected {
-        attempt_id: String,
-        work_item_id: String,
-        pr_url: String,
-        status: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        live_sha: Option<String>,
     },
 
     /// Activity-feed push: a conflict-resolution attempt terminated in
@@ -493,36 +310,6 @@ crate::rpc::rpc_events! {
     #[worker(passthrough)]
     DocumentOpened { path: String },
 
-    /// Response to [`FrontendRequest::GetEngineHealth`]: the engine's
-    /// current user-visible configuration health. Empty `issues` means
-    /// the engine is healthy; a non-empty list is the UI's signal to
-    /// render the banner / settings-pane warning.
-    #[worker(passthrough)]
-    EngineHealthResult { report: EngineHealthReport },
-    /// Engine's live pool-size configuration, pushed to the macOS app
-    /// immediately after [`FrontendEvent::AppSessionRegistered`] so the
-    /// app's `WorkersWorkspaceModel` knows the exact slot ranges to
-    /// accept for `AttachWorkerPane` requests. The engine is the source
-    /// of truth; the app must configure itself from this on every
-    /// connection rather than relying on independently-maintained
-    /// hardcoded counts that drift when pool sizes change.
-    #[worker(passthrough)]
-    EnginePoolConfig {
-        worker_slots: u8,
-        automation_slots: u8,
-        review_slots: u8,
-        /// `--model` slug for the Boss coordinator session. Sourced from the
-        /// engine's effective interactive coordinator model (`BOSS_COORDINATOR_MODEL`
-        /// override, else `coordinator.model` setting, default `"opus"`) —
-        /// independent of the worker effort→model table.
-        coordinator_model: String,
-        /// Desired interactive coordinator reasoning effort level.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        coordinator_effort: Option<String>,
-        /// Desired vs running configuration for interactive and background coordinators.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        coordinators: Option<CoordinatorsConfigSnapshot>,
-    },
     /// Engine asks the registered app session to perform a pane
     /// operation. The app must reply with a
     /// [`FrontendRequest::EngineResponse`] carrying the same
@@ -532,25 +319,7 @@ crate::rpc::rpc_events! {
         request_id: String,
         request: EngineToAppRequest,
     },
-    /// Response to [`FrontendRequest::GetEngineVersion`]: identifies
-    /// the running engine binary. `binary_fingerprint` is the most
-    /// reliable signal — it is a truncated SHA-256 of the engine
-    /// binary's on-disk bytes (same algorithm as
-    /// `boss_engine::build_info::binary_fingerprint`). The macOS app
-    /// computes the same hash for its bundled engine file and compares;
-    /// a mismatch means the running engine pre-dates the current app
-    /// bundle and should be replaced. `version` is the stamped Boss
-    /// version (`1.0.N` on a release tag, `1.0.N-dev-<sha>` otherwise,
-    /// or `"unknown"` if unstamped). `git_sha` and `build_time` are
-    /// included for human-readable logging; they may be "unknown"
-    /// in Cargo (non-Bazel) builds.
-    #[worker(passthrough)]
-    EngineVersionResult {
-        version: String,
-        git_sha: String,
-        build_time: String,
-        binary_fingerprint: String,
-    },
+
     #[worker(passthrough)]
     Error { message: String },
     /// Engine confirms an execution has been cancelled. The cancelled
@@ -568,22 +337,6 @@ crate::rpc::rpc_events! {
 
     #[worker(transform = execution_requested)]
     ExecutionRequested { execution: WorkExecution },
-    /// Cleanup preview or the existing/new chore to reveal. No runtime secrets.
-    #[worker(passthrough)]
-    FeatureFlagCleanup {
-        name: String,
-        current_state: String,
-        suggested_enabled: Option<bool>,
-        task_id: Option<String>,
-        product_id: String,
-    },
-    /// Response to [`FrontendRequest::SetFeatureFlag`]: the engine has
-    /// updated and persisted the named flag to `enabled`. Receiving
-    /// this event is the debug pane's "reload confirmed" signal — the
-    /// new value is in effect immediately for all subsequent
-    /// consumer-side checks.
-    #[worker(passthrough)]
-    FeatureFlagSet { name: String, enabled: bool },
 
     #[worker(passthrough)]
     GatekeeperRejected {
@@ -645,30 +398,6 @@ crate::rpc::rpc_events! {
         pr_url: String,
         action: String,
     },
-    /// Response to [`FrontendRequest::MetricsListLive`]: every
-    /// registered counter and gauge as a flat list, sorted by name.
-    /// Stale entries (rehydrated from `state.db` but no matching
-    /// handle in the current binary) are included so the debug pane
-    /// can surface historical values. Counters and gauges are
-    /// interleaved in name order — the `kind` field distinguishes them.
-    #[worker(passthrough)]
-    MetricsListLiveResult { entries: Vec<MetricLiveEntry> },
-    /// Response to [`FrontendRequest::MetricsReset`]. Reports how
-    /// many counters and gauges were zeroed so the caller can print a
-    /// meaningful confirmation. `name = None` means "all" was
-    /// requested.
-    #[worker(passthrough)]
-    MetricsResetDone {
-        name: Option<String>,
-        counters_reset: u64,
-        gauges_reset: u64,
-    },
-    /// Response to [`FrontendRequest::MetricsShowLive`]: the
-    /// in-memory snapshot for `name`. `entry` is `None` when no
-    /// counter or gauge with that name is registered in the current
-    /// engine binary.
-    #[worker(passthrough)]
-    MetricsShowLiveResult { entry: Option<MetricLiveEntry> },
 
     /// Full open-decision snapshot on the global `work.decisions` topic.
     /// Sent at subscription and whenever the set or its display text changes.
@@ -686,30 +415,6 @@ crate::rpc::rpc_events! {
     /// cleared.
     #[worker(passthrough)]
     PaneRetired { slot_id: u8 },
-
-    /// Response to [`FrontendRequest::PlanProject`]. `outcome` is one of
-    /// the `PLANNER_OUTCOME_*` tags (e.g. `"staged"`, `"no_breakdown"`,
-    /// `"rejected_cycle"`, `"rejected_invalid_breakdown"`) for a real run, or a `"preview_"`-prefixed
-    /// variant for a `dry_run` preview (see the CLI's rendering of this
-    /// event). `message` is a human-readable summary. `proposal` carries
-    /// the full task-graph proposal only when the plan produced a valid
-    /// one — a real `staged` apply or a successful dry-run preview.
-    #[worker(passthrough)]
-    PlanProjectResult {
-        project_id: String,
-        outcome: String,
-        message: String,
-        #[serde(default)]
-        created: usize,
-        #[serde(default)]
-        edges: usize,
-        #[serde(default)]
-        skipped: usize,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        run_id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        proposal: Option<crate::PlannerOutput>,
-    },
 
     /// Reply for [`FrontendRequest::GetPrChecks`]: the caller's own PR's
     /// CI observation from the shared merge poller.
@@ -857,61 +562,11 @@ crate::rpc::rpc_events! {
         resumed: Option<ProbeResumeEvidence>,
     },
 
-    /// Failure reply to any mediated worker submission —
-    /// [`FrontendRequest::SubmitProposal`],
-    /// [`FrontendRequest::ListProposals`],
-    /// [`FrontendRequest::SubmitAttachment`], or
-    /// [`FrontendRequest::ListAttachments`]. Sent instead of the generic
-    /// [`FrontendEvent::WorkError`] so the caller can branch on
-    /// `error.code` and, for a validation failure, point at the offending
-    /// fields by name rather than re-printing prose.
-    ///
-    /// Shared across proposals and attachments deliberately: the refusal
-    /// vocabulary is the same one (the attribution codes are literally
-    /// identical, since both verbs resolve the caller from the socket peer),
-    /// and a worker that has learned to read one has learned to read both.
-    #[worker(passthrough)]
-    ProposalRejected { error: ProposalSubmissionError },
-
-    /// Success reply to [`FrontendRequest::SubmitProposal`]: the row is
-    /// durable. `proposal` is the persisted `worker_proposals` row —
-    /// engine-assigned `id` (`prp_…`), the canonicalised `payload_json`, and
-    /// the `idempotency_key` that was used (the derived one when the caller
-    /// omitted it, so a subsequent call can pass it back explicitly).
-    ///
-    /// `already_submitted` distinguishes "this call created the row" from
-    /// "an identical submission already existed and this call was a no-op".
-    /// It is a *successful* outcome either way — replay safety is the point —
-    /// so a caller that treats it as an error is misreading the contract; the
-    /// only sane use is to soften the message it prints.
-    ///
-    /// Every row lands in `state: proposed` today: the apply pipeline is a
-    /// later task, so nothing observes these rows yet.
-    #[worker(passthrough)]
-    ProposalSubmitted {
-        proposal: WorkerProposal,
-        already_submitted: bool,
-    },
-    /// Response to [`FrontendRequest::KickPrReconcilers`]. `kicked`
-    /// is `true` when the engine forwarded the signal to the merge
-    /// poller; `false` when the kick was dropped because the engine
-    /// has not yet started the poller (race at startup — treat as a
-    /// no-op).
-    #[worker(passthrough)]
-    PrReconcilersKicked { kicked: bool },
     /// Reply for [`FrontendRequest::GetPrStatus`]: the caller's own PR's
     /// mergeability as Boss last observed it (or, with `refresh: true` and
     /// budget available, a fresh on-demand probe).
     #[worker(passthrough)]
     PrStatusResult { status: PrStatusView },
-
-    /// Response to [`FrontendRequest::ReleaseProject`].
-    #[worker(passthrough)]
-    ReleaseProjectResult {
-        project_id: String,
-        run_id: String,
-        released: usize,
-    },
 
     /// Response to [`FrontendRequest::GenerateReviewGuide`] when the work
     /// item is not eligible for a review guide. A permanent, structured
@@ -994,21 +649,6 @@ crate::rpc::rpc_events! {
     #[worker(passthrough)]
     RunStopped { run_id: String },
 
-    /// Response to [`FrontendRequest::SetSetting`]: the engine has
-    /// persisted the new value. The macOS Settings window uses this as
-    /// the "saved" signal to commit the toggle or selection state.
-    #[worker(passthrough)]
-    SettingSet {
-        key: String,
-        #[serde(default)]
-        enabled: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        value: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        int_value: Option<i64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        coordinators: Option<CoordinatorsConfigSnapshot>,
-    },
     /// Response to [`FrontendRequest::Shutdown`] when the supplied
     /// token matched the engine's. The engine sends this immediately
     /// before starting graceful shutdown so the caller has a
@@ -1064,17 +704,6 @@ crate::rpc::rpc_events! {
         event: TopicEventPayload,
     },
 
-    /// Response to [`FrontendRequest::UnpopulateProject`]. `deleted`
-    /// carries the ids of tasks soft-deleted; `preserved` carries the
-    /// tasks that already had an execution (released and dispatched)
-    /// and were left alone.
-    #[worker(passthrough)]
-    UnpopulateProjectResult {
-        project_id: String,
-        run_id: String,
-        deleted: Vec<String>,
-        preserved: Vec<UnpopulatePreservedTask>,
-    },
     #[worker(passthrough)]
     Unsubscribed { topics: Vec<String> },
 
@@ -1134,17 +763,7 @@ crate::rpc::rpc_events! {
     /// id.
     #[worker(passthrough)]
     WorkerPaneInterrupted { run_id: String, slot_id: u8 },
-    /// Snapshot of every engine worker pool's (main, automation, review)
-    /// own claimed-slot bookkeeping — capacity, idle count, and each
-    /// held slot's `worker_id → execution_id` mapping — cross-referenced
-    /// against `LiveWorkerStateRegistry` so a claim with no backing live
-    /// worker is flagged. Read-only. This is the diagnostic surface for
-    /// "pool reports N/M busy but `bossctl agents list` shows fewer live
-    /// workers": before this existed, diagnosing a leaked claim required
-    /// manually diffing `agents list` against `pool_capacity` from
-    /// `dispatch.jsonl` rejections.
-    #[worker(passthrough)]
-    WorkerPoolSummaryResult { pools: Vec<WorkerPoolEntry> },
+
     #[worker(passthrough)]
     WorkError { message: String },
     /// Refusal reply to *any* [`FrontendRequest`] that a worker-tier
@@ -1160,8 +779,6 @@ crate::rpc::rpc_events! {
     #[worker(passthrough)]
     WorkerTierDenied { denial: WorkerTierDenial },
 
-    #[worker(passthrough)]
-    WorkItemDeleted { id: String },
     /// Returned instead of `WorkError` when a create is rejected because
     /// a non-deleted task/chore in the same product has an identical name
     /// and was created within the last 60 seconds. Carries enough info for
@@ -1194,45 +811,6 @@ crate::rpc::rpc_events! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         suggested_action: Option<BoardRefusalAction>,
     },
-    /// Reply to [`FrontendRequest::RestoreWorkItem`]. Carries the
-    /// now-live work item so the CLI can echo its friendly id / name.
-    #[worker(passthrough)]
-    WorkItemRestored { item: WorkItem },
-
-    /// Reply to [`FrontendRequest::RevealWorkItem`] when a short id still
-    /// matches more than one row after chat resolution (globally unique or
-    /// conversation product). `message` is user-facing; `candidates` are the
-    /// picker actions (product + title, non-terminal first). CLI
-    /// `resolve_work_item_ref` keeps the flag-oriented error.
-    #[worker(passthrough)]
-    WorkItemRevealAmbiguous {
-        selector: String,
-        message: String,
-        candidates: Vec<crate::WorkItemRevealChoice>,
-    },
-    /// Engine acknowledges a reveal request — the macOS app has
-    /// switched to the kanban, scrolled the target card into view, and
-    /// started its transient highlight. Carries the resolved canonical
-    /// `id` so `bossctl reveal` can confirm which item was highlighted.
-    #[worker(passthrough)]
-    WorkItemRevealed { id: String },
-
-    /// Response to a batch create (`CreateManyTasks` /
-    /// `CreateManyChores`). Carries every row inserted by the batch in
-    /// the order the caller submitted them. Per-item subscribers can
-    /// keep treating each entry as if it had arrived via a regular
-    /// `WorkItemCreated` event — the engine also publishes the usual
-    /// `work_invalidated` topic event covering the full id list, so
-    /// kanban consumers reload once.
-    #[worker(passthrough)]
-    WorkItemsCreated { items: Vec<WorkItem> },
-
-    /// Snapshot of the cube workspace pool. The engine proxies
-    /// `cube --json workspace list`; each entry corresponds to one
-    /// workspace cube knows about, annotated (when the engine has
-    /// matching state) with the execution id currently leasing it.
-    #[worker(passthrough)]
-    WorkspacePoolSummaryResult { workspaces: Vec<WorkspacePoolEntry> },
 
 }
 

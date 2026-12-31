@@ -256,17 +256,10 @@ fn background_read(request: &FrontendRequest) -> bool {
             wait: false,
             timeout_secs: None,
             ..
-        } | R::GetEngineVersion
-            | R::GetEngineHealth
-            | R::GetEnginePoolConfig
-            | R::ListHostedPaneStatuses
+        } | R::ListHostedPaneStatuses
             | R::ListTmuxWorkerStatuses
             | R::ListWorkerLiveStates
-            | R::MetricsListLive
-            | R::MetricsShowLive { .. }
             | R::ProbeStatus { .. }
-            | R::WorkerPoolSummary
-            | R::WorkspacePoolSummary
             | R::GetCoordinatorHandoff { redeliver: false }
             | R::GetPrStatus { refresh: false, .. }
     )

@@ -70,7 +70,7 @@ pub(super) fn mirror_project_plan_flags(
     Ok(())
 }
 
-pub(super) async fn handle_workspace_pool_summary(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_workspace_pool_summary(ctx: Dispatch, req: rpc::WorkspacePoolSummary) {
     let Dispatch {
         server_state,
         sink,
@@ -78,9 +78,7 @@ pub(super) async fn handle_workspace_pool_summary(ctx: Dispatch, req: FrontendRe
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::WorkspacePoolSummary = req else {
-        unreachable!()
-    };
+    let rpc::WorkspacePoolSummary = req;
     {
         // Read-only view of `cube workspace list` plus engine
         // annotations. The coordinator contract documents this
@@ -160,7 +158,7 @@ pub(super) async fn handle_workspace_pool_summary(ctx: Dispatch, req: FrontendRe
     }
 }
 
-pub(super) async fn handle_worker_pool_summary(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_worker_pool_summary(ctx: Dispatch, req: rpc::WorkerPoolSummary) {
     let Dispatch {
         server_state,
         sink,
@@ -168,9 +166,7 @@ pub(super) async fn handle_worker_pool_summary(ctx: Dispatch, req: FrontendReque
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::WorkerPoolSummary = req else {
-        unreachable!()
-    };
+    let rpc::WorkerPoolSummary = req;
     {
         // Read-only diagnostic surface — same rationale as
         // `workspace_pool_summary`: no extra subtree gate buys any
@@ -266,11 +262,9 @@ pub(super) async fn handle_worker_pool_summary(ctx: Dispatch, req: FrontendReque
     }
 }
 
-pub(super) async fn handle_get_engine_version(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_get_engine_version(ctx: Dispatch, req: rpc::GetEngineVersion) {
     let Dispatch { sink, request_id, .. } = ctx;
-    let FrontendRequest::GetEngineVersion = req else {
-        unreachable!()
-    };
+    let rpc::GetEngineVersion = req;
     {
         send_response(
             &sink,
@@ -297,16 +291,14 @@ impl ServerState {
     }
 }
 
-pub(super) async fn handle_get_engine_health(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_get_engine_health(ctx: Dispatch, req: rpc::GetEngineHealth) {
     let Dispatch {
         server_state,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::GetEngineHealth = req else {
-        unreachable!()
-    };
+    let rpc::GetEngineHealth = req;
     {
         let post_start = match server_state.read_post_start_streaks().await {
             Ok(snapshot) => snapshot,
@@ -327,16 +319,14 @@ pub(super) async fn handle_get_engine_health(ctx: Dispatch, req: FrontendRequest
     }
 }
 
-pub(super) async fn handle_get_engine_pool_config(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_get_engine_pool_config(ctx: Dispatch, req: rpc::GetEnginePoolConfig) {
     let Dispatch {
         server_state,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::GetEnginePoolConfig = req else {
-        unreachable!()
-    };
+    let rpc::GetEnginePoolConfig = req;
     send_response(
         &sink,
         &request_id,
@@ -344,16 +334,14 @@ pub(super) async fn handle_get_engine_pool_config(ctx: Dispatch, req: FrontendRe
     );
 }
 
-pub(super) async fn handle_list_feature_flags(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_list_feature_flags(ctx: Dispatch, req: rpc::ListFeatureFlags) {
     let Dispatch {
         server_state,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::ListFeatureFlags = req else {
-        unreachable!()
-    };
+    let rpc::ListFeatureFlags = req;
     {
         let flags = feature_flags_snapshot_to_wire(&server_state);
         let experiments = experiment_listings_to_wire(&server_state);
@@ -369,10 +357,8 @@ pub(super) async fn handle_list_feature_flags(ctx: Dispatch, req: FrontendReques
 /// macOS Feature Flags pane, which predates the `source` field.
 const DEFAULT_FLAG_CHANGE_SOURCE: &str = "macos-app";
 
-pub(super) async fn handle_set_experiment_state(ctx: Dispatch, req: FrontendRequest) {
-    let FrontendRequest::SetExperimentState { name, state } = req else {
-        unreachable!()
-    };
+pub(super) async fn handle_set_experiment_state(ctx: Dispatch, req: rpc::SetExperimentState) {
+    let rpc::SetExperimentState { name, state } = req;
     match ctx.server_state.feature_flags.set_experiment_state(&name, &state) {
         Ok(()) => {
             tracing::info!(experiment = %name, state = %state, source = "macos-app", "feature-flags: experiment state set");
@@ -390,7 +376,7 @@ pub(super) async fn handle_set_experiment_state(ctx: Dispatch, req: FrontendRequ
     }
 }
 
-pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: rpc::SetFeatureFlag) {
     let Dispatch {
         server_state,
         sink,
@@ -398,9 +384,7 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::SetFeatureFlag { name, enabled, source } = req else {
-        unreachable!()
-    };
+    let rpc::SetFeatureFlag { name, enabled, source } = req;
     let source = source.unwrap_or_else(|| DEFAULT_FLAG_CHANGE_SOURCE.to_owned());
     let before = server_state.feature_flags.get(&name);
     match server_state.feature_flags.set(&name, enabled) {
@@ -880,7 +864,7 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
 
 /// Clear a flag's explicit override through the same store as
 /// [`handle_set_feature_flag`], then report the value now in force.
-pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: rpc::UnsetFeatureFlag) {
     let Dispatch {
         server_state,
         sink,
@@ -888,9 +872,7 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::UnsetFeatureFlag { name, source } = req else {
-        unreachable!()
-    };
+    let rpc::UnsetFeatureFlag { name, source } = req;
     let source = source.unwrap_or_else(|| DEFAULT_FLAG_CHANGE_SOURCE.to_owned());
     let before = server_state.feature_flags.get(&name);
     match server_state.feature_flags.unset(&name) {
@@ -1451,16 +1433,14 @@ async fn push_app_consumed_flag(server_state: &ServerState, name: &str) {
 /// Update the engine's capability registry with the IDs reported by the
 /// macOS app and reply with the updated flag list so the debug pane
 /// reflects accurate `capability_present` values immediately.
-pub(super) async fn handle_register_capabilities(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_register_capabilities(ctx: Dispatch, req: rpc::RegisterCapabilities) {
     let Dispatch {
         server_state,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::RegisterCapabilities { capability_ids } = req else {
-        unreachable!()
-    };
+    let rpc::RegisterCapabilities { capability_ids } = req;
     if capability_ids.iter().any(|id| id == boss_frame_lanes::CAPABILITY) {
         let flags = server_state.feature_flags.clone();
         sink.interleave
@@ -1476,16 +1456,14 @@ pub(super) async fn handle_register_capabilities(ctx: Dispatch, req: FrontendReq
     );
 }
 
-pub(super) async fn handle_kick_pr_reconcilers(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_kick_pr_reconcilers(ctx: Dispatch, req: rpc::KickPrReconcilers) {
     let Dispatch {
         server_state,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::KickPrReconcilers = req else {
-        unreachable!()
-    };
+    let rpc::KickPrReconcilers = req;
     {
         server_state.pr_reconciler_kick.notify_one();
         tracing::debug!("merge poller: activation kick received from app");
@@ -1493,16 +1471,14 @@ pub(super) async fn handle_kick_pr_reconcilers(ctx: Dispatch, req: FrontendReque
     }
 }
 
-pub(super) async fn handle_get_dispatch_concurrency(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_get_dispatch_concurrency(ctx: Dispatch, req: rpc::GetDispatchConcurrency) {
     let Dispatch {
         server_state,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::GetDispatchConcurrency = req else {
-        unreachable!()
-    };
+    let rpc::GetDispatchConcurrency = req;
     let limit = server_state.execution_coordinator.max_concurrent_interactive_workers();
     let max = server_state
         .execution_coordinator
@@ -1520,7 +1496,7 @@ pub(super) async fn handle_get_dispatch_concurrency(ctx: Dispatch, req: Frontend
     );
 }
 
-pub(super) async fn handle_set_dispatch_concurrency(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_set_dispatch_concurrency(ctx: Dispatch, req: rpc::SetDispatchConcurrency) {
     let Dispatch {
         server_state,
         work_db,
@@ -1528,9 +1504,7 @@ pub(super) async fn handle_set_dispatch_concurrency(ctx: Dispatch, req: Frontend
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::SetDispatchConcurrency { limit } = req else {
-        unreachable!()
-    };
+    let rpc::SetDispatchConcurrency { limit } = req;
     let coordinator = &server_state.execution_coordinator;
     let previous = coordinator.max_concurrent_interactive_workers();
     let outcome = match coordinator.set_max_concurrent_interactive_workers(limit) {
@@ -1606,7 +1580,7 @@ pub(super) async fn handle_set_dispatch_concurrency(ctx: Dispatch, req: Frontend
 ///
 /// A driver that cannot be read comes back as an explicit failure entry, not
 /// as an omission: the snapshot always describes every implemented driver.
-pub(super) async fn handle_get_driver_quota_usage(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_get_driver_quota_usage(ctx: Dispatch, req: rpc::GetDriverQuotaUsage) {
     let Dispatch {
         server_state,
         work_db,
@@ -1614,15 +1588,12 @@ pub(super) async fn handle_get_driver_quota_usage(ctx: Dispatch, req: FrontendRe
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::GetDriverQuotaUsage {
+    let rpc::GetDriverQuotaUsage {
         driver,
         refresh,
         since_epoch_s,
         until_epoch_s,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     let lookup = server_state
         .driver_quota
         .lookup_driver(refresh, driver.as_deref())
@@ -1816,14 +1787,11 @@ pub(super) fn spawn_driver_quota_sampler(server_state: Arc<ServerState>) -> toki
     })
 }
 
-pub(super) async fn handle_sol_comparison_report(ctx: Dispatch, req: FrontendRequest) {
-    let FrontendRequest::GetSolComparisonReport {
+pub(super) async fn handle_sol_comparison_report(ctx: Dispatch, req: rpc::GetSolComparisonReport) {
+    let rpc::GetSolComparisonReport {
         since_epoch_s,
         until_epoch_s,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     match ctx
         .work_db
         .sol_comparison_records_in_window(since_epoch_s, until_epoch_s)
@@ -1839,7 +1807,15 @@ pub(super) async fn handle_sol_comparison_report(ctx: Dispatch, req: FrontendReq
     }
 }
 
-pub(super) async fn handle_codex_sol_percentage(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_get_codex_sol_percentage(ctx: Dispatch, _req: rpc::GetCodexSolPercentage) {
+    codex_sol_percentage(ctx, None).await;
+}
+
+pub(super) async fn handle_set_codex_sol_percentage(ctx: Dispatch, req: rpc::SetCodexSolPercentage) {
+    codex_sol_percentage(ctx, Some(req.percentage)).await;
+}
+
+async fn codex_sol_percentage(ctx: Dispatch, percentage: Option<u8>) {
     let Dispatch {
         server_state,
         work_db,
@@ -1848,9 +1824,9 @@ pub(super) async fn handle_codex_sol_percentage(ctx: Dispatch, req: FrontendRequ
         peer_pid,
         ..
     } = ctx;
-    let result = match req {
-        FrontendRequest::GetCodexSolPercentage => work_db.get_codex_sol_percentage(),
-        FrontendRequest::SetCodexSolPercentage { percentage } => {
+    let result = match percentage {
+        None => work_db.get_codex_sol_percentage(),
+        Some(percentage) => {
             let before = work_db.get_codex_sol_percentage().ok();
             let result = work_db.set_codex_sol_percentage(percentage);
             if let Ok(applied) = &result {
@@ -1869,7 +1845,6 @@ pub(super) async fn handle_codex_sol_percentage(ctx: Dispatch, req: FrontendRequ
             }
             result
         }
-        _ => unreachable!(),
     };
     match result {
         Ok(percentage) => send_response(&sink, &request_id, FrontendEvent::CodexSolPercentage { percentage }),
@@ -1877,16 +1852,14 @@ pub(super) async fn handle_codex_sol_percentage(ctx: Dispatch, req: FrontendRequ
     }
 }
 
-pub(super) async fn handle_get_review_drivers(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_get_review_drivers(ctx: Dispatch, req: rpc::GetReviewDrivers) {
     let Dispatch {
         work_db,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::GetReviewDrivers = req else {
-        unreachable!()
-    };
+    let rpc::GetReviewDrivers = req;
     match work_db.get_review_drivers() {
         Ok(current) => send_response(
             &sink,
@@ -1900,10 +1873,8 @@ pub(super) async fn handle_get_review_drivers(ctx: Dispatch, req: FrontendReques
     }
 }
 
-pub(super) async fn handle_set_review_drivers(ctx: Dispatch, req: FrontendRequest) {
-    let FrontendRequest::SetReviewDrivers { drivers } = req else {
-        unreachable!()
-    };
+pub(super) async fn handle_set_review_drivers(ctx: Dispatch, req: rpc::SetReviewDrivers) {
+    let rpc::SetReviewDrivers { drivers } = req;
     let result = ctx.work_db.set_review_drivers(drivers.clone());
     reply_review_drivers(ctx, drivers, result).await;
 }
@@ -1943,7 +1914,7 @@ async fn reply_review_drivers(ctx: Dispatch, proposed: ReviewDrivers, result: an
     }
 }
 
-pub(super) async fn handle_set_bedrock_monthly_budget(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_set_bedrock_monthly_budget(ctx: Dispatch, req: rpc::SetBedrockMonthlyBudget) {
     let Dispatch {
         server_state,
         work_db,
@@ -1952,9 +1923,7 @@ pub(super) async fn handle_set_bedrock_monthly_budget(ctx: Dispatch, req: Fronte
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::SetBedrockMonthlyBudget { limit_usd } = req else {
-        unreachable!()
-    };
+    let rpc::SetBedrockMonthlyBudget { limit_usd } = req;
     let before = work_db.bedrock_monthly_budget_status().ok().and_then(|s| s.limit_usd);
     match work_db.set_bedrock_monthly_budget_usd(limit_usd) {
         Ok(status) => {
@@ -1981,7 +1950,7 @@ pub(super) async fn handle_set_bedrock_monthly_budget(ctx: Dispatch, req: Fronte
     }
 }
 
-pub(super) async fn handle_set_openrouter_weekly_budget(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_set_openrouter_weekly_budget(ctx: Dispatch, req: rpc::SetOpenRouterWeeklyBudget) {
     let Dispatch {
         server_state,
         work_db,
@@ -1990,9 +1959,7 @@ pub(super) async fn handle_set_openrouter_weekly_budget(ctx: Dispatch, req: Fron
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::SetOpenRouterWeeklyBudget { limit_usd } = req else {
-        unreachable!()
-    };
+    let rpc::SetOpenRouterWeeklyBudget { limit_usd } = req;
     let before = work_db.openrouter_weekly_budget_status().ok().and_then(|s| s.limit_usd);
     match work_db.set_openrouter_weekly_budget_usd(limit_usd) {
         Ok(status) => {
@@ -2019,7 +1986,7 @@ pub(super) async fn handle_set_openrouter_weekly_budget(ctx: Dispatch, req: Fron
     }
 }
 
-pub(super) async fn handle_set_driver_pacing_override(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_set_driver_pacing_override(ctx: Dispatch, req: rpc::SetDriverPacingOverride) {
     let Dispatch {
         server_state,
         work_db,
@@ -2027,9 +1994,7 @@ pub(super) async fn handle_set_driver_pacing_override(ctx: Dispatch, req: Fronte
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::SetDriverPacingOverride { driver, override_mode } = req else {
-        unreachable!()
-    };
+    let rpc::SetDriverPacingOverride { driver, override_mode } = req;
     match work_db.set_driver_pacing_override(&driver, override_mode) {
         Ok(_) => {
             tracing::info!(%driver, ?override_mode, "driver_pacing: override updated");
@@ -2044,18 +2009,14 @@ pub(super) async fn handle_set_driver_pacing_override(ctx: Dispatch, req: Fronte
     }
 }
 
-pub(super) async fn handle_set_bedrock_max_workers(ctx: Dispatch, req: FrontendRequest) {
-    let FrontendRequest::SetBedrockMaxWorkers { max_workers } = req else {
-        unreachable!()
-    };
+pub(super) async fn handle_set_bedrock_max_workers(ctx: Dispatch, req: rpc::SetBedrockMaxWorkers) {
+    let rpc::SetBedrockMaxWorkers { max_workers } = req;
     let stored = ctx.work_db.set_bedrock_max_workers(max_workers);
     finish_max_workers_change(ctx, "bedrock_max_workers", max_workers, stored).await;
 }
 
-pub(super) async fn handle_set_openrouter_max_workers(ctx: Dispatch, req: FrontendRequest) {
-    let FrontendRequest::SetOpenRouterMaxWorkers { max_workers } = req else {
-        unreachable!()
-    };
+pub(super) async fn handle_set_openrouter_max_workers(ctx: Dispatch, req: rpc::SetOpenRouterMaxWorkers) {
+    let rpc::SetOpenRouterMaxWorkers { max_workers } = req;
     let stored = ctx.work_db.set_openrouter_max_workers(max_workers);
     finish_max_workers_change(ctx, "openrouter_max_workers", max_workers, stored).await;
 }
@@ -2090,7 +2051,7 @@ async fn finish_max_workers_change(ctx: Dispatch, setting: &str, max_workers: u3
     }
 }
 
-pub(super) async fn handle_set_dispatch_paused(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_set_dispatch_paused(ctx: Dispatch, req: rpc::SetDispatchPaused) {
     let Dispatch {
         server_state,
         work_db,
@@ -2098,9 +2059,7 @@ pub(super) async fn handle_set_dispatch_paused(ctx: Dispatch, req: FrontendReque
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::SetDispatchPaused { paused, reason, scope } = req else {
-        unreachable!()
-    };
+    let rpc::SetDispatchPaused { paused, reason, scope } = req;
     {
         let coordinator = &server_state.execution_coordinator;
         let current = coordinator.dispatch_pause();
@@ -2293,21 +2252,19 @@ fn dispatch_state_result(pause: Option<boss_execution_contracts::DispatchPause>)
     }
 }
 
-pub(super) async fn handle_get_dispatch_state(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_get_dispatch_state(ctx: Dispatch, req: rpc::GetDispatchState) {
     let Dispatch {
         server_state,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::GetDispatchState = req else {
-        unreachable!()
-    };
+    let rpc::GetDispatchState = req;
     let pause = server_state.execution_coordinator.dispatch_pause();
     send_response(&sink, &request_id, dispatch_state_result(pause));
 }
 
-pub(super) async fn handle_set_automation_paused(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_set_automation_paused(ctx: Dispatch, req: rpc::SetAutomationPaused) {
     let Dispatch {
         server_state,
         work_db,
@@ -2315,9 +2272,7 @@ pub(super) async fn handle_set_automation_paused(ctx: Dispatch, req: FrontendReq
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::SetAutomationPaused { paused, reason } = req else {
-        unreachable!()
-    };
+    let rpc::SetAutomationPaused { paused, reason } = req;
     {
         let coordinator = &server_state.execution_coordinator;
         let already = coordinator.is_automation_paused();
@@ -2430,16 +2385,14 @@ pub(super) async fn handle_set_automation_paused(ctx: Dispatch, req: FrontendReq
     }
 }
 
-pub(super) async fn handle_get_automation_state(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_get_automation_state(ctx: Dispatch, req: rpc::GetAutomationState) {
     let Dispatch {
         server_state,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::GetAutomationState = req else {
-        unreachable!()
-    };
+    let rpc::GetAutomationState = req;
     {
         let coordinator = &server_state.execution_coordinator;
         let paused = coordinator.is_automation_paused();

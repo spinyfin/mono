@@ -129,18 +129,31 @@ impl CaptureFixture {
             .decode_ms(0.0)
             .build();
         match req {
-            r @ FrontendRequest::CaptureSubmit { .. } => capture::handle_capture_submit(ctx, r).await,
-            r @ FrontendRequest::CaptureStatus { .. } => capture::handle_capture_status(ctx, r).await,
-            r @ FrontendRequest::CaptureWatch { .. } => capture::handle_capture_watch(ctx, r).await,
-            r @ FrontendRequest::CancelCapture { .. } => capture::handle_cancel_capture(ctx, r).await,
+            r @ FrontendRequest::CaptureSubmit { .. } => {
+                capture::handle_capture_submit(ctx, r.try_into().expect("matching capture request")).await
+            }
+            r @ FrontendRequest::CaptureStatus { .. } => {
+                capture::handle_capture_status(ctx, r.try_into().expect("matching capture request")).await
+            }
+            r @ FrontendRequest::CaptureWatch { .. } => {
+                capture::handle_capture_watch(ctx, r.try_into().expect("matching capture request")).await
+            }
+            r @ FrontendRequest::CancelCapture { .. } => {
+                capture::handle_cancel_capture(ctx, r.try_into().expect("matching capture request")).await
+            }
             r @ FrontendRequest::CaptureUploadSourceChunk { .. } => {
-                capture::handle_capture_upload_source_chunk(ctx, r).await
+                capture::handle_capture_upload_source_chunk(ctx, r.try_into().expect("matching capture request")).await
             }
             r @ FrontendRequest::DownloadCaptureResultChunk { .. } => {
-                capture::handle_download_capture_result_chunk(ctx, r).await
+                capture::handle_download_capture_result_chunk(ctx, r.try_into().expect("matching capture request"))
+                    .await
             }
-            r @ FrontendRequest::SetFeatureFlag { .. } => engine_meta::handle_set_feature_flag(ctx, r).await,
-            r @ FrontendRequest::UnsetFeatureFlag { .. } => engine_meta::handle_unset_feature_flag(ctx, r).await,
+            r @ FrontendRequest::SetFeatureFlag { .. } => {
+                engine_meta::handle_set_feature_flag(ctx, r.try_into().expect("matching capture request")).await
+            }
+            r @ FrontendRequest::UnsetFeatureFlag { .. } => {
+                engine_meta::handle_unset_feature_flag(ctx, r.try_into().expect("matching capture request")).await
+            }
             other => panic!("not a capture verb: {other:?}"),
         }
         sink.close();

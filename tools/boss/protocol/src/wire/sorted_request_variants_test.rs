@@ -26,8 +26,8 @@ fn assert_sorted(variants: &[&str]) {
 
 #[test]
 fn frontend_request_variants_are_alphabetically_sorted() {
-    let source = concat!(include_str!("requests.rs"), "\n", include_str!("requests_tail.rs"));
-    let mut variants = sorted_variants(source);
+    let mut variants = sorted_variants(include_str!("requests.rs"));
+    variants.extend(sorted_variants(include_str!("requests_tail.rs")));
     assert_sorted(crate::rpc::REQUEST_NAMES);
     variants.extend_from_slice(crate::rpc::REQUEST_NAMES);
     variants.sort_by_key(|name| name.to_ascii_lowercase());

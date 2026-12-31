@@ -68,7 +68,7 @@ pub fn register_metrics(registry: &Registry) {
     registry.register_counter(&ATTACHMENT_RATE_LIMITED);
 }
 
-pub(super) async fn handle_submit_attachment(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_submit_attachment(ctx: Dispatch, req: rpc::SubmitAttachment) {
     let Dispatch {
         server_state,
         work_db,
@@ -77,9 +77,7 @@ pub(super) async fn handle_submit_attachment(ctx: Dispatch, req: FrontendRequest
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::SubmitAttachment { run_id, path, caption } = req else {
-        unreachable!()
-    };
+    let rpc::SubmitAttachment { run_id, path, caption } = req;
 
     let caller = match proposals::attribute_caller(&server_state, &work_db, peer_pid, &run_id) {
         Ok(caller) => caller,
@@ -224,7 +222,7 @@ pub(super) async fn handle_submit_attachment(ctx: Dispatch, req: FrontendRequest
     }
 }
 
-pub(super) async fn handle_list_attachments(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_list_attachments(ctx: Dispatch, req: rpc::ListAttachments) {
     let Dispatch {
         server_state,
         work_db,
@@ -233,9 +231,7 @@ pub(super) async fn handle_list_attachments(ctx: Dispatch, req: FrontendRequest)
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::ListAttachments { run_id } = req else {
-        unreachable!()
-    };
+    let rpc::ListAttachments { run_id } = req;
 
     let caller = match proposals::attribute_caller(&server_state, &work_db, peer_pid, &run_id) {
         Ok(caller) => caller,
@@ -280,7 +276,7 @@ pub(super) async fn handle_list_attachments(ctx: Dispatch, req: FrontendRequest)
 /// `attribute_caller` would fail `AttributionUnresolved` here — this verb
 /// exists precisely because that path doesn't work for it, mirroring
 /// `handle_list_executions`.
-pub(super) async fn handle_list_attachments_for_work_item(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_list_attachments_for_work_item(ctx: Dispatch, req: rpc::ListAttachmentsForWorkItem) {
     let Dispatch {
         server_state,
         work_db,
@@ -288,13 +284,10 @@ pub(super) async fn handle_list_attachments_for_work_item(ctx: Dispatch, req: Fr
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::ListAttachmentsForWorkItem {
+    let rpc::ListAttachmentsForWorkItem {
         work_item_id,
         include_revision_chain,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     let work_item_id = match server_state.resolve_work_item_id(&work_item_id).await {
         Ok(id) => id,
         Err(err) => {

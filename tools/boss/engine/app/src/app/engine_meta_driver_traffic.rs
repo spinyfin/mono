@@ -4,7 +4,7 @@ use super::super::*;
 use super::DEFAULT_FLAG_CHANGE_SOURCE;
 use boss_protocol::DriverTrafficSplit;
 
-pub(crate) async fn handle_get_driver_traffic_split(ctx: Dispatch, req: FrontendRequest) {
+pub(crate) async fn handle_get_driver_traffic_split(ctx: Dispatch, req: rpc::GetDriverTrafficSplit) {
     let Dispatch {
         server_state,
         work_db,
@@ -12,9 +12,7 @@ pub(crate) async fn handle_get_driver_traffic_split(ctx: Dispatch, req: Frontend
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::GetDriverTrafficSplit = req else {
-        unreachable!()
-    };
+    let rpc::GetDriverTrafficSplit = req;
     if let Err(err) = work_db.get_driver_traffic_split() {
         send_work_error(&sink, &request_id, err);
         return;
@@ -22,10 +20,8 @@ pub(crate) async fn handle_get_driver_traffic_split(ctx: Dispatch, req: Frontend
     send_response(&sink, &request_id, server_state.traffic_split_event());
 }
 
-pub(crate) async fn handle_set_driver_traffic_split(ctx: Dispatch, req: FrontendRequest) {
-    let FrontendRequest::SetDriverTrafficSplit { split } = req else {
-        unreachable!()
-    };
+pub(crate) async fn handle_set_driver_traffic_split(ctx: Dispatch, req: rpc::SetDriverTrafficSplit) {
+    let rpc::SetDriverTrafficSplit { split } = req;
     let before = ctx.work_db.get_driver_traffic_split().ok();
     let caller_class = ctx
         .server_state
@@ -56,10 +52,8 @@ fn driver_traffic_levels_flag_off_error(ctx: &Dispatch) -> bool {
     true
 }
 
-pub(crate) async fn handle_set_driver_traffic_level(ctx: Dispatch, req: FrontendRequest) {
-    let FrontendRequest::SetDriverTrafficLevel { driver, level } = req else {
-        unreachable!()
-    };
+pub(crate) async fn handle_set_driver_traffic_level(ctx: Dispatch, req: rpc::SetDriverTrafficLevel) {
+    let rpc::SetDriverTrafficLevel { driver, level } = req;
     if driver_traffic_levels_flag_off_error(&ctx) {
         return;
     }
@@ -78,7 +72,7 @@ pub(crate) async fn handle_set_driver_traffic_level(ctx: Dispatch, req: Frontend
     reply_driver_traffic_split(ctx, proposed, result, before, caller_class).await;
 }
 
-pub(crate) async fn handle_preview_driver_traffic_level(ctx: Dispatch, req: FrontendRequest) {
+pub(crate) async fn handle_preview_driver_traffic_level(ctx: Dispatch, req: rpc::PreviewDriverTrafficLevel) {
     let Dispatch {
         server_state,
         work_db,
@@ -86,9 +80,7 @@ pub(crate) async fn handle_preview_driver_traffic_level(ctx: Dispatch, req: Fron
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::PreviewDriverTrafficLevel { driver, level } = req else {
-        unreachable!()
-    };
+    let rpc::PreviewDriverTrafficLevel { driver, level } = req;
     if !server_state
         .feature_flags
         .is_enabled(boss_feature_flags::DRIVER_TRAFFIC_LEVELS_FLAG)

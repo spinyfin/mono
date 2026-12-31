@@ -2,16 +2,14 @@
 
 use super::*;
 
-pub(in crate::app) async fn handle_get_settings(ctx: Dispatch, req: FrontendRequest) {
+pub(in crate::app) async fn handle_get_settings(ctx: Dispatch, req: rpc::GetSettings) {
     let Dispatch {
         server_state,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::GetSettings = req else {
-        unreachable!()
-    };
+    let rpc::GetSettings = req;
     {
         let snapshots = server_state.settings.snapshot_all();
         let throttle = match boss_engine_runtime::worker_throttle::snapshot(&server_state.work_db) {
@@ -87,16 +85,14 @@ fn offsite_wire(
     }
 }
 
-pub(in crate::app) async fn handle_get_offsite_backup(ctx: Dispatch, req: FrontendRequest) {
+pub(in crate::app) async fn handle_get_offsite_backup(ctx: Dispatch, req: rpc::GetOffsiteBackup) {
     let Dispatch {
         server_state,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::GetOffsiteBackup = req else {
-        unreachable!()
-    };
+    let rpc::GetOffsiteBackup = req;
     let settings = match server_state.settings.offsite_config() {
         Ok(config) => offsite_wire(&config, None),
         Err(err) => offsite_wire(
@@ -107,22 +103,19 @@ pub(in crate::app) async fn handle_get_offsite_backup(ctx: Dispatch, req: Fronte
     send_response(&sink, &request_id, FrontendEvent::OffsiteBackupSettings { settings });
 }
 
-pub(in crate::app) async fn handle_set_offsite_backup(ctx: Dispatch, req: FrontendRequest) {
+pub(in crate::app) async fn handle_set_offsite_backup(ctx: Dispatch, req: rpc::SetOffsiteBackup) {
     let Dispatch {
         server_state,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::SetOffsiteBackup {
+    let rpc::SetOffsiteBackup {
         enabled,
         destination,
         keep_hourly,
         keep_daily,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     let config = boss_engine_offsite_backup::OffsiteConfig {
         enabled,
         destination: destination
@@ -150,22 +143,19 @@ pub(in crate::app) async fn handle_set_offsite_backup(ctx: Dispatch, req: Fronte
     }
 }
 
-pub(in crate::app) async fn handle_set_setting(ctx: Dispatch, req: FrontendRequest) {
+pub(in crate::app) async fn handle_set_setting(ctx: Dispatch, req: rpc::SetSetting) {
     let Dispatch {
         server_state,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::SetSetting {
+    let rpc::SetSetting {
         key,
         enabled,
         value,
         int_value,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     let is_bool = key == boss_engine_runtime::worker_throttle::SETTING_KEY
         || boss_engine_runtime::settings::SettingsStore::is_bool_setting(&key);
     let is_string = boss_engine_runtime::settings::SettingsStore::is_string_setting(&key);

@@ -452,7 +452,7 @@ pub(super) fn send_rejection(sink: &SessionSink, request_id: &str, error: Propos
     send_response(sink, request_id, FrontendEvent::ProposalRejected { error });
 }
 
-pub(super) async fn handle_submit_proposal(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_submit_proposal(ctx: Dispatch, req: rpc::SubmitProposal) {
     let Dispatch {
         server_state,
         work_db,
@@ -461,15 +461,12 @@ pub(super) async fn handle_submit_proposal(ctx: Dispatch, req: FrontendRequest) 
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::SubmitProposal {
+    let rpc::SubmitProposal {
         run_id,
         kind,
         payload,
         idempotency_key,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
 
     let caller = match attribute_peer(&server_state, &work_db, peer_pid, &run_id, true) {
         Ok(caller) => caller,
@@ -1696,7 +1693,7 @@ impl Accepted {
     }
 }
 
-pub(super) async fn handle_list_proposals(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_list_proposals(ctx: Dispatch, req: rpc::ListProposals) {
     let Dispatch {
         server_state,
         work_db,
@@ -1705,9 +1702,7 @@ pub(super) async fn handle_list_proposals(ctx: Dispatch, req: FrontendRequest) {
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::ListProposals { run_id, kind, state } = req else {
-        unreachable!()
-    };
+    let rpc::ListProposals { run_id, kind, state } = req;
 
     let caller = match attribute_caller(&server_state, &work_db, peer_pid, &run_id) {
         Ok(caller) => caller,

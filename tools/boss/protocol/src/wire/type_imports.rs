@@ -24,7 +24,6 @@ pub(super) use crate::types::AutomationRun;
 pub(super) use crate::types::BackgroundWorkItem;
 pub(super) use crate::types::BoardDropTarget;
 pub(super) use crate::types::CiBudgetSnapshot;
-pub(super) use crate::types::CiRemediation;
 pub(super) use crate::types::CommentAnchor;
 pub(super) use crate::types::CommentThreadEntry;
 pub(super) use crate::types::CommentWithThread;
