@@ -10,8 +10,8 @@ use boss_engine_router::{
 };
 use boss_protocol::{
     CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX, DRIVER_SLUG_AGY, DRIVER_SLUG_AGY_3P, DRIVER_SLUG_BEDROCK,
-    DRIVER_SLUG_KIRO, DRIVER_SLUG_OPENROUTER, DriverQuotaEntry, DriverQuotaLimit, DriverQuotaOutcome,
-    DriverQuotaWindow, DriverTrafficSplit, ExecutionKind, MINUTES_PER_WEEK, TaskKind,
+    DRIVER_SLUG_KIRO, DRIVER_SLUG_OPENROUTER, DRIVER_SLUG_OPENROUTER_ERGO, DriverQuotaEntry, DriverQuotaLimit,
+    DriverQuotaOutcome, DriverQuotaWindow, DriverTrafficSplit, ExecutionKind, MINUTES_PER_WEEK, TaskKind,
 };
 use boss_work_db::{
     CLI_ADMISSION_RETRY_SECS, CONCURRENCY_RECHECK_SECS, RouterFleetInputs, RouterFleetLive, RouterFleetQueued, WorkDb,
@@ -38,6 +38,9 @@ pub(crate) fn map_fleet_snapshot(inputs: RouterFleetInputs, now_epoch_s: i64) ->
 
     let mut drivers = BTreeMap::new();
     for slug in &DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
+        if *slug == DRIVER_SLUG_OPENROUTER_ERGO {
+            continue;
+        }
         drivers.insert(
             (*slug).to_owned(),
             DriverState {
@@ -85,7 +88,7 @@ pub(crate) fn driver_enabled(inputs: &RouterFleetInputs, driver: &str) -> bool {
     }
     match driver {
         DRIVER_SLUG_BEDROCK => inputs.bedrock_traffic_allocation,
-        DRIVER_SLUG_OPENROUTER => inputs.openrouter_traffic_allocation,
+        DRIVER_SLUG_OPENROUTER | DRIVER_SLUG_OPENROUTER_ERGO => inputs.openrouter_traffic_allocation,
         _ => true,
     }
 }

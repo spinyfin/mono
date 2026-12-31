@@ -34,6 +34,7 @@ fn todays_custom_split() -> DriverTrafficSplit {
         kiro: 0,
         bedrock: 0,
         openrouter: 0,
+        openrouter_ergo: 0,
     }
 }
 

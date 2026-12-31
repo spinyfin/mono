@@ -1915,6 +1915,7 @@ fn incident_split() -> boss_protocol::DriverTrafficSplit {
         kiro: 30,
         bedrock: 0,
         openrouter: 0,
+        openrouter_ergo: 0,
     }
 }
 

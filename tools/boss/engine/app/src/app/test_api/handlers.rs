@@ -266,6 +266,7 @@ pub mod engine_meta {
         handle_get_driver_traffic_split,
         handle_set_bedrock_max_workers,
         handle_set_openrouter_max_workers,
+        handle_set_openrouter_ergo_max_workers,
         handle_sol_comparison_report,
         handle_get_review_drivers,
         handle_set_review_drivers,

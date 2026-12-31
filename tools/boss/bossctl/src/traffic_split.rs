@@ -4,9 +4,9 @@ use anyhow::{Context, Result, bail};
 use boss_protocol::{
     BedrockBudgetState, BedrockConcurrencyLimit, BedrockMonthlyBudgetStatus, DRIVER_LABEL_AGY_3P, DRIVER_QUOTA_ORDER,
     DRIVER_SLUG_AGY, DRIVER_SLUG_AGY_3P, DRIVER_SLUG_BEDROCK, DRIVER_SLUG_CLAUDE, DRIVER_SLUG_CODEX, DRIVER_SLUG_GROK,
-    DRIVER_SLUG_KIRO, DRIVER_SLUG_OPENROUTER, DriverEffectiveRouting, DriverPacingOverride, DriverPacingStatus,
-    DriverTrafficLevel, DriverTrafficLevelsStatus, DriverTrafficSplit, FrontendEvent, FrontendRequest,
-    OpenRouterWeeklyBudgetStatus,
+    DRIVER_SLUG_KIRO, DRIVER_SLUG_OPENROUTER, DRIVER_SLUG_OPENROUTER_ERGO, DriverEffectiveRouting,
+    DriverPacingOverride, DriverPacingStatus, DriverTrafficLevel, DriverTrafficLevelsStatus, DriverTrafficSplit,
+    FrontendEvent, FrontendRequest, OpenRouterHostThrottleStats, OpenRouterWeeklyBudgetStatus,
 };
 
 #[derive(Debug, Default, PartialEq, Eq, bon::Builder)]
@@ -21,6 +21,7 @@ pub(crate) struct TrafficSplitArgs {
     pub(crate) kiro: Option<u8>,
     pub(crate) bedrock: Option<u8>,
     pub(crate) openrouter: Option<u8>,
+    pub(crate) openrouter_ergo: Option<u8>,
     /// One-driver level, e.g. `grok=a_lot`. Exact percentage flags keep working
     /// and return to a custom split.
     pub(crate) level: Option<String>,
@@ -44,6 +45,7 @@ impl TrafficSplitArgs {
             && self.kiro.is_none()
             && self.bedrock.is_none()
             && self.openrouter.is_none()
+            && self.openrouter_ergo.is_none()
         {
             return Ok(None);
         }
@@ -57,6 +59,7 @@ impl TrafficSplitArgs {
         split.kiro = self.kiro.unwrap_or(0);
         split.bedrock = self.bedrock.unwrap_or(0);
         split.openrouter = self.openrouter.unwrap_or(0);
+        split.openrouter_ergo = self.openrouter_ergo.unwrap_or(0);
         split.validate()?;
         Ok(Some(split))
     }
@@ -77,6 +80,7 @@ fn parse_set_spec(spec: &str) -> Result<DriverTrafficSplit> {
     let mut kiro: Option<u8> = None;
     let mut bedrock: Option<u8> = None;
     let mut openrouter: Option<u8> = None;
+    let mut openrouter_ergo: Option<u8> = None;
     for entry in trimmed.split(',') {
         let Some((raw_driver, raw_pct)) = entry.split_once('=') else {
             bail!("invalid driver share '{entry}'; expected driver=percentage");
@@ -95,8 +99,9 @@ fn parse_set_spec(spec: &str) -> Result<DriverTrafficSplit> {
             DRIVER_SLUG_KIRO => &mut kiro,
             DRIVER_SLUG_BEDROCK => &mut bedrock,
             DRIVER_SLUG_OPENROUTER => &mut openrouter,
+            DRIVER_SLUG_OPENROUTER_ERGO => &mut openrouter_ergo,
             _ => bail!(
-                "unknown driver '{driver}'; expected one of grok, claude, codex, agy, agy-3p, kiro, bedrock, openrouter"
+                "unknown driver '{driver}'; expected one of grok, claude, codex, agy, agy-3p, kiro, bedrock, openrouter, openrouter-ergo"
             ),
         };
         if slot.is_some() {
@@ -114,6 +119,7 @@ fn parse_set_spec(spec: &str) -> Result<DriverTrafficSplit> {
     split.kiro = kiro.unwrap_or(0);
     split.bedrock = bedrock.unwrap_or(0);
     split.openrouter = openrouter.unwrap_or(0);
+    split.openrouter_ergo = openrouter_ergo.unwrap_or(0);
     Ok(split)
 }
 
@@ -191,6 +197,16 @@ fn bedrock_concurrency_lines(cap: &BedrockConcurrencyLimit) -> Vec<String> {
 
 fn openrouter_budget_lines(budget: &OpenRouterWeeklyBudgetStatus) -> Vec<String> {
     let mut lines = vec![format!("OpenRouter weekly budget: {}", budget.summary())];
+    for model in &budget.by_model {
+        lines.push(format!(
+            "  {}: {} this week (reported {}, estimated {}, reserved {})",
+            model.display_name,
+            OpenRouterWeeklyBudgetStatus::format_microusd(model.spent_microusd),
+            OpenRouterWeeklyBudgetStatus::format_microusd(model.reported_microusd),
+            OpenRouterWeeklyBudgetStatus::format_microusd(model.estimated_microusd),
+            OpenRouterWeeklyBudgetStatus::format_microusd(model.reserved_microusd),
+        ));
+    }
     if let Some(reason) = &budget.reason {
         lines.push(format!("  {reason}"));
     }
@@ -332,6 +348,38 @@ fn render_bedrock_budget(budget: &BedrockMonthlyBudgetStatus, json: bool, audite
     }
 }
 
+fn openrouter_throttling_lines(stats: &[OpenRouterHostThrottleStats]) -> Vec<String> {
+    if stats.is_empty() {
+        return Vec::new();
+    }
+    let window_days = stats[0].window_days;
+    let mut lines = vec![format!(
+        "OpenRouter recent throttling by host (last {window_days} days):"
+    )];
+    for row in stats {
+        let model = if row.model.is_empty() {
+            "unknown model"
+        } else {
+            row.model.as_str()
+        };
+        let host = if row.serving_provider.is_empty() {
+            "(unnamed)"
+        } else {
+            row.serving_provider.as_str()
+        };
+        let pct = if row.requests == 0 {
+            0.0
+        } else {
+            row.throttled as f64 * 100.0 / row.requests as f64
+        };
+        lines.push(format!(
+            "  {model} / {host}: {} / {} throttled ({pct:.1}%), {} failed",
+            row.throttled, row.requests, row.failed
+        ));
+    }
+    lines
+}
+
 /// `audited` is true only for the write path: the engine appends the audit
 /// record for the change before replying, so the CLI can say so.
 fn render_with_audit(view: &TrafficSplitView, json: bool, audited: bool) -> Result<String> {
@@ -360,6 +408,15 @@ fn render_with_audit(view: &TrafficSplitView, json: bool, audited: bool) -> Resu
         }
         if let Some(setting) = &view.routing.openrouter_max_workers {
             result["openrouter_max_workers"] = serde_json::to_value(setting)?;
+        }
+        if let Some(setting) = &view.routing.openrouter_ergo_max_workers {
+            result["openrouter_ergo_max_workers"] = serde_json::to_value(setting)?;
+        }
+        if let Some(qual) = &view.routing.openrouter_deepseek_qualification {
+            result["openrouter_deepseek_qualification"] = serde_json::to_value(qual)?;
+        }
+        if !view.routing.openrouter_host_throttling.is_empty() {
+            result["openrouter_host_throttling"] = serde_json::to_value(&view.routing.openrouter_host_throttling)?;
         }
         if !view.routing.pacing.is_empty() {
             result["pacing"] = serde_json::to_value(&view.routing.pacing)?;
@@ -399,10 +456,20 @@ fn render_with_audit(view: &TrafficSplitView, json: bool, audited: bool) -> Resu
                 lines.last_mut().unwrap().push_str(&format!(" — {DRIVER_LABEL_AGY_3P}"));
             }
             if driver == DRIVER_SLUG_OPENROUTER {
-                lines
-                    .last_mut()
-                    .unwrap()
-                    .push_str(" — of small coding tasks and revisions only");
+                let mut note =
+                    " — DeepSeek V4.1 Flash (small coding tasks and small revisions only)".to_owned();
+                if let Some(qual) = view.routing.openrouter_deepseek_qualification {
+                    note.push_str(&format!(
+                        "; {} of {} launches in the last {} days qualified",
+                        qual.qualified_launches, qual.total_launches, qual.window_days
+                    ));
+                }
+                lines.last_mut().unwrap().push_str(&note);
+            }
+            if driver == DRIVER_SLUG_OPENROUTER_ERGO {
+                lines.last_mut().unwrap().push_str(
+                    " — Amazon Ergo 1.0 (same work as Bedrock: standard coding, CI fixes, conflict resolution)",
+                );
             }
         }
         if view.routing.all_unavailable {
@@ -458,11 +525,18 @@ fn render_with_audit(view: &TrafficSplitView, json: bool, audited: bool) -> Resu
             lines.extend(bedrock_budget_lines(budget));
         }
         if let Some(setting) = &view.routing.openrouter_max_workers {
-            lines.push(crate::openrouter_concurrency::maximum_line(setting));
+            lines.push(crate::openrouter_concurrency::maximum_line(
+                "OpenRouter DeepSeek",
+                setting,
+            ));
+        }
+        if let Some(setting) = &view.routing.openrouter_ergo_max_workers {
+            lines.push(crate::openrouter_concurrency::maximum_line("OpenRouter Ergo", setting));
         }
         if let Some(budget) = &view.routing.openrouter_budget {
             lines.extend(openrouter_budget_lines(budget));
         }
+        lines.extend(openrouter_throttling_lines(&view.routing.openrouter_host_throttling));
         if audited {
             lines.push("recorded in engine audit log".to_owned());
         }
@@ -643,7 +717,9 @@ fn parse_level_spec(spec: &str) -> Result<(String, DriverTrafficLevel)> {
         .iter()
         .all(|known| *known != driver)
     {
-        bail!("unknown driver '{driver}'; expected one of grok, claude, codex, agy, agy-3p, kiro, bedrock, openrouter");
+        bail!(
+            "unknown driver '{driver}'; expected one of grok, claude, codex, agy, agy-3p, kiro, bedrock, openrouter, openrouter-ergo"
+        );
     }
     let level: DriverTrafficLevel = raw_level.trim().parse()?;
     Ok((driver.to_owned(), level))
@@ -722,6 +798,7 @@ mod tests {
                     kiro,
                     bedrock,
                     openrouter,
+                    openrouter_ergo,
                     level: _,
                 },
         } = cli.command
@@ -738,6 +815,7 @@ mod tests {
             .maybe_kiro(kiro)
             .maybe_bedrock(bedrock)
             .maybe_openrouter(openrouter)
+            .maybe_openrouter_ergo(openrouter_ergo)
             .build()
             .into_target_split()
             .unwrap()
@@ -833,7 +911,12 @@ mod tests {
         assert!(
             render(&omitted, false)
                 .unwrap()
-                .contains("openrouter: 0% — of small coding tasks and revisions only")
+                .contains("openrouter: 0% — DeepSeek V4.1 Flash (small coding tasks and small revisions only")
+        );
+        assert!(
+            render(&omitted, false)
+                .unwrap()
+                .contains("openrouter-ergo: 0% — Amazon Ergo 1.0 (same work as Bedrock")
         );
         let json: serde_json::Value = serde_json::from_str(&render(&omitted, true).unwrap()).unwrap();
         assert_eq!(json["openrouter"], 0);
@@ -888,6 +971,9 @@ mod tests {
                 bedrock_concurrency: None,
                 bedrock_max_workers: None,
                 openrouter_max_workers: None,
+                openrouter_ergo_max_workers: None,
+                openrouter_deepseek_qualification: None,
+                openrouter_host_throttling: Vec::new(),
                 bedrock_budget: None,
                 openrouter_budget: None,
                 pacing: Vec::new(),
@@ -918,6 +1004,9 @@ mod tests {
                 bedrock_concurrency: None,
                 bedrock_max_workers: None,
                 openrouter_max_workers: None,
+                openrouter_ergo_max_workers: None,
+                openrouter_deepseek_qualification: None,
+                openrouter_host_throttling: Vec::new(),
                 bedrock_budget: None,
                 openrouter_budget: None,
                 pacing: Vec::new(),
@@ -960,6 +1049,9 @@ mod tests {
                 bedrock_concurrency: None,
                 bedrock_max_workers: None,
                 openrouter_max_workers: None,
+                openrouter_ergo_max_workers: None,
+                openrouter_deepseek_qualification: None,
+                openrouter_host_throttling: Vec::new(),
                 bedrock_budget: None,
                 openrouter_budget: None,
                 pacing: Vec::new(),
@@ -1274,6 +1366,7 @@ mod tests {
             codex: DriverTrafficLevel::ALittle,
             bedrock: DriverTrafficLevel::ALittle,
             openrouter: DriverTrafficLevel::Off,
+            openrouter_ergo: DriverTrafficLevel::Off,
             claude: DriverTrafficLevel::Off,
             kiro: DriverTrafficLevel::Off,
         };
@@ -1420,6 +1513,9 @@ mod tests {
                 bedrock_concurrency: None,
                 bedrock_max_workers: None,
                 openrouter_max_workers: None,
+                openrouter_ergo_max_workers: None,
+                openrouter_deepseek_qualification: None,
+                openrouter_host_throttling: Vec::new(),
                 bedrock_budget: None,
                 openrouter_budget: None,
                 pacing: vec![status.clone()],
@@ -1479,6 +1575,9 @@ mod tests {
                         bedrock_concurrency: None,
                         bedrock_max_workers: None,
                         openrouter_max_workers: None,
+                        openrouter_ergo_max_workers: None,
+                        openrouter_deepseek_qualification: None,
+                        openrouter_host_throttling: Vec::new(),
                         bedrock_budget: None,
                         openrouter_budget: None,
                         pacing: vec![

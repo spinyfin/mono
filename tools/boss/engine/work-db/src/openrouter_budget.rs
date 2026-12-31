@@ -3,14 +3,17 @@ use boss_engine_storage_values::provider_requests::OPENROUTER_GATEWAY;
 use boss_engine_utils::iso8601::{format_epoch_iso8601, parse_stored_timestamp};
 use boss_protocol::{
     DEFAULT_OPENROUTER_WEEKLY_BUDGET_USD, DRIVER_SLUG_OPENROUTER, MICROUSD_PER_USD,
-    OPENROUTER_BUDGET_NEAR_LIMIT_PERCENT, OpenRouterBudgetState, OpenRouterWeeklyBudgetStatus,
+    OPENROUTER_BUDGET_NEAR_LIMIT_PERCENT, OpenRouterBudgetState, OpenRouterHostThrottleStats, OpenRouterModelSpend,
+    OpenRouterWeeklyBudgetStatus,
 };
 #[cfg(test)]
 use chrono::{Datelike, FixedOffset, NaiveDate, TimeZone};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use super::*;
+
+pub const OPENROUTER_STATS_WINDOW_DAYS: u32 = 7;
 
 pub const METADATA_KEY_OPENROUTER_WEEKLY_BUDGET_USD: &str = "openrouter_weekly_budget_usd";
 pub const OPENROUTER_WEEKLY_BUDGET_UNAVAILABLE_RECHECK_SECS: i64 = 60;
@@ -395,6 +398,34 @@ fn query_provider_rows(
     Ok(by_run)
 }
 
+#[derive(Debug, Default)]
+struct ModelSpendAccum {
+    reported_nanos: i128,
+    estimated_microusd: i128,
+    reserved_microusd: i128,
+    uncosted_runs: u32,
+    unmeasured_runs: u32,
+}
+
+impl ModelSpendAccum {
+    fn into_status(self, model: &'static OpenRouterModel) -> OpenRouterModelSpend {
+        let reported_microusd = div_ceil_positive(self.reported_nanos, NANOS_PER_MICROUSD);
+        let spent_microusd = reported_microusd
+            .saturating_add(self.estimated_microusd)
+            .saturating_add(self.reserved_microusd);
+        OpenRouterModelSpend::builder()
+            .model(model.spec.id)
+            .display_name(model.spec.display_name)
+            .spent_microusd(i64::try_from(spent_microusd).unwrap_or(i64::MAX))
+            .reported_microusd(i64::try_from(reported_microusd).unwrap_or(i64::MAX))
+            .estimated_microusd(i64::try_from(self.estimated_microusd).unwrap_or(i64::MAX))
+            .reserved_microusd(i64::try_from(self.reserved_microusd).unwrap_or(i64::MAX))
+            .uncosted_runs(self.uncosted_runs)
+            .unmeasured_runs(self.unmeasured_runs)
+            .build()
+    }
+}
+
 fn evaluate_inner(conn: &Connection, now_epoch_s: i64, tz: WeekZone) -> Result<OpenRouterWeeklyBudgetStatus> {
     let window = week_window_in_tz(now_epoch_s, tz)?;
     let limit_usd = match load_limit_usd(conn) {
@@ -408,6 +439,10 @@ fn evaluate_inner(conn: &Connection, now_epoch_s: i64, tz: WeekZone) -> Result<O
     let mut uncosted_runs: u32 = 0;
     let mut unmeasured_runs: u32 = 0;
     let week_scoped = week_scoped_read_enabled(conn);
+    let mut by_model: BTreeMap<&'static str, ModelSpendAccum> = openrouter_models::OpenRouterModelId::ALL
+        .iter()
+        .map(|&id| (id.id(), ModelSpendAccum::default()))
+        .collect();
     let runs = query_runs(conn, &window, week_scoped)?;
     let provider_rows_by_run = query_provider_rows(conn, &window, week_scoped)?;
 
@@ -419,6 +454,7 @@ fn evaluate_inner(conn: &Connection, now_epoch_s: i64, tz: WeekZone) -> Result<O
             continue;
         }
         let model = resolve_run_model(&run);
+        let model_accum = by_model.entry(model.spec.id).or_default();
         let run_has_tokens = has_run_tokens(&run);
         let provider_rows = provider_rows_by_run.get(&run.id).map(Vec::as_slice).unwrap_or(&[]);
         if !provider_rows.is_empty() {
@@ -427,7 +463,9 @@ fn evaluate_inner(conn: &Connection, now_epoch_s: i64, tz: WeekZone) -> Result<O
             let mut run_uncosted = false;
             let mut fallback_uncosted: i64 = 0;
             for row in provider_rows {
-                reported_nanos = reported_nanos.saturating_add(i128::from(row.reported_cost_nanos.max(0)));
+                let row_nanos = i128::from(row.reported_cost_nanos.max(0));
+                reported_nanos = reported_nanos.saturating_add(row_nanos);
+                model_accum.reported_nanos = model_accum.reported_nanos.saturating_add(row_nanos);
                 total_requests = total_requests.saturating_add(row.requests);
                 total_failed = total_failed.saturating_add(row.failed);
                 if row.uncosted <= 0 {
@@ -441,31 +479,37 @@ fn evaluate_inner(conn: &Connection, now_epoch_s: i64, tz: WeekZone) -> Result<O
                 let host_priced = model.host_rates(&row.serving_provider).is_some();
                 if !row_tokens.is_zero() && (host_priced || !run_has_tokens) {
                     let rates = model.estimate_rates(Some(&row.serving_provider));
-                    estimated_microusd = estimated_microusd.saturating_add(i128::from(
+                    let est = i128::from(
                         row_tokens
                             .scaled(row.uncosted.min(row_successful), row_successful)
                             .estimate_microusd(rates),
-                    ));
+                    );
+                    estimated_microusd = estimated_microusd.saturating_add(est);
+                    model_accum.estimated_microusd = model_accum.estimated_microusd.saturating_add(est);
                 } else {
                     fallback_uncosted = fallback_uncosted.saturating_add(row.uncosted);
                 }
             }
             if run_uncosted {
                 uncosted_runs = uncosted_runs.saturating_add(1);
+                model_accum.uncosted_runs = model_accum.uncosted_runs.saturating_add(1);
             }
             if fallback_uncosted > 0 && run_has_tokens {
                 let successful = total_requests.saturating_sub(total_failed).max(1);
                 let rates = model.estimate_rates(None);
-                estimated_microusd = estimated_microusd.saturating_add(i128::from(
+                let est = i128::from(
                     run_tokens(&run)
                         .scaled(fallback_uncosted.min(successful), successful)
                         .estimate_microusd(rates),
-                ));
+                );
+                estimated_microusd = estimated_microusd.saturating_add(est);
+                model_accum.estimated_microusd = model_accum.estimated_microusd.saturating_add(est);
             }
         } else if run_has_tokens {
             let rates = model.estimate_rates(None);
-            estimated_microusd =
-                estimated_microusd.saturating_add(i128::from(run_tokens(&run).estimate_microusd(rates)));
+            let est = i128::from(run_tokens(&run).estimate_microusd(rates));
+            estimated_microusd = estimated_microusd.saturating_add(est);
+            model_accum.estimated_microusd = model_accum.estimated_microusd.saturating_add(est);
         } else {
             let run_is_finished = run.finished_at.is_some()
                 || !matches!(
@@ -474,8 +518,10 @@ fn evaluate_inner(conn: &Connection, now_epoch_s: i64, tz: WeekZone) -> Result<O
                 );
             if run_is_finished {
                 unmeasured_runs = unmeasured_runs.saturating_add(1);
-                reserved_microusd =
-                    reserved_microusd.saturating_add(i128::from(OPENROUTER_UNMEASURED_RUN_RESERVATION_MICROUSD));
+                model_accum.unmeasured_runs = model_accum.unmeasured_runs.saturating_add(1);
+                let res = i128::from(OPENROUTER_UNMEASURED_RUN_RESERVATION_MICROUSD);
+                reserved_microusd = reserved_microusd.saturating_add(res);
+                model_accum.reserved_microusd = model_accum.reserved_microusd.saturating_add(res);
             }
         }
     }
@@ -537,6 +583,14 @@ fn evaluate_inner(conn: &Connection, now_epoch_s: i64, tz: WeekZone) -> Result<O
         (OpenRouterBudgetState::Ok, false, None)
     };
 
+    let by_model_statuses: Vec<OpenRouterModelSpend> = openrouter_models::OpenRouterModelId::ALL
+        .iter()
+        .map(|&id| {
+            let model = openrouter_models::definition(id);
+            by_model.remove(id.id()).unwrap_or_default().into_status(model)
+        })
+        .collect();
+
     Ok(OpenRouterWeeklyBudgetStatus::builder()
         .week_key(window.week_key)
         .limit_usd(limit_usd)
@@ -550,7 +604,93 @@ fn evaluate_inner(conn: &Connection, now_epoch_s: i64, tz: WeekZone) -> Result<O
         .resets_at_epoch_s(window.resets_at_epoch_s)
         .uncosted_runs(uncosted_runs)
         .unmeasured_runs(unmeasured_runs)
+        .by_model(by_model_statuses)
         .build())
+}
+
+/// Recent OpenRouter request and throttling totals grouped by `(model, serving_provider)`.
+pub(crate) fn recent_host_throttling(conn: &Connection, now_epoch_s: i64) -> Result<Vec<OpenRouterHostThrottleStats>> {
+    let cutoff = now_epoch_s.saturating_sub(i64::from(OPENROUTER_STATS_WINDOW_DAYS) * 86_400);
+    let mut stmt = conn.prepare_cached(
+        "SELECT wr.id, wr.model, we.model, wr.created_at, wr.started_at, wr.finished_at,
+                p.serving_provider, p.requests, p.throttled, p.failed
+           FROM run_provider_requests p
+           JOIN work_runs wr ON wr.id = p.run_id
+           JOIN work_executions we ON we.id = wr.execution_id
+          WHERE p.gateway = ?1",
+    )?;
+    let mut totals: BTreeMap<(String, String), (u64, u64, u64)> = BTreeMap::new();
+    let rows = stmt.query_map(params![OPENROUTER_GATEWAY], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, Option<String>>(4)?,
+            row.get::<_, Option<String>>(5)?,
+            row.get::<_, String>(6)?,
+            row.get::<_, i64>(7)?,
+            row.get::<_, i64>(8)?,
+            row.get::<_, i64>(9)?,
+        ))
+    })?;
+    for row in rows {
+        let (
+            run_id,
+            run_model,
+            exec_model,
+            created_at,
+            started_at,
+            finished_at,
+            serving_provider,
+            requests,
+            throttled,
+            failed,
+        ) = row?;
+        let created = parse_stored_timestamp(&created_at);
+        let started = started_at.as_deref().and_then(parse_stored_timestamp);
+        let finished = finished_at.as_deref().and_then(parse_stored_timestamp);
+        let activity_epoch = finished.or(started).or(created);
+        let Some(epoch) = activity_epoch else {
+            tracing::debug!(run_id, "skipping run with unreadable timestamp in throttling stats");
+            continue;
+        };
+        if epoch < cutoff {
+            continue;
+        }
+        let model = [run_model.as_deref(), exec_model.as_deref()]
+            .into_iter()
+            .flatten()
+            .filter(|name| !name.is_empty() && *name != "<synthetic>")
+            .find_map(openrouter_models::find)
+            .map_or("", |def| def.spec.id)
+            .to_owned();
+        let entry = totals.entry((model, serving_provider)).or_default();
+        entry.0 = entry.0.saturating_add(u64::try_from(requests.max(0)).unwrap_or(0));
+        entry.1 = entry.1.saturating_add(u64::try_from(throttled.max(0)).unwrap_or(0));
+        entry.2 = entry.2.saturating_add(u64::try_from(failed.max(0)).unwrap_or(0));
+    }
+    let mut stats: Vec<OpenRouterHostThrottleStats> = totals
+        .into_iter()
+        .map(|((model, serving_provider), (requests, throttled, failed))| {
+            OpenRouterHostThrottleStats::builder()
+                .model(model)
+                .serving_provider(serving_provider)
+                .requests(requests)
+                .throttled(throttled)
+                .failed(failed)
+                .window_days(OPENROUTER_STATS_WINDOW_DAYS)
+                .build()
+        })
+        .collect();
+    stats.sort_by(|a, b| {
+        b.throttled
+            .cmp(&a.throttled)
+            .then_with(|| b.requests.cmp(&a.requests))
+            .then_with(|| a.model.cmp(&b.model))
+            .then_with(|| a.serving_provider.cmp(&b.serving_provider))
+    });
+    Ok(stats)
 }
 
 pub(crate) fn evaluate(conn: &Connection, now_epoch_s: i64, tz: WeekZone) -> OpenRouterWeeklyBudgetStatus {

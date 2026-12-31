@@ -1,8 +1,9 @@
 //! Global driver traffic allocation: how ordinary dispatch is split between
-//! the `grok`, `claude`, `codex`, `agy`, `agy-3p`, `kiro`, `bedrock`, and
-//! `openrouter` drivers. The `openrouter` share applies only among the small
-//! coding tasks and small revisions of implementation tasks that driver
-//! qualifies for, not among all work.
+//! the `grok`, `claude`, `codex`, `agy`, `agy-3p`, `kiro`, `bedrock`,
+//! `openrouter` (DeepSeek V4.1 Flash), and `openrouter-ergo` (Amazon Ergo 1.0)
+//! shares. The `openrouter` share applies only among the small coding tasks and
+//! small revisions of implementation tasks that model qualifies for, while
+//! `openrouter-ergo` takes the same work Bedrock is allowed.
 //!
 //! This generalises the earlier single "Codex percentage" (one integer, with
 //! an implicit remainder falling through to whatever the row would otherwise
@@ -36,11 +37,15 @@ use serde::{Deserialize, Serialize};
 /// they occupy the `[0, 100)` bucket line (see
 /// [`DriverTrafficSplit::driver_for_bucket`]).
 ///
-/// OpenRouter trial. Its share is 0 by default and applies only to automatic
-/// allocation of small coding tasks and small revisions of implementation
-/// tasks; explicit pins work at any share.
+/// OpenRouter trial (DeepSeek V4.1 Flash). Its share is 0 by default and applies
+/// only to automatic allocation of small coding tasks and small revisions of
+/// implementation tasks; explicit pins work at any share.
 pub const DRIVER_SLUG_OPENROUTER: &str = "openrouter";
 pub const DRIVER_LABEL_OPENROUTER: &str = "OpenRouter";
+/// OpenRouter Amazon Ergo 1.0 share. Its share is 0 by default and applies to
+/// the same work Bedrock is allowed. Runs on the `openrouter` driver.
+pub const DRIVER_SLUG_OPENROUTER_ERGO: &str = "openrouter-ergo";
+pub const DRIVER_LABEL_OPENROUTER_ERGO: &str = "OpenRouter (Ergo)";
 pub const DRIVER_SLUG_CODEX: &str = "codex";
 pub const DRIVER_SLUG_CLAUDE: &str = "claude";
 pub const DRIVER_SLUG_GROK: &str = "grok";
@@ -292,6 +297,52 @@ pub struct OpenRouterWeeklyBudgetStatus {
     #[serde(default)]
     #[builder(default)]
     pub unmeasured_runs: u32,
+    /// Per-model breakdown of this week's OpenRouter spend. Empty on older payloads.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub by_model: Vec<OpenRouterModelSpend>,
+}
+
+/// One OpenRouter model's share of the current week's spend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct OpenRouterModelSpend {
+    /// Canonical OpenRouter model id (e.g. `deepseek/deepseek-v4.1-flash-1214`).
+    pub model: String,
+    /// Human-readable model name.
+    pub display_name: String,
+    pub spent_microusd: i64,
+    pub reported_microusd: i64,
+    pub estimated_microusd: i64,
+    pub reserved_microusd: i64,
+    #[serde(default)]
+    #[builder(default)]
+    pub uncosted_runs: u32,
+    #[serde(default)]
+    #[builder(default)]
+    pub unmeasured_runs: u32,
+}
+
+/// Count of launches in a recent window that qualified for DeepSeek's small-coding share.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenRouterDeepSeekQualificationWindow {
+    pub window_days: u32,
+    pub qualified_launches: u32,
+    pub total_launches: u32,
+}
+
+/// Recent request and throttling counts for one OpenRouter model and serving host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct OpenRouterHostThrottleStats {
+    /// Canonical OpenRouter model id, or empty when older rows predate model attribution.
+    pub model: String,
+    /// Serving provider name reported by OpenRouter, or empty when unnamed (e.g. 429 before routing).
+    pub serving_provider: String,
+    pub requests: u64,
+    pub throttled: u64,
+    pub failed: u64,
+    pub window_days: u32,
 }
 
 impl OpenRouterWeeklyBudgetStatus {
@@ -369,14 +420,18 @@ pub struct BedrockMaxWorkersSetting {
     pub cap_enabled: bool,
 }
 
-/// The stored maximum number of concurrent OpenRouter workers, as the
-/// settings surfaces edit it. Set through
-/// [`crate::FrontendRequest::SetOpenRouterMaxWorkers`].
+/// The stored maximum number of concurrent OpenRouter workers for one model,
+/// as the settings surfaces edit it. DeepSeek is set through
+/// [`crate::FrontendRequest::SetOpenRouterMaxWorkers`]; Ergo is set through
+/// [`crate::FrontendRequest::SetOpenRouterErgoMaxWorkers`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenRouterMaxWorkersSetting {
     pub max_workers: u32,
     /// Largest `max_workers` the engine accepts; the smallest is 1.
     pub upper_bound: u32,
+    /// Live workers currently holding a slot for this model. Absent on older payloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occupancy: Option<u32>,
 }
 
 /// Additive routing snapshot on [`crate::FrontendEvent::DriverTrafficSplitResult`].
@@ -415,6 +470,16 @@ pub struct DriverEffectiveRouting {
     /// Absent on payloads from engines that cannot set the maximum.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub openrouter_max_workers: Option<OpenRouterMaxWorkersSetting>,
+    /// Separate worker maximum and occupancy for Amazon Ergo 1.0 on OpenRouter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openrouter_ergo_max_workers: Option<OpenRouterMaxWorkersSetting>,
+    /// Recent qualification rate for DeepSeek's small-coding share.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openrouter_deepseek_qualification: Option<OpenRouterDeepSeekQualificationWindow>,
+    /// Recent OpenRouter throttling counts grouped by model and serving host.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub openrouter_host_throttling: Vec<OpenRouterHostThrottleStats>,
     /// Per-driver short-window concurrency pacing state and reason.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[builder(default)]
@@ -426,7 +491,7 @@ pub const GROK_DEFAULT_BASE_URL: &str = "https://cli-chat-proxy.grok.com/v1";
 /// Environment override used by the Grok CLI and its quota probe.
 pub const GROK_BASE_URL_ENV: &str = "GROK_CLI_CHAT_PROXY_BASE_URL";
 
-/// An eight-way allocation of eligible dispatch traffic. Shares are whole
+/// An nine-way allocation of eligible dispatch traffic. Shares are whole
 /// percentage points and MUST sum to exactly 100 — see the module doc.
 ///
 /// A share of **0 is off**: that driver receives no allocated work. Any
@@ -436,7 +501,7 @@ pub const GROK_BASE_URL_ENV: &str = "GROK_CLI_CHAT_PROXY_BASE_URL";
 /// four-share object without `agy-3p` decodes with that share at 0.
 ///
 /// [`Default`] is `claude = 100`, with `grok`, `codex`, `agy`, `agy-3p`, `kiro`, `bedrock`,
-/// and `openrouter` at zero. That is the behaviour-preserving state: `claude` is
+/// `openrouter`, and `openrouter-ergo` at zero. That is the behaviour-preserving state: `claude` is
 /// `boss_engine_effort::ENGINE_DEFAULT_DRIVER`, so an engine that has never
 /// had a split configured allocates exactly where it always did, and the
 /// `agy` and `agy-3p` drivers receive no traffic until their configured
@@ -469,6 +534,11 @@ pub struct DriverTrafficSplit {
     #[serde(default)]
     #[builder(default)]
     pub openrouter: u8,
+    /// Amazon Ergo 1.0 on OpenRouter, appended last so a 0% share leaves every
+    /// existing assignment in place. Stored splits that predate it decode with 0.
+    #[serde(rename = "openrouter-ergo", default)]
+    #[builder(default)]
+    pub openrouter_ergo: u8,
 }
 
 impl Default for DriverTrafficSplit {
@@ -482,6 +552,7 @@ impl Default for DriverTrafficSplit {
             kiro: 0,
             bedrock: 0,
             openrouter: 0,
+            openrouter_ergo: 0,
         }
     }
 }
@@ -491,8 +562,8 @@ impl Default for DriverTrafficSplit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum DriverTrafficSplitError {
     #[error(
-        "driver traffic split must sum to exactly 100 (got {total}: grok={grok}, claude={claude}, codex={codex}, agy={agy}, agy-3p={agy_3p}, kiro={kiro}, bedrock={bedrock}, openrouter={openrouter}); \
-         up to seven shares may be 0, but the eight together allocate all eligible traffic"
+        "driver traffic split must sum to exactly 100 (got {total}: grok={grok}, claude={claude}, codex={codex}, agy={agy}, agy-3p={agy_3p}, kiro={kiro}, bedrock={bedrock}, openrouter={openrouter}, openrouter-ergo={openrouter_ergo}); \
+         up to eight shares may be 0, but the nine together allocate all eligible traffic"
     )]
     NotOneHundred {
         grok: u8,
@@ -503,6 +574,7 @@ pub enum DriverTrafficSplitError {
         kiro: u8,
         bedrock: u8,
         openrouter: u8,
+        openrouter_ergo: u8,
         total: u16,
     },
 }
@@ -512,7 +584,7 @@ impl DriverTrafficSplit {
     /// in this order too, so the on-screen bar reads left-to-right as the
     /// same line the hash is compared against. A driver is only ever appended,
     /// so a new 0% share leaves every existing bucket assignment in place.
-    pub const DRIVERS_IN_BUCKET_ORDER: [&'static str; 8] = [
+    pub const DRIVERS_IN_BUCKET_ORDER: [&'static str; 9] = [
         DRIVER_SLUG_CODEX,
         DRIVER_SLUG_CLAUDE,
         DRIVER_SLUG_GROK,
@@ -521,6 +593,7 @@ impl DriverTrafficSplit {
         DRIVER_SLUG_KIRO,
         DRIVER_SLUG_BEDROCK,
         DRIVER_SLUG_OPENROUTER,
+        DRIVER_SLUG_OPENROUTER_ERGO,
     ];
 
     /// Four-share constructor; `agy-3p` is 0. Existing call sites keep compiling.
@@ -534,6 +607,7 @@ impl DriverTrafficSplit {
             kiro: 0,
             bedrock: 0,
             openrouter: 0,
+            openrouter_ergo: 0,
         }
     }
 
@@ -548,6 +622,7 @@ impl DriverTrafficSplit {
             kiro: 0,
             bedrock: 0,
             openrouter: 0,
+            openrouter_ergo: 0,
         }
     }
 
@@ -590,6 +665,7 @@ impl DriverTrafficSplit {
                 DRIVER_SLUG_KIRO => result.kiro = share,
                 DRIVER_SLUG_BEDROCK => result.bedrock = share,
                 DRIVER_SLUG_OPENROUTER => result.openrouter = share,
+                DRIVER_SLUG_OPENROUTER_ERGO => result.openrouter_ergo = share,
                 _ => unreachable!(),
             }
             previous = end;
@@ -597,7 +673,7 @@ impl DriverTrafficSplit {
         Ok(result)
     }
 
-    /// Sum of the eight shares, in `u16` so a bad split (e.g. `100/100/100/100/100`)
+    /// Sum of the nine shares, in `u16` so a bad split (e.g. `100/100/100/100/100`)
     /// is reported at its real total instead of wrapping a `u8`.
     pub fn total(&self) -> u16 {
         u16::from(self.grok)
@@ -608,6 +684,7 @@ impl DriverTrafficSplit {
             + u16::from(self.kiro)
             + u16::from(self.bedrock)
             + u16::from(self.openrouter)
+            + u16::from(self.openrouter_ergo)
     }
 
     /// `Ok(())` only when the shares sum to exactly 100. Never repairs,
@@ -627,6 +704,7 @@ impl DriverTrafficSplit {
                 kiro: self.kiro,
                 bedrock: self.bedrock,
                 openrouter: self.openrouter,
+                openrouter_ergo: self.openrouter_ergo,
                 total,
             })
         }
@@ -635,7 +713,7 @@ impl DriverTrafficSplit {
     /// Which driver owns `bucket`, where `bucket` is a stable hash of a work
     /// item's id in `[0, 100)`.
     ///
-    /// The line is laid out `codex | claude | grok | agy | agy-3p | kiro | bedrock | openrouter`,
+    /// The line is laid out `codex | claude | grok | agy | agy-3p | kiro | bedrock | openrouter | openrouter-ergo`,
     /// low to high:
     ///
     /// - `[0, codex)` → `codex`
@@ -643,8 +721,8 @@ impl DriverTrafficSplit {
     /// - `[codex + claude, codex + claude + grok)` → `grok`
     /// - `[codex + claude + grok, codex + claude + grok + agy)` → `agy`
     /// - the next `agy_3p` buckets → `agy-3p`
-    /// - then `kiro`, then `bedrock`
-    /// - `[100 - openrouter, 100)` → `openrouter`
+    /// - then `kiro`, then `bedrock`, then `openrouter`
+    /// - `[100 - openrouter_ergo, 100)` → `openrouter-ergo`
     ///
     /// Two properties fall out of half-open intervals on a sum-to-100 split
     /// and both are load-bearing:
@@ -673,15 +751,23 @@ impl DriverTrafficSplit {
         {
             DRIVER_SLUG_AGY
         } else if u16::from(bucket)
-            < self.total() - u16::from(self.kiro) - u16::from(self.bedrock) - u16::from(self.openrouter)
+            < self.total()
+                - u16::from(self.kiro)
+                - u16::from(self.bedrock)
+                - u16::from(self.openrouter)
+                - u16::from(self.openrouter_ergo)
         {
             DRIVER_SLUG_AGY_3P
-        } else if u16::from(bucket) < self.total() - u16::from(self.bedrock) - u16::from(self.openrouter) {
+        } else if u16::from(bucket)
+            < self.total() - u16::from(self.bedrock) - u16::from(self.openrouter) - u16::from(self.openrouter_ergo)
+        {
             DRIVER_SLUG_KIRO
-        } else if u16::from(bucket) < self.total() - u16::from(self.openrouter) {
+        } else if u16::from(bucket) < self.total() - u16::from(self.openrouter) - u16::from(self.openrouter_ergo) {
             DRIVER_SLUG_BEDROCK
-        } else {
+        } else if u16::from(bucket) < self.total() - u16::from(self.openrouter_ergo) {
             DRIVER_SLUG_OPENROUTER
+        } else {
+            DRIVER_SLUG_OPENROUTER_ERGO
         }
     }
 
@@ -697,6 +783,7 @@ impl DriverTrafficSplit {
             DRIVER_SLUG_KIRO => Some(self.kiro),
             DRIVER_SLUG_BEDROCK => Some(self.bedrock),
             DRIVER_SLUG_OPENROUTER => Some(self.openrouter),
+            DRIVER_SLUG_OPENROUTER_ERGO => Some(self.openrouter_ergo),
             _ => None,
         }
     }
@@ -820,7 +907,7 @@ pub enum EligibleAllocationError {
     NoEligibleDriver,
     #[error(
         "every driver eligible for this work item holds a 0 share ({}): the split is \
-         grok={}, claude={}, codex={}, agy={}, agy-3p={}, kiro={}, bedrock={}, openrouter={} — raise one of the eligible drivers' shares, or make an \
+         grok={}, claude={}, codex={}, agy={}, agy-3p={}, kiro={}, bedrock={}, openrouter={}, openrouter-ergo={} — raise one of the eligible drivers' shares, or make an \
          already-funded driver eligible for this kind",
         .eligible.join(", "),
         .split.grok,
@@ -831,6 +918,7 @@ pub enum EligibleAllocationError {
         .split.kiro,
         .split.bedrock,
         .split.openrouter,
+        .split.openrouter_ergo,
     )]
     EveryEligibleDriverAtZero {
         eligible: Vec<&'static str>,
@@ -899,7 +987,7 @@ mod tests {
         assert_eq!(DriverTrafficSplit::default().openrouter, 0);
         let without: Vec<&str> = DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER
             .into_iter()
-            .filter(|driver| *driver != DRIVER_SLUG_OPENROUTER)
+            .filter(|driver| *driver != DRIVER_SLUG_OPENROUTER && *driver != DRIVER_SLUG_OPENROUTER_ERGO)
             .collect();
         for bucket in 0..100 {
             let among_others = stored.driver_for_bucket_among(bucket, &without).unwrap();
@@ -984,7 +1072,8 @@ mod tests {
                 "agy-3p excluded: 0% share",
                 "kiro excluded: 0% share",
                 "bedrock excluded: 0% share",
-                "openrouter excluded: 0% share"
+                "openrouter excluded: 0% share",
+                "openrouter-ergo excluded: 0% share"
             ]
         );
         let folded = split
@@ -998,7 +1087,8 @@ mod tests {
                 "agy-3p excluded: 0% share",
                 "kiro excluded: 0% share",
                 "bedrock excluded: 0% share",
-                "openrouter excluded: 0% share"
+                "openrouter excluded: 0% share",
+                "openrouter-ergo excluded: 0% share"
             ]
         );
         assert_eq!(
@@ -1090,6 +1180,7 @@ mod tests {
                 kiro: 0,
                 bedrock: 0,
                 openrouter: 0,
+                openrouter_ergo: 0,
                 total: 0,
             }
         );
@@ -1271,6 +1362,7 @@ mod tests {
                     (DRIVER_SLUG_KIRO, split.kiro),
                     (DRIVER_SLUG_BEDROCK, split.bedrock),
                     (DRIVER_SLUG_OPENROUTER, split.openrouter),
+                    (DRIVER_SLUG_OPENROUTER_ERGO, split.openrouter_ergo),
                 ],
             );
         }
@@ -1465,6 +1557,7 @@ mod tests {
             kiro: 6,
             bedrock: 3,
             openrouter: 1,
+            openrouter_ergo: 0,
         };
         let serialized = serde_json::to_value(split).unwrap();
         let fields = serialized.as_object().unwrap();
@@ -1523,6 +1616,11 @@ mod tests {
             DriverTrafficSplit {
                 openrouter: 5,
                 ..DriverTrafficSplit::new(0, 95, 0, 0)
+            },
+            DriverTrafficSplit {
+                bedrock: 10,
+                openrouter_ergo: 10,
+                ..DriverTrafficSplit::new(0, 80, 0, 0)
             },
             DriverTrafficSplit::new(10, 20, 30, 40),
             DriverTrafficSplit::new(0, 33, 34, 33),

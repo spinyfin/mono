@@ -54,6 +54,7 @@ fn driver_traffic_split_result_round_trips_levels_status() {
         claude: DriverTrafficLevel::Off,
         kiro: DriverTrafficLevel::Off,
         openrouter: DriverTrafficLevel::Off,
+        openrouter_ergo: DriverTrafficLevel::Off,
     };
     let event = FrontendEvent::DriverTrafficSplitResult {
         split: levels.to_split().unwrap(),
@@ -153,7 +154,15 @@ fn driver_traffic_split_result_round_trips_effective_routing() {
             openrouter_max_workers: Some(crate::OpenRouterMaxWorkersSetting {
                 max_workers: 2,
                 upper_bound: 8,
+                occupancy: Some(1),
             }),
+            openrouter_ergo_max_workers: Some(crate::OpenRouterMaxWorkersSetting {
+                max_workers: 2,
+                upper_bound: 8,
+                occupancy: Some(0),
+            }),
+            openrouter_deepseek_qualification: None,
+            openrouter_host_throttling: Vec::new(),
             pacing: Vec::new(),
         },
     };

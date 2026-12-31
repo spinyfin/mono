@@ -890,9 +890,13 @@ mod tests {
         let extra: Vec<&str> = split.difference(&unique).copied().collect();
         assert_eq!(
             extra,
-            [crate::DRIVER_SLUG_BEDROCK, crate::DRIVER_SLUG_OPENROUTER],
-            "bedrock shares the Codex CLI quota and OpenRouter is bounded by a dollar limit, \
-             so neither has a pane row of its own"
+            [
+                crate::DRIVER_SLUG_BEDROCK,
+                crate::DRIVER_SLUG_OPENROUTER,
+                crate::DRIVER_SLUG_OPENROUTER_ERGO,
+            ],
+            "bedrock shares the Codex CLI quota and OpenRouter shares are bounded by a dollar limit, \
+             so none has a pane row of its own"
         );
     }
 }

@@ -1584,6 +1584,7 @@ impl ServerState {
             boss_feature_flags::BEDROCK_TRAFFIC_ALLOCATION_FLAG,
             boss_feature_flags::OPENROUTER_TRAFFIC_ALLOCATION_FLAG,
             boss_feature_flags::OPENROUTER_MODEL_SCOPED_HOLDS_FLAG,
+            boss_feature_flags::OPENROUTER_RESPONSE_HOST_CHECK_FLAG,
         ] {
             work_db.set_metadata(flag, &feature_flags.is_enabled(flag).to_string())?;
         }

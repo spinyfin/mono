@@ -14,7 +14,7 @@
 
 use super::driver_split::{
     DRIVER_SLUG_AGY, DRIVER_SLUG_AGY_3P, DRIVER_SLUG_BEDROCK, DRIVER_SLUG_CLAUDE, DRIVER_SLUG_CODEX, DRIVER_SLUG_GROK,
-    DRIVER_SLUG_OPENROUTER, DriverTrafficSplit,
+    DRIVER_SLUG_OPENROUTER, DRIVER_SLUG_OPENROUTER_ERGO, DriverTrafficSplit,
 };
 use crate::DRIVER_SLUG_KIRO;
 use serde::{Deserialize, Serialize};
@@ -113,6 +113,10 @@ pub struct DriverTrafficLevels {
     #[serde(default)]
     #[builder(default)]
     pub openrouter: DriverTrafficLevel,
+    /// Amazon Ergo 1.0 on OpenRouter; missing on older stored levels decodes as Off.
+    #[serde(rename = "openrouter-ergo", default)]
+    #[builder(default)]
+    pub openrouter_ergo: DriverTrafficLevel,
 }
 
 /// Additive levels snapshot on [`crate::FrontendEvent::DriverTrafficSplitResult`].
@@ -136,7 +140,9 @@ pub struct DriverTrafficLevelsStatus {
 /// Why a level edit or conversion was refused.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DriverTrafficLevelError {
-    #[error("unknown driver '{driver}'; expected one of grok, claude, codex, agy, agy-3p, kiro, bedrock, openrouter")]
+    #[error(
+        "unknown driver '{driver}'; expected one of grok, claude, codex, agy, agy-3p, kiro, bedrock, openrouter, openrouter-ergo"
+    )]
     UnknownDriver { driver: String },
     #[error("unknown level '{level}'; expected off, a_little, normal, or a_lot")]
     UnknownLevel { level: String },
@@ -157,6 +163,7 @@ impl DriverTrafficLevels {
             DRIVER_SLUG_KIRO => Some(self.kiro),
             DRIVER_SLUG_BEDROCK => Some(self.bedrock),
             DRIVER_SLUG_OPENROUTER => Some(self.openrouter),
+            DRIVER_SLUG_OPENROUTER_ERGO => Some(self.openrouter_ergo),
             _ => None,
         }
     }
@@ -172,6 +179,7 @@ impl DriverTrafficLevels {
             DRIVER_SLUG_KIRO => next.kiro = level,
             DRIVER_SLUG_BEDROCK => next.bedrock = level,
             DRIVER_SLUG_OPENROUTER => next.openrouter = level,
+            DRIVER_SLUG_OPENROUTER_ERGO => next.openrouter_ergo = level,
             _ => {
                 return Err(DriverTrafficLevelError::UnknownDriver {
                     driver: driver.to_owned(),
@@ -270,6 +278,7 @@ fn split_from_bucket_shares(shares: [u8; DRIVER_COUNT]) -> DriverTrafficSplit {
         kiro: shares[5],
         bedrock: shares[6],
         openrouter: shares[7],
+        openrouter_ergo: shares[8],
     }
 }
 
@@ -291,6 +300,7 @@ fn levels_from_ranks(ranks: [u8; DRIVER_COUNT]) -> DriverTrafficLevels {
         kiro: DriverTrafficLevel::from_rank(ranks[5]).expect("rank in 0..=3"),
         bedrock: DriverTrafficLevel::from_rank(ranks[6]).expect("rank in 0..=3"),
         openrouter: DriverTrafficLevel::from_rank(ranks[7]).expect("rank in 0..=3"),
+        openrouter_ergo: DriverTrafficLevel::from_rank(ranks[8]).expect("rank in 0..=3"),
     }
 }
 
@@ -380,6 +390,7 @@ mod tests {
             claude: DriverTrafficLevel::Off,
             kiro: DriverTrafficLevel::Off,
             openrouter: DriverTrafficLevel::Off,
+            openrouter_ergo: DriverTrafficLevel::Off,
         }
     }
 
@@ -398,6 +409,7 @@ mod tests {
                 claude: 0,
                 kiro: 0,
                 openrouter: 0,
+                openrouter_ergo: 0,
             }
         );
     }
@@ -503,6 +515,7 @@ mod tests {
             kiro: 0,
             bedrock: 0,
             openrouter: 0,
+            openrouter_ergo: 0,
         };
         let closest = DriverTrafficLevels::closest(split);
         assert_eq!(
@@ -516,6 +529,7 @@ mod tests {
                 kiro: DriverTrafficLevel::Off,
                 bedrock: DriverTrafficLevel::Off,
                 openrouter: DriverTrafficLevel::Off,
+                openrouter_ergo: DriverTrafficLevel::Off,
             }
         );
         assert_ne!(closest.to_split().unwrap(), split);

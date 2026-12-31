@@ -17,6 +17,7 @@ fn example_levels() -> DriverTrafficLevels {
         claude: DriverTrafficLevel::Off,
         kiro: DriverTrafficLevel::Off,
         openrouter: DriverTrafficLevel::Off,
+        openrouter_ergo: DriverTrafficLevel::Off,
     }
 }
 
@@ -43,6 +44,7 @@ fn todays_custom_split() -> DriverTrafficSplit {
         kiro: 0,
         bedrock: 0,
         openrouter: 0,
+        openrouter_ergo: 0,
     }
 }
 
