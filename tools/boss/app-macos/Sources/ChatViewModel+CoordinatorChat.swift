@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 
 extension ChatViewModel {
@@ -115,5 +116,21 @@ extension ChatViewModel {
             resetCoordinatorForBackendSwitch(token: token)
         }
         return flagRequestId
+    }
+}
+
+
+extension ChatViewModel {
+    /// Open the coordinator conversation a provenance source points at. The
+    /// target is the JSON payload emitted with the feed link; when the point
+    /// is not loaded yet, open the conversation and ask the chat model to seek
+    /// it, falling back to the latest turn if the point cannot be found.
+    func openCoordinatorConversation(target: String) {
+        setNavigationMode(.work, refreshWorkOnEntry: false)
+        coordinatorChat.revealConversation(target: target)
+        if let main = MainWindowQuit.mainWindow(in: NSApp.windows) {
+            if main.isMiniaturized { main.deminiaturize(nil) }
+            main.makeKeyAndOrderFront(nil)
+        }
     }
 }

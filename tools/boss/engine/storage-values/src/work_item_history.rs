@@ -1,6 +1,8 @@
 //! Owned snapshot values read from `work-db` for pure work-item history
 //! assembly in `boss-work-item-history`.
 
+use boss_protocol::WorkProvenance;
+
 use crate::CostRunRecord;
 
 /// Audit basis recorded when a review-guide start failure is stamped on the
@@ -196,6 +198,9 @@ pub struct HistoryTaskRecord {
     pub product_name: Option<String>,
     pub product_slug: Option<String>,
     pub source_automation_name: Option<String>,
+    /// Engine-assembled creation provenance, when recorded. History and feed
+    /// wording read this instead of guessing from `created_via`.
+    pub provenance: Option<Box<WorkProvenance>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, bon::Builder)]

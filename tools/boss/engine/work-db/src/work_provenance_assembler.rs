@@ -17,7 +17,7 @@ use boss_protocol::{
     CREATED_VIA_PLAN_RECOVERY, CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX, CREATED_VIA_PR_REVIEW_PREFIX,
     CREATED_VIA_PROGRESSION_PREFIX, CREATED_VIA_UNKNOWN, CreationTrigger, LAST_STATUS_ACTOR_BOSS, Task, TaskKind,
     WorkProvenance, WorkProvenanceAvailability, WorkProvenanceCreatorKind, WorkProvenancePart, WorkProvenanceSource,
-    short_id_label,
+    direct_creation_sentence, legacy_created_via_sentence, short_id_label,
 };
 use rusqlite::{Connection, params};
 
@@ -1046,13 +1046,13 @@ fn try_assemble_gatekeeper(ctx: &AssemblyContext<'_>) -> Option<WorkProvenance> 
             draft.reason = gk.and_then(|g| g.decision_summary.clone());
         }
         let verb = if is_bug {
-            "Filed as a Boss bug by background coordinator"
+            "Background coordinator filed a Boss bug"
         } else if task.kind == TaskKind::Revision
             || gk.and_then(|g| g.action_kind.as_deref()) == Some("create_revision")
         {
-            "Created as a revision by background coordinator"
+            "Background coordinator created a revision"
         } else {
-            "Created by background coordinator"
+            "Background coordinator created a task"
         };
         draft.summary = if let Some(eid) = event_id {
             let handled_row = handled_id.as_deref().and_then(|hid| pf.items_by_id.get(hid));
@@ -1123,9 +1123,9 @@ fn try_assemble_gatekeeper(ctx: &AssemblyContext<'_>) -> Option<WorkProvenance> 
             .or_else(|| short_id_label(task.origin_task_short_id));
         let unavailable = origin_row.is_none_or(|r| r.deleted);
         let prefix_text = if is_card {
-            "Forwarded follow-up by background coordinator"
+            "Background coordinator forwarded a follow-up"
         } else {
-            "Accepted follow-up by background coordinator"
+            "Background coordinator created a follow-up"
         };
         draft.summary = if let Some(label) = origin_label {
             draft.push_text(&format!("{prefix_text} from "));
@@ -1727,26 +1727,20 @@ fn try_assemble_coordinator(ctx: &AssemblyContext<'_>) -> Option<WorkProvenance>
         _ => "Coordinator",
     };
     let mut draft = ctx.draft(WorkProvenanceCreatorKind::CoordinatorChat, label);
-    draft.summary = if task.kind == TaskKind::Revision {
-        format!("Revision created by {label}")
-    } else {
-        format!("Created by {label}")
-    };
-    draft.push_text(if task.kind == TaskKind::Revision {
-        "Revision created by "
-    } else {
-        "Created by "
-    });
-    draft.push_source(
-        WorkProvenanceSource::CoordinatorChat {
-            session_id: created.and_then(|r| r.coordinator_session_id.clone()),
-            generation_id: created.and_then(|r| r.coordinator_generation_id.clone()),
-            message_id: created.and_then(|r| r.coordinator_message_id.clone()),
-            sent_at: created.and_then(|r| r.coordinator_sent_at.clone()),
-            transport,
-        },
-        label.to_owned(),
+    draft.summary = direct_creation_sentence(
+        WorkProvenanceCreatorKind::CoordinatorChat,
+        Some(via),
+        task.kind.as_str(),
+        None,
     );
+    draft.push_text(&draft.summary.clone());
+    draft.sources.push(WorkProvenanceSource::CoordinatorChat {
+        session_id: created.and_then(|r| r.coordinator_session_id.clone()),
+        generation_id: created.and_then(|r| r.coordinator_generation_id.clone()),
+        message_id: created.and_then(|r| r.coordinator_message_id.clone()),
+        sent_at: created.and_then(|r| r.coordinator_sent_at.clone()),
+        transport,
+    });
     if let Some(pid) = task.parent_task_id.as_deref() {
         let (src, _) = work_item_source(pid, pf);
         draft.sources.push(src);
@@ -1779,40 +1773,34 @@ fn try_assemble_human_and_cli(ctx: &AssemblyContext<'_>) -> Option<WorkProvenanc
         || legacy_worker_exec_id.is_some()
     {
         let mut draft = ctx.draft(WorkProvenanceCreatorKind::Worker, "Worker");
-        let prefix = if task.kind == TaskKind::Revision {
-            "Revision created by worker"
-        } else {
-            "Created by worker"
-        };
         let source_work_item_id = created.and_then(|r| r.source_work_item_id.as_deref());
         let source_execution_id = created
             .and_then(|r| r.source_execution_id.as_deref())
             .or(legacy_worker_exec_id);
-        draft.summary = if let Some(src_id) = source_work_item_id {
+        if let Some(src_id) = source_work_item_id {
             let (src, label) = work_item_source(src_id, pf);
-            draft.push_text(&format!("{prefix} on "));
+            let noun = boss_protocol::work_item_kind_noun(task.kind.as_str());
+            draft.push_text("Agent on ");
             draft.push_source(src, label.clone());
+            draft.push_text(&format!(" created a {noun}"));
+            draft.summary = format!("Agent on {label} created a {noun}");
             if let Some(exec_id) = source_execution_id {
                 draft.sources.push(WorkProvenanceSource::WorkerExecution {
                     execution_id: exec_id.to_owned(),
                     work_item_id: Some(src_id.to_owned()),
                 });
             }
-            format!("{prefix} on {label}")
-        } else if let Some(exec_id) = source_execution_id {
-            draft.push_text(&format!("{prefix} "));
-            draft.push_source(
-                WorkProvenanceSource::WorkerExecution {
+        } else {
+            draft.summary =
+                direct_creation_sentence(WorkProvenanceCreatorKind::Worker, Some(via), task.kind.as_str(), None);
+            draft.push_text(&draft.summary.clone());
+            if let Some(exec_id) = source_execution_id {
+                draft.sources.push(WorkProvenanceSource::WorkerExecution {
                     execution_id: exec_id.to_owned(),
                     work_item_id: None,
-                },
-                exec_id.to_owned(),
-            );
-            format!("{prefix} {exec_id}")
-        } else {
-            draft.push_text(prefix);
-            prefix.to_owned()
-        };
+                });
+            }
+        }
         // Legacy worker creations recorded the coarse `human` actor in
         // `task_status_audit`; report `"worker"` rather than `"human"`.
         if legacy_worker_exec_id.is_some() {
@@ -1824,17 +1812,13 @@ fn try_assemble_human_and_cli(ctx: &AssemblyContext<'_>) -> Option<WorkProvenanc
     // Human macOS app.
     if via == CREATED_VIA_MAC_APP || via == "operator" {
         let mut draft = ctx.draft(WorkProvenanceCreatorKind::HumanApp, "macOS app");
+        let sentence =
+            direct_creation_sentence(WorkProvenanceCreatorKind::HumanApp, Some(via), task.kind.as_str(), None);
         draft.summary = if task.kind == TaskKind::Revision {
-            revision_summary_with_parent(
-                "Human-requested revision via macOS app",
-                task,
-                pf,
-                &mut draft.sources,
-                &mut draft.parts,
-            )
+            revision_summary_with_parent(&sentence, task, pf, &mut draft.sources, &mut draft.parts)
         } else {
-            draft.push_text("Created in macOS app");
-            "Created in macOS app".to_owned()
+            draft.push_text(&sentence);
+            sentence
         };
         return Some(draft.finish(task));
     }
@@ -1851,18 +1835,13 @@ fn try_assemble_human_and_cli(ctx: &AssemblyContext<'_>) -> Option<WorkProvenanc
     {
         let surface = if via == CREATED_VIA_BOSSCTL { "bossctl" } else { "CLI" };
         let mut draft = ctx.draft(WorkProvenanceCreatorKind::HumanCli, surface);
+        let sentence =
+            direct_creation_sentence(WorkProvenanceCreatorKind::HumanCli, Some(via), task.kind.as_str(), None);
         draft.summary = if task.kind == TaskKind::Revision {
-            revision_summary_with_parent(
-                &format!("Human-requested revision via {surface}"),
-                task,
-                pf,
-                &mut draft.sources,
-                &mut draft.parts,
-            )
+            revision_summary_with_parent(&sentence, task, pf, &mut draft.sources, &mut draft.parts)
         } else {
-            let text = format!("Created via {surface}");
-            draft.push_text(&text);
-            text
+            draft.push_text(&sentence);
+            sentence
         };
         return Some(draft.finish(task));
     }
@@ -1890,13 +1869,30 @@ fn try_assemble_engine_auto(ctx: &AssemblyContext<'_>) -> Option<WorkProvenance>
 fn assemble_legacy_unknown(ctx: &AssemblyContext<'_>) -> WorkProvenance {
     let via = ctx.via();
     let mut draft = ctx.draft(WorkProvenanceCreatorKind::LegacyUnknown, "Unknown");
+    let recorded_rpc = ctx.created.is_some()
+        || ctx
+            .legacy
+            .is_some_and(|row| row.basis.split_whitespace().any(|token| token.starts_with("peer=")));
     let (avail, summary) = if via == CREATED_VIA_UNKNOWN || via.is_empty() {
         (
             WorkProvenanceAvailability::Legacy,
             "Origin unavailable (legacy item)".to_owned(),
         )
+    } else if recorded_rpc && (via == CREATED_VIA_CLI || via == CREATED_VIA_BOSSCTL) {
+        (
+            WorkProvenanceAvailability::Unavailable,
+            direct_creation_sentence(
+                WorkProvenanceCreatorKind::LegacyUnknown,
+                Some(via),
+                ctx.task.kind.as_str(),
+                None,
+            ),
+        )
     } else {
-        (WorkProvenanceAvailability::Unavailable, format!("Created via {via}"))
+        (
+            WorkProvenanceAvailability::Unavailable,
+            legacy_created_via_sentence(via),
+        )
     };
     draft.availability = avail;
     draft.summary = summary.clone();

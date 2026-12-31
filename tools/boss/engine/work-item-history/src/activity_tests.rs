@@ -106,9 +106,9 @@ fn retries_do_not_make_resumed_but_a_real_stop_does() {
         ]
     );
     assert_eq!(feed.events[0].ledger_id, 9);
-    assert_eq!(feed.events[0].event.title, "Resumed work");
+    assert_eq!(feed.events[0].event.title, "Boss engine resumed work on a task");
     assert_eq!(feed.events[1].ledger_id, 6);
-    assert_eq!(feed.events[2].event.title, "Started work");
+    assert_eq!(feed.events[2].event.title, "Boss engine started a task");
     assert_eq!(feed.events[3].event.title, "Work item created from the command line");
 }
 
@@ -570,13 +570,13 @@ fn deleted_and_archived_carry_actor_and_reason() {
         .find(|event| event.event.kind == Kind::WorkItemDeleted)
         .unwrap();
     assert_eq!(deleted.event.actor.as_deref(), Some("human"));
-    assert_eq!(deleted.event.detail.as_deref(), Some("Deleted by a person"));
+    assert_eq!(deleted.event.detail.as_deref(), Some("Deleted by you"));
     let restored = feed
         .events
         .iter()
         .find(|event| event.event.kind == Kind::WorkItemRestored && event.ledger_id == 6)
         .unwrap();
-    assert_eq!(restored.event.detail.as_deref(), Some("Restored by a person"));
+    assert_eq!(restored.event.detail.as_deref(), Some("Restored by you"));
 }
 
 #[test]
@@ -1419,7 +1419,7 @@ fn ordinary_archived_task_still_shows_archive_with_reason_and_actor() {
     assert_eq!(feed.events.len(), 1, "events: {:?}", feed.events);
     let event = &feed.events[0];
     assert_eq!(event.event.kind, Kind::WorkItemArchived);
-    assert_eq!(event.event.title, "You archived this work item");
+    assert_eq!(event.event.title, "You archived a task");
     assert_eq!(event.event.detail.as_deref(), Some("duplicate of the shipped change"));
     assert_eq!(event.event.actor.as_deref(), Some("human"));
 }
@@ -1558,12 +1558,12 @@ fn legacy_resolution_only_suppresses_the_first_archive() {
 #[test]
 fn archive_titles_name_audit_actors_and_legacy_archive_provenance() {
     for (actor, title) in [
-        ("human", "You archived this work item"),
-        ("engine", "Boss archived this work item"),
-        ("boss", "The Boss coordinator archived this work item"),
-        ("bg_coordinator", "The background coordinator archived this work item"),
-        ("", "Work item archived"),
-        ("unknown", "Work item archived"),
+        ("human", "You archived a task"),
+        ("engine", "Boss engine archived a task"),
+        ("boss", "Coordinator archived a task"),
+        ("bg_coordinator", "Background coordinator archived a task"),
+        ("", "Someone archived a task"),
+        ("unknown", "Unknown archived a task"),
     ] {
         let mut audit = row(1, "root", "status", Some("todo"), Some("archived"));
         audit.actor = actor.into();
@@ -1606,4 +1606,80 @@ fn archive_titles_name_audit_actors_and_legacy_archive_provenance() {
         assert_eq!(archive.title, title);
         assert_eq!(archive.detail.as_deref(), Some("duplicate"));
     }
+}
+
+#[test]
+fn created_event_uses_recorded_provenance_and_links_recorded_sources() {
+    let mut root = task("root", "task", None);
+    root.created_via = "cli".into();
+    root.provenance = Some(Box::new(
+        boss_protocol::WorkProvenance::builder()
+            .creator_kind(boss_protocol::WorkProvenanceCreatorKind::CoordinatorChat)
+            .creator_label("Coordinator chat")
+            .created_at("1790000000")
+            .summary("Coordinator created a task")
+            .creator_actor("boss")
+            .sources(vec![
+                boss_protocol::WorkProvenanceSource::CoordinatorChat {
+                    session_id: Some("sess_1".into()),
+                    generation_id: Some("gen_1".into()),
+                    message_id: Some("msg_1".into()),
+                    sent_at: Some("1790000000".into()),
+                    transport: Some("chat".into()),
+                },
+                boss_protocol::WorkProvenanceSource::WorkItem {
+                    id: "origin_item".into(),
+                    short_id: Some(9),
+                    product_id: Some("prod".into()),
+                    product_slug: Some("product".into()),
+                    name: Some("Origin work".into()),
+                    unavailable: false,
+                },
+                boss_protocol::WorkProvenanceSource::DesignDoc {
+                    path: "docs/plan.md".into(),
+                    repo_remote_url: Some("https://github.com/acme/repo".into()),
+                    git_ref: Some("main".into()),
+                    web_url: Some("https://github.com/acme/repo/blob/main/docs/plan.md".into()),
+                },
+            ])
+            .build(),
+    ));
+    let rows = vec![row(1, "root", "status", None, Some("todo"))];
+    let feed = build(&snapshot(rows, vec![root]));
+    let created = feed
+        .events
+        .iter()
+        .find(|event| event.event.kind == Kind::WorkItemCreated)
+        .unwrap();
+    assert_eq!(created.event.title, "Coordinator created a task");
+    assert_eq!(created.event.actor.as_deref(), Some("boss"));
+    assert!(created.event.links.iter().any(|link| {
+        link.kind == boss_protocol::WorkItemHistoryLinkKind::CoordinatorChat
+            && link.target.contains("sess_1")
+            && link.target.contains("msg_1")
+    }));
+    assert!(
+        created.event.links.iter().any(|link| {
+            link.kind == boss_protocol::WorkItemHistoryLinkKind::WorkItem && link.target == "origin_item"
+        })
+    );
+    assert!(created.event.links.iter().any(|link| {
+        link.kind == boss_protocol::WorkItemHistoryLinkKind::Origin
+            && link.target == "https://github.com/acme/repo/blob/main/docs/plan.md"
+    }));
+}
+
+#[test]
+fn old_created_via_only_item_keeps_the_legacy_created_wording() {
+    let mut root = task("root", "task", None);
+    root.created_via = "cli".into();
+    root.provenance = None;
+    let rows = vec![row(1, "root", "status", None, Some("todo"))];
+    let feed = build(&snapshot(rows, vec![root]));
+    let created = feed
+        .events
+        .iter()
+        .find(|event| event.event.kind == Kind::WorkItemCreated)
+        .unwrap();
+    assert_eq!(created.event.title, "Work item created from the command line");
 }

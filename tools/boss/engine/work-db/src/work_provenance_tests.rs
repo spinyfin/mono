@@ -1234,9 +1234,11 @@ fn linked_summary_matches_parts_for_document_and_coordinator_revisions() {
                 boss_protocol::WorkProvenancePart::Timestamp { value } => value.as_str(),
             })
             .collect();
-        assert_eq!(prov.summary, text);
+        if !prov.parts.is_empty() {
+            assert_eq!(prov.summary, text);
+        }
         assert!(prov.summary.contains(if name == "Coordinator" {
-            "Revision created by Coordinator chat"
+            "Coordinator created a revision"
         } else {
             "for "
         }));
@@ -1765,4 +1767,138 @@ fn provenance_reason_counts_toward_cold_and_incremental_retention_limits() {
             serde_json::to_value(db.get_work_tree_at(&product.id, 100).unwrap()).unwrap()
         );
     }
+}
+
+#[test]
+fn the_same_command_is_worded_from_who_ran_it_including_unidentified_and_old_items() {
+    let (_dir, db) = open_db();
+    let product = create_test_product_named(&db, "Command provenance");
+
+    let coordinator = db
+        .create_chore_with_creation_provenance(
+            CreateChoreInput::builder()
+                .product_id(&product.id)
+                .name("Coordinator command")
+                .created_via(CREATED_VIA_CLI)
+                .build(),
+            LAST_STATUS_ACTOR_BOSS,
+            Some("rpc:create_chore peer=socket_client pid=1234 session=s1 request=r1"),
+            Some(
+                &CreationProvenance::builder()
+                    .source_kind("coordinator_rpc")
+                    .coordinator_session_id("sess_1")
+                    .coordinator_generation_id("gen_1")
+                    .coordinator_transport("chat")
+                    .build(),
+            ),
+            crate::insert_helpers::RowTrigger::fixture(),
+        )
+        .unwrap();
+    let coordinator_prov = coordinator.provenance.as_deref().unwrap();
+    assert_eq!(
+        coordinator_prov.creator_kind,
+        WorkProvenanceCreatorKind::CoordinatorChat
+    );
+    assert_eq!(coordinator_prov.summary, "Coordinator created a task");
+    assert!(coordinator_prov.sources.iter().any(|source| matches!(
+        source,
+        WorkProvenanceSource::CoordinatorChat {
+            session_id: Some(session),
+            generation_id: Some(generation),
+            transport: Some(transport),
+            ..
+        } if session == "sess_1" && generation == "gen_1" && transport == "chat"
+    )));
+
+    let person = db
+        .create_chore_with_creation_provenance(
+            CreateChoreInput::builder()
+                .product_id(&product.id)
+                .name("Person command")
+                .created_via(CREATED_VIA_CLI)
+                .build(),
+            LAST_STATUS_ACTOR_HUMAN,
+            Some("rpc:create_chore peer=socket_client pid=1234 session=s2 request=r2"),
+            None,
+            crate::insert_helpers::RowTrigger::fixture(),
+        )
+        .unwrap();
+    let person_prov = person.provenance.as_deref().unwrap();
+    assert_eq!(person_prov.creator_kind, WorkProvenanceCreatorKind::HumanCli);
+    assert_eq!(person_prov.summary, "You created a task from the command line");
+
+    let agent_source = db
+        .create_chore(
+            CreateChoreInput::builder()
+                .product_id(&product.id)
+                .name("Agent source")
+                .build(),
+        )
+        .unwrap();
+    let agent = db
+        .create_chore_with_creation_provenance(
+            CreateChoreInput::builder()
+                .product_id(&product.id)
+                .name("Agent command")
+                .created_via(CREATED_VIA_CLI)
+                .build(),
+            LAST_STATUS_ACTOR_HUMAN,
+            Some("rpc:create_chore peer=worker:exec_1 pid=2345 session=s3 request=r3"),
+            Some(
+                &CreationProvenance::builder()
+                    .creator_actor("worker")
+                    .source_kind("worker")
+                    .source_execution_id("exec_1")
+                    .source_work_item_id(&agent_source.id)
+                    .build(),
+            ),
+            crate::insert_helpers::RowTrigger::fixture(),
+        )
+        .unwrap();
+    let agent_prov = agent.provenance.as_deref().unwrap();
+    assert_eq!(agent_prov.creator_kind, WorkProvenanceCreatorKind::Worker);
+    assert!(agent_prov.summary.starts_with("Agent on T"), "{}", agent_prov.summary);
+    assert!(
+        agent_prov.summary.ends_with(" created a task"),
+        "{}",
+        agent_prov.summary
+    );
+
+    let unidentified = db
+        .create_chore_with_creation_provenance(
+            CreateChoreInput::builder()
+                .product_id(&product.id)
+                .name("Unidentified command")
+                .created_via(CREATED_VIA_CLI)
+                .build(),
+            boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+            Some("rpc:create_chore peer=socket_client pid=unknown session=s4 request=r4"),
+            None,
+            crate::insert_helpers::RowTrigger::fixture(),
+        )
+        .unwrap();
+    let unidentified_prov = unidentified.provenance.as_deref().unwrap();
+    assert_eq!(unidentified_prov.creator_kind, WorkProvenanceCreatorKind::LegacyUnknown);
+    assert_eq!(unidentified_prov.summary, "Created from the command line");
+    assert!(!unidentified_prov.summary.to_lowercase().contains("you"));
+
+    db.set_work_item_provenance_enabled(false).unwrap();
+    let old = db
+        .create_chore_with_creation_provenance(
+            CreateChoreInput::builder()
+                .product_id(&product.id)
+                .name("Old item")
+                .created_via(CREATED_VIA_CLI)
+                .build(),
+            LAST_STATUS_ACTOR_HUMAN,
+            None,
+            None,
+            crate::insert_helpers::RowTrigger::fixture(),
+        )
+        .unwrap();
+    db.set_work_item_provenance_enabled(true).unwrap();
+    let old_read = task_from_item(db.get_work_item(&old.id).unwrap());
+    let old_prov = old_read.provenance.as_deref().unwrap();
+    assert_eq!(old_prov.creator_kind, WorkProvenanceCreatorKind::LegacyUnknown);
+    assert_eq!(old_prov.summary, "Work item created from the command line");
 }

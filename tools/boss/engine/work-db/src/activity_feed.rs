@@ -124,6 +124,11 @@ fn snapshot_for_window(
     for related in load_related_question_card_tasks(conn, &tasks, &operator_questions)? {
         tasks.entry(related.id.clone()).or_insert(related);
     }
+    let provenance_ids: Vec<String> = tasks.keys().cloned().collect();
+    let mut provenance = crate::work_item_history::load_provenance_map(conn, &provenance_ids)?;
+    for task in tasks.values_mut() {
+        task.provenance = provenance.remove(&task.id);
+    }
     let Some(mut context_rows) = context_rows(conn, &family_ids, scan_first_id, context_limit)? else {
         return Ok(None);
     };

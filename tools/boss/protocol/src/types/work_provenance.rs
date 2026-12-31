@@ -300,6 +300,154 @@ pub struct WorkProvenance {
     pub trigger: Option<CreationTrigger>,
 }
 
+/// Name for the person or process behind an audit-history actor, shared by
+/// the activity feed and work-item history so the same actor reads the same
+/// way everywhere.
+pub fn actor_subject(actor: &str) -> String {
+    match actor.trim() {
+        "human" => "You".to_owned(),
+        "boss" => "Coordinator".to_owned(),
+        "worker" => "Agent".to_owned(),
+        "bg_coordinator" => "Background coordinator".to_owned(),
+        "engine" => "Boss engine".to_owned(),
+        "progression" => "Progression".to_owned(),
+        "" => "Someone".to_owned(),
+        other => {
+            let plain = other.replace(['_', '-'], " ");
+            let mut chars = plain.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => "Someone".to_owned(),
+            }
+        }
+    }
+}
+
+/// How a newly created work item is named in a sentence. Chores and project
+/// tasks read as tasks, matching the rest of the app.
+pub fn work_item_kind_noun(kind: &str) -> &'static str {
+    match kind.trim() {
+        "revision" => "revision",
+        "followup" => "follow-up",
+        "design" | "design_postmortem" => "design task",
+        "investigation" => "investigation",
+        "project_task" | "chore" | "task" | "" => "task",
+        _ => "task",
+    }
+}
+
+/// The single wording used for a work item's origin in the feed, the task
+/// details and the CLI. Assembled summaries keep their specific origin
+/// (plan, review, trigger); anything without one falls back to the recorded
+/// creator kind instead of guessing from `created_via`.
+pub fn creation_sentence(provenance: &WorkProvenance, kind: &str) -> String {
+    let summary = provenance.summary.trim();
+    if !summary.is_empty() {
+        return provenance.summary.clone();
+    }
+    direct_creation_sentence(provenance.creator_kind, provenance.created_via.as_deref(), kind, None)
+}
+
+/// Wording for a creator recorded directly, used while assembling provenance.
+pub fn direct_creation_sentence(
+    creator_kind: WorkProvenanceCreatorKind,
+    created_via: Option<&str>,
+    kind: &str,
+    source_task_label: Option<&str>,
+) -> String {
+    let noun = work_item_kind_noun(kind);
+    match creator_kind {
+        WorkProvenanceCreatorKind::HumanCli => {
+            format!("You created a {noun} from the command line")
+        }
+        WorkProvenanceCreatorKind::HumanApp => format!("You created a {noun} in the app"),
+        WorkProvenanceCreatorKind::CoordinatorChat => format!("Coordinator created a {noun}"),
+        WorkProvenanceCreatorKind::Worker => match source_task_label {
+            Some(label) if !label.trim().is_empty() => format!("Agent on {label} created a {noun}"),
+            _ => format!("Agent created a {noun}"),
+        },
+        WorkProvenanceCreatorKind::BackgroundCoordinator => {
+            format!("Background coordinator created a {noun}")
+        }
+        WorkProvenanceCreatorKind::LegacyUnknown => match created_via.map(str::trim) {
+            Some("cli" | "bossctl") => "Created from the command line".to_owned(),
+            Some("mac_app") => "Created in the app".to_owned(),
+            _ => legacy_created_via_sentence(created_via.unwrap_or("")),
+        },
+        _ => legacy_created_via_sentence(created_via.unwrap_or("")),
+    }
+}
+
+/// Today's wording for an older row that only carries `created_via`. Kept
+/// stable so the feed, details and CLI do not reinterpret legacy rows.
+pub fn legacy_created_via_sentence(created_via: &str) -> String {
+    let trimmed = created_via.trim();
+    if trimmed.is_empty() || trimmed == "unknown" {
+        return "Work item created".to_owned();
+    }
+    if trimmed == "cli" || trimmed == "bossctl" {
+        return "Work item created from the command line".to_owned();
+    }
+    if trimmed == "mac_app" {
+        return "Work item created in the Boss app".to_owned();
+    }
+    if trimmed == "engine_auto" {
+        return "Work item created automatically".to_owned();
+    }
+    if trimmed == "external_tracker_sync" {
+        return "Work item created from an external tracker".to_owned();
+    }
+    if trimmed == "attention" {
+        return "Work item created from an attention item".to_owned();
+    }
+    if trimmed == "explicit-start" {
+        return "Work item created by explicit start".to_owned();
+    }
+    if trimmed == "engine:revision-reconcile" {
+        return "Work item created by revision reconciliation".to_owned();
+    }
+    if trimmed.starts_with("idea-graduation:") {
+        return "Work item created from an idea".to_owned();
+    }
+    if trimmed.starts_with("deferred-scope:") {
+        return "Work item created from deferred scope".to_owned();
+    }
+    if trimmed.starts_with("doc-comment:") {
+        return "Work item created from a document comment".to_owned();
+    }
+    if trimmed.starts_with("guide-comment:") {
+        return "Work item created from a review guide comment".to_owned();
+    }
+    if trimmed.starts_with("feature-flag-cleanup:") {
+        return "Work item created for feature flag cleanup".to_owned();
+    }
+    if trimmed.starts_with("merge-conflict:") || trimmed.starts_with("attention_conflict_recovery:") {
+        return "Work item created for merge conflict resolution".to_owned();
+    }
+    if trimmed.starts_with("ci-fix:") {
+        return "Work item created for CI repair".to_owned();
+    }
+    if trimmed.starts_with("pr_review:") {
+        return "Work item created from a review".to_owned();
+    }
+    if trimmed.starts_with("progression:") {
+        return "Work item created by progression".to_owned();
+    }
+    if trimmed.starts_with("bg_coordinator:followup_proposal:") {
+        return "Work item created from a follow-up proposal".to_owned();
+    }
+    if trimmed.starts_with("bg_coordinator:followup_card:") {
+        return "Work item created from a follow-up card".to_owned();
+    }
+    let base = trimmed.split(':').next().unwrap_or(trimmed).trim();
+    if base.is_empty() || base == "unknown" {
+        "Work item created".to_owned()
+    } else {
+        let plain = base.replace(['_', '-'], " ");
+        format!("Work item created via {plain}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -147,10 +147,12 @@ pub struct WorkItemHistoryLink {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkItemHistoryLinkKind {
+    CoordinatorChat,
     Document,
     Origin,
     PullRequest,
     ReviewGuide,
+    Thread,
     Transcript,
     WorkItem,
 }

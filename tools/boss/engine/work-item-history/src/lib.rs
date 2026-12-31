@@ -16,7 +16,8 @@ use boss_engine_storage_values::work_item_history::{
 };
 use boss_protocol::{
     WorkItemHistory, WorkItemHistoryEvent, WorkItemHistoryEventKind, WorkItemHistoryLink, WorkItemHistoryLinkKind,
-    WorkItemHistorySummary,
+    WorkItemHistorySummary, WorkProvenance, WorkProvenanceSource, actor_subject, creation_sentence,
+    legacy_created_via_sentence,
 };
 use serde_json::{Value, json};
 
@@ -91,14 +92,21 @@ pub fn build_work_item_history_with(
     ));
     if let Some(origin) = &snapshot.origin {
         let created = &mut events[0];
-        if created.metadata.contains_key("origin_task_short_id") {
+        if snapshot.root.provenance.is_none() && created.metadata.contains_key("origin_task_short_id") {
             created.title = format!("Created from {}", origin.name);
         }
-        created.links.push(WorkItemHistoryLink {
+        let link = WorkItemHistoryLink {
             kind: WorkItemHistoryLinkKind::WorkItem,
             label: origin.name.clone(),
             target: origin.id.clone(),
-        });
+        };
+        if !created
+            .links
+            .iter()
+            .any(|existing| existing.kind == link.kind && existing.target == link.target)
+        {
+            created.links.push(link);
+        }
     }
 
     // 2. Actual run starts & finishes.
@@ -562,7 +570,22 @@ fn build_created_event(root: &HistoryTaskRecord, automation_name: Option<&str>) 
     let external_canonical = root.external_ref_canonical_id.as_deref().filter(|s| !s.is_empty());
     let external_web_url = root.external_ref_web_url.as_deref().filter(|s| !s.is_empty());
 
-    let title = if let Some(origin_label) = external_upstream.or(external_canonical) {
+    let provenance_links = root
+        .provenance
+        .as_deref()
+        .map(provenance_history_links)
+        .unwrap_or_default();
+    let title = if let Some(provenance) = root.provenance.as_deref() {
+        metadata.insert(
+            "creator_kind".into(),
+            serde_json::to_value(provenance.creator_kind).unwrap_or(Value::Null),
+        );
+        if let Some(actor) = &provenance.creator_actor {
+            metadata.insert("creator_actor".into(), json!(actor));
+        }
+        links.extend(provenance_links.clone());
+        creation_sentence(provenance, &root.kind)
+    } else if let Some(origin_label) = external_upstream.or(external_canonical) {
         if let Some(ref_kind) = &root.external_ref_kind {
             metadata.insert("external_ref_kind".into(), json!(ref_kind));
         }
@@ -954,12 +977,15 @@ fn archive_title(actor: Option<&str>) -> String {
     }
 }
 
-fn actor_phrase(actor: &str) -> &str {
+fn actor_phrase(actor: &str) -> String {
     match actor {
-        "human" => "a person",
-        "engine" => "the engine",
-        "boss" => "a worker",
-        other => other,
+        "human" => "you".to_owned(),
+        "engine" => "the engine".to_owned(),
+        "boss" => "the coordinator".to_owned(),
+        "worker" => "an agent".to_owned(),
+        "bg_coordinator" => "the background coordinator".to_owned(),
+        "progression" => "progression".to_owned(),
+        other => actor_subject(other),
     }
 }
 
@@ -1346,7 +1372,7 @@ fn build_audit_event(
             if new == Some("archived") && old != Some("archived") {
                 (
                     WorkItemHistoryEventKind::WorkItemArchived,
-                    archive_title(Some(&row.actor)),
+                    format!("{} archived a task", actor_subject(&row.actor)),
                     row.detail.clone().or_else(|| lifecycle_reason(row)),
                     Some("archived".to_owned()),
                     Vec::new(),
@@ -1355,7 +1381,11 @@ fn build_audit_event(
                 let target = new.unwrap_or("active");
                 (
                     WorkItemHistoryEventKind::WorkItemRestored,
-                    format!("Work item restored to {}", humanize_code(target)),
+                    format!(
+                        "{} restored a task to {}",
+                        actor_subject(&row.actor),
+                        humanize_code(target)
+                    ),
                     row.detail.clone().or_else(|| lifecycle_reason(row)),
                     Some(target.to_owned()),
                     Vec::new(),
@@ -1371,7 +1401,7 @@ fn build_audit_event(
                 metadata.insert("soft_deleted".into(), json!(true));
                 (
                     WorkItemHistoryEventKind::WorkItemDeleted,
-                    "Work item deleted".to_owned(),
+                    format!("{} deleted a task", actor_subject(&row.actor)),
                     row.detail.clone().or_else(|| lifecycle_reason(row)),
                     Some("deleted".to_owned()),
                     Vec::new(),
@@ -1380,7 +1410,7 @@ fn build_audit_event(
                 metadata.insert("restored_from_delete".into(), json!(true));
                 (
                     WorkItemHistoryEventKind::WorkItemRestored,
-                    "Work item restored".to_owned(),
+                    format!("{} restored a task", actor_subject(&row.actor)),
                     row.detail.clone().or_else(|| lifecycle_reason(row)),
                     Some("restored".to_owned()),
                     Vec::new(),
@@ -1396,14 +1426,15 @@ fn build_audit_event(
                 .and_then(|s| serde_json::from_str(s).ok())
                 .unwrap_or(Value::Null);
             let event = payload.get("event").and_then(Value::as_str)?;
+            let subject = actor_subject(&row.actor);
             let title = match event {
-                "scheduled" => "Parked until a date",
-                "changed" => "Wake time changed",
-                "removed" => "Wake time removed",
-                "woken" => "Resumed at the scheduled time",
-                "started_early" => "Parked item started early",
-                "held_by_project" => "Wake time passed while the project is parked",
-                "cancelled" => "Scheduled wake cancelled",
+                "scheduled" => format!("{subject} parked a task until a date"),
+                "changed" => format!("{subject} changed the wake time"),
+                "removed" => format!("{subject} removed the wake time"),
+                "woken" => format!("{subject} resumed a task at the scheduled time"),
+                "started_early" => format!("{subject} started a parked task early"),
+                "held_by_project" => "Wake time passed while the project is parked".to_owned(),
+                "cancelled" => format!("{subject} cancelled the scheduled wake"),
                 _ => return None,
             };
             metadata.insert("park_event".into(), json!(event));
@@ -1419,7 +1450,7 @@ fn build_audit_event(
             }
             (
                 WorkItemHistoryEventKind::ParkScheduleChanged,
-                title.to_owned(),
+                title,
                 (!detail.is_empty()).then(|| detail.join("\n")),
                 None,
                 Vec::new(),
@@ -1991,72 +2022,187 @@ pub(crate) fn human_execution_kind(kind: &str) -> String {
     }
 }
 
+fn provenance_history_links(provenance: &WorkProvenance) -> Vec<WorkItemHistoryLink> {
+    let mut links = Vec::new();
+    let mut push = |link: WorkItemHistoryLink| {
+        if !links.contains(&link) {
+            links.push(link);
+        }
+    };
+    for source in &provenance.sources {
+        match source {
+            WorkProvenanceSource::WorkItem {
+                id,
+                short_id,
+                name,
+                unavailable,
+                ..
+            } => {
+                if !unavailable {
+                    push(WorkItemHistoryLink {
+                        kind: WorkItemHistoryLinkKind::WorkItem,
+                        label: name
+                            .clone()
+                            .filter(|name| !name.trim().is_empty())
+                            .or_else(|| boss_protocol::short_id_label(*short_id))
+                            .unwrap_or_else(|| "Work item".to_owned()),
+                        target: id.clone(),
+                    });
+                }
+            }
+            WorkProvenanceSource::Project { id, name, .. } => {
+                push(WorkItemHistoryLink {
+                    kind: WorkItemHistoryLinkKind::Origin,
+                    label: name.clone().unwrap_or_else(|| "Project".to_owned()),
+                    target: id.clone(),
+                });
+            }
+            WorkProvenanceSource::PullRequest { url, number, repo } => {
+                let target = url.clone().or_else(|| {
+                    let repo = repo.as_deref()?;
+                    let number = (*number)?;
+                    Some(format!("https://github.com/{repo}/pull/{number}"))
+                });
+                if let Some(target) = target {
+                    push(WorkItemHistoryLink {
+                        kind: WorkItemHistoryLinkKind::PullRequest,
+                        label: number.map_or_else(|| "Pull request".to_owned(), |n| format!("PR #{n}")),
+                        target,
+                    });
+                }
+            }
+            WorkProvenanceSource::PrComment { url, .. } => {
+                push(WorkItemHistoryLink {
+                    kind: WorkItemHistoryLinkKind::Origin,
+                    label: "PR comment".to_owned(),
+                    target: url.clone(),
+                });
+            }
+            WorkProvenanceSource::DigestEvent {
+                handled_work_item_id: Some(id),
+                handled_work_item_name,
+                handled_work_item_unavailable,
+                ..
+            } if !handled_work_item_unavailable => {
+                push(WorkItemHistoryLink {
+                    kind: WorkItemHistoryLinkKind::WorkItem,
+                    label: handled_work_item_name
+                        .clone()
+                        .filter(|name| !name.trim().is_empty())
+                        .unwrap_or_else(|| "Handled work item".to_owned()),
+                    target: id.clone(),
+                });
+            }
+            WorkProvenanceSource::SplitFollowup {
+                origin_work_item_id: Some(id),
+                origin_name,
+                unavailable,
+                ..
+            } if !unavailable => {
+                push(WorkItemHistoryLink {
+                    kind: WorkItemHistoryLinkKind::WorkItem,
+                    label: origin_name
+                        .clone()
+                        .filter(|name| !name.trim().is_empty())
+                        .unwrap_or_else(|| "Origin work item".to_owned()),
+                    target: id.clone(),
+                });
+            }
+            WorkProvenanceSource::CoordinatorChat {
+                session_id,
+                generation_id,
+                message_id,
+                sent_at,
+                transport,
+            } => {
+                let target = serde_json::json!({
+                    "session_id": session_id,
+                    "generation_id": generation_id,
+                    "message_id": message_id,
+                    "sent_at": sent_at,
+                    "transport": transport,
+                })
+                .to_string();
+                push(WorkItemHistoryLink {
+                    kind: WorkItemHistoryLinkKind::CoordinatorChat,
+                    label: "Coordinator chat".to_owned(),
+                    target,
+                });
+            }
+            WorkProvenanceSource::WorkerExecution {
+                execution_id,
+                work_item_id,
+            } => {
+                push(WorkItemHistoryLink {
+                    kind: WorkItemHistoryLinkKind::Transcript,
+                    label: "Agent run".to_owned(),
+                    target: execution_id.clone(),
+                });
+                if let Some(id) = work_item_id {
+                    push(WorkItemHistoryLink {
+                        kind: WorkItemHistoryLinkKind::WorkItem,
+                        label: "Agent task".to_owned(),
+                        target: id.clone(),
+                    });
+                }
+            }
+            WorkProvenanceSource::ExternalTracker {
+                canonical_id,
+                web_url: Some(url),
+                ..
+            } => {
+                push(WorkItemHistoryLink {
+                    kind: WorkItemHistoryLinkKind::Origin,
+                    label: canonical_id.clone(),
+                    target: url.clone(),
+                });
+            }
+            WorkProvenanceSource::DesignDoc { path, web_url, .. } => {
+                if let Some(url) = web_url {
+                    push(WorkItemHistoryLink {
+                        kind: WorkItemHistoryLinkKind::Origin,
+                        label: path.clone(),
+                        target: url.clone(),
+                    });
+                } else {
+                    push(WorkItemHistoryLink {
+                        kind: WorkItemHistoryLinkKind::Document,
+                        label: path.clone(),
+                        target: path.clone(),
+                    });
+                }
+            }
+            WorkProvenanceSource::CiBuild { number, url: Some(url) } => {
+                push(WorkItemHistoryLink {
+                    kind: WorkItemHistoryLinkKind::Origin,
+                    label: number.map_or_else(|| "CI build".to_owned(), |n| format!("Build {n}")),
+                    target: url.clone(),
+                });
+            }
+            WorkProvenanceSource::Thread {
+                thread_id,
+                message_id,
+                label,
+            } => {
+                let target = serde_json::json!({
+                    "thread_id": thread_id,
+                    "message_id": message_id,
+                })
+                .to_string();
+                push(WorkItemHistoryLink {
+                    kind: WorkItemHistoryLinkKind::Thread,
+                    label: label.clone().unwrap_or_else(|| "Thread".to_owned()),
+                    target,
+                });
+            }
+            _ => {}
+        }
+    }
+    links
+}
+
 fn human_created_via_sentence(created_via: &str) -> String {
-    let trimmed = created_via.trim();
-    if trimmed.is_empty() || trimmed == "unknown" {
-        return "Work item created".to_owned();
-    }
-    if trimmed == "cli" || trimmed == "bossctl" {
-        return "Work item created from the command line".to_owned();
-    }
-    if trimmed == "mac_app" {
-        return "Work item created in the Boss app".to_owned();
-    }
-    if trimmed == "engine_auto" {
-        return "Work item created automatically".to_owned();
-    }
-    if trimmed == "external_tracker_sync" {
-        return "Work item created from an external tracker".to_owned();
-    }
-    if trimmed == "attention" {
-        return "Work item created from an attention item".to_owned();
-    }
-    if trimmed == "explicit-start" {
-        return "Work item created by explicit start".to_owned();
-    }
-    if trimmed == "engine:revision-reconcile" {
-        return "Work item created by revision reconciliation".to_owned();
-    }
-    if trimmed.starts_with("idea-graduation:") {
-        return "Work item created from an idea".to_owned();
-    }
-    if trimmed.starts_with("deferred-scope:") {
-        return "Work item created from deferred scope".to_owned();
-    }
-    if trimmed.starts_with("doc-comment:") {
-        return "Work item created from a document comment".to_owned();
-    }
-    if trimmed.starts_with("guide-comment:") {
-        return "Work item created from a review guide comment".to_owned();
-    }
-    if trimmed.starts_with("feature-flag-cleanup:") {
-        return "Work item created for feature flag cleanup".to_owned();
-    }
-    if trimmed.starts_with("merge-conflict:") || trimmed.starts_with("attention_conflict_recovery:") {
-        return "Work item created for merge conflict resolution".to_owned();
-    }
-    if trimmed.starts_with("ci-fix:") {
-        return "Work item created for CI repair".to_owned();
-    }
-    if trimmed.starts_with("pr_review:") {
-        return "Work item created from a review".to_owned();
-    }
-    if trimmed.starts_with("progression:") {
-        return "Work item created by progression".to_owned();
-    }
-    if trimmed.starts_with("bg_coordinator:followup_proposal:") {
-        return "Work item created from a follow-up proposal".to_owned();
-    }
-    if trimmed.starts_with("bg_coordinator:followup_card:") {
-        return "Work item created from a follow-up card".to_owned();
-    }
-    let base = trimmed.split(':').next().unwrap_or(trimmed).trim();
-    if base.is_empty() || base == "unknown" {
-        "Work item created".to_owned()
-    } else {
-        let plain = base.replace(['_', '-'], " ");
-        format!("Work item created via {plain}")
-    }
+    legacy_created_via_sentence(created_via)
 }
 
 pub(crate) fn humanize_code(code: &str) -> String {

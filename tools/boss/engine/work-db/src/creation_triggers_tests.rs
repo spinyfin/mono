@@ -455,7 +455,7 @@ fn gatekeeper_trigger_names_and_links_the_handled_item() {
     assert_eq!(
         provenance.summary,
         format!(
-            "Created by background coordinator while handling T{}",
+            "Background coordinator created a task while handling T{}",
             handled.short_id.unwrap()
         )
     );

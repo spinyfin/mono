@@ -314,9 +314,10 @@ fn describe(line: &mut Line, trigger: &CreationTrigger, pf: &Prefetch) {
         T::WorkerFollowupProposal {
             origin_work_item_id, ..
         } => {
-            line.text("Created from an accepted worker follow-up proposal");
             if let Some(id) = origin_work_item_id {
-                line.text(" from ").item(id, pf);
+                line.text("Agent on ").item(id, pf).text(" proposed this");
+            } else {
+                line.text("Agent proposed this");
             }
         }
         T::AnsweredQuestionGroup { attention_group_id } => {

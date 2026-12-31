@@ -355,6 +355,14 @@ private struct ActivityFeedWindowContent: View {
             }
         case "work_item":
             reveal(link.target, row: row)
+        case "coordinator_chat", "thread":
+            model.openCoordinatorConversation(target: link.target)
+        case "transcript":
+            let executionId = link.target
+            let taskId = row.event.event.workItemId
+            model.requestTranscriptSelection(taskId: taskId, executionId: executionId, runId: nil)
+            openWindow(id: "transcript-viewer", value: TranscriptViewerRef(
+                taskId: taskId, preselectExecutionId: executionId, preselectRunId: nil))
         default:
             break
         }

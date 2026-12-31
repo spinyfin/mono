@@ -98,6 +98,8 @@ struct WorkNavigatorHistory: View {
             model.openReviewGuide(versionId: link.target, rootTaskId: context.root.id)
         case "work_item":
             model.engine.sendRevealWorkItem(id: link.target)
+        case "coordinator_chat", "thread":
+            model.openCoordinatorConversation(target: link.target)
         case "origin", "pull_request":
             if let url = URL(string: link.target), let scheme = url.scheme, ["https", "http"].contains(scheme) { openURL(url) }
             else { model.engine.sendRevealWorkItem(id: link.target) }

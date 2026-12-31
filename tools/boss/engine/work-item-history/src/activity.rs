@@ -264,7 +264,11 @@ fn append_created(
     }
     let mut event = build_created_event(root, root.source_automation_name.as_deref());
     event.id = format!("audit:{}", row.id);
-    event.actor = Some(row.actor.clone());
+    event.actor = root
+        .provenance
+        .as_deref()
+        .and_then(|provenance| provenance.creator_actor.clone())
+        .or_else(|| Some(row.actor.clone()));
     let (epoch, rfc, mut metadata) = row_time(row);
     metadata.insert("audit_id".into(), json!(row.id));
     metadata.insert("property".into(), json!(row.property));
@@ -316,10 +320,12 @@ fn append_started_resumed(
         if row.id < scan_lo || row.id > scan_hi {
             continue;
         }
+        let subject = boss_protocol::actor_subject(&row.actor);
+        let noun = boss_protocol::work_item_kind_noun(&root.kind);
         let title = if kind == WorkItemHistoryEventKind::WorkItemStarted {
-            "Started work"
+            format!("{subject} started a {noun}")
         } else {
-            "Resumed work"
+            format!("{subject} resumed work on a {noun}")
         };
         let (epoch, rfc, _) = row_time(row);
         let mut metadata = base_metadata(row);
@@ -331,7 +337,7 @@ fn append_started_resumed(
             .work_item_id(&root.id)
             .kind(kind)
             .actor(&row.actor)
-            .title(title)
+            .title(title.clone())
             .metadata(metadata)
             .maybe_occurred_at_epoch_s(epoch)
             .maybe_occurred_at_rfc3339(rfc)
