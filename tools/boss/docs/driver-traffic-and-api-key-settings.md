@@ -7,7 +7,7 @@ document is where the detail that used to live in those captions moved to.
 
 The eight shares (Codex / Claude / Grok / Antigravity / Antigravity (Claude) / Kiro / Bedrock / OpenRouter)
 control what percentage of new work is sent to each driver. The OpenRouter share
-covers [small coding tasks only](#openrouter-traffic-share). Set it from Settings
+covers [small coding tasks and small revisions](#openrouter-traffic-share). Set it from Settings
 → Engine → Driver Traffic, or with `bossctl`. They always sum
 to 100%. **0% is off** for allocated work: that driver receives none. Any share
 above 0 is eligible in proportion to its share. Work-kind and model
@@ -739,17 +739,18 @@ or an exact split with `--openrouter <pct>` or `--set openrouter=<pct>,...` (omi
 become 0). OpenRouter's bucket comes after Bedrock's, so at 0% every existing
 assignment is unchanged.
 
-**The share is a fraction of small coding tasks, not of all work**: 5% means
-about 5% of the tasks OpenRouter qualifies for. A launch qualifies only when all
-of these hold:
+**The share is a fraction of small coding tasks and small revisions, not of all
+work**: 5% means about 5% of the launches OpenRouter qualifies for. A launch
+qualifies only when all of these hold:
 
 - it implements or revises code (CI fixes, merge and conflict recovery,
   progression rebases, reviews, designs, design postmortems and investigations
   never qualify);
 - reasoning is `standard`;
 - effort is `trivial` or `small` (unset reasoning or effort does not qualify);
-- for a revision, the task at the root of its chain is implementation work that
-  is also `trivial` or `small`.
+- for a revision, the task at the root of its chain is implementation work
+  (the revision qualifies on its own effort and reasoning, regardless of the
+  root's size).
 
 Work that does not qualify is split among the other drivers as if OpenRouter's
 share were 0. Explicit task or product pins are not filtered: they launch at any

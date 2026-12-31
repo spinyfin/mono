@@ -1,8 +1,8 @@
 //! Which launches automatic allocation may place on OpenRouter.
 //!
-//! The OpenRouter traffic share is offered to small coding work only, so the
-//! share is a fraction of that work rather than of everything. Explicit pins,
-//! review members and pool-pinned kinds are decided before allocation and are
+//! The OpenRouter traffic share is offered to small coding work and small
+//! revisions of implementation tasks only, so the share is a fraction of that
+//! work rather than of everything. Explicit pins, review members and pool-pinned kinds are decided before allocation and are
 //! never filtered here.
 
 use boss_protocol::{
@@ -74,8 +74,7 @@ impl TaskFacts {
 /// - reasoning is `standard` and effort is `trivial` or `small` (unset values
 ///   do not qualify);
 /// - for a revision, the task at the root of its chain is implementation work
-///   that is also `trivial` or `small`, because a revision defaults to `small`
-///   however large its parent is.
+///   (its own effort and reasoning decide eligibility, not the root's size).
 pub(super) fn allows(
     conn: &Connection,
     work_item_id: &str,
@@ -112,5 +111,5 @@ pub(super) fn allows(
         root.kind.parse(),
         Ok(TaskKind::Task | TaskKind::Chore | TaskKind::Followup | TaskKind::ProjectTask)
     );
-    Ok(root_implements && root.is_small())
+    Ok(root_implements)
 }

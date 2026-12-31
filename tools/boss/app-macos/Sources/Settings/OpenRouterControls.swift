@@ -7,7 +7,7 @@ struct OpenRouterShareNote: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("The OpenRouter share applies to small coding tasks only.")
+            Text("The OpenRouter share applies to small coding tasks and small revisions of implementation tasks only (excluding CI fixes and conflict repairs).")
                 .foregroundStyle(.secondary)
             if !chatModel.isOpenRouterTrafficAllocationEnabled {
                 OpenRouterNotice(

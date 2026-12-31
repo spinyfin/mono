@@ -36,7 +36,8 @@ use serde::{Deserialize, Serialize};
 /// [`DriverTrafficSplit::driver_for_bucket`]).
 ///
 /// OpenRouter trial. Its share is 0 by default and applies only to automatic
-/// allocation of small coding tasks; explicit pins work at any share.
+/// allocation of small coding tasks and small revisions of implementation
+/// tasks; explicit pins work at any share.
 pub const DRIVER_SLUG_OPENROUTER: &str = "openrouter";
 pub const DRIVER_LABEL_OPENROUTER: &str = "OpenRouter";
 pub const DRIVER_SLUG_CODEX: &str = "codex";
