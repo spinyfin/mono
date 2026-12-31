@@ -268,6 +268,6 @@ async fn a_test_determinism_pr_with_pass_rate_tables_gets_a_guide_without_a_verd
     assert_eq!(stored.status, "succeeded", "{:?}", stored.error);
     let prompts = model.prompts();
     assert!(prompts[0].contains("| before | 37/50 | 74% |"), "{}", prompts[0]);
-    assert!(model.systems()[0].contains("A PR whose purpose is not performance must have no `Verdict:` line"),);
+    assert!(model.systems()[0].contains("A non-performance PR must have no `Verdict:` line"),);
     assert!(prompts[1].contains("delete the `Verdict:` line"), "{}", prompts[1]);
 }

@@ -33,7 +33,7 @@ use crate::{
 /// Version of the single-call prompt below. Bump it with any change to
 /// [`SINGLE_CALL_INSTRUCTIONS`] or to how the source material is rendered, so
 /// a stored guide says which wording produced it.
-pub const SINGLE_CALL_PROMPT_VERSION: &str = "review-guide-single-call-v13";
+pub const SINGLE_CALL_PROMPT_VERSION: &str = "review-guide-single-call-v14";
 
 /// The `driver` an attempt records when its guide is written by one direct
 /// model call instead of an agent session. Such an attempt is `running` with no
@@ -59,7 +59,7 @@ Reply with Markdown only: no preamble or code fence.",
     "\n\n",
     guide_format!(),
     "\n\n",
-    "A PR whose purpose is not performance must have no `Verdict:` line. Test pass rates and test durations, including before/after tables of them, are test results and do not make it a performance PR.",
+    "A non-performance PR must have no `Verdict:` line. Test pass rates and durations, even in before/after tables, are test results, not performance.",
     "\n\n",
     "Links use `https://github.com/<repository>/blob/<sha>/<path>#L<start>-L<end>` (or `#L<line>`), with a line anchor, that file's Linkable sources repository and SHA, and only shown line numbers. Omit unsupported links.",
     "\n\n",
