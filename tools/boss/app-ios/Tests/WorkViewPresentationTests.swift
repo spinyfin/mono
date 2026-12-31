@@ -2171,6 +2171,11 @@ final class MergeWhenReadyControllerTests: XCTestCase {
 
         // Reload details after a push: the sheet unpins, then loads again.
         controller.applyLoaded(workItem: nil, hasCapability: true)
+        guard case let .visible(unpinned) = controller.presentation else {
+            return XCTFail("Expected a disabled merge button while details reload")
+        }
+        XCTAssertEqual(unpinned.button?.isEnabled, false)
+        XCTAssertEqual(unpinned.button?.disabledReason, "Loading details…")
         let reload = Task {
             await controller.applyLoaded(
                 workItem: makeWorkItem(for: newCard), hasCapability: true, after: document, lead: .document)
@@ -2178,6 +2183,11 @@ final class MergeWhenReadyControllerTests: XCTestCase {
         try await documents.waitForRequests(2)
         controller.requestConfirmation()
         XCTAssertNil(controller.pendingConfirmation, "the old document is still on screen")
+        guard case let .visible(stillLoading) = controller.presentation else {
+            return XCTFail("Expected a disabled merge button while the document reloads")
+        }
+        XCTAssertEqual(stillLoading.button?.isEnabled, false)
+        XCTAssertEqual(stillLoading.button?.disabledReason, "Loading details…")
         await documents.reply("new document")
         await reload.value
         XCTAssertEqual(document.markdown, "new document")
@@ -2211,6 +2221,94 @@ final class MergeWhenReadyControllerTests: XCTestCase {
         XCTAssertEqual(document.markdown, "new document")
         controller.requestConfirmation()
         XCTAssertEqual(controller.pendingConfirmation?.expectedHeadSHA, "head-2")
+    }
+
+    func testUnpinnedMergeableItemShowsLoadingNotRefusal() {
+        let card = makeReadyCardWithMerge(merge: makeMerge(state: .none, canMerge: true, sha: "head-1"))
+        let controller = MergeWhenReadyController(
+            card: card,
+            board: WorkBoardViewModel(
+                selectionStore: MemoryProductSelectionStore(),
+                transport: StubBoardTransport(hasCapability: { _ in true })
+            )
+        )
+        controller.applyLoaded(workItem: nil, hasCapability: true)
+        controller.observeStreamState()
+        guard case let .visible(state) = controller.presentation else {
+            return XCTFail("Expected a visible merge button while details load")
+        }
+        XCTAssertEqual(state.button?.isEnabled, false)
+        XCTAssertEqual(state.button?.disabledReason, "Loading details…")
+        XCTAssertNotEqual(
+            state.button?.disabledReason,
+            WorkPresentation.mergeRefusalFallback(.unspecified)
+        )
+        controller.requestConfirmation()
+        XCTAssertNil(controller.pendingConfirmation)
+    }
+
+    func testFailedReloadAfterBackgroundHeadChangeKeepsPreviouslyLoadedPin() async throws {
+        let initial = makeReadyCardWithMerge(
+            rootID: "task-stale-pin",
+            merge: makeMerge(state: .none, canMerge: true, sha: "head-a")
+        )
+        var refreshed = initial
+        refreshed.merge.prHeadSha = "head-b"
+        let refreshedCard = refreshed
+        let fetchedItem = Mutex(makeWorkItem(for: initial))
+        let transport = StubBoardTransport(
+            subscribe: { _, deliver in
+                for frame in snapshotFrames(cards: [refreshedCard]) {
+                    guard await deliver(frame) else { return }
+                }
+                try await Task.sleep(for: .seconds(60))
+            },
+            getWorkItem: { _ in fetchedItem.withLock { $0 } },
+            hasCapability: { _ in true }
+        )
+        let board = WorkBoardViewModel(selectionStore: MemoryProductSelectionStore(), transport: transport)
+        let detailModel = WorkItemDetailOwnerQuestionsModel(
+            fetchWorkItem: { try await board.loadWorkItem(workItemID: initial.rootID) },
+            liveSummaries: { [] },
+            isStreamLiveAndCaughtUp: { true },
+            isOwnerQuestionsEnabled: { true }
+        )
+        let controller = MergeWhenReadyController(card: initial, board: board)
+
+        let first = await detailModel.load()
+        XCTAssertNotNil(first)
+        controller.applyLoaded(workItem: first, hasCapability: true)
+        XCTAssertEqual(controller.lastLoadedWorkItem?.card.merge.prHeadSha, "head-a")
+
+        fetchedItem.withLock { $0 = makeWorkItem(for: refreshedCard) }
+        await detailModel.performRefreshNow()
+        XCTAssertEqual(detailModel.workItem?.card.merge.prHeadSha, "head-b")
+        XCTAssertEqual(controller.lastLoadedWorkItem?.card.merge.prHeadSha, "head-a")
+
+        board.syncProducts([makeProduct("prod-a", "Alpha")])
+        board.activate()
+        let deadline = ContinuousClock.now + .seconds(2)
+        while board.status != .live, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        controller.observeStreamState()
+
+        // Reload details: unpin, then GetWorkItem fails. The live model is B,
+        // but the guide on screen is still A's, so re-pin lastLoadedWorkItem.
+        controller.applyLoaded(workItem: nil, hasCapability: true)
+        XCTAssertEqual(detailModel.workItem?.card.merge.prHeadSha, "head-b")
+        controller.applyLoaded(workItem: controller.lastLoadedWorkItem, hasCapability: true)
+        controller.observeStreamState()
+
+        XCTAssertTrue(controller.requiresDetailReload)
+        controller.requestConfirmation()
+        XCTAssertNil(controller.pendingConfirmation)
+        guard case let .visible(presentation) = controller.presentation else {
+            return XCTFail("Expected disabled merge button")
+        }
+        XCTAssertEqual(presentation.button?.isEnabled, false)
+        XCTAssertTrue(presentation.button?.disabledReason?.contains("Reload") == true)
+        board.stop()
     }
 }
 

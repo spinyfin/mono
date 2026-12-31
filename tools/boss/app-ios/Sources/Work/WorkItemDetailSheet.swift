@@ -763,8 +763,14 @@ struct WorkItemDetailSheet: View {
             _ = await (screenshotsTask, guideTask)
         } else {
             // A failed reload keeps the earlier detail on screen, so pin that.
+            // `workItem` is the live model and can move to a new head from an
+            // owner-question refresh without reloading the guide; pin the item
+            // whose content this sheet last loaded.
             await mergeController.applyLoaded(
-                workItem: workItem, hasCapability: mergeCapable, after: documentLoader, lead: lead)
+                workItem: mergeController.lastLoadedWorkItem,
+                hasCapability: mergeCapable,
+                after: documentLoader,
+                lead: lead)
         }
         if captureFlags.presentMergeConfirmation {
             try? await Task.sleep(for: .milliseconds(150))

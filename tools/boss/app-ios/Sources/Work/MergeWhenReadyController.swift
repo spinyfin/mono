@@ -97,6 +97,10 @@ final class MergeWhenReadyController {
     private var preSubmissionMerge: Boss_Client_V1_WorkItemMerge?
     private var observedSubmittedActive = false
     private var reviewedHeadSHA: String?
+    /// The work item whose guide and document last landed on screen. Unpinning
+    /// for a reload clears `loadedWorkItem` without forgetting this, so a failed
+    /// fetch can pin the head still shown instead of a background-refreshed item.
+    private(set) var lastLoadedWorkItem: Boss_Client_V1_WorkItem?
     private var latestMerge: Boss_Client_V1_WorkItemMerge?
     private var consumedConfirmationIDs: Set<UUID> = []
     private var sawLiveCardOnStream = false
@@ -125,6 +129,9 @@ final class MergeWhenReadyController {
             ? nonEmpty(workItem?.card.merge.prHeadSha ?? "") : nil
         self.pendingConfirmation = nil
         self.loadedWorkItem = workItem
+        if let workItem {
+            lastLoadedWorkItem = workItem
+        }
         self.hasCapability = hasCapability
         reconcileLocalStateWithEngine()
     }
@@ -531,12 +538,20 @@ final class MergeWhenReadyController {
                 disabledReason: reason
             )
         }
-        if merge.canMerge && headReady && reviewedHeadSHA != nil {
+        if merge.canMerge && headReady {
+            if reviewedHeadSHA != nil {
+                return ButtonState(
+                    title: "Merge When Ready",
+                    isEnabled: true,
+                    isSubmitting: false,
+                    disabledReason: nil
+                )
+            }
             return ButtonState(
                 title: "Merge When Ready",
-                isEnabled: true,
+                isEnabled: false,
                 isSubmitting: false,
-                disabledReason: nil
+                disabledReason: "Loading details…"
             )
         }
         let reason = nonEmpty(merge.refusalDetail)
