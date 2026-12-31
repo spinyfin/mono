@@ -35,6 +35,7 @@ boss-engine-comment-classifier = { path = "../comment-classifier" }
 boss-engine-coordinator-thread-classifier = { path = "../coordinator-thread-classifier" }
 boss-gh-telemetry = { path = "../../gh_telemetry" }
 boss-github = { path = "../../github" }
+boss-http-retry = { path = "../../http_retry" }
 boss-credential-store = { path = "../../credential-store" }
 boss-trunk-auth = { path = "../../trunk_auth" }
 boss-trunk-client = { path = "../../trunk_client" }
@@ -97,7 +98,6 @@ tokio = { workspace = true, features = ["full"] }
 tracing = { workspace = true }
 rusqlite = { workspace = true }
 reqwest = { workspace = true, features = ["json"] }
-rustls = { workspace = true }
 sha2 = { workspace = true }
 
 [features]
@@ -119,6 +119,7 @@ boss-rpc-reporting = { path = "../rpc-reporting", features = ["test-support"] }
 boss-rpc-session-queue = { path = "../rpc-session-queue", features = ["test-support"] }
 boss-rpc-work-catalog = { path = "../rpc-work-catalog", features = ["test-support"] }
 rcgen = { workspace = true }
+rustls = { workspace = true }
 prost = { workspace = true }
 tokio-stream = { workspace = true }
 tonic = { workspace = true }

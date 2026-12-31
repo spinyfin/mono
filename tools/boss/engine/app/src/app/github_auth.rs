@@ -13,7 +13,7 @@ use super::*;
 /// the device-flow poll loop manages its own cadence, so this only bounds an
 /// individual round-trip, never the overall flow.
 pub(super) fn github_oauth_http_client() -> reqwest::Client {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    boss_http_retry::ensure_rustls_provider();
     reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .build()
