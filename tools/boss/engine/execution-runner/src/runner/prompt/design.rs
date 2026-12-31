@@ -7,6 +7,18 @@
 
 use crate::work::Project;
 
+const VISUAL_PROTOTYPE_RULE: &str = include_str!(env!("VISUAL_PROTOTYPE_RULE"));
+
+fn visual_prototype_block() -> String {
+    let rule = VISUAL_PROTOTYPE_RULE
+        .strip_suffix('\n')
+        .unwrap_or(VISUAL_PROTOTYPE_RULE);
+    format!(
+        "- **Visual projects — prototype first.** When a visual project has no prototype yet, recommend the prototype as the first entry of the plan (`### ...` with no dependencies, before feature-build entries). When a prototype already exists, read its \"Settled by the owner's feedback\" list and follow it in the design.\n\n  {}\n",
+        rule.replace('\n', "\n  ")
+    )
+}
+
 /// Markdown structure guidance shared by design and investigation docs.
 /// Generated docs frequently render their intro as a single wall-of-text
 /// paragraph: workers write metadata and framing as consecutive
@@ -118,6 +130,7 @@ pub(super) fn compose_design_directive(
     out.push_str("  - **Risks / open questions** — anything the author wants a human reviewer to land on before implementation starts.\n");
     out.push_str("  - **Proposed implementation task breakdown** — this section is **required** and must be the final section of the doc. It is the machine-findable handoff to scheduling (see below).\n");
     out.push_str(&project_plan_submission_block());
+    out.push_str(&visual_prototype_block());
     out.push_str(&design_discipline_block());
     out.push_str("- the **Proposed implementation task breakdown** section must:\n");
     out.push_str("  - use exactly that heading (`## Proposed implementation task breakdown`) so a downstream parser can locate it reliably.\n");
@@ -361,6 +374,12 @@ mod plan_prompt_tests {
         assert!(!compose_design_directive(None, None, false, false).contains("## Scope vs. the ask"));
         assert!(
             !compose_design_postmortem_directive(None, "/tmp/followups.json", None).contains("propose project-plan")
+        );
+        assert!(directive.contains("Visual projects — prototype first."));
+        assert!(directive.contains("Settled by the owner's feedback"));
+        assert!(
+            !compose_design_postmortem_directive(None, "/tmp/followups.json", None)
+                .contains("Visual projects — prototype first.")
         );
     }
 }
