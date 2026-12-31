@@ -41,48 +41,29 @@ struct ReviewTerminalContent: Codable, Hashable, Identifiable {
 /// handler releases the lease in that case).
 struct ReviewTerminalView: View {
     @EnvironmentObject private var chatModel: ChatViewModel
+    @EnvironmentObject private var vm: ReviewTerminalViewModel
 
     var body: some View {
-        ReviewTerminalWindowHost(model: chatModel).equatable()
-    }
-}
-
-private struct ReviewTerminalWindowHost: View, @MainActor Equatable {
-    let model: ChatViewModel
-    @StateObject private var scope: WindowScopedModel
-
-    init(model: ChatViewModel) {
-        self.model = model
-        _scope = StateObject(wrappedValue: WindowScopedModel(model: model))
-    }
-
-    var body: some View {
-        ReviewTerminalWindowContent()
-            .environmentObject(scope)
-            .background(
-                WindowVisibilityProbe { visible in scope.setWindowVisible(visible) }
-                    .frame(width: 0, height: 0)
-                    .allowsHitTesting(false)
-            )
-    }
-
-    static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.model === rhs.model
+        WindowScopedContent(model: chatModel, extra: vm) {
+            ReviewTerminalWindowContent(vm: vm)
+        }
+        .equatable()
     }
 }
 
 private struct ReviewTerminalWindowContent: View {
-    @EnvironmentObject private var vm: ReviewTerminalViewModel
+    let vm: ReviewTerminalViewModel
     @EnvironmentObject private var windowModel: WindowScopedModel
     private var chatModel: ChatViewModel { windowModel.model }
 
     var body: some View {
+        let _ = HiddenWindowTimelineDiagnostics.reviewTerminalContentEvaluations += 1
         ZStack {
             switch vm.state {
             case .idle:
                 Color(nsColor: .black)
             case .loading(let taskName):
-                TerminalPreparationStatus(taskName: taskName)
+                TerminalPreparationStatus(taskName: taskName, windowVisible: windowModel.windowIsVisible, vm: vm)
             case .failed(let message):
                 Text(message)
                     .textSelection(.enabled)
@@ -91,7 +72,7 @@ private struct ReviewTerminalWindowContent: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(.black)
             case .ready(let content):
-                ReviewTerminalSurface(content: content)
+                ReviewTerminalSurface(content: content, vm: vm, windowVisible: windowModel.windowIsVisible)
                     .id(vm.requestID)
                     .navigationTitle(content.windowTitle)
             }
@@ -114,11 +95,14 @@ private struct ReviewTerminalWindowContent: View {
 /// view is constructed (i.e. once per window open).
 private struct ReviewTerminalSurface: View {
     let content: ReviewTerminalContent
-    @EnvironmentObject private var vm: ReviewTerminalViewModel
+    let vm: ReviewTerminalViewModel
+    let windowVisible: Bool
     @StateObject private var session: TerminalPaneSession
 
-    init(content: ReviewTerminalContent) {
+    init(content: ReviewTerminalContent, vm: ReviewTerminalViewModel, windowVisible: Bool) {
         self.content = content
+        self.vm = vm
+        self.windowVisible = windowVisible
         let spec = TerminalLaunchSpec(
             fontSize: 12.0,
             workingDirectory: content.workspacePath,
@@ -141,8 +125,15 @@ private struct ReviewTerminalSurface: View {
         .background(Color(nsColor: .black))
         .overlay(alignment: .top) {
             if let message = vm.shellMessage {
-                TimelineView(.periodic(from: .now, by: 1)) { context in
-                    Text(message == "Starting shell…" ? "Starting shell… \(vm.shellElapsed(at: context.date))s" : message)
+                if windowVisible {
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        let _ = HiddenWindowTimelineDiagnostics.reviewTerminalTicks += 1
+                        Text(message == "Starting shell…" ? "Starting shell… \(vm.shellElapsed(at: context.date))s" : message)
+                            .textSelection(.enabled).padding(12)
+                            .frame(maxWidth: .infinity).background(.black.opacity(0.9)).foregroundStyle(.white)
+                    }
+                } else {
+                    Text(message == "Starting shell…" ? "Starting shell… \(vm.shellElapsed(at: Date()))s" : message)
                         .textSelection(.enabled).padding(12)
                         .frame(maxWidth: .infinity).background(.black.opacity(0.9)).foregroundStyle(.white)
                 }

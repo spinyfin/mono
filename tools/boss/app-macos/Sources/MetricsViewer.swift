@@ -17,33 +17,10 @@ struct MetricsViewer: View {
     }
 
     var body: some View {
-        MetricsViewerHost(model: chatModel, filter: filter).equatable()
-    }
-}
-
-private struct MetricsViewerHost: View, @MainActor Equatable {
-    let model: ChatViewModel
-    let filter: String
-    @StateObject private var scope: WindowScopedModel
-
-    init(model: ChatViewModel, filter: String) {
-        self.model = model
-        self.filter = filter
-        _scope = StateObject(wrappedValue: WindowScopedModel(model: model))
-    }
-
-    var body: some View {
-        MetricsViewerContent(filter: filter)
-            .environmentObject(scope)
-            .background(
-                WindowVisibilityProbe { visible in scope.setWindowVisible(visible) }
-                    .frame(width: 0, height: 0)
-                    .allowsHitTesting(false)
-            )
-    }
-
-    static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.model === rhs.model && lhs.filter == rhs.filter
+        WindowScopedContent(model: chatModel, identity: filter) {
+            MetricsViewerContent(filter: filter)
+        }
+        .equatable()
     }
 }
 

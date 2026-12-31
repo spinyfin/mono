@@ -14,6 +14,18 @@ struct AttentionsView: View {
     @EnvironmentObject private var model: ChatViewModel
 
     var body: some View {
+        WindowScopedContent(model: model) {
+            AttentionsViewContent()
+        }
+        .equatable()
+    }
+}
+
+private struct AttentionsViewContent: View {
+    @EnvironmentObject private var windowModel: WindowScopedModel
+    private var model: ChatViewModel { windowModel.model }
+
+    var body: some View {
         VStack(spacing: 0) {
             header
             Divider()
@@ -21,7 +33,6 @@ struct AttentionsView: View {
         }
         .frame(minWidth: 380, minHeight: 320)
         .background(Color(nsColor: .windowBackgroundColor))
-        .background(WindowContentSuspensionProbe().frame(width: 0, height: 0).allowsHitTesting(false))
     }
 
     private var header: some View {
@@ -111,7 +122,8 @@ struct AttentionsView: View {
 
 /// One open / partially-answered group, expandable to its member controls.
 struct AttentionGroupCard: View {
-    @EnvironmentObject private var model: ChatViewModel
+    @EnvironmentObject private var windowModel: WindowScopedModel
+    private var model: ChatViewModel { windowModel.model }
     let group: AttentionGroup
     @State private var isExpanded = true
     /// Lifecycle probes expose the production control bindings to hosted tests.
@@ -656,7 +668,8 @@ struct AttentionMemberRow: View {
 /// A group that has been actioned this session — shows the produced artifact
 /// with a jump link, no controls.
 struct AttentionResolvedCard: View {
-    @EnvironmentObject private var model: ChatViewModel
+    @EnvironmentObject private var windowModel: WindowScopedModel
+    private var model: ChatViewModel { windowModel.model }
     let group: AttentionGroup
 
     var body: some View {
@@ -730,7 +743,8 @@ struct AttentionChip: View {
 /// `attention_merges` rows fetched on demand — empty until the dedup
 /// creation/sweep paths exist to write them.
 struct MergeProvenancePopoverView: View {
-    @EnvironmentObject private var model: ChatViewModel
+    @EnvironmentObject private var windowModel: WindowScopedModel
+    private var model: ChatViewModel { windowModel.model }
     let attentionID: String
 
     private var merges: [AttentionMerge]? { model.attentionMerges(forAttention: attentionID) }

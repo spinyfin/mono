@@ -176,30 +176,106 @@ struct FeatureFlagsPage: View {
     @ViewBuilder
     private var content: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                if showAppLocalSection {
-                    AppFeatureFlagsSection(visibleKeys: visibleAppLocalKeys)
-                }
-                if store.featureFlags.isEmpty && !query.isActive {
-                    emptyEngineState
-                } else if groupedFlags.isEmpty && !showAppLocalSection {
-                    emptyFilterState
-                } else {
-                    ForEach(groupedFlags, id: \.0) { (category, flagsInCategory) in
-                        FeatureFlagSection(
-                            category: category,
-                            flags: flagsInCategory,
-                            experiments: store.featureFlagExperiments,
-                            referenceDate: referenceDate
-                        ) { name, enabled in
-                            store.setFeatureFlag(name: name, enabled: enabled)
+            LazyVStack(alignment: .leading, spacing: 0) {
+                ForEach(listEntries) { entry in
+                    switch entry {
+                    case .header(let title, let isFirst):
+                        sectionHeader(title)
+                            .padding(.top, isFirst ? 0 : 18)
+                            .padding(.bottom, 10)
+                    case .appLocal(let name, let index, let count):
+                        groupedRow(index: index, count: count) {
+                            AppLocalFlagRow(name: name)
+                        }
+                    case .flag(let flag, let index, let count):
+                        groupedRow(index: index, count: count) {
+                            FeatureFlagRow(
+                                flag: flag,
+                                experiments: store.featureFlagExperiments,
+                                referenceDate: referenceDate
+                            ) { enabled in
+                                store.setFeatureFlag(name: flag.name, enabled: enabled)
+                            }
                         }
                     }
+                }
+                if store.featureFlags.isEmpty && !query.isActive {
+                    emptyEngineState.padding(.top, showAppLocalSection ? 18 : 0)
+                } else if groupedFlags.isEmpty && !showAppLocalSection {
+                    emptyFilterState
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(14)
         }
+    }
+
+    private enum ListEntry: Identifiable {
+        case header(String, isFirst: Bool)
+        case appLocal(name: String, index: Int, count: Int)
+        case flag(FeatureFlag, index: Int, count: Int)
+
+        var id: String {
+            switch self {
+            case .header(let title, _): return "header:\(title)"
+            case .appLocal(let name, _, _): return "app:\(name)"
+            case .flag(let flag, _, _): return "flag:\(flag.name)"
+            }
+        }
+    }
+
+    private var listEntries: [ListEntry] {
+        var entries: [ListEntry] = []
+        var isFirst = true
+        if showAppLocalSection {
+            entries.append(.header("APP (LOCAL)", isFirst: true))
+            isFirst = false
+            let keys = appLocalKeysInOrder
+            for (index, name) in keys.enumerated() {
+                entries.append(.appLocal(name: name, index: index, count: keys.count))
+            }
+        }
+        if store.featureFlags.isEmpty && !query.isActive { return entries }
+        if groupedFlags.isEmpty { return entries }
+        for (category, flags) in groupedFlags {
+            entries.append(.header(category, isFirst: isFirst))
+            isFirst = false
+            for (index, flag) in flags.enumerated() {
+                entries.append(.flag(flag, index: index, count: flags.count))
+            }
+        }
+        return entries
+    }
+
+    private var appLocalKeysInOrder: [String] {
+        appLocalCandidates.map(\.name).filter { visibleAppLocalKeys.contains($0) }
+    }
+
+    private func sectionHeader(_ category: String) -> some View {
+        Text(category.uppercased())
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.secondary)
+            .tracking(0.5)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func groupedRow<Row: View>(index: Int, count: Int, @ViewBuilder row: () -> Row) -> some View {
+        VStack(spacing: 0) {
+            if index > 0 {
+                Divider().padding(.leading, 12)
+            }
+            row()
+        }
+        .background(
+            UnevenRoundedRectangle(
+                topLeadingRadius: index == 0 ? 8 : 0,
+                bottomLeadingRadius: index == count - 1 ? 8 : 0,
+                bottomTrailingRadius: index == count - 1 ? 8 : 0,
+                topTrailingRadius: index == 0 ? 8 : 0,
+                style: .continuous
+            )
+            .fill(Color.gray.opacity(0.06))
+        )
     }
 
     /// Flags grouped by category after the live filter. Order is the
@@ -279,72 +355,31 @@ struct FeatureFlagsPage: View {
     }
 }
 
-/// Section for app-local feature flags (stored in UserDefaults via @AppStorage,
-/// not engine state). These take effect immediately without a restart.
-private struct AppFeatureFlagsSection: View {
-    let visibleKeys: Set<String>
-    /// Master switch for [[MainThreadStallMonitor]]. Default off = zero cost
-    /// (no timers, no watchdog queue). Live start/stop is applied by
-    /// AppDelegate's UserDefaults observer — no relaunch required.
-    @AppStorage(MainThreadStallMonitor.enabledKey, store: BossDefaults.store) private var stallMonitoring: Bool = false
-    @AppStorage(EngineProcessController.lockRecoveryEnabledKey, store: BossDefaults.store) private var lockRecoveryEnabled: Bool = true
-
+enum AppFeatureFlagsSection {
     static let flagDescription =
         "Main-thread hang watchdog. When ON, samples heartbeats and records stalls with backtraces (UI Stalls window, Cmd-Shift-U). Default OFF: no timers and no watchdog queue."
 
     static let lockRecoveryDescription =
         "When engine launch fails because the instance lock is held, adopt a healthy compatible lock holder or retry with backoff. Default ON."
+}
 
-    private var showStallMonitoring: Bool {
-        visibleKeys.contains(MainThreadStallMonitor.enabledKey)
+/// One app-local flag row. Kept as its own view so it can be a direct
+/// `LazyVStack` child next to engine flag rows.
+private struct AppLocalFlagRow: View {
+    let name: String
+    @AppStorage(MainThreadStallMonitor.enabledKey, store: BossDefaults.store) private var stallMonitoring: Bool = false
+    @AppStorage(EngineProcessController.lockRecoveryEnabledKey, store: BossDefaults.store) private var lockRecoveryEnabled: Bool = true
+
+    private var isStall: Bool { name == MainThreadStallMonitor.enabledKey }
+    private var description: String {
+        isStall ? AppFeatureFlagsSection.flagDescription : AppFeatureFlagsSection.lockRecoveryDescription
     }
-
-    private var showLockRecovery: Bool {
-        visibleKeys.contains(EngineProcessController.lockRecoveryEnabledKey)
+    private var defaultEnabled: Bool { !isStall }
+    private var isOn: Binding<Bool> {
+        isStall ? $stallMonitoring : $lockRecoveryEnabled
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("APP (LOCAL)")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-                .tracking(0.5)
-            VStack(spacing: 0) {
-                if showStallMonitoring {
-                    appFlagRow(
-                        name: MainThreadStallMonitor.enabledKey,
-                        description: Self.flagDescription,
-                        defaultEnabled: false,
-                        isOn: $stallMonitoring
-                    )
-                }
-                if showStallMonitoring && showLockRecovery {
-                    Divider()
-                        .padding(.leading, 12)
-                }
-                if showLockRecovery {
-                    appFlagRow(
-                        name: EngineProcessController.lockRecoveryEnabledKey,
-                        description: Self.lockRecoveryDescription,
-                        defaultEnabled: true,
-                        isOn: $lockRecoveryEnabled
-                    )
-                }
-            }
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color.gray.opacity(0.06))
-            )
-        }
-    }
-
-    @ViewBuilder
-    private func appFlagRow(
-        name: String,
-        description: String,
-        defaultEnabled: Bool,
-        isOn: Binding<Bool>
-    ) -> some View {
         HStack(alignment: .top, spacing: 14) {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
@@ -433,37 +468,6 @@ enum FeatureFlagExperimentState {
     }
 }
 
-private struct FeatureFlagSection: View {
-    let category: String
-    let flags: [FeatureFlag]
-    let experiments: [ExperimentListEntry]
-    let referenceDate: Date?
-    let onToggle: (String, Bool) -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(category.uppercased())
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-                .tracking(0.5)
-            VStack(spacing: 0) {
-                ForEach(Array(flags.enumerated()), id: \.element.name) { idx, flag in
-                    if idx > 0 {
-                        Divider().padding(.leading, 12)
-                    }
-                    FeatureFlagRow(flag: flag, experiments: experiments, referenceDate: referenceDate) { enabled in
-                        onToggle(flag.name, enabled)
-                    }
-                }
-            }
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color.gray.opacity(0.06))
-            )
-        }
-    }
-}
-
 private struct FeatureFlagRow: View {
     @EnvironmentObject private var store: FeatureFlagsStore
 
@@ -530,13 +534,7 @@ private struct FeatureFlagRow: View {
                         Text("·")
                             .font(.caption2)
                             .foregroundStyle(.tertiary)
-                        if let referenceDate {
-                            durationText(now: referenceDate)
-                        } else {
-                            TimelineView(.periodic(from: .now, by: 60)) { context in
-                                durationText(now: context.date)
-                            }
-                        }
+                        durationText(now: referenceDate ?? store.now)
                     }
                 }
             }
@@ -570,11 +568,65 @@ private struct FeatureFlagRow: View {
 
     @ViewBuilder
     private func durationText(now: Date) -> some View {
+        let _ = FeatureFlagsPageDiagnostics.recordDurationLabelEvaluation()
         if let label = FeatureFlagDuration.label(for: flag, now: now) {
             Text(label)
                 .font(.caption2)
                 .foregroundStyle(.secondary)
-                .help(FeatureFlagDuration.tooltip(for: flag) ?? "")
+                .background {
+                    OnDemandTooltip {
+                        FeatureFlagDuration.tooltip(for: flag) ?? ""
+                    }
+                }
+        }
+    }
+}
+
+/// Formats a tooltip only when AppKit asks for it (hover), not when the
+/// SwiftUI row body is evaluated.
+private struct OnDemandTooltip: NSViewRepresentable {
+    let makeText: () -> String
+
+    func makeNSView(context: Context) -> TooltipView {
+        let view = TooltipView()
+        view.makeText = makeText
+        return view
+    }
+
+    func updateNSView(_ view: TooltipView, context: Context) {
+        view.makeText = makeText
+    }
+
+    final class TooltipView: NSView, NSViewToolTipOwner {
+        var makeText: () -> String = { "" }
+        private var tooltipTag: NSView.ToolTipTag?
+
+        override func setFrameSize(_ newSize: NSSize) {
+            super.setFrameSize(newSize)
+            refreshTooltipRect()
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            refreshTooltipRect()
+        }
+
+        private func refreshTooltipRect() {
+            if let tooltipTag {
+                removeToolTip(tooltipTag)
+                self.tooltipTag = nil
+            }
+            guard bounds.width > 0, bounds.height > 0 else { return }
+            tooltipTag = addToolTip(bounds, owner: self, userData: nil)
+        }
+
+        func view(
+            _ view: NSView,
+            stringForToolTip tag: NSView.ToolTipTag,
+            point: NSPoint,
+            userData data: UnsafeMutableRawPointer?
+        ) -> String {
+            makeText()
         }
     }
 }

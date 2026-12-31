@@ -491,12 +491,16 @@ struct TokenUsageWindow: View {
             rebuildTree(from: chatModel.tokenUsage.report)
             applyCaptureSelection()
         }
-        .background(TokenUsageWindowVisibility { visible in
-            windowVisible = visible
-            store.setWindowVisible(visible)
-            chatModel.setTokenUsageWindowVisible(visible)
-            scheduleInvalidationRefresh()
-        })
+        .background(
+            WindowVisibilityProbe { visible in
+                windowVisible = visible
+                store.setWindowVisible(visible)
+                chatModel.setTokenUsageWindowVisible(visible)
+                scheduleInvalidationRefresh()
+            }
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+        )
         .onChange(of: chatModel.isConnected) { _, connected in
             guard connected, isOpen else { return }
             guard windowVisible else {
@@ -1140,6 +1144,24 @@ struct TokenUsageWindow: View {
         .help("\(filterChipLabel(dimension: dimension, value: value)) — \(value.runs) run\(value.runs == 1 ? "" : "s")")
     }
 
+    private func stalePillLabel(received: Date) -> some View {
+        let age = Date().timeIntervalSince(received)
+        // Where the engine pushes changes, data is current until
+        // it says otherwise, however old the last read is.
+        let pushed = tab != .reviewYield && tab != .routing && tab != .capacity && chatModel.isConnected
+            && chatModel.tokenUsage.report?.listing != nil
+        let stale = pushed
+            ? refreshGate.dirty || chatModel.tokenUsage.lastReadFailed
+            : age >= 60
+        return Text(stale ? "stale" : "live")
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(stale ? Color.orange : Color.secondary)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background((stale ? Color.orange : Color.secondary).opacity(0.12), in: Capsule())
+            .help("Last updated \(Int(age))s ago")
+    }
+
     private var stalePill: some View {
         Group {
             let received: Date? = {
@@ -1160,23 +1182,17 @@ struct TokenUsageWindow: View {
             }()
             if let received {
                 // The pill ages on its own clock: nothing else is guaranteed
-                // to redraw the window while the data sits unchanged.
-                TimelineView(.periodic(from: received, by: 15)) { _ in
-                    let age = Date().timeIntervalSince(received)
-                    // Where the engine pushes changes, data is current until
-                    // it says otherwise, however old the last read is.
-                    let pushed = tab != .reviewYield && tab != .routing && tab != .capacity && chatModel.isConnected
-                        && chatModel.tokenUsage.report?.listing != nil
-                    let stale = pushed
-                        ? refreshGate.dirty || chatModel.tokenUsage.lastReadFailed
-                        : age >= 60
-                    Text(stale ? "stale" : "live")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(stale ? Color.orange : Color.secondary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background((stale ? Color.orange : Color.secondary).opacity(0.12), in: Capsule())
-                        .help("Last updated \(Int(age))s ago")
+                // to redraw the window while the data sits unchanged. Pause
+                // that clock while the window cannot be seen.
+                Group {
+                    if windowVisible {
+                        TimelineView(.periodic(from: received, by: 15)) { _ in
+                            let _ = HiddenWindowTimelineDiagnostics.tokenUsageStaleTicks += 1
+                            stalePillLabel(received: received)
+                        }
+                    } else {
+                        stalePillLabel(received: received)
+                    }
                 }
                 .fixedSize()
             }

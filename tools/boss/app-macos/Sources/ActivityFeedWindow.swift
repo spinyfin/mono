@@ -12,43 +12,22 @@ struct ActivityFeedWindow: View {
     var rowPositionProbe: ((String, CGFloat) -> Void)?
 
     var body: some View {
-        ActivityFeedWindowHost(
+        WindowScopedContent(
             model: chatModel,
-            loadsOnAppear: loadsOnAppear,
-            rowPositionProbe: rowPositionProbe
-        )
+            identity: ActivityFeedWindowIdentity(
+                loadsOnAppear: loadsOnAppear,
+                hasRowProbe: rowPositionProbe != nil
+            )
+        ) {
+            ActivityFeedWindowContent(loadsOnAppear: loadsOnAppear, rowPositionProbe: rowPositionProbe)
+        }
         .equatable()
     }
 }
 
-private struct ActivityFeedWindowHost: View, @MainActor Equatable {
-    let model: ChatViewModel
+private struct ActivityFeedWindowIdentity: Equatable {
     let loadsOnAppear: Bool
-    let rowPositionProbe: ((String, CGFloat) -> Void)?
-    @StateObject private var scope: WindowScopedModel
-
-    init(model: ChatViewModel, loadsOnAppear: Bool, rowPositionProbe: ((String, CGFloat) -> Void)?) {
-        self.model = model
-        self.loadsOnAppear = loadsOnAppear
-        self.rowPositionProbe = rowPositionProbe
-        _scope = StateObject(wrappedValue: WindowScopedModel(model: model))
-    }
-
-    var body: some View {
-        ActivityFeedWindowContent(loadsOnAppear: loadsOnAppear, rowPositionProbe: rowPositionProbe)
-            .environmentObject(scope)
-            .background(
-                WindowVisibilityProbe { visible in scope.setWindowVisible(visible) }
-                    .frame(width: 0, height: 0)
-                    .allowsHitTesting(false)
-            )
-    }
-
-    static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.model === rhs.model
-            && lhs.loadsOnAppear == rhs.loadsOnAppear
-            && (lhs.rowPositionProbe == nil) == (rhs.rowPositionProbe == nil)
-    }
+    let hasRowProbe: Bool
 }
 
 private struct ActivityFeedWindowContent: View {
@@ -67,6 +46,7 @@ private struct ActivityFeedWindowContent: View {
     /// first row, so the day header stays in view and the offset stays at 0.
     @State private var scrollPosition = ScrollPosition(idType: String.self)
     @AppStorage(SecondaryWindowMenu.activity.defaultsKey, store: BossDefaults.store) private var isOpen = false
+
 
     private static let topEdgePrefix = "activity-feed-top-"
 
@@ -105,14 +85,26 @@ private struct ActivityFeedWindowContent: View {
             if loadsOnAppear, windowModel.windowIsVisible { model.activityFeedSelectionChanged() }
         }
         .onChange(of: model.isConnected) { _, connected in
-            if loadsOnAppear, connected, windowModel.windowIsVisible { model.activityFeedAppeared() }
+            guard loadsOnAppear, connected, windowModel.windowIsVisible else { return }
+            model.activityFeedAppeared()
         }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in
-            if loadsOnAppear, windowModel.windowIsVisible { model.catchUpActivityFeedFromWake() }
+            noteWakeCatchUp()
         }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.screensDidWakeNotification)) { _ in
-            if loadsOnAppear, windowModel.windowIsVisible { model.catchUpActivityFeedFromWake() }
+            noteWakeCatchUp()
         }
+        .onChange(of: windowModel.windowIsVisible) { _, visible in
+            // Hidden content does not re-evaluate, so a reconnect while covered
+            // never hits onChange(isConnected). Catch up on every return.
+            guard visible, loadsOnAppear else { return }
+            model.activityFeedAppeared()
+        }
+    }
+
+    private func noteWakeCatchUp() {
+        guard loadsOnAppear, windowModel.windowIsVisible else { return }
+        model.catchUpActivityFeedFromWake()
     }
 
     @ViewBuilder private func topOverlays(_ state: ActivityFeedState) -> some View {

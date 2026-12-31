@@ -49,7 +49,6 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         window.title = "Settings"
         window.isReleasedWhenClosed = false
         SecondaryWindowConfiguration.apply(to: window)
-        WindowContentSuspension.install(on: window)
         tabs.tabStyle = .toolbar
         // AppKit must preserve the user's size when selecting a different tab.
         tabs.tabView.translatesAutoresizingMaskIntoConstraints = true
@@ -79,7 +78,6 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             return
         }
         SecondaryWindowConfiguration.apply(to: window)
-        WindowContentSuspension.resume(on: window)
         if window.isMiniaturized { window.deminiaturize(nil) }
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(sender)

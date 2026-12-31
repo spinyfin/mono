@@ -799,13 +799,15 @@ final class NavigatorAttentionTests: XCTestCase {
         var expansion: Binding<Bool>?
         var prompt: Binding<String>?
         var appearances = 0
-        let card = AttentionGroupCard(
-            group: group,
-            onExpansionBinding: { expansion = $0 },
-            onPromptBinding: { id, binding in
-                if id == member.id { prompt = binding; appearances += 1 }
-            }
-        ).environmentObject(model)
+        let card = WindowScopedContent(model: model) {
+            AttentionGroupCard(
+                group: group,
+                onExpansionBinding: { expansion = $0 },
+                onPromptBinding: { id, binding in
+                    if id == member.id { prompt = binding; appearances += 1 }
+                }
+            )
+        }
         let host = NSHostingView(rootView: card)
         host.frame = NSRect(x: 0, y: 0, width: 650, height: 500)
         func layout() {

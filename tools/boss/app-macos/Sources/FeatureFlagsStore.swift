@@ -6,21 +6,43 @@ import SwiftUI
 /// observes this store instead of the whole model, so unrelated board, worker
 /// and chat publishes do not re-evaluate every flag row. Updates are held
 /// while the hosting window is not visible and delivered once when it returns.
+///
+/// One shared `now` drives duration labels. It ticks every minute while the
+/// window is visible and on calendar-day change, so rows do not each install
+/// a TimelineView.
 @MainActor
 final class FeatureFlagsStore: ObservableObject {
     let chatModel: ChatViewModel
+    /// Instant duration labels format against. Tests that pass a page-level
+    /// `referenceDate` still win; production rows read this value.
+    @Published private(set) var now: Date
     private var subscriptions: Set<AnyCancellable> = []
     private var isVisible = true
     private var pending = false
+    private var clockTimer: Timer?
+    private var dayChangeToken: NSObjectProtocol?
+    private let clockEnabled: Bool
 
-    init(model: ChatViewModel) {
+    init(model: ChatViewModel, now: Date = Date(), clockEnabled: Bool = true) {
         self.chatModel = model
+        self.now = now
+        self.clockEnabled = clockEnabled
         observe(model.$featureFlags)
         observe(model.$featureFlagExperiments)
         observe(model.$flagCleanupResponses)
         observe(model.$flagCleanupErrors)
         observe(model.$flagCleanupFiledNotice)
-        observe(model.$engineSettings)
+        model.$engineSettings
+            .map { settings in
+                settings.first { $0.key == "coordinator.direct_developer_mode" }?.enabled == true
+            }
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] _ in self?.flagStateChanged() }
+            .store(in: &subscriptions)
+        if clockEnabled {
+            startClock()
+        }
     }
 
     private func observe<Value: Equatable>(_ publisher: Published<Value>.Publisher) {
@@ -42,10 +64,57 @@ final class FeatureFlagsStore: ObservableObject {
     func setWindowVisible(_ visible: Bool) {
         guard visible != isVisible else { return }
         isVisible = visible
-        guard visible else { return }
-        let deliver = pending
-        pending = false
-        if deliver { objectWillChange.send() }
+        if visible {
+            if clockEnabled {
+                now = Date()
+                startClock()
+            }
+            pending = false
+            objectWillChange.send()
+        } else {
+            stopClock()
+        }
+    }
+
+    /// Hosted tests that drive the production (`referenceDate == nil`) path
+    /// advance the shared clock without installing per-row TimelineViews.
+    func setNowForTesting(_ date: Date) {
+        now = date
+        if isVisible { objectWillChange.send() }
+    }
+
+    private func startClock() {
+        guard clockTimer == nil else { return }
+        clockTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.tickClock() }
+        }
+        if let clockTimer {
+            RunLoop.main.add(clockTimer, forMode: .common)
+        }
+        if dayChangeToken == nil {
+            dayChangeToken = NotificationCenter.default.addObserver(
+                forName: .NSCalendarDayChanged,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in self?.tickClock() }
+            }
+        }
+    }
+
+    private func stopClock() {
+        clockTimer?.invalidate()
+        clockTimer = nil
+        if let dayChangeToken {
+            NotificationCenter.default.removeObserver(dayChangeToken)
+            self.dayChangeToken = nil
+        }
+    }
+
+    private func tickClock() {
+        guard isVisible else { return }
+        now = Date()
+        objectWillChange.send()
     }
 
     var featureFlags: [FeatureFlag] { chatModel.featureFlags }
@@ -85,11 +154,25 @@ final class FeatureFlagsStore: ObservableObject {
     }
 }
 
-/// Diagnostic counter for hosted tests that assert row bodies are not
-/// evaluated by unrelated updates or while the window is hidden.
+/// Diagnostic counters for hosted tests that assert row bodies, duration
+/// labels and tooltips are not evaluated by unrelated updates or while the
+/// window is hidden, and that production rows do not install a clock.
 @MainActor
 enum FeatureFlagsPageDiagnostics {
     private(set) static var rowEvaluations = 0
-    static func reset() { rowEvaluations = 0 }
+    private(set) static var durationLabelEvaluations = 0
+    private(set) static var tooltipEvaluations = 0
+    private(set) static var perRowClockInstalls = 0
+
+    static func reset() {
+        rowEvaluations = 0
+        durationLabelEvaluations = 0
+        tooltipEvaluations = 0
+        perRowClockInstalls = 0
+    }
+
     static func recordRowEvaluation() { rowEvaluations += 1 }
+    static func recordDurationLabelEvaluation() { durationLabelEvaluations += 1 }
+    static func recordTooltipEvaluation() { tooltipEvaluations += 1 }
+    static func recordPerRowClockInstall() { perRowClockInstalls += 1 }
 }

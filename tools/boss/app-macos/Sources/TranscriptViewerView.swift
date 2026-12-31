@@ -153,33 +153,10 @@ struct TranscriptViewerView: View {
     @EnvironmentObject private var chatModel: ChatViewModel
 
     var body: some View {
-        TranscriptViewerWindowHost(model: chatModel, ref: ref).equatable()
-    }
-}
-
-private struct TranscriptViewerWindowHost: View, @MainActor Equatable {
-    let model: ChatViewModel
-    let ref: TranscriptViewerRef
-    @StateObject private var scope: WindowScopedModel
-
-    init(model: ChatViewModel, ref: TranscriptViewerRef) {
-        self.model = model
-        self.ref = ref
-        _scope = StateObject(wrappedValue: WindowScopedModel(model: model))
-    }
-
-    var body: some View {
-        TranscriptViewerWindowContent(ref: ref)
-            .environmentObject(scope)
-            .background(
-                WindowVisibilityProbe { visible in scope.setWindowVisible(visible) }
-                    .frame(width: 0, height: 0)
-                    .allowsHitTesting(false)
-            )
-    }
-
-    static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.model === rhs.model && lhs.ref == rhs.ref
+        WindowScopedContent(model: chatModel, identity: ref) {
+            TranscriptViewerWindowContent(ref: ref)
+        }
+        .equatable()
     }
 }
 

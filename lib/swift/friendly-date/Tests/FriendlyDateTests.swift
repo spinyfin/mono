@@ -146,6 +146,7 @@ final class FriendlyDateTests: XCTestCase {
         XCTAssertEqual(FriendlyDate.dateOnly(calendarDate: "2026-11-27", now: now, calendar: calendar), "Nov 27")
         XCTAssertEqual(FriendlyDate.dateOnly(calendarDate: "2025-11-27", now: now, calendar: calendar), "Nov 27, 2025")
         XCTAssertNil(FriendlyDate.dateOnly(calendarDate: "not-a-date", now: now, calendar: calendar))
+        XCTAssertNil(FriendlyDate.dateOnly(calendarDate: "2026-02-30", now: now, calendar: calendar))
 
         XCTAssertEqual(FriendlyDate.monthYear(dateFrom("2026-11-02T12:00:00-06:00"), now: now, calendar: calendar), "November")
         XCTAssertEqual(FriendlyDate.monthYear(dateFrom("2026-11-02T12:00:00-06:00"), now: now, calendar: calendar, abbreviated: true), "Nov")

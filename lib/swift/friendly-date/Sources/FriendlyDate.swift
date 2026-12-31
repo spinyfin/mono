@@ -405,7 +405,7 @@ public enum FriendlyDate {
     private static func formatter(
         format: String,
         calendar: Calendar,
-        isLenient: Bool = true
+        isLenient: Bool = false
     ) -> DateFormatter {
         let key = FormatterKey(
             format: format,

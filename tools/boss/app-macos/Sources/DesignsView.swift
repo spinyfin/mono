@@ -765,6 +765,19 @@ struct AsyncMarkdownViewerView: View {
     // measured buggy-vs-fixed mount-latency contrast.)
     @EnvironmentObject private var vm: AsyncMarkdownViewerViewModel
     @EnvironmentObject private var chatModel: ChatViewModel
+
+    var body: some View {
+        WindowScopedContent(model: chatModel, extra: vm) {
+            AsyncMarkdownViewerScoped(vm: vm)
+        }
+        .equatable()
+    }
+}
+
+private struct AsyncMarkdownViewerScoped: View {
+    let vm: AsyncMarkdownViewerViewModel
+    @EnvironmentObject private var windowModel: WindowScopedModel
+    private var chatModel: ChatViewModel { windowModel.model }
     @Environment(\.dismiss) private var dismiss
     @State private var descriptionConsumerToken = UUID()
 

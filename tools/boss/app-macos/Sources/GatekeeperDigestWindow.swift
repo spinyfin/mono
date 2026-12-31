@@ -39,33 +39,10 @@ struct GatekeeperDigestWindow: View {
     }
 
     var body: some View {
-        GatekeeperDigestWindowHost(model: chatModel, config: config).equatable()
-    }
-
-    private struct GatekeeperDigestWindowHost: View, @MainActor Equatable {
-        let model: ChatViewModel
-        let config: Config
-        @StateObject private var scope: WindowScopedModel
-
-        init(model: ChatViewModel, config: Config) {
-            self.model = model
-            self.config = config
-            _scope = StateObject(wrappedValue: WindowScopedModel(model: model))
-        }
-
-        var body: some View {
+        WindowScopedContent(model: chatModel, identity: config) {
             GatekeeperDigestWindowContent(config: config)
-                .environmentObject(scope)
-                .background(
-                    WindowVisibilityProbe { visible in scope.setWindowVisible(visible) }
-                        .frame(width: 0, height: 0)
-                        .allowsHitTesting(false)
-                )
         }
-
-        static func == (lhs: Self, rhs: Self) -> Bool {
-            lhs.model === rhs.model && lhs.config == rhs.config
-        }
+        .equatable()
     }
 }
 

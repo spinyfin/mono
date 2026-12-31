@@ -17,13 +17,19 @@ struct BossCustomDisclosureCaptureView: View {
     }
 
     var body: some View {
+        WindowScopedContent(model: model) {
+            captureBody
+        }
+    }
+
+    private var captureBody: some View {
         VStack(alignment: .leading, spacing: 18) {
             Text("Custom disclosures").font(.title2.bold())
             EngineHealthBanner(issues: [EngineHealthIssue(
                 kind: "dispatch_paused", severity: "warning", title: "Dispatch paused",
                 body: "New work is paused while existing workers finish."
             )], onUnpauseDispatch: {})
-            DesignQuestionsPanel(groups: []).environmentObject(model).frame(height: 65)
+            DesignQuestionsPanel(groups: []).frame(height: 65)
             WorkExecutionsList(model: model, taskIDs: ["fixture"], transcriptTaskID: "fixture", isActive: false)
                 .frame(height: 150)
             WorkCardRevisionsList(revisions: (1...3).map { (index: Int) in
@@ -82,23 +88,24 @@ struct BossAttentionDisclosureCaptureView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            Text("Question disclosures").font(.title2.bold())
-            HStack(alignment: .top, spacing: 20) {
-                VStack(alignment: .leading) {
-                    Text("Collapsed card").font(.headline)
-                    AttentionGroupCard(group: group, onExpansionBinding: { $0.wrappedValue = false })
+        WindowScopedContent(model: model) {
+            VStack(alignment: .leading, spacing: 20) {
+                Text("Question disclosures").font(.title2.bold())
+                HStack(alignment: .top, spacing: 20) {
+                    VStack(alignment: .leading) {
+                        Text("Collapsed card").font(.headline)
+                        AttentionGroupCard(group: group, onExpansionBinding: { $0.wrappedValue = false })
+                    }
+                    VStack(alignment: .leading) {
+                        Text("Expanded card").font(.headline)
+                        AttentionGroupCard(group: group)
+                    }
                 }
-                VStack(alignment: .leading) {
-                    Text("Expanded card").font(.headline)
-                    AttentionGroupCard(group: group)
-                }
+                Text("Document questions").font(.headline)
+                DesignQuestionsPanel(groups: [group])
             }
-            Text("Document questions").font(.headline)
-            DesignQuestionsPanel(groups: [group])
+            .padding(20)
+            .frame(width: 900, height: 720, alignment: .topLeading)
         }
-        .environmentObject(model)
-        .padding(20)
-        .frame(width: 900, height: 720, alignment: .topLeading)
     }
 }

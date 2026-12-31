@@ -156,33 +156,10 @@ struct DesignRendererView: View {
     @EnvironmentObject private var chatModel: ChatViewModel
 
     var body: some View {
-        DesignRendererWindowHost(model: chatModel, content: content).equatable()
-    }
-}
-
-private struct DesignRendererWindowHost: View, @MainActor Equatable {
-    let model: ChatViewModel
-    let content: DesignRendererContent
-    @StateObject private var scope: WindowScopedModel
-
-    init(model: ChatViewModel, content: DesignRendererContent) {
-        self.model = model
-        self.content = content
-        _scope = StateObject(wrappedValue: WindowScopedModel(model: model))
-    }
-
-    var body: some View {
-        DesignRendererWindowContent(content: content)
-            .environmentObject(scope)
-            .background(
-                WindowVisibilityProbe { visible in scope.setWindowVisible(visible) }
-                    .frame(width: 0, height: 0)
-                    .allowsHitTesting(false)
-            )
-    }
-
-    static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.model === rhs.model && lhs.content == rhs.content
+        WindowScopedContent(model: chatModel, identity: content) {
+            DesignRendererWindowContent(content: content)
+        }
+        .equatable()
     }
 }
 

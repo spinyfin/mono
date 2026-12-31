@@ -1,7 +1,53 @@
 import AppKit
 import Combine
-import ObjectiveC
 import SwiftUI
+
+/// Whether a window's SwiftUI content should keep drawing: not closed, hidden,
+/// minimised, or entirely covered. Capture and hosted tests that set
+/// `alphaValue` to 0 keep drawing even when AppKit reports them covered.
+enum WindowVisibility {
+    /// Hosted tests that cannot hide the real app or cover the window set these
+    /// and post a visibility notification so probes re-evaluate.
+    @MainActor static var testAppHidden: Bool?
+    @MainActor static var testOcclusionVisible: Bool?
+
+    @MainActor
+    static func resetTestOverrides() {
+        testAppHidden = nil
+        testOcclusionVisible = nil
+    }
+
+    @MainActor
+    static func isContentVisible(_ window: NSWindow) -> Bool {
+        let appHidden = testAppHidden ?? NSApp.isHidden
+        let occlusionVisible = testOcclusionVisible ?? window.occlusionState.contains(.visible)
+        return !appHidden
+            && window.isVisible
+            && !window.isMiniaturized
+            && (occlusionVisible || window.alphaValue == 0)
+    }
+
+    /// Ask every probe on `window` to re-read visibility after a test override.
+    @MainActor
+    static func ping(_ window: NSWindow) {
+        NotificationCenter.default.post(name: NSWindow.didChangeOcclusionStateNotification, object: window)
+        NotificationCenter.default.post(name: NSApplication.didHideNotification, object: NSApp)
+    }
+}
+
+/// ChatViewModel without observing `objectWillChange`. Window-scoped views
+/// observe [[WindowScopedModel]] and read the model through this key, so a
+/// hidden window's cards do not subscribe to the whole app model.
+private struct UnobservedChatViewModelKey: EnvironmentKey {
+    static let defaultValue: ChatViewModel? = nil
+}
+
+extension EnvironmentValues {
+    var unobservedChatViewModel: ChatViewModel? {
+        get { self[UnobservedChatViewModelKey.self] }
+        set { self[UnobservedChatViewModelKey.self] = newValue }
+    }
+}
 
 /// Observes a hosting `NSWindow` and reports when its content should stop
 /// drawing: closed, hidden, minimised, or entirely covered.
@@ -73,12 +119,7 @@ struct WindowVisibilityProbe: NSViewRepresentable {
 
         private func report() {
             guard let window else { return }
-            let appHidden = NSApp.isHidden
-            let visible = !appHidden
-                && window.isVisible
-                && !window.isMiniaturized
-                && (window.occlusionState.contains(.visible) || window.alphaValue == 0)
-            onChange?(visible)
+            onChange?(WindowVisibility.isContentVisible(window))
         }
     }
 }
@@ -90,48 +131,83 @@ struct WindowVisibilityProbe: NSViewRepresentable {
 @MainActor
 final class WindowScopedModel: ObservableObject {
     let model: ChatViewModel
-    private var subscription: AnyCancellable?
+    private var subscriptions: [AnyCancellable] = []
     private var isVisible = true
     private var pending = false
 
     init(model: ChatViewModel) {
         self.model = model
-        subscription = model.objectWillChange.sink { [weak self] _ in
-            guard let self else { return }
-            if self.isVisible {
-                self.objectWillChange.send()
-            } else {
-                self.pending = true
-            }
-        }
+        observe(model)
     }
 
     var windowIsVisible: Bool { isVisible }
 
+    /// Forward another window-local observable (a terminal VM, markdown
+    /// loader, …) through the same visibility gate. The view must not also
+    /// `@EnvironmentObject` / `@ObservedObject` that object.
+    func observe<O: ObservableObject>(_ object: O) {
+        object.objectWillChange
+            .sink { [weak self] _ in self?.sourceChanged() }
+            .store(in: &subscriptions)
+    }
+
+    /// Opens an `any ObservableObject` so ``observe`` can subscribe.
+    func observeAny(_ object: any ObservableObject) {
+        observeOpened(object)
+    }
+
+    private func observeOpened<O: ObservableObject>(_ object: O) {
+        observe(object)
+    }
+
     func setWindowVisible(_ visible: Bool) {
         guard visible != isVisible else { return }
         isVisible = visible
-        guard visible else { return }
-        let deliver = pending
-        pending = false
-        if deliver { objectWillChange.send() }
+        if visible { pending = false }
+        // Publish on hide so TimelineViews unmount, and on show so catch-up
+        // handlers run even when no model value changed while covered.
+        objectWillChange.send()
+    }
+
+    private func sourceChanged() {
+        if isVisible {
+            objectWillChange.send()
+        } else {
+            pending = true
+        }
     }
 }
 
-/// Owns one `WindowScopedModel` for a window root and installs the visibility
-/// probe that drives it. Content observes the scoped model via the environment.
-struct WindowScopedContent<Content: View>: View {
+/// Owns one `WindowScopedModel` for a window root, installs the visibility
+/// probe that drives it, and is the Equatable boundary so a parent that
+/// observes `ChatViewModel` does not rebuild the window on unrelated
+/// publishes. Content observes the scoped model via the environment.
+struct WindowScopedContent<Content: View, Identity: Equatable>: View, @MainActor Equatable {
+    let model: ChatViewModel
+    let identity: Identity
+    private let content: () -> Content
     @StateObject private var scope: WindowScopedModel
-    private let content: Content
 
-    init(model: ChatViewModel, @ViewBuilder content: () -> Content) {
-        _scope = StateObject(wrappedValue: WindowScopedModel(model: model))
-        self.content = content()
+    init(
+        model: ChatViewModel,
+        identity: Identity,
+        extra: (any ObservableObject)? = nil,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.model = model
+        self.identity = identity
+        self.content = content
+        let scope = WindowScopedModel(model: model)
+        if let extra {
+            scope.observeAny(extra)
+        }
+        _scope = StateObject(wrappedValue: scope)
     }
 
     var body: some View {
-        content
+        content()
             .environmentObject(scope)
+            .environment(\.unobservedChatViewModel, model)
             .background(
                 WindowVisibilityProbe { visible in
                     scope.setWindowVisible(visible)
@@ -140,131 +216,35 @@ struct WindowScopedContent<Content: View>: View {
                 .allowsHitTesting(false)
             )
     }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.model === rhs.model && lhs.identity == rhs.identity
+    }
 }
 
-/// Keeps the window's content view detached while the window is closed,
-/// hidden, minimised, or entirely covered. Detaching the view (rather than
-/// merely hiding it) stops SwiftUI from updating the view graph; the same
-/// hosting controller/view is retained and reattached when the window returns,
-/// preserving its state.
-///
-/// Used by AppKit-owned windows such as Settings, which do not run any
-/// close/lease lifecycle in `.onAppear`/`.onDisappear`.
+extension WindowScopedContent where Identity == Bool {
+    init(
+        model: ChatViewModel,
+        extra: (any ObservableObject)? = nil,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.init(model: model, identity: true, extra: extra, content: content)
+    }
+}
+
+/// Tick counters for hosted tests that assert TimelineView clocks pause
+/// while a window is not visible.
 @MainActor
-final class WindowContentSuspension {
-    private weak var window: NSWindow?
-    private var tokens: [NSObjectProtocol] = []
-    private var observations: [NSKeyValueObservation] = []
-    private var retainedController: NSViewController?
-    private var retainedView: NSView?
-    private var hasBeenVisible = false
-    private var isSuspended = false
+enum HiddenWindowTimelineDiagnostics {
+    static var reviewTerminalTicks = 0
+    static var tokenUsageStaleTicks = 0
+    static var reviewTerminalContentEvaluations = 0
+    static var windowScopedModelEvaluations = 0
 
-    static func install(on window: NSWindow) {
-        guard objc_getAssociatedObject(window, &Self.associationKey) == nil else { return }
-        let suspension = WindowContentSuspension(window: window)
-        objc_setAssociatedObject(window, &Self.associationKey, suspension, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
-        suspension.observe()
-    }
-
-    /// Reattach suspended content synchronously before an explicit `showWindow`.
-    static func resume(on window: NSWindow) {
-        guard let suspension = objc_getAssociatedObject(window, &Self.associationKey) as? WindowContentSuspension else {
-            return
-        }
-        suspension.hasBeenVisible = true
-        suspension.setSuspended(false)
-    }
-
-    private static var associationKey: UInt8 = 0
-
-    private init(window: NSWindow) {
-        self.window = window
-        hasBeenVisible = window.isVisible
-    }
-
-    private func observe() {
-        guard let window else { return }
-        let center = NotificationCenter.default
-        let windowNames: [Notification.Name] = [
-            NSWindow.didChangeOcclusionStateNotification,
-            NSWindow.didMiniaturizeNotification,
-            NSWindow.didDeminiaturizeNotification,
-            NSWindow.willCloseNotification,
-        ]
-        let appNames: [Notification.Name] = [
-            NSApplication.didHideNotification,
-            NSApplication.didUnhideNotification,
-        ]
-        let notify: @Sendable (Notification) -> Void = { [weak self] _ in
-            MainActor.assumeIsolated { self?.report() }
-        }
-        tokens = windowNames.map { center.addObserver(forName: $0, object: window, queue: .main, using: notify) }
-            + appNames.map { center.addObserver(forName: $0, object: NSApp, queue: .main, using: notify) }
-        observations = [
-            window.observe(\.isVisible, options: [.new]) { [weak self] _, _ in
-                MainActor.assumeIsolated { self?.report() }
-            },
-            window.observe(\.isMiniaturized, options: [.new]) { [weak self] _, _ in
-                MainActor.assumeIsolated { self?.report() }
-            },
-        ]
-        if window.isVisible {
-            report()
-        }
-    }
-
-    private func report() {
-        guard let window else { return }
-        if window.isVisible { hasBeenVisible = true }
-        guard hasBeenVisible else { return }
-        let visible = !NSApp.isHidden
-            && window.isVisible
-            && !window.isMiniaturized
-            && (window.occlusionState.contains(.visible) || window.alphaValue == 0)
-        setSuspended(!visible)
-    }
-
-    private func setSuspended(_ suspend: Bool) {
-        guard let window, suspend != isSuspended else { return }
-        if suspend {
-            if let controller = window.contentViewController {
-                retainedController = controller
-                window.contentViewController = nil
-            } else if let view = window.contentView {
-                retainedView = view
-                let placeholder = NSView(frame: window.contentView?.bounds ?? .zero)
-                placeholder.autoresizingMask = [.width, .height]
-                window.contentView = placeholder
-            }
-            isSuspended = retainedController != nil || retainedView != nil
-        } else {
-            if let controller = retainedController {
-                window.contentViewController = controller
-            } else if let view = retainedView {
-                window.contentView = view
-            }
-            retainedController = nil
-            retainedView = nil
-            isSuspended = false
-        }
-    }
-}
-
-/// Installs [[WindowContentSuspension]] on the hosting window from a view
-/// background. For AppKit-owned windows and tool windows whose content has no
-/// close/lease lifecycle that a detach could disturb.
-struct WindowContentSuspensionProbe: NSViewRepresentable {
-    func makeNSView(context: Context) -> Probe { Probe() }
-    func updateNSView(_ probe: Probe, context: Context) {}
-
-    final class Probe: NSView {
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            guard let window else { return }
-            MainActor.assumeIsolated {
-                WindowContentSuspension.install(on: window)
-            }
-        }
+    static func reset() {
+        reviewTerminalTicks = 0
+        tokenUsageStaleTicks = 0
+        reviewTerminalContentEvaluations = 0
+        windowScopedModelEvaluations = 0
     }
 }

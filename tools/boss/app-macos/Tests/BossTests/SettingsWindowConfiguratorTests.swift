@@ -104,5 +104,71 @@ final class SettingsWindowConfiguratorTests: XCTestCase {
         _ = controller.perform(openSettings, with: nil)
         XCTAssertTrue(window.isVisible, "Settings must reopen an existing closed window")
     }
+
+    func testIntegerDraftSurvivesOrderOutAndAppHide() throws {
+        let oldPolicy = NSApp.activationPolicy()
+        _ = NSApp.setActivationPolicy(.regular)
+        defer { _ = NSApp.setActivationPolicy(oldPolicy) }
+        WindowVisibility.resetTestOverrides()
+        defer { WindowVisibility.resetTestOverrides() }
+
+        let suite = "SettingsDraftSurvival.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = ChatViewModel(socketPath: "/tmp/boss-settings-draft-\(UUID().uuidString).sock")
+        model.engineSettings = [EngineSetting(
+            key: "coordinator.direct_developer_mode", description: "",
+            defaultEnabled: false, enabled: false
+        )]
+        model.engineIntSettings = [EngineIntSetting(
+            key: CoordinatorSettingKey.threadInactivityHours,
+            description: "Inactive threads expire.",
+            defaultValue: 72, value: 72, min: 0, max: 720
+        )]
+        let updates = UpdateModel.makeForApp(defaults: defaults)
+        let controller = SettingsWindowController(chatModel: model, updateModel: updates, defaults: defaults)
+        let window = try XCTUnwrap(controller.window)
+        window.alphaValue = 0
+        defer { window.close() }
+        controller.tabs.selectedTabViewItemIndex = try XCTUnwrap(SettingsTab.allCases.firstIndex(of: .workers))
+        controller.showWindow(nil)
+        window.layoutIfNeeded()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+
+        let field = try XCTUnwrap(
+            textField(in: window.contentView, identifier: "settings-int-draft"),
+            "Workers pane must host the integer draft field"
+        )
+        window.makeFirstResponder(field)
+        field.stringValue = "42"
+        field.sendAction(field.action, to: field.target)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(field.stringValue, "42")
+
+        window.orderOut(nil)
+        WindowVisibility.testAppHidden = true
+        WindowVisibility.ping(window)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        WindowVisibility.testAppHidden = false
+        WindowVisibility.ping(window)
+        controller.showWindow(nil)
+        window.layoutIfNeeded()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.15))
+
+        let restored = try XCTUnwrap(textField(in: window.contentView, identifier: "settings-int-draft"))
+        XCTAssertEqual(restored.stringValue, "42",
+                       "hiding Settings must not re-run onAppear and discard an unapplied draft")
+    }
+
+    private func textField(in view: NSView?, identifier: String) -> NSTextField? {
+        guard let view else { return nil }
+        if let field = view as? NSTextField, field.accessibilityIdentifier() == identifier {
+            return field
+        }
+        for sub in view.subviews {
+            if let found = textField(in: sub, identifier: identifier) { return found }
+        }
+        return nil
+    }
 }
 
