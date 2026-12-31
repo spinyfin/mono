@@ -285,9 +285,9 @@ fn touches_week(run: &RunRow, window: &WeekWindow) -> std::result::Result<bool, 
     Ok(start < window.resets_at_epoch_s && ended_in_or_after_week)
 }
 
-fn query_runs(conn: &Connection) -> Result<Vec<RunRow>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT wr.id, wr.model, we.model, wr.status, wr.provider_never_reached,
+/// The read used while the week-scoped one is switched off: every run ever
+/// made, filtered to the OpenRouter ones.
+const ALL_RUNS_SQL: &str = "SELECT wr.id, wr.model, we.model, wr.status, wr.provider_never_reached,
                 wr.created_at, wr.started_at, wr.finished_at,
                 wr.input_tokens, wr.output_tokens, wr.cache_creation_tokens, wr.cache_read_tokens
            FROM work_runs wr
@@ -301,9 +301,34 @@ fn query_runs(conn: &Connection) -> Result<Vec<RunRow>> {
                  SELECT 1 FROM run_provider_requests gateway_rows
                   WHERE gateway_rows.run_id = wr.id AND gateway_rows.gateway = ?1
              )
-          ORDER BY wr.id",
-    )?;
-    let rows = stmt.query_map(params![OPENROUTER_GATEWAY, DRIVER_SLUG_OPENROUTER], |row| {
+          ORDER BY wr.id";
+
+fn week_scoped_read_enabled(conn: &Connection) -> bool {
+    conn.query_row(
+        "SELECT value FROM metadata WHERE key = ?1",
+        [boss_feature_flags::OPENROUTER_WEEK_SCOPED_SPEND_READ_FLAG],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .is_none_or(|value| value != "false")
+}
+
+/// The OpenRouter runs that may touch `window`. The caller still applies
+/// [`touches_week`].
+fn query_runs(conn: &Connection, window: &WeekWindow, week_scoped: bool) -> Result<Vec<RunRow>> {
+    let mut stmt = conn.prepare_cached(if week_scoped {
+        crate::openrouter_run_index::WEEK_RUNS_SQL
+    } else {
+        ALL_RUNS_SQL
+    })?;
+    let bindings: [&dyn rusqlite::ToSql; 2] = if week_scoped {
+        [&OPENROUTER_GATEWAY, &window.start_epoch_s]
+    } else {
+        [&OPENROUTER_GATEWAY, &DRIVER_SLUG_OPENROUTER]
+    };
+    let rows = stmt.query_map(bindings, |row| {
         Ok(RunRow {
             id: row.get(0)?,
             run_model: row.get(1)?,
@@ -322,16 +347,33 @@ fn query_runs(conn: &Connection) -> Result<Vec<RunRow>> {
     rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
 }
 
-fn query_provider_rows(conn: &Connection) -> Result<HashMap<String, Vec<ProviderRow>>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT run_id, serving_provider, requests, failed, uncosted,
+/// Every OpenRouter request row, for the read used while the week-scoped one is
+/// switched off.
+const ALL_PROVIDER_ROWS_SQL: &str = "SELECT run_id, serving_provider, requests, failed, uncosted,
                 prompt_tokens, cached_tokens, cache_write_tokens, completion_tokens,
                 reported_cost_nanos
            FROM run_provider_requests
-          WHERE gateway = ?1",
-    )?;
+          WHERE gateway = ?1";
+
+/// The OpenRouter request rows, by run. The week-scoped read takes only those of
+/// the runs [`query_runs`] selects for `window`.
+fn query_provider_rows(
+    conn: &Connection,
+    window: &WeekWindow,
+    week_scoped: bool,
+) -> Result<HashMap<String, Vec<ProviderRow>>> {
+    let mut stmt = conn.prepare_cached(if week_scoped {
+        crate::openrouter_run_index::WEEK_PROVIDER_ROWS_SQL
+    } else {
+        ALL_PROVIDER_ROWS_SQL
+    })?;
+    let bindings: &[&dyn rusqlite::ToSql] = if week_scoped {
+        &[&OPENROUTER_GATEWAY, &window.start_epoch_s]
+    } else {
+        &[&OPENROUTER_GATEWAY]
+    };
     let mut by_run: HashMap<String, Vec<ProviderRow>> = HashMap::new();
-    let rows = stmt.query_map(params![OPENROUTER_GATEWAY], |row| {
+    let rows = stmt.query_map(bindings, |row| {
         Ok((
             row.get::<_, String>(0)?,
             ProviderRow {
@@ -366,8 +408,9 @@ fn evaluate_inner(conn: &Connection, now_epoch_s: i64, tz: WeekZone) -> Result<O
     let mut reserved_microusd: i128 = 0;
     let mut uncosted_runs: u32 = 0;
     let mut unmeasured_runs: u32 = 0;
-    let runs = query_runs(conn)?;
-    let provider_rows_by_run = query_provider_rows(conn)?;
+    let week_scoped = week_scoped_read_enabled(conn);
+    let runs = query_runs(conn, &window, week_scoped)?;
+    let provider_rows_by_run = query_provider_rows(conn, &window, week_scoped)?;
 
     for run in runs {
         if !touches_week(&run, &window).map_err(anyhow::Error::msg)? {

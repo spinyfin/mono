@@ -399,6 +399,10 @@ pub(super) fn all() -> Vec<Migration> {
             apply: crate::review::non_blocking_finding_routing::migrate,
         },
         Migration {
+            id: crate::openrouter_run_index::MIGRATION_ID.into(),
+            apply: crate::openrouter_run_index::migrate,
+        },
+        Migration {
             id: crate::owed_nudges::DECLARATION_ID_MIGRATION_ID.into(),
             apply: crate::owed_nudges::migrate_declaration_id,
         },

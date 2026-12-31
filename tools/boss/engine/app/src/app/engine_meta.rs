@@ -1415,6 +1415,9 @@ async fn apply_driver_flags(server_state: &Arc<ServerState>, name: &str, enabled
         server_state.execution_coordinator.kick();
         server_state.publish_driver_availability_if_changed().await;
     }
+    if name == boss_feature_flags::OPENROUTER_WEEK_SCOPED_SPEND_READ_FLAG {
+        server_state.work_db.set_metadata(name, &enabled.to_string())?;
+    }
     if name == boss_feature_flags::OPENROUTER_WEEKLY_BUDGET_FLAG {
         server_state.work_db.set_openrouter_weekly_budget_enforcement(enabled)?;
         server_state.execution_coordinator.kick();
