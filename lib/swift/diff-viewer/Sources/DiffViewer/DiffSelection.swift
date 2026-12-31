@@ -73,10 +73,29 @@ extension DiffLayout {
     /// The line a column shows at `row`. Nil for a row without source text,
     /// including filler and one hidden by collapsing.
     func line(at row: DiffRowPosition, side: DiffSide?) -> DiffLine? {
-        guard row.file < fileCount, row.row < rowCount(inFile: row.file),
-              case let .lines(hunk, old, new) = self[row],
-              let index = Self.lineIndex(on: side, old: old, new: new) else { return nil }
-        return diffFile(at: row.file).hunks[hunk].lines[index]
+        guard row.file < fileCount, row.row < rowCount(inFile: row.file) else { return nil }
+        switch self[row] {
+        case let .lines(hunk, old, new):
+            guard let index = Self.lineIndex(on: side, old: old, new: new) else { return nil }
+            return diffFile(at: row.file).hunks[hunk].lines[index]
+        case let .expandedContext(gap, offset):
+            guard let expansion = expansion(ofFile: row.file),
+                  expansion.gaps.indices.contains(gap),
+                  let contents = expansion.contents else { return nil }
+            return contents.line(in: expansion.gaps[gap], offset: offset)
+        default:
+            return nil
+        }
+    }
+
+    func string(of line: DiffLine, inFile file: Int, at row: DiffRowPosition) -> String {
+        if case let .expandedContext(gap, offset) = self[row],
+           let expansion = expansion(ofFile: file),
+           expansion.gaps.indices.contains(gap),
+           let contents = expansion.contents {
+            return String(decoding: contents.bytes(in: expansion.gaps[gap], offset: offset), as: UTF8.self)
+        }
+        return string(of: line, inFile: file)
     }
 
     /// The whole line, however much of it is drawn.
@@ -108,7 +127,9 @@ extension DiffLayout {
     package func documentEnd(side: DiffSide? = nil) -> DiffTextPosition {
         guard fileCount > 0 else { return documentStart }
         let row = DiffRowPosition(file: fileCount - 1, row: rowCount(inFile: fileCount - 1) - 1)
-        return DiffTextPosition(row: row, offset: line(at: row, side: side).map { string(of: $0, inFile: row.file).utf16.count } ?? 0)
+        return DiffTextPosition(row: row, offset: line(at: row, side: side).map {
+            string(of: $0, inFile: row.file, at: row).utf16.count
+        } ?? 0)
     }
 
     /// The selected source text: no line numbers, change markers or headers,
@@ -123,7 +144,7 @@ extension DiffLayout {
             for row in stride(from: first, through: min(last, rowCount(inFile: file) - 1), by: 1) {
                 let position = DiffRowPosition(file: file, row: row)
                 guard let line = line(at: position, side: selection.side) else { continue }
-                let string = string(of: line, inFile: file) as NSString
+                let string = string(of: line, inFile: file, at: position) as NSString
                 guard let span = selection.span(at: position, length: string.length) else { continue }
                 text += string.substring(with: NSRange(span.range))
                 if span.continues { text += "\n" }

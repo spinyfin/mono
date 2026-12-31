@@ -38,12 +38,14 @@ extension DiffNSView {
         case let .computed(file, document, columns):
             show(computed: document, inFile: file, columns: columns)
         case let .rejected(file):
-            guard var model else { return }
-            model.rejectContents(ofFile: file)
-            self.model = model
-            canvas.resetAccessibility()
-            repaint(file: file)
+            mutateLayoutKeepingPlace { $0.rejectContents(ofFile: file) }
             stickyHeader.needsDisplay = true
+        case let .contextLoading(file):
+            mutateLayoutKeepingPlace { $0.setContextLoading(file: file) }
+        case let .context(file, contents):
+            mutateLayoutKeepingPlace { $0.setContextContents(contents, ofFile: file) }
+        case let .contextUnavailable(file):
+            mutateLayoutKeepingPlace { $0.clearContext(ofFile: file) }
         }
     }
 

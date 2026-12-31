@@ -77,7 +77,7 @@ extension DiffCanvasView {
         let fragment = laidOut.fragments[fragIndex]
         let isLast = fragIndex == laidOut.fragments.count - 1
         if laidOut.text.isTruncated, isLast, x >= fragment.width {
-            return DiffTextPosition(row: row, offset: layout.string(of: line, inFile: row.file).utf16.count)
+            return DiffTextPosition(row: row, offset: layout.string(of: line, inFile: row.file, at: row).utf16.count)
         }
         let raw: Int
         if laidOut.wraps, x >= fragment.width {

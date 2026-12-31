@@ -48,6 +48,8 @@ struct DemoOptions {
       --scroll-by <x>,<y>      then scroll by this many points
       --select <x>,<y>,<x>,<y> then select between two points of the view
       --moves on|off           show moved code as moves, default on
+      --expand closed|step|all after the view settles, leave gaps closed,
+                               open 20 lines in each, or open them fully
       --runs <n>               times to compute the diff, default 20
     """
 
@@ -69,6 +71,8 @@ struct DemoOptions {
     var scrollBy = CGPoint.zero
     var select: (from: CGPoint, to: CGPoint)?
     var showsMoves = true
+    /// Nil leaves gaps as the view loaded them.
+    var expand: DiffContextExpand?
 
     init(arguments: [String], relativeTo directory: URL) throws {
         var rest = arguments[...]
@@ -136,6 +140,13 @@ struct DemoOptions {
             case "--moves":
                 guard ["on", "off"].contains(value) else { throw invalid }
                 showsMoves = value == "on"
+            case "--expand":
+                switch value {
+                case "closed": expand = nil
+                case "step": expand = .fromBelow
+                case "all": expand = .all
+                default: throw invalid
+                }
             default:
                 throw DemoError.usage("unknown option '\(argument)'")
             }

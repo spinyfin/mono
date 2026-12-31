@@ -15,6 +15,9 @@ extension DiffNSView: NSUserInterfaceValidations {
             case "[": return showPreviousFile(nil)
             case "n": return showNextHunk(nil)
             case "p": return showPreviousHunk(nil)
+            case "=", "+": return expandNearestGap(all: false)
+            case "*": return expandNearestGap(all: true)
+            case "-": return resetCurrentFileContext()
             case " ": return scrollPage(forward: !event.modifierFlags.contains(.shift))
             default: break
             }
@@ -56,6 +59,49 @@ extension DiffNSView: NSUserInterfaceValidations {
         case #selector(copy(_:)): canvas.selection?.isEmpty == false
         default: model?.fileCount ?? 0 > 0
         }
+    }
+
+    // MARK: Hidden context
+
+    private func expandNearestGap(all: Bool) {
+        guard let model, let row = keyboardContextRow else { return }
+        guard let target = model.nearestContextGap(at: row) else { return }
+        let chosen: DiffContextExpand
+        if all {
+            chosen = .all
+        } else {
+            let offers = model.expansion(ofFile: target.file)?.offers(gap: target.gap)
+            if offers?.fromBelow == true, case let .hunkHeader(hunk) = model[row], target.gap == hunk {
+                chosen = .fromBelow
+            } else if offers?.fromBelow == true, case let .lines(hunk, _, _) = model[row], target.gap == hunk {
+                chosen = .fromBelow
+            } else if offers?.fromAbove == true {
+                chosen = .fromAbove
+            } else if offers?.fromBelow == true {
+                chosen = .fromBelow
+            } else {
+                chosen = .all
+            }
+        }
+        expandContext(chosen, file: target.file, gap: target.gap)
+    }
+
+    private func resetCurrentFileContext() {
+        guard let file = currentFile else { return }
+        resetContext(file: file)
+    }
+
+    /// The first row fully below the sticky header, including a gap control.
+    private var keyboardContextRow: DiffRowPosition? {
+        guard let model, model.fileCount > 0 else { return nil }
+        let top = scrollView.contentView.bounds.minY
+        let covered = stickyHeader.isHidden ? 0 : model.metrics.fileHeaderHeight
+        var next = model.position(atOffset: top)
+        while let row = next {
+            if model.offset(of: row) >= top + covered { return row }
+            next = model.position(after: row)
+        }
+        return DiffRowPosition(file: 0, row: 0)
     }
 
     // MARK: Files and hunks

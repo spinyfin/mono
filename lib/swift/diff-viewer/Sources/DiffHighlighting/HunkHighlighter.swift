@@ -162,6 +162,7 @@ public actor DiffHighlighter: SyntaxHighlighting {
         for (address, spans) in fallback where merged[address] == nil {
             merged[address] = spans
         }
-        return DiffSyntaxHighlights(lines: merged, oldStatus: fullResult.oldStatus, newStatus: fullResult.newStatus)
+        return DiffSyntaxHighlights(lines: merged, oldStatus: fullResult.oldStatus, newStatus: fullResult.newStatus,
+                                    oldFile: fullResult.oldFile, newFile: fullResult.newFile)
     }
 }

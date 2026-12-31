@@ -23,6 +23,15 @@ extension DiffLayout {
             return Self.notice(for: file)
         case let .hunkHeader(hunk):
             return "Hunk, \(hunkTitle(file: row.file, hunk: hunk))"
+        case let .contextGap(gap):
+            return spokenGap(gap, inFile: row.file)
+        case let .expandedContext(gap, offset):
+            if let expansion = expansion(ofFile: row.file), expansion.gaps.indices.contains(gap),
+               let contents = expansion.contents {
+                let line = contents.line(in: expansion.gaps[gap], offset: offset)
+                return spokenLine(line, inFile: row.file, bytes: contents.bytes(in: expansion.gaps[gap], offset: offset))
+            }
+            return "Unchanged line"
         case let .lines(hunk, old, new):
             let lines = file.hunks[hunk].lines
             // A context row is one line, even where two columns show it; a
@@ -32,7 +41,25 @@ extension DiffLayout {
         }
     }
 
-    private func spokenLine(_ line: DiffLine, inFile file: Int) -> String {
+    private func spokenGap(_ gap: Int, inFile file: Int) -> String {
+        guard let expansion = expansion(ofFile: file), expansion.gaps.indices.contains(gap) else {
+            return "Hidden unchanged lines"
+        }
+        let remaining = expansion.revealed[gap].remaining(in: expansion.gaps[gap])
+        if expansion.loading || expansion.contents == nil {
+            return remaining > 0
+                ? "\(remaining) unchanged \(remaining == 1 ? "line" : "lines") hidden, loading file"
+                : "Loading file contents"
+        }
+        var parts = [remaining == 1 ? "1 unchanged line hidden" : "\(remaining) unchanged lines hidden"]
+        let offers = expansion.offers(gap: gap)
+        if offers.fromAbove { parts.append("20 more below") }
+        if offers.fromBelow { parts.append("20 more above") }
+        if offers.all { parts.append("show all") }
+        return parts.joined(separator: ", ")
+    }
+
+    private func spokenLine(_ line: DiffLine, inFile file: Int, bytes: ArraySlice<UInt8>? = nil) -> String {
         let fileID = diffFile(at: file).id
         let side: DiffSide = line.kind == .deletion ? .old : .new
         let address = line.address(in: fileID, side: side)
@@ -51,7 +78,7 @@ extension DiffLayout {
             }
         }
         let number = (line.kind == .deletion ? line.oldLineNumber : line.newLineNumber) ?? 0
-        let shown = LineText(bytes(of: line, inFile: file))
+        let shown = LineText(bytes ?? self.bytes(of: line, inFile: file))
         var text = shown.string.allSatisfy(\.isWhitespace) ? "blank" : shown.string
         if shown.isTruncated { text += ", line truncated" }
         if line.hasNoFinalNewline { text += ", no newline at end of file" }
@@ -126,6 +153,14 @@ extension DiffCanvasView {
             header.setAccessibilityRole(.button)
             header.setAccessibilityLabel(description)
             element = header
+        } else if case let .contextGap(gap) = layout[row] {
+            let button = DiffHeaderElement()
+            button.press = { [weak self] in
+                self?.onClickContext?(DiffContextHit(frame: .zero, file: row.file, gap: gap, amount: .all))
+            }
+            button.setAccessibilityRole(.button)
+            button.setAccessibilityLabel(description)
+            element = button
         } else if let destination = moveDestination(for: row, in: layout) {
             let button = DiffHeaderElement()
             button.press = { [weak self] in self?.onClickMoveLabel?(destination) }

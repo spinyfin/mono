@@ -58,11 +58,17 @@ public struct DiffSyntaxHighlights: Sendable {
     public let lines: [DiffLineAddress: [SyntaxSpan]]
     public let oldStatus: SyntaxSideStatus
     public let newStatus: SyntaxSideStatus
+    /// Whole-file colour, used for unchanged lines revealed outside the hunks.
+    public let oldFile: FileSyntaxHighlights?
+    public let newFile: FileSyntaxHighlights?
 
-    public init(lines: [DiffLineAddress: [SyntaxSpan]], oldStatus: SyntaxSideStatus, newStatus: SyntaxSideStatus) {
+    public init(lines: [DiffLineAddress: [SyntaxSpan]], oldStatus: SyntaxSideStatus, newStatus: SyntaxSideStatus,
+                oldFile: FileSyntaxHighlights? = nil, newFile: FileSyntaxHighlights? = nil) {
         self.lines = lines
         self.oldStatus = oldStatus
         self.newStatus = newStatus
+        self.oldFile = oldFile
+        self.newFile = newFile
     }
 }
 

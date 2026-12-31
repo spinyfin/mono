@@ -15,6 +15,12 @@ package enum DiffRow: Sendable, Equatable {
     /// sides. A unified change row names one side; a side-by-side row may name
     /// both, and a missing side is filler.
     case lines(hunk: Int, old: Int?, new: Int?)
+    /// Unchanged lines the patch omitted. `gap` is an index into the file's
+    /// expansion gaps (0 before the first hunk).
+    case contextGap(gap: Int)
+    /// A revealed unchanged line from `gap`, at `offset` from the start of that
+    /// gap's hidden range.
+    case expandedContext(gap: Int, offset: Int)
 }
 
 package struct DiffRowPosition: Sendable, Hashable, Comparable {
@@ -37,6 +43,9 @@ package struct DiffFileRows: Sendable {
     package let id: DiffFileID
     package let rows: [DiffRow]
     private let hunks: [HunkRows]
+    /// Revealed context lines, sorted by line number, for address lookup.
+    private let extraOld: [(line: Int, row: Int)]
+    private let extraNew: [(line: Int, row: Int)]
 
     /// The row of each line in a hunk, by offset from the hunk's start line.
     private struct HunkRows: Sendable {
@@ -45,47 +54,88 @@ package struct DiffFileRows: Sendable {
         var new: [Int]
     }
 
-    package init(file: DiffFile, mode: DiffMode, isCollapsed: Bool = false) {
+    package init(file: DiffFile, mode: DiffMode, isCollapsed: Bool = false,
+                 expansion: DiffFileExpansion? = nil) {
         id = file.id
         var rows: [DiffRow] = [.fileHeader]
         var hunks: [HunkRows] = []
+        var extraOld: [(line: Int, row: Int)] = []
+        var extraNew: [(line: Int, row: Int)] = []
         if !isCollapsed {
-            if file.hunks.isEmpty { rows.append(.notice) }
-            for (hunkIndex, hunk) in file.hunks.enumerated() {
-                rows.append(.hunkHeader(hunk: hunkIndex))
-                var numbers = HunkRows(id: hunk.id, old: Array(repeating: 0, count: hunk.id.oldCount),
-                                       new: Array(repeating: 0, count: hunk.id.newCount))
-                func append(old: Int?, new: Int?) {
-                    if let old, let number = hunk.lines[old].oldLineNumber {
-                        numbers.old[number - hunk.id.oldStart] = rows.count
+            if file.hunks.isEmpty {
+                rows.append(.notice)
+            } else {
+                func skipHunkHeader(_ hunkIndex: Int) -> Bool {
+                    guard hunkIndex > 0, let expansion, expansion.gaps.indices.contains(hunkIndex) else {
+                        return false
                     }
-                    if let new, let number = hunk.lines[new].newLineNumber {
-                        numbers.new[number - hunk.id.newStart] = rows.count
-                    }
-                    rows.append(.lines(hunk: hunkIndex, old: old, new: new))
+                    let gap = expansion.gaps[hunkIndex]
+                    return gap.count > 0 && expansion.revealed[hunkIndex].remaining(in: gap) == 0
                 }
-                for segment in hunk.segments {
-                    switch segment {
-                    case let .context(line):
-                        append(old: line, new: line)
-                    case let .change(deletions, additions):
-                        switch mode {
-                        case .unified:
-                            for line in deletions { append(old: line, new: nil) }
-                            for line in additions { append(old: nil, new: line) }
-                        case .sideBySide:
-                            for pair in 0..<max(deletions.count, additions.count) {
-                                append(old: pair < deletions.count ? deletions[pair] : nil,
-                                       new: pair < additions.count ? additions[pair] : nil)
+                func appendGap(_ gapIndex: Int) {
+                    guard let expansion, expansion.gaps.indices.contains(gapIndex) else { return }
+                    let gap = expansion.gaps[gapIndex]
+                    guard gap.count > 0 else { return }
+                    let reveal = expansion.revealed[gapIndex]
+                    let remaining = reveal.remaining(in: gap)
+                    func appendExpanded(_ offset: Int) {
+                        extraOld.append((gap.oldStart + offset, rows.count))
+                        extraNew.append((gap.newStart + offset, rows.count))
+                        rows.append(.expandedContext(gap: gapIndex, offset: offset))
+                    }
+                    for offset in 0..<reveal.fromAbove { appendExpanded(offset) }
+                    if remaining > 0 {
+                        rows.append(.contextGap(gap: gapIndex))
+                    }
+                    let belowStart = reveal.fromAbove + remaining
+                    for offset in belowStart..<gap.count { appendExpanded(offset) }
+                }
+                for hunkIndex in file.hunks.indices {
+                    appendGap(hunkIndex)
+                    if !skipHunkHeader(hunkIndex) {
+                        rows.append(.hunkHeader(hunk: hunkIndex))
+                    }
+                    let hunk = file.hunks[hunkIndex]
+                    var numbers = HunkRows(id: hunk.id,
+                                           old: Array(repeating: 0, count: max(0, hunk.id.oldCount)),
+                                           new: Array(repeating: 0, count: max(0, hunk.id.newCount)))
+                    func append(old: Int?, new: Int?) {
+                        if let old, let number = hunk.lines[old].oldLineNumber, hunk.id.oldCount > 0,
+                           number >= hunk.id.oldStart, number < hunk.id.oldStart + hunk.id.oldCount {
+                            numbers.old[number - hunk.id.oldStart] = rows.count
+                        }
+                        if let new, let number = hunk.lines[new].newLineNumber, hunk.id.newCount > 0,
+                           number >= hunk.id.newStart, number < hunk.id.newStart + hunk.id.newCount {
+                            numbers.new[number - hunk.id.newStart] = rows.count
+                        }
+                        rows.append(.lines(hunk: hunkIndex, old: old, new: new))
+                    }
+                    for segment in hunk.segments {
+                        switch segment {
+                        case let .context(line):
+                            append(old: line, new: line)
+                        case let .change(deletions, additions):
+                            switch mode {
+                            case .unified:
+                                for line in deletions { append(old: line, new: nil) }
+                                for line in additions { append(old: nil, new: line) }
+                            case .sideBySide:
+                                for pair in 0..<max(deletions.count, additions.count) {
+                                    append(old: pair < deletions.count ? deletions[pair] : nil,
+                                           new: pair < additions.count ? additions[pair] : nil)
+                                }
                             }
                         }
                     }
+                    hunks.append(numbers)
                 }
-                hunks.append(numbers)
+                appendGap(file.hunks.count)
             }
         }
         self.rows = rows
         self.hunks = hunks
+        self.extraOld = extraOld
+        self.extraNew = extraNew
     }
 
     /// Nil when no visible row shows that line.
@@ -94,9 +144,16 @@ package struct DiffFileRows: Sendable {
         func count(_ id: DiffHunkID) -> Int { side == .old ? id.oldCount : id.newCount }
         // Hunks are ordered and do not overlap, so their end lines never decrease.
         let index = hunks.partitioningPoint { start($0.id) + count($0.id) > lineNumber }
-        guard index < hunks.count, lineNumber >= start(hunks[index].id) else { return nil }
-        let rows = side == .old ? hunks[index].old : hunks[index].new
-        return rows[lineNumber - start(hunks[index].id)]
+        if index < hunks.count, lineNumber >= start(hunks[index].id), count(hunks[index].id) > 0 {
+            let rows = side == .old ? hunks[index].old : hunks[index].new
+            let offset = lineNumber - start(hunks[index].id)
+            if offset >= 0, offset < rows.count { return rows[offset] }
+        }
+        let extra = side == .old ? extraOld : extraNew
+        let found = extra.partitioningPoint { $0.line > lineNumber }
+        let i = found - 1
+        if i >= 0, extra[i].line == lineNumber { return extra[i].row }
+        return nil
     }
 }
 
@@ -108,21 +165,24 @@ package struct DiffRowProjection: Sendable {
     /// More than one entry when the input repeats a path pair.
     private let fileIndices: [DiffFileID: [Int]]
 
-    package init(document: DiffDocument, mode: DiffMode, collapsedFiles: Set<Int> = []) {
+    package init(document: DiffDocument, mode: DiffMode, collapsedFiles: Set<Int> = [],
+                 expansions: [Int: DiffFileExpansion] = [:]) {
         self.mode = mode
-        files = Self.rows(of: document.files, mode: mode, collapsedFiles: collapsedFiles)
+        files = Self.rows(of: document.files, mode: mode, collapsedFiles: collapsedFiles, expansions: expansions)
         fileIndices = Dictionary(grouping: document.files.indices) { document.files[$0].id }
     }
 
     /// Files are independent, so their rows are built on every core: the
     /// caller is usually the main thread, waiting to draw the first frame.
-    private static func rows(of files: [DiffFile], mode: DiffMode, collapsedFiles: Set<Int>) -> [DiffFileRows] {
+    private static func rows(of files: [DiffFile], mode: DiffMode, collapsedFiles: Set<Int>,
+                             expansions: [Int: DiffFileExpansion]) -> [DiffFileRows] {
         [DiffFileRows](unsafeUninitializedCapacity: files.count) { buffer, count in
             // Each iteration initialises its own element.
             nonisolated(unsafe) let elements = buffer
             DispatchQueue.concurrentPerform(iterations: files.count) { index in
                 elements.initializeElement(at: index, to: DiffFileRows(
-                    file: files[index], mode: mode, isCollapsed: collapsedFiles.contains(index)))
+                    file: files[index], mode: mode, isCollapsed: collapsedFiles.contains(index),
+                    expansion: expansions[index]))
             }
             count = files.count
         }
@@ -130,9 +190,10 @@ package struct DiffRowProjection: Sendable {
 
     /// Rebuilds one file's rows, to collapse or expand it or to show a new diff
     /// for the same paths.
-    package mutating func replaceFile(at index: Int, with file: DiffFile, isCollapsed: Bool = false) {
+    package mutating func replaceFile(at index: Int, with file: DiffFile, isCollapsed: Bool = false,
+                                      expansion: DiffFileExpansion? = nil) {
         precondition(file.id == files[index].id, "A replacement must keep the file's identity")
-        files[index] = DiffFileRows(file: file, mode: mode, isCollapsed: isCollapsed)
+        files[index] = DiffFileRows(file: file, mode: mode, isCollapsed: isCollapsed, expansion: expansion)
     }
 
     package subscript(position: DiffRowPosition) -> DiffRow {

@@ -55,7 +55,8 @@ public actor FullFileHighlighter: SyntaxHighlighting {
                 if !spans.isEmpty { lines[address] = Array(spans) }
             }
         }
-        return DiffSyntaxHighlights(lines: lines, oldStatus: oldStatus, newStatus: newStatus)
+        return DiffSyntaxHighlights(lines: lines, oldStatus: oldStatus, newStatus: newStatus,
+                                    oldFile: old, newFile: new)
     }
 
     private func acceptedHighlights(_ contents: Data?, status: SyntaxSideStatus,
