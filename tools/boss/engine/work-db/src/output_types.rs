@@ -303,9 +303,9 @@ impl WorkDb {
     /// reference `t.<column>` and may carry correlated subqueries keyed on
     /// `t.id`. It is a caller-supplied SQL literal, never user input.
     pub(super) fn query_pending_merge_checks(&self, predicate_sql: &str) -> Result<Vec<PendingMergeCheck>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(&format!(
-            "SELECT t.id, t.product_id, t.pr_url
+        self.query_vec(
+            &format!(
+                "SELECT t.id, t.product_id, t.pr_url
              FROM tasks t
              WHERE t.kind IN ({CHORE_LIKE_KINDS_SQL})
                AND {predicate_sql}
@@ -314,16 +314,17 @@ impl WorkDb {
                AND t.deleted_at IS NULL
                AND {binds}
              ORDER BY t.updated_at ASC",
-            binds = super::review_scope_gate::binds_pr_lifecycle_sql("t.created_via"),
-        ))?;
-        let rows = stmt.query_map([], |row| {
-            Ok(PendingMergeCheck {
-                work_item_id: row.get(0)?,
-                product_id: row.get(1)?,
-                pr_url: row.get(2)?,
-            })
-        })?;
-        collect_rows(rows)
+                binds = super::review_scope_gate::binds_pr_lifecycle_sql("t.created_via"),
+            ),
+            [],
+            |row| {
+                Ok(PendingMergeCheck {
+                    work_item_id: row.get(0)?,
+                    product_id: row.get(1)?,
+                    pr_url: row.get(2)?,
+                })
+            },
+        )
     }
 }
 

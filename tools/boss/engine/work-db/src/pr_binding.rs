@@ -223,14 +223,14 @@ impl WorkDb {
         // Scoped so the connection is released before the per-row branch
         // lookups below take their own.
         let selected = {
-            let conn = self.connect()?;
             // A parked row's binding is left as it is while parked: repair is
             // upkeep, and the row re-enters this listing once un-parked.
             let upkeep = super::parking::upkeep_eligible_task_sql("t");
             let binds_t = super::review_scope_gate::binds_pr_lifecycle_sql("t.created_via");
             let shared_pr = shared_pr_sql();
-            let mut stmt = conn.prepare(&format!(
-                "WITH shared_prs(pr_url) AS (
+            self.query_vec(
+                &format!(
+                    "WITH shared_prs(pr_url) AS (
                      SELECT pr_url FROM tasks INDEXED BY tasks_pr_url_live_non_revision_idx
                      WHERE pr_url IS NOT NULL AND pr_url != ''
                        AND deleted_at IS NULL AND kind != 'revision'
@@ -299,33 +299,34 @@ impl WorkDb {
                      'waiting_human', 'waiting_review', 'waiting_merge'
                    )
                )
-             ORDER BY t.created_at ASC, t.id ASC",
-            ))?;
-            let rows = stmt.query_map([], |row| {
-                let branch_naming: BranchNaming =
-                    deserialize_json_or_default(row.get::<_, Option<String>>(8)?.as_deref());
-                let status: String = row.get(2)?;
-                Ok((
-                    PrBindingRepairCandidate {
-                        task_id: row.get(0)?,
-                        product_id: row.get(1)?,
-                        task_status: status.parse::<TaskStatus>().unwrap_or(TaskStatus::Todo),
-                        bound_pr_url: row.get(3)?,
-                        origin_pr_number: row.get(4)?,
-                        doc_branch: row.get::<_, Option<String>>(5)?.filter(|s| !s.is_empty()),
-                        execution_id: row.get(6)?,
-                        repo_remote_url: row.get(7)?,
-                        branch_naming,
-                        worker_branch_prefix: row.get::<_, Option<String>>(9)?.filter(|s| !s.is_empty()),
-                        reasons: Vec::new(),
-                        has_live_review: row.get::<_, bool>(12)?,
-                        own_branches: Vec::new(),
-                    },
-                    row.get::<_, bool>(10)?,
-                    row.get::<_, bool>(11)?,
-                ))
-            })?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
+             ORDER BY t.created_at ASC, t.id ASC"
+                ),
+                [],
+                |row| {
+                    let branch_naming: BranchNaming =
+                        deserialize_json_or_default(row.get::<_, Option<String>>(8)?.as_deref());
+                    let status: String = row.get(2)?;
+                    Ok((
+                        PrBindingRepairCandidate {
+                            task_id: row.get(0)?,
+                            product_id: row.get(1)?,
+                            task_status: status.parse::<TaskStatus>().unwrap_or(TaskStatus::Todo),
+                            bound_pr_url: row.get(3)?,
+                            origin_pr_number: row.get(4)?,
+                            doc_branch: row.get::<_, Option<String>>(5)?.filter(|s| !s.is_empty()),
+                            execution_id: row.get(6)?,
+                            repo_remote_url: row.get(7)?,
+                            branch_naming,
+                            worker_branch_prefix: row.get::<_, Option<String>>(9)?.filter(|s| !s.is_empty()),
+                            reasons: Vec::new(),
+                            has_live_review: row.get::<_, bool>(12)?,
+                            own_branches: Vec::new(),
+                        },
+                        row.get::<_, bool>(10)?,
+                        row.get::<_, bool>(11)?,
+                    ))
+                },
+            )?
         };
         let mut candidates = Vec::new();
         for (mut candidate, bound_to_origin, shared) in selected {

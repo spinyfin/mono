@@ -154,19 +154,16 @@ impl WorkDb {
         if !ended_without_fix {
             return Ok(false);
         }
-        let conn = self.connect()?;
-        let heads: Option<(Option<String>, Option<String>, Option<String>)> = conn
-            .query_row(
-                "SELECT NULLIF(TRIM(cr.head_sha_at_trigger), ''),
-                        NULLIF(TRIM(cr.before_commit_sha), ''),
-                        NULLIF(TRIM(t.pr_head_sha), '')
-                 FROM ci_remediations cr
-                 JOIN tasks t ON t.id = cr.work_item_id
-                 WHERE cr.id = ?1",
-                params![row.id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?;
+        let heads: Option<(Option<String>, Option<String>, Option<String>)> = self.query_opt(
+            "SELECT NULLIF(TRIM(cr.head_sha_at_trigger), ''),
+                    NULLIF(TRIM(cr.before_commit_sha), ''),
+                    NULLIF(TRIM(t.pr_head_sha), '')
+             FROM ci_remediations cr
+             JOIN tasks t ON t.id = cr.work_item_id
+             WHERE cr.id = ?1",
+            params![row.id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
         Ok(Self::ci_repair_stopped_value(row, heads))
     }
 

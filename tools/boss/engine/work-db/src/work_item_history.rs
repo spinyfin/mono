@@ -81,6 +81,28 @@ sql_table_mapper! {
     }
 }
 
+sql_table_mapper! {
+    const HISTORY_EXECUTION_COLUMNS columns;
+    fn map_history_execution -> HistoryExecutionRecord {
+        id, work_item_id, owner_task_id, kind, status, driver, model,
+        run_done_outcome, terminal_cause, last_error,
+        pr_url, pr_head_before, pr_head_after, revision_stop_contributed_head,
+        created_at, started_at, finished_at, pr_head_recorded_at,
+    } else {
+        stale_reap_last_progress_at: None,
+        stale_reap_threshold_secs: None,
+        stale_reap_path: None,
+    }
+}
+
+sql_table_mapper! {
+    const HISTORY_OPERATOR_QUESTION_COLUMNS columns;
+    fn map_history_operator_question -> HistoryOperatorQuestionRecord {
+        id, work_item_id, execution_id, status, question_json, answer_json,
+        answered_by, withdrawn_reason, created_at, answered_at, withdrawn_at,
+    }
+}
+
 fn placeholders(count: usize) -> String {
     std::iter::repeat_n("?", count).collect::<Vec<_>>().join(", ")
 }
@@ -111,10 +133,7 @@ fn load_executions(conn: &Connection, family_ids: &[String]) -> Result<Vec<Histo
     }
     let ph = placeholders(family_ids.len());
     let sql = format!(
-        "SELECT id, work_item_id, owner_task_id, kind, status, driver, model,
-                run_done_outcome, terminal_cause, last_error,
-                pr_url, pr_head_before, pr_head_after, revision_stop_contributed_head,
-                created_at, started_at, finished_at, pr_head_recorded_at
+        "SELECT {HISTORY_EXECUTION_COLUMNS}
          FROM work_executions
          WHERE work_item_id IN ({ph}) OR owner_task_id IN ({ph})
          ORDER BY created_at ASC, id ASC"
@@ -122,31 +141,7 @@ fn load_executions(conn: &Connection, family_ids: &[String]) -> Result<Vec<Histo
     let mut stmt = conn.prepare(&sql)?;
     let params_vec: Vec<&String> = family_ids.iter().chain(family_ids.iter()).collect();
     let mut rows = stmt
-        .query_map(params_from_iter(params_vec), |row| {
-            Ok(HistoryExecutionRecord {
-                id: row.get(0)?,
-                work_item_id: row.get(1)?,
-                owner_task_id: row.get(2)?,
-                kind: row.get(3)?,
-                status: row.get(4)?,
-                driver: row.get(5)?,
-                model: row.get(6)?,
-                run_done_outcome: row.get(7)?,
-                terminal_cause: row.get(8)?,
-                last_error: row.get(9)?,
-                pr_url: row.get(10)?,
-                pr_head_before: row.get(11)?,
-                pr_head_after: row.get(12)?,
-                revision_stop_contributed_head: row.get(13)?,
-                created_at: row.get(14)?,
-                started_at: row.get(15)?,
-                finished_at: row.get(16)?,
-                pr_head_recorded_at: row.get(17)?,
-                stale_reap_last_progress_at: None,
-                stale_reap_threshold_secs: None,
-                stale_reap_path: None,
-            })
-        })?
+        .query_map(params_from_iter(params_vec), map_history_execution)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
     let reaps = load_stale_reaps(conn, &ids)?;
@@ -394,29 +389,14 @@ fn load_operator_questions(conn: &Connection, family_ids: &[String]) -> Result<V
     }
     let ph = placeholders(family_ids.len());
     let sql = format!(
-        "SELECT id, work_item_id, execution_id, status, question_json, answer_json,
-                answered_by, withdrawn_reason, created_at, answered_at, withdrawn_at
+        "SELECT {HISTORY_OPERATOR_QUESTION_COLUMNS}
          FROM operator_questions
          WHERE work_item_id IN ({ph})
          ORDER BY created_at ASC, id ASC"
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt
-        .query_map(params_from_iter(family_ids.iter()), |row| {
-            Ok(HistoryOperatorQuestionRecord {
-                id: row.get(0)?,
-                work_item_id: row.get(1)?,
-                execution_id: row.get(2)?,
-                status: row.get(3)?,
-                question_json: row.get(4)?,
-                answer_json: row.get(5)?,
-                answered_by: row.get(6)?,
-                withdrawn_reason: row.get(7)?,
-                created_at: row.get(8)?,
-                answered_at: row.get(9)?,
-                withdrawn_at: row.get(10)?,
-            })
-        })?
+        .query_map(params_from_iter(family_ids.iter()), map_history_operator_question)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
 }

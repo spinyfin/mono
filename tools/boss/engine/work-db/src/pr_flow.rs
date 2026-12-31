@@ -1402,12 +1402,12 @@ impl WorkDb {
         &self,
         lookback_secs: u64,
     ) -> Result<Vec<LatePrCandidate>> {
-        let conn = self.connect()?;
         let cutoff = (boss_engine_utils::epoch_time::now_epoch_secs() as u64)
             .saturating_sub(lookback_secs)
             .to_string();
-        let mut stmt = conn.prepare(&format!(
-            "SELECT we.id, we.work_item_id, we.repo_remote_url, we.branch_naming, we.worker_branch_prefix
+        self.query_vec(
+            &format!(
+                "SELECT we.id, we.work_item_id, we.repo_remote_url, we.branch_naming, we.worker_branch_prefix
              FROM work_executions we
              JOIN tasks t ON t.id = we.work_item_id
              WHERE we.status IN ('abandoned', 'completed', 'failed')
@@ -1419,19 +1419,21 @@ impl WorkDb {
                AND t.kind IN ({CHORE_LIKE_KINDS_SQL})
                AND t.status = 'active'
                AND (t.pr_url IS NULL OR t.pr_url = '')
-             ORDER BY we.finished_at DESC, we.id DESC",
-        ))?;
-        let rows = stmt.query_map([cutoff], |row| {
-            let branch_naming: BranchNaming = deserialize_json_or_default(row.get::<_, Option<String>>(3)?.as_deref());
-            Ok(LatePrCandidate {
-                execution_id: row.get(0)?,
-                work_item_id: row.get(1)?,
-                repo_remote_url: row.get(2)?,
-                branch_naming,
-                worker_branch_prefix: row.get::<_, Option<String>>(4)?.filter(|s| !s.is_empty()),
-            })
-        })?;
-        collect_rows(rows)
+             ORDER BY we.finished_at DESC, we.id DESC"
+            ),
+            [cutoff],
+            |row| {
+                let branch_naming: BranchNaming =
+                    deserialize_json_or_default(row.get::<_, Option<String>>(3)?.as_deref());
+                Ok(LatePrCandidate {
+                    execution_id: row.get(0)?,
+                    work_item_id: row.get(1)?,
+                    repo_remote_url: row.get(2)?,
+                    branch_naming,
+                    worker_branch_prefix: row.get::<_, Option<String>>(4)?.filter(|s| !s.is_empty()),
+                })
+            },
+        )
     }
 
     /// Tasks that are held in `active` (Doing) pending their latest AI
@@ -1919,15 +1921,15 @@ impl WorkDb {
         grace_secs: i64,
         max_lookback_secs: i64,
     ) -> Result<Vec<LatePrCandidate>> {
-        let conn = self.connect()?;
         let now = boss_engine_utils::epoch_time::now_epoch_secs();
         let grace_cutoff = (now - grace_secs).to_string();
         let lookback_cutoff = (now - max_lookback_secs).to_string();
         // Opening a PR for a dead run's branch is upkeep: a parked row keeps
         // its pushed branch until it is un-parked.
         let upkeep = super::parking::upkeep_eligible_task_sql("t");
-        let mut stmt = conn.prepare(&format!(
-            "SELECT we.id, we.work_item_id, we.repo_remote_url, we.branch_naming, we.worker_branch_prefix
+        self.query_vec(
+            &format!(
+                "SELECT we.id, we.work_item_id, we.repo_remote_url, we.branch_naming, we.worker_branch_prefix
              FROM work_executions we INDEXED BY work_executions_finished_at_idx
              CROSS JOIN tasks t ON t.id = we.work_item_id
              WHERE we.status IN ('orphaned', 'abandoned', 'failed', 'completed')
@@ -1950,19 +1952,21 @@ impl WorkDb {
                      'waiting_human', 'waiting_review', 'waiting_merge'
                    )
                )
-             ORDER BY we.finished_at ASC, we.id ASC",
-        ))?;
-        let rows = stmt.query_map(params![grace_cutoff, lookback_cutoff], |row| {
-            let branch_naming: BranchNaming = deserialize_json_or_default(row.get::<_, Option<String>>(3)?.as_deref());
-            Ok(LatePrCandidate {
-                execution_id: row.get(0)?,
-                work_item_id: row.get(1)?,
-                repo_remote_url: row.get(2)?,
-                branch_naming,
-                worker_branch_prefix: row.get::<_, Option<String>>(4)?.filter(|s| !s.is_empty()),
-            })
-        })?;
-        collect_rows(rows)
+             ORDER BY we.finished_at ASC, we.id ASC"
+            ),
+            params![grace_cutoff, lookback_cutoff],
+            |row| {
+                let branch_naming: BranchNaming =
+                    deserialize_json_or_default(row.get::<_, Option<String>>(3)?.as_deref());
+                Ok(LatePrCandidate {
+                    execution_id: row.get(0)?,
+                    work_item_id: row.get(1)?,
+                    repo_remote_url: row.get(2)?,
+                    branch_naming,
+                    worker_branch_prefix: row.get::<_, Option<String>>(4)?.filter(|s| !s.is_empty()),
+                })
+            },
+        )
     }
 
     /// Bind a PR to a task from a terminal execution regardless of the
@@ -2703,16 +2707,14 @@ impl WorkDb {
 
     /// The newest head observed for `pr_url` on any live task bound to it.
     pub fn latest_observed_pr_head(&self, pr_url: &str) -> Result<Option<String>> {
-        self.connect()?
-            .query_row(
-                "SELECT pr_head_sha FROM tasks
-                 WHERE pr_url = ?1 AND deleted_at IS NULL AND COALESCE(pr_head_sha, '') != ''
-                 ORDER BY CAST(pr_status_observed_at AS INTEGER) DESC LIMIT 1",
-                [pr_url],
-                |row| row.get(0),
-            )
-            .optional()
-            .context("reading the latest observed PR head")
+        self.query_opt(
+            "SELECT pr_head_sha FROM tasks
+             WHERE pr_url = ?1 AND deleted_at IS NULL AND COALESCE(pr_head_sha, '') != ''
+             ORDER BY CAST(pr_status_observed_at AS INTEGER) DESC LIMIT 1",
+            [pr_url],
+            |row| row.get(0),
+        )
+        .context("reading the latest observed PR head")
     }
 
     /// The PR-status snapshot backing `boss pr status` (`app::pr_status`):

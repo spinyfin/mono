@@ -1,5 +1,12 @@
 use super::*;
 
+sql_table_mapper! {
+    const SELECT_PROJECT_PROPERTY_AUDIT from "project_property_audit";
+    fn map_project_property_audit -> ProjectPropertyAuditEntry {
+        id, project_id, property, old_value, new_value, actor, changed_at, basis,
+    }
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Fetch a single project by id. Used by the runner when it
@@ -18,8 +25,7 @@ impl WorkDb {
     /// product id doesn't resolve" — both produce the same engine
     /// fall-through behaviour for the spawn config resolver.
     pub fn get_product(&self, id: &str) -> Result<Option<Product>> {
-        let conn = self.connect()?;
-        query_product(&conn, id)
+        self.query_opt(&format!("{SELECT_PRODUCT} WHERE id = ?1"), [id], map_product)
     }
 
     /// Set (or clear) a product's `default_model` per the
@@ -468,26 +474,11 @@ impl WorkDb {
     /// the schema remains general so future project-property provenance can
     /// ride the same ledger.
     pub fn list_project_property_audit(&self, project_id: &str) -> Result<Vec<ProjectPropertyAuditEntry>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
-            "SELECT id, project_id, property, old_value, new_value, actor, changed_at, basis
-             FROM project_property_audit
-             WHERE project_id = ?1
-             ORDER BY changed_at ASC, id ASC",
-        )?;
-        let rows = stmt.query_map(params![project_id], |row| {
-            Ok(ProjectPropertyAuditEntry {
-                id: row.get(0)?,
-                project_id: row.get(1)?,
-                property: row.get(2)?,
-                old_value: row.get(3)?,
-                new_value: row.get(4)?,
-                actor: row.get(5)?,
-                changed_at: row.get(6)?,
-                basis: row.get(7)?,
-            })
-        })?;
-        collect_rows(rows)
+        self.query_vec(
+            &format!("{SELECT_PROJECT_PROPERTY_AUDIT} WHERE project_id = ?1 ORDER BY changed_at ASC, id ASC"),
+            params![project_id],
+            map_project_property_audit,
+        )
     }
 
     /// Surface a `WorkAttentionItem` when an `ApproveDesign` event
@@ -887,12 +878,10 @@ impl WorkDb {
         &self,
         include_doc_only: bool,
     ) -> Result<Vec<DocBranchBackfillCandidate>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
-            // Project-level design-doc pointer (separate from per-task
-            // `doc_*`). Kind filter here is the project-design mechanism,
-            // not the deleted per-task-doc kind gate.
-            "SELECT t.id, t.product_id, t.project_id, t.pr_url
+        // Project-level design-doc pointer (separate from per-task `doc_*`).
+        // Kind filter here is the project-design mechanism, not the deleted
+        // per-task-doc kind gate.
+        let sql = "SELECT t.id, t.product_id, t.project_id, t.pr_url
              FROM tasks t
              JOIN projects p ON t.project_id = p.id
              WHERE t.kind = 'design'
@@ -934,17 +923,15 @@ impl WorkDb {
                    WHERE s.root_task_id = t.id
                      AND s.canonical_pr_url = t.pr_url
                      AND c.doc_only = 1
-               )",
-        )?;
-        let rows = stmt.query_map(params![include_doc_only], |row| {
+               )";
+        self.query_vec(sql, params![include_doc_only], |row| {
             Ok(DocBranchBackfillCandidate {
                 task_id: row.get(0)?,
                 product_id: row.get(1)?,
                 project_id: row.get(2)?,
                 pr_url: row.get(3)?,
             })
-        })?;
-        collect_rows(rows)
+        })
     }
 }
 

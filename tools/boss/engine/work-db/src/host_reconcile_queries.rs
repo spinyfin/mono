@@ -27,9 +27,9 @@ impl WorkDb {
     /// host row being absent (`remove_host`) or present with
     /// `enabled = 0` (`set_host_enabled(false)` / auto-disable).
     pub fn list_nonterminal_executions_on_offline_hosts(&self) -> Result<Vec<HostBoundExecution>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {EXECUTION_E_COLUMNS},
+        self.query_vec(
+            &format!(
+                "SELECT {EXECUTION_E_COLUMNS},
                     r.host_id, r.id
              FROM work_executions e
              JOIN work_runs r ON r.id = (
@@ -42,16 +42,17 @@ impl WorkDb {
                    OR EXISTS (SELECT 1 FROM hosts h WHERE h.id = r.host_id AND h.enabled = 0)
                )
              ORDER BY e.created_at ASC, e.id ASC"
-        ))?;
-        let rows = stmt.query_map([], |row| {
-            let execution = map_execution(row)?;
-            Ok(HostBoundExecution {
-                execution,
-                host_id: row.get(40)?,
-                run_id: row.get(41)?,
-            })
-        })?;
-        collect_rows(rows)
+            ),
+            [],
+            |row| {
+                let execution = map_execution(row)?;
+                Ok(HostBoundExecution {
+                    execution,
+                    host_id: row.get(40)?,
+                    run_id: row.get(41)?,
+                })
+            },
+        )
     }
 
     /// Whether `execution_id`'s latest run is bound to a host that is

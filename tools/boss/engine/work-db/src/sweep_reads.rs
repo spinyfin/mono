@@ -37,6 +37,16 @@ pub struct TerminalExecutionRef {
     pub status: ExecutionStatus,
 }
 
+sql_table_mapper! {
+    const TASK_WAIT_LABEL_COLUMNS columns;
+    fn map_task_wait_label -> TaskWaitLabel { short_id, name, pr_url }
+}
+
+sql_table_mapper! {
+    const TERMINAL_EXECUTION_REF_COLUMNS columns "e.";
+    fn map_terminal_execution_ref -> TerminalExecutionRef { id, work_item_id, status: parsed }
+}
+
 /// SQLite's default `SQLITE_MAX_VARIABLE_NUMBER` is 32766 on modern builds
 /// but 999 on older ones; chunking well below the smaller limit keeps a
 /// batched `IN (...)` read valid everywhere without caring which the host
@@ -173,14 +183,8 @@ impl WorkDb {
     /// chain-serialized wait reason: the `T<n>` label, the name, and the
     /// chain root's `pr_url`.
     pub fn task_wait_label(&self, id: &str) -> Result<Option<TaskWaitLabel>> {
-        let sql = format!("SELECT short_id, name, pr_url FROM tasks WHERE {VISIBLE_TASK_PREDICATE} AND id = ?1");
-        self.query_opt(&sql, params![id], |row| {
-            Ok(TaskWaitLabel {
-                short_id: row.get(0)?,
-                name: row.get(1)?,
-                pr_url: row.get(2)?,
-            })
-        })
+        let sql = format!("SELECT {TASK_WAIT_LABEL_COLUMNS} FROM tasks WHERE {VISIBLE_TASK_PREDICATE} AND id = ?1");
+        self.query_opt(&sql, params![id], map_task_wait_label)
     }
 
     /// Terminal executions whose LATEST `work_runs` row ran on this host with
@@ -200,41 +204,33 @@ impl WorkDb {
         max_age_secs: i64,
         now_epoch_secs: i64,
     ) -> Result<Vec<TerminalExecutionRef>> {
-        let conn = self.connect()?;
         let cutoff = now_epoch_secs - max_age_secs;
-        let mut stmt = conn.prepare(
-            // Driven from the runs that ended inside the window, which the
-            // partial expression index `work_runs_local_shell_ended_idx`
-            // finds directly. Starting from every terminal execution and
-            // probing its latest run would read all of `work_executions` and
-            // `work_runs` on each pass. A run is at most one execution's
-            // latest, so the join returns each execution once.
-            "SELECT e.id, e.work_item_id, e.status
-             FROM work_runs r
-             CROSS JOIN work_executions e ON e.id = r.execution_id
-             WHERE r.host_id = 'local'
-               AND r.shell_pid > 0
-               AND CAST(COALESCE(r.finished_at, r.created_at) AS INTEGER) >= ?1
-               AND e.status IN ('completed', 'failed', 'abandoned', 'cancelled', 'orphaned')
-               AND r.id = (
-                   SELECT latest.id FROM work_runs latest
-                   WHERE latest.execution_id = e.id
-                   ORDER BY latest.created_at DESC, latest.id DESC
-                   LIMIT 1
-               )
-             ORDER BY e.created_at ASC, e.id ASC",
-        )?;
-        let rows = stmt.query_map(params![cutoff], |row| {
-            let status: String = row.get(2)?;
-            Ok(TerminalExecutionRef {
-                id: row.get(0)?,
-                work_item_id: row.get(1)?,
-                status: status.parse().map_err(|e: String| {
-                    rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, e.into())
-                })?,
-            })
-        })?;
-        collect_rows(rows)
+        // Driven from the runs that ended inside the window, which the
+        // partial expression index `work_runs_local_shell_ended_idx`
+        // finds directly. Starting from every terminal execution and
+        // probing its latest run would read all of `work_executions` and
+        // `work_runs` on each pass. A run is at most one execution's
+        // latest, so the join returns each execution once.
+        self.query_vec(
+            &format!(
+                "SELECT {TERMINAL_EXECUTION_REF_COLUMNS}
+                 FROM work_runs r
+                 CROSS JOIN work_executions e ON e.id = r.execution_id
+                 WHERE r.host_id = 'local'
+                   AND r.shell_pid > 0
+                   AND CAST(COALESCE(r.finished_at, r.created_at) AS INTEGER) >= ?1
+                   AND e.status IN ('completed', 'failed', 'abandoned', 'cancelled', 'orphaned')
+                   AND r.id = (
+                       SELECT latest.id FROM work_runs latest
+                       WHERE latest.execution_id = e.id
+                       ORDER BY latest.created_at DESC, latest.id DESC
+                       LIMIT 1
+                   )
+                 ORDER BY e.created_at ASC, e.id ASC"
+            ),
+            params![cutoff],
+            map_terminal_execution_ref,
+        )
     }
 }
 

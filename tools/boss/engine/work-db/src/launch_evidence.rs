@@ -288,17 +288,14 @@ impl WorkDb {
     /// Oversized prompts are errors, never silently truncated history.
     pub fn launch_prompt(&self, execution_id: &str, launch_id: i64, max_bytes: u32) -> Result<LaunchPrompt> {
         anyhow::ensure!(max_bytes <= 16 * 1024 * 1024, "prompt read bound exceeds 16 MiB");
-        let conn = self.connect()?;
-        let row: Option<(u64, Option<String>, bool)> = conn
-            .query_row(
-                "SELECT prompt_bytes,
+        let row: Option<(u64, Option<String>, bool)> = self.query_opt(
+            "SELECT prompt_bytes,
                     CASE WHEN prompt_bytes <= ?3 THEN prompt END,
                     prompt IS NULL
              FROM worker_launch_evidence WHERE execution_id = ?1 AND id = ?2",
-                params![execution_id, launch_id, max_bytes],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()?;
+            params![execution_id, launch_id, max_bytes],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
         match row {
             None => Ok(LaunchPrompt::NotFound),
             Some((bytes, prompt, pruned)) => {

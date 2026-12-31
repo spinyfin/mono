@@ -74,15 +74,12 @@ impl WorkDb {
 
     /// Reviewed origin-PR title and body for this follow-up, if pinned.
     pub fn get_pr_metadata_followup_baseline(&self, work_item_id: &str) -> Result<Option<(String, String)>> {
-        let conn = self.connect()?;
-        conn.query_row(
+        self.query_opt(
             "SELECT origin_pr_title, origin_pr_body FROM pr_metadata_followup_baselines
              WHERE work_item_id = ?1",
             params![work_item_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
-        .optional()
-        .map_err(Into::into)
     }
 }
 

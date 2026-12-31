@@ -163,26 +163,25 @@ impl WorkDb {
         min_age_secs: i64,
         now_secs: i64,
     ) -> Result<Vec<RunningPlannerRun>> {
-        let conn = self.connect()?;
         let cutoff = now_secs - min_age_secs;
-        let mut stmt = conn.prepare(
+        self.query_vec(
             "SELECT pr.id, pr.project_id, pr.product_id, pr.created_at, p.name
              FROM planner_runs pr
              JOIN projects p ON p.id = pr.project_id
              WHERE pr.outcome = ?1
                AND CAST(pr.created_at AS INTEGER) <= ?2
              ORDER BY pr.created_at ASC, pr.id ASC",
-        )?;
-        let rows = stmt.query_map(params![PLANNER_OUTCOME_RUNNING, cutoff], |row| {
-            Ok(RunningPlannerRun {
-                id: row.get(0)?,
-                project_id: row.get(1)?,
-                product_id: row.get(2)?,
-                created_at: row.get(3)?,
-                project_name: row.get(4)?,
-            })
-        })?;
-        rows.map(|r| r.map_err(Into::into)).collect()
+            params![PLANNER_OUTCOME_RUNNING, cutoff],
+            |row| {
+                Ok(RunningPlannerRun {
+                    id: row.get(0)?,
+                    project_id: row.get(1)?,
+                    product_id: row.get(2)?,
+                    created_at: row.get(3)?,
+                    project_name: row.get(4)?,
+                })
+            },
+        )
     }
 
     /// Attempt to claim a planner run for `project_id` by inserting a row
@@ -333,20 +332,19 @@ impl WorkDb {
     /// the project still blocks auto-populate. It also feeds the Planner's
     /// existing-name dedup hint. Ordered by `created_at` for a stable listing.
     pub fn list_project_task_briefs(&self, project_id: &str) -> Result<Vec<(String, String, String)>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
+        self.query_vec(
             "SELECT id, name, kind FROM tasks
              WHERE project_id = ?1 AND deleted_at IS NULL
              ORDER BY created_at ASC, id ASC",
-        )?;
-        let rows = stmt.query_map(params![project_id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })?;
-        rows.map(|r| r.map_err(Into::into)).collect()
+            params![project_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )
     }
 
     /// Return the ids of all non-deleted tasks tagged with `planner_run_id` —

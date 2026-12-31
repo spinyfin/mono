@@ -240,20 +240,20 @@ pub(super) fn validation_context_for_execution(
     })
 }
 
+sql_table_mapper! {
+    const PROJECT_PLAN_EXISTING_TASK_COLUMNS columns;
+    fn map_project_plan_existing_task -> ProjectPlanExistingTask { id, name }
+    else { prerequisite_task_ids: Vec::new() }
+}
+
 fn existing_tasks_for_project(conn: &Connection, project_id: &str) -> Result<Vec<ProjectPlanExistingTask>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, name FROM tasks
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {PROJECT_PLAN_EXISTING_TASK_COLUMNS} FROM tasks
          WHERE project_id = ?1 AND deleted_at IS NULL
-         ORDER BY ordinal, created_at, id",
-    )?;
+         ORDER BY ordinal, created_at, id"
+    ))?;
     let mut existing_tasks = stmt
-        .query_map([project_id], |row| {
-            Ok(ProjectPlanExistingTask {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                prerequisite_task_ids: Vec::new(),
-            })
-        })?
+        .query_map([project_id], map_project_plan_existing_task)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(stmt);
 
@@ -1307,7 +1307,6 @@ impl WorkDb {
 
     /// Latest valid project plan for the project's design task.
     pub fn project_plan_for_project(&self, project_id: &str) -> Result<Option<ProjectPlanRecord>> {
-        let conn = self.connect()?;
         let sql = format!(
             "{SELECT_PROJECT_PLAN}
              WHERE design_task_id IN (
@@ -1317,9 +1316,7 @@ impl WorkDb {
              ORDER BY updated_at DESC, design_task_id DESC
              LIMIT 1"
         );
-        conn.query_row(&sql, [project_id], map_project_plan_record)
-            .optional()
-            .map_err(Into::into)
+        self.query_opt(&sql, [project_id], map_project_plan_record)
     }
 
     /// Engine-derived context used when validating a new project plan.

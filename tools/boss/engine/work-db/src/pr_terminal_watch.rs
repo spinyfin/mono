@@ -272,7 +272,6 @@ impl WorkDb {
     /// revision carries none. A chain with no resolvable PR is not listed:
     /// there is nothing to probe.
     pub fn list_orphaned_in_review_revision_chains(&self) -> Result<Vec<OrphanedRevisionChain>> {
-        let conn = self.connect()?;
         // The walk joins parents without a tombstone filter, so a deleted
         // root is still resolved; a missing parent row ends the walk on the
         // deepest revision that exists, which `root.kind = 'revision'` names.
@@ -283,8 +282,9 @@ impl WorkDb {
                AND t.kind = 'revision'
                AND (t.status = 'in_review' OR ({delivered_held}))"
         ));
-        let mut stmt = conn.prepare(&format!(
-            "{walk}
+        self.query_vec(
+            &format!(
+                "{walk}
              SELECT DISTINCT roots.cycle_root_id,
                     revision.product_id,
                     COALESCE(NULLIF(revision.pr_url, ''), NULLIF(root.pr_url, '')) AS bound_pr_url
@@ -296,15 +296,16 @@ impl WorkDb {
                     OR root.kind = 'revision')
                AND COALESCE(NULLIF(revision.pr_url, ''), NULLIF(root.pr_url, '')) IS NOT NULL
              ORDER BY roots.cycle_root_id, bound_pr_url"
-        ))?;
-        let rows = stmt.query_map([], |row| {
-            Ok(OrphanedRevisionChain {
-                chain_root_id: row.get(0)?,
-                product_id: row.get(1)?,
-                pr_url: row.get(2)?,
-            })
-        })?;
-        collect_rows(rows)
+            ),
+            [],
+            |row| {
+                Ok(OrphanedRevisionChain {
+                    chain_root_id: row.get(0)?,
+                    product_id: row.get(1)?,
+                    pr_url: row.get(2)?,
+                })
+            },
+        )
     }
 
     /// Move the `in_review` revisions of an orphaned chain to `done` because

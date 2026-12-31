@@ -347,11 +347,6 @@ pub struct HostTimingWindowQuery {
     pub limit: i64,
 }
 
-const SESSION_COLUMNS: &str = "id, host_id, session_seq, boot_id, machine_id, clock_pair, units,
-     started_at_wall_unix_ms, last_observed_wall_unix_ms, last_observed_continuous_ns,
-     last_observed_awake_ns, last_observed_read_uncertainty_ns, shutdown_wall_unix_ms,
-     shutdown_continuous_ns, shutdown_awake_ns, shutdown_read_uncertainty_ns, exit_kind";
-
 const SAMPLE_COLUMNS: &str = "id, session_id, host_id, boot_id, machine_id, clock_pair, units,
      wall_unix_ms, continuous_ns, awake_ns, read_uncertainty_ns, trigger, execution_id";
 
@@ -361,15 +356,28 @@ const BRACKET_COLUMNS: &str = "id, session_id, host_id, start_sample_id, end_sam
      epoch_discontinuity, epoch_wall_delta_ms, epoch_continuous_delta_ms, epoch_skew_ms,
      discontinuity_kind";
 
-const AVAILABILITY_COLUMNS: &str = "id, host_id, previous_session_id, next_session_id, kind,
-     lower_bound_wall_unix_ms, upper_bound_wall_unix_ms, confirmed, recovery_bracket_id";
-
 fn ns_i64(ns: u64) -> Result<i64> {
     i64::try_from(ns).context("clock nanosecond count exceeds SQLite INTEGER")
 }
 
 fn ns_u64(ns: i64) -> Result<u64> {
     u64::try_from(ns).context("stored clock nanosecond count is negative")
+}
+
+fn ns_u64_column(row: &Row<'_>, index: usize) -> rusqlite::Result<u64> {
+    let value: i64 = row.get(index)?;
+    ns_u64(value).map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Integer, Box::from(err.to_string()))
+    })
+}
+
+fn opt_ns_u64_column(row: &Row<'_>, index: usize) -> rusqlite::Result<Option<u64>> {
+    row.get::<_, Option<i64>>(index)?
+        .map(ns_u64)
+        .transpose()
+        .map_err(|err| {
+            rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Integer, Box::from(err.to_string()))
+        })
 }
 
 fn clamp_window_limit(limit: i64) -> i64 {
@@ -380,56 +388,27 @@ fn clamp_window_limit(limit: i64) -> i64 {
     }
 }
 
-fn map_session(row: &Row<'_>) -> rusqlite::Result<EngineHostSession> {
-    let clock_pair_raw: String = row.get(5)?;
-    let clock_pair = clock_pair_raw.parse::<ClockPairKind>().map_err(|err| {
-        rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, Box::from(err.to_string()))
-    })?;
-    let units_raw: String = row.get(6)?;
-    let units = units_raw.parse::<ClockUnits>().map_err(|err| {
-        rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, Box::from(err.to_string()))
-    })?;
-    let exit_raw: String = row.get(16)?;
-    let exit_kind = exit_raw.parse::<EngineHostSessionExitKind>().map_err(|err| {
-        rusqlite::Error::FromSqlConversionFailure(16, rusqlite::types::Type::Text, Box::from(err.to_string()))
-    })?;
-    let last_continuous: i64 = row.get(9)?;
-    let last_awake: i64 = row.get(10)?;
-    let last_uncertainty: i64 = row.get(11)?;
-    let shutdown_continuous: Option<i64> = row.get(13)?;
-    let shutdown_awake: Option<i64> = row.get(14)?;
-    let shutdown_uncertainty: Option<i64> = row.get(15)?;
-    Ok(EngineHostSession {
-        id: row.get(0)?,
-        host_id: row.get(1)?,
-        session_seq: row.get(2)?,
-        boot_id: row.get(3)?,
-        machine_id: row.get(4)?,
-        clock_pair,
-        units,
-        started_at_wall_unix_ms: row.get(7)?,
-        last_observed_wall_unix_ms: row.get(8)?,
-        last_observed_continuous_ns: ns_u64(last_continuous).map_err(|err| {
-            rusqlite::Error::FromSqlConversionFailure(9, rusqlite::types::Type::Integer, Box::from(err.to_string()))
-        })?,
-        last_observed_awake_ns: ns_u64(last_awake).map_err(|err| {
-            rusqlite::Error::FromSqlConversionFailure(10, rusqlite::types::Type::Integer, Box::from(err.to_string()))
-        })?,
-        last_observed_read_uncertainty_ns: ns_u64(last_uncertainty).map_err(|err| {
-            rusqlite::Error::FromSqlConversionFailure(11, rusqlite::types::Type::Integer, Box::from(err.to_string()))
-        })?,
-        shutdown_wall_unix_ms: row.get(12)?,
-        shutdown_continuous_ns: shutdown_continuous.map(ns_u64).transpose().map_err(|err| {
-            rusqlite::Error::FromSqlConversionFailure(13, rusqlite::types::Type::Integer, Box::from(err.to_string()))
-        })?,
-        shutdown_awake_ns: shutdown_awake.map(ns_u64).transpose().map_err(|err| {
-            rusqlite::Error::FromSqlConversionFailure(14, rusqlite::types::Type::Integer, Box::from(err.to_string()))
-        })?,
-        shutdown_read_uncertainty_ns: shutdown_uncertainty.map(ns_u64).transpose().map_err(|err| {
-            rusqlite::Error::FromSqlConversionFailure(15, rusqlite::types::Type::Integer, Box::from(err.to_string()))
-        })?,
-        exit_kind,
-    })
+sql_table_mapper! {
+    const SESSION_COLUMNS columns;
+    fn map_session -> EngineHostSession {
+        id,
+        host_id,
+        session_seq,
+        boot_id,
+        machine_id,
+        clock_pair: parsed,
+        units: parsed,
+        started_at_wall_unix_ms,
+        last_observed_wall_unix_ms,
+        last_observed_continuous_ns: (ns_u64_column),
+        last_observed_awake_ns: (ns_u64_column),
+        last_observed_read_uncertainty_ns: (ns_u64_column),
+        shutdown_wall_unix_ms,
+        shutdown_continuous_ns: (opt_ns_u64_column),
+        shutdown_awake_ns: (opt_ns_u64_column),
+        shutdown_read_uncertainty_ns: (opt_ns_u64_column),
+        exit_kind: parsed,
+    }
 }
 
 fn map_sample(row: &Row<'_>) -> rusqlite::Result<StoredHostClockSample> {
@@ -573,23 +552,19 @@ fn map_bracket(row: &Row<'_>) -> rusqlite::Result<StoredHostTimingBracket> {
     })
 }
 
-fn map_availability(row: &Row<'_>) -> rusqlite::Result<EngineAvailabilityInterval> {
-    let kind_raw: String = row.get(4)?;
-    let kind = kind_raw.parse::<EngineAvailabilityKind>().map_err(|err| {
-        rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::from(err.to_string()))
-    })?;
-    let confirmed: i64 = row.get(7)?;
-    Ok(EngineAvailabilityInterval {
-        id: row.get(0)?,
-        host_id: row.get(1)?,
-        previous_session_id: row.get(2)?,
-        next_session_id: row.get(3)?,
-        kind,
-        lower_bound_wall_unix_ms: row.get(5)?,
-        upper_bound_wall_unix_ms: row.get(6)?,
-        confirmed: confirmed != 0,
-        recovery_bracket_id: row.get(8)?,
-    })
+sql_table_mapper! {
+    const AVAILABILITY_COLUMNS columns;
+    fn map_availability -> EngineAvailabilityInterval {
+        id,
+        host_id,
+        previous_session_id,
+        next_session_id,
+        kind: parsed,
+        lower_bound_wall_unix_ms,
+        upper_bound_wall_unix_ms,
+        confirmed: flag,
+        recovery_bracket_id,
+    }
 }
 
 fn recovery_anchor_sample(session: &EngineHostSession) -> HostClockSample {

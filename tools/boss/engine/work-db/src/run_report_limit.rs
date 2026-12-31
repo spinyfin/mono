@@ -68,6 +68,13 @@ pub struct RunReportLimit {
     pub refused_at: i64,
 }
 
+sql_table_mapper! {
+    const SELECT_RUN_REPORT_LIMIT from "run_report_limits";
+    fn map_run_report_limit -> RunReportLimit {
+        execution_id, work_item_id, payload_json, refused_at,
+    }
+}
+
 impl RunReportLimit {
     /// The refused report, or `None` if the stored text cannot be read.
     pub fn report(&self) -> Option<RunDoneProposalPayload> {
@@ -214,35 +221,22 @@ impl WorkDb {
     /// The pending limit record for `execution_id`, if its last completion
     /// report was refused at the limit and nothing has settled that since.
     pub fn pending_run_report_limit(&self, execution_id: &str) -> Result<Option<RunReportLimit>> {
-        let conn = self.connect()?;
-        Ok(conn
-            .query_row(
-                "SELECT work_item_id, payload_json, refused_at FROM run_report_limits
-                 WHERE execution_id = ?1 AND resolution IS NULL",
-                [execution_id],
-                |row| {
-                    Ok(RunReportLimit {
-                        execution_id: execution_id.to_owned(),
-                        work_item_id: row.get(0)?,
-                        payload_json: row.get(1)?,
-                        refused_at: row.get(2)?,
-                    })
-                },
-            )
-            .optional()?)
+        self.query_opt(
+            &format!("{SELECT_RUN_REPORT_LIMIT} WHERE execution_id = ?1 AND resolution IS NULL"),
+            [execution_id],
+            map_run_report_limit,
+        )
     }
 
     /// Executions with a limit record pending since `refused_at_or_before`
     /// (epoch seconds), oldest refusal first.
     pub fn executions_with_pending_run_report_limit(&self, refused_at_or_before: i64) -> Result<Vec<String>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
+        self.query_vec(
             "SELECT execution_id FROM run_report_limits
              WHERE resolution IS NULL AND refused_at <= ?1 ORDER BY refused_at",
-        )?;
-        Ok(stmt
-            .query_map([refused_at_or_before], |row| row.get(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?)
+            [refused_at_or_before],
+            |row| row.get(0),
+        )
     }
 
     /// Settle a limit record whose run has ended.

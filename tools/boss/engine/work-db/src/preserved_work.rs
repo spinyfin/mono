@@ -49,25 +49,22 @@ impl WorkDb {
         &self,
         execution_id: &str,
     ) -> Result<Option<boss_engine_recovery::execution_bookmark::ExecutionBookmark>> {
-        Ok(self
-            .connect()?
-            .query_row(
-                "SELECT eb.repo_path, eb.host_id, eb.base_commit, we.pr_head_before
+        self.query_opt(
+            "SELECT eb.repo_path, eb.host_id, eb.base_commit, we.pr_head_before
                  FROM execution_bookmarks eb
                  LEFT JOIN work_executions we ON we.id = eb.execution_id
                  WHERE eb.execution_id = ?1",
-                [execution_id],
-                |row| {
-                    Ok(boss_engine_recovery::execution_bookmark::ExecutionBookmark {
-                        execution_id: execution_id.to_owned(),
-                        repo_path: PathBuf::from(row.get::<_, String>(0)?),
-                        host_id: row.get(1)?,
-                        base_commit: row.get(2)?,
-                        pr_head_before: row.get(3)?,
-                    })
-                },
-            )
-            .optional()?)
+            [execution_id],
+            |row| {
+                Ok(boss_engine_recovery::execution_bookmark::ExecutionBookmark {
+                    execution_id: execution_id.to_owned(),
+                    repo_path: PathBuf::from(row.get::<_, String>(0)?),
+                    host_id: row.get(1)?,
+                    base_commit: row.get(2)?,
+                    pr_head_before: row.get(3)?,
+                })
+            },
+        )
     }
 
     pub fn record_preserved_tip(&self, execution_id: &str, tip: &PreservedTip) -> Result<()> {
@@ -90,20 +87,17 @@ impl WorkDb {
     }
 
     pub fn preserved_tip(&self, execution_id: &str) -> Result<Option<PreservedTip>> {
-        Ok(self
-            .connect()?
-            .query_row(
-                "SELECT preserved_change_id, preserved_commit_id, preserved_commit_count
+        self.query_opt(
+            "SELECT preserved_change_id, preserved_commit_id, preserved_commit_count
                 FROM work_executions WHERE id = ?1 AND preserved_commit_id IS NOT NULL",
-                [execution_id],
-                |row| {
-                    Ok(PreservedTip {
-                        change_id: row.get(0)?,
-                        commit_id: row.get(1)?,
-                        count: row.get(2)?,
-                    })
-                },
-            )
-            .optional()?)
+            [execution_id],
+            |row| {
+                Ok(PreservedTip {
+                    change_id: row.get(0)?,
+                    commit_id: row.get(1)?,
+                    count: row.get(2)?,
+                })
+            },
+        )
     }
 }
