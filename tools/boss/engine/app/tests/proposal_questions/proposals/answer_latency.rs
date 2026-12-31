@@ -177,7 +177,7 @@ impl HeldLeaseCube {
     }
 }
 
-boss_execution_contracts::stub_cube_client! { HeldLeaseCube {
+boss_engine_runtime::stub_cube_client! { [boss_execution_contracts] HeldLeaseCube {
     async fn ensure_repo(&self, _origin: &str) -> anyhow::Result<CubeRepoHandle> {
         Ok(CubeRepoHandle {
             repo_id: "test-repo".to_owned(),

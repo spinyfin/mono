@@ -45,14 +45,23 @@ pub struct SourcePacketCollector {
 }
 
 impl SourcePacketCollector {
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn fixture(collect: PacketCollectFn, packet: SourcePacket) -> Self {
+    #[doc(hidden)]
+    pub fn __fixture_fixture(collect: PacketCollectFn, packet: SourcePacket) -> Self {
         let metadata_base = packet.observed_base_sha.clone();
-        Self::fixture_with_metadata_base(collect, packet, metadata_base)
+        Self::__fixture_fixture_with_metadata_base(collect, packet, metadata_base)
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn fixture_with_metadata_base(collect: PacketCollectFn, packet: SourcePacket, metadata_base: String) -> Self {
+    pub fn fixture(collect: PacketCollectFn, packet: SourcePacket) -> Self {
+        Self::__fixture_fixture(collect, packet)
+    }
+
+    #[doc(hidden)]
+    pub fn __fixture_fixture_with_metadata_base(
+        collect: PacketCollectFn,
+        packet: SourcePacket,
+        metadata_base: String,
+    ) -> Self {
         let live_head_sha = packet.head_sha.clone();
         Self {
             collect,
@@ -78,6 +87,11 @@ impl SourcePacketCollector {
                 Box::pin(async move { Ok(live_head_sha) })
             }),
         }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fixture_with_metadata_base(collect: PacketCollectFn, packet: SourcePacket, metadata_base: String) -> Self {
+        Self::__fixture_fixture_with_metadata_base(collect, packet, metadata_base)
     }
 }
 

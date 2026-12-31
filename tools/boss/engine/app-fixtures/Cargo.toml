@@ -6,26 +6,25 @@ workspace = "../../../.."
 
 [dependencies]
 boss-execution-fixture-recipes = { path = "../execution-fixture-recipes" }
-boss-merge-poller-fixture-recipes = { path = "../merge-poller-fixture-recipes" }
 boss-work-db-test-support = { path = "../work-db-test-support" }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
-boss-engine-app = { path = "../app", features = ["test-support"] }
+boss-engine-app = { path = "../app" }
 boss-engine-app-test-fakes = { path = "../app-test-fakes" }
 boss-engine-app-test-support = { path = "../app-test-support" }
-boss-engine-completion = { path = "../completion", features = ["test-support"] }
+boss-engine-completion = { package = "boss-completion-service-fixtures", path = "../completion-service-fixtures" }
 boss-engine-coordinator-chat = { path = "../coordinator-chat" }
 boss-engine-driver = { path = "../driver" }
-boss-engine-live-worker-state = { path = "../live-worker-state", features = ["test-support"] }
-boss-engine-runtime = { path = "../core/runtime", features = ["test-support"] }
+boss-engine-live-worker-state = { path = "../live-worker-state" }
+boss-engine-runtime = { package = "boss-service-fixture-adapters", path = "../service-fixture-adapters" }
 boss-engine-test-support = { path = "../engine-test-support" }
 boss-event-bus = { path = "../event-bus" }
-boss-execution-contracts = { path = "../execution-contracts", features = ["test-support"] }
+boss-execution-contracts = { path = "../execution-contracts" }
 boss-feature-flags = { path = "../feature-flags" }
 boss-protocol = { path = "../../protocol" }
-boss-rpc-session-queue = { path = "../rpc-session-queue", features = ["test-support"] }
+boss-rpc-session-queue = { path = "../rpc-session-queue" }
 boss-tmux = { path = "../../tmux" }
-boss-work-db = { path = "../work-db", features = ["test-support"] }
+boss-work-db = { path = "../work-db" }
 libc = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use boss_pr_review_sources::SourcePacket;
 use boss_protocol::WorkComment;
 
-use crate::review_guide_capture::SourcePacketCollector;
+use crate::review_guide_capture::{PacketCollectFn, SourcePacketCollector};
 use tempfile::TempDir;
 
 use crate::work::WorkDb;
@@ -245,20 +245,7 @@ pub fn source_capture_packet(pr_url: &str, base_sha: &str, head_sha: &str) -> So
     }
 }
 
-/// Collector that returns `packet` and counts how many times it was invoked.
-pub fn counting_source_collector(calls: Arc<AtomicUsize>, packet: SourcePacket) -> SourcePacketCollector {
-    let fixture_packet = packet.clone();
-    let collect: crate::review_guide_capture::PacketCollectFn = Arc::new(move |url, _observed, _branch, _metadata| {
-        let packet = packet.clone();
-        let calls = calls.clone();
-        Box::pin(async move {
-            calls.fetch_add(1, Ordering::SeqCst);
-            assert_eq!(url, packet.canonical_pr_url);
-            Ok(packet)
-        })
-    });
-    SourcePacketCollector::fixture(collect, fixture_packet)
-}
+boss_completion_fixture_recipes::counting_source_collector!();
 
 /// Open the major deferred-scope owner question used by completion tests that
 /// hold review admission while that question is unanswered.

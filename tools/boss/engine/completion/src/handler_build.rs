@@ -87,18 +87,28 @@ impl WorkerCompletionHandler {
     /// Fixtures that exercise design-doc scanning, attention extraction or
     /// review-guide validation against the engine's real implementations use
     /// this; the crate's own fixtures start from [`CompletionCollaborators::noop`].
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn with_collaborators(mut self, collaborators: CompletionCollaborators) -> Self {
+    #[doc(hidden)]
+    pub fn __fixture_with_collaborators(mut self, collaborators: CompletionCollaborators) -> Self {
         self.collaborators = collaborators;
         self
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_collaborators(self, collaborators: CompletionCollaborators) -> Self {
+        self.__fixture_with_collaborators(collaborators)
+    }
+
     /// Replace the publisher the handler announces transitions through.
     /// Fixtures use this to observe state at the instant of publication.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn with_publisher(mut self, publisher: Arc<dyn ExecutionPublisher>) -> Self {
+    #[doc(hidden)]
+    pub fn __fixture_with_publisher(mut self, publisher: Arc<dyn ExecutionPublisher>) -> Self {
         self.publisher = publisher;
         self
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_publisher(self, publisher: Arc<dyn ExecutionPublisher>) -> Self {
+        self.__fixture_with_publisher(publisher)
     }
 
     /// Share the engine's structured dispatch-event sink with completion and

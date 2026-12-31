@@ -166,7 +166,7 @@ mod pending_finalize;
 mod pr_metadata_followup;
 pub mod review_guide_single_call;
 mod review_guide_wait;
-#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
 pub use review_guide_wait::ReviewGuideWaitObservation;
 mod review_size_gate;
 mod review_skip;

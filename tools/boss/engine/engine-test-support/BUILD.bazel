@@ -33,6 +33,7 @@ rust_library(
         "//tools/boss/engine/app-fixtures:__pkg__",
         "//tools/boss/engine/app-test-support:__pkg__",
         "//tools/boss/engine/core:__pkg__",
+        "//tools/boss/engine/service-fixture-adapters:__pkg__",
     ],
     deps = _FIXTURE_DEPS + all_crate_deps(
         cargo_only = True,

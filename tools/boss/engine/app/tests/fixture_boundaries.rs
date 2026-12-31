@@ -1,4 +1,4 @@
-//! Shared recipes must accept production and fixture service identities in one binary.
+//! External fixtures share the production app, runtime and service identities.
 use boss_engine_app_test_support::{probe_helpers, session_fixtures};
 use boss_protocol::{FrontendEvent, FrontendEventEnvelope};
 use session_fixtures::FixtureSession;
@@ -58,6 +58,7 @@ async fn hook_event_carries_its_inputs_into_the_runtime() {
         tool_response: Default::default(),
     };
     let hook = boss_engine_app_fixtures::hook_event(event, Some("run-1".into()), Some("/tmp/transcript".into()));
+    let hook: boss_engine_runtime::events_socket::IncomingHookEvent = hook;
     assert_eq!(hook.run_id.as_deref(), Some("run-1"));
     assert_eq!(hook.transcript_path.as_deref(), Some("/tmp/transcript"));
     assert_eq!(hook.connection.peer_pid, None);
@@ -67,6 +68,9 @@ async fn hook_event_carries_its_inputs_into_the_runtime() {
 #[tokio::test]
 async fn worker_controls_change_the_server_under_test() {
     let (server, _dir) = boss_engine_app_fixtures::test_server_state_with_fakes();
+    let inner: &boss_engine_app::app::test_api::TestServer = server.as_inner();
+    let capture: &boss_engine_runtime::run_cost::RunCostCapture = &inner.run_cost_capture;
+    assert!(!capture.has_tail("run-1"));
     server
         .live_worker_states
         .register_spawn(1, "run-1".to_owned(), "model", 42, None);

@@ -17,11 +17,8 @@ use async_trait::async_trait;
 use boss_engine_completion::background_children::BackgroundActivityProbe;
 use boss_engine_completion::nudge_breaker::MIN_RENUDGE_INTERVAL;
 use boss_engine_completion::workspace_lease_release::EmptyOccupancy;
-use boss_engine_completion::{
-    BranchVerifier, CompletionCollaborators, NudgeDelivery, PrDetector, PrStatus, ProbeQueuer, ReviewGuideValidation,
-    WorkerCompletionHandler, WorkspaceDiffVerifier,
-};
-use boss_execution_contracts::{ExecutionPublisher, PaneReleaseOutcome, WorkerPaneReleaser};
+pub use boss_engine_completion::*;
+use boss_execution_contracts::ExecutionPublisher;
 use boss_host_execution::types::{CubeRepoSummary, CubeWorkspaceStatus};
 use boss_observation_contracts::{MergeProbe, OpenPrCiStatus, OpenPrMergeability, PrLifecycleProbe, PrLifecycleState};
 use boss_pr_review_sources::SourcePacket;
@@ -50,4 +47,20 @@ macro_rules! stub_cube_client {
 
 fn noop_collaborators() -> CompletionCollaborators {
     ::boss_completion_fixture_recipes::noop_completion_collaborators!()
+}
+
+mod controls;
+use boss_engine_completion::review_guide_capture::{PacketCollectFn, SourcePacketCollector};
+pub use controls::{CompletionFixtureExt, SourcePacketCollectorFixtureExt};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+boss_completion_fixture_recipes::counting_source_collector!();
+
+/// Compatibility namespace for suites previously linked to completion_test_support.
+pub mod tests {
+    pub use super::*;
+}
+
+pub fn integration_handler(db: Arc<WorkDb>, pr_url: &str) -> WorkerCompletionHandler {
+    TestHarness::new(db, StubPrDetector::ok(Some(pr_url))).handler
 }

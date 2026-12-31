@@ -8,7 +8,7 @@ struct FailingRebase {
     release: tokio::sync::Notify,
 }
 
-boss_execution_contracts::stub_cube_client! { FailingRebase {
+boss_engine_runtime::stub_cube_client! { [boss_execution_contracts] FailingRebase {
     async fn ensure_repo(&self, _origin: &str) -> anyhow::Result<CubeRepoHandle> {
         Ok(CubeRepoHandle { repo_id: "test-repo".into() })
     }
