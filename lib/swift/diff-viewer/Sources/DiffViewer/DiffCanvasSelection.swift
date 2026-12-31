@@ -35,7 +35,7 @@ extension DiffCanvasView {
     }
 
     /// The column under `point`; nil when there is only one.
-    private func side(at point: CGPoint) -> DiffSide? {
+    func side(at point: CGPoint) -> DiffSide? {
         let visible = visibleArea
         guard let layoutModel, let file = layoutModel.file(atOffset: point.y) else { return nil }
         return layoutModel.columns(inWidth: visible.width, file: file).last { point.x - visible.minX >= $0.minX }?.side
@@ -210,6 +210,7 @@ extension DiffCanvasView {
 
     package override func mouseDragged(with event: NSEvent) {
         guard drag != nil else { return }
+        dragAnnotation(to: convert(event.locationInWindow, from: nil))
         drag?.event = event
         if drag?.timer == nil {
             let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] timer in
@@ -231,6 +232,7 @@ extension DiffCanvasView {
 
     package override func mouseUp(with event: NSEvent) {
         endDrag()
+        releaseAnnotation(at: convert(event.locationInWindow, from: nil))
     }
 
     func endDrag() {

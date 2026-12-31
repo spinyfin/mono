@@ -21,6 +21,8 @@ public struct DiffView: NSViewRepresentable {
     private let showsMoves: Bool
     private let wrapsLines: Bool
     private let onMovesChange: ((DiffMoves) -> Void)?
+    private let annotations: [DiffAnnotation]
+    private let onAnnotationEvent: ((DiffAnnotationEvent) -> Void)?
 
     /// Set `scrollTarget` to bring a file to the top. The view sets it back to
     /// nil, so the same file can be asked for again. Source text is coloured by
@@ -29,13 +31,17 @@ public struct DiffView: NSViewRepresentable {
     /// (default true) restyles moved lines; turning it off restores added and
     /// removed colours without reopening the diff. `wrapsLines` (default true)
     /// soft-wraps Markdown files inside the column; other files never wrap.
+    /// `annotations` marks names, and `onAnnotationEvent` reports what the user
+    /// does with them, as on `DiffNSView`, a turn of the main actor later.
     public init(document: DiffDocument, mode: DiffMode = .unified, theme: DiffTheme = .system,
                 highlighter: (any SyntaxHighlighting)? = nil, contents: (any DiffContentProvider)? = nil,
                 scrollTarget: Binding<DiffFileID?> = .constant(nil),
                 onVisibleFileChange: ((DiffFileID) -> Void)? = nil,
                 showsMoves: Bool = true,
                 wrapsLines: Bool = true,
-                onMovesChange: ((DiffMoves) -> Void)? = nil) {
+                onMovesChange: ((DiffMoves) -> Void)? = nil,
+                annotations: [DiffAnnotation] = [],
+                onAnnotationEvent: ((DiffAnnotationEvent) -> Void)? = nil) {
         self.document = document
         self.mode = mode
         self.theme = theme
@@ -46,6 +52,8 @@ public struct DiffView: NSViewRepresentable {
         self.showsMoves = showsMoves
         self.wrapsLines = wrapsLines
         self.onMovesChange = onMovesChange
+        self.annotations = annotations
+        self.onAnnotationEvent = onAnnotationEvent
     }
 
     @MainActor
@@ -54,6 +62,7 @@ public struct DiffView: NSViewRepresentable {
         var scrollTarget: Binding<DiffFileID?> = .constant(nil)
         var onVisibleFileChange: ((DiffFileID) -> Void)?
         var onMovesChange: ((DiffMoves) -> Void)?
+        var onAnnotationEvent: ((DiffAnnotationEvent) -> Void)?
 
         package func reportVisibleFile(_ file: DiffFileID, in view: DiffNSView) {
             guard view.visibleFile == file else { return }
@@ -92,6 +101,10 @@ public struct DiffView: NSViewRepresentable {
         view.onMovesChange = { [weak coordinator] moves in
             Task { coordinator?.onMovesChange?(moves) }
         }
+        view.onAnnotationEvent = { [weak coordinator] event in
+            // Some events arise during a view update, when state cannot be set.
+            Task { coordinator?.onAnnotationEvent?(event) }
+        }
         return view
     }
 
@@ -99,6 +112,7 @@ public struct DiffView: NSViewRepresentable {
         coordinator.scrollTarget = $scrollTarget
         coordinator.onVisibleFileChange = onVisibleFileChange
         coordinator.onMovesChange = onMovesChange
+        coordinator.onAnnotationEvent = onAnnotationEvent
         view.theme = theme
         view.mode = mode
         view.highlighter = highlighter
@@ -106,6 +120,7 @@ public struct DiffView: NSViewRepresentable {
         view.showsMoves = showsMoves
         view.wrapsLines = wrapsLines
         view.document = document
+        view.annotations = annotations
         guard let target = scrollTarget else {
             coordinator.handledTarget = nil
             return

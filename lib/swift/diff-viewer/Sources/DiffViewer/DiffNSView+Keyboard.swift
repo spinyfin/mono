@@ -16,7 +16,7 @@ extension DiffNSView: NSUserInterfaceValidations {
             case "n": return showNextHunk(nil)
             case "p": return showPreviousHunk(nil)
             case " ": return scrollPage(forward: !event.modifierFlags.contains(.shift))
-            default: break
+            default: if handleAnnotationKey(characters) { return }
             }
         }
         // Arrows, paging keys, Home and End are turned into the commands below;
@@ -54,6 +54,8 @@ extension DiffNSView: NSUserInterfaceValidations {
     public func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
         switch item.action {
         case #selector(copy(_:)): canvas.selection?.isEmpty == false
+        case #selector(showNextAnnotation(_:)), #selector(showPreviousAnnotation(_:)): !canvas.annotations.isEmpty
+        case #selector(activateAnnotation(_:)): canvas.annotations.focused != nil
         default: model?.fileCount ?? 0 > 0
         }
     }

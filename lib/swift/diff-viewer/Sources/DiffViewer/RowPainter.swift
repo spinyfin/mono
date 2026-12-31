@@ -20,7 +20,7 @@ struct RowPainter {
     /// Returns how wide the text and its badges are, and the move-label frame.
     func drawCode(_ line: DiffLine, _ laidOut: LaidOutLine, words: [Range<Int>],
                   selected: (range: Range<Int>, continues: Bool)?, moved: Bool, moveLabel: String?,
-                  in column: DiffColumn, of row: CGRect) -> (width: CGFloat, label: CGRect?) {
+                  marks: [(range: Range<Int>, focused: Bool)] = [], in column: DiffColumn, of row: CGRect) -> (width: CGFloat, label: CGRect?) {
         let colors = colors(for: line.kind, moved: moved)
         let band = band(of: column, in: row)
         fill(band, colors.background)
@@ -40,6 +40,7 @@ struct RowPainter {
         for (index, fragment) in laidOut.fragments.enumerated() {
             draw(fragment.line, colored: laidOut.isColored, x: codeX, baseline: baseline(ofFragment: index, in: row))
         }
+        for mark in marks { drawMark(mark.range, focused: mark.focused, of: laidOut, x: codeX, in: row) }
 
         var cursor = laidOut.fragments.last?.width ?? laidOut.width
         let availableWidth = laidOut.wraps ? layout.wrapWidth(column) : nil
@@ -125,6 +126,24 @@ struct RowPainter {
                                                        width: max(abs(end - start), 2), height: band.height - 2),
                                    cornerWidth: 2, cornerHeight: 2, transform: nil))
             context.fillPath()
+        }
+    }
+
+    /// A dotted line under the name, over whatever is behind the text, and an
+    /// outline round the one the keyboard is on.
+    private func drawMark(_ range: Range<Int>, focused: Bool, of laidOut: LaidOutLine, x: CGFloat, in row: CGRect) {
+        context.saveGState()
+        defer { context.restoreGState() }
+        context.setStrokeColor(theme.secondaryText.cgColor)
+        context.setLineWidth(1)
+        for rect in laidOut.rects(of: range, x: x, top: row.minY, lineHeight: metrics.lineHeight) {
+            if focused {
+                context.setLineDash(phase: 0, lengths: [])
+                context.stroke(rect.insetBy(dx: 0.5, dy: 0.5))
+            }
+            context.setLineDash(phase: 0, lengths: [1, 2])
+            context.strokeLineSegments(between: [CGPoint(x: rect.minX, y: rect.maxY - 1.5),
+                                                 CGPoint(x: rect.maxX, y: rect.maxY - 1.5)])
         }
     }
 
