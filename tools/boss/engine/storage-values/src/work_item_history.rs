@@ -12,6 +12,9 @@ pub const GUIDE_DISPATCH_FAILED_BASIS: &str = "stamp_dispatch_failed_preserving_
 /// stamps `dispatch_failed_reason` on its PR-bound owning item.
 pub const PR_REVIEW_DISPATCH_FAILED_BASIS: &str = "pr_review_dispatch_failed";
 
+/// Audit basis of the status write made when a run starts.
+pub const START_EXECUTION_RUN_BASIS: &str = "start_execution_run_on_host_with_tmux_hosting";
+
 pub const QUESTION_CARD_SCOPE_GATE_PREFIX: &str = "pr_review:scope:";
 
 pub const QUESTION_CARD_MERGE_DECISION_PREFIX: &str = "merge_intent:decision:";
@@ -83,6 +86,52 @@ pub struct WorkItemHistorySnapshot {
     pub cost_records: Vec<CostRunRecord>,
     #[builder(default)]
     pub cost_revisions_included: u32,
+}
+
+/// One run of an execution that can put a character on an Activity entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivityRunRecord {
+    pub persona: String,
+    pub agent_type: Option<String>,
+    /// Epoch seconds.
+    pub created_at: i64,
+    pub source: boss_protocol::ActivityActorRun,
+}
+
+/// A run of an execution that worked on a pull request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivityPrRun {
+    pub pr_url: String,
+    pub run: ActivityRunRecord,
+}
+
+/// The latest run of one review-batch member.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivityReviewRun {
+    pub batch_id: String,
+    pub role: String,
+    pub reported: bool,
+    pub run: ActivityRunRecord,
+}
+
+/// A work item filed by a coordinator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivityCoordinatorCreation {
+    pub work_item_id: String,
+    /// The background coordinator, not the one in the chat.
+    pub background: bool,
+}
+
+/// What the database records about who was behind a page of Activity rows.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ActivityActorFacts {
+    /// Runs of the items that a page shows as started.
+    pub started_runs: Vec<ActivityRunRecord>,
+    /// Oldest run first.
+    pub pr_runs: Vec<ActivityPrRun>,
+    pub review_runs: Vec<ActivityReviewRun>,
+    /// Work items whose recorded creator is either coordinator.
+    pub coordinator_created: Vec<ActivityCoordinatorCreation>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, bon::Builder)]

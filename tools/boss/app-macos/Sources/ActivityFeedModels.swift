@@ -18,6 +18,43 @@ struct ActivityFeedCursor: Decodable, Equatable, Sendable {
     var wire: [String: Any] { ["epoch_id": epochId, "seq": seq] }
 }
 
+/// A character the engine recorded as behind an entry.
+struct ActivityActor: Decodable, Equatable, Sendable {
+    let name: String
+    /// What they did here, in the engine's words.
+    let role: String
+    /// Combined the reviews of the actors before them.
+    var reconciler = false
+    var agentType: String?
+    /// The run whose transcript shows the work, when there is one.
+    var run: Run?
+
+    struct Run: Decodable, Equatable, Sendable {
+        let workItemId: String
+        let executionId: String
+        let runId: String
+    }
+
+    private enum CodingKeys: String, CodingKey { case name, role, reconciler, agentType, run }
+
+    init(name: String, role: String, reconciler: Bool = false, agentType: String? = nil, run: Run? = nil) {
+        self.name = name
+        self.role = role
+        self.reconciler = reconciler
+        self.agentType = agentType
+        self.run = run
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        name = try container.decode(String.self, forKey: .name)
+        role = try container.decode(String.self, forKey: .role)
+        reconciler = try container.decodeIfPresent(Bool.self, forKey: .reconciler) ?? false
+        agentType = try container.decodeIfPresent(String.self, forKey: .agentType)
+        run = try container.decodeIfPresent(Run.self, forKey: .run)
+    }
+}
+
 /// One feed entry: the shared history event plus the cross-item context.
 struct ActivityFeedEvent: Decodable, Equatable, Sendable, Identifiable {
     let event: WorkItemHistoryEvent
@@ -25,16 +62,19 @@ struct ActivityFeedEvent: Decodable, Equatable, Sendable, Identifiable {
     /// `key` or `normal`, as the engine decided.
     let importance: String
     let product: ActivityFeedProduct
+    var actors: [ActivityActor] = []
 
     var id: String { event.id }
 
-    private enum CodingKeys: String, CodingKey { case ledgerId, importance, product }
+    private enum CodingKeys: String, CodingKey { case ledgerId, importance, product, actors }
 
-    init(event: WorkItemHistoryEvent, ledgerId: Int64, importance: String, product: ActivityFeedProduct) {
+    init(event: WorkItemHistoryEvent, ledgerId: Int64, importance: String, product: ActivityFeedProduct,
+         actors: [ActivityActor] = []) {
         self.event = event
         self.ledgerId = ledgerId
         self.importance = importance
         self.product = product
+        self.actors = actors
     }
 
     /// The engine flattens the history event into the same object.
@@ -44,6 +84,8 @@ struct ActivityFeedEvent: Decodable, Equatable, Sendable, Identifiable {
         ledgerId = try container.decode(Int64.self, forKey: .ledgerId)
         importance = try container.decode(String.self, forKey: .importance)
         product = try container.decode(ActivityFeedProduct.self, forKey: .product)
+        // Absent when the engine has nobody to show.
+        actors = try container.decodeIfPresent([ActivityActor].self, forKey: .actors) ?? []
     }
 
     /// The engine labels the item's own link with its name.

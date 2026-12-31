@@ -21,8 +21,10 @@ use boss_protocol::{
 use serde_json::{Value, json};
 
 pub use activity::{ACTIVITY_CURSOR_EPOCH, build_activity_feed};
+pub use activity_actors::attach_activity_actors;
 
 mod activity;
+mod activity_actors;
 mod attempts;
 mod drafts;
 mod merge;
@@ -2835,5 +2837,7 @@ mod tests {
 #[cfg(test)]
 mod timestamp_tests;
 
+#[cfg(test)]
+mod activity_actors_tests;
 #[cfg(test)]
 mod activity_tests;

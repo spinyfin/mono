@@ -221,6 +221,7 @@ fn wrap(
         ledger_id,
         importance,
         product: product.clone(),
+        actors: Vec::new(),
     }
 }
 

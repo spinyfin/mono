@@ -1312,3 +1312,37 @@ final class ActivityFeedTests: XCTestCase {
         XCTAssertNotEqual(SecondaryWindowMenu.activity.shortcutLabel, "⇧⌘L")
     }
 }
+
+final class ActivityActorPortraitsTests: XCTestCase {
+    private func actor(_ name: String, reconciler: Bool = false) -> ActivityActor {
+        ActivityActor(name: name, role: "reviewed", reconciler: reconciler)
+    }
+
+    func testAtMostThreePicturesAndTheReconcilerStaysVisible() {
+        let actors = ["Phlox", "Kira", "Data", "Worf"].map { actor($0) } + [actor("Seven", reconciler: true)]
+        let (shown, hidden) = ActivityActorPortraits.layout(actors)
+        XCTAssertEqual(shown.map(\.name), ["Phlox", "Kira", "Seven"])
+        XCTAssertEqual(hidden.map(\.name), ["Data", "Worf"])
+    }
+
+    func testDescriptionNamesTheAgentTypeOnlyWhenKnown() {
+        XCTAssertEqual(ActivityActorPortraits.describe(actor("Phlox")), "Phlox, reviewed")
+    }
+
+    func testAnEntryDecodesWithAndWithoutActors() throws {
+        var wire: [String: Any] = [
+            "id": "audit:1", "work_item_id": "task_a", "kind": "work_item_started", "title": "Started work",
+            "links": [], "metadata": [String: Any](), "timestamp_is_lower_bound": false,
+            "ledger_id": 1, "importance": "normal",
+            "product": ["id": "prod", "name": "Product", "slug": "product"],
+        ]
+        let bare = try XCTUnwrap(ActivityFeedPage.parse(["events": [wire]]))
+        XCTAssertEqual(bare.events.first?.actors, [])
+        wire["actors"] = [["name": "Phlox", "role": "did the work", "agent_type": "codex",
+                           "run": ["work_item_id": "task_a", "execution_id": "exec_a", "run_id": "run_a"]]]
+        let attributed = try XCTUnwrap(ActivityFeedPage.parse(["events": [wire]]))
+        XCTAssertEqual(attributed.events.first?.actors,
+                       [ActivityActor(name: "Phlox", role: "did the work", agentType: "codex",
+                                     run: .init(workItemId: "task_a", executionId: "exec_a", runId: "run_a"))])
+    }
+}

@@ -46,7 +46,17 @@ pub async fn handle_get_activity_feed(ctx: Dispatch, req: rpc::GetActivityFeed) 
         importance,
         limit: limit.unwrap_or(50) as usize,
     };
-    let feed = boss_work_item_history::build_activity_feed(&snapshot, &query);
+    let mut feed = boss_work_item_history::build_activity_feed(&snapshot, &query);
+    if services
+        .feature_flags()
+        .is_enabled(boss_feature_flags::ACTIVITY_ACTOR_PICTURES_FLAG)
+    {
+        // The pictures are decoration: a failed read must not fail the feed.
+        match work_db.activity_actor_facts(&snapshot) {
+            Ok(facts) => boss_work_item_history::attach_activity_actors(&mut feed, &snapshot, &facts),
+            Err(error) => tracing::warn!(?error, "activity feed: actor pictures omitted"),
+        }
+    }
     Ok(replies::ActivityFeed { feed: Box::new(feed) })
 }
 
