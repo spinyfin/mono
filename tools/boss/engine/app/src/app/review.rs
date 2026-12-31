@@ -364,11 +364,18 @@ pub(super) async fn execute_merge_when_ready(input: MergeExecutionInput) {
                     .into_iter()
                     .filter(|revision| Some(&revision.id) != retry)
                     .collect();
-                work_db.observe_merge_lifecycle(
+                if let Err(err) = work_db.record_merge_observation(
                     &work_item_id,
                     MergeLedgerEvent::ConfirmationRequired,
                     "open_revisions",
-                );
+                    (
+                        "engine",
+                        "engine_internal",
+                        "handle_merge_when_ready:open_merge_revisions",
+                    ),
+                ) {
+                    tracing::warn!(?err, %work_item_id, "could not record merge confirmation observation");
+                }
                 merge_confirmation_required(&sink, &request_id, work_item_id, revisions);
                 return;
             }

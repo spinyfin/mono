@@ -303,7 +303,10 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
             && probe.head_ref_oid.is_some()
             && existing.head_sha_before == probe.head_ref_oid
         {
-            if server_state.feature_flags.is_enabled(boss_feature_flags::CLIENT_MERGE_WHEN_READY_FLAG) {
+            if server_state
+                .feature_flags
+                .is_enabled(boss_feature_flags::CLIENT_MERGE_WHEN_READY_FLAG)
+            {
                 match work_db.merge_preparation(&work_item_id) {
                     Ok(Some(preparation)) if preparation.failure.is_some() => {
                         refuse_merge_when_ready_typed(
