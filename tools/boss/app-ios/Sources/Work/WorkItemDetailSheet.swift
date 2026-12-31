@@ -756,8 +756,8 @@ struct WorkItemDetailSheet: View {
                 if shouldLoadGuide { await guideLoader.load() }
                 // Pin the reviewed head only once the guide has loaded, off the
                 // screenshot path.
-                mergeController.applyLoaded(workItem: fetched, hasCapability: mergeCapable)
-                mergeController.observeStreamState()
+                await mergeController.applyLoaded(workItem: fetched, hasCapability: mergeCapable)
+                await mergeController.observeStreamState()
                 // Fetched after any guide load, which can change what leads.
                 await loadLeadingDocumentIfNeeded()
             }()

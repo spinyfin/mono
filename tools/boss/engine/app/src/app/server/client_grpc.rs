@@ -28,7 +28,7 @@ struct AppBoardRuntime {
     watch_tx: tokio::sync::mpsc::UnboundedSender<(String, bool)>,
 }
 
-#[cfg(any(test, feature = "test-support"))]
+/// Reached only through `test_api`, which is compiled into the production library.
 pub(in crate::app) fn test_board_runtime(
     state: Arc<ServerState>,
 ) -> (Arc<dyn BoardRuntime>, boss_client_auth::ClientAuthStore) {
