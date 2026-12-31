@@ -55,6 +55,7 @@ swift_library(
 # is `scripts/install-on-iphone.sh`, which re-signs the arm64 slice locally.
 ios_application(
     name = "BossIOS",
+    app_icons = glob(["Resources/Assets.xcassets/AppIcon.appiconset/**"]),
     bundle_id = "dev.spinyfin.bossios",
     bundle_name = "Boss",
     entitlements = "entitlements/BossIOS.entitlements",
@@ -93,4 +94,9 @@ macos_unit_test(
     runner = "//tools/test-sandbox:macos_direct_test_runner",
     target_compatible_with = ["@platforms//os:macos"],
     deps = [":boss_ios_app_tests_lib"],
+)
+
+exports_files(
+    ["entitlements/BossIOS.entitlements"],
+    visibility = ["//tools/boss/app-ios/scripts:__pkg__"],
 )

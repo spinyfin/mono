@@ -1,0 +1,17 @@
+# Register as mono-boss-ios-release with an hourly main schedule; no push/PR trigger.
+# Ships disabled until the account owner completes the TestFlight runbook.
+steps:
+  - label: ":iphone: Boss iOS TestFlight"
+    key: boss-ios-release
+    command: .buildkite/steps/boss-ios-release.sh
+    artifact_paths:
+      - "bazel-execlogs/**/*"
+    branches: main
+    agents:
+      queue: macos-arm64
+    concurrency: 1
+    concurrency_group: mono-boss-ios-release
+    retry:
+      automatic: false
+      manual:
+        allowed: false

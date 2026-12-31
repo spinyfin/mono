@@ -171,6 +171,8 @@ checks:
     exclude:
       # Bundled runtime icon atlas, consumed by TrekIconAssets.swift.
       - "tools/boss/app-macos/Sources/Resources/TrekIcons/**"
+      # Compiled iOS app icon required by App Store Connect.
+      - "tools/boss/app-ios/Resources/Assets.xcassets/**"
     config:
       rules:
         - when: [added]
