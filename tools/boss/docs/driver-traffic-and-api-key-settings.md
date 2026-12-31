@@ -750,7 +750,9 @@ qualifies only when all of these hold:
 - effort is `trivial` or `small` (unset reasoning or effort does not qualify);
 - for a revision, the task at the root of its chain is implementation work
   (the revision qualifies on its own effort and reasoning, regardless of the
-  root's size).
+  root's size), and none of the parsed finding sections in its description has
+  `critical` severity (revisions with only lower-severity or no finding
+  sections remain eligible).
 
 Work that does not qualify is split among the other drivers as if OpenRouter's
 share were 0. Explicit task or product pins are not filtered: they launch at any

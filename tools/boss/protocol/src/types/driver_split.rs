@@ -1,7 +1,8 @@
 //! Global driver traffic allocation: how ordinary dispatch is split between
 //! the `grok`, `claude`, `codex`, `agy`, `agy-3p`, `kiro`, `bedrock`, and
 //! `openrouter` drivers. The `openrouter` share applies only among the small
-//! coding tasks that driver qualifies for, not among all work.
+//! coding tasks and small revisions of implementation tasks that driver
+//! qualifies for, not among all work.
 //!
 //! This generalises the earlier single "Codex percentage" (one integer, with
 //! an implicit remainder falling through to whatever the row would otherwise
