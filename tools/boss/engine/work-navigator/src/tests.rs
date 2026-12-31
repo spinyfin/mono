@@ -922,3 +922,47 @@ fn review_queued_wait_requires_a_reservation_or_queued_review() {
     f.pr.as_mut().unwrap().health.ai_review = AiReview::Queued;
     assert_eq!(reason(&f), Reason::Waiting(Wait::ReviewQueued));
 }
+
+#[test]
+fn human_task_enters_needs_attention_after_questions_and_opens_brief() {
+    let mut question = family();
+    question.root.id = "q".into();
+    question.root.attentions.push(attention(HumanAction::Question));
+
+    let mut ready = family();
+    ready.root.id = "h-ready".into();
+    ready.root.status = TaskStatus::Active;
+    ready
+        .root
+        .activities
+        .push(activity("h-ready", ActivityKind::Implementing));
+    ready.root.attentions.push(attention(HumanAction::HumanTask));
+
+    let mut ready_pr = family();
+    ready_pr.root.id = "h-pr".into();
+    ready_pr.root.status = TaskStatus::InReview;
+    ready_pr.pr = Some(PullRequest {
+        review_ready: true,
+        ..pr()
+    });
+    ready_pr.root.attentions.push(attention(HumanAction::HumanTask));
+
+    let mut waiting = family();
+    waiting.root.id = "h-wait".into();
+    waiting.root.status = TaskStatus::Todo;
+    waiting.root.wait = Some(Wait::WaitingDependency);
+
+    let q = projection(&question);
+    let r = projection(&ready);
+    let rp = projection(&ready_pr);
+    let w = projection(&waiting);
+
+    assert_eq!(q.placement.section, Section::NeedsAttention);
+    assert_eq!(r.placement.section, Section::NeedsAttention);
+    assert_eq!(rp.placement.section, Section::NeedsAttention);
+    assert_eq!(w.placement.section, Section::Backlog);
+
+    assert_eq!(r.placement.detail, Detail::Activity);
+    assert_eq!(r.placement.reason, Reason::Human(HumanAction::HumanTask));
+    assert!(q.placement.sort_key < r.placement.sort_key);
+}

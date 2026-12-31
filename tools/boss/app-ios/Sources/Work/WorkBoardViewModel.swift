@@ -44,24 +44,27 @@ final class WorkBoardViewModel {
         cards(in: .inProgress)
     }
 
-    /// Tasks with at least one open question, ordered by engine `sort_key`
-    /// (oldest question first, then id). Always empty when `owner-questions/1`
-    /// is disabled or absent, even if cached frames carried question data.
+    /// Tasks needing the owner's attention: open questions first (oldest
+    /// question first, then id), then ready human-driven tasks, then waiting
+    /// human-driven tasks, ordered by engine `sort_key`. Always empty when
+    /// `owner-questions/1` is disabled or absent.
     var needsAttentionCards: [Boss_Client_V1_NavigatorCard] {
         guard ownerQuestionsCapability else { return [] }
         return sortedCards(
             (store?.projection.cards ?? []).filter {
-                Self.hasOpenOwnerQuestion($0)
+                Self.hasOpenOwnerQuestion($0) || Self.isHumanTaskNeedsAttention($0)
             }
         )
     }
 
-    /// Ready cards without an open question or active merge, preserving engine sort order.
+    /// Ready cards without an open question, human-driven task, or active merge,
+    /// preserving engine sort order.
     var readyCards: [Boss_Client_V1_NavigatorCard] {
         sortedCards(
             (store?.projection.cards ?? []).filter {
                 Self.tab(for: $0, ownerQuestionsEnabled: ownerQuestionsCapability) == .ready
-                    && !(ownerQuestionsCapability && Self.hasOpenOwnerQuestion($0))
+                    && !(ownerQuestionsCapability
+                        && (Self.hasOpenOwnerQuestion($0) || Self.isHumanTaskNeedsAttention($0)))
             }
         )
     }
@@ -91,13 +94,20 @@ final class WorkBoardViewModel {
         card.section == .needsAttention && !card.ownerQuestions.isEmpty
     }
 
-    /// Open question wins over active merge; active merge wins over Working.
-    /// Mirrors `engine/board-gesture/src/lib.rs:107-110` and `app-macos/Sources/Models.swift:647`.
+    /// True for unfinished, unparked human-driven tasks placed in Needs Attention
+    /// by the engine.
+    static func isHumanTaskNeedsAttention(_ card: Boss_Client_V1_NavigatorCard) -> Bool {
+        card.section == .needsAttention && card.humanDriven
+    }
+
+    /// Open question or human-driven task wins over active merge; active merge
+    /// wins over Working. Mirrors `engine/board-gesture/src/lib.rs` and
+    /// `app-macos/Sources/Models.swift`.
     static func tab(
         for card: Boss_Client_V1_NavigatorCard,
         ownerQuestionsEnabled: Bool = true
     ) -> ShellTab? {
-        if ownerQuestionsEnabled && hasOpenOwnerQuestion(card) {
+        if ownerQuestionsEnabled && (hasOpenOwnerQuestion(card) || isHumanTaskNeedsAttention(card)) {
             return .ready
         }
         if card.hasMerge {

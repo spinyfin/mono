@@ -152,6 +152,7 @@ enum ComponentCaptureRegistry {
         NavigatorBriefComponentScene.scene,
         NavigatorDescriptionDatesComponentScene.scene,
         NavigatorSidebarComponentScene.scene,
+        HumanTasksNeedsAttentionComponentScene.scene,
         WorkSwitcherChromeComponentScene.scene,
         BedrockConcurrencyComponentScene.scene,
         DriverTrafficLevelsComponentScene.scene,

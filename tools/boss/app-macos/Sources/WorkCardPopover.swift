@@ -93,6 +93,17 @@ struct WorkCardPopoverView: View {
                 descriptionSummary
             }
 
+            if task.humanDriven, !["done", "archived"].contains(task.status) {
+                Button {
+                    model.selectWorkCard(task.id)
+                    model.moveTask(task.id, to: .done)
+                } label: {
+                    Label("Mark Done", systemImage: "checkmark.circle")
+                }
+                .buttonStyle(.borderedProminent)
+                .accessibilityIdentifier("work-card-mark-done")
+            }
+
             VStack(alignment: .leading, spacing: 10) {
                 if let projectName = model.projectName(for: task.projectID) {
                     metadataRow("Project", value: projectName)

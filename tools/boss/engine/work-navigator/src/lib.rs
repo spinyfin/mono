@@ -115,6 +115,7 @@ pub enum HumanAction {
     Question,
     Input,
     Intervention,
+    HumanTask,
     Review,
     Merge,
 }
@@ -374,8 +375,9 @@ fn human_rank(kind: HumanAction) -> u8 {
     match kind {
         HumanAction::Question | HumanAction::Input => 0,
         HumanAction::Intervention => 1,
-        HumanAction::Review => 2,
-        HumanAction::Merge => 3,
+        HumanAction::HumanTask => 2,
+        HumanAction::Review => 3,
+        HumanAction::Merge => 4,
     }
 }
 
@@ -452,6 +454,7 @@ pub fn classify_with_owner_question(family: &Family, owner_question_id: Option<&
         matches!(action, Action::Attention { attention_id, kind: HumanAction::Question, .. }
             if Some(attention_id.as_str()) == owner_question_id)
     });
+    let human_task = human.iter().find(|(kind, _, _)| *kind == HumanAction::HumanTask);
     let placement = if let Some((kind, since, _)) = owner_question {
         Placement {
             section: Section::NeedsAttention,
@@ -465,6 +468,20 @@ pub fn classify_with_owner_question(family: &Family, owner_question_id: Option<&
             reason: Reason::Merged(evidence.clone()),
             detail: Detail::History,
             sort_key: SortKey::Landed(Reverse(evidence.merged_at.unwrap_or(evidence.observed_at)), id),
+        }
+    } else if let Some((kind, since, _)) = human_task.filter(|_| {
+        !human.iter().any(|(other, _, _)| {
+            matches!(
+                other,
+                HumanAction::Question | HumanAction::Input | HumanAction::Intervention
+            )
+        })
+    }) {
+        Placement {
+            section: Section::NeedsAttention,
+            reason: Reason::Human(*kind),
+            detail: Detail::Activity,
+            sort_key: SortKey::NeedsAttention(human_rank(*kind), priority, *since, id),
         }
     } else if let Some(activity) = progressing {
         Placement {
@@ -495,7 +512,7 @@ pub fn classify_with_owner_question(family: &Family, owner_question_id: Option<&
             reason: Reason::Human(*kind),
             detail: match kind {
                 HumanAction::Review | HumanAction::Merge => Detail::Review,
-                HumanAction::Input => Detail::Activity,
+                HumanAction::Input | HumanAction::HumanTask => Detail::Activity,
                 HumanAction::Question | HumanAction::Intervention => Detail::Attention,
             },
             sort_key: SortKey::NeedsAttention(human_rank(*kind), priority, *since, id),
@@ -563,7 +580,7 @@ fn ready_for_owner(family: &Family, human: &[(HumanAction, Timestamp, Action)]) 
         && !human.iter().any(|(kind, _, _)| {
             matches!(
                 kind,
-                HumanAction::Question | HumanAction::Input | HumanAction::Intervention
+                HumanAction::Question | HumanAction::Input | HumanAction::Intervention | HumanAction::HumanTask
             )
         })
 }

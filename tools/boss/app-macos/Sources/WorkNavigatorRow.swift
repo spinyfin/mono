@@ -195,6 +195,13 @@ struct WorkNavigatorRow: View {
                     .help(presentation.healthFacts.joined(separator: ", "))
                     .accessibilityLabel(health.label)
             }
+            if row.task.humanDriven && row.section == .needsAttention && row.projection.questionCount == 0 {
+                Image(systemName: "person.fill")
+                    .font(.caption2)
+                    .foregroundStyle(Color.blue)
+                    .accessibilityLabel("Your task")
+                    .help(row.projection.reasonLabel)
+            }
             if row.projection.questionCount > 0 {
                 Label("\(row.projection.questionCount)", systemImage: "questionmark.bubble")
                     .font(.caption).fixedSize()

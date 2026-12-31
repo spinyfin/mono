@@ -927,4 +927,51 @@ final class OwnerQuestionsTests: XCTestCase {
         }
         XCTAssertTrue(condition())
     }
+
+    func testHumanDrivenTasksAppearInNeedsAttentionAfterQuestionsAndExcludeWaiting() async throws {
+        let q = navCard(
+            id: "q-card",
+            section: .needsAttention,
+            sortKey: "1|q-card",
+            questions: [questionSummary(id: "q1", workItemID: "q-card", text: "Ship?", askedAt: "bad")]
+        )
+        let ready = Boss_Client_V1_NavigatorCard.with {
+            $0.rootID = "h-ready"
+            $0.productID = "prod-a"
+            $0.title = "h-ready"
+            $0.section = .needsAttention
+            $0.sortKey = "2|2|002|h-ready"
+            $0.humanDriven = true
+            $0.reasonLabel = "Your task"
+        }
+        let waiting = Boss_Client_V1_NavigatorCard.with {
+            $0.rootID = "h-wait"
+            $0.productID = "prod-a"
+            $0.title = "h-wait"
+            $0.section = .unspecified
+            $0.sortKey = "3|001|h-wait"
+            $0.humanDriven = true
+            $0.reasonLabel = "Human work"
+        }
+        let nonQuestion = navCard(id: "other", section: .needsAttention, sortKey: "0|000|other")
+
+        let transport = DynamicQuestionTransport(
+            initialCapabilities: [BoardCapabilities.ownerQuestions],
+            frames: { _, deliver in
+                for frame in snapshotFrame(cards: [waiting, ready, q, nonQuestion]) {
+                    guard await deliver(frame) else { return }
+                }
+                try await Task.sleep(for: .seconds(60))
+            }
+        )
+        let vm = WorkBoardViewModel(selectionStore: MemoryProductSelectionStore(), transport: transport)
+        vm.syncProducts([Boss_Client_V1_ProductSummary.with { $0.productID = "prod-a"; $0.name = "Alpha" }])
+        vm.activate()
+        defer { vm.stop() }
+        try await waitUntil { !vm.needsAttentionCards.isEmpty }
+
+        XCTAssertEqual(vm.needsAttentionCards.map(\.rootID), ["q-card", "h-ready"])
+        XCTAssertTrue(vm.readyCards.isEmpty)
+        XCTAssertTrue(vm.workingCards.isEmpty)
+    }
 }

@@ -1109,15 +1109,27 @@ fn board_row_for_id(work_db: &WorkDb, id: &str) -> Result<BoardRow> {
         WorkItem::Task(task) | WorkItem::Chore(task) if task.board_folded_revision => {
             bail!("{id} is a revision rolled up into its parent card: it has no board position")
         }
-        WorkItem::Task(task) | WorkItem::Chore(task) => Ok(BoardRow {
-            status: task.status,
-            autostart: task.autostart,
-            deferred: task.deferred,
-            blocked_reason: task.blocked_reason,
-            merge_queue_state: task.merge_queue_state,
-            has_open_question: task.operator_question.is_some(),
-            merge_request_withdrawable,
-        }),
+        WorkItem::Task(task) | WorkItem::Chore(task) => {
+            let is_actionable_human_task = task.human_driven
+                && !task.status.is_terminal()
+                && task.kind != boss_protocol::TaskKind::Revision
+                && !task.is_parked()
+                && !work_db.is_parked_or_assume_not(&task.id, "board_row_for_id")
+                && work_db
+                    .gating_prereqs_for(&task.id)
+                    .map(|prereqs| prereqs.is_empty())
+                    .unwrap_or(true);
+            Ok(BoardRow {
+                status: task.status,
+                autostart: task.autostart,
+                deferred: task.deferred,
+                blocked_reason: task.blocked_reason,
+                merge_queue_state: task.merge_queue_state,
+                has_open_question: task.operator_question.is_some(),
+                is_actionable_human_task,
+                merge_request_withdrawable,
+            })
+        }
         WorkItem::Product(_) | WorkItem::Project(_) => {
             bail!("{id} is not a work-board card: only tasks and chores have a board position")
         }

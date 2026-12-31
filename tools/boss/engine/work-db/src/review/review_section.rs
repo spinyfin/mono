@@ -72,6 +72,7 @@ pub fn classify_review_section(task: &Task) -> Option<ReviewSection> {
         true,
         ReviewNextActor::Unspecified,
         true,
+        task.human_driven && !task.status.is_terminal() && !task.is_parked() && task.kind != TaskKind::Revision,
     )
 }
 
@@ -81,6 +82,7 @@ fn classify_review_section_for_family(
     owner_question_priority: bool,
     wait_next_actor: ReviewNextActor,
     waiting_in_ready: bool,
+    actionable_human_task: bool,
 ) -> Option<ReviewSection> {
     let writer_live = family_writer_live || (task.has_in_progress_revision && !task.in_revision_blocked_only);
     if has_open_owner_question(task) {
@@ -96,6 +98,9 @@ fn classify_review_section_for_family(
     if task.kind == TaskKind::Revision {
         return None;
     }
+    if actionable_human_task {
+        return Some(ReviewSection::NeedsAttention);
+    }
     let position = BoardRow {
         status: task.status.clone(),
         autostart: task.autostart,
@@ -103,6 +108,7 @@ fn classify_review_section_for_family(
         blocked_reason: task.blocked_reason.clone(),
         merge_queue_state: task.merge_queue_state.clone(),
         has_open_question: has_open_owner_question(task),
+        is_actionable_human_task: false,
         merge_request_withdrawable: false,
     }
     .position();
@@ -202,6 +208,7 @@ pub fn would_be_ready_without_queue_rejection(task: &Task, waiting_in_ready: boo
         true,
         ReviewNextActor::Unspecified,
         waiting_in_ready,
+        false,
     ) == Some(ReviewSection::Ready)
 }
 
@@ -246,12 +253,17 @@ pub(crate) fn attach_review_section(
         family_writer_live_by_id(conn, tasks, chores)
     };
     let waiting_in_ready = crate::review_waiting::enabled_or_default(conn);
+    let human_tasks = crate::status_reason::actionable_human_tasks(conn, tasks, chores).unwrap_or_else(|error| {
+        tracing::warn!(?error, "Human task lookup for review section failed");
+        Default::default()
+    });
     for task in tasks.iter_mut().chain(chores.iter_mut()) {
         let budget = task
             .ci_attempt_budget
             .or_else(|| budgets.get(&task.product_id).copied())
             .map(crate::blocking::clamp_ci_budget);
         let wait_next_actor = ReviewNextActor::from_runtime(runtimes.get(task.id.as_str()).copied());
+        let human_task = human_tasks.contains(&task.id);
         attach_review_card_for_family(
             task,
             budget,
@@ -259,6 +271,7 @@ pub(crate) fn attach_review_section(
             owner_question_priority,
             wait_next_actor,
             waiting_in_ready,
+            human_task,
         );
     }
 }
@@ -352,7 +365,17 @@ fn revision_implementation_writers(conn: &Connection, tasks: &[Task]) -> Result<
 
 #[cfg(test)]
 fn attach_review_card(task: &mut Task, ci_budget: Option<i64>) {
-    attach_review_card_for_family(task, ci_budget, false, true, ReviewNextActor::Unspecified, true);
+    let human_task =
+        task.human_driven && !task.status.is_terminal() && !task.is_parked() && task.kind != TaskKind::Revision;
+    attach_review_card_for_family(
+        task,
+        ci_budget,
+        false,
+        true,
+        ReviewNextActor::Unspecified,
+        true,
+        human_task,
+    );
 }
 
 fn attach_review_card_for_family(
@@ -362,6 +385,7 @@ fn attach_review_card_for_family(
     owner_question_priority: bool,
     wait_next_actor: ReviewNextActor,
     waiting_in_ready: bool,
+    actionable_human_task: bool,
 ) {
     task.review_section = classify_review_section_for_family(
         task,
@@ -369,9 +393,19 @@ fn attach_review_card_for_family(
         owner_question_priority,
         wait_next_actor,
         waiting_in_ready,
+        actionable_human_task,
     );
     if has_open_owner_question(task) && task.review_section == Some(ReviewSection::NeedsAttention) {
         task.board_folded_revision = false;
+    }
+    if actionable_human_task
+        && !has_open_owner_question(task)
+        && task.review_section == Some(ReviewSection::NeedsAttention)
+    {
+        task.review_card_summary = Some("Ready to do".to_owned());
+        task.review_blocked_reason =
+            Some("Your task to do — open for instructions, move to Done when finished.".to_owned());
+        return;
     }
     task.review_blocked_reason = task
         .review_section
@@ -533,7 +567,7 @@ mod tests {
             active_revision_id: None,
         }));
         assert_eq!(
-            classify_review_section_for_family(&t, false, true, ReviewNextActor::Human, true),
+            classify_review_section_for_family(&t, false, true, ReviewNextActor::Human, true, false),
             Some(ReviewSection::Ready)
         );
         assert_eq!(classify_review_section(&t), Some(ReviewSection::Ready));
@@ -556,12 +590,12 @@ mod tests {
             t.conflict_resolution_deferred = deferred;
             t.ready_for_review = mergeable == "mergeable";
             assert_eq!(
-                classify_review_section_for_family(&t, false, true, ReviewNextActor::Human, true),
+                classify_review_section_for_family(&t, false, true, ReviewNextActor::Human, true, false),
                 Some(ReviewSection::Ready),
                 "mergeable={mergeable}, deferred={deferred}"
             );
             assert_eq!(
-                classify_review_section_for_family(&t, false, true, ReviewNextActor::EngineOrExternal, true),
+                classify_review_section_for_family(&t, false, true, ReviewNextActor::EngineOrExternal, true, false),
                 Some(ReviewSection::Pending),
                 "engine-owed revision stays Pending for mergeable={mergeable}, deferred={deferred}"
             );
@@ -572,11 +606,11 @@ mod tests {
     fn not_reviewed_separates_owed_review_from_human_decision() {
         let owed = with_ai_state(ready_card(), "not_reviewed");
         assert_eq!(
-            classify_review_section_for_family(&owed, false, true, ReviewNextActor::EngineOrExternal, true),
+            classify_review_section_for_family(&owed, false, true, ReviewNextActor::EngineOrExternal, true, false),
             Some(ReviewSection::Pending)
         );
         assert_eq!(
-            classify_review_section_for_family(&owed, false, true, ReviewNextActor::Human, true),
+            classify_review_section_for_family(&owed, false, true, ReviewNextActor::Human, true, false),
             Some(ReviewSection::Ready)
         );
         for outcome in [REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP, REVIEW_GATE_OUTCOME_SKIPPED_NOOP] {
@@ -632,8 +666,14 @@ mod tests {
                             t.conflict_resolution_deferred = deferred;
                             t.ai_review_findings_revision_id = findings_rev.map(str::to_owned);
                             t.ready_for_review = ci == Some("success") && mergeable == Some("mergeable");
-                            let section =
-                                classify_review_section_for_family(&t, false, true, ReviewNextActor::Human, true);
+                            let section = classify_review_section_for_family(
+                                &t,
+                                false,
+                                true,
+                                ReviewNextActor::Human,
+                                true,
+                                false,
+                            );
                             if ci == Some("success") {
                                 assert_ne!(
                                     section,
@@ -1177,12 +1217,20 @@ mod tests {
         let mut revision = with_operator_question(ready_card());
         revision.kind = TaskKind::Revision;
         revision.board_folded_revision = true;
-        attach_review_card_for_family(&mut revision, None, true, false, ReviewNextActor::Unspecified, true);
+        attach_review_card_for_family(
+            &mut revision,
+            None,
+            true,
+            false,
+            ReviewNextActor::Unspecified,
+            true,
+            false,
+        );
         assert_eq!(revision.review_section, None);
         assert!(revision.board_folded_revision);
 
         let mut root = with_operator_question(in_revision(ready_card()));
-        attach_review_card_for_family(&mut root, None, true, false, ReviewNextActor::Unspecified, true);
+        attach_review_card_for_family(&mut root, None, true, false, ReviewNextActor::Unspecified, true, false);
         assert_eq!(root.review_section, Some(ReviewSection::InRevision));
     }
 

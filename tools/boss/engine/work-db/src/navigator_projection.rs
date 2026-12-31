@@ -237,11 +237,21 @@ struct Inputs {
     /// Merge evidence rows by root task: `(canonical pr url, observed_at)`.
     #[builder(default)]
     evidence: HashMap<String, Vec<(String, String)>>,
+    /// Unfinished, unparked human-driven root tasks with no unfinished
+    /// dependency.
+    #[builder(default)]
+    human_tasks: HashSet<String>,
 }
 
-fn read_inputs(conn: &Connection, families: &BTreeMap<&str, FamilyCards<'_>>) -> Result<Inputs> {
+fn read_inputs(
+    conn: &Connection,
+    families: &BTreeMap<&str, FamilyCards<'_>>,
+    tasks: &[Task],
+    chores: &[Task],
+) -> Result<Inputs> {
     let mut inputs = Inputs::builder()
         .owner_question_priority(crate::owner_question_placement::enabled(conn)?)
+        .human_tasks(crate::status_reason::actionable_human_tasks(conn, tasks, chores)?)
         .build();
     let open_members = id_array(
         &families
@@ -411,7 +421,7 @@ fn project(
 ) -> Result<HashMap<String, NavigatorProjection>> {
     let extras = load_off_board_family_members(conn, tasks, chores)?;
     let families = group_families(tasks, chores, &extras);
-    let inputs = read_inputs(conn, &families)?;
+    let inputs = read_inputs(conn, &families, tasks, chores)?;
     let mut projections = HashMap::new();
     for family in families.values() {
         // Automation-owned work stays out of the Work view, as it does the board.
@@ -696,6 +706,14 @@ fn attentions(task: &Task, runtime: Option<&TaskRuntime>, inputs: &Inputs) -> Ve
     }
     if task.status.is_terminal() {
         return attentions;
+    }
+    if inputs.human_tasks.contains(&task.id) {
+        attentions.push(nav::Attention {
+            id: format!("human_task:{}", task.id),
+            kind: nav::HumanAction::HumanTask,
+            state: nav::AttentionState::Open,
+            actionable_since: epoch(&task.created_at),
+        });
     }
     // A worker or its recovery stopped and the engine says a person must act,
     // or automatic CI repair ran out of attempts.
@@ -1091,6 +1109,7 @@ fn wire_human(action: nav::HumanAction) -> boss_protocol::NavigatorHumanAction {
         nav::HumanAction::Question => boss_protocol::NavigatorHumanAction::Question,
         nav::HumanAction::Input => boss_protocol::NavigatorHumanAction::Input,
         nav::HumanAction::Intervention => boss_protocol::NavigatorHumanAction::Intervention,
+        nav::HumanAction::HumanTask => boss_protocol::NavigatorHumanAction::HumanTask,
         nav::HumanAction::Review => boss_protocol::NavigatorHumanAction::Review,
         nav::HumanAction::Merge => boss_protocol::NavigatorHumanAction::Merge,
     }

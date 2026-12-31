@@ -1349,7 +1349,14 @@ pub fn navigator_card_from_task_with_facts(
     let projection = task.navigator.as_deref()?;
     let root = projection.root.as_ref()?;
     let has_open_questions = !owner_questions.is_empty();
-    let mut section = if has_open_questions {
+    let is_human_task_attention = root.section == boss_protocol::NavigatorSection::NeedsAttention
+        && matches!(
+            root.reason,
+            boss_protocol::NavigatorReason::Human {
+                action: boss_protocol::NavigatorHumanAction::HumanTask
+            }
+        );
+    let mut section = if has_open_questions || is_human_task_attention {
         NavigatorSection::NeedsAttention
     } else {
         proto_navigator_section(root.section)
@@ -1404,6 +1411,9 @@ pub fn navigator_card_from_task_with_facts(
     let merge = merge_facts.map(|facts| crate::merge_status::work_item_merge_from_task(task, facts));
     let sort_key = if has_open_questions {
         owner_questions::sort_key(owner_questions, &projection.root_task_id)
+    } else if is_human_task_attention {
+        // Keep all open questions ("0|" and "1|") strictly ahead of human tasks.
+        format!("2|{}", root.sort_key)
     } else {
         merge
             .as_ref()
@@ -1431,6 +1441,7 @@ pub fn navigator_card_from_task_with_facts(
         short_id: task.short_id.and_then(|id| u64::try_from(id).ok()),
         merge,
         owner_questions: owner_questions.to_vec(),
+        human_driven: task.human_driven,
     })
 }
 
@@ -1508,6 +1519,7 @@ mod tests {
             short_id: None,
             merge: None,
             owner_questions: vec![],
+            human_driven: false,
         }
     }
 
@@ -1619,5 +1631,69 @@ mod tests {
         assert!(navigator_card_from_task(&task, true).is_none());
         let backlog_card = navigator_card_from_task(&task, false).expect("non-v1 card for detail sheet");
         assert_eq!(backlog_card.section, NavigatorSection::Unspecified as i32);
+    }
+
+    #[test]
+    fn human_task_cards_surface_in_needs_attention_after_questions() {
+        let make = |id: &str, action: boss_protocol::NavigatorHumanAction, sort_key: &str, label: &str| {
+            let mut task = boss_protocol::Task::builder()
+                .id(id)
+                .product_id("prod-1")
+                .kind(TaskKind::Chore)
+                .name(id)
+                .description("Instructions")
+                .status(TaskStatus::Todo)
+                .human_driven(true)
+                .created_at("2026-12-20T00:00:00Z")
+                .updated_at("2026-12-20T00:00:00Z")
+                .build();
+            task.navigator = Some(Box::new(boss_protocol::NavigatorProjection {
+                version: boss_protocol::NAVIGATOR_PROJECTION_VERSION,
+                root_task_id: id.into(),
+                root: Some(
+                    NavigatorRoot::builder()
+                        .default_detail(boss_protocol::NavigatorDetail::Activity)
+                        .reason(NavigatorReason::Human { action })
+                        .reason_label(label)
+                        .revisions(NavigatorRevisionSummary::default())
+                        .section(boss_protocol::NavigatorSection::NeedsAttention)
+                        .sort_key(sort_key)
+                        .build(),
+                ),
+            }));
+            task
+        };
+
+        let q = OwnerQuestionSummary {
+            question_id: "q1".into(),
+            work_item_id: "q-task".into(),
+            text: "Ship?".into(),
+            kind: boss_protocol_client::v1::OwnerQuestionKind::YesNo as i32,
+            asked_at: "not-a-timestamp".into(),
+            preparing: false,
+            content_version: "1".into(),
+        };
+        let q_task = make(
+            "q-task",
+            boss_protocol::NavigatorHumanAction::Question,
+            "2|000|1|1|q-task",
+            "Ship?",
+        );
+        let ready = make(
+            "h-ready",
+            boss_protocol::NavigatorHumanAction::HumanTask,
+            "2|002|1|1|h-ready",
+            "Your task",
+        );
+
+        let q_card = navigator_card_from_task_with_facts(&q_task, true, None, &[q]).expect("question card");
+        let ready_card = navigator_card_from_task_with_facts(&ready, true, None, &[]).expect("ready human card");
+
+        assert_eq!(q_card.section, NavigatorSection::NeedsAttention as i32);
+        assert_eq!(ready_card.section, NavigatorSection::NeedsAttention as i32);
+        assert!(ready_card.human_driven);
+        assert!(ready_card.owner_questions.is_empty());
+        assert_eq!(ready_card.reason_label, "Your task");
+        assert!(q_card.sort_key < ready_card.sort_key);
     }
 }

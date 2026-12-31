@@ -472,6 +472,7 @@ fn card(root_id: &str, section: NavigatorSection, sort_key: &str, title: &str) -
         short_id: Some(7),
         merge: None,
         owner_questions: vec![],
+        human_driven: false,
     }
 }
 
@@ -1708,6 +1709,7 @@ async fn merge_when_ready_validates_authorizes_and_honors_kill_switch() {
             refusal_detail: String::new(),
         }),
         owner_questions: vec![],
+        human_driven: false,
     };
     fixture.runtime.set_board("prod-1", 1, vec![card_with_merge.clone()]);
     fixture.runtime.set_item(WorkItem {

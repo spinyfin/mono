@@ -61,6 +61,11 @@ pub struct BoardRow {
     /// the same fact must drive drop resolution so a gesture cannot withdraw
     /// a question the owner has not answered.
     pub has_open_question: bool,
+    /// `true` when the card is an unfinished, unparked human-driven task.
+    /// Such a card renders in Review's Needs Attention section regardless of
+    /// its stored status.
+    #[builder(default)]
+    pub is_actionable_human_task: bool,
     /// A standing merge request for this card may be withdrawn by dragging it
     /// back to Review. Only [`resolve_drop`] reads it; it never affects
     /// position.
@@ -105,7 +110,7 @@ impl BoardRow {
     /// out cards without a round trip; this one is the authority for deciding
     /// what a gesture meant. Any change to one is a change to both.
     pub fn position(&self) -> BoardPosition {
-        if self.has_open_question {
+        if self.has_open_question || self.is_actionable_human_task {
             return BoardPosition::column(BoardColumn::Review);
         }
         if self.deferred {
@@ -294,6 +299,23 @@ pub fn resolve_drop(row: &BoardRow, target: BoardDropTarget) -> DropResolution {
         };
     }
 
+    // An unfinished, unparked human-driven task lives in Review's Needs
+    // Attention regardless of its stored status. Done completes it; Doing and
+    // Backlog are refused because the task would stay in Needs Attention.
+    if row.is_actionable_human_task {
+        return match target.column {
+            BoardColumn::Done => DropResolution::SetStatus(TaskStatus::Done),
+            BoardColumn::Doing | BoardColumn::Backlog => DropResolution::Refused {
+                message: "this task is yours to do, so it stays in Review ▸ Needs Attention until \
+                          you park or complete it."
+                    .to_owned(),
+            },
+            BoardColumn::Review => DropResolution::Reorder {
+                reason: ReorderReason::SameColumnUnqualified,
+            },
+        };
+    }
+
     let target_status = status_for_column(target.column);
     if row.deferred && target.column == BoardColumn::Doing {
         return DropResolution::SetStatus(TaskStatus::Active);
@@ -338,6 +360,7 @@ mod tests {
             blocked_reason: None,
             merge_queue_state: None,
             has_open_question: false,
+            is_actionable_human_task: false,
             merge_request_withdrawable: false,
         }
     }
@@ -553,6 +576,45 @@ mod tests {
                     DropResolution::Refused { .. }
                 ),
                 "Backlog must be refused for {status:?}"
+            );
+        }
+    }
+
+    fn human_task_row(status: TaskStatus) -> BoardRow {
+        BoardRow {
+            is_actionable_human_task: true,
+            ..row(status)
+        }
+    }
+
+    #[test]
+    fn actionable_human_task_renders_in_review_and_completes_to_done() {
+        for status in [
+            TaskStatus::Todo,
+            TaskStatus::Active,
+            TaskStatus::Blocked,
+            TaskStatus::InReview,
+        ] {
+            let human = human_task_row(status.clone());
+            assert_eq!(human.position(), BoardPosition::column(BoardColumn::Review));
+            assert_eq!(
+                resolve_drop(&human, target(BoardColumn::Done, None)),
+                DropResolution::SetStatus(TaskStatus::Done),
+                "{status:?} -> Done must complete"
+            );
+            assert!(
+                matches!(
+                    resolve_drop(&human, target(BoardColumn::Doing, None)),
+                    DropResolution::Refused { .. }
+                ),
+                "{status:?} -> Doing must be refused"
+            );
+            assert!(
+                matches!(
+                    resolve_drop(&human, target(BoardColumn::Backlog, None)),
+                    DropResolution::Refused { .. }
+                ),
+                "{status:?} -> Backlog must be refused"
             );
         }
     }
