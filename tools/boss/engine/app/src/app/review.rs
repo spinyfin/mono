@@ -319,17 +319,68 @@ pub(super) async fn execute_merge_when_ready(input: MergeExecutionInput) {
             WorkItem::Task(task) | WorkItem::Chore(task) => task,
             _ => unreachable!(),
         };
-        let facts = match work_db.load_board_merge_facts(&product_id, std::slice::from_ref(&work_item_id)) {
-            Ok(facts) => facts,
-            Err(err) => {
-                merge_storage_error(
-                    &sink,
-                    &request_id,
-                    &work_item_id,
-                    merge_error(&work_item_id, pr_url.as_deref(), MERGE_REQUEST_SAVE_FAILED, &err),
-                );
-                return;
+        let use_shared_gates = expected_head_sha.is_some()
+            || server_state
+                .feature_flags
+                .is_enabled(boss_feature_flags::MAC_SHARED_MERGE_GATES_FLAG);
+        let facts = if use_shared_gates {
+            match work_db.load_board_merge_facts(&product_id, std::slice::from_ref(&work_item_id)) {
+                Ok(facts) => facts,
+                Err(err) => {
+                    merge_storage_error(
+                        &sink,
+                        &request_id,
+                        &work_item_id,
+                        merge_error(&work_item_id, pr_url.as_deref(), MERGE_REQUEST_SAVE_FAILED, &err),
+                    );
+                    return;
+                }
             }
+        } else {
+            let merge_mechanism = match work_db.get_product(&product_id) {
+                Ok(product) => product.and_then(|p| p.merge_mechanism),
+                Err(err) => {
+                    merge_storage_error(
+                        &sink,
+                        &request_id,
+                        &work_item_id,
+                        merge_error(
+                            &work_item_id,
+                            pr_url.as_deref(),
+                            "The product for this PR could not be loaded; try again.",
+                            &err,
+                        ),
+                    );
+                    return;
+                }
+            };
+            let auto_pr_maintenance_enabled = work_db.product_auto_pr_maintenance_enabled(&product_id).unwrap_or(true);
+            let revisions = match work_db.open_merge_revisions(&work_item_id) {
+                Ok(revisions) => revisions,
+                Err(err) => {
+                    merge_storage_error(
+                        &sink,
+                        &request_id,
+                        &work_item_id,
+                        merge_error(&work_item_id, pr_url.as_deref(), MERGE_REQUEST_SAVE_FAILED, &err),
+                    );
+                    return;
+                }
+            };
+            let mut open_revisions = std::collections::HashMap::new();
+            open_revisions.insert(work_item_id.clone(), revisions);
+            let mut retry_conflict_revisions = std::collections::HashMap::new();
+            if let Ok(Some(revision)) =
+                super::review_conflict_merge::parked_conflict_revision_to_retry(&work_db, &work_item_id)
+            {
+                retry_conflict_revisions.insert(work_item_id.clone(), revision);
+            }
+            boss_work_db::BoardMergeFacts::builder()
+                .open_revisions(open_revisions)
+                .retry_conflict_revisions(retry_conflict_revisions)
+                .auto_pr_maintenance_enabled(auto_pr_maintenance_enabled)
+                .maybe_merge_mechanism(merge_mechanism)
+                .build()
         };
         let mechanism = match boss_merge_request::evaluate_merge_gates(
             task,
@@ -338,7 +389,9 @@ pub(super) async fn execute_merge_when_ready(input: MergeExecutionInput) {
                 auto_pr_maintenance_enabled: facts.auto_pr_maintenance_enabled,
                 open_revisions: facts.open_revisions.get(&task.id).map(Vec::as_slice),
                 retry_conflict_revision: facts.retry_conflict_revisions.get(&task.id).map(String::as_str),
-                queue: if facts.mismatched_trunk_pr_roots.contains(&task.id) {
+                queue: if !use_shared_gates {
+                    boss_merge_request::QueueGate::Clear
+                } else if facts.mismatched_trunk_pr_roots.contains(&task.id) {
                     boss_merge_request::QueueGate::OtherPullRequest
                 } else if facts.withdrawing_trunk_roots.contains(&task.id) {
                     boss_merge_request::QueueGate::Withdrawing
@@ -348,6 +401,7 @@ pub(super) async fn execute_merge_when_ready(input: MergeExecutionInput) {
             },
             facts.pr_head_shas.get(&work_item_id).map(String::as_str),
             expected_head_sha.is_some(),
+            use_shared_gates,
             &confirmed_revisions,
         ) {
             Ok(mechanism) => mechanism,

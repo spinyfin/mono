@@ -35,6 +35,7 @@ pub fn evaluate_merge_gates(
     facts: &MergeGateFacts<'_>,
     pr_head_sha: Option<&str>,
     phone: bool,
+    enforce_ci_budget: bool,
     confirmed_revisions: &[boss_protocol::OpenMergeRevision],
 ) -> Result<MergeMechanism, (MergeRefusalReason, String)> {
     if task.is_parked() {
@@ -170,7 +171,8 @@ pub fn evaluate_merge_gates(
             AUTO_PR_MAINTENANCE_DISABLED_MESSAGE.to_owned(),
         ));
     }
-    if task.status == TaskStatus::InReview
+    if enforce_ci_budget
+        && task.status == TaskStatus::InReview
         && task.ci_required_state.as_deref() == Some("fail")
         && task
             .merge_intent

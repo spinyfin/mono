@@ -157,23 +157,37 @@ impl WorkDb {
             .optional()?
             .unwrap_or((true, None));
         let mut pr_head_shas = HashMap::new();
+        let mut eligible_roots = Vec::new();
         let mut withdrawing_trunk_roots = HashSet::new();
         let mut mismatched_trunk_pr_roots = HashSet::new();
         if !root_ids.is_empty() {
             let ids_json = serde_json::to_string(root_ids)?;
             let mut stmt = tx.prepare(
-                "SELECT id, TRIM(pr_head_sha)
+                "SELECT id, TRIM(COALESCE(pr_head_sha, '')), NULLIF(TRIM(COALESCE(pr_url, '')), ''), status, archived_at
                  FROM tasks
                  WHERE id IN (SELECT value FROM json_each(?1))
-                   AND deleted_at IS NULL
-                   AND NULLIF(TRIM(pr_head_sha), '') IS NOT NULL",
+                   AND deleted_at IS NULL",
             )?;
             let rows = stmt.query_map([&ids_json], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                ))
             })?;
             for row in rows {
-                let (id, sha) = row?;
-                pr_head_shas.insert(id, sha);
+                let (id, sha, pr_url, status, archived_at) = row?;
+                if !sha.is_empty() {
+                    pr_head_shas.insert(id.clone(), sha);
+                }
+                let is_terminal = status
+                    .parse::<boss_protocol::TaskStatus>()
+                    .is_ok_and(|s| s.is_terminal());
+                if pr_url.is_some() && archived_at.is_none() && !is_terminal {
+                    eligible_roots.push(id);
+                }
             }
             if crate::schema_init::table_exists(&tx, "trunk_merge_intents")? {
                 let mut trunk_stmt = tx.prepare(
@@ -203,7 +217,7 @@ impl WorkDb {
         }
         let mut open_revisions = HashMap::new();
         let mut retry_conflict_revisions = HashMap::new();
-        for root in root_ids {
+        for root in &eligible_roots {
             open_revisions.insert(
                 root.clone(),
                 crate::review_guide_findings::open_merge_revisions_on(&tx, root)?,

@@ -497,18 +497,24 @@ final class MergeWhenReadyController {
     }
 
     var requiresDetailReload: Bool {
-        guard let reviewedHeadSHA else { return false }
+        guard let reviewedHeadSHA else {
+            guard loadedWorkItem != nil else { return false }
+            return effectiveMerge.flatMap { nonEmpty($0.prHeadSha) } != nil
+        }
         return effectiveMerge?.prHeadSha != reviewedHeadSHA
     }
 
     private func makeButton(for merge: Boss_Client_V1_WorkItemMerge) -> ButtonState {
         let headReady = merge.hasPrHeadSha && !merge.prHeadSha.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         if requiresDetailReload {
+            let reason = reviewedHeadSHA == nil
+                ? "This pull request now has a commit to review. Reload its details before merging."
+                : "This pull request changed. Reload its details and review the latest commit before merging."
             return ButtonState(
                 title: "Merge When Ready",
                 isEnabled: false,
                 isSubmitting: false,
-                disabledReason: "This pull request changed. Reload its details and review the latest commit before merging."
+                disabledReason: reason
             )
         }
         if merge.canMerge && headReady && reviewedHeadSHA != nil {

@@ -245,7 +245,7 @@ struct WorkItemDetailSheet: View {
     @ViewBuilder private var mergeDetailSection: some View {
         if case let .visible(viewState) = mergeController.presentation {
             MergeWhenReadyDetailSectionView(viewState: viewState)
-            if mergeController.requiresDetailReload {
+            if mergeController.requiresDetailReload && viewState.button != nil {
                 Section {
                     Button("Reload details") { Task { await load() } }
                         .disabled(isLoading)

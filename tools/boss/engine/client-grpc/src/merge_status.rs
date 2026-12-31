@@ -78,7 +78,9 @@ pub fn work_item_merge_from_task(task: &Task, facts: &BoardMergeFacts) -> WorkIt
         };
     }
 
-    if let Some(preparation) = facts.preparations.get(&task.id) {
+    if let Some(preparation) = facts.preparations.get(&task.id)
+        && (preparation.failure.is_none() || !has_active_merge(task))
+    {
         let (state, waiting, drop_reason) = match preparation.failure {
             None => (
                 MergeState::Waiting,
@@ -395,6 +397,7 @@ pub fn evaluate_eligibility(
             },
         },
         pr_head_sha,
+        true,
         true,
         &[],
     )
@@ -803,5 +806,45 @@ mod tests {
             evaluate_eligibility(&task, &facts, Some("head")).unwrap_err().0,
             MergeRefusalReason::NoPullRequest
         );
+    }
+
+    #[test]
+    fn failed_preparation_yields_to_queued_state_and_active_intent() {
+        let mut facts = facts_with_head("sha-123");
+        facts.preparations.insert(
+            "task_1".into(),
+            boss_work_db::MergePreparation {
+                attempt_id: "mp_failed".into(),
+                failure: Some(boss_work_db::MergePreparationFailure::Arming),
+                detail: "Previous arming failed.".into(),
+            },
+        );
+
+        let mut queued = base_ready_task();
+        queued.merge_queue_state = Some("queued".into());
+        let queued_merge = work_item_merge_from_task(&queued, &facts);
+        assert_eq!(queued_merge.state, i32::from(MergeState::InQueue));
+        assert_ne!(queued_merge.attempt_id, "mp_failed");
+
+        let mut active_intent = base_ready_task();
+        active_intent.merge_intent = Some(
+            MergeIntent::builder()
+                .id("mi_active")
+                .work_item_id("task_1")
+                .pr_url("https://github.com/spinyfin/mono/pull/42")
+                .status("active")
+                .requested_at("1")
+                .build(),
+        );
+        let active_merge = work_item_merge_from_task(&active_intent, &facts);
+        assert_eq!(active_merge.attempt_id, "mi_active");
+        assert_ne!(active_merge.state, i32::from(MergeState::DroppedOut));
+
+        // A still-running preparation keeps priority over an active intent.
+        facts.preparations.get_mut("task_1").unwrap().failure = None;
+        let running_merge = work_item_merge_from_task(&active_intent, &facts);
+        assert_eq!(running_merge.attempt_id, "mp_failed");
+        assert_eq!(running_merge.state, i32::from(MergeState::Waiting));
+        assert_eq!(running_merge.waiting_on, i32::from(MergeWaitReason::BaseUpdate));
     }
 }

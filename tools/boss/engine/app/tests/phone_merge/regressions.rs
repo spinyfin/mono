@@ -344,3 +344,34 @@ async fn failed_head_wait_retry_is_refused_until_github_observes_the_push() {
     assert_eq!(after.state, i32::from(MergeState::DroppedOut));
     assert_eq!(after.attempt_id, before.attempt_id);
 }
+
+#[tokio::test]
+async fn disabling_mac_shared_merge_gates_restores_admission_without_preparations() {
+    let (state, _runtime, _dir) = setup_runtime_with_executor(ScriptedDirectMergeExecutor::new());
+    let product = create_test_product_with_repo(&state.work_db, "legacy-mac", Some("git@github.com:spinyfin/mono.git"));
+    let root = seed_ready_chore(&state.work_db, &product.id, 606, Some("sha-legacy"));
+    state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute_batch("DROP TABLE merge_preparations")
+        .unwrap();
+
+    // With mac_shared_merge_gates enabled (default), reading merge_preparations fails Mac admission.
+    let refused = mac_merge(&state, &root).await;
+    assert!(
+        matches!(refused, FrontendEvent::WorkError { .. }),
+        "expected storage error when mac_shared_merge_gates is enabled, got {refused:?}"
+    );
+
+    // With mac_shared_merge_gates disabled, Mac admission succeeds without reading merge_preparations.
+    state
+        .feature_flags
+        .set(boss_feature_flags::MAC_SHARED_MERGE_GATES_FLAG, false)
+        .unwrap();
+    let accepted = mac_merge(&state, &root).await;
+    assert!(
+        matches!(accepted, FrontendEvent::MergeWhenReadyAccepted { .. }),
+        "expected Mac merge acceptance when mac_shared_merge_gates is disabled, got {accepted:?}"
+    );
+}
