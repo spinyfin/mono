@@ -57,10 +57,7 @@ extension DiffLayout {
                 : "Loading file contents"
         }
         var parts = [remaining == 1 ? "1 unchanged line hidden" : "\(remaining) unchanged lines hidden"]
-        let offers = expansion.offers(gap: gap)
-        if offers.fromAbove { parts.append("20 more below") }
-        if offers.fromBelow { parts.append("20 more above") }
-        if offers.all { parts.append("show all") }
+        parts.append(contentsOf: contextGapActions(file: file, gap: gap).map(\.name))
         return parts.joined(separator: ", ")
     }
 

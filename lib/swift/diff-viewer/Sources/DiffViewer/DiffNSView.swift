@@ -739,7 +739,13 @@ public final class DiffNSView: NSView {
         let covered = canvas.coveredHeight
         let topAnchor = top.map { model.anchor(of: $0) }
         let selection = canvas.selection
-        let hunkAnchor = hunkCursor.map { model.anchor(of: $0.row) }
+        let cursor = hunkCursor
+        let cursorWasCurrent = cursor.map {
+            abs($0.offset - clip.minY) <= 2
+                || ($0.row.row < model.rowCount(inFile: $0.row.file)
+                    && abs(model.offset(of: $0.row) - model.metrics.fileHeaderHeight - clip.minY) <= 2)
+        } ?? false
+        let hunkAnchor = cursor.map { model.anchor(of: $0.row) }
         let dragOrigin = canvas.drag?.origin
         let previous = model
         change(&model)
@@ -760,11 +766,11 @@ public final class DiffNSView: NSView {
             let newTop = scrollView.contentView.bounds.minY
             let delta = newTop - clip.minY
             request?.offset += delta
-            if case .hunkHeader = current[position] {
+            if let hunkAnchor, let mapped = current.position(of: hunkAnchor), let cursor {
+                hunkCursor = (mapped, cursorWasCurrent ? newTop : cursor.offset + delta)
+            } else if cursorWasCurrent, case .hunkHeader = current[position] {
                 hunkCursor = (position, newTop)
-            } else if let hunkAnchor, let mapped = current.position(of: hunkAnchor) {
-                hunkCursor = (mapped, newTop)
-            } else if let cursor = hunkCursor {
+            } else if let cursor {
                 hunkCursor = (cursor.row, cursor.offset + delta)
             }
             modeAnchor?.offset += delta

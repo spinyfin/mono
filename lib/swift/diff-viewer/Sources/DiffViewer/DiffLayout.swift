@@ -74,14 +74,6 @@ package struct DiffLayout {
         max(3, String(max(count, 0)).count)
     }
 
-    private static func contextContents(in document: DiffDocument, file: DiffFile) -> DiffContextContents? {
-        guard file.canRevealHiddenContext, let old = document.fullContent(for: file, side: .old) else { return nil }
-        let new = document.fullContent(for: file, side: .new) ?? Data()
-        guard let contents = DiffContextContents.make(old: old, new: new, file: file),
-              contents.gaps.contains(where: { $0.count > 0 }) else { return nil }
-        return contents
-    }
-
     private static func counts(of file: DiffFile) -> ChangeCounts {
         var counts = ChangeCounts()
         for hunk in file.hunks {
@@ -204,17 +196,6 @@ package struct DiffLayout {
         if offers.fromBelow { actions.append(("20 more above", .fromBelow)) }
         if offers.all { actions.append(("show all", .all)) }
         return actions
-    }
-
-    /// Builds hidden-context rows from contents the document already holds, for
-    /// one file. The view loads this off the main thread through SyntaxStore;
-    /// tests that construct a layout directly call it themselves.
-    package mutating func loadDocumentContext(ofFile index: Int) {
-        let source = source(ofFile: index)
-        let file = source.document.files[source.index]
-        if let contents = Self.contextContents(in: source.document, file: file) {
-            setContextContents(contents, ofFile: index)
-        }
     }
 
     package mutating func setContextLoading(file index: Int) {

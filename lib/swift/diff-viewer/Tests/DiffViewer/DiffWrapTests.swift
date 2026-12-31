@@ -42,7 +42,7 @@ final class DiffWrapTests: XCTestCase {
         XCTAssertEqual(layout.offset(of: row, keepingInset: 7), layout.offset(of: row) - 7)
     }
 
-    func testRebuiltRaisesDigitsBeforeMeasuringWrappedHiddenLines() {
+    func testRebuiltRaisesDigitsBeforeMeasuringWrappedHiddenLines() throws {
         let viewport: CGFloat = 420
         let wrapping = String(repeating: "word ", count: 40)
         let oldLines = (1...1_050).map { $0 == 10 ? wrapping : "line \($0) \(wrapping)" }
@@ -56,12 +56,13 @@ final class DiffWrapTests: XCTestCase {
         ])
         var layout = DiffLayout(document: document, metrics: metrics, viewportWidth: viewport)
         XCTAssertEqual(layout.numberDigits, 3)
-        layout.loadDocumentContext(ofFile: 0)
+        let contents = try XCTUnwrap(DiffContextContents.make(old: old, new: new, file: document.files[0]))
+        layout.setContextContents(contents, ofFile: 0)
         XCTAssertGreaterThanOrEqual(layout.numberDigits, 4)
         XCTAssertTrue(layout.expandContext(.all, file: 0, gap: 0))
         let rebuilt = layout.rebuilt(metrics: metrics, mode: .sideBySide)
         var fresh = DiffLayout(document: document, metrics: metrics, mode: .sideBySide, viewportWidth: viewport)
-        fresh.loadDocumentContext(ofFile: 0)
+        fresh.setContextContents(contents, ofFile: 0)
         XCTAssertTrue(fresh.expandContext(.all, file: 0, gap: 0))
         XCTAssertEqual(rebuilt.numberDigits, fresh.numberDigits)
         XCTAssertEqual(rebuilt.rowCount(inFile: 0), fresh.rowCount(inFile: 0))

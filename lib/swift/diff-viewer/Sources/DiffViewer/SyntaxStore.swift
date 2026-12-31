@@ -243,7 +243,7 @@ final class SyntaxStore {
             }
         case let .computed(computed, columns):
             records[file]?.document = computed
-            if highlighter != nil, !computed.files[0].hunks.isEmpty {
+            if (highlighter != nil && !computed.files[0].hunks.isEmpty) || computed.files[0].canRevealHiddenContext {
                 records[file]?.job = .complete
             }
             onUpdate?(.computed(file: file, document: computed, columns: columns))
@@ -304,9 +304,7 @@ final class SyntaxStore {
         case .hunks:
             break
         case let .base(base), let .contextBase(base):
-            if base.count > DiffContextContents.maximumBytes { return .contextUnusable }
             guard case let .applied(derived) = document.applyPatch(of: file, toBase: base) else { return .rejected }
-            if let derived, derived.count > DiffContextContents.maximumBytes { return .contextUnusable }
             old = base
             new = derived
             if case .contextBase = job {
