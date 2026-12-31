@@ -222,13 +222,8 @@ impl Engine {
         let frontend = dir.join("engine.sock");
         let live_metrics = Arc::new(std::sync::Mutex::new(Vec::new()));
         let legacy_transcripts = Arc::new(AtomicUsize::new(0));
-        let frontend_task = bind_fixture_frontend(
-            &frontend,
-            db.clone(),
-            live_metrics.clone(),
-            legacy_transcripts.clone(),
-        )
-        .await;
+        let frontend_task =
+            bind_fixture_frontend(&frontend, db.clone(), live_metrics.clone(), legacy_transcripts.clone()).await;
         let flags = Arc::new(FeatureFlagsStore::new(dir.join("flags.toml")));
         let reads = Arc::new(AtomicUsize::new(0));
         let retention_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
