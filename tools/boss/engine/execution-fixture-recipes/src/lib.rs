@@ -387,11 +387,8 @@ macro_rules! recording_publisher {
         /// - `typed_events` — `(product_id, event)` pairs from
         ///   [`publish_frontend_event_on_product`](ExecutionPublisher::publish_frontend_event_on_product).
         ///
-        /// The `conflict_watch`, `ci_watch`, `completion`, `coordinator`,
-        /// `merge_poller`, and `populator` test modules all previously hand-rolled a
-        /// near-duplicate recorder over some subset of these fields; this canonical
-        /// copy is a superset of every one, so it replaces all of them. Module-specific
-        /// query helpers live in the `impl` block below.
+        /// One recorder serves every test module that asserts on publisher
+        /// activity. Query helpers live in the `impl` block below.
         #[derive(Default)]
         pub struct RecordingPublisher {
             pub publish_calls: Mutex<Vec<(String, String, String, String)>>,
