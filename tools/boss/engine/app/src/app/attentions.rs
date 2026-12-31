@@ -968,7 +968,7 @@ mod submission_tests {
                 };
                 handle_answer_attention(
                     dispatch(&state, &sink, peer),
-                    FrontendRequest::AnswerAttention {
+                    rpc::AnswerAttention {
                         id: member_id,
                         answer: Some("Stop".into()),
                         skip: false,
@@ -978,7 +978,7 @@ mod submission_tests {
                 .await;
                 handle_action_attention_group(
                     dispatch(&state, &sink, peer),
-                    FrontendRequest::ActionAttentionGroup {
+                    rpc::ActionAttentionGroup {
                         id: group_id.clone(),
                         skip_unanswered: false,
                         member_overrides: Default::default(),
@@ -1067,7 +1067,7 @@ mod submission_tests {
         let sink = crate::app::tests::make_session_sink();
         handle_answer_attention(
             dispatch(&state, &sink, None),
-            FrontendRequest::AnswerAttention {
+            rpc::AnswerAttention {
                 id: member.id.clone(),
                 answer: None,
                 skip: true,

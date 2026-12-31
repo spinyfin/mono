@@ -2393,7 +2393,7 @@ mod provenance_tests {
             .build();
         handle_create_chore(
             ctx,
-            FrontendRequest::CreateChore {
+            rpc::CreateChore {
                 input: boss_protocol::CreateChoreInput::builder()
                     .product_id(&product.id)
                     .name("Coordinator-created chore")
@@ -2455,7 +2455,7 @@ mod provenance_tests {
             .build();
         handle_create_chore(
             ctx_with_record,
-            FrontendRequest::CreateChore {
+            rpc::CreateChore {
                 input: boss_protocol::CreateChoreInput::builder()
                     .product_id(&product.id)
                     .name("Coordinator-created chore with session")
@@ -2531,7 +2531,7 @@ mod provenance_tests {
             .build();
         handle_create_many_tasks(
             ctx_tasks,
-            FrontendRequest::CreateManyTasks {
+            rpc::CreateManyTasks {
                 input: boss_protocol::CreateManyTasksInput {
                     items: vec![
                         boss_protocol::CreateTaskInput::builder()
@@ -2585,7 +2585,7 @@ mod provenance_tests {
             .build();
         handle_create_many_chores(
             ctx_chores,
-            FrontendRequest::CreateManyChores {
+            rpc::CreateManyChores {
                 input: boss_protocol::CreateManyChoresInput {
                     items: vec![
                         boss_protocol::CreateChoreInput::builder()
@@ -2691,7 +2691,7 @@ mod provenance_tests {
             .build();
         handle_create_task(
             ctx,
-            FrontendRequest::CreateTask {
+            rpc::CreateTask {
                 input: boss_protocol::CreateTaskInput::builder()
                     .product_id(&product.id)
                     .project_id(&project.id)
