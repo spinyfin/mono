@@ -28,6 +28,8 @@
 //! §"CLI surface" (validation + idempotency) and §"Transport and authn"
 //! (rate limits).
 
+pub mod human_setup;
+
 use std::collections::BTreeSet;
 use std::str::FromStr;
 
@@ -179,6 +181,21 @@ pub fn validate_payload_with_options(
             let reason = reader.required_text("reason", MAX_SHORT_FIELD_CHARS);
             let summary = reader.required_text("summary", MAX_SHORT_FIELD_CHARS);
             let finding = reader.optional_text("finding", MAX_SHORT_FIELD_CHARS);
+            let human_setup = match reader.raw("human_setup").cloned() {
+                None | Some(Value::Null) => None,
+                Some(value) => match serde_json::from_value::<boss_protocol::RequiredHumanSetup>(value) {
+                    Ok(setup) => {
+                        if let Err(error) = setup.validate() {
+                            reader.error("human_setup", error);
+                        }
+                        Some(setup)
+                    }
+                    Err(error) => {
+                        reader.error("human_setup", error.to_string());
+                        None
+                    }
+                },
+            };
             let (blocker_kind, unblock_condition, question) = match category {
                 None => {
                     reader.claim("blocker_kind");
@@ -221,6 +238,15 @@ pub fn validate_payload_with_options(
                     (blocker_kind, unblock_condition, question)
                 }
             };
+            if human_setup.is_some()
+                && (category != Some(DeferredScopeCategory::Blocked)
+                    || blocker_kind == Some(DeferredScopeBlockerKind::OwnerDecision))
+            {
+                reader.error(
+                    "human_setup",
+                    "requires a blocked capability gap, not an owner decision",
+                );
+            }
             for (field, value) in [
                 ("summary", &summary),
                 ("reason", &reason),
@@ -245,6 +271,7 @@ pub fn validate_payload_with_options(
             };
             reader.finish()?;
             to_json(&DeferredScopeProposalPayload {
+                human_setup,
                 category,
                 proposed_outcome,
                 blocker_kind,

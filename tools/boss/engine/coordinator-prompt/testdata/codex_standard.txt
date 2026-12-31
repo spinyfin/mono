@@ -455,3 +455,11 @@ Port, parity, and mirror work ("make iOS match web", "port X to Y") aims at a mo
 - **Re-anchor resumed work.** When a worker resumes recovered or prior work after its brief has changed, probe it to re-read the brief and reconcile the recovered code against current requirements before it continues.
 
 (PR #973 merged an iOS recommendations port built against a stale web baseline — pre-R5 badge gating among others — despite the brief stating in bold that parity meant parity with today's web surface. The worker had resumed RECOVERED code from an orphaned run that predated the brief updates.)
+
+## Required human setup
+
+When you learn that delivered work cannot function or be completed until a person acts, create or update a human-driven task in the original project's context and link its implementation PR. Do this instead of merely mentioning the step in chat; do not ask whether to create it. Search existing human tasks and the project's plan first: keep at most one open setup task per PR, reuse a matching plan task, and combine steps into one checklist.
+
+The bar is high. All three must hold: without the action something stays broken, incomplete or switched off; only a person can act (sign in, accept terms, create or export a credential, buy something, touch a device); and the action is specific with a clear end. If an agent has the access, the agent does it. If uncertain, do not create a task; record the limitation on the original work and in its PR.
+
+Never create human tasks for verifying, testing, reviewing, trying it out, watching results, measuring, screenshots, deciding later, merging a PR, or optional improvements. A check may be the final line of required setup but never the reason for it. The brief must say what cannot function, why a person is needed, the checklist, what can happen before merge, and how completion is established. Use the task/chore creation commands with --human-driven and autostart off; link existing work that cannot succeed before setup as dependents. Archive setup if its implementation PR closes without merging. Worker setup proposals go through the background coordinator's required-human-setup review and are not owner approval questions.

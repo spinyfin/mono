@@ -255,6 +255,7 @@ enum Outcome {
     FleetEpisode,
     DeferredScope,
     CandidateReview,
+    RequiredHumanSetup,
     ProjectPlanReview,
     Answer,
     Rerun,
@@ -279,13 +280,20 @@ enum CiClassificationArg {
 
 #[derive(Debug, Args)]
 pub(crate) struct ResolveArgs {
+    /// Reviewed required setup JSON; acceptance requires all setup fields.
+    #[arg(long)]
+    human_setup_file: Option<std::path::PathBuf>,
+    /// Merge into an existing open human task in the originating project.
+    #[arg(long)]
+    existing_task: Option<String>,
     event: String,
     #[arg(long)]
     outcome: Outcome,
     /// Verdict for deferred-scope (`start`, `keep`, `reject`, `raise`),
     /// candidate-review (`keep`, `reject`, `raise`), or project-plan-review
     /// (`approve`, `merge-signoff`, `request-changes`, `escalate`), or fleet-episode (`acted`, `waited`).
-    #[arg(long, value_parser = ["start", "keep", "reject", "raise", "approve", "merge-signoff", "request-changes", "escalate", "acted", "waited"])]
+    /// Required-human-setup accepts `accept` or `reject`.
+    #[arg(long, value_parser = ["accept", "start", "keep", "reject", "raise", "approve", "merge-signoff", "request-changes", "escalate", "acted", "waited"])]
     verdict: Option<String>,
     /// Repeatable editorial finding for `--outcome project-plan-review`.
     #[arg(long = "finding")]
@@ -484,7 +492,33 @@ impl ResolveArgs {
                 "--size-signoff, --size-reason, --scope-decision, and --scope-decisions-file are only valid with --outcome project-plan-review --verdict merge-signoff.",
             ));
         }
+        if (self.human_setup_file.is_some() || self.existing_task.is_some())
+            && !matches!(self.outcome, Outcome::RequiredHumanSetup)
+        {
+            return Err(CliError::usage("setup flags require --outcome required-human-setup"));
+        }
         let resolution = match self.outcome {
+            Outcome::RequiredHumanSetup => {
+                let setup = match self.verdict.as_deref() {
+                    Some("accept") => {
+                        let setup: boss_protocol::RequiredHumanSetup =
+                            serde_json::from_str(&read_file(&required(self.human_setup_file, "human-setup-file")?)?)
+                                .map_err(|error| CliError::usage(format!("invalid human setup: {error}")))?;
+                        setup.validate().map_err(CliError::usage)?;
+                        Some(Box::new(setup))
+                    }
+                    Some("reject") if self.human_setup_file.is_none() && self.existing_task.is_none() => None,
+                    _ => {
+                        return Err(CliError::usage(
+                            "required-human-setup needs accept with --human-setup-file, or reject without setup flags",
+                        ));
+                    }
+                };
+                GatekeeperResolution::RequiredHumanSetup {
+                    setup,
+                    existing_task_id: self.existing_task,
+                }
+            }
             Outcome::FleetEpisode => GatekeeperResolution::FleetEpisode {
                 decision: match self.verdict.as_deref() {
                     Some("acted") => boss_protocol::FleetReviewDecision::Acted,
@@ -1588,6 +1622,41 @@ mod tests {
             } if event_id == "gk_batch"
                 && member_id == "prp_3"
                 && question.text == "Approve changing the retention policy follow-up?"
+        ));
+    }
+
+    #[test]
+    fn required_human_setup_accept_requires_instructions_and_reject_creates_no_setup() {
+        let args = [
+            "boss",
+            "gatekeeper",
+            "resolve",
+            "gk_setup",
+            "--outcome",
+            "required-human-setup",
+            "--verdict",
+            "accept",
+            "--summary",
+            OUTCOME_JSON,
+        ];
+        let GatekeeperCommand::Resolve(accept) = parse(&args) else {
+            panic!("expected resolve")
+        };
+        assert!(accept.request().unwrap_err().to_string().contains("human-setup-file"));
+        let mut reject_args = args;
+        reject_args[7] = "reject";
+        let GatekeeperCommand::Resolve(reject) = parse(&reject_args) else {
+            panic!("expected resolve")
+        };
+        assert!(matches!(
+            reject.request().unwrap(),
+            FrontendRequest::ResolveGatekeeperEvent {
+                resolution: GatekeeperResolution::RequiredHumanSetup {
+                    setup: None,
+                    existing_task_id: None
+                },
+                ..
+            }
         ));
     }
 

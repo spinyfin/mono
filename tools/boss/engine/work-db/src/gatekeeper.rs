@@ -1593,7 +1593,7 @@ fn promote_gatekeeper_event_passthrough_in_tx(
         GatekeeperTriggerKind::DeferredScope => {
             // No fail-open release: the durable review hold survives unavailable sessions and timeouts.
         }
-        GatekeeperTriggerKind::CandidateReview => {
+        GatekeeperTriggerKind::RequiredHumanSetup | GatekeeperTriggerKind::CandidateReview => {
             // Leave the stored candidate unreviewed. Bounded retry re-enqueues later.
         }
         GatekeeperTriggerKind::ProjectPlanReview => {

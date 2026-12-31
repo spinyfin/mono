@@ -558,7 +558,8 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: rpc::SetFeatureF
                 return;
             }
             if (name == boss_feature_flags::HUMAN_ANSWER_GUARDS_FLAG
-                || name == boss_feature_flags::HUMAN_GATE_QUESTION_GUARD_FLAG)
+                || name == boss_feature_flags::HUMAN_GATE_QUESTION_GUARD_FLAG
+                || name == boss_feature_flags::REQUIRED_HUMAN_SETUP_TASKS_FLAG)
                 && let Err(err) = server_state.work_db.set_metadata(&name, &enabled.to_string())
             {
                 send_work_error(&sink, &request_id, &err);
@@ -1072,7 +1073,8 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: rpc::UnsetFeat
                 return;
             }
             if (name == boss_feature_flags::HUMAN_ANSWER_GUARDS_FLAG
-                || name == boss_feature_flags::HUMAN_GATE_QUESTION_GUARD_FLAG)
+                || name == boss_feature_flags::HUMAN_GATE_QUESTION_GUARD_FLAG
+                || name == boss_feature_flags::REQUIRED_HUMAN_SETUP_TASKS_FLAG)
                 && let Err(err) = server_state.work_db.set_metadata(&name, &enabled.to_string())
             {
                 send_work_error(&sink, &request_id, &err);

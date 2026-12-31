@@ -891,6 +891,8 @@ mod host_storage;
 mod host_timing;
 mod human_prerequisite;
 mod human_task_placement;
+pub mod human_setup;
+mod human_setup_resolution;
 mod ideas;
 mod ingress_writer;
 mod insert_helpers;

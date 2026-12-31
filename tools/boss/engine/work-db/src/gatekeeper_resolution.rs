@@ -1365,6 +1365,10 @@ impl WorkDb {
             let mut enriched_outcome = outcome.cloned();
             let now = now_string();
             let mut resolution_detail = serde_json::to_value(&resolution)?;
+            if event.trigger_kind == GatekeeperTriggerKind::RequiredHumanSetup {
+                let (released, detail) = self.resolve_required_human_setup_in_tx(tx, pending, event, &summary, outcome, &resolution)?;
+                return Ok(((released, false), Kind::ResolveEvent, event.work_item_id.clone(), detail));
+            }
             if event.trigger_kind == GatekeeperTriggerKind::DeferredScope {
                 let (kind, target, detail) =
                     crate::deferred_scope_triage::resolve_in_tx(tx, pending, event, &summary, outcome, &resolution)?;
@@ -2005,7 +2009,8 @@ impl WorkDb {
                     }));
                     (Disposition::Answered, None, Kind::ResolveEvent, event.work_item_id.clone())
                 }
-                GatekeeperResolution::DeferredScope { .. }
+                GatekeeperResolution::RequiredHumanSetup { .. }
+                | GatekeeperResolution::DeferredScope { .. }
                 | GatekeeperResolution::CandidateReview { .. }
                 | GatekeeperResolution::CandidateKeep { .. }
                 | GatekeeperResolution::ProjectPlanReview { .. }
