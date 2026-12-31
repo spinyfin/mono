@@ -5,8 +5,8 @@ package boss.client.v1;
 // excluded from the iOS Swift proto bundle until a mobile client needs them).
 //
 // A request the engine cannot satisfy is answered with NOT_FOUND,
-// INVALID_ARGUMENT or FAILED_PRECONDITION and a message meant to be shown to
-// the operator as it stands.
+// INVALID_ARGUMENT or FAILED_PRECONDITION and a message suitable for display
+// unchanged.
 service AttentionService {
   // Comments with their threads, for one artifact or for all of them.
   rpc ListComments(ListCommentsRequest) returns (ListCommentsResponse) {

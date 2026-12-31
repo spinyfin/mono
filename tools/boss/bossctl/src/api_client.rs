@@ -352,28 +352,19 @@ impl ApiClient {
         self.explain_for_method(method_path, level, status)
     }
 
-    /// [`Self::call_outcome`] for a read that used to come from `state.db`.
+    /// [`Self::call_outcome`] for a read with a `state.db` fallback.
     /// `Ok(None)` means the engine has the operation switched off, so the
-    /// caller reads the database itself. A refusal of the request is a message
-    /// meant for the operator, shown as it stands.
+    /// caller reads the database itself. A refusal of the request returns
+    /// the engine's message unchanged.
     pub(crate) async fn read<T, F, Fut>(&self, method_path: &str, call: F) -> Result<Option<T>>
     where
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<T, Status>>,
     {
-        match self.call_outcome_with_status(method_path, call).await {
-            Ok(ApiCallOutcome::Ok(value)) => Ok(Some(value)),
-            Ok(ApiCallOutcome::DisabledByFlag { .. }) => Ok(None),
-            Err(status)
-                if matches!(
-                    status.code(),
-                    Code::NotFound | Code::InvalidArgument | Code::FailedPrecondition
-                ) =>
-            {
-                Err(anyhow!("{}", status.message()))
-            }
-            Err(status) => Err(self.explain_call_status(method_path, *status)),
-        }
+        Ok(match self.call_domain_outcome(method_path, call).await? {
+            ApiCallOutcome::Ok(value) => Some(value),
+            ApiCallOutcome::DisabledByFlag { .. } => None,
+        })
     }
 
     /// Convenience wrapper for operations with no fallback path.

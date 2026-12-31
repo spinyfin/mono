@@ -10,25 +10,21 @@ use boss_client_grpc::auth_interceptor::LocalPeerClass;
 use boss_client_grpc::{
     ClientServer, ClientServerStart, EngineHealth, EngineStatus, LocalOperationAdmission, RunningServer,
 };
-use boss_client_operator::{
-    OperatorRuntime, OperatorServices, RetentionPassPolicy, RetentionPassReport, RetentionPassTarget,
-};
+use boss_client_operator::{OperatorServices, RetentionPassPolicy, RetentionPassReport, RetentionPassTarget};
+use boss_client_operator_test_support::{RuntimeExtension, TestRuntime};
 use boss_engine::work::WorkDb;
 use boss_feature_flags::{CLIENT_OPERATOR_API_FLAG, FeatureFlagsStore};
-use boss_protocol::{
-    AppUpdatePhase, AppUpdateResult, CoordinatorAccess, EngineToAppRequest, EngineToAppResponse, FrontendEvent,
-    FrontendRequest, FrontendRequestEnvelope, MetricLiveEntry,
-};
+use boss_protocol::{CoordinatorAccess, FrontendEvent, FrontendRequest, FrontendRequestEnvelope, MetricLiveEntry};
 use tokio::sync::watch;
 use tonic::Status;
 
 type RetentionCalls = Arc<std::sync::Mutex<Vec<(RetentionPassTarget, Option<RetentionPassPolicy>, bool)>>>;
 
+/// The metrics and retention operations, backed by the real engine code.
 #[derive(bon::Builder)]
-struct TestRuntime {
+struct EngineOperations {
     flags: Arc<FeatureFlagsStore>,
     db: WorkDb,
-    reads: Arc<AtomicUsize>,
     state_root: PathBuf,
     live_metrics: Arc<std::sync::Mutex<Vec<MetricLiveEntry>>>,
     retention_calls: RetentionCalls,
@@ -51,55 +47,7 @@ fn reset_live_entries(entries: &mut [MetricLiveEntry], name: Option<&str>) -> (u
 }
 
 #[async_trait::async_trait]
-impl OperatorRuntime for TestRuntime {
-    fn host_db(&self) -> WorkDb {
-        self.reads.fetch_add(1, Ordering::SeqCst);
-        self.db.clone()
-    }
-
-    fn host_provisioning_enabled(&self) -> bool {
-        self.flags
-            .is_enabled(boss_feature_flags::OPERATOR_HOST_PROVISIONING_FLAG)
-    }
-
-    async fn provision_host(&self, _id: &str, _ssh_target: &str) -> boss_protocol::WrapperPushOutcome {
-        boss_protocol::WrapperPushOutcome::Skipped {
-            reason: "HOME unset; cannot determine control-socket dir".into(),
-        }
-    }
-
-    fn read_db(&self) -> Result<WorkDb, Box<Status>> {
-        self.reads.fetch_add(1, Ordering::SeqCst);
-        self.db
-            .query_connection()
-            .map_err(|error| Box::new(Status::internal(error.to_string())))
-    }
-
-    fn admit_local_request(&self, _peer_pid: Option<i32>, _request: &FrontendRequest) -> Result<(), Box<Status>> {
-        Ok(())
-    }
-
-    async fn send_to_app(
-        &self,
-        _request: EngineToAppRequest,
-        _wait: std::time::Duration,
-    ) -> Result<EngineToAppResponse, Box<Status>> {
-        Ok(EngineToAppResponse::AppUpdate {
-            result: Ok(AppUpdateResult {
-                status: AppUpdatePhase::UpToDate,
-                from: Some("1.0.0".into()),
-                to: None,
-                attempt: None,
-                reason: None,
-                app_version: "1.0.0".into(),
-            }),
-        })
-    }
-
-    fn engine_version(&self) -> String {
-        "1.0.0".into()
-    }
-
+impl RuntimeExtension for EngineOperations {
     fn live_metrics(&self) -> Vec<MetricLiveEntry> {
         self.live_metrics.lock().unwrap().clone()
     }
@@ -167,14 +115,19 @@ impl Engine {
             engine_version: "test-engine".into(),
             ..Default::default()
         });
-        let operator = OperatorServices::new(Arc::new(TestRuntime {
-            db: db.clone(),
-            flags: flags.clone(),
-            reads: reads.clone(),
-            state_root: dir.to_path_buf(),
-            live_metrics: live_metrics.clone(),
-            retention_calls: retention_calls.clone(),
-        }));
+        let operations = EngineOperations::builder()
+            .db(db.clone())
+            .flags(flags.clone())
+            .state_root(dir.to_path_buf())
+            .live_metrics(live_metrics.clone())
+            .retention_calls(retention_calls.clone())
+            .build();
+        let operator = OperatorServices::new(Arc::new(
+            TestRuntime::new(db.clone())
+                .with_read_counter(reads.clone())
+                .with_feature_flags(flags.clone())
+                .with_extension(Arc::new(operations)),
+        ));
         let server = ClientServer::start_with_coordinator(
             ClientServerStart::builder()
                 .path(dir.join("engine.grpc.sock"))

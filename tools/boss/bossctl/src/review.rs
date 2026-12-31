@@ -16,7 +16,7 @@
 //!
 //! The inspection verbs ask the engine over its API ([`super::review_views`]).
 //! While the `client_operator_api` flag is off the engine refuses, and they
-//! read `state.db` directly as they did before.
+//! read `state.db` directly.
 
 use std::path::{Path, PathBuf};
 

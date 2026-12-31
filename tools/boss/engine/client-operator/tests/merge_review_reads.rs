@@ -20,7 +20,7 @@ struct Setup {
 fn setup() -> Setup {
     let dir = tempfile::tempdir().unwrap();
     let fixture = review_fixture::seed(dir.path());
-    let service = MergeReviewServiceImpl::new(Arc::new(TestRuntime { db: fixture.db.clone() }));
+    let service = MergeReviewServiceImpl::new(Arc::new(TestRuntime::new(fixture.db.clone())));
     Setup {
         _dir: dir,
         fixture,
