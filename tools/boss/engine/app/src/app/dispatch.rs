@@ -12,11 +12,12 @@ pub async fn dispatch_request(ctx: Dispatch, request: FrontendRequest, bulk_read
     // Build the attributed future off this frame. `dispatch_attributed`'s first
     // poll still contains the per-verb match; constructing that future inline
     // here would put a copy of it on every connection's stack.
-    attribution
-        .scope(boss_engine_utils::heap_future::on_heap(|| {
-            dispatch_attributed(ctx, request, bulk_read)
-        }))
-        .await;
+    // Erase the concrete future type to `dyn Future + Send` as well, so
+    // `#[async_trait]` callers do not re-prove `Send` across every routed RPC
+    // handler under their own lifetime bounds.
+    let fut: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
+        boss_engine_utils::heap_future::on_heap(|| dispatch_attributed(ctx, request, bulk_read));
+    attribution.scope(fut).await;
 }
 
 #[inline(never)]

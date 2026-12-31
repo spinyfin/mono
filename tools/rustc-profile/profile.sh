@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Take a rustc self-profile of Rust targets through Bazel and summarize it.
 #
-#   tools/rustc-profile/profile.sh [--events EVENTS] [--out DIR] //pkg:target...
+#   tools/rustc-profile/profile.sh [--events EVENTS] [--filter] [--out DIR] //pkg:target...
 #
 # A target can be profiled once its BUILD rule opts in (see defs.bzl and the
 # README). Each target is built with `-Zself-profile`; its profile is copied to
@@ -24,12 +24,17 @@ usage() {
 }
 
 events=default
+filter=0
 out=
 while (($#)); do
     case "$1" in
         --events)
             events=${2:?--events needs a value}
             shift 2
+            ;;
+        --filter)
+            filter=1
+            shift
             ;;
         --out)
             out=${2:?--out needs a directory}
@@ -88,6 +93,9 @@ flags=(
     --output_groups=+self_profile
     --remote_download_outputs=toplevel
 )
+if ((filter)); then
+    flags+=("--@rules_rust//rust/settings:zself_profile_filter=//tools/rustc-profile:slim_self_profile")
+fi
 for target in "$@"; do
     flags+=("--@rules_rust//rust/settings:zself_profile_events=${target}@${events}")
 done
@@ -106,6 +114,13 @@ for target in "$@"; do
             [[ -e $profile ]] || continue
             cp -f "$profile" "$out/$name.mm_profdata"
             chmod u+w "$out/$name.mm_profdata"
+            stats="${profile%.mm_profdata}.filter_stats.txt"
+            if [[ -e $stats ]]; then
+                cp -f "$stats" "$out/$name.filter_stats.txt"
+                chmod u+w "$out/$name.filter_stats.txt"
+                echo "stats: $out/$name.filter_stats.txt"
+                cat "$out/$name.filter_stats.txt"
+            fi
             "$here/summarize_self_profile.py" "$out/$name.mm_profdata" --callers evaluate_obligation >"$out/$name.txt"
             echo "profile: $out/$name.mm_profdata"
             echo "summary: $out/$name.txt"

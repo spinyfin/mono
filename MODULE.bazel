@@ -35,6 +35,7 @@ rules_rust.patch(
     patches = [
         "//third_party/patches:rules_rs-rules_rust-test-wrapper.patch",
         "//third_party/patches:rules_rs-rules_rust-build-script-host-ar.patch",
+        "//third_party/patches:rules_rs-rules_rust-self-profile-filter.patch",
     ],
     strip = 1,
 )
