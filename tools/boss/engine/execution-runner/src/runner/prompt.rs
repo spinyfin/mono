@@ -1197,9 +1197,9 @@ pub(crate) fn deferred_scope_directive() -> String {
      Never propose a human task for verification, testing, reviewing, trying it out, watching \n\
      results, measurements, screenshots, deciding later, merging a PR, or optional improvements. \n\
      A check may finish required setup but never justify the task. One setup is one task with \n\
-     a checklist. Name only existing work that cannot succeed until setup is complete. The \n\
-     background coordinator checks the bar, rejects uncertainty with a reason, or creates/updates \n\
-     the human task directly in the same project; submission is not a claim of task creation.\n\n\
+     a checklist. Name only existing work that cannot succeed until setup is complete. Each \n\
+     report is checked against this bar: uncertainty is rejected with a reason, and accepted \n\
+     reports create or update the human task in the same project. Submission does not mean a task exists.\n\n\
      Examples:\n\n\
      ```\n\
      \"$BOSS_BIN\" propose deferred-scope --category later --summary \"wiring for the third data source\" --reason \"separate ingestion pipeline; kept out of this wiring-only PR\" --outcome file --follow-up-title \"Wire up the third data source\" --follow-up-description \"Connect the third data source to the ingestion pipeline and cover it with tests.\" --fits-one-pr yes\n\

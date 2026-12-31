@@ -32,7 +32,7 @@ pub(crate) fn evidence_and_inert_bullets(boss: &str) -> String {
            does not take effect on deploy (a default-off flag, per-environment config,\n\
            unscheduled task, missing capability, or other human action), state that it\n\
            ships inert, the specific action that makes it live, and who can take it.\n\
-           Required human-only setup must also be proposed with `boss propose deferred-scope`\n\
+           Required human-only setup must also be proposed with `{boss} propose deferred-scope`\n\
            `--category blocked --human-setup-file <JSON file>`; the PR body alone is insufficient.\n\
            State what cannot function, why only a person can act, a finite checklist, what can\n\
            happen before merge, and completion criteria. Never create human work for verifying,\n\
