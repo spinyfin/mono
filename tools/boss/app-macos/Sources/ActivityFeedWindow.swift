@@ -232,7 +232,11 @@ struct ActivityFeedWindow: View {
             // A new cursor is a new view, so it reads again while still on screen.
             Color.clear.frame(height: 1)
                 .id(cursor.seq)
-                .onAppear { model.loadOlderActivity() }
+                .onAppear {
+                    model.activityFeedFooterVisible = true
+                    model.loadOlderActivity()
+                }
+                .onDisappear { model.activityFeedFooterVisible = false }
         }
     }
 

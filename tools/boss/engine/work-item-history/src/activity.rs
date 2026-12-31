@@ -74,7 +74,7 @@ pub fn build_activity_feed(snapshot: &ActivityFeedSnapshot, query: &ActivityFeed
             .product_id
             .as_deref()
             .is_none_or(|product_id| event.product.id == product_id)
-            && (query.kinds.is_empty() || query.kinds.contains(&event.event.kind))
+            && matches_kind_or_category(event, query)
             && query.importance.is_none_or(|importance| event.importance == importance)
     });
     events.sort_by(|a, b| b.ledger_id.cmp(&a.ledger_id).then_with(|| a.event.id.cmp(&b.event.id)));
@@ -176,12 +176,30 @@ fn wrap(
         }
     }
     ensure_root_link(&mut event, root);
+    debug_assert!(
+        event.kind.activity_category().is_some(),
+        "activity feed emitted {:?} without a category",
+        event.kind
+    );
     ActivityEvent {
         event,
         ledger_id,
         importance,
         product: product.clone(),
     }
+}
+
+fn matches_kind_or_category(event: &ActivityEvent, query: &ActivityFeedQuery) -> bool {
+    if query.kinds.is_empty() && query.categories.is_empty() {
+        return true;
+    }
+    (!query.kinds.is_empty() && query.kinds.contains(&event.event.kind))
+        || (!query.categories.is_empty()
+            && event
+                .event
+                .kind
+                .activity_category()
+                .is_some_and(|category| query.categories.contains(&category)))
 }
 
 fn append_created(

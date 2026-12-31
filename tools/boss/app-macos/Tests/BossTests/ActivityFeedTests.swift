@@ -46,13 +46,14 @@ final class ActivityFeedTests: XCTestCase {
         XCTAssertEqual(wire["importance"] as? String, "key")
         XCTAssertEqual(wire["limit"] as? Int, 50)
         XCTAssertEqual(
-            Set(wire["kinds"] as? [String] ?? []),
-            Set(ActivityEventType.merge.kinds + ActivityEventType.failed.kinds))
+            Set(wire["categories"] as? [String] ?? []),
+            ["merge", "failed"])
         XCTAssertEqual((wire["cursor"] as? [String: Any])?["seq"] as? Int64, 9)
 
         filters.scope = .allProducts
         let plain = ActivityFeedFilters().requestKey(selectedProductID: nil).wire(limit: 50, cursor: nil)
         XCTAssertNil(plain["product"])
+        XCTAssertNil(plain["categories"])
         XCTAssertNil(plain["kinds"])
         XCTAssertNil(plain["importance"])
         XCTAssertNil(plain["cursor"])
@@ -314,6 +315,32 @@ final class ActivityFeedTests: XCTestCase {
         XCTAssertTrue(state.events.contains { $0.id == reading })
     }
 
+    func testPinnedTrimRecordsSeenIdsBeforeDroppingTheFront() {
+        let all = ActivityFeedFixtures.many(1_050)
+        let shown = Array(all.dropFirst(50))
+        var state = ActivityFeedFixtures.loaded(shown)
+        XCTAssertEqual(state.events.count, ActivityFeedState.displayLimit)
+        let reading = shown.last!.id
+        let revision = state.headRevision
+        state.pinVisibleRow = true
+        state.viewport.anchorRowID = reading
+        state.begin(requestID: "r", purpose: .refresh, key: state.key!)
+        state.receive(ActivityFeedPage(events: all), requestID: "r")
+        XCTAssertEqual(state.events.last?.id, reading)
+        XCTAssertFalse(state.events.contains { $0.id == all[0].id }, "newest rows were trimmed from the front")
+
+        state.pinVisibleRow = false
+        state.begin(requestID: "r2", purpose: .refresh, key: state.key!)
+        state.receive(
+            ActivityFeedPage(
+                events: Array(all.prefix(50)),
+                nextCursor: ActivityFeedCursor(epochId: "task_status_audit_v1", seq: all[49].ledgerId)),
+            requestID: "r2")
+        XCTAssertEqual(state.headRevision, revision, "trimmed newest rows must not look unseen")
+        XCTAssertEqual(state.events.last?.id, reading, "the list is not replaced")
+        XCTAssertEqual(state.newAboveCount, 0)
+    }
+
     func testPinnedTrimSparesVisibleRowsBelowTheAnchor() {
         let all = ActivityFeedFixtures.many(1_005)
         let shown = Array(all.dropFirst(5))
@@ -334,15 +361,6 @@ final class ActivityFeedTests: XCTestCase {
         }
         XCTAssertEqual(state.events.last?.id, visible.last?.id)
         XCTAssertEqual(state.headRevision, revision)
-    }
-
-    func testAttentionEventTypeIncludesQuestionsDecisionsAndCIResult() {
-        var filters = ActivityFeedFilters()
-        filters.types = [.attention]
-        let wire = filters.requestKey(selectedProductID: boss.id).wire(limit: 50, cursor: nil)
-        XCTAssertEqual(
-            Set(wire["kinds"] as? [String] ?? []),
-            Set(["attention_raised", "decision_recorded", "ci_result"]))
     }
 
     func testWindowLaysOutTenThousandEventsPromptly() {
@@ -497,12 +515,64 @@ final class ActivityFeedTests: XCTestCase {
         model.setActivityFeedFilters(filters)
         XCTAssertEqual(sent().count, 2)
         XCTAssertEqual(sent()[1]["importance"] as? String, "key")
-        XCTAssertEqual(sent()[1]["kinds"] as? [String], ActivityEventType.merge.kinds)
+        XCTAssertEqual(sent()[1]["categories"] as? [String], ["merge"])
         XCTAssertTrue(model.activityFeed.isEmpty, "rows read with other filters are not shown")
 
         filters.scope = .allProducts
         model.setActivityFeedFilters(filters)
         XCTAssertNil(sent()[2]["product"])
+    }
+
+    func testRefreshReplyRestartsOlderLoadWhenTheFooterIsVisible() {
+        let (model, sent) = connectedModel()
+        model.activityFeedAppeared()
+        let cursor = ActivityFeedCursor(epochId: "task_status_audit_v1", seq: 127)
+        reply(model, ActivityFeedFixtures.busyDay(), cursor: cursor)
+        model.refreshActivityFeedNow()
+        XCTAssertEqual(sent().count, 2)
+        model.activityFeedFooterVisible = true
+        model.loadOlderActivity()
+        XCTAssertEqual(sent().count, 2, "a refresh in flight blocks the older load")
+        reply(model, ActivityFeedFixtures.busyDay(), cursor: cursor)
+        XCTAssertEqual(sent().count, 3)
+        XCTAssertEqual((sent()[2]["cursor"] as? [String: Any])?["seq"] as? Int64, 127)
+        XCTAssertEqual((sent()[2]["cursor"] as? [String: Any])?["epoch_id"] as? String, "task_status_audit_v1")
+    }
+
+    func testRefreshReplyDoesNotLoadOlderWhenTheFooterIsHidden() {
+        let (model, sent) = connectedModel()
+        model.activityFeedAppeared()
+        let cursor = ActivityFeedCursor(epochId: "task_status_audit_v1", seq: 127)
+        reply(model, ActivityFeedFixtures.busyDay(), cursor: cursor)
+        model.refreshActivityFeedNow()
+        model.activityFeedFooterVisible = false
+        reply(model, ActivityFeedFixtures.busyDay(), cursor: cursor)
+        XCTAssertEqual(sent().count, 2)
+    }
+
+    func testFailedRefreshRestartsOlderLoadWhenTheFooterIsVisible() {
+        let (model, sent) = connectedModel()
+        model.activityFeedAppeared()
+        let cursor = ActivityFeedCursor(epochId: "task_status_audit_v1", seq: 127)
+        reply(model, ActivityFeedFixtures.busyDay(), cursor: cursor)
+        model.refreshActivityFeedNow()
+        model.activityFeedFooterVisible = true
+        model.applyEventForTest(.workError(message: "boom", requestId: model.activityFeed.pending?.id))
+        XCTAssertEqual(sent().count, 3)
+        XCTAssertEqual((sent()[2]["cursor"] as? [String: Any])?["seq"] as? Int64, 127)
+    }
+
+    func testTimedOutRefreshRestartsOlderLoadWhenTheFooterIsVisible() throws {
+        let (model, sent) = connectedModel()
+        model.activityFeedAppeared()
+        let cursor = ActivityFeedCursor(epochId: "task_status_audit_v1", seq: 127)
+        reply(model, ActivityFeedFixtures.busyDay(), cursor: cursor)
+        model.refreshActivityFeedNow()
+        model.activityFeedFooterVisible = true
+        let generation = try XCTUnwrap(model.activityFeed.pending?.generation)
+        model.activityFeedTimedOut(generation: generation)
+        XCTAssertEqual(sent().count, 3)
+        XCTAssertEqual((sent()[2]["cursor"] as? [String: Any])?["seq"] as? Int64, 127)
     }
 
     func testScrollingToTheEndRequestsOlderEventsFromTheCursor() {
@@ -809,6 +879,46 @@ final class ActivityFeedTests: XCTestCase {
         XCTAssertEqual(seen, Set(all.prefix(1_050).map(\.id)))
     }
 
+    func testAnEventAnchoredAtAnEarlierLedgerRowStillCountsAsNew() {
+        let all = ActivityFeedFixtures.many(100)
+        let head = Array(all.prefix(50))
+        var state = ActivityFeedFixtures.loaded(Array(head.dropFirst(5)))
+        // A refresh already showed newer rows; then an event anchored at an
+        // earlier ledger row than the newest one seen is first emitted.
+        state.begin(requestID: "r1", purpose: .refresh, key: state.key!)
+        state.receive(ActivityFeedPage(events: head), requestID: "r1")
+        XCTAssertEqual(state.events.map(\.id), head.map(\.id))
+        // A ledger row below the newest one seen, but never shown.
+        let lateEvent = ActivityFeedFixtures.event(
+            ledger: head[0].ledgerId - 200, kind: "merge_requested", title: "Merge requested",
+            item: ActivityFeedFixtures.Item(id: "task_late", shortID: 1, name: "Late"), at: 1)
+        state.begin(requestID: "r2", purpose: .refresh, key: state.key!)
+        state.receive(ActivityFeedPage(events: [head[0], lateEvent] + Array(head.dropFirst(1).prefix(10))), requestID: "r2")
+        XCTAssertTrue(state.events.contains { $0.id == lateEvent.id })
+    }
+
+    func testALateEventInsertedWhilePinnedCountsAsNewAbove() {
+        let all = ActivityFeedFixtures.many(100)
+        let head = Array(all.prefix(50))
+        var state = ActivityFeedFixtures.loaded(Array(head.dropFirst(5)))
+        state.begin(requestID: "r1", purpose: .refresh, key: state.key!)
+        state.receive(ActivityFeedPage(events: head), requestID: "r1")
+        XCTAssertEqual(state.newAboveCount, 0)
+
+        state.pinVisibleRow = true
+        state.viewport.anchorRowID = head.last!.id
+        let lateEvent = ActivityFeedFixtures.event(
+            ledger: head[0].ledgerId - 200, kind: "merge_requested", title: "Merge requested",
+            item: ActivityFeedFixtures.Item(id: "task_late", shortID: 1, name: "Late"), at: 1)
+        state.begin(requestID: "r2", purpose: .refresh, key: state.key!)
+        state.receive(
+            ActivityFeedPage(events: [head[0], lateEvent] + Array(head.dropFirst(1).prefix(10))),
+            requestID: "r2")
+        XCTAssertTrue(state.events.contains { $0.id == lateEvent.id })
+        XCTAssertEqual(state.newAboveCount, 1, "a late insert below the current first row still counts")
+        XCTAssertTrue(state.pinVisibleRow)
+    }
+
     func testSlidingTheWindowKeepsTheRowBeingReadInPlace() throws {
         let all = ActivityFeedFixtures.many(1_200)
         func cursor(after index: Int) -> ActivityFeedCursor {
@@ -1100,6 +1210,24 @@ final class ActivityFeedTests: XCTestCase {
         XCTAssertEqual(model.activityFeed.events.map(\.id), many.map(\.id))
         XCTAssertEqual(model.activityFeed.events.last?.id, reading)
         XCTAssertFalse(model.activityFeed.needsBridgePage)
+    }
+
+    func testPinnedGapRefreshSendsBridgeWhileTheFooterIsVisible() {
+        let many = ActivityFeedFixtures.many(120)
+        let (model, sent) = connectedModel()
+        model.activityFeedAppeared()
+        reply(model, Array(many.suffix(50)))
+        model.activityFeed.pinVisibleRow = true
+        model.activityFeed.viewport.anchorRowID = many.last!.id
+        model.activityFeedFooterVisible = true
+        model.refreshActivityFeedNow()
+        reply(
+            model, Array(many.prefix(50)),
+            cursor: ActivityFeedCursor(epochId: "task_status_audit_v1", seq: many[49].ledgerId))
+        XCTAssertEqual(model.activityFeed.pending?.purpose, .bridge)
+        XCTAssertEqual(sent().count, 3, "a visible footer must not skip the gap-fill request")
+        XCTAssertEqual((sent()[2]["cursor"] as? [String: Any])?["seq"] as? Int64, many[49].ledgerId)
+        XCTAssertFalse(model.activityFeed.canLoadOlder)
     }
 
     private func settleHostedFeed(_ host: NSView) {

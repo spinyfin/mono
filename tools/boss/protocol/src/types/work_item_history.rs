@@ -195,6 +195,55 @@ pub enum ActivityImportance {
     Normal,
 }
 
+/// A named group of Activity-feed event kinds. The engine owns the grouping so
+/// every client offers the same filters and none has to copy the table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityCategory {
+    Created,
+    Started,
+    Failed,
+    Attention,
+    PullRequest,
+    Review,
+    Merge,
+    Removed,
+}
+
+impl WorkItemHistoryEventKind {
+    /// The Activity-feed type filter this kind belongs to. `None` for kinds the
+    /// feed does not emit. Exhaustive so a new kind must pick a category or
+    /// explicitly stay out of the feed.
+    pub fn activity_category(self) -> Option<ActivityCategory> {
+        use ActivityCategory as C;
+        match self {
+            Self::WorkItemCreated => Some(C::Created),
+            Self::WorkItemStarted | Self::WorkItemResumed => Some(C::Started),
+            Self::WorkItemFailed => Some(C::Failed),
+            Self::AttentionRaised | Self::DecisionRecorded | Self::CiResult => Some(C::Attention),
+            Self::PrOpened | Self::PrDrafted | Self::PrPublished | Self::PrReturnedToDraft => Some(C::PullRequest),
+            Self::ReviewStarted | Self::ReviewCompleted => Some(C::Review),
+            Self::MergeRequested | Self::MergeCancelled | Self::MergeDequeued | Self::PrMerged => Some(C::Merge),
+            Self::WorkItemArchived | Self::WorkItemDeleted | Self::WorkItemRestored => Some(C::Removed),
+            Self::AttentionResolved
+            | Self::ExecutionAbandoned
+            | Self::MergeDeferred
+            | Self::MergeEnded
+            | Self::MergeNote
+            | Self::MergeQueued
+            | Self::ParkScheduleChanged
+            | Self::PrHeadUpdated
+            | Self::ReviewGuideFailed
+            | Self::ReviewGuideGenerated
+            | Self::ReviewGuideViewed
+            | Self::RevisionCreated
+            | Self::RevisionDelivered
+            | Self::RunFinished
+            | Self::RunStarted => None,
+        }
+    }
+}
+
 /// The product an Activity-feed event belongs to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActivityProduct {
@@ -246,6 +295,9 @@ pub struct ActivityFeed {
 pub struct ActivityFeedQuery {
     pub product_id: Option<String>,
     pub kinds: Vec<WorkItemHistoryEventKind>,
+    /// Keep events whose emitted kind maps to one of these categories. Combined
+    /// with `kinds` as a union; empty on both sides means no kind restriction.
+    pub categories: Vec<ActivityCategory>,
     pub importance: Option<ActivityImportance>,
     /// Maximum events to return. The scan limit is independent.
     pub limit: usize,

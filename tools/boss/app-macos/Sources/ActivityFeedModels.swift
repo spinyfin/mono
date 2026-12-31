@@ -63,10 +63,12 @@ struct ActivityFeedPage: Decodable, Equatable, Sendable {
     static func parse(_ value: Any) -> Self? { UsageWireDecoder.decode(Self.self, from: value) }
 }
 
-/// Event types offered by the type filter. Each passes its kinds to the engine
-/// unchanged; the engine decides what the feed contains.
+/// Event categories offered by the type filter. The raw value is the engine's
+/// category id; the engine decides which event kinds each category contains.
 enum ActivityEventType: String, CaseIterable, Identifiable, Sendable {
-    case created, started, failed, attention, pullRequest, review, merge, removed
+    case created, started, failed, attention
+    case pullRequest = "pull_request"
+    case review, merge, removed
 
     var id: String { rawValue }
 
@@ -83,18 +85,6 @@ enum ActivityEventType: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    var kinds: [String] {
-        switch self {
-        case .created: ["work_item_created"]
-        case .started: ["work_item_started", "work_item_resumed"]
-        case .failed: ["work_item_failed"]
-        case .attention: ["attention_raised", "decision_recorded", "ci_result"]
-        case .pullRequest: ["pr_opened", "pr_drafted", "pr_published", "pr_returned_to_draft"]
-        case .review: ["review_started", "review_completed"]
-        case .merge: ["merge_requested", "merge_queued", "merge_deferred", "merge_dequeued", "merge_ended", "pr_merged"]
-        case .removed: ["work_item_archived", "work_item_deleted", "work_item_restored"]
-        }
-    }
 }
 
 /// What the person chose in the window.
@@ -111,7 +101,7 @@ struct ActivityFeedFilters: Equatable, Sendable {
         ActivityFeedRequestKey(
             productID: scope == .selectedProduct ? selectedProductID : nil,
             keyOnly: keyOnly,
-            kinds: ActivityEventType.allCases.filter(types.contains).flatMap(\.kinds)
+            categories: ActivityEventType.allCases.filter(types.contains).map(\.id)
         )
     }
 }
@@ -121,12 +111,12 @@ struct ActivityFeedFilters: Equatable, Sendable {
 struct ActivityFeedRequestKey: Equatable, Sendable {
     var productID: String?
     var keyOnly: Bool
-    var kinds: [String]
+    var categories: [String]
 
     func wire(limit: Int, cursor: ActivityFeedCursor?) -> [String: Any] {
         var payload: [String: Any] = ["type": "get_activity_feed", "limit": limit]
         if let productID { payload["product"] = productID }
-        if !kinds.isEmpty { payload["kinds"] = kinds }
+        if !categories.isEmpty { payload["categories"] = categories }
         if keyOnly { payload["importance"] = "key" }
         if let cursor { payload["cursor"] = cursor.wire }
         return payload
@@ -225,9 +215,11 @@ struct ActivityFeedState {
     /// How many newly inserted events sit above the pinned row. Zero when
     /// the list is following the head.
     private(set) var newAboveCount = 0
-    /// The ledger position of the newest event this feed has shown. Kept apart
-    /// from `events`, whose newest rows the sliding window may drop.
-    private var newestSeenLedgerID: Int64 = 0
+    /// The ids of the newest events this feed has shown. Kept apart from
+    /// `events`, whose newest rows the sliding window may drop. Newness is
+    /// decided by id, not ledger position, because the engine can surface an
+    /// event anchored at an earlier ledger row after a later one was shown.
+    private var seenIDs: Set<String> = []
     /// Counts the times the list was replaced with a different page, so the
     /// view starts again at the top instead of holding its place.
     private(set) var headRevision = 0
@@ -255,7 +247,7 @@ struct ActivityFeedState {
     }
 
     private func unseenCount(in page: ActivityFeedPage) -> Int {
-        page.events.count { $0.ledgerId > newestSeenLedgerID }
+        page.events.count { !seenIDs.contains($0.id) }
     }
 
     var canLoadOlder: Bool {
@@ -282,7 +274,7 @@ struct ActivityFeedState {
             nextCursor = nil
             hasLoaded = false
             droppedNewerCount = 0
-            newestSeenLedgerID = 0
+            seenIDs = []
             newAboveCount = 0
             pinVisibleRow = false
             viewport.clear()
@@ -433,7 +425,7 @@ struct ActivityFeedState {
     }
 
     private mutating func rememberUnseenHead(_ page: ActivityFeedPage) {
-        newestSeenLedgerID = max(newestSeenLedgerID, page.events.first?.ledgerId ?? 0)
+        seenIDs.formUnion(page.events.prefix(Self.pageSize).map(\.id))
     }
 
     private mutating func applyBridge(_ page: ActivityFeedPage) {
@@ -467,12 +459,10 @@ struct ActivityFeedState {
     /// Prepend `incoming` (newest first). When pinned, spare the anchored
     /// row rather than trimming it off the tail of a full window.
     private mutating func prependKeepingPin(_ incoming: [ActivityFeedEvent], cursor: ActivityFeedCursor?) {
-        let previousFirst = events.first?.id
+        let previousIDs = Set(events.map(\.id))
         setEvents(incoming, cursor: cursor)
         if pinVisibleRow {
-            if let previousFirst, let idx = events.firstIndex(where: { $0.id == previousFirst }) {
-                newAboveCount += idx
-            }
+            newAboveCount += events.count { !previousIDs.contains($0.id) }
         } else {
             newAboveCount = 0
             followHeadGeneration += 1
@@ -499,7 +489,7 @@ struct ActivityFeedState {
     private mutating func setEvents(_ incoming: [ActivityFeedEvent], cursor: ActivityFeedCursor?) {
         var seen = Set<String>()
         var kept = incoming.filter { seen.insert($0.id).inserted }
-        newestSeenLedgerID = max(newestSeenLedgerID, kept.first?.ledgerId ?? 0)
+        seenIDs.formUnion(kept.prefix(Self.pageSize).map(\.id))
         var next = cursor
         if kept.count > Self.displayLimit {
             let overflow = kept.count - Self.displayLimit

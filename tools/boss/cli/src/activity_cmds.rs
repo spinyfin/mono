@@ -89,6 +89,7 @@ pub(crate) async fn run_activity_command(args: ActivityArgs, ctx: &RunContext) -
         .call(rpc::GetActivityFeed {
             product: args.product,
             kinds,
+            categories: Vec::new(),
             importance: args.importance.map(Into::into),
             limit: Some(args.limit),
             cursor: args.cursor.map(|seq| boss_protocol::ActivityCursor {
