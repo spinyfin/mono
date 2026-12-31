@@ -1449,7 +1449,7 @@ final class MergeWhenReadyControllerTests: XCTestCase {
             rootID: "task-missing-head",
             merge: makeMerge(state: .none, canMerge: true, sha: "new-head")
         )
-        let transport = FakeBoardTransport(
+        let transport = StubBoardTransport(
             subscribe: { _, deliver in
                 for frame in snapshotFrames(cards: [eligibleCard]) {
                     guard await deliver(frame) else { return }
