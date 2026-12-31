@@ -124,6 +124,49 @@ same verified file contents as ordinary expansion.
 The [context evaluation](docs/syntax-context.md) records the budget comparison,
 recent merged-hunk corpus and optimised viewer benchmark.
 
+### Picking lines and marks
+
+A host can let a reader pick one line or a range, and can put marks in the gutter. Both are keyed by `DiffLineAddress`; a range is a `DiffLineRange` with two addresses on one side of one file. No row index is exposed. The viewer knows only about picked lines and marks, not about comments or questions.
+
+```swift
+struct Review: View {
+    let document: DiffDocument
+    let marks: [DiffLineMark]
+    @State private var picked: DiffLineRange?
+
+    var body: some View {
+        DiffView(document: document,
+                 pickedRange: $picked,
+                 onPickedLinesChange: { picked in
+                     // file, side, first/last line, their exact text, and hunkID
+                 },
+                 marks: marks,
+                 onMarkClick: { mark in
+                     // The host decides what opening a mark means.
+                 })
+    }
+}
+```
+
+Pass a `pickedRange` binding to enable picking. Pointing at a line shows a small add button in its gutter; clicking it picks that line. Drag the button along the gutter, or Shift-click another add button, to pick a range. Escape clears it. A range stays on the side and in the file where it began: an old-side range can include removed and unchanged lines, and a new-side range added and unchanged lines. In side-by-side view it stays in its column. Picked lines are highlighted. Text selection and copy work exactly as before.
+
+`onPickedLinesChange` receives a `DiffPickedLines`: the `DiffLineRange`, the exact content of its first and last line, and the `DiffHunkID` of the first line's hunk. That is enough to find the same place after reparsing or a layout change. Setting the binding from the host sets or clears the same range. In AppKit, set `DiffNSView.linePickingEnabled`, `pickedRange`, `onPickedRangeChange` and `onPickedLinesChange`.
+
+`DiffLineMark` has an `id`, a line address, a `symbol` drawn in the gutter, an accessibility label, and an optional count. Marks are drawn for every matching visible line and stay with their line through collapsing, unified/side-by-side switches and wrapping. Clicking one calls `onMarkClick` (or `DiffNSView.onMarkClick`). In AppKit, assign `DiffNSView.marks`.
+
+With no `pickedRange` binding (or `linePickingEnabled == false`) and no marks, the viewer reserves no extra gutter and behaves exactly as before.
+
+The keys add:
+
+| Keys            | Action                                                         |
+| --------------- | -------------------------------------------------------------- |
+| `a`             | Pick the first line fully in view (or the picked range's side) |
+| `A` (Shift-`a`) | Extend the picked range to that line                           |
+| `m`, `M`        | Go to the next or previous mark, wrapping at the ends          |
+| Escape          | Clear the picked range                                         |
+
+VoiceOver reads a row's marks after its line, and a source row offers pick and extend custom actions. A row with marks also offers an action per mark.
+
 ### Syntax highlighting and file contents
 
 The view colours nothing until it is given a highlighter. `DiffViewer` does not depend on `DiffHighlighting`, so the host passes one in, and can also pass a `DiffContentProvider` for the files behind the diff.
@@ -186,7 +229,7 @@ bazel run //lib/swift/diff-viewer/Demo:diff_viewer_demo -- \
     capture old.swift new.swift --output diff.png
 ```
 
-Relative paths are resolved against the directory `bazel run` was called from. `--size 1200x800` and `--scale 2` set the image size, `--mode side-by-side` picks the layout, `--collapse <path>` collapses a file, `--scroll-to <path>` brings a file to the top, and `--scroll-by <x>,<y>` then scrolls by that many points. `--select <x>,<y>,<x>,<y>` selects between two points of the view, measured from its top left. `--moves off` keeps ordinary added and removed colours. `--expand step` or `--expand all` opens hidden context after the view settles (`closed` is the default). Scroll bars are left out, so the result does not depend on the machine's scroll bar setting.
+Relative paths are resolved against the directory `bazel run` was called from. `--size 1200x800` and `--scale 2` set the image size, `--mode side-by-side` picks the layout, `--collapse <path>` collapses a file, `--scroll-to <path>` brings a file to the top, and `--scroll-by <x>,<y>` then scrolls by that many points. `--select <x>,<y>,<x>,<y>` selects between two points of the view, measured from its top left. `--pick <path>:<side>:<line>[-<last>]` picks a line or range, `--hover <path>:<side>:<line>` shows the add button, and `--mark <path>:<side>:<line>:<symbol>[:<count>]` adds a gutter mark (repeatable); `side` is `old` or `new`. `--moves off` keeps ordinary added and removed colours. `--expand step` or `--expand all` opens hidden context after the view settles (`closed` is the default). Scroll bars are left out, so the result does not depend on the machine's scroll bar setting.
 
 `time` prints how long the diff of two files takes to compute. The target is 25 ms off the main thread for two 3,000-line files with one line in ten changed; measure an optimised build.
 

@@ -12,6 +12,11 @@ package struct DiffLayout {
 
     package let document: DiffDocument
     package let metrics: DiffMetrics
+    package let picksLines: Bool
+    package let marks: [DiffLineMark]
+    private let marksByAddress: [DiffLineAddress: [DiffLineMark]]
+    package let addLaneWidth: CGFloat
+    package let markLaneWidth: CGFloat
     package private(set) var collapsed: Set<Int>
     package private(set) var counts: [ChangeCounts]
     /// Digits in the largest line number, which sizes the two number columns.
@@ -82,13 +87,21 @@ package struct DiffLayout {
     package init(document: DiffDocument, metrics: DiffMetrics, mode: DiffMode = .unified,
                  collapsed: Set<Int> = [], wrapsLines: Bool = true,
                  viewportWidth: CGFloat = .greatestFiniteMagnitude,
-                 fileWrapInfo: [Int: FileWrapInfo] = [:]) {
+                 fileWrapInfo: [Int: FileWrapInfo] = [:],
+                 picksLines: Bool = false, marks: [DiffLineMark] = []) {
         self.document = document
         self.metrics = metrics
         self.collapsed = collapsed
         self.wrapsLines = wrapsLines
         self.viewportWidth = viewportWidth
         self.fileWrapInfo = fileWrapInfo
+        self.picksLines = picksLines
+        self.marks = marks
+        var byAddress: [DiffLineAddress: [DiffLineMark]] = [:]
+        for mark in marks { byAddress[mark.address, default: []].append(mark) }
+        marksByAddress = byAddress
+        addLaneWidth = picksLines ? metrics.lineHeight + 2 : 0
+        markLaneWidth = Self.markLaneWidth(marks, mode: mode, metrics: metrics)
         counts = document.files.map(Self.counts(of:))
         numberDigits = Self.digits(for: document.files)
         projection = DiffRowProjection(document: document, mode: mode, collapsedFiles: collapsed,
@@ -321,10 +334,13 @@ package struct DiffLayout {
     }
 
     /// The same diff laid out again, keeping what has been learnt about it.
-    package func rebuilt(metrics: DiffMetrics, mode: DiffMode) -> DiffLayout {
+    package func rebuilt(metrics: DiffMetrics, mode: DiffMode,
+                         picksLines: Bool? = nil, marks: [DiffLineMark]? = nil) -> DiffLayout {
         var layout = DiffLayout(document: document, metrics: metrics, mode: mode, collapsed: collapsed,
                                 wrapsLines: wrapsLines, viewportWidth: viewportWidth,
-                                fileWrapInfo: fileWrapInfo)
+                                fileWrapInfo: fileWrapInfo,
+                                picksLines: picksLines ?? self.picksLines,
+                                marks: marks ?? self.marks)
         layout.holdsViewportWidth = holdsViewportWidth
         layout.rejected = rejected
         layout.offeredContext = offeredContext
@@ -769,6 +785,28 @@ package struct DiffLayout {
     /// numbers both sides; each side-by-side one numbers its own.
     package var gutterWidth: CGFloat {
         (mode == .unified ? 2 : 1) * numberColumnWidth + 2 * metrics.advance
+            + addLaneWidth + markLaneWidth
+    }
+
+    package func marks(at address: DiffLineAddress) -> [DiffLineMark] {
+        marksByAddress[address] ?? []
+    }
+
+    private static func markLaneWidth(_ marks: [DiffLineMark], mode: DiffMode,
+                                      metrics: DiffMetrics) -> CGFloat {
+        guard !marks.isEmpty else { return 0 }
+        struct LaneKey: Hashable {
+            let file: DiffFileID
+            let line: Int
+            let side: DiffSide?
+        }
+        var lanes: [LaneKey: CGFloat] = [:]
+        for mark in marks {
+            let key = LaneKey(file: mark.address.file, line: mark.address.lineNumber,
+                              side: mode == .sideBySide ? mark.address.side : nil)
+            lanes[key, default: 0] += GutterMarkStyle.width(of: mark, font: metrics.font)
+        }
+        return lanes.values.max() ?? 0
     }
 
     package var numberColumn: CGFloat { numberColumnWidth }

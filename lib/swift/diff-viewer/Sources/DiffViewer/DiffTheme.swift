@@ -29,6 +29,8 @@ public struct DiffTheme: Sendable, Equatable {
     public var fillerBackground: NSColor
     /// Behind selected source text.
     public var selectionBackground: NSColor
+    public var pickedBackground: NSColor
+    public var pickedGutter: NSColor
     /// Source text colours. A kind without one is drawn in `text`.
     public var syntax: [SyntaxColor: NSColor]
     /// Point size of the monospaced code font.
@@ -70,6 +72,8 @@ public struct DiffTheme: Sendable, Equatable {
             moveText: color(0x6E40C9, 0xC4B5FD),
             fillerBackground: color(0xEFF2F5, 0x1B2028),
             selectionBackground: color(0xB3D7FF, 0x3A5F8A),
+            pickedBackground: color(0xDDF4FF, 0x12304A),
+            pickedGutter: color(0xB6E3FF, 0x1B466C),
             syntax: [
                 .comment: color(0x59636E, 0x9198A1),
                 .keyword: color(0xCF222E, 0xFF7B72),

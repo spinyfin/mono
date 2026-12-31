@@ -209,6 +209,11 @@ extension DiffCanvasView {
     }
 
     package override func mouseDragged(with event: NSEvent) {
+        if pickDrag != nil {
+            autoscroll(with: event)
+            continuePick(at: convert(event.locationInWindow, from: nil))
+            return
+        }
         guard drag != nil else { return }
         dragAnnotation(to: convert(event.locationInWindow, from: nil))
         drag?.event = event
@@ -233,6 +238,7 @@ extension DiffCanvasView {
     package override func mouseUp(with event: NSEvent) {
         endDrag()
         releaseAnnotation(at: convert(event.locationInWindow, from: nil))
+        endPickDrag()
     }
 
     func endDrag() {

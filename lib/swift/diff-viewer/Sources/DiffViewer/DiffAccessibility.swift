@@ -42,8 +42,30 @@ extension DiffLayout {
             // A context row is one line, even where two columns show it; a
             // side-by-side change may hold two.
             let indices = old == new ? [old] : [old, new]
-            return indices.compactMap { $0 }.map { spokenLine(lines[$0], inFile: row.file) }.joined(separator: "; ")
+            var spoken = indices.compactMap { $0 }
+                .map { spokenLine(lines[$0], inFile: row.file) }.joined(separator: "; ")
+            let marks = marks(in: row, file: file, hunk: hunk, indices: indices)
+            if !marks.isEmpty {
+                spoken += ". Marks: " + marks.map(\.accessibilityLabel).joined(separator: ", ")
+            }
+            return spoken
         }
+    }
+
+    package func marks(in row: DiffRowPosition, file: DiffFile, hunk: Int,
+                       indices: [Int?]) -> [DiffLineMark] {
+        let lines = file.hunks[hunk].lines
+        var seen: Set<String> = []
+        var result: [DiffLineMark] = []
+        for index in indices.compactMap({ $0 }) {
+            for side in [DiffSide.old, .new] {
+                guard let address = lines[index].address(in: file.id, side: side) else { continue }
+                for mark in marks(at: address) where seen.insert(mark.id).inserted {
+                    result.append(mark)
+                }
+            }
+        }
+        return result
     }
 
     private func spokenGap(_ gap: Int, inFile file: Int) -> String {
@@ -110,6 +132,24 @@ extension DiffLayout {
 }
 
 extension DiffCanvasView {
+    package override func accessibilityCustomActions() -> [NSAccessibilityCustomAction]? {
+        guard layoutModel?.marks.isEmpty == false else { return nil }
+        return markNavigationActions
+    }
+
+    private var markNavigationActions: [NSAccessibilityCustomAction] {
+        [
+            NSAccessibilityCustomAction(name: "Next Mark") { [weak self] in
+                MainActor.assumeIsolated { self?.onMarkNavigate?(true) }
+                return true
+            },
+            NSAccessibilityCustomAction(name: "Previous Mark") { [weak self] in
+                MainActor.assumeIsolated { self?.onMarkNavigate?(false) }
+                return true
+            },
+        ]
+    }
+
     package override func isAccessibilityElement() -> Bool { true }
     package override func accessibilityRole() -> NSAccessibility.Role? { .group }
     package override func accessibilityLabel() -> String? { "Diff" }
@@ -192,10 +232,59 @@ extension DiffCanvasView {
             element.setAccessibilityRole(.staticText)
             element.setAccessibilityValue(description)
         }
+        element.setAccessibilityCustomActions(customActions(for: row, in: layout))
         element.setAccessibilityParent(self)
         let actions = annotationActions(for: row)
         if !actions.isEmpty { element.setAccessibilityCustomActions(actions) }
         return element
+    }
+
+    private func customActions(for row: DiffRowPosition,
+                               in layout: DiffLayout) -> [NSAccessibilityCustomAction] {
+        guard case let .lines(hunk, old, new) = layout[row] else { return [] }
+        let file = layout.diffFile(at: row.file)
+        let lines = file.hunks[hunk].lines
+        var actions: [NSAccessibilityCustomAction] = []
+        if layout.picksLines {
+            var picks: [(side: String, address: DiffLineAddress)] = []
+            if layout.mode == .sideBySide {
+                if let old, let address = lines[old].address(in: file.id, side: .old) {
+                    picks.append(("Old", address))
+                }
+                if let new, let address = lines[new].address(in: file.id, side: .new) {
+                    picks.append(("New", address))
+                }
+            } else {
+                let index = old ?? new
+                if let index {
+                    let side: DiffSide = lines[index].kind == .deletion ? .old : .new
+                    if let address = lines[index].address(in: file.id, side: side) {
+                        picks.append(("", address))
+                    }
+                }
+            }
+            for pick in picks {
+                let prefix = pick.side.isEmpty ? "" : "\(pick.side) "
+                let pickName = "Pick \(prefix)Line"
+                actions.append(NSAccessibilityCustomAction(name: pickName) { [weak self] in
+                    MainActor.assumeIsolated { self?.pick(pick.address, extending: false) }
+                    return true
+                })
+                let extendName = "Extend Picked Range to \(prefix)Line"
+                actions.append(NSAccessibilityCustomAction(name: extendName) { [weak self] in
+                    MainActor.assumeIsolated { self?.pick(pick.address, extending: true) }
+                    return true
+                })
+            }
+        }
+        let indices = old == new ? [old] : [old, new]
+        for mark in layout.marks(in: row, file: file, hunk: hunk, indices: indices) {
+            actions.append(NSAccessibilityCustomAction(name: mark.accessibilityLabel) { [weak self] in
+                MainActor.assumeIsolated { self?.onMarkClick?(mark) }
+                return true
+            })
+        }
+        return actions
     }
 
     /// The partner of a row that starts a move block, so VoiceOver can jump.

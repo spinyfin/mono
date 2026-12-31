@@ -136,13 +136,13 @@ extension DiffCanvasView {
         return !hit.isDescendant(of: self)
     }
 
-    package override func mouseMoved(with event: NSEvent) {
-        guard !annotations.isEmpty else { return super.mouseMoved(with: event) }
+    func moveAnnotationPointer(with event: NSEvent) {
+        guard !annotations.isEmpty else { return }
         let point = convert(event.locationInWindow, from: nil)
         hover(isObscured(event.locationInWindow) ? nil : annotationMark(at: point))
     }
 
-    package override func mouseExited(with event: NSEvent) {
+    func exitAnnotationPointer() {
         hover(nil)
     }
 
