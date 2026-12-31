@@ -44,8 +44,13 @@ Otherwise an existing open setup for the PR is updated, or one human-driven
 task is created. A repeat preserves checklist progress and existing plan
 prose. Named dependent work waits on that task; completing it uses the normal
 human completion flow. No worker runs for setup. Closing the implementation
-PR without merging archives setup; a plan task shared by another live PR
-remains open until all its PRs close unmerged.
+PR without merging archives a task this feature created once no other live PR
+needs it. A task that already existed (such as a plan task) stays open and
+keeps gating its dependents; only the closed PR's generated section is removed.
+This also applies when the originating item is already done, archived or
+deleted. Reopening the PR puts its accepted setup back for review, which
+restores the task or section; the reopen is seen once the originating item is
+back in a status whose PR is watched. Setup already completed is not reopened.
 
 Reject with `--verdict reject`; both verdicts require the ordinary structured
 outcome (`--summary-file`) explaining the evidence. Old blocked reports can

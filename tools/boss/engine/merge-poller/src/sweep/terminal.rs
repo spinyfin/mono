@@ -90,6 +90,20 @@ pub(crate) async fn settle_orphaned_revision_chain(
             crate::work::PrTerminalDisposition::ClosedUnmerged,
         ),
     };
+    // Keyed on the probe, not `close`: a PR merged into the wrong base was not
+    // closed, so its setup is still wanted.
+    let setup_close = match probe.state {
+        PrLifecycleState::ClosedUnmerged => crate::work::PrClose::ClosedUnmerged,
+        _ => crate::work::PrClose::Merged,
+    };
+    if let Err(err) = work_db.end_orphaned_required_human_setup_pr(chain, setup_close) {
+        tracing::warn!(
+            chain_root_id = %chain.chain_root_id,
+            pr_url = %chain.pr_url,
+            ?err,
+            "merge poller: failed to record the end of a PR with required setup",
+        );
+    }
     let settled = match work_db.settle_orphaned_revisions_after_pr_close(&chain.chain_root_id, &chain.pr_url, close) {
         Ok(settled) => settled,
         Err(err) => {

@@ -17,12 +17,18 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
         CREATE TABLE required_human_setup_prs (
             product_id TEXT NOT NULL REFERENCES products(id), pr_url TEXT NOT NULL,
             task_id TEXT REFERENCES tasks(id), closed_unmerged INTEGER NOT NULL DEFAULT 0,
+            created_task INTEGER NOT NULL DEFAULT 0, merged INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY(product_id, pr_url)
         );
         CREATE INDEX required_human_setup_task ON required_human_setup_prs(task_id);",
     )?;
     Ok(())
 }
+
+/// Review `reason` of an accepted gap put back for review by a PR reopen. Its
+/// gap may have been dispositioned since, which must not stop the setup
+/// being restored.
+pub(crate) const REOPENED_REVIEW_REASON: &str = "implementation PR reopened";
 
 pub(crate) fn enabled(conn: &Connection) -> Result<bool> {
     let value: Option<String> = conn
@@ -89,7 +95,7 @@ impl WorkDb {
                  FROM required_human_setup_reviews r JOIN origin_gaps g ON g.id = r.gap_id
                  JOIN tasks t ON t.id = g.origin_task_id JOIN tasks root ON root.id = g.chain_root_id
                  LEFT JOIN gatekeeper_events e ON e.id = r.event_id
-                 WHERE r.verdict IS NULL AND r.attempts < ?2 AND g.state = 'open'
+                 WHERE r.verdict IS NULL AND r.attempts < ?2 AND (g.state = 'open' OR r.reason = ?3)
                    AND t.deleted_at IS NULL AND root.pr_url IS NOT NULL
                    AND NOT EXISTS (SELECT 1 FROM required_human_setup_prs p
                      WHERE p.product_id = g.product_id AND p.pr_url = root.pr_url AND p.closed_unmerged = 1)
@@ -97,15 +103,22 @@ impl WorkDb {
                    AND (e.id IS NULL OR (e.state IN ('resolved', 'passthrough') AND {}))
                  ORDER BY g.created_at, g.id LIMIT ?1", crate::review_retry::REVIEW_RETRY_BACKOFF_ELAPSED_SQL,
             ))?;
-            stmt.query_map(params![slots as i64, crate::review_retry::MAX_REVIEW_ATTEMPTS], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                ))
-            })?
+            stmt.query_map(
+                params![
+                    slots as i64,
+                    crate::review_retry::MAX_REVIEW_ATTEMPTS,
+                    REOPENED_REVIEW_REASON
+                ],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                    ))
+                },
+            )?
             .collect::<rusqlite::Result<Vec<_>>>()?
         };
         for (gap_id, origin_id, root_id, execution_id, setup_json) in rows {

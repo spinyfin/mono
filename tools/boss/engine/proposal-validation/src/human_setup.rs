@@ -32,6 +32,26 @@ Reject with --outcome required-human-setup --verdict reject --summary-file
 cite the evidence. No other mutation or resolution may handle this review.
 "#;
 
+/// Drop this PR's generated setup section, keeping everything around it.
+pub fn without_task_section(existing: &str, pr_url: &str) -> String {
+    let start = format!("<!-- required-human-setup:{pr_url} -->");
+    let end = format!("<!-- /required-human-setup:{pr_url} -->");
+    let Some(from) = existing.find(&start) else {
+        return existing.to_owned();
+    };
+    let Some(to) = existing[from..].find(&end) else {
+        return existing.to_owned();
+    };
+    let before = existing[..from].trim_end();
+    let after = existing[from + to + end.len()..].trim_start();
+    let separator = if before.is_empty() || after.is_empty() {
+        ""
+    } else {
+        "\n\n"
+    };
+    format!("{before}{separator}{after}")
+}
+
 /// Replace only this PR's generated setup section, preserving plan prose and
 /// other PRs' setup sections when a plan task is reused.
 pub fn task_description(existing: &str, pr_url: &str, setup: &RequiredHumanSetup) -> String {

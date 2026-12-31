@@ -254,6 +254,149 @@ fn merges_into_plan_task_and_named_work_waits_until_human_completion() {
 }
 
 #[test]
+fn closing_the_pr_leaves_a_merged_into_plan_task_open_and_its_dependent_gated() {
+    let (_dir, db) = open_db();
+    let (origin, execution) = fixture(&db);
+    let plan = db
+        .create_task(
+            CreateTaskInput::builder()
+                .product_id(&origin.product_id)
+                .project_id(origin.project_id.as_ref().unwrap())
+                .name("Provision Apple distribution")
+                .description("Keep the existing project setup instructions.")
+                .human_driven(true)
+                .autostart(false)
+                .build(),
+        )
+        .unwrap();
+    let dependent = db
+        .create_task(
+            CreateTaskInput::builder()
+                .product_id(&origin.product_id)
+                .project_id(origin.project_id.as_ref().unwrap())
+                .name("Publish first beta")
+                .autostart(false)
+                .build(),
+        )
+        .unwrap();
+    let mut setup = setup();
+    setup.waiting_work_items.push(dependent.id.clone());
+    submit(&db, &origin, &execution, "plan", Some(&setup), false);
+    accept(&db, &origin, setup, Some(plan.id.clone()));
+    db.mark_chore_pr_closed_unmerged(&origin.id, PR).unwrap();
+    let plan = query_task(&db.connect().unwrap(), &plan.id).unwrap().unwrap();
+    assert_eq!(plan.status, TaskStatus::Todo);
+    assert_eq!(plan.description, "Keep the existing project setup instructions.");
+    let refused = db
+        .request_execution(
+            RequestExecutionInput::builder()
+                .work_item_id(&dependent.id)
+                .explicit_start(true)
+                .build(),
+        )
+        .unwrap_err();
+    assert!(refused.to_string().contains("gated by"));
+}
+
+#[test]
+fn reopening_a_closed_pr_reviews_the_accepted_gap_again_and_restores_setup() {
+    let (_dir, db) = open_db();
+    let (origin, execution) = fixture(&db);
+    submit(&db, &origin, &execution, "first", Some(&setup()), false);
+    accept(&db, &origin, setup(), None);
+    let first_id = human_tasks(&db, &origin)[0].id.clone();
+    db.mark_chore_pr_closed_unmerged(&origin.id, PR).unwrap();
+    db.update_work_item_as_actor(
+        &origin.id,
+        WorkItemPatch::builder().status("in_review").build(),
+        "human",
+    )
+    .unwrap();
+    db.reopen_required_human_setup_pr(&origin.product_id, PR).unwrap();
+    accept(&db, &origin, setup(), None);
+    let open: Vec<_> = human_tasks(&db, &origin)
+        .into_iter()
+        .filter(|t| !t.status.is_terminal())
+        .collect();
+    assert_eq!(open.len(), 1);
+    assert_ne!(open[0].id, first_id);
+    assert!(open[0].description.contains(PR));
+}
+
+#[test]
+fn closing_a_human_driven_origin_still_retires_its_setup() {
+    let (_dir, db) = open_db();
+    let (origin, execution) = fixture(&db);
+    submit(&db, &origin, &execution, "first", Some(&setup()), false);
+    accept(&db, &origin, setup(), None);
+    let gate = human_tasks(&db, &origin)[0].id.clone();
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET human_driven = 1 WHERE id = ?1", [&origin.id])
+        .unwrap();
+    db.mark_chore_pr_closed_unmerged(&origin.id, PR).unwrap();
+    let gate = query_task(&db.connect().unwrap(), &gate).unwrap().unwrap();
+    assert_eq!(gate.status, TaskStatus::Archived);
+}
+
+#[test]
+fn setup_of_an_archived_or_deleted_origin_is_retired_when_its_pr_closes() {
+    for deleted in [false, true] {
+        for with_revision in [false, true] {
+            let (_dir, db) = open_db();
+            let (origin, execution) = fixture(&db);
+            submit(&db, &origin, &execution, "first", Some(&setup()), false);
+            accept(&db, &origin, setup(), None);
+            let gate = human_tasks(&db, &origin)[0].id.clone();
+            if with_revision {
+                let revision = db
+                    .create_task(
+                        CreateTaskInput::builder()
+                            .product_id(&origin.product_id)
+                            .project_id(origin.project_id.as_ref().unwrap())
+                            .name("Address review feedback")
+                            .autostart(false)
+                            .build(),
+                    )
+                    .unwrap();
+                db.connect()
+                    .unwrap()
+                    .execute(
+                        "UPDATE tasks SET kind = 'revision', parent_task_id = ?2, status = 'in_review' WHERE id = ?1",
+                        params![revision.id, origin.id],
+                    )
+                    .unwrap();
+            }
+            let retire = if deleted {
+                "UPDATE tasks SET deleted_at = '1' WHERE id = ?1"
+            } else {
+                "UPDATE tasks SET status = 'archived' WHERE id = ?1"
+            };
+            db.connect().unwrap().execute(retire, [&origin.id]).unwrap();
+            let chains = db.list_orphaned_in_review_revision_chains().unwrap();
+            assert_eq!(chains.len(), 1, "deleted={deleted} with_revision={with_revision}");
+            db.end_orphaned_required_human_setup_pr(&chains[0], PrClose::ClosedUnmerged)
+                .unwrap();
+            let gate = query_task(&db.connect().unwrap(), &gate).unwrap().unwrap();
+            assert_eq!(gate.status, TaskStatus::Archived);
+        }
+    }
+}
+
+#[test]
+fn setup_verdicts_do_not_count_toward_the_autonomous_resolution_streak() {
+    let (_dir, db) = open_db();
+    let (origin, execution) = fixture(&db);
+    for key in ["first", "second"] {
+        submit(&db, &origin, &execution, key, Some(&setup()), false);
+        accept(&db, &origin, setup(), None);
+    }
+    let conn = db.connect().unwrap();
+    let streak = crate::gatekeeper::consecutive_autonomous_resolutions_in_tx(&conn, &origin.id).unwrap();
+    assert_eq!(streak, 0);
+}
+
+#[test]
 fn kill_switch_keeps_gap_only_and_refuses_an_inflight_acceptance() {
     let (_dir, db) = open_db();
     let (origin, execution) = fixture(&db);

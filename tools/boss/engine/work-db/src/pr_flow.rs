@@ -2305,6 +2305,7 @@ impl WorkDb {
                 %pr_url,
                 "mark_chore_pr_closed_unmerged: skipping human-driven row — only `boss task complete --summary` closes it",
             );
+            commit_and_publish(tx, pending, self.event_bus())?;
             return Ok(None);
         }
         // An `active` row with an unfinished writer belongs to that run; do
