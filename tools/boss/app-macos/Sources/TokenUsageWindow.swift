@@ -15,6 +15,18 @@ enum TokenUsageRangePreset: String, CaseIterable, Identifiable {
         case .custom: return "Custom"
         }
     }
+
+    /// Inclusive `[since, until]` the rows, series and drill-down queries use.
+    func queryInterval(now: Date, customSince: Date, customUntil: Date) -> (since: Date, until: Date) {
+        switch self {
+        case .h24: return (now.addingTimeInterval(-86_400), now)
+        case .d7: return (now.addingTimeInterval(-7 * 86_400), now)
+        case .d30: return (now.addingTimeInterval(-30 * 86_400), now)
+        case .d90: return (now.addingTimeInterval(-90 * 86_400), now)
+        case .all: return (Date(timeIntervalSince1970: 0), now)
+        case .custom: return (customSince, customUntil)
+        }
+    }
 }
 
 enum TokenUsageTab: String, CaseIterable, Identifiable {
@@ -212,6 +224,9 @@ struct TokenUsageWindow: View {
     @State private var selectedComparisonTarget: ExperimentComparisonTarget?
     @State private var requestedExperimentUsageKey: String?
     @State private var reachedStageOnly = false
+    /// The Experiments tab reads an experiment over its whole life unless told
+    /// to follow the window's range.
+    @State private var experimentPeriod: ExperimentPeriod = .wholeLife
     @State private var selectedExperimentDriver: String? = nil
     @State private var preserveFiltersOnNextExperimentChange = false
     @State private var rollUpRevisions: Bool
@@ -476,6 +491,10 @@ struct TokenUsageWindow: View {
             guard hasAppeared, tab == .experiments else { return }
             requestExperimentComparison()
         }
+        .onChange(of: experimentPeriod) { _, _ in
+            guard hasAppeared, tab == .experiments else { return }
+            requestExperimentComparison()
+        }
         .onChange(of: reachedStageOnly) { _, _ in
             guard hasAppeared, tab == .experiments else { return }
             requestExperimentComparison()
@@ -525,6 +544,7 @@ struct TokenUsageWindow: View {
             guard tab == .experiments, selectedComparisonTarget == nil, let entries else { return }
             let options = ExperimentComparisonBuilder.pickerOptions(
                 registered: entries,
+                finished: chatModel.experimentRegistry.finished,
                 observed: toolbarExperiments
             )
             if let first = options.first?.target {
@@ -785,6 +805,7 @@ struct TokenUsageWindow: View {
             } else if tab == .experiments {
                 HStack(spacing: 8) {
                     experimentsTabPicker
+                    ExperimentPeriodPicker(selection: $experimentPeriod)
                     if let stage = activeExperimentPrimaryStage {
                         experimentsCohortPicker(stage: stage)
                     }
@@ -900,6 +921,10 @@ struct TokenUsageWindow: View {
         )
     }
 
+    private var experimentsReadAllTime: Bool {
+        experimentPeriod.isAllTime(range: range)
+    }
+
     private func primaryStageForTarget(_ target: ExperimentComparisonTarget?) -> String? {
         guard let key = target?.experimentKey else { return nil }
         if let outcomes = chatModel.experimentOutcomes.report?.outcomes, outcomes.experiment == key,
@@ -907,7 +932,7 @@ struct TokenUsageWindow: View {
         {
             return stage
         }
-        return chatModel.experimentRegistry.entries?.first(where: { $0.key == key })?.primaryStage
+        return chatModel.experimentRegistry.listedEntries?.first(where: { $0.key == key })?.primaryStage
     }
 
     private var activeExperimentPrimaryStage: String? {
@@ -920,7 +945,7 @@ struct TokenUsageWindow: View {
 
     private var availableExperimentDrivers: [String] {
         guard let key = effectiveComparisonTarget?.experimentKey else { return [] }
-        let entry = chatModel.experimentRegistry.entries?.first(where: { $0.key == key })
+        let entry = chatModel.experimentRegistry.listedEntries?.first(where: { $0.key == key })
         let outcomes = chatModel.experimentOutcomes.report?.outcomes
         let matched = outcomes?.experiment == key ? outcomes : nil
         let treatmentDrivers = matched?.arms.first(where: { $0.arm == "treatment" })?.byDriver.map(\.driver) ?? []
@@ -1485,7 +1510,11 @@ struct TokenUsageWindow: View {
     }
 
     private var experimentsFingerprint: String {
-        "\(range.rawValue)-\(customSince.timeIntervalSince1970)-\(customUntil.timeIntervalSince1970)-\(estimateUsd)-\(effectiveComparisonTarget?.id ?? "")-\(effectiveReachedStage)-\(selectedExperimentDriver ?? "")"
+        // The window's range only matters while the tab follows it.
+        let period = experimentPeriod == .wholeLife
+            ? experimentPeriod.rawValue
+            : "\(range.rawValue)-\(customSince.timeIntervalSince1970)-\(customUntil.timeIntervalSince1970)"
+        return "\(period)-\(estimateUsd)-\(effectiveComparisonTarget?.id ?? "")-\(effectiveReachedStage)-\(selectedExperimentDriver ?? "")"
     }
 
     private var experimentComparisonLoading: Bool {
@@ -1507,12 +1536,12 @@ struct TokenUsageWindow: View {
         switch target {
         case .sol:
             guard let report = chatModel.solComparison.report else { return nil }
-            return .sol(report: report, isAllTime: range == .all)
+            return .sol(report: report, isAllTime: experimentsReadAllTime)
         case .experiment(let key):
             let matchingUsage = requestedExperimentUsageKey == key ? chatModel.experimentUsage.report : nil
             let outcomesReport = chatModel.experimentOutcomes.report
             let hasMatchingOutcomes = outcomesReport?.outcomes.experiment == key
-            let registryEntries = chatModel.experimentRegistry.entries
+            let registryEntries = chatModel.experimentRegistry.listedEntries
             guard registryEntries != nil || outcomesReport != nil,
                   matchingUsage != nil || hasMatchingOutcomes
             else { return nil }
@@ -1525,7 +1554,8 @@ struct TokenUsageWindow: View {
                 estimateUsd: estimateUsd,
                 driverFilter: selectedExperimentDriver,
                 outcomesLoading: chatModel.experimentOutcomes.loading,
-                outcomesError: chatModel.experimentOutcomes.error
+                outcomesError: chatModel.experimentOutcomes.error,
+                isAllTime: experimentsReadAllTime
             )
         }
     }
@@ -1568,22 +1598,7 @@ struct TokenUsageWindow: View {
 
     private func makeQuery() -> TokenUsageQuery {
         let now = Date()
-        let until: Date
-        let since: Date
-        switch range {
-        case .h24:
-            until = now; since = now.addingTimeInterval(-86_400)
-        case .d7:
-            until = now; since = now.addingTimeInterval(-7 * 86_400)
-        case .d30:
-            until = now; since = now.addingTimeInterval(-30 * 86_400)
-        case .d90:
-            until = now; since = now.addingTimeInterval(-90 * 86_400)
-        case .all:
-            until = now; since = Date(timeIntervalSince1970: 0)
-        case .custom:
-            until = customUntil; since = customSince
-        }
+        let (since, until) = range.queryInterval(now: now, customSince: customSince, customUntil: customUntil)
         var groupBy: [UsageDimension] = []
         if let groupPrimary { groupBy.append(groupPrimary) }
         if groupPrimary != nil, let groupSecondary { groupBy.append(groupSecondary) }
@@ -1763,12 +1778,14 @@ struct TokenUsageWindow: View {
         experimentsInvalidated = false
         lastExperimentsFingerprint = experimentsFingerprint
         let rows = makeQuery()
+        // The roster-only reads keep the window's bounds: nothing they count is shown.
         let sinceOpt: Int64? = range == .all ? nil : rows.sinceEpochS
         let untilOpt: Int64? = range == .all ? nil : rows.untilEpochS
+        let shown = experimentPeriod.bounds(range: range, rows: rows, now: Date())
 
         switch effectiveComparisonTarget {
         case .sol:
-            chatModel.requestSolComparison(since: sinceOpt, until: untilOpt, clearingReport: clearingReports)
+            chatModel.requestSolComparison(since: shown.since, until: shown.until, clearingReport: clearingReports)
             if chatModel.experimentRegistry.entries == nil {
                 chatModel.requestExperimentOutcomes(ExperimentOutcomesQuery(
                     experiment: nil,
@@ -1782,8 +1799,8 @@ struct TokenUsageWindow: View {
                 [UsageFilter(dimension: .driver, values: [$0])]
             } ?? []
             chatModel.requestExperimentUsage(TokenUsageQuery(
-                sinceEpochS: rows.sinceEpochS,
-                untilEpochS: rows.untilEpochS,
+                sinceEpochS: shown.usageSince,
+                untilEpochS: shown.usageUntil,
                 filters: driverFilters,
                 groupBy: [.experimentArm],
                 rollUpRevisions: true,
@@ -1794,8 +1811,8 @@ struct TokenUsageWindow: View {
             ), clearingReport: clearingReports)
             chatModel.requestExperimentOutcomes(ExperimentOutcomesQuery(
                 experiment: key,
-                sinceEpochS: sinceOpt,
-                untilEpochS: untilOpt,
+                sinceEpochS: shown.since,
+                untilEpochS: shown.until,
                 reachedStage: effectiveReachedStage
             ), clearingReport: clearingReports)
         case nil:
@@ -1808,24 +1825,33 @@ struct TokenUsageWindow: View {
     }
 
     private func applyDrillDown(experiment: String, arm: String) {
-        let next = ExperimentNavigation.drillDownToBreakdown(experiment: experiment, arm: arm)
+        let next = ExperimentNavigation.drillDownToBreakdown(
+            experiment: experiment,
+            arm: arm,
+            period: experimentPeriod,
+            currentRange: range
+        )
         preserveFiltersOnNextExperimentChange = selectedExperiment != next.selectedExperiment
         selectedExperiment = next.selectedExperiment
         groupPrimary = next.groupPrimary
         groupSecondary = next.groupSecondary
         selectedFilterValues = next.selectedFilterValues
+        range = next.range
         tab = next.tab
     }
 
     private func applyJumpToOverTime(experiment: String) {
         let next = ExperimentNavigation.jumpToOverTime(
             experiment: experiment,
-            existingFilters: selectedFilterValues
+            existingFilters: selectedFilterValues,
+            period: experimentPeriod,
+            currentRange: range
         )
         selectedExperiment = next.selectedExperiment
         groupPrimary = next.groupPrimary
         groupSecondary = next.groupSecondary
         selectedFilterValues = next.selectedFilterValues
+        range = next.range
         tab = next.tab
     }
 

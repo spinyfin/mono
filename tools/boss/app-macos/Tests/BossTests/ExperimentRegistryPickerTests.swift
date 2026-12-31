@@ -35,6 +35,33 @@ final class ExperimentRegistryPickerTests: XCTestCase {
         try XCTUnwrap(ExperimentOutcomesReport.parse(data: Data(json.utf8)))
     }
 
+    func testExperimentsReadTheWholeExperimentUnlessTheWindowRangeIsChosen() {
+        let rows = TokenUsageQuery(sinceEpochS: 1_000, untilEpochS: 2_000, filters: [], groupBy: [],
+            rollUpRevisions: false, estimateUsd: false)
+        let now = Date(timeIntervalSince1970: 5_000)
+        let everything = ExperimentPeriod.Bounds(since: nil, until: nil, usageSince: 0, usageUntil: 5_000)
+        XCTAssertEqual(ExperimentPeriod.wholeLife.bounds(range: .d7, rows: rows, now: now), everything)
+        XCTAssertEqual(ExperimentPeriod.windowRange.bounds(range: .all, rows: rows, now: now), everything)
+        XCTAssertEqual(
+            ExperimentPeriod.windowRange.bounds(range: .d7, rows: rows, now: now),
+            ExperimentPeriod.Bounds(since: 1_000, until: 2_000, usageSince: 1_000, usageUntil: 2_000))
+    }
+
+    func testFinishedExperimentsStayInThePickerWithoutRunsInTheWindow() throws {
+        let report = try decodeWireReport(#"""
+        {
+          "master_switch_on": true,
+          "experiments": [{"key":"investigation_routing","state":"split","splits":true}],
+          "finished_experiments": [{"key":"post_merge_review_sonnet","state":"finished","splits":false}],
+          "outcomes": {"experiment":"investigation_routing","arms":[],"notes":[]}
+        }
+        """#)
+        let options = ExperimentComparisonBuilder.pickerOptions(
+            registered: report.experiments, finished: report.finishedExperiments ?? [], observed: [])
+        let finished = try XCTUnwrap(options.first { $0.target == .experiment("post_merge_review_sonnet") })
+        XCTAssertEqual(finished.label, "post_merge_review_sonnet (finished)")
+    }
+
     func testCompactBuildReportKeepsStageAndActualUseSeparateFromAssignment() throws {
         let report = try decodeWireReport(#"""
         {

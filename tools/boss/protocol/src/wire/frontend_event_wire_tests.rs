@@ -2504,6 +2504,7 @@ fn tag_cases_8() -> Vec<TagCase> {
                 report: crate::ExperimentOutcomesReport {
                     master_switch_on: true,
                     experiments: vec![],
+                    finished_experiments: Vec::new(),
                     outcomes: crate::ExperimentOutcomes::builder().build(),
                 },
             },
@@ -2973,7 +2974,6 @@ fn driver_throttling_storm_condition_round_trips_over_conditions_result_wire() {
 
 #[path = "frontend_event_field_tests.rs"]
 mod field_tests;
-
 fn candidate_details() -> crate::CandidateDetails {
     crate::CandidateDetails {
         candidate: crate::CandidateTask::builder()

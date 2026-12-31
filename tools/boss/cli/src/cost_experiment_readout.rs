@@ -111,6 +111,7 @@ fn metric_line(metric: &ExperimentMetricEstimate) -> String {
         ExperimentMetricVerdict::TreatmentBetter => "; treatment better",
         ExperimentMetricVerdict::TreatmentWorse => "; treatment worse",
         ExperimentMetricVerdict::NoClearDifference => "; no clear difference",
+        ExperimentMetricVerdict::CannotTell => "; cannot tell",
     });
     if let Some(reason) = &metric.reason {
         line.push_str(&format!(" ({reason})"));

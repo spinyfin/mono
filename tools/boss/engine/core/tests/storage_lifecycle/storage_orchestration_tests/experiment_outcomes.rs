@@ -905,6 +905,9 @@ fn live_no_pr_first_launch_from_comparison_records_does_not_move_verdict_or_fami
         55
     );
     let settled_verdict = settled_health.verdict.unwrap();
-    assert_eq!(settled_verdict.state, ExperimentVerdictState::NoClearDifference);
-    assert!(settled_verdict.detail.contains("Sample-ratio mismatch"));
+    assert_eq!(settled_verdict.state, ExperimentVerdictState::CannotTell);
+    assert_eq!(
+        settled_verdict.cannot_tell_reason.as_deref(),
+        Some("arm sizes do not match the configured split")
+    );
 }

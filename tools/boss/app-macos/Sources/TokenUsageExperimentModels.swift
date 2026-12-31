@@ -809,6 +809,9 @@ struct ExperimentOutcomes: Codable, Equatable, Hashable, Sendable {
 struct ExperimentOutcomesReport: Codable, Equatable, Hashable, Sendable {
     var masterSwitchOn: Bool
     var experiments: [ExperimentListEntry]
+    /// Closed experiments, each with state `finished`. An older engine omits
+    /// the field.
+    var finishedExperiments: [ExperimentListEntry]? = nil
     var outcomes: ExperimentOutcomes
 
     static func parse(_ value: Any) -> ExperimentOutcomesReport? {
@@ -954,6 +957,7 @@ struct ExperimentOutcomesQuery: Equatable, Sendable {
 /// refreshes and per-key failures do not clear the Experiments picker.
 struct ExperimentRegistryState: Equatable, Sendable {
     var entries: [ExperimentListEntry]?
+    var finished: [ExperimentListEntry] = []
     var masterSwitchOn: Bool?
     /// Error from a registry fetch when no roster is held. Per-experiment
     /// outcome failures remain on `ExperimentOutcomesSessionState`.
@@ -961,6 +965,7 @@ struct ExperimentRegistryState: Equatable, Sendable {
 
     mutating func receive(_ report: ExperimentOutcomesReport) {
         entries = report.experiments
+        finished = report.finishedExperiments ?? []
         masterSwitchOn = report.masterSwitchOn
         error = nil
     }
@@ -973,6 +978,11 @@ struct ExperimentRegistryState: Equatable, Sendable {
 
     mutating func clearError() {
         error = nil
+    }
+
+    /// Registered then finished entries; nil while no roster is held.
+    var listedEntries: [ExperimentListEntry]? {
+        entries.map { $0 + finished }
     }
 }
 

@@ -57,6 +57,37 @@ pub(super) fn lines(health: &ExperimentHealth, tz: &DisplayTz) -> Vec<String> {
     lines
 }
 
+/// The headline verdict of each cohort: the same title, numbers and limits the
+/// app's Experiments view shows. An older engine sends none.
+pub(super) fn verdict_lines(health: &ExperimentHealth) -> Vec<String> {
+    let mut lines = Vec::new();
+    for cohort in std::iter::once(&health.overall).chain(&health.by_driver) {
+        let Some(verdict) = &cohort.verdict else {
+            continue;
+        };
+        let label = cohort.driver.as_deref().unwrap_or("overall");
+        lines.push(format!("  Token signal ({label}): {}", verdict.title()));
+        if let Some(explanation) = &verdict.explanation {
+            lines.push(format!("    {explanation}"));
+        }
+        let number = |value: Option<f64>| value.map_or_else(|| "unknown".to_owned(), |v| format!("{v:.0}"));
+        let effect = match (verdict.delta, verdict.interval_low, verdict.interval_high) {
+            (Some(delta), Some(low), Some(high)) => {
+                format!("; delta {delta:.0}, approximate 95% interval {low:.0} to {high:.0}")
+            }
+            _ => String::new(),
+        };
+        lines.push(format!(
+            "    {}: treatment {} vs control {}{effect}",
+            verdict.metric,
+            number(verdict.treatment),
+            number(verdict.control),
+        ));
+        lines.extend(verdict.caveats.iter().map(|caveat| format!("    {caveat}")));
+    }
+    lines
+}
+
 fn balance_lines(balance: &boss_protocol::ExperimentBalance) -> Vec<String> {
     let mut lines =
         vec!["  Balance checks: enrolled families before PR/stage exclusions; warnings do not withhold deltas.".into()];
@@ -309,6 +340,47 @@ mod tests {
         assert!(
             text.contains(
                 "control: 1 known qualifying events, 1.00/day over 1.0 days; 3 runs with unknown qualification (count is a lower bound; 2 runs before 2026-12-03T17:50:39Z (qualification not recorded); 1 run after 2026-12-03T17:50:39Z launched without a qualification record)"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_cannot_tell_headline_prints_the_reason_interval_and_caveat() {
+        let cohort = serde_json::json!({
+            "sample_ratio": {"treatment_families": 40, "control_families": 40,
+                "expected_treatment_share": 0.5, "two_sided_p_value": 1.0,
+                "warning": false},
+            "arms": [],
+            "excluded": [],
+            "verdict": {
+                "state": "cannot_tell",
+                "metric": "Mean tokens / merged family",
+                "treatment": 195.0,
+                "control": 200.0,
+                "delta": -5.0,
+                "interval_low": -6.0,
+                "interval_high": -4.0,
+                "treatment_measured_families": 40,
+                "control_measured_families": 40,
+                "detail": "Approximate 95% interval, clustered by family.",
+                "cannot_tell_reason": "cache writes cannot be compared between the arms",
+                "caveats": [
+                    "Cache writes are recorded nowhere for 2 treatment and 0 control runs, so their totals omit them."
+                ]
+            }
+        });
+        let health: ExperimentHealth =
+            serde_json::from_value(serde_json::json!({"overall": cohort, "by_driver": []})).unwrap();
+        let text = verdict_lines(&health).join("\n");
+        assert!(
+            text.contains("Cannot tell: cache writes cannot be compared between the arms"),
+            "{text}"
+        );
+        assert!(text.contains("delta -5, approximate 95% interval -6 to -4"), "{text}");
+        assert!(
+            text.contains(
+                "Cache writes are recorded nowhere for 2 treatment and 0 control runs, so their totals omit them."
             ),
             "{text}"
         );

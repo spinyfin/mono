@@ -64,6 +64,13 @@ pub(super) fn experiment_outcome_lines(
         }
     }
 
+    if !report.finished_experiments.is_empty() {
+        lines.push("Finished experiments (`boss cost experiment <key>` reads their results):".to_owned());
+        for entry in &report.finished_experiments {
+            lines.push(format!("  {}  {}", entry.key, entry.description));
+        }
+    }
+
     let outcomes = &report.outcomes;
     lines.push(String::new());
     match &outcomes.experiment {
@@ -108,6 +115,7 @@ pub(super) fn experiment_outcome_lines(
         ));
     }
     if let Some(health) = &outcomes.health {
+        lines.extend(experiment_health::verdict_lines(health));
         lines.extend(experiment_health::lines(health, tz));
     }
     lines.extend(experiment_readout::readout_lines(outcomes));

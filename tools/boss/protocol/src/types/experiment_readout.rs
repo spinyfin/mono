@@ -35,7 +35,10 @@ pub enum ExperimentMetricVerdict {
     TreatmentBetter,
     /// The whole interval favours control.
     TreatmentWorse,
+    /// The interval includes zero.
     NoClearDifference,
+    /// A guard held the comparison back; the reason says which.
+    CannotTell,
 }
 
 /// One metric's treatment and control values, their difference and its
@@ -63,7 +66,8 @@ pub struct ExperimentMetricEstimate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interval_high: Option<f64>,
     pub verdict: ExperimentMetricVerdict,
-    /// Why there is no verdict, or why a clear one was held back.
+    /// Why there is no verdict, why a clear one was held back, or how the
+    /// values were compared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }

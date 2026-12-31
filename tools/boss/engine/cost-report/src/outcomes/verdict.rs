@@ -11,6 +11,9 @@ use super::cost::{
 use super::measurement::{
     ClassCoverage, family_has_settled_execution, measure_family_runs, measure_run, run_is_settled,
 };
+use super::verdict_guards::{
+    self, ArmUnits, CacheWriteComparison, CacheWriteReporting, GuardInputs, Interval, compare_cache_writes,
+};
 use super::{
     CONTROL, Enrolment, ExperimentOutcomesOptions, FamilyOutcomeRecord, MIN_COMPARABLE_FAMILIES_PER_ARM, StageScope,
     TREATMENT, enrolment, run_stage,
@@ -47,6 +50,9 @@ pub(super) struct ReviewBatchesCheck {
 
 #[derive(Default)]
 pub(super) struct VerdictContext {
+    /// Judge with the earlier rules: any gap or class difference stops a
+    /// verdict, which then reads "No clear difference".
+    pub legacy_rules: bool,
     pub ratio_warning: bool,
     pub sample_ratio: Option<SampleRatioCheck>,
     pub guardrail: Option<GuardrailCheck>,
@@ -91,6 +97,10 @@ impl HeadlineMetric<'_> {
     fn is_per_run(&self) -> bool {
         matches!(self, Self::StagePerRun(_))
     }
+
+    fn units(&self) -> &'static str {
+        if self.is_per_run() { "runs" } else { "families" }
+    }
 }
 
 #[derive(Default, bon::Builder)]
@@ -105,8 +115,15 @@ struct Sample {
     unmeasured_runs: u64,
     #[builder(default)]
     unmeasured_families: u64,
+    /// Families left out of `families` because one of their runs is partly
+    /// measured. Zero under the legacy rules, which count such a family.
+    #[builder(default)]
+    partial_families: u64,
     #[builder(default)]
     classes: ClassCoverage,
+    /// Cache-write reporting of the runs counted in `families`.
+    #[builder(default)]
+    writes: CacheWriteReporting,
     #[builder(default)]
     priced_usd: Vec<(f64, f64)>,
     #[builder(default)]
@@ -153,6 +170,21 @@ impl Sample {
         self.unmeasured_runs + self.unmeasured_families + self.blocking_partial_runs()
     }
 
+    /// Families for a per-family metric, runs for a per-run one.
+    fn units(&self, per_run: bool) -> ArmUnits {
+        if per_run {
+            ArmUnits {
+                measured: self.families.iter().map(|v| v.1).sum::<f64>() as u64,
+                left_out: self.unmeasured_runs + self.blocking_partial_runs(),
+            }
+        } else {
+            ArmUnits {
+                measured: self.families.len() as u64,
+                left_out: self.unmeasured_families + self.partial_families,
+            }
+        }
+    }
+
     fn usd_mean(&self, per_run: bool) -> Option<f64> {
         let weight: f64 = self.priced_usd.iter().map(|v| v.1).sum();
         let merged = (!per_run).then_some((
@@ -189,11 +221,20 @@ impl Sample {
     }
 }
 
+/// How `sample` turns recorded runs into token totals.
+#[derive(Clone, Copy)]
+struct Counting {
+    /// The earlier rules, which count a partly measured run as it stands.
+    legacy_rules: bool,
+    /// Take separately reported cache writes out of every total.
+    without_cache_writes: bool,
+}
+
 /// Keep a measured family's headline total. A family that never ran the
 /// headline stage is a real zero in the per-finished-family mean, not a
 /// missing value. Unmeasured and partial runs in other stages do not count:
 /// they do not contribute to the headline.
-fn add_finished_family(sample: &mut Sample, family: &FamilyOutcomeRecord, stage: Option<&str>) {
+fn add_finished_family(sample: &mut Sample, family: &FamilyOutcomeRecord, stage: Option<&str>, counting: Counting) {
     sample.merged_families += 1;
     if !has_launched_run(family) {
         if family_is_kiro_first(family) {
@@ -218,14 +259,22 @@ fn add_finished_family(sample: &mut Sample, family: &FamilyOutcomeRecord, stage:
         .filter(|run| stage.is_none_or(|stage| run_stage(run) == stage))
         .collect();
     if !credit_billed {
+        let partial_before = sample.blocking_partial_runs();
         let (tokens, unmeasured) = measure_family_runs(stage_runs.iter().copied(), &mut sample.classes);
+        let partial = sample.blocking_partial_runs() > partial_before;
         // A token-billed family with no runs in this stage contributes a real zero.
         let tokens = if stage_runs.is_empty() { Some(0) } else { tokens };
         sample.unmeasured_runs += unmeasured;
-        if let Some(tokens) = tokens {
-            sample.families.push((tokens as f64, 1.0));
-        } else {
-            sample.unmeasured_families += 1;
+        match tokens {
+            None => sample.unmeasured_families += 1,
+            Some(_) if partial && !counting.legacy_rules => sample.partial_families += 1,
+            Some(tokens) => {
+                let mut removed = 0;
+                for run in &stage_runs {
+                    removed += sample.writes.count(run, counting.without_cache_writes);
+                }
+                sample.families.push(((tokens - removed) as f64, 1.0));
+            }
         }
     }
     if family_is_kiro_first(family) || launched.iter().all(|run| crate::is_credit_billed(run)) {
@@ -250,6 +299,7 @@ fn sample(
     options: &ExperimentOutcomesOptions<'_>,
     scope: Option<StageScope<'_>>,
     metric: HeadlineMetric<'_>,
+    counting: Counting,
 ) -> Sample {
     let mut sample = Sample::default();
     let run_scope = matches!(metric, HeadlineMetric::StagePerRun(_))
@@ -286,12 +336,12 @@ fn sample(
         match metric {
             HeadlineMetric::TokensPerMergedFamily => {
                 if family.merged {
-                    add_finished_family(&mut sample, family, None);
+                    add_finished_family(&mut sample, family, None, counting);
                 }
             }
             HeadlineMetric::StagePerFinishedFamily(stage) => {
                 if family.merged {
-                    add_finished_family(&mut sample, family, Some(stage));
+                    add_finished_family(&mut sample, family, Some(stage), counting);
                 }
             }
             HeadlineMetric::StagePerRun(stage) => {
@@ -311,9 +361,13 @@ fn sample(
                     for run in &settled_runs {
                         match measure_run(run) {
                             Some(measured) => {
-                                tokens += measured.tokens;
-                                runs += 1;
+                                let partial = !measured.missing.is_empty();
                                 sample.note_coverage(measured.present, measured.missing);
+                                if partial && !counting.legacy_rules {
+                                    continue;
+                                }
+                                tokens += measured.tokens - sample.writes.count(run, counting.without_cache_writes);
+                                runs += 1;
                             }
                             None => sample.unmeasured_runs += 1,
                         }
@@ -375,8 +429,23 @@ pub(super) fn build(
             ExperimentPrimaryMetric::TokensPerRun => HeadlineMetric::StagePerRun(scope.primary_stage),
         },
     };
-    let treatment = sample(families, TREATMENT, options, scope, metric);
-    let control = sample(families, CONTROL, options, scope, metric);
+    let arms = |counting| {
+        (
+            sample(families, TREATMENT, options, scope, metric, counting),
+            sample(families, CONTROL, options, scope, metric, counting),
+        )
+    };
+    let mut counting = Counting {
+        legacy_rules: context.legacy_rules,
+        without_cache_writes: false,
+    };
+    let (mut treatment, mut control) = arms(counting);
+    if !context.legacy_rules
+        && compare_cache_writes(&treatment.writes, &control.writes) == CacheWriteComparison::WithoutCacheWrites
+    {
+        counting.without_cache_writes = true;
+        (treatment, control) = arms(counting);
+    }
     // Randomization uses settled enrolled families, independently of merge or stage reach.
     let settled_enrolled = |arm| {
         families
@@ -400,6 +469,7 @@ pub(super) fn build(
             super::health::expected_treatment_share(options),
         );
         settled_context = VerdictContext {
+            legacy_rules: context.legacy_rules,
             ratio_warning: ratio.warning,
             sample_ratio: Some(SampleRatioCheck {
                 treatment_families,
@@ -591,13 +661,23 @@ fn format_effect_clause(metric: HeadlineMetric<'_>, delta: f64, low: f64, high: 
 
 fn summarize(t: &Sample, c: &Sample, metric: HeadlineMetric<'_>, context: &VerdictContext) -> ExperimentVerdict {
     use ExperimentVerdictState::*;
-    let ratio_warning = context.ratio_warning;
+    let legacy = context.legacy_rules;
     let metric_label = metric.label();
     let metric_phrase = metric.phrase();
     let treatment = t.mean();
     let control = c.mean();
-    let incomparable = t.classes.classes_differ(&c.classes);
-    let incomplete = t.incomplete() + c.incomplete() + u64::from(incomparable);
+    let treatment_units = t.units(metric.is_per_run());
+    let control_units = c.units(metric.is_per_run());
+    let incomplete = if legacy {
+        t.incomplete() + c.incomplete() + u64::from(t.classes.classes_differ(&c.classes))
+    } else {
+        treatment_units.left_out + control_units.left_out
+    };
+    let cache_writes = if legacy {
+        CacheWriteComparison::AllTokens
+    } else {
+        compare_cache_writes(&t.writes, &c.writes)
+    };
     let minimum = MIN_COMPARABLE_FAMILIES_PER_ARM;
     let t_comp = t.comparison_families;
     let c_comp = c.comparison_families;
@@ -631,80 +711,135 @@ fn summarize(t: &Sample, c: &Sample, metric: HeadlineMetric<'_>, context: &Verdi
         .detail(format!("Need at least {MIN_COMPARABLE_FAMILIES_PER_ARM} comparison families and {MIN_COMPARABLE_FAMILIES_PER_ARM} measured families per arm."))
         .explanation(too_early_explanation)
         .build();
-    if t_comp.min(c_comp) < minimum || t_meas.min(c_meas) < minimum {
+    let enough_measured = t_meas.min(c_meas) >= minimum;
+    // With enough families but too few of them measured because data is
+    // missing, waiting longer is not the answer, so say what is wrong.
+    let measured_short_by_gaps =
+        !legacy && !enough_measured && (treatment_units.too_much_left_out() || control_units.too_much_left_out());
+    if t_comp.min(c_comp) < minimum || (!enough_measured && !measured_short_by_gaps) {
         if incomplete > 0 {
             result.detail = format!("{} {}", result.detail, incomplete_so_far(t, c));
         }
         return result;
     }
-    let (Some(t_mean), Some(c_mean)) = (treatment, control) else {
-        return result;
-    };
-    let delta = t_mean - c_mean;
     // Approximate, pointwise normal interval, not a sequential stopping rule.
-    let radius = 1.96 * (t.variance(t_mean) + c.variance(c_mean)).sqrt();
-    let low = delta - radius;
-    let high = delta + radius;
-    result.delta = Some(delta);
-    result.interval_low = Some(low);
-    result.interval_high = Some(high);
-    result.state = if ratio_warning || incomplete > 0 || radius == 0.0 {
-        NoClearDifference
-    } else if high < 0.0 {
-        Promising
-    } else if low > 0.0 {
-        NotPromising
-    } else {
-        NoClearDifference
-    };
-    result.detail = match (ratio_warning.then_some("Sample-ratio mismatch; resolve sample health before interpreting the signal."), incomplete > 0) {
-        (Some(message), true) => format!("{message} {}", coverage_detail(t, c)),
-        (Some(message), false) => message.into(),
-        (None, true) => coverage_detail(t, c),
-        (None, false) if radius == 0.0 => {
-            "No observed variation; uncertainty cannot be established from this sample.".into()
+    let interval = match (treatment, control) {
+        (Some(t_mean), Some(c_mean)) if t_meas.min(c_meas) >= 2 => {
+            let delta = t_mean - c_mean;
+            let radius = 1.96 * (t.variance(t_mean) + c.variance(c_mean)).sqrt();
+            Some(Interval {
+                delta,
+                low: delta - radius,
+                high: delta + radius,
+                control: c_mean,
+            })
         }
-        (None, false) => {
-            "Approximate 95% interval, clustered by family. Token signal only; review quality guardrails. Repeated looks are not an adoption test.".into()
-        }
+        _ => None,
     };
-    if incomparable {
-        result
-            .detail
-            .push_str(" Arms report different token classes; coverage is not comparable.");
-    }
-
-    let usd_delta = t
-        .usd_mean(metric.is_per_run())
-        .zip(c.usd_mean(metric.is_per_run()))
-        .map(|(tm, cm)| tm - cm);
     let guardrail_clause = format_guardrail_clause(context);
-    let effect = format_effect_clause(metric, delta, low, high, usd_delta);
-    result.explanation = Some(if ratio_warning {
-        let srm_detail = format_srm_detail(context);
-        let cov_note = if incomplete > 0 {
+    let effect = interval.map(|i| {
+        let usd_delta = t
+            .usd_mean(metric.is_per_run())
+            .zip(c.usd_mean(metric.is_per_run()))
+            .filter(|_| cache_writes == CacheWriteComparison::AllTokens)
+            .map(|(tm, cm)| tm - cm);
+        format_effect_clause(metric, i.delta, i.low, i.high, usd_delta)
+    });
+    result.delta = interval.map(|i| i.delta);
+    result.interval_low = interval.map(|i| i.low);
+    result.interval_high = interval.map(|i| i.high);
+    let direction = match interval {
+        Some(i) if i.high < 0.0 => Promising,
+        Some(i) if i.low > 0.0 => NotPromising,
+        _ => NoClearDifference,
+    };
+    const INTERVAL_NOTE: &str = "Approximate 95% interval, clustered by family. Token signal only; review quality guardrails. Repeated looks are not an adoption test.";
+
+    if legacy {
+        let Some(i) = interval else {
+            return result;
+        };
+        let incomparable = t.classes.classes_differ(&c.classes);
+        let ratio_warning = context.ratio_warning;
+        result.state = if ratio_warning || incomplete > 0 || i.low == i.high {
+            NoClearDifference
+        } else {
+            direction
+        };
+        result.detail = match (
+            ratio_warning.then_some("Sample-ratio mismatch; resolve sample health before interpreting the signal."),
+            incomplete > 0,
+        ) {
+            (Some(message), true) => format!("{message} {}", coverage_detail(t, c)),
+            (Some(message), false) => message.into(),
+            (None, true) => coverage_detail(t, c),
+            (None, false) if i.low == i.high => {
+                "No observed variation; uncertainty cannot be established from this sample.".into()
+            }
+            (None, false) => INTERVAL_NOTE.into(),
+        };
+        if incomparable {
+            result
+                .detail
+                .push_str(" Arms report different token classes; coverage is not comparable.");
+        }
+        let effect = effect.unwrap_or_default();
+        result.explanation = Some(if ratio_warning {
+            let srm_detail = format_srm_detail(context);
+            let cov_note = if incomplete > 0 {
+                format!(
+                    " with incomplete token coverage ({})",
+                    coverage_summary(t, c, incomparable)
+                )
+            } else {
+                String::new()
+            };
             format!(
-                " with incomplete token coverage ({})",
+                "Sample-ratio mismatch ({srm_detail}) prevents interpreting tokens {metric_phrase}{cov_note}. Observed (not interpretable): {effect}{guardrail_clause}."
+            )
+        } else if incomplete > 0 {
+            format!(
+                "Incomplete token coverage ({}) prevents establishing a clear signal: {effect}{guardrail_clause}.",
                 coverage_summary(t, c, incomparable)
             )
+        } else if i.low == i.high {
+            format!(
+                "No observed token variation across {t_meas} treatment and {c_meas} control families for tokens {metric_phrase}: {effect}{guardrail_clause}."
+            )
         } else {
-            String::new()
-        };
-        format!(
-            "Sample-ratio mismatch ({srm_detail}) prevents interpreting tokens {metric_phrase}{cov_note}. Observed (not interpretable): {effect}{guardrail_clause}."
-        )
-    } else if incomplete > 0 {
-        format!(
-            "Incomplete token coverage ({}) prevents establishing a clear signal: {effect}{guardrail_clause}.",
-            coverage_summary(t, c, incomparable)
-        )
-    } else if radius == 0.0 {
-        format!(
-            "No observed token variation across {t_meas} treatment and {c_meas} control families for tokens {metric_phrase}: {effect}{guardrail_clause}."
-        )
-    } else {
-        format!("{effect}{guardrail_clause}.")
-    });
+            format!("{effect}{guardrail_clause}.")
+        });
+        return result;
+    }
+
+    let inputs = GuardInputs {
+        ratio_warning: context.ratio_warning,
+        treatment: treatment_units,
+        control: control_units,
+        cache_writes,
+        treatment_unrecorded_share: t.writes.unrecorded_share(),
+        control_unrecorded_share: c.writes.unrecorded_share(),
+        interval,
+    };
+    let guards = verdict_guards::tripped(&inputs);
+    result.caveats = verdict_guards::caveats(&inputs, &t.writes, &c.writes, metric.units());
+    result.detail = INTERVAL_NOTE.into();
+    if let Some(headline) = guards.first() {
+        result.state = CannotTell;
+        result.cannot_tell_reason = Some(headline.reason().to_owned());
+        let sample_ratio = format_srm_detail(context);
+        let mut explanation: Vec<String> = guards
+            .iter()
+            .map(|guard| verdict_guards::sentence(*guard, &inputs, &sample_ratio, metric.units()))
+            .collect();
+        if let Some(effect) = effect {
+            explanation.push(format!("Measured, but not a verdict: {effect}{guardrail_clause}."));
+        }
+        result.explanation = Some(explanation.join(" "));
+    } else if let Some(effect) = effect {
+        result.state = direction;
+        result.explanation = Some(format!("{effect}{guardrail_clause}."));
+    }
     result
 }
 
@@ -792,31 +927,42 @@ mod tests {
     }
 
     #[test]
-    fn missing_measurements_or_ratio_warning_withhold_directional_call() {
+    fn too_many_gaps_or_a_ratio_warning_cannot_tell() {
         let mut t = observations(10.0, 30);
         let c = observations(100.0, 30);
-        assert_eq!(
-            summarize(
-                &t,
-                &c,
-                HeadlineMetric::TokensPerMergedFamily,
-                &VerdictContext {
-                    ratio_warning: true,
-                    ..Default::default()
-                },
-            )
-            .state,
-            ExperimentVerdictState::NoClearDifference
-        );
-        t.unmeasured_runs = 1;
-        let incomplete = summarize(
+        let judge =
+            |t: &Sample, context: &VerdictContext| summarize(t, &c, HeadlineMetric::TokensPerMergedFamily, context);
+        let ratio = judge(
             &t,
-            &c,
-            HeadlineMetric::TokensPerMergedFamily,
-            &VerdictContext::default(),
+            &VerdictContext {
+                ratio_warning: true,
+                ..Default::default()
+            },
         );
-        assert_eq!(incomplete.state, ExperimentVerdictState::NoClearDifference);
-        assert!(incomplete.detail.contains("1 run unmeasured/credit-billed"));
+        assert_eq!(ratio.state, ExperimentVerdictState::CannotTell);
+        assert_eq!(
+            ratio.cannot_tell_reason.as_deref(),
+            Some("arm sizes do not match the configured split")
+        );
+        // Two of 32 treatment families are unmeasured: above the 5% tolerance.
+        t.unmeasured_runs = 2;
+        t.unmeasured_families = 2;
+        let incomplete = judge(&t, &VerdictContext::default());
+        assert_eq!(incomplete.state, ExperimentVerdictState::CannotTell);
+        assert_eq!(
+            incomplete.cannot_tell_reason.as_deref(),
+            Some("too much token data is missing")
+        );
+        assert!(incomplete.delta.is_some() && incomplete.interval_low.is_some());
+        let legacy = judge(
+            &t,
+            &VerdictContext {
+                legacy_rules: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(legacy.state, ExperimentVerdictState::NoClearDifference);
+        assert!(legacy.detail.contains("2 runs unmeasured/credit-billed"));
     }
 
     #[test]
@@ -1048,10 +1194,22 @@ mod tests {
         families[0].runs[0].output_tokens = None;
         let partial = super::super::build_experiment_outcomes_with_options(&families, &options);
         let partial_verdict = partial.health.unwrap().overall.verdict.unwrap();
-        assert_eq!(partial_verdict.state, ExperimentVerdictState::NoClearDifference);
-        assert!(partial_verdict.detail.contains("Incomplete token coverage"));
-        assert!(partial_verdict.detail.contains("1 run partially measured"));
-        assert_eq!(partial_verdict.treatment, verdict.treatment);
+        assert_eq!(partial_verdict.state, ExperimentVerdictState::Promising);
+        assert_eq!(partial_verdict.treatment_measured_families, 29);
+        assert_eq!(
+            partial_verdict.caveats,
+            ["Left out for missing or partial token data: 1 of 30 treatment and 0 of 30 control families."]
+        );
+        let legacy = ExperimentOutcomesOptions {
+            legacy_verdict_rules: true,
+            ..options.clone()
+        };
+        let legacy_report = super::super::build_experiment_outcomes_with_options(&families, &legacy);
+        let legacy_verdict = legacy_report.health.unwrap().overall.verdict.unwrap();
+        assert_eq!(legacy_verdict.state, ExperimentVerdictState::NoClearDifference);
+        assert!(legacy_verdict.detail.contains("Incomplete token coverage"));
+        assert!(legacy_verdict.detail.contains("1 run partially measured"));
+        assert_eq!(legacy_verdict.treatment, verdict.treatment);
     }
 
     fn claude_run(id: impl Into<String>, stage: &str, tokens: i64) -> boss_engine_storage_values::CostRunRecord {
@@ -1125,23 +1283,143 @@ mod tests {
         assert!(!verdict.detail.contains("Incomplete token coverage"));
     }
 
+    /// 40 families an arm. The first `partial` treatment families lack a token
+    /// class their driver reports.
+    fn verdict_with_partial_families(treatment_tokens: i64, partial: usize) -> ExperimentVerdict {
+        let mut families = Vec::new();
+        for (arm, offset) in [(TREATMENT, treatment_tokens), (CONTROL, 100_000)] {
+            for i in 0..40 {
+                let mut run = claude_run(format!("{arm}-{i}"), "filed_work", offset + (i % 2) as i64 * 100);
+                if arm == TREATMENT && i < partial {
+                    run.cache_creation_tokens = None;
+                }
+                families.push(enrolled_family(arm, format!("{arm}-{i}"), "claude", vec![run]));
+            }
+        }
+        let options = ExperimentOutcomesOptions {
+            experiment: Some("example"),
+            primary_stage: Some("filed_work"),
+            ..Default::default()
+        };
+        super::super::build_experiment_outcomes_with_options(&families, &options)
+            .health
+            .unwrap()
+            .overall
+            .verdict
+            .unwrap()
+    }
+
     #[test]
-    fn a_missing_class_the_other_arm_reports_withholds_a_directional_call() {
-        let mut t = observations(10.0, 30);
-        let mut c = observations(100.0, 30);
-        t.classes.present.extend(["input", "output", "cache_read"]);
-        t.classes.partial_missing = vec![["cache_creation"].into_iter().collect()];
-        c.classes
-            .present
-            .extend(["input", "output", "cache_read", "cache_creation"]);
-        let verdict = summarize(
-            &t,
-            &c,
-            HeadlineMetric::TokensPerMergedFamily,
-            &VerdictContext::default(),
+    fn partial_families_are_left_out_up_to_five_percent_of_an_arm() {
+        assert!(verdict_with_partial_families(10_000, 0).caveats.is_empty());
+        for left_out in [1, 2] {
+            let verdict = verdict_with_partial_families(10_000, left_out);
+            assert_eq!(verdict.state, ExperimentVerdictState::Promising);
+            assert_eq!(verdict.treatment_measured_families, 40 - left_out as u64);
+            assert_eq!(
+                verdict.caveats,
+                [format!(
+                    "Left out for missing or partial token data: {left_out} of 40 treatment and 0 of 40 control families."
+                )]
+            );
+        }
+        let above = verdict_with_partial_families(10_000, 3);
+        assert_eq!(above.state, ExperimentVerdictState::CannotTell);
+        assert_eq!(
+            above.cannot_tell_reason.as_deref(),
+            Some("too much token data is missing")
         );
-        assert_eq!(verdict.state, ExperimentVerdictState::NoClearDifference);
-        assert!(verdict.detail.contains("1 run partially measured"));
+    }
+
+    #[test]
+    fn uneven_gaps_cannot_tell_a_difference_they_could_explain() {
+        // About 4% fewer tokens, with 5% of the treatment arm left out.
+        assert_eq!(
+            verdict_with_partial_families(96_000, 0).state,
+            ExperimentVerdictState::Promising
+        );
+        let uneven = verdict_with_partial_families(96_000, 2);
+        assert_eq!(uneven.state, ExperimentVerdictState::CannotTell);
+        assert_eq!(
+            uneven.cannot_tell_reason.as_deref(),
+            Some("missing token data could explain the difference")
+        );
+        assert!(uneven.interval_high.unwrap() < 0.0);
+    }
+
+    /// An arm of `n` one-run families: `high_count` of them use `high` tokens
+    /// and the rest one token, which sets the arm's mean and spread.
+    fn skewed_arm(arm: &str, driver: &str, n: usize, high_count: usize, high: i64) -> Vec<FamilyOutcomeRecord> {
+        (0..n)
+            .map(|i| {
+                let tokens = if i < high_count { high } else { 1 };
+                let mut run = claude_run(format!("{arm}-{i}"), "filed_work", tokens);
+                run.driver = Some(driver.to_owned());
+                // Codex records no cache writes; its input already holds them.
+                run.cache_creation_tokens = (driver == "claude").then_some(0);
+                enrolled_family(arm, format!("{arm}-{i}"), driver, vec![run])
+            })
+            .collect()
+    }
+
+    /// Verdicts under the old and the current rules, plus the difference and its
+    /// interval radius as shares of the control mean.
+    fn old_and_new(families: &[FamilyOutcomeRecord]) -> (ExperimentVerdict, ExperimentVerdict, f64, f64) {
+        let judge = |legacy_verdict_rules| {
+            let options = ExperimentOutcomesOptions {
+                experiment: Some("example"),
+                primary_stage: Some("filed_work"),
+                legacy_verdict_rules,
+                ..Default::default()
+            };
+            super::super::build_experiment_outcomes_with_options(families, &options)
+                .health
+                .unwrap()
+                .overall
+                .verdict
+                .unwrap()
+        };
+        let (old, new) = (judge(true), judge(false));
+        let control = new.control.unwrap();
+        let effect = new.delta.unwrap() / control;
+        let radius = (new.interval_high.unwrap() - new.interval_low.unwrap()) / 2.0 / control;
+        (old, new, effect, radius)
+    }
+
+    #[test]
+    fn a_large_sample_with_one_unmeasured_run_reads_its_difference() {
+        // 122 and 108 measured families, about 43% fewer tokens, give or take 36%.
+        let mut families = skewed_arm(TREATMENT, "claude", 122, 32, 217_300);
+        families.extend(skewed_arm(CONTROL, "claude", 108, 28, 385_700));
+        let mut unmeasured = claude_run("unmeasured", "filed_work", 0);
+        unmeasured.input_tokens = None;
+        unmeasured.output_tokens = None;
+        unmeasured.cache_read_tokens = None;
+        unmeasured.cache_creation_tokens = None;
+        families.push(enrolled_family(TREATMENT, "unmeasured", "claude", vec![unmeasured]));
+
+        let (old, new, effect, radius) = old_and_new(&families);
+        assert!((effect + 0.43).abs() < 0.01, "{effect}");
+        assert!((radius - 0.36).abs() < 0.01, "{radius}");
+        assert_eq!(old.state, ExperimentVerdictState::NoClearDifference);
+        assert_eq!(new.state, ExperimentVerdictState::Promising);
+        assert_eq!(
+            new.caveats,
+            ["Left out for missing or partial token data: 1 of 123 treatment and 0 of 108 control families."]
+        );
+    }
+
+    #[test]
+    fn a_provider_that_counts_cache_writes_in_input_does_not_hide_a_difference() {
+        // 38 and 43 families, about 73% fewer tokens, give or take 31%.
+        let mut families = skewed_arm(TREATMENT, "claude", 38, 19, 54_000);
+        families.extend(skewed_arm(CONTROL, "codex", 43, 22, 195_450));
+
+        let (old, new, effect, radius) = old_and_new(&families);
+        assert!((effect + 0.73).abs() < 0.01, "{effect}");
+        assert!((radius - 0.31).abs() < 0.01, "{radius}");
+        assert_eq!(old.state, ExperimentVerdictState::NoClearDifference);
+        assert_eq!(new.state, ExperimentVerdictState::Promising);
     }
 
     #[test]
@@ -1248,29 +1526,189 @@ mod tests {
                     ExperimentVerdictState::Promising
                 );
             }
-            // Entirely different reporting capabilities across arms remain unsafe.
-            for family in &mut families {
-                let arm = if family.family_root.starts_with(TREATMENT) {
-                    TREATMENT
-                } else {
-                    CONTROL
-                };
-                family.runs = vec![if arm == TREATMENT {
-                    agy_run(&family.family_root, "filed_work", 100)
-                } else {
-                    claude_run(&family.family_root, "filed_work", 1000)
-                }];
+        }
+    }
+
+    /// 30 families an arm, each one run on the arm's driver.
+    fn verdict_across_drivers(treatment_driver: &str, control_driver: &str) -> ExperimentVerdict {
+        let mut families = Vec::new();
+        for (arm, driver, offset) in [
+            (TREATMENT, treatment_driver, 10_000),
+            (CONTROL, control_driver, 100_000),
+        ] {
+            for i in 0..30 {
+                let mut run = claude_run(format!("{arm}-{i}"), "filed_work", offset + i * 100);
+                run.driver = Some(driver.to_owned());
+                // Only Claude reports cache writes, here 50k a run.
+                run.cache_creation_tokens = (driver == "claude").then_some(50_000);
+                families.push(enrolled_family(arm, format!("{arm}-{i}"), driver, vec![run]));
             }
-            let report = super::super::build_experiment_outcomes_with_options(
-                &families,
-                &ExperimentOutcomesOptions {
-                    experiment: Some("example"),
-                    ..Default::default()
-                },
+        }
+        let options = ExperimentOutcomesOptions {
+            experiment: Some("example"),
+            ..Default::default()
+        };
+        super::super::build_experiment_outcomes_with_options(&families, &options)
+            .health
+            .unwrap()
+            .overall
+            .verdict
+            .unwrap()
+    }
+
+    #[test]
+    fn writes_counted_inside_input_compare_with_writes_reported_separately() {
+        let verdict = verdict_across_drivers("claude", "codex");
+        assert_eq!(verdict.state, ExperimentVerdictState::Promising);
+        // The treatment total keeps its 50k of writes.
+        assert_eq!(verdict.treatment, Some(61_450.0));
+        assert_eq!(
+            verdict.caveats,
+            [
+                "Only one arm reports cache writes as their own class; the other arm's input already includes them, so all tokens are compared."
+            ]
+        );
+    }
+
+    #[test]
+    fn writes_recorded_nowhere_in_one_arm_come_out_of_both() {
+        let verdict = verdict_across_drivers("claude", boss_protocol::DRIVER_SLUG_AGY_3P);
+        assert_eq!(verdict.state, ExperimentVerdictState::Promising);
+        assert_eq!(verdict.treatment, Some(11_450.0));
+        assert!(
+            verdict.caveats[0].starts_with("Cache writes are left out of both arms"),
+            "{:?}",
+            verdict.caveats
+        );
+    }
+
+    #[test]
+    fn no_fair_cache_write_comparison_cannot_tell() {
+        let verdict = verdict_across_drivers(boss_protocol::DRIVER_SLUG_AGY_3P, "codex");
+        assert_eq!(verdict.state, ExperimentVerdictState::CannotTell);
+        assert_eq!(
+            verdict.cannot_tell_reason.as_deref(),
+            Some("cache writes cannot be compared between the arms")
+        );
+        assert!(verdict.delta.is_some());
+    }
+
+    /// `unrecorded_per_family` of `runs_per_family` treatment runs omit writes
+    /// (agy-3p); the rest are Codex with writes already in input. Control is
+    /// Claude reporting the same true total, writes separate.
+    fn omitted_write_families(
+        n_families: usize,
+        runs_per_family: usize,
+        unrecorded_families: usize,
+        unrecorded_per_family: usize,
+    ) -> Vec<FamilyOutcomeRecord> {
+        let mut families = Vec::new();
+        for i in 0..n_families {
+            let bump = (i % 5) as i64;
+            let mut runs = Vec::new();
+            for r in 0..runs_per_family {
+                let mut run = claude_run(format!("t-{i}-{r}"), "filed_work", 200 + bump);
+                if i < unrecorded_families && r < unrecorded_per_family {
+                    run.driver = Some(boss_protocol::DRIVER_SLUG_AGY_3P.to_owned());
+                    run.input_tokens = Some(100 + bump);
+                    run.cache_creation_tokens = None;
+                } else {
+                    run.driver = Some("codex".to_owned());
+                    run.input_tokens = Some(200 + bump);
+                    run.cache_creation_tokens = None;
+                }
+                runs.push(run);
+            }
+            families.push(enrolled_family(TREATMENT, format!("t-{i}"), "codex", runs));
+        }
+        for i in 0..n_families {
+            let bump = (i % 5) as i64;
+            let mut runs = Vec::new();
+            for r in 0..runs_per_family {
+                let mut run = claude_run(format!("c-{i}-{r}"), "filed_work", 200 + bump);
+                run.driver = Some("claude".to_owned());
+                run.input_tokens = Some(100 + bump);
+                run.cache_creation_tokens = Some(100);
+                runs.push(run);
+            }
+            families.push(enrolled_family(CONTROL, format!("c-{i}"), "claude", runs));
+        }
+        families
+    }
+
+    fn omitted_write_verdict(
+        n_families: usize,
+        runs_per_family: usize,
+        unrecorded_families: usize,
+        unrecorded_per_family: usize,
+    ) -> ExperimentVerdict {
+        let families = omitted_write_families(n_families, runs_per_family, unrecorded_families, unrecorded_per_family);
+        let options = ExperimentOutcomesOptions {
+            experiment: Some("example"),
+            primary_stage: Some("filed_work"),
+            ..Default::default()
+        };
+        super::super::build_experiment_outcomes_with_options(&families, &options)
+            .health
+            .unwrap()
+            .overall
+            .verdict
+            .unwrap()
+    }
+
+    #[test]
+    fn omitted_writes_within_five_percent_cannot_make_a_promising_headline() {
+        // 200 one-run families: 5% (10) and 4% (8) agy-3p runs whose omitted
+        // writes are the whole mean gap against Claude.
+        for unrecorded in [10, 8] {
+            let verdict = omitted_write_verdict(200, 1, unrecorded, 1);
+            assert_eq!(
+                verdict.state,
+                ExperimentVerdictState::CannotTell,
+                "unrecorded={unrecorded} {verdict:?}"
             );
-            let verdict = report.health.unwrap().overall.verdict.unwrap();
-            assert_eq!(verdict.state, ExperimentVerdictState::NoClearDifference);
-            assert!(verdict.detail.contains("coverage is not comparable"));
+            assert_eq!(
+                verdict.cannot_tell_reason.as_deref(),
+                Some("cache writes cannot be compared between the arms")
+            );
+            assert!(verdict.interval_high.unwrap() < 0.0, "{verdict:?}");
+        }
+    }
+
+    #[test]
+    fn historical_codex_zero_and_current_none_are_not_a_removed_write_comparison() {
+        for placeholder in [Some(0), None] {
+            let mut families = Vec::new();
+            for (arm, driver, offset, writes) in [
+                (TREATMENT, "codex", 10_000, placeholder),
+                (CONTROL, boss_protocol::DRIVER_SLUG_AGY_3P, 100_000, None),
+            ] {
+                for i in 0..30 {
+                    let mut run = claude_run(format!("{arm}-{i}"), "filed_work", offset + i as i64 * 100);
+                    run.driver = Some(driver.to_owned());
+                    run.cache_creation_tokens = writes;
+                    families.push(enrolled_family(arm, format!("{arm}-{i}"), driver, vec![run]));
+                }
+            }
+            let options = ExperimentOutcomesOptions {
+                experiment: Some("example"),
+                ..Default::default()
+            };
+            let verdict = super::super::build_experiment_outcomes_with_options(&families, &options)
+                .health
+                .unwrap()
+                .overall
+                .verdict
+                .unwrap();
+            assert_eq!(verdict.state, ExperimentVerdictState::CannotTell, "{placeholder:?}");
+            assert!(
+                !verdict
+                    .caveats
+                    .iter()
+                    .any(|caveat| caveat.starts_with("Cache writes are left out of both arms")),
+                "{placeholder:?} {:?}",
+                verdict.caveats
+            );
         }
     }
 
@@ -1455,16 +1893,12 @@ mod tests {
             ..Default::default()
         };
         let srm = summarize(&t_zero, &c_zero, HeadlineMetric::TokensPerMergedFamily, &ctx_srm);
-        assert_eq!(srm.state, ExperimentVerdictState::NoClearDifference);
+        assert_eq!(srm.state, ExperimentVerdictState::CannotTell);
         let srm_exp = srm.explanation.expect("srm explanation");
-        assert!(srm_exp.contains("Sample-ratio mismatch"), "{srm_exp}");
+        assert!(srm_exp.contains("Arm sizes do not match"), "{srm_exp}");
         assert!(srm_exp.contains("40 treatment vs 10 control"), "{srm_exp}");
         assert!(srm_exp.contains("p=0.002 < 0.01"), "{srm_exp}");
-        assert!(
-            srm_exp.contains("prevents interpreting tokens per merged family"),
-            "{srm_exp}"
-        );
-        assert!(srm_exp.contains("Observed (not interpretable):"), "{srm_exp}");
+        assert!(srm_exp.contains("Measured, but not a verdict:"), "{srm_exp}");
         assert!(srm_exp.contains("tokens per merged family"), "{srm_exp}");
     }
 
@@ -1562,24 +1996,22 @@ mod tests {
         };
 
         let mut t_incomplete = priced(observations(10_000.0, 30), 0.30);
-        t_incomplete.unmeasured_runs = 1;
-        t_incomplete.unmeasured_families = 1;
+        t_incomplete.unmeasured_runs = 2;
+        t_incomplete.unmeasured_families = 2;
         let incomplete = summarize(
             &t_incomplete,
             &priced(observations(100_000.0, 30), 0.90),
             HeadlineMetric::StagePerFinishedFamily("filed_work"),
             &shortfall,
         );
-        assert_eq!(incomplete.state, ExperimentVerdictState::NoClearDifference);
+        assert_eq!(incomplete.state, ExperimentVerdictState::CannotTell);
         let incomplete_exp = incomplete.explanation.expect("incomplete");
         assert!(
             incomplete_exp.contains(
-                "Incomplete token coverage (treatment: 1 run unmeasured/credit-billed, 1 family unmeasured merged, 0 runs partially measured; control: 0 runs unmeasured/credit-billed, 0 families unmeasured merged, 0 runs partially measured)"
+                "Token data is missing or partial for 2 of 32 treatment and 0 of 30 control families; more than 5% of an arm stops a verdict."
             ),
             "{incomplete_exp}"
         );
-        assert!(!incomplete_exp.contains("threshold 0"), "{incomplete_exp}");
-        assert!(!incomplete_exp.contains("2 treatment"), "{incomplete_exp}");
         assert!(
             incomplete_exp.contains("fewer tokens per filed work finished family"),
             "{incomplete_exp}"
@@ -1592,9 +2024,9 @@ mod tests {
         );
 
         let mut t_mismatch = priced(observations(10_000.0, 30), 0.30);
-        t_mismatch.classes.present.extend(["input", "output"]);
+        t_mismatch.writes.in_input = 30;
         let mut c_mismatch = priced(observations(100_000.0, 30), 0.90);
-        c_mismatch.classes.present.extend(["input", "output", "cache_read"]);
+        c_mismatch.writes.unrecorded = 30;
         let class_only = summarize(
             &t_mismatch,
             &c_mismatch,
@@ -1602,8 +2034,9 @@ mod tests {
             &shortfall,
         );
         let class_exp = class_only.explanation.expect("class mismatch");
-        assert!(class_exp.contains("arms report different token classes"), "{class_exp}");
-        assert!(!class_exp.contains("threshold 0"), "{class_exp}");
+        assert!(class_exp.contains("cannot be taken out of both"), "{class_exp}");
+        // The arms' prices cover different writes, so no cost delta is shown.
+        assert!(!class_exp.contains("≈$"), "{class_exp}");
         assert!(class_exp.contains("guardrail sample 28/40 not reached"), "{class_exp}");
 
         let srm_ctx = VerdictContext {
@@ -1627,7 +2060,7 @@ mod tests {
         assert!(srm_exp.contains("p=0.009"), "{srm_exp}");
         assert!(srm_exp.contains(" < 0.01"), "{srm_exp}");
         assert!(!srm_exp.contains("p=0.010"), "{srm_exp}");
-        assert!(srm_exp.contains("Observed (not interpretable):"), "{srm_exp}");
+        assert!(srm_exp.contains("Measured, but not a verdict:"), "{srm_exp}");
         assert!(srm_exp.contains("≈$0.60/family less"), "{srm_exp}");
         assert!(srm_exp.contains("95% interval"), "{srm_exp}");
         assert!(srm_exp.contains("guardrail sample 28/40 not reached"), "{srm_exp}");
@@ -1659,12 +2092,10 @@ mod tests {
             HeadlineMetric::TokensPerMergedFamily,
             &shortfall,
         );
-        assert_eq!(zero_var.state, ExperimentVerdictState::NoClearDifference);
+        assert_eq!(zero_var.state, ExperimentVerdictState::CannotTell);
         let zero_exp = zero_var.explanation.expect("zero variance");
         assert!(
-            zero_exp.contains(
-                "No observed token variation across 30 treatment and 30 control families for tokens per merged family"
-            ),
+            zero_exp.contains("The measured samples show no variation"),
             "{zero_exp}"
         );
         assert!(zero_exp.contains("50k more tokens per merged family"), "{zero_exp}");
@@ -1900,11 +2331,11 @@ mod tests {
         let health = report.health.unwrap();
         assert!(health.overall.sample_ratio.warning);
         let exp = health.overall.verdict.unwrap().explanation.expect("srm pipeline");
-        assert!(exp.contains("Sample-ratio mismatch"), "{exp}");
+        assert!(exp.contains("Arm sizes do not match"), "{exp}");
         assert!(exp.contains("16 treatment vs 16 control families"), "{exp}");
         assert!(exp.contains("p="), "{exp}");
         assert!(exp.contains(" < 0.01"), "{exp}");
-        assert!(exp.contains("Observed (not interpretable):"), "{exp}");
+        assert!(exp.contains("Measured, but not a verdict:"), "{exp}");
         assert!(exp.contains("≈$"), "{exp}");
         assert!(exp.contains("guardrail"), "{exp}");
     }
@@ -1939,9 +2370,10 @@ mod tests {
             .unwrap()
             .explanation
             .expect("incomplete pipeline");
-        assert!(incomplete_exp.contains("Incomplete token coverage"), "{incomplete_exp}");
-        assert!(incomplete_exp.contains("1 run partially measured"), "{incomplete_exp}");
-        assert!(!incomplete_exp.contains("threshold 0"), "{incomplete_exp}");
+        assert!(
+            incomplete_exp.contains("Token data is missing or partial for 1 of 16 treatment"),
+            "{incomplete_exp}"
+        );
         assert!(incomplete_exp.contains("guardrail"), "{incomplete_exp}");
         assert!(incomplete_exp.contains("95% interval"), "{incomplete_exp}");
 
@@ -1972,7 +2404,7 @@ mod tests {
             .unwrap()
             .explanation
             .expect("zero variance pipeline");
-        assert!(zero_exp.contains("No observed token variation"), "{zero_exp}");
+        assert!(zero_exp.contains("show no variation"), "{zero_exp}");
         assert!(
             zero_exp.contains("50k more tokens per filed work finished family"),
             "{zero_exp}"

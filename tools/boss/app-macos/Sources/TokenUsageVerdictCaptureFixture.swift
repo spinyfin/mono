@@ -4,7 +4,7 @@ extension ExperimentComparisonBuilder {
     /// Representative report data for the clear, early, incomplete, expanded,
     /// and inapplicable scenarios, rendered by the production experiment view
     /// in offscreen render tests.
-    static func previewSnapshotForVerdict(_ scenario: String) -> ExperimentComparisonSnapshot {
+    static func previewSnapshotForVerdict(_ scenario: String, isAllTime: Bool = false) -> ExperimentComparisonSnapshot {
         let early = scenario == "early"
         let incomplete = scenario == "incomplete"
         let treatmentCount: UInt64 = early ? 8 : 40
@@ -74,6 +74,7 @@ extension ExperimentComparisonBuilder {
             byDriver: scenario == "inapplicable" ? emptyDrivers + [claude] : [claude])
         return buildExperiment(key: key, usageReport: nil,
             outcomesReport: ExperimentOutcomesReport(masterSwitchOn: true,
-                experiments: [ExperimentListEntry(key: key, state: "split")], outcomes: outcomes), estimateUsd: false)
+                experiments: [ExperimentListEntry(key: key, state: "split")], outcomes: outcomes), estimateUsd: false,
+            isAllTime: isAllTime)
     }
 }
