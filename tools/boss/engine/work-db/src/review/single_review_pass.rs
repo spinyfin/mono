@@ -52,7 +52,6 @@ impl WorkDb {
     /// the reviewed head as the baseline a later push is compared against, so a
     /// rebase on top of an unreviewed fix does not bring that fix back to review.
     pub fn unreviewed_review_fix_head(&self, root: &str) -> Result<Option<String>> {
-        let conn = self.connect()?;
         let sql = format!(
             "{} SELECT COALESCE(pr_head_after, contributed_head) FROM fix_runs
              WHERE COALESCE(pr_head_after, contributed_head) IS NOT NULL
@@ -63,20 +62,18 @@ impl WorkDb {
              ORDER BY CAST(finished_at AS INTEGER) DESC, seq DESC LIMIT 1",
             review_fix_runs_sql()
         );
-        Ok(conn
-            .query_row(
-                &sql,
-                params![
-                    root,
-                    CREATED_VIA_PR_REVIEW_PREFIX,
-                    CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX,
-                    REVIEW_GATE_OUTCOME_COMPLETED_CLEAN,
-                    REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS,
-                    REVIEW_GATE_OUTCOME_REVISION_CREATION_FAILED,
-                ],
-                |row| row.get(0),
-            )
-            .optional()?)
+        self.query_opt(
+            &sql,
+            params![
+                root,
+                CREATED_VIA_PR_REVIEW_PREFIX,
+                CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX,
+                REVIEW_GATE_OUTCOME_COMPLETED_CLEAN,
+                REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS,
+                REVIEW_GATE_OUTCOME_REVISION_CREATION_FAILED,
+            ],
+            |row| row.get(0),
+        )
     }
 }
 

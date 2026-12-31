@@ -1019,8 +1019,7 @@ impl WorkDb {
         pr_checker: &dyn PrStateChecker,
     ) -> Result<PreMergeTargetFreshness> {
         let newer_target: Option<String> = {
-            let conn = self.connect()?;
-            conn.query_row(
+            self.query_opt(
                 "SELECT target_sha FROM pr_review_batches
                  WHERE cycle_root_id = ?1
                    AND phase = 'pre_merge'
@@ -1030,8 +1029,7 @@ impl WorkDb {
                  LIMIT 1",
                 params![batch.cycle_root_id, batch.target_sha, batch.created_at, batch.id],
                 |row| row.get(0),
-            )
-            .optional()?
+            )?
         };
         if let Some(newer) = newer_target {
             return Ok(PreMergeTargetFreshness::SupersededBy(newer));

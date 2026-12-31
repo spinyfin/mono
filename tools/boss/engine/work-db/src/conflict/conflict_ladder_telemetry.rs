@@ -59,14 +59,12 @@ impl WorkDb {
     /// `ci_merge_rebase` row is reclassified as a real conflict, since its
     /// earlier outcomes were withheld from the counters.
     pub(crate) fn replay_ladder_outcome_counters(&self, attempt_id: &str) -> Result<()> {
-        let conn = self.connect()?;
-        let recorded: Option<String> = conn
-            .query_row(
+        let recorded: Option<String> = self
+            .query_opt(
                 "SELECT ladder_outcomes FROM conflict_resolutions WHERE id = ?1",
                 [attempt_id],
                 |row| row.get(0),
-            )
-            .optional()?
+            )?
             .flatten();
         let Some(recorded) = recorded else {
             return Ok(());

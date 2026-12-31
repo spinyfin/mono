@@ -505,9 +505,8 @@ impl WorkDb {
         &self,
         root_task_id: &str,
     ) -> Result<Option<PrReviewGuideSourceCapture>> {
-        let conn = self.connect()?;
         let artifact_root = self.artifact_root()?;
-        conn.query_row(
+        self.query_opt(
             "SELECT s.id, s.root_task_id, c.observation_sequence, c.trigger, c.packet_hash,
                     c.complete, c.captured_at, c.id, c.packet_path, c.omission_count, c.omission_summary_json, c.attempt_count
              FROM pr_review_guide_source_series s
@@ -516,8 +515,6 @@ impl WorkDb {
             [root_task_id],
             |row| map_capture(row, &artifact_root),
         )
-        .optional()
-        .map_err(Into::into)
     }
 
     /// Look up a persisted immutable source packet for `(root_task_id, head_sha)`,
@@ -527,9 +524,8 @@ impl WorkDb {
         root_task_id: &str,
         head_sha: &str,
     ) -> Result<Option<PrReviewGuideSourceCapture>> {
-        let conn = self.connect()?;
         let artifact_root = self.artifact_root()?;
-        conn.query_row(
+        self.query_opt(
             "SELECT s.id, s.root_task_id, c.observation_sequence, c.trigger, c.packet_hash,
                     c.complete, c.captured_at, c.id, c.packet_path, c.omission_count, c.omission_summary_json, c.attempt_count
              FROM pr_review_guide_source_series s
@@ -541,8 +537,6 @@ impl WorkDb {
             params![root_task_id, head_sha],
             |row| map_capture(row, &artifact_root),
         )
-        .optional()
-        .map_err(Into::into)
     }
 
     /// Look up one immutable comparison by its own id — the review-guide job

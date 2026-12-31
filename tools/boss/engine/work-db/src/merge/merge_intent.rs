@@ -1204,9 +1204,9 @@ impl WorkDb {
     /// unique index on that table, so the cost follows the number of merges
     /// in flight, not the history of merges.
     pub fn list_work_item_ids_with_pending_merge(&self) -> Result<std::collections::HashSet<String>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(&format!(
-            "SELECT work_item_id FROM merge_intents
+        let rows = self.query_vec(
+            &format!(
+                "SELECT work_item_id FROM merge_intents
               WHERE status = '{MERGE_INTENT_ACTIVE}'
              UNION
              SELECT work_item_id FROM github_merge_intents
@@ -1214,33 +1214,36 @@ impl WorkDb {
              UNION
              SELECT work_item_id FROM trunk_merge_intents
               WHERE status = 'active'"
-        ))?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-        Ok(collect_rows(rows)?.into_iter().collect())
+            ),
+            [],
+            |row| row.get::<_, String>(0),
+        )?;
+        Ok(rows.into_iter().collect())
     }
 
     /// Active standing merge intents joined with their non-deleted work item
     /// (`PendingMergeCheck`), for the merge-flow event subscriber's startup
     /// and crash-recovery reconcile pass.
     pub fn list_active_merge_intent_candidates(&self) -> Result<Vec<PendingMergeCheck>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(&format!(
-            "SELECT mi.work_item_id, t.product_id, mi.pr_url
+        self.query_vec(
+            &format!(
+                "SELECT mi.work_item_id, t.product_id, mi.pr_url
                FROM merge_intents mi
                JOIN tasks t ON t.id = mi.work_item_id AND t.deleted_at IS NULL
               WHERE mi.status = '{MERGE_INTENT_ACTIVE}'
                 AND t.pr_url = mi.pr_url AND {}
               ORDER BY CAST(mi.created_at AS INTEGER) ASC, mi.rowid ASC",
-            crate::parking::upkeep_eligible_task_sql("t"),
-        ))?;
-        let rows = stmt.query_map([], |row| {
-            Ok(PendingMergeCheck {
-                work_item_id: row.get(0)?,
-                product_id: row.get(1)?,
-                pr_url: row.get(2)?,
-            })
-        })?;
-        collect_rows(rows)
+                crate::parking::upkeep_eligible_task_sql("t"),
+            ),
+            [],
+            |row| {
+                Ok(PendingMergeCheck {
+                    work_item_id: row.get(0)?,
+                    product_id: row.get(1)?,
+                    pr_url: row.get(2)?,
+                })
+            },
+        )
     }
 
     /// The PR's merge attempt left GitHub's merge queue for `queue_reason`.

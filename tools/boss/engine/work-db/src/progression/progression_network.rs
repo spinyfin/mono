@@ -237,6 +237,11 @@ pub struct NetworkItemRecord {
     pub updated_at: i64,
 }
 
+sql_table_mapper! {
+    const NETWORK_PROBE_COLUMNS columns;
+    fn map_network_probe -> StoredNetworkProbe { probed_at, reachable, consecutive_failures, evidence_json }
+}
+
 fn upsert_item(conn: &Connection, observation: &NetworkObservation, verdict: NetworkVerdict) -> Result<()> {
     conn.execute(
         "INSERT INTO progression_network_items
@@ -517,22 +522,14 @@ impl WorkDb {
 
     /// The latest stored probe of `endpoint` from `host_id`, if any.
     pub fn network_probe_result(&self, host_id: &str, endpoint: &str) -> Result<Option<StoredNetworkProbe>> {
-        let conn = self.connect()?;
-        Ok(conn
-            .query_row(
-                "SELECT probed_at, reachable, consecutive_failures, evidence_json FROM network_probe_results
-                 WHERE host_id = ?1 AND endpoint = ?2",
-                params![host_id, endpoint],
-                |row| {
-                    Ok(StoredNetworkProbe {
-                        probed_at: row.get(0)?,
-                        reachable: row.get(1)?,
-                        consecutive_failures: row.get(2)?,
-                        evidence_json: row.get(3)?,
-                    })
-                },
-            )
-            .optional()?)
+        self.query_opt(
+            &format!(
+                "SELECT {NETWORK_PROBE_COLUMNS} FROM network_probe_results
+                 WHERE host_id = ?1 AND endpoint = ?2"
+            ),
+            params![host_id, endpoint],
+            map_network_probe,
+        )
     }
 
     /// Store a fresh probe of `endpoint` from `host_id`, replacing the last
@@ -775,29 +772,24 @@ impl WorkDb {
     /// degraded, and one per endpoint that is down from a host whose network
     /// is healthy, each with the number of items held behind it.
     pub fn progression_network_signals(&self) -> Result<Vec<NetworkSignal>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
+        let rows = self.query_vec(
             "SELECT verdict, host_id, endpoint, held_since, evidence FROM progression_network_items
              WHERE active = 1 AND verdict IN (?1, ?2)
              ORDER BY updated_at ASC, work_item_id ASC",
+            params![
+                NetworkVerdict::HostNetworkDegraded.as_str(),
+                NetworkVerdict::EndpointOutage.as_str()
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            },
         )?;
-        let rows = stmt
-            .query_map(
-                params![
-                    NetworkVerdict::HostNetworkDegraded.as_str(),
-                    NetworkVerdict::EndpointOutage.as_str()
-                ],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, i64>(3)?,
-                        row.get::<_, String>(4)?,
-                    ))
-                },
-            )?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut signals: Vec<NetworkSignal> = Vec::new();
         for (verdict, host_id, endpoint, held_since, evidence) in rows {
             // A degraded host is one signal whatever its items were reaching for.

@@ -7,7 +7,7 @@
 //! newer run.
 
 use anyhow::Result;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::params;
 
 use super::super::WorkDb;
 
@@ -61,8 +61,7 @@ pub struct MergeIntentReviewRun {
 
 impl WorkDb {
     pub fn merge_intent_review_run(&self, key: &MergeIntentReviewRunKey) -> Result<Option<MergeIntentReviewRun>> {
-        let conn = self.connect()?;
-        conn.query_row(
+        self.query_opt(
             "SELECT pr_url, approved_head, repaired_head, kind, request_digest, request_json,
                     state, result_json, owner_pid, run_token, queued_at, started_at, completed_at
              FROM merge_intent_review_runs
@@ -88,8 +87,6 @@ impl WorkDb {
                 })
             },
         )
-        .optional()
-        .map_err(Into::into)
     }
 
     /// Claim the right to run this review. Returns true exactly when the

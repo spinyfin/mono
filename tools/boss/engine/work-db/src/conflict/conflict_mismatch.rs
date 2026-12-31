@@ -122,30 +122,26 @@ impl WorkDb {
     /// Ready executions that still carry operator-forced admission, so the
     /// drain can admit them through the pause and the focus set.
     pub fn operator_forced_ready_execution_ids(&self) -> Result<std::collections::HashSet<String>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
+        let ids = self.query_vec(
             "SELECT id FROM work_executions
              WHERE operator_forced_admission = 1 AND status = 'ready'",
+            [],
+            |row| row.get::<_, String>(0),
         )?;
-        let ids = stmt
-            .query_map([], |row| row.get(0))?
-            .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
-        Ok(ids)
+        Ok(ids.into_iter().collect())
     }
 
     /// Whether `execution_id` currently carries operator-forced admission.
     pub fn execution_has_operator_forced_admission(&self, execution_id: &str) -> Result<bool> {
         Ok(self
-            .connect()?
-            .query_row(
+            .query_opt(
                 "SELECT operator_forced_admission FROM work_executions WHERE id = ?1",
                 [execution_id],
                 |row| {
                     let flag: i64 = row.get(0)?;
                     Ok(flag != 0)
                 },
-            )
-            .optional()?
+            )?
             .unwrap_or(false))
     }
 }

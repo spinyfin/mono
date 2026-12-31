@@ -12,24 +12,23 @@ pub(super) struct PrObservationColumns {
     pub(super) ci_required_state: Option<String>,
 }
 
+sql_table_mapper! {
+    const PR_OBSERVATION_COLUMNS columns;
+    fn map_pr_observation -> PrObservationColumns { pr_mergeable_state, pr_merge_state_status, pr_head_sha, ci_required_state, pr_url }
+}
+
 /// `None` when the row is absent or deleted.
 pub(super) fn read_pr_observation_columns(
     conn: &Connection,
     work_item_id: &str,
 ) -> Result<Option<PrObservationColumns>> {
     conn.query_row(
-        "SELECT pr_mergeable_state, pr_merge_state_status, pr_head_sha, ci_required_state, pr_url
-         FROM tasks WHERE id = ?1 AND deleted_at IS NULL",
+        &format!(
+            "SELECT {PR_OBSERVATION_COLUMNS}
+         FROM tasks WHERE id = ?1 AND deleted_at IS NULL"
+        ),
         params![work_item_id],
-        |row| {
-            Ok(PrObservationColumns {
-                pr_url: row.get(4)?,
-                pr_mergeable_state: row.get(0)?,
-                pr_merge_state_status: row.get(1)?,
-                pr_head_sha: row.get(2)?,
-                ci_required_state: row.get(3)?,
-            })
-        },
+        map_pr_observation,
     )
     .optional()
     .map_err(anyhow::Error::from)

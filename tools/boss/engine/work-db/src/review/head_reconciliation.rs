@@ -14,7 +14,6 @@ impl WorkDb {
         head: &str,
         revision_reviews: bool,
     ) -> Result<Option<(String, i64)>> {
-        let conn = self.connect()?;
         let family = crate::review_badge::review_family_cte("?1", crate::review_badge::ReviewKey::Owner);
         let upkeep = crate::parking::upkeep_eligible_task_sql("root");
         let authorizes = crate::merge_request_review_policy::authorizes_head_review_sql("root.id", Some("?3"));
@@ -54,10 +53,8 @@ impl WorkDb {
                    JOIN work_executions e ON e.work_item_id = f.id
                    WHERE f.root = root.id AND e.kind = 'revision_implementation' AND e.pr_head_after = ?3))"
         );
-        Ok(conn
-            .query_row(&sql, params![root, pr_url, head, revision_reviews], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })
-            .optional()?)
+        self.query_opt(&sql, params![root, pr_url, head, revision_reviews], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
     }
 }

@@ -1024,13 +1024,11 @@ impl WorkDb {
     /// The remote host whose refusal failed this attempt, if any.
     pub fn conflict_workspace_failure_host(&self, attempt_id: &str) -> Result<Option<String>> {
         Ok(self
-            .connect()?
-            .query_row(
+            .query_opt(
                 "SELECT workspace_failure_host FROM conflict_resolutions WHERE id = ?1",
                 [attempt_id],
                 |row| row.get::<_, Option<String>>(0),
-            )
-            .optional()?
+            )?
             .flatten())
     }
 
@@ -1316,14 +1314,12 @@ impl WorkDb {
     /// `base_sha_at_trigger` when no separate branch tip was recorded).
     pub fn conflict_observed_base_sha(&self, attempt_id: &str) -> Result<Option<String>> {
         Ok(self
-            .connect()?
-            .query_row(
+            .query_opt(
                 "SELECT COALESCE(observed_base_sha, base_sha_at_trigger)
                    FROM conflict_resolutions WHERE id = ?1",
                 [attempt_id],
                 |row| row.get::<_, Option<String>>(0),
-            )
-            .optional()?
+            )?
             .flatten())
     }
 

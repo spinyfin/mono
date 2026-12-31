@@ -8,14 +8,11 @@ use std::time::Duration;
 impl WorkDb {
     /// The caller's ordinary merge sweep resumes only once this deadline passes.
     pub fn merge_retry_due(&self, intent_id: &str, now: i64) -> Result<bool> {
-        let next: Option<i64> = self
-            .connect()?
-            .query_row(
-                "SELECT next_retry_at FROM merge_github_retries WHERE intent_id = ?1",
-                [intent_id],
-                |row| row.get(0),
-            )
-            .optional()?;
+        let next: Option<i64> = self.query_opt(
+            "SELECT next_retry_at FROM merge_github_retries WHERE intent_id = ?1",
+            [intent_id],
+            |row| row.get(0),
+        )?;
         Ok(next.is_none_or(|next| now >= next))
     }
 
