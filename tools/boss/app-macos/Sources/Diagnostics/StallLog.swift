@@ -278,6 +278,16 @@ struct StallRecord: Codable, Identifiable, Sendable, Equatable {
     ) -> StallRecord {
         let nextOngoing = ongoing ?? self.ongoing
         let nextPhase = phase ?? (nextOngoing ? Self.phaseOngoing : Self.phaseResolved)
+        let hasNewStack = (frameAddresses.map { !$0.isEmpty } ?? false)
+            || (backtrace.map { !$0.isEmpty } ?? false)
+        let nextStackOmittedReason: String?
+        if let stackOmittedReason {
+            nextStackOmittedReason = stackOmittedReason
+        } else if hasNewStack {
+            nextStackOmittedReason = nil
+        } else {
+            nextStackOmittedReason = self.stackOmittedReason
+        }
         return StallRecord(
             id: id,
             tsEpochMs: tsEpochMs,
@@ -302,7 +312,7 @@ struct StallRecord: Codable, Identifiable, Sendable, Equatable {
             mainCpuPct: mainCpuPct ?? self.mainCpuPct,
             loadAvg1m: loadAvg1m ?? self.loadAvg1m,
             processors: processors,
-            stackOmittedReason: stackOmittedReason ?? self.stackOmittedReason,
+            stackOmittedReason: nextStackOmittedReason,
             frameCountTruncated: frameCountTruncated ?? self.frameCountTruncated
         )
     }

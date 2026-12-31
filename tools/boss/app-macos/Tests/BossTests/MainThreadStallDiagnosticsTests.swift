@@ -577,62 +577,202 @@ final class MainThreadStallDiagnosticsTests: XCTestCase {
         XCTAssertEqual(observedScreen, "agents")
     }
 
-    // MARK: - Default-on switch & lifecycle
+    // MARK: - CPU attribution, stack budget gating, uptime, race & C7 fixes
 
-    private func makeStallDefaultsSuite() -> (UserDefaults, String) {
-        let name = "boss.test.stallMonitor.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: name)!
-        defaults.removePersistentDomain(forName: name)
-        return (defaults, name)
+    func testBusySpinRecordsHighMainCpuPctAndSleepRecordsLow() throws {
+        // 1. Busy-spinning main thread should record a high CPU percentage.
+        let busyLog = StallLog(directory: nil, capacity: 8)
+        let busyMon = MainThreadStallMonitor(
+            config: MainThreadStallMonitor.Config(
+                heartbeatIntervalMs: 25,
+                thresholdMs: 80,
+                pollIntervalMs: 20,
+                maxFrames: 16,
+                minRecordIntervalMs: 0,
+                minuteIntervalSeconds: 0,
+                ongoingCheckpointMs: 100,
+                severeStallMs: 1000,
+                appVersionOverride: "1.0.0-busy"
+            ),
+            log: busyLog
+        )
+        busyMon.start()
+        let spinEnd = DispatchTime.now().uptimeNanoseconds + 260_000_000
+        var sink: UInt64 = 0
+        while DispatchTime.now().uptimeNanoseconds < spinEnd {
+            sink &+= 1
+        }
+        withExtendedLifetime(sink) {}
+        let busyDeadline = Date().addingTimeInterval(2.0)
+        while Date() < busyDeadline {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+            if let rec = busyLog.snapshot().first, !rec.ongoing { break }
+        }
+        busyMon.stop()
+        let busyRec = try XCTUnwrap(busyLog.snapshot().first)
+        XCTAssertGreaterThanOrEqual(
+            busyRec.mainCpuPct ?? 0, 50.0,
+            "busy spin should attribute high main-thread CPU%, got \(String(describing: busyRec.mainCpuPct))"
+        )
+
+        // 2. Sleeping main thread should record a low CPU percentage.
+        let sleepLog = StallLog(directory: nil, capacity: 8)
+        let sleepMon = MainThreadStallMonitor(
+            config: MainThreadStallMonitor.Config(
+                heartbeatIntervalMs: 25,
+                thresholdMs: 80,
+                pollIntervalMs: 20,
+                maxFrames: 16,
+                minRecordIntervalMs: 0,
+                minuteIntervalSeconds: 0,
+                ongoingCheckpointMs: 100,
+                severeStallMs: 1000,
+                appVersionOverride: "1.0.0-sleep"
+            ),
+            log: sleepLog
+        )
+        sleepMon.start()
+        usleep(260_000)
+        let sleepDeadline = Date().addingTimeInterval(2.0)
+        while Date() < sleepDeadline {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+            if let rec = sleepLog.snapshot().first, !rec.ongoing { break }
+        }
+        sleepMon.stop()
+        let sleepRec = try XCTUnwrap(sleepLog.snapshot().first)
+        XCTAssertLessThan(
+            sleepRec.mainCpuPct ?? 100, 20.0,
+            "sleeping main thread should attribute low main-thread CPU%, got \(String(describing: sleepRec.mainCpuPct))"
+        )
     }
 
-    func testStallMonitoringDefaultsToOnWhenKeyAbsent() {
-        let (defaults, name) = makeStallDefaultsSuite()
-        defer { defaults.removePersistentDomain(forName: name) }
-        XCTAssertNil(defaults.object(forKey: MainThreadStallMonitor.enabledKey))
-        XCTAssertTrue(MainThreadStallMonitor.isEnabled(in: defaults))
-    }
-
-    func testStallMonitoringIsEnabledReflectsBool() {
-        let (defaults, name) = makeStallDefaultsSuite()
-        defer { defaults.removePersistentDomain(forName: name) }
-        defaults.set(true, forKey: MainThreadStallMonitor.enabledKey)
-        XCTAssertTrue(MainThreadStallMonitor.isEnabled(in: defaults))
-        defaults.set(false, forKey: MainThreadStallMonitor.enabledKey)
-        XCTAssertFalse(MainThreadStallMonitor.isEnabled(in: defaults))
-    }
-
-    func testSettingFlipStartsAndStopsMonitor() {
-        let (defaults, name) = makeStallDefaultsSuite()
-        defer { defaults.removePersistentDomain(forName: name) }
-
+    func testGoodMinuteAndExhaustedBudgetSkipFullDepthStackCapture() throws {
+        let log = StallLog(directory: nil, capacity: 16)
         let mon = MainThreadStallMonitor(
             config: MainThreadStallMonitor.Config(
                 heartbeatIntervalMs: 10_000,
-                thresholdMs: 250,
-                pollIntervalMs: 10_000
+                thresholdMs: 40,
+                pollIntervalMs: 10_000,
+                maxFrames: 256,
+                minRecordIntervalMs: 0,
+                minuteIntervalSeconds: 0,
+                severeStallMs: 10_000,
+                badMinuteStallThreshold: 2,
+                badMinuteTotalStallMs: 10_000,
+                maxStacksPerMinute: 1,
+                maxStacksPerHour: 1
             ),
-            log: StallLog(directory: nil, capacity: 4)
+            log: log
+        )
+        final class DepthRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var values: [Int] = []
+            func record(_ depth: Int) {
+                lock.lock()
+                values.append(depth)
+                lock.unlock()
+            }
+            var depths: [Int] {
+                lock.lock()
+                defer { lock.unlock() }
+                return values
+            }
+        }
+        let recorder = DepthRecorder()
+        mon.backtraceCapture = { _, maxFrames in
+            recorder.record(maxFrames)
+            return [0xdead_beef]
+        }
+        mon.start()
+        defer { mon.stop() }
+
+        // First freeze: good minute -> no full-depth capture allowed.
+        usleep(60_000)
+        mon.tick()
+        XCTAssertEqual(log.snapshot().count, 1)
+        XCTAssertEqual(log.snapshot().first?.stackOmittedReason, "good-minute")
+        XCTAssertFalse(
+            recorder.depths.contains(256),
+            "good minute must not trigger a full-depth walk, got depths \(recorder.depths)"
         )
 
-        // Default on when key absent.
-        mon.applyEnabledFromDefaults(defaults)
-        XCTAssertTrue(mon.isRunning)
-        XCTAssertTrue(mon.hasWatchdogQueue)
+        // Second freeze: crosses badMinuteStallThreshold (2) -> 1 full-depth capture allowed.
+        mon.beat()
+        usleep(60_000)
+        mon.tick()
+        XCTAssertEqual(log.snapshot().count, 2)
+        XCTAssertEqual(recorder.depths.filter { $0 == 256 }.count, 1)
 
-        defaults.set(false, forKey: MainThreadStallMonitor.enabledKey)
-        mon.applyEnabledFromDefaults(defaults)
-        XCTAssertFalse(mon.isRunning)
-        XCTAssertFalse(mon.hasWatchdogQueue)
+        // Third freeze: minute/hour cap exhausted -> no additional full-depth capture.
+        mon.beat()
+        usleep(60_000)
+        mon.tick()
+        XCTAssertEqual(log.snapshot().count, 3)
+        XCTAssertEqual(log.snapshot().last?.stackOmittedReason, "minute-budget")
+        XCTAssertEqual(
+            recorder.depths.filter { $0 == 256 }.count, 1,
+            "exhausted budget must not trigger another full-depth walk, got depths \(recorder.depths)"
+        )
+    }
 
-        defaults.set(true, forKey: MainThreadStallMonitor.enabledKey)
-        mon.applyEnabledFromDefaults(defaults)
-        XCTAssertTrue(mon.isRunning)
-        XCTAssertTrue(mon.hasWatchdogQueue)
+    func testHeartbeatAdvancingBetweenSnapshotAndClaimLeavesNoOngoingEpisode() {
+        let log = StallLog(directory: nil, capacity: 8)
+        let mon = MainThreadStallMonitor(
+            config: MainThreadStallMonitor.Config(
+                heartbeatIntervalMs: 10_000,
+                thresholdMs: 40,
+                pollIntervalMs: 10_000,
+                maxFrames: 64,
+                minRecordIntervalMs: 0,
+                minuteIntervalSeconds: 0
+            ),
+            log: log
+        )
+        mon.backtraceCapture = { _, _ in [0xdead_beef] }
+        mon.beforeClaimBeatHookForTesting = { [weak mon] in
+            mon?.beat()
+        }
+        mon.start()
+        defer { mon.stop() }
 
-        mon.stop()
-        XCTAssertFalse(mon.isRunning)
-        XCTAssertFalse(mon.hasWatchdogQueue)
+        usleep(60_000)
+        mon.tick()
+
+        XCTAssertTrue(
+            log.snapshot().isEmpty,
+            "beat advancing between snapshot and claim must not leave an ongoing episode"
+        )
+    }
+
+    func testAppUptimeSecondsUsesStartBaseline() {
+        let start: UInt64 = 1_000_000_000_000
+        let now: UInt64 = start + 12_500_000_000
+        XCTAssertEqual(MainThreadStallMonitor.appUptimeSeconds(nowNanos: now, startNanos: start), 12.5, accuracy: 0.0001)
+        XCTAssertEqual(MainThreadStallMonitor.appUptimeSeconds(nowNanos: start - 10, startNanos: start), 0)
+    }
+
+    func testUpdatedClearsStackOmittedReasonWhenStackSupplied() {
+        let base = StallRecord(
+            tsEpochMs: 1000,
+            durationMs: 300,
+            heartbeatIntervalMs: 100,
+            thresholdMs: 250,
+            context: "Boss",
+            frameAddresses: [],
+            phase: StallRecord.phaseOngoing,
+            ongoing: true,
+            stackOmittedReason: "good-minute"
+        )
+        let unchanged = base.updated(durationMs: 500)
+        XCTAssertEqual(unchanged.stackOmittedReason, "good-minute")
+
+        let withAddrs = base.updated(durationMs: 1200, frameAddresses: [0x1, 0x2])
+        XCTAssertNil(withAddrs.stackOmittedReason)
+        XCTAssertEqual(withAddrs.frameAddresses, [0x1, 0x2])
+
+        let withBacktrace = base.updated(durationMs: 1200, backtrace: ["0  Boss  0x1 foo + 0"])
+        XCTAssertNil(withBacktrace.stackOmittedReason)
+        XCTAssertEqual(withBacktrace.backtrace, ["0  Boss  0x1 foo + 0"])
     }
 
     // MARK: - Backtrace frame formatting

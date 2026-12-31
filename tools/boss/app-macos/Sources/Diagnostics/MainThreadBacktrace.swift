@@ -1,6 +1,5 @@
 import Darwin
 import Foundation
-import MachO
 import os
 
 /// Captures and symbolicates the call stack of another thread (the main
@@ -16,19 +15,6 @@ import os
 /// *after* the thread is resumed — and only on the read/export path,
 /// never inside `MainThreadStallMonitor.tick()`.
 enum MainThreadBacktrace {
-    /// Half-open virtual-address range occupied by a loaded image.
-    /// Used by the idle-stack pre-filter so the capture path can decide
-    /// "any frame in the app binary?" with integer comparisons instead
-    /// of per-frame `dladdr`.
-    struct AppImageRange: Equatable, Sendable {
-        let start: UInt
-        let end: UInt
-
-        func contains(_ address: UInt) -> Bool {
-            address >= start && address < end
-        }
-    }
-
     /// Suspend `thread`, walk its frame pointers, resume it, and return
     /// the raw return addresses (innermost first). Empty on failure.
     static func capture(thread: thread_t, maxFrames: Int = 256) -> [UInt] {
@@ -196,25 +182,6 @@ enum MainThreadBacktrace {
         return isIdleRunLoopWait(symbolNames: syms)
     }
 
-    /// Resolve `[start, end)` for the loaded image whose last path
-    /// component equals `imageName`. Walks dyld's image list and unions
-    /// the slid segment virtual ranges. Returns `nil` when the image is
-    /// not loaded or `imageName` is empty/`nil`.
-    static func resolveAppImageRange(imageName: String?) -> AppImageRange? {
-        guard let imageName, !imageName.isEmpty else { return nil }
-        let count = _dyld_image_count()
-        for i in 0..<count {
-            guard let cName = _dyld_get_image_name(i) else { continue }
-            let base = (String(cString: cName) as NSString).lastPathComponent
-            guard base == imageName else { continue }
-            guard let header = _dyld_get_image_header(i) else { continue }
-            let slide = _dyld_get_image_vmaddr_slide(i)
-            guard let range = virtualAddressRange(header: header, slide: slide) else { continue }
-            return range
-        }
-        return nil
-    }
-
     /// One frame rendered in the column layout `Thread.callStackSymbols`
     /// uses. Pure, so the format is unit-testable without a live stack.
     static func formatFrame(
@@ -228,46 +195,6 @@ enum MainThreadBacktrace {
         let imgCol = image.padding(toLength: 30, withPad: " ", startingAt: 0)
         let addrHex = "0x" + String(format: "%016lx", address)
         return "\(idxCol) \(imgCol) \(addrHex) \(symbol) + \(offset)"
-    }
-
-    // MARK: - Image range (startup, once)
-
-    /// Union of slid `LC_SEGMENT_64` virtual ranges for `header`.
-    /// Returns nil if no usable segments are found.
-    private static func virtualAddressRange(
-        header: UnsafePointer<mach_header>,
-        slide: Int
-    ) -> AppImageRange? {
-        let magic = header.pointee.magic
-        // Boss is arm64/x86_64 host-native only. Host-loaded images are
-        // little-endian MH_MAGIC_64; skip 32-bit and foreign-endian headers
-        // rather than parsing LC_SEGMENT / LC_SEGMENT_64 under the wrong layout.
-        guard magic == MH_MAGIC_64 else { return nil }
-
-        let headerSize = MemoryLayout<mach_header_64>.size
-        let ncmds = Int(header.pointee.ncmds)
-        var cmdPtr = UnsafeRawPointer(header).advanced(by: headerSize)
-        var minStart: UInt = .max
-        var maxEnd: UInt = 0
-        let slideU = UInt(bitPattern: slide)
-
-        for _ in 0..<ncmds {
-            let cmd = cmdPtr.load(as: load_command.self)
-            if cmd.cmd == LC_SEGMENT_64 {
-                let seg = cmdPtr.load(as: segment_command_64.self)
-                // Skip __PAGEZERO (vmaddr 0, file size 0, large vmsize).
-                if seg.vmsize > 0 && (seg.filesize > 0 || seg.vmaddr != 0) {
-                    let start = UInt(seg.vmaddr) &+ slideU
-                    let end = start &+ UInt(seg.vmsize)
-                    if start < minStart { minStart = start }
-                    if end > maxEnd { maxEnd = end }
-                }
-            }
-            cmdPtr = cmdPtr.advanced(by: Int(cmd.cmdsize))
-        }
-
-        guard minStart < maxEnd else { return nil }
-        return AppImageRange(start: minStart, end: maxEnd)
     }
 
     // MARK: - Frame-pointer walk (suspended-thread phase, no allocation)

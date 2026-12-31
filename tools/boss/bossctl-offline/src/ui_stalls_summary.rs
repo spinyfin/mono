@@ -350,10 +350,25 @@ pub(crate) fn render_text(summary: &UiStallsSummary) -> String {
     }
     let mut out = String::new();
     out.push_str(&format!(
-        "{:<22} {:>5} {:>7} {:>7} {:>6} {:>9} {:>7} {:>7} {:>7} {:>7} {:>6}\n",
-        "VERSION", "MIN", "FREEZES", "ONGOING", ">=1s", "TOTAL_MS", "P50_MS", "P95_MS", "MAX_MS", "CPU%", "LOAD"
+        "{:<22} {:>5} {:>7} {:>7} {:>6} {:>7} {:>9} {:>7} {:>7} {:>7} {:>7} {:>6}\n",
+        "VERSION",
+        "MIN",
+        "FREEZES",
+        "ONGOING",
+        ">=1s",
+        "FRZ/HR",
+        "TOTAL_MS",
+        "P50_MS",
+        "P95_MS",
+        "MAX_MS",
+        "CPU%",
+        "LOAD"
     ));
     for v in &summary.versions {
+        let rate = v
+            .freezes_per_hour
+            .map(|r| format!("{r:.1}"))
+            .unwrap_or_else(|| "-".to_owned());
         let cpu = v
             .avg_main_cpu_pct
             .map(|c| format!("{c:.1}"))
@@ -363,12 +378,13 @@ pub(crate) fn render_text(summary: &UiStallsSummary) -> String {
             .map(|l| format!("{l:.2}"))
             .unwrap_or_else(|| "-".to_owned());
         out.push_str(&format!(
-            "{:<22} {:>5} {:>7} {:>7} {:>6} {:>9.0} {:>7.0} {:>7.0} {:>7.0} {:>7} {:>6}\n",
+            "{:<22} {:>5} {:>7} {:>7} {:>6} {:>7} {:>9.0} {:>7.0} {:>7.0} {:>7.0} {:>7} {:>6}\n",
             v.app_version,
             v.minutes,
             v.freezes,
             v.ongoing_freezes,
             v.freezes_ge_1s,
+            rate,
             v.total_freeze_ms,
             v.p50_ms,
             v.p95_ms,
@@ -446,10 +462,22 @@ mod tests {
         assert_eq!(v2.max_ms, 310.0);
 
         let text = render_text(&summary);
+        assert!(text.contains("FRZ/HR"));
         assert!(text.contains("1.0.0"));
         assert!(text.contains("1.1.0"));
+        assert!(text.contains("60.0"));
         assert!(text.contains("1750"));
         assert!(text.contains("work/kanban · coordinator-chat"));
+    }
+
+    #[test]
+    fn render_text_shows_dash_when_freezes_per_hour_is_none() {
+        let lines = vec![r#"{"id":"single-1","ts_epoch_ms":1000,"duration_ms":346,"context":"Boss"}"#];
+        let summary = summarize_lines(lines);
+        assert_eq!(summary.versions[0].freezes_per_hour, None);
+        let text = render_text(&summary);
+        assert!(text.contains("FRZ/HR"));
+        assert!(text.contains(" - "));
     }
 
     #[test]

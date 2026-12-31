@@ -143,12 +143,21 @@ struct StallStackBudget: Sendable {
 final class MainThreadStallMonitor: @unchecked Sendable {
     static let shared = MainThreadStallMonitor()
 
-    /// Legacy `UserDefaults` key retained for compatibility with callers and
-    /// tests. The installed app starts the monitor unconditionally so
-    /// responsiveness is always recorded without a setting to remember.
-    static let enabledKey = "boss.uiStalls.monitoring"
+    /// Shallow depth used for the idle-wait check before committing a
+    /// full-depth backtrace walk.
+    private static let idleWaitCheckDepth = 8
 
     typealias ContextProvider = @MainActor @Sendable (_ includeCounts: Bool) -> ResponsivenessContext
+    typealias BacktraceCapture = @Sendable (_ thread: thread_t, _ maxFrames: Int) -> [UInt]
+
+    /// Monotonic timestamp captured once when the monitor type is first loaded,
+    /// used to report process/app uptime rather than machine boot uptime.
+    private static let processStartNanos: UInt64 = DispatchTime.now().uptimeNanoseconds
+
+    static func appUptimeSeconds(nowNanos: UInt64, startNanos: UInt64 = processStartNanos) -> Double {
+        guard nowNanos >= startNanos else { return 0 }
+        return Double(nowNanos - startNanos) / 1_000_000_000.0
+    }
 
     struct Config: Sendable {
         var heartbeatIntervalMs: Double = 100
@@ -180,10 +189,30 @@ final class MainThreadStallMonitor: @unchecked Sendable {
     let log: StallLog
     private let config: Config
     private let contextProviderLock = OSAllocatedUnfairLock<ContextProvider?>(initialState: nil)
+    private let backtraceCaptureLock = OSAllocatedUnfairLock<BacktraceCapture>(
+        initialState: { thread, maxFrames in
+            MainThreadBacktrace.capture(thread: thread, maxFrames: maxFrames)
+        }
+    )
+    private let beforeClaimBeatHookLock = OSAllocatedUnfairLock<(@Sendable () -> Void)?>(initialState: nil)
 
     var contextProvider: ContextProvider? {
         get { contextProviderLock.withLock { $0 } }
         set { contextProviderLock.withLock { $0 = newValue } }
+    }
+
+    /// Backtrace capture implementation. Defaults to [[MainThreadBacktrace.capture]];
+    /// tests may override it to observe capture depths and counts.
+    var backtraceCapture: BacktraceCapture {
+        get { backtraceCaptureLock.withLock { $0 } }
+        set { backtraceCaptureLock.withLock { $0 = newValue } }
+    }
+
+    /// Optional hook invoked right before the watchdog atomically claims
+    /// `recordedBeat`, allowing deterministic tests for beat advancement races.
+    var beforeClaimBeatHookForTesting: (@Sendable () -> Void)? {
+        get { beforeClaimBeatHookLock.withLock { $0 } }
+        set { beforeClaimBeatHookLock.withLock { $0 = newValue } }
     }
 
     var thresholdMs: Double { config.thresholdMs }
@@ -195,10 +224,13 @@ final class MainThreadStallMonitor: @unchecked Sendable {
         let startNanos: UInt64
         let endNanos: UInt64
         let durationMs: Double
+        let startCpuSeconds: Double?
+        let endCpuSeconds: Double?
     }
 
     private struct State: Sendable {
         var lastBeatNanos: UInt64 = 0
+        var lastBeatCpuSeconds: Double? = nil
         var beat: UInt64 = 0
         var recordedBeat: UInt64 = .max
         var context: String = "—"
@@ -244,7 +276,8 @@ final class MainThreadStallMonitor: @unchecked Sendable {
     // cancelling the timer).
     private var ongoingEpisode: OngoingEpisode?
     private var lastRecordNanos: UInt64 = 0
-    private var lastHealthyCpuSeconds: Double?
+    private var lastIdleCheckBeat: UInt64 = .max
+    private var lastIdleCheckNanos: UInt64 = 0
     private var stackBudget: StallStackBudget
     private var minuteWindow = MinuteWindow(startNanos: 0, startCpuSeconds: nil)
 
@@ -275,24 +308,6 @@ final class MainThreadStallMonitor: @unchecked Sendable {
         config.appVersionOverride ?? Self.bundleAppVersion
     }
 
-    /// Whether monitoring is enabled in `defaults`. Defaults to **true** when
-    /// unset so responsiveness recording is always on out of the box.
-    static func isEnabled(in defaults: UserDefaults = .standard) -> Bool {
-        guard defaults.object(forKey: enabledKey) != nil else { return true }
-        return defaults.bool(forKey: enabledKey)
-    }
-
-    /// Start or stop to match [[isEnabled]] in `defaults`. Idempotent.
-    /// Must be called on the main thread.
-    func applyEnabledFromDefaults(_ defaults: UserDefaults = .standard) {
-        dispatchPrecondition(condition: .onQueue(.main))
-        if Self.isEnabled(in: defaults) {
-            start()
-        } else {
-            stop()
-        }
-    }
-
     /// Begin monitoring. Must be called on the main thread. Idempotent.
     func start() {
         dispatchPrecondition(condition: .onQueue(.main))
@@ -307,6 +322,7 @@ final class MainThreadStallMonitor: @unchecked Sendable {
         let initialCtx = MainActor.assumeIsolated { captureContext(includeCounts: true) }
         state.withLock {
             $0.lastBeatNanos = now
+            $0.lastBeatCpuSeconds = initialCpu
             $0.beat = 0
             $0.recordedBeat = .max
             $0.context = initialCtx.windowTitle
@@ -324,7 +340,8 @@ final class MainThreadStallMonitor: @unchecked Sendable {
         }
         ongoingEpisode = nil
         lastRecordNanos = 0
-        lastHealthyCpuSeconds = initialCpu
+        lastIdleCheckBeat = .max
+        lastIdleCheckNanos = 0
         stackBudget = StallStackBudget(
             severeStallMs: config.severeStallMs,
             badMinuteStallThreshold: config.badMinuteStallThreshold,
@@ -399,9 +416,10 @@ final class MainThreadStallMonitor: @unchecked Sendable {
     }
 
     /// Heartbeat — runs on the main queue. Keeps work minimal: stamps the
-    /// monotonic clock, captures screen/panel, and refreshes counts at 1 Hz.
-    private func beat() {
+    /// monotonic clock and CPU time, captures screen/panel, and refreshes counts at 1 Hz.
+    func beat() {
         let now = DispatchTime.now().uptimeNanoseconds
+        let currentCpu = mainThreadPort?.basicInfo()?.cpuSeconds
         let needsCounts = state.withLock { s in
             s.lastCountsNanos == 0 || Double(now &- s.lastCountsNanos) / 1_000_000.0 >= config.countsRefreshIntervalMs
         }
@@ -409,16 +427,20 @@ final class MainThreadStallMonitor: @unchecked Sendable {
         state.withLock { s in
             let prevLast = s.lastBeatNanos
             let prevBeat = s.beat
+            let prevCpu = s.lastBeatCpuSeconds
             if prevBeat == s.recordedBeat && prevLast > 0 && now > prevLast {
                 let elapsedMs = Double(now - prevLast) / 1_000_000.0
                 s.pendingRecovery = RecoveryEvent(
                     beat: prevBeat,
                     startNanos: prevLast,
                     endNanos: now,
-                    durationMs: elapsedMs
+                    durationMs: elapsedMs,
+                    startCpuSeconds: prevCpu,
+                    endCpuSeconds: currentCpu
                 )
             }
             s.lastBeatNanos = now
+            s.lastBeatCpuSeconds = currentCpu
             s.beat &+= 1
             s.context = ctx.windowTitle
             s.screen = ctx.screen
@@ -434,7 +456,7 @@ final class MainThreadStallMonitor: @unchecked Sendable {
         }
     }
 
-    private func tick() {
+    func tick() {
         let now = DispatchTime.now().uptimeNanoseconds
         drainPendingRecovery(nowNanos: now)
         maybeEmitMinuteSummary(nowNanos: now)
@@ -445,7 +467,6 @@ final class MainThreadStallMonitor: @unchecked Sendable {
             nowNanos: now,
             thresholdMs: config.thresholdMs
         ) else {
-            lastHealthyCpuSeconds = mainThreadPort?.basicInfo()?.cpuSeconds ?? lastHealthyCpuSeconds
             return
         }
 
@@ -479,7 +500,8 @@ final class MainThreadStallMonitor: @unchecked Sendable {
                         minuteTotalStallMs: minuteWindow.freezeTotalMs
                     )
                     if budget.allowed, let port = mainThreadPort?.port {
-                        let frames = MainThreadBacktrace.capture(thread: port, maxFrames: config.maxFrames)
+                        let capture = backtraceCapture
+                        let frames = capture(port, config.maxFrames)
                         if !frames.isEmpty {
                             capturedFrames = frames
                             truncated = frames.count >= config.maxFrames
@@ -527,34 +549,72 @@ final class MainThreadStallMonitor: @unchecked Sendable {
             return
         }
 
-        state.withLock { $0.recordedBeat = snap.beat }
+        // Rate-limit repeated idle-wait probes on the same heartbeat so an
+        // idle sample does not permanently mask a later freeze on that beat.
+        if lastIdleCheckBeat == snap.beat {
+            let recheckMs = max(100, config.pollIntervalMs)
+            guard Self.acceptsNewRecord(
+                nowNanos: now,
+                lastRecordNanos: lastIdleCheckNanos,
+                minRecordIntervalMs: recheckMs
+            ) else {
+                return
+            }
+        }
 
         let cpuInfo = mainThreadPort?.basicInfo()
-        let startCpu = lastHealthyCpuSeconds ?? cpuInfo?.cpuSeconds
+        let startCpu = snap.lastBeatCpuSeconds ?? cpuInfo?.cpuSeconds
         let cpuDeltaMs = Self.cpuDeltaMs(start: startCpu, end: cpuInfo?.cpuSeconds)
         let load = Self.systemLoadAverage()
         let processors = ProcessInfo.processInfo.activeProcessorCount
 
         let port = mainThreadPort?.port ?? 0
-        let rawFrames = port != 0
-            ? MainThreadBacktrace.capture(thread: port, maxFrames: config.maxFrames)
-            : []
+        let capture = backtraceCapture
 
-        // Check whether the thread was genuinely parked in the idle run loop
-        // with minimal CPU burn — never discard merely because no Boss frame
-        // sits in the first 64 frames.
+        // Check whether the thread is genuinely parked in the idle run loop
+        // with minimal CPU burn using only a shallow walk (no full 256-frame
+        // walk unless the stack budget allows it). Never commit `recordedBeat`
+        // on an idle result so a subsequent freeze on this beat is still caught.
         if let runState = cpuInfo?.runState,
-           MainThreadBacktrace.isWaitingInIdleRunLoop(
-               runState: runState,
-               cpuDeltaMs: cpuDeltaMs ?? 0,
-               addresses: rawFrames,
-               cpuBusyThresholdMs: config.cpuBusyThresholdMs
-           )
+           runState == TH_STATE_WAITING,
+           (cpuDeltaMs ?? 0) < config.cpuBusyThresholdMs,
+           port != 0
         {
-            ongoingEpisode = nil
-            lastHealthyCpuSeconds = cpuInfo?.cpuSeconds ?? lastHealthyCpuSeconds
+            let shallowFrames = capture(port, Self.idleWaitCheckDepth)
+            if MainThreadBacktrace.isWaitingInIdleRunLoop(
+                runState: runState,
+                cpuDeltaMs: cpuDeltaMs ?? 0,
+                addresses: shallowFrames,
+                cpuBusyThresholdMs: config.cpuBusyThresholdMs,
+                waitCheckDepth: Self.idleWaitCheckDepth
+            ) {
+                lastIdleCheckBeat = snap.beat
+                lastIdleCheckNanos = now
+                ongoingEpisode = nil
+                return
+            }
+        }
+
+        // Allow tests to deterministically advance the heartbeat between
+        // snapshot and atomic claim.
+        if let hook = beforeClaimBeatHookLock.withLock({ $0 }) {
+            hook()
+        }
+
+        // Atomically claim the snapshotted beat; if a heartbeat ran in the
+        // meantime, the freeze has already recovered so do not leave an
+        // orphaned ongoing episode.
+        let claimed = state.withLock { s -> Bool in
+            guard s.beat == snap.beat else { return false }
+            s.recordedBeat = snap.beat
+            return true
+        }
+        guard claimed else {
             return
         }
+
+        lastIdleCheckBeat = .max
+        lastIdleCheckNanos = 0
 
         minuteWindow.freezeCount += 1
         minuteWindow.freezeTotalMs += durationMs
@@ -568,8 +628,16 @@ final class MainThreadStallMonitor: @unchecked Sendable {
             minuteStallCount: minuteWindow.freezeCount,
             minuteTotalStallMs: minuteWindow.freezeTotalMs
         )
-        let storedFrames = budget.allowed ? rawFrames : []
-        let truncated = budget.allowed ? (rawFrames.count >= config.maxFrames) : nil
+        let storedFrames: [UInt]
+        let truncated: Bool?
+        if budget.allowed && port != 0 {
+            let rawFrames = capture(port, config.maxFrames)
+            storedFrames = rawFrames
+            truncated = rawFrames.count >= config.maxFrames
+        } else {
+            storedFrames = []
+            truncated = nil
+        }
         if budget.allowed && !storedFrames.isEmpty {
             minuteWindow.stacksCaptured += 1
         }
@@ -585,7 +653,7 @@ final class MainThreadStallMonitor: @unchecked Sendable {
             phase: StallRecord.phaseOngoing,
             ongoing: true,
             appVersion: resolvedAppVersion,
-            uptimeSecs: ProcessInfo.processInfo.systemUptime,
+            uptimeSecs: Self.appUptimeSeconds(nowNanos: now),
             screen: snap.screen,
             panel: snap.panel,
             openWindows: snap.openWindows,
@@ -620,9 +688,10 @@ final class MainThreadStallMonitor: @unchecked Sendable {
         }
         guard let recovery, let ep = ongoingEpisode, ep.beat == recovery.beat else { return }
 
-        let cpuInfo = mainThreadPort?.basicInfo()
         let finalDurationMs = max(ep.creditedDurationMs, recovery.durationMs)
-        let cpuDeltaMs = Self.cpuDeltaMs(start: ep.startCpuSeconds, end: cpuInfo?.cpuSeconds)
+        let endCpu = recovery.endCpuSeconds ?? mainThreadPort?.basicInfo()?.cpuSeconds
+        let startCpu = ep.startCpuSeconds ?? recovery.startCpuSeconds
+        let cpuDeltaMs = Self.cpuDeltaMs(start: startCpu, end: endCpu)
         let cpuPct = (cpuDeltaMs != nil && finalDurationMs > 0) ? (cpuDeltaMs! / finalDurationMs) * 100.0 : nil
         let load = Self.systemLoadAverage()
 
@@ -645,7 +714,6 @@ final class MainThreadStallMonitor: @unchecked Sendable {
             emitBacktrace: false
         )
         ongoingEpisode = nil
-        lastHealthyCpuSeconds = cpuInfo?.cpuSeconds ?? lastHealthyCpuSeconds
     }
 
     private func maybeEmitMinuteSummary(nowNanos: UInt64) {
@@ -667,7 +735,7 @@ final class MainThreadStallMonitor: @unchecked Sendable {
         let summary = ResponsivenessMinuteRecord(
             tsEpochMs: Int64(Date().timeIntervalSince1970 * 1000),
             appVersion: resolvedAppVersion,
-            uptimeSecs: ProcessInfo.processInfo.systemUptime,
+            uptimeSecs: Self.appUptimeSeconds(nowNanos: nowNanos),
             screen: snap.screen,
             panel: snap.panel,
             openWindows: snap.openWindows,
@@ -829,16 +897,5 @@ final class MainThreadStallMonitor: @unchecked Sendable {
             panel: resolved.panel,
             counts: counts
         )
-    }
-
-    /// Kept for existing callers / compatibility.
-    @MainActor
-    static func frontmostContext() -> String {
-        let app: NSApplication? = NSApp
-        let title = app?.keyWindow?.title
-            ?? app?.mainWindow?.title
-            ?? app?.windows.first(where: { $0.isVisible })?.title
-        guard let title, !title.isEmpty else { return "no-frontmost-window" }
-        return title
     }
 }
