@@ -1,0 +1,51 @@
+load("@mono_crates_rs//boss-completion-service-fixtures:data.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+# Completion test helpers linked against the production completion,
+# execution-contracts, observation-contracts and work-db libraries.
+rust_library(
+    name = "completion-service-fixtures",
+    testonly = True,
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "boss_completion_service_fixtures",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//tools/boss/engine/app:__pkg__"],
+    deps = [
+        "//lib/rust/git_utils",
+        "//tools/boss/engine/completion",
+        "//tools/boss/engine/completion-fixture-recipes",
+        "//tools/boss/engine/execution-contracts",
+        "//tools/boss/engine/execution-fixture-recipes",
+        "//tools/boss/engine/feature-flags",
+        "//tools/boss/engine/host-execution",
+        "//tools/boss/engine/observation-contracts",
+        "//tools/boss/engine/pr-review-sources",
+        "//tools/boss/engine/recovery",
+        "//tools/boss/engine/review-guide",
+        "//tools/boss/engine/work-db",
+        "//tools/boss/engine/work-db-test-support",
+        "//tools/boss/protocol",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)
+
+rust_test(
+    name = "production_handler_test",
+    size = "small",
+    srcs = ["tests/production_handler.rs"],
+    edition = "2024",
+    deps = [
+        ":completion-service-fixtures",
+        "//tools/boss/engine/completion",
+        "//tools/boss/engine/work-db-test-support",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)

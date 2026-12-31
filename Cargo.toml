@@ -64,6 +64,8 @@ members = [
   "tools/boss/engine/codex-hook-trust",
   "tools/boss/engine/codex-rollout",
   "tools/boss/engine/completion",
+  "tools/boss/engine/completion-fixture-recipes",
+  "tools/boss/engine/completion-service-fixtures",
   "tools/boss/engine/conflict-diagnosis",
   "tools/boss/engine/coordinator-chat",
   "tools/boss/engine/coordinator-instances",

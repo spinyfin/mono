@@ -16,6 +16,7 @@ rust_library(
     visibility = [
         "//tools/boss/engine/app-fixtures:__pkg__",
         "//tools/boss/engine/completion:__pkg__",
+        "//tools/boss/engine/completion-service-fixtures:__pkg__",
         "//tools/boss/engine/dispatch:__pkg__",
         "//tools/boss/engine/execution-runner:__pkg__",
         "//tools/boss/engine/live-worker-state:__pkg__",

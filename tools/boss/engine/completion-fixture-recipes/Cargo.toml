@@ -1,0 +1,7 @@
+[package]
+name = "boss-completion-fixture-recipes"
+version.workspace = true
+edition.workspace = true
+workspace = "../../../.."
+
+[dependencies]
