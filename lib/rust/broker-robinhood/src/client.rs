@@ -1,4 +1,3 @@
-#[cfg(test)]
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
@@ -22,9 +21,7 @@ pub struct RobinhoodClient {
 
 const DEFAULT_IDENTITY_BASE_URL: &str = "https://identi.robinhood.com/";
 const DEFAULT_API_BASE_URL: &str = "https://api.robinhood.com/";
-#[cfg(test)]
 const INSTRUMENT_LOOKUP_CHUNK: usize = 50;
-#[cfg(test)]
 const OPTION_ORDER_STATES: &str =
     "canceled,cancelled,filled,failed,partially_filled_rest_cancelled,voided,rejected,locate_failed";
 
@@ -230,8 +227,7 @@ impl RobinhoodClient {
         Ok(positions)
     }
 
-    #[cfg(test)]
-    async fn fetch_orders_page(
+    pub async fn fetch_orders_page(
         &self,
         access_token: &str,
         account_number: &str,
@@ -268,8 +264,7 @@ impl RobinhoodClient {
         Ok(page)
     }
 
-    #[cfg(test)]
-    async fn fetch_option_orders_page(
+    pub async fn fetch_option_orders_page(
         &self,
         access_token: &str,
         account_numbers: &[&str],
@@ -316,8 +311,7 @@ impl RobinhoodClient {
         Ok(page)
     }
 
-    #[cfg(test)]
-    async fn get_symbols(
+    pub async fn get_symbols(
         &self,
         access_token: &str,
         instrument_ids: &[String],
@@ -354,7 +348,6 @@ impl RobinhoodClient {
         Ok(symbols)
     }
 
-    #[cfg(test)]
     async fn fetch_instrument_chunk(
         &self,
         access_token: &str,
@@ -522,13 +515,11 @@ struct PushPromptStatusResponse {
     challenge_status: String,
 }
 
-#[cfg(test)]
 #[derive(Debug, Deserialize)]
 struct RobinhoodInstrumentsResponse {
     results: Vec<RobinhoodInstrumentEntry>,
 }
 
-#[cfg(test)]
 #[derive(Debug, Deserialize)]
 struct RobinhoodInstrumentEntry {
     id: String,
