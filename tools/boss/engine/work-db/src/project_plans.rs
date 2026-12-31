@@ -2115,6 +2115,10 @@ pub(crate) fn resolve_project_plan_review_in_tx(
             }
             boss_plan_review::validate_assessment(assessment)
                 .map_err(|err| refuse(GatekeeperRefusal::InvalidResolution, err))?;
+            if convergence::summaries_required(tx)? {
+                boss_plan_review::validate_summary(assessment)
+                    .map_err(|err| refuse(GatekeeperRefusal::InvalidResolution, err))?;
+            }
             Some(assessment)
         }
         _ => None,

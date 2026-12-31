@@ -11,7 +11,22 @@ pub(super) fn enabled(conn: &Connection) -> Result<bool> {
     Ok(value.as_deref() != Some("false"))
 }
 
+const SUMMARIES_FLAG: &str = boss_feature_flags::PROJECT_PLAN_DECISION_SUMMARIES_FLAG;
+
+pub(super) fn summaries_required(conn: &Connection) -> Result<bool> {
+    let value: Option<String> = conn
+        .query_row("SELECT value FROM metadata WHERE key = ?1", [SUMMARIES_FLAG], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    Ok(value.as_deref() != Some("false"))
+}
+
 impl WorkDb {
+    pub fn set_project_plan_decision_summaries(&self, enabled: bool) -> Result<()> {
+        self.set_metadata(SUMMARIES_FLAG, if enabled { "true" } else { "false" })
+    }
+
     pub fn set_project_plan_convergence_review(&self, enabled: bool) -> Result<()> {
         self.set_metadata(FLAG, if enabled { "true" } else { "false" })
     }

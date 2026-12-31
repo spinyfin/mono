@@ -1,3 +1,4 @@
+import BossQuestionExplanation
 import SwiftUI
 import Textual
 
@@ -16,12 +17,20 @@ struct OperatorQuestionMarkdown: View {
     }
 
     var body: some View {
-        StructuredText(markdown, parser: LocalizingMarkdownParser(inner: AttributedStringMarkdownParser.markdown()))
+        StructuredText(markdown, parser: LocalizingMarkdownParser(inner: QuestionMarkdownParser()))
             .bossMarkdown()
             .textual.fontScale(fontScale)
             .textual.textSelection(.enabled)
             .frame(maxWidth: .infinity, alignment: .leading)
             .fixedSize(horizontal: false, vertical: true)
             .modifier(ExactDateHelp(dateHelp))
+    }
+}
+
+/// Textual's Markdown parser, keeping the line breaks the question was written
+/// with instead of folding labelled lines into one paragraph.
+struct QuestionMarkdownParser: MarkupParser {
+    func attributedString(for input: String) throws -> AttributedString {
+        QuestionLineBreaks.preserving(try AttributedStringMarkdownParser.markdown().attributedString(for: input))
     }
 }

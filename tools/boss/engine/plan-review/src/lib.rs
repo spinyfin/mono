@@ -1,6 +1,9 @@
 //! Editorial convergence assessment and owner choices for project plans.
 
 pub mod guidance;
+mod summary;
+
+pub use summary::validate_summary;
 
 #[cfg(test)]
 mod tests;
@@ -59,16 +62,6 @@ pub fn owner_direction(assessment: &ProjectPlanConvergence) -> Option<String> {
     ))
 }
 
-fn short(text: &str, limit: usize) -> String {
-    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if text.chars().count() <= limit {
-        return text;
-    }
-    format!("{}…", text.chars().take(limit - 1).collect::<String>())
-}
-
-/// Uses the existing structured choice and addendum contract; only an owner
-/// answer can turn the proposed approach into a design-worker instruction.
 pub fn convergence_card(assessment: &ProjectPlanConvergence, findings: &[String], closed: bool) -> OperatorQuestion {
     let mut options = Vec::new();
     let alternative = if let Some(approach) = &assessment.simpler_approach {
@@ -111,28 +104,11 @@ pub fn convergence_card(assessment: &ProjectPlanConvergence, findings: &[String]
     } else {
         SEND_BACK
     };
-    let text = if closed {
-        format!(
-            "The plan is stuck: {} This design is finished. Approve as-is or send back?",
-            short(&assessment.cause, 280)
-        )
-    } else if let Some(approach) = &assessment.simpler_approach {
-        format!(
-            "The plan is stuck: {} Simpler approach: {} Tradeoff: {} How should it proceed?",
-            short(&assessment.cause, 150),
-            short(&approach.description, 140),
-            short(&approach.gives_up, 90)
-        )
-    } else {
-        format!(
-            "The plan is stuck: {} No better approach proposed. Approve as-is or send back?",
-            short(&assessment.cause, 300)
-        )
-    };
+    let lead = summary::Lead::new(assessment, closed);
     OperatorQuestion {
-        text,
+        text: lead.question,
         explanation: format!(
-            "Context:\nWhy the plan is stuck: {}\nAcross reviews: {}\nIs the requirement worth its cost? {}\n{}\n\n{}Approve as-is:\nAccepts the current plan with all open findings unfixed; implementation tasks can be created once the design is merged.\nSend back:\n{}\nRecommendation:\nI recommend {}.\nDetails:\nOpen findings:\n{}",
+            "Context:\nWhy the plan is stuck: {}\nAcross reviews: {}\nIs the requirement worth its cost? {}\n{}\n\n{}Approve as-is:\nAccepts the current plan with all open findings unfixed; implementation tasks can be created once the design is merged.\nSend back:\n{}\nRecommendation:\nI recommend {}.{}\nDetails:\nOpen findings:\n{}",
             assessment.cause,
             assessment.trend,
             assessment.cost_assessment,
@@ -140,6 +116,7 @@ pub fn convergence_card(assessment: &ProjectPlanConvergence, findings: &[String]
             simplify,
             send_back,
             recommendation,
+            lead.reasons,
             findings
                 .iter()
                 .map(|finding| format!("- {}", finding.replace('\n', "\n  > ")))

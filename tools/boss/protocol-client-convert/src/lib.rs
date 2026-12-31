@@ -445,7 +445,10 @@ fn approval_from_proto(approval: proto::ProjectPlanMergeApproval) -> ProjectPlan
 #[cfg(test)]
 mod tests {
     use super::*;
-    use boss_protocol::{ProjectPlanConvergence, ProjectPlanReviewRound, ProjectPlanSimplerApproach, ProjectPlanSize};
+    use boss_protocol::{
+        ProjectPlanConvergence, ProjectPlanConvergenceSummary, ProjectPlanReviewRound, ProjectPlanSimplerApproach,
+        ProjectPlanSize,
+    };
 
     fn sample_record() -> ProjectPlanRecord {
         ProjectPlanRecord::builder()
@@ -541,6 +544,12 @@ mod tests {
                             dropped_requirement: "Prove execution before removing each flag.".into(),
                         }),
                         no_simpler_approach: None,
+                        summary: Some(ProjectPlanConvergenceSummary {
+                            cause: "Execution proof keeps adding gaps.".into(),
+                            approach: Some("Duration history already answers the question.".into()),
+                            gives_up: Some("Proof that each path ran.".into()),
+                            no_simpler_approach: None,
+                        }),
                     }),
                 }],
             })

@@ -193,6 +193,9 @@ struct FixtureBoardTransport: BoardTransport {
             .questionResolved, .questionConfirmation, .questionSending, .questionFailed,
             .questionConnectionLost, .questionAlreadyAnswered, .questionNoLongerOpen, .questionAnsweringOff:
             cards = Self.questionCards(productID: productID) + cards
+        case .questionStuckPlan, .questionStuckPlanChoices, .questionStuckPlanExpanded,
+            .questionStuckPlanFindings:
+            cards = [Self.stuckPlanCard(productID: productID)] + cards
         default:
             break
         }
@@ -247,7 +250,9 @@ struct FixtureBoardTransport: BoardTransport {
     }
 
     func getWorkItem(workItemID: String) async throws -> Boss_Client_V1_WorkItem {
-        let allCards = Self.questionCards(productID: "prod-mono") + Self.fixtureCards(productID: "prod-mono")
+        let allCards =
+            Self.questionCards(productID: "prod-mono") + [Self.stuckPlanCard(productID: "prod-mono")]
+            + Self.fixtureCards(productID: "prod-mono")
         guard let card = allCards.first(where: { $0.rootID == workItemID }) else {
             throw RPCError(code: .notFound, message: "Work item not found.")
         }
@@ -1024,6 +1029,7 @@ struct FixtureBoardTransport: BoardTransport {
     static let questionLinkPrereqRootID = "task-q-link-prereq"
     static let questionPreparingRootID = "task-q-preparing"
     static let questionResolvedRootID = "task-q-resolved"
+    static let questionStuckPlanRootID = "task-q-stuck-plan"
 
     static func summaryFromQuestion(_ question: Boss_Client_V1_OwnerQuestion) -> Boss_Client_V1_OwnerQuestionSummary {
         var summary = Boss_Client_V1_OwnerQuestionSummary()
@@ -1035,6 +1041,19 @@ struct FixtureBoardTransport: BoardTransport {
         summary.preparing = question.preparing
         summary.contentVersion = question.contentVersion
         return summary
+    }
+
+    static func stuckPlanCard(productID: String) -> Boss_Client_V1_NavigatorCard {
+        var card = Boss_Client_V1_NavigatorCard()
+        card.rootID = questionStuckPlanRootID
+        card.productID = productID
+        card.shortID = 1634
+        card.title = "Design the feature switch cleanup workflow"
+        card.section = .needsAttention
+        card.sortKey = "0|0000|z"
+        card.reasonLabel = "Question"
+        card.ownerQuestions = fullQuestions(for: questionStuckPlanRootID).map(summaryFromQuestion)
+        return card
     }
 
     static func questionCards(productID: String) -> [Boss_Client_V1_NavigatorCard] {
@@ -1325,6 +1344,18 @@ struct FixtureBoardTransport: BoardTransport {
             q.contentVersion = "v1-prep"
             q.explanation = "When a guide cannot be generated, the detail sheet falls back to the brief and shows a notice."
             q.answerChoices = [answerChoice("Yes"), answerChoice("No")]
+            return [q]
+        case questionStuckPlanRootID:
+            var q = Boss_Client_V1_OwnerQuestion()
+            q.questionID = "oq-stuck-plan"
+            q.workItemID = rootID
+            q.text = StuckPlanCaptureFixture.text
+            q.kind = .multipleChoice
+            q.askedAt = iso(minutesAgo: 12)
+            q.contentVersion = "v1-stuck"
+            q.choices = ["Use simpler approach", "Approve as-is", "Send back"]
+            q.explanation = StuckPlanCaptureFixture.explanation
+            q.answerChoices = q.choices.map { answerChoice($0) }
             return [q]
         case questionResolvedRootID:
             var q = Boss_Client_V1_OwnerQuestion()

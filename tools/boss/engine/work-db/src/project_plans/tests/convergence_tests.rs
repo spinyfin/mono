@@ -1,5 +1,7 @@
 use super::*;
-use boss_protocol::{OperatorAnswer, ProjectPlanConvergence, ProjectPlanSimplerApproach};
+use boss_protocol::{
+    OperatorAnswer, ProjectPlanConvergence, ProjectPlanConvergenceSummary, ProjectPlanSimplerApproach,
+};
 
 fn assessment() -> ProjectPlanConvergence {
     ProjectPlanConvergence {
@@ -12,6 +14,12 @@ fn assessment() -> ProjectPlanConvergence {
             dropped_requirement: "Execution proof for every flag.".into(),
         }),
         no_simpler_approach: None,
+        summary: Some(ProjectPlanConvergenceSummary {
+            cause: "Proving every flagged path ran keeps adding rules.".into(),
+            approach: Some("Existing records already show when a flag is safe to remove.".into()),
+            gives_up: Some("Proof that every flagged path ran.".into()),
+            no_simpler_approach: None,
+        }),
     }
 }
 
@@ -423,4 +431,31 @@ fn round_limit_accepts_yes_no_escalation_without_findings() {
     let question = db.list_operator_questions(&design).unwrap().pop().unwrap().question;
     assert_eq!(question.text, "Should cleanup also include deprecated flags?");
     assert_eq!(question.answer_type, boss_protocol::OperatorAnswerType::YesNo);
+}
+
+#[test]
+fn over_long_short_versions_are_refused_until_the_switch_is_off() {
+    let (_dir, db, design, execution) = fixture();
+    submit_with_bg(&db, &design, &execution, &plan("Current"), "current");
+    let binding = claim_review_event(&db, &design);
+    let mut over_long = assessment();
+    over_long.summary.as_mut().unwrap().cause = format!("{}.", "x".repeat(400));
+    let escalate = || {
+        db.resolve_structured_gatekeeper_event(
+            &binding,
+            &review_outcome("Review complete."),
+            GatekeeperResolution::ProjectPlanConvergenceEscalation {
+                assessment: over_long.clone(),
+                findings: vec![],
+            },
+        )
+    };
+    let error = escalate().unwrap_err();
+    assert!(error.to_string().contains("summary.cause is 401 characters"), "{error}");
+    assert!(db.list_operator_questions(&design).unwrap().is_empty());
+    db.set_project_plan_decision_summaries(false).unwrap();
+    escalate().unwrap();
+    let question = db.list_operator_questions(&design).unwrap().pop().unwrap().question;
+    assert_eq!(question.text, "The plan is stuck. How should it proceed?");
+    assert!(question.explanation.contains(&over_long.cause));
 }
