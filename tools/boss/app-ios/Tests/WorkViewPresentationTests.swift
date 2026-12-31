@@ -1405,7 +1405,7 @@ final class MergeWhenReadyControllerTests: XCTestCase {
                 return Boss_Client_V1_MergeWhenReadyResponse.with { $0.outcome = .accepted }
             }
         )
-        let board = WorkBoardViewModel(transport: transport)
+        let board = WorkBoardViewModel(selectionStore: MemoryProductSelectionStore(), transport: transport)
         let controller = MergeWhenReadyController(card: initial, board: board)
         controller.applyLoaded(workItem: makeWorkItem(for: initial), hasCapability: true)
         controller.requestConfirmation()
@@ -1462,7 +1462,7 @@ final class MergeWhenReadyControllerTests: XCTestCase {
                 Boss_Client_V1_MergeWhenReadyResponse.with { $0.outcome = .accepted }
             }
         )
-        let board = WorkBoardViewModel(transport: transport)
+        let board = WorkBoardViewModel(selectionStore: MemoryProductSelectionStore(), transport: transport)
         let controller = MergeWhenReadyController(card: missingHeadCard, board: board)
         controller.applyLoaded(workItem: makeWorkItem(for: missingHeadCard), hasCapability: true)
         XCTAssertFalse(controller.requiresDetailReload)
