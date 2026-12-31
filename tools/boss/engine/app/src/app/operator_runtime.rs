@@ -182,7 +182,6 @@ impl OperatorRuntime for AppOperatorRuntime {
 mod tests {
     use super::*;
     use crate::app::tests::test_server_state;
-    use boss_work_db::WorkDbTestCreators;
 
     #[tokio::test]
     async fn dispatch_local_request_tails_stored_transcript_and_errors_on_unknown_run() {
