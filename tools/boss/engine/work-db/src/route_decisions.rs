@@ -33,61 +33,39 @@ pub const ROUTE_MODE_ENFORCE: &str = "enforce";
 pub const ROUTE_LAUNCH_OUTCOME_STARTED: &str = "started";
 pub const ROUTE_LAUNCH_OUTCOME_FAILED_BEFORE_BRIEF: &str = "failed_before_brief";
 
-const COLUMNS: &str = "id, execution_id, decided_at, mode, policy_digest, work_class, band, tier, \
-    chosen_driver, chosen_model, chosen_effort, basis, legacy_driver, wait_reason, \
-    next_eligible_at, launch_outcome, trial_key, trial_arm, snapshot_json";
-
-/// One stored routing decision row.
-#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
-#[builder(on(String, into))]
-pub struct RouteDecision {
-    pub id: i64,
-    pub execution_id: String,
-    pub decided_at: i64,
-    pub mode: String,
-    pub policy_digest: String,
-    pub work_class: String,
-    pub band: String,
-    pub tier: String,
-    pub chosen_driver: Option<String>,
-    pub chosen_model: Option<String>,
-    pub chosen_effort: Option<String>,
-    pub basis: String,
-    pub legacy_driver: Option<String>,
-    pub wait_reason: Option<String>,
-    pub next_eligible_at: Option<i64>,
-    pub launch_outcome: Option<String>,
-    pub trial_key: Option<String>,
-    pub trial_arm: Option<String>,
-    /// JSON payload holding the input snapshot and candidate list, or `None`
-    /// after the 30-day snapshot clearing pass has run on this row.
-    pub snapshot_json: Option<String>,
-}
-
-impl RouteDecision {
-    fn matches_outcome(&self, input: &RecordRouteDecisionInput) -> bool {
-        self.mode == input.mode
-            && self.policy_digest == input.policy_digest
-            && self.work_class == input.work_class
-            && self.band == input.band
-            && self.tier == input.tier
-            && self.chosen_driver == input.chosen_driver
-            && self.chosen_model == input.chosen_model
-            && self.chosen_effort == input.chosen_effort
-            && self.basis == input.basis
-            && self.legacy_driver == input.legacy_driver
-            && self.wait_reason == input.wait_reason
-            && self.next_eligible_at == input.next_eligible_at
-            && self.trial_key == input.trial_key
-            && self.trial_arm == input.trial_arm
-            // A cleared snapshot has no explanation left to compare.
-            && self
-                .snapshot_json
-                .as_deref()
-                .is_none_or(|latest| legacy_explanation(latest) == legacy_explanation(&input.snapshot_json))
+sql_table_mapper! {
+    const SELECT_ROUTE_DECISION from "route_decisions";
+    const COLUMNS columns;
+    fn map_row -> RouteDecision {
+        id, execution_id, decided_at, mode, policy_digest, work_class, band, tier, chosen_driver, chosen_model,
+        chosen_effort, basis, legacy_driver, wait_reason, next_eligible_at, launch_outcome, trial_key, trial_arm,
+        snapshot_json,
     }
 }
 
+pub use boss_protocol::{RouteDecision, RouteDecisionFilter};
+
+fn matches_outcome(decision: &RouteDecision, input: &RecordRouteDecisionInput) -> bool {
+    decision.mode == input.mode
+            && decision.policy_digest == input.policy_digest
+            && decision.work_class == input.work_class
+            && decision.band == input.band
+            && decision.tier == input.tier
+            && decision.chosen_driver == input.chosen_driver
+            && decision.chosen_model == input.chosen_model
+            && decision.chosen_effort == input.chosen_effort
+            && decision.basis == input.basis
+            && decision.legacy_driver == input.legacy_driver
+            && decision.wait_reason == input.wait_reason
+            && decision.next_eligible_at == input.next_eligible_at
+            && decision.trial_key == input.trial_key
+            && decision.trial_arm == input.trial_arm
+            // A cleared snapshot has no explanation left to compare.
+            && decision
+                .snapshot_json
+                .as_deref()
+                .is_none_or(|latest| legacy_explanation(latest) == legacy_explanation(&input.snapshot_json))
+}
 /// Why the legacy path decided as it did: the reason and exclusions a snapshot
 /// records under `legacy`.
 fn legacy_explanation(snapshot_json: &str) -> (serde_json::Value, serde_json::Value) {
@@ -122,6 +100,11 @@ pub struct RecordRouteDecisionInput {
     pub trial_arm: Option<String>,
     /// JSON string containing the input snapshot and candidate list.
     pub snapshot_json: String,
+    /// Insert a new row even when the latest decision matches and has no launch
+    /// outcome. Used after a failed shadow evaluation so a later launch cannot
+    /// land on the older row.
+    #[builder(default)]
+    pub force_insert: bool,
 }
 
 /// Result of [`WorkDb::record_route_decision`].
@@ -150,58 +133,6 @@ impl RecordRouteDecisionOutcome {
     pub fn was_inserted(&self) -> bool {
         matches!(self, Self::Inserted(_))
     }
-}
-
-/// Optional filters for [`WorkDb::list_route_decisions`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, bon::Builder)]
-#[builder(on(String, into))]
-pub struct RouteDecisionFilter {
-    /// Filter by `chosen_driver`.
-    pub driver: Option<String>,
-    /// Filter by `work_class`.
-    pub work_class: Option<String>,
-    /// Filter by `band`.
-    pub band: Option<String>,
-    /// Filter by `basis`.
-    pub basis: Option<String>,
-    /// Filter by `mode`.
-    pub mode: Option<String>,
-    /// Filter by `trial_key`.
-    pub trial_key: Option<String>,
-    /// Filter by `launch_outcome`.
-    pub launch_outcome: Option<String>,
-    /// Inclusive lower bound on `decided_at` (Unix epoch seconds).
-    pub since_epoch_s: Option<i64>,
-    /// Inclusive upper bound on `decided_at` (Unix epoch seconds).
-    pub until_epoch_s: Option<i64>,
-    /// Maximum number of rows to return (`None` uses
-    /// [`DEFAULT_ROUTE_DECISION_LIST_LIMIT`]; capped at
-    /// [`MAX_ROUTE_DECISION_LIST_LIMIT`]).
-    pub limit: Option<u32>,
-}
-
-fn map_row(row: &Row<'_>) -> rusqlite::Result<RouteDecision> {
-    Ok(RouteDecision {
-        id: row.get(0)?,
-        execution_id: row.get(1)?,
-        decided_at: row.get(2)?,
-        mode: row.get(3)?,
-        policy_digest: row.get(4)?,
-        work_class: row.get(5)?,
-        band: row.get(6)?,
-        tier: row.get(7)?,
-        chosen_driver: row.get(8)?,
-        chosen_model: row.get(9)?,
-        chosen_effort: row.get(10)?,
-        basis: row.get(11)?,
-        legacy_driver: row.get(12)?,
-        wait_reason: row.get(13)?,
-        next_eligible_at: row.get(14)?,
-        launch_outcome: row.get(15)?,
-        trial_key: row.get(16)?,
-        trial_arm: row.get(17)?,
-        snapshot_json: row.get(18)?,
-    })
 }
 
 fn validate_non_empty(field: &str, value: &str) -> Result<()> {
@@ -246,9 +177,10 @@ pub(crate) fn record_route_decision_in_tx(
     input: &RecordRouteDecisionInput,
 ) -> Result<RecordRouteDecisionOutcome> {
     validate_input(input)?;
-    if let Some(latest) = latest_for_execution_on(conn, &input.execution_id)?
+    if !input.force_insert
+        && let Some(latest) = latest_for_execution_on(conn, &input.execution_id)?
         && latest.launch_outcome.is_none()
-        && latest.matches_outcome(input)
+        && matches_outcome(&latest, input)
     {
         return Ok(RecordRouteDecisionOutcome::Unchanged(latest));
     }
@@ -389,15 +321,11 @@ impl WorkDb {
     /// Return all recorded decisions for one execution, oldest first
     /// (`ORDER BY id ASC`).
     pub fn list_route_decisions_for_execution(&self, execution_id: &str) -> Result<Vec<RouteDecision>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {COLUMNS}
-               FROM route_decisions
-              WHERE execution_id = ?1
-              ORDER BY id ASC"
-        ))?;
-        let rows = stmt.query_map([execution_id], map_row)?;
-        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+        self.query_vec(
+            &format!("{SELECT_ROUTE_DECISION} WHERE execution_id = ?1 ORDER BY id ASC"),
+            [execution_id],
+            map_row,
+        )
     }
 
     /// Return the most recent decision for one execution, if any.
@@ -461,10 +389,7 @@ impl WorkDb {
         bind.push(Value::Integer(i64::from(limit)));
         sql.push_str(&format!(" ORDER BY decided_at DESC, id DESC LIMIT ?{}", bind.len()));
 
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(bind.iter()), map_row)?;
-        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+        self.query_vec(&sql, rusqlite::params_from_iter(bind.iter()), map_row)
     }
 
     /// Clear `snapshot_json` on every decision strictly older than

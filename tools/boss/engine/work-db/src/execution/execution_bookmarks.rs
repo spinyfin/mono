@@ -16,14 +16,11 @@ impl WorkDb {
         &self,
         execution_id: &str,
     ) -> Result<Option<boss_engine_recovery::execution_bookmark::RestoreReport>> {
-        let report: Option<String> = self
-            .connect()?
-            .query_row(
-                "SELECT report FROM execution_restore_reports WHERE execution_id = ?1",
-                [execution_id],
-                |row| row.get(0),
-            )
-            .optional()?;
+        let report: Option<String> = self.query_opt(
+            "SELECT report FROM execution_restore_reports WHERE execution_id = ?1",
+            [execution_id],
+            |row| row.get(0),
+        )?;
         report
             .map(|text| serde_json::from_str(&text).map_err(Into::into))
             .transpose()
@@ -57,7 +54,7 @@ impl WorkDb {
     }
 
     pub fn bookmark_recovery(&self, execution_id: &str) -> Result<Option<(String, bool)>> {
-        Ok(self.connect()?.query_row("SELECT recovered_from, recovered_work FROM execution_bookmarks WHERE execution_id = ?1 AND recovered_from IS NOT NULL", [execution_id], |row| Ok((row.get(0)?, row.get(1)?))).optional()?)
+        self.query_opt("SELECT recovered_from, recovered_work FROM execution_bookmarks WHERE execution_id = ?1 AND recovered_from IS NOT NULL", [execution_id], |row| Ok((row.get(0)?, row.get(1)?)))
     }
     /// A retired row for the same execution (a deliberate fresh start after
     /// its own pointers could not be vouched for) is superseded in place; the
@@ -111,25 +108,22 @@ impl WorkDb {
     }
 
     pub fn execution_bookmark_optional(&self, execution_id: &str) -> Result<Option<ExecutionBookmark>> {
-        Ok(self
-            .connect()?
-            .query_row(
-                "SELECT eb.execution_id, eb.repo_path, eb.host_id, eb.base_commit, we.pr_head_before
+        self.query_opt(
+            "SELECT eb.execution_id, eb.repo_path, eb.host_id, eb.base_commit, we.pr_head_before
                  FROM execution_bookmarks eb
                  LEFT JOIN work_executions we ON we.id = eb.execution_id
                  WHERE eb.execution_id = ?1 AND eb.retired_at IS NULL",
-                [execution_id],
-                |row| {
-                    Ok(ExecutionBookmark {
-                        execution_id: row.get(0)?,
-                        repo_path: std::path::PathBuf::from(row.get::<_, String>(1)?),
-                        host_id: row.get(2)?,
-                        base_commit: row.get(3)?,
-                        pr_head_before: row.get(4)?,
-                    })
-                },
-            )
-            .optional()?)
+            [execution_id],
+            |row| {
+                Ok(ExecutionBookmark {
+                    execution_id: row.get(0)?,
+                    repo_path: std::path::PathBuf::from(row.get::<_, String>(1)?),
+                    host_id: row.get(2)?,
+                    base_commit: row.get(3)?,
+                    pr_head_before: row.get(4)?,
+                })
+            },
+        )
     }
 
     /// The execution whose recovery state a dispatch of `execution` consumes:

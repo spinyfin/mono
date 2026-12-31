@@ -77,6 +77,12 @@ service BoardService {
   // not be read; the status message says why, in words meant for a person, and
   // the call may be retried.
   rpc GetWorkItemDocumentStream(GetWorkItemDocumentRequest) returns (stream WorkItemDocumentChunk);
+  // Stored screenshot evidence across work items (or scoped to one work item
+  // when `work_item_id` is set), newest first. Local operator/coordinator only
+  // (refused to paired remote devices).
+  rpc ListAttachments(ListAttachmentsRequest) returns (ListAttachmentsResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
 }
 enum NavigatorSection {
   NAVIGATOR_SECTION_UNSPECIFIED = 0;
@@ -133,6 +139,12 @@ message NavigatorCard {
   // NAVIGATOR_SECTION_NEEDS_ATTENTION. Ordered oldest asked_at first, then id.
   // Long explanation/evidence text stays on WorkItem.owner_questions.
   repeated OwnerQuestionSummary owner_questions = 14;
+  // True when the work item is performed by a person rather than an agent.
+  bool human_driven = 15;
+  // Present only when the card is actionable human-task attention: the
+  // sort_key it takes among human tasks, without regard to owner questions.
+  // Such a card stays in Needs Attention when "owner-questions/1" is off.
+  optional string human_task_sort_key = 16;
 }
 message NavigatorActivity {
   string execution_id = 1;
@@ -453,6 +465,9 @@ message OwnerQuestionScopeDeferral {
   optional string reject_effect = 5;
   repeated string archived_task_ids = 6;
   repeated OwnerQuestionScopeDeferralRecord records = 7;
+  // What each card choice does, in choice order. Empty on cards whose
+  // effects are only confirm_effect and reject_effect.
+  repeated string choice_effects = 8;
 }
 message OwnerQuestionChoiceItem {
   string id = 1;
@@ -541,4 +556,32 @@ message AnswerOwnerQuestionResponse {
   OwnerQuestionAnswerOutcome outcome = 2;
   optional OwnerQuestionAnswer recorded_answer = 3;
   string detail = 4;
+}
+message ListAttachmentsRequest {
+  // Optional canonical or friendly work-item ref. Absent lists across all work items.
+  optional string work_item_id = 1;
+  uint64 offset = 2;
+}
+enum AttachmentMediaType {
+  ATTACHMENT_MEDIA_TYPE_UNSPECIFIED = 0;
+  ATTACHMENT_MEDIA_TYPE_PNG = 1;
+  ATTACHMENT_MEDIA_TYPE_JPEG = 2;
+}
+message Attachment {
+  string id = 1;
+  string execution_id = 2;
+  string work_item_id = 3;
+  string caption = 4;
+  string content_digest = 5;
+  string created_at = 6;
+  AttachmentMediaType media_type = 7;
+  uint32 pixel_height = 8;
+  uint32 pixel_width = 9;
+  uint64 size_bytes = 10;
+  string source_name = 11;
+  optional string reclaimed_at = 12;
+}
+message ListAttachmentsResponse {
+  repeated Attachment attachments = 1;
+  optional uint64 next_offset = 2;
 }

@@ -1,8 +1,6 @@
 //! Post-merge experiment integration: family arms, retained evidence and mixed verdicts.
 use super::*;
-use boss_feature_flags::{
-    POST_MERGE_FOLLOWUP_BAR_EXPERIMENT, POST_MERGE_SIZE_ELIGIBILITY_EXPERIMENT, TOKEN_EXPERIMENTS_FLAG,
-};
+use boss_feature_flags::{POST_MERGE_FOLLOWUP_BAR_EXPERIMENT, TOKEN_EXPERIMENTS_FLAG};
 
 fn target_in_arm(db: &WorkDb, product: &str, treated: bool) -> String {
     for index in 0..200 {
@@ -36,7 +34,25 @@ fn post_merge_bar_filters_followups_but_retains_all_verdict_findings() {
         let (dir, db) = open_db();
         let product = create_test_product(&db);
         let root = target_in_arm(&db, &product.id, treated);
-        let flags = Arc::new(FeatureFlagsStore::new(dir.path().join("flags.toml")));
+        // A local holder keeps lane-exclusion coverage independent of retired experiments.
+        let bar = boss_feature_flags::flags::post_merge_followup_bar_v2::EXPERIMENT;
+        let holder = "post_merge_lane_fixture";
+        let mut registry = boss_feature_flags::REGISTRY.clone();
+        registry.extend([
+            boss_feature_flags::FeatureFlagSpec {
+                name: holder,
+                ..boss_feature_flags::flags::post_merge_followup_bar_v2::SPEC
+            },
+            boss_feature_flags::FeatureFlagSpec {
+                name: "post_merge_lane_fixture_ab_split",
+                ..boss_feature_flags::flags::post_merge_followup_bar_v2::COMPANIONS[0].1
+            },
+        ]);
+        let flags = Arc::new(FeatureFlagsStore::with_registries(
+            dir.path().join("flags.toml"),
+            registry,
+            vec![boss_feature_flags::ExperimentSpec { key: holder, ..bar }, bar],
+        ));
         flags.load().unwrap();
         if mode != "off" {
             flags.set(POST_MERGE_FOLLOWUP_BAR_EXPERIMENT, true).unwrap();
@@ -45,7 +61,7 @@ fn post_merge_bar_filters_followups_but_retains_all_verdict_findings() {
             flags.set(TOKEN_EXPERIMENTS_FLAG, false).unwrap();
         }
         if mode == "held" {
-            flags.set(POST_MERGE_SIZE_ELIGIBILITY_EXPERIMENT, true).unwrap();
+            flags.set(holder, true).unwrap();
         }
         if mode == "all" {
             flags.set("post_merge_followup_bar_v2_ab_split", false).unwrap();

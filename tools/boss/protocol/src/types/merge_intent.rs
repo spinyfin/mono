@@ -74,6 +74,8 @@ merge_intent_reasons! {
     /// Active-intent hold reason while the normal AI reviewer pair reviews the delta
     /// introduced by an automatic repair (or while its findings revision runs).
     MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW = "awaiting_delta_review",
+/// Active-intent hold reason while required checks are still running.
+MERGE_INTENT_REASON_WAITING_FOR_CHECKS = "waiting_for_checks",
 /// The repo owner declined or dismissed a merge-review decision and left the PR in review.
 MERGE_INTENT_REASON_OWNER_DECLINED = "owner_declined",
 /// Conflict resolution was stopped manually while a standing merge request was active.
@@ -193,7 +195,8 @@ impl MergeRepairReview {
         }
     }
 
-    pub fn missing_detail_with_conflict_files(files: &[String]) -> Self {
+    #[cfg(test)]
+    fn missing_detail_with_conflict_files(files: &[String]) -> Self {
         Self::missing_detail_with_conflict_files_and_concern(files, None)
     }
 

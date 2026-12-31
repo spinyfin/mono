@@ -7,14 +7,12 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 
+pub use boss_protocol::DEVICE_INSTANCE_PREFIX;
 use boss_protocol::MAIN_COORDINATOR_INSTANCE_ID;
 
 /// Detached tmux session name of the `main` coordinator, and the prefix of
 /// every secondary instance's session name.
 pub const COORDINATOR_SESSION_NAME: &str = "boss-coordinator";
-
-/// Prefix for per-device remote ACP coordinator instance ids.
-pub const DEVICE_INSTANCE_PREFIX: &str = "device:";
 
 /// Directory under `<state_root>` holding isolated per-device coordinator homes.
 pub const COORDINATOR_INSTANCES_DIR_NAME: &str = "coordinator-instances";

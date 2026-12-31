@@ -311,15 +311,13 @@ struct FutureScopeBadge: View {
 }
 
 /// Badge for a human-driven work item (`human_driven == true`).
-/// Deliberately distinct from agent-work chrome so a card sitting in
-/// Doing for days is never mistaken for a stalled agent run. Person
-/// glyph + "Human" label; blue tint so it reads as "waiting on you".
+/// Person glyph + "Your task" label; blue tint so it reads as the owner's to do.
 struct HumanDrivenBadge: View {
     var body: some View {
         HStack(spacing: 3) {
             Image(systemName: "person.fill")
                 .font(.caption2)
-            Text("Human")
+            Text("Your task")
                 .font(.caption.weight(.semibold))
                 .lineLimit(1)
                 .truncationMode(.tail)
@@ -330,8 +328,8 @@ struct HumanDrivenBadge: View {
         .background(Color.blue.opacity(0.12))
         .clipShape(Capsule())
         .layoutPriority(-1)
-        .help("Human-driven work — a person performs or judges this, not an agent. The card may sit in Doing for days by design. No worker is spawned. Close with `boss task complete --summary \"…\"`.")
-        .accessibilityLabel("Human-driven work item")
+        .help("Your task — a person performs this, not an agent. Open for instructions and mark Done when finished.")
+        .accessibilityLabel("Your task")
     }
 }
 

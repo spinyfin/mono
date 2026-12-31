@@ -184,7 +184,7 @@ async fn request(
         .build();
     handle_trigger_pr_review_with(
         ctx,
-        FrontendRequest::TriggerPrReview {
+        rpc::TriggerPrReview {
             pr_number: number,
             repo: repo.map(str::to_owned),
         },

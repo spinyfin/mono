@@ -1,7 +1,6 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -96,17 +95,6 @@ fn github_timeout(operation: &'static str, attempts: u32) -> anyhow::Error {
     GithubApiTimeout::after_attempts(operation, attempts).into()
 }
 
-/// Install the process-wide rustls crypto provider exactly once, before the
-/// first TLS handshake. Shared by every authenticated GitHub API path (PR
-/// description lookup here, and the Check Runs backend in
-/// [`crate::annotate::check_run`]) so they all serialize through one `OnceLock`.
-pub(crate) fn ensure_rustls_provider() {
-    static INIT: OnceLock<()> = OnceLock::new();
-    INIT.get_or_init(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    });
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BaseRevision {
     Jujutsu(String),
@@ -155,25 +143,6 @@ impl Vcs {
 
     pub fn root(&self) -> &Path {
         &self.root
-    }
-
-    pub fn current_changeset(&self) -> Result<ChangeSet> {
-        match self.kind {
-            VcsKind::Jujutsu => {
-                let summary = run_command(&self.root, "jj", &["diff", "--summary"])?;
-                let mut changeset = parse_jj_diff_summary(&summary)?;
-                let patch = run_command_lossy(&self.root, "jj", &["diff", "--git"])?;
-                attach_line_deltas(&mut changeset, &patch);
-                Ok(changeset)
-            }
-            VcsKind::Git => {
-                let summary = run_command(&self.root, "git", &["diff", "--name-status", "HEAD"])?;
-                let mut changeset = parse_git_name_status(&summary)?;
-                let patch = run_command_lossy(&self.root, "git", &["diff", "--patch", "HEAD"])?;
-                attach_line_deltas(&mut changeset, &patch);
-                Ok(changeset)
-            }
-        }
     }
 
     pub fn changeset_since(&self, base_ref: &str) -> Result<ChangeSet> {
@@ -472,7 +441,7 @@ async fn fetch_github_bytes(
     skip_name: &'static str,
     repository: &str,
 ) -> Result<FetchedGithubBytes> {
-    ensure_rustls_provider();
+    http_retry::ensure_rustls_provider();
     let client = reqwest::Client::builder()
         .timeout(github.timeout)
         .build()
@@ -844,13 +813,14 @@ fn parse_jj_remote_list_url(output: &str, remote_name: &str) -> Option<String> {
 /// already solves this exact problem (and is itself the consolidation of
 /// three prior copies of this logic). It is not reused here because
 /// `tools/checkleft` is a published crate (see its `Cargo.toml` — docs.rs
-/// metadata, a curated `include` list, no first-party path deps at all)
-/// while `lib/rust/git_utils` is not published to crates.io; adding a path
-/// dependency on it would break `cargo publish` for checkleft. If
-/// `git_utils` becomes publishable (or checkleft stops being published),
-/// this function and `parse_repo_slug_from_remote_url` below should be
-/// deleted in favor of `git_utils::repo_slug::{parse_github_remote,
-/// parse_github_slug}`.
+/// metadata and a curated `include` list) while `lib/rust/git_utils` is not
+/// published to crates.io; adding a path dependency on it without publishing
+/// it would break `cargo publish` for checkleft. The shared
+/// `spinyfin-backoff`, `spinyfin-http-retry`, and `spinyfin-github-app-auth`
+/// crates are versioned for publishing; if `git_utils` becomes publishable
+/// (or checkleft stops being published), this function and
+/// `parse_repo_slug_from_remote_url` below should be deleted in favor of
+/// `git_utils::repo_slug::{parse_github_remote, parse_github_slug}`.
 fn resolve_jj_repo_slug_from_remote_list(output: &str, preferred_remote: &str) -> Option<String> {
     if let Some(slug) =
         parse_jj_remote_list_url(output, preferred_remote).and_then(|url| parse_repo_slug_from_remote_url(&url))

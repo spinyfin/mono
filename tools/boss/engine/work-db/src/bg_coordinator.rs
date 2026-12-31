@@ -166,14 +166,14 @@ impl WorkDb {
     /// backlog therefore never delays a live event by more than the evaluation
     /// already in flight.
     pub fn active_bg_coordinator_events(&self) -> Result<Vec<GatekeeperEvent>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(&format!(
-            "{GATEKEEPER_EVENT_SELECT} WHERE state IN ('queued', 'evaluating')
-             ORDER BY (trigger_kind IN ('followup_proposals', 'deferred_scope', 'candidate_review')), created_at, id"
-        ))?;
-        let mut events = collect_rows(stmt.query_map([], map_gatekeeper_event)?)?;
-        drop(stmt);
-        drop(conn);
+        let mut events = self.query_vec(
+            &format!(
+                "{GATEKEEPER_EVENT_SELECT} WHERE state IN ('queued', 'evaluating')
+             ORDER BY (trigger_kind IN ('followup_proposals', 'deferred_scope', 'candidate_review', 'required_human_setup')), created_at, id"
+            ),
+            [],
+            map_gatekeeper_event,
+        )?;
         events.extend(self.active_fleet_review_events()?);
         Ok(events)
     }

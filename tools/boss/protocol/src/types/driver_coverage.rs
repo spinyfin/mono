@@ -16,6 +16,14 @@ pub fn driver_reports_cache_writes(driver: &str) -> bool {
     )
 }
 
+/// Whether a driver that reports no cache writes has already counted them in
+/// its input tokens, because its provider bills a written prompt as ordinary
+/// input. `false` for Antigravity's third-party models: their writes are billed
+/// separately and recorded nowhere.
+pub fn driver_counts_cache_writes_as_input(driver: &str) -> bool {
+    matches!(driver, DRIVER_SLUG_GROK | DRIVER_SLUG_AGY | DRIVER_SLUG_CODEX)
+}
+
 /// How often one driver's runs reported one token class.
 ///
 /// `not_provided` and `missing` are both absent values, for different

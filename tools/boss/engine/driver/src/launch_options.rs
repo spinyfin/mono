@@ -17,10 +17,6 @@ pub const CODEX_BLOCKING_WAITS_BACKGROUND_TERMINAL_TIMEOUT_MS: u64 = 900_000;
 /// existing call sites on the control path.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, bon::Builder)]
 pub struct LaunchOptions {
-    /// Emergency opt-out of Claude worker panel, prompt, and updater suppression.
-    /// False keeps unattended launches protected, including callers without a flag store.
-    #[builder(default)]
-    pub disable_claude_noninteractive: bool,
     /// Runtime native admission switches used when spawning or resuming a worker.
     pub boundary_control: Option<crate::BoundaryControlOptions>,
     /// Codex `background_terminal_max_timeout` in milliseconds: the longest

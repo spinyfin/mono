@@ -991,16 +991,8 @@ impl WorkDb {
     /// (optionally) `tasks`, including runs whose execution is not bound to a
     /// task (answer agent, automation triage). Backs `boss runs list`.
     pub fn run_records(&self, filter: &RunQueryFilter<'_>) -> Result<Vec<CostRunRecord>> {
-        let conn = self.connect()?;
         let (sql, values) = compose_run_records_sql(filter);
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(values.iter()), map_cost_run_record)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        drop(stmt);
-        drop(conn);
+        let mut out = self.query_vec(&sql, rusqlite::params_from_iter(values.iter()), map_cost_run_record)?;
         self.resolve_cost_record_drivers(&mut out);
         if let Some(driver) = filter.driver {
             // Resolve before filtering and limiting: failures before launch may

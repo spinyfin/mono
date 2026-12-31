@@ -7,7 +7,7 @@
 
 use super::*;
 
-pub(super) async fn handle_set_product_external_tracker(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_set_product_external_tracker(ctx: Dispatch, req: rpc::SetProductExternalTracker) {
     let Dispatch {
         server_state,
         work_db,
@@ -16,9 +16,7 @@ pub(super) async fn handle_set_product_external_tracker(ctx: Dispatch, req: Fron
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::SetProductExternalTracker { input } = req else {
-        unreachable!()
-    };
+    let rpc::SetProductExternalTracker { input } = req;
     {
         let validation_result = if input.unset {
             Ok(())
@@ -72,16 +70,14 @@ pub(super) async fn handle_set_product_external_tracker(ctx: Dispatch, req: Fron
     }
 }
 
-pub(super) async fn handle_sync_product_external_tracker(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_sync_product_external_tracker(ctx: Dispatch, req: rpc::SyncProductExternalTracker) {
     let Dispatch {
         server_state,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::SyncProductExternalTracker { product_id } = req else {
-        unreachable!()
-    };
+    let rpc::SyncProductExternalTracker { product_id } = req;
     {
         let work_db = server_state.work_db.clone();
         let registry = server_state.tracker_registry.clone();
@@ -132,7 +128,7 @@ pub(super) async fn handle_sync_product_external_tracker(ctx: Dispatch, req: Fro
     }
 }
 
-pub(super) async fn handle_link_work_item_external_ref(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_link_work_item_external_ref(ctx: Dispatch, req: rpc::LinkWorkItemExternalRef) {
     let Dispatch {
         server_state,
         work_db,
@@ -141,9 +137,7 @@ pub(super) async fn handle_link_work_item_external_ref(ctx: Dispatch, req: Front
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::LinkWorkItemExternalRef { mut input } = req else {
-        unreachable!()
-    };
+    let rpc::LinkWorkItemExternalRef { mut input } = req;
     input.work_item_id = match server_state.resolve_work_item_id(&input.work_item_id).await {
         Ok(id) => id,
         Err(err) => {
@@ -180,7 +174,7 @@ pub(super) async fn handle_link_work_item_external_ref(ctx: Dispatch, req: Front
     }
 }
 
-pub(super) async fn handle_unlink_work_item_external_ref(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_unlink_work_item_external_ref(ctx: Dispatch, req: rpc::UnlinkWorkItemExternalRef) {
     let Dispatch {
         server_state,
         work_db,
@@ -189,12 +183,9 @@ pub(super) async fn handle_unlink_work_item_external_ref(ctx: Dispatch, req: Fro
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::UnlinkWorkItemExternalRef {
+    let rpc::UnlinkWorkItemExternalRef {
         work_item_id: target_id,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     let target_id = match server_state.resolve_work_item_id(&target_id).await {
         Ok(id) => id,
         Err(err) => {

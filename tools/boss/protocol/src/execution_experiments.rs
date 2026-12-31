@@ -57,6 +57,19 @@ pub struct ExperimentFamily {
     pub unlisted_status: FamilyEnrolmentStatus,
 }
 
+macro_rules! family_enrolment_status_enum {
+    ($(#[$em:meta])* pub enum $name:ident { $( $(#[$vm:meta])* $variant:ident ),+ $(,)? }) => {
+        $(#[$em])*
+        pub enum $name { $( $(#[$vm])* $variant ),+ }
+
+        impl $name {
+            /// Every variant, generated from the enum definition.
+            pub const ALL: &'static [$name] = &[$($name::$variant),+];
+        }
+    };
+}
+
+family_enrolment_status_enum! {
 /// How a PR family is classified for one experiment in the cost report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -67,6 +80,7 @@ pub enum FamilyEnrolmentStatus {
     NotEnrolled,
     NotApplicable,
     NotRecorded,
+}
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

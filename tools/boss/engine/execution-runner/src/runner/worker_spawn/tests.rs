@@ -2047,32 +2047,6 @@ mod compose_worker_spawn_tests {
             .created_at("2026-05-15T00:00:00Z")
             .build();
         let work_item = task_without_pr("cmp_missing");
-        // The kill switch turned off restores the previous prompt.
-        let flags = std::sync::Arc::new(crate::feature_flags::FeatureFlagsStore::new(
-            workspace.path().join("feature-flags.toml"),
-        ));
-        flags
-            .set(crate::feature_flags::REVIEW_GUIDE_CONCISE_FORMAT_FLAG, false)
-            .unwrap();
-        let previous = compose_worker_spawn(
-            &db,
-            "worker-1",
-            &execution,
-            &work_item,
-            workspace.path(),
-            None,
-            WorkerSpawnOpts::builder()
-                .review_signal_checks(|_| &[])
-                .feature_flags(flags)
-                .build(),
-        )
-        .await
-        .expect("previous-format spawn must compose");
-        let previous_template =
-            boss_review_guide::render_prompt_in(boss_review_guide::GuideFormat::Previous, &metadata);
-        assert!(previous.prompt_text.starts_with(&previous_template));
-        assert_bazel_caching_rule(&previous.prompt_text);
-
         let composed = compose_worker_spawn(
             &db,
             "worker-1",
@@ -2084,8 +2058,7 @@ mod compose_worker_spawn_tests {
         )
         .await
         .expect("review-guide spawn must compose");
-        // A guide run builds nothing, so the concise format drops the Bazel
-        // caching rule; only the previous format (kill switch off) keeps it.
+        // A guide run builds nothing, so it drops the Bazel caching rule.
         assert!(!composed.prompt_text.contains("Trust Bazel's caching"));
         assert!(composed.prompt_text.starts_with(&template));
         // Review guides currently resolve to Codex; exercise the same final
@@ -2435,10 +2408,11 @@ mod repo_guidance_prompt_tests {
     }
 
     #[tokio::test]
-    async fn switching_omission_off_puts_the_block_back_into_review_prompts() {
+    async fn review_prompts_neither_include_nor_fetch_repository_guidance() {
         let (_db_dir, db) = crate::test_support::open_db();
         let (_product, item) = chore_setup(&db, None);
         for kind in [ExecutionKind::PrReview, ExecutionKind::PrReviewGuide] {
+            let source = FixedSource::loaded("- a rule\n");
             let prompt = compose_worker_spawn(
                 &db,
                 "worker-1",
@@ -2448,14 +2422,15 @@ mod repo_guidance_prompt_tests {
                 None,
                 WorkerSpawnOpts::builder()
                     .review_signal_checks(|_| &[])
-                    .repo_guidance(FixedSource::loaded("- a rule\n") as Arc<dyn RepoGuidanceSource>)
-                    .omit_review_repo_guidance(false)
+                    .repo_guidance(source.clone() as Arc<dyn RepoGuidanceSource>)
                     .build(),
             )
             .await
             .unwrap()
             .prompt_text;
-            assert!(prompt.contains("- a rule"), "{kind}: {prompt}");
+            assert!(!prompt.contains("repo-boss-guidance"), "{kind}: {prompt}");
+            assert!(!prompt.contains("- a rule"), "{kind}: {prompt}");
+            assert_eq!(source.reads.load(Ordering::SeqCst), 0, "{kind}");
         }
     }
 
@@ -2651,6 +2626,8 @@ fn source_mention_does_not_replace_effort_instructions() {
     assert!(prompt.contains(
         "Submission is synchronous and validated immediately: the response states whether effort was applied or attention was filed."
     ));
+    assert!(prompt.contains("Automatic application stops at `large`"));
+    assert!(prompt.contains("only a human can set `max`"));
     assert!(prompt.contains("`auto_apply_effort_escalation` enabled (the default)"));
     assert!(prompt.contains(
         "Legacy effort markers receive corrective guidance only; they neither apply effort nor file attention."

@@ -158,8 +158,8 @@ pub(super) async fn run_cost_waste_command(
     ctx: &RunContext,
 ) -> Result<(), CliError> {
     let (since_epoch_s, until_epoch_s) = resolve_window(&args.since, args.until.as_deref())?;
-    let response = client
-        .send_request(&FrontendRequest::GetTokenUsageStageBreakdown(
+    let rpc::replies::TokenUsageStageBreakdown { report } = client
+        .call(rpc::GetTokenUsageStageBreakdown(
             boss_protocol::TokenUsageStageBreakdownRequest {
                 since_epoch_s,
                 until_epoch_s,
@@ -167,14 +167,7 @@ pub(super) async fn run_cost_waste_command(
             },
         ))
         .await
-        .map_err(CliError::internal)?;
-    let report = match response {
-        FrontendEvent::TokenUsageStageBreakdown { report } => report,
-        FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
-            return Err(CliError::application(message));
-        }
-        other => return Err(unexpected_event("cost waste", &other)),
-    };
+        .map_err(|err| CliError::rpc("cost waste", err))?;
     let Some(waste) = report.waste.as_ref() else {
         return Err(CliError::application(
             "the engine did not send a waste breakdown; restart it on a current build",

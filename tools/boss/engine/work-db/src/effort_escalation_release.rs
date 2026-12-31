@@ -4,6 +4,22 @@
 use super::executions_runs::cancel_execution_in_tx_with_provenance;
 use super::*;
 
+/// `applied_ref` prefix for an applied effort change: the
+/// `effort_escalations` row id.
+pub(crate) const EFFORT_ESCALATION_REF: &str = "esc";
+
+/// `applied_ref` prefix for a release at an already-sufficient stored effort,
+/// where no `effort_escalations` row exists.
+pub(crate) const EFFORT_RELEASE_AT_STORED_REF: &str = "escrel";
+
+/// Whether an `effort_escalation` proposal's durable `applied_ref` says the
+/// submitting run must be released.
+pub fn effort_escalation_ref_releases_run(applied_ref: &str) -> bool {
+    applied_ref
+        .split_once('_')
+        .is_some_and(|(prefix, _)| matches!(prefix, EFFORT_ESCALATION_REF | EFFORT_RELEASE_AT_STORED_REF))
+}
+
 /// Outcome of releasing a live execution after an auto-applied
 /// `effort_escalation` proposal.
 #[derive(Debug, Clone)]

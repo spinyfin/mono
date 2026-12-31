@@ -164,18 +164,14 @@ impl WorkDb {
 
     /// Live executions with an open blocker or escalation.
     pub fn executions_held_by_worker_signal(&self) -> Result<Vec<String>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
+        self.query_vec(
             "SELECT DISTINCT a.execution_id FROM work_attention_items a
              JOIN work_executions e ON e.id = a.execution_id
              WHERE a.status = 'open' AND a.kind IN (?1, ?2)
                AND e.status IN ('running', 'waiting_human')
              ORDER BY a.execution_id",
-        )?;
-        let rows = stmt.query_map(
             params![WORKER_ESCALATION_ATTENTION_KIND, WORKER_BLOCKED_ATTENTION_KIND],
             |row| row.get(0),
-        )?;
-        collect_rows(rows)
+        )
     }
 }

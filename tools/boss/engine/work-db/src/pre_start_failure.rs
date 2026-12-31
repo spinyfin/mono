@@ -153,7 +153,6 @@ impl WorkDb {
     /// an attention-only hold whose status is `blocked`) from aborting the
     /// whole listing as a NULL bool.
     pub fn list_positioning_holds(&self) -> Result<Vec<PositioningHold>> {
-        let conn = self.connect()?;
         let refused = WORKSPACE_POSITIONING_REFUSED;
         let sql = format!(
             "{walk}
@@ -181,16 +180,14 @@ impl WorkDb {
                  )"
             )),
         );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map([], |row| {
+        self.query_vec(&sql, [], |row| {
             Ok(PositioningHold {
                 work_item_id: row.get(0)?,
                 restarts: row.get(1)?,
                 pr_url: row.get(2)?,
                 terminal: row.get(3)?,
             })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
     }
 
     /// Lower the positioning hold on `work_item_id` (attention and, for a row the
@@ -368,6 +365,12 @@ impl WorkDb {
         // Only after the commit: a rolled-back failure record must not leave an
         // outcome that a later start cannot overwrite.
         crate::route_shadow::mark_launch_outcome(&conn, execution_id, crate::ROUTE_LAUNCH_OUTCOME_FAILED_BEFORE_BRIEF);
+        // On a retryable failure, queue a fresh shadow decision after the
+        // failure outcome so the next attempt records its own decision and
+        // launch outcome instead of colliding with the failed attempt's row.
+        if matches!(outcome, PreStartFailureOutcome::Retry { .. }) {
+            crate::route_shadow::mark_decision(&conn, execution_id);
+        }
         drop(conn);
         if matches!(outcome, PreStartFailureOutcome::PermanentFail)
             && execution.kind == ExecutionKind::PrReviewGuide

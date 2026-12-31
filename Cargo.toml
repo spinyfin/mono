@@ -1,5 +1,6 @@
 [workspace]
 members = [
+  "tools/boss/runbook-format",
   "tools/cube/index-gc",
   "tools/boss/capture-client",
   "tools/boss/engine/capture",
@@ -7,9 +8,13 @@ members = [
   "tools/capture-service/protocol",
   "tools/capture-service/runner",
   "tools/remote-execution/nativelink/release-probe",
+  "lib/rust/backoff",
   "lib/rust/bazel_support",
   "lib/rust/broker-robinhood",
   "lib/rust/git_utils",
+  "lib/rust/github_app_auth",
+  "lib/rust/http_retry",
+  "lib/rust/http_upload",
   "lib/rust/process_runner",
   "lib/rust/release_process",
   "lib/rust/process_single_flight",
@@ -64,6 +69,8 @@ members = [
   "tools/boss/engine/codex-hook-trust",
   "tools/boss/engine/codex-rollout",
   "tools/boss/engine/completion",
+  "tools/boss/engine/completion-fixture-recipes",
+  "tools/boss/engine/completion-service-fixtures",
   "tools/boss/engine/conflict-diagnosis",
   "tools/boss/engine/coordinator-chat",
   "tools/boss/engine/coordinator-instances",
@@ -85,6 +92,7 @@ members = [
   "tools/boss/engine/merge-intent-review",
   "tools/boss/engine/merge-intent-review-runner",
   "tools/boss/engine/merge-poller",
+  "tools/boss/engine/merge-poller-fixture-recipes",
   "tools/boss/engine/pr-publication",
   "tools/boss/engine/shell-guard",
   "tools/boss/engine/single-flight",
@@ -137,6 +145,7 @@ members = [
   "tools/boss/engine/pr-template",
   "tools/boss/event-shim",
   "tools/boss/engine/feature-flags",
+  "tools/boss/engine/experiments",
   "tools/boss/engine/gh-invocation",
   "tools/boss/engine/host-load",
   "tools/boss/engine/host-suspension",
@@ -186,6 +195,7 @@ members = [
   "tools/boss/engine/structured-output",
   "tools/boss/engine/test-git",
   "tools/boss/engine/test-process",
+  "tools/boss/engine/callback-registry",
   "tools/boss/engine/task-scope",
   "tools/boss/engine/timer-wheel",
   "tools/boss/engine/transcript-tail",
@@ -223,7 +233,6 @@ members = [
   "tools/cube",
   "tools/repobin",
   "tools/repobin/defaults",
-  "lib/rust/http_upload",
   "tools/r2-client",
   "tools/release",
   "tools/testflight",
@@ -255,6 +264,7 @@ anstyle-parse = "1.0"
 apollo-compiler = "1"
 async-trait = "0.1.92"
 axum = { version = "0.7.9", default-features = false, features = ["http1", "tokio"] }
+backon = "1.3"
 base64 = "0.22"
 bon = "3.9.1"
 # chrono / chrono-tz: IANA-timezone-aware occurrence math for the
@@ -277,6 +287,7 @@ jaq-parse = "1"
 hashbrown = { version = "0.15.5", features = ["default-hasher", "serde"] }
 hashlink = "0.10.0"
 hmac = "0.12.1"
+httpdate = "1.0.3"
 indicatif = "0.17.11"
 jsonwebtoken = "10.4.0"
 keyring = "3.6.3"
@@ -301,7 +312,6 @@ rayon = "1.10"
 # Ed25519 for the signed spoke release manifest: sign in the release step,
 # verify on the host. Already in the graph through rustls and rcgen.
 ring = "0.17.14"
-rsa = "0.9"
 regex = "1.11.1"
 reqwest = { version = "0.13.2", default-features = false, features = ["rustls-no-provider"] }
 rpassword = "7.5.0"

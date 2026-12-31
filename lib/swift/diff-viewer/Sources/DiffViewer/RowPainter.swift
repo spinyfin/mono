@@ -20,7 +20,7 @@ struct RowPainter {
     /// Returns how wide the text and its badges are, and the move-label frame.
     func drawCode(_ line: DiffLine, _ laidOut: LaidOutLine, words: [Range<Int>],
                   selected: (range: Range<Int>, continues: Bool)?, moved: Bool, moveLabel: String?,
-                  in column: DiffColumn, of row: CGRect) -> (width: CGFloat, label: CGRect?) {
+                  marks: [(range: Range<Int>, focused: Bool)] = [], in column: DiffColumn, of row: CGRect) -> (width: CGFloat, label: CGRect?) {
         let colors = colors(for: line.kind, moved: moved)
         let band = band(of: column, in: row)
         fill(band, colors.background)
@@ -38,11 +38,16 @@ struct RowPainter {
         }
         if let selected { drawSelection(selected, of: laidOut, x: codeX, in: row) }
         for (index, fragment) in laidOut.fragments.enumerated() {
-            draw(fragment.line, colored: laidOut.isColored, x: codeX, baseline: baseline(ofFragment: index, in: row))
+            draw(fragment.line, colored: laidOut.isColored, x: laidOut.fragmentX(index, codeX: codeX),
+                 baseline: baseline(ofFragment: index, in: row))
         }
+        for mark in marks { drawMark(mark.range, focused: mark.focused, of: laidOut, x: codeX, in: row) }
 
         var cursor = laidOut.fragments.last?.width ?? laidOut.width
-        let availableWidth = laidOut.wraps ? layout.wrapWidth(column) : nil
+        let lastLine = max(0, laidOut.fragments.count - 1)
+        let availableWidth = laidOut.wraps
+            ? max(0, layout.wrapWidth(column) - (lastLine == 0 ? 0 : laidOut.continuationIndent))
+            : nil
         var labelFrame: CGRect?
         let badges: [(text: String, color: NSColor?, isMoveLabel: Bool)] = [
             laidOut.text.isTruncated ? (LineText.truncatedBadge, nil, false) : nil,
@@ -53,10 +58,11 @@ struct RowPainter {
         let placements = LineText.badgePlacements(lastFragmentWidth: cursor, badgeWidths: widths,
                                                   advance: metrics.advance,
                                                   availableWidth: laidOut.wraps ? availableWidth : nil)
-        let lastLine = max(0, laidOut.fragments.count - 1)
         for (entry, placement) in zip(badges, placements) {
-            let badgeRow = fragmentBand(lastLine + placement.line, in: row)
-            let badge = drawBadge(entry.text, x: codeX + placement.x, in: badgeRow, color: entry.color)
+            let badgeLineIndex = lastLine + placement.line
+            let badgeRow = fragmentBand(badgeLineIndex, in: row)
+            let badgeOriginX = laidOut.fragmentX(badgeLineIndex, codeX: codeX)
+            let badge = drawBadge(entry.text, x: badgeOriginX + placement.x, in: badgeRow, color: entry.color)
             if entry.isMoveLabel {
                 let clipped = badge.frame.intersection(clipRect)
                 if clipped.width > 0.5, clipped.height > 0.5 {
@@ -103,10 +109,11 @@ struct RowPainter {
                 || (isLast && (selected.continues || selected.range.upperBound > shown))
             if lower >= upper, !pastFragment { continue }
             if lower >= upper, pastFragment { upper = fragment.range.upperBound }
+            let fx = laidOut.fragmentX(index, codeX: x)
             let start = CTLineGetOffsetForStringIndex(fragment.line, min(lower, shown), nil)
             var end = CTLineGetOffsetForStringIndex(fragment.line, min(upper, shown), nil)
-            if pastFragment { end = max(start, band.maxX - x) }
-            fill(CGRect(x: x + min(start, end), y: band.minY, width: abs(end - start), height: band.height),
+            if pastFragment { end = max(start, band.maxX - fx) }
+            fill(CGRect(x: fx + min(start, end), y: band.minY, width: abs(end - start), height: band.height),
                  theme.selectionBackground)
         }
     }
@@ -117,14 +124,33 @@ struct RowPainter {
             let lower = max(range.lowerBound, fragment.range.lowerBound)
             let upper = min(range.upperBound, fragment.range.upperBound)
             guard lower < upper else { continue }
+            let fx = laidOut.fragmentX(index, codeX: x)
             let start = CTLineGetOffsetForStringIndex(fragment.line, lower, nil)
             let end = CTLineGetOffsetForStringIndex(fragment.line, upper, nil)
             let band = fragmentBand(index, in: row)
             context.setFillColor(color.cgColor)
-            context.addPath(CGPath(roundedRect: CGRect(x: x + min(start, end), y: band.minY + 1,
+            context.addPath(CGPath(roundedRect: CGRect(x: fx + min(start, end), y: band.minY + 1,
                                                        width: max(abs(end - start), 2), height: band.height - 2),
                                    cornerWidth: 2, cornerHeight: 2, transform: nil))
             context.fillPath()
+        }
+    }
+
+    /// A dotted line under the name, over whatever is behind the text, and an
+    /// outline round the one the keyboard is on.
+    private func drawMark(_ range: Range<Int>, focused: Bool, of laidOut: LaidOutLine, x: CGFloat, in row: CGRect) {
+        context.saveGState()
+        defer { context.restoreGState() }
+        context.setStrokeColor(theme.secondaryText.cgColor)
+        context.setLineWidth(1)
+        for rect in laidOut.rects(of: range, x: x, top: row.minY, lineHeight: metrics.lineHeight) {
+            if focused {
+                context.setLineDash(phase: 0, lengths: [])
+                context.stroke(rect.insetBy(dx: 0.5, dy: 0.5))
+            }
+            context.setLineDash(phase: 0, lengths: [1, 2])
+            context.strokeLineSegments(between: [CGPoint(x: rect.minX, y: rect.maxY - 1.5),
+                                                 CGPoint(x: rect.maxX, y: rect.maxY - 1.5)])
         }
     }
 
@@ -180,10 +206,15 @@ struct RowPainter {
 
     // MARK: Headers and notices
 
+    struct FileHeaderHits {
+        var source: (source: DiffFileID, frame: CGRect)?
+        var resetContext: CGRect?
+    }
+
     /// `row` includes the space above the header, if the file has one.
     /// Returns the clickable "Mostly moved from" label when one was drawn.
     @discardableResult
-    func drawFileHeader(file index: Int, in row: CGRect) -> (source: DiffFileID, frame: CGRect)? {
+    func drawFileHeader(file index: Int, in row: CGRect) -> FileHeaderHits {
         let file = layout.diffFile(at: index)
         let band = CGRect(x: row.minX, y: row.maxY - metrics.fileHeaderHeight,
                           width: row.width, height: metrics.fileHeaderHeight)
@@ -235,7 +266,17 @@ struct RowPainter {
         }
         var notes: [String] = []
         if let old = file.oldMode, let new = file.newMode, old != new { notes.append("\(old) → \(new)") }
-        if let note = layout.headerNote(ofFile: index) { notes.append(note) }
+        var resetContext: CGRect?
+        if let note = layout.headerNote(ofFile: index) {
+            if note == .hideExtraContext {
+                let badgeWidth = width(of: LineText.layOut(note.text, font: metrics.font)) + 8
+                right -= badgeWidth
+                resetContext = drawBadge(note.text, x: right, in: band).frame
+                right -= metrics.advance
+            } else {
+                notes.append(note.text)
+            }
+        }
         for note in notes {
             let line = LineText.layOut(note, font: metrics.font)
             right -= width(of: line) + metrics.advance
@@ -248,7 +289,7 @@ struct RowPainter {
                                                   LineText.layOut("…", font: metrics.boldFont)) {
             draw(fitted, theme.text, x: x, baseline: baseline)
         }
-        return sourceHit
+        return FileHeaderHits(source: sourceHit, resetContext: resetContext)
     }
 
     private static func badge(for status: DiffFileStatus) -> String {
@@ -276,6 +317,46 @@ struct RowPainter {
         fill(row, theme.hunkBackground)
         draw(LineText.layOut(LineText(ArraySlice(title.utf8)).string, font: metrics.font), theme.secondaryText,
              x: visible.minX + layout.gutterWidth + metrics.codePadding, baseline: baseline(in: row))
+    }
+
+    /// Returns the clickable expand/collapse hits painted in `row`.
+    func drawContextGap(file: Int, gap: Int, in row: CGRect) -> [DiffContextHit] {
+        fill(row, theme.hunkBackground)
+        guard let expansion = layout.expansion(ofFile: file),
+              expansion.gaps.indices.contains(gap) else { return [] }
+        let info = expansion.gaps[gap]
+        let remaining = expansion.revealed[gap].remaining(in: info)
+        let base = baseline(in: row)
+        if expansion.loading || expansion.contents == nil {
+            let text = remaining > 0
+                ? "\(remaining) unchanged \(remaining == 1 ? "line" : "lines") hidden — loading file…"
+                : "Loading file contents…"
+            draw(LineText.layOut(text, font: metrics.font), theme.secondaryText,
+                 x: visible.minX + layout.gutterWidth + metrics.codePadding, baseline: base)
+            return []
+        }
+        let offers = expansion.offers(gap: gap)
+        var hits: [DiffContextHit] = []
+        var x = visible.minX + layout.gutterWidth + metrics.codePadding
+        if offers.fromAbove {
+            let badge = drawBadge("20 more below", x: x, in: row)
+            hits.append(DiffContextHit(frame: badge.frame, file: file, gap: gap, amount: .fromAbove))
+            x += badge.width + metrics.advance
+        }
+        if offers.fromBelow {
+            let badge = drawBadge("20 more above", x: x, in: row)
+            hits.append(DiffContextHit(frame: badge.frame, file: file, gap: gap, amount: .fromBelow))
+            x += badge.width + metrics.advance
+        }
+        let label = remaining == 1 ? "1 unchanged line hidden" : "\(remaining) unchanged lines hidden"
+        let title = LineText.layOut(label, font: metrics.font)
+        draw(title, theme.secondaryText, x: x, baseline: base)
+        x += width(of: title) + metrics.advance * 2
+        if offers.all {
+            let badge = drawBadge("Show all", x: x, in: row, color: theme.text)
+            hits.append(DiffContextHit(frame: badge.frame, file: file, gap: gap, amount: .all))
+        }
+        return hits
     }
 
     func drawNotice(_ message: String, in row: CGRect) {

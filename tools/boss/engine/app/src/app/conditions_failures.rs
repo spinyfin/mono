@@ -85,8 +85,6 @@ mod tests {
                 .any(|c| c.kind == ConditionKind::KiroConcurrencyLimited)
         );
         capture_fixture("rate", &conditions);
-        state.feature_flags.set("current_conditions_feed", false).unwrap();
-        assert!(build_current_conditions(&state).is_empty());
     }
 
     #[tokio::test]

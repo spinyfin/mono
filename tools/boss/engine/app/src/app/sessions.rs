@@ -46,7 +46,7 @@ fn coordinator_size_rotation_flag_active(feature_flags: &boss_feature_flags::Fea
         .is_treated(boss_feature_flags::COORDINATOR_SIZE_ROTATION_EXPERIMENT)
 }
 
-pub(super) async fn handle_register_app_session(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_register_app_session(ctx: Dispatch, _req: boss_protocol::rpc::RegisterAppSession) {
     let Dispatch {
         server_state,
         sink,
@@ -55,9 +55,6 @@ pub(super) async fn handle_register_app_session(ctx: Dispatch, req: FrontendRequ
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::RegisterAppSession = req else {
-        unreachable!()
-    };
     {
         // Trust the peer if any of:
         //   (a) it matches the declared app pid exactly. The
@@ -206,8 +203,8 @@ fn coordinator_record_matches_expected_token(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct CoordinatorTargetSnapshot {
-    driver: boss_work_db::CoordinatorDriver,
+pub(super) struct CoordinatorTargetSnapshot {
+    pub(super) driver: boss_work_db::CoordinatorDriver,
     backend: boss_protocol::CoordinatorBackend,
     model: String,
     effort: String,
@@ -276,7 +273,7 @@ impl ServerState {
         }
     }
 
-    fn snapshot_coordinator_target(&self, auto_upgrade: bool) -> CoordinatorTargetSnapshot {
+    pub(super) fn snapshot_coordinator_target(&self, auto_upgrade: bool) -> CoordinatorTargetSnapshot {
         let backend = if auto_upgrade {
             boss_protocol::CoordinatorBackend::Chat
         } else {
@@ -1091,7 +1088,7 @@ mod update_available_tests {
 /// of the current conversation — either an automatic model-mismatch prompt
 /// or a user-initiated reset (see `reason`). The app cannot choose a
 /// session name or model here; both remain engine-owned configuration.
-pub(super) async fn handle_recreate_coordinator(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_recreate_coordinator(ctx: Dispatch, req: boss_protocol::rpc::RecreateCoordinator) {
     boss_engine_runtime::audit::record_event(
         "coordinator_reset_handler_started",
         &serde_json::json!({
@@ -1106,14 +1103,11 @@ pub(super) async fn handle_recreate_coordinator(ctx: Dispatch, req: FrontendRequ
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::RecreateCoordinator {
+    let boss_protocol::rpc::RecreateCoordinator {
         expected_spawn_token,
         reason,
         force_without_handoff,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     let app_session_id = server_state
         .app_session
         .lock()
@@ -1734,12 +1728,15 @@ async fn replace_coordinator_through_handoff(
         if needs_recovery_brief {
             let build_res = persist_switch_recovery_brief(
                 server_state,
-                working_directory,
-                expected_spawn_token,
-                source_driver,
-                current_target.driver,
-                force_without_handoff,
-                prep.as_ref(),
+                SwitchRecoveryRequest::builder()
+                    .instance_id(boss_work_db::MAIN_COORDINATOR_INSTANCE_ID)
+                    .working_directory(working_directory)
+                    .previous_spawn_token(expected_spawn_token)
+                    .source_driver(source_driver)
+                    .target_driver(current_target.driver)
+                    .forced_without_handoff(force_without_handoff)
+                    .maybe_prep(prep.as_ref())
+                    .build(),
             )
             .await;
             if let Err(error) = build_res {
@@ -1961,16 +1958,35 @@ fn operator_replacement_error(failure: ReplacementFailure) -> anyhow::Error {
     }
 }
 
-async fn persist_switch_recovery_brief(
-    server_state: &Arc<ServerState>,
-    working_directory: &std::path::Path,
-    previous_spawn_token: &str,
+/// The session being replaced, for [`persist_switch_recovery_brief`].
+#[derive(bon::Builder)]
+pub(super) struct SwitchRecoveryRequest<'a> {
+    instance_id: &'a str,
+    working_directory: &'a std::path::Path,
+    previous_spawn_token: &'a str,
     source_driver: boss_work_db::CoordinatorDriver,
     target_driver: boss_work_db::CoordinatorDriver,
     forced_without_handoff: bool,
-    prep: Option<&boss_engine_coordinator_chat::service::ReplacementPreparation>,
+    prep: Option<&'a boss_engine_coordinator_chat::service::ReplacementPreparation>,
+}
+
+pub(super) async fn persist_switch_recovery_brief(
+    server_state: &Arc<ServerState>,
+    request: SwitchRecoveryRequest<'_>,
 ) -> anyhow::Result<()> {
-    let known_secrets = match server_state.work_db.coordinator_handoff_authorization() {
+    let SwitchRecoveryRequest {
+        instance_id,
+        working_directory,
+        previous_spawn_token,
+        source_driver,
+        target_driver,
+        forced_without_handoff,
+        prep,
+    } = request;
+    let known_secrets = match server_state
+        .work_db
+        .coordinator_handoff_authorization_for_instance(instance_id)
+    {
         Ok(Some(secret)) => boss_engine_coordinator_chat::CredentialRedactor::new(secret),
         Ok(None) => boss_engine_coordinator_chat::CredentialRedactor::none(),
         Err(err) => {
@@ -1979,7 +1995,7 @@ async fn persist_switch_recovery_brief(
     };
     let mut generations = Vec::new();
     let skip_gen_id = prep.map(|p| p.generation_id.clone());
-    if let Some(store_root) = server_state.coordinator_chat_store_root() {
+    if let Some(store_root) = server_state.coordinator_chat_store_root_for_instance(instance_id) {
         let store = boss_engine_coordinator_chat::GenerationStore::new(store_root);
         let secrets = known_secrets.clone();
         let archived = tokio::task::spawn_blocking(move || {
@@ -2271,13 +2287,10 @@ async fn rotate_coordinator_for_context_size(
 /// a `ready` row that never got a slot while the app couldn't host a
 /// surface — redispatches right away instead of waiting for the next
 /// periodic sweep or the scheduler heartbeat.
-pub(super) async fn handle_spawn_capability_restored(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_spawn_capability_restored(ctx: Dispatch, _req: boss_protocol::rpc::SpawnCapabilityRestored) {
     let Dispatch {
         server_state, peer_pid, ..
     } = ctx;
-    let FrontendRequest::SpawnCapabilityRestored = req else {
-        unreachable!()
-    };
     if !server_state.authorize_rpc(RpcTier::AppOrBoss, peer_pid) {
         tracing::warn!(
             peer_pid = ?peer_pid,
@@ -2289,19 +2302,16 @@ pub(super) async fn handle_spawn_capability_restored(ctx: Dispatch, req: Fronten
     server_state.execution_coordinator.kick();
 }
 
-pub(super) async fn handle_engine_response(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_engine_response(ctx: Dispatch, req: boss_protocol::rpc::EngineResponse) {
     let Dispatch {
         server_state,
         session_id,
         ..
     } = ctx;
-    let FrontendRequest::EngineResponse {
+    let boss_protocol::rpc::EngineResponse {
         request_id: response_request_id,
         response,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     {
         server_state
             .deliver_app_response(&session_id, &response_request_id, response)
@@ -2309,7 +2319,7 @@ pub(super) async fn handle_engine_response(ctx: Dispatch, req: FrontendRequest) 
     }
 }
 
-pub(super) async fn handle_shutdown(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_shutdown(ctx: Dispatch, req: boss_protocol::rpc::Shutdown) {
     let Dispatch {
         server_state,
         sink,
@@ -2317,9 +2327,7 @@ pub(super) async fn handle_shutdown(ctx: Dispatch, req: FrontendRequest) {
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::Shutdown { token } = req else {
-        unreachable!()
-    };
+    let boss_protocol::rpc::Shutdown { token } = req;
     {
         // The token written to disk at startup is the auth
         // credential — there is no pid-based tier check on
@@ -2413,7 +2421,7 @@ mod tests {
         let sink = make_session_sink();
         let ctx = dispatch_ctx(&server_state, &sink);
 
-        handle_register_app_session(ctx, FrontendRequest::RegisterAppSession).await;
+        handle_register_app_session(ctx, boss_protocol::rpc::RegisterAppSession).await;
 
         // First envelope is the AppSessionRegistered response; the pool
         // config is pushed immediately after.

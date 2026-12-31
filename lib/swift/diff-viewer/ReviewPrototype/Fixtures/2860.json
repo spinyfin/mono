@@ -226,5 +226,373 @@
         }
       ]
     }
+  ],
+  "annotations": [
+    {
+      "id": "boss handoff write",
+      "name": "boss handoff write",
+      "value": "Replaces the previous note",
+      "meaning": "Saves the facts the next conversation will receive, so the prompt asks for updates during normal work rather than relying on a graceful shutdown.",
+      "definition": {
+        "path": "tools/boss/app-macos/Sources/Ghostty/BossPaneModel.swift",
+        "line": 444,
+        "text": "    **Write it with `boss handoff write`**, from stdin with a heredoc (no scratch file, no Write tool):"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/app-macos/Sources/Ghostty/BossPaneModel.swift",
+          "start": 440,
+          "end": 447
+        }
+      ]
+    },
+    {
+      "id": "boss handoff show",
+      "name": "boss handoff show",
+      "value": "Reads the stored note",
+      "meaning": "Lets a new conversation recover saved context when writing its automatic start brief fails.",
+      "definition": {
+        "path": "tools/boss/app-macos/Sources/Ghostty/BossPaneModel.swift",
+        "line": 464,
+        "text": "    **On your first turn after a restart** the brief tells you one of: present (written by the session that just ended), stale (left by an earlier session — the one that just ended never wrote one), missing (no session ever wrote one), or unreadable. State which in your first reply, treat every fact in it as \"as of when it was written\", confirm before acting on any of it, then write a fresh handoff so the next session is handed *your* knowledge. `boss handoff show` re-reads the stored handoff at any time (after context compaction, for instance); \"no handoff is stored\" and \"stored but unreadable\" are different answers and it distinguishes them."
+      },
+      "uses": [
+        {
+          "path": "tools/boss/app-macos/Sources/Ghostty/BossPaneModel.swift",
+          "start": 460,
+          "end": 464
+        },
+        {
+          "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
+          "start": 843,
+          "end": 852
+        }
+      ]
+    },
+    {
+      "id": "MAX_HANDOFF_BYTES",
+      "name": "MAX_HANDOFF_BYTES",
+      "value": "16 × 1024 bytes · 16 KiB",
+      "meaning": "Limits the trimmed handoff to a brief instead of a transcript; oversized input is rejected before replacing the saved note.",
+      "definition": {
+        "path": "tools/boss/engine/core/src/coordinator_handoff.rs",
+        "line": 57,
+        "text": "pub(crate) const MAX_HANDOFF_BYTES: usize = 16 * 1024;"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/engine/core/src/coordinator_handoff.rs",
+          "start": 57,
+          "end": 57
+        },
+        {
+          "path": "tools/boss/engine/core/src/coordinator_handoff.rs",
+          "start": 207,
+          "end": 224
+        }
+      ]
+    },
+    {
+      "id": "HANDOFF_METADATA_KEY",
+      "name": "HANDOFF_METADATA_KEY",
+      "value": "coordinator.handoff",
+      "meaning": "Identifies the single metadata record replaced by each accepted write, so notes do not accumulate as a history.",
+      "definition": {
+        "path": "tools/boss/engine/core/src/coordinator_handoff.rs",
+        "line": 51,
+        "text": "pub(crate) const HANDOFF_METADATA_KEY: &str = \"coordinator.handoff\";"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/engine/core/src/coordinator_handoff.rs",
+          "start": 187,
+          "end": 202
+        }
+      ]
+    },
+    {
+      "id": "writer_spawn_token",
+      "name": "writer_spawn_token",
+      "value": "Recorded writer session; no fixed default",
+      "meaning": "Attributes the note to a coordinator launch so the incoming brief can distinguish the departing writer from an older session.",
+      "definition": {
+        "path": "tools/boss/engine/core/src/coordinator_handoff.rs",
+        "line": 73,
+        "text": "    pub(crate) writer_spawn_token: String,"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/engine/core/src/coordinator_handoff.rs",
+          "start": 187,
+          "end": 202
+        },
+        {
+          "path": "tools/boss/engine/core/src/coordinator_handoff.rs",
+          "start": 289,
+          "end": 318
+        }
+      ]
+    },
+    {
+      "id": "written_at",
+      "name": "written_at",
+      "value": "Write time in Unix seconds",
+      "meaning": "Dates the saved facts without claiming they remain true or deciding freshness from an arbitrary age cutoff.",
+      "definition": {
+        "path": "tools/boss/engine/core/src/coordinator_handoff.rs",
+        "line": 69,
+        "text": "    pub(crate) written_at: i64,"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/engine/core/src/coordinator_handoff.rs",
+          "start": 187,
+          "end": 202
+        },
+        {
+          "path": "tools/boss/engine/core/src/coordinator_handoff.rs",
+          "start": 289,
+          "end": 318
+        }
+      ]
+    },
+    {
+      "id": "validate_handoff_body",
+      "name": "validate_handoff_body",
+      "value": "Trim, then reject blank or over 16 KiB",
+      "meaning": "Checks a replacement note before storage, preserving the previous handoff when the new input is invalid.",
+      "definition": {
+        "path": "tools/boss/engine/core/src/coordinator_handoff.rs",
+        "line": 207,
+        "text": "pub(crate) fn validate_handoff_body(body: &str) -> std::result::Result<String, String> {"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/engine/core/src/coordinator_handoff.rs",
+          "start": 207,
+          "end": 224
+        }
+      ]
+    },
+    {
+      "id": "previous",
+      "name": "previous",
+      "value": "Outgoing session record, if present",
+      "meaning": "Captures the departing identity before the next launch overwrites it, keeping the freshness comparison meaningful.",
+      "definition": {
+        "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
+        "line": 703,
+        "text": "    let previous = work_db"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
+          "start": 703,
+          "end": 714
+        }
+      ]
+    },
+    {
+      "id": "spawn_token",
+      "name": "spawn_token",
+      "value": "New token for each fresh launch",
+      "meaning": "Identifies this launch rather than a permanent coordinator, so restarting the conversation changes its identity.",
+      "definition": {
+        "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
+        "line": 706,
+        "text": "    let spawn_token = generate_token();"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
+          "start": 703,
+          "end": 714
+        },
+        {
+          "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
+          "start": 2132,
+          "end": 2137
+        },
+        {
+          "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
+          "start": 2139,
+          "end": 2159
+        }
+      ]
+    },
+    {
+      "id": "COORDINATOR_SESSION_NAME",
+      "name": "COORDINATOR_SESSION_NAME",
+      "value": "boss-coordinator",
+      "meaning": "Names the terminal session that can survive after its conversation process dies, which is why a dead pane still requires a new launch.",
+      "definition": {
+        "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
+        "line": 26,
+        "text": "pub const COORDINATOR_SESSION_NAME: &str = \"boss-coordinator\";"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
+          "start": 703,
+          "end": 714
+        },
+        {
+          "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
+          "start": 2139,
+          "end": 2159
+        }
+      ]
+    },
+    {
+      "id": "initial_prompt",
+      "name": "initial_prompt",
+      "value": "Start brief or an inline recovery notice",
+      "meaning": "Places the outgoing context in the first model message rather than leaving a file for the new conversation to discover.",
+      "definition": {
+        "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
+        "line": 714,
+        "text": "    let initial_prompt = prepare_session_start_brief(work_db, working_directory, previous.as_ref(), reason);"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
+          "start": 703,
+          "end": 714
+        },
+        {
+          "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
+          "start": 732,
+          "end": 735
+        }
+      ]
+    },
+    {
+      "id": "prepare_session_start_brief",
+      "name": "prepare_session_start_brief",
+      "value": "Returns a shell-quoted first prompt",
+      "meaning": "Builds the brief from the saved handoff and outgoing identity, with a readable recovery notice if the brief cannot be written.",
+      "definition": {
+        "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
+        "line": 782,
+        "text": "fn prepare_session_start_brief("
+      },
+      "uses": [
+        {
+          "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
+          "start": 703,
+          "end": 714
+        }
+      ]
+    },
+    {
+      "id": "by_previous",
+      "name": "by_previous",
+      "value": "true only for a nonempty matching token",
+      "meaning": "A note from the session that just ended gets the present label; an earlier writer is stale, and missing attribution is unknown.",
+      "definition": {
+        "path": "tools/boss/engine/core/src/coordinator_handoff.rs",
+        "line": 292,
+        "text": "            let by_previous ="
+      },
+      "uses": [
+        {
+          "path": "tools/boss/engine/core/src/coordinator_handoff.rs",
+          "start": 289,
+          "end": 318
+        }
+      ]
+    },
+    {
+      "id": "GetCoordinatorHandoff",
+      "name": "GetCoordinatorHandoff",
+      "value": "Coordinator-only read request",
+      "meaning": "Uses the existing worker-tier boundary to keep ordinary workers from reading the coordinator handoff when that gate is enabled.",
+      "definition": {
+        "path": "tools/boss/protocol/src/wire.rs",
+        "line": 800,
+        "text": "    GetCoordinatorHandoff,"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/engine/worker-policy/src/policy.rs",
+          "start": 435,
+          "end": 436
+        }
+      ]
+    },
+    {
+      "id": "SetCoordinatorHandoff",
+      "name": "SetCoordinatorHandoff",
+      "value": "Coordinator-only replacement request",
+      "meaning": "Uses the existing worker-tier boundary to keep ordinary workers from replacing the next coordinator conversation’s instructions when that gate is enabled.",
+      "definition": {
+        "path": "tools/boss/protocol/src/wire.rs",
+        "line": 2193,
+        "text": "    SetCoordinatorHandoff {"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/engine/worker-policy/src/policy.rs",
+          "start": 442,
+          "end": 446
+        }
+      ]
+    },
+    {
+      "id": "coordinator",
+      "name": "coordinator",
+      "value": "Returns a coordinator-only denial",
+      "meaning": "Routes these requests through the established denial path for worker-classified connections instead of inventing a new access check.",
+      "definition": {
+        "path": "tools/boss/engine/worker-policy/src/policy.rs",
+        "line": 113,
+        "text": "fn coordinator(verb: String) -> WorkerVerbDecision {"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/engine/core/src/coordinator_handoff.rs",
+          "start": 187,
+          "end": 202
+        },
+        {
+          "path": "tools/boss/engine/core/src/coordinator_handoff.rs",
+          "start": 207,
+          "end": 224
+        },
+        {
+          "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
+          "start": 843,
+          "end": 852
+        },
+        {
+          "path": "tools/boss/engine/worker-policy/src/policy.rs",
+          "start": 113,
+          "end": 115
+        },
+        {
+          "path": "tools/boss/engine/worker-policy/src/policy.rs",
+          "start": 442,
+          "end": 446
+        }
+      ]
+    },
+    {
+      "id": "ensure_for_attach",
+      "name": "ensure_for_attach",
+      "value": "Adopt a live conversation or start a fresh one",
+      "meaning": "Exercises the lifecycle decision after the fake pane dies, letting the test observe both the replacement launch and the incoming handoff.",
+      "definition": {
+        "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
+        "line": 95,
+        "text": "pub(crate) async fn ensure_for_attach(spawn: &CoordinatorSpawn<'_>) -> Result<CoordinatorTmuxRecord> {"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
+          "start": 2139,
+          "end": 2159
+        }
+      ]
+    }
   ]
 }

@@ -10,7 +10,7 @@ use boss_engine_runtime::coordinator_handoff::MAX_HANDOFF_BYTES;
 use boss_work_db::HANDOFF_METADATA_KEY;
 
 fn server_state() -> (TestServer, tempfile::TempDir) {
-    let (cfg, temp) = boss_engine_test_support::frontend::handoff_config();
+    let (cfg, temp) = boss_engine_app_fixtures::handoff_config();
     let state = TestServer::from_runtime_config(cfg, None, None, ServerStateOverrides::default()).unwrap();
     state
         .feature_flags
@@ -666,7 +666,7 @@ async fn a_stale_revision_is_reported_as_a_conflict() {
 
 #[tokio::test]
 async fn the_background_coordinator_does_not_see_mains_notes() {
-    let (cfg, _temp) = boss_engine_test_support::frontend::handoff_config();
+    let (cfg, _temp) = boss_engine_app_fixtures::handoff_config();
     let state = TestServer::from_runtime_config(cfg, None, None, ServerStateOverrides::default()).unwrap();
     state
         .work_db

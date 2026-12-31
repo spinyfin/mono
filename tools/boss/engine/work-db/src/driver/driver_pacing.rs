@@ -21,10 +21,6 @@ const METADATA_KEY_DRIVER_PACING_WINDOWS: &str = "driver_pacing_windows";
 const METADATA_KEY_DRIVER_PACING_HISTORY: &str = "driver_pacing_history";
 const METADATA_KEY_DRIVER_PACING_OVERRIDES: &str = "driver_pacing_overrides";
 
-/// Runtime kill switch for short-window concurrency pacing. Default on; stored
-/// as work-db metadata so claim, launch, and availability see the same value.
-pub const DRIVER_SHORT_WINDOW_PACING_FLAG: &str = "driver_short_window_pacing";
-
 /// Look-back horizon (`7` days) and execution cap (`250`) for bounded run-history
 /// token and request intensity queries via `work_executions_finished_at_idx`.
 const RUN_HISTORY_LOOKBACK_SECS: i64 = 7 * 24 * 3600;
@@ -53,17 +49,6 @@ impl std::fmt::Display for DriverPacingSlotWait {
 }
 
 impl std::error::Error for DriverPacingSlotWait {}
-
-pub(crate) fn short_window_pacing_enabled(conn: &Connection) -> Result<bool> {
-    let value: Option<String> = conn
-        .query_row(
-            "SELECT value FROM metadata WHERE key = ?1",
-            [DRIVER_SHORT_WINDOW_PACING_FLAG],
-            |r| r.get(0),
-        )
-        .optional()?;
-    Ok(value.as_deref() != Some("false"))
-}
 
 fn expected_pacing_drivers() -> String {
     DRIVER_QUOTA_ORDER.join(", ")
@@ -376,9 +361,6 @@ pub(crate) fn record_short_windows_in_tx(
     limits: &[DriverQuotaLimit],
     now: i64,
 ) -> Result<bool> {
-    if !short_window_pacing_enabled(conn)? {
-        return Ok(false);
-    }
     let mut all_windows = load_stored_windows(conn)?;
     let previous_driver_windows = all_windows.get(driver).cloned().unwrap_or_default();
 
@@ -590,9 +572,6 @@ pub(crate) fn filter_drivers_by_pacing<'a>(
     exhaustion_untils: &BTreeMap<String, i64>,
     ctx: PacingFilterContext<'_>,
 ) -> Result<Vec<&'a str>> {
-    if !short_window_pacing_enabled(conn)? {
-        return Ok(available_after_exhaustion);
-    }
     let windows = load_stored_windows(conn)?;
     let overrides = load_pacing_overrides(conn)?;
     if windows.is_empty() && overrides.is_empty() {
@@ -742,34 +721,14 @@ pub(crate) fn refresh_quota_and_pacing_waiters(conn: &Connection, pending: &mut 
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Current per-driver concurrency pacing status across [`DRIVER_QUOTA_ORDER`],
-    /// including measured run-history token and request rates. Returns an empty
-    /// list when the `driver_short_window_pacing` kill switch is off.
+    /// including measured run-history token and request rates.
     pub fn driver_pacing_snapshot(&self, now: i64) -> Result<Vec<DriverPacingStatus>> {
         let conn = self.connect()?;
-        if !short_window_pacing_enabled(&conn)? {
-            return Ok(Vec::new());
-        }
         if load_cached_history(&conn)?.is_none() {
             let history = measure_driver_run_history(&conn, now)?;
             let _ = store_cached_history(&conn, &history);
         }
         driver_pacing_statuses_conn(&conn, now, true)
-    }
-
-    /// Mirror the short-window pacing kill switch. Disabling skips window
-    /// recording and admission filtering; waiters are re-evaluated immediately
-    /// so parked work can proceed under the previous unpaced behaviour.
-    pub fn set_driver_short_window_pacing(&self, enabled: bool) -> Result<()> {
-        let mut conn = self.connect()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "INSERT INTO metadata(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![DRIVER_SHORT_WINDOW_PACING_FLAG, enabled.to_string()],
-        )?;
-        let mut pending = PendingEvents::new();
-        refresh_quota_and_pacing_waiters(&tx, &mut pending)?;
-        commit_and_publish(tx, pending, self.event_bus())?;
-        Ok(())
     }
 
     /// Persist or clear the manual concurrency-pacing override for `driver`,
@@ -808,15 +767,11 @@ impl WorkDb {
         let now = boss_engine_utils::epoch_time::now_epoch_secs();
         let mut pending = PendingEvents::new();
         refresh_quota_and_pacing_waiters(&tx, &mut pending)?;
-        let statuses = if short_window_pacing_enabled(&tx)? {
-            if load_cached_history(&tx)?.is_none() {
-                let history = measure_driver_run_history(&tx, now)?;
-                store_cached_history(&tx, &history)?;
-            }
-            driver_pacing_statuses_conn(&tx, now, false)?
-        } else {
-            Vec::new()
-        };
+        if load_cached_history(&tx)?.is_none() {
+            let history = measure_driver_run_history(&tx, now)?;
+            store_cached_history(&tx, &history)?;
+        }
+        let statuses = driver_pacing_statuses_conn(&tx, now, false)?;
         commit_and_publish(tx, pending, self.event_bus())?;
         Ok(statuses)
     }
@@ -1349,79 +1304,6 @@ mod tests {
         let parked = db.get_execution(&claimed[0].id).unwrap();
         assert_eq!(parked.status, ExecutionStatus::Ready);
         assert!(parked.dispatch_not_before.is_none());
-    }
-
-    #[test]
-    fn short_window_pacing_kill_switch_skips_recording_and_filtering() {
-        let (_dir, db) = open_db();
-        let t0 = now();
-        db.set_driver_traffic_split(DriverTrafficSplit::new(0, 100, 0, 0))
-            .unwrap();
-        db.set_driver_short_window_pacing(false).unwrap();
-        db.record_quota_snapshot(
-            &snapshot_for(
-                "claude",
-                t0,
-                vec![short_window_limit(
-                    "five_hour",
-                    "Current session",
-                    None,
-                    96.0,
-                    t0 + 3600,
-                )],
-            ),
-            t0,
-        )
-        .unwrap();
-        let product = create_test_product(&db);
-        let task = create_test_chore(&db, &product.id, "kill-switch");
-        let exec = create_ready_chore_execution(&db, &task.id);
-        assert!(db.get_execution(&exec.id).unwrap().dispatch_not_before.is_none());
-        assert_eq!(
-            db.claim_execution_for_dispatch(&exec.id).unwrap(),
-            DispatchClaimOutcome::Won
-        );
-        db.check_provider_before_launch(&exec.id, "claude").unwrap();
-
-        db.set_driver_short_window_pacing(true).unwrap();
-        db.record_quota_snapshot(
-            &snapshot_for(
-                "claude",
-                t0 + 1,
-                vec![short_window_limit(
-                    "five_hour",
-                    "Current session",
-                    None,
-                    96.0,
-                    t0 + 3600,
-                )],
-            ),
-            t0 + 1,
-        )
-        .unwrap();
-        let parked_id = create_ready_chore_execution(&db, &create_test_chore(&db, &product.id, "kill-switch-on").id).id;
-        let parked = db.get_execution(&parked_id).unwrap();
-        assert_eq!(
-            parked.dispatch_not_before.as_deref(),
-            Some((t0 + 3600).to_string().as_str())
-        );
-        assert!(!db.driver_availability().unwrap().pacing.is_empty());
-        assert!(!db.driver_pacing_snapshot(t0 + 1).unwrap().is_empty());
-
-        // Turning the kill switch off skips pacing evaluation altogether, even
-        // when stored windows exist or pacing metadata is corrupt.
-        db.set_driver_short_window_pacing(false).unwrap();
-        db.connect()
-            .unwrap()
-            .execute(
-                "INSERT INTO metadata(key, value) VALUES (?1, 'not-json') ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![super::METADATA_KEY_DRIVER_PACING_WINDOWS],
-            )
-            .unwrap();
-        let avail = db.driver_availability().unwrap();
-        assert!(!avail.all_unavailable);
-        assert!(avail.pacing.is_empty());
-        assert!(db.driver_pacing_snapshot(t0 + 1).unwrap().is_empty());
     }
 
     #[test]

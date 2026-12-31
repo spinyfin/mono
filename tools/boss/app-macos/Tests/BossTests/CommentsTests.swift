@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import Textual
 import XCTest
 @testable import Boss
 
@@ -443,61 +444,61 @@ final class CommentLayerTests: XCTestCase {
         XCTAssertEqual(anchor.prefix, "")
     }
 
-    // MARK: - W3C anchor capture — list-item text-space mismatch
-    //
-    // Regression coverage for a comment that orphaned within ~2s of creation
-    // (`anchor_json` `{"exact":"  • binary","prefix":"","suffix":""}`, empty
-    // context, on a doc whose markdown source has no literal "•" — it uses "-"
-    // list syntax). Root cause: `captureCurrentSelection()` reads the selection
-    // via a simulated "Copy", which for Textual's NSTextInteractionView
-    // serialises the selected fragment through `Formatter.plainText()` — that
-    // reconstructs the surrounding list item's block structure from
-    // presentation intents and prepends a "• "/"<n>. " marker plus
-    // two-space-per-level indentation to *every* line, even for a selection
-    // that only covers part of the item. `CommentProjection.plainText` (the
-    // engine-resolved projection) carries none of that decoration — it's a
-    // bare `AttributedString.characters` flatten. So `quoted` never located in
-    // `plain`, and `captureAnchor` silently fell back to a bare, contextless
-    // anchor that the engine's very next `resolve_anchor` orphaned outright,
-    // since that decorated text doesn't occur in the projection either.
-
-    func testCaptureAnchorStripsListMarkerDecorationFromPastedSelection() {
-        let plain = "Embedded (built-in) checks — compiled into the binary"
-        // What a "Copy" of just the word "binary" inside a one-level-deep
-        // unordered list item actually yields on the pasteboard.
-        let quoted = "  • binary"
-        let anchor = CommentLayer.captureAnchor(quoted: quoted, occurrenceIndex: 0, in: plain)
-        XCTAssertEqual(anchor.exact, "binary")
-        // The whole point of the fix: prefix/suffix context is now captured
-        // instead of coming back empty.
-        XCTAssertTrue(anchor.prefix.hasSuffix("compiled into the "))
-        XCTAssertFalse(anchor.prefix.isEmpty)
+    func testCaptureAnchorUnknownOccurrenceUsesUniqueMatchContext() {
+        let plain = "we ship the widget to prod every friday"
+        let anchor = CommentLayer.captureAnchor(quoted: "widget", occurrenceIndex: -1, in: plain)
+        XCTAssertEqual(anchor.exact, "widget")
+        XCTAssertTrue(anchor.prefix.hasSuffix("we ship the "))
+        XCTAssertTrue(anchor.suffix.hasPrefix(" to prod"))
     }
 
-    func testCaptureAnchorStripsOrderedListMarkerDecoration() {
+    func testCaptureAnchorUnknownOccurrenceStaysBareWhenAmbiguous() {
+        let plain = "alpha beta alpha gamma"
+        let anchor = CommentLayer.captureAnchor(quoted: "alpha", occurrenceIndex: -1, in: plain)
+        XCTAssertEqual(anchor.exact, "alpha")
+        XCTAssertEqual(anchor.prefix, "")
+        XCTAssertEqual(anchor.suffix, "")
+    }
+
+    func testCaptureAnchorUnknownOccurrenceStaysBareWhenAbsent() {
+        let anchor = CommentLayer.captureAnchor(quoted: "missing", occurrenceIndex: -1, in: "alpha beta")
+        XCTAssertEqual(anchor.exact, "missing")
+        XCTAssertEqual(anchor.prefix, "")
+        XCTAssertEqual(anchor.suffix, "")
+    }
+
+    // MARK: - W3C anchor capture — matcher preserves number-like and bullet-like prefixes
+    //
+    // Selection capture reads directly from Textual's projection (`selectedProjectionText`),
+    // so the matcher itself must never strip `"2. "` or `"• "` prefixes: prose can
+    // genuinely contain `"2. "` or `"• "`, and decorated strings that are not in
+    // the projection must not be rewritten behind the document's back.
+
+    func testCaptureAnchorPreservesLiteralNumberPrefixInDocumentProse() {
+        let plain = "See section 2. Unix-socket daemon placement first for rollout rules."
+        let anchor = CommentLayer.captureAnchor(
+            quoted: "2. Unix-socket daemon placement first",
+            occurrenceIndex: 0,
+            in: plain
+        )
+        XCTAssertEqual(anchor.exact, "2. Unix-socket daemon placement first")
+        XCTAssertTrue(anchor.prefix.hasSuffix("See section "))
+        XCTAssertTrue(anchor.suffix.hasPrefix(" for rollout rules."))
+    }
+
+    func testCaptureAnchorDoesNotStripNumberPrefixesNotInProjection() {
         let plain = "first step second step third step"
         let anchor = CommentLayer.captureAnchor(quoted: "  2. second step", occurrenceIndex: 0, in: plain)
-        XCTAssertEqual(anchor.exact, "second step")
-        XCTAssertTrue(anchor.prefix.hasSuffix("first step "))
+        XCTAssertEqual(anchor.exact, "  2. second step")
+        XCTAssertEqual(anchor.prefix, "")
+        XCTAssertEqual(anchor.suffix, "")
     }
 
-    func testCaptureAnchorPrefersVerbatimMatchOverDecorationStripping() {
-        // A selection that happens to literally start with "• " in the
-        // projection itself (not list decoration) must still match as-is —
-        // stripping is only attempted once the verbatim match fails.
+    func testCaptureAnchorMatchesLiteralBulletInProjection() {
         let plain = "notes: • not a list marker here"
         let anchor = CommentLayer.captureAnchor(quoted: "• not a list marker here", occurrenceIndex: 0, in: plain)
         XCTAssertEqual(anchor.exact, "• not a list marker here")
-    }
-
-    func testStripCopyListDecorationIsNoOpForUndecoratedText() {
-        XCTAssertEqual(CommentLayer.stripCopyListDecoration("plain text"), "plain text")
-        XCTAssertEqual(CommentLayer.stripCopyListDecoration(""), "")
-    }
-
-    func testStripCopyListDecorationStripsPerLineForMultilineSelections() {
-        let decorated = "  • line one\n  line two"
-        XCTAssertEqual(CommentLayer.stripCopyListDecoration(decorated), "line one\nline two")
+        XCTAssertEqual(anchor.prefix, "notes: ")
     }
 
     // MARK: - Projection + doc version
@@ -794,6 +795,29 @@ final class CommentLayerTests: XCTestCase {
 
     // MARK: - `[Revise]` banner + chips (artifact-less fallback, unchanged behaviour)
 
+    func testUnclaimedRevisionCaptionDoesNotInferPendingDispatch() {
+        XCTAssertEqual(CommentLayer().unclaimedRevisionWaitingCaption, "Revision pending")
+
+        let layer = CommentLayer()
+        let backend = FakeCommentBackend()
+        layer.configure(
+            source: "the widget ships friday",
+            baseURL: nil,
+            artifact: .prDoc(repoRemoteURL: "git@github.com:o/r.git", branch: "main", path: "d.md"),
+            backend: backend
+        )
+        layer.applyList([
+            Self.wireComment(id: "cmt_1", exact: "widget", body: "split this", status: "active", intent: "revision"),
+        ])
+        layer.applyBannerState(
+            CommentsBannerState(revisable: true, unresolvedCount: 1, inRevisionCount: 0)
+        )
+        XCTAssertTrue(layer.isEngineBacked)
+        XCTAssertNil(layer.pendingIntent(for: layer.comments[0]))
+        XCTAssertFalse(layer.isRetryingRevision(for: layer.comments[0]))
+        XCTAssertEqual(layer.unclaimedRevisionWaitingCaption, "Waiting for Revise")
+    }
+
     /// A `revision`-classified, unclaimed comment renders no chip at all —
     /// the intent badge and the always-visible `[Revise]` button already say
     /// everything a chip would.
@@ -905,7 +929,7 @@ final class CommentLayerTests: XCTestCase {
                 addressedCommentIds: ["cmt_1", "cmt_2"], excludedCommentIds: ["cmt_3"], prUrl: nil))
         XCTAssertEqual(
             layer.reviseDocMessage,
-            "Addressing 2 comments. 1 other comment was left out (already in a revision, still answering, or its anchor was lost).")
+            "Addressing 2 comments. 1 other comment was left out (already in a revision or still answering).")
     }
 
     func testApplyReviseDocOutcomeCreatedPluralisesExcludedComments() {
@@ -916,7 +940,7 @@ final class CommentLayerTests: XCTestCase {
                 addressedCommentIds: ["cmt_1"], excludedCommentIds: ["cmt_2", "cmt_3"], prUrl: nil))
         XCTAssertEqual(
             layer.reviseDocMessage,
-            "Addressing 1 comment. 2 other comments were left out (already in a revision, still answering, or their anchors were lost).")
+            "Addressing 1 comment. 2 other comments were left out (already in a revision or still answering).")
     }
 
     /// The engine omits `excluded_comment_ids` entirely when nothing was
@@ -1556,6 +1580,678 @@ final class CommentLayerTests: XCTestCase {
         XCTAssertGreaterThan(hosting.fittingSize.height, 0)
     }
 
+    // MARK: - Real Textual mouse selection + revision creation + failure/retry UI
+
+    func testRealMouseSelectionInNestedNumberedListKeepsPlaceAndCreatesRevision() throws {
+        struct SelectionFixture: Decodable {
+            struct Anchor: Decodable {
+                let exact: String
+                let prefix: String
+                let suffix: String
+            }
+            let markdown: String
+            let plain_text: String
+            let selected_text: String
+            let comment_body: String
+            let expected_anchor: Anchor
+        }
+        let fixtureURL = URL(fileURLWithPath: ProcessInfo.processInfo.environment["TEST_SRCDIR"] ?? "")
+            .appendingPathComponent("_main/tools/boss/comment_anchor/testdata/selection_revision_fixture.json")
+        let cwdFixtureURL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("tools/boss/comment_anchor/testdata/selection_revision_fixture.json")
+        let fixtureData: Data
+        if FileManager.default.fileExists(atPath: fixtureURL.path) {
+            fixtureData = try Data(contentsOf: fixtureURL)
+        } else if FileManager.default.fileExists(atPath: cwdFixtureURL.path) {
+            fixtureData = try Data(contentsOf: cwdFixtureURL)
+        } else {
+            let repoURL = URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent() // BossTests
+                .deletingLastPathComponent() // Tests
+                .deletingLastPathComponent() // app-macos
+                .appendingPathComponent("../comment_anchor/testdata/selection_revision_fixture.json")
+            fixtureData = try Data(contentsOf: repoURL)
+        }
+        let fixture = try JSONDecoder().decode(SelectionFixture.self, from: fixtureData)
+
+        let harness = try HostedCommentViewerHarness(markdown: fixture.markdown)
+        defer { harness.tearDown() }
+
+        let anchor = try harness.selectWithMouseAndCaptureAnchor(
+            selecting: fixture.selected_text,
+            body: fixture.comment_body
+        )
+        XCTAssertEqual(anchor.exact, fixture.expected_anchor.exact)
+        XCTAssertEqual(anchor.prefix, fixture.expected_anchor.prefix)
+        XCTAssertEqual(anchor.suffix, fixture.expected_anchor.suffix)
+        XCTAssertFalse(anchor.exact.contains("3."), "must never store drawn outer list number")
+        XCTAssertFalse(anchor.exact.contains("2."), "must never store drawn inner list number")
+        let projection = CommentProjection.plainText(for: fixture.markdown)
+        XCTAssertEqual(projection, fixture.plain_text)
+        XCTAssertNotNil(HighlightingMarkdownParser.resolveRange(for: anchor, in: projection))
+    }
+
+    func testRealMouseSelectionInCodeBlockMatchingEarlierPhrase() throws {
+        let shared = "target token value"
+        let markdown = """
+        # Earlier Section
+
+        Earlier prose mentions \(shared) before the code block section.
+
+        # Implementation Details
+
+        Intro paragraph before the fenced block.
+
+        ```swift
+        let config = "\(shared)"
+        ```
+
+        Outro paragraph after the fenced block.
+        """
+        let projection = CommentProjection.plainText(for: markdown)
+        let ranges = HighlightingMarkdownParser.flexibleMatchRanges(of: shared, in: projection)
+        XCTAssertEqual(ranges.count, 2)
+
+        let harness = try HostedCommentViewerHarness(markdown: markdown)
+        defer { harness.tearDown() }
+
+        let anchor = try harness.selectWithMouseAndCaptureAnchor(
+            selecting: shared,
+            occurrence: 1,
+            body: "Document this code block value."
+        )
+        let resolved = try XCTUnwrap(HighlightingMarkdownParser.resolveRange(for: anchor, in: projection))
+        XCTAssertEqual(resolved, ranges[1], "code block selection must not anchor to earlier phrase in document")
+    }
+
+    func testRealMouseSelectionInTableCellMatchingEarlierPhrase() throws {
+        let shared = "target table phrase"
+        let markdown = """
+        # Earlier Section
+
+        Earlier prose mentions \(shared) before the table section.
+
+        # Comparison Matrix
+
+        Intro paragraph before the table.
+
+        | Component | Note |
+        | --- | --- |
+        | Worker | Uses \(shared) in cells |
+
+        Outro paragraph after the table.
+        """
+        let projection = CommentProjection.plainText(for: markdown)
+        let ranges = HighlightingMarkdownParser.flexibleMatchRanges(of: shared, in: projection)
+        XCTAssertEqual(ranges.count, 2)
+
+        let harness = try HostedCommentViewerHarness(markdown: markdown)
+        defer { harness.tearDown() }
+
+        let anchor = try harness.selectWithMouseAndCaptureAnchor(
+            selecting: shared,
+            occurrence: 1,
+            body: "Update this table cell note."
+        )
+        let resolved = try XCTUnwrap(HighlightingMarkdownParser.resolveRange(for: anchor, in: projection))
+        XCTAssertEqual(resolved, ranges[1], "table cell selection must not anchor to earlier phrase in document")
+    }
+
+    func testRealMouseSelectionInProseAfterCodeBlockMatchingEarlierPhrase() throws {
+        let shared = "repeated post-block phrase"
+        let markdown = """
+        # Earlier Section
+
+        Earlier prose mentions \(shared) at the top of the document.
+
+        # Rollout Section
+
+        Lead-in prose before the fenced block.
+
+        ```sh
+        echo "inside code block"
+        ```
+
+        Follow-up prose after the block cites \(shared) with distinct context.
+        """
+        let projection = CommentProjection.plainText(for: markdown)
+        let ranges = HighlightingMarkdownParser.flexibleMatchRanges(of: shared, in: projection)
+        XCTAssertEqual(ranges.count, 2)
+
+        let harness = try HostedCommentViewerHarness(markdown: markdown)
+        defer { harness.tearDown() }
+
+        let anchor = try harness.selectWithMouseAndCaptureAnchor(
+            selecting: shared,
+            occurrence: 1,
+            body: "Anchor to the prose after the code block."
+        )
+        let resolved = try XCTUnwrap(HighlightingMarkdownParser.resolveRange(for: anchor, in: projection))
+        XCTAssertEqual(resolved, ranges[1], "prose after a code block must not anchor to earlier phrase in document")
+    }
+
+    func testRealMouseSelectionInLaterSectionMatchingSubstringOfEarlierSection() throws {
+        let shared = "target decision summary"
+        let markdown = """
+        # Earlier Larger Section
+
+        This earlier prose embeds the exact phrase \(shared) inside a much longer paragraph for context.
+
+        # Later Section
+
+        \(shared)
+        """
+        let projection = CommentProjection.plainText(for: markdown)
+        let ranges = HighlightingMarkdownParser.flexibleMatchRanges(of: shared, in: projection)
+        XCTAssertEqual(ranges.count, 2)
+
+        let harness = try HostedCommentViewerHarness(markdown: markdown)
+        defer { harness.tearDown() }
+
+        let anchor = try harness.selectWithMouseAndCaptureAnchor(
+            selecting: shared,
+            occurrence: 1,
+            body: "Target the later standalone section."
+        )
+        let resolved = try XCTUnwrap(HighlightingMarkdownParser.resolveRange(for: anchor, in: projection))
+        XCTAssertEqual(resolved, ranges[1], "selection in later section must not collapse onto earlier prose substring")
+    }
+
+    func testRealMouseSelectionInRepeatedSectionAfterCollapsedSection() throws {
+        let repeatedBody = "Repeated section content line for anchor verification."
+        let markdown = """
+        ## Boilerplate
+
+        \(repeatedBody)
+
+        ## Active Notes
+
+        \(repeatedBody)
+        """
+        let projection = CommentProjection.plainText(for: markdown)
+        let ranges = HighlightingMarkdownParser.flexibleMatchRanges(of: repeatedBody, in: projection)
+        XCTAssertEqual(ranges.count, 2)
+
+        let harness = try HostedCommentViewerHarness(
+            markdown: markdown,
+            collapsedByDefaultHeadings: ["Boilerplate"]
+        )
+        defer { harness.tearDown() }
+
+        // Only the second occurrence is mounted because "Boilerplate" starts collapsed.
+        let anchor = try harness.selectWithMouseAndCaptureAnchor(
+            selecting: repeatedBody,
+            occurrence: 0,
+            body: "Target the second visible section."
+        )
+        let resolved = try XCTUnwrap(HighlightingMarkdownParser.resolveRange(for: anchor, in: projection))
+        XCTAssertEqual(resolved, ranges[1], "selection after collapsed duplicate section must resolve to the second section")
+    }
+
+    func testRetryRevisionWorkErrorClearsRetryingAndNextRequestReachesRightArtifact() throws {
+        let engine = EngineClient(socketPath: "/tmp/revise-error-test-\(UUID().uuidString).sock")
+        engine.simulateConnectedForTesting = true
+        let bridge = CommentEngineBridge(engine: engine, draftStore: GuideCommentDrafts(directory: nil))
+
+        let artifactA = CommentArtifactRef.prDoc(
+            repoRemoteURL: "repo",
+            branch: "branch",
+            path: "a.md"
+        )
+        let layerA = CommentLayer()
+        layerA.configure(
+            source: "alpha",
+            baseURL: nil,
+            artifact: artifactA,
+            backend: bridge
+        )
+        let commentA = Comment(
+            id: "cmt_a",
+            anchor: CommentAnchor(exact: "alpha"),
+            body: "Fix alpha",
+            author: "user:test",
+            createdAt: Date(),
+            intent: .revision,
+            status: .active,
+            reviseError: "Previous failure",
+            reviseNeedsAttention: true
+        )
+        layerA.applyList([CommentWithThread(
+            comment: WorkComment(
+                id: commentA.id,
+                artifactId: "pr_doc:repo:branch:a.md",
+                anchor: commentA.anchor,
+                artifactKind: "pr_doc",
+                author: commentA.author,
+                body: commentA.body,
+                createdAt: "1798500000",
+                docVersion: "v1",
+                plainTextProjectionVersion: 2,
+                status: "active",
+                updatedAt: "1798500000",
+                intent: "revision",
+                reviseError: "Previous failure",
+                reviseNeedsAttention: true
+            ),
+            threadEntries: [],
+            answerAgentRunning: false,
+            answerAgentFailed: false
+        )])
+
+        let artifactB = CommentArtifactRef.prDoc(
+            repoRemoteURL: "repo",
+            branch: "branch",
+            path: "b.md"
+        )
+        let layerB = CommentLayer()
+        layerB.configure(
+            source: "beta",
+            baseURL: nil,
+            artifact: artifactB,
+            backend: bridge
+        )
+
+        // Retry on A fails with a work_error carrying A's request id.
+        layerA.retryRevision(for: commentA)
+        XCTAssertTrue(layerA.isRetryingRevision(for: commentA))
+        let reqA = try XCTUnwrap(bridge.pendingReviseDocRequests.keys.first)
+        XCTAssertTrue(bridge.settleReviseDocError(message: "Engine refused retry", requestId: reqA))
+
+        XCTAssertFalse(layerA.isRetryingRevision(for: commentA), "Retry must become available again after work_error")
+        XCTAssertEqual(layerA.comments.first?.reviseError, "Engine refused retry")
+        XCTAssertEqual(layerA.reviseDocMessage, "Engine refused retry")
+
+        // Next request is for B — its reply must reach B, not A.
+        layerB.reviseDoc()
+        let reqB = try XCTUnwrap(bridge.pendingReviseDocRequests.keys.first)
+        XCTAssertNotEqual(reqA, reqB)
+        bridge.handleCommentsReviseDocResult(.noUnresolvedComments, requestId: reqB)
+
+        XCTAssertEqual(layerB.reviseDocMessage, "No unresolved comments to revise.")
+        XCTAssertEqual(layerA.reviseDocMessage, "Engine refused retry")
+    }
+
+    func testRealMouseSelectionAcrossBulletedTaskBoldInlineCodeAndSpanningTwoListItems() throws {
+        let markdown = """
+        # Rollout Checklist
+
+        - Outer bullet section:
+          - Verify nested bullet target before cutover.
+        - [ ] Complete unchecked task target in staging.
+        - [x] Confirm **bold emphasis phrase** and `inline_socket_flag` behavior.
+        - First item tail
+        - Second item head continues here.
+        """
+        let cases: [(selection: String, expectedPrefixSuffix: (String, String))] = [
+            ("nested bullet target", ("Verify ", " before cutover.")),
+            ("unchecked task target", ("[ ] Complete ", " in staging.")),
+            ("bold emphasis phrase", ("Confirm ", " and inline_socket_flag")),
+            ("inline_socket_flag", ("bold emphasis phrase and ", " behavior.")),
+            ("item tailSecond item head", ("First ", " continues here.")),
+        ]
+
+        for (index, testCase) in cases.enumerated() {
+            let harness = try HostedCommentViewerHarness(markdown: markdown)
+            defer { harness.tearDown() }
+
+            let created = try harness.selectWithMouseAndSubmitRevisionComment(
+                selecting: testCase.selection,
+                body: "Update case \(index)"
+            )
+            XCTAssertEqual(created.anchor.exact, testCase.selection)
+            XCTAssertTrue(
+                created.anchor.prefix.hasSuffix(testCase.expectedPrefixSuffix.0),
+                "expected prefix ending with \(testCase.expectedPrefixSuffix.0.debugDescription), got \(created.anchor.prefix.debugDescription)"
+            )
+            XCTAssertTrue(
+                created.anchor.suffix.hasPrefix(testCase.expectedPrefixSuffix.1),
+                "expected suffix starting with \(testCase.expectedPrefixSuffix.1.debugDescription), got \(created.anchor.suffix.debugDescription)"
+            )
+            XCTAssertTrue(created.comment.isHighlightable)
+            XCTAssertFalse(created.comment.isOrphaned)
+        }
+    }
+
+    func testRealMouseSelectionDisambiguatesTwoIdenticalPhrasesWithinAndAcrossSections() throws {
+        let phrase = "shared daemon placement phrase"
+        let markdown = """
+        # Section One
+
+        Alpha intro precedes \(phrase) in the first clause, while beta bridge precedes \(phrase) in the second clause.
+
+        # Section Two
+
+        Gamma section precedes \(phrase) in the third clause.
+        """
+        let projection = CommentProjection.plainText(for: markdown)
+        let allRanges = HighlightingMarkdownParser.flexibleMatchRanges(of: phrase, in: projection)
+        XCTAssertEqual(allRanges.count, 3)
+
+        // Select occurrence 1 (second identical phrase, inside Section One) and
+        // occurrence 2 (third identical phrase, inside Section Two).
+        for targetOccurrence in [1, 2] {
+            let harness = try HostedCommentViewerHarness(markdown: markdown)
+            defer { harness.tearDown() }
+
+            let created = try harness.selectWithMouseAndSubmitRevisionComment(
+                selecting: phrase,
+                occurrence: targetOccurrence,
+                body: "Target occurrence \(targetOccurrence)"
+            )
+            let resolvedRange = try XCTUnwrap(
+                HighlightingMarkdownParser.resolveRange(for: created.anchor, in: projection)
+            )
+            XCTAssertEqual(
+                resolvedRange,
+                allRanges[targetOccurrence],
+                "comment must attach to occurrence \(targetOccurrence), not an earlier duplicate"
+            )
+            let parsed = try HighlightingMarkdownParser(highlightedAnchors: [created.anchor])
+                .attributedString(for: markdown)
+            for (i, range) in allRanges.enumerated() {
+                let offset = projection.distance(from: projection.startIndex, to: range.lowerBound)
+                XCTAssertEqual(
+                    isHighlighted(at: offset, in: parsed),
+                    i == targetOccurrence,
+                    "only occurrence \(targetOccurrence) should be highlighted (checked \(i))"
+                )
+            }
+        }
+    }
+
+    func testCaptureFindsUnfocusedHostInsideBoundScopeView() throws {
+        let harness = try HostedCommentViewerHarness(markdown: "Select this unique phrase in the document.")
+        defer { harness.tearDown() }
+        let commentLayer = try harness.layer
+        XCTAssertNotNil(commentLayer.scopeView, "CommentLayerWindowBinder must bind a scope view")
+
+        let host = try harness.selectWithMouse(selecting: "unique phrase")
+        XCTAssertTrue(commentLayer.hasCurrentSelection())
+
+        harness.window.makeFirstResponder(nil)
+        XCTAssertFalse(
+            harness.window.firstResponder is any TextualSelectionHost,
+            "selection host must not be first responder so the descendant fallback runs"
+        )
+        XCTAssertTrue(
+            host.selectedProjectionText?.contains("unique phrase") == true,
+            "markdown selection must survive focus leaving the host"
+        )
+        XCTAssertTrue(commentLayer.hasCurrentSelection())
+        XCTAssertEqual(commentLayer.captureCurrentSelection(), "unique phrase")
+    }
+
+    func testCaptureIgnoresSelectedHostOutsideBoundScopeView() throws {
+        let harness = try HostedCommentViewerHarness(markdown: "Select this unique phrase in the document.")
+        defer { harness.tearDown() }
+        let commentLayer = try harness.layer
+        let scopeView = try XCTUnwrap(commentLayer.scopeView)
+
+        let host = try harness.selectWithMouse(selecting: "unique phrase")
+        XCTAssertTrue(host.selectedProjectionText?.contains("unique phrase") == true)
+
+        // Move focus to an inert view so the selection must come from the
+        // unfocused-host fallback rather than the focused responder's own copy
+        // validation.
+        let decoy = NSView(frame: NSRect(x: 0, y: 0, width: 10, height: 10))
+        harness.window.contentView?.addSubview(decoy)
+        XCTAssertTrue(harness.window.makeFirstResponder(decoy))
+        XCTAssertFalse(harness.window.firstResponder is any TextualSelectionHost)
+        XCTAssertTrue(
+            commentLayer.hasCurrentSelection(),
+            "the selected host inside the bound scope must still supply the selection"
+        )
+
+        // A sibling view in the same window that does not intersect the viewer.
+        let outsideScope = NSView(frame: NSRect(x: scopeView.bounds.width + 1000, y: 1000, width: 20, height: 20))
+        scopeView.superview?.addSubview(outsideScope)
+        commentLayer.setScopeView(outsideScope)
+        XCTAssertTrue(outsideScope.window === harness.window)
+        XCTAssertTrue(commentLayer.scopeView === outsideScope)
+        let hostVisible = host.convert(host.visibleRect, to: nil)
+        let scopeRect = outsideScope.convert(outsideScope.bounds, to: nil)
+        XCTAssertFalse(hostVisible.intersects(scopeRect), "fixture must place the scope outside the host")
+
+        XCTAssertFalse(
+            commentLayer.hasCurrentSelection(),
+            "a selected host outside this layer's bound region must not supply the selection"
+        )
+    }
+
+    func testFocusedTextFieldInsideScopeIsNotOverriddenByStaleTextualSelection() throws {
+        let harness = try HostedCommentViewerHarness(markdown: "Select this unique phrase in the document.")
+        defer { harness.tearDown() }
+        let commentLayer = try harness.layer
+        let scopeView = try XCTUnwrap(commentLayer.scopeView)
+
+        let host = try harness.selectWithMouse(selecting: "unique phrase")
+        XCTAssertTrue(host.selectedProjectionText?.contains("unique phrase") == true)
+
+        let field = NSTextField(frame: NSRect(x: 20, y: 20, width: 160, height: 24))
+        field.stringValue = ""
+        scopeView.addSubview(field)
+        XCTAssertTrue(harness.window.makeFirstResponder(field))
+        let editor = try XCTUnwrap(field.currentEditor() as? NSTextView)
+        editor.setSelectedRange(NSRange(location: 0, length: 0))
+        XCTAssertTrue(harness.window.firstResponder is NSText)
+
+        XCTAssertFalse(
+            commentLayer.shouldConsumeKeyEvent(chars: "a", mods: [], window: harness.window),
+            "typing in a focused text field inside the scope must not be swallowed by a stale document selection"
+        )
+        XCTAssertFalse(commentLayer.isShowingPopover, "no comment composer may open for the focused text field")
+        XCTAssertEqual(commentLayer.pendingTypeahead, "")
+    }
+
+    func testCommentWhoseTextWasRemovedKeepsInRevisionWhenOrphanedResolutionArrives() {
+        let layer = CommentLayer()
+        let backend = FakeCommentBackend()
+        let artifact = CommentArtifactRef.prDoc(
+            repoRemoteURL: "git@github.com:o/r.git", branch: "main", path: "docs/design.md"
+        )
+        layer.configure(source: "Rewritten section without original phrase.", baseURL: nil, artifact: artifact, backend: backend)
+        let wire = WorkComment(
+            id: "cmt_removed",
+            artifactId: artifact.id,
+            anchor: CommentAnchor(exact: "removed original phrase", prefix: "Old ", suffix: " end"),
+            artifactKind: "pr_doc",
+            author: "user:me",
+            body: "Still revise this concept.",
+            createdAt: "1798500000",
+            status: "in_revision",
+            lastResolvedWith: "orphan",
+            intent: "revision",
+            reviseTaskId: "rev_9"
+        )
+        layer.applyList([CommentWithThread(comment: wire, threadEntries: [], answerAgentRunning: false, answerAgentFailed: false)])
+        layer.applyResolved([
+            ResolvedComment(
+                comment: wire,
+                resolution: CommentResolution(kind: "orphan", length: nil, score: nil, start: nil)
+            ),
+        ])
+
+        XCTAssertEqual(layer.comments[0].status, .inRevision, "orphan resolution must not clobber an active revision claim")
+        XCTAssertEqual(layer.comments[0].reviseTaskId, "rev_9")
+        XCTAssertTrue(layer.comments[0].isOrphaned)
+        XCTAssertEqual(layer.comments[0].quotedText, "removed original phrase")
+    }
+
+    func testFailedRevisionNeverShowsAcceptedRevisionBadgeAndCanBeRetried() throws {
+        let layer = CommentLayer()
+        let backend = FakeCommentBackend()
+        let artifact = CommentArtifactRef.prDoc(
+            repoRemoteURL: "git@github.com:o/r.git", branch: "main", path: "docs/design.md"
+        )
+        layer.configure(source: "Unix-socket daemon placement first", baseURL: nil, artifact: artifact, backend: backend)
+        let failureReason = "pr_doc:git@github.com:o/r.git:main:docs/design.md is not a design/investigation-owned document"
+        let failedWire = WorkComment(
+            id: "cmt_failed",
+            artifactId: artifact.id,
+            anchor: CommentAnchor(exact: "Unix-socket daemon placement first"),
+            artifactKind: "pr_doc",
+            author: "user:reviewer",
+            body: "Split local socket lifecycle from remote spoke transport.",
+            createdAt: "1798500000",
+            status: "active",
+            lastResolvedWith: "exact",
+            intent: "revision",
+            reviseTaskId: nil,
+            reviseFailedAt: "1798500002",
+            reviseError: failureReason
+        )
+        layer.applyList([CommentWithThread(comment: failedWire, threadEntries: [], answerAgentRunning: false, answerAgentFailed: false)])
+
+        try AccessibilityTestHelpers.withAccessibilityTree {
+            let hosting = NSHostingView(
+                rootView: CommentSidebar(layer: layer).frame(width: 280, height: 600)
+            )
+            hosting.frame = NSRect(x: 0, y: 0, width: 280, height: 600)
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 280, height: 600),
+                styleMask: [.borderless], backing: .buffered, defer: false
+            )
+            window.isReleasedWhenClosed = false
+            window.contentView = hosting
+            defer { window.close() }
+            Self.settleHostedView(hosting)
+
+            let strings = Self.collectAccessibilityStrings(in: hosting)
+            XCTAssertTrue(
+                strings.contains(where: { $0.contains("Revision failed") }),
+                "expected 'Revision failed' badge, got \(strings)"
+            )
+            XCTAssertFalse(
+                strings.contains("Revision"),
+                "must never show bare 'Revision' as though it had been accepted: \(strings)"
+            )
+            XCTAssertTrue(
+                strings.contains(where: { $0.contains("not a design/investigation-owned document") }),
+                "expected failure reason in card, got \(strings)"
+            )
+
+            let retryButton = try XCTUnwrap(
+                AccessibilityTestHelpers.findFirst(in: hosting) {
+                    AccessibilityTestHelpers.identifier(of: $0) == "comment-retry-revision"
+                },
+                "expected Retry button on failed revision comment"
+            )
+            XCTAssertTrue(AccessibilityTestHelpers.isEnabled(retryButton))
+            XCTAssertTrue(AccessibilityTestHelpers.performPress(retryButton))
+            Self.settleHostedView(hosting)
+
+            XCTAssertEqual(backend.reviseDocCalls.count, 1)
+            XCTAssertEqual(backend.reviseDocCalls[0].kind, "pr_doc")
+            XCTAssertEqual(backend.reviseDocCalls[0].id, artifact.id)
+            XCTAssertEqual(backend.reviseDocCalls[0].commentIds, ["cmt_failed"])
+            XCTAssertTrue(layer.isRetryingRevision(for: layer.comments[0]))
+
+            // Simulate the retry succeeding on the engine.
+            let claimedWire = WorkComment(
+                id: "cmt_failed",
+                artifactId: artifact.id,
+                anchor: CommentAnchor(exact: "Unix-socket daemon placement first"),
+                artifactKind: "pr_doc",
+                author: "user:reviewer",
+                body: "Split local socket lifecycle from remote spoke transport.",
+                createdAt: "1798500000",
+                status: "in_revision",
+                lastResolvedWith: "exact",
+                intent: "revision",
+                reviseTaskId: "rev_recovered"
+            )
+            layer.applyList([CommentWithThread(comment: claimedWire, threadEntries: [], answerAgentRunning: false, answerAgentFailed: false)])
+            XCTAssertFalse(layer.isRetryingRevision(for: layer.comments[0]))
+            XCTAssertNil(layer.comments[0].revisionFailureReason)
+            XCTAssertEqual(layer.comments[0].status, .inRevision)
+            XCTAssertEqual(layer.comments[0].reviseTaskId, "rev_recovered")
+
+            Self.settleHostedView(hosting)
+            let stringsAfter = Self.collectAccessibilityStrings(in: hosting)
+            XCTAssertTrue(stringsAfter.contains(where: { $0.contains("In revision") }), "got \(stringsAfter)")
+            XCTAssertNil(
+                AccessibilityTestHelpers.findFirst(in: hosting) {
+                    AccessibilityTestHelpers.identifier(of: $0) == "comment-retry-revision"
+                },
+                "Retry button should disappear once revision is created"
+            )
+        }
+    }
+
+    func testPreExistingStuckCommentShowsNeedsAttentionWithRetry() {
+        let layer = CommentLayer()
+        let backend = FakeCommentBackend()
+        let artifact = CommentArtifactRef.prDoc(
+            repoRemoteURL: "git@github.com:o/r.git", branch: "main", path: "docs/design.md"
+        )
+        layer.configure(source: "Design text", baseURL: nil, artifact: artifact, backend: backend)
+        let stuckWire = WorkComment(
+            id: "cmt_stuck",
+            artifactId: artifact.id,
+            anchor: CommentAnchor(exact: "  3.   2. Unix-socket daemon placement first"),
+            artifactKind: "pr_doc",
+            author: "user:reviewer",
+            body: "Split local socket lifecycle.",
+            createdAt: "1798500000",
+            status: "orphaned",
+            lastResolvedWith: "orphan",
+            intent: "revision",
+            reviseTaskId: nil,
+            reviseFailedAt: "1798500002",
+            reviseError: "Anchor was lost before a revision was created. Retry to create a revision using the original quote.",
+            reviseNeedsAttention: true
+        )
+        layer.applyList([CommentWithThread(comment: stuckWire, threadEntries: [], answerAgentRunning: false, answerAgentFailed: false)])
+
+        AccessibilityTestHelpers.withAccessibilityTree {
+            let hosting = NSHostingView(
+                rootView: CommentSidebar(layer: layer).frame(width: 280, height: 600)
+            )
+            hosting.frame = NSRect(x: 0, y: 0, width: 280, height: 600)
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 280, height: 600),
+                styleMask: [.borderless], backing: .buffered, defer: false
+            )
+            window.isReleasedWhenClosed = false
+            window.contentView = hosting
+            defer { window.close() }
+            Self.settleHostedView(hosting)
+
+            let strings = Self.collectAccessibilityStrings(in: hosting)
+            XCTAssertTrue(strings.contains(where: { $0.contains("Needs attention") }), "got \(strings)")
+            XCTAssertFalse(strings.contains("Revision"), "must not show bare 'Revision': \(strings)")
+            XCTAssertTrue(strings.contains(where: { $0.contains("Anchor was lost before a revision was created") }), "got \(strings)")
+            XCTAssertNotNil(
+                AccessibilityTestHelpers.findFirst(in: hosting) {
+                    AccessibilityTestHelpers.identifier(of: $0) == "comment-retry-revision"
+                }
+            )
+        }
+    }
+
+    private static func settleHostedView(_ view: NSView) {
+        for _ in 0..<10 {
+            view.layoutSubtreeIfNeeded()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+        }
+    }
+
+    private static func collectAccessibilityStrings(in root: Any) -> [String] {
+        var out: [String] = []
+        var stack: [Any] = [root]
+        while let current = stack.popLast() {
+            guard let object = current as? NSObject else { continue }
+            if let label = AccessibilityTestHelpers.label(of: object), !label.isEmpty {
+                out.append(label)
+            }
+            if let value = AccessibilityTestHelpers.value(of: object) as? String, !value.isEmpty {
+                out.append(value)
+            }
+            stack.append(contentsOf: AccessibilityTestHelpers.children(of: object))
+        }
+        return out
+    }
+
     // MARK: - Helpers
 
     /// Build a `CommentWithThread` for feeding `applyList` in tests.
@@ -1623,7 +2319,7 @@ final class FakeCommentBackend: CommentBackend {
     var updateAnchorCalls: [(commentId: String, anchor: CommentAnchor)] = []
     var setIntentCalls: [(commentId: String, intent: String)] = []
     var fetchBannerStateCalls: [(kind: String, id: String)] = []
-    var reviseDocCalls: [(kind: String, id: String)] = []
+    var reviseDocCalls: [(kind: String, id: String, commentIds: [String]?)] = []
     var postFollowupCalls: [(commentId: String, body: String)] = []
     var acceptsSubmissions = true
     func canAcceptUserSubmission(describing action: String) -> Bool { acceptsSubmissions }
@@ -1652,8 +2348,8 @@ final class FakeCommentBackend: CommentBackend {
     func fetchBannerState(artifactKind: String, artifactId: String) {
         fetchBannerStateCalls.append((artifactKind, artifactId))
     }
-    func reviseDoc(artifactKind: String, artifactId: String) {
-        reviseDocCalls.append((artifactKind, artifactId))
+    func reviseDoc(artifactKind: String, artifactId: String, commentIds: [String]?) {
+        reviseDocCalls.append((artifactKind, artifactId, commentIds))
     }
     func approveEdit(entryID: String, instruction: String?) {}
     func dismissEdit(entryID: String) {}
@@ -1672,5 +2368,253 @@ private final class SelectableStubResponder: NSView, NSUserInterfaceValidations 
     var hasSelection = false
     func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
         item.action == #selector(NSText.copy(_:)) && hasSelection
+    }
+}
+
+/// Hosts the real `MarkdownDocumentChrome` + `CommentEngineBridge` in an
+/// `NSWindow` and drives real `NSTextInteractionView` mouse-drag selection
+/// (`mouseDown` → `mouseDragged` → `mouseUp`) through to comment creation,
+/// anchor resolution, and automatic revision transition.
+@MainActor
+private final class HostedCommentViewerHarness {
+    let markdown: String
+    let artifact: CommentArtifactRef
+    let engine: EngineClient
+    let bridge: CommentEngineBridge
+    let window: NSWindow
+    let hosting: NSHostingView<AnyView>
+    var createdPayloads: [[String: Any]] = []
+
+    init(markdown: String, collapsedByDefaultHeadings: Set<String> = []) throws {
+        self.markdown = markdown
+        self.artifact = .prDoc(
+            repoRemoteURL: "git@github.com:spinyfin/mono.git",
+            branch: "boss/test-branch",
+            path: "tools/boss/docs/designs/test-doc.md"
+        )
+        self.engine = EngineClient(socketPath: "/tmp/hosted-comment-harness-\(UUID().uuidString).sock")
+        self.engine.simulateConnectedForTesting = true
+        self.bridge = CommentEngineBridge(engine: engine, draftStore: GuideCommentDrafts(directory: nil))
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 980, height: 760),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        let rootView = AnyView(
+            MarkdownDocumentChrome(
+                title: "Test Design",
+                repoLabel: "spinyfin/mono",
+                subtitle: "tools/boss/docs/designs/test-doc.md",
+                source: markdown,
+                artifact: artifact,
+                commentsEnabled: true,
+                collapsedByDefaultHeadings: collapsedByDefaultHeadings
+            )
+            .environment(\.commentBackend, bridge)
+            .frame(width: 980, height: 760)
+        )
+        let hosting = NSHostingView(rootView: rootView)
+        hosting.frame = NSRect(x: 0, y: 0, width: 980, height: 760)
+        window.contentView = hosting
+        self.window = window
+        self.hosting = hosting
+
+        engine.outboundRecorder = { [weak self] payload in
+            if (payload["type"] as? String) == "comments_create" {
+                self?.createdPayloads.append(payload)
+            }
+        }
+
+        let deadline = Date().addingTimeInterval(3.0)
+        while Date() < deadline {
+            hosting.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+            let hosts = selectionHosts
+            if !hosts.isEmpty,
+               hosts.contains(where: { !$0.fullProjectionText.isEmpty }),
+               !bridge.registeredLayersForTesting.isEmpty
+            {
+                // Settle one extra layout turn so Textual finishes computing Text.Layout frames.
+                hosting.layoutSubtreeIfNeeded()
+                RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+                break
+            }
+        }
+    }
+
+    func tearDown() {
+        for layer in bridge.registeredLayersForTesting {
+            layer.cancelNewComment()
+            layer.removeMonitors()
+            layer.unbindFromEngine()
+        }
+        window.contentView = nil
+    }
+
+    var layer: CommentLayer {
+        get throws {
+            try XCTUnwrap(bridge.registeredLayersForTesting.first)
+        }
+    }
+
+    var selectionHosts: [any TextualSelectionHost] {
+        CoordinatorChatSelectionQuoteView.descendants(of: hosting, as: (any TextualSelectionHost).self)
+            .filter { !$0.isHiddenOrHasHiddenAncestor }
+            .sorted { lhs, rhs in
+                let lhsTop = lhs.convert(NSPoint(x: 0, y: lhs.isFlipped ? 0 : lhs.bounds.maxY), to: hosting)
+                let rhsTop = rhs.convert(NSPoint(x: 0, y: rhs.isFlipped ? 0 : rhs.bounds.maxY), to: hosting)
+                return hosting.isFlipped ? (lhsTop.y < rhsTop.y) : (lhsTop.y > rhsTop.y)
+            }
+    }
+
+    func selectWithMouse(
+        selecting target: String,
+        occurrence: Int = 0
+    ) throws -> any TextualSelectionHost {
+        var seen = 0
+        var matchedHost: (any TextualSelectionHost)?
+        var matchedRange: Range<String.Index>?
+
+        for host in selectionHosts {
+            let text = host.fullProjectionText
+            var searchFrom = text.startIndex
+            while let found = text.range(of: target, range: searchFrom..<text.endIndex) {
+                if seen == occurrence {
+                    matchedHost = host
+                    matchedRange = found
+                    break
+                }
+                seen += 1
+                searchFrom = found.upperBound
+            }
+            if matchedHost != nil { break }
+        }
+
+        let host = try XCTUnwrap(matchedHost, "did not find occurrence \(occurrence) of \(target.debugDescription) in mounted TextualSelectionHosts")
+        let range = try XCTUnwrap(matchedRange)
+        let nsRange = NSRange(range, in: host.fullProjectionText)
+        let startCaret = try XCTUnwrap(host.caretRectInView(atUTF16Offset: nsRange.location))
+        let endCaret = try XCTUnwrap(host.caretRectInView(atUTF16Offset: nsRange.location + nsRange.length))
+
+        let startWindowPoint = host.convert(CGPoint(x: startCaret.minX, y: startCaret.midY), to: nil)
+        let endWindowPoint = host.convert(CGPoint(x: endCaret.minX, y: endCaret.midY), to: nil)
+
+        let down = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: startWindowPoint,
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: window.windowNumber,
+            context: nil,
+            eventNumber: 1,
+            clickCount: 1,
+            pressure: 1.0
+        ))
+        let drag = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDragged,
+            location: endWindowPoint,
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime + 0.01,
+            windowNumber: window.windowNumber,
+            context: nil,
+            eventNumber: 2,
+            clickCount: 1,
+            pressure: 1.0
+        ))
+        let up = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseUp,
+            location: endWindowPoint,
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime + 0.02,
+            windowNumber: window.windowNumber,
+            context: nil,
+            eventNumber: 3,
+            clickCount: 1,
+            pressure: 0.0
+        ))
+
+        host.mouseDown(with: down)
+        host.mouseDragged(with: drag)
+        host.mouseUp(with: up)
+        return host
+    }
+
+    func selectWithMouseAndCaptureAnchor(
+        selecting target: String,
+        occurrence: Int = 0,
+        body: String
+    ) throws -> CommentAnchor {
+        let commentLayer = try layer
+        _ = try selectWithMouse(selecting: target, occurrence: occurrence)
+
+        XCTAssertTrue(commentLayer.hasCurrentSelection())
+        commentLayer.requestNewComment()
+        XCTAssertEqual(commentLayer.pendingQuotedText, target)
+
+        createdPayloads.removeAll()
+        commentLayer.addComment(quoted: commentLayer.pendingQuotedText, body: body)
+        let payload = try XCTUnwrap(createdPayloads.last, "expected comments_create outbound payload")
+        let anchorDict = try XCTUnwrap(payload["anchor"] as? [String: String])
+        return CommentAnchor(
+            exact: anchorDict["exact"] ?? "",
+            prefix: anchorDict["prefix"] ?? "",
+            suffix: anchorDict["suffix"] ?? ""
+        )
+    }
+
+    func selectWithMouseAndSubmitRevisionComment(
+        selecting target: String,
+        occurrence: Int = 0,
+        body: String
+    ) throws -> (anchor: CommentAnchor, comment: Comment) {
+        let commentLayer = try layer
+        let anchor = try selectWithMouseAndCaptureAnchor(
+            selecting: target,
+            occurrence: occurrence,
+            body: body
+        )
+        let projection = commentLayer.currentProjection()
+        let resolvedRange = try XCTUnwrap(
+            HighlightingMarkdownParser.resolveRange(for: anchor, in: projection),
+            "captured anchor \(anchor) failed to resolve in document projection"
+        )
+        let startScalar = projection.distance(from: projection.startIndex, to: resolvedRange.lowerBound)
+        let lengthScalar = projection.distance(from: resolvedRange.lowerBound, to: resolvedRange.upperBound)
+
+        let wire = WorkComment(
+            id: "cmt_live",
+            artifactId: artifact.id,
+            anchor: anchor,
+            artifactKind: artifact.kind,
+            author: "user:test",
+            body: body,
+            createdAt: "1798500000",
+            docVersion: CommentProjection.docVersion(forPlainText: projection),
+            plainTextProjectionVersion: CommentProjection.version,
+            status: "active",
+            updatedAt: "1798500001",
+            lastResolvedWith: "exact",
+            intent: "revision",
+            intentConfidence: 0.9
+        )
+        bridge.handleCommentsList(
+            artifactKind: artifact.kind,
+            artifactId: artifact.id,
+            comments: [CommentWithThread(comment: wire, threadEntries: [], answerAgentRunning: false, answerAgentFailed: false)]
+        )
+        bridge.handleCommentsResolved(
+            artifactKind: artifact.kind,
+            artifactId: artifact.id,
+            comments: [
+                ResolvedComment(
+                    comment: wire,
+                    resolution: CommentResolution(kind: "exact", length: lengthScalar, score: nil, start: startScalar)
+                ),
+            ]
+        )
+        let settled = try XCTUnwrap(commentLayer.comments.first)
+        return (anchor, settled)
     }
 }

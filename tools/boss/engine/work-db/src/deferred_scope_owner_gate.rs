@@ -872,6 +872,7 @@ pub(crate) fn route_major_deferral_to_owner_in_tx(
         return Ok(MajorDeferralRoute::OriginUnavailable);
     }
 
+    crate::left_out_proposals::prepare_major(tx, input.execution_id, input.proposal_id)?;
     let incoming = MajorDeferralScope::from_declaration(
         input.proposal_id,
         input.execution_id,
@@ -903,7 +904,8 @@ pub(crate) fn route_major_deferral_to_owner_in_tx(
         });
     }
 
-    let question = build_owner_question(input.summary, input.reason, input.detection);
+    let mut question = build_owner_question(input.summary, input.reason, input.detection);
+    crate::left_out_proposals::decorate_major(tx, &mut question, &[incoming])?;
     question
         .answer_type
         .validate_for_creation()
@@ -1013,13 +1015,27 @@ fn merge_or_restate_scope(existing: &mut MajorDeferralDecision, incoming: MajorD
     existing.requirement_revised = existing.all_scopes().iter().any(|scope| scope.requirement_revised);
 }
 
+pub(crate) fn refresh_candidate_question(
+    conn: &Connection,
+    pending: &mut PendingEvents,
+    candidate_id: &str,
+) -> Result<()> {
+    for origin in crate::candidate_tasks::candidate_origins_in_tx(conn, candidate_id)? {
+        if let Some(decision) = open_decision_for_origin(conn, &origin.chain_root_id)? {
+            persist_merged_decision(conn, pending, &origin.chain_root_id, &decision)?;
+        }
+    }
+    Ok(())
+}
+
 fn persist_merged_decision(
     tx: &Connection,
     pending: &mut PendingEvents,
     origin_task_id: &str,
     decision: &MajorDeferralDecision,
 ) -> Result<()> {
-    let question = build_owner_question_for_scopes(&decision.all_scopes());
+    let mut question = build_owner_question_for_scopes(&decision.all_scopes());
+    crate::left_out_proposals::decorate_major(tx, &mut question, &decision.all_scopes())?;
     question
         .answer_type
         .validate_for_creation()
@@ -1217,16 +1233,14 @@ pub(crate) fn raise_pending_major_deferrals_in_tx(
             }
             MajorDeferralRoute::Queued { .. } => {}
             MajorDeferralRoute::OriginUnavailable => {
-                let followup = crate::deferred_scope::create_followup_in_tx(
-                    tx,
-                    Some(pending),
-                    &execution_id,
-                    &proposal_id,
-                    &marker_line,
-                )?;
+                let followup =
+                    crate::left_out_proposals::preserve_major(tx, pending, &execution_id, &proposal_id, &marker_line)?;
                 tx.execute(
-                    "UPDATE worker_proposals SET applied_ref = ?2 WHERE id = ?1",
-                    params![proposal_id, followup.id],
+                    "UPDATE worker_proposals SET applied_ref = COALESCE(?2, applied_ref) WHERE id = ?1",
+                    params![
+                        proposal_id,
+                        followup.or(crate::left_out_proposals::candidate_for_proposal(tx, &proposal_id)?)
+                    ],
                 )?;
             }
         }
@@ -1242,15 +1256,12 @@ pub(crate) fn raise_pending_major_deferrals_after_question_close(
     work_item_id: &str,
 ) -> Result<()> {
     let origin_id = crate::chain_helpers::chain_root(conn, work_item_id)?;
-    raise_pending_major_deferrals_in_tx(conn, pending, &origin_id)
+    raise_pending_major_deferrals_in_tx(conn, pending, &origin_id)?;
+    crate::left_out_work::raise_leftover_in_tx(pending, conn, &origin_id, &now_string())
 }
 
-/// File a follow-up for every recorded remaining slice when a merge is about
-/// to finish a card that still has an open major deferred-scope owner
-/// question. Call this **before** the status write that withdraws the
-/// question (`operator_questions_task_override`). After the origin is
-/// terminal, [`raise_pending_major_deferrals_in_tx`] files follow-ups for
-/// queued `pending-major-deferral:` rows via [`MajorDeferralRoute::OriginUnavailable`].
+/// Save remaining slices before merging withdraws the major-deferral question.
+/// The merged item's leftover card asks the owner whether to file or drop them.
 pub(crate) fn preserve_major_deferred_scope_on_merge_in_tx(
     tx: &Connection,
     pending: &mut PendingEvents,
@@ -1262,15 +1273,15 @@ pub(crate) fn preserve_major_deferred_scope_on_merge_in_tx(
     };
     let mut first_followup_id = None;
     for scope in decision.all_scopes() {
-        let followup = crate::deferred_scope::create_followup_in_tx(
+        let followup = crate::left_out_proposals::preserve_major(
             tx,
-            Some(pending),
+            pending,
             &scope.execution_id,
             &scope.proposal_id,
             &scope.marker_line,
         )?;
         if first_followup_id.is_none() {
-            first_followup_id = Some(followup.id);
+            first_followup_id = followup;
         }
     }
     tx.execute(
@@ -1329,6 +1340,19 @@ pub(crate) fn answer_in_tx(
 
     match input.choice {
         CHOICE_DO_THE_REST => {
+            if crate::left_out_work::enabled(tx)? {
+                for scope in &scopes {
+                    if let Some(id) = crate::left_out_proposals::candidate_for_proposal(tx, &scope.proposal_id)? {
+                        crate::candidate_review::retire_candidate_review_in_transaction(
+                            pending,
+                            tx,
+                            &id,
+                            &input.task.id,
+                            "The owner chose to finish this work in this PR.",
+                        )?;
+                    }
+                }
+            }
             tx.execute(
                 "UPDATE deferred_scope_owner_decisions
                  SET owner_choice = ?2, decided_at = ?3
@@ -1424,16 +1448,18 @@ pub(crate) fn answer_in_tx(
         CHOICE_SHIP_AND_FOLLOWUP => {
             let mut first_followup_id = None;
             for scope in &scopes {
-                let followup = crate::deferred_scope::create_followup_in_tx(
+                if let Some(id) = crate::left_out_proposals::file_major(
                     tx,
-                    Some(pending),
+                    pending,
                     &scope.execution_id,
                     &scope.proposal_id,
                     &scope.marker_line,
-                )?;
-                effect.touched_work_item_ids.push(followup.id.clone());
-                if first_followup_id.is_none() {
-                    first_followup_id = Some(followup.id);
+                    input.attribution.actor,
+                )? {
+                    effect.touched_work_item_ids.push(id.clone());
+                    if first_followup_id.is_none() {
+                        first_followup_id = Some(id);
+                    }
                 }
             }
             tx.execute(
@@ -1460,6 +1486,9 @@ pub(crate) fn answer_in_tx(
             effect.touched_work_item_ids.push(input.task.id.clone());
         }
         CHOICE_ACCEPT_PERMANENTLY => {
+            for scope in &scopes {
+                crate::left_out_proposals::drop_major(tx, pending, &scope.proposal_id, input.attribution.actor)?;
+            }
             tx.execute(
                 "UPDATE deferred_scope_owner_decisions
                  SET owner_choice = ?2, decided_at = ?3

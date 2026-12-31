@@ -235,14 +235,13 @@ async fn agy_uses_row_effort_and_execution_role_at_composition() {
     let product = crate::test_support::create_test_product(&db);
     db.set_driver_traffic_split(DriverTrafficSplit::new(0, 0, 0, 100))
         .unwrap();
-    for (kind, effort, reasoning, created_via, expected, expected_legacy) in [
+    for (kind, effort, reasoning, created_via, expected) in [
         (
             ExecutionKind::ChoreImplementation,
             EffortLevel::Small,
             ReasoningMode::Standard,
             "human",
             "gemini-helium-medium",
-            "gemini-4-hydrogen-medium",
         ),
         (
             ExecutionKind::ChoreImplementation,
@@ -250,14 +249,12 @@ async fn agy_uses_row_effort_and_execution_role_at_composition() {
             ReasoningMode::Standard,
             "human",
             "gemini-helium-xhigh",
-            "gemini-4-neon-xhigh",
         ),
         (
             ExecutionKind::ChoreImplementation,
             EffortLevel::Large,
             ReasoningMode::Investigation,
             "human",
-            "gemini-4-carbon-high",
             "gemini-4-carbon-high",
         ),
         (
@@ -266,7 +263,6 @@ async fn agy_uses_row_effort_and_execution_role_at_composition() {
             ReasoningMode::Standard,
             boss_protocol::CREATED_VIA_CI_FIX_PREFIX,
             "gemini-helium-xhigh",
-            "gemini-4-hydrogen-xhigh",
         ),
         (
             ExecutionKind::RevisionImplementation,
@@ -274,7 +270,6 @@ async fn agy_uses_row_effort_and_execution_role_at_composition() {
             ReasoningMode::Standard,
             boss_protocol::CREATED_VIA_PR_REVIEW_PREFIX,
             "gemini-helium-xhigh",
-            "gemini-4-neon-xhigh",
         ),
     ] {
         let chore = db
@@ -316,21 +311,6 @@ async fn agy_uses_row_effort_and_execution_role_at_composition() {
         .unwrap();
         assert_eq!(composed.spawn_config.driver, "agy");
         assert_eq!(composed.spawn_config.model, expected);
-
-        let _legacy = boss_engine_driver::test_support::agy_helium_default_override(false);
-        let composed_legacy = compose_worker_spawn(
-            &db,
-            "worker-1",
-            &execution,
-            &db.get_work_item(&chore.id).unwrap(),
-            workspace.path(),
-            None,
-            WorkerSpawnOpts::builder().review_signal_checks(|_| &[]).build(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(composed_legacy.spawn_config.driver, "agy");
-        assert_eq!(composed_legacy.spawn_config.model, expected_legacy);
     }
 }
 

@@ -5,7 +5,7 @@ use super::*;
 use crate::gatekeeper_guard::{GatekeeperBinding, GatekeeperError};
 use crate::test_support::{create_test_chore, create_test_product};
 use boss_protocol::{
-    AddDependencyInput, ChoiceDisposition, ExecutionStatus, FileCountBypassSpec, FrontendRequest, GatekeeperActionKind,
+    AddDependencyInput, ChoiceDisposition, ExecutionStatus, FileCountBypassSpec, FrontendRequest,
     GatekeeperDisposition, GatekeeperRefusal, GatekeeperResolution, OperatorAnswerType, OperatorChoiceOption,
     OperatorQuestion, OperatorQuestionStatus, ScopeDeferralStatus, TaskStatus, WorkItemPatch,
 };
@@ -384,23 +384,6 @@ fn answer_without_answer_after_add_dependency_refuses_an_all_resume_card() {
                 },
             },
             |_| false,
-        )
-        .unwrap();
-    let err = repair(&card, GatekeeperResolution::Answer { answer: None }).unwrap_err();
-    assert_all_resume_card_stays_pending(&card, err);
-}
-
-#[test]
-fn ci_retry_with_infra_rerun_off_refuses_an_all_resume_card() {
-    let card = pending_card("CI-retry all-resume", &all_resume_question());
-    card.db.set_bg_coordinator_infra_ci_rerun(false).unwrap();
-    card.db
-        .record_gatekeeper_action(
-            &card.event_id,
-            GatekeeperActionKind::RetryCiJob,
-            &card.chore_id,
-            &serde_json::json!({"status": "succeeded", "pr_url": "https://github.com/example/repo/pull/1", "job_key": "build"})
-                .to_string(),
         )
         .unwrap();
     let err = repair(&card, GatekeeperResolution::Answer { answer: None }).unwrap_err();

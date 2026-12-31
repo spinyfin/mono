@@ -199,23 +199,27 @@ impl WorkDb {
     /// independently of a candidate set that may no longer include the
     /// execution.
     pub fn list_open_attention_items_of_kind(&self, kind: &str) -> Result<Vec<WorkAttentionItem>> {
-        self.query_vec("SELECT id, execution_id, work_item_id, kind, status, title, body_markdown, created_at, resolved_at, converted_task_id
-             FROM work_attention_items
+        self.query_vec(
+            &format!(
+                "{SELECT_ATTENTION_ITEM}
              WHERE kind = ?1
                AND status = 'open'
-             ORDER BY created_at ASC, id ASC", [kind], map_attention_item)
+             ORDER BY created_at ASC, id ASC"
+            ),
+            [kind],
+            map_attention_item,
+        )
     }
 
     pub fn list_attention_items(&self, execution_id: &str) -> Result<Vec<WorkAttentionItem>> {
         let conn = self.connect()?;
         ensure_execution_exists(&conn, execution_id)?;
 
-        let mut stmt = conn.prepare(
-            "SELECT id, execution_id, work_item_id, kind, status, title, body_markdown, created_at, resolved_at, converted_task_id
-             FROM work_attention_items
+        let mut stmt = conn.prepare(&format!(
+            "{SELECT_ATTENTION_ITEM}
              WHERE execution_id = ?1
-             ORDER BY created_at ASC, id ASC",
-        )?;
+             ORDER BY created_at ASC, id ASC"
+        ))?;
         let rows = stmt.query_map([execution_id], map_attention_item)?;
         collect_rows(rows)
     }
@@ -911,8 +915,7 @@ impl WorkDb {
         &self,
         product_id: &str,
     ) -> Result<Vec<DeferredScopeAttention>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
+        self.query_vec(
             "SELECT ai.id, ai.execution_id, ai.work_item_id, ai.kind, ai.status, ai.title, ai.body_markdown,
                     ai.created_at, ai.resolved_at, ai.converted_task_id, we.work_item_id
              FROM work_attention_items ai
@@ -923,8 +926,6 @@ impl WorkDb {
                AND ai.kind = ?2
                AND ai.status = 'open'
              ORDER BY ai.created_at ASC, ai.id ASC",
-        )?;
-        let rows = stmt.query_map(
             params![
                 product_id,
                 boss_engine_storage_values::attention_kinds::DEFERRED_SCOPE_ATTENTION_KIND
@@ -935,8 +936,7 @@ impl WorkDb {
                     source_work_item_id: row.get(10)?,
                 })
             },
-        )?;
-        collect_rows(rows)
+        )
     }
 
     pub fn update_work_item(&self, id: &str, patch: WorkItemPatch) -> Result<WorkItem> {
@@ -1818,32 +1818,24 @@ impl WorkDb {
         // canonical single-item projection (doc-link + derived flags).
         // Drop the connection guard before `get_work_item`: WorkDb
         // serializes on one mutex, and a nested connect would deadlock.
-        let task_id: Option<String> = {
-            let conn = self.connect()?;
-            conn.query_row(
-                "SELECT id FROM tasks
+        let task_id: Option<String> = self.query_opt(
+            "SELECT id FROM tasks
                  WHERE product_id = ?1 AND short_id = ?2
                    AND (deleted_at IS NULL OR status = 'archived')",
-                params![product_id, short_id],
-                |row| row.get(0),
-            )
-            .optional()?
-        };
+            params![product_id, short_id],
+            |row| row.get(0),
+        )?;
         if let Some(id) = task_id {
             return Ok(Some(self.get_work_item(&id)?));
         }
-        let conn = self.connect()?;
-        if let Some(project) = conn
-            .query_row(
-                "SELECT id, product_id, name, slug, description, goal, status, priority, created_at, updated_at, last_status_actor,
+        if let Some(project) = self.query_opt(
+            "SELECT id, product_id, name, slug, description, goal, status, priority, created_at, updated_at, last_status_actor,
                         design_doc_repo_remote_url, design_doc_branch, design_doc_path, short_id, status_basis, parked_at, parked_by, parked_reason, parked_via
                  FROM projects
                  WHERE product_id = ?1 AND short_id = ?2",
-                params![product_id, short_id],
-                map_project,
-            )
-            .optional()?
-        {
+            params![product_id, short_id],
+            map_project,
+        )? {
             return Ok(Some(WorkItem::Project(project)));
         }
         Ok(None)

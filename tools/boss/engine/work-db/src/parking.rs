@@ -74,7 +74,7 @@
 //! - the abandoned-branch sweep (`list_abandoned_pushed_branch_candidates`);
 //! - CI and conflict remediation rescue (`list_stranded_ci_remediation_attempts`,
 //!   `list_chores_stranded_blocked_remediation`);
-//! - the merge poller's speculative conflict prediction and stacked-PR offers,
+//! - the merge poller's stacked-PR offers,
 //!   which act only on an open PR and so list through
 //!   `list_chores_pending_upkeep_check`;
 //! - the dependency cascade's follow-ups: the stuck-execution promotion

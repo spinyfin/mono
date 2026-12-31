@@ -15,8 +15,11 @@ extension DiffNSView: NSUserInterfaceValidations {
             case "[": return showPreviousFile(nil)
             case "n": return showNextHunk(nil)
             case "p": return showPreviousHunk(nil)
+            case "=", "+": return expandNearestGap(all: false)
+            case "*": return expandNearestGap(all: true)
+            case "-": return resetCurrentFileContext()
             case " ": return scrollPage(forward: !event.modifierFlags.contains(.shift))
-            default: break
+            default: if handleAnnotationKey(characters) { return }
             }
         }
         // Arrows, paging keys, Home and End are turned into the commands below;
@@ -54,8 +57,137 @@ extension DiffNSView: NSUserInterfaceValidations {
     public func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
         switch item.action {
         case #selector(copy(_:)): canvas.selection?.isEmpty == false
+        case #selector(showNextAnnotation(_:)), #selector(showPreviousAnnotation(_:)): !canvas.annotations.isEmpty
+        case #selector(activateAnnotation(_:)): canvas.annotations.focused != nil
         default: model?.fileCount ?? 0 > 0
         }
+    }
+
+    // MARK: Hidden context
+
+    private func expandNearestGap(all: Bool) {
+        guard let model, let row = keyboardContextRow else { return }
+        guard let target = model.nearestContextGap(at: row) else { return }
+        let before = model.expansion(ofFile: target.file)?.revealed[target.gap]
+        let anchor = model.anchor(of: row)
+        let chosen: DiffContextExpand
+        if all {
+            chosen = .all
+        } else {
+            let offers = model.expansion(ofFile: target.file)?.offers(gap: target.gap)
+            if offers?.fromBelow == true, case let .hunkHeader(hunk) = model[row], model.contextGap(target.gap, inFile: target.file)?.index == hunk {
+                chosen = .fromBelow
+            } else if offers?.fromBelow == true, case let .lines(hunk, _, _) = model[row], model.contextGap(target.gap, inFile: target.file)?.index == hunk {
+                chosen = .fromBelow
+            } else if offers?.fromAbove == true {
+                chosen = .fromAbove
+            } else if offers?.fromBelow == true {
+                chosen = .fromBelow
+            } else {
+                chosen = .all
+            }
+        }
+        expandContext(chosen, file: target.file, gap: target.gap)
+        revealExpandedLines(inFile: target.file, gap: target.gap, before: before, anchor: anchor)
+    }
+
+    /// Expands a gap from a user-initiated gap control (click or accessibility
+    /// action) and scrolls up if all newly revealed lines landed above the
+    /// sticky header.
+    package func expandContextFromControl(_ amount: DiffContextExpand, file: Int, gap: Int) {
+        guard let model,
+              let expansion = model.expansion(ofFile: file),
+              expansion.gaps.indices.contains(gap),
+              expansion.revealed.indices.contains(gap) else { return }
+        let before = expansion.revealed[gap]
+        let anchor = keyboardContextRow.map { model.anchor(of: $0) }
+        guard expandContext(amount, file: file, gap: gap) else { return }
+        if let anchor {
+            revealExpandedLines(inFile: file, gap: gap, before: before, anchor: anchor)
+        }
+    }
+
+    /// Scrolls up when a keyboard or gap-control expansion inserted all of its
+    /// new lines above the sticky header, keeping the anchored row on screen
+    /// when possible.
+    private func revealExpandedLines(inFile file: Int, gap: Int, before: DiffGapReveal?, anchor: DiffRowAnchor) {
+        guard let before,
+              let model = self.model,
+              let expansion = model.expansion(ofFile: file),
+              expansion.gaps.indices.contains(gap),
+              expansion.revealed.indices.contains(gap) else { return }
+        let gapInfo = expansion.gaps[gap]
+        let after = expansion.revealed[gap]
+        let newOffsets: Range<Int>
+        if after.fromAbove > before.fromAbove {
+            newOffsets = before.fromAbove..<(gapInfo.count - before.fromBelow)
+        } else if after.fromBelow > before.fromBelow {
+            newOffsets = (gapInfo.count - after.fromBelow)..<(gapInfo.count - before.fromBelow)
+        } else {
+            return
+        }
+        guard !newOffsets.isEmpty else { return }
+
+        var firstNew: DiffRowPosition?
+        var lastNew: DiffRowPosition?
+        for index in 0..<model.rowCount(inFile: file) {
+            let position = DiffRowPosition(file: file, row: index)
+            guard case let .expandedContext(rowGap, offset) = model[position],
+                  rowGap == gap, newOffsets.contains(offset) else { continue }
+            if firstNew == nil { firstNew = position }
+            lastNew = position
+        }
+        guard let firstNew, let lastNew else { return }
+
+        let clip = scrollView.contentView.bounds
+        let covered = stickyHeader.isHidden ? 0 : model.metrics.fileHeaderHeight
+        let visibleTop = clip.minY + covered
+        let revealedTop = model.offset(of: firstNew)
+        let revealedBottom = model.offset(of: lastNew) + model.height(of: lastNew)
+        guard revealedBottom <= visibleTop + 0.5 else { return }
+
+        let visibleHeight = max(0, clip.height - covered)
+        let previewHeight = max(model.metrics.lineHeight * 3, visibleHeight / 2)
+        let revealHeight = revealedBottom - revealedTop
+        var targetY = revealedBottom - covered - min(revealHeight, previewHeight)
+        let maxForRevealed = model.offset(of: lastNew) - covered
+        targetY = min(targetY, maxForRevealed)
+
+        if let anchorRow = model.position(of: anchor) {
+            let anchorBottom = model.offset(of: anchorRow) + model.height(of: anchorRow)
+            let maxForAnchor = anchorBottom - clip.height
+            if maxForAnchor <= maxForRevealed {
+                targetY = max(targetY, maxForAnchor)
+            }
+        }
+        let oldTop = clip.minY
+        let cursorWasCurrent = hunkCursor.map { cursor in
+            abs(cursor.offset - oldTop) <= 2
+                || (cursor.row.row < model.rowCount(inFile: cursor.row.file)
+                    && abs(model.offset(of: cursor.row) - model.metrics.fileHeaderHeight - oldTop) <= 2)
+        } ?? false
+        scrollClip(toY: clamped(targetY))
+        if cursorWasCurrent {
+            hunkCursor?.offset = scrollView.contentView.bounds.minY
+        }
+    }
+
+    private func resetCurrentFileContext() {
+        guard let file = currentFile else { return }
+        resetContext(file: file)
+    }
+
+    /// The first row fully below the sticky header, including a gap control.
+    private var keyboardContextRow: DiffRowPosition? {
+        guard let model, model.fileCount > 0 else { return nil }
+        let top = scrollView.contentView.bounds.minY
+        let covered = stickyHeader.isHidden ? 0 : model.metrics.fileHeaderHeight
+        var next = model.position(atOffset: top)
+        while let row = next {
+            if model.offset(of: row) >= top + covered { return row }
+            next = model.position(after: row)
+        }
+        return DiffRowPosition(file: 0, row: 0)
     }
 
     // MARK: Files and hunks
@@ -83,10 +215,17 @@ extension DiffNSView: NSUserInterfaceValidations {
     private func showHunk(forward: Bool) {
         guard let model, model.fileCount > 0, let current = currentFile else { return }
         let top = scrollView.contentView.bounds.minY
-        // Near the end several hunks share one offset, so step from the last one shown.
-        let last = hunkCursor.flatMap { abs($0.offset - top) <= 0.5 ? $0.row : nil }
         // Where a hunk's header sits below the file's own, held at the top.
         func offset(_ row: DiffRowPosition) -> CGFloat { model.offset(of: row) - model.metrics.fileHeaderHeight }
+        // Near the end several hunks share one offset, so step from the last one shown.
+        let last = hunkCursor.flatMap { cursor -> DiffRowPosition? in
+            if abs(cursor.offset - top) <= 2 { return cursor.row }
+            if cursor.row.row < model.rowCount(inFile: cursor.row.file),
+               abs(offset(cursor.row) - top) <= 2 {
+                return cursor.row
+            }
+            return nil
+        }
         func isBeyond(_ row: DiffRowPosition) -> Bool {
             if let last {
                 let order = (row.file, row.row)

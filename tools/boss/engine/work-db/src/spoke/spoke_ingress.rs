@@ -92,6 +92,15 @@ fn host_owns_run(tx: &rusqlite::Transaction<'_>, host_id: &str, run: &SpokeRunKe
     )?)
 }
 
+sql_table_mapper! {
+    const SELECT_JOURNAL_ADMISSION from "spoke_journals";
+    fn map_journal_admission -> SpokeJournalAdmission {
+        journal_id,
+        generation: (|row: &Row<'_>, index| row.get::<_, i64>(index).map(|n| n as u64)),
+        received: (|row: &Row<'_>, index| row.get::<_, i64>(index).map(|n| n as u64)),
+    }
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Claim the next durable connection generation for `host_id`.
@@ -117,7 +126,7 @@ impl WorkDb {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let stored: Option<(String, i64, i64)> = tx
             .query_row(
-                "SELECT journal_id, generation, received FROM spoke_journals WHERE host_id = ?1",
+                &format!("{SELECT_JOURNAL_ADMISSION} WHERE host_id = ?1"),
                 [host_id],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
@@ -258,32 +267,20 @@ impl WorkDb {
 
     /// The durable journal a host last admitted, if any.
     pub fn spoke_journal(&self, host_id: &str) -> Result<Option<SpokeJournalAdmission>> {
-        Ok(self
-            .connect()?
-            .query_row(
-                "SELECT journal_id, generation, received FROM spoke_journals WHERE host_id = ?1",
-                [host_id],
-                |row| {
-                    Ok(SpokeJournalAdmission {
-                        journal_id: row.get(0)?,
-                        generation: row.get::<_, i64>(1)? as u64,
-                        received: row.get::<_, i64>(2)? as u64,
-                    })
-                },
-            )
-            .optional()?)
+        self.query_opt(
+            &format!("{SELECT_JOURNAL_ADMISSION} WHERE host_id = ?1"),
+            [host_id],
+            map_journal_admission,
+        )
     }
 
     /// Original encoded frame bytes stored at `sequence`, if any.
     pub fn spoke_ingress_frame(&self, host_id: &str, sequence: u64) -> Result<Option<Vec<u8>>> {
-        Ok(self
-            .connect()?
-            .query_row(
-                "SELECT frame FROM spoke_ingress WHERE host_id = ?1 AND sequence = ?2",
-                params![host_id, sequence as i64],
-                |row| row.get(0),
-            )
-            .optional()?)
+        self.query_opt(
+            "SELECT frame FROM spoke_ingress WHERE host_id = ?1 AND sequence = ?2",
+            params![host_id, sequence as i64],
+            |row| row.get(0),
+        )
     }
 }
 

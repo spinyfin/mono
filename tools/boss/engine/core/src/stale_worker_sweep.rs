@@ -507,7 +507,7 @@ pub fn resolve_stale_worker_attention(work_db: &WorkDb, execution_id: &str) {
 /// ran against — except for a `progression` execution. A progression run is
 /// bound to the stuck item it diagnoses, so its teardown or timeout must not
 /// clear that item's pre-existing `stale_worker` evidence.
-pub fn resolve_stale_worker_attention_for_execution(work_db: &WorkDb, execution: &boss_protocol::WorkExecution) {
+pub(crate) fn resolve_stale_worker_attention_for_execution(work_db: &WorkDb, execution: &boss_protocol::WorkExecution) {
     if execution.kind == boss_protocol::ExecutionKind::Progression {
         return;
     }
@@ -518,7 +518,7 @@ pub fn resolve_stale_worker_attention_for_execution(work_db: &WorkDb, execution:
 ///
 /// The stale-worker sweep already has the execution row, so using this
 /// variant avoids an extra execution lookup for every checked slot.
-pub fn resolve_stale_worker_attention_for_work_item(work_db: &WorkDb, work_item_id: &str) {
+fn resolve_stale_worker_attention_for_work_item(work_db: &WorkDb, work_item_id: &str) {
     let work_item_id = work_db.owning_work_item_id(work_item_id);
     let work_item_id = work_item_id.as_str();
     if let Err(err) = work_db.resolve_external_tracker_attention(work_item_id, STALE_WORKER_ATTENTION_KIND) {

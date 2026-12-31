@@ -171,6 +171,48 @@
         "                .map { URL(fileURLWithPath: $0, isDirectory: true) }",
         "                ?? FileManager.default.temporaryDirectory"
       ]
+    },
+    {
+      "path": "tools/boss/app-macos/Sources/EngineSupervisor.swift",
+      "start": 17,
+      "lines": ["    private var consecutiveFailures = 0"]
+    },
+    {
+      "path": "tools/boss/app-macos/Sources/EngineSupervisor.swift",
+      "start": 16,
+      "lines": ["    private var restartAttempts = 0"]
+    },
+    {
+      "path": "tools/boss/app-macos/Sources/EngineSupervisor.swift",
+      "start": 19,
+      "lines": ["    private var restartBudgetExhausted = false"]
+    },
+    {
+      "path": "tools/boss/app-macos/Sources/EngineProcessController.swift",
+      "start": 176,
+      "lines": [
+        "                guard let bundledFP = computeBinaryFingerprint(path: bundledPath) else {"
+      ]
+    },
+    {
+      "path": "tools/boss/app-macos/Sources/EngineProcessController.swift",
+      "start": 114,
+      "lines": ["        livenessProbe: (@Sendable () -> Bool)? = nil"]
+    },
+    {
+      "path": "tools/boss/app-macos/Tests/BossTests/BossCaptureTests.swift",
+      "start": 303,
+      "lines": ["        var fingerprintRequests: [String] {"]
+    },
+    {
+      "path": "tools/boss/app-macos/Tests/BossTests/BossCaptureTests.swift",
+      "start": 307,
+      "lines": ["        var shutdownRequests: [String] {"]
+    },
+    {
+      "path": "tools/boss/app-macos/Tests/BossTests/BossCaptureTests.swift",
+      "start": 338,
+      "lines": ["        var socketPaths: [String] {"]
     }
   ]
 }

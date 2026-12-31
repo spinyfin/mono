@@ -10,33 +10,11 @@ use boss_protocol::{
     OperatorQuestion, OperatorQuestionStatus,
 };
 
-/// Metadata key mirroring the `bg_coordinator_resume_answers` feature flag.
-const RESUME_ANSWERS_METADATA_KEY: &str = "bg_coordinator_resume_answers";
-
 /// Metadata key mirroring the `bg_coordinator_resume_question_repair` kill switch.
 const RESUME_QUESTION_REPAIR_METADATA_KEY: &str = "bg_coordinator_resume_question_repair";
 
 /// Metadata key mirroring the `gatekeeper_closed_item_card_guard` feature flag.
 const CLOSED_ITEM_CARD_GUARD_METADATA_KEY: &str = "gatekeeper_closed_item_card_guard";
-
-/// Metadata key mirroring the `bg_coordinator_infra_ci_rerun` kill switch.
-pub(crate) const INFRA_CI_RERUN_METADATA_KEY: &str = "bg_coordinator_infra_ci_rerun";
-
-/// Metadata key mirroring the `bg_coordinator_workspace_retry` kill switch.
-pub(crate) const WORKSPACE_RETRY_METADATA_KEY: &str = "bg_coordinator_workspace_retry";
-
-/// Metadata key mirroring the `gatekeeper_over_limit_split_guard` kill switch.
-pub(crate) const OVER_LIMIT_SPLIT_GUARD_METADATA_KEY: &str = "gatekeeper_over_limit_split_guard";
-fn resume_answers_enabled(conn: &Connection) -> Result<bool> {
-    let value: Option<String> = conn
-        .query_row(
-            "SELECT value FROM metadata WHERE key = ?1",
-            [RESUME_ANSWERS_METADATA_KEY],
-            |row| row.get(0),
-        )
-        .optional()?;
-    Ok(value.as_deref() == Some("true"))
-}
 
 fn resume_question_repair_enabled(conn: &Connection) -> Result<bool> {
     let value: Option<String> = conn
@@ -81,46 +59,12 @@ fn closed_item_card_guard_enabled(conn: &Connection) -> Result<bool> {
     Ok(value.as_deref() != Some("false"))
 }
 
-pub(crate) fn infra_ci_rerun_enabled(conn: &Connection) -> Result<bool> {
-    let value: Option<String> = conn
-        .query_row(
-            "SELECT value FROM metadata WHERE key = ?1",
-            [INFRA_CI_RERUN_METADATA_KEY],
-            |row| row.get(0),
-        )
-        .optional()?;
-    Ok(value.as_deref() != Some("false"))
-}
-
-pub(crate) fn workspace_retry_enabled(conn: &Connection) -> Result<bool> {
-    let value: Option<String> = conn
-        .query_row(
-            "SELECT value FROM metadata WHERE key = ?1",
-            [WORKSPACE_RETRY_METADATA_KEY],
-            |row| row.get(0),
-        )
-        .optional()?;
-    Ok(value.as_deref() != Some("false"))
-}
-
-pub(crate) fn over_limit_split_guard_enabled(conn: &Connection) -> Result<bool> {
-    let value: Option<String> = conn
-        .query_row(
-            "SELECT value FROM metadata WHERE key = ?1",
-            [OVER_LIMIT_SPLIT_GUARD_METADATA_KEY],
-            |row| row.get(0),
-        )
-        .optional()?;
-    Ok(value.as_deref() != Some("false"))
-}
 /// Whether a background-coordinator `--answer` on this card is still
 /// human-only because of owner dispositions.
 ///
-/// With `bg_coordinator_resume_answers` off, any card that *offers* a
-/// non-resume option is refused (the behaviour introduced in mono#4252).
-/// With the flag on, only the *chosen* option's effect class matters:
-/// resume-type answers (rebase and fix, retry, continue) are allowed;
-/// park, archive, discard, and remove-dependency stay refused.
+/// Only the *chosen* option's effect class matters: resume-type answers (rebase
+/// and fix, retry, continue) are allowed; park, archive, discard, and
+/// remove-dependency stay refused.
 fn owner_disposition_requires_human(
     conn: &Connection,
     answer_type: &OperatorAnswerType,
@@ -132,14 +76,9 @@ fn owner_disposition_requires_human(
     {
         return Ok(true);
     }
-    let OperatorAnswerType::MultipleChoice { options, .. } = answer_type else {
+    let OperatorAnswerType::MultipleChoice { .. } = answer_type else {
         return Ok(false);
     };
-    if !resume_answers_enabled(conn)? {
-        return Ok(options
-            .iter()
-            .any(|option| option.disposition != ChoiceDisposition::Resume));
-    }
     Ok(match answer {
         OperatorAnswer::MultipleChoice { value } => answer_type
             .choice_disposition(value)
@@ -380,12 +319,14 @@ fn drops_untracked_work(answer_type: &OperatorAnswerType, answer: &OperatorAnswe
     };
     match (answer_type, answer) {
         (OperatorAnswerType::PerItemChoice { items, .. }, OperatorAnswer::PerItemChoice { choices }) => {
-            items.iter().any(|item| {
-                choices
-                    .get(&item.id)
-                    .is_some_and(|c| crate::finding_confirmation::is_scope_confirm_answer(c))
-                    && item.scope_deferral.as_deref().is_none_or(untracked)
-            })
+            // Choosing to drop left-out work is always the owner's call.
+            choices.values().any(|c| c == boss_protocol::LEFT_OUT_DROP)
+                || items.iter().any(|item| {
+                    choices
+                        .get(&item.id)
+                        .is_some_and(|c| crate::finding_confirmation::is_scope_confirm_answer(c))
+                        && item.scope_deferral.as_deref().is_none_or(untracked)
+                })
         }
         (_, OperatorAnswer::MultipleChoice { value }) => {
             crate::finding_confirmation::is_scope_confirm_answer(value)
@@ -584,47 +525,30 @@ fn finish_ci_retry_gate(
             "Resolving after a CI retry requires a PR on the item or its revision parent.",
         ));
     };
-    let rerun_enabled = infra_ci_rerun_enabled(tx)?;
-    if rerun_enabled {
-        let autostart = restored_autostart_after_ci_retry(tx, &task, &event.execution_id)?;
-        crate::task_status_audit::execute(
-            tx,
-            "gatekeeper_ci_retry",
-            ACTOR,
-            "UPDATE tasks
-                SET status = 'in_review',
-                    blocked_reason = NULL,
-                    blocked_detail = NULL,
-                    autostart = ?4,
-                    updated_at = ?2,
-                    last_status_actor = ?3
-              WHERE id = ?1 AND status = 'blocked' AND blocked_reason = 'awaiting_gatekeeper'",
-            params![event.work_item_id, now, ACTOR, autostart],
-        )?;
-        crate::gatekeeper_mutations::complete_ci_retry_return_to_review(
-            tx,
-            pending,
-            &event.work_item_id,
-            pr_url,
-            "gatekeeper_ci_retry",
-            ACTOR,
-            now,
-        )?;
-    } else {
-        crate::task_status_audit::execute(
-            tx,
-            "gatekeeper_ci_retry",
-            ACTOR,
-            "UPDATE tasks
-                SET status = 'in_review',
-                    blocked_reason = NULL,
-                    blocked_detail = NULL,
-                    updated_at = ?2,
-                    last_status_actor = ?3
-              WHERE id = ?1 AND status = 'blocked' AND blocked_reason = 'awaiting_gatekeeper'",
-            params![event.work_item_id, now, ACTOR],
-        )?;
-    }
+    let autostart = restored_autostart_after_ci_retry(tx, &task, &event.execution_id)?;
+    crate::task_status_audit::execute(
+        tx,
+        "gatekeeper_ci_retry",
+        ACTOR,
+        "UPDATE tasks
+            SET status = 'in_review',
+                blocked_reason = NULL,
+                blocked_detail = NULL,
+                autostart = ?4,
+                updated_at = ?2,
+                last_status_actor = ?3
+          WHERE id = ?1 AND status = 'blocked' AND blocked_reason = 'awaiting_gatekeeper'",
+        params![event.work_item_id, now, ACTOR, autostart],
+    )?;
+    crate::gatekeeper_mutations::complete_ci_retry_return_to_review(
+        tx,
+        pending,
+        &event.work_item_id,
+        pr_url,
+        "gatekeeper_ci_retry",
+        ACTOR,
+        now,
+    )?;
     Ok(())
 }
 
@@ -855,9 +779,6 @@ fn withdraw_replaceable_question(
 /// complete-on-yes, bound `--on-answer` actions, per-finding review cards,
 /// non-CI resume/product-choice cards, and cards offering only park/archive).
 fn withdraw_question_after_ci_retry(conn: &Connection, event: &boss_protocol::GatekeeperEvent) -> Result<()> {
-    if !infra_ci_rerun_enabled(conn)? {
-        return withdraw_unbound_question(conn, event);
-    }
     if event.operator_question_id.is_none() {
         return Ok(());
     }
@@ -964,18 +885,6 @@ impl WorkDb {
         crate::gatekeeper_notes::render(&conn, None, None)
     }
 
-    /// Mirror `bg_coordinator_resume_answers` into the transactional read
-    /// model. Missing metadata keeps the flag off (current forwarding behaviour).
-    pub fn set_bg_coordinator_resume_answers(&self, enabled: bool) -> Result<()> {
-        let conn = self.connect()?;
-        conn.execute(
-            "INSERT INTO metadata(key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![RESUME_ANSWERS_METADATA_KEY, enabled.to_string()],
-        )?;
-        Ok(())
-    }
-
     /// Mirror `bg_coordinator_resume_question_repair` into the transactional
     /// read model. Missing metadata defaults to `true` (matching the default-on
     /// kill switch).
@@ -1008,74 +917,18 @@ impl WorkDb {
         Ok(())
     }
 
-    /// Mirror `bg_coordinator_infra_ci_rerun` into the transactional read
-    /// model. Missing metadata defaults to `true` (matching the default-on kill switch).
-    pub fn set_bg_coordinator_infra_ci_rerun(&self, enabled: bool) -> Result<()> {
-        let conn = self.connect()?;
-        conn.execute(
-            "INSERT INTO metadata(key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![INFRA_CI_RERUN_METADATA_KEY, enabled.to_string()],
-        )?;
-        Ok(())
-    }
-
-    /// Read the mirrored `bg_coordinator_infra_ci_rerun` kill switch from the
-    /// transactional read model (defaults to `true` when absent).
-    pub fn bg_coordinator_infra_ci_rerun_enabled(&self) -> Result<bool> {
-        let conn = self.connect()?;
-        infra_ci_rerun_enabled(&conn)
-    }
-
-    /// Mirror `bg_coordinator_workspace_retry` into the transactional read
-    /// model. Missing metadata defaults to `true` (matching the default-on kill switch).
-    pub fn set_bg_coordinator_workspace_retry(&self, enabled: bool) -> Result<()> {
-        let conn = self.connect()?;
-        conn.execute(
-            "INSERT INTO metadata(key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![WORKSPACE_RETRY_METADATA_KEY, enabled.to_string()],
-        )?;
-        Ok(())
-    }
-
-    /// Read the mirrored `bg_coordinator_workspace_retry` kill switch from the
-    /// transactional read model (defaults to `true` when absent).
-    pub fn bg_coordinator_workspace_retry_enabled(&self) -> Result<bool> {
-        let conn = self.connect()?;
-        workspace_retry_enabled(&conn)
-    }
-
     /// Cube workspace IDs excluded for `execution_id` (for example after a
     /// workspace-state `pane_spawn_failed` triage).
     pub fn excluded_workspaces_for_execution(&self, execution_id: &str) -> Result<Vec<String>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
+        self.query_vec(
             "SELECT workspace_id FROM execution_excluded_workspaces
               WHERE execution_id = ?1
               ORDER BY created_at ASC, workspace_id ASC",
-        )?;
-        collect_rows(stmt.query_map([execution_id], |row| row.get::<_, String>(0))?)
+            [execution_id],
+            |row| row.get::<_, String>(0),
+        )
     }
 
-    /// Mirror `gatekeeper_over_limit_split_guard` into the transactional read
-    /// model. Missing metadata defaults to `true` (matching the default-on kill switch).
-    pub fn set_gatekeeper_over_limit_split_guard(&self, enabled: bool) -> Result<()> {
-        let conn = self.connect()?;
-        conn.execute(
-            "INSERT INTO metadata(key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![OVER_LIMIT_SPLIT_GUARD_METADATA_KEY, enabled.to_string()],
-        )?;
-        Ok(())
-    }
-
-    /// Read the mirrored `gatekeeper_over_limit_split_guard` kill switch from
-    /// the transactional read model (defaults to `true` when absent).
-    pub fn gatekeeper_over_limit_split_guard_enabled(&self) -> Result<bool> {
-        let conn = self.connect()?;
-        over_limit_split_guard_enabled(&conn)
-    }
     /// Whether resolving `binding` with `resolution` would take the CI-retry
     /// question-withdrawal path (used by the async handler to verify no
     /// current required CI check remains failed without a succeeded retry).
@@ -1085,9 +938,6 @@ impl WorkDb {
         resolution: &GatekeeperResolution,
     ) -> Result<bool> {
         let conn = self.connect()?;
-        if !infra_ci_rerun_enabled(&conn)? {
-            return Ok(false);
-        }
         let Ok(event) = crate::gatekeeper_guard::load_event(&conn, &binding.event_id) else {
             return Ok(false);
         };
@@ -1152,22 +1002,19 @@ impl WorkDb {
             .context("gatekeeper event not found")?;
         // Session credentials are never part of the read surface.
         event.coordinator_spawn_token = None;
-        event.subject = self
-            .connect()?
-            .query_row(
-                "SELECT p.slug, t.short_id, t.name FROM tasks t
+        event.subject = self.query_opt(
+            "SELECT p.slug, t.short_id, t.name FROM tasks t
                  JOIN products p ON p.id = t.product_id
                  WHERE t.id = ?1 AND t.short_id IS NOT NULL",
-                [&event.work_item_id],
-                |row| {
-                    Ok(boss_protocol::GatekeeperSubject {
-                        product_slug: row.get(0)?,
-                        short_id: row.get(1)?,
-                        name: row.get(2)?,
-                    })
-                },
-            )
-            .optional()?;
+            [&event.work_item_id],
+            |row| {
+                Ok(boss_protocol::GatekeeperSubject {
+                    product_slug: row.get(0)?,
+                    short_id: row.get(1)?,
+                    name: row.get(2)?,
+                })
+            },
+        )?;
         // Filing outcomes live in durable actions; terminal paths may have
         // replaced the coordinator summary, so compose the read view here.
         {
@@ -1366,6 +1213,10 @@ impl WorkDb {
             let mut enriched_outcome = outcome.cloned();
             let now = now_string();
             let mut resolution_detail = serde_json::to_value(&resolution)?;
+            if event.trigger_kind == GatekeeperTriggerKind::RequiredHumanSetup {
+                let (released, detail) = self.resolve_required_human_setup_in_tx(tx, pending, event, &summary, outcome, &resolution)?;
+                return Ok(((released, false), Kind::ResolveEvent, event.work_item_id.clone(), detail));
+            }
             if event.trigger_kind == GatekeeperTriggerKind::DeferredScope {
                 let (kind, target, detail) =
                     crate::deferred_scope_triage::resolve_in_tx(tx, pending, event, &summary, outcome, &resolution)?;
@@ -1505,22 +1356,20 @@ impl WorkDb {
                     };
                     if !immutable {
                         boss_protocol::validate_gatekeeper_card(&probe_q).map_err(|e| refuse(Refusal::InvalidResolution, e))?;
-                        if over_limit_split_guard_enabled(tx)? {
-                            let target_is_revision = query_task(tx, &event.work_item_id)?
-                                .is_some_and(|task| task.kind == TaskKind::Revision);
-                            let bound_actions = bound_proposal_answer_actions(tx, event)?;
-                            boss_protocol::validate_gatekeeper_card_wired_effects(
-                                &probe_q,
-                                &boss_protocol::GatekeeperCardWiring {
-                                    bound_actions: &bound_actions,
-                                    complete_item_on_yes: record.complete_item_on_yes,
-                                    is_raise_card: false,
-                                    target_is_revision,
-                                    has_gating_prerequisites: !deps::gating_prereqs_for(tx, &event.work_item_id)?.is_empty(),
-                                },
-                            )
-                            .map_err(|e| refuse(Refusal::InvalidResolution, e))?;
-                        }
+                        let target_is_revision = query_task(tx, &event.work_item_id)?
+                            .is_some_and(|task| task.kind == TaskKind::Revision);
+                        let bound_actions = bound_proposal_answer_actions(tx, event)?;
+                        boss_protocol::validate_gatekeeper_card_wired_effects(
+                            &probe_q,
+                            &boss_protocol::GatekeeperCardWiring {
+                                bound_actions: &bound_actions,
+                                complete_item_on_yes: record.complete_item_on_yes,
+                                is_raise_card: false,
+                                target_is_revision,
+                                has_gating_prerequisites: !deps::gating_prereqs_for(tx, &event.work_item_id)?.is_empty(),
+                            },
+                        )
+                        .map_err(|e| refuse(Refusal::InvalidResolution, e))?;
                     }
                     if crate::finding_confirmation::is_scope_confirmation_decision(&probe_q) {
                         let resolved = crate::finding_confirmation::resolve_scope_decision_question(
@@ -1643,20 +1492,17 @@ impl WorkDb {
                     if !matches!(question.answer_type, OperatorAnswerType::YesNo | OperatorAnswerType::MultipleChoice { .. }) {
                         return Err(refuse(Refusal::InvalidResolution, "A new card must ask a yes/no or multiple-choice decision."));
                     }
-                    let split_guard = over_limit_split_guard_enabled(tx)?;
-                    if split_guard {
-                        boss_protocol::validate_gatekeeper_card_wired_effects(
-                            &question,
-                            &boss_protocol::GatekeeperCardWiring {
-                                bound_actions: &[],
-                                complete_item_on_yes,
-                                is_raise_card: true,
-                                target_is_revision: task.kind == TaskKind::Revision,
-                                has_gating_prerequisites: !deps::gating_prereqs_for(tx, &id)?.is_empty(),
-                            },
-                        )
-                        .map_err(|e| refuse(Refusal::InvalidResolution, e))?;
-                    }
+                    boss_protocol::validate_gatekeeper_card_wired_effects(
+                        &question,
+                        &boss_protocol::GatekeeperCardWiring {
+                            bound_actions: &[],
+                            complete_item_on_yes,
+                            is_raise_card: true,
+                            target_is_revision: task.kind == TaskKind::Revision,
+                            has_gating_prerequisites: !deps::gating_prereqs_for(tx, &id)?.is_empty(),
+                        },
+                    )
+                    .map_err(|e| refuse(Refusal::InvalidResolution, e))?;
                     if complete_item_on_yes && retry_ci_on_yes.is_some() {
                         return Err(refuse(
                             Refusal::InvalidResolution,
@@ -1692,7 +1538,7 @@ impl WorkDb {
                         crate::question_completion::validate_target(tx, &task)
                             .map_err(|e| refuse(Refusal::InvalidResolution, e.to_string()))?;
                     }
-                    if split_guard && item_has_unfinished_execution(tx, &id)? {
+                    if item_has_unfinished_execution(tx, &id)? {
                         return Err(refuse(
                             Refusal::InvalidResolution,
                             "Cannot raise a decision card while the target item has a running or queued execution; defer to the active run (or stop it first).",
@@ -1735,7 +1581,7 @@ impl WorkDb {
                     } else if repaired_self {
                         // The repair already withdrew the event's question with
                         // `gatekeeper_replaced`; the old item is archived.
-                    } else if over_limit_split_guard_enabled(tx)? && event.trigger_kind.is_live_signal() {
+                    } else if event.trigger_kind.is_live_signal() {
                         // The live-signal guard above already enforced that no open
                         // `worker_blocked` or `worker_escalation` attention remains on
                         // `event.execution_id`: either `auto_apply_effort_escalation`
@@ -1771,8 +1617,7 @@ impl WorkDb {
                         return Err(refuse(Refusal::InvalidResolution, "Do not choose a declared-incomplete card's options: use rerun, park or forward, or answer without `--answer` after a prerequisite link or CI retry."));
                     }
                     let answer_type = &record.question.answer_type;
-                    if infra_ci_rerun_enabled(tx)?
-                        && has_succeeded_ci_retry_in_tx(tx, &event.id)?
+                    if has_succeeded_ci_retry_in_tx(tx, &event.id)?
                         && ci_retry_matches_answer(
                             answer_type,
                             &answer,
@@ -1796,22 +1641,7 @@ impl WorkDb {
                         || record.ci_rerun_on_yes.is_some()
                         || (matches!(answer_type, OperatorAnswerType::PerItemChoice { .. }) && !scope_card)
                         || disposition_requires_human {
-                        let wants_retry_ci = match &answer {
-                            OperatorAnswer::MultipleChoice { value } => answer_type
-                                .choice_disposition(value)
-                                .is_some_and(|d| d == ChoiceDisposition::RetryCi),
-                            _ => false,
-                        };
-                        let message = if disposition_requires_human && wants_retry_ci && infra_ci_rerun_enabled(tx)? {
-                            "Bypasses and owner dispositions require the human. If this card recommends re-running \
-                             infrastructure-failed CI checks on the PR, inspect the failing checks with `bossctl ci log` \
-                             and trigger the re-run first with `bossctl ci retry --pr <pr> --reason \"...\"`, then resolve \
-                             with `--outcome answer` (forward only when the failure is non-infrastructure or the per-head \
-                             retry limit is exhausted)."
-                        } else {
-                            "Bypasses and owner dispositions require the human."
-                        };
-                        return Err(refuse(Refusal::HumanOnly, message));
+                        return Err(refuse(Refusal::HumanOnly, "Bypasses and owner dispositions require the human."));
                     }
                     if has_bound_proposal_answer_actions(tx, event)? {
                         return Err(refuse(Refusal::HumanOnly, "Bound owner actions require the human."));
@@ -2006,8 +1836,10 @@ impl WorkDb {
                     }));
                     (Disposition::Answered, None, Kind::ResolveEvent, event.work_item_id.clone())
                 }
-                GatekeeperResolution::DeferredScope { .. }
+                GatekeeperResolution::RequiredHumanSetup { .. }
+                | GatekeeperResolution::DeferredScope { .. }
                 | GatekeeperResolution::CandidateReview { .. }
+                | GatekeeperResolution::CandidateKeep { .. }
                 | GatekeeperResolution::ProjectPlanReview { .. }
                 | GatekeeperResolution::ProjectPlanConvergenceEscalation { .. }
                 | GatekeeperResolution::ProjectPlanMergeSignoff { .. }
@@ -2035,6 +1867,9 @@ impl WorkDb {
             }
             Ok(((release_ids, kick), kind, target, detail_obj))
         })?;
+        // This is the owner's previously recorded filing choice, applied after
+        // the coordinator transaction and its no-creation guard have committed.
+        crate::left_out_filing::file_ready(self)?;
         Ok(GatekeeperResolveEffects {
             detail: self.gatekeeper_event_detail(&binding.event_id)?,
             release_execution_ids,
@@ -2113,12 +1948,6 @@ impl WorkDb {
         reason: &str,
         now: &str,
     ) -> Result<()> {
-        if !workspace_retry_enabled(tx)? {
-            return Err(refuse(
-                Refusal::HumanOnly,
-                "Background workspace-retry resolution is disabled (`bg_coordinator_workspace_retry` is off).",
-            ));
-        }
         let exclude_ws = exclude_workspace_id.trim();
         let reason_trimmed = reason.trim();
         if exclude_ws.is_empty() {

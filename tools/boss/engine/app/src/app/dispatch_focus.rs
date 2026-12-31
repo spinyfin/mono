@@ -70,7 +70,7 @@ pub(super) fn restore_persisted_dispatch_focus(server_state: &ServerState) {
     }
 }
 
-pub(super) async fn handle_get_dispatch_focus(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_get_dispatch_focus(ctx: Dispatch, _req: rpc::GetDispatchFocus) {
     let Dispatch {
         server_state,
         work_db,
@@ -78,9 +78,6 @@ pub(super) async fn handle_get_dispatch_focus(ctx: Dispatch, req: FrontendReques
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::GetDispatchFocus = req else {
-        unreachable!()
-    };
     match focus_state(&server_state, &work_db) {
         Ok(focus) => send_response(&sink, &request_id, FrontendEvent::DispatchFocusResult { focus }),
         Err(err) => send_work_error(&sink, &request_id, format!("{err:#}")),
@@ -130,7 +127,7 @@ fn apply_focus_action(
     Ok(next)
 }
 
-pub(super) async fn handle_update_dispatch_focus(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_update_dispatch_focus(ctx: Dispatch, req: rpc::UpdateDispatchFocus) {
     let Dispatch {
         server_state,
         work_db,
@@ -138,9 +135,7 @@ pub(super) async fn handle_update_dispatch_focus(ctx: Dispatch, req: FrontendReq
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::UpdateDispatchFocus { action, targets } = req else {
-        unreachable!()
-    };
+    let rpc::UpdateDispatchFocus { action, targets } = req;
     let coordinator = &server_state.execution_coordinator;
     let next = match apply_focus_action(&work_db, &coordinator.dispatch_focus(), action, &targets) {
         Ok(next) => next,

@@ -13,19 +13,26 @@
 //! direct database query. See its own doc comment below for why it lives
 //! under `bossctl` rather than `boss` — the coordinator, not a worker, is
 //! the caller who needs this.
+//!
+//! The inspection verbs ask the engine over its API ([`super::review_views`]),
+//! so they need a running engine that answers.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use boss_engine::pr_review::{ReviewFindingConfidence, ReviewerReport, SupervisorVerdict};
-use boss_engine::work::{ReviewScopeStatsFilter, ReviewVerdict, is_informative_gate_outcome};
 use boss_protocol::{
-    FrontendEvent, FrontendRequest, ProposalKind, ReviewBatch, ReviewBatchMember, ReviewDrivers,
-    ReviewReportProposalPayload, ReviewVerdictProposalPayload, WorkerProposal,
+    FrontendEvent, FrontendRequest, ReviewBatch, ReviewBatchMember, ReviewDrivers, ReviewScopeStatsReport,
 };
+use boss_protocol_client_operator::v1 as proto;
 use clap::Subcommand;
 
 use super::connect;
+use crate::api_client::{ApiClient, PermissionHint};
+use crate::review_views::{
+    self, BatchListing, BatchVerdict, MemberReport, RenderedBatch, RenderedBatchMember, ReviewSummary,
+    ReviewerReportView, VerdictView,
+};
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum ReviewAction {
@@ -51,10 +58,9 @@ pub(crate) enum ReviewAction {
     /// reviewed head still the PR's current head.
     ///
     /// Read-only — never mutates a verdict, re-enqueues a review, or
-    /// resolves an attention item. Reads `pr_review_verdicts` (and the PR's
-    /// last-polled head sha) directly out of `state.db`, the same
-    /// direct-DB pattern `bossctl work executions` already uses, so it
-    /// still answers even when the engine itself is wedged.
+    /// resolves an attention item. Asks the engine over its API for the
+    /// `pr_review_verdicts` rows (and the PR's last-polled head sha), so it
+    /// needs a responding engine.
     Show {
         /// Work item id (task/chore). Accepts primary id or friendly
         /// short id; short ids resolve via the shared choke point.
@@ -67,7 +73,7 @@ pub(crate) enum ReviewAction {
     /// Show every review-batch/member row for a work item's review cycle:
     /// phase, status, resolved model/driver/effort per role, and timestamps.
     ///
-    /// Read-only, via `WorkDb::open_read_only` (same pattern as `review show`).
+    /// Read-only, over the same engine API as `review show`.
     /// Answers "what actually happened to this PR's automated review" at
     /// batch-member granularity — which role reported, which retried, which is
     /// still live — without a hand-rolled `state.db` query. Pass `--reports`
@@ -90,8 +96,8 @@ pub(crate) enum ReviewAction {
     /// Show the structured report submitted by a single review-batch member,
     /// addressed by its report proposal id (`prp_…`) or member id (`rvm_…`).
     ///
-    /// Read-only, via `WorkDb::open_read_only` (same read path as `review show`
-    /// and `review batches`). Works for partial batches (while sibling members
+    /// Read-only, over the same engine API as `review show` and
+    /// `review batches`. Works for partial batches (while sibling members
     /// are still pending) and completed batches. With `--json`, emits the
     /// stored report object verbatim.
     Report {
@@ -145,8 +151,7 @@ pub(crate) enum ReviewAction {
     /// Changes take effect for newly dispatched two-reviewer pre-merge batches;
     /// existing members keep their report slots. Unavailable unstarted reviewers,
     /// including light single-reviewer batches, can move to the current pair or
-    /// eligible funded fallbacks with review_current_pair_fallback enabled.
-    /// Disabling it restores the legacy light_review_agy_fallback routing.
+    /// eligible funded fallbacks.
     Drivers {
         #[command(subcommand)]
         action: Option<ReviewDriversAction>,
@@ -173,25 +178,33 @@ pub(crate) enum ReviewDriversAction {
 /// motivating case — "why was this task not reviewed" — is a coordinator
 /// question, and `bossctl` is the Boss-only CLI the coordinator session
 /// runs, not a worker-facing surface (see `bossctl`'s crate doc comment).
-pub(crate) fn review_show(json: bool, state_root: Option<PathBuf>, work_item: String) -> Result<()> {
-    let db = super::open_state_db_read_only(state_root)?;
-    // Shared choke point: short ids resolve (or hard-error) before the
-    // PR-status lookup so a bare T-form never reports "unknown work item"
-    // when the row exists under its primary id.
-    // Strict: only work-item ids — a typo must not report "unknown work
-    // item" after a quiet pass-through of the bogus literal.
-    let work_item = db
-        .resolve_work_item_ref_strict(&work_item)
-        .map_err(|err| anyhow::anyhow!("{err}"))?;
-    // `get_pr_status_snapshot` returns `Ok(None)` ONLY when the `tasks` row
-    // itself is absent or soft-deleted (see its doc comment) — never for a
-    // work item that merely has no PR yet. Treat `None` as "unknown work
-    // item", not as evidence the item was never reviewed, so a bare id typo
-    // doesn't come back looking like a valid negative verdict.
-    let Some(pr_status) = db
-        .get_pr_status_snapshot(&work_item)
-        .context("reading PR status snapshot")?
-    else {
+pub(crate) async fn review_show(
+    socket_path: &Option<String>,
+    json: bool,
+    state_root: Option<PathBuf>,
+    work_item: String,
+) -> Result<()> {
+    let api = connect_api(socket_path, state_root.as_deref()).await?;
+    let summary = review_views::fetch_summary(&api, &work_item).await?;
+    print_summary(json, summary)
+}
+
+async fn connect_api(socket_path: &Option<String>, state_root: Option<&Path>) -> Result<ApiClient> {
+    ApiClient::connect_for_state(socket_path, state_root, PermissionHint::CoordinatorAllowed).await
+}
+
+fn print_summary(json: bool, summary: ReviewSummary) -> Result<()> {
+    let ReviewSummary {
+        work_item_id: work_item,
+        pr_status,
+        history,
+        batch_verdicts,
+        finding_outcomes,
+    } = summary;
+    // No status means the work item itself is unknown or deleted. Say so
+    // rather than let a bare id typo come back looking like a valid negative
+    // verdict.
+    let Some(pr_status) = pr_status else {
         if json {
             println!(
                 "{}",
@@ -204,10 +217,7 @@ pub(crate) fn review_show(json: bool, state_root: Option<PathBuf>, work_item: St
         }
         bail!("unknown or deleted work item: {work_item}");
     };
-    let history = db
-        .review_verdicts_for_work_item(&work_item)
-        .context("reading review verdict history")?;
-    let latest_informative = history.iter().find(|v| is_informative_gate_outcome(&v.gate_outcome));
+    let latest_informative = history.iter().find(|v| v.informative);
     let current_head_sha = pr_status.head_sha.clone();
     // `None` means "can't tell" (no informative verdict yet, or the PR head
     // has never been polled) — deliberately distinct from `Some(false)`, so
@@ -216,34 +226,6 @@ pub(crate) fn review_show(json: bool, state_root: Option<PathBuf>, work_item: St
         latest_informative.and_then(|v| v.head_sha.as_deref()),
         current_head_sha.as_deref(),
     );
-    let cycle_root_id = db
-        .resolve_review_cycle_root(&work_item)
-        .context("resolving review cycle root")?;
-    let batches = db
-        .review_batches_for_cycle_root(&cycle_root_id)
-        .context("reading review batches")?;
-    let batch_verdicts: Vec<_> = batches
-        .iter()
-        .filter(|batch| batch.final_verdict_proposal_id.is_some())
-        .map(|batch| (batch, batch_verdict(&db, batch)))
-        .collect();
-
-    let finding_outcomes = history
-        .iter()
-        .map(|verdict| {
-            let records = db
-                .review_finding_outcomes(&verdict.id)?
-                .iter()
-                .map(finding_outcome_record_json)
-                .collect::<Result<Vec<_>>>()?;
-            let finding_ids = db.review_verdict_finding_ids(&verdict.id)?;
-            Ok(serde_json::json!({
-                "verdict_id": verdict.id,
-                "records": records,
-                "needs_outcomes": !finding_ids.is_empty(),
-            }))
-        })
-        .collect::<Result<Vec<_>>>()?;
 
     if json {
         println!(
@@ -322,11 +304,7 @@ pub(crate) fn review_show(json: bool, state_root: Option<PathBuf>, work_item: St
         println!();
         println!("full history ({} pass(es), most recent first):", history.len());
         for v in &history {
-            let tag = if is_informative_gate_outcome(&v.gate_outcome) {
-                "informative"
-            } else {
-                "skipped    "
-            };
+            let tag = if v.informative { "informative" } else { "skipped    " };
             println!(
                 "  [{tag}] {:<26} findings={:<3} head={:<10} {} held back on re-raise: {}",
                 v.gate_outcome,
@@ -380,60 +358,43 @@ fn finding_outcome_history_heading(entry: &serde_json::Value) -> Option<&str> {
     Some(entry["verdict_id"].as_str().unwrap_or("unknown"))
 }
 
-fn finding_outcome_record_json(record: &boss_protocol::WorkerProposal) -> Result<serde_json::Value> {
-    let stored: serde_json::Value = serde_json::from_str(&record.payload_json)?;
-    Ok(serde_json::json!({
-        "execution_id": record.execution_id,
-        "proposal_id": record.id,
-        "state": record.state,
-        "submitted_at": record.created_at,
-        "pr_url": stored["pr_url"],
-        "outcomes": stored["submission"]["outcomes"],
-    }))
-}
-
 /// `bossctl review batches <work-item>` — see [`ReviewAction::Batches`].
-pub(crate) fn review_batches(
+pub(crate) async fn review_batches(
+    socket_path: &Option<String>,
     json: bool,
     state_root: Option<PathBuf>,
     work_item: String,
     include_reports: bool,
 ) -> Result<()> {
-    let db = super::open_state_db_read_only(state_root)?;
-    let work_item = db
-        .resolve_work_item_ref_strict(&work_item)
-        .map_err(|err| anyhow::anyhow!("{err}"))?;
-    // A revision task is never its own review-cycle root — its batches are
-    // filed under the chain root that owns the PR — so resolve to the root
-    // before querying. Without this, handing the command a revision's own
-    // id silently reads as "no batches exist" even when the chain root
-    // holds the full history for that revision cycle.
-    let cycle_root_id = db
-        .resolve_review_cycle_root(&work_item)
-        .context("resolving review cycle root")?;
-    let batches = db
-        .review_batches_for_cycle_root(&cycle_root_id)
-        .context("reading review batches")?;
-    let mut rendered = Vec::with_capacity(batches.len());
-    for batch in &batches {
-        let members = load_batch_members(&db, &batch.id, include_reports)?;
-        let verdict = batch_verdict(&db, batch);
-        rendered.push((batch, members, verdict));
-    }
+    let api = connect_api(socket_path, state_root.as_deref()).await?;
+    let listing = review_views::fetch_batches(&api, &work_item, include_reports).await?;
+    print_batches(json, &listing);
+    Ok(())
+}
 
+fn batches_json(batches: &[RenderedBatch]) -> Vec<serde_json::Value> {
+    batches
+        .iter()
+        .map(|rendered| batch_json(&rendered.batch, &rendered.members, &rendered.verdict))
+        .collect()
+}
+
+fn print_batches(json: bool, listing: &BatchListing) {
+    let BatchListing {
+        work_item_id: work_item,
+        cycle_root_id,
+        batches,
+    } = listing;
     if json {
         println!(
             "{}",
             serde_json::json!({
                 "work_item_id": work_item,
                 "cycle_root_id": cycle_root_id,
-                "batches": rendered
-                    .iter()
-                    .map(|(batch, members, verdict)| batch_json(batch, members, verdict))
-                    .collect::<Vec<_>>(),
+                "batches": batches_json(batches),
             })
         );
-        return Ok(());
+        return;
     }
 
     // Always name the resolved cycle root when it differs from the id the
@@ -446,72 +407,71 @@ pub(crate) fn review_batches(
         format!(" (resolved to chain root {cycle_root_id})")
     };
 
-    if rendered.is_empty() {
+    if batches.is_empty() {
         println!("no review batches recorded for {work_item}{resolved_suffix}");
-        return Ok(());
+        return;
     }
     println!(
         "review batches for {work_item}{resolved_suffix} ({} total, newest first):",
-        rendered.len()
+        batches.len()
     );
-    for (batch, members, verdict) in &rendered {
-        print_batch(batch, members, verdict, None);
+    for rendered in batches {
+        print_batch(&rendered.batch, &rendered.members, &rendered.verdict, None);
     }
-    Ok(())
 }
 
 /// `bossctl review report <proposal-id | member-id>` — see [`ReviewAction::Report`].
-pub(crate) fn review_report(json: bool, state_root: Option<PathBuf>, id: String) -> Result<()> {
-    let db = super::open_state_db_read_only(state_root)?;
-    let (proposal_id, member, loaded) = resolve_review_report(&db, &id)?;
+pub(crate) async fn review_report(
+    socket_path: &Option<String>,
+    json: bool,
+    state_root: Option<PathBuf>,
+    id: String,
+) -> Result<()> {
+    let api = connect_api(socket_path, state_root.as_deref()).await?;
+    let ReviewerReportView {
+        proposal_id,
+        member,
+        report,
+    } = review_views::fetch_report(&api, &id).await?;
 
     if json {
-        println!("{}", serde_json::to_string(&loaded.raw)?);
+        println!("{}", serde_json::to_string(&report.raw)?);
         return Ok(());
     }
 
-    print_standalone_report(&proposal_id, member.as_ref(), &loaded.parsed);
+    print_standalone_report(&proposal_id, member.as_ref(), &report.parsed);
     Ok(())
 }
 
 /// `bossctl review live-batches` — see [`ReviewAction::LiveBatches`].
-pub(crate) fn review_live_batches(
+pub(crate) async fn review_live_batches(
+    socket_path: &Option<String>,
     json: bool,
     state_root: Option<PathBuf>,
     limit: u32,
     include_reports: bool,
 ) -> Result<()> {
-    let db = super::open_state_db_read_only(state_root)?;
-    let batches = db
-        .list_live_review_batches(i64::from(limit))
-        .context("reading live review batches")?;
-    let mut rendered = Vec::with_capacity(batches.len());
-    for batch in &batches {
-        let members = load_batch_members(&db, &batch.id, include_reports)?;
-        let verdict = batch_verdict(&db, batch);
-        rendered.push((batch, members, verdict));
-    }
+    let api = connect_api(socket_path, state_root.as_deref()).await?;
+    let batches = review_views::fetch_live_batches(&api, limit, include_reports).await?;
 
     if json {
-        println!(
-            "{}",
-            serde_json::json!({
-                "batches": rendered
-                    .iter()
-                    .map(|(batch, members, verdict)| batch_json(batch, members, verdict))
-                    .collect::<Vec<_>>(),
-            })
-        );
+        println!("{}", serde_json::json!({ "batches": batches_json(&batches) }));
         return Ok(());
     }
 
-    if rendered.is_empty() {
+    if batches.is_empty() {
         println!("no live (non-terminal) review batches");
         return Ok(());
     }
-    println!("{} live review batch(es), oldest first:", rendered.len());
-    for (batch, members, verdict) in &rendered {
-        print_batch(batch, members, verdict, Some(batch.cycle_root_id.as_str()));
+    println!("{} live review batch(es), oldest first:", batches.len());
+    for rendered in &batches {
+        let batch = &rendered.batch;
+        print_batch(
+            batch,
+            &rendered.members,
+            &rendered.verdict,
+            Some(batch.cycle_root_id.as_str()),
+        );
     }
     Ok(())
 }
@@ -536,7 +496,8 @@ fn format_median(secs: Option<i64>) -> String {
 }
 
 /// `bossctl review stats` — see [`ReviewAction::Stats`].
-pub(crate) fn review_stats(
+pub(crate) async fn review_stats(
+    socket_path: &Option<String>,
     json: bool,
     state_root: Option<PathBuf>,
     product: Option<String>,
@@ -557,17 +518,19 @@ pub(crate) fn review_stats(
     {
         bail!("--since ({s}) must not be after --until ({u})");
     }
-    let db = super::open_state_db_read_only(state_root)?;
-    let report = db
-        .review_scope_stats(&ReviewScopeStatsFilter {
-            product,
-            since_epoch_s,
-            until_epoch_s,
-        })
-        .context("reading review scope-gate stats")?;
+    let api = connect_api(socket_path, state_root.as_deref()).await?;
+    let body = proto::GetReviewScopeStatsRequest {
+        product,
+        since_epoch_s,
+        until_epoch_s,
+    };
+    let report = review_views::fetch_scope_stats(&api, body).await?;
+    print_stats(json, &report)
+}
 
+fn print_stats(json: bool, report: &ReviewScopeStatsReport) -> Result<()> {
     if json {
-        println!("{}", serde_json::to_string(&report)?);
+        println!("{}", serde_json::to_string(report)?);
         return Ok(());
     }
 
@@ -643,125 +606,6 @@ pub(crate) fn review_stats(
         }
     }
     Ok(())
-}
-
-/// The consolidated verdict a batch staged, if any. `Ok(None)` means none was
-/// staged; `Err` carries why a staged one could not be read, so an unreadable
-/// verdict never looks like an absent one.
-type BatchVerdict = Result<Option<SupervisorVerdict>, String>;
-
-/// A review-batch member's stored report: both the verbatim `report` JSON
-/// value from `ReviewReportProposalPayload` (emitted unchanged under `--json`)
-/// and the typed `ReviewerReport` used for human formatting.
-struct LoadedMemberReport {
-    raw: serde_json::Value,
-    parsed: ReviewerReport,
-}
-
-/// The report a batch member submitted, if any. `Ok(None)` means the member
-/// has not submitted a report yet; `Err` carries why a linked report proposal
-/// could not be read or parsed, so an unreadable report never looks absent.
-type MemberReport = Result<Option<LoadedMemberReport>, String>;
-
-struct RenderedBatchMember {
-    member: ReviewBatchMember,
-    /// `None` when `--reports` was not requested; `Some(...)` when loaded.
-    report: Option<MemberReport>,
-}
-
-fn load_batch_members(
-    db: &boss_engine::work::WorkDb,
-    batch_id: &str,
-    include_reports: bool,
-) -> Result<Vec<RenderedBatchMember>> {
-    let members = db
-        .review_batch_members(batch_id)
-        .with_context(|| format!("reading members for review batch {batch_id}"))?;
-    Ok(members
-        .into_iter()
-        .map(|member| {
-            let report = include_reports.then(|| member_report(db, &member));
-            RenderedBatchMember { member, report }
-        })
-        .collect())
-}
-
-fn parse_member_report_proposal(proposal: &WorkerProposal) -> std::result::Result<LoadedMemberReport, String> {
-    if proposal.kind != ProposalKind::ReviewReport {
-        return Err(format!(
-            "proposal {} has kind {}, expected {}",
-            proposal.id,
-            proposal.kind,
-            ProposalKind::ReviewReport
-        ));
-    }
-    let payload: ReviewReportProposalPayload = serde_json::from_str(&proposal.payload_json)
-        .map_err(|err| format!("parsing report proposal {}: {err}", proposal.id))?;
-    let parsed: ReviewerReport = serde_json::from_value(payload.report.clone())
-        .map_err(|err| format!("parsing report proposal {}: {err}", proposal.id))?;
-    Ok(LoadedMemberReport {
-        raw: payload.report,
-        parsed,
-    })
-}
-
-fn load_member_report(
-    db: &boss_engine::work::WorkDb,
-    proposal_id: &str,
-) -> std::result::Result<LoadedMemberReport, String> {
-    let proposal = db
-        .get_worker_proposal(proposal_id)
-        .map_err(|err| format!("reading report proposal {proposal_id}: {err}"))?;
-    parse_member_report_proposal(&proposal)
-}
-
-fn member_report(db: &boss_engine::work::WorkDb, member: &ReviewBatchMember) -> MemberReport {
-    let Some(proposal_id) = member.report_proposal_id.as_deref() else {
-        return Ok(None);
-    };
-    load_member_report(db, proposal_id).map(Some)
-}
-
-fn resolve_review_report(
-    db: &boss_engine::work::WorkDb,
-    id: &str,
-) -> Result<(String, Option<ReviewBatchMember>, LoadedMemberReport)> {
-    if let Some(member) = db.review_batch_member(id).context("looking up review batch member")? {
-        let Some(proposal_id) = member.report_proposal_id.clone() else {
-            bail!(
-                "review batch member {} ({}, status={}) has not submitted a report yet",
-                member.id,
-                member.role,
-                member.status
-            );
-        };
-        let loaded = load_member_report(db, &proposal_id).map_err(|err| anyhow::anyhow!("{err}"))?;
-        return Ok((proposal_id, Some(member), loaded));
-    }
-
-    if let Some(proposal) = db.find_worker_proposal(id).context("looking up worker proposal")? {
-        let loaded = parse_member_report_proposal(&proposal).map_err(|err| anyhow::anyhow!("{err}"))?;
-        let member = db
-            .review_batch_member_for_report_proposal(&proposal.id)
-            .context("looking up review batch member for report proposal")?;
-        return Ok((proposal.id, member, loaded));
-    }
-
-    bail!("no review batch member or proposal found for id {id}");
-}
-
-fn batch_verdict(db: &boss_engine::work::WorkDb, batch: &ReviewBatch) -> BatchVerdict {
-    let Some(proposal_id) = batch.final_verdict_proposal_id.as_deref() else {
-        return Ok(None);
-    };
-    let proposal = db
-        .get_worker_proposal(proposal_id)
-        .map_err(|err| format!("reading verdict proposal {proposal_id}: {err}"))?;
-    let payload: ReviewVerdictProposalPayload = serde_json::from_str(&proposal.payload_json)
-        .map_err(|err| format!("parsing verdict proposal {proposal_id}: {err}"))?;
-    serde_json::from_value(payload.verdict)
-        .map(Some)
-        .map_err(|err| format!("parsing verdict proposal {proposal_id}: {err}"))
 }
 
 fn confidence_label(confidence: &ReviewFindingConfidence) -> &'static str {
@@ -1062,7 +906,7 @@ fn reviewed_head_staleness(reviewed: Option<&str>, current: Option<&str>) -> Opt
     }
 }
 
-fn verdict_json(v: &ReviewVerdict) -> serde_json::Value {
+fn verdict_json(v: &VerdictView) -> serde_json::Value {
     serde_json::json!({
         "id": v.id,
         "execution_id": v.execution_id,
@@ -1077,13 +921,10 @@ fn verdict_json(v: &ReviewVerdict) -> serde_json::Value {
     })
 }
 
-fn verdict_json_with_informative_flag(v: &ReviewVerdict) -> serde_json::Value {
+fn verdict_json_with_informative_flag(v: &VerdictView) -> serde_json::Value {
     let mut value = verdict_json(v);
     if let Some(obj) = value.as_object_mut() {
-        obj.insert(
-            "informative".to_owned(),
-            serde_json::Value::Bool(is_informative_gate_outcome(&v.gate_outcome)),
-        );
+        obj.insert("informative".to_owned(), serde_json::Value::Bool(v.informative));
     }
     value
 }
@@ -1223,8 +1064,10 @@ pub(crate) async fn review_drivers(
 mod tests {
     use boss_engine::work::REVIEW_GATE_OUTCOME_COMPLETED_CLEAN;
     use boss_engine::work::REVIEW_GATE_OUTCOME_GAVE_UP;
+    use boss_engine::work::is_informative_gate_outcome;
 
     use super::*;
+    use crate::review_views::{LoadedMemberReport, finding_outcome_json};
 
     fn verdict_from(value: serde_json::Value) -> SupervisorVerdict {
         SupervisorVerdict::from_json(&value.to_string()).expect("valid verdict")
@@ -1319,8 +1162,9 @@ mod tests {
         assert_eq!(reviewed_head_staleness(Some("abc"), Some("def")), Some(true));
     }
 
-    fn verdict(gate_outcome: &str) -> ReviewVerdict {
-        ReviewVerdict {
+    fn verdict(gate_outcome: &str) -> VerdictView {
+        VerdictView {
+            informative: is_informative_gate_outcome(gate_outcome),
             id: "verdict_1".to_owned(),
             execution_id: "exec_1".to_owned(),
             work_item_id: "task_1".to_owned(),
@@ -1517,7 +1361,14 @@ mod tests {
                 .to_string(),
             )
             .build();
-        let json = finding_outcome_record_json(&proposal).unwrap();
+        let json = finding_outcome_json(
+            &proposal.execution_id,
+            &proposal.id,
+            proposal.state,
+            &proposal.created_at,
+            &proposal.payload_json,
+        )
+        .unwrap();
         assert_eq!(json["execution_id"], "revision-run");
         assert_eq!(json["outcomes"][0]["finding_id"], "C1");
         assert_eq!(json["outcomes"][0]["outcome"], "not_fixed");

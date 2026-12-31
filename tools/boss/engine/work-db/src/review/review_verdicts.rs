@@ -698,8 +698,7 @@ impl WorkDb {
     /// tests and by the two amend paths' callers to confirm the row they
     /// expect exists before/after an amend.
     pub fn review_verdict_for_execution(&self, execution_id: &str) -> Result<Option<ReviewVerdict>> {
-        let conn = self.connect()?;
-        conn.query_row(
+        self.query_opt(
             "SELECT id, execution_id, work_item_id, head_sha, findings_count,
                     revision_warranted, gate_outcome, revision_task_id, created_at, held_back_finding_ids_json
              FROM pr_review_verdicts
@@ -707,8 +706,6 @@ impl WorkDb {
             params![execution_id],
             map_review_verdict,
         )
-        .optional()
-        .map_err(Into::into)
     }
 
     /// Every review verdict recorded for `work_item_id`, most recent first —
@@ -718,18 +715,15 @@ impl WorkDb {
     /// [`is_informative_gate_outcome`] to find it) and the "repeated
     /// attempts" history view.
     pub fn review_verdicts_for_work_item(&self, work_item_id: &str) -> Result<Vec<ReviewVerdict>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
+        self.query_vec(
             "SELECT id, execution_id, work_item_id, head_sha, findings_count,
                     revision_warranted, gate_outcome, revision_task_id, created_at, held_back_finding_ids_json
              FROM pr_review_verdicts
              WHERE work_item_id = ?1
              ORDER BY created_at DESC, id DESC",
-        )?;
-        let rows = stmt
-            .query_map(params![work_item_id], map_review_verdict)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
+            params![work_item_id],
+            map_review_verdict,
+        )
     }
 
     /// Load the immediately preceding informative pre-merge review round for

@@ -103,7 +103,8 @@ impl Store {
     }
 
     /// Latest full-budget timeout awaiting catch-up, independent of lease backoff.
-    pub fn get_workspace_probe_timeout(&self, repo: &str, workspace_id: &str) -> Result<Option<i64>, CubeError> {
+    #[cfg(test)]
+    pub(crate) fn get_workspace_probe_timeout(&self, repo: &str, workspace_id: &str) -> Result<Option<i64>, CubeError> {
         self.connection
             .query_row(
                 "SELECT probe_timed_out_at_epoch_s FROM workspaces WHERE repo = ?1 AND workspace_id = ?2",
@@ -456,7 +457,8 @@ impl Store {
     }
 
     /// Current catch-up fail-backoff for `(repo, workspace_id)`, if any.
-    pub fn get_workspace_catchup_retry(
+    #[cfg(test)]
+    pub(crate) fn get_workspace_catchup_retry(
         &self,
         repo: &str,
         workspace_id: &str,

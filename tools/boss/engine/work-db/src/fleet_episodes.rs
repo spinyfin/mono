@@ -134,13 +134,11 @@ impl WorkDb {
     }
 
     pub fn list_fleet_episodes(&self, open_only: bool) -> Result<Vec<FleetEpisode>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(&format!(
-            "{SELECT} WHERE (?1 = 0 OR closed_at IS NULL) ORDER BY opened_at, id"
-        ))?;
-        Ok(stmt
-            .query_map([open_only], map_episode)?
-            .collect::<rusqlite::Result<_>>()?)
+        self.query_vec(
+            &format!("{SELECT} WHERE (?1 = 0 OR closed_at IS NULL) ORDER BY opened_at, id"),
+            [open_only],
+            map_episode,
+        )
     }
 
     /// Atomically update observations and close missing episodes. The caller supplies only

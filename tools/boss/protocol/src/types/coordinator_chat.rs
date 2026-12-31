@@ -743,6 +743,9 @@ pub struct CoordinatorChatHistoricalItem {
 /// Canonical instance id of the primary desktop coordinator (`boss-coordinator`).
 pub const MAIN_COORDINATOR_INSTANCE_ID: &str = "main";
 
+/// Prefix of every paired device's coordinator instance id (`device:<id>`).
+pub const DEVICE_INSTANCE_PREFIX: &str = "device:";
+
 fn default_coordinator_instance_id() -> String {
     MAIN_COORDINATOR_INSTANCE_ID.to_owned()
 }

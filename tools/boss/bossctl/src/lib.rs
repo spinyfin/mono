@@ -17,8 +17,6 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use boss_engine::work::WorkDb;
-
 use anyhow::{Context, Result, bail};
 use boss_client::{BossClient, Discovery};
 
@@ -39,11 +37,14 @@ mod hosts;
 mod hosts_api;
 mod live_status_display;
 mod merge_clicks;
+mod metrics_api;
 mod openrouter_concurrency;
 mod pause;
 mod probe;
 mod proposals;
+mod retention_api;
 mod review;
+mod review_views;
 mod selected_product;
 mod stuck_report;
 mod traffic_split;
@@ -242,12 +243,12 @@ enum Command {
     },
     /// Query and manage engine counter / gauge metrics.
     ///
-    /// `list` and `show` read `state.db` directly — they work even
-    /// when the engine is wedged (values may be up to 30s stale due
-    /// to the flush window). `show --live` bypasses the stale window
-    /// by reading in-memory atomics via engine RPC. `reset` always
-    /// goes through engine RPC so the in-memory atomic and the
-    /// database row are cleared in lockstep.
+    /// Every subcommand goes through the running engine's client API and
+    /// needs a responding engine. `list`, `show`,
+    /// `github`, and `host` return stored data (counter/gauge values
+    /// may be up to 30s stale due to the flush window); `show --live`
+    /// reads in-memory atomics directly, and `reset` clears both the
+    /// in-memory atomic and the database row in lockstep.
     Metrics {
         #[command(subcommand)]
         action: MetricsAction,
@@ -267,11 +268,12 @@ enum Command {
     },
     /// Register and manage remote SSH hosts in the Boss host registry.
     ///
-    /// All subcommands read or write `state.db` directly — they work
-    /// even when the engine is not running. The `local` host is
+    /// Every subcommand goes through the running engine's client API and
+    /// needs a responding engine. The `local` host is
     /// auto-registered at engine first start with capabilities
     /// discovered from the local machine; a remote host discovers its
-    /// capabilities over SSH when `hosts add` provisions it.
+    /// capabilities over SSH when the engine provisions it during
+    /// `hosts add`.
     Hosts {
         #[command(subcommand)]
         action: hosts::HostsAction,
@@ -289,10 +291,9 @@ enum Command {
     ///
     /// `cancel` talks to the running engine and marks `queued` /
     /// `ready` / `waiting_dependency` rows `cancelled` so dispatch will
-    /// not spawn workers for moot work. `prune` is retention cleanup of
-    /// already-terminal rows and reads/writes `state.db` directly
-    /// (scoped to this install's state root — `--state-root`,
-    /// `BOSS_DB_PATH`, or `$HOME/Library/Application Support/Boss`).
+    /// not spawn workers for moot work. `prune` runs retention cleanup
+    /// of already-terminal rows through the running engine's client API
+    /// and needs a responding engine.
     Executions {
         #[command(subcommand)]
         action: ExecutionsAction,
@@ -304,8 +305,7 @@ enum Command {
     /// deletes a rollout because its cwd is under a cube workspace. Live
     /// (non-terminal) executions are never touched. A running engine already
     /// runs this on a background sweep (`home_retention_sweep`); this
-    /// verb is for on-demand cleanup between sweeps or while the engine is
-    /// stopped.
+    /// verb runs it on demand through the running engine's client API.
     CodexHomes {
         #[command(subcommand)]
         action: homes::HomesAction,
@@ -314,8 +314,8 @@ enum Command {
     /// policy. Mirrors `codex-homes` — see that verb's doc for the shared
     /// shape (only recorded roots are candidates, live executions are
     /// never touched, a running engine already sweeps on its own
-    /// schedule and this verb is for on-demand cleanup between sweeps or
-    /// while the engine is stopped).
+    /// schedule and this verb runs it on demand through the running
+    /// engine's client API).
     ///
     /// A Grok "home" is a run **container** holding both `grok-home/`
     /// (`GROK_HOME`) and `process-home/` (the scoped worker `HOME`); a
@@ -330,8 +330,8 @@ enum Command {
     /// retention policy. Mirrors `grok-homes` — see that verb's doc for the
     /// shared shape (only recorded roots are candidates, live executions
     /// are never touched, a running engine already sweeps on its own
-    /// schedule and this verb is for on-demand cleanup between sweeps or
-    /// while the engine is stopped).
+    /// schedule and this verb runs it on demand through the running
+    /// engine's client API).
     ///
     /// An `agy` "home" is a run **container** holding `process-home/` (the
     /// scoped worker `HOME`, with a SQLite conversation DB and a `brain/`
@@ -345,13 +345,11 @@ enum Command {
     },
     /// Inspect and reclaim stored screenshot evidence (`boss attach`).
     ///
-    /// `list` reads `state.db` directly (same resolution as
-    /// `metrics`/`hosts`), so it works even when the engine is wedged and is
-    /// the way to find what is stored when the evidence HTTP surface is not
-    /// running. `sweep` is on-demand retention: age window plus a
-    /// total-bytes backstop, mirroring `codex-homes`/`grok-homes`. A running
-    /// engine already sweeps on its own schedule; this verb is for cleanup
-    /// between sweeps or while the engine is stopped.
+    /// `list` reads stored evidence through the engine's client API. `sweep`
+    /// is on-demand retention: age window plus a total-bytes backstop,
+    /// mirroring `codex-homes`/`grok-homes`. A running engine already sweeps on
+    /// its own schedule; this verb runs it on demand through the running
+    /// engine's client API.
     ///
     /// Reclaiming deletes the image bytes and leaves the row as a tombstone,
     /// so an evidence link in an already-merged PR body explains itself
@@ -364,10 +362,9 @@ enum Command {
     },
     /// Read-only inspection of `work_comments` and `answer_agent_runs` rows.
     ///
-    /// Reads `state.db` directly (same resolution as `metrics`/`hosts`) —
-    /// works even when the engine is wedged. Exists so diagnosing a stuck
-    /// comment thread or a missing answer-agent reply doesn't require raw
-    /// `sqlite3` against `state.db`.
+    /// Asks the engine over its API, so it needs a responding engine.
+    /// Exists so diagnosing a stuck comment thread or a missing
+    /// answer-agent reply doesn't require raw `sqlite3` against `state.db`.
     Comments {
         #[command(subcommand)]
         action: comments::CommentsAction,
@@ -467,9 +464,10 @@ enum LiveStatusAction {
 #[derive(Subcommand, Debug)]
 enum DispatchAction {
     /// Show or set the eight-way driver traffic split. 0% is off for allocated work.
-    /// The OpenRouter share applies among small coding tasks only (implementing
-    /// or revising code at trivial or small effort with standard reasoning), so
-    /// 5% means about 5% of those, not of all work.
+    /// The OpenRouter share applies among small coding tasks and small
+    /// revisions of implementation tasks only (standard reasoning, trivial or
+    /// small effort, excluding CI fixes and conflict repairs), so 5% means
+    /// about 5% of those, not of all work.
     TrafficSplit {
         /// Set the eight-way split, e.g. `--set grok=10,claude=60,codex=30,agy=0,agy-3p=0`.
         #[arg(long, value_name = "DRIVER=PCT,...", conflicts_with_all = ["grok", "claude", "codex", "agy", "agy_3p", "kiro", "bedrock", "openrouter"])]
@@ -494,7 +492,7 @@ enum DispatchAction {
         /// Set the Bedrock share percentage (omitted drivers default to 0).
         #[arg(long)]
         bedrock: Option<u8>,
-        /// Set the OpenRouter share percentage, of small coding tasks only (omitted drivers default to 0).
+        /// Set the OpenRouter share percentage, of small coding tasks and small revisions only (omitted drivers default to 0).
         #[arg(long)]
         openrouter: Option<u8>,
         /// Set one driver's level (`off`, `a_little`, `normal`, `a_lot`), e.g. `--level grok=a_lot`.
@@ -1027,8 +1025,8 @@ enum WorkAction {
     Cancel { execution_id: String },
     /// Full execution history for a work item — every `work_executions`
     /// row regardless of status, oldest first, with the host each one
-    /// ran on. Reads `state.db` directly (same resolution as
-    /// `metrics`/`hosts`), so it works even when the engine is wedged.
+    /// ran on. Reads through the engine's client API, so it needs a
+    /// responding engine.
     /// Exec ids are ready to paste into `bossctl dispatch diagnose`.
     /// Includes the item's durable reconciliation history, even for attempts
     /// whose execution rows have been removed by retention.
@@ -1061,8 +1059,7 @@ enum ProposalsAction {
     /// Shows the full ledger — including `rejected`/`expired` history —
     /// per the design's §"UI visibility and provenance": the ledger is
     /// CLI-inspectable even though it gets no app-side UI surface. Reads
-    /// `state.db` directly (same resolution as `metrics`/`hosts`), so it
-    /// works even when the engine is wedged.
+    /// through the engine's client API, so it needs a responding engine.
     List {
         /// Restrict to proposals filed against this execution.
         #[arg(long)]
@@ -1101,9 +1098,9 @@ enum ProposalsAction {
 #[derive(Subcommand, Debug)]
 enum MetricsAction {
     /// List all registered counters and gauges with current value and
-    /// last-update time. Reads `state.db` directly — works even when
-    /// the engine is wedged. Values may be up to 30s stale due to the
-    /// flush interval.
+    /// last-update time. Queries stored rows through the running
+    /// engine's client API. Values may be up to 30s
+    /// stale due to the flush interval.
     List {
         /// Filter to metrics whose name starts with this prefix
         /// (e.g. `pr_url_capture`).
@@ -1115,9 +1112,10 @@ enum MetricsAction {
         state_root: Option<PathBuf>,
     },
     /// Show one metric with its description, current value, and
-    /// metadata. Reads `state.db` directly by default; pass `--live`
-    /// to read the in-memory atomic via engine RPC (bypasses the 30s
-    /// flush-staleness window).
+    /// metadata. Queries stored rows through the running engine's
+    /// client API by default; pass `--live` to read the
+    /// in-memory atomic directly (bypasses the 30s flush-staleness
+    /// window).
     Show {
         /// The metric name (e.g.
         /// `pr_url_capture.primary_path.hit`).
@@ -1134,10 +1132,11 @@ enum MetricsAction {
     /// GitHub API usage attributed by subsystem: calls, quota units
     /// spent, and the implied hourly rate against the 5000/hour budget.
     ///
-    /// Reads the per-call `github_api_calls` rows in `state.db` directly
-    /// (same resolution as `metrics list`), which is what the `github_api.*`
-    /// counters cannot answer on their own: a counter is a monotonic
-    /// total, and the GitHub budget is a rate over a rolling hour.
+    /// Queries the per-call `github_api_calls` rows through the running
+    /// engine's client API, which is what the
+    /// `github_api.*` counters cannot answer on their own: a counter is
+    /// a monotonic total, and the GitHub budget is a rate over a
+    /// rolling hour.
     Github {
         /// Look back this many hours (default 24).
         #[arg(long, default_value_t = 24)]
@@ -1147,8 +1146,8 @@ enum MetricsAction {
         state_root: Option<PathBuf>,
     },
     /// Current host-load sample (load average, CPU, memory, swap) and the
-    /// retained series over a time window. Reads `state.db` directly, so
-    /// it works even when the engine is wedged. Text output is in local
+    /// retained series over a time window. Queries the running engine's
+    /// client API. Text output is in local
     /// time; `--json` carries UTC epoch milliseconds.
     Host {
         /// Look back this far: a number plus s/m/h/d (e.g. `30m`, `6h`,
@@ -1217,11 +1216,11 @@ enum ExecutionsAction {
     Prune {
         /// Only prune rows whose `created_at` is more than this many days
         /// old.
-        #[arg(long, default_value_t = boss_engine::work::DEFAULT_RETENTION_MAX_AGE_SECS / (24 * 60 * 60))]
+        #[arg(long, default_value_t = boss_engine_storage_values::retention_defaults::execution::DEFAULT_MAX_AGE_SECS / (24 * 60 * 60))]
         older_than_days: i64,
         /// Always keep at least this many of the most recent eligible
         /// executions per work item, regardless of age.
-        #[arg(long, default_value_t = boss_engine::work::DEFAULT_RETENTION_KEEP_PER_WORK_ITEM)]
+        #[arg(long, default_value_t = boss_engine_storage_values::retention_defaults::execution::DEFAULT_KEEP_PER_WORK_ITEM)]
         keep_per_work_item: u32,
         /// Preview what would be deleted without deleting anything.
         #[arg(long)]
@@ -1249,11 +1248,11 @@ enum AttachmentsAction {
     /// insert leaves behind). Live executions' evidence is never touched.
     Sweep {
         /// Only reclaim attachments created more than this many days ago.
-        #[arg(long, default_value_t = boss_engine::attachments::retention::DEFAULT_MAX_AGE_DAYS)]
+        #[arg(long, default_value_t = boss_engine_storage_values::retention_defaults::attachments::DEFAULT_MAX_AGE_DAYS)]
         older_than_days: u64,
         /// Total-bytes backstop across retained evidence: once exceeded, the
         /// oldest is reclaimed first regardless of age.
-        #[arg(long, default_value_t = boss_engine::attachments::retention::DEFAULT_MAX_TOTAL_BYTES)]
+        #[arg(long, default_value_t = boss_engine_storage_values::retention_defaults::attachments::DEFAULT_MAX_TOTAL_BYTES)]
         max_total_bytes: u64,
         /// Preview what would be reclaimed without changing anything.
         #[arg(long)]
@@ -1408,7 +1407,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 work_item_id,
                 state_root,
             },
-        } => work_executions::work_executions(cli.json, state_root, &work_item_id),
+        } => work_executions::work_executions(&cli.socket_path, cli.json, state_root, &work_item_id).await,
         Command::Work {
             action: WorkAction::ProjectPlan {
                 design_task_id,
@@ -1428,7 +1427,19 @@ async fn dispatch(cli: Cli) -> Result<()> {
                             state_root,
                         },
                 },
-        } => proposals::work_proposals_list(cli.json, state_root, execution_id, work_item_id, kind, state, limit),
+        } => {
+            proposals::work_proposals_list(
+                &cli.socket_path,
+                cli.json,
+                state_root,
+                execution_id,
+                work_item_id,
+                kind,
+                state,
+                limit,
+            )
+            .await
+        }
         Command::Work {
             action:
                 WorkAction::Proposals {
@@ -1438,14 +1449,14 @@ async fn dispatch(cli: Cli) -> Result<()> {
                             state_root,
                         },
                 },
-        } => proposals::work_proposals_show(cli.json, state_root, &proposal_id),
+        } => proposals::work_proposals_show(&cli.socket_path, cli.json, state_root, &proposal_id).await,
         Command::Workspace { action } => workspace::run(&cli.socket_path, cli.json, action).await,
         Command::Review {
             action: review::ReviewAction::Start { pr_number, repo },
         } => review::review_start(&cli.socket_path, cli.json, pr_number, repo).await,
         Command::Review {
             action: review::ReviewAction::Show { work_item, state_root },
-        } => review::review_show(cli.json, state_root, work_item),
+        } => review::review_show(&cli.socket_path, cli.json, state_root, work_item).await,
         Command::Review {
             action:
                 review::ReviewAction::Batches {
@@ -1453,14 +1464,14 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     reports,
                     state_root,
                 },
-        } => review::review_batches(cli.json, state_root, work_item, reports),
+        } => review::review_batches(&cli.socket_path, cli.json, state_root, work_item, reports).await,
         Command::Review {
             action:
                 review::ReviewAction::Report {
                     proposal_or_member_id,
                     state_root,
                 },
-        } => review::review_report(cli.json, state_root, proposal_or_member_id),
+        } => review::review_report(&cli.socket_path, cli.json, state_root, proposal_or_member_id).await,
         Command::Review {
             action:
                 review::ReviewAction::LiveBatches {
@@ -1468,7 +1479,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     reports,
                     state_root,
                 },
-        } => review::review_live_batches(cli.json, state_root, limit, reports),
+        } => review::review_live_batches(&cli.socket_path, cli.json, state_root, limit, reports).await,
         Command::Review {
             action:
                 review::ReviewAction::Stats {
@@ -1477,7 +1488,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     until,
                     state_root,
                 },
-        } => review::review_stats(cli.json, state_root, product, since, until),
+        } => review::review_stats(&cli.socket_path, cli.json, state_root, product, since, until).await,
         Command::Review {
             action: review::ReviewAction::Drivers { action },
         } => review::review_drivers(&cli.socket_path, cli.json, action).await,
@@ -1603,22 +1614,16 @@ async fn dispatch(cli: Cli) -> Result<()> {
         } => pause::automation_state(&cli.socket_path, cli.json).await,
         Command::Metrics {
             action: MetricsAction::List { prefix, state_root },
-        } => metrics_list(cli.json, state_root, prefix.as_deref()),
+        } => metrics_list(&cli.socket_path, cli.json, state_root, prefix.as_deref()).await,
         Command::Metrics {
             action: MetricsAction::Show { name, live, state_root },
-        } => {
-            if live {
-                metrics_show_live(&cli.socket_path, cli.json, name).await
-            } else {
-                metrics_show(cli.json, state_root, &name)
-            }
-        }
+        } => metrics_show(&cli.socket_path, cli.json, state_root, &name, live).await,
         Command::Metrics {
             action: MetricsAction::Github { hours, state_root },
-        } => metrics_github(cli.json, state_root, hours),
+        } => metrics_github(&cli.socket_path, cli.json, state_root, hours).await,
         Command::Metrics {
             action: MetricsAction::Host { window, state_root },
-        } => host_load::host_load(cli.json, state_root, &window),
+        } => host_load::host_load(&cli.socket_path, cli.json, state_root, &window).await,
         Command::Metrics {
             action: MetricsAction::Reset { name, all },
         } => {
@@ -1696,7 +1701,17 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     dry_run,
                     state_root,
                 },
-        } => executions_prune(cli.json, state_root, older_than_days, keep_per_work_item, dry_run),
+        } => {
+            executions_prune(
+                &cli.socket_path,
+                cli.json,
+                state_root,
+                older_than_days,
+                keep_per_work_item,
+                dry_run,
+            )
+            .await
+        }
         Command::CodexHomes {
             action:
                 homes::HomesAction::Sweep {
@@ -1708,6 +1723,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
         } => {
             homes::homes_sweep(
                 boss_engine::driver::HARNESS_CODEX,
+                &cli.socket_path,
                 cli.json,
                 state_root,
                 older_than_days,
@@ -1727,6 +1743,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
         } => {
             homes::homes_sweep(
                 boss_engine::driver::HARNESS_GROK,
+                &cli.socket_path,
                 cli.json,
                 state_root,
                 older_than_days,
@@ -1746,6 +1763,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
         } => {
             homes::homes_sweep(
                 boss_engine::driver::HARNESS_AGY,
+                &cli.socket_path,
                 cli.json,
                 state_root,
                 older_than_days,
@@ -1756,7 +1774,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
         }
         Command::Attachments {
             action: AttachmentsAction::List { work_item, state_root },
-        } => attachments_list(cli.json, state_root, work_item),
+        } => attachments_list(&cli.socket_path, cli.json, state_root, work_item).await,
         Command::Attachments {
             action:
                 AttachmentsAction::Sweep {
@@ -1765,7 +1783,17 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     dry_run,
                     state_root,
                 },
-        } => attachments_sweep(cli.json, state_root, older_than_days, max_total_bytes, dry_run).await,
+        } => {
+            attachments_sweep(
+                &cli.socket_path,
+                cli.json,
+                state_root,
+                older_than_days,
+                max_total_bytes,
+                dry_run,
+            )
+            .await
+        }
         Command::Comments {
             action:
                 comments::CommentsAction::List {
@@ -1778,29 +1806,33 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     older_than,
                     state_root,
                 },
-        } => comments::comments_list(
-            cli.json,
-            comments::CommentsListOptions {
-                state_root,
-                selector: comments::CommentsListSelector {
-                    task,
-                    artifact,
-                    artifact_kind,
+        } => {
+            comments::comments_list(
+                &cli.socket_path,
+                cli.json,
+                comments::CommentsListOptions {
+                    state_root,
+                    selector: comments::CommentsListSelector {
+                        task,
+                        artifact,
+                        artifact_kind,
+                    },
+                    filters: comments::CommentsListFilters {
+                        include_resolved,
+                        intent,
+                        awaiting_answer,
+                        older_than,
+                    },
                 },
-                filters: comments::CommentsListFilters {
-                    include_resolved,
-                    intent,
-                    awaiting_answer,
-                    older_than,
-                },
-            },
-        ),
+            )
+            .await
+        }
         Command::Comments {
             action: comments::CommentsAction::Show { comment_id, state_root },
-        } => comments::comments_show(cli.json, state_root, &comment_id),
+        } => comments::comments_show(&cli.socket_path, cli.json, state_root, &comment_id).await,
         Command::Comments {
             action: comments::CommentsAction::Runs { comment_id, state_root },
-        } => comments::comments_runs(cli.json, state_root, &comment_id),
+        } => comments::comments_runs(&cli.socket_path, cli.json, state_root, &comment_id).await,
         Command::SelectedProduct => selected_product::selected_product(&cli.socket_path, cli.json).await,
         Command::Reveal { id } => agents::reveal_work_item(&cli.socket_path, cli.json, id).await,
         Command::MergeClicks { args } => merge_clicks::run(&cli.socket_path, cli.json, &args).await,
@@ -1862,64 +1894,20 @@ fn print_execution(json: bool, execution: &WorkExecution) {
     }
 }
 
-/// Resolve the path to `state.db`. Checks `BOSS_DB_PATH` env var
-/// first (the same override the engine uses), then falls back to the
-/// default under `state_root` (which itself defaults to
-/// `$HOME/Library/Application Support/Boss`). The explicit
-/// `state_root` arg takes priority over `BOSS_DB_PATH`.
-pub(crate) fn resolve_db_path(state_root: Option<PathBuf>) -> Result<PathBuf> {
-    if let Some(root) = state_root {
-        return Ok(root.join("state.db"));
-    }
-    if let Some(path) = std::env::var_os("BOSS_DB_PATH") {
-        return Ok(PathBuf::from(path));
-    }
-    let home = std::env::var_os("HOME")
-        .ok_or_else(|| anyhow::anyhow!("cannot resolve Boss state.db: HOME is unset; pass --state-root"))?;
-    Ok(PathBuf::from(home).join("Library/Application Support/Boss/state.db"))
-}
-
-/// Open an existing database for inspection without running migrations.
-pub(crate) fn open_state_db_read_only(state_root: Option<PathBuf>) -> Result<WorkDb> {
-    WorkDb::open_read_only(resolve_db_path(state_root)?).context("opening state.db for inspection")
-}
-
-/// Resolve `state.db`'s path via [`resolve_db_path`] and open it. This bundles
-/// the `resolve_db_path` + [`WorkDb::open_existing`] pair that every direct-DB command
-/// (`comments`, `work executions`, `executions prune`, `hosts`, …) repeats,
-/// attaching the standard `"opening state.db"` context on failure.
-pub(crate) fn open_state_db(state_root: Option<PathBuf>) -> Result<WorkDb> {
-    let db_path = resolve_db_path(state_root)?;
-    WorkDb::open_existing(db_path).context("opening state.db")
-}
-
-/// `bossctl executions prune` — on-demand retention cleanup of terminal
-/// `work_executions` rows. Opens `state.db` directly via [`resolve_db_path`]
-/// (same resolution `metrics`/`hosts` use), so it is always scoped to this
-/// install's own state, never a cross-install sweep.
-fn executions_prune(
+fn print_executions_prune(
     json: bool,
-    state_root: Option<PathBuf>,
+    dry_run: bool,
     older_than_days: i64,
     keep_per_work_item: u32,
-    dry_run: bool,
-) -> Result<()> {
-    let db = open_state_db(state_root)?;
-    let policy = boss_engine::work::ExecutionRetentionPolicy {
-        max_age_secs: older_than_days.saturating_mul(24 * 60 * 60),
-        keep_per_work_item,
-    };
-    let now_epoch = now_epoch_ms() as i64 / 1000;
-    let outcome = db
-        .prune_terminal_executions(policy, now_epoch, dry_run)
-        .context("pruning terminal executions")?;
-
+    deleted: u64,
+    driver_homes_reclaimed: u64,
+) {
     if json {
         println!(
             "{}",
             serde_json::json!({
-                "deleted": outcome.deleted,
-                "driver_homes_reclaimed": outcome.driver_homes_reclaimed,
+                "deleted": deleted,
+                "driver_homes_reclaimed": driver_homes_reclaimed,
                 "dry_run": dry_run,
                 "older_than_days": older_than_days,
                 "keep_per_work_item": keep_per_work_item,
@@ -1928,44 +1916,109 @@ fn executions_prune(
     } else if dry_run {
         println!(
             "would delete {} terminal execution row(s) older than {}d (keeping {} most recent per work item)",
-            outcome.deleted, older_than_days, keep_per_work_item
+            deleted, older_than_days, keep_per_work_item
         );
     } else {
         println!(
             "deleted {} terminal execution row(s) older than {}d (kept {} most recent per work item); reclaimed {} driver home(s)",
-            outcome.deleted, older_than_days, keep_per_work_item, outcome.driver_homes_reclaimed
+            deleted, older_than_days, keep_per_work_item, driver_homes_reclaimed
         );
     }
+}
+
+/// `bossctl executions prune` — on-demand retention cleanup of terminal
+/// `work_executions` rows. Runs the pass through the running engine's client
+/// API and needs a responding engine.
+async fn executions_prune(
+    socket_path: &Option<String>,
+    json: bool,
+    state_root: Option<PathBuf>,
+    older_than_days: i64,
+    keep_per_work_item: u32,
+    dry_run: bool,
+) -> Result<()> {
+    let policy = retention_api::RetentionPolicy {
+        max_age_secs: older_than_days.saturating_mul(24 * 60 * 60),
+        max_total_bytes: 0,
+        keep_per_work_item,
+    };
+    let report = retention_api::run_retention_pass(
+        socket_path,
+        state_root.as_deref(),
+        retention_api::RetentionTarget::Executions,
+        policy,
+        dry_run,
+    )
+    .await?;
+    print_executions_prune(
+        json,
+        dry_run,
+        older_than_days,
+        keep_per_work_item,
+        report.deleted,
+        report.driver_homes_reclaimed,
+    );
     Ok(())
 }
 
+const LIST_ATTACHMENTS_PATH: &str = "/boss.client.v1.BoardService/ListAttachments";
 /// `bossctl attachments list` — stored screenshot evidence, newest first.
 ///
-/// Reads `state.db` directly like every other direct-DB verb, so it answers
-/// "what evidence exists" even when the engine (and therefore the loopback
-/// gallery) is not running.
-fn attachments_list(json: bool, state_root: Option<PathBuf>, work_item: Option<String>) -> Result<()> {
-    let db = open_state_db(state_root)?;
-    let attachments = match work_item {
-        Some(id) => {
-            let id = db
-                .resolve_work_item_ref_strict(&id)
-                .map_err(|err| anyhow::anyhow!("{err}"))?;
-            db.list_work_attachments_for_work_item(&id)
-                .context("listing attachments for work item")?
+/// Uses `BoardService.ListAttachments` over the engine's client API.
+async fn attachments_list(
+    socket_path: &Option<String>,
+    json: bool,
+    state_root: Option<PathBuf>,
+    work_item: Option<String>,
+) -> Result<()> {
+    let api = api_client::ApiClient::connect_for_state(
+        socket_path,
+        state_root.as_deref(),
+        api_client::PermissionHint::CoordinatorAllowed,
+    )
+    .await?;
+    let client = api.board_client();
+    let mut offset = 0u64;
+    let mut attachments: Vec<boss_protocol::WorkAttachment> = Vec::new();
+    loop {
+        let response = api
+            .call_domain(LIST_ATTACHMENTS_PATH, || {
+                let mut client = client.clone();
+                let body = boss_protocol_client::v1::ListAttachmentsRequest {
+                    work_item_id: work_item.clone(),
+                    offset,
+                };
+                async move { client.list_attachments(api_client::request(body)).await }
+            })
+            .await?
+            .into_inner();
+        let next_offset = response.next_offset;
+        let page: Vec<boss_protocol::WorkAttachment> = response
+            .attachments
+            .into_iter()
+            .map(boss_protocol_client_convert::attachment_from_proto)
+            .collect::<Result<_, _>>()?;
+        attachments.extend(page);
+        match next_offset {
+            Some(next) if next > offset => offset = next,
+            Some(_) => {
+                bail!("server returned non-advancing pagination offset for ListAttachments")
+            }
+            None => return render_attachments_list(json, &attachments),
         }
-        None => db.list_all_work_attachments().context("listing attachments")?,
-    };
+    }
+}
 
+fn render_attachments_list(json: bool, attachments: &[boss_protocol::WorkAttachment]) -> Result<()> {
     if json {
-        println!("{}", serde_json::to_string_pretty(&attachments)?);
+        println!("{}", serde_json::to_string_pretty(attachments)?);
         return Ok(());
     }
     if attachments.is_empty() {
         println!("no stored attachments");
         return Ok(());
     }
-    for attachment in &attachments {
+    for attachment in attachments {
         let state = if attachment.is_reclaimed() {
             "reclaimed"
         } else {
@@ -1989,29 +2042,13 @@ fn attachments_list(json: bool, state_root: Option<PathBuf>, work_item: Option<S
     Ok(())
 }
 
-/// `bossctl attachments sweep` — on-demand evidence retention. Mirrors
-/// [`homes::homes_sweep`]: same age + total-bytes policy shape, same
-/// `--dry-run`, same "a running engine already does this on a schedule".
-async fn attachments_sweep(
+fn print_attachments_sweep(
     json: bool,
-    state_root: Option<PathBuf>,
+    dry_run: bool,
     older_than_days: u64,
     max_total_bytes: u64,
-    dry_run: bool,
-) -> Result<()> {
-    let store_root = resolve_db_path(state_root.clone())?
-        .parent()
-        .map(Path::to_path_buf)
-        .ok_or_else(|| anyhow::anyhow!("cannot resolve the Boss state root from the state.db path"))?;
-    let db = open_state_db(state_root)?;
-    let store = boss_engine::attachments::AttachmentStore::under_state_root(&store_root);
-    let policy = boss_engine::attachments::AttachmentRetentionPolicy::new(
-        std::time::Duration::from_secs(older_than_days.saturating_mul(24 * 60 * 60)),
-        max_total_bytes,
-    );
-    let outcome =
-        boss_engine::attachment_retention_sweep::run_one_pass_with_policy(&db, &store, &policy, dry_run).await;
-
+    outcome: &boss_protocol_client_operator::v1::RetentionReport,
+) {
     if json {
         println!(
             "{}",
@@ -2053,6 +2090,33 @@ async fn attachments_sweep(
             outcome.errors
         );
     }
+}
+
+/// `bossctl attachments sweep` — on-demand evidence retention. Mirrors
+/// [`homes::homes_sweep`]: same age + total-bytes policy shape, same
+/// `--dry-run`. Runs the pass through the running engine's client API.
+async fn attachments_sweep(
+    socket_path: &Option<String>,
+    json: bool,
+    state_root: Option<PathBuf>,
+    older_than_days: u64,
+    max_total_bytes: u64,
+    dry_run: bool,
+) -> Result<()> {
+    let policy = retention_api::RetentionPolicy {
+        max_age_secs: older_than_days.saturating_mul(24 * 60 * 60).min(i64::MAX as u64) as i64,
+        max_total_bytes,
+        keep_per_work_item: 0,
+    };
+    let report = retention_api::run_retention_pass(
+        socket_path,
+        state_root.as_deref(),
+        retention_api::RetentionTarget::Attachments,
+        policy,
+        dry_run,
+    )
+    .await?;
+    print_attachments_sweep(json, dry_run, older_than_days, max_total_bytes, &report);
     Ok(())
 }
 
@@ -2097,41 +2161,6 @@ struct MetricRow {
     stale: bool,
 }
 
-fn load_metric_rows(db_path: PathBuf, prefix: Option<&str>) -> Result<Vec<MetricRow>> {
-    let db = WorkDb::open_existing(db_path).context("opening state.db")?;
-    let (counters, gauges) = db.metrics_load_all().context("reading metrics from state.db")?;
-
-    let mut rows: Vec<MetricRow> = counters
-        .into_iter()
-        .map(|c| {
-            MetricRow::builder()
-                .name(c.name)
-                .description(c.description)
-                .kind("counter")
-                .value(c.value as i64)
-                .timestamp_ms(c.updated_at_ms)
-                .stale(false)
-                .build()
-        })
-        .chain(gauges.into_iter().map(|g| {
-            MetricRow::builder()
-                .name(g.name)
-                .description(g.description)
-                .kind("gauge")
-                .value(g.value)
-                .timestamp_ms(g.observed_at_ms)
-                .stale(false)
-                .build()
-        }))
-        .collect();
-
-    if let Some(p) = prefix {
-        rows.retain(|r| r.name.starts_with(p));
-    }
-    rows.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(rows)
-}
-
 fn print_metric_row_short(row: &MetricRow, now_ms: u128, name_width: usize) {
     let age = format_age_ms(row.timestamp_ms, now_ms);
     let stale_tag = if row.stale { " [stale]" } else { "" };
@@ -2146,11 +2175,23 @@ fn print_metric_row_short(row: &MetricRow, now_ms: u128, name_width: usize) {
     );
 }
 
-fn metrics_list(json: bool, state_root: Option<PathBuf>, prefix: Option<&str>) -> Result<()> {
-    let db_path = resolve_db_path(state_root)?;
-    let rows = load_metric_rows(db_path, prefix)?;
-    let now = now_epoch_ms();
+fn metric_row_from_live(entry: MetricLiveEntry) -> MetricRow {
+    let kind = match entry.kind.as_str() {
+        "counter" => "counter",
+        _ => "gauge",
+    };
+    MetricRow::builder()
+        .name(entry.name)
+        .description(entry.description)
+        .kind(kind)
+        .value(entry.value)
+        .timestamp_ms(entry.timestamp_ms)
+        .stale(entry.stale)
+        .build()
+}
 
+fn print_metric_rows(json: bool, rows: Vec<MetricRow>) {
+    let now = now_epoch_ms();
     if json {
         let entries: Vec<serde_json::Value> = rows
             .iter()
@@ -2174,15 +2215,23 @@ fn metrics_list(json: bool, state_root: Option<PathBuf>, prefix: Option<&str>) -
             print_metric_row_short(row, now, name_width);
         }
     }
+}
+
+async fn metrics_list(
+    socket_path: &Option<String>,
+    json: bool,
+    state_root: Option<PathBuf>,
+    prefix: Option<&str>,
+) -> Result<()> {
+    let entries =
+        metrics_api::list_metrics(socket_path, state_root.as_deref(), prefix.map(str::to_owned), false).await?;
+    let rows = entries.into_iter().map(metric_row_from_live).collect();
+    print_metric_rows(json, rows);
     Ok(())
 }
 
-fn metrics_show(json: bool, state_root: Option<PathBuf>, name: &str) -> Result<()> {
-    let db_path = resolve_db_path(state_root)?;
-    let rows = load_metric_rows(db_path, None)?;
+fn print_stored_metric_show(json: bool, name: &str, row: Option<&MetricRow>) {
     let now = now_epoch_ms();
-
-    let row = rows.iter().find(|r| r.name == name);
     match row {
         None => {
             if json {
@@ -2222,25 +2271,29 @@ fn metrics_show(json: bool, state_root: Option<PathBuf>, name: &str) -> Result<(
             }
         }
     }
-    Ok(())
 }
 
-async fn metrics_show_live(socket_path: &Option<String>, json: bool, name: String) -> Result<()> {
-    let mut client = connect(socket_path).await?;
-    let response = client
-        .send_request(&FrontendRequest::MetricsShowLive { name: name.clone() })
-        .await
-        .context("sending MetricsShowLive")?;
-    match response {
-        FrontendEvent::MetricsShowLiveResult { entry } => {
-            print_metric_live_entry(json, &name, entry.as_ref());
-            Ok(())
-        }
-        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-            bail!("engine rejected metrics show --live: {message}")
-        }
-        other => bail!("engine returned unexpected response: {other:?}"),
+async fn metrics_show(
+    socket_path: &Option<String>,
+    json: bool,
+    state_root: Option<PathBuf>,
+    name: &str,
+    live: bool,
+) -> Result<()> {
+    // `--live` has always ignored `--state-root`; keep that contract.
+    let api_state_root = if live { None } else { state_root.as_deref() };
+    let entries = metrics_api::list_metrics(socket_path, api_state_root, Some(name.to_owned()), live).await?;
+    if live {
+        let entry = entries.into_iter().find(|entry| entry.name == name);
+        print_metric_live_entry(json, name, entry.as_ref());
+    } else {
+        let row = entries
+            .into_iter()
+            .find(|entry| entry.name == name)
+            .map(metric_row_from_live);
+        print_stored_metric_show(json, name, row.as_ref());
     }
+    Ok(())
 }
 
 fn print_metric_live_entry(json: bool, name: &str, entry: Option<&MetricLiveEntry>) {
@@ -2308,22 +2361,13 @@ fn points_per_hour(points: i64, span_ms: i64) -> Option<f64> {
     Some(points as f64 * 3_600_000.0 / span_ms as f64)
 }
 
-/// Per-subsystem GitHub API attribution over a time window.
-fn metrics_github(json: bool, state_root: Option<PathBuf>, hours: u32) -> Result<()> {
-    let db_path = resolve_db_path(state_root)?;
-    let db = WorkDb::open_existing(db_path).context("opening state.db")?;
-    let since_ms = now_epoch_ms() as i64 - (hours as i64) * 3_600_000;
-
-    let buckets = db
-        .github_api_usage_by_caller(since_ms)
-        .context("reading github_api_calls from state.db")?;
-    let window = db
-        .github_api_usage_window(since_ms)
-        .context("reading github_api_calls window from state.db")?;
-    // A single sample spans zero time; treat the observed span as at
-    // least the gap between first and last row.
-    let span_ms = window.map(|(min, max)| max - min).unwrap_or(0);
-
+fn render_github_usage(
+    json: bool,
+    hours: u32,
+    since_ms: i64,
+    span_ms: i64,
+    buckets: Vec<metrics_api::GithubUsageBucket>,
+) {
     if json {
         let entries: Vec<serde_json::Value> = buckets
             .iter()
@@ -2349,12 +2393,12 @@ fn metrics_github(json: bool, state_root: Option<PathBuf>, hours: u32) -> Result
                 "usage": entries,
             })
         );
-        return Ok(());
+        return;
     }
 
     if buckets.is_empty() {
         println!("no github_api_calls rows in the last {hours}h (engine may not have made a call yet)");
-        return Ok(());
+        return;
     }
 
     let span_hours = span_ms as f64 / 3_600_000.0;
@@ -2422,55 +2466,56 @@ fn metrics_github(json: bool, state_root: Option<PathBuf>, hours: u32) -> Result
              as calls but contributes 0 units, so the rates above are a lower bound.",
         );
     }
+}
+
+/// Per-subsystem GitHub API attribution over a time window. Queries the
+/// running engine's client API.
+async fn metrics_github(
+    socket_path: &Option<String>,
+    json: bool,
+    state_root: Option<PathBuf>,
+    hours: u32,
+) -> Result<()> {
+    let since_ms = now_epoch_ms() as i64 - (hours as i64) * 3_600_000;
+    let reply = metrics_api::github_usage(socket_path, state_root.as_deref(), since_ms).await?;
+    render_github_usage(json, hours, reply.since_epoch_ms, reply.observed_span_ms, reply.buckets);
     Ok(())
 }
 
-async fn metrics_reset(socket_path: &Option<String>, json: bool, name: Option<String>) -> Result<()> {
-    let mut client = connect(socket_path).await?;
-    let response = client
-        .send_request(&FrontendRequest::MetricsReset { name: name.clone() })
-        .await
-        .context("sending MetricsReset")?;
-    match response {
-        FrontendEvent::MetricsResetDone {
-            name: returned_name,
-            counters_reset,
-            gauges_reset,
-        } => {
-            if json {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "status": "reset",
-                        "name": returned_name,
-                        "counters_reset": counters_reset,
-                        "gauges_reset": gauges_reset,
-                    })
-                );
-            } else {
-                match &name {
-                    Some(n) => {
-                        if counters_reset == 0 && gauges_reset == 0 {
-                            println!("metric not found: {n}");
-                        } else {
-                            println!("reset {n} ({} counter(s), {} gauge(s))", counters_reset, gauges_reset);
-                        }
-                    }
-                    None => {
-                        println!(
-                            "reset all metrics ({} counter(s), {} gauge(s))",
-                            counters_reset, gauges_reset
-                        );
-                    }
+fn print_metrics_reset(json: bool, name: &Option<String>, counters_reset: u64, gauges_reset: u64) {
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "status": "reset",
+                "name": name,
+                "counters_reset": counters_reset,
+                "gauges_reset": gauges_reset,
+            })
+        );
+    } else {
+        match name {
+            Some(n) => {
+                if counters_reset == 0 && gauges_reset == 0 {
+                    println!("metric not found: {n}");
+                } else {
+                    println!("reset {n} ({} counter(s), {} gauge(s))", counters_reset, gauges_reset);
                 }
             }
-            Ok(())
+            None => {
+                println!(
+                    "reset all metrics ({} counter(s), {} gauge(s))",
+                    counters_reset, gauges_reset
+                );
+            }
         }
-        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-            bail!("engine rejected metrics reset: {message}")
-        }
-        other => bail!("engine returned unexpected response: {other:?}"),
     }
+}
+
+async fn metrics_reset(socket_path: &Option<String>, json: bool, name: Option<String>) -> Result<()> {
+    let (returned_name, counters_reset, gauges_reset) = metrics_api::reset_metrics(socket_path, name).await?;
+    print_metrics_reset(json, &returned_name, counters_reset, gauges_reset);
+    Ok(())
 }
 
 /// One-shot diagnostic snapshot of the live-status pipeline. Mirrors

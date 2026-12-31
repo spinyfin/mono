@@ -1,9 +1,13 @@
 //! Reporting RPC owner. Runtime observations are supplied by the app adapter.
 
+use boss_protocol::rpc::replies;
+use boss_rpc_handler_context::RpcResult;
 use std::sync::Arc;
 
+use boss_protocol::rpc;
+#[cfg(test)]
 use boss_protocol::{FrontendEvent, FrontendRequest};
-use boss_rpc_handler_context::{RequestContext, WorkItemResolver, send_response, send_work_error};
+use boss_rpc_handler_context::{RequestContext, WorkItemResolver};
 use boss_work_db::{WorkDb, WorkItem};
 
 pub type Dispatch = RequestContext<dyn ReportingServices>;
@@ -21,6 +25,7 @@ pub mod activity;
 pub mod attention_report;
 pub mod cost;
 pub mod history;
+pub mod route;
 
 #[cfg(test)]
 mod tests;

@@ -202,7 +202,16 @@ struct WorkItemDetailSheet: View {
 
     private func scrollCapture(_ proxy: ScrollViewProxy) {
         guard let target = captureScrollTarget else { return }
-        proxy.scrollTo(target, anchor: target == "work-detail-actions" ? .bottom : .center)
+        let anchor: UnitPoint =
+            if target == "work-detail-actions" || captureFlags.initialScrollPosition == .planChoices {
+                // The first passage at the bottom leaves the answer choices above it in view.
+                .bottom
+            } else if target.hasPrefix("owner-question-passage-") {
+                .top
+            } else {
+                .center
+            }
+        proxy.scrollTo(target, anchor: anchor)
     }
 
     private var ownerQuestionsVisible: Bool {
@@ -236,6 +245,12 @@ struct WorkItemDetailSheet: View {
     @ViewBuilder private var mergeDetailSection: some View {
         if case let .visible(viewState) = mergeController.presentation {
             MergeWhenReadyDetailSectionView(viewState: viewState)
+            if mergeController.requiresDetailReload && viewState.button != nil {
+                Section {
+                    Button("Reload details") { Task { await load() } }
+                        .disabled(isLoading)
+                }
+            }
         }
     }
 
@@ -290,10 +305,22 @@ struct WorkItemDetailSheet: View {
     private var headerSection: some View {
         Section {
             VStack(alignment: .leading, spacing: 6) {
-                if let shortID = WorkPresentation.shortIDLabel(displayShortID) {
-                    Text(shortID)
-                        .font(.caption.monospacedDigit().weight(.semibold))
-                        .foregroundStyle(.secondary)
+                HStack(spacing: 6) {
+                    if let shortID = WorkPresentation.shortIDLabel(displayShortID) {
+                        Text(shortID)
+                            .font(.caption.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    if displayCard.humanDriven {
+                        StatusBadgeView(
+                            badge: .init(
+                                label: "Your task",
+                                systemImage: "person.fill",
+                                tone: .info
+                            ),
+                            allowsWrapping: false
+                        )
+                    }
                 }
                 Text(displayTitle)
                     .font(.title3.weight(.semibold))
@@ -710,7 +737,8 @@ struct WorkItemDetailSheet: View {
         let mergeCapable = await board.hasMergeWhenReadyCapability()
         hasOwnerQuestionsCapability = await board.hasOwnerQuestionsCapability()
         answerController.applyCapability(await board.hasAnswerOwnerQuestionsCapability())
-        mergeController.applyLoaded(workItem: workItem, hasCapability: mergeCapable)
+        // No head counts as reviewed until this load's content is on screen.
+        mergeController.applyLoaded(workItem: nil, hasCapability: mergeCapable)
         mergeController.observeStreamState()
         if let fetched = await detailModel.load() {
             hasCapability = await board.hasReviewGuideCapability()
@@ -718,7 +746,6 @@ struct WorkItemDetailSheet: View {
             hasOwnerQuestionsCapability = await board.hasOwnerQuestionsCapability()
             answerController.applyCapability(await board.hasAnswerOwnerQuestionsCapability())
             hasDocumentCapability = await board.hasWorkItemDocumentCapability()
-            mergeController.applyLoaded(workItem: fetched, hasCapability: mergeCapable)
             let shouldLoadScreenshots = WorkPresentation.screenshotLoadDecision(
                 hasCapability: screenshotCapability,
                 screenshotsAvailable: fetched.screenshotsAvailable
@@ -739,11 +766,23 @@ struct WorkItemDetailSheet: View {
             }()
             async let guideTask: Void = {
                 if shouldLoadGuide { await guideLoader.load() }
-                // Fetched after any guide load, which can change what leads, and
-                // off the screenshot path; merge readiness is already applied.
-                await loadLeadingDocumentIfNeeded()
+                // Pin the reviewed head only once the guide and document have
+                // loaded, off the screenshot path. The guide load comes first
+                // because it can change what leads.
+                await mergeController.applyLoaded(
+                    workItem: fetched, hasCapability: mergeCapable, after: documentLoader, lead: lead)
             }()
             _ = await (screenshotsTask, guideTask)
+        } else {
+            // A failed reload keeps the earlier detail on screen, so pin that.
+            // `workItem` is the live model and can move to a new head from an
+            // owner-question refresh without reloading the guide; pin the item
+            // whose content this sheet last loaded.
+            await mergeController.applyLoaded(
+                workItem: mergeController.lastLoadedWorkItem,
+                hasCapability: mergeCapable,
+                after: documentLoader,
+                lead: lead)
         }
         if captureFlags.presentMergeConfirmation {
             try? await Task.sleep(for: .milliseconds(150))
@@ -771,6 +810,12 @@ struct WorkItemDetailSheet: View {
         case .screenshots:
             try? await Task.sleep(for: .milliseconds(150))
             captureScrollTarget = "work-screenshots"
+        case .planChoices, .planPassages:
+            try? await Task.sleep(for: .milliseconds(300))
+            captureScrollTarget = OwnerQuestionStuckPlanPassageRow.scrollID(.cause)
+        case .planFindings:
+            try? await Task.sleep(for: .milliseconds(300))
+            captureScrollTarget = OwnerQuestionStuckPlanPassageRow.scrollID(.findings)
         case nil:
             break
         }

@@ -359,16 +359,4 @@ final class KeyedCardRefreshTests: XCTestCase {
         model.applyEventForTest(.workItemUpdated(item: .chore(second)))
         XCTAssertNil(model.originTask(for: referrer))
     }
-
-    func testPagedHistoryFlagIsAValueThatFollowsTheFlagSnapshot() {
-        let model = ChatViewModel(socketPath: "/tmp/boss-paged-flag-\(UUID().uuidString).sock")
-        XCTAssertTrue(model.pagedDoneHistoryEnabled, "On until the engine reports otherwise")
-        model.featureFlags = [FeatureFlag(name: "paged_done_history", description: "", category: "board",
-            defaultEnabled: true, enabled: false, capabilityPresent: nil)]
-        XCTAssertFalse(model.pagedDoneHistoryEnabled)
-        model.applyEventForTest(.featureFlagSet(name: "paged_done_history", enabled: true))
-        XCTAssertTrue(model.pagedDoneHistoryEnabled)
-        model.featureFlags = []
-        XCTAssertTrue(model.pagedDoneHistoryEnabled)
-    }
 }

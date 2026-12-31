@@ -102,7 +102,6 @@ fn map_query_row(row: &Row) -> rusqlite::Result<ExecutionQueryRow> {
 #[work_db_boundary::instrument]
 impl WorkDb {
     pub fn query_executions(&self, query: &ExecutionQuery) -> Result<ExecutionQueryResult> {
-        let conn = self.connect()?;
         let (predicate, values) = filters(query);
         let mut result = ExecutionQueryResult::default();
         for dimension in &query.group_by {
@@ -120,10 +119,7 @@ impl WorkDb {
                  {SOURCE} WHERE {predicate}
                  ORDER BY CAST(e.created_at AS INTEGER) DESC, e.id"
             );
-            result.rows = collect_rows(
-                conn.prepare(&sql)?
-                    .query_map(rusqlite::params_from_iter(values), map_query_row)?,
-            )?;
+            result.rows = self.query_vec(&sql, rusqlite::params_from_iter(values), map_query_row)?;
         } else {
             let columns = result
                 .group_by
@@ -141,19 +137,16 @@ impl WorkDb {
                 "SELECT {columns}, COUNT(*) {SOURCE} WHERE {predicate}
                  GROUP BY {columns} ORDER BY {columns}"
             );
-            result.groups = collect_rows(conn.prepare(&sql)?.query_map(
-                rusqlite::params_from_iter(values),
-                |row| {
-                    let mut keys = std::collections::BTreeMap::new();
-                    for (index, dimension) in result.group_by.iter().enumerate() {
-                        keys.insert(dimension.as_str().to_owned(), row.get(index)?);
-                    }
-                    Ok(ExecutionQueryGroup {
-                        keys,
-                        count: row.get(result.group_by.len())?,
-                    })
-                },
-            )?)?;
+            result.groups = self.query_vec(&sql, rusqlite::params_from_iter(values), |row| {
+                let mut keys = std::collections::BTreeMap::new();
+                for (index, dimension) in result.group_by.iter().enumerate() {
+                    keys.insert(dimension.as_str().to_owned(), row.get(index)?);
+                }
+                Ok(ExecutionQueryGroup {
+                    keys,
+                    count: row.get(result.group_by.len())?,
+                })
+            })?;
         }
         Ok(result)
     }

@@ -46,20 +46,9 @@ pub(crate) fn get_spoke_applied_write_on(
 ) -> Result<Option<SpokeAppliedWrite>> {
     Ok(conn
         .query_row(
-            "SELECT application_key, host_id, contract, accepted, reason, result_json, created_at_ms
-               FROM spoke_applied_writes WHERE application_key = ?1",
+            &format!("{SELECT_APPLIED_WRITE} WHERE application_key = ?1"),
             [application_key],
-            |row| {
-                Ok(SpokeAppliedWrite {
-                    application_key: row.get(0)?,
-                    host_id: row.get(1)?,
-                    contract: row.get(2)?,
-                    accepted: row.get::<_, i64>(3)? != 0,
-                    reason: row.get(4)?,
-                    result_json: row.get(5)?,
-                    created_at_ms: row.get(6)?,
-                })
-            },
+            map_applied_write,
         )
         .optional()?)
 }
@@ -344,13 +333,51 @@ fn map_effect(row: &Row<'_>) -> rusqlite::Result<SpokeEffect> {
 const EFFECT_COLUMNS: &str =
     "host_id, journal_id, sequence, effect_kind, effect_key, state, payload, attempts, rejections, last_error";
 
+sql_table_mapper! {
+    const SELECT_APPLIED_WRITE from "spoke_applied_writes";
+    fn map_applied_write -> SpokeAppliedWrite {
+        application_key, host_id, contract, accepted: flag, reason, result_json, created_at_ms,
+    }
+}
+
+sql_table_mapper! {
+    const SELECT_INGRESS_ROW from "spoke_ingress";
+    fn map_ingress_row -> SpokeIngressRow {
+        sequence: (|row: &Row<'_>, index| row.get::<_, i64>(index).map(|n| n as u64)),
+        frame,
+        epoch: (|row: &Row<'_>, index| Ok::<_, rusqlite::Error>(row.get::<_, i64>(index)? as u32)),
+        features, observed_at_ms,
+    }
+}
+
+sql_table_mapper! {
+    const SELECT_TURN_STATE from "spoke_turn_state";
+    fn map_turn_state -> SpokeTurnState {
+        execution_id,
+        assignment_generation: (|row: &Row<'_>, index| row.get::<_, i64>(index).map(|n| n as u64)),
+        parked: flag,
+    }
+}
+
+sql_table_mapper! {
+    const SELECT_PANE_OBSERVATION from "spoke_pane_observations";
+    fn map_pane_observation -> SpokePaneObservation {
+        execution_id,
+        assignment_generation: (|row: &Row<'_>, index| row.get::<_, i64>(index).map(|n| n as u64)),
+        host_id, life, session, pane_id,
+        pid: (|row: &Row<'_>, index| row.get::<_, i64>(index).map(|n| n as u64)),
+        exit_code, boot_id,
+        source_sequence: (|row: &Row<'_>, index| row.get::<_, i64>(index).map(|n| n as u64)),
+        observed_at_ms,
+    }
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Every host with received records its projection has not yet applied,
     /// least-recently-served ordering left to the caller.
     pub fn spoke_hosts_behind(&self) -> Result<Vec<SpokeProjectionPosition>> {
-        let conn = self.connect()?;
-        let mut statement = conn.prepare(
+        self.query_vec(
             "SELECT j.host_id, j.journal_id, j.received,
                     CASE WHEN p.journal_id = j.journal_id THEN p.applied ELSE 0 END,
                     p.journal_id
@@ -358,25 +385,22 @@ impl WorkDb {
               WHERE j.received >
                     COALESCE(CASE WHEN p.journal_id = j.journal_id THEN p.applied END, 0)
               ORDER BY j.host_id",
-        )?;
-        let rows = statement.query_map([], position_row)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+            [],
+            position_row,
+        )
     }
 
     /// One host's receipt and application cursors, if it has a journal.
     pub fn spoke_projection_position(&self, host_id: &str) -> Result<Option<SpokeProjectionPosition>> {
-        Ok(self
-            .connect()?
-            .query_row(
-                "SELECT j.host_id, j.journal_id, j.received,
+        self.query_opt(
+            "SELECT j.host_id, j.journal_id, j.received,
                         CASE WHEN p.journal_id = j.journal_id THEN p.applied ELSE 0 END,
                         p.journal_id
                    FROM spoke_journals j LEFT JOIN spoke_projection p ON p.host_id = j.host_id
                   WHERE j.host_id = ?1",
-                [host_id],
-                position_row,
-            )
-            .optional()?)
+            [host_id],
+            position_row,
+        )
     }
 
     /// Up to `limit` stored frames after `after`, in sequence order.
@@ -387,22 +411,15 @@ impl WorkDb {
         after: u64,
         limit: u32,
     ) -> Result<Vec<SpokeIngressRow>> {
-        let conn = self.connect()?;
-        let mut statement = conn.prepare(
-            "SELECT sequence, frame, epoch, features, observed_at_ms FROM spoke_ingress
+        self.query_vec(
+            &format!(
+                "{SELECT_INGRESS_ROW}
               WHERE host_id = ?1 AND journal_id = ?2 AND sequence > ?3
-              ORDER BY sequence LIMIT ?4",
-        )?;
-        let rows = statement.query_map(params![host_id, journal_id, after as i64, limit], |row| {
-            Ok(SpokeIngressRow {
-                sequence: row.get::<_, i64>(0)? as u64,
-                frame: row.get(1)?,
-                epoch: row.get::<_, i64>(2)? as u32,
-                features: row.get(3)?,
-                observed_at_ms: row.get(4)?,
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+              ORDER BY sequence LIMIT ?4"
+            ),
+            params![host_id, journal_id, after as i64, limit],
+            map_ingress_row,
+        )
     }
 
     /// Whether advancing the cursor past `sequence` would succeed, without
@@ -505,48 +522,47 @@ impl WorkDb {
 
     /// The stored effect with this identity, if any.
     pub fn spoke_effect(&self, host_id: &str, kind: &str, key: &str) -> Result<Option<SpokeEffect>> {
-        Ok(self
-            .connect()?
-            .query_row(
-                &format!(
-                    "SELECT {EFFECT_COLUMNS} FROM spoke_effects
+        self.query_opt(
+            &format!(
+                "SELECT {EFFECT_COLUMNS} FROM spoke_effects
                       WHERE host_id = ?1 AND effect_kind = ?2 AND effect_key = ?3"
-                ),
-                params![host_id, kind, key],
-                map_effect,
-            )
-            .optional()?)
+            ),
+            params![host_id, kind, key],
+            map_effect,
+        )
     }
 
     /// Up to `limit` pending effects per host, oldest record first within each
     /// host. A bound per host so one unreachable host cannot fill the batch
     /// and starve every later host.
     pub fn pending_spoke_effects(&self, limit: u32) -> Result<Vec<SpokeEffect>> {
-        let conn = self.connect()?;
-        let mut statement = conn.prepare(&format!(
-            "SELECT {EFFECT_COLUMNS} FROM (
+        self.query_vec(
+            &format!(
+                "SELECT {EFFECT_COLUMNS} FROM (
                 SELECT {EFFECT_COLUMNS},
                        ROW_NUMBER() OVER (PARTITION BY host_id ORDER BY sequence, effect_kind) AS rn
                   FROM spoke_effects
                  WHERE state = 'pending' AND effect_kind != 'pending_observation'
              ) WHERE rn <= ?1
              ORDER BY host_id, sequence, effect_kind"
-        ))?;
-        let rows = statement.query_map([limit], map_effect)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+            ),
+            [limit],
+            map_effect,
+        )
     }
 
     /// Pending completion work parked so the host cursor can move: Stop and
     /// proposal observations waiting for transcript or artifact bytes.
     pub fn pending_spoke_observations(&self) -> Result<Vec<SpokeEffect>> {
-        let conn = self.connect()?;
-        let mut statement = conn.prepare(&format!(
-            "SELECT {EFFECT_COLUMNS} FROM spoke_effects
+        self.query_vec(
+            &format!(
+                "SELECT {EFFECT_COLUMNS} FROM spoke_effects
               WHERE state = 'pending' AND effect_kind = 'pending_observation'
               ORDER BY host_id, sequence"
-        ))?;
-        let rows = statement.query_map([], map_effect)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+            ),
+            [],
+            map_effect,
+        )
     }
 
     /// Whether this run already has a parked observation waiting to apply.
@@ -619,8 +635,7 @@ impl WorkDb {
 
     /// Per-host projection health. Hosts with no journal are omitted.
     pub fn spoke_projection_status(&self) -> Result<Vec<SpokeProjectionStatus>> {
-        let conn = self.connect()?;
-        let mut statement = conn.prepare(
+        self.query_vec(
             "SELECT j.host_id, j.journal_id, j.received,
                     CASE WHEN p.journal_id = j.journal_id THEN p.applied ELSE 0 END,
                     p.journal_id,
@@ -631,18 +646,18 @@ impl WorkDb {
                     p.stalled_since_ms
                FROM spoke_journals j LEFT JOIN spoke_projection p ON p.host_id = j.host_id
               ORDER BY j.host_id",
-        )?;
-        let rows = statement.query_map([], |row| {
-            Ok(SpokeProjectionStatus {
-                position: position_row(row)?,
-                pending_effects: row.get::<_, i64>(5)? as u64,
-                failed_effects: row.get::<_, i64>(6)? as u64,
-                halt_reason: row.get(7)?,
-                stall_reason: row.get(8)?,
-                stalled_since_ms: row.get(9)?,
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+            [],
+            |row| {
+                Ok(SpokeProjectionStatus {
+                    position: position_row(row)?,
+                    pending_effects: row.get::<_, i64>(5)? as u64,
+                    failed_effects: row.get::<_, i64>(6)? as u64,
+                    halt_reason: row.get(7)?,
+                    stall_reason: row.get(8)?,
+                    stalled_since_ms: row.get(9)?,
+                })
+            },
+        )
     }
 
     /// Keep the newest pane observation of an assignment. Returns whether it
@@ -762,16 +777,7 @@ impl WorkDb {
 
     /// Every stored main-session turn, for rebuilding memory after a restart.
     pub fn spoke_turn_states(&self) -> Result<Vec<SpokeTurnState>> {
-        let conn = self.connect()?;
-        let mut statement = conn.prepare("SELECT execution_id, assignment_generation, parked FROM spoke_turn_state")?;
-        let rows = statement.query_map([], |row| {
-            Ok(SpokeTurnState {
-                execution_id: row.get(0)?,
-                assignment_generation: row.get::<_, i64>(1)? as u64,
-                parked: row.get::<_, i64>(2)? != 0,
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        self.query_vec(SELECT_TURN_STATE, [], map_turn_state)
     }
 
     /// Drop stored turn state when the assignment is released.
@@ -783,31 +789,14 @@ impl WorkDb {
 
     /// The newest pane observation of the execution's latest assignment.
     pub fn spoke_pane_observation(&self, execution_id: &str) -> Result<Option<SpokePaneObservation>> {
-        Ok(self
-            .connect()?
-            .query_row(
-                "SELECT execution_id, assignment_generation, host_id, life, session, pane_id, pid,
-                        exit_code, boot_id, source_sequence, observed_at_ms
-                   FROM spoke_pane_observations WHERE execution_id = ?1
-                  ORDER BY assignment_generation DESC LIMIT 1",
-                [execution_id],
-                |row| {
-                    Ok(SpokePaneObservation {
-                        execution_id: row.get(0)?,
-                        assignment_generation: row.get::<_, i64>(1)? as u64,
-                        host_id: row.get(2)?,
-                        life: row.get(3)?,
-                        session: row.get(4)?,
-                        pane_id: row.get(5)?,
-                        pid: row.get::<_, i64>(6)? as u64,
-                        exit_code: row.get(7)?,
-                        boot_id: row.get(8)?,
-                        source_sequence: row.get::<_, i64>(9)? as u64,
-                        observed_at_ms: row.get(10)?,
-                    })
-                },
-            )
-            .optional()?)
+        self.query_opt(
+            &format!(
+                "{SELECT_PANE_OBSERVATION} WHERE execution_id = ?1
+                  ORDER BY assignment_generation DESC LIMIT 1"
+            ),
+            [execution_id],
+            map_pane_observation,
+        )
     }
 }
 

@@ -106,6 +106,7 @@ pub enum NavigatorHumanAction {
     Question,
     Input,
     Intervention,
+    HumanTask,
     Review,
     Merge,
     #[serde(other)]
@@ -236,6 +237,7 @@ impl NavigatorHumanAction {
             Self::Question => "Answer",
             Self::Input => "Input needed",
             Self::Intervention => "Intervention",
+            Self::HumanTask => "Your task",
             Self::Review => "Review",
             Self::Merge => "Ready to merge",
             Self::Unknown => "Unknown",

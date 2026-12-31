@@ -110,14 +110,14 @@ enum PrototypeCapture {
                          extraSettle: state.revealRequest != nil)
     }
 
-    static func render<V: View>(_ view: V, size: NSSize, dark: Bool, extraSettle: Bool = false) async throws -> NSBitmapImageRep {
+    static func render<V: View>(_ view: V, size: NSSize, dark: Bool, extraSettle: Bool = false,
+                                prepare: ((NSView) async throws -> Void)? = nil) async throws -> NSBitmapImageRep {
         let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
         NSApplication.shared.appearance = appearance
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.appearance = appearance
-        let host = NSHostingView(rootView: view)
-        host.frame = NSRect(origin: .zero, size: size)
+        let host = PrototypeDelegate.contentRoot(view, size: size)
         window.contentView = host
         defer { window.contentView = nil; window.close() }
         // Keep this real NSWindow unordered. SwiftUI and the diff view still
@@ -137,6 +137,11 @@ enum PrototypeCapture {
                 try await Task.sleep(for: .milliseconds(80))
                 host.layoutSubtreeIfNeeded()
             }
+        }
+        try await prepare?(host)
+        if prepare != nil {
+            try await Task.sleep(for: .milliseconds(500))
+            host.layoutSubtreeIfNeeded()
         }
         let result = try bitmap(size: size)
         appearance?.performAsCurrentDrawingAppearance { host.cacheDisplay(in: host.bounds, to: result) }

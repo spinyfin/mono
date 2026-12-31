@@ -13,10 +13,8 @@ use boss_protocol::{MergeClickHistoryFilter, MergeClickHistoryReport, MergeEngin
 /// Receipts are loaded for at most this many work items on an unscoped read.
 const MAX_RECEIPT_ITEMS: usize = 200;
 
-pub(super) async fn handle_get_merge_click_history(ctx: Dispatch, req: FrontendRequest) {
-    let FrontendRequest::GetMergeClickHistory { filter } = req else {
-        unreachable!()
-    };
+pub(super) async fn handle_get_merge_click_history(ctx: Dispatch, req: rpc::GetMergeClickHistory) {
+    let rpc::GetMergeClickHistory { filter } = req;
     if !ctx
         .server_state
         .feature_flags

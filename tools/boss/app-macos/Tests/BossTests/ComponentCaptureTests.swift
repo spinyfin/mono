@@ -235,6 +235,36 @@ final class ComponentCaptureTests: XCTestCase {
         }
     }
 
+    func testTokenUsageRoutingSceneBuildsEveryDocumentedState() throws {
+        let scene = try XCTUnwrap(ComponentCaptureRegistry.scene(named: "token-usage-routing"))
+        XCTAssertFalse(scene.states.isEmpty)
+        for state in scene.states {
+            let context = ComponentCaptureContext(
+                state: state,
+                fixtureFile: nil,
+                arguments: [],
+                size: scene.defaultSize,
+                appearance: .light
+            )
+            _ = try scene.makeView(context)
+        }
+    }
+
+    func testWorkItemRouteSceneBuildsEveryDocumentedState() throws {
+        let scene = try XCTUnwrap(ComponentCaptureRegistry.scene(named: "work-item-route"))
+        XCTAssertFalse(scene.states.isEmpty)
+        for state in scene.states {
+            let context = ComponentCaptureContext(
+                state: state,
+                fixtureFile: nil,
+                arguments: [],
+                size: scene.defaultSize,
+                appearance: .light
+            )
+            _ = try scene.makeView(context)
+        }
+    }
+
     func testEngineHealthBannerSceneBuildsEveryDocumentedState() throws {
         let scene = try XCTUnwrap(ComponentCaptureRegistry.scene(named: "engine-health-banner"))
         XCTAssertFalse(scene.states.isEmpty)

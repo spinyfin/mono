@@ -33,6 +33,8 @@ boss-engine-recovery = { path = "../recovery" }
 boss-engine-test-support = { path = "../engine-test-support" }
 boss-review-guide = { path = "../review-guide" }
 boss-work-db-fixtures = { path = "../work-db-fixtures" }
+boss-work-db = { path = "../work-db" }
+boss-engine-storage-values = { path = "../storage-values" }
 boss-execution-contracts = { path = "../execution-contracts", features = ["test-support"] }
 boss-host-execution = { path = "../host-execution" }
 boss-tmux = { path = "../../tmux" }

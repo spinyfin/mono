@@ -69,7 +69,8 @@ impl WorkDb {
                 "architectural_mismatch is no longer an allowed exit for conflict resolution {attempt_id}: the repo \
                  owner has decided how to proceed. Resolve the conflicts against the refactored code, porting the \
                  change's intent onto the new layout, and push. If the work is bigger than this attempt's sizing, \
-                 keep going and call `\"$BOSS_BIN\" propose effort-escalation --level <trivial|small|medium|large|max> --reason \"<why>\"`"
+                 keep going and call `\"$BOSS_BIN\" propose effort-escalation --level <trivial|small|medium|large|max> --reason \"<why>\"`. \
+                 Only a human can set `max`; a worker request for it is recorded without changing the run"
             );
         }
         let evidence = evidence.ok_or_else(|| {
@@ -121,30 +122,26 @@ impl WorkDb {
     /// Ready executions that still carry operator-forced admission, so the
     /// drain can admit them through the pause and the focus set.
     pub fn operator_forced_ready_execution_ids(&self) -> Result<std::collections::HashSet<String>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
+        let ids = self.query_vec(
             "SELECT id FROM work_executions
              WHERE operator_forced_admission = 1 AND status = 'ready'",
+            [],
+            |row| row.get::<_, String>(0),
         )?;
-        let ids = stmt
-            .query_map([], |row| row.get(0))?
-            .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
-        Ok(ids)
+        Ok(ids.into_iter().collect())
     }
 
     /// Whether `execution_id` currently carries operator-forced admission.
     pub fn execution_has_operator_forced_admission(&self, execution_id: &str) -> Result<bool> {
         Ok(self
-            .connect()?
-            .query_row(
+            .query_opt(
                 "SELECT operator_forced_admission FROM work_executions WHERE id = ?1",
                 [execution_id],
                 |row| {
                     let flag: i64 = row.get(0)?;
                     Ok(flag != 0)
                 },
-            )
-            .optional()?
+            )?
             .unwrap_or(false))
     }
 }
@@ -454,7 +451,7 @@ fn force_merge_block(question: &OperatorQuestionView, timestamp: &str, actor: &s
 - **Question the previous worker asked:** {}\n\
 - **{author} chose:** {CONFLICT_MISMATCH_CHOICE_FORCE_MERGE}\n\
 - **The worker's explanation:** {}\n\n\
-Resolve the conflicts in place against the refactored code on the base branch: study where the code now lives and apply this PR's change there, preserving the PR's behaviour and every earlier review fix. `architectural_mismatch` is no longer an allowed exit for this attempt, and the engine will refuse it. If the work is bigger than this attempt's sizing, keep going and call `\"$BOSS_BIN\" propose effort-escalation --level <trivial|small|medium|large|max> --reason \"<why>\"`. This decides exactly the question above and nothing broader: it does not authorize bypassing any check.\n",
+Resolve the conflicts in place against the refactored code on the base branch: study where the code now lives and apply this PR's change there, preserving the PR's behaviour and every earlier review fix. `architectural_mismatch` is no longer an allowed exit for this attempt, and the engine will refuse it. If the work is bigger than this attempt's sizing, keep going and call `\"$BOSS_BIN\" propose effort-escalation --level <trivial|small|medium|large|max> --reason \"<why>\"`. Only a human can set `max`; a worker request for it is recorded without changing the run. This decides exactly the question above and nothing broader: it does not authorize bypassing any check.\n",
         question.text, question.explanation
     )
 }
@@ -470,7 +467,7 @@ fn port_brief(attempt: &ConflictResolution, question: &OperatorQuestionView, tim
 - Port this PR's change onto that layout, or rebuild it there, putting code where it now lives. Rebasing and mapping the moved code commit by commit is a good way to keep the history reviewable. Push the result to the existing PR branch.\n\
 - Preserve the PR's behaviour and every earlier review fix already on the PR. Read the PR's review history and make sure each fix survives the port.\n\
 - Moved or deleted files, split or renamed modules and crates, newly private helpers, migrations that must move to another crate's sequence, and every commit conflicting are all part of this work. They are never a reason to stop.\n\
-- This is a port, so it is sized as one. Do not stop on the ground of architectural mismatch: the engine refuses that exit for this attempt. If the work turns out to be bigger than its sizing, keep going and call `\"$BOSS_BIN\" propose effort-escalation --level <trivial|small|medium|large|max> --reason \"<why>\"`.\n\
+- This is a port, so it is sized as one. Do not stop on the ground of architectural mismatch: the engine refuses that exit for this attempt. If the work turns out to be bigger than its sizing, keep going and call `\"$BOSS_BIN\" propose effort-escalation --level <trivial|small|medium|large|max> --reason \"<why>\"`. Only a human can set `max`; a worker request for it is recorded without changing the run.\n\
 - Verify GitHub reports the PR mergeable after you push.\n\n\
 ## What the previous worker found\n\n\
 {}\n",

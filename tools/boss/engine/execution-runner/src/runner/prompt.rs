@@ -59,24 +59,11 @@ pub(super) struct ExecutionPromptParams<'a> {
     pub review_signal_checks: fn(&str) -> &'static [&'static str],
     #[builder(default)]
     revision_parent_is_design: bool,
-    /// The `project_plan_value_review` kill switch: tell authors of a project
-    /// plan what the value checks require.
-    #[builder(default)]
-    project_plan_value_review: bool,
-    /// The `project_plan_scope_review` kill switch: require `Scope vs. the ask`
-    /// first in design docs and tell design authors/revisions what scope
-    /// checks require.
-    #[builder(default)]
-    project_plan_scope_review: bool,
     /// The `project_plan_unrequested_scope_review` kill switch: instruct design
     /// authors/revisions to leave out unrequested additions and measure scope
     /// against the original ask rather than earlier drafts.
     #[builder(default = true)]
     project_plan_unrequested_scope_review: bool,
-    /// The `project_plan_keep_approved_entries` kill switch: tell revisions of
-    /// a design to resubmit the plan only when its entries change.
-    #[builder(default)]
-    project_plan_keep_approved_entries: bool,
     #[builder(default)]
     append_fix_commits: bool,
     #[builder(default)]
@@ -273,10 +260,7 @@ fn compose_execution_prompt_body(
         append_fix_commits,
         main_red_resume,
         revision_parent_is_design,
-        project_plan_value_review,
-        project_plan_scope_review,
         project_plan_unrequested_scope_review,
-        project_plan_keep_approved_entries,
         execution,
         work_item,
         parent_project,
@@ -476,12 +460,9 @@ fn compose_execution_prompt_body(
                 prompt.push_str(&compose_design_directive(
                     parent_project,
                     design_guidance,
-                    project_plan_scope_review,
                     project_plan_unrequested_scope_review,
                 ));
-                if project_plan_value_review {
-                    prompt.push_str(design::PROJECT_PLAN_VALUE_REQUIREMENTS);
-                }
+                prompt.push_str(design::PROJECT_PLAN_VALUE_REQUIREMENTS);
             }
         }
         ExecutionKind::InvestigationImplementation => {
@@ -499,10 +480,7 @@ fn compose_execution_prompt_body(
                     .append_fix_commits(append_fix_commits)
                     .main_red_resume(main_red_resume)
                     .revision_parent_is_design(revision_parent_is_design)
-                    .project_plan_value_review(project_plan_value_review)
-                    .project_plan_scope_review(project_plan_scope_review)
                     .project_plan_unrequested_scope_review(project_plan_unrequested_scope_review)
-                    .project_plan_keep_approved_entries(project_plan_keep_approved_entries)
                     .recovered_work(bookmark_recovery.is_some_and(|(_, has_work)| *has_work))
                     .run_done_proposals_seam_enabled(run_done_proposals_seam_enabled)
                     .maybe_bazel_workspace(bazel_workspace)
@@ -969,11 +947,6 @@ pub(super) fn with_bazel_caching_rule(prompt: String) -> String {
     insert_under_opening_line(prompt, bazel_caching_rule_text())
 }
 
-/// Append cache policy without splitting a pinned template.
-pub(super) fn append_bazel_caching_rule(prompt: String) -> String {
-    format!("{prompt}{}", bazel_caching_rule_text())
-}
-
 fn bazel_caching_rule_text() -> &'static str {
     "\n**Trust Bazel's caching.** Bazel's action cache, disk cache and remote cache are reliable. Never disable, bypass or bust them in CI steps, scripts, verification gates, or as a debugging reflex. That means no `--disk_cache=` overrides, no `--remote_accept_cached=false`, no `--noremote_*` or `--nouse_action_cache`, no `bazel clean` \"to be sure\", no cache-key-busting env/`--action_env` changes, and no \"rebuild uncached and compare\" determinism checks. If a result looks stale, treat it as a defect to root-cause (an undeclared input, a non-hermetic action, a toolchain auto-detection leak) and fix that. Never route around the cache. The one documented exception is `bazel clean --expunge` to repair Xcode/Apple-toolchain config after an Xcode or macOS upgrade.\n"
 }
@@ -1171,19 +1144,38 @@ pub(crate) fn deferred_scope_directive() -> String {
      If you consciously decide to narrow scope — implement part of what was asked and \
      deliberately leave a piece undone rather than doing it — call `\"$BOSS_BIN\" propose \
      deferred-scope` once per deferred item during the run, with an explicit `--category`:\n\n\
-     - `--category later`: a coherent, worker-executable unit that can run in a later PR. Stored \
-       as a candidate for reviewer triage before any task is created (and gated on this PR's \
-       chain if kept).\n\
+     - `--category later`: a coherent, worker-executable unit that can run in a later PR. Also \
+       say what you propose becomes of it: `--outcome file` with `--follow-up-title`, a \
+       `--follow-up-description` (or `--follow-up-description-file`) another worker can execute cold, and \
+       `--fits-one-pr <yes|no>`; or `--outcome drop --drop-reason \"<why it is not worth \
+       doing>\"`. This is a proposal that is reviewed and decided later: declaring the work \
+       files nothing, so never write that a follow-up exists or will start.\n\
      - `--category blocked`: work this run could not perform because of missing access, \
        credentials, hardware/environment, an owner-only decision, or another external constraint. \
-       Never creates a task or candidate; requires `--blocker-kind \
+       Records a gap; required human setup is reviewed before any task is created. Requires `--blocker-kind \
        <access|credentials|hardware-environment|owner-decision|other>` and `--unblock \
        \"<what unblocks it>\"`. When `--blocker-kind owner-decision`, also attach one compact \
        structured question (`--question`, `--answer-type <yes-no|multiple-choice>`, and \
        `--explanation-file`).\n\n\
+     **Required manual setup:** if a PR ships switched off or incomplete because a person must act, \n\
+     propose it using `deferred-scope --category blocked --blocker-kind credentials` (or access, \n\
+     hardware-environment, other) with `--human-setup-file /absolute/path/setup.json`, as well as \n\
+     `--summary`, `--reason`, and `--unblock`. Do not leave it only in the PR body. The JSON fields \n\
+     are `action`, `nonfunctional_without` (what stays broken or switched off), `human_only_reason`, \n\
+     `steps` (one checklist array), `before_merge`, `completion`, and optional `waiting_work_items` \n\
+     (existing item selectors). All text fields and the checklist must be nonempty.\n\
+     The bar is high: without the action the work cannot function or be completed; only a person \n\
+     can do it (sign in, accept terms, create/export credentials, buy something, touch a device); \n\
+     and it is a specific action with a clear end. If an agent has access, the agent does it. \n\
+     Never propose a human task for verification, testing, reviewing, trying it out, watching \n\
+     results, measurements, screenshots, deciding later, merging a PR, or optional improvements. \n\
+     A check may finish required setup but never justify the task. One setup is one task with \n\
+     a checklist. Name only existing work that cannot succeed until setup is complete. Each \n\
+     report is checked against this bar: uncertainty is rejected with a reason, and accepted \n\
+     reports create or update the human task in the same project. Submission does not mean a task exists.\n\n\
      Examples:\n\n\
      ```\n\
-     \"$BOSS_BIN\" propose deferred-scope --category later --summary \"wiring for the third data source\" --reason \"separate ingestion pipeline; kept out of this wiring-only PR\"\n\
+     \"$BOSS_BIN\" propose deferred-scope --category later --summary \"wiring for the third data source\" --reason \"separate ingestion pipeline; kept out of this wiring-only PR\" --outcome file --follow-up-title \"Wire up the third data source\" --follow-up-description \"Connect the third data source to the ingestion pipeline and cover it with tests.\" --fits-one-pr yes\n\
      \"$BOSS_BIN\" propose deferred-scope --category blocked --blocker-kind access --unblock \"grant read access to the staging cluster\" --summary \"live staging latency measurement\" --reason \"worker sandbox has no staging cluster access\"\n\
      ```\n\n\
      Submission is synchronous and validated immediately — missing `--category` or incomplete \
@@ -1386,12 +1378,8 @@ struct RevisionDirectiveOpts<'a> {
     main_red_resume: bool,
     #[builder(default)]
     revision_parent_is_design: bool,
-    project_plan_value_review: bool,
-    project_plan_scope_review: bool,
     #[builder(default = true)]
     project_plan_unrequested_scope_review: bool,
-    #[builder(default)]
-    project_plan_keep_approved_entries: bool,
     recovered_work: bool,
     run_done_proposals_seam_enabled: bool,
     bazel_workspace: Option<bool>,
@@ -1421,10 +1409,7 @@ fn compose_revision_directive(
         append_fix_commits,
         main_red_resume,
         revision_parent_is_design,
-        project_plan_value_review,
-        project_plan_scope_review,
         project_plan_unrequested_scope_review,
-        project_plan_keep_approved_entries,
         recovered_work,
         run_done_proposals_seam_enabled,
         bazel_workspace,
@@ -1464,19 +1449,13 @@ fn compose_revision_directive(
     out.push_str("Expected outcome for this run:\n");
     if revision_parent_is_design {
         out.push_str(&design::project_plan_submission_block());
-        if project_plan_value_review {
-            out.push_str(design::PROJECT_PLAN_VALUE_REQUIREMENTS);
+        out.push_str(design::PROJECT_PLAN_VALUE_REQUIREMENTS);
+        if project_plan_unrequested_scope_review {
+            out.push_str(design::PROJECT_PLAN_SCOPE_REQUIREMENTS_WITH_UNREQUESTED_CHECK);
+        } else {
+            out.push_str(design::PROJECT_PLAN_SCOPE_REQUIREMENTS);
         }
-        if project_plan_scope_review {
-            if project_plan_unrequested_scope_review {
-                out.push_str(design::PROJECT_PLAN_SCOPE_REQUIREMENTS_WITH_UNREQUESTED_CHECK);
-            } else {
-                out.push_str(design::PROJECT_PLAN_SCOPE_REQUIREMENTS);
-            }
-        }
-        if project_plan_keep_approved_entries {
-            out.push_str(&design::project_plan_revision_unchanged_entries());
-        }
+        out.push_str(&design::project_plan_revision_unchanged_entries());
     }
     out.push_str("- This is a **REVISION** task. Your deliverable is an update to an EXISTING pull request — typically a new commit on the PR branch, or a rebase if that is all that is needed. A revision never opens a new PR. The engine preserves unpublished workspace edits at teardown.\n");
     out.push_str(&format!("- The parent PR is #{pr_number} at {parent_pr_url}.\n"));

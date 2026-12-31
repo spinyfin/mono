@@ -30,7 +30,7 @@ Coding executions:
 
 Not design (`product_design`, `project_design`), investigation (`investigation_implementation`), answer agents, automation triage or progression.
 
-PR review (`pr_review`) and review-guide (`pr_review_guide`) executions do not get the block either. They only read code, and most of a typical `BOSS.md` is how-to for work they cannot do. A rule a reviewer must enforce belongs in the review prompt (`tools/boss/engine/pr-review/src/blocks.rs`); reviewers can still read `BOSS.md` from their checkout. The default-on `review_prompt_omit_repo_guidance` flag controls this: switching it off puts the block back into review prompts.
+PR review (`pr_review`) and review-guide (`pr_review_guide`) executions do not get the block either. They only read code, and most of a typical `BOSS.md` is how-to for work they cannot do. A rule a reviewer must enforce belongs in the review prompt (`tools/boss/engine/pr-review/src/blocks.rs`); reviewers can still read `BOSS.md` from their checkout.
 
 The list is one exhaustive `match` in `receives_repo_boss_guidance` (`tools/boss/engine/execution-runner/src/repo_guidance.rs`), covered by a test. A new `ExecutionKind` does not compile until someone decides which side it is on. An execution that is not on the list does not even cost a GitHub read.
 

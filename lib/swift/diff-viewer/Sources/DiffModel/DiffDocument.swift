@@ -89,6 +89,53 @@ public struct DiffDocument: Sendable {
         PatchApplier.apply(file: file, documentBytes: bytes, base: base)
     }
 
+    /// Projects selected lines without applying a partial patch. Earlier omitted
+    /// edits can change line numbers, so applying an excerpt to the original is
+    /// not generally possible. Every displayed side is instead checked against
+    /// this snapshot's verified complete contents, which the excerpt retains.
+    /// Omitted regions are not expandable: they may contain other changes.
+    /// Returns nil for missing files, incomplete backing, or changed source text.
+    public func excerpt(patch: Data) -> DiffDocument? {
+        let selection = DiffDocument(patch: patch)
+        guard !selection.files.isEmpty else { return nil }
+        var bytes = selection.bytes
+        var selected: [DiffFile] = []
+        for file in selection.files {
+            guard file.error == nil, !file.isBinary,
+                  let source = files.first(where: { $0.id == file.id }), source.hasCompleteContents else { return nil }
+            let originalLines = source.hunks.flatMap(\.lines)
+            for line in file.hunks.flatMap(\.lines) where line.kind != .context {
+                guard originalLines.contains(where: {
+                    $0.kind == line.kind && $0.oldLineNumber == line.oldLineNumber && $0.newLineNumber == line.newLineNumber
+                }) else { return nil }
+            }
+            var backing: [DiffSide: FullContentBacking] = [:]
+            for side in [DiffSide.old, .new] {
+                let content = fullContent(for: source, side: side)
+                let sourceBytes = Array(content ?? Data())
+                let lines = splitFileLines(sourceBytes, in: 0..<sourceBytes.count)
+                for line in file.hunks.flatMap(\.lines) {
+                    guard let number = side == .old ? line.oldLineNumber : line.newLineNumber else { continue }
+                    guard number > 0, number <= lines.count else { return nil }
+                    let expected = lines[number - 1]
+                    guard line.hasNoFinalNewline == expected.hasNoFinalNewline,
+                          sourceBytes[expected.contentRange].elementsEqual(selection.bytes[line.byteRange]) else { return nil }
+                }
+                if let content {
+                    let start = bytes.count
+                    bytes.append(contentsOf: content)
+                    backing[side] = .byteRange(start..<bytes.count)
+                }
+            }
+            selected.append(DiffFile(id: file.id, status: source.status, oldMode: source.oldMode,
+                newMode: source.newMode, isBinary: false, isComputed: source.isComputed, rawByteRange: file.rawByteRange,
+                hunks: file.hunks, error: nil, unavailable: nil, baseRejection: nil,
+                oldContentBacking: backing[.old] ?? .none, newContentBacking: backing[.new] ?? .none,
+                hasCompleteContents: true, isExcerpt: true))
+        }
+        return DiffDocument(bytes: bytes, files: selected)
+    }
+
     private static func attachBase(_ base: Data, to parsed: DiffFile, bytes: inout [UInt8]) -> DiffFile {
         guard parsed.error == nil, !parsed.isBinary, parsed.unavailable == nil else {
             return parsed

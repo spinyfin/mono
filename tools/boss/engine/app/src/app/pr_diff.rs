@@ -7,16 +7,14 @@
 
 use super::*;
 
-pub(super) async fn handle_get_pr_diff(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_get_pr_diff(ctx: Dispatch, req: rpc::GetPrDiff) {
     let Dispatch {
         server_state,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::GetPrDiff { pr_url, refresh } = req else {
-        unreachable!()
-    };
+    let rpc::GetPrDiff { pr_url, refresh } = req;
 
     if !server_state
         .feature_flags
@@ -162,7 +160,7 @@ mod tests {
         let sink = make_sink();
         handle_get_pr_diff(
             make_ctx(&state, &sink, "req-1"),
-            FrontendRequest::GetPrDiff {
+            rpc::GetPrDiff {
                 pr_url: PR_URL.to_owned(),
                 refresh: false,
             },
@@ -191,7 +189,7 @@ mod tests {
         let sink_off = make_sink();
         handle_get_pr_diff(
             make_ctx(&state, &sink_off, "req-2"),
-            FrontendRequest::GetPrDiff {
+            rpc::GetPrDiff {
                 pr_url: PR_URL.to_owned(),
                 refresh: true,
             },
@@ -220,7 +218,7 @@ mod tests {
         boss_github::with_github_traffic_enabled_for_test(false, async {
             handle_get_pr_diff(
                 make_ctx(&state, &sink_paused, "req-paused"),
-                FrontendRequest::GetPrDiff {
+                rpc::GetPrDiff {
                     pr_url: PR_URL.to_owned(),
                     refresh: false,
                 },
@@ -242,7 +240,7 @@ mod tests {
         let sink_rl = make_sink();
         handle_get_pr_diff(
             make_ctx(&state, &sink_rl, "req-rl"),
-            FrontendRequest::GetPrDiff {
+            rpc::GetPrDiff {
                 pr_url: PR_URL.to_owned(),
                 refresh: false,
             },

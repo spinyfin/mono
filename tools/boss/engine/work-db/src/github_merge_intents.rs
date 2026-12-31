@@ -49,7 +49,12 @@ pub struct GithubMergeIntentRecordOutcome {
     pub merge_queue_state_changed: bool,
 }
 
-const GITHUB_MERGE_INTENT_COLUMNS: &str = "id, work_item_id, pr_url, head_sha, status, created_at";
+sql_table_mapper! {
+    const SELECT_GITHUB_MERGE_INTENT from "github_merge_intents";
+    fn map_github_merge_intent -> GithubMergeIntent {
+        id, work_item_id, pr_url, head_sha, status, created_at,
+    }
+}
 
 /// Record the request on the caller's transaction (see
 /// [`WorkDb::record_github_merge_intent`]).
@@ -123,17 +128,6 @@ pub(crate) fn record_github_merge_intent_in_tx(
     })
 }
 
-fn map_github_merge_intent(row: &Row<'_>) -> rusqlite::Result<GithubMergeIntent> {
-    Ok(GithubMergeIntent {
-        id: row.get(0)?,
-        work_item_id: row.get(1)?,
-        pr_url: row.get(2)?,
-        head_sha: row.get(3)?,
-        status: row.get(4)?,
-        created_at: row.get(5)?,
-    })
-}
-
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Atomically record a successful GitHub-native merge request and place
@@ -158,8 +152,11 @@ impl WorkDb {
         work_item_id: &str,
         pr_url: &str,
     ) -> Result<Option<GithubMergeIntent>> {
-        let conn = self.connect()?;
-        query_active_github_merge_intent_for_pr(&conn, work_item_id, pr_url)
+        self.query_opt(
+            &format!("{SELECT_GITHUB_MERGE_INTENT} WHERE work_item_id = ?1 AND pr_url = ?2 AND status = 'active'"),
+            params![work_item_id, pr_url],
+            map_github_merge_intent,
+        )
     }
 
     /// Retire an active intent when the PR itself reaches a terminal state.
@@ -317,29 +314,13 @@ pub(crate) fn query_active_github_merge_intent(
     conn: &Connection,
     work_item_id: &str,
 ) -> Result<Option<GithubMergeIntent>> {
-    let sql = format!(
-        "SELECT {GITHUB_MERGE_INTENT_COLUMNS} FROM github_merge_intents \
-         WHERE work_item_id = ?1 AND status = 'active'"
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    Ok(stmt
-        .query_row(params![work_item_id], map_github_merge_intent)
-        .optional()?)
-}
-
-fn query_active_github_merge_intent_for_pr(
-    conn: &Connection,
-    work_item_id: &str,
-    pr_url: &str,
-) -> Result<Option<GithubMergeIntent>> {
-    let sql = format!(
-        "SELECT {GITHUB_MERGE_INTENT_COLUMNS} FROM github_merge_intents \
-         WHERE work_item_id = ?1 AND pr_url = ?2 AND status = 'active'"
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    Ok(stmt
-        .query_row(params![work_item_id, pr_url], map_github_merge_intent)
-        .optional()?)
+    conn.query_row(
+        &format!("{SELECT_GITHUB_MERGE_INTENT} WHERE work_item_id = ?1 AND status = 'active'"),
+        params![work_item_id],
+        map_github_merge_intent,
+    )
+    .optional()
+    .map_err(Into::into)
 }
 
 #[cfg(test)]

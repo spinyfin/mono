@@ -445,22 +445,30 @@ The experiment and its split companion have been removed, and it no longer holds
 
 The experiment was approved on 2026-12-09 after a Claude spend analysis for Nov 29 to Dec 9 found post-merge reviews ran entirely on Opus: about $834 at about $2.60 per run out of about $4,960 of Claude spend. Control used Opus at medium effort; treatment changed only the model to Sonnet.
 
-### `post_merge_size_eligibility` and `post_merge_followup_bar_v2`
+### `post_merge_size_eligibility` (dropped 2026-12-31)
 
-**Both ship inert:** each experiment flag defaults off; each `_ab_split` defaults on. The repo owner can enable either key in Debug → Feature Flags to start a half-family split, disable its split flag to treat every family, or disable the key to restore control at the next trigger or verdict apply. Both require `token_experiments` and share the `post_merge_review` lane. Size eligibility has priority while splitting; once it treats all families, the follow-up bar can split on top.
+**Dropped: the saving is too small, and it skips reviews that find serious problems.** The flag was already off. The treated path, experiment and split flags, and active registry entry are removed; any frozen Deep classification qualifies for automatic post-merge review again. The key is retired and never reused. Historical arms remain readable as a finished experiment with `boss cost experiment post_merge_size_eligibility` and `boss cost rows --experiment post_merge_size_eligibility --group-by experiment_arm,pipeline_stage`.
 
-**Restarted 2026-12-16.** Bedrock runs became priced, so Bedrock families joined the population and `post_merge_followup_bar` is retired; `post_merge_followup_bar_v2` replaces it with the same treatment. The new key defaults off, so the experiment stays stopped until the repo owner runs `bossctl flags set post_merge_followup_bar_v2 on`. Old arms remain readable with `boss cost experiment post_merge_followup_bar`; do not pool them with the new key's.
+The treatment admitted PRs with more than 1,000 changed lines or 25 files, or at least two complexity flags and at least 400 changed lines. That rule remains in `boss cost review-yield` solely for historical size-eligibility breakdowns; the trigger no longer uses it. Missing pre-merge classifications and families minted by post-merge review remain excluded.
 
-| Property           | `post_merge_size_eligibility`                                                                                                                                                                  | `post_merge_followup_bar_v2`                                                                                                                                                            |
-| ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Source             | Recommendation R1 step 3.                                                                                                                                                                      | Recommendation R1 step 4.                                                                                                                                                               |
-| Treatment          | Review a merged PR only when it changed more than 1,000 lines or 25 files, or raised at least two complexity flags and changed at least 400 lines.                                             | Post-merge findings mint follow-up work only at critical or high severity, in every category.                                                                                           |
-| Control            | Any frozen Deep classification qualifies.                                                                                                                                                      | The existing gate also allows regression, duplication, deferred scope and agent-isms at lower severity.                                                                                 |
-| Preserved behavior | Uses the frozen pre-merge classification and the yield report's shared predicate. The Deep classifier is unchanged. Missing metadata and families minted by post-merge review remain excluded. | Lower findings remain on the verdict, including when a high finding mints a follow-up. They are omitted from follow-up instructions and scope decisions. Pre-merge gates are unchanged. |
-| Primary stage      | `post_merge_review`                                                                                                                                                                            | `post_merge_follow_up`                                                                                                                                                                  |
-| Guardrail          | Control-arm merged critical/high fixes from PRs the size predicate would exclude. Stop if excluded PRs yield such fixes at the rate kept PRs do.                                               | Control-arm below-bar findings whose follow-ups merged. Stop if most below-bar follow-ups merge.                                                                                        |
+The 2026-12-31 readout showed about 7% fewer post-merge tokens per merged family, but at most about $4/day saved at full rollout. Eleven control reviews the rule would have excluded led to two merged critical/high fixes. The documented stop rule was not shown to be met. The report's per-review "Not promising" headline reflects the larger reviews left after removing small ones, not evidence of increased total tokens per merged family. See [the result and caveats](token-experiments-outcomes.md#post_merge_size_eligibility).
 
-Read runs and tokens with `boss cost rows --experiment <key> --group-by experiment_arm,pipeline_stage`; read follow-ups per merged PR with `boss cost experiment <key>`. Use `boss cost review-yield --experiment <key>` for the guardrails, including the size-excluded breakdown shared with the trigger. Post-merge review tokens are outside the report's pre-merge family cost window; use rows for those tokens.
+### `post_merge_followup_bar_v2`
+
+**Ships inert and stays off:** the experiment defaults off and its `_ab_split` defaults on. The repo owner can enable it in Debug → Feature Flags to start a half-family split, disable its split flag to treat every family, or disable the key to restore control at the next verdict apply. It requires `token_experiments` and uses the `post_merge_review` lane; the retired size-eligibility experiment no longer holds that lane.
+
+**Restarted 2026-12-16.** Bedrock runs became priced, so Bedrock families joined the population and `post_merge_followup_bar` is retired; `post_merge_followup_bar_v2` replaces it with the same treatment. Old arms remain readable with `boss cost experiment post_merge_followup_bar`; do not pool them with the new key's.
+
+| Property           | `post_merge_followup_bar_v2`                                                                                                                                                            |
+| ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Source             | Recommendation R1 step 4.                                                                                                                                                               |
+| Treatment          | Post-merge findings mint follow-up work only at critical or high severity, in every category.                                                                                           |
+| Control            | The existing gate also allows regression, duplication, deferred scope and agent-isms at lower severity.                                                                                 |
+| Preserved behavior | Lower findings remain on the verdict, including when a high finding mints a follow-up. They are omitted from follow-up instructions and scope decisions. Pre-merge gates are unchanged. |
+| Primary stage      | `post_merge_follow_up`                                                                                                                                                                  |
+| Guardrail          | Control-arm below-bar findings whose follow-ups merged. Stop if most below-bar follow-ups merge.                                                                                        |
+
+Read runs and tokens with `boss cost rows --experiment post_merge_followup_bar_v2 --group-by experiment_arm,pipeline_stage`; read follow-ups per merged PR with `boss cost experiment post_merge_followup_bar_v2`. Use `boss cost review-yield --experiment post_merge_followup_bar_v2` for the guardrail. Post-merge review tokens are outside the report's pre-merge family cost window; use rows for those tokens.
 
 <a id="revision_gate_bar"></a>
 
@@ -547,7 +555,7 @@ The 30-day pattern is the same: round 1 1,642 → 700, round 2 1,130 → 226, ro
 
 **Exclusion with `codex_reasoning_effort`.** As for the severity bar: it changes the effort of Codex review-finding revisions, so while it splits, this experiment is held.
 
-**Reading it.** `boss cost experiment single_review_pass`. The primary stage is `review_finding_revision`; read it with `pre_merge_review` and `review_supervisor` in the per-stage line, then total tokens per family, merge rate and time to merge. The `tokens/merged family by review round` line gives reviewer and revision tokens for each pre-merge round, so round 1 should match between arms and later rounds should shrink in treatment. It needs `cost_review_attribution` (on by default), and it averages over merged families whose tokens were measured. Do not add `--reached-stage`: the treatment changes which families reach these stages.
+**Reading it.** `boss cost experiment single_review_pass`. The primary stage is `review_finding_revision`; read it with `pre_merge_review` and `review_supervisor` in the per-stage line, then total tokens per family, merge rate and time to merge. The `tokens/merged family by review round` line gives reviewer and revision tokens for each pre-merge round, so round 1 should match between arms and later rounds should shrink in treatment. It averages over merged families whose tokens were measured. Do not add `--reached-stage`: the treatment changes which families reach these stages.
 
 **Escapes** are on the `escapes` lines, described under [`review_fix_severity_bar`](#review_fix_severity_bar): post-merge high or critical findings, and reverts or CI repairs touching the same files within 7 days of the merge.
 
@@ -642,6 +650,34 @@ The retired key remains reserved. Historical recorded arms and outcome compariso
 ## Readout health
 
 `boss cost experiment <key>` and Token Usage → Experiments show sample health overall and by driver. The JSON `health` object contains `overall` and `by_driver` cohorts. `sample_ratio` tests enrolled treatment/control family counts against the current configured split with an exact, probability-ordering, two-sided binomial test; `warning` is true below 0.01. All-treatment allocation has no split to test: its p-value is absent and its warning is false. Historical allocation changes within a split window can explain a warning. Excluded families are listed beside the test, attributed to their unique recorded arm when possible; conflicting or absent assignments stay `unassigned`.
+
+### The headline verdict
+
+The headline reads one token mean in the experiment's primary stage, with an approximate 95% family-clustered interval on the treatment-minus-control difference. It needs 15 comparison and 15 measured families per arm.
+
+| Headline                | Meaning                                              |
+| ----------------------- | ---------------------------------------------------- |
+| Too early               | The sample is under the minimum.                     |
+| Promising               | No guard stopped it and the interval is below zero.  |
+| Not promising           | No guard stopped it and the interval is above zero.  |
+| No clear difference yet | No guard stopped it and the interval includes zero.  |
+| Cannot tell: _reason_   | A guard decided. The effect and interval still show. |
+
+The per-metric readout rows follow the same rules.
+
+**Guards.**
+
+- **Arm sizes** that do not match the configured split (p below 0.01).
+- **Too much missing data:** more than 5% of either arm's families (or runs) have missing or partial token data. 5% is the share the estimated-cost delta already tolerates. Anything left out is counted in a caveat.
+- **Uneven missing data:** the arms' left-out shares differ by at least the size of the measured relative effect, when the interval excludes zero. This assumes a left-out family is worth, in either arm alike, between nothing and twice the mean of the families kept, so a gap in the shares can move the relative effect by about that gap. It does not cover missing data whose size differs more than that, for example if only one arm loses its very largest runs.
+- **Cache writes that cannot be compared:** see below.
+- **No variation** in the samples, so there is no interval.
+
+**Arms that report different token classes.** Only cache writes can differ: every token-billed driver records input, output and cached reads. Claude reports cache writes as their own class. Grok, agy and most Codex rollouts do not, and count them inside input; agy's third-party models record them nowhere. Writes counted inside input are already in the total, so they compare with writes reported separately, and the verdict says so in a caveat. If one arm has over 5% more runs whose writes are recorded nowhere, cache writes are taken out of both arms; if that is impossible because some writes sit inside input, the headline is "Cannot tell".
+
+The default-on `experiment_verdict_tolerant_guards` flag controls these rules. Turning it off restores the earlier ones: any unmeasured run or any difference in reported classes stops a verdict, which then reads "No clear difference yet", and finished experiments are not listed.
+
+**Range.** Token Usage → Experiments reads each experiment over its whole life unless its Period control is set to Window range. Finished experiments stay in the picker.
 
 ### Standing balance checks
 

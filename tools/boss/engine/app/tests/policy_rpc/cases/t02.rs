@@ -707,7 +707,7 @@ struct ProbeAdapter {
     released_leases: std::sync::Mutex<Vec<String>>,
 }
 
-boss_execution_contracts::stub_host_adapter! { ProbeAdapter {
+boss_engine_app_fixtures::stub_host_adapter! { [boss_execution_contracts] ProbeAdapter {
     fn host_id(&self) -> &str { "zakalwe" }
     async fn force_release_lease(&self, lease_id: &str, _: Option<&str>) -> anyhow::Result<()> {
         self.released_leases.lock().unwrap().push(lease_id.to_owned());

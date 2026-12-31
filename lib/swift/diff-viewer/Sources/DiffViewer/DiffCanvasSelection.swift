@@ -19,7 +19,7 @@ enum DiffMovement {
 struct DiffDrag {
     let granularity: DiffGranularity
     /// The unit first pressed, which stays selected whichever way the drag goes.
-    let origin: DiffSelection
+    var origin: DiffSelection
     var event: NSEvent
     /// Keeps scrolling while the pointer rests outside the view.
     var timer: Timer?
@@ -35,7 +35,7 @@ extension DiffCanvasView {
     }
 
     /// The column under `point`; nil when there is only one.
-    private func side(at point: CGPoint) -> DiffSide? {
+    func side(at point: CGPoint) -> DiffSide? {
         let visible = visibleArea
         guard let layoutModel, let file = layoutModel.file(atOffset: point.y) else { return nil }
         return layoutModel.columns(inWidth: visible.width, file: file).last { point.x - visible.minX >= $0.minX }?.side
@@ -57,9 +57,9 @@ extension DiffCanvasView {
         // With another column to the right, a pointer over that one reaches only
         // as far as this one shows.
         let x = column.maxX < visible.width ? min(point.x, visible.minX + column.maxX) : point.x
-        let wraps = layoutModel.wraps(row.file)
-        let origin = wraps ? layoutModel.wrappedCodeX(column, visibleMinX: visible.minX) : layoutModel.codeX(column)
-        return offset(atX: x - origin, atY: point.y, of: line, at: row, side: side, in: layoutModel)
+        let laidOut = laidOutLine(line, at: row, side: side, in: layoutModel)
+        let origin = laidOut.wraps ? layoutModel.wrappedCodeX(column, visibleMinX: visible.minX) : layoutModel.codeX(column)
+        return offset(atX: x - origin, atY: point.y, of: line, at: row, laidOut: laidOut, in: layoutModel)
     }
 
     /// The selection a drag between two points makes.
@@ -71,19 +71,19 @@ extension DiffCanvasView {
 
     /// Past the drawn part of a cut line counts as the end of the whole line.
     private func offset(atX x: CGFloat, atY y: CGFloat? = nil, of line: DiffLine, at row: DiffRowPosition,
-                        side: DiffSide?, in layout: DiffLayout) -> DiffTextPosition {
-        let laidOut = laidOutLine(line, at: row, side: side, in: layout)
+                        laidOut: LaidOutLine, in layout: DiffLayout) -> DiffTextPosition {
         let fragIndex = fragmentIndex(atY: y, of: laidOut, row: row, in: layout)
         let fragment = laidOut.fragments[fragIndex]
         let isLast = fragIndex == laidOut.fragments.count - 1
-        if laidOut.text.isTruncated, isLast, x >= fragment.width {
-            return DiffTextPosition(row: row, offset: layout.string(of: line, inFile: row.file).utf16.count)
+        let localX = x - (fragIndex > 0 ? laidOut.continuationIndent : 0)
+        if laidOut.text.isTruncated, isLast, localX >= fragment.width {
+            return DiffTextPosition(row: row, offset: layout.string(of: line, inFile: row.file, at: row).utf16.count)
         }
         let raw: Int
-        if laidOut.wraps, x >= fragment.width {
+        if laidOut.wraps, localX >= fragment.width {
             raw = fragmentEnd(fragment, isLast: isLast, in: laidOut.text.string)
         } else {
-            let index = CTLineGetStringIndexForPosition(fragment.line, CGPoint(x: x, y: 0))
+            let index = CTLineGetStringIndexForPosition(fragment.line, CGPoint(x: localX, y: 0))
             let upper = fragmentEnd(fragment, isLast: isLast, in: laidOut.text.string)
             raw = min(max(fragment.range.lowerBound, index), upper)
         }
@@ -151,7 +151,7 @@ extension DiffCanvasView {
                 ? layoutModel.wrappedCodeX(layoutModel.column(side, inWidth: visibleArea.width, file: position.row.file),
                                            visibleMinX: visibleArea.minX)
                 : codeX(side: side, file: position.row.file, in: layoutModel)
-            x = origin + CTLineGetOffsetForStringIndex(fragment.line, shown, nil)
+            x = laidOut.fragmentX(index, codeX: origin) + CTLineGetOffsetForStringIndex(fragment.line, shown, nil)
             y += CGFloat(index) * layoutModel.metrics.lineHeight
             height = layoutModel.metrics.lineHeight
         }
@@ -169,7 +169,7 @@ extension DiffCanvasView {
         case .character:
             return caret
         case .word:
-            let string = layoutModel.string(of: line, inFile: position.row.file)
+            let string = layoutModel.string(of: line, inFile: position.row.file, at: position.row)
             let length = string.utf16.count
             guard length > 0 else { return caret }
             let word = NSAttributedString(string: string).doubleClick(at: min(position.offset, length - 1))
@@ -210,6 +210,7 @@ extension DiffCanvasView {
 
     package override func mouseDragged(with event: NSEvent) {
         guard drag != nil else { return }
+        dragAnnotation(to: convert(event.locationInWindow, from: nil))
         drag?.event = event
         if drag?.timer == nil {
             let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] timer in
@@ -231,6 +232,7 @@ extension DiffCanvasView {
 
     package override func mouseUp(with event: NSEvent) {
         endDrag()
+        releaseAnnotation(at: convert(event.locationInWindow, from: nil))
     }
 
     func endDrag() {
@@ -267,7 +269,7 @@ extension DiffCanvasView {
                     let isLast = fragIndex == laidOut.fragments.count - 1
                     if forward {
                         let offset = isLast && laidOut.text.isTruncated
-                            ? layoutModel.string(of: line, inFile: head.row.file).utf16.count
+                            ? layoutModel.string(of: line, inFile: head.row.file, at: head.row).utf16.count
                             : fragmentEnd(fragment, isLast: isLast, in: laidOut.text.string)
                         selection.head.offset = offset
                         selection.head.affinity = caretAffinity(offset: offset, fragment: fragment, isLast: isLast)
@@ -276,13 +278,16 @@ extension DiffCanvasView {
                         selection.head.affinity = .downstream
                     }
                 } else {
-                    selection.head.offset = forward ? layoutModel.string(of: line, inFile: head.row.file).utf16.count : 0
+                    selection.head.offset = forward
+                        ? layoutModel.string(of: line, inFile: head.row.file, at: head.row).utf16.count : 0
                     selection.head.affinity = .downstream
                 }
             }
         case let .lines(count):
             let column = layoutModel.column(side, inWidth: visibleArea.width, file: head.row.file)
-            let start = layoutModel.wraps(head.row.file)
+            let headWraps = layoutModel.line(at: head.row, side: side)
+                .map { laidOutLine($0, at: head.row, side: side, in: layoutModel).wraps } ?? false
+            let start = headWraps
                 ? layoutModel.wrappedCodeX(column, visibleMinX: visibleArea.minX)
                 : layoutModel.codeX(column)
             let x = goalX ?? caretRect(for: head, side: side).map { max(0, $0.minX - start) } ?? 0
@@ -300,7 +305,7 @@ extension DiffCanvasView {
     private func step(from head: DiffTextPosition, forward: Bool, side: DiffSide?, in layout: DiffLayout,
                       within: (String, Int) -> Int) -> DiffTextPosition {
         if let line = layout.line(at: head.row, side: side) {
-            let string = layout.string(of: line, inFile: head.row.file)
+            let string = layout.string(of: line, inFile: head.row.file, at: head.row)
             let length = string.utf16.count
             let offset = min(head.offset, length)
             if forward ? offset < length : offset > 0 {
@@ -309,7 +314,7 @@ extension DiffCanvasView {
         }
         guard let row = layout.lineRow(from: head.row, forward: forward, side: side),
               let line = layout.line(at: row, side: side) else { return head }
-        return DiffTextPosition(row: row, offset: forward ? 0 : layout.string(of: line, inFile: row.file).utf16.count)
+        return DiffTextPosition(row: row, offset: forward ? 0 : layout.string(of: line, inFile: row.file, at: row).utf16.count)
     }
 
     private func vertical(from head: DiffTextPosition, count: Int, x: CGFloat, side: DiffSide?,
@@ -337,7 +342,7 @@ extension DiffCanvasView {
             }
             guard let next = layout.lineRow(from: row, forward: forward, side: side) else {
                 guard let line = current else { return head }
-                let end = forward ? layout.string(of: line, inFile: row.file).utf16.count : 0
+                let end = forward ? layout.string(of: line, inFile: row.file, at: row).utf16.count : 0
                 return DiffTextPosition(row: row, offset: end)
             }
             remaining -= 1
@@ -357,13 +362,14 @@ extension DiffCanvasView {
                        line: DiffLine, in layout: DiffLayout) -> (offset: Int, affinity: DiffCaretAffinity) {
         let fragment = laidOut.fragments[fragIndex]
         let isLast = fragIndex == laidOut.fragments.count - 1
-        if laidOut.text.isTruncated, isLast, x >= fragment.width {
-            return (layout.string(of: line, inFile: row.file).utf16.count, .downstream)
+        let localX = x - (fragIndex > 0 ? laidOut.continuationIndent : 0)
+        if laidOut.text.isTruncated, isLast, localX >= fragment.width {
+            return (layout.string(of: line, inFile: row.file, at: row).utf16.count, .downstream)
         }
         let upper = fragmentEnd(fragment, isLast: isLast, in: laidOut.text.string)
-        let raw = x >= fragment.width
+        let raw = localX >= fragment.width
             ? upper
-            : min(max(fragment.range.lowerBound, CTLineGetStringIndexForPosition(fragment.line, CGPoint(x: x, y: 0))),
+            : min(max(fragment.range.lowerBound, CTLineGetStringIndexForPosition(fragment.line, CGPoint(x: localX, y: 0))),
                   upper)
         return (raw, caretAffinity(offset: raw, fragment: fragment, isLast: isLast))
     }

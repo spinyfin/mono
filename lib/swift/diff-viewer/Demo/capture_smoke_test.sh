@@ -58,6 +58,26 @@ expect_different light side-by-side
 expect_different base mismatched
 expect_different light computed
 
+{
+    i=1
+    while [ "$i" -le 40 ]; do
+        echo "line $i"
+        i=$((i + 1))
+    done
+} >"$TEST_TMPDIR/expand-old.txt"
+{
+    i=1
+    while [ "$i" -le 40 ]; do
+        if [ "$i" -eq 12 ]; then echo "changed 12"; else echo "line $i"; fi
+        i=$((i + 1))
+    done
+} >"$TEST_TMPDIR/expand-new.txt"
+capture expand-closed "$TEST_TMPDIR/expand-old.txt" "$TEST_TMPDIR/expand-new.txt" --expand closed
+capture expand-step "$TEST_TMPDIR/expand-old.txt" "$TEST_TMPDIR/expand-new.txt" --expand step
+capture expand-all "$TEST_TMPDIR/expand-old.txt" "$TEST_TMPDIR/expand-new.txt" --expand all
+expect_different expand-closed expand-step
+expect_different expand-closed expand-all
+
 # Each section of the report must be there. Its times are not checked.
 expect_keys() {
     local report=$1

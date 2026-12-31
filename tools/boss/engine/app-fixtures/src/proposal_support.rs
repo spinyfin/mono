@@ -6,6 +6,9 @@ pub mod proposal_server {
     pub use boss_engine_app::app::test_api::{Credentials, ServerStateOverrides};
     use std::sync::Arc;
 
+    /// Build a `ServerState` backed by a throwaway on-disk DB. The returned
+    /// `TempDir` must be kept alive for as long as the `ServerState` is used —
+    /// dropping it deletes the backing `state.db`.
     pub fn test_server_state() -> (Arc<ServerState>, tempfile::TempDir) {
         test_server_state_with_overrides(ServerStateOverrides::default())
     }
@@ -31,11 +34,21 @@ pub mod proposal_server {
         (Arc::new(server), dir)
     }
 
+    /// Like [`test_server_state`], but wires
+    /// [`boss_engine_runtime::test_support::AlwaysSucceedsCube`] /
+    /// [`boss_engine_runtime::test_support::AlwaysSucceedsRunner`] in place of the
+    /// production `CommandCubeClient` / `PaneSpawnRunner`. Use this for any
+    /// app-level test that drives a dispatch far enough to reach a real
+    /// `drain_ready_queue` claim — the production collaborators shell out to
+    /// the real `cube` binary and spawn a real pane, which makes such a test
+    /// both side-effecting and dependent on host state (pool/capability/
+    /// scheduling) rather than deterministic.
     pub fn test_server_state_with_fakes() -> (Arc<ServerState>, tempfile::TempDir) {
         let (server, dir) = TestServer::with_fakes();
         (Arc::new(server), dir)
     }
 
+    /// Build a server with deterministic PR state for comment submission.
     pub fn test_server_state_with_pr_state_checker(
         checker: Arc<dyn boss_work_db::PrStateChecker>,
     ) -> (Arc<ServerState>, tempfile::TempDir) {
@@ -43,6 +56,13 @@ pub mod proposal_server {
         (Arc::new(server), temp)
     }
 
+    /// Like [`test_server_state_with_fakes`], but also swaps in a fake
+    /// [`boss_engine_completion::BranchVerifier`] so a test that drives a real
+    /// `ServerState` through the production events-socket dispatch path (rather
+    /// than calling a completion-handler method directly) can make the GitHub
+    /// head-fetch fail deterministically. This reproduces an unreachable
+    /// completion seam without a live network call and without relying on the
+    /// test sandbox's `gh` process-exec denial to fail the call for us.
     pub fn test_server_state_with_source_collector(
         collector: boss_engine_completion::review_guide_capture::SourcePacketCollector,
         branch_verifier: Arc<dyn boss_engine_completion::BranchVerifier>,
@@ -53,6 +73,13 @@ pub mod proposal_server {
         ))
     }
 
+    /// Like [`test_server_state_with_fakes`], but supplies a fake
+    /// [`boss_engine_completion::PrDetector`] so a test that drives the `run_done`
+    /// delivery path through the real RPC handler gets a deterministic
+    /// branch-keyed detection result instead of the sandbox's denied `gh`
+    /// process-exec (which the engine correctly reads as "GitHub unreachable",
+    /// not as "no PR"). `workspace_diff_verifier` likewise replaces the
+    /// jj-subprocess workspace check when a test supplies explicit evidence.
     pub fn test_server_state_with_fakes_and_pr_detector(
         pr_detector: Arc<dyn boss_engine_completion::PrDetector>,
         workspace_diff_verifier: Option<Arc<dyn boss_engine_completion::WorkspaceDiffVerifier>>,
@@ -91,6 +118,10 @@ pub mod proposal_server {
         (Arc::new(state), temp)
     }
 
+    /// Register a worker with activity at
+    /// [`boss_protocol::WorkerActivity::Working`] (a PreToolUse with no
+    /// balancing Stop). Used to assert the typed-input guard refuses
+    /// mid-turn injection.
     pub fn register_working_worker(server_state: &ServerState, run_id: &str, slot_id: u8) {
         boss_engine_app_test_support::worker_helpers::register_working_worker(server_state, run_id, slot_id);
     }
@@ -112,6 +143,8 @@ pub mod proposal_fixtures {
         submit_request_keyed, submitted, task_status,
     };
 
+    /// Build a per-request `Dispatch` the way `handle_frontend_connection` does
+    /// for a real socket frame, with `peer_pid` standing in for `SO_PEERCRED`.
     pub fn dispatch_with_peer(
         state: &Arc<ServerState>,
         sink: &Arc<SessionSink>,

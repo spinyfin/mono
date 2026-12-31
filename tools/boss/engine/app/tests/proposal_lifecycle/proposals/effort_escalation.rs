@@ -71,8 +71,89 @@ async fn effort_escalation_auto_applies_updates_provenance_audit_and_releases_ru
 }
 
 #[tokio::test]
-async fn effort_escalation_max_honours_level_and_publishes_prominent_notice() {
+async fn effort_escalation_covered_by_stored_effort_releases_run_without_changing_effort() {
     let fx = WorkerFixture::new_running();
+    fx.server_state
+        .work_db
+        .update_work_item(
+            &fx.work_item_id,
+            boss_protocol::WorkItemPatch {
+                effort_level: Some("large".to_owned()),
+                effort_matched_rule: Some("human override".to_owned()),
+                effort_reasons: Some("owner raised effort".to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    fx.server_state
+        .work_db
+        .record_execution_launch_config(
+            &fx.execution_id,
+            "claude",
+            "sonnet",
+            Some(boss_protocol::EffortLevel::Small),
+        )
+        .unwrap();
+
+    let (proposal, _) = submitted(
+        submit(
+            &fx,
+            ProposalKind::EffortEscalation,
+            json!({"requested_level": "large", "reason": "needs large"}),
+        )
+        .await,
+    );
+    assert_eq!(proposal.state, ProposalState::Applied);
+    let decision = proposal.decision_reason.as_deref().unwrap_or_default();
+    assert!(decision.contains("re-dispatch at `large`"), "got: {decision}");
+
+    let WorkItem::Chore(task) = fx.server_state.work_db.get_work_item(&fx.work_item_id).unwrap() else {
+        panic!("expected chore");
+    };
+    assert_eq!(task.effort_level, Some(boss_protocol::EffortLevel::Large));
+    assert_eq!(task.effort_matched_rule.as_deref(), Some("human override"));
+    assert_eq!(task.effort_reasons.as_deref(), Some("owner raised effort"));
+    assert!(
+        fx.server_state
+            .work_db
+            .list_effort_escalations_for_product(&task.product_id, None)
+            .unwrap()
+            .is_empty(),
+    );
+    assert_eq!(
+        fx.server_state.work_db.get_execution(&fx.execution_id).unwrap().status,
+        ExecutionStatus::Cancelled,
+    );
+    let executions = fx.server_state.work_db.list_executions(Some(&fx.work_item_id)).unwrap();
+    assert!(
+        executions
+            .iter()
+            .any(|e| e.id != fx.execution_id && e.status == ExecutionStatus::Ready),
+        "got {executions:?}",
+    );
+}
+
+#[tokio::test]
+async fn effort_escalation_max_from_small_records_request_and_keeps_run_live() {
+    let fx = WorkerFixture::new_running();
+    assert!(
+        fx.server_state
+            .feature_flags
+            .is_enabled("worker_effort_escalation_caps_at_large"),
+        "worker_effort_escalation_caps_at_large must default ON",
+    );
+    fx.server_state
+        .work_db
+        .update_work_item(
+            &fx.work_item_id,
+            boss_protocol::WorkItemPatch {
+                effort_level: Some("small".to_owned()),
+                effort_matched_rule: Some("rule 7 (short desc fallback)".to_owned()),
+                effort_reasons: Some("initial estimate".to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
     let WorkItem::Chore(before) = fx.server_state.work_db.get_work_item(&fx.work_item_id).unwrap() else {
         panic!("expected chore");
     };
@@ -101,17 +182,20 @@ async fn effort_escalation_max_honours_level_and_publishes_prominent_notice() {
         proposal
             .decision_reason
             .as_deref()
-            .is_some_and(|d| d.contains("max") && d.contains("next dispatch")),
+            .is_some_and(|d| d.contains("`max` can only be set by a human") && d.contains("current level")),
+        "got {:?}",
+        proposal.decision_reason,
     );
 
     let WorkItem::Chore(after) = fx.server_state.work_db.get_work_item(&fx.work_item_id).unwrap() else {
         panic!("expected chore");
     };
-    assert_eq!(after.effort_level, Some(boss_protocol::EffortLevel::Max));
-    assert_eq!(after.effort_matched_rule.as_deref(), Some("worker escalation"));
-    assert_eq!(after.effort_reasons.as_deref(), Some(reason));
+    assert_eq!(after.effort_level, Some(boss_protocol::EffortLevel::Small));
+    assert_eq!(
+        after.effort_matched_rule.as_deref(),
+        Some("rule 7 (short desc fallback)")
+    );
 
-    // Prominent notice published live to frontends.
     push_sink.close();
     let mut saw_max_notice = false;
     while let Some(frame) = push_sink.next().await {
@@ -125,13 +209,57 @@ async fn effort_escalation_max_honours_level_and_publishes_prominent_notice() {
     }
     assert!(
         saw_max_notice,
-        "escalation to `max` must publish a prominent AttentionItemCreated notice",
+        "unapplied max must publish a prominent AttentionItemCreated notice",
     );
 
-    // Run still released cleanly.
     assert_eq!(
         fx.server_state.work_db.get_execution(&fx.execution_id).unwrap().status,
-        ExecutionStatus::Cancelled,
+        ExecutionStatus::Running,
+        "max request must not cancel and re-dispatch the running execution",
+    );
+}
+
+#[tokio::test]
+async fn effort_escalation_max_from_large_records_request_and_keeps_run_live() {
+    let fx = WorkerFixture::new_running();
+    fx.server_state
+        .work_db
+        .update_work_item(
+            &fx.work_item_id,
+            boss_protocol::WorkItemPatch {
+                effort_level: Some("large".to_owned()),
+                effort_matched_rule: Some("worker escalation".to_owned()),
+                effort_reasons: Some("prior escalation".to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    fx.server_state
+        .work_db
+        .record_execution_launch_config(
+            &fx.execution_id,
+            "claude",
+            "opus",
+            Some(boss_protocol::EffortLevel::Large),
+        )
+        .unwrap();
+
+    let (proposal, _) = submitted(
+        submit(
+            &fx,
+            ProposalKind::EffortEscalation,
+            json!({"requested_level": "max", "reason": "same conflict still needs max"}),
+        )
+        .await,
+    );
+    assert_eq!(proposal.state, ProposalState::Applied);
+    let WorkItem::Chore(after) = fx.server_state.work_db.get_work_item(&fx.work_item_id).unwrap() else {
+        panic!("expected chore");
+    };
+    assert_eq!(after.effort_level, Some(boss_protocol::EffortLevel::Large));
+    assert_eq!(
+        fx.server_state.work_db.get_execution(&fx.execution_id).unwrap().status,
+        ExecutionStatus::Running,
     );
 }
 

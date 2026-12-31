@@ -147,6 +147,14 @@ message ProjectPlanConvergence {
   string cost_assessment = 3;
   optional ProjectPlanSimplerApproach simpler_approach = 4;
   optional string no_simpler_approach = 5;
+  optional ProjectPlanConvergenceSummary summary = 6;
+}
+
+message ProjectPlanConvergenceSummary {
+  string cause = 1;
+  optional string approach = 2;
+  optional string gives_up = 3;
+  optional string no_simpler_approach = 4;
 }
 
 message ProjectPlanReviewRound {

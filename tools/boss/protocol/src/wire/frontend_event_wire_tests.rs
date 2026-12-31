@@ -70,13 +70,6 @@ fn tag_cases() -> Vec<TagCase> {
 fn tag_cases_1() -> Vec<TagCase> {
     vec![
         TagCase {
-            label: "CandidateUpdated",
-            event: FrontendEvent::CandidateUpdated {
-                candidate: candidate_details(),
-            },
-            expected_tag: "candidate_updated",
-        },
-        TagCase {
             label: "GatekeeperEvent",
             event: FrontendEvent::GatekeeperEvent {
                 detail: crate::GatekeeperEventDetail {
@@ -2504,6 +2497,7 @@ fn tag_cases_8() -> Vec<TagCase> {
                 report: crate::ExperimentOutcomesReport {
                     master_switch_on: true,
                     experiments: vec![],
+                    finished_experiments: Vec::new(),
                     outcomes: crate::ExperimentOutcomes::builder().build(),
                 },
             },
@@ -2712,6 +2706,9 @@ fn every_variant_is_pinned(e: &FrontendEvent) {
         | FrontendEvent::WorkItemHistory { .. }
         | FrontendEvent::DoneHistoryPage { .. }
         | FrontendEvent::WorkRepositoryUrls { .. }
+        | FrontendEvent::RouteDecisions { .. }
+        | FrontendEvent::ExecutionRouteDecisions { .. }
+        | FrontendEvent::RouterState { .. }
         | FrontendEvent::CostWindowReport { .. }
         | FrontendEvent::TopCostConsumers { .. }
         | FrontendEvent::TokenUsageRows { .. }
@@ -2973,28 +2970,3 @@ fn driver_throttling_storm_condition_round_trips_over_conditions_result_wire() {
 
 #[path = "frontend_event_field_tests.rs"]
 mod field_tests;
-
-fn candidate_details() -> crate::CandidateDetails {
-    crate::CandidateDetails {
-        candidate: crate::CandidateTask::builder()
-            .id("cand_one")
-            .product_id("prod_one")
-            .name("Repair parser")
-            .description("Keep final record")
-            .rationale("Reproduced data loss")
-            .state("kept")
-            .created_at("100")
-            .updated_at("200")
-            .build(),
-        age_seconds: 100,
-        origins: vec![
-            crate::CandidateOrigin::builder()
-                .source_key("proposal_one")
-                .work_item_id("task_one")
-                .chain_root_id("task_one")
-                .rationale("Record missing")
-                .created_at("100")
-                .build(),
-        ],
-    }
-}

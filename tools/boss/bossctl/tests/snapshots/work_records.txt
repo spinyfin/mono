@@ -1,0 +1,226 @@
+=== project-plan with-plan
+--- text
+design_task: <with-plan>  pr_head: abcdef123456  submitted_by: <execution>  updated_at: 1700000100
+editorial_review: status=pending  round=0  verdict=-  reviewed_by=-  event=-
+## Proposed implementation task breakdown
+
+Breakdown size: 1 entries (1 in-scope, 0 deferred) — Parity fixture
+
+### Operator API foundation
+
+First slice
+
+Task kind: project_task
+
+Major deliverables:
+
+1. Caller policy
+2. Shared client
+
+Likely changed files:
+
+- `tools/boss/bossctl/src/api_client.rs`
+
+Estimated size: ~30 files / ~1450 changed lines
+
+Reasoning: Shared foundation
+
+Scope: in-scope
+
+Effort: large
+
+Dependencies: none
+--- json
+{"project_plan":{"design_task_id":"<with-plan>","submitted_execution_id":"<execution>","pr_url":"https://github.com/spinyfin/mono/pull/42","pr_head_sha":"abcdef123456","plan":{"entries":[{"handle":"foundation","title":"Operator API foundation","kind":"project_task","deliverables":["Caller policy","Shared client"],"likely_changed_files":["tools/boss/bossctl/src/api_client.rs"],"estimated_changed_files":30,"estimated_changed_lines":1450,"effort":"large","reasoning":"Shared foundation","description":"First slice","ordinal":1,"deferred":false}],"edges":[],"merge_order_hints":[],"confidence":"high","notes":"Parity fixture"},"review":{"status":"pending","round":0},"created_at":"1700000100","updated_at":"1700000100"}}
+=== project-plan without-plan
+--- text
+no validated project plan stored for <without-plan>
+--- json
+{"project_plan":null}
+=== project-plan unresolvable
+--- stderr
+bossctl: could not resolve id T-999999: no matching work item
+--- json-stderr
+bossctl: could not resolve id T-999999: no matching work item
+=== project-plan empty-id
+--- stderr
+bossctl: invalid design_task_id
+--- json-stderr
+bossctl: invalid design_task_id
+=== work executions with-plan
+--- text
+<execution>  [running]  kind=project_design  host=local  workspace=-  created=2023-11-14T22:15:00+00:00  started=-  finished=-
+<failed-execution>  [failed]  kind=task_implementation  host=local  workspace=-  created=2023-11-14T22:15:00+00:00  started=-  finished=-
+  error: pre-start run error
+Reconciliation history:
+  reconciled parity row
+--- json
+{"work_item_id":"<with-plan>","executions":[{"experiments":{"arms":null,"launch":null,"family":null},"id":"<execution>","work_item_id":"<with-plan>","owning_task_id":null,"driver":"claude","model":null,"effort_level":null,"allow_dirty":false,"branch_naming":{"type":"boss_exec_prefix"},"created_at":"1700000100","kind":"project_design","pre_start_failure_count":0,"launch_failed":false,"force_launched":false,"operator_forced_admission":false,"prefer_is_soft":false,"priority":0,"repo_remote_url":"git@github.com:spinyfin/mono.git","status":"running","transient_failure_count":0,"completion_source":null,"cube_lease_id":null,"cube_repo_id":null,"cube_workspace_id":null,"dispatch_not_before":null,"finished_at":null,"pr_head_before":null,"pr_head_after":null,"pr_url":null,"preferred_workspace_id":null,"started_at":null,"worker_branch_prefix":null,"workspace_path":null},{"experiments":{"arms":null,"launch":null,"family":null},"id":"<failed-execution>","work_item_id":"<with-plan>","owning_task_id":null,"driver":"claude","model":null,"effort_level":null,"allow_dirty":false,"branch_naming":{"type":"boss_exec_prefix"},"created_at":"1700000100","kind":"task_implementation","pre_start_failure_count":0,"launch_failed":false,"force_launched":false,"operator_forced_admission":false,"prefer_is_soft":false,"priority":0,"repo_remote_url":"git@github.com:spinyfin/mono.git","status":"failed","transient_failure_count":0,"completion_source":null,"cube_lease_id":null,"cube_repo_id":null,"cube_workspace_id":null,"dispatch_not_before":null,"finished_at":null,"pr_head_before":null,"pr_head_after":null,"pr_url":null,"preferred_workspace_id":null,"started_at":null,"worker_branch_prefix":null,"workspace_path":null}],"reconciliation":[{"property":"reconciliation","old_value":"running","new_value":"orphaned","actor":"engine","basis":"reconcile","changed_at":"1700000000","age_is_lower_bound":false,"detail":"reconciled parity row"}]}
+=== work executions without-plan
+--- text
+no executions for <without-plan>
+--- json
+{"work_item_id":"<without-plan>","executions":[],"reconciliation":[]}
+=== work proposals list
+--- text
+<proposal>  [applied]  kind=project_plan  execution=<execution>  work_item=<with-plan>  created=1700000100
+  applied_ref: <with-plan>
+  decision (policy): stored project plan (1 entries, 0 edges)
+--- json
+{"proposals":[{"id":"<proposal>","execution_id":"<execution>","created_at":"1700000100","idempotency_key":"parity-plan-1","kind":"project_plan","payload_json":"{\"design_task_id\":\"<with-plan>\",\"submitted_execution_id\":\"<execution>\",\"pr_url\":\"https://github.com/spinyfin/mono/pull/42\",\"pr_head_sha\":\"abcdef123456\",\"plan\":{\"entries\":[{\"handle\":\"foundation\",\"title\":\"Operator API foundation\",\"kind\":\"project_task\",\"deliverables\":[\"Caller policy\",\"Shared client\"],\"likely_changed_files\":[\"tools/boss/bossctl/src/api_client.rs\"],\"estimated_changed_files\":30,\"estimated_changed_lines\":1450,\"effort\":\"large\",\"reasoning\":\"Shared foundation\",\"description\":\"First slice\",\"ordinal\":1,\"deferred\":false}],\"edges\":[],\"merge_order_hints\":[],\"confidence\":\"high\",\"notes\":\"Parity fixture\"}}","state":"applied","applied_ref":"<with-plan>","decided_at":"1700000100","decided_by":"policy","decision_reason":"stored project plan (1 entries, 0 edges)","work_item_id":"<with-plan>"}]}
+=== work proposals list filtered
+--- text
+<proposal>  [applied]  kind=project_plan  execution=<execution>  work_item=<with-plan>  created=1700000100
+  applied_ref: <with-plan>
+  decision (policy): stored project plan (1 entries, 0 edges)
+--- json
+{"proposals":[{"id":"<proposal>","execution_id":"<execution>","created_at":"1700000100","idempotency_key":"parity-plan-1","kind":"project_plan","payload_json":"{\"design_task_id\":\"<with-plan>\",\"submitted_execution_id\":\"<execution>\",\"pr_url\":\"https://github.com/spinyfin/mono/pull/42\",\"pr_head_sha\":\"abcdef123456\",\"plan\":{\"entries\":[{\"handle\":\"foundation\",\"title\":\"Operator API foundation\",\"kind\":\"project_task\",\"deliverables\":[\"Caller policy\",\"Shared client\"],\"likely_changed_files\":[\"tools/boss/bossctl/src/api_client.rs\"],\"estimated_changed_files\":30,\"estimated_changed_lines\":1450,\"effort\":\"large\",\"reasoning\":\"Shared foundation\",\"description\":\"First slice\",\"ordinal\":1,\"deferred\":false}],\"edges\":[],\"merge_order_hints\":[],\"confidence\":\"high\",\"notes\":\"Parity fixture\"}}","state":"applied","applied_ref":"<with-plan>","decided_at":"1700000100","decided_by":"policy","decision_reason":"stored project plan (1 entries, 0 edges)","work_item_id":"<with-plan>"}]}
+=== work proposals show
+--- text
+id:            <proposal>
+kind:          project_plan
+state:         applied
+execution_id:  <execution>
+work_item_id:  <with-plan>
+created_at:    1700000100
+idempotency:   parity-plan-1
+decided_by:    policy
+decided_at:    1700000100
+decision_reason: stored project plan (1 entries, 0 edges)
+applied_ref:   <with-plan>
+payload:
+{
+  "design_task_id": "<with-plan>",
+  "submitted_execution_id": "<execution>",
+  "pr_url": "https://github.com/spinyfin/mono/pull/42",
+  "pr_head_sha": "abcdef123456",
+  "plan": {
+    "entries": [
+      {
+        "handle": "foundation",
+        "title": "Operator API foundation",
+        "kind": "project_task",
+        "deliverables": [
+          "Caller policy",
+          "Shared client"
+        ],
+        "likely_changed_files": [
+          "tools/boss/bossctl/src/api_client.rs"
+        ],
+        "estimated_changed_files": 30,
+        "estimated_changed_lines": 1450,
+        "effort": "large",
+        "reasoning": "Shared foundation",
+        "description": "First slice",
+        "ordinal": 1,
+        "deferred": false
+      }
+    ],
+    "edges": [],
+    "merge_order_hints": [],
+    "confidence": "high",
+    "notes": "Parity fixture"
+  }
+}
+--- json
+{"proposal":{"id":"<proposal>","execution_id":"<execution>","created_at":"1700000100","idempotency_key":"parity-plan-1","kind":"project_plan","payload_json":"{\"design_task_id\":\"<with-plan>\",\"submitted_execution_id\":\"<execution>\",\"pr_url\":\"https://github.com/spinyfin/mono/pull/42\",\"pr_head_sha\":\"abcdef123456\",\"plan\":{\"entries\":[{\"handle\":\"foundation\",\"title\":\"Operator API foundation\",\"kind\":\"project_task\",\"deliverables\":[\"Caller policy\",\"Shared client\"],\"likely_changed_files\":[\"tools/boss/bossctl/src/api_client.rs\"],\"estimated_changed_files\":30,\"estimated_changed_lines\":1450,\"effort\":\"large\",\"reasoning\":\"Shared foundation\",\"description\":\"First slice\",\"ordinal\":1,\"deferred\":false}],\"edges\":[],\"merge_order_hints\":[],\"confidence\":\"high\",\"notes\":\"Parity fixture\"}}","state":"applied","applied_ref":"<with-plan>","decided_at":"1700000100","decided_by":"policy","decision_reason":"stored project plan (1 entries, 0 edges)","work_item_id":"<with-plan>"}}
+=== attachments list
+--- text
+atc_parity_1  <with-plan>  <execution>  800x600  2048B  stored  Parity shot
+--- json
+[
+  {
+    "id": "atc_parity_1",
+    "execution_id": "<execution>",
+    "work_item_id": "<with-plan>",
+    "caption": "Parity shot",
+    "content_digest": "digest1",
+    "created_at": "1700000010",
+    "media_type": "png",
+    "pixel_height": 600,
+    "pixel_width": 800,
+    "size_bytes": 2048,
+    "source_name": "shot.png",
+    "reclaimed_at": null
+  }
+]
+=== attachments list with-plan
+--- text
+atc_parity_1  <with-plan>  <execution>  800x600  2048B  stored  Parity shot
+--- json
+[
+  {
+    "id": "atc_parity_1",
+    "execution_id": "<execution>",
+    "work_item_id": "<with-plan>",
+    "caption": "Parity shot",
+    "content_digest": "digest1",
+    "created_at": "1700000010",
+    "media_type": "png",
+    "pixel_height": 600,
+    "pixel_width": 800,
+    "size_bytes": 2048,
+    "source_name": "shot.png",
+    "reclaimed_at": null
+  }
+]
+=== attachments list without-plan
+--- text
+no stored attachments
+--- json
+[]
+=== agents transcript
+--- text
+transcript /tmp/parity-transcript.jsonl (3 lines)
+=== Assistant ===
+hello from grok
+
+=== ⚙ Bash ===
+echo hi
+
+=== ↳ result ===
+hi
+
+--- json
+{"run_id":"<execution>","transcript_path":"/tmp/parity-transcript.jsonl","rendered":"=== Assistant ===\nhello from grok\n\n=== ⚙ Bash ===\necho hi\n\n=== ↳ result ===\nhi\n\n","truncated":false}
+=== agents transcript markdown
+--- text
+transcript /tmp/parity-transcript.jsonl (3 lines)
+## Assistant
+
+hello from grok
+
+--- json
+{"run_id":"<execution>","transcript_path":"/tmp/parity-transcript.jsonl","rendered":"## Assistant\n\nhello from grok\n\n","truncated":false}
+=== agents transcript jsonl
+--- text
+transcript /tmp/parity-transcript.jsonl (showing last 2 lines; older content omitted)
+{"method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"run_terminal_command","rawInput":{"command":"echo hi"}}}}
+{"method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-1","rawOutput":{"exit_code":0,"output":"hi"}}}}
+--- json
+{"run_id":"<execution>","transcript_path":"/tmp/parity-transcript.jsonl","lines":["{\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"call-1\",\"title\":\"run_terminal_command\",\"rawInput\":{\"command\":\"echo hi\"}}}}","{\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"call-1\",\"rawOutput\":{\"exit_code\":0,\"output\":\"hi\"}}}}"],"truncated":true}
+=== work executions typo
+--- stderr
+bossctl: could not resolve id typo: no matching work item
+--- json-stderr
+bossctl: could not resolve id typo: no matching work item
+=== work proposals list typo
+--- stderr
+bossctl: could not resolve id typo: no matching work item
+--- json-stderr
+bossctl: could not resolve id typo: no matching work item
+=== work proposals show missing
+--- stderr
+bossctl: reading worker proposal: unknown proposal: prp_missing
+--- json-stderr
+bossctl: reading worker proposal: unknown proposal: prp_missing
+=== attachments list typo
+--- stderr
+bossctl: could not resolve id typo: no matching work item
+--- json-stderr
+bossctl: could not resolve id typo: no matching work item
+=== agents transcript missing
+--- stderr
+bossctl: engine rejected transcript tail: unknown run: run_missing
+--- json-stderr
+bossctl: engine rejected transcript tail: unknown run: run_missing

@@ -294,14 +294,12 @@ impl WorkDb {
     /// The disposition a progression execution recorded when it declared `done`,
     /// or `None` when it has not (or is not a progression run).
     pub fn progression_disposition(&self, execution_id: &str) -> Result<Option<ProgressionDisposition>> {
-        let conn = self.connect()?;
-        let raw: Option<String> = conn
-            .query_row(
+        let raw: Option<String> = self
+            .query_opt(
                 "SELECT progression_disposition FROM work_executions WHERE id = ?1",
                 [execution_id],
                 |row| row.get(0),
-            )
-            .optional()?
+            )?
             .flatten();
         raw.map(|value| value.parse::<ProgressionDisposition>().map_err(anyhow::Error::msg))
             .transpose()

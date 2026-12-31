@@ -297,6 +297,12 @@ pub(crate) fn retire_origin_gap_in_transaction(
     Ok(true)
 }
 
+/// Call after closing any other question that held the origin's question slot.
+pub(crate) fn fill_free_question_slot(tx: &Connection, origin_task_id: &str, now: &str) -> Result<()> {
+    promote_next_pending(tx, origin_task_id, now)?;
+    Ok(())
+}
+
 /// Insert an open question for a pending owner-decision gap when the origin's
 /// origin-gap slot is free. Returns the new question id.
 fn promote_next_pending(tx: &Connection, origin_task_id: &str, now: &str) -> Result<Option<String>> {
@@ -543,19 +549,18 @@ impl WorkDb {
     /// kind. Answered, dismissed, and closed records stay queryable by origin
     /// but no longer count as blockers.
     pub fn origin_gap_counts_by_blocker_kind(&self, product_id: &str) -> Result<Vec<OriginGapKindCount>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
+        self.query_vec(
             "SELECT blocker_kind, COUNT(*) FROM origin_gaps
              WHERE product_id = ?1 AND state IN ('open', 'pending')
              GROUP BY blocker_kind ORDER BY blocker_kind",
-        )?;
-        let rows = stmt.query_map([product_id], |row| {
-            Ok(OriginGapKindCount {
-                blocker_kind: parse_kind(&row.get::<_, String>(0)?)?,
-                count: row.get(1)?,
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+            [product_id],
+            |row| {
+                Ok(OriginGapKindCount {
+                    blocker_kind: parse_kind(&row.get::<_, String>(0)?)?,
+                    count: row.get(1)?,
+                })
+            },
+        )
     }
 
     /// Close a pending or open origin gap. Withdraws its owner question,

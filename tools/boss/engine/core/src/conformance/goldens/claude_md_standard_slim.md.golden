@@ -65,6 +65,11 @@ to produce numbers.
 does not take effect on deploy (a default-off flag, per-environment config,
 unscheduled task, missing capability, or other human action), state that it
 ships inert, the specific action that makes it live, and who can take it.
+Required human-only setup must also be proposed with `"$BOSS_BIN" propose deferred-scope`
+`--category blocked --human-setup-file <JSON file>`; the PR body alone is insufficient.
+State what cannot function, why only a person can act, a finite checklist, what can
+happen before merge, and completion criteria. Never create human work for verifying,
+testing, reviewing, measurements, screenshots, merging, or optional improvements.
 Treat this as disclosure, not an approval step or merge gate.
 - A final response alone does not declare completion. When a done declaration is required, complete all PR verification first, then make the done declaration your last tool call.
 - Confirm the published PR contains your commit: `"$CUBE_BIN" pr update` prints
@@ -508,5 +513,5 @@ Before submitting, read only Context, Question, the two options (Yes and No, or 
 
 ## If the work is bigger than estimated
 
-Call `"$BOSS_BIN" propose effort-escalation --level <trivial|small|medium|large|max> --reason "<why>"` when the assigned work needs a higher effort tier than it was classified at. Submission is synchronous and validated immediately: the response states whether effort was applied or attention was filed. With `auto_apply_effort_escalation` enabled (the default), effort changes for work with an effort field apply immediately and release the run; the next dispatch uses the new effort. When disabled, or for work without an effort field, the result is attention-only. Read the returned decision to learn whether effort changed or the run was released. Attention-only outcome: Submission does not change effort or release the run. Attention-only decisions require acknowledgement and pause auto-nudges until acknowledged. Unless the response explicitly says effort was changed, treat the submission as attention-only and continue the work. Follow that response for what to do next. Legacy effort markers receive corrective guidance only; they neither apply effort nor file attention. Never print a text marker for effort escalation.
+Call `"$BOSS_BIN" propose effort-escalation --level <trivial|small|medium|large|max> --reason "<why>"` when the assigned work needs a higher effort tier than it was classified at. Submission is synchronous and validated immediately: the response states whether effort was applied or attention was filed. Automatic application stops at `large`. A request for `max` is recorded but does not change the stored effort or release the run: only a human can set `max`, and you should continue at the current level. With `auto_apply_effort_escalation` enabled (the default), effort changes up to `large` for work with an effort field apply immediately and release the run; the next dispatch uses the new effort. When disabled, or for work without an effort field, the result is attention-only. Read the returned decision to learn whether effort changed or the run was released. Attention-only outcome: Submission does not change effort or release the run. Attention-only decisions require acknowledgement and pause auto-nudges until acknowledged. Unless the response explicitly says effort was changed, treat the submission as attention-only and continue the work. Follow that response for what to do next. Legacy effort markers receive corrective guidance only; they neither apply effort nor file attention. Never print a text marker for effort escalation.
 

@@ -96,6 +96,11 @@ final class MergeWhenReadyController {
     private var retryToken: (clientRequestID: String, expectedHeadSHA: String)?
     private var preSubmissionMerge: Boss_Client_V1_WorkItemMerge?
     private var observedSubmittedActive = false
+    private var reviewedHeadSHA: String?
+    /// The work item whose guide and document last landed on screen. Unpinning
+    /// for a reload clears `loadedWorkItem` without forgetting this, so a failed
+    /// fetch can pin the head still shown instead of a background-refreshed item.
+    private(set) var lastLoadedWorkItem: Boss_Client_V1_WorkItem?
     private var latestMerge: Boss_Client_V1_WorkItemMerge?
     private var consumedConfirmationIDs: Set<UUID> = []
     private var sawLiveCardOnStream = false
@@ -120,9 +125,29 @@ final class MergeWhenReadyController {
 
     func applyLoaded(workItem: Boss_Client_V1_WorkItem?, hasCapability: Bool) {
         self.latestMerge = workItem?.card.hasMerge == true ? workItem?.card.merge : nil
+        self.reviewedHeadSHA = workItem?.card.hasMerge == true
+            ? nonEmpty(workItem?.card.merge.prHeadSha ?? "") : nil
+        self.pendingConfirmation = nil
         self.loadedWorkItem = workItem
+        if let workItem {
+            lastLoadedWorkItem = workItem
+        }
         self.hasCapability = hasCapability
         reconcileLocalStateWithEngine()
+    }
+
+    /// Ends a sheet load: brings the sheet's document up to date, then pins the
+    /// head of `workItem`. Pinning is what enables the merge button, so it must
+    /// not happen while the document on screen is older than that head.
+    func applyLoaded(
+        workItem: Boss_Client_V1_WorkItem?,
+        hasCapability: Bool,
+        after document: WorkItemDocumentLoader,
+        lead: WorkPresentation.DetailLead
+    ) async {
+        await document.loadForSheet(lead)
+        applyLoaded(workItem: workItem, hasCapability: hasCapability)
+        observeStreamState()
     }
 
     /// Observe stream transitions; if a watched active-merge item leaves the
@@ -167,14 +192,14 @@ final class MergeWhenReadyController {
 
     /// Opens the confirmation dialog naming the work item and pull request.
     func requestConfirmation() {
+        observeStreamState()
         guard hasCapability, !isSubmitting, submittedPendingDetail == nil, rpcConfirmedMergedDetail == nil else {
             return
         }
         guard let merge = effectiveMerge, merge.canMerge, merge.hasPrHeadSha else {
             return
         }
-        let sha = merge.prHeadSha.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !sha.isEmpty else { return }
+        guard let sha = reviewedHeadSHA, !requiresDetailReload else { return }
         let card = effectiveCard
         let title = effectiveTitle
         let shortID = effectiveShortID
@@ -203,10 +228,15 @@ final class MergeWhenReadyController {
     /// `pendingConfirmation` before the button closure's `Task` runs cannot
     /// drop a deliberate confirmation.
     func confirmMerge(_ explicitConfirmation: PendingConfirmation? = nil) async {
+        observeStreamState()
         guard hasCapability, !isSubmitting, submittedPendingDetail == nil, rpcConfirmedMergedDetail == nil else {
             return
         }
         guard let confirmation = explicitConfirmation ?? pendingConfirmation else {
+            return
+        }
+        guard !requiresDetailReload, confirmation.expectedHeadSHA == reviewedHeadSHA else {
+            pendingConfirmation = nil
             return
         }
         guard !consumedConfirmationIDs.contains(confirmation.id) else {
@@ -487,14 +517,41 @@ final class MergeWhenReadyController {
         return state == .requested || state == .waiting || state == .inQueue
     }
 
+    var requiresDetailReload: Bool {
+        guard let reviewedHeadSHA else {
+            guard loadedWorkItem != nil else { return false }
+            return effectiveMerge.flatMap { nonEmpty($0.prHeadSha) } != nil
+        }
+        return effectiveMerge?.prHeadSha != reviewedHeadSHA
+    }
+
     private func makeButton(for merge: Boss_Client_V1_WorkItemMerge) -> ButtonState {
         let headReady = merge.hasPrHeadSha && !merge.prHeadSha.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        if merge.canMerge && headReady {
+        if requiresDetailReload {
+            let reason = reviewedHeadSHA == nil
+                ? "This pull request now has a commit to review. Reload its details before merging."
+                : "This pull request changed. Reload its details and review the latest commit before merging."
             return ButtonState(
                 title: "Merge When Ready",
-                isEnabled: true,
+                isEnabled: false,
                 isSubmitting: false,
-                disabledReason: nil
+                disabledReason: reason
+            )
+        }
+        if merge.canMerge && headReady {
+            if reviewedHeadSHA != nil {
+                return ButtonState(
+                    title: "Merge When Ready",
+                    isEnabled: true,
+                    isSubmitting: false,
+                    disabledReason: nil
+                )
+            }
+            return ButtonState(
+                title: "Merge When Ready",
+                isEnabled: false,
+                isSubmitting: false,
+                disabledReason: "Loading details…"
             )
         }
         let reason = nonEmpty(merge.refusalDetail)
@@ -533,6 +590,7 @@ final class MergeWhenReadyController {
 
     private func reconcileLocalStateWithEngine() {
         guard let merge = effectiveMerge else { return }
+        if requiresDetailReload { pendingConfirmation = nil }
         if let submitted = submittedIdentity,
             now() >= submitted.expiresAt || effectiveCard.prURL != submitted.prURL || merge.prHeadSha != submitted.head
         {

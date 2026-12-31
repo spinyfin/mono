@@ -7,7 +7,7 @@ document is where the detail that used to live in those captions moved to.
 
 The eight shares (Codex / Claude / Grok / Antigravity / Antigravity (Claude) / Kiro / Bedrock / OpenRouter)
 control what percentage of new work is sent to each driver. The OpenRouter share
-covers [small coding tasks only](#openrouter-traffic-share). Set it from Settings
+covers [small coding tasks and small revisions](#openrouter-traffic-share). Set it from Settings
 → Engine → Driver Traffic, or with `bossctl`. They always sum
 to 100%. **0% is off** for allocated work: that driver receives none. Any share
 above 0 is eligible in proportion to its share. Work-kind and model
@@ -140,17 +140,16 @@ review pairs.
   updates live.
 - **Scope and timing.** Changing the pair applies to two-reviewer pre-merge
   batches dispatched afterwards; batches already collecting keep the members
-  written at dispatch. With the default-on `review_current_pair_fallback`
-  flag, unavailable unstarted reviewers are re-resolved against the current
-  pair and the existing funded eligible fallback set. This includes light
-  single-reviewer batches, which initially request Claude. Configured pair
-  drivers remain eligible even at zero mainline traffic share. Parked batches
-  re-check availability without waiting for their stored quota deadline and
-  keep their member identity, attempt and target. Running reviews keep their
-  driver. Disabling the flag restores the legacy solo Claude-to-agy routing
-  controlled by `light_review_agy_fallback` and long-hold recovery controlled
-  by `review_driver_recovery`; already completed moves remain permanent.
-  Post-merge reviews always use `claude` at `large` effort.
+  written at dispatch. Unavailable unstarted reviewers are re-resolved against
+  the current pair and the existing funded eligible fallback set. Light
+  single-reviewer batches start on Claude and, if it is unavailable before
+  start, move to the configured pair and then to eligible funded fallbacks.
+  Configured pair drivers remain eligible even at zero mainline traffic share.
+  Parked batches re-check availability without waiting for their stored quota
+  deadline and keep their member identity, attempt and target. Running reviews
+  keep their driver. Post-merge reviews always use `claude` at `large` effort;
+  a long provider hold can move an unstarted post-merge reviewer onto another
+  eligible driver when `review_driver_recovery` is on.
 - **Independence from the authored PR.** Engine dispatch uses the configured
   pair as-is. The pair is independent of the reviewed row's authoring driver
   and model: there is no author-exclusion and no per-author substitution. A PR
@@ -159,9 +158,7 @@ review pairs.
   driver. That rule shipped with the persisted pair in #4003; this settings
   surface does not change it.
 - **Antigravity (`agy`) review model and effort.** `agy` review leaves use
-  `gemini-helium` (the workhorse model family when `agy_helium_default` is on,
-  or `gemini-4-neon` when disabled) at `medium` provider effort
-  (`gemini-helium-high`, or `gemini-4-neon-high` with the flag off).
+  `gemini-helium` at `medium` provider effort (`gemini-helium-high`).
 
 ## Quota exhaustion and effective routing
 
@@ -523,7 +520,6 @@ independent of `bedrock_concurrency_cap`:
   spend can overshoot by the work in flight.
 - **Fail closed.** If monthly spend cannot be established, new Bedrock launches
   stop with an explicit reason instead of assuming `$0`:
-  - `bedrock_usage_capture=false`
   - Unreadable `bedrock_monthly_budget_usd` metadata
   - Unreadable timestamps, negative token counts, or database read errors
   - A current-month Bedrock model missing from the pricing table (including
@@ -552,9 +548,9 @@ independent of `bedrock_concurrency_cap`:
   `bossctl dispatch traffic-split`, and `bossctl dispatch bedrock-budget` show
   month-to-date spend, the limit, and held state. Live conditions emit
   `bedrock_budget_near_limit` at **90%** of the limit and `bedrock_budget_held`
-  when held (at the limit or failing closed). Toggling `bedrock_usage_capture`
-  or updating the limit re-evaluates waiters and refreshes live conditions
-  immediately; a timer fires at the local month reset to release held work.
+  when held (at the limit or failing closed). Updating the limit re-evaluates
+  waiters and refreshes live conditions immediately; a timer fires at the
+  local month reset to release held work.
 
 ### 5% OpenCode route trial (`bedrock_opencode_trial_5pct`)
 
@@ -671,13 +667,22 @@ Each OpenRouter run records its tokens like any other run, plus one
 responses with no reported cost), the four token sums and `reported_cost_nanos`
 (billionths of a dollar). Responses that named no provider use an empty
 `serving_provider`. The reported cost excludes OpenRouter's 5.5% card-purchase
-fee. Recording is gated by the `openrouter_opencode_acp` flag, not by
-`bedrock_usage_capture`.
+fee. Recording is gated by the `openrouter_opencode_acp` flag.
 
 Nothing is sent to OpenRouter until a key is stored and either a task is pinned
 to `openrouter` or its [traffic share](#openrouter-traffic-share) is raised above
 zero. Before the first pin or raising the share, set the OpenRouter account to
 "ZDR only" and run the [live check](designs/openrouter-trial-deepseek-v4-1-flash-workers-on-the-opencode-driver.md#live-check-opt-in-run-by-the-repo-owner).
+
+### OpenRouter response host check
+
+The `openrouter_response_host_check` engine flag (default **on**) makes the
+worker refuse a successful response unless it names an approved serving host
+(`unapproved_provider` or `unverified_provider`).
+`bossctl flags set openrouter_response_host_check false` stops those refusals
+for runs launched afterwards; the serving host is still recorded, and Amazon
+Ergo 1.0 pins are refused while it is off. The request-side routing
+restrictions (`only`, `zdr`, `data_collection`) apply in both states.
 
 ### Weekly dollar limit
 
@@ -701,9 +706,12 @@ limit and from the [worker maximum](#openrouter-worker-maximum):
   in the week. Rows have no timestamp and are replaced whole, so a run that
   crosses Monday counts in both weeks. In-flight runs count. The figure is
   OpenRouter-reported usage and excludes its 5.5% card-purchase fee.
-- **Missing cost.** Successful responses without a reported cost, and tokens
-  with no request rows, are priced at the dearest approved endpoint and
-  marked estimated. A finished run with neither request rows nor tokens is
+- **Missing cost.** A successful response without a reported cost is priced
+  from its own tokens at the serving host's listed rates, where the model
+  records them (Ergo). Otherwise, and for tokens with no request rows, the
+  model's dearest approved rates apply. A run that records only unrecognized
+  model names is priced at the dearest model. The amount is marked estimated.
+  A finished run with neither request rows nor tokens is
   charged a fixed `$0.50` reservation unless it is known to have failed before
   reaching a provider, in which case it is `$0`. Missing cost alone does not
   hold OpenRouter. The reservation is based on only two measured trial runs,
@@ -726,17 +734,20 @@ or an exact split with `--openrouter <pct>` or `--set openrouter=<pct>,...` (omi
 become 0). OpenRouter's bucket comes after Bedrock's, so at 0% every existing
 assignment is unchanged.
 
-**The share is a fraction of small coding tasks, not of all work**: 5% means
-about 5% of the tasks OpenRouter qualifies for. A launch qualifies only when all
-of these hold:
+**The share is a fraction of small coding tasks and small revisions, not of all
+work**: 5% means about 5% of the launches OpenRouter qualifies for. A launch
+qualifies only when all of these hold:
 
 - it implements or revises code (CI fixes, merge and conflict recovery,
   progression rebases, reviews, designs, design postmortems and investigations
   never qualify);
 - reasoning is `standard`;
 - effort is `trivial` or `small` (unset reasoning or effort does not qualify);
-- for a revision, the task at the root of its chain is implementation work that
-  is also `trivial` or `small`.
+- for a revision, the task at the root of its chain is implementation work
+  (the revision qualifies on its own effort and reasoning, regardless of the
+  root's size), and none of the parsed finding sections in its description has
+  `critical` severity (revisions with only lower-severity or no finding
+  sections remain eligible).
 
 Work that does not qualify is split among the other drivers as if OpenRouter's
 share were 0. Explicit task or product pins are not filtered: they launch at any

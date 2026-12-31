@@ -192,14 +192,11 @@ impl WorkDb {
     /// [`DispatchClass::OtherWork`], matching that query's `LEFT JOIN`
     /// fallback.
     pub fn classify_work_item_for_dispatch(&self, work_item_id: &str) -> Result<DispatchClass> {
-        let conn = self.connect()?;
-        let row: Option<(String, String)> = conn
-            .query_row(
-                "SELECT kind, created_via FROM tasks WHERE id = ?1",
-                [work_item_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
+        let row: Option<(String, String)> = self.query_opt(
+            "SELECT kind, created_via FROM tasks WHERE id = ?1",
+            [work_item_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
         Ok(match row {
             Some((kind, created_via)) => DispatchClass::classify(Some(&kind), Some(&created_via)),
             None => DispatchClass::OtherWork,

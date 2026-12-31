@@ -1,0 +1,5 @@
+[package]
+name = "boss-merge-poller-fixture-recipes"
+version.workspace = true
+edition.workspace = true
+workspace = "../../../.."

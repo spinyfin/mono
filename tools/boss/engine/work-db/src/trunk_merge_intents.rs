@@ -122,26 +122,13 @@ pub struct ActiveTrunkMergeIntent {
     pub task_deleted: bool,
 }
 
-const TRUNK_MERGE_INTENT_COLUMNS: &str = "id, work_item_id, pr_url, pr_number, repo, target_branch, status, \
-     last_trunk_state, last_trunk_state_at, submit_count, created_at, adopted_at_head_sha, \
-     adopted_at_check_completed_at";
-
-fn map_trunk_merge_intent(row: &Row<'_>) -> rusqlite::Result<TrunkMergeIntent> {
-    Ok(TrunkMergeIntent {
-        id: row.get(0)?,
-        work_item_id: row.get(1)?,
-        pr_url: row.get(2)?,
-        pr_number: row.get(3)?,
-        repo: row.get(4)?,
-        target_branch: row.get(5)?,
-        status: row.get(6)?,
-        last_trunk_state: row.get(7)?,
-        last_trunk_state_at: row.get(8)?,
-        submit_count: row.get(9)?,
-        created_at: row.get(10)?,
-        adopted_at_head_sha: row.get(11)?,
-        adopted_at_check_completed_at: row.get(12)?,
-    })
+sql_table_mapper! {
+    const SELECT_TRUNK_MERGE_INTENT from "trunk_merge_intents";
+    const TRUNK_MERGE_INTENT_I_COLUMNS columns "i.";
+    fn map_trunk_merge_intent -> TrunkMergeIntent {
+        id, work_item_id, pr_url, pr_number, repo, target_branch, status, last_trunk_state, last_trunk_state_at,
+        submit_count, created_at, adopted_at_head_sha, adopted_at_check_completed_at,
+    }
 }
 
 pub(crate) fn insert_trunk_merge_intent_in_tx(
@@ -234,16 +221,10 @@ impl WorkDb {
     /// Trunk's own affordance was enumerated by nobody and its eviction was
     /// remediated by nobody. Adopted rows join this list on equal terms.
     pub fn list_active_trunk_merge_intents(&self) -> Result<Vec<ActiveTrunkMergeIntent>> {
-        let conn = self.connect()?;
-        // Spelled out rather than derived from `TRUNK_MERGE_INTENT_COLUMNS`:
-        // `map_trunk_merge_intent` reads by ordinal, so the join's three extra
-        // columns must land at index 13..=15 and the intent's own must stay in
-        // exactly their declared order.
         let ended_cards = crate::merge_end_withdrawal::ENABLED_SQL;
-        let mut stmt = conn.prepare(&format!(
-            "SELECT i.id, i.work_item_id, i.pr_url, i.pr_number, i.repo, i.target_branch, i.status,
-                    i.last_trunk_state, i.last_trunk_state_at, i.submit_count, i.created_at,
-                    i.adopted_at_head_sha, i.adopted_at_check_completed_at,
+        self.query_vec(
+            &format!(
+                "SELECT {TRUNK_MERGE_INTENT_I_COLUMNS},
                     t.product_id, t.status, t.deleted_at IS NOT NULL
              FROM trunk_merge_intents i
              JOIN tasks t ON t.id = i.work_item_id
@@ -252,16 +233,17 @@ impl WorkDb {
                  OR (i.last_trunk_state = '{TRUNK_INTENT_WITHDRAW}' AND {ended_cards})
                  OR i.last_trunk_state = '{TRUNK_INTENT_HELD_FOR_REVIEW}')
              ORDER BY i.created_at ASC, i.id ASC"
-        ))?;
-        let rows = stmt.query_map([], |row| {
-            Ok(ActiveTrunkMergeIntent {
-                intent: map_trunk_merge_intent(row)?,
-                product_id: row.get(13)?,
-                task_status: row.get(14)?,
-                task_deleted: row.get(15)?,
-            })
-        })?;
-        collect_rows(rows)
+            ),
+            [],
+            |row| {
+                Ok(ActiveTrunkMergeIntent {
+                    intent: map_trunk_merge_intent(row)?,
+                    product_id: row.get(13)?,
+                    task_status: row.get(14)?,
+                    task_deleted: row.get(15)?,
+                })
+            },
+        )
     }
 
     /// Whether this exact Trunk queue *episode* — identified by the PR head
@@ -460,22 +442,23 @@ impl WorkDb {
 }
 
 fn query_trunk_merge_intent(conn: &Connection, id: &str) -> Result<Option<TrunkMergeIntent>> {
-    let sql = format!("SELECT {TRUNK_MERGE_INTENT_COLUMNS} FROM trunk_merge_intents WHERE id = ?1");
-    let mut stmt = conn.prepare(&sql)?;
-    let row = stmt.query_row(params![id], map_trunk_merge_intent).optional()?;
-    Ok(row)
+    conn.query_row(
+        &format!("{SELECT_TRUNK_MERGE_INTENT} WHERE id = ?1"),
+        params![id],
+        map_trunk_merge_intent,
+    )
+    .optional()
+    .map_err(Into::into)
 }
 
 fn query_active_trunk_merge_intent(conn: &Connection, work_item_id: &str) -> Result<Option<TrunkMergeIntent>> {
-    let sql = format!(
-        "SELECT {TRUNK_MERGE_INTENT_COLUMNS} FROM trunk_merge_intents \
-         WHERE work_item_id = ?1 AND status = 'active'"
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let row = stmt
-        .query_row(params![work_item_id], map_trunk_merge_intent)
-        .optional()?;
-    Ok(row)
+    conn.query_row(
+        &format!("{SELECT_TRUNK_MERGE_INTENT} WHERE work_item_id = ?1 AND status = 'active'"),
+        params![work_item_id],
+        map_trunk_merge_intent,
+    )
+    .optional()
+    .map_err(Into::into)
 }
 
 pub(crate) fn record_trunk_merge_intent_state_in_tx(conn: &Connection, id: &str, state: &str) -> Result<bool> {

@@ -1,5 +1,4 @@
 //! Shared imports for the two proposal suites.
-pub use super::background_confinement;
 pub use super::proposal_fixtures::*;
 pub use super::proposal_server::*;
 pub use super::{

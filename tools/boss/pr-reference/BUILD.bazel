@@ -10,6 +10,7 @@ rust_library(
     edition = "2024",
     visibility = [
         "//tools/boss/engine/merge-click-history:__pkg__",
+        "//tools/boss/engine/merge-request:__pkg__",
         "//tools/boss/engine/pr-review:__pkg__",
         "//tools/boss/github:__pkg__",
     ],

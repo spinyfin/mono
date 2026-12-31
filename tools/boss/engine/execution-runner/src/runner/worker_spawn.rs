@@ -9,7 +9,7 @@ mod codex_review_sol;
 mod compact_build;
 
 #[cfg(test)]
-mod agy_helium_review_flag_tests;
+mod agy_review_model_tests;
 #[cfg(test)]
 mod ci_release_tests;
 #[cfg(test)]
@@ -49,10 +49,10 @@ use boss_protocol::{
 use super::answer_agent_prompt::compose_answer_agent_prompt;
 use super::progression_prompt::compose_progression_prompt;
 use super::prompt::{
-    ExecutionPromptParams, append_bazel_caching_rule, compose_execution_prompt, designated_output_kind,
-    render_merge_order_preservation_lines, with_bazel_caching_rule,
+    ExecutionPromptParams, compose_execution_prompt, designated_output_kind, render_merge_order_preservation_lines,
+    with_bazel_caching_rule,
 };
-use super::review_guide_prompt::compose_review_guide_prompt_in;
+use super::review_guide_prompt::compose_review_guide_prompt;
 use super::work_item::{followup_pr_backlink_for_work_item, work_item_created_via, work_item_task_kind_enum};
 
 /// Composed worker prompt + resolved effort/model config, the output of
@@ -127,10 +127,6 @@ pub struct WorkerSpawnOpts {
     /// kinds that receive it (see [`crate::repo_guidance`]). `None` composes
     /// no block, which is also what happens for an unsupplied source in tests.
     pub repo_guidance: Option<std::sync::Arc<dyn crate::repo_guidance::RepoGuidanceSource>>,
-    /// Leave that file out of `pr_review` / `pr_review_guide` prompts
-    /// (the `review_prompt_omit_repo_guidance` flag).
-    #[builder(default = true)]
-    pub omit_review_repo_guidance: bool,
     /// Use explicit empty PR templates and manifest hints instead of probing local disk.
     #[builder(default)]
     pub remote_workspace: bool,
@@ -706,12 +702,12 @@ fn render_batch_supervisor_prompt_with_remediation(
 ///
 /// Supervisors always use the driver's Balanced review tier, regardless of the
 /// batch profile persisted in the member row. Every non-supervisor agy member
-/// re-resolves its family from the live descriptor at compose time so
-/// `agy_helium_default` can revert queued, quota-parked, recovery-moved, and
-/// retried members without a database edit. Compose is the launch, so this
-/// rewrite is independent of execution `started_at` (dispatch stamps that
-/// before compose). Other leaf reviewers keep their assigned models; the
-/// launch record carries the model that actually ran.
+/// re-resolves its family from the `agy` descriptor at compose time so stale
+/// persisted rows launch on the current Helium family without a database edit.
+/// Compose is the launch, so this rewrite is independent of execution
+/// `started_at` (dispatch stamps that before compose). Other leaf reviewers
+/// keep their assigned models; the launch record carries the model that
+/// actually ran.
 ///
 /// Post-merge reviewers always run at `medium` effort rather than the batch's
 /// persisted ordinary policy. A Claude post-merge reviewer always resolves to
@@ -1117,7 +1113,6 @@ pub async fn compose_worker_spawn(
         worker_terminal_protocol,
         bazel_workspace,
         repo_guidance,
-        omit_review_repo_guidance,
         remote_workspace,
         experiment_arms,
         feature_flags,
@@ -2067,25 +2062,9 @@ pub async fn compose_worker_spawn(
         // (exact versioned template + embedded source packet) instead of
         // the ordinary implementer prompt. Its `work_item_id` is the
         // comparison id (see `WorkDb::create_pr_review_guide_execution`).
-        let guide_format = boss_review_guide::GuideFormat::from_flag(
-            feature_flags
-                .as_deref()
-                .is_none_or(|flags| flags.is_enabled(crate::feature_flags::REVIEW_GUIDE_CONCISE_FORMAT_FLAG)),
-        );
-        let prompt = compose_review_guide_prompt_in(
-            guide_format,
-            work_db,
-            execution,
-            workspace_path,
-            slim_project,
-            &mut applications,
-        )?;
-        // A guide run only reads source, so the concise format leaves out the
-        // build-caching rule it has no use for.
-        append_effort_escalation_directive(match guide_format {
-            boss_review_guide::GuideFormat::Concise => prompt,
-            boss_review_guide::GuideFormat::Previous => append_bazel_caching_rule(prompt),
-        })
+        let prompt = compose_review_guide_prompt(work_db, execution, workspace_path, slim_project, &mut applications)?;
+        // A guide run only reads source, so it omits the build-caching rule.
+        append_effort_escalation_directive(prompt)
     } else {
         let review_finding_ids = work_db
             .assigned_review_finding_ids(&execution.id)
@@ -2164,13 +2143,8 @@ pub async fn compose_worker_spawn(
                 )
                 .main_red_resume(main_red_resume)
                 .revision_parent_is_design(revision_parent_is_design)
-                .project_plan_value_review(work_db.project_plan_value_review_enabled().unwrap_or(true))
-                .project_plan_scope_review(work_db.project_plan_scope_review_enabled().unwrap_or(true))
                 .project_plan_unrequested_scope_review(
                     work_db.project_plan_unrequested_scope_review_enabled().unwrap_or(true),
-                )
-                .project_plan_keep_approved_entries(
-                    work_db.project_plan_keep_approved_entries_enabled().unwrap_or(true),
                 )
                 .review_signal_checks(review_signal_checks)
                 .execution(execution)
@@ -2432,7 +2406,6 @@ pub async fn compose_worker_spawn(
         &execution.kind,
         product.as_ref(),
         &execution.id,
-        omit_review_repo_guidance,
     )
     .await
     {

@@ -26,9 +26,13 @@ pub enum CandidateIntakeOutcome {
     PreviouslyRejected(String),
 }
 
-const SELECT: &str = "SELECT id, product_id, project_id, name, description, rationale,
-    effort, work_kind, state, rejection_reason, accepted_task_id, created_at, updated_at,
-    rejected_at, closure_reason, duplicate_task_id, owner_final FROM candidate_tasks";
+sql_table_mapper! {
+    const SELECT from "candidate_tasks";
+    fn map_candidate -> CandidateTask {
+        id, product_id, project_id, name, description, rationale, effort, work_kind, state, rejection_reason,
+        accepted_task_id, created_at, updated_at, rejected_at, closure_reason, duplicate_task_id, owner_final: flag,
+    }
+}
 
 pub(crate) fn get_candidate_in_tx(tx: &Connection, id: &str) -> Result<Option<CandidateTask>> {
     Ok(tx
@@ -62,34 +66,9 @@ fn map_origin(row: &rusqlite::Row<'_>) -> rusqlite::Result<CandidateOrigin> {
     })
 }
 
-fn map_candidate(row: &rusqlite::Row<'_>) -> rusqlite::Result<CandidateTask> {
-    Ok(CandidateTask {
-        id: row.get(0)?,
-        product_id: row.get(1)?,
-        project_id: row.get(2)?,
-        name: row.get(3)?,
-        description: row.get(4)?,
-        rationale: row.get(5)?,
-        effort: row.get(6)?,
-        work_kind: row.get(7)?,
-        state: row.get(8)?,
-        rejection_reason: row.get(9)?,
-        accepted_task_id: row.get(10)?,
-        created_at: row.get(11)?,
-        updated_at: row.get(12)?,
-        rejected_at: row.get(13)?,
-        closure_reason: row.get(14)?,
-        duplicate_task_id: row.get(15)?,
-        owner_final: row.get::<_, i64>(16)? != 0,
-    })
-}
-
 /// Call within an immediate transaction so concurrent producers cannot both
 /// pass dedup. Does not create tasks, dependencies, attention groups or executions.
-pub fn intake_candidate_in_transaction(
-    tx: &rusqlite::Transaction<'_>,
-    input: &CandidateIntake,
-) -> Result<CandidateIntakeOutcome> {
+pub fn intake_candidate_in_transaction(tx: &Connection, input: &CandidateIntake) -> Result<CandidateIntakeOutcome> {
     anyhow::ensure!(!input.rationale.trim().is_empty(), "candidate rationale is required");
     anyhow::ensure!(!input.name.trim().is_empty(), "candidate name is required");
     anyhow::ensure!(!input.source_key.trim().is_empty(), "candidate source key is required");
@@ -257,7 +236,7 @@ pub fn accept_candidate_in_transaction_with_classified_routing(
 /// of unreviewed `deferred-scope:` candidates while preserving origin-chain edges
 /// when `classified_routing` is enabled, and records `owner_final = 1`.
 pub(crate) fn accept_candidate_for_owner_in_transaction(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &Connection,
     candidate_id: &str,
     task_id: &str,
     classified_routing: bool,
@@ -266,7 +245,7 @@ pub(crate) fn accept_candidate_for_owner_in_transaction(
 }
 
 fn accept_candidate_in_transaction_inner(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &Connection,
     candidate_id: &str,
     task_id: &str,
     classified_routing: bool,
@@ -371,18 +350,15 @@ impl WorkDb {
     }
 
     pub fn get_candidate(&self, id: &str) -> Result<Option<CandidateTask>> {
-        Ok(self
-            .connect()?
-            .query_row(&format!("{SELECT} WHERE id = ?1"), [id], map_candidate)
-            .optional()?)
+        self.query_opt(&format!("{SELECT} WHERE id = ?1"), [id], map_candidate)
     }
 
     pub fn list_candidates(&self, product_id: &str) -> Result<Vec<CandidateTask>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(&format!("{SELECT} WHERE product_id = ?1 ORDER BY created_at, id"))?;
-        Ok(stmt
-            .query_map([product_id], map_candidate)?
-            .collect::<rusqlite::Result<_>>()?)
+        self.query_vec(
+            &format!("{SELECT} WHERE product_id = ?1 ORDER BY created_at, id"),
+            [product_id],
+            map_candidate,
+        )
     }
 
     pub fn candidate_origins(&self, id: &str) -> Result<Vec<CandidateOrigin>> {

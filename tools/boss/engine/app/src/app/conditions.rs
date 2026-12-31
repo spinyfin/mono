@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use boss_bedrock_throttle::BedrockThrottleSnapshot;
 use boss_engine_merge_poller::CiStallState;
-use boss_feature_flags::{BEDROCK_THROTTLE_TELEMETRY_FLAG, CI_STALL_DETECTION_FLAG, CURRENT_CONDITIONS_FEED_FLAG};
+use boss_feature_flags::{BEDROCK_THROTTLE_TELEMETRY_FLAG, CI_STALL_DETECTION_FLAG};
 use boss_protocol::{
     CiFailureClassification, ConditionKind, ConditionScope, DRIVER_SLUG_BEDROCK, DRIVER_SLUG_KIRO,
     DriverQuotaFailureKind, DriverQuotaLimit, DriverQuotaOutcome, DriverQuotaSnapshot, DriverTrafficSplit,
@@ -69,13 +69,6 @@ fn resolved_since(kind: ConditionKind, prior: Option<i64>, observed: i64) -> i64
 }
 
 impl ConditionSinceTracker {
-    pub(super) fn clear_display_conditions(&self) {
-        self.first_seen
-            .lock()
-            .expect("condition since tracker poisoned")
-            .retain(|(kind, _), _| is_fleet_review_kind(*kind));
-    }
-
     fn resolve_and_prune(&self, conditions: &mut [EngineCondition]) {
         let mut map = self.first_seen.lock().expect("condition since tracker poisoned");
         let mut active_keys = HashMap::with_capacity(conditions.len());
@@ -90,8 +83,7 @@ impl ConditionSinceTracker {
     }
 
     /// Update and prune only fleet-review keys so a 15s episode sweep cannot
-    /// re-insert display `since_epoch_s` entries after [`Self::clear_display_conditions`],
-    /// and cannot drop display keys while the presentation feed is on.
+    /// drop display keys.
     fn resolve_and_prune_fleet(&self, conditions: &mut [EngineCondition]) {
         let mut map = self.first_seen.lock().expect("condition since tracker poisoned");
         let mut active_keys = HashMap::with_capacity(conditions.len());
@@ -136,10 +128,6 @@ pub(super) struct ConditionInputs<'a> {
     pub bedrock_throttle: Option<&'a BedrockThrottleSnapshot>,
 }
 
-pub(super) fn conditions_feed_enabled(server_state: &ServerState) -> bool {
-    server_state.feature_flags.is_enabled(CURRENT_CONDITIONS_FEED_FLAG)
-}
-
 pub(super) fn record_fleet_episodes(server_state: &ServerState) -> anyhow::Result<()> {
     let conditions = build_fleet_registry_conditions(server_state)?;
     boss_engine_runtime::fleet_condition_sweep::run_pass(
@@ -150,7 +138,7 @@ pub(super) fn record_fleet_episodes(server_state: &ServerState) -> anyhow::Resul
     )
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[doc(alias = "fixture_control")]
 pub(super) fn build_current_conditions(server_state: &ServerState) -> Vec<EngineCondition> {
     build_current_conditions_with_availability(server_state, None)
 }
@@ -161,9 +149,6 @@ pub(super) fn build_current_conditions_with_availability(
     server_state: &ServerState,
     availability: Option<&DriverAvailability>,
 ) -> Vec<EngineCondition> {
-    if !conditions_feed_enabled(server_state) {
-        return build_current_conditions_with_post_start(server_state, &[]);
-    }
     let post_start = server_state
         .work_db
         .active_post_start_failure_streaks()
@@ -186,23 +171,16 @@ pub(super) fn build_current_conditions_with_post_start_and_availability(
     post_start: &[SpawnFailureStreak],
     availability: Option<&DriverAvailability>,
 ) -> Vec<EngineCondition> {
-    if !conditions_feed_enabled(server_state) {
-        server_state.condition_since_tracker.clear_display_conditions();
-        return Vec::new();
-    }
     build_registry_conditions_with_post_start(server_state, post_start, availability).unwrap_or_else(|error| {
         tracing::warn!(?error, "conditions: could not read fleet signals");
         Vec::new()
     })
 }
 
-/// The registry remains available to passive history while the presentation feed is off.
+/// The full registry, including display conditions.
 /// A failed fleet read is an error, not evidence that an episode has cleared.
 #[cfg(test)]
 pub(super) fn build_registry_conditions(server_state: &ServerState) -> anyhow::Result<Vec<EngineCondition>> {
-    if !conditions_feed_enabled(server_state) {
-        return build_fleet_registry_conditions(server_state);
-    }
     let post_start = server_state.work_db.active_post_start_failure_streaks()?;
     build_registry_conditions_with_post_start(server_state, &post_start, None)
 }
@@ -225,9 +203,6 @@ fn build_registry_conditions_with_post_start(
     post_start: &[SpawnFailureStreak],
     availability: Option<&DriverAvailability>,
 ) -> anyhow::Result<Vec<EngineCondition>> {
-    if !conditions_feed_enabled(server_state) {
-        return build_fleet_registry_conditions(server_state);
-    }
     let now_epoch_s = boss_engine_utils::epoch_time::now_epoch_secs();
     let loaded_availability = if availability.is_none() {
         match server_state.work_db.driver_availability() {
@@ -411,22 +386,15 @@ fn ci_stalled_condition(stall: &CiStallState) -> EngineCondition {
         .build()
 }
 
-pub(super) async fn handle_get_conditions(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_get_conditions(ctx: Dispatch, req: rpc::GetConditions) {
     let Dispatch {
         server_state,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::GetConditions = req else {
-        unreachable!()
-    };
-    let enabled = conditions_feed_enabled(&server_state);
-    let post_start = match if enabled {
-        server_state.read_post_start_streaks().await
-    } else {
-        Ok(Vec::new())
-    } {
+    let rpc::GetConditions = req;
+    let post_start = match server_state.read_post_start_streaks().await {
         Ok(streaks) => streaks,
         Err(error) => {
             tracing::warn!(?error, "conditions: could not load post-start failure streaks");
@@ -444,7 +412,10 @@ pub(super) async fn handle_get_conditions(ctx: Dispatch, req: FrontendRequest) {
     send_response(
         &sink,
         &request_id,
-        FrontendEvent::ConditionsResult { enabled, conditions },
+        FrontendEvent::ConditionsResult {
+            enabled: true,
+            conditions,
+        },
     );
 }
 

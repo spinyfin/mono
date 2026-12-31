@@ -17,7 +17,7 @@ Boss-tier requests from ordinary worker traffic.
 `bossctl` uses a shared `clap` command surface for offline diagnostics and keeps its engine-facing commands in the main executable.
 
 - **Offline helper.** `logs`, `dispatch tail|stats|diagnose|ghost-active`, `dispatch state --history`, `doctor tmux`, and `enrollment` execute in `bossctl-offline`. Bossctl replaces its process with the helper and forwards the original arguments, standard streams, signals, and exit status. Diagnostics read log files and open existing `state.db` read-only without migrations. Enrollment retains its existing writes to the separate host-credential directory. No engine connection or autostart is needed.
-- **Engine commands.** Steering verbs use the engine connection. The remaining database-backed commands still use their existing database paths. Plain `dispatch state` uses the live engine; only `--history` selects the offline helper.
+- **Engine commands.** Steering verbs use the engine connection. `review show|batches|report|live-batches|stats`, `comments list|show|runs`, `work executions|project-plan|proposals`, `attachments list|sweep`, `executions prune`, `codex-homes|grok-homes|agy-homes sweep`, `hosts`, `metrics`, and `agents transcript` use the engine's client API and need a responding engine. Plain `dispatch state` uses the live engine; only `--history` selects the offline helper.
 
 The app bundle and installer place `bossctl-offline` beside `bossctl`. Set `BOSSCTL_OFFLINE_BIN` to override the helper path in development or tests. A missing or unexecutable helper exits 1 and names the attempted path. Help and argument errors remain available without the helper. Reports over unreadable dispatch records retain exit code 3.
 
@@ -55,7 +55,7 @@ See [token experiments](../docs/token-experiments.md).
 
 The engine runs SSH/SCP provisioning for `hosts add` and `hosts probe`, using its SSH environment and non-interactive authentication. Configure credentials and host trust before adding a host that would otherwise prompt. The `wrapper_push.version` in JSON output is the engine's wrapper version. `--skip-wrapper-push` still registers an enabled, unverified host without contacting it.
 
-Both runtime switches default on: turning `client_operator_api` off selects the previous database implementation for all hosts commands; turning `operator_host_provisioning` off selects terminal provisioning for add/probe only. These fallbacks require an explicit disabled-by-flag response from the engine.
+`metrics list|show|github|host|reset`, `executions prune`, `attachments sweep`, and `codex-homes|grok-homes|agy-homes sweep` also use the typed local engine API. The engine reads and resets its own metrics and runs each on-demand retention pass itself, serialized with the hourly passes. These commands need a responding engine; an unavailable API or an older engine without the operation is an error, not a reason to open the database. `--state-root` selects the engine in that directory (except `metrics show --live` and `metrics reset`, which keep their socket-only behaviour). If an older engine still reports one of these operations disabled by a flag, `bossctl` prints the flag name and `bossctl flags set <flag> on` and exits 1.
 
 `devices` sets up the engine's Tailscale listener (`enable-listener`,
 `disable-listener`) and pairs, lists and revokes client devices (`pair`,

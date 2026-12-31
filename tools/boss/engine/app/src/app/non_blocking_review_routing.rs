@@ -10,7 +10,7 @@ use boss_work_db::RouteNonBlockingFindingsInput;
 #[path = "non_blocking_review_routing_tests.rs"]
 mod tests;
 
-pub(super) async fn handle_get_non_blocking_review_findings(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_get_non_blocking_review_findings(ctx: Dispatch, req: rpc::GetNonBlockingReviewFindings) {
     let Dispatch {
         server_state,
         work_db,
@@ -18,13 +18,10 @@ pub(super) async fn handle_get_non_blocking_review_findings(ctx: Dispatch, req: 
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::GetNonBlockingReviewFindings {
+    let rpc::GetNonBlockingReviewFindings {
         work_item_id,
         verdict_id,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     let routing_enabled = server_state
         .feature_flags
         .is_enabled(boss_feature_flags::NON_BLOCKING_REVIEW_FINDING_ROUTING_FLAG);
@@ -65,16 +62,13 @@ pub(super) async fn handle_get_non_blocking_review_findings(ctx: Dispatch, req: 
     }
 }
 
-pub(super) async fn handle_fix_non_blocking_review_findings(ctx: Dispatch, req: FrontendRequest) {
-    let FrontendRequest::FixNonBlockingReviewFindings {
+pub(super) async fn handle_fix_non_blocking_review_findings(ctx: Dispatch, req: rpc::FixNonBlockingReviewFindings) {
+    let rpc::FixNonBlockingReviewFindings {
         work_item_id,
         verdict_id,
         head_sha,
         finding_ids,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     handle_route_non_blocking_review_findings(
         ctx,
         work_item_id,
@@ -87,16 +81,16 @@ pub(super) async fn handle_fix_non_blocking_review_findings(ctx: Dispatch, req: 
     .await;
 }
 
-pub(super) async fn handle_follow_up_non_blocking_review_findings(ctx: Dispatch, req: FrontendRequest) {
-    let FrontendRequest::FollowUpNonBlockingReviewFindings {
+pub(super) async fn handle_follow_up_non_blocking_review_findings(
+    ctx: Dispatch,
+    req: rpc::FollowUpNonBlockingReviewFindings,
+) {
+    let rpc::FollowUpNonBlockingReviewFindings {
         work_item_id,
         verdict_id,
         head_sha,
         finding_ids,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     handle_route_non_blocking_review_findings(
         ctx,
         work_item_id,

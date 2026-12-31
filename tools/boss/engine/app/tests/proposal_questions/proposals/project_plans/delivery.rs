@@ -234,111 +234,6 @@ fn kiro_pane_text_normalization_stabilizes_tabs_and_crlf_for_plan_review_probes(
 }
 
 #[tokio::test]
-async fn project_plan_review_delivery_kill_switch_off_restores_legacy_wait_and_resubmission_behavior() {
-    use boss_protocol::{GatekeeperOutcome, GatekeeperResolution, ProjectPlanReviewStatus, ProjectPlanReviewVerdict};
-    use boss_work_db::gatekeeper_guard::GatekeeperBinding;
-
-    let fx = design_doc_read::published_design_fixture();
-    fx.server_state
-        .feature_flags
-        .set("background_coordinator", true)
-        .unwrap();
-    call_plan_verb(
-        &fx.server_state,
-        None,
-        FrontendRequest::SetFeatureFlag {
-            name: boss_feature_flags::PROJECT_PLAN_REVIEW_DELIVERY_FLAG.into(),
-            enabled: false,
-            source: Some("test".into()),
-        },
-    )
-    .await;
-    assert!(!fx.server_state.work_db.project_plan_review_delivery_enabled().unwrap());
-    // Legacy resubmission also requires the independent approval-preservation switch off.
-    call_plan_verb(
-        &fx.server_state,
-        None,
-        FrontendRequest::SetFeatureFlag {
-            name: boss_feature_flags::PROJECT_PLAN_KEEP_APPROVED_ENTRIES_FLAG.into(),
-            enabled: false,
-            source: Some("test".into()),
-        },
-    )
-    .await;
-    assert!(
-        !fx.server_state
-            .work_db
-            .project_plan_keep_approved_entries_enabled()
-            .unwrap()
-    );
-    fx.server_state.worker_registry.register_run_slot(&fx.execution_id, 9);
-
-    let payload = project_plan_payload();
-    submitted(submit(&fx, ProposalKind::ProjectPlan, payload.clone()).await);
-    submitted(
-        submit(
-            &fx,
-            ProposalKind::Wait,
-            json!({"reason": "waiting on plan review", "duration_secs": 1800}),
-        )
-        .await,
-    );
-    let event = fx
-        .server_state
-        .work_db
-        .get_active_gatekeeper_event_for_item(&fx.work_item_id)
-        .unwrap()
-        .unwrap();
-    fx.server_state
-        .work_db
-        .mark_gatekeeper_event_evaluating(&event.id, Some("bg-tok"))
-        .unwrap();
-    let bg_pid: libc::pid_t = 99_993;
-    fx.server_state.set_bg_coordinator_pid(Some(bg_pid));
-    fx.server_state.bind_gatekeeper_event(Some(GatekeeperBinding {
-        event_id: event.id.clone(),
-        spawn_token: "bg-tok".into(),
-    }));
-    design_doc_read::read_whole_design_doc(&fx, bg_pid, &event.id).await;
-    call_plan_verb(
-        &fx.server_state,
-        Some(bg_pid),
-        FrontendRequest::ResolveGatekeeperEvent {
-            event_id: event.id.clone(),
-            outcome: GatekeeperOutcome {
-                situation: "Submitted plan.".into(),
-                decision: "Approve.".into(),
-                reason: "Approved.".into(),
-                actions: vec!["Approved.".into()],
-            },
-            resolution: GatekeeperResolution::ProjectPlanReview {
-                verdict: ProjectPlanReviewVerdict::Approve,
-                findings: vec![],
-                question: None,
-            },
-        },
-    )
-    .await;
-
-    let now = boss_engine_utils::epoch_time::now_epoch_secs();
-    assert!(
-        fx.server_state.wait_registry.active(&fx.execution_id, now).is_some(),
-        "kill switch off must leave declared wait untouched"
-    );
-
-    // Unchanged resubmission with kill switch off re-opens round 1 pending review.
-    submitted(submit(&fx, ProposalKind::ProjectPlan, payload).await);
-    let stored = fx
-        .server_state
-        .work_db
-        .project_plan_for_design_task(&fx.work_item_id)
-        .unwrap()
-        .unwrap();
-    assert_eq!(stored.review.status, ProjectPlanReviewStatus::Pending);
-    assert_eq!(stored.review.round, 1);
-}
-
-#[tokio::test]
 async fn escalation_owner_answer_fails_unroutable_live_execution() {
     use boss_protocol::{
         GatekeeperOutcome, GatekeeperResolution, OperatorAnswer, OperatorAnswerType, OperatorQuestion,
@@ -577,40 +472,6 @@ async fn consumed_review_interrupted_by_human_preserves_execution() {
             .status
             .is_terminal()
     );
-}
-
-#[tokio::test]
-async fn project_plan_value_review_flag_is_mirrored_for_prompt_composition() {
-    let fx = design_doc_read::published_design_fixture();
-    assert!(fx.server_state.work_db.project_plan_value_review_enabled().unwrap());
-    call_plan_verb(
-        &fx.server_state,
-        None,
-        FrontendRequest::SetFeatureFlag {
-            name: boss_feature_flags::PROJECT_PLAN_VALUE_REVIEW_FLAG.into(),
-            enabled: false,
-            source: Some("test".into()),
-        },
-    )
-    .await;
-    assert!(!fx.server_state.work_db.project_plan_value_review_enabled().unwrap());
-}
-
-#[tokio::test]
-async fn project_plan_scope_review_flag_is_mirrored_for_prompt_composition() {
-    let fx = design_doc_read::published_design_fixture();
-    assert!(fx.server_state.work_db.project_plan_scope_review_enabled().unwrap());
-    call_plan_verb(
-        &fx.server_state,
-        None,
-        FrontendRequest::SetFeatureFlag {
-            name: boss_feature_flags::PROJECT_PLAN_SCOPE_REVIEW_FLAG.into(),
-            enabled: false,
-            source: Some("test".into()),
-        },
-    )
-    .await;
-    assert!(!fx.server_state.work_db.project_plan_scope_review_enabled().unwrap());
 }
 
 #[tokio::test]
@@ -965,7 +826,7 @@ async fn merge_signoff_end_to_end_delivery_human_only_merge_retry_and_exactly_on
     );
 
     // 6. Merge poller observes the PR merged at head1 -> finalizes Approved and Populator stages tasks once.
-    let probe = boss_engine_runtime::merge_poller::tests::StubProbe::new();
+    let probe = boss_engine_app_fixtures::merge_poller::StubProbe::new();
     probe.set_probe(
         design_doc_read::PR_URL,
         boss_engine_runtime::merge_poller::PrLifecycleProbe::builder()
@@ -1135,7 +996,7 @@ async fn unsigned_external_merge_blocks_populator_until_owner_yes_and_kill_switc
         .unwrap();
 
     // External merge on GitHub WITHOUT Boss Merge approval raises owner card and blocks Populator.
-    let probe = boss_engine_runtime::merge_poller::tests::StubProbe::new();
+    let probe = boss_engine_app_fixtures::merge_poller::StubProbe::new();
     probe.set_probe(
         design_doc_read::PR_URL,
         boss_engine_runtime::merge_poller::PrLifecycleProbe::builder()

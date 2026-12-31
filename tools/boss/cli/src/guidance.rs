@@ -8,11 +8,11 @@
 //! sha the rules in context came from. Coordinator-only. Design:
 //! `tools/boss/docs/coordinator-product-guidance.md`.
 
-use boss_protocol::{CoordinatorGuidanceView, FrontendEvent, FrontendRequest};
+use boss_protocol::{CoordinatorGuidanceView, rpc};
 use clap::{Args, Subcommand};
 
 use crate::data::resolve_product;
-use crate::{CliError, RunContext, connect_for_work, print_entity, unexpected_event};
+use crate::{CliError, RunContext, connect_for_work, print_entity};
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum GuidanceCommand {
@@ -47,12 +47,11 @@ async fn run_show(ctx: &RunContext, args: GuidanceShowArgs) -> Result<(), CliErr
         Some(selector) => Some(resolve_product(&mut client, Some(selector), ctx).await?.id),
         None => None,
     };
-    let guidance: Vec<CoordinatorGuidanceView> = rpc_call!(
-        client,
-        FrontendRequest::ListCoordinatorGuidance { product_id },
-        "guidance show",
-        FrontendEvent::CoordinatorGuidanceList { guidance } => guidance,
-    )?;
+    let guidance: Vec<CoordinatorGuidanceView> = client
+        .call(rpc::ListCoordinatorGuidance { product_id })
+        .await
+        .map_err(|err| CliError::rpc("guidance show", err))?
+        .guidance;
     print_entity(ctx, &serde_json::json!({ "guidance": guidance }), || {
         if guidance.is_empty() {
             println!("No products are registered, so there is no product coordinator guidance to read.");

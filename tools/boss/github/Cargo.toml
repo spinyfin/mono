@@ -7,14 +7,14 @@ workspace = "../../.."
 [dependencies]
 boss-pr-reference = { path = "../pr-reference" }
 git-utils = { path = "../../../lib/rust/git_utils" }
+spinyfin-github-app-auth = { path = "../../../lib/rust/github_app_auth", version = "0.1.0" }
+spinyfin-http-retry = { path = "../../../lib/rust/http_retry", version = "0.1.0" }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 bon = { workspace = true }
 boss-command-runner = { path = "../command-runner" }
 boss-gh-telemetry = { path = "../gh_telemetry" }
-jsonwebtoken = { workspace = true, features = ["rust_crypto"] }
 reqwest = { workspace = true, features = ["json"] }
-rustls = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

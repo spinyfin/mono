@@ -21,6 +21,17 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::recurring_read_indexes::terminal_execution_statuses_sql;
 
+sql_table_mapper! {
+    const PRIOR_QUOTA_SAMPLE_COLUMNS columns;
+    fn map_prior_quota_sample -> QuotaRunCounterSnapshot {
+        run_id, input_tokens, output_tokens, cache_creation_tokens, cache_creation_5m_tokens,
+        cache_creation_1h_tokens, cache_read_tokens, agent_active_ms, usage_unavailable: flag, finished: flag,
+    } else {
+        model: None,
+        created_at_epoch_s: 0,
+    }
+}
+
 /// Candidate row read from `work_runs` before filtering to the target driver
 /// and suppressing unchanged finished runs.
 #[derive(Debug, Clone)]
@@ -229,35 +240,14 @@ impl WorkDb {
                     by_run_id.insert(row.run_id.clone(), row);
                 }
 
-                let mut prior_stmt = conn.prepare_cached(
-                    "SELECT run_id, input_tokens, output_tokens,
-                            cache_creation_tokens, cache_creation_5m_tokens, cache_creation_1h_tokens,
-                            cache_read_tokens, agent_active_ms, usage_unavailable, finished
+                let mut prior_stmt = conn.prepare_cached(&format!(
+                    "SELECT {PRIOR_QUOTA_SAMPLE_COLUMNS}
                      FROM driver_quota_token_capture_runs
-                     WHERE sample_id = ?1",
-                )?;
-                for row in prior_stmt.query_map([prev_id], |row| {
-                    let run_id: String = row.get(0)?;
-                    Ok((
-                        run_id.clone(),
-                        QuotaRunCounterSnapshot {
-                            run_id,
-                            model: None,
-                            created_at_epoch_s: 0,
-                            input_tokens: row.get(1)?,
-                            output_tokens: row.get(2)?,
-                            cache_creation_tokens: row.get(3)?,
-                            cache_creation_5m_tokens: row.get(4)?,
-                            cache_creation_1h_tokens: row.get(5)?,
-                            cache_read_tokens: row.get(6)?,
-                            agent_active_ms: row.get(7)?,
-                            usage_unavailable: row.get::<_, i64>(8)? != 0,
-                            finished: row.get::<_, i64>(9)? != 0,
-                        },
-                    ))
-                })? {
-                    let (run_id, snapshot) = row?;
-                    prior_by_run_id.insert(run_id, snapshot);
+                     WHERE sample_id = ?1"
+                ))?;
+                for row in prior_stmt.query_map([prev_id], map_prior_quota_sample)? {
+                    let snapshot = row?;
+                    prior_by_run_id.insert(snapshot.run_id.clone(), snapshot);
                 }
             }
         }

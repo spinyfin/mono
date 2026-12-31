@@ -251,7 +251,9 @@ final class BossIdleScenario {
         }
     }
 
-    func measureSingleUpdates(revision: Int = 1) async throws -> [[String: Double]] {
+    /// `alongside` runs inside each event's window, right after the event is
+    /// delivered, so a test can place unrelated app work there deliberately.
+    func measureSingleUpdates(revision: Int = 1, alongside: () -> Void = {}) async throws -> [[String: Double]] {
         // Let the preceding stream's final presentation transaction settle
         // before attributing work to a single new event.
         try await Task.sleep(for: .milliseconds(400))
@@ -260,6 +262,7 @@ final class BossIdleScenario {
         for event in events {
             let probe = try AppIdleMeasurement()
             model.engine.emitForTesting(event)
+            alongside()
             try await Task.sleep(for: .milliseconds(400))
             results.append(try probe.finish())
         }

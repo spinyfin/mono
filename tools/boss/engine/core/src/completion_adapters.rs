@@ -13,7 +13,6 @@ use anyhow::Result;
 use async_trait::async_trait;
 use boss_observation_contracts::{AttentionsCreated, AttentionsDetection, DesignDetection};
 use boss_pr_review_sources::SourcePacket;
-use boss_review_guide::ConciseCheckPolicy;
 
 use crate::completion::{CompletionCollaborators, ReviewGuideValidation};
 use crate::durable_liveness::WorkerProcess;
@@ -198,9 +197,8 @@ impl ReviewGuideValidation for CoreReviewGuideValidation {
         execution_id: &str,
         raw: &str,
         packet: &SourcePacket,
-        check_policy: ConciseCheckPolicy,
     ) -> Result<boss_review_guide::ValidatedGuide> {
-        review_guide_validation::validate_at_workspace(db, execution_id, raw, packet, check_policy)
+        review_guide_validation::validate_at_workspace(db, execution_id, raw, packet)
     }
 }
 

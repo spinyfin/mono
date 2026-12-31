@@ -11,22 +11,9 @@
 //!
 //! ## Adding a flag
 //!
-//! Two things — see `tools/boss/engine/feature-flags/README.md` for the
-//! full procedure:
-//!
-//! 1. Add one new file, `src/flags/<name>.rs`, exporting `RANK` (debug-pane
-//!    position) and `SPEC` (a [`FeatureFlagSpec`]: name, description,
-//!    category, default). The build collects every file in `src/flags/`
-//!    into [`REGISTRY`]; no shared file is edited.
-//! 2. In the consumer site, call `feature_flags.is_enabled("name")` —
-//!    one line.
-//!
-//! Defaults: ON unless the flag is known-risky. The flag store hides
-//! the default's source from callers — they get a `bool` either way.
-//! Experiment flags (category `experiments`) are the deliberate exception:
-//! they ship off and are registered in their own entry files — see the README.
-//! Route trials use the same category and also ship off; they occupy the
-//! `Routing` lane and compile their share into the key.
+//! Declare typed values with [`declare_flags!`] in the owning crate, join its
+//! `FLAG_DECLARATION` in the app registry, and query `is_enabled(&SOME_FLAG)`.
+//! See `tools/boss/engine/feature-flags/README.md` for lifecycle kinds.
 //!
 //! ## File format and race semantics
 //!
@@ -57,8 +44,10 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 mod experiment_history;
+mod typed;
 mod watch;
 pub use experiment_history::ExperimentSwitchTime;
+pub use typed::*;
 mod experiment_key;
 pub use experiment_key::{ExperimentKey, KnownExperimentKey, RetiredExperimentKey, UnknownExperimentKey};
 mod experiments;
@@ -662,11 +651,14 @@ impl FeatureFlagsStore {
     }
 
     /// Convenience for the consumer-side one-line check.
-    /// Treats an unknown name as `false` — there is no caller-side
-    /// "default true" for an unknown flag, since an unknown flag must
-    /// be a typo on the consumer side that wasn't caught by review.
-    pub fn is_enabled(&self, name: &str) -> bool {
-        self.get(name).unwrap_or(false)
+    ///
+    /// String names missing from this store's registry are `false` (unknown
+    /// names are treated as typos). A typed flag whose name is not in the
+    /// registry — including a `FeatureFlagsStore::new` store that only knows
+    /// the legacy list — falls back to the declaration's `default_enabled`.
+    pub fn is_enabled(&self, flag: impl FlagQuery) -> bool {
+        self.get(flag.name())
+            .unwrap_or_else(|| flag.declared_default().unwrap_or(false))
     }
 
     /// Read `name` from the override file without loading or writing the

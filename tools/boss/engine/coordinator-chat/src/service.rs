@@ -200,6 +200,10 @@ pub struct PendingHandoffDelta {
     /// Present when this delta advances `coordinator_fact_cursors` rather than
     /// the legacy v1 `handoff_last_delivered` cursor.
     pub structured: Option<PendingStructuredDelta>,
+    /// Revoked-phone working notes carried by `text`, as `(instance_id,
+    /// write_id)`, to retire once the wire echoes it.
+    #[builder(default)]
+    pub orphaned_notes: Vec<(String, String)>,
 }
 
 type PrepareHandoffDeltaFn = Arc<dyn Fn(&str) -> Option<PendingHandoffDelta> + Send + Sync>;
@@ -388,6 +392,9 @@ impl Default for ServiceTuning {
     }
 }
 
+/// Longest a running subagent delays an idle reap.
+pub const IDLE_REAP_SUBAGENT_WAIT_MS: u64 = 60 * 60 * 1000;
+
 /// Point-in-time snapshot of coordinator chat activity for idle detection and
 /// upgrade checks.
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
@@ -408,6 +415,8 @@ pub struct ChatActivitySnapshot {
     /// Number of running coordinator subagents (native `Agent` items with
     /// `Running` status plus legacy `pending_background_launches`).
     pub running_subagents: usize,
+    /// Launch time (wall-clock milliseconds) of the newest running subagent.
+    pub latest_running_subagent_started_ms: Option<u64>,
     /// Version reported by the ACP adapter in `initialize.agentInfo.version`.
     pub agent_version: Option<String>,
     /// Monotonic wire-journal sequence number last applied by the reducer.
@@ -452,6 +461,25 @@ impl ChatActivitySnapshot {
     /// and has no active turn, queued prompts, or running subagents.
     pub fn is_quiescent(&self) -> bool {
         self.busy_reason().is_none()
+    }
+
+    /// Quiescence as the secondary idle reaper judges it. With
+    /// `wait_for_subagents`, running subagents keep the session busy until the
+    /// newest was launched [`IDLE_REAP_SUBAGENT_WAIT_MS`] ago, so a wedged
+    /// entry cannot pin it forever; without, only root turns and the queue
+    /// count.
+    pub fn is_quiescent_for_idle_reap(&self, wait_for_subagents: bool, now_ms: u64) -> bool {
+        let waiting = wait_for_subagents
+            && self.running_subagents > 0
+            && self
+                .latest_running_subagent_started_ms
+                .is_some_and(|started| now_ms.saturating_sub(started) < IDLE_REAP_SUBAGENT_WAIT_MS);
+        !waiting
+            && Self {
+                running_subagents: 0,
+                ..self.clone()
+            }
+            .is_quiescent()
     }
 }
 
@@ -946,10 +974,31 @@ impl ChatService {
     /// including one that arrived between the caller's last watcher count and
     /// this freeze.
     pub async fn freeze_if_quiescent(&self) -> Result<Result<(), ChatActivitySnapshot>, ChatError> {
+        self.freeze(None).await
+    }
+
+    /// [`Self::freeze_if_quiescent`] judged by
+    /// [`ChatActivitySnapshot::is_quiescent_for_idle_reap`].
+    pub async fn freeze_for_idle_reap(
+        &self,
+        wait_for_subagents: bool,
+    ) -> Result<Result<(), ChatActivitySnapshot>, ChatError> {
+        self.freeze(Some(wait_for_subagents)).await
+    }
+
+    async fn freeze(
+        &self,
+        idle_reap_wait_for_subagents: Option<bool>,
+    ) -> Result<Result<(), ChatActivitySnapshot>, ChatError> {
         if self.active_watchers() > 0 {
             return Ok(Err(self.activity_snapshot().await?));
         }
-        let result = self.ask(|reply| Command::FreezeIfQuiescent { reply }).await?;
+        let result = self
+            .ask(|reply| Command::FreezeIfQuiescent {
+                idle_reap_wait_for_subagents,
+                reply,
+            })
+            .await?;
         if result.is_ok() && self.active_watchers() > 0 {
             self.unfreeze().await;
             return Ok(Err(self.activity_snapshot().await?));

@@ -1123,6 +1123,13 @@ mod tests {
             pr_head_sha: Some("head-sha".into()),
             plan,
         };
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET pr_url = ?2, pr_head_sha = ?3 WHERE id = ?1",
+                rusqlite::params![design_id, payload.pr_url, payload.pr_head_sha],
+            )
+            .unwrap();
         let proposal = db
             .submit_worker_proposal_with_apply_flags(
                 crate::work::SubmitWorkerProposalInput {

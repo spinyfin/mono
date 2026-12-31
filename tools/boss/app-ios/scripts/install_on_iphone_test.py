@@ -64,6 +64,8 @@ class InstallOnIPhoneTests(unittest.TestCase):
         self.script = self.root / "tools/boss/app-ios/scripts/install-on-iphone.sh"
         self.script.parent.mkdir(parents=True)
         shutil.copyfile(SCRIPT, self.script)
+        shutil.copyfile(SCRIPT.with_name("ipa-signing.sh"),
+                        self.script.with_name("ipa-signing.sh"))
         (self.root / "MODULE.bazel").touch()
         binaries = self.root / "bin"
         binaries.mkdir()

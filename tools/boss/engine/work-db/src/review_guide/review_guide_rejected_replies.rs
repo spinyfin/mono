@@ -29,13 +29,11 @@ impl WorkDb {
     /// The reply last refused from this attempt, if any.
     pub fn pr_review_guide_rejected_reply(&self, attempt_id: &str) -> Result<Option<String>> {
         Ok(self
-            .connect()?
-            .query_row(
+            .query_opt(
                 "SELECT rejected_reply FROM pr_review_guide_attempts WHERE id = ?1",
                 [attempt_id],
                 |row| row.get(0),
-            )
-            .optional()?
+            )?
             .flatten())
     }
 
@@ -43,22 +41,19 @@ impl WorkDb {
     /// prompt version, was refused for. `None` once a later attempt has
     /// succeeded: there is then nothing left to correct.
     pub fn pr_review_guide_reply_to_correct(&self, attempt: &PrReviewGuideAttempt) -> Result<Option<String>> {
-        let latest: Option<(String, Option<String>)> = self
-            .connect()?
-            .query_row(
-                "SELECT status, rejected_reply FROM pr_review_guide_attempts
+        let latest: Option<(String, Option<String>)> = self.query_opt(
+            "SELECT status, rejected_reply FROM pr_review_guide_attempts
                  WHERE comparison_id = ?1 AND prompt_version = ?2 AND request_epoch < ?3
                    AND (status = ?4 OR rejected_reply IS NOT NULL)
                  ORDER BY request_epoch DESC LIMIT 1",
-                params![
-                    attempt.comparison_id,
-                    attempt.prompt_version,
-                    attempt.request_epoch,
-                    PrReviewGuideAttemptStatus::Succeeded.as_str(),
-                ],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
+            params![
+                attempt.comparison_id,
+                attempt.prompt_version,
+                attempt.request_epoch,
+                PrReviewGuideAttemptStatus::Succeeded.as_str(),
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
         Ok(latest
             .and_then(|(status, reply)| reply.filter(|_| status != PrReviewGuideAttemptStatus::Succeeded.as_str())))
     }
@@ -66,13 +61,10 @@ impl WorkDb {
     /// `(root_task_id, canonical_pr_url)` of a guide series, to name the PR in
     /// logs.
     pub fn pr_review_guide_series_identity(&self, series_id: &str) -> Result<Option<(String, String)>> {
-        self.connect()?
-            .query_row(
-                "SELECT root_task_id, canonical_pr_url FROM pr_review_guide_source_series WHERE id = ?1",
-                [series_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .map_err(Into::into)
+        self.query_opt(
+            "SELECT root_task_id, canonical_pr_url FROM pr_review_guide_source_series WHERE id = ?1",
+            [series_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
     }
 }

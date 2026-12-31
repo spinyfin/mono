@@ -472,6 +472,8 @@ fn card(root_id: &str, section: NavigatorSection, sort_key: &str, title: &str) -
         short_id: Some(7),
         merge: None,
         owner_questions: vec![],
+        human_driven: false,
+        human_task_sort_key: None,
     }
 }
 
@@ -1708,6 +1710,8 @@ async fn merge_when_ready_validates_authorizes_and_honors_kill_switch() {
             refusal_detail: String::new(),
         }),
         owner_questions: vec![],
+        human_driven: false,
+        human_task_sort_key: None,
     };
     fixture.runtime.set_board("prod-1", 1, vec![card_with_merge.clone()]);
     fixture.runtime.set_item(WorkItem {
@@ -2309,4 +2313,102 @@ async fn needs_attention_section_respects_old_client_filter_and_kill_switch() {
     let disabled_card = disabled_item.card.expect("card");
     assert!(disabled_card.owner_questions.is_empty());
     assert_eq!(disabled_card.section, NavigatorSection::Unspecified as i32);
+}
+
+#[tokio::test]
+async fn disabled_owner_questions_keeps_human_task_cards_and_drops_question_cards() {
+    let mut fixture = Fixture::start(None).await;
+    let summary = OwnerQuestionSummary {
+        question_id: "q-1".into(),
+        work_item_id: "h-asked".into(),
+        text: "Which window?".into(),
+        kind: OwnerQuestionKind::YesNo.into(),
+        asked_at: "100".into(),
+        preparing: false,
+        content_version: "v1".into(),
+    };
+    let human = |id: &str, sort_key: &str| {
+        let mut human = card(id, NavigatorSection::NeedsAttention, sort_key, id);
+        human.human_driven = true;
+        human.human_task_sort_key = Some(sort_key.into());
+        human
+    };
+    let plain = human("h-plain", "2|b");
+    let mut asked_human = human("h-asked", "2|a");
+    asked_human.sort_key = "0|100|h-asked".into();
+    asked_human.owner_questions = vec![summary.clone()];
+    // Human-driven, but only here for its question: not yet actionable.
+    let mut question_only = card("q-only", NavigatorSection::NeedsAttention, "0|100|q-only", "Asked");
+    question_only.human_driven = true;
+    question_only.owner_questions = vec![summary];
+    let cards = vec![plain.clone(), asked_human.clone(), question_only.clone()];
+    fixture.runtime.set_board("prod-1", 1, cards);
+    fixture.flags.set(CLIENT_OWNER_QUESTIONS_FLAG, false).unwrap();
+
+    let mut stream = fixture
+        .board
+        .watch_navigator(request(
+            WatchNavigatorRequest {
+                product_id: "prod-1".into(),
+                sections: vec![NavigatorSection::NeedsAttention.into()],
+                resume_cursor: None,
+            },
+            None,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let Some(navigator_frame::Body::Snapshot(snapshot)) = next_frame(&mut stream).await.body else {
+        panic!("expected snapshot");
+    };
+    let kept: Vec<_> = snapshot
+        .cards
+        .iter()
+        .map(|c| (c.root_id.as_str(), c.sort_key.as_str(), c.owner_questions.len()))
+        .collect();
+    assert_eq!(kept.len(), 2, "{kept:?}");
+    assert!(kept.contains(&("h-plain", "2|b", 0)), "{kept:?}");
+    assert!(kept.contains(&("h-asked", "2|a", 0)), "{kept:?}");
+    let _ = next_frame(&mut stream).await;
+
+    let mut updated = vec![plain, asked_human.clone(), question_only.clone()];
+    for card in &mut updated {
+        card.title = format!("{} updated", card.title);
+    }
+    fixture.runtime.set_board("prod-1", 2, updated);
+    let Some(navigator_frame::Body::Delta(delta)) = next_frame(&mut stream).await.body else {
+        panic!("expected delta");
+    };
+    let mut upserted: Vec<_> = delta
+        .upserted_cards
+        .iter()
+        .map(|c| (c.root_id.as_str(), c.owner_questions.len()))
+        .collect();
+    upserted.sort_unstable();
+    assert_eq!(upserted, vec![("h-asked", 0), ("h-plain", 0)]);
+    assert_eq!(delta.removed_root_ids, vec!["q-only"]);
+
+    for (root, section, sort_key) in [
+        (asked_human, NavigatorSection::NeedsAttention, "2|a"),
+        (question_only, NavigatorSection::Unspecified, "0|100|q-only"),
+    ] {
+        let id = root.root_id.clone();
+        fixture.runtime.set_item(WorkItem {
+            work_item_id: id.clone(),
+            root_id: id.clone(),
+            product_id: "prod-1".into(),
+            card: Some(root),
+            ..Default::default()
+        });
+        let item = fixture
+            .board
+            .get_work_item(request(GetWorkItemRequest { work_item_id: id }, None))
+            .await
+            .unwrap()
+            .into_inner();
+        let card = item.card.expect("card");
+        assert_eq!(card.section, section as i32);
+        assert_eq!(card.sort_key, sort_key);
+        assert!(card.owner_questions.is_empty());
+    }
 }

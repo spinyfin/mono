@@ -47,6 +47,7 @@ pub mod path_guard;
 mod runtime_location;
 pub mod scoped_home;
 pub mod transcript_store;
+pub use transcript_store::normalized_transcript_values;
 pub mod work_type_policy;
 
 pub use hook_settings::{
@@ -280,7 +281,7 @@ pub fn prompt_cache_ci_wait_secs(requested: u64, retention: Option<Duration>) ->
 /// a driver whose base spawn command bakes in a default flag never ends up
 /// with that default duplicated alongside the worker policy's own value.
 /// Codex's spawn command emits no baked-in `--sandbox` (see
-/// `codex::build_codex_command`), so today this strip-and-reinsert only
+/// `codex::build_codex_command_with_options`), so today this strip-and-reinsert only
 /// matters for a future driver or flag that does bake one in; it is a no-op
 /// otherwise.
 ///
@@ -836,7 +837,8 @@ pub struct DispatchPlan {
 
 impl DispatchPlan {
     /// `true` when the driver provides every capability at full fidelity.
-    pub fn is_full_fidelity(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn is_full_fidelity(&self) -> bool {
         self.synthesized.is_empty() && self.degraded.is_empty()
     }
 }
@@ -2124,13 +2126,25 @@ pub trait AgentDriver: Send + Sync {
         self.provision_workspace(workspace, prompt_text, run_id).await
     }
 
+    /// Provision with the workspace contract and resolved model selected by dispatch.
+    async fn provision_workspace_for_model(
+        &self,
+        workspace: &Path,
+        prompt_text: &str,
+        run_id: &str,
+        kind: ExecutionWorkspaceKind,
+        _model: Option<&str>,
+    ) -> anyhow::Result<Option<DriverRuntimeState>> {
+        self.provision_workspace_with_kind(workspace, prompt_text, run_id, kind)
+            .await
+    }
+
     /// Tear down whatever per-run state the driver created *outside* the cube
     /// workspace — a per-worker config/cache dir, a socket, a temp credential
     /// file. Paired with [`AgentDriver::provision_workspace`], but not its
     /// mirror: cube owns the checkout's lifecycle. The sole workspace cleanup
     /// exception is Kiro's recorded, identity-checked empty configuration
-    /// directories and unchanged Boss-created gitignore, gated by the runtime
-    /// workspace-reclamation flag. Never remove repository or foreign files.
+    /// directories and unchanged Boss-created gitignore. Never remove repository or foreign files.
     ///
     /// `workspace` is informational only (some implementations may use it to
     /// namespace their own state). `run_id` identifies the execution. The
@@ -2850,10 +2864,7 @@ pub use provider_limit::{
     HardDriverRefusal, ProviderLimitKind, ProviderLimitSignal, classify_hard_driver_refusal,
     format_quota_terminal_detail, redact_diagnostic,
 };
-pub use registry::{
-    DriverRegistry, UnknownDriverSlug, agy_helium_default_enabled, live_agy_review_member_model,
-    set_agy_helium_default_enabled,
-};
+pub use registry::{DriverRegistry, UnknownDriverSlug, live_agy_review_member_model};
 pub use worker_posture::{
     restricted_posture_gate_enabled, set_restricted_posture_gate_enabled, worker_kind_for_execution,
 };

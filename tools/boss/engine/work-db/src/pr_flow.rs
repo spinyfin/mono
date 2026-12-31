@@ -371,8 +371,7 @@ impl WorkDb {
         if !matches!(
             target,
             WorkerPrCompletionTarget::Done | WorkerPrCompletionTarget::DoneUnmerged
-        ) && self.design_plan_completion_gate
-        {
+        ) {
             super::project_plans::require_complete(&tx, execution_id)?;
         }
         let missing_outcomes = match super::review_outcomes::require_complete(&tx, execution_id) {
@@ -651,6 +650,9 @@ impl WorkDb {
 
         let updated_execution = query_execution(&tx, execution_id).require("execution", execution_id)?;
         let updated_task = query_task(&tx, &work_item_id).require("task", &work_item_id)?;
+        if !stale_merge {
+            crate::left_out_work::raise_leftover_in_tx(&mut pending, &tx, &work_item_id, &now)?;
+        }
         stage_execution_terminal(&mut pending, &tx, execution_id, &work_item_id)?;
         commit_and_publish(tx, pending, &self.event_bus)?;
         Ok(Some(WorkerPrCompletion {
@@ -751,7 +753,7 @@ impl WorkDb {
         if execution.status.is_terminal() {
             return Ok(None);
         }
-        if opts.confirmed_merged_pr.is_none() && self.design_plan_completion_gate {
+        if opts.confirmed_merged_pr.is_none() {
             super::project_plans::require_complete(&tx, execution_id)?;
         }
         if opts.skip_review_outcomes {
@@ -920,6 +922,7 @@ impl WorkDb {
                 None,
             )?;
         }
+        crate::left_out_work::raise_leftover_in_tx(&mut pending, &tx, &work_item_id, &now)?;
         stage_execution_terminal(&mut pending, &tx, execution_id, &work_item_id)?;
         commit_and_publish(tx, pending, &self.event_bus)?;
         Ok(Some(WorkerPrCompletion {
@@ -1321,7 +1324,7 @@ impl WorkDb {
     /// The merge poller's own sweep must keep listing a parked `in_review` row
     /// because it records terminal facts (the PR merged, the PR closed) that
     /// are not upkeep. A producer that only ever *acts* on an open PR — the
-    /// speculative conflict prediction and the stacked-PR structuring pass —
+    /// stacked-PR structuring pass —
     /// has no such duty, so it lists through here and never nominates a parked
     /// row.
     pub fn list_chores_pending_upkeep_check(&self) -> Result<Vec<PendingMergeCheck>> {
@@ -1402,12 +1405,12 @@ impl WorkDb {
         &self,
         lookback_secs: u64,
     ) -> Result<Vec<LatePrCandidate>> {
-        let conn = self.connect()?;
         let cutoff = (boss_engine_utils::epoch_time::now_epoch_secs() as u64)
             .saturating_sub(lookback_secs)
             .to_string();
-        let mut stmt = conn.prepare(&format!(
-            "SELECT we.id, we.work_item_id, we.repo_remote_url, we.branch_naming, we.worker_branch_prefix
+        self.query_vec(
+            &format!(
+                "SELECT we.id, we.work_item_id, we.repo_remote_url, we.branch_naming, we.worker_branch_prefix
              FROM work_executions we
              JOIN tasks t ON t.id = we.work_item_id
              WHERE we.status IN ('abandoned', 'completed', 'failed')
@@ -1419,19 +1422,21 @@ impl WorkDb {
                AND t.kind IN ({CHORE_LIKE_KINDS_SQL})
                AND t.status = 'active'
                AND (t.pr_url IS NULL OR t.pr_url = '')
-             ORDER BY we.finished_at DESC, we.id DESC",
-        ))?;
-        let rows = stmt.query_map([cutoff], |row| {
-            let branch_naming: BranchNaming = deserialize_json_or_default(row.get::<_, Option<String>>(3)?.as_deref());
-            Ok(LatePrCandidate {
-                execution_id: row.get(0)?,
-                work_item_id: row.get(1)?,
-                repo_remote_url: row.get(2)?,
-                branch_naming,
-                worker_branch_prefix: row.get::<_, Option<String>>(4)?.filter(|s| !s.is_empty()),
-            })
-        })?;
-        collect_rows(rows)
+             ORDER BY we.finished_at DESC, we.id DESC"
+            ),
+            [cutoff],
+            |row| {
+                let branch_naming: BranchNaming =
+                    deserialize_json_or_default(row.get::<_, Option<String>>(3)?.as_deref());
+                Ok(LatePrCandidate {
+                    execution_id: row.get(0)?,
+                    work_item_id: row.get(1)?,
+                    repo_remote_url: row.get(2)?,
+                    branch_naming,
+                    worker_branch_prefix: row.get::<_, Option<String>>(4)?.filter(|s| !s.is_empty()),
+                })
+            },
+        )
     }
 
     /// Tasks that are held in `active` (Doing) pending their latest AI
@@ -1919,15 +1924,15 @@ impl WorkDb {
         grace_secs: i64,
         max_lookback_secs: i64,
     ) -> Result<Vec<LatePrCandidate>> {
-        let conn = self.connect()?;
         let now = boss_engine_utils::epoch_time::now_epoch_secs();
         let grace_cutoff = (now - grace_secs).to_string();
         let lookback_cutoff = (now - max_lookback_secs).to_string();
         // Opening a PR for a dead run's branch is upkeep: a parked row keeps
         // its pushed branch until it is un-parked.
         let upkeep = super::parking::upkeep_eligible_task_sql("t");
-        let mut stmt = conn.prepare(&format!(
-            "SELECT we.id, we.work_item_id, we.repo_remote_url, we.branch_naming, we.worker_branch_prefix
+        self.query_vec(
+            &format!(
+                "SELECT we.id, we.work_item_id, we.repo_remote_url, we.branch_naming, we.worker_branch_prefix
              FROM work_executions we INDEXED BY work_executions_finished_at_idx
              CROSS JOIN tasks t ON t.id = we.work_item_id
              WHERE we.status IN ('orphaned', 'abandoned', 'failed', 'completed')
@@ -1950,19 +1955,21 @@ impl WorkDb {
                      'waiting_human', 'waiting_review', 'waiting_merge'
                    )
                )
-             ORDER BY we.finished_at ASC, we.id ASC",
-        ))?;
-        let rows = stmt.query_map(params![grace_cutoff, lookback_cutoff], |row| {
-            let branch_naming: BranchNaming = deserialize_json_or_default(row.get::<_, Option<String>>(3)?.as_deref());
-            Ok(LatePrCandidate {
-                execution_id: row.get(0)?,
-                work_item_id: row.get(1)?,
-                repo_remote_url: row.get(2)?,
-                branch_naming,
-                worker_branch_prefix: row.get::<_, Option<String>>(4)?.filter(|s| !s.is_empty()),
-            })
-        })?;
-        collect_rows(rows)
+             ORDER BY we.finished_at ASC, we.id ASC"
+            ),
+            params![grace_cutoff, lookback_cutoff],
+            |row| {
+                let branch_naming: BranchNaming =
+                    deserialize_json_or_default(row.get::<_, Option<String>>(3)?.as_deref());
+                Ok(LatePrCandidate {
+                    execution_id: row.get(0)?,
+                    work_item_id: row.get(1)?,
+                    repo_remote_url: row.get(2)?,
+                    branch_naming,
+                    worker_branch_prefix: row.get::<_, Option<String>>(4)?.filter(|s| !s.is_empty()),
+                })
+            },
+        )
     }
 
     /// Bind a PR to a task from a terminal execution regardless of the
@@ -2176,6 +2183,7 @@ impl WorkDb {
             params![task.id, pr_url, now, merged_head_sha],
         )?;
         crate::deferred_scope_owner_gate::raise_pending_major_deferrals_in_tx(&tx, &mut pending, &origin_id)?;
+        crate::left_out_work::raise_leftover_in_tx(&mut pending, &tx, &origin_id, &now)?;
         cascade_dependents_after_prereq_status_change(&mut pending, &tx, &task.id, "done", &now)?;
         // merge_order sequencing (direction 2): order the pair. Any in-flight
         // merge_order sibling of this just-merged task is now the "later" side
@@ -2276,14 +2284,15 @@ impl WorkDb {
         let Some(task) = query_task(&tx, work_item_id)? else {
             return Ok(None);
         };
+        self.archive_human_setup_for_closed_pr_in_tx(&tx, &mut pending, &task, pr_url)?;
         if task.deleted_at.is_some() {
             resolve_attention_kind_in_tx(&tx, work_item_id, WORKSPACE_POSITIONING_REFUSED)?;
-            tx.commit()?;
+            commit_and_publish(tx, pending, self.event_bus())?;
             return Ok(None);
         }
         if task.status == TaskStatus::Done || task.status == TaskStatus::Archived {
             resolve_attention_kind_in_tx(&tx, work_item_id, WORKSPACE_POSITIONING_REFUSED)?;
-            tx.commit()?;
+            commit_and_publish(tx, pending, self.event_bus())?;
             return Ok(None);
         }
         // Human-driven rows close only via the human complete ritual —
@@ -2295,11 +2304,13 @@ impl WorkDb {
                 %pr_url,
                 "mark_chore_pr_closed_unmerged: skipping human-driven row — only `boss task complete --summary` closes it",
             );
+            commit_and_publish(tx, pending, self.event_bus())?;
             return Ok(None);
         }
         // An `active` row with an unfinished writer belongs to that run; do
         // not retire it underneath it.
         if task.status == TaskStatus::Active && super::pr_terminal_watch::has_unfinished_writer_in_tx(&tx, &task.id)? {
+            commit_and_publish(tx, pending, self.event_bus())?;
             return Ok(None);
         }
         let now = now_string();
@@ -2703,16 +2714,14 @@ impl WorkDb {
 
     /// The newest head observed for `pr_url` on any live task bound to it.
     pub fn latest_observed_pr_head(&self, pr_url: &str) -> Result<Option<String>> {
-        self.connect()?
-            .query_row(
-                "SELECT pr_head_sha FROM tasks
-                 WHERE pr_url = ?1 AND deleted_at IS NULL AND COALESCE(pr_head_sha, '') != ''
-                 ORDER BY CAST(pr_status_observed_at AS INTEGER) DESC LIMIT 1",
-                [pr_url],
-                |row| row.get(0),
-            )
-            .optional()
-            .context("reading the latest observed PR head")
+        self.query_opt(
+            "SELECT pr_head_sha FROM tasks
+             WHERE pr_url = ?1 AND deleted_at IS NULL AND COALESCE(pr_head_sha, '') != ''
+             ORDER BY CAST(pr_status_observed_at AS INTEGER) DESC LIMIT 1",
+            [pr_url],
+            |row| row.get(0),
+        )
+        .context("reading the latest observed PR head")
     }
 
     /// The PR-status snapshot backing `boss pr status` (`app::pr_status`):

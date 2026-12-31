@@ -12,6 +12,9 @@ use std::sync::Arc;
 const REPO: &str = "https://example.test/repo.git";
 const ACTOR: &str = "user";
 
+#[path = "answer_proposed_edit_document_tests.rs"]
+mod document_tests;
+
 #[path = "answer_proposed_edit_replay_tests.rs"]
 mod replay_tests;
 

@@ -842,6 +842,14 @@ fn worker_rules_teach_effort_escalation_command_for_every_kind_and_driver() {
                  must teach `{expected}`:\n{rendered}"
             );
             assert!(
+                rendered.contains("Automatic application stops at `large`"),
+                "driver={slug} kind={kind:?} must teach that auto-apply stops at large"
+            );
+            assert!(
+                rendered.contains("only a human can set `max`"),
+                "driver={slug} kind={kind:?} must teach that max is human-only"
+            );
+            assert!(
                 !rendered.contains("[effort-escalation]"),
                 "driver={slug} kind={kind:?} must not teach the retired text marker"
             );

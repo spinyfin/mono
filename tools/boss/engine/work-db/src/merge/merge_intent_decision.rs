@@ -13,6 +13,9 @@
 use crate::board_notifications::stage_task_board_change;
 use crate::merge_intent::{MergeIntentEnd, record_merge_intent_in_tx_keeping_decision};
 use crate::*;
+use boss_engine_storage_values::work_item_history::{
+    QUESTION_CARD_ARCHIVE_RETIRED_CAUSE, QUESTION_CARD_ARCHIVE_SUPERSEDED_CAUSE,
+};
 use boss_protocol::{
     ChoiceDisposition, CreateChoreInput, CreateExecutionInput, ExecutionKind, ExecutionStatus, MERGE_INTENT_ACTIVE,
     MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW, MERGE_INTENT_REASON_AWAITING_OWNER_DECISION,
@@ -22,7 +25,7 @@ use boss_protocol::{
 
 /// `created_via` prefix for merge-intent owner decision chores.
 /// Excluded from `binds_pr_lifecycle_sql` and question deduplication.
-pub const CREATED_VIA_PREFIX: &str = "merge_intent:decision:";
+pub const CREATED_VIA_PREFIX: &str = boss_engine_storage_values::work_item_history::QUESTION_CARD_MERGE_DECISION_PREFIX;
 
 /// Active-intent `reason` stamped once the repo owner explicitly approves
 /// merging `decided_head_sha` via a merge-intent decision card. Cleared when
@@ -310,7 +313,7 @@ pub(crate) fn retire_decisions_for_item_in_tx(
             pending.as_deref_mut(),
             &chore_id,
             &now,
-            "merge_intent_decision_retired",
+            QUESTION_CARD_ARCHIVE_RETIRED_CAUSE,
             reason,
         )?;
         retired.push(chore_id);
@@ -462,7 +465,7 @@ pub(crate) fn reconcile_head_move_in_tx(
                 pending.as_deref_mut(),
                 &chore_id,
                 &now,
-                "merge_intent_decision_superseded",
+                QUESTION_CARD_ARCHIVE_SUPERSEDED_CAUSE,
                 why,
             )?;
             progressed = true;
@@ -905,15 +908,12 @@ impl WorkDb {
         if detail_lower.contains("no ci fix was started") || detail_lower.contains("could not be confirmed unchanged") {
             return Ok(false);
         }
-        let conn = self.connect()?;
-        let error_class: Option<Option<String>> = conn
-            .query_row(
-                "SELECT error_class FROM merge_intent_review_attempts
+        let error_class: Option<Option<String>> = self.query_opt(
+            "SELECT error_class FROM merge_intent_review_attempts
                  WHERE intent_id = ?1 AND head_sha = ?2",
-                params![intent.id, current],
-                |row| row.get(0),
-            )
-            .optional()?;
+            params![intent.id, current],
+            |row| row.get(0),
+        )?;
         if matches!(
             error_class.flatten().as_deref(),
             Some(OWNER_JUDGEMENT_ERROR_CLASS | REVIEW_FIX_OWNER_DECISION_ERROR_CLASS)
@@ -1133,6 +1133,11 @@ impl WorkDb {
     ) -> Result<Vec<String>> {
         let touched =
             self.answer_merge_intent_decision_in_tx(pending, tx, decision_task, Some(ChoiceDisposition::Archive))?;
+        let cause = boss_engine_storage_values::work_item_history::QUESTION_CARD_ARCHIVE_WITHDRAWN_CAUSE;
+        let provenance = match provenance.map(str::trim).filter(|value| !value.is_empty()) {
+            Some(provenance) => format!("{cause} {provenance}"),
+            None => cause.to_owned(),
+        };
         self.update_task_in_tx(
             tx,
             pending,
@@ -1143,7 +1148,7 @@ impl WorkDb {
                 .build(),
             crate::task_status_audit::WriteAttribution {
                 actor,
-                provenance: Some(provenance.unwrap_or("operator_question_dismissed")),
+                provenance: Some(&provenance),
             },
         )?;
         Ok(touched)

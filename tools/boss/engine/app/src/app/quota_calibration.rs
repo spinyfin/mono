@@ -33,7 +33,7 @@ const SECONDS_PER_DAY: i64 = 86_400;
 /// Serve the calibration: the stored fit, or a fresh one when `recompute` is
 /// set or nothing has been stored yet. A fresh fit from a read is reported as
 /// not stored and is never written; only the schedule writes.
-pub(super) async fn handle_get_quota_calibration(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_get_quota_calibration(ctx: Dispatch, req: rpc::GetQuotaCalibration) {
     let Dispatch {
         server_state,
         work_db,
@@ -41,9 +41,7 @@ pub(super) async fn handle_get_quota_calibration(ctx: Dispatch, req: FrontendReq
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::GetQuotaCalibration { recompute } = req else {
-        unreachable!()
-    };
+    let rpc::GetQuotaCalibration { recompute } = req;
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
     match read_report(&server_state, &work_db, recompute, now).await {
         Ok(report) => send_response(&sink, &request_id, FrontendEvent::QuotaCalibrationResult { report }),
@@ -458,7 +456,7 @@ mod tests {
                 .recv_instant(std::time::Instant::now())
                 .decode_ms(0.0)
                 .build(),
-            FrontendRequest::GetQuotaCalibration { recompute: false },
+            rpc::GetQuotaCalibration { recompute: false },
         )
         .await;
         sink.close();

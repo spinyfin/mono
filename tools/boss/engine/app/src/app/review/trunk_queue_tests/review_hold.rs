@@ -42,7 +42,7 @@ async fn a_hold_started_during_the_submit_keeps_the_held_request() {
 
     handle_merge_when_ready(
         dispatch_ctx(&state, &sink),
-        FrontendRequest::MergeWhenReady {
+        boss_protocol::rpc::MergeWhenReady {
             confirmed_revisions: vec![],
             work_item_id: work_item_id.clone(),
             design_plan_consent: None,

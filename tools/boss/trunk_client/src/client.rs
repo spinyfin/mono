@@ -244,27 +244,23 @@ async fn send_with_retry<T: Serialize + ?Sized>(
     config: &CallConfig,
 ) -> Result<RawResponse, TrunkError> {
     let token = token_provider.token()?;
-    let attempts = config.retry.max_attempts.max(1);
-    for attempt in 1..=attempts {
-        match call_once(token.expose_secret(), url, body, config.timeout).await {
-            Ok(raw) => return Ok(raw),
-            Err(err) if err.is_retryable() && attempt < attempts => {
-                let delay = retry_delay(&err, &config.retry, attempt);
-                tracing::warn!(
-                    attempt,
-                    max_attempts = attempts,
-                    backoff_ms = delay.as_millis() as u64,
-                    err = ?err,
-                    "trunk_client: transient failure; retrying",
-                );
-                if !delay.is_zero() {
-                    tokio::time::sleep(delay).await;
-                }
-            }
-            Err(err) => return Err(err.into_trunk_error()),
-        }
-    }
-    unreachable!("retry loop always returns on the final attempt")
+    boss_http_retry::retry_typed(
+        config.retry.max_attempts,
+        |_attempt| call_once(token.expose_secret(), url, body, config.timeout),
+        RawFailure::is_retryable,
+        |err, attempt| retry_delay(err, &config.retry, attempt),
+        |attempt, max_attempts, err, delay| {
+            tracing::warn!(
+                attempt,
+                max_attempts,
+                backoff_ms = delay.as_millis() as u64,
+                err = ?err,
+                "trunk_client: transient failure; retrying",
+            );
+        },
+    )
+    .await
+    .map_err(RawFailure::into_trunk_error)
 }
 
 /// Decode a raw 2xx body as JSON, for endpoints whose caller needs the

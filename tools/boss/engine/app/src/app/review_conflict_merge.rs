@@ -47,6 +47,9 @@ pub(super) async fn start_conflict_resolution_for_merge(
     ) else {
         return false;
     };
+    if let Err(err) = work_db.finish_merge_preparation(work_item_id, pr_url) {
+        tracing::warn!(%work_item_id, %err, "could not finish merge preparation after conflict handoff");
+    }
     tracing::info!(
         %work_item_id,
         %pr_url,
@@ -71,30 +74,9 @@ pub(super) fn parked_conflict_revision_to_retry(
     work_db: &WorkDb,
     work_item_id: &str,
 ) -> Result<Option<String>, String> {
-    let latest = work_db
-        .latest_actionable_conflict_resolution(work_item_id)
-        .map_err(|err| format!("could not read latest conflict attempt: {err}"))?;
-    let Some(latest) = latest else {
-        return Ok(None);
-    };
-    if !matches!(latest.status.as_str(), "failed" | "abandoned") {
-        return Ok(None);
-    }
-    let Some(revision_id) = latest.revision_task_id else {
-        return Ok(None);
-    };
-    let task = match work_db.get_work_item(&revision_id) {
-        Ok(WorkItem::Task(task) | WorkItem::Chore(task)) => task,
-        Ok(_) | Err(_) => return Ok(None),
-    };
-    let is_open_conflict_revision = task.kind == boss_protocol::TaskKind::Revision
-        && task
-            .created_via
-            .starts_with(boss_protocol::CREATED_VIA_MERGE_CONFLICT_PREFIX)
-        && matches!(task.status, TaskStatus::Todo | TaskStatus::Active | TaskStatus::Blocked)
-        && task.deleted_at.is_none()
-        && task.archived_at.is_none();
-    Ok(is_open_conflict_revision.then_some(revision_id))
+    work_db
+        .parked_conflict_revision_to_retry(work_item_id)
+        .map_err(|err| err.to_string())
 }
 
 /// Re-open the latest failed/abandoned conflict-fix revision, or reset the
@@ -168,7 +150,7 @@ fn retry_conflict_fix(work_db: &WorkDb, work_item_id: &str, pr_url: &str) -> Res
 pub(super) async fn resume_trunk_conflict_resolution(
     server_state: &Arc<ServerState>,
     work_db: &Arc<WorkDb>,
-    sink: &Arc<SessionSink>,
+    sink: &dyn super::review::MergeReplySink,
     request_id: &str,
     (product_id, work_item_id, pr_url): (&str, String, String),
     reply_already_sent: bool,
@@ -392,7 +374,7 @@ pub(super) async fn refusal_conflict_probe(server_state: &ServerState, pr_url: &
 pub(super) async fn handle_blocked_conflict_merge(
     server_state: &Arc<ServerState>,
     work_db: &Arc<WorkDb>,
-    sink: &Arc<SessionSink>,
+    sink: &dyn super::review::MergeReplySink,
     request_id: &str,
     (product_id, work_item_id, pr_url): (&str, String, String),
     mechanism: boss_engine_runtime::merge_mechanism::MergeMechanism,
@@ -412,7 +394,7 @@ pub(super) async fn handle_blocked_conflict_merge(
 pub(super) async fn handle_known_conflict_merge(
     server_state: &Arc<ServerState>,
     work_db: &Arc<WorkDb>,
-    (sink, request_id): (&Arc<SessionSink>, &str),
+    (sink, request_id): (&dyn super::review::MergeReplySink, &str),
     (product_id, work_item_id, pr_url): (&str, String, String),
     mechanism: boss_engine_runtime::merge_mechanism::MergeMechanism,
     (confirmed_now, accepted_action): (&[boss_protocol::OpenMergeRevision], merge_when_ready::MergeAction),
@@ -484,14 +466,37 @@ pub(super) async fn handle_known_conflict_merge(
                 &target_branch,
             ) {
                 use super::review_ci_rebase::TrunkConflictIntentError;
-                let reason = match &err {
-                    TrunkConflictIntentError::InvalidPr(_) => boss_client_grpc::ClientMergeRefusalReason::NoPullRequest,
-                    TrunkConflictIntentError::OtherActivePr(_) => {
-                        boss_client_grpc::ClientMergeRefusalReason::QueueWithdrawalPending
+                let (reason, message) = match &err {
+                    TrunkConflictIntentError::InvalidPr(_) => (
+                        boss_client_grpc::ClientMergeRefusalReason::NoPullRequest,
+                        "This item has an invalid pull request link; correct it before merging.",
+                    ),
+                    TrunkConflictIntentError::OtherActivePr(_) => (
+                        boss_client_grpc::ClientMergeRefusalReason::QueueWithdrawalPending,
+                        "Another pull request still has a merge request on this item; wait for it to clear before merging.",
+                    ),
+                    TrunkConflictIntentError::Storage(_) => {
+                        super::review::merge_storage_error(
+                            sink,
+                            request_id,
+                            &work_item_id,
+                            super::review::merge_error(
+                                &work_item_id,
+                                Some(&pr_url),
+                                super::review::MERGE_REQUEST_SAVE_FAILED,
+                                &err,
+                            ),
+                        );
+                        return;
                     }
-                    TrunkConflictIntentError::Storage(_) => boss_client_grpc::ClientMergeRefusalReason::GithubRefused,
                 };
-                super::review::refuse_merge_when_ready_typed(sink, request_id, &work_item_id, reason, err.to_string());
+                super::review::refuse_merge_when_ready_typed(
+                    sink,
+                    request_id,
+                    &work_item_id,
+                    reason,
+                    message.to_owned(),
+                );
                 return;
             }
             resume_trunk_conflict_resolution(

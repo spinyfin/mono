@@ -97,6 +97,27 @@
         "    }",
         "}"
       ]
+    },
+    {
+      "path": "tools/boss/engine/feature-flags/src/flags/coordinator_chat_agent_status_clock.rs",
+      "start": 3,
+      "lines": [
+        "pub const COORDINATOR_CHAT_AGENT_STATUS_CLOCK_FLAG: &str = \"coordinator_chat_agent_status_clock\";"
+      ]
+    },
+    {
+      "path": "tools/boss/engine/feature-flags/src/flags/merge_request_state_reconciliation.rs",
+      "start": 3,
+      "lines": [
+        "pub const MERGE_REQUEST_STATE_RECONCILIATION_FLAG: &str = \"merge_request_state_reconciliation\";"
+      ]
+    },
+    {
+      "path": "tools/boss/engine/feature-flags/src/flags/coalesce_rejected_work_tree_refetch.rs",
+      "start": 3,
+      "lines": [
+        "pub const COALESCE_REJECTED_WORK_TREE_REFETCH_FLAG: &str = \"coalesce_rejected_work_tree_refetch\";"
+      ]
     }
   ]
 }

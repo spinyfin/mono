@@ -19,7 +19,7 @@ use boss_protocol::{CoordinatorThreadsOperation, CoordinatorThreadsOutcome};
 
 use super::*;
 
-pub(super) async fn handle_coordinator_threads(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_coordinator_threads(ctx: Dispatch, req: rpc::CoordinatorThreads) {
     let Dispatch {
         server_state,
         work_db,
@@ -28,9 +28,7 @@ pub(super) async fn handle_coordinator_threads(ctx: Dispatch, req: FrontendReque
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::CoordinatorThreads { operation } = req else {
-        unreachable!()
-    };
+    let rpc::CoordinatorThreads { operation } = req;
 
     // Defense-in-depth peer confinement alongside `worker_tier_denial` and
     // `background_confinement::coordinator_denial`.

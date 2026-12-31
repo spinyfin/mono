@@ -554,6 +554,9 @@ impl std::str::FromStr for DeferredScopeBlockerKind {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, bon::Builder)]
 #[builder(on(String, into))]
 pub struct DeferredScopeProposalPayload {
+    /// Optional required setup for background human-task review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_setup: Option<crate::RequiredHumanSetup>,
     /// Classified later/blocked routing. Absent on historical owner-gate
     /// payloads, which still take the major-deferral question or follow-up path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -573,6 +576,10 @@ pub struct DeferredScopeProposalPayload {
     /// What external change or action would unblock a `Blocked` deferral.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unblock_condition: Option<String>,
+    /// Whether `Later` work should be filed or dropped. The engine proposes
+    /// filing it when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposed_outcome: Option<super::candidate::ProposedOutcome>,
 }
 
 /// Collapse whitespace and quotes for single-line audit marker fields.
@@ -2068,6 +2075,11 @@ pub struct ScopeDeferralStatus {
     /// Plain-language statement of what clicking Reject does to any linked follow-up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reject_effect: Option<String>,
+    /// What each card choice does, in the order of the card's choices. Empty on
+    /// two-choice cards, which use `confirm_effect` and `reject_effect`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub choice_effects: Vec<String>,
     /// Follow-up work item ids (`task_…`) archived when Reject overturned the deferral.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[builder(default)]
@@ -2751,16 +2763,6 @@ impl OperatorAnswerType {
             | Self::MultipleChoice { .. }
             | Self::PerItemChoice { .. } => None,
         }
-    }
-
-    /// A file-count report in the small-overage band
-    /// (`limit < files <= ceil(limit * 1.1)`), regardless of whether the
-    /// worker named a first PR, called the split clunky, or reported no
-    /// coherent split. The engine uses this to grant the allowance before
-    /// the split and question paths; the kill switch decides whether that
-    /// path is active.
-    pub fn small_overage_allowance(&self) -> Option<&FileCountBypassSpec> {
-        self.file_count_bypass().filter(|spec| spec.is_within_small_overage())
     }
 
     /// A concrete over-limit split the engine auto-applies: named first PR,

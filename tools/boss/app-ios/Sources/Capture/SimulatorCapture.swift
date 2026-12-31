@@ -48,6 +48,10 @@ final class SimulatorCapture {
         case questionAlreadyAnswered = "question-already-answered"
         case questionNoLongerOpen = "question-no-longer-open"
         case questionAnsweringOff = "question-answering-off"
+        case questionStuckPlan = "question-stuck-plan"
+        case questionStuckPlanChoices = "question-stuck-plan-choices"
+        case questionStuckPlanExpanded = "question-stuck-plan-expanded"
+        case questionStuckPlanFindings = "question-stuck-plan-findings"
         case tabsMerging = "tabs-merging"
         case mergingSingle = "merging-single"
         case mergingEmpty = "merging-empty"
@@ -82,6 +86,7 @@ final class SimulatorCapture {
         case workDetailReadyNoMergeCapability = "work-detail-ready-no-merge-capability"
         case workDetailOutdatedGuide = "work-detail-outdated-guide"
         case workDetailNoGuide = "work-detail-no-guide"
+        case workDetailHeadChanged = "work-detail-head-changed"
         case workDetailMergeConfirmation = "work-detail-merge-confirmation"
         case workDetailMergeSending = "work-detail-merge-sending"
         case workDetailMergeRefused = "work-detail-merge-refused"
@@ -120,6 +125,7 @@ final class SimulatorCapture {
             .questionPerItemComplete, .questionCreatePrereq, .questionLinkPrereq, .questionPreparing,
             .questionResolved, .questionConfirmation, .questionSending, .questionFailed,
             .questionConnectionLost, .questionAlreadyAnswered, .questionNoLongerOpen, .questionAnsweringOff,
+            .questionStuckPlan, .questionStuckPlanChoices, .questionStuckPlanExpanded, .questionStuckPlanFindings,
             .workDetailReadyGuide, .workDetailReadyGuideMiddle, .workDetailReadyGuideEnd,
             .workDetailReadyNoMergeCapability, .workDetailOutdatedGuide, .workDetailNoGuide,
             .workDetailMergeConfirmation, .workDetailMergeSending, .workDetailMergeRefused,
@@ -131,7 +137,7 @@ final class SimulatorCapture {
             .workDetailScreenshotFailed, .workDetailScreenshotImageLoading,
             .workDetailScreenshotImageFailed, .workDetailScreenshotRemoved,
             .workDetailFullSizeScroll,
-            .workDetailDocument, .workDetailDocumentError, .workDetailGuideAbsent:
+            .workDetailDocument, .workDetailDocumentError, .workDetailGuideAbsent, .workDetailHeadChanged:
             tab = .ready
         default: tab = .chat
         }
@@ -146,7 +152,7 @@ final class SimulatorCapture {
             .workDetailScreenshotViewer, .workDetailScreenshotLoading,
             .workDetailScreenshotFailed, .workDetailScreenshotImageLoading,
             .workDetailScreenshotImageFailed, .workDetailScreenshotRemoved,
-            .workDetailFullSizeScroll:
+            .workDetailFullSizeScroll, .workDetailHeadChanged:
             presentedRoot = FixtureBoardTransport.readyGuideRootID
         case .workDetailOutdatedGuide: presentedRoot = FixtureBoardTransport.outdatedRootID
         case .workDetailNoGuide: presentedRoot = FixtureBoardTransport.noGuideRootID
@@ -165,6 +171,9 @@ final class SimulatorCapture {
         case .questionLinkPrereq: presentedRoot = FixtureBoardTransport.questionLinkPrereqRootID
         case .questionPreparing: presentedRoot = FixtureBoardTransport.questionPreparingRootID
         case .questionResolved: presentedRoot = FixtureBoardTransport.questionResolvedRootID
+        case .questionStuckPlan, .questionStuckPlanChoices, .questionStuckPlanExpanded,
+            .questionStuckPlanFindings:
+            presentedRoot = FixtureBoardTransport.questionStuckPlanRootID
         case .workDetailDocument: presentedRoot = FixtureBoardTransport.documentRootID
         case .workDetailDocumentError: presentedRoot = FixtureBoardTransport.documentErrorRootID
         case .workDetailGuideAbsent: presentedRoot = FixtureBoardTransport.guideAbsentRootID
@@ -173,6 +182,9 @@ final class SimulatorCapture {
         let scrollPosition: CaptureScrollPosition?
         switch scene {
         case .workDetailReadyGuideMiddle: scrollPosition = .middle
+        case .questionStuckPlanChoices: scrollPosition = .planChoices
+        case .questionStuckPlanExpanded: scrollPosition = .planPassages
+        case .questionStuckPlanFindings: scrollPosition = .planFindings
         case .workDetailReadyGuideEnd, .workDetailDetailsGuideEnd: scrollPosition = .end
         case .workDetailManyScreenshots where dynamicTypeSize?.isAccessibilitySize == true:
             scrollPosition = .screenshots
@@ -200,6 +212,7 @@ final class SimulatorCapture {
                 }
             }(),
             perItemComplete: scene == .questionPerItemComplete,
+            expandPlanPassages: [.questionStuckPlanExpanded, .questionStuckPlanFindings].contains(scene),
             initialScrollPosition: scrollPosition,
             presentScreenshotViewer: scene == .workDetailScreenshotViewer,
             scrollScreenshots: scene == .workDetailFullSizeScroll,
@@ -321,7 +334,8 @@ final class SimulatorCapture {
                 mergeBehavior: mergeBehavior,
                 answerBehavior: answerBehavior,
                 screenshotMode: screenshotMode,
-                scene: scene
+                scene: scene,
+                changesHeadAfterLoad: scene == .workDetailHeadChanged
             ),
             productSelectionStore: MemoryProductSelectionStore()
         )
@@ -444,7 +458,8 @@ final class SimulatorCapture {
             .questionPerItemComplete, .questionCreatePrereq, .questionLinkPrereq, .questionPreparing,
             .questionResolved, .questionConfirmation, .questionSending, .questionFailed,
             .questionConnectionLost, .questionAlreadyAnswered, .questionNoLongerOpen, .questionAnsweringOff,
-            .workDetailDocument, .workDetailDocumentError, .workDetailGuideAbsent:
+            .questionStuckPlan, .questionStuckPlanChoices, .questionStuckPlanExpanded, .questionStuckPlanFindings,
+            .workDetailDocument, .workDetailDocumentError, .workDetailGuideAbsent, .workDetailHeadChanged:
             true
         default:
             false
@@ -459,6 +474,7 @@ final class SimulatorCapture {
             .questionPerItemComplete, .questionCreatePrereq, .questionLinkPrereq, .questionPreparing,
             .questionResolved, .questionConfirmation, .questionSending, .questionFailed,
             .questionConnectionLost, .questionAlreadyAnswered, .questionNoLongerOpen, .questionAnsweringOff,
+            .questionStuckPlan, .questionStuckPlanChoices, .questionStuckPlanExpanded, .questionStuckPlanFindings,
             .tabsMerging, .mergingSingle, .mergingEmpty, .mergingUnavailable, .chatAttachments, .chatCleared,
             .chatWorking, .chatStopping, .chatStopFailed, .chatAgentsNone, .chatAgentsOne,
             .chatAgentsSeveral, .chatAgentsExpanded, .chatAgentsList,
@@ -475,7 +491,7 @@ final class SimulatorCapture {
             .workDetailScreenshotFailed, .workDetailScreenshotImageLoading,
             .workDetailScreenshotImageFailed, .workDetailScreenshotRemoved,
             .workDetailFullSizeScroll,
-            .workDetailDocument, .workDetailDocumentError, .workDetailGuideAbsent:
+            .workDetailDocument, .workDetailDocumentError, .workDetailGuideAbsent, .workDetailHeadChanged:
             true
         case .pairingFresh, .pairingExpired, .qrScanner:
             false
@@ -490,6 +506,7 @@ final class SimulatorCapture {
             .questionPerItemComplete, .questionCreatePrereq, .questionLinkPrereq, .questionPreparing,
             .questionResolved, .questionConfirmation, .questionSending, .questionFailed,
             .questionConnectionLost, .questionAlreadyAnswered, .questionNoLongerOpen, .questionAnsweringOff,
+            .questionStuckPlan, .questionStuckPlanChoices, .questionStuckPlanExpanded, .questionStuckPlanFindings,
             .tabsMerging, .mergingSingle, .mergingEmpty, .mergingUnavailable, .chatAttachments, .chatCleared,
             .chatWorking, .chatStopping, .chatStopFailed, .chatAgentsNone, .chatAgentsOne,
             .chatAgentsSeveral, .chatAgentsExpanded, .chatAgentsList,
@@ -506,7 +523,7 @@ final class SimulatorCapture {
             .workDetailScreenshotFailed, .workDetailScreenshotImageLoading,
             .workDetailScreenshotImageFailed, .workDetailScreenshotRemoved,
             .workDetailFullSizeScroll,
-            .workDetailDocument, .workDetailDocumentError, .workDetailGuideAbsent:
+            .workDetailDocument, .workDetailDocumentError, .workDetailGuideAbsent, .workDetailHeadChanged:
             true
         case .pairingFresh, .pairingExpired, .pairingLoadFailed, .qrScanner:
             false
@@ -559,6 +576,7 @@ final class SimulatorCapture {
             .questionPerItemComplete, .questionCreatePrereq, .questionLinkPrereq, .questionPreparing,
             .questionResolved, .questionConfirmation, .questionSending, .questionFailed,
             .questionConnectionLost, .questionAlreadyAnswered, .questionNoLongerOpen, .questionAnsweringOff,
+            .questionStuckPlan, .questionStuckPlanChoices, .questionStuckPlanExpanded, .questionStuckPlanFindings,
             .tabsMerging, .mergingSingle, .mergingEmpty, .mergingUnavailable, .chatAttachments, .chatCleared,
             .chatWorking, .chatStopping, .chatStopFailed, .chatAgentsNone, .chatAgentsOne,
             .chatAgentsSeveral, .chatAgentsExpanded, .chatAgentsList,
@@ -575,7 +593,7 @@ final class SimulatorCapture {
             .workDetailScreenshotFailed, .workDetailScreenshotImageLoading,
             .workDetailScreenshotImageFailed, .workDetailScreenshotRemoved,
             .workDetailFullSizeScroll,
-            .workDetailDocument, .workDetailDocumentError, .workDetailGuideAbsent:
+            .workDetailDocument, .workDetailDocumentError, .workDetailGuideAbsent, .workDetailHeadChanged:
             model.connectionStatus == .live
         default:
             true

@@ -1,9 +1,7 @@
 use super::*;
 
-pub(super) async fn handle_start(ctx: Dispatch, req: FrontendRequest) {
-    let FrontendRequest::StartProjectPostmortem { project_id } = req else {
-        unreachable!()
-    };
+pub(super) async fn handle_start(ctx: Dispatch, req: rpc::StartProjectPostmortem) {
+    let rpc::StartProjectPostmortem { project_id } = req;
     match ctx.work_db.start_project_postmortem(&project_id) {
         Ok((task, created)) => {
             if created {

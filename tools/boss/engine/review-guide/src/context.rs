@@ -9,7 +9,6 @@
 //! crate this is pure: no database access, so the engine owns the fail-loudly
 //! behavior when a lookup fails and this crate only formats what it is given.
 
-use crate::GuideFormat;
 use std::fmt::Write as _;
 
 use crate::SourceAutomation;
@@ -188,12 +187,6 @@ pub struct GuideContext {
 
 /// Render the `### Task context` block appended to the prompt.
 pub fn render_guide_context(context: &GuideContext) -> String {
-    render_guide_context_in(GuideFormat::Concise, context)
-}
-
-/// [`render_guide_context`] for either format. The previous format, which the
-/// `review_guide_concise_format` kill switch restores, lists no push boundaries.
-pub fn render_guide_context_in(format: GuideFormat, context: &GuideContext) -> String {
     let mut out = String::new();
     out.push_str("### Task context\n\n");
     out.push_str(
@@ -202,7 +195,7 @@ pub fn render_guide_context_in(format: GuideFormat, context: &GuideContext) -> S
          internal identifiers.\n\n",
     );
 
-    if format == GuideFormat::Concise && !context.push_references.is_empty() {
+    if !context.push_references.is_empty() {
         out.push_str(
             "#### Recorded pushes\n\nEach line is a push of this PR: a work title when one is known, and a short \
              commit link. Copy those links when you cite a commit; keep the short hash as the link text. Explain \
@@ -622,8 +615,6 @@ mod tests {
         assert!(rendered.contains("do not write the pushes as a sequence"));
         assert!(!rendered.contains("observed comparison"));
         assert!(!rendered.contains("Recorded push boundaries"));
-        let previous = render_guide_context_in(GuideFormat::Previous, &context);
-        assert!(!previous.contains("Recorded pushes"));
     }
 
     #[test]

@@ -16,11 +16,20 @@ const POLICY_FILENAME = "openrouter-policy.json";
 const REQUESTS_FILENAME = "openrouter-requests.jsonl";
 const DEFAULT_BASE_URL = "https://openrouter.ai/api/v1";
 const MODEL_ID_RE = /^[a-z0-9._-]+\/[a-z0-9._-]+$/i;
-const ENDPOINT_SLUG_RE = /^[a-z0-9._-]+\/[a-z0-9._-]+$/i;
+// OpenRouter endpoint tags may be bare (e.g. "reka"), include a quantization
+// suffix (e.g. "doubleword/mxfp4"), or include a region (e.g. "inference-net/mxfp4/us").
+const ENDPOINT_SLUG_RE = /^[a-z0-9._-]+(?:\/[a-z0-9._-]+)*$/i;
 const QUANT_RE = /^[a-z0-9._-]+$/i;
 const MAX_FIELD_LEN = 256;
 const MAX_ERROR_MESSAGE_LEN = 1000;
-const ALLOWED_POLICY_KEYS = new Set(["model", "provider", "base_url"]);
+const ALLOWED_POLICY_KEYS = new Set([
+  "model",
+  "provider",
+  "base_url",
+  "approved_providers",
+  "check_response_host",
+  "host_preference",
+]);
 const ALLOWED_PROVIDER_KEYS = new Set([
   "zdr",
   "data_collection",
@@ -68,23 +77,86 @@ function parseAllowedBaseUrl(raw) {
   });
 }
 
-function validateUniqueStringList(value, field, pattern) {
+function validateUniqueStringList(value, field, pattern, prefix = "provider.") {
   if (!Array.isArray(value) || value.length === 0) {
-    throw new Error(`OpenRouter policy provider.${field} must be a non-empty array`);
+    throw new Error(`OpenRouter policy ${prefix}${field} must be a non-empty array`);
   }
   const seen = new Set();
   const out = [];
   for (const item of value) {
-    if (typeof item !== "string" || !item || item.trim() !== item || !pattern.test(item)) {
-      throw new Error(`OpenRouter policy provider.${field} contains an invalid entry`);
+    if (
+      typeof item !== "string" ||
+      !item ||
+      item.trim() !== item ||
+      (pattern && !pattern.test(item))
+    ) {
+      throw new Error(`OpenRouter policy ${prefix}${field} contains an invalid entry`);
     }
     if (seen.has(item)) {
-      throw new Error(`OpenRouter policy provider.${field} contains a duplicate entry`);
+      throw new Error(`OpenRouter policy ${prefix}${field} contains a duplicate entry`);
     }
     seen.add(item);
     out.push(item);
   }
   return Object.freeze(out);
+}
+
+// A preference list may only rank endpoints the policy already allows.
+function loadHostPreference(value, only, approvedProviders) {
+  if (value === undefined) return null;
+  const valid =
+    Array.isArray(value) &&
+    value.length > 0 &&
+    value.every(
+      (host) =>
+        isPlainObject(host) && only.includes(host.tag) && approvedProviders.has(host.provider_name),
+    );
+  if (!valid || new Set(value.map((host) => host.tag)).size !== value.length) {
+    throw new Error("OpenRouter policy host_preference must rank approved endpoints once each");
+  }
+  return value.map((host) => ({ tag: host.tag, providerName: host.provider_name }));
+}
+
+// Failures that say something about the serving host, not the account or request.
+const HOST_FAILURE_CLASSES = new Set([
+  "rate_limited",
+  "provider_overloaded",
+  "provider_error",
+  "in_stream_error",
+  "transport_error",
+]);
+
+// Host affinity for a model with a preference order. An explicit
+// `provider.order` disables OpenRouter's sticky routing, so the last host that
+// answered leads the order until it fails; failed hosts move to the back,
+// oldest failure first.
+function createHostRouter(preference) {
+  const ranked = preference.map((host) => host.tag);
+  const tagByName = new Map(preference.map((host) => [host.providerName, host.tag]));
+  let current = null;
+  let failed = [];
+  const order = () => [
+    ...(current ? [current] : []),
+    ...ranked.filter((tag) => tag !== current && !failed.includes(tag)),
+    ...failed,
+  ];
+  return {
+    order,
+    // `errorHost` is the host an error body named, if any; without one the
+    // failure is charged to the host that was tried first.
+    record(state, errorHost, sent) {
+      if (state.errorClass === null) {
+        const tag = tagByName.get(state.servingProvider);
+        if (!tag) return;
+        current = tag;
+        failed = failed.filter((other) => other !== tag);
+      } else if (HOST_FAILURE_CLASSES.has(state.errorClass)) {
+        const tag = tagByName.get(errorHost ?? state.servingProvider) ?? sent[0];
+        if (current === tag) current = null;
+        failed = [...failed.filter((other) => other !== tag), tag];
+      }
+    },
+  };
 }
 
 function loadPolicy() {
@@ -135,33 +207,48 @@ function loadPolicy() {
   if (typeof parsed.provider.allow_fallbacks !== "boolean") {
     throw new Error("OpenRouter policy provider.allow_fallbacks must be a boolean");
   }
-  const only = validateUniqueStringList(parsed.provider.only, "only", ENDPOINT_SLUG_RE);
-  const quantizations = validateUniqueStringList(
-    parsed.provider.quantizations,
-    "quantizations",
-    QUANT_RE,
+  const approvedProviders = new Set(
+    validateUniqueStringList(parsed.approved_providers, "approved_providers", null, ""),
   );
+  const only = validateUniqueStringList(parsed.provider.only, "only", ENDPOINT_SLUG_RE);
+  const quantizations =
+    parsed.provider.quantizations === undefined
+      ? undefined
+      : validateUniqueStringList(parsed.provider.quantizations, "quantizations", QUANT_RE);
+  if (typeof parsed.check_response_host !== "boolean") {
+    throw new Error("OpenRouter policy check_response_host must be a boolean");
+  }
+  const hostPreference = loadHostPreference(parsed.host_preference, only, approvedProviders);
+  const providerPolicy = {
+    zdr: true,
+    data_collection: "deny",
+    only,
+    allow_fallbacks: parsed.provider.allow_fallbacks,
+  };
+  if (quantizations !== undefined) {
+    providerPolicy.quantizations = quantizations;
+  }
   return Object.freeze({
     model: parsed.model,
     target,
-    provider: Object.freeze({
-      zdr: true,
-      data_collection: "deny",
-      only,
-      quantizations,
-      allow_fallbacks: parsed.provider.allow_fallbacks,
-    }),
+    approvedProviders,
+    checkResponseHost: parsed.check_response_host,
+    hostPreference,
+    provider: Object.freeze(providerPolicy),
   });
 }
 
 function cloneProviderPolicy(provider) {
-  return {
+  const out = {
     zdr: provider.zdr,
     data_collection: provider.data_collection,
     only: [...provider.only],
-    quantizations: [...provider.quantizations],
     allow_fallbacks: provider.allow_fallbacks,
   };
+  if (provider.quantizations !== undefined) {
+    out.quantizations = [...provider.quantizations];
+  }
+  return out;
 }
 
 function hasRetryAfter(response) {
@@ -215,6 +302,7 @@ function newCaptureState(status, backoffMs) {
     errorClass: null,
     inStreamError: false,
     servingProvider: null,
+    providerVerified: false,
     generationId: null,
     reportedCostNanos: null,
     promptTokens: null,
@@ -226,10 +314,17 @@ function newCaptureState(status, backoffMs) {
   };
 }
 
-function applyChunkToCapture(state, chunk, secrets) {
-  if (!isPlainObject(chunk)) return;
+function applyChunkToCapture(state, chunk, secrets, approvedProviders) {
+  if (!isPlainObject(chunk)) return true;
   const provider = safeField(chunk.provider, secrets);
-  if (provider !== null) state.servingProvider = provider;
+  let refused = false;
+  if (provider !== null) {
+    state.servingProvider = provider;
+    if (approvedProviders) {
+      refused = !approvedProviders.has(provider);
+      if (!refused) state.providerVerified = true;
+    }
+  }
   const genId = safeField(chunk.id, secrets);
   if (genId !== null) state.generationId = genId;
   if (isPlainObject(chunk.usage)) {
@@ -251,6 +346,12 @@ function applyChunkToCapture(state, chunk, secrets) {
       if (reasoning !== null) state.reasoningTokens = reasoning;
     }
   }
+  // A refused generation is still billed, so its id and usage are read first.
+  if (refused) {
+    state.inStreamError = true;
+    state.errorClass = "unapproved_provider";
+    return false;
+  }
   const choiceFinish =
     Array.isArray(chunk.choices) && isPlainObject(chunk.choices[0])
       ? chunk.choices[0].finish_reason
@@ -268,6 +369,7 @@ function applyChunkToCapture(state, chunk, secrets) {
       state.errorClass = classifyError(null, undefined, false);
     }
   }
+  return true;
 }
 
 function appendRequestRecord(home, callId, attempt, state) {
@@ -311,6 +413,8 @@ const NON_RETRYABLE_ERROR_CLASSES = new Set([
   "credits_exhausted",
   "forbidden",
   "no_compliant_provider",
+  "unapproved_provider",
+  "unverified_provider",
 ]);
 const NON_RETRYABLE_SYNTHETIC_STATUS = 400;
 const NON_RETRYABLE_SAFE_TEXT = "request refused";
@@ -349,28 +453,49 @@ function withErrorMarker(response, errorClass, parsed, rawText, secrets) {
   );
 }
 
-function wrapSseResponse(response, home, callId, attempt, state, secrets) {
+// With `approvedProviders`, no upstream byte is forwarded until an approved
+// host has been named, and a stream that succeeds without naming one errors.
+// `approvedProviders` is null when the response check is off.
+function wrapSseResponse(response, state, secrets, approvedProviders, record) {
   if (!response.body) {
-    appendRequestRecord(home, callId, attempt, state);
-    return response;
+    if (!approvedProviders) {
+      record();
+      return response;
+    }
+    state.errorClass = "unverified_provider";
+    record();
+    return withErrorMarker(response, state.errorClass, null, "", secrets);
   }
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let lineBuffer = "";
   let dataLines = [];
   let flushed = false;
+  let rejectedUnapproved = false;
+  let cancelled = false;
+  let held = [];
+  // Error events seen before any host was named, reduced to their error object.
+  const errorEvents = [];
   const writeOnce = () => {
     if (flushed) return;
     flushed = true;
-    appendRequestRecord(home, callId, attempt, state);
+    record();
   };
+  const awaitingHost = () => Boolean(approvedProviders) && !state.providerVerified;
+  const refusal = (errorClass) =>
+    new Error(`boss_openrouter_error=${errorClass} ${NON_RETRYABLE_SAFE_TEXT}`);
   const processEvent = () => {
     if (!dataLines.length) return;
     const payload = dataLines.join("\n").trim();
     dataLines = [];
     if (!payload || payload === "[DONE]") return;
     try {
-      applyChunkToCapture(state, JSON.parse(payload), secrets);
+      const chunk = JSON.parse(payload);
+      const allowed = applyChunkToCapture(state, chunk, secrets, approvedProviders);
+      if (!allowed) rejectedUnapproved = true;
+      if (awaitingHost() && isPlainObject(chunk) && isPlainObject(chunk.error)) {
+        errorEvents.push(`data: ${JSON.stringify({ error: chunk.error })}\n\n`);
+      }
     } catch {
       // Ignore malformed SSE JSON payload for telemetry; upstream bytes stay untouched.
     }
@@ -405,26 +530,74 @@ function wrapSseResponse(response, home, callId, attempt, state, secrets) {
     }
     processEvent();
   };
+  // Ends a stream that never named a host: an upstream error keeps its own
+  // class and only its error object is forwarded; anything else is refused.
+  const finishUnverified = (controller) => {
+    held = [];
+    if (errorEvents.length) {
+      writeOnce();
+      controller.enqueue(new TextEncoder().encode(errorEvents.join("")));
+      controller.close();
+      return;
+    }
+    const errorClass = state.inStreamError ? state.errorClass : "unverified_provider";
+    state.inStreamError = true;
+    state.errorClass = errorClass;
+    writeOnce();
+    controller.error(refusal(errorClass));
+  };
   const stream = new ReadableStream({
     async pull(controller) {
       try {
-        const { done, value } = await reader.read();
-        if (done) {
-          finalizeParser();
-          writeOnce();
-          controller.close();
+        // Loops while holding: a pull that enqueues nothing is not repeated.
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (cancelled) return;
+          if (done) {
+            finalizeParser();
+          } else {
+            ingestText(decoder.decode(value, { stream: true }));
+          }
+          if (rejectedUnapproved) {
+            held = [];
+            writeOnce();
+            if (!done) {
+              try {
+                await reader.cancel("unapproved_provider");
+              } catch {
+                // Reader may already be closed or aborted.
+              }
+            }
+            controller.error(refusal("unapproved_provider"));
+            return;
+          }
+          if (!done) held.push(value);
+          if (awaitingHost()) {
+            if (!done) continue;
+            finishUnverified(controller);
+            return;
+          }
+          for (const bytes of held) controller.enqueue(bytes);
+          held = [];
+          if (done) {
+            writeOnce();
+            controller.close();
+          }
           return;
         }
-        ingestText(decoder.decode(value, { stream: true }));
-        controller.enqueue(value);
       } catch (error) {
         finalizeParser();
-        state.errorClass = "transport_error";
+        held = [];
+        if (!rejectedUnapproved) {
+          state.errorClass = "transport_error";
+        }
         writeOnce();
         controller.error(error);
       }
     },
     async cancel(reason) {
+      cancelled = true;
+      held = [];
       finalizeParser();
       writeOnce();
       try {
@@ -480,6 +653,8 @@ let cachedApiKey = "";
 let cachedSecrets = [];
 let cachedPolicy = null;
 let cachedPolicyError = null;
+// One per process, so affinity spans subagent and compaction requests.
+let cachedHostRouter = null;
 
 function initOnce() {
   if (!initialized) {
@@ -496,6 +671,9 @@ function initOnce() {
     // on every request and tool execution instead.
     try {
       cachedPolicy = loadPolicy();
+      if (cachedPolicy.hostPreference) {
+        cachedHostRouter = createHostRouter(cachedPolicy.hostPreference);
+      }
     } catch (error) {
       cachedPolicyError = error;
     }
@@ -505,6 +683,7 @@ function initOnce() {
     secrets: cachedSecrets,
     policy: cachedPolicy,
     policyError: cachedPolicyError,
+    hostRouter: cachedHostRouter,
   };
 }
 
@@ -512,7 +691,7 @@ export default async function BossOpenRouterPlugin(context) {
   // opencode 1.19.6 may invoke a plugin's default export more than once per
   // process; capture key and policy once so deleting the env var on the first
   // call does not break subsequent invocations.
-  const { apiKey, secrets, policy, policyError } = initOnce();
+  const { apiKey, secrets, policy, policyError, hostRouter } = initOnce();
 
   return createOpencodePlugin(context, {
     label: "Boss OpenRouter",
@@ -604,6 +783,14 @@ export default async function BossOpenRouterPlugin(context) {
             },
           };
         },
+        prepareAttempt: hostRouter
+          ? (init) => {
+              const body = JSON.parse(init.body);
+              const order = hostRouter.order();
+              body.provider.order = order;
+              return { init: { ...init, body: JSON.stringify(body) }, sent: order };
+            }
+          : undefined,
         shouldRetry(response) {
           if (response.headers.get("x-should-retry")?.trim().toLowerCase() === "false") {
             return false;
@@ -612,8 +799,13 @@ export default async function BossOpenRouterPlugin(context) {
           if (response.status === 402 && hasRetryAfter(response)) return true;
           return false;
         },
-        async onResponse({ response, callId, attempt, backoff, retrying }) {
+        async onResponse({ response, callId, attempt, backoff, retrying, sent }) {
           const state = newCaptureState(response.status, backoff);
+          let errorHost = null;
+          const record = () => {
+            appendRequestRecord(home, callId, attempt, state);
+            hostRouter?.record(state, errorHost, sent);
+          };
           if (!response.ok) {
             let rawText = "";
             let parsed = null;
@@ -625,22 +817,34 @@ export default async function BossOpenRouterPlugin(context) {
             }
             const { errorType } = extractErrorTypeAndMessage(parsed, rawText);
             state.errorClass = classifyError(response.status, errorType, hasRetryAfter(response));
-            appendRequestRecord(home, callId, attempt, state);
+            errorHost = safeField(parsed?.error?.metadata?.provider_name, secrets);
+            record();
             if (retrying) return response;
             return withErrorMarker(response, state.errorClass, parsed, rawText, secrets);
           }
+          const approvedProviders = policy.checkResponseHost ? policy.approvedProviders : null;
           const contentType = (response.headers.get("content-type") || "").toLowerCase();
           if (contentType.includes("text/event-stream")) {
-            return wrapSseResponse(response, home, callId, attempt, state, secrets);
+            return wrapSseResponse(response, state, secrets, approvedProviders, record);
           }
+          let parsed = null;
           if (contentType.includes("application/json")) {
             try {
-              applyChunkToCapture(state, await response.clone().json(), secrets);
+              parsed = await response.clone().json();
+              applyChunkToCapture(state, parsed, secrets, approvedProviders);
             } catch {
               // Record the HTTP status even if JSON body parsing fails.
             }
           }
-          appendRequestRecord(home, callId, attempt, state);
+          // An unapproved host already set the class; an upstream error that
+          // names no host keeps its own.
+          if (approvedProviders && !state.providerVerified) {
+            state.errorClass ??= "unverified_provider";
+          }
+          record();
+          if (approvedProviders && !state.providerVerified) {
+            return withErrorMarker(response, state.errorClass, parsed, "", secrets);
+          }
           return response;
         },
       });

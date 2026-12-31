@@ -110,7 +110,6 @@ impl WorkDb {
             ingress_writer: Default::default(),
             pr_state_checker: Arc::new(GhPrStateChecker),
             review_pool_size: boss_engine_storage_values::pool_policy::DEFAULT_REVIEW_POOL_SIZE,
-            design_plan_completion_gate: true,
             path,
             memory: None,
             conn: Arc::new(Mutex::new(conn)),
@@ -147,7 +146,6 @@ impl WorkDb {
             ingress_writer: Default::default(),
             pr_state_checker: Arc::new(GhPrStateChecker),
             review_pool_size: boss_engine_storage_values::pool_policy::DEFAULT_REVIEW_POOL_SIZE,
-            design_plan_completion_gate: true,
             path: PathBuf::from(":memory:"),
             memory: Some(anchor),
             conn: Arc::new(Mutex::new(conn)),
@@ -223,14 +221,11 @@ impl WorkDb {
     }
 
     pub fn list_products(&self) -> Result<Vec<Product>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
-            "SELECT id, name, slug, description, repo_remote_url, status, created_at, updated_at, default_model, dispatch_preamble, external_tracker_kind, external_tracker_config, design_repo, docs_repo, worker_branch_prefix, editorial_rules, default_driver, merge_mechanism, design_guidance, last_status_actor, status_basis
-             FROM products
-             ORDER BY name COLLATE NOCASE ASC",
-        )?;
-        let rows = stmt.query_map([], map_product)?;
-        collect_rows(rows)
+        self.query_vec(
+            &format!("{SELECT_PRODUCT} ORDER BY name COLLATE NOCASE ASC"),
+            [],
+            map_product,
+        )
     }
 
     /// Resolve a product id, slug, or name to the product's id.

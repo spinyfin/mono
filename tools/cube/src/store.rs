@@ -406,8 +406,9 @@ impl Store {
     // All parameters are required, distinct fields for a single atomic DB
     // claim; collapsing them into a struct would just move the names one
     // level up without reducing call-site complexity.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
-    pub fn claim_workspace(
+    pub(crate) fn claim_workspace(
         &mut self,
         repo: &str,
         holder: &str,
@@ -1502,28 +1503,6 @@ impl Store {
             )
             .map_err(CubeError::Storage)?;
         Ok(())
-    }
-
-    pub fn list_workspace_setup_states(
-        &self,
-        repo: &str,
-        workspace_id: &str,
-    ) -> Result<Vec<WorkspaceSetupState>, CubeError> {
-        let mut statement = self
-            .connection
-            .prepare(
-                r#"
-                SELECT repo, workspace_id, step_id, fingerprint, last_run_epoch_s
-                FROM workspace_setup
-                WHERE repo = ?1 AND workspace_id = ?2
-                ORDER BY step_id
-                "#,
-            )
-            .map_err(CubeError::Storage)?;
-        let rows = statement
-            .query_map(params![repo, workspace_id], row_to_workspace_setup_state)
-            .map_err(CubeError::Storage)?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(CubeError::Storage)
     }
 
     /// Force-release a lease without checking holder ownership. Used for

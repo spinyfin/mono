@@ -877,16 +877,15 @@ pub(crate) async fn run_task_command(command: TaskCommand, ctx: &RunContext) -> 
         }
         TaskCommand::Answer(args) => {
             let questions = if args.choice.is_some() {
-                match client
-                    .send_request(&FrontendRequest::ListOperatorQuestions { id: args.id.clone() })
-                    .await
-                    .map_err(CliError::internal)?
-                {
-                    FrontendEvent::OperatorQuestionsList { questions } => questions,
-                    FrontendEvent::OperatorQuestionError { .. }
-                    | FrontendEvent::WorkError { .. }
-                    | FrontendEvent::Error { .. } => Vec::new(),
-                    other => return Err(unexpected_event("task answer questions", &other)),
+                match client.call(rpc::ListOperatorQuestions { id: args.id.clone() }).await {
+                    Ok(rpc::replies::OperatorQuestionsList { questions }) => questions,
+                    Err(boss_client::RpcCallError::Transport(err)) => return Err(CliError::internal(err)),
+                    Err(boss_client::RpcCallError::Reply(event)) => match *event {
+                        FrontendEvent::OperatorQuestionError { .. }
+                        | FrontendEvent::WorkError { .. }
+                        | FrontendEvent::Error { .. } => Vec::new(),
+                        other => return Err(unexpected_event("task answer questions", &other)),
+                    },
                 }
             } else {
                 Vec::new()
@@ -1296,133 +1295,115 @@ pub(crate) fn resolve_comments_artifact(
 pub(crate) async fn run_comment_list(ctx: &RunContext, args: CommentListArgs) -> Result<(), CliError> {
     let (artifact_kind, artifact_id) = resolve_comments_artifact(args.task, args.artifact, args.artifact_kind)?;
     let mut client = connect_for_work(ctx).await?;
-    match client
-        .send_request(&FrontendRequest::CommentsList {
+    let rpc::replies::CommentsList {
+        artifact_kind,
+        artifact_id,
+        comments,
+    } = client
+        .call(rpc::CommentsList {
             artifact_kind: artifact_kind.clone(),
             artifact_id: artifact_id.clone(),
             include_resolved: args.include_resolved,
         })
         .await
-        .map_err(CliError::internal)?
-    {
-        FrontendEvent::CommentsList {
-            artifact_kind,
-            artifact_id,
-            comments,
-        } => print_entity(
-            ctx,
-            &serde_json::json!({
-                "artifact_kind": artifact_kind,
-                "artifact_id": artifact_id,
-                "comments": comments,
-            }),
-            || {
-                if comments.is_empty() {
-                    println!("no comments on {artifact_kind}:{artifact_id}");
-                    return;
-                }
-                for entry in &comments {
-                    let c = &entry.comment;
-                    let intent = c.intent.as_deref().unwrap_or("(unclassified)");
-                    let answering = if entry.answer_agent_running {
-                        "  [answer-agent running]"
-                    } else if entry.answer_agent_failed {
-                        "  [answer-agent failed]"
-                    } else {
-                        ""
-                    };
-                    println!(
-                        "{}  [{}]  intent={}  thread={}{}",
-                        c.id,
-                        c.status,
-                        intent,
-                        entry.thread_entries.len(),
-                        answering,
-                    );
-                    let preview: String = c.body.chars().take(80).collect();
-                    println!("  {preview}");
-                }
-            },
-        ),
-        FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
-            Err(CliError::application(message))
-        }
-        other => Err(unexpected_event("comment list", &other)),
-    }
+        .map_err(|err| CliError::rpc("comment list", err))?;
+    print_entity(
+        ctx,
+        &serde_json::json!({
+            "artifact_kind": artifact_kind,
+            "artifact_id": artifact_id,
+            "comments": comments,
+        }),
+        || {
+            if comments.is_empty() {
+                println!("no comments on {artifact_kind}:{artifact_id}");
+                return;
+            }
+            for entry in &comments {
+                let c = &entry.comment;
+                let intent = c.intent.as_deref().unwrap_or("(unclassified)");
+                let answering = if entry.answer_agent_running {
+                    "  [answer-agent running]"
+                } else if entry.answer_agent_failed {
+                    "  [answer-agent failed]"
+                } else {
+                    ""
+                };
+                println!(
+                    "{}  [{}]  intent={}  thread={}{}",
+                    c.id,
+                    c.status,
+                    intent,
+                    entry.thread_entries.len(),
+                    answering,
+                );
+                let preview: String = c.body.chars().take(80).collect();
+                println!("  {preview}");
+            }
+        },
+    )
 }
 
 /// `boss comment show <id>` — one comment's full detail + thread +
 /// answer-agent-run history. Engine RPC over `CommentsGet`.
 pub(crate) async fn run_comment_show(ctx: &RunContext, args: CommentShowArgs) -> Result<(), CliError> {
     let mut client = connect_for_work(ctx).await?;
-    match client
-        .send_request(&FrontendRequest::CommentsGet {
+    let rpc::replies::CommentsGetResult {
+        comment,
+        thread_entries,
+        answer_agent_runs,
+    } = client
+        .call(rpc::CommentsGet {
             comment_id: args.comment_id,
         })
         .await
-        .map_err(CliError::internal)?
-    {
-        FrontendEvent::CommentsGetResult {
-            comment,
-            thread_entries,
-            answer_agent_runs,
-        } => print_entity(
-            ctx,
-            &serde_json::json!({
-                "comment": comment,
-                "thread_entries": thread_entries,
-                "answer_agent_runs": answer_agent_runs,
-            }),
-            || {
-                print_comment_detail(&comment);
-                if thread_entries.is_empty() {
-                    println!("thread: (empty)");
-                } else {
-                    println!("thread ({}):", thread_entries.len());
-                    for entry in &thread_entries {
-                        println!(
-                            "  {}  [{}]  {}  {}",
-                            entry.created_at, entry.entry_kind, entry.author, entry.body,
-                        );
-                    }
+        .map_err(|err| CliError::rpc("comment show", err))?;
+    print_entity(
+        ctx,
+        &serde_json::json!({
+            "comment": comment,
+            "thread_entries": thread_entries,
+            "answer_agent_runs": answer_agent_runs,
+        }),
+        || {
+            print_comment_detail(&comment);
+            if thread_entries.is_empty() {
+                println!("thread: (empty)");
+            } else {
+                println!("thread ({}):", thread_entries.len());
+                for entry in &thread_entries {
+                    println!(
+                        "  {}  [{}]  {}  {}",
+                        entry.created_at, entry.entry_kind, entry.author, entry.body,
+                    );
                 }
-                print_answer_agent_runs(&answer_agent_runs);
-            },
-        ),
-        FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
-            Err(CliError::application(message))
-        }
-        other => Err(unexpected_event("comment show", &other)),
-    }
+            }
+            print_answer_agent_runs(&answer_agent_runs);
+        },
+    )
 }
 
 /// `boss comment runs <id>` — every `answer_agent_runs` row for a comment.
 /// Engine RPC over `ListAnswerAgentRuns`.
 pub(crate) async fn run_comment_runs(ctx: &RunContext, args: CommentRunsArgs) -> Result<(), CliError> {
     let mut client = connect_for_work(ctx).await?;
-    match client
-        .send_request(&FrontendRequest::ListAnswerAgentRuns {
+    let rpc::replies::AnswerAgentRunsList {
+        comment_id,
+        answer_agent_runs,
+    } = client
+        .call(rpc::ListAnswerAgentRuns {
             comment_id: args.comment_id.clone(),
         })
         .await
-        .map_err(CliError::internal)?
-    {
-        FrontendEvent::AnswerAgentRunsList {
-            comment_id,
-            answer_agent_runs,
-        } => print_entity(
-            ctx,
-            &serde_json::json!({
-                "comment_id": comment_id,
-                "answer_agent_runs": answer_agent_runs,
-            }),
-            || print_answer_agent_runs(&answer_agent_runs),
-        ),
-        FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
-            Err(CliError::application(message))
-        }
-        other => Err(unexpected_event("comment runs", &other)),
-    }
+        .map_err(|err| CliError::rpc("comment runs", err))?;
+    print_entity(
+        ctx,
+        &serde_json::json!({
+            "comment_id": comment_id,
+            "answer_agent_runs": answer_agent_runs,
+        }),
+        || print_answer_agent_runs(&answer_agent_runs),
+    )
 }
 
 fn print_comment_detail(c: &WorkComment) {
@@ -1457,6 +1438,12 @@ fn print_comment_detail(c: &WorkComment) {
     }
     if let Some(revise_task_id) = &c.revise_task_id {
         println!("  revise_task_id:  {revise_task_id}");
+    }
+    if c.revise_needs_attention {
+        println!("  needs_attention: true");
+    }
+    if let Some(revise_error) = &c.revise_error {
+        println!("  revise_error:    {revise_error}");
     }
 }
 
@@ -1615,19 +1602,20 @@ pub(crate) async fn run_show_leaf(
     let execution_runs = list_execution_runs(client, &executions).await?;
     let runtime = get_task_runtime(client, &item.id).await?;
     let attention_items = list_attention_items_for_work_item(client, &item.id).await?;
-    let questions = match client
-        .send_request(&FrontendRequest::ListOperatorQuestions { id: item.id.clone() })
+    let rpc::replies::OperatorQuestionsList { questions } = client
+        .call(rpc::ListOperatorQuestions { id: item.id.clone() })
         .await
-        .map_err(CliError::internal)?
-    {
-        FrontendEvent::OperatorQuestionsList { questions } => questions,
-        other => return Err(unexpected_event("operator question history", &other)),
-    };
+        .map_err(|err| CliError::rpc("operator question history", err))?;
     let attention_groups = list_attention_groups(client, &product.id, None, Some(item.id.clone()), None, None).await?;
     let field_audit = field_audit_from_reply(
         client
-            .send_request(&FrontendRequest::ListTaskFieldAudit { id: item.id.clone() })
-            .await,
+            .call(rpc::ListTaskFieldAudit { id: item.id.clone() })
+            .await
+            .map(FrontendEvent::from)
+            .or_else(|err| match err {
+                boss_client::RpcCallError::Transport(err) => Err(err),
+                boss_client::RpcCallError::Reply(event) => Ok(*event),
+            }),
     );
     // Review findings the worker rejected with evidence, and how the owner ruled.
     // Additive like `field_audit`: degrade to empty + stderr warning on error
@@ -1648,12 +1636,17 @@ pub(crate) async fn run_show_leaf(
     // plus `bg_coordinator.notes`). Additive and silently omitted for workers.
     let background_activity = gatekeeper_activity_from_reply(
         client
-            .send_request(&FrontendRequest::GetGatekeeperDigest {
+            .call(rpc::GetGatekeeperDigest {
                 product_id: None,
                 work_item_id: Some(item.id.clone()),
                 limit: Some(10),
             })
-            .await,
+            .await
+            .map(FrontendEvent::from)
+            .or_else(|err| match err {
+                boss_client::RpcCallError::Transport(err) => Err(err),
+                boss_client::RpcCallError::Reply(event) => Ok(*event),
+            }),
     );
     let project_plan = if item.kind == boss_protocol::TaskKind::Design
         && let Some(project_id) = item.project_id.as_deref()
@@ -2372,36 +2365,22 @@ pub(crate) async fn run_github_auth_login(ctx: &RunContext) -> Result<(), CliErr
 
         tokio::time::sleep(std::time::Duration::from_secs(poll_secs)).await;
 
-        let response = client
-            .send_request(&FrontendRequest::GitHubAuthStatus)
+        let rpc::replies::GitHubAuthState { state: next_state } = client
+            .call(rpc::GitHubAuthStatus)
             .await
-            .map_err(CliError::internal)?;
-        state = match response {
-            FrontendEvent::GitHubAuthState { state } => state,
-            other => {
-                return Err(CliError::internal(anyhow::anyhow!(
-                    "unexpected response to GitHubAuthStatus: {other:?}"
-                )));
-            }
-        };
+            .map_err(|err| CliError::rpc("github auth status", err))?;
+        state = next_state;
     }
 }
 
 pub(crate) async fn run_github_auth_status(ctx: &RunContext) -> Result<(), CliError> {
     let mut client = connect_for_work(ctx).await?;
-    let response = client
-        .send_request(&FrontendRequest::GitHubAuthStatus)
+    let rpc::replies::GitHubAuthState { state } = client
+        .call(rpc::GitHubAuthStatus)
         .await
-        .map_err(CliError::internal)?;
-    match response {
-        FrontendEvent::GitHubAuthState { state } => {
-            let json = serde_json::to_value(&state).unwrap_or(serde_json::Value::Null);
-            print_entity(ctx, &json, || print_auth_state_human(&state))
-        }
-        other => Err(CliError::internal(anyhow::anyhow!(
-            "unexpected response to GitHubAuthStatus: {other:?}"
-        ))),
-    }
+        .map_err(|err| CliError::rpc("github auth status", err))?;
+    let json = serde_json::to_value(&state).unwrap_or(serde_json::Value::Null);
+    print_entity(ctx, &json, || print_auth_state_human(&state))
 }
 
 pub(crate) async fn run_github_auth_logout(ctx: &RunContext) -> Result<(), CliError> {

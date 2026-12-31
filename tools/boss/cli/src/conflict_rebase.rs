@@ -55,7 +55,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use boss_deterministic_resolvers::{ConflictedFile, RegistryResolution, ResolverRegistry};
 use boss_jj_divergence::Repair;
-use boss_protocol::{FrontendEvent, FrontendRequest};
+use boss_protocol::{FrontendEvent, FrontendRequest, rpc};
 use git_utils::jj_compat;
 use serde::Serialize;
 
@@ -690,9 +690,13 @@ async fn fetch_registry(ctx: &RunContext, destination: &str) -> Result<(Resolver
     let run_id = crate::pr::require_run_id().map_err(|err| err.to_string())?;
     let mut client = connect_for_work(ctx).await.map_err(|err| err.to_string())?;
     let response = client
-        .send_request(&FrontendRequest::GetConflictRules { run_id, refresh: true })
+        .call(rpc::GetConflictRules { run_id, refresh: true })
         .await
-        .map_err(|err| err.to_string());
+        .map(FrontendEvent::from)
+        .or_else(|err| match err {
+            boss_client::RpcCallError::Transport(err) => Err(err.to_string()),
+            boss_client::RpcCallError::Reply(event) => Ok(*event),
+        });
     let prune = pruning_allowed(&response);
     let (registry, repair_divergence) = registry_from_response(destination, response?)?;
     Ok((registry, repair_divergence, prune))

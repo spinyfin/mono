@@ -26,12 +26,15 @@ rust_library(
         "src/lib.rs",
         "src/live_status_display.rs",
         "src/merge_clicks.rs",
+        "src/metrics_api.rs",
         "src/offline_exec.rs",
         "src/openrouter_concurrency.rs",
         "src/pause.rs",
         "src/probe.rs",
         "src/proposals.rs",
+        "src/retention_api.rs",
         "src/review.rs",
+        "src/review_views.rs",
         "src/selected_product.rs",
         "src/stuck_report.rs",
         "src/tests.rs",
@@ -54,6 +57,7 @@ rust_library(
         "//tools/boss/client",
         "//tools/boss/engine/core:engine_lib",
         "//tools/boss/engine/execution-contracts",
+        "//tools/boss/engine/storage-values",
         "//tools/boss/engine/utils",
         "//tools/boss/github",
         "//tools/boss/log-files",
@@ -90,6 +94,7 @@ rust_binary(
 rust_test(
     name = "bossctl_test",
     size = "small",
+    compile_data = ["tests/snapshots/work_executions.txt"],
     crate = ":bossctl_lib",
     edition = "2024",
     visibility = ["//tools/boss/engine/core:__pkg__"],
@@ -100,14 +105,38 @@ rust_test(
         "//tools/boss/client",
         "//tools/boss/engine/core:engine_lib",
         "//tools/boss/engine/execution-contracts",
+        "//tools/boss/engine/storage-values",
         "//tools/boss/engine/utils",
-        "//tools/boss/engine/work-db-fixtures",
         "//tools/boss/github",
         "//tools/boss/log-files",
         "//tools/boss/protocol",
         "//tools/boss/protocol-client",
         "//tools/boss/protocol-client:protocol-client-operator",
         "//tools/boss/protocol-client-convert",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+rust_library(
+    name = "test_support",
+    testonly = True,
+    srcs = glob(["tests/support/*.rs"]),
+    crate_name = "bossctl_test_support",
+    crate_root = "tests/support/mod.rs",
+    edition = "2024",
+    deps = [
+        "//tools/boss/engine/client-auth",
+        "//tools/boss/engine/client-grpc",
+        "//tools/boss/engine/client-operator",
+        "//tools/boss/engine/client-operator:test_support",
+        "//tools/boss/engine/core:engine_lib",
+        "//tools/boss/engine/feature-flags",
+        "//tools/boss/engine/work-db-fixtures",
+        "//tools/boss/protocol",
+        "//tools/boss/protocol-client",
     ] + all_crate_deps(
         cargo_only = True,
         normal = True,
@@ -122,11 +151,13 @@ rust_test(
         "tests/hosts_switch_parity.rs",
         "tests/switch_parity.rs",
     ],
+    compile_data = glob(["tests/snapshots/*.txt"]),
     crate_root = "tests/switch_parity.rs",
     data = [":bossctl"],
     edition = "2024",
     env = {"BOSSCTL_TEST_BINARY": "$(rootpath :bossctl)"},
     deps = [
+        ":test_support",
         "//tools/boss/engine/client-auth",
         "//tools/boss/engine/client-grpc",
         "//tools/boss/engine/client-operator",
@@ -134,6 +165,7 @@ rust_test(
         "//tools/boss/engine/feature-flags",
         "//tools/boss/engine/work-db-fixtures",
         "//tools/boss/protocol",
+        "//tools/boss/protocol-client",
         "//tools/boss/protocol-client:protocol-client-operator",
         "//tools/boss/protocol-client-convert",
     ] + all_crate_deps(
@@ -151,6 +183,7 @@ rust_test(
     edition = "2024",
     env = {"BOSSCTL_TEST_BINARY": "$(rootpath :bossctl)"},
     deps = [
+        ":test_support",
         "//tools/boss/engine/core:engine_lib",
         "//tools/boss/protocol",
     ] + all_crate_deps(
@@ -168,6 +201,7 @@ rust_test(
     edition = "2024",
     env = {"BOSSCTL_TEST_BINARY": "$(rootpath :bossctl)"},
     deps = [
+        ":test_support",
         "//tools/boss/engine/core:engine_lib",
         "//tools/boss/engine/work-db-fixtures",
         "//tools/boss/protocol",
@@ -214,12 +248,15 @@ rust_test(
     ),
 )
 
-# Production sources scanned by `//tools/boss/engine/core:tmux_only_surface_test`,
-# the architecture guard for the tmux-only local-pane invariant.
+# Production sources scanned by `//tools/boss/engine/core:tmux_only_surface_test`
+# and `//tools/boss/engine/service-fixture-adapters:fixture_control_boundary_test`.
 filegroup(
     name = "srcs",
     srcs = glob(["src/**/*.rs"]),
-    visibility = ["//tools/boss/engine/core:__pkg__"],
+    visibility = [
+        "//tools/boss/engine/core:__pkg__",
+        "//tools/boss/engine/service-fixture-adapters:__pkg__",
+    ],
 )
 
 rust_test(

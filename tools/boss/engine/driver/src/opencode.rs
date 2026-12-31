@@ -26,6 +26,8 @@ mod openrouter_tests;
 pub mod profile;
 mod progress;
 #[cfg(test)]
+mod progress_batching_tests;
+#[cfg(test)]
 mod tests;
 mod transcript;
 
@@ -33,12 +35,35 @@ pub use home::{OpencodeProvisionOptions, OpencodeRuntimeState};
 pub use launch_scope::check_launch_scope;
 pub use profile::{BEDROCK_PROFILE, OPENROUTER_PROFILE, OpencodeModelSpec, OpencodeProviderProfile};
 
+static TEXT_PROGRESS_BATCHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 static DURABLE_PROGRESS_ROOT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 static SKIP_LOW_REASONING_EFFORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Mirror the runtime kill switch; already prepared readers retain their root.
 pub fn set_durable_progress_root_enabled(enabled: bool) {
     DURABLE_PROGRESS_ROOT.store(enabled, std::sync::atomic::Ordering::Release);
+}
+
+/// Mirror the runtime kill switch for coalesced OpenCode text progress.
+pub fn set_text_progress_batching_enabled(enabled: bool) {
+    let scoped = crate::test_support::OPENCODE_TEXT_PROGRESS_BATCHING_OVERRIDE.with(|value| {
+        if value.get().is_some() {
+            value.set(Some(enabled));
+            true
+        } else {
+            false
+        }
+    });
+    if !scoped {
+        TEXT_PROGRESS_BATCHING.store(enabled, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn text_progress_batching_enabled() -> bool {
+    crate::test_support::OPENCODE_TEXT_PROGRESS_BATCHING_OVERRIDE
+        .with(|value| value.get())
+        .unwrap_or_else(|| TEXT_PROGRESS_BATCHING.load(std::sync::atomic::Ordering::Acquire))
 }
 
 /// Whether new OpenCode homes render `reasoning: false` to suppress the
@@ -68,11 +93,13 @@ pub fn set_bedrock_opencode_skip_low_reasoning_effort_enabled(enabled: bool) {
 
 /// Mirror the OpenCode runtime kill switches from the engine flag store.
 pub fn set_runtime_flags(flags: &boss_feature_flags::FeatureFlagsStore) {
+    set_text_progress_batching_enabled(flags.is_enabled(boss_feature_flags::OPENCODE_TEXT_PROGRESS_BATCHING_FLAG));
     set_durable_progress_root_enabled(flags.is_enabled(boss_feature_flags::OPENCODE_DURABLE_PROGRESS_ROOT_FLAG));
     set_bedrock_opencode_skip_low_reasoning_effort_enabled(
         flags.is_enabled(boss_feature_flags::BEDROCK_OPENCODE_SKIP_LOW_REASONING_EFFORT_FLAG),
     );
     openrouter::set_enabled(flags.is_enabled(boss_feature_flags::OPENROUTER_OPENCODE_ACP_FLAG));
+    openrouter::set_host_check_enabled(flags.is_enabled(boss_feature_flags::OPENROUTER_RESPONSE_HOST_CHECK_FLAG));
 }
 
 #[derive(Clone)]
@@ -125,7 +152,11 @@ impl OpencodeBedrockDriver {
         }
     }
 
-    pub fn with_profile_options(profile: &'static OpencodeProviderProfile, options: OpencodeProvisionOptions) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_profile_options(
+        profile: &'static OpencodeProviderProfile,
+        options: OpencodeProvisionOptions,
+    ) -> Self {
         Self {
             profile,
             options: Some(options),
@@ -316,13 +347,24 @@ impl AgentDriver for OpencodeBedrockDriver {
     async fn provision_workspace(
         &self,
         workspace: &Path,
+        prompt_text: &str,
+        run_id: &str,
+    ) -> anyhow::Result<Option<DriverRuntimeState>> {
+        self.provision_workspace_for_model(workspace, prompt_text, run_id, ExecutionWorkspaceKind::Cube, None)
+            .await
+    }
+    async fn provision_workspace_for_model(
+        &self,
+        workspace: &Path,
         _: &str,
         run_id: &str,
+        _: ExecutionWorkspaceKind,
+        model: Option<&str>,
     ) -> anyhow::Result<Option<DriverRuntimeState>> {
         self.check_enabled()?;
         let state = match &self.options {
-            Some(opts) => home::provision_with_for(self.profile, workspace, run_id, opts)?,
-            None => home::provision_for(self.profile, workspace, run_id)?,
+            Some(opts) => home::provision_with_for_model(self.profile, workspace, run_id, opts, model)?,
+            None => home::provision_for_model(self.profile, workspace, run_id, model)?,
         };
         Ok(Some(state.to_driver_runtime_state()))
     }
@@ -518,7 +560,7 @@ impl AgentDriver for OpencodeBedrockDriver {
                 .cwd(workspace.to_owned())
                 .session_title(format!("boss-{run}"))
                 .expected_agent_version(config::VERSION)
-                .expected_model_option(self.profile.model.option)
+                .expected_model_option(state.model_option.as_deref().unwrap_or(self.profile.model.option))
                 .build(),
         })
     }

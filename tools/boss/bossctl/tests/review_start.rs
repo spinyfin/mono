@@ -2,6 +2,7 @@
 
 use boss_engine::work::PRE_MERGE_BATCH_RESERVATION_UNITS;
 use boss_protocol::{FrontendEvent, FrontendEventEnvelope, FrontendRequest, FrontendRequestEnvelope};
+use bossctl_test_support::engine::{Engine, bossctl};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 const COLD_START_BOUND: std::time::Duration = std::time::Duration::from_secs(45);
@@ -163,10 +164,10 @@ async fn review_start_renders_admitted_active_and_legacy_reviews() {
     }
 }
 
-#[test]
-fn review_stats_reports_seeded_scope_decisions_with_filters_and_median_tta() {
-    let dir = std::env::temp_dir().join(format!("bossctl-review-stats-{}", unique_id()));
-    std::fs::create_dir_all(&dir).unwrap();
+#[tokio::test]
+async fn review_stats_reports_seeded_scope_decisions_with_filters_and_median_tta() {
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
     let db_path = dir.join("state.db");
     let db = boss_engine::work::WorkDb::open(db_path).unwrap();
     let conn = db.connect().unwrap();
@@ -194,11 +195,10 @@ fn review_stats_reports_seeded_scope_decisions_with_filters_and_median_tta() {
     )
     .unwrap();
     drop(conn);
-    drop(db);
+    let engine = Engine::start(dir, db).await;
 
-    let bin = std::env::var("BOSSCTL_TEST_BINARY").unwrap();
-    let json_out = std::process::Command::new(&bin)
-        .args([
+    let json_out = bossctl(
+        &[
             "--json",
             "review",
             "stats",
@@ -208,9 +208,10 @@ fn review_stats_reports_seeded_scope_decisions_with_filters_and_median_tta() {
             "alpha",
             "--since",
             "1699999000",
-        ])
-        .output()
-        .unwrap();
+        ],
+        &[],
+    )
+    .await;
     assert!(
         json_out.status.success(),
         "stderr: {}",
@@ -237,10 +238,7 @@ fn review_stats_reports_seeded_scope_decisions_with_filters_and_median_tta() {
     // Answered latencies for alpha: 120s, 210s and 300s -> median 210s.
     assert_eq!(alpha["median_time_to_answer_secs"], 210);
 
-    let text_out = std::process::Command::new(&bin)
-        .args(["review", "stats", "--state-root", dir.to_str().unwrap()])
-        .output()
-        .unwrap();
+    let text_out = bossctl(&["review", "stats", "--state-root", dir.to_str().unwrap()], &[]).await;
     assert!(
         text_out.status.success(),
         "stderr: {}",
@@ -252,6 +250,6 @@ fn review_stats_reports_seeded_scope_decisions_with_filters_and_median_tta() {
     assert!(stdout.contains("TOTAL"), "{stdout}");
     assert!(stdout.contains("alpha D 1 0 0 0"), "{stdout}");
     assert!(stdout.contains("alpha A 0 1 0 0"), "{stdout}");
-
-    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(engine.reads(), 2, "both reads go to the engine");
+    engine.stop().await;
 }

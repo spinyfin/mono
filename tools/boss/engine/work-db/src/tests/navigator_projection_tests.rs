@@ -16,6 +16,8 @@ const NOW: i64 = 100;
 
 type Model = Option<CachedProjection>;
 
+#[path = "navigator_human_tasks.rs"]
+mod human_tasks;
 #[path = "navigator_owner_questions.rs"]
 mod owner_questions;
 

@@ -6,32 +6,28 @@
 
 use super::*;
 
-pub(super) async fn handle_create_decision(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_create_decision(ctx: Dispatch, req: rpc::CreateDecision) {
     let Dispatch {
         work_db,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::CreateDecision { input } = req else {
-        unreachable!()
-    };
+    let rpc::CreateDecision { input } = req;
     match work_db.create_decision(input) {
         Ok(decision) => send_response(&sink, &request_id, FrontendEvent::DecisionCreated { decision }),
         Err(err) => send_work_error(&sink, &request_id, &err),
     }
 }
 
-pub(super) async fn handle_get_decision(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_get_decision(ctx: Dispatch, req: rpc::GetDecision) {
     let Dispatch {
         work_db,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::GetDecision { id } = req else {
-        unreachable!()
-    };
+    let rpc::GetDecision { id } = req;
     match work_db.get_decision(&id) {
         Ok(Some(decision)) => send_response(&sink, &request_id, FrontendEvent::DecisionResult { decision }),
         Ok(None) => send_response(
@@ -45,20 +41,17 @@ pub(super) async fn handle_get_decision(ctx: Dispatch, req: FrontendRequest) {
     }
 }
 
-pub(super) async fn handle_list_decisions(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_list_decisions(ctx: Dispatch, req: rpc::ListDecisions) {
     let Dispatch {
         work_db,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::ListDecisions {
+    let rpc::ListDecisions {
         product_id,
         include_inactive,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     match work_db.list_decisions(&product_id, include_inactive) {
         Ok(decisions) => send_response(
             &sink,
@@ -69,32 +62,28 @@ pub(super) async fn handle_list_decisions(ctx: Dispatch, req: FrontendRequest) {
     }
 }
 
-pub(super) async fn handle_revoke_decision(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_revoke_decision(ctx: Dispatch, req: rpc::RevokeDecision) {
     let Dispatch {
         work_db,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::RevokeDecision { id } = req else {
-        unreachable!()
-    };
+    let rpc::RevokeDecision { id } = req;
     match work_db.revoke_decision(&id) {
         Ok(decision) => send_response(&sink, &request_id, FrontendEvent::DecisionUpdated { decision }),
         Err(err) => send_work_error(&sink, &request_id, &err),
     }
 }
 
-pub(super) async fn handle_supersede_decision(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_supersede_decision(ctx: Dispatch, req: rpc::SupersedeDecision) {
     let Dispatch {
         work_db,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::SupersedeDecision { id, successor_id } = req else {
-        unreachable!()
-    };
+    let rpc::SupersedeDecision { id, successor_id } = req;
     match work_db.supersede_decision(&id, &successor_id) {
         Ok(decision) => send_response(&sink, &request_id, FrontendEvent::DecisionUpdated { decision }),
         Err(err) => send_work_error(&sink, &request_id, &err),

@@ -45,7 +45,7 @@ async fn trunk_server_failure_has_plain_reply_and_rolls_back_intent() {
     let sink = make_session_sink();
     handle_merge_when_ready(
         dispatch_ctx(&state, &sink),
-        FrontendRequest::MergeWhenReady {
+        boss_protocol::rpc::MergeWhenReady {
             work_item_id: id.clone(),
             confirmed_revisions: vec![],
             design_plan_consent: None,
@@ -75,7 +75,7 @@ async fn missing_card_reply_is_plain() {
     let sink = make_session_sink();
     handle_merge_when_ready(
         dispatch_ctx(&state, &sink),
-        FrontendRequest::MergeWhenReady {
+        boss_protocol::rpc::MergeWhenReady {
             work_item_id: "missing-card".to_owned(),
             confirmed_revisions: vec![],
             design_plan_consent: None,

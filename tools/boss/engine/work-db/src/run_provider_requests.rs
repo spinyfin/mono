@@ -78,33 +78,24 @@ impl WorkDb {
     }
 }
 
+sql_table_mapper! {
+    const PROVIDER_REQUEST_COLUMNS columns "p.";
+    fn map_provider_request_record -> ProviderRequestRecord {
+        gateway, serving_provider, requests, throttled, failed, uncosted, prompt_tokens, cached_tokens,
+        cache_write_tokens, completion_tokens, reported_cost_nanos,
+    }
+}
+
 fn select_provider_requests(conn: &Connection, execution_id: &str) -> Result<Vec<(String, ProviderRequestRecord)>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT p.run_id, p.gateway, p.serving_provider, p.requests, p.throttled, p.failed,
-                p.uncosted, p.prompt_tokens, p.cached_tokens, p.cache_write_tokens,
-                p.completion_tokens, p.reported_cost_nanos
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {PROVIDER_REQUEST_COLUMNS}, p.run_id
            FROM run_provider_requests p
            JOIN work_runs r ON r.id = p.run_id
           WHERE r.execution_id = ?1
-          ORDER BY p.gateway, p.serving_provider, p.run_id",
-    )?;
+          ORDER BY p.gateway, p.serving_provider, p.run_id"
+    ))?;
     let rows = stmt.query_map([execution_id], |row| {
-        Ok((
-            row.get(0)?,
-            ProviderRequestRecord {
-                gateway: row.get(1)?,
-                serving_provider: row.get(2)?,
-                requests: row.get(3)?,
-                throttled: row.get(4)?,
-                failed: row.get(5)?,
-                uncosted: row.get(6)?,
-                prompt_tokens: row.get(7)?,
-                cached_tokens: row.get(8)?,
-                cache_write_tokens: row.get(9)?,
-                completion_tokens: row.get(10)?,
-                reported_cost_nanos: row.get(11)?,
-            },
-        ))
+        Ok((row.get(11)?, map_provider_request_record(row)?))
     })?;
     rows.collect::<rusqlite::Result<_>>().map_err(Into::into)
 }

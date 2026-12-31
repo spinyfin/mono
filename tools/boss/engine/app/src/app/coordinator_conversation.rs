@@ -25,13 +25,16 @@ impl ServerState {
             .clone()
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[doc(alias = "fixture_control")]
     pub(super) fn set_conversation_redactor(&self, redactor: Arc<dyn ConversationRedactor>) {
         *self.conversation_redactor.lock().expect("conversation_redactor lock") = redactor;
     }
 }
 
-pub(super) async fn handle_get_coordinator_conversation(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_get_coordinator_conversation(
+    ctx: Dispatch,
+    req: boss_protocol::rpc::GetCoordinatorConversation,
+) {
     let Dispatch {
         server_state,
         sink,
@@ -39,16 +42,13 @@ pub(super) async fn handle_get_coordinator_conversation(ctx: Dispatch, req: Fron
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::GetCoordinatorConversation(boss_protocol::CoordinatorConversationRequest {
+    let boss_protocol::rpc::GetCoordinatorConversation(boss_protocol::CoordinatorConversationRequest {
         since_epoch_secs,
         limit,
         grep,
         before,
         max_bytes,
-    }) = req
-    else {
-        unreachable!()
-    };
+    }) = req;
 
     let peer = server_state.classify_peer(peer_pid);
     if peer_pid.is_none() || peer != PeerClass::BackgroundCoordinator {

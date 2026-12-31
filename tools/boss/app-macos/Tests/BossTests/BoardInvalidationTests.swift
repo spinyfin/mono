@@ -531,7 +531,7 @@ final class LazyDoneSectionsTests: XCTestCase {
         XCTAssertFalse(next.expanded.contains("last-week"))
     }
 
-    func testSearchAndNavigatorPagingRestoreSelectiveReadsAndSupportLegacyRollback() {
+    func testSearchAndNavigatorPagingRestoreSelectiveReads() {
         let model = makeModel()
         model.workSearchText = "12345"
         XCTAssertTrue(model.engine.doneRequests.selection(productID: "product", requestID: "search").expanded.contains("earlier"))
@@ -543,11 +543,6 @@ final class LazyDoneSectionsTests: XCTestCase {
         XCTAssertFalse(model.engine.doneRequests.selection(productID: "product", requestID: "board").expanded.contains("earlier"))
         model.setWorkViewMode(.navigator)
         XCTAssertEqual(model.engine.doneRequests.selection(productID: "product", requestID: "paged-navigator").expanded, ["merging"])
-        model.applyEventForTest(.featureFlagsList(flags: [
-            FeatureFlag(name: "paged_done_history", description: "", category: "performance",
-                        defaultEnabled: true, enabled: false, capabilityPresent: nil),
-        ], experiments: []))
-        XCTAssertTrue(model.engine.doneRequests.selection(productID: "product", requestID: "navigator").expanded.contains("earlier"))
         model.setWorkViewMode(.kanban)
         XCTAssertFalse(model.engine.doneRequests.selection(productID: "product", requestID: "kanban").expanded.contains("earlier"))
     }
@@ -600,28 +595,6 @@ final class LazyDoneSectionsTests: XCTestCase {
         XCTAssertEqual(cache.sections(items: rows, selection: selection).first?.items.first?.id, "old")
         XCTAssertEqual(cache.classificationCount, classified + 1)
         XCTAssertEqual(cache.sortCount, sorted + 1)
-    }
-
-    func testRepositoryHistoryResponseKeepsCardsOmitted() async throws {
-        let model = makeModel()
-        apply(model, rows: [], metadata: metadata("earlier", count: 1))
-        let client = EngineClient(socketPath: "/tmp/boss-repos-\(UUID().uuidString).sock")
-        let done = expectation(description: "repository history")
-        client.onEvent = { event in
-            if case .workTree = event { model.applyEventForTest(event); done.fulfill() }
-        }
-        _ = client.doneRequests.selection(productID: "product", requestID: "repos", repositoryHistory: true)
-        var old = taskWire("old", stamp: "1")
-        old["repo_remote_url"] = "git@example.com:org/historical.git"
-        let data = try JSONSerialization.data(withJSONObject: ["request_id": "repos", "payload": [
-            "type": "work_tree", "product": productWire, "chores": [old]
-        ]])
-        client.consumeLineForTesting(try XCTUnwrap(String(data: data, encoding: .utf8)))
-        await fulfillment(of: [done], timeout: 3)
-        XCTAssertNil(model.task(withID: "old"))
-        XCTAssertEqual(model.knownReposForProduct("product"), ["git@example.com:org/historical.git"])
-        XCTAssertEqual(model.recentRepoURLs(forProduct: "product"), ["git@example.com:org/historical.git"])
-        XCTAssertEqual(model.workSections(in: .done).first?.count, 1)
     }
 
     func testSelectingAnOmittedPrerequisiteFetchesAndRevealsIt() throws {

@@ -33,6 +33,11 @@ pub struct CiMergeRebase {
     pub created_at: String,
 }
 
+sql_table_mapper! {
+    const CI_MERGE_REBASE_COLUMNS columns;
+    fn map_ci_merge_rebase -> CiMergeRebase { work_item_id, pr_url, base_branch, head_sha_before, rebased_head_sha, created_at }
+}
+
 pub(crate) fn clear_in_tx(conn: &Connection, work_item_id: &str) -> Result<bool> {
     Ok(conn.execute("DELETE FROM ci_merge_rebases WHERE work_item_id = ?1", [work_item_id])? > 0)
 }
@@ -81,25 +86,15 @@ impl WorkDb {
 
     /// Look up the pending post-rebase record for `(work_item_id, pr_url)`.
     pub fn get_ci_merge_rebase(&self, work_item_id: &str, pr_url: &str) -> Result<Option<CiMergeRebase>> {
-        let conn = self.connect()?;
-        conn.query_row(
-            "SELECT work_item_id, pr_url, base_branch, head_sha_before, rebased_head_sha, created_at
+        self.query_opt(
+            &format!(
+                "SELECT {CI_MERGE_REBASE_COLUMNS}
                FROM ci_merge_rebases
-              WHERE work_item_id = ?1 AND pr_url = ?2",
+              WHERE work_item_id = ?1 AND pr_url = ?2"
+            ),
             params![work_item_id, pr_url],
-            |row| {
-                Ok(CiMergeRebase {
-                    work_item_id: row.get(0)?,
-                    pr_url: row.get(1)?,
-                    base_branch: row.get(2)?,
-                    head_sha_before: row.get(3)?,
-                    rebased_head_sha: row.get(4)?,
-                    created_at: row.get(5)?,
-                })
-            },
+            map_ci_merge_rebase,
         )
-        .optional()
-        .map_err(Into::into)
     }
 
     /// Delete any pending post-rebase record for `work_item_id`.
@@ -221,6 +216,12 @@ impl WorkDb {
     pub fn reconcile_stale_ci_merge_rebase_progress(&self) -> Result<usize> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE merge_preparations SET attempt_json = json_set(attempt_json,
+                '$.failure', 'base_update', '$.detail', 'Boss restarted while preparing this merge; request merge again.')
+             WHERE json_extract(attempt_json, '$.failure') IS NULL",
+            [],
+        )?;
         let now = now_string();
         let cleared = tx.execute(
             "UPDATE tasks

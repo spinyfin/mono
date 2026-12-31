@@ -1217,9 +1217,6 @@ fn retire_questions_and_triage_for_auto_split_except(
     exclude_active_event_id: Option<&str>,
     trigger_question_id: Option<&str>,
 ) -> Result<Vec<String>> {
-    if !crate::gatekeeper_resolution::over_limit_split_guard_enabled(conn)? {
-        return Ok(Vec::new());
-    }
     let candidate_direct_questions = {
         let mut stmt = conn.prepare(
             "SELECT id, gatekeeper_event_id, proposal_id, question_json, complete_item_on_yes
@@ -1603,12 +1600,6 @@ pub(crate) fn enact_coordinator_over_limit_split_in_tx(
     use crate::gatekeeper_guard::{ACTOR, refuse};
     use boss_protocol::GatekeeperRefusal as Refusal;
 
-    if !crate::gatekeeper_resolution::over_limit_split_guard_enabled(tx)? {
-        return Err(refuse(
-            Refusal::HumanOnly,
-            "Background coordinator over-limit split enactment is disabled (`gatekeeper_over_limit_split_guard` is off).",
-        ));
-    }
     if plan.file_count_limit == 0 || plan.projected_file_count <= plan.file_count_limit {
         return Err(refuse(
             Refusal::InvalidResolution,

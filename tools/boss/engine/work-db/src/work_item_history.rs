@@ -15,7 +15,7 @@ use boss_engine_storage_values::work_item_history::{
 };
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 
-use crate::WorkDb;
+use crate::{WorkDb, sql_table_mapper};
 
 pub(crate) const TASK_SELECT_COLS: &str = "id, short_id, name, kind, status, blocked_reason, parent_task_id,
     created_at, updated_at, completed_at, deleted_at, archived_at, archived_by, archived_reason,
@@ -73,24 +73,34 @@ pub(crate) fn map_history_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<Hist
     })
 }
 
-pub(crate) fn map_history_audit_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryAuditRow> {
-    let lower_bound: i64 = row.get(8)?;
-    Ok(HistoryAuditRow {
-        id: row.get(0)?,
-        work_item_id: row.get(1)?,
-        property: row.get(2)?,
-        old_value: row.get(3)?,
-        new_value: row.get(4)?,
-        actor: row.get(5)?,
-        changed_at: row.get(6)?,
-        basis: row.get(7)?,
-        age_is_lower_bound: lower_bound != 0,
-        reason_code: row.get(9)?,
-        detail: row.get(10)?,
-        operation_id: row.get(11)?,
-        execution_id: row.get(12)?,
-        failure_error: row.get(13)?,
-    })
+sql_table_mapper! {
+    pub(crate) const HISTORY_AUDIT_COLUMNS columns;
+    pub(crate) fn map_history_audit_row -> HistoryAuditRow {
+        id, work_item_id, property, old_value, new_value, actor, changed_at, basis, age_is_lower_bound: flag,
+        reason_code, detail, operation_id, execution_id, failure_error,
+    }
+}
+
+sql_table_mapper! {
+    const HISTORY_EXECUTION_COLUMNS columns;
+    fn map_history_execution -> HistoryExecutionRecord {
+        id, work_item_id, owner_task_id, kind, status, driver, model,
+        run_done_outcome, terminal_cause, last_error,
+        pr_url, pr_head_before, pr_head_after, revision_stop_contributed_head,
+        created_at, started_at, finished_at, pr_head_recorded_at,
+    } else {
+        stale_reap_last_progress_at: None,
+        stale_reap_threshold_secs: None,
+        stale_reap_path: None,
+    }
+}
+
+sql_table_mapper! {
+    const HISTORY_OPERATOR_QUESTION_COLUMNS columns;
+    fn map_history_operator_question -> HistoryOperatorQuestionRecord {
+        id, work_item_id, execution_id, status, question_json, answer_json,
+        answered_by, withdrawn_reason, created_at, answered_at, withdrawn_at,
+    }
 }
 
 fn placeholders(count: usize) -> String {
@@ -123,10 +133,7 @@ fn load_executions(conn: &Connection, family_ids: &[String]) -> Result<Vec<Histo
     }
     let ph = placeholders(family_ids.len());
     let sql = format!(
-        "SELECT id, work_item_id, owner_task_id, kind, status, driver, model,
-                run_done_outcome, terminal_cause, last_error,
-                pr_url, pr_head_before, pr_head_after, revision_stop_contributed_head,
-                created_at, started_at, finished_at, pr_head_recorded_at
+        "SELECT {HISTORY_EXECUTION_COLUMNS}
          FROM work_executions
          WHERE work_item_id IN ({ph}) OR owner_task_id IN ({ph})
          ORDER BY created_at ASC, id ASC"
@@ -134,31 +141,7 @@ fn load_executions(conn: &Connection, family_ids: &[String]) -> Result<Vec<Histo
     let mut stmt = conn.prepare(&sql)?;
     let params_vec: Vec<&String> = family_ids.iter().chain(family_ids.iter()).collect();
     let mut rows = stmt
-        .query_map(params_from_iter(params_vec), |row| {
-            Ok(HistoryExecutionRecord {
-                id: row.get(0)?,
-                work_item_id: row.get(1)?,
-                owner_task_id: row.get(2)?,
-                kind: row.get(3)?,
-                status: row.get(4)?,
-                driver: row.get(5)?,
-                model: row.get(6)?,
-                run_done_outcome: row.get(7)?,
-                terminal_cause: row.get(8)?,
-                last_error: row.get(9)?,
-                pr_url: row.get(10)?,
-                pr_head_before: row.get(11)?,
-                pr_head_after: row.get(12)?,
-                revision_stop_contributed_head: row.get(13)?,
-                created_at: row.get(14)?,
-                started_at: row.get(15)?,
-                finished_at: row.get(16)?,
-                pr_head_recorded_at: row.get(17)?,
-                stale_reap_last_progress_at: None,
-                stale_reap_threshold_secs: None,
-                stale_reap_path: None,
-            })
-        })?
+        .query_map(params_from_iter(params_vec), map_history_execution)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
     let reaps = load_stale_reaps(conn, &ids)?;
@@ -255,8 +238,7 @@ fn load_audit_rows(conn: &Connection, family_ids: &[String]) -> Result<Vec<Histo
     }
     let ph = placeholders(family_ids.len());
     let sql = format!(
-        "SELECT id, work_item_id, property, old_value, new_value, actor, changed_at, basis,
-                age_is_lower_bound, reason_code, detail, operation_id, execution_id, failure_error
+        "SELECT {HISTORY_AUDIT_COLUMNS}
          FROM task_status_audit
          WHERE work_item_id IN ({ph})
            AND property IN (
@@ -401,35 +383,23 @@ fn load_guide_failed_attempts(
     Ok(rows)
 }
 
-fn load_operator_questions(conn: &Connection, family_ids: &[String]) -> Result<Vec<HistoryOperatorQuestionRecord>> {
+pub(crate) fn load_operator_questions(
+    conn: &Connection,
+    family_ids: &[String],
+) -> Result<Vec<HistoryOperatorQuestionRecord>> {
     if family_ids.is_empty() {
         return Ok(Vec::new());
     }
     let ph = placeholders(family_ids.len());
     let sql = format!(
-        "SELECT id, work_item_id, execution_id, status, question_json, answer_json,
-                answered_by, withdrawn_reason, created_at, answered_at, withdrawn_at
+        "SELECT {HISTORY_OPERATOR_QUESTION_COLUMNS}
          FROM operator_questions
          WHERE work_item_id IN ({ph})
          ORDER BY created_at ASC, id ASC"
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt
-        .query_map(params_from_iter(family_ids.iter()), |row| {
-            Ok(HistoryOperatorQuestionRecord {
-                id: row.get(0)?,
-                work_item_id: row.get(1)?,
-                execution_id: row.get(2)?,
-                status: row.get(3)?,
-                question_json: row.get(4)?,
-                answer_json: row.get(5)?,
-                answered_by: row.get(6)?,
-                withdrawn_reason: row.get(7)?,
-                created_at: row.get(8)?,
-                answered_at: row.get(9)?,
-                withdrawn_at: row.get(10)?,
-            })
-        })?
+        .query_map(params_from_iter(family_ids.iter()), map_history_operator_question)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
 }

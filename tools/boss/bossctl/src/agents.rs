@@ -1723,48 +1723,7 @@ async fn cancel_execution_rpc(
     }
 }
 
-/// Parse a transcript tail (`joined` JSONL lines) into normalized events.
-///
-/// Tries the raw Claude Code / Codex rollout schema first — both dialects'
-/// raw on-disk records are directly schema-detectable, so this succeeds for
-/// them without touching `driver_slug`. When that fails (e.g. Grok's ACP
-/// `session/update` envelope, which carries no top-level `type` field at
-/// all), falls back to reshaping through the run's own driver — the same
-/// normalizer `driver_transcript::parse_execution_transcript` already uses
-/// for the app UI's transcript viewer and the Stop-boundary marker scans —
-/// before parsing again. `driver_slug` unresolvable (unknown/missing driver)
-/// surfaces the original schema error rather than silently rendering empty.
-fn parse_transcript_tail_events(
-    joined: &str,
-    driver_slug: Option<&str>,
-    transcript_path: &str,
-) -> Result<Vec<boss_engine::transcript_markdown::TranscriptEvent>> {
-    match boss_engine::transcript_markdown::parse_transcript_checked(joined) {
-        Ok(events) => Ok(events),
-        Err(err) => {
-            let normalizer = driver_slug.and_then(|slug| {
-                boss_engine::driver::DriverRegistry::default()
-                    .require_for_transcript(slug)
-                    .ok()
-            });
-            match normalizer {
-                Some(driver) => {
-                    let events =
-                        boss_engine::driver_transcript::parse_transcript_with_driver(Some(driver.as_ref()), joined);
-                    let has_content = joined.lines().any(|line| !line.trim().is_empty());
-                    if events.is_empty() && has_content {
-                        Err(anyhow::anyhow!("{err}")).with_context(|| format!("rendering transcript {transcript_path}"))
-                    } else {
-                        Ok(events)
-                    }
-                }
-                None => {
-                    Err(anyhow::anyhow!("{err}")).with_context(|| format!("rendering transcript {transcript_path}"))
-                }
-            }
-        }
-    }
-}
+const GET_EXECUTION_TRANSCRIPT_PATH: &str = "/boss.client.v1.RunsService/GetExecutionTranscript";
 
 pub(crate) async fn agents_transcript(
     socket_path: &Option<String>,
@@ -1804,88 +1763,131 @@ pub(crate) async fn agents_transcript(
         }
     };
 
-    let response = client
-        .send_request(&FrontendRequest::TailRunTranscript {
-            run_id: run_id.clone(),
-            lines,
-        })
-        .await
-        .context("sending TailRunTranscript")?;
-    match response {
-        FrontendEvent::RunTranscriptTail {
-            run_id: returned,
-            transcript_path,
-            lines: tail,
-            truncated,
-            driver,
-        } => {
-            let render_opts = boss_engine::transcript_markdown::RenderOpts {
-                hide_tools: no_tools,
-                ..Default::default()
-            };
-            if format == TranscriptFormat::Text || format == TranscriptFormat::Markdown {
-                let joined = tail.join("\n");
-                let events = parse_transcript_tail_events(&joined, driver.as_deref(), &transcript_path)?;
-                let rendered = if format == TranscriptFormat::Markdown {
-                    let segments = boss_engine::transcript_markdown::events_to_segments(&events, &render_opts);
-                    boss_engine::transcript_markdown::segments_to_markdown(&segments)
-                } else {
-                    boss_engine::transcript_markdown::render_text(&events, &render_opts)
+    use boss_protocol_client_operator::v1::{GetExecutionTranscriptRequest, TranscriptFormat as ProtoTranscriptFormat};
+    let proto_format = match format {
+        TranscriptFormat::Text => ProtoTranscriptFormat::Text,
+        TranscriptFormat::Jsonl => ProtoTranscriptFormat::Jsonl,
+        TranscriptFormat::Markdown => ProtoTranscriptFormat::Markdown,
+    };
+    let api = crate::api_client::ApiClient::connect(socket_path, crate::api_client::PermissionHint::CoordinatorAllowed)
+        .await?;
+    let runs_client = api.runs_client();
+    let mut chunk_offset = 0u64;
+    let mut assembled: Option<boss_protocol_client_operator::v1::GetExecutionTranscriptResponse> = None;
+    loop {
+        let page = api
+            .call_domain(GET_EXECUTION_TRANSCRIPT_PATH, || {
+                let mut runs_client = runs_client.clone();
+                let body = GetExecutionTranscriptRequest {
+                    run_id: run_id.clone(),
+                    lines: lines as u64,
+                    format: proto_format as i32,
+                    no_tools,
+                    chunk_offset,
+                    max_response_bytes: 0,
                 };
-                if json {
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "run_id": returned,
-                            "transcript_path": transcript_path,
-                            "rendered": rendered,
-                            "truncated": truncated,
+                async move {
+                    runs_client
+                        .get_execution_transcript(crate::api_client::request(body))
+                        .await
+                        .map_err(|status| {
+                            if status.code() == tonic::Code::FailedPrecondition
+                                && crate::api_client::disabled_flag_from_status(&status).is_none()
+                            {
+                                tonic::Status::failed_precondition(format!(
+                                    "engine rejected transcript tail: {}",
+                                    status.message()
+                                ))
+                            } else {
+                                status
+                            }
                         })
-                    );
-                } else {
-                    if truncated {
-                        println!(
-                            "transcript {transcript_path} (showing last {} lines; older content omitted)",
-                            tail.len()
-                        );
-                    } else {
-                        println!("transcript {transcript_path} ({} lines)", tail.len());
-                    }
-                    print!("{rendered}");
                 }
-                return Ok(());
+            })
+            .await?
+            .into_inner();
+        let next = page.next_chunk_offset;
+        match assembled.as_mut() {
+            None => assembled = Some(page),
+            Some(acc) => {
+                acc.lines.extend(page.lines);
+                acc.events.extend(page.events);
+                if let Some(rendered_chunk) = page.rendered {
+                    acc.rendered.get_or_insert_with(String::new).push_str(&rendered_chunk);
+                }
+                acc.next_chunk_offset = None;
             }
-            // TranscriptFormat::Jsonl — dump raw JSONL lines.
-            if json {
+        }
+        match next {
+            Some(next_offset) if next_offset > chunk_offset => chunk_offset = next_offset,
+            Some(_) => {
+                anyhow::bail!("server returned non-advancing next_chunk_offset for GetExecutionTranscript")
+            }
+            None => {
+                return render_transcript_api_response(json, format, assembled.expect("assembled response"));
+            }
+        }
+    }
+}
+
+fn render_transcript_api_response(
+    json: bool,
+    format: TranscriptFormat,
+    response: boss_protocol_client_operator::v1::GetExecutionTranscriptResponse,
+) -> Result<()> {
+    let transcript_path = response.transcript_path;
+    let truncated = response.truncated;
+    if format == TranscriptFormat::Text || format == TranscriptFormat::Markdown {
+        let rendered = response
+            .rendered
+            .ok_or_else(|| anyhow::anyhow!("missing rendered transcript in GetExecutionTranscript response"))?;
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "run_id": response.run_id,
+                    "transcript_path": transcript_path,
+                    "rendered": rendered,
+                    "truncated": truncated,
+                })
+            );
+        } else {
+            if truncated {
                 println!(
-                    "{}",
-                    serde_json::json!({
-                        "run_id": returned,
-                        "transcript_path": transcript_path,
-                        "lines": tail,
-                        "truncated": truncated,
-                    })
+                    "transcript {transcript_path} (showing last {} lines; older content omitted)",
+                    response.line_count
                 );
             } else {
-                if truncated {
-                    println!(
-                        "transcript {transcript_path} (showing last {} lines; older content omitted)",
-                        tail.len()
-                    );
-                } else {
-                    println!("transcript {transcript_path} ({} lines)", tail.len());
-                }
-                for line in tail {
-                    println!("{line}");
-                }
+                println!("transcript {transcript_path} ({} lines)", response.line_count);
             }
-            Ok(())
+            print!("{rendered}");
         }
-        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-            bail!("engine rejected transcript tail: {message}")
-        }
-        other => bail!("engine returned unexpected response: {other:?}"),
+        return Ok(());
     }
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "run_id": response.run_id,
+                "transcript_path": transcript_path,
+                "lines": response.lines,
+                "truncated": truncated,
+            })
+        );
+    } else {
+        if truncated {
+            println!(
+                "transcript {transcript_path} (showing last {} lines; older content omitted)",
+                response.lines.len()
+            );
+        } else {
+            println!("transcript {transcript_path} ({} lines)", response.lines.len());
+        }
+        for line in response.lines {
+            println!("{line}");
+        }
+    }
+    Ok(())
 }
 
 /// Mark the execution behind `agent` as `orphaned` (terminal) without

@@ -1,0 +1,7 @@
+[package]
+name = "boss-experiments"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+boss-feature-flags = { path = "../feature-flags" }

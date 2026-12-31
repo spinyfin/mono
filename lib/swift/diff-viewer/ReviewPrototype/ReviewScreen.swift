@@ -14,9 +14,15 @@ enum ReviewStyle {
     static let paper = Color(nsColor: .textBackgroundColor)
     static let surface = Color(nsColor: .windowBackgroundColor)
     static let guideInset: CGFloat = 28
-    static let guidePaneWidth = proseWidth + guideInset * 2
+    @MainActor static var guidePaneWidth: CGFloat {
+        // Legacy scrollbars consume width; opening detail must preserve the
+        // same prose measure whether scrollbars overlay the guide or not.
+        NSScrollView.frameSize(forContentSize: NSSize(width: proseWidth + guideInset * 2, height: 1),
+            horizontalScrollerClass: nil, verticalScrollerClass: NSScroller.self, borderType: .noBorder,
+            controlSize: .regular, scrollerStyle: NSScroller.preferredScrollerStyle).width
+    }
     static let minimumDetailWidth: CGFloat = 440
-    static let splitWidth = guidePaneWidth + minimumDetailWidth + 1
+    @MainActor static var splitWidth: CGFloat { guidePaneWidth + minimumDetailWidth + 1 }
     static let marginCardHeight: CGFloat = 720
 }
 

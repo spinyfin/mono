@@ -420,12 +420,13 @@ impl<T: CubeJsonTransport, S: ExecutionStore> Supervisor<T, S> {
             self.persist(&record)?;
             return Ok(outcome(command, ResultCode::Rejected, reason, None));
         }
-        let runtime = match input::provision(
+        let runtime = match input::provision_for_model(
             driver.as_ref(),
             &workspace,
             &spawn.prompt_utf8,
             &run.run_id,
             boss_engine_driver::ExecutionWorkspaceKind::Cube,
+            Some(spawn.model.as_str()),
         )
         .await
         {
@@ -619,10 +620,7 @@ impl<T: CubeJsonTransport, S: ExecutionStore> Supervisor<T, S> {
                 permission_mode_override: spawn.permission_mode.as_deref(),
                 run_id: Some(&record.run_id),
             },
-            &boss_engine_driver::LaunchOptions {
-                disable_claude_noninteractive: spawn.disable_claude_noninteractive,
-                ..Default::default()
-            },
+            &boss_engine_driver::LaunchOptions::default(),
         );
         self.tmux.start_private_server().await?;
         // Caller environment first; the identity keys are stamped last so a

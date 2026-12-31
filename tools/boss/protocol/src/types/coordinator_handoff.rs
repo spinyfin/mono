@@ -195,6 +195,10 @@ pub enum CoordinatorHandoffMutation {
         #[serde(default)]
         confirm_empty: bool,
     },
+    /// Replace the calling session's own working notes.
+    NotesWrite { body: String },
+    /// Record that the calling session has nothing to carry over.
+    NotesNone {},
 }
 
 /// Structured handoff payload attached to `CoordinatorHandoffResult` when
@@ -241,6 +245,10 @@ pub enum CoordinatorHandoffMutationResult {
         retired_write_id: String,
         active_fact_count: usize,
         already_retired: bool,
+    },
+    NotesWritten {
+        instance_id: String,
+        bytes: usize,
     },
 }
 

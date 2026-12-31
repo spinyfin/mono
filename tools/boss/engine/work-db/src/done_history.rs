@@ -44,8 +44,7 @@ impl WorkDb {
 
     /// Select only distinct URL strings, never descriptions, runtimes or reviews.
     pub fn work_repository_urls(&self, product_id: &str) -> Result<Vec<String>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
+        self.query_vec(
             "SELECT url FROM (
                 SELECT trim(repo_remote_url) AS url, 0 AS rank, updated_at AS recency
                 FROM products WHERE id = ?1
@@ -54,8 +53,9 @@ impl WorkDb {
                 WHERE product_id = ?1 AND deleted_at IS NULL AND status != 'archived'
              ) WHERE url IS NOT NULL AND url != ''
              GROUP BY url ORDER BY MIN(rank), MAX(recency) DESC, url",
-        )?;
-        collect_rows(stmt.query_map([product_id], |row| row.get(0))?)
+            [product_id],
+            |row| row.get(0),
+        )
     }
 }
 

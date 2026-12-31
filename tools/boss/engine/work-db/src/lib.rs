@@ -507,8 +507,6 @@ pub struct WorkDb {
     /// `BOSS_REVIEW_POOL_SIZE`); defaults to the compile-time pool size.
     #[builder(default = boss_engine_storage_values::pool_policy::DEFAULT_REVIEW_POOL_SIZE)]
     review_pool_size: usize,
-    #[builder(default = true)]
-    design_plan_completion_gate: bool,
     engine_build_identity: Option<String>,
     /// Present only when the database is in-memory (path == ":memory:").
     memory: Option<InMemoryAnchor>,
@@ -565,7 +563,6 @@ impl Clone for WorkDb {
             path: self.path.clone(),
             pr_state_checker: Arc::clone(&self.pr_state_checker),
             review_pool_size: self.review_pool_size,
-            design_plan_completion_gate: self.design_plan_completion_gate,
             engine_build_identity: self.engine_build_identity.clone(),
             memory: self.memory.clone(),
             conn: Arc::clone(&self.conn),
@@ -890,11 +887,17 @@ mod host_reconcile_queries;
 mod host_storage;
 mod host_timing;
 mod human_prerequisite;
+pub mod human_setup;
+mod human_setup_resolution;
+mod human_task_placement;
 mod ideas;
 mod ingress_writer;
 mod insert_helpers;
 mod kiro_concurrency;
 mod launch_evidence;
+mod left_out_filing;
+mod left_out_proposals;
+mod left_out_work;
 mod legacy_store_cleanup;
 mod list_filter;
 pub mod lock_stats;
@@ -904,6 +907,7 @@ mod metrics_db;
 mod navigator_projection;
 mod openrouter_budget;
 mod openrouter_concurrency;
+mod openrouter_run_index;
 mod operator_answer_outcome;
 mod operator_disposition;
 pub mod origin_gaps;
@@ -916,6 +920,7 @@ pub mod park_wake;
 pub mod parking;
 pub mod parking_reconcile;
 pub mod personas;
+mod placement_switch;
 mod planner_runs;
 mod post_start_streak;
 mod pr_binding;
@@ -1060,7 +1065,7 @@ pub use draft_publication::{
 };
 pub use draft_publication_watch::{DraftProducers, DraftWatch, TRUNK_INTENT_AWAITING_PUBLICATION};
 pub use driver::*;
-pub use effort_escalation_release::EffortEscalationRelease;
+pub use effort_escalation_release::{EffortEscalationRelease, effort_escalation_ref_releases_run};
 pub use engine_rebase_hold::{EngineRebaseBlocker, EngineRebaseHold};
 pub use event_publish::set_engine_audit_sink;
 pub use exec_status_helpers::*;
@@ -1106,12 +1111,12 @@ pub use launch_evidence::{
     LAUNCH_PROMPT_RETENTION_SECS, LaunchEvidenceInput, LaunchEvidenceSummary, LaunchPrompt, StoredLaunchEvidence,
     TreatmentApplication, TreatmentApplications,
 };
+pub use left_out_work::LeftOutMergeState;
 pub use legacy_store_cleanup::{LegacyStoreCleanup, LegacyStoreCleanupStatus};
 pub use mappers::CiInFlightObservation;
 pub use mappers::CiRemediationInsertInput;
 pub use mappers::ConflictResolutionInsertInput;
 pub use mappers::ProducerConflictInsertInput;
-pub use mappers::SpeculativeConflictInsertInput;
 pub use mappers::*;
 pub use merge::*;
 pub use openrouter_budget::{
@@ -1204,7 +1209,7 @@ pub use route_decisions::{
     RouteDecisionFilter,
 };
 pub use route_flags::is_router_flag;
-pub use route_shadow::{ShadowRoute, ShadowRouteRequest, ShadowRouter};
+pub use route_shadow::{PreparedShadowFleet, ShadowRoute, ShadowRouteRequest, ShadowRouter};
 pub use run_report_limit::{RunReportLimit, RunReportLimitResolution};
 pub use run_rows::REDISPATCH_PID_TRUST_SECS;
 pub use schema_init::table_exists;

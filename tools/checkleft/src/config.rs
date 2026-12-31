@@ -1,16 +1,16 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use crate::bypass::bypass_name_for_check_id;
 use crate::external::ExternalCheckImplementationRef;
-use crate::http_retry::{GET_MAX_RETRY_DELAY, GetRetryPolicy, get_bytes_with_retry};
 use crate::output::{Location, Severity};
 use crate::path::validate_relative_path;
 use crate::path_scope::PathScope;
 use anyhow::{Context, Result, bail};
+use http_retry::{GET_MAX_RETRY_DELAY, GetRetryPolicy, get_bytes_with_retry};
 use serde::Deserialize;
 use tracing::info;
 
@@ -52,13 +52,6 @@ pub struct ResolvedCheckDefinitions {
     /// When `true`, an exec-path def with the same name as a bundled def wins.
     /// Default `false` (bundled wins).
     pub allow_override_bundled: bool,
-}
-
-fn ensure_rustls_provider() {
-    static INIT: OnceLock<()> = OnceLock::new();
-    INIT.get_or_init(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    });
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1874,7 +1867,7 @@ fn normalize_configured_external_checks_url(raw: Option<String>, source_label: &
 
 async fn load_external_checks_chain(external_checks_url: &str) -> Result<Vec<LoadedChecksFile>> {
     info!(external_checks_url, "loading external checks config chain");
-    ensure_rustls_provider();
+    http_retry::ensure_rustls_provider();
     let client = reqwest::Client::builder()
         .user_agent(CHECKLEFT_HTTP_USER_AGENT)
         .build()

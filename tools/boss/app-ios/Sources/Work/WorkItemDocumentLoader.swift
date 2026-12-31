@@ -11,6 +11,7 @@ final class WorkItemDocumentLoader {
 
     @ObservationIgnored private let board: WorkBoardViewModel
     @ObservationIgnored private let workItemID: String
+    @ObservationIgnored private var inFlight: Task<Void, Never>?
 
     init(board: WorkBoardViewModel, workItemID: String) {
         self.board = board
@@ -18,15 +19,38 @@ final class WorkItemDocumentLoader {
     }
 
     /// Called when the leading content changes, including live moves to Ready.
-    /// Keep failures visible until the person explicitly retries.
+    /// Keep failures visible until the person explicitly retries. Returns once
+    /// any load of a leading document has finished.
     func loadIfLeading(_ lead: WorkPresentation.DetailLead) async {
-        guard lead == .document, markdown == nil, errorMessage == nil else { return }
+        guard lead == .document, inFlight != nil || (markdown == nil && errorMessage == nil) else { return }
         await load()
     }
 
-    /// Loads the document, or refreshes it. Ignored while a load is in flight.
+    /// Called on every sheet load. A leading document, and any document fetched
+    /// or being fetched before, is read again from the pull request's current
+    /// head. A load already in flight may have read an earlier head, so it is
+    /// waited out rather than reused.
+    func loadForSheet(_ lead: WorkPresentation.DetailLead) async {
+        guard lead == .document || inFlight != nil || markdown != nil || errorMessage != nil else { return }
+        await inFlight?.value
+        await load()
+    }
+
+    /// Loads the document, or refreshes it. Joins a load already in flight.
     func load() async {
-        guard !isLoading else { return }
+        if let inFlight {
+            await inFlight.value
+            return
+        }
+        let task = Task {
+            await fetch()
+            inFlight = nil
+        }
+        inFlight = task
+        await task.value
+    }
+
+    private func fetch() async {
         isLoading = true
         errorMessage = nil
         do {

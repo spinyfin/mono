@@ -31,22 +31,15 @@ pub(crate) async fn run_cost_quota_command(
     ctx: &RunContext,
 ) -> Result<(), CliError> {
     let (since_epoch_s, until_epoch_s) = resolve_window(&args.since, args.until.as_deref())?;
-    let response = client
-        .send_request(&FrontendRequest::GetDriverQuotaUsage {
+    let rpc::replies::DriverQuotaUsageResult { snapshot } = client
+        .call(rpc::GetDriverQuotaUsage {
             driver: None,
             refresh: false,
             since_epoch_s: Some(since_epoch_s),
             until_epoch_s: Some(until_epoch_s),
         })
         .await
-        .map_err(CliError::internal)?;
-    let snapshot = match response {
-        FrontendEvent::DriverQuotaUsageResult { snapshot } => snapshot,
-        FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
-            return Err(CliError::application(message));
-        }
-        other => return Err(unexpected_event("cost quota", &other)),
-    };
+        .map_err(|err| CliError::rpc("cost quota", err))?;
     let tz = resolve_display_tz(args.utc);
     print_entity(ctx, &serde_json::json!({ "snapshot": snapshot }), || {
         print_quota_history(&snapshot, since_epoch_s, until_epoch_s, &tz, args.by_model)

@@ -93,6 +93,17 @@ struct WorkCardPopoverView: View {
                 descriptionSummary
             }
 
+            if task.humanDriven, !["done", "archived"].contains(task.status) {
+                Button {
+                    model.selectWorkCard(task.id)
+                    model.moveTask(task.id, to: .done)
+                } label: {
+                    Label("Mark Done", systemImage: "checkmark.circle")
+                }
+                .buttonStyle(.borderedProminent)
+                .accessibilityIdentifier("work-card-mark-done")
+            }
+
             VStack(alignment: .leading, spacing: 10) {
                 if let projectName = model.projectName(for: task.projectID) {
                     metadataRow("Project", value: projectName)
@@ -300,6 +311,7 @@ struct WorkCardPopoverView: View {
     private var executionsSection: some View {
         VStack(alignment: .leading, spacing: 12) {
             WorkItemCostSection(model: model, workItemId: task.id)
+            WorkItemRouteSection(model: model, workItemId: task.id)
             WorkExecutionsList(model: model, taskIDs: [task.id], transcriptTaskID: task.id)
         }
     }
@@ -987,6 +999,7 @@ extension WorkAttentionItem {
         "execution_bookmark_recovery_retired",
         "conflict_remediation_stopped",
         "conflict_lockfile_regeneration_failed",
+        "comment_revision_uncreated",
     ]
 
     /// Whether this open item belongs in the card's attention disclosure.

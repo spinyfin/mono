@@ -704,6 +704,24 @@ sh_test(
     target_compatible_with = ["@platforms//os:macos"],
 )
 
+rust_test(
+    name = "retention_dispatch_test",
+    size = "small",
+    srcs = ["tests/retention_dispatch.rs"],
+    edition = "2024",
+    visibility = ["//visibility:private"],
+    deps = [
+        ":engine_lib",
+        "//tools/boss/engine/storage-values",
+        "//tools/boss/engine/utils",
+        "//tools/boss/engine/work-db",
+        "//tools/boss/protocol",
+        "@mono_crates_rs//rusqlite",
+        "@mono_crates_rs//tempfile",
+        "@mono_crates_rs//tokio",
+    ],
+)
+
 # Public contracts live outside src/ so test edits do not invalidate engine_lib.
 rust_test(
     name = "policy_contract_test",
@@ -1855,6 +1873,9 @@ twin_test(
 
 filegroup(
     name = "fixture_boundary_srcs",
-    srcs = glob(["src/**/*.rs"]),
+    srcs = glob(["src/**/*.rs"]) + [
+        "BUILD.bazel",
+        "bootstrap.rs",
+    ],
     visibility = ["//tools/boss/engine/service-fixture-adapters:__pkg__"],
 )

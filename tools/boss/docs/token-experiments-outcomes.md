@@ -6,7 +6,9 @@ A living register of every token-reduction experiment: what it is, where it stan
 - **How they are built, assigned and read:** [the experiments design](designs/token-consumption-reduction-experiments.md), section 9 for the list and section 10 for the enable order.
 - **How to start, split, stop and read one:** [the experiments reference](token-experiments.md), which has a full table per experiment.
 
-**As of:** 2026-12-28, recording that the repo owner stopped `ci_fix_detailed_brief` (failed, no meaningful effect; removal of code and flags under way). Other decisions are unchanged.
+**As of:** 2026-12-31, recording the decision to drop `post_merge_size_eligibility`: the saving is too small, and it skips reviews that find serious problems. The flag was already off; the treated path and flags are now retired.
+
+**Previous update:** 2026-12-28, recording that the repo owner stopped `ci_fix_detailed_brief` (failed, no meaningful effect; removal of code and flags under way). Other decisions are unchanged.
 
 **Previous update:** 2026-12-23, recording two decisions by the repo owner from `boss cost rows` and `boss cost experiment` readouts taken that day (`investigation_routing` is adopted for every eligible run, and `ranged_reads` is dropped), and adding the registered-but-not-started entry for `review_fix_evidence_v1` (ships inert, default off). Other decisions are unchanged.
 
@@ -48,6 +50,7 @@ Unless a section specifies stage- or run-level evidence at a decision, figures b
 | `ci_fix_detailed_brief`            | Stopped (removal under way)                 | Stopped, 2026-12-28                                        | Failed, no meaningful effect. 19 vs 24 families with CI fixes (21 vs 27 runs): cost/run mean $0.86 vs $0.99, tokens/run mean −5% / median +10%, merged cost −$1.22 (95% CI −$4.57 to +$2.03).                       |
 | `investigation_routing`            | Retired (permanent)                         | Adopted and made permanent, 2026-12-23                     | Runs it changes: about −67% tokens per run (13.4M vs 40.7M; 10 vs 9 runs). Findings per PR 7.7 vs 5.3 (worse); quality sample 6/40.                                                                                 |
 | `post_merge_review_slim`           | Retired (permanent)                         | Adopted and made permanent, 2026-12-03                     | Tokens per review about −32% mean / −33% median; quality monitored after adoption.                                                                                                                                  |
+| `post_merge_size_eligibility`      | Retired (dropped)                           | Dropped, 2026-12-31                                        | About 7% fewer post-merge tokens per merged family, but at most about $4/day saved; excluded reviews produced two merged critical/high fixes.                                                                       |
 | `post_merge_review_sonnet`         | Adopted (all)                               | Adopted (all), 2026-12-15                                  | Post-merge review per run −$0.83 (−47%), median −1.37M tokens; findings 3.57 vs 3.58; agy SRM p=0.0046 caveat.                                                                                                      |
 | `slim_worker_brief`                | Adopted (all)                               | Adopted (all), 2026-12-15                                  | `filed_work` per run −$1.48 mean / −$1.85 median (−4.49M / −5.25M tokens); merge rate +8.5 pp; findings/PR −0.43.                                                                                                   |
 | `review_guide_when_ready`          | Retired (permanent)                         | Adopted and made permanent, 2026-12-03                     | Review-guide stage tokens per merged family about −43% mean / −29% median.                                                                                                                                          |
@@ -62,7 +65,7 @@ Unless a section specifies stage- or run-level evidence at a decision, figures b
 | `ranged_reads`                     | Retired (dropped)                           | Dropped (`off`), 2026-12-23                                | Claude implementation and fix runs, 53 vs 46: rounds per run +19%, tokens per run +17%. Early-stop rule met; no sign of a saving.                                                                                   |
 | `codex_reasoning_effort`           | Registered, not started (`off`)             | None                                                       | Codex-only, standard-reasoning effort step-down (−1 notch); ships inert, never enrolled any family.                                                                                                                 |
 | `review_fix_evidence_v1`           | Registered, not started (`off`)             | None                                                       | SHA-pinned review-fix evidence packet for pre-merge review-finding revisions; ships inert, never enrolled any family.                                                                                               |
-| Never enrolled / not started       | `off` or open PR / proposed                 | None                                                       | 9 experiments never enrolled any family (no data); see [Never enrolled any family](#never-enrolled-any-family).                                                                                                     |
+| Never enrolled / not started       | `off` or open PR / proposed                 | None                                                       | 8 experiments never enrolled any family (no data); see [Never enrolled any family](#never-enrolled-any-family).                                                                                                     |
 
 ## Registered experiments
 
@@ -401,6 +404,34 @@ Per-driver samples were small. Codex-first treatment merged 22/28 (78.6%) agains
 - **Guardrails & caveats:** Its 40-reviews-per-arm stop check was met and not tripped. Caveat: agy arm imbalance (32 treatment vs 60 control, SRM p=0.0046), so the whole-family −5.3M token delta (mostly `filed_work`, upstream of the treatment) is driver-mix noise; only the per-review figures are evidence. No significance tests beyond SRM balance checks; duration deltas are not comparable because the launch driver was not recorded; quota estimates are uncalibrated.
 - **Decision:** **Adopted (all)**, 2026-12-15 (~00:15 CST), by the repo owner.
 
+<a id="post_merge_size_eligibility"></a>
+
+### `post_merge_size_eligibility` (retired: dropped 2026-12-31)
+
+**Dropped on 2026-12-31: the saving is too small, and it skips reviews that find serious problems.** The repo owner had already switched it off. The treated path, experiment and split flags, and active registry entry are removed. Any frozen Deep classification qualifies for automatic post-merge review again. The key is retired, never reused, and `boss cost experiment post_merge_size_eligibility` still reads the recorded halves as a finished experiment. The historical size rule and `boss cost review-yield` breakdown remain available. `post_merge_followup_bar_v2` stays off and unchanged.
+
+**Readout:** 2026-12-31 about 22:10 CST, families launched since the split began on 2026-12-23 09:10 CST. Treatment admitted only PRs above the size/complexity floor; control admitted any frozen Deep classification.
+
+| Measure                                    | Treatment   | Control     |
+| ------------------------------------------ | ----------- | ----------- |
+| Families enrolled / merged                 | 226 / 196   | 200 / 172   |
+| Post-merge reviews                         | 83          | 89          |
+| Post-merge review tokens, total            | 240,318,549 | 225,756,354 |
+| Post-merge review tokens per merged family | About 1.23M | About 1.31M |
+| Mean tokens per post-merge review          | 2,925,713   | 2,474,036   |
+| Follow-ups per merged family               | 0.27        | 0.26        |
+| Critical or high follow-ups merged         | 24          | 27          |
+
+Post-merge review tokens per merged family were about 7% lower in treatment; no interval was calculated. Follow-ups per merged family showed no clear difference. The mean per-review delta was +451,676 tokens (95% interval 67,030 to 836,323).
+
+**What it would have skipped:** of 89 control reviews, the size rule would have excluded 11. Those 11 had 26 findings, including two critical or high findings, and led to five merged follow-ups, two from critical or high findings. The 78 kept reviews led to 25 merged critical or high follow-ups.
+
+**Stop rule:** two of 11 is a lower rate than 25 of 78, so the documented stop rule (excluded PRs yield such fixes at the rate kept ones do) was not shown to be met. Eleven reviews is too few to say more. The decision is about the small saving relative to the serious problems missed, not a claim that the stop rule fired.
+
+**Value:** at about $1.77 a review (API list price), skipping 11 reviews in about 8.5 days across roughly half of PRs saves at most about $4 a day if applied to all PRs. Skipped reviews are smaller than average, so the real saving is probably lower. This excludes follow-up work costs.
+
+**Headline caveat:** the report said "Not promising" because it compares tokens per review. Removing small reviews makes the remaining reviews larger by construction; total post-merge tokens per merged family is the fairer measure. The experiment was not dropped for using more tokens. First-attempt CI passed more often in treatment (88.2% versus 76.4%), but the treatment acts only after merge and cannot be credited for that difference.
+
 <a id="slim_worker_brief"></a>
 
 ### `slim_worker_brief` (adopted 2026-12-15)
@@ -667,12 +698,11 @@ Reweighting to a common driver mix puts the gap at about −0.2h to +0.6h. These
 
 ## Never enrolled any family (no data)
 
-These nine experiments have never enrolled any family (no data):
+These eight experiments have never enrolled any family (no data):
 
 - `codex_reasoning_effort` (registered, not started; see [above](#codex_reasoning_effort))
 - `review_fix_evidence_v1` (registered, not started; see [above](#review_fix_evidence_v1))
 - `ci_fix_standard_tier_v2` (registered, `off`; see [above](#ci_fix_standard_tier_v2))
-- `post_merge_size_eligibility` (designed, not started)
 - `post_merge_followup_bar` (designed, not started)
 - `ci_as_checkleft` (registered, `off`; see [above](#ci_as_checkleft))
 - `containing_project_slim` (registered, `off`; see [`token-experiments.md`](token-experiments.md#containing_project_slim))
@@ -683,4 +713,4 @@ These nine experiments have never enrolled any family (no data):
 
 ### Designed, not started
 
-Listed in design section 9 with no pull request found as of this writing: `post_merge_size_eligibility` and `post_merge_followup_bar` (R1 steps 3–4), and the coordinator pair `coordinator_autocompact` and `coordinator_size_rotation` (R8).
+Listed in design section 9 with no pull request found as of this writing: `post_merge_followup_bar` (R1 step 4), and the coordinator pair `coordinator_autocompact` and `coordinator_size_rotation` (R8).

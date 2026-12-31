@@ -399,7 +399,10 @@ fn render_with_audit(view: &TrafficSplitView, json: bool, audited: bool) -> Resu
                 lines.last_mut().unwrap().push_str(&format!(" — {DRIVER_LABEL_AGY_3P}"));
             }
             if driver == DRIVER_SLUG_OPENROUTER {
-                lines.last_mut().unwrap().push_str(" — of small coding tasks only");
+                lines
+                    .last_mut()
+                    .unwrap()
+                    .push_str(" — of small coding tasks and revisions only");
             }
         }
         if view.routing.all_unavailable {
@@ -830,7 +833,7 @@ mod tests {
         assert!(
             render(&omitted, false)
                 .unwrap()
-                .contains("openrouter: 0% — of small coding tasks only")
+                .contains("openrouter: 0% — of small coding tasks and revisions only")
         );
         let json: serde_json::Value = serde_json::from_str(&render(&omitted, true).unwrap()).unwrap();
         assert_eq!(json["openrouter"], 0);

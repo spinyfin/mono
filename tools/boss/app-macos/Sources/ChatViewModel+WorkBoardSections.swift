@@ -48,20 +48,32 @@ extension ChatViewModel {
     }
 
     /// Build Review's Needs Attention section: cards awaiting an operator
-    /// Yes/No (or multiple-choice) answer. The dispatcher never picks these up,
-    /// so they are not part of the queue. Oldest question first (`askedAt`
-    /// ascending; missing or unparseable timestamps last, ties by id). Returns
-    /// nil for empty input so the section is hidden.
+    /// decision and actionable human-driven tasks (unfinished, unparked, no
+    /// unfinished dependency). The dispatcher never picks these up, so they
+    /// are not part of the queue. Open questions come first in their existing
+    /// order, then actionable human tasks. Returns nil for empty input so the
+    /// section is hidden.
     static func needsAttentionSection(items: [WorkTask]) -> WorkBoardSection? {
         guard !items.isEmpty else { return nil }
         let sorted = items.sorted(by: needsAttentionSort)
+        let humanTaskCount = sorted.filter { $0.humanDriven && $0.operatorQuestion == nil }.count
+        let decisionCount = sorted.count - humanTaskCount
+        let countLabel: String
+        switch (decisionCount, humanTaskCount) {
+        case (_, 0):
+            countLabel = "\(decisionCount) \(decisionCount == 1 ? "decision" : "decisions") waiting"
+        case (0, _):
+            countLabel = "\(humanTaskCount) \(humanTaskCount == 1 ? "task" : "tasks")"
+        default:
+            countLabel = "\(decisionCount) \(decisionCount == 1 ? "decision" : "decisions"), \(humanTaskCount) \(humanTaskCount == 1 ? "task" : "tasks")"
+        }
         return WorkBoardSection(
             id: "review-needs_attention",
             title: "Needs Attention",
             items: sorted,
             isCollapsible: true,
             defaultExpanded: true,
-            countLabel: "\(sorted.count) \(sorted.count == 1 ? "decision" : "decisions") waiting"
+            countLabel: countLabel
         )
     }
 
@@ -349,15 +361,9 @@ extension ChatViewModel {
     func loadRepositoryHistoryIfNeeded(productID: String) {
         guard repositoryHistoryByProductID[productID] == nil else { return }
         guard isConnected else { return }
-        if !pagedDoneHistoryEnabled,
-           doneMetadataByProductID[productID]?.summaries.contains(where: { !$0.expanded && $0.total > 0 }) != true { return }
         guard repositoryHistoryRequestedAt[productID].map({ Date().timeIntervalSince($0) < 30 }) != true else { return }
         repositoryHistoryRequestedAt[productID] = Date()
-        if pagedDoneHistoryEnabled {
-            engine.sendLine(["type": "get_work_repository_urls", "product_id": productID])
-        } else {
-            engine.sendGetWorkTree(productId: productID, flow: .itemRefetch, delta: false, repositoryHistory: true)
-        }
+        engine.sendLine(["type": "get_work_repository_urls", "product_id": productID])
     }
 
     func refreshDoneBoundariesIfNeeded(now: Date = Date(), calendar: Calendar = .current) {
@@ -494,7 +500,7 @@ extension ChatViewModel {
         guard let productID = currentSelectedProductID else { return }
         engine.doneRequests.setPagedHistory(usesPagedDoneHistory, productID: productID)
         engine.doneRequests.setFullHistory(
-            !usesPagedDoneHistory && (isWorkSearchActive || navigator.mode == .navigator || revealHistoryProducts.contains(productID)),
+            !usesPagedDoneHistory && (isWorkSearchActive || revealHistoryProducts.contains(productID)),
             productID: productID
         )
     }

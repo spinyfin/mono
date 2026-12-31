@@ -1,4 +1,8 @@
 //! Per-session outbound event queue and topic fan-out broker.
+//!
+//! Fixture helpers [`SessionSink::__fixture_next`] and
+//! [`SessionQueue::__fixture_backdate_oldest_bulk_entry`] share one
+//! always-compiled implementation with the cfg-gated test methods.
 
 use super::*;
 use tokio::sync::watch;
@@ -385,6 +389,18 @@ impl SessionQueue {
     /// an actual multi-second sleep in the test.
     #[cfg(any(test, feature = "test-support"))]
     pub fn backdate_oldest_bulk_entry(&mut self, age_ms: u64) {
+        self.__fixture_backdate_oldest_bulk_entry(age_ms)
+    }
+
+    /// Fixture-only: back-date the bulk lane's head-of-line entry so
+    /// [`SessionQueue::admit_under_pressure`] sees it as older than
+    /// [`STUCK_CLIENT_AGE_MS`].
+    ///
+    /// Production callers must never call this; repository boundary checks
+    /// restrict access to `testonly` fixture adapters.
+    #[doc(hidden)]
+    #[doc(alias = "fixture_control")]
+    pub fn __fixture_backdate_oldest_bulk_entry(&mut self, age_ms: u64) {
         if let Some((enqueued_at, _)) = self.items.front_mut() {
             *enqueued_at = Instant::now() - std::time::Duration::from_millis(age_ms);
         }
@@ -791,6 +807,17 @@ impl SessionSink {
     /// and the queue is drained.
     #[cfg(any(test, feature = "test-support"))]
     pub async fn next(&self) -> Option<FrontendEventEnvelope> {
+        self.__fixture_next().await
+    }
+
+    /// Fixture-only wait for the next envelope. Returns `None` once the sink
+    /// is closed and the queue is drained.
+    ///
+    /// Production callers must never call this; repository boundary checks
+    /// restrict access to `testonly` fixture adapters.
+    #[doc(hidden)]
+    #[doc(alias = "fixture_control")]
+    pub async fn __fixture_next(&self) -> Option<FrontendEventEnvelope> {
         self.next_laned().await.map(|(_, env)| env)
     }
 

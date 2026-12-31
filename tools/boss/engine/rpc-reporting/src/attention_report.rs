@@ -2,12 +2,11 @@
 
 use super::*;
 
-pub async fn handle_get_attention_report(ctx: Dispatch, req: FrontendRequest) {
-    let FrontendRequest::GetAttentionReport { since_epoch_s } = req else {
-        unreachable!()
-    };
-    match ctx.work_db.attention_report(since_epoch_s) {
-        Ok(report) => send_response(&ctx.sink, &ctx.request_id, FrontendEvent::AttentionReport { report }),
-        Err(error) => send_work_error(&ctx.sink, &ctx.request_id, error),
-    }
+pub async fn handle_get_attention_report(
+    ctx: Dispatch,
+    req: rpc::GetAttentionReport,
+) -> RpcResult<replies::AttentionReport> {
+    let rpc::GetAttentionReport { since_epoch_s } = req;
+    let report = ctx.work_db.attention_report(since_epoch_s)?;
+    Ok(replies::AttentionReport { report })
 }

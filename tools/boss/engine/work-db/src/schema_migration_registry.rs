@@ -314,6 +314,14 @@ pub(super) fn all() -> Vec<Migration> {
             apply: crate::ci_continuation::migrate_no_repair_reason,
         },
         Migration {
+            id: "20261228_2240_ci_merge_preparation".into(),
+            apply: crate::merge::merge_preparation::migrate,
+        },
+        Migration {
+            id: comments::COMMENT_REVISION_FAILURES_MIGRATION_ID.into(),
+            apply: comments::migrate_comment_revision_failures,
+        },
+        Migration {
             id: coordinator_chat_clear::MIGRATION_ID.into(),
             apply: coordinator_chat_clear::migrate,
         },
@@ -350,6 +358,10 @@ pub(super) fn all() -> Vec<Migration> {
             apply: coordinator_threads::requests::migrate,
         },
         Migration {
+            id: coordinator::working_notes::MIGRATION_ID.into(),
+            apply: coordinator::working_notes::migrate,
+        },
+        Migration {
             id: driver_quota_history::WINDOW_AMOUNTS_MIGRATION_ID.into(),
             apply: driver_quota_history::migrate_window_amounts,
         },
@@ -375,6 +387,10 @@ pub(super) fn all() -> Vec<Migration> {
             apply: host_timing::migrate_bracket_end_idx,
         },
         Migration {
+            id: "20261230_0600_left_out_proposed_outcome".into(),
+            apply: crate::left_out_work::migrate_proposed_outcome,
+        },
+        Migration {
             id: merge_freshness::MIGRATION_ID.into(),
             apply: merge_freshness::migrate,
         },
@@ -383,12 +399,20 @@ pub(super) fn all() -> Vec<Migration> {
             apply: crate::merge::merge_intent_review_runs::migrate,
         },
         Migration {
+            id: crate::ci::ci_queue_requeues::MIGRATION_ID.into(),
+            apply: crate::ci::ci_queue_requeues::migrate,
+        },
+        Migration {
             id: crate::merge_end_withdrawal::MIGRATION_ID.into(),
             apply: crate::merge_end_withdrawal::migrate,
         },
         Migration {
             id: crate::review::non_blocking_finding_routing::MIGRATION_ID.into(),
             apply: crate::review::non_blocking_finding_routing::migrate,
+        },
+        Migration {
+            id: crate::openrouter_run_index::MIGRATION_ID.into(),
+            apply: crate::openrouter_run_index::migrate,
         },
         Migration {
             id: crate::owed_nudges::DECLARATION_ID_MIGRATION_ID.into(),
@@ -437,6 +461,10 @@ pub(super) fn all() -> Vec<Migration> {
         Migration {
             id: crate::schema_provider_never_reached::MIGRATION_ID.into(),
             apply: crate::schema_provider_never_reached::migrate,
+        },
+        Migration {
+            id: human_setup::MIGRATION_ID.into(),
+            apply: human_setup::migrate,
         },
         Migration {
             id: review_guide_rejected_replies::MIGRATION_ID.into(),

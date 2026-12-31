@@ -13,6 +13,9 @@ use boss_protocol::{
 };
 
 use super::measurement::{ClassCoverage, measure_family_runs, run_is_settled};
+use super::verdict_guards::{
+    self, ArmUnits, CacheWriteComparison, CacheWriteReporting, Guard, GuardInputs, Interval, compare_cache_writes,
+};
 use super::{
     CONTROL, ExperimentOutcomesOptions, MIN_COMPARABLE_FAMILIES_PER_ARM, StageScope, TREATMENT, cost, enrolment,
     resolve_qualification_source,
@@ -63,7 +66,7 @@ pub fn attach_readout(
             &control,
             0,
             sample_ratio_warning,
-            options.legacy_live_verdict,
+            options,
         ));
         outcomes.whole_family_readout = None;
         return;
@@ -93,7 +96,7 @@ pub fn attach_readout(
         &control_qualifying,
         unknown,
         sample_ratio_warning,
-        options.legacy_live_verdict,
+        options,
     ));
     outcomes.whole_family_readout = Some(build(
         ExperimentReadoutPopulation::AllFamilies,
@@ -101,7 +104,7 @@ pub fn attach_readout(
         &control,
         0,
         sample_ratio_warning,
-        options.legacy_live_verdict,
+        options,
     ));
 }
 
@@ -169,7 +172,12 @@ struct ArmSamples {
     ci_passes: u64,
     tokens: Vec<f64>,
     tokens_unmeasured: u64,
+    /// Families left out of `tokens` because one of their runs is partly
+    /// measured. Zero under the legacy rules, which count such a family.
+    tokens_partial: u64,
     token_classes: ClassCoverage,
+    /// Cache-write reporting of the runs counted in `tokens`.
+    token_writes: CacheWriteReporting,
     usd: Vec<f64>,
     revisions: Vec<f64>,
     findings: Vec<f64>,
@@ -181,11 +189,18 @@ struct ArmSamples {
 }
 
 impl ArmSamples {
-    fn new(cohort: &[&FamilyOutcomeRecord], measurable: &[&FamilyOutcomeRecord]) -> Self {
+    fn new(
+        cohort: &[&FamilyOutcomeRecord],
+        measurable: &[&FamilyOutcomeRecord],
+        legacy_rules: bool,
+        without_cache_writes: bool,
+    ) -> Self {
         let merged: Vec<&FamilyOutcomeRecord> = cohort.iter().copied().filter(|family| family.merged).collect();
         let mut tokens = Vec::with_capacity(measurable.len());
         let mut tokens_unmeasured = 0u64;
+        let mut tokens_partial = 0u64;
         let mut token_classes = ClassCoverage::default();
+        let mut token_writes = CacheWriteReporting::default();
         for family in measurable {
             // Credit-billed and mixed families stay in enrolment and in the
             // non-token metrics; they are not token observations and must not
@@ -193,9 +208,21 @@ impl ArmSamples {
             if super::cost::family_has_credit_billed_run(family) {
                 continue;
             }
+            let partial_before = token_classes.blocking_partial_runs();
             match measure_family_runs(&family.runs, &mut token_classes).0 {
-                Some(tokens_total) => tokens.push(tokens_total as f64),
                 None => tokens_unmeasured += 1,
+                Some(_) if !legacy_rules && token_classes.blocking_partial_runs() > partial_before => {
+                    tokens_partial += 1
+                }
+                Some(total) => {
+                    let removed: i64 = family
+                        .runs
+                        .iter()
+                        .filter(|run| !crate::is_never_launched(run))
+                        .map(|run| token_writes.count(run, without_cache_writes))
+                        .sum();
+                    tokens.push((total - removed) as f64);
+                }
             }
         }
         Self {
@@ -210,7 +237,9 @@ impl ArmSamples {
             ci_observed: cohort.iter().filter(|family| family.first_ci.is_some()).count() as u64,
             ci_passes: cohort.iter().filter(|family| family.first_ci == Some(true)).count() as u64,
             tokens_unmeasured,
+            tokens_partial,
             token_classes,
+            token_writes,
             tokens,
             usd: cost::fold_arm_cost(measurable, measurable).family_usd,
             revisions: cohort.iter().map(|family| family.revisions as f64).collect(),
@@ -254,12 +283,29 @@ fn build(
     control: &[&FamilyOutcomeRecord],
     unknown_qualification_families: u64,
     sample_ratio_warning: bool,
-    legacy_live_verdict: bool,
+    options: &ExperimentOutcomesOptions<'_>,
 ) -> ExperimentReadout {
-    let treatment_measurable = measurable(treatment, legacy_live_verdict);
-    let control_measurable = measurable(control, legacy_live_verdict);
-    let t = ArmSamples::new(treatment, &treatment_measurable);
-    let c = ArmSamples::new(control, &control_measurable);
+    let legacy_rules = options.legacy_verdict_rules;
+    let treatment_measurable = measurable(treatment, options.legacy_live_verdict);
+    let control_measurable = measurable(control, options.legacy_live_verdict);
+    let arms = |without_cache_writes| {
+        (
+            ArmSamples::new(treatment, &treatment_measurable, legacy_rules, without_cache_writes),
+            ArmSamples::new(control, &control_measurable, legacy_rules, without_cache_writes),
+        )
+    };
+    let (mut t, mut c) = arms(false);
+    if !legacy_rules
+        && compare_cache_writes(&t.token_writes, &c.token_writes) == CacheWriteComparison::WithoutCacheWrites
+    {
+        (t, c) = arms(true);
+    }
+    // What a guard leaves a metric reading when it holds a verdict back.
+    let held = if legacy_rules {
+        ExperimentMetricVerdict::NoClearDifference
+    } else {
+        ExperimentMetricVerdict::CannotTell
+    };
     let treatment_metrics: FamilyOutcomeMetrics = super::metrics(&treatment_measurable);
     let control_metrics = super::metrics(&control_measurable);
     let cost_withheld = cost::cost_delta_shortfall(&treatment_metrics, &control_metrics);
@@ -271,7 +317,22 @@ fn build(
         unit,
         better,
     };
-    let token_coverage_hold = token_coverage_hold_reason(&t, &c);
+    let tokens = sampled(
+        metric(
+            "tokens_per_merged_family",
+            "median tokens per merged family",
+            Tokens,
+            Better::Lower,
+        ),
+        Statistic::Median,
+        &t.tokens,
+        &c.tokens,
+    );
+    let tokens = if legacy_rules {
+        hold_back(tokens, token_coverage_hold_reason(&t, &c), held)
+    } else {
+        guard_tokens(tokens, &t, &c)
+    };
     let metrics = [
         withhold(
             sampled(
@@ -301,6 +362,7 @@ fn build(
             ),
             (t.slot_secs.len() != treatment_measurable.len() || c.slot_secs.len() != control_measurable.len())
                 .then(|| "Incomplete recorded worker-slot time coverage".to_owned()),
+            held,
         ),
         sampled(
             metric(
@@ -338,20 +400,7 @@ fn build(
             (t.ci_passes, t.ci_observed),
             (c.ci_passes, c.ci_observed),
         ),
-        hold_back(
-            sampled(
-                metric(
-                    "tokens_per_merged_family",
-                    "median tokens per merged family",
-                    Tokens,
-                    Better::Lower,
-                ),
-                Statistic::Median,
-                &t.tokens,
-                &c.tokens,
-            ),
-            token_coverage_hold,
-        ),
+        tokens,
         withhold(
             sampled(
                 metric(
@@ -421,10 +470,55 @@ fn build(
         .metrics(
             metrics
                 .into_iter()
-                .map(|estimate| hold_back(estimate, imbalance.clone()))
+                .map(|estimate| hold_back(estimate, imbalance.clone(), held))
                 .collect(),
         )
         .build()
+}
+
+/// The tokens row under the headline's rules for missing data and cache
+/// writes: what stops a verdict reads "cannot tell", and otherwise the row says
+/// what was left out or compared differently.
+fn guard_tokens(mut estimate: ExperimentMetricEstimate, t: &ArmSamples, c: &ArmSamples) -> ExperimentMetricEstimate {
+    if estimate.verdict == ExperimentMetricVerdict::NotEnoughData {
+        return estimate;
+    }
+    let units = |arm: &ArmSamples| ArmUnits {
+        measured: arm.tokens.len() as u64,
+        left_out: arm.tokens_unmeasured + arm.tokens_partial,
+    };
+    let inputs = GuardInputs {
+        // An arm-size mismatch holds back every metric, not just this one.
+        ratio_warning: false,
+        treatment: units(t),
+        control: units(c),
+        cache_writes: compare_cache_writes(&t.token_writes, &c.token_writes),
+        treatment_unrecorded_share: t.token_writes.unrecorded_share(),
+        control_unrecorded_share: c.token_writes.unrecorded_share(),
+        interval: estimate
+            .difference
+            .zip(estimate.interval_low)
+            .zip(estimate.interval_high)
+            .zip(estimate.control)
+            .map(|(((delta, low), high), control)| Interval {
+                delta,
+                low,
+                high,
+                control,
+            }),
+    };
+    let stops: Vec<String> = verdict_guards::tripped(&inputs)
+        .into_iter()
+        // Identical samples in both arms are a real "no difference" here.
+        .filter(|guard| *guard != Guard::NoVariation)
+        .map(|guard| verdict_guards::sentence(guard, &inputs, "", "families"))
+        .collect();
+    if stops.is_empty() {
+        let caveats = verdict_guards::caveats(&inputs, &t.token_writes, &c.token_writes, "families");
+        estimate.reason = (!caveats.is_empty()).then(|| caveats.join(" "));
+        return estimate;
+    }
+    hold_back(estimate, Some(stops.join(" ")), ExperimentMetricVerdict::CannotTell)
 }
 
 fn token_coverage_hold_reason(t: &ArmSamples, c: &ArmSamples) -> Option<String> {
@@ -489,12 +583,16 @@ fn estimate(
         .build()
 }
 
-/// Keep the interval but claim nothing clear from it.
-fn hold_back(mut estimate: ExperimentMetricEstimate, reason: Option<String>) -> ExperimentMetricEstimate {
+/// Keep the interval but claim nothing clear from it: the row reads `held`.
+fn hold_back(
+    mut estimate: ExperimentMetricEstimate,
+    reason: Option<String>,
+    held: ExperimentMetricVerdict,
+) -> ExperimentMetricEstimate {
     if let Some(reason) = reason
         && estimate.verdict != ExperimentMetricVerdict::NotEnoughData
     {
-        estimate.verdict = ExperimentMetricVerdict::NoClearDifference;
+        estimate.verdict = held;
         estimate.reason = Some(match estimate.reason.take() {
             Some(earlier) => format!("{earlier}; {reason}"),
             None => reason,
@@ -643,6 +741,34 @@ pub fn experiment_list_entry(listing: boss_feature_flags::ExperimentListing) -> 
         .applicable_drivers(applicable_drivers)
         .primary_stage(listing.spec.focus.primary_stage)
         .maybe_run_predicate_label(listing.spec.focus.run_predicate.map(|pred| pred.label().to_owned()))
+        .build()
+}
+
+/// A closed experiment as a listing entry with state `finished`. It is not part
+/// of the live listing: it holds no lane and no flag switches it.
+pub fn finished_experiment_entry(retired: &boss_feature_flags::RetiredExperiment) -> ExperimentListEntry {
+    use boss_feature_flags::RetiredExperimentOutcome as Outcome;
+    let mut description = match retired.outcome {
+        Outcome::Adopted => "Finished: adopted, the treatment is now the default.",
+        Outcome::Dropped => "Finished: dropped, the treatment was removed.",
+        Outcome::Restarted => "Finished: restarted under a new key without a decision.",
+    }
+    .to_owned();
+    if let Some(successor) = retired.successor {
+        description.push_str(&format!(" Replaced by `{successor}`."));
+    }
+    let applicable_drivers = retired
+        .applicable_drivers
+        .drivers()
+        .map(|drivers| drivers.iter().map(|driver| (*driver).to_owned()).collect())
+        .unwrap_or_default();
+    ExperimentListEntry::builder()
+        .key(retired.key)
+        .description(description)
+        .state("finished")
+        .splits(false)
+        .applicable_drivers(applicable_drivers)
+        .maybe_primary_stage(retired.reporting_focus.map(|focus| focus.primary_stage.to_owned()))
         .build()
 }
 

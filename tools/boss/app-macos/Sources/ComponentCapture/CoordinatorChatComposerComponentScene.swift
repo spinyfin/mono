@@ -9,12 +9,12 @@ enum CoordinatorChatComposerComponentScene {
         name: "coordinator-chat-composer",
         summary: "Coordinator composer with large photo attachments",
         defaultSize: CGSize(width: 760, height: 260),
-        states: ["attached", "sending", "still-too-large"],
+        states: ["attached", "sending", "still-too-large", "text-checking"],
         makeView: { context in
             let model = CoordinatorChatModel()
             model.loadFixture(items: [])
             var attachments = try (1...4).map { try photo(number: $0) }
-            let text = "What is the error on this console?"
+            var text = "What is the error on this console?"
             var outgoing: [CoordinatorChatOutgoingMessage] = []
             var draft = text
             switch context.state {
@@ -26,6 +26,9 @@ enum CoordinatorChatComposerComponentScene {
                 attachments = []
             case "still-too-large":
                 attachments[1].rejection = .stillTooLarge
+            case "text-checking":
+                text = "Teh quikc brown fox jumpd over the lazy dog.\nwww.example.com 555-123-4567 1+2="
+                draft = text
             default:
                 break
             }

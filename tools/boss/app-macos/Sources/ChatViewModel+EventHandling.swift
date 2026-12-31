@@ -64,9 +64,9 @@ extension ChatViewModel {
         case .operatorDecisionSnapshot(let questions):
             reviewNotifier.applyDecisionSnapshot(questions)
         case .criticalPriorityRequests(let requests):
-            criticalPriorityRequests = requests
+            replaceCriticalPriorityRequests(requests)
         case .criticalPriorityResolved(let id):
-            criticalPriorityRequests.removeAll { $0.id == id }
+            replaceCriticalPriorityRequests(criticalPriorityRequests.filter { $0.id != id })
         case .prDiffResult(let diff, let requestID):
             prDiffs.receive(diff, requestID: requestID)
         case .prFileContentsResult(let contents, let requestID):
@@ -292,10 +292,6 @@ extension ChatViewModel {
                 projectsByProductID[productId] = sortedProjects
             }
         case .workTree(let product, let projects, let tasks, let chores, let taskRuntimes, let dependencies, let ideas, let attentionItems, let attentionGroups, let attentionMembers, let plannerRuns, let requestID, let revision, let doneMetadata):
-            if let urls = doneMetadata.repositoryURLs {
-                repositoryHistoryByProductID[product.id] = urls
-                return
-            }
             guard acceptWorkTree(productID: product.id, requestID: requestID, revision: revision) else { return }
             guard acceptDoneSelection(doneMetadata, productID: product.id) else { return }
             let rows = preservingNewerRows(
@@ -406,6 +402,7 @@ extension ChatViewModel {
                 return
             }
             if settleProductListError(message: message, requestId: requestId) { return }
+            if commentBridge.settleReviseDocError(message: message, requestId: requestId) { return }
             if settleGrantCiFixWorkError(message: message, requestId: requestId) { return }
             if settleStartAIReviewWorkError(message: message, requestId: requestId) { return }
             if liveWorkerStates.finishCheck(requestID: requestId, error: message) { return }
@@ -454,6 +451,7 @@ extension ChatViewModel {
             // A refused comment reclassification carries its request id too:
             // the picker that sent it reverts and shows the reason inline.
             if commentBridge.settleIntentRefusal(message: message, requestId: requestId) { return }
+            if commentBridge.settleReviseDocError(message: message, requestId: requestId) { return }
             abandonBackgroundWorkRequest(requestId: requestId)
             // Legacy list_executions/list_attachments guards do not retain
             // request IDs, so they cannot match the error's envelope ID.
@@ -586,6 +584,7 @@ extension ChatViewModel {
             for id in affected { bounceBackAdmissionCheck(taskID: id, message: message) }
         case .error(let message, let requestId):
             if settleProductListError(message: message, requestId: requestId) { return }
+            if commentBridge.settleReviseDocError(message: message, requestId: requestId) { return }
             if settleGrantCiFixWorkError(message: message, requestId: requestId) { return }
             if let requestId { reviewTerminalVM.fail(message, requestID: requestId) }
             if liveWorkerStates.finishCheck(requestID: requestId, error: message) { return }
@@ -639,16 +638,11 @@ extension ChatViewModel {
                 queuedDispatchByID = queuedDispatch
             }
         case .featureFlagsList(let flags, let experiments):
-            let previousHistoryFlag = pagedDoneHistoryEnabled
             featureFlags = flags
             MergeClickLedger.shared.setRecordingEnabled(
                 flags.first(where: { $0.name == MergeClickLedger.flagName })?.enabled ?? true
             )
             featureFlagExperiments = experiments
-            if previousHistoryFlag != pagedDoneHistoryEnabled {
-                clearDoneHistoryState()
-                doneHistoryContextChanged()
-            }
             reconcilePendingMergeRequests()
         case .featureFlagCleanup(let preview, let requestId):
             settleFlagCleanupReply(preview, requestId: requestId)
@@ -674,13 +668,6 @@ extension ChatViewModel {
             // "held by …" badge is current after this toggle.
             refreshFeatureFlags()
             reconcilePendingMergeRequests()
-            if name == "paged_done_history" {
-                clearDoneHistoryState()
-                doneHistoryContextChanged()
-            }
-            if name == "current_conditions_feed" {
-                refreshEngineHealth()
-            }
             if name == "background_coordinator", let snapshot = coordinatorsConfig {
                 let priorBg = snapshot.background
                 let updatedBg = CoordinatorConfigStatus(
@@ -701,11 +688,10 @@ extension ChatViewModel {
                     background: updatedBg
                 )
             }
-        case .engineHealthResult(let apiKeyPresent, let issues, let conditions, let conditionsEnabled):
+        case .engineHealthResult(let apiKeyPresent, let issues, let conditions):
             engineAnthropicApiKeyPresent = apiKeyPresent
             engineHealthIssues = issues
             engineConditions = conditions
-            engineConditionsEnabled = conditionsEnabled
         case .driverTrafficSplitResult(let split, let routing, let levels, let requestId):
             applyDriverTrafficSplitResult(split: split, routing: routing, levels: levels, requestId: requestId)
         case .codexSolPercentage(let percentage):
@@ -793,6 +779,10 @@ extension ChatViewModel {
             receiveTopCostConsumers(report, requestId: requestId)
         case .workItemCostReport(let report, let requestId):
             receiveWorkItemCost(report, requestId: requestId)
+        case .routeDecisions(let decisions, let requestId):
+            receiveRouteDecisions(decisions, requestId: requestId)
+        case .executionRouteDecisions(let executionId, let decisions, let requestId):
+            receiveExecutionRouteDecisions(executionId: executionId, decisions: decisions, requestId: requestId)
         case .activityFeed(let page, let requestId):
             receiveActivityFeed(page, requestId: requestId)
         case .workItemHistory(let history, let requestId):
@@ -1064,6 +1054,7 @@ extension ChatViewModel {
                 executionsByTaskID[taskId] = executions
             }
             executionsLoadFailureByTaskID.removeValue(forKey: taskId)
+            refreshWatchedWorkItemRoutes(workItemId: taskId)
         case .attachmentsList(let taskId, let attachments):
             attachmentsByTaskID[taskId] = attachments
             attachmentsInFlightTaskIDs.remove(taskId)
@@ -1138,8 +1129,8 @@ extension ChatViewModel {
             commentBridge.handleCommentResult(comment, requestId: requestId)
         case .commentsBannerState(let artifactKind, let artifactId, let state):
             commentBridge.handleCommentsBannerState(artifactKind: artifactKind, artifactId: artifactId, state: state)
-        case .commentsReviseDocResult(let outcome):
-            commentBridge.handleCommentsReviseDocResult(outcome)
+        case .commentsReviseDocResult(let outcome, let requestId):
+            commentBridge.handleCommentsReviseDocResult(outcome, requestId: requestId)
         // MARK: Gatekeeper Digest
         case .gatekeeperDigest(let digest, let requestId):
             applyGatekeeperDigest(digest, requestId: requestId)

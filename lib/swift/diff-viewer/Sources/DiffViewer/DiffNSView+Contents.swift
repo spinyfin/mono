@@ -6,8 +6,11 @@ extension DiffNSView {
 
     /// A store for a new snapshot, when there is anything it could get.
     func contentStore(for document: DiffDocument) -> SyntaxStore? {
-        guard highlighter != nil || contents != nil else { return nil }
-        let store = SyntaxStore(document: document, highlighter: highlighter, contents: contents)
+        let hasLocalContext = document.files.contains {
+            $0.canRevealHiddenContext && $0.hasCompleteContents
+        }
+        guard highlighter != nil || contents != nil || hasLocalContext else { return nil }
+        let store = SyntaxStore(document: document, highlighter: highlighter, contents: contents, contextPolicy: contextPolicy)
         store.onUpdate = { [weak self] in self?.apply($0) }
         return store
     }
@@ -34,16 +37,59 @@ extension DiffNSView {
     private func apply(_ update: SyntaxStore.Update) {
         switch update {
         case let .colored(file):
-            repaint(file: file)
+            let highlights = canvas.syntax?.fileHighlights(of: file)
+            let nextWrap: DiffLayout.FileWrapInfo? = if let highlights,
+                highlights.old != nil || highlights.new != nil {
+                DiffLayout.FileWrapInfo(old: highlights.old?.wrapOffsets ?? [],
+                                        new: highlights.new?.wrapOffsets ?? [])
+            } else {
+                nil
+            }
+            let normalized = nextWrap?.hasWrappableLine == true ? nextWrap : nil
+            if let model, highlights?.old != nil || highlights?.new != nil,
+               model.wrapInfo(ofFile: file) != normalized {
+                applyWrapInfo(normalized, forFile: file)
+            } else {
+                repaint(file: file)
+            }
         case let .computed(file, document, columns):
             show(computed: document, inFile: file, columns: columns)
         case let .rejected(file):
-            guard var model else { return }
-            model.rejectContents(ofFile: file)
-            self.model = model
-            canvas.resetAccessibility()
-            repaint(file: file)
+            mutateLayoutKeepingPlace(file: file, isBackgroundContextUpdate: true) { $0.rejectContents(ofFile: file) }
             stickyHeader.needsDisplay = true
+        case let .contextLoading(file):
+            mutateLayoutKeepingPlace(file: file, isBackgroundContextUpdate: true) { $0.setContextLoading(file: file) }
+        case let .context(file, contents, windows):
+            let initial = canvas.displayedFiles.contains(file) ? nil : windows
+            mutateLayoutKeepingPlace(file: file, isBackgroundContextUpdate: true) {
+                $0.setContextContents(contents, ofFile: file, windows: initial)
+            }
+        case let .contextUnavailable(file):
+            mutateLayoutKeepingPlace(file: file, isBackgroundContextUpdate: true) { $0.clearContext(ofFile: file) }
+        }
+    }
+
+    /// Applies prose wrap offsets for `file` while keeping the line under the
+    /// sticky header pinned in place (and leaves off-screen files wrapped
+    /// before they are shown). Only arrivals for files below the viewport
+    /// avoid dismissing annotations and resetting every accessibility element;
+    /// files in or above the visible area still affect it. Wrapping-off
+    /// storage also leaves annotations and accessibility elements untouched.
+    private func applyWrapInfo(_ info: DiffLayout.FileWrapInfo?, forFile file: Int) {
+        guard let model else { return }
+        if !model.wrapsLines {
+            storeWrapInfoWithoutLayoutChange(info, ofFile: file)
+            repaint(file: file)
+            return
+        }
+        var changed = false
+        mutateLayoutKeepingPlace(file: file, isBackgroundContextUpdate: true) {
+            changed = $0.setWrapInfo(info, ofFile: file)
+        }
+        if changed, let current = self.model {
+            measure(current, shrink: true)
+        } else {
+            repaint(file: file)
         }
     }
 

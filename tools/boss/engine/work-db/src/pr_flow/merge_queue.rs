@@ -20,22 +20,21 @@ impl WorkDb {
     /// siblings with a stale (possibly now-duplicate or now-missing)
     /// position until their own next individual probe.
     pub fn list_queued_merge_queue_members(&self, product_id: &str) -> Result<Vec<QueuedMergeQueueMember>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
+        self.query_vec(
             "SELECT id, merge_queue_detail
              FROM tasks
              WHERE product_id = ?1
                AND merge_queue_state = 'queued'
                AND status NOT IN ('done', 'archived')
                AND deleted_at IS NULL",
-        )?;
-        let rows = stmt.query_map(params![product_id], |row| {
-            Ok(QueuedMergeQueueMember {
-                task_id: row.get(0)?,
-                merge_queue_detail: row.get(1)?,
-            })
-        })?;
-        collect_rows(rows)
+            params![product_id],
+            |row| {
+                Ok(QueuedMergeQueueMember {
+                    task_id: row.get(0)?,
+                    merge_queue_detail: row.get(1)?,
+                })
+            },
+        )
     }
 
     /// Live work items whose durable merge-queue projection is set (queued,

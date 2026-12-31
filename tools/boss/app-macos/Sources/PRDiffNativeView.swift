@@ -5,7 +5,9 @@ enum PRDiffLayout: String, CaseIterable {
     case sideBySide
 
     static let preferenceKey = "prDiff.layout"
-    static let wrapMarkdownPreferenceKey = "prDiff.wrapMarkdown"
+    // Keep the existing defaults key so saved user preferences carry over.
+    static let wrapLinesPreferenceKey = "prDiff.wrapMarkdown"
+    static let syntaxContextPreferenceKey = "prDiff.syntaxContext"
 }
 
 #if canImport(DiffViewer)
@@ -28,12 +30,19 @@ struct PRDiffPlainProtoHighlighter: SyntaxHighlighting {
 
     func highlights(document: DiffDocument, file: DiffFileID, oldContents: Data?,
                     newContents: Data?, language: String) async throws -> DiffSyntaxHighlights {
+        try await highlights(document: document, file: file, oldContents: oldContents,
+                             newContents: newContents, language: language, includingContext: true)
+    }
+
+    func highlights(document: DiffDocument, file: DiffFileID, oldContents: Data?, newContents: Data?,
+                    language: String, includingContext: Bool) async throws -> DiffSyntaxHighlights {
         guard HighlightLanguage(name: language) != .proto else {
             return DiffSyntaxHighlights(lines: [:], oldStatus: .unsupportedLanguage,
                                         newStatus: .unsupportedLanguage)
         }
         return try await base.highlights(document: document, file: file, oldContents: oldContents,
-                                         newContents: newContents, language: language)
+                                         newContents: newContents, language: language,
+                                         includingContext: includingContext)
     }
 }
 
@@ -44,6 +53,7 @@ struct PRDiffNativeView: View {
     let layout: PRDiffLayout
     var showsMoves = true
     var wrapsLines = true
+    var syntaxContext = true
     var highlightsProto = true
     @Binding var scrollTarget: DiffFileID?
     var contents: (any DiffContentProvider)? = nil
@@ -61,6 +71,7 @@ struct PRDiffNativeView: View {
     private struct Preparation: Equatable {
         let snapshot: PRDiffSnapshot
         let highlightsProto: Bool
+        let syntaxContext: Bool
     }
 
     var body: some View {
@@ -75,6 +86,7 @@ struct PRDiffNativeView: View {
                              onVisibleFileChange(id)
                          },
                          showsMoves: showsMoves,
+                         contextPolicy: syntaxContext ? .syntax() : .patch,
                          wrapsLines: wrapsLines,
                          onMovesChange: onMovesChange)
                     .accessibilityIdentifier("pr-diff-native")
@@ -83,7 +95,7 @@ struct PRDiffNativeView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .task(id: Preparation(snapshot: snapshot, highlightsProto: highlightsProto)) {
+        .task(id: Preparation(snapshot: snapshot, highlightsProto: highlightsProto, syntaxContext: syntaxContext)) {
             let snapshot = snapshot
             let document = await Task.detached(priority: .userInitiated) {
                 PRDiffDocumentAdapter.document(snapshot)

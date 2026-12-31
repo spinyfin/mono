@@ -50,7 +50,7 @@ impl ServerState {
 /// arrive before the run has been registered (e.g., the spawn flow
 /// hasn't recorded the slot yet) are silently dropped — once the
 /// registration lands, subsequent events will hit the live entry.
-fn worker_event_kind(event: &boss_protocol::WorkerEvent) -> &'static str {
+pub(super) fn worker_event_kind(event: &boss_protocol::WorkerEvent) -> &'static str {
     use boss_protocol::WorkerEvent;
     match event {
         WorkerEvent::SessionStart { .. } => "session_start",
@@ -201,7 +201,7 @@ pub(super) async fn dispatch_worker_event_fanout(
     incoming: &boss_engine_runtime::events_socket::IncomingHookEvent,
 ) {
     dispatch_codex_unobserved_command_on_notification(server_state, incoming);
-    on_heap(|| dispatch_staged_worker_event_fanout(server_state, incoming)).await;
+    dispatch_staged_worker_event_fanout(server_state, incoming).await;
 }
 
 /// Fan one normalised worker event out to every engine subsystem that reacts
@@ -226,7 +226,18 @@ pub(super) async fn dispatch_worker_event_fanout(
 /// Everything a worker event triggers runs beneath this frame, so its size is
 /// paid on every dispatch; see [`boss_engine_utils::heap_future`]. Await a new
 /// stage the same way.
-pub(super) async fn dispatch_staged_worker_event_fanout(
+/// Erases the concrete future type to `Pin<Box<dyn Future<Output = ()> + Send>>`
+/// so `#[async_trait]` callers (`ServerEventSink`, `ServerApplier`, test
+/// fixtures) prove `Send` once for this fan-out instead of re-walking its
+/// nested coroutine tree under each method's own where-clauses.
+pub(super) fn dispatch_staged_worker_event_fanout<'a>(
+    server_state: &'a Arc<ServerState>,
+    incoming: &'a boss_engine_runtime::events_socket::IncomingHookEvent,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+    on_heap(|| dispatch_staged_worker_event_fanout_inner(server_state, incoming))
+}
+
+async fn dispatch_staged_worker_event_fanout_inner(
     server_state: &Arc<ServerState>,
     incoming: &boss_engine_runtime::events_socket::IncomingHookEvent,
 ) {
@@ -258,7 +269,7 @@ pub(super) async fn dispatch_staged_worker_event_fanout(
         &incoming.event,
     );
     on_heap(|| server_state.publish_hook_derived_events(incoming)).await;
-    let stale_boundary = on_heap(|| dispatch_live_worker_state_outcome(server_state, incoming)).await;
+    let stale_boundary = dispatch_live_worker_state_outcome(server_state, incoming).await;
     if on_heap(|| server_state.requeue_on_grok_stop_failure_if_provider_limited(incoming)).await {
         return;
     }
@@ -669,7 +680,6 @@ pub(super) fn persist_applied_semantic_progress(
     finish_semantic_progress(run_id, pending);
 }
 
-#[cfg(any(test, feature = "test-support"))]
 pub(super) async fn dispatch_live_worker_state(
     server_state: &Arc<ServerState>,
     incoming: &boss_engine_runtime::events_socket::IncomingHookEvent,
@@ -679,7 +689,18 @@ pub(super) async fn dispatch_live_worker_state(
 
 /// Returns `true` when `live_worker_states` classified this event as a stale
 /// out-of-order hook (`ApplyEventOutcome::Stale`).
-async fn dispatch_live_worker_state_outcome(
+///
+/// Erases the concrete future type to `Pin<Box<dyn Future<Output = bool> + Send>>`
+/// so `#[async_trait]` callers do not re-prove `Send` across every nested
+/// coroutine inside live-state dispatch.
+fn dispatch_live_worker_state_outcome<'a>(
+    server_state: &'a Arc<ServerState>,
+    incoming: &'a boss_engine_runtime::events_socket::IncomingHookEvent,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+    on_heap(|| dispatch_live_worker_state_outcome_inner(server_state, incoming))
+}
+
+async fn dispatch_live_worker_state_outcome_inner(
     server_state: &Arc<ServerState>,
     incoming: &boss_engine_runtime::events_socket::IncomingHookEvent,
 ) -> bool {
@@ -2379,7 +2400,6 @@ pub(super) async fn dispatch_probe_now(server_state: &Arc<ServerState>, run_id: 
 /// delivered, answered, and still never produce a `ProbeReplied`. Reaching a
 /// folding driver's reply at the right boundary is worth nothing if the
 /// reader cannot read the dialect it is written in.
-#[cfg(any(test, feature = "test-support"))]
 pub(super) async fn dispatch_probe_reply_on_stop(
     server_state: &Arc<ServerState>,
     incoming: &boss_engine_runtime::events_socket::IncomingHookEvent,

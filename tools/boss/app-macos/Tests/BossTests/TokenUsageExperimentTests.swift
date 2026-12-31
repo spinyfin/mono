@@ -56,6 +56,7 @@ final class TokenUsageExperimentTests: XCTestCase {
             ("no_clear_difference", "No clear difference yet"),
             ("promising", "Promising"),
             ("not_promising", "Not promising"),
+            ("cannot_tell", "Cannot tell"),
             ("future_state", "No clear difference yet"),
         ]
         let decoder = JSONDecoder()
@@ -71,6 +72,19 @@ final class TokenUsageExperimentTests: XCTestCase {
             XCTAssertEqual(verdict.state, state)
             XCTAssertEqual(verdict.title, expectedTitle)
         }
+    }
+
+    func testCannotTellTitleNamesTheGuardThatDecided() throws {
+        let json = """
+        {"state":"cannot_tell","cannot_tell_reason":"too much token data is missing","metric":"tokens",
+         "caveats":["Left out 12 of 134."],"treatment_measured_families":122,"control_measured_families":108,
+         "detail":"Token signal only"}
+        """
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let verdict = try decoder.decode(ExperimentVerdict.self, from: Data(json.utf8))
+        XCTAssertEqual(verdict.title, "Cannot tell: too much token data is missing")
+        XCTAssertEqual(verdict.caveats, ["Left out 12 of 134."])
     }
 
     @MainActor
@@ -1434,22 +1448,61 @@ final class TokenUsageExperimentTests: XCTestCase {
     }
 
     func testNavigationTransitionsForDrillDownAndOverTimeTrend() {
-        let drill = ExperimentNavigation.drillDownToBreakdown(experiment: "batched_search", arm: "treatment")
+        let drill = ExperimentNavigation.drillDownToBreakdown(
+            experiment: "batched_search",
+            arm: "treatment",
+            period: .windowRange,
+            currentRange: .d7
+        )
         XCTAssertEqual(drill.tab, .breakdown)
         XCTAssertEqual(drill.selectedExperiment, "batched_search")
         XCTAssertNil(drill.groupPrimary)
         XCTAssertNil(drill.groupSecondary)
         XCTAssertEqual(drill.selectedFilterValues, [.experimentArm: ["treatment"]])
+        XCTAssertEqual(drill.range, .d7)
 
         let trend = ExperimentNavigation.jumpToOverTime(
             experiment: "batched_search",
-            existingFilters: [.driver: ["claude"], .experimentArm: ["treatment"]]
+            existingFilters: [.driver: ["claude"], .experimentArm: ["treatment"]],
+            period: .windowRange,
+            currentRange: .d7
         )
         XCTAssertEqual(trend.tab, .overTime)
         XCTAssertEqual(trend.selectedExperiment, "batched_search")
         XCTAssertEqual(trend.groupPrimary, .experimentArm)
         XCTAssertNil(trend.groupSecondary)
         XCTAssertEqual(trend.selectedFilterValues, [.driver: ["claude"]])
+        XCTAssertEqual(trend.range, .d7)
+    }
+
+    func testWholeLifeDrillDownIncludesFinishedRunsOutsideASevenDayWindow() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let finishedRun = now.addingTimeInterval(-30 * 86_400)
+        let window = TokenUsageRangePreset.d7.queryInterval(now: now, customSince: now, customUntil: now)
+        XCTAssertGreaterThan(window.since, finishedRun)
+
+        let drill = ExperimentNavigation.drillDownToBreakdown(
+            experiment: "post_merge_review_sonnet",
+            arm: "treatment",
+            period: .wholeLife,
+            currentRange: .d7
+        )
+        XCTAssertEqual(drill.tab, .breakdown)
+        XCTAssertEqual(drill.range, .all)
+        let destination = drill.range.queryInterval(now: now, customSince: now, customUntil: now)
+        XCTAssertLessThanOrEqual(destination.since, finishedRun)
+        XCTAssertGreaterThanOrEqual(destination.until, now)
+
+        let trend = ExperimentNavigation.jumpToOverTime(
+            experiment: "post_merge_review_sonnet",
+            existingFilters: [:],
+            period: .wholeLife,
+            currentRange: .d7
+        )
+        XCTAssertEqual(trend.tab, .overTime)
+        XCTAssertEqual(trend.range, .all)
+        XCTAssertEqual(ExperimentPeriod.wholeLife.destinationRange(current: .d7), .all)
+        XCTAssertEqual(ExperimentPeriod.windowRange.destinationRange(current: .d7), .d7)
     }
 
     func testQuotaShareRowsShowSeparateAllowancesGapsAndKiro() {

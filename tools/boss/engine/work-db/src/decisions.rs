@@ -7,43 +7,18 @@
 
 use super::*;
 
-/// Column list shared by every `product_decisions` SELECT. Order must match
-/// [`map_decision`].
-const DECISION_COLUMNS: &str = "id, short_id, product_id, kind, status, title, body, keywords, \
-     related_work_item_id, superseded_by, created_by, created_via, created_at, updated_at";
-
-fn map_decision(row: &Row<'_>) -> rusqlite::Result<Decision> {
-    let kind_raw: String = row.get(3)?;
-    let status_raw: String = row.get(4)?;
-    let kind = kind_raw
-        .parse::<DecisionKind>()
-        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, e.into()))?;
-    let status = status_raw
-        .parse::<DecisionStatus>()
-        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, e.into()))?;
-    Ok(Decision {
-        id: row.get(0)?,
-        short_id: row.get(1)?,
-        product_id: row.get(2)?,
-        kind,
-        status,
-        title: row.get(5)?,
-        body: row.get(6)?,
-        keywords: row.get::<_, Option<String>>(7)?.filter(|s| !s.is_empty()),
-        related_work_item_id: row.get::<_, Option<String>>(8)?.filter(|s| !s.is_empty()),
-        superseded_by: row.get::<_, Option<String>>(9)?.filter(|s| !s.is_empty()),
-        created_by: row.get(10)?,
-        created_via: row.get(11)?,
-        created_at: row.get(12)?,
-        updated_at: row.get(13)?,
-    })
+sql_table_mapper! {
+    const SELECT_DECISION from "product_decisions";
+    fn map_decision -> Decision {
+        id, short_id, product_id, kind: parsed, status: parsed, title, body, keywords: nonempty,
+        related_work_item_id: nonempty, superseded_by: nonempty, created_by, created_via, created_at, updated_at,
+    }
 }
 
 fn query_decision(conn: &Connection, id: &str) -> Result<Option<Decision>> {
-    let sql = format!("SELECT {DECISION_COLUMNS} FROM product_decisions WHERE id = ?1");
-    let mut stmt = conn.prepare(&sql)?;
-    let row = stmt.query_row([id], map_decision).optional()?;
-    Ok(row)
+    conn.query_row(&format!("{SELECT_DECISION} WHERE id = ?1"), [id], map_decision)
+        .optional()
+        .map_err(Into::into)
 }
 
 #[work_db_boundary::instrument]
@@ -124,10 +99,7 @@ impl WorkDb {
     pub fn get_decision_by_short_id(&self, product_id: &str, short_id: i64) -> Result<Option<Decision>> {
         let conn = self.connect()?;
         ensure_product_exists(&conn, product_id)?;
-        let sql = format!(
-            "SELECT {DECISION_COLUMNS} FROM product_decisions \
-             WHERE product_id = ?1 AND short_id = ?2"
-        );
+        let sql = format!("{SELECT_DECISION} WHERE product_id = ?1 AND short_id = ?2");
         let mut stmt = conn.prepare(&sql)?;
         let row = stmt.query_row(params![product_id, short_id], map_decision).optional()?;
         Ok(row)
@@ -139,7 +111,7 @@ impl WorkDb {
         let conn = self.connect()?;
         ensure_product_exists(&conn, product_id)?;
 
-        let mut sql = format!("SELECT {DECISION_COLUMNS} FROM product_decisions WHERE product_id = ?1");
+        let mut sql = format!("{SELECT_DECISION} WHERE product_id = ?1");
         if !include_inactive {
             sql.push_str(" AND status = 'active'");
         }

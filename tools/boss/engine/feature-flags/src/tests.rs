@@ -6,22 +6,6 @@ const LOCAL_FLAG: &str = "local_plain_flag";
 const LOCAL_EXPERIMENT: &str = "local_experiment";
 const LOCAL_EXPERIMENT_SPLIT: &str = "local_experiment_ab_split";
 
-/// Debug-pane order of flags with ranks 20–200; their relative order must stay fixed.
-const BASELINE_ORDER_HEAD: [&str; 12] = [
-    "detect_pr_cold_fallback",
-    "run_budget_alarm",
-    "editorial_controls",
-    "attentions_questions_backstop",
-    "conflict_ladder_mechanical_rebase",
-    "speculative_conflict_prediction",
-    "project_postmortem_sweep",
-    "stacked_pr_auto_structuring",
-    "worker_proposals",
-    "followup_proposals_seam",
-    "run_done_proposals_seam",
-    "codex_sandbox_enforced",
-];
-
 #[test]
 fn flag_keys_are_unique_across_entry_files() {
     let mut seen = HashSet::new();
@@ -35,33 +19,6 @@ fn flag_keys_are_unique_across_entry_files() {
         assert!(seen.insert(name), "duplicate feature flag key: {name}");
     }
     assert_eq!(seen.len(), REGISTRY.len());
-}
-
-#[test]
-fn registry_baseline_order_is_pinned() {
-    let expected: Vec<&str> = BASELINE_ORDER_HEAD
-        .iter()
-        .copied()
-        .chain([
-            "automation_outcome_proposals_seam",
-            "pr_created_proposals_seam",
-            "worker_rpc_tier",
-            "progression_agents",
-            CONFLICT_RESOLUTION_DEFERRAL_FLAG,
-            TOKEN_EXPERIMENTS_FLAG,
-            CI_FIX_STANDARD_TIER_V2_EXPERIMENT,
-            CI_FIX_STANDARD_TIER_V2_AB_SPLIT_FLAG,
-            COORDINATOR_NATIVE_CHAT_FLAG,
-            BLOCKING_WAITS_EXPERIMENT,
-            BLOCKING_WAITS_AB_SPLIT_FLAG,
-        ])
-        .collect();
-    let names: Vec<&str> = REGISTRY
-        .iter()
-        .map(|spec| spec.name)
-        .filter(|name| expected.contains(name))
-        .collect();
-    assert_eq!(names, expected);
 }
 
 #[test]
@@ -99,17 +56,6 @@ fn experiment_priority_decides_lane_precedence() {
     ];
     let keys: Vec<&str> = rank_experiments(&entries).iter().map(|spec| spec.key).collect();
     assert_eq!(keys, ["ahead", "first", "between", "second", "behind"]);
-}
-
-#[test]
-fn experiment_baseline_order_is_pinned() {
-    let baseline = ["ci_fix_standard_tier_v2", "blocking_waits"];
-    let keys: Vec<_> = EXPERIMENT_REGISTRY
-        .iter()
-        .map(|spec| spec.key)
-        .filter(|key| baseline.contains(key))
-        .collect();
-    assert_eq!(keys, baseline);
 }
 
 #[test]
@@ -207,6 +153,41 @@ fn unknown_flag_set_is_rejected() {
 fn unknown_flag_is_enabled_is_false() {
     let (_tmp, store) = local_plain_store();
     assert!(!store.is_enabled("not_a_real_flag"));
+}
+
+mod typed_legacy_store_fixture {
+    crate::declare_flags! {
+        pub const DEFAULT_ON: crate::KillSwitch = crate::KillSwitch {
+            name: "typed_legacy_store_default_on",
+            category: "completion",
+            description: "Default-on typed fixture for a legacy-registry store.",
+            default_enabled: true,
+            capability_id: None,
+            added_on: crate::FlagDate::new(2026, 12, 31),
+        };
+        pub const DEFAULT_OFF: crate::KillSwitch = crate::KillSwitch {
+            name: "typed_legacy_store_default_off",
+            category: "completion",
+            description: "Default-off typed fixture for a legacy-registry store.",
+            default_enabled: false,
+            capability_id: None,
+            added_on: crate::FlagDate::new(2026, 12, 31),
+        };
+    }
+}
+
+#[test]
+fn typed_lookup_on_legacy_store_uses_declaration_default() {
+    let tmp = TempDir::new().unwrap();
+    let store = FeatureFlagsStore::new(tmp.path().join("feature-flags.toml"));
+    assert_eq!(typed_legacy_store_fixture::FLAGS.len(), 2);
+    assert_eq!(typed_legacy_store_fixture::FLAG_DECLARATION.entries.len(), 2);
+    assert!(
+        store.is_enabled(&typed_legacy_store_fixture::DEFAULT_ON),
+        "a default-on typed flag must not read as false on FeatureFlagsStore::new"
+    );
+    assert!(!store.is_enabled(&typed_legacy_store_fixture::DEFAULT_OFF));
+    assert!(!store.is_enabled("typed_legacy_store_default_on"));
 }
 
 #[test]
@@ -605,10 +586,10 @@ fn unchanged_flag_records_first_seen_lower_bound_and_preserves_it_across_reloads
 fn peek_enabled_reads_overrides_without_writing_sidecar() {
     let tmp = TempDir::new().unwrap();
     let path = tmp.path().join("feature-flags.toml");
-    std::fs::write(&path, "kiro_workspace_reclamation = false\n").unwrap();
+    std::fs::write(&path, "detect_pr_cold_fallback = false\n").unwrap();
     let store = FeatureFlagsStore::new(path);
-    assert!(!store.peek_enabled("kiro_workspace_reclamation"));
-    assert!(store.peek_enabled("detect_pr_cold_fallback"));
+    assert!(!store.peek_enabled("detect_pr_cold_fallback"));
+    assert!(store.peek_enabled("worker_proposals"));
     assert!(store.state_path().is_some_and(|sidecar| !sidecar.exists()));
 }
 
@@ -616,7 +597,7 @@ fn peek_enabled_reads_overrides_without_writing_sidecar() {
 fn peek_enabled_missing_file_uses_registry_default() {
     let tmp = TempDir::new().unwrap();
     let store = FeatureFlagsStore::new(tmp.path().join("feature-flags.toml"));
-    assert!(store.peek_enabled("kiro_workspace_reclamation"));
+    assert!(store.peek_enabled("detect_pr_cold_fallback"));
     assert!(!store.peek_enabled("not-a-registered-flag"));
     assert!(store.state_path().is_some_and(|sidecar| !sidecar.exists()));
 }

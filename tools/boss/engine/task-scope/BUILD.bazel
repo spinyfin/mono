@@ -30,7 +30,9 @@ rust_library(
         "//tools/boss/github_tracker:__pkg__",
         "//tools/boss/log-files:__pkg__",
     ],
-    deps = all_crate_deps(
+    deps = [
+        "//tools/boss/engine/callback-registry",
+    ] + all_crate_deps(
         cargo_only = True,
         normal = True,
     ),

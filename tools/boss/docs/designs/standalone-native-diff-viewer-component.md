@@ -7,7 +7,7 @@ Boss users currently have to switch to GitHub's UI or use the app's basic built-
 - **What was asked:** "A fast, syntax-highlighted native macOS diff viewer lives in mono as a standalone library with no Boss dependency, and Boss uses it for its diff views"
 - **What this design solves:** Defines the reusable library, its rendering and highlighting approach, and how both Boss diff surfaces adopt it so users can review changes within the app.
 - **Scope changes:** Decision S1: the library accepts two files, or a base file and a patch, as well as a patch alone. The repo owner asked for this in review, because having the files improves the experience: the diff can be computed when no patch exists, and colour can be exact. It adds one plan entry.
-- **Not delivered:** This document specifies the design and implementation plan; it does not implement the viewer or change the app. Editing, staging, review comments, find-in-diff, line wrapping and expanding unchanged context are left out of this version, as detailed below.
+- **Not delivered:** This document specifies the design and implementation plan; it does not implement the viewer or change the app. Editing, staging, review comments and find-in-diff are left out of this version, as detailed below. Line wrapping for Markdown and expanding unchanged context have been added to the library since the first version.
 
 Success means the standalone library builds and runs without Boss, meets the performance and highlighting accuracy targets below, and powers both Boss diff surfaces. Today Boss has neither that library nor syntax highlighting or side-by-side diffs; the completed implementation must demonstrate all three.
 
@@ -40,7 +40,7 @@ Build `lib/swift/diff-viewer/` as three Swift modules (model, highlighting, view
 
 - Comments, annotations or review threads. [Future extensibility](#future-extensibility) shows where they would attach.
 - Editing, staging, applying or resolving diffs.
-- Find-in-diff, line wrapping and expanding unchanged context. The current Boss viewer has none of them, so leaving them out of this version regresses nothing. They are expected later, and [Future extensibility](#future-extensibility) shows how each would be added.
+- Find-in-diff. Line wrapping for Markdown and expanding unchanged context are in the library; see [Hidden context](#hidden-context).
 - Comparing directories or detecting renames. The host says which two files belong together.
 - Removing the old Boss viewer. That follows a judgement that the new one is proven, which this plan cannot schedule.
 
@@ -355,9 +355,17 @@ The demo's benchmark mode measures all of this from a window that is never prese
 
 Reading at `base_sha` instead would look right on most pull requests and fail once the base branch moves. The line check would catch it, and the visible symptom would be lost colour, so end-to-end verification must include such a pull request.
 
+### Hidden context
+
+Unchanged lines the patch omitted can be opened without mutating the hunks, so added and removed counts, moved-code detection and changed-word ranges stay put. Each file keeps a `DiffFileExpansion`: verified old and new sides split into lines, plus how far each gap has been opened. Gaps sit before the first hunk, between hunks, and after the last, and a row of kind `contextGap` names how many lines remain. Offers are 20 more from the hunk above, 20 more from the hunk below, or all of them; 20 or fewer remaining offers only all. Revealed lines are `expandedContext` rows with old and new numbers from the file. A fully open gap between hunks omits the following hunk header so the run is continuous. `-` and the file header's "Hide extra context" control restore the original hunks. Only that file's rows are rebuilt; the line under the sticky header and the selection are remapped by address.
+
+The hidden text is never guessed. `DiffContextContents.make` checks UTF-8, a 2 MiB cap, and that every hidden old line equals the hidden new line. A missing, oversized or mismatched base omits the control. While the old side is in flight the gap row says the file is loading. The viewer asks `DiffContentProvider` for the old side of every expandable text file, including languages with no highlighter, because expansion needs the file even when colour does not. Complete added and deleted patches already show every line and have no gaps. Boss already supplies that old side for PR diffs, so no new engine request is required.
+
+Keys: `=` / `+` open 20 more lines at the nearest gap, `*` the rest of that gap, `-` restores the file. VoiceOver reads the remaining count and the offers; pressing the gap row shows all of them.
+
 ### Future extensibility
 
-Nothing here is built or planned in this version. The design leaves room for four additions: annotations, find-in-diff, line wrapping and expanding unchanged context.
+Nothing here is built or planned in this version for annotations or find-in-diff. Line wrapping for Markdown and expanding unchanged context are in the library.
 
 Line and range annotations would attach at these points:
 
@@ -368,15 +376,11 @@ Line and range annotations would attach at these points:
 | Marks in the gutter | Gutter drawing is a per-row step with its own area, so a decoration lookup by address can be added                                                              |
 | Public API          | `DiffView` would gain an optional annotation source keyed by address, leaving existing callers unchanged                                                        |
 
-The other three would build on these parts:
+Find-in-diff would build on these parts:
 
-| Addition                 | What already supports it                                                                                                                                       | What would be new                                                                                                      |
-| ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
-| Find-in-diff             | Text is held as searchable bytes with a range per line; a match becomes a `DiffLineAddress`, which already maps to a row in either mode and can be scrolled to | Background search, match backgrounds drawn like changed words, opening a collapsed file that has a match, a find bar   |
-| Line wrapping            | Rows already differ in height, and the top line is already kept by address when the layout changes                                                             | Measuring line heights for the current width off the main thread; a side-by-side row takes the taller of its two sides |
-| Expand unchanged context | With a base file or two files, the hidden lines are already known; addresses can name them; one file's rows can be rebuilt alone                               | A row that expands the gap between hunks, and per-file state for what is expanded                                      |
-
-Expanding context is another reason to accept file contents: with a patch alone, the hidden lines are unknown and the control would not appear.
+| Addition     | What already supports it                                                                                                                                       | What would be new                                                                                                    |
+| ------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| Find-in-diff | Text is held as searchable bytes with a range per line; a match becomes a `DiffLineAddress`, which already maps to a row in either mode and can be scrolled to | Background search, match backgrounds drawn like changed words, opening a collapsed file that has a match, a find bar |
 
 Three rules keep this open. The projections, not the drawing code, decide which rows exist. No public API exposes a row index. The drawing code takes every row's height from the height index and never assumes that one line is one fixed-height row.
 

@@ -67,5 +67,199 @@
       ],
       "elsewhere": []
     }
+  ],
+  "annotations": [
+    {
+      "id": "COORDINATOR_CHAT_AGENT_STATUS_CLOCK_FLAG",
+      "name": "COORDINATOR_CHAT_AGENT_STATUS_CLOCK_FLAG",
+      "value": "On by default · one-second updates",
+      "meaning": "Selects the shared clock for elapsed-time labels; turning it off restores the older timer while keeping the same update interval.",
+      "definition": {
+        "path": "tools/boss/engine/feature-flags/src/flags/coordinator_chat_agent_status_clock.rs",
+        "line": 3,
+        "text": "pub const COORDINATOR_CHAT_AGENT_STATUS_CLOCK_FLAG: &str = \"coordinator_chat_agent_status_clock\";"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/engine/app/src/app/engine_meta.rs",
+          "start": 1369,
+          "end": 1379
+        },
+        {
+          "path": "tools/boss/engine/feature-flags/src/flags/coordinator_chat_agent_status_clock.rs",
+          "start": 6,
+          "end": 15
+        },
+        {
+          "path": "tools/boss/engine/app/src/app/merge_reconciliation_flag_tests.rs",
+          "start": 24,
+          "end": 27
+        }
+      ]
+    },
+    {
+      "id": "default_enabled",
+      "name": "default_enabled",
+      "value": "true",
+      "meaning": "Makes the shared clock active when no saved override exists, so removing an override must also refresh an open app.",
+      "definition": {
+        "path": "tools/boss/engine/feature-flags/src/flags/coordinator_chat_agent_status_clock.rs",
+        "line": 13,
+        "text": "    default_enabled: true,"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/engine/feature-flags/src/flags/coordinator_chat_agent_status_clock.rs",
+          "start": 6,
+          "end": 15
+        }
+      ]
+    },
+    {
+      "id": "capability_id",
+      "name": "capability_id",
+      "value": "None",
+      "meaning": "The clock switch has no capability prerequisite, so its default applies without waiting for a separate capability to be restored.",
+      "definition": {
+        "path": "tools/boss/engine/feature-flags/src/flags/coordinator_chat_agent_status_clock.rs",
+        "line": 14,
+        "text": "    capability_id: None,"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/engine/feature-flags/src/flags/coordinator_chat_agent_status_clock.rs",
+          "start": 6,
+          "end": 15
+        }
+      ]
+    },
+    {
+      "id": "assert_cli_switch_reaches_app",
+      "name": "assert_cli_switch_reaches_app",
+      "value": "Checks false, then the default true",
+      "meaning": "Registers one app connection and checks both command replies and unsolicited snapshots, catching a switch that saves correctly but never reaches the screen.",
+      "definition": {
+        "path": "tools/boss/engine/app/src/app/merge_reconciliation_flag_tests.rs",
+        "line": 34,
+        "text": "async fn assert_cli_switch_reaches_app(name: &str) {"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/engine/app/src/app/merge_reconciliation_flag_tests.rs",
+          "start": 24,
+          "end": 27
+        },
+        {
+          "path": "tools/boss/engine/app/src/app/merge_reconciliation_flag_tests.rs",
+          "start": 34,
+          "end": 54
+        }
+      ]
+    },
+    {
+      "id": "expected",
+      "name": "expected",
+      "value": "false for set; true after unset",
+      "meaning": "The expected effective value changes with each request, so the test checks restoring the default as well as disabling the switch.",
+      "definition": {
+        "path": "tools/boss/engine/app/src/app/merge_reconciliation_flag_tests.rs",
+        "line": 38,
+        "text": "    for (request, expected) in ["
+      },
+      "uses": [
+        {
+          "path": "tools/boss/engine/app/src/app/merge_reconciliation_flag_tests.rs",
+          "start": 34,
+          "end": 54
+        },
+        {
+          "path": "tools/boss/engine/app/src/app/merge_reconciliation_flag_tests.rs",
+          "start": 65,
+          "end": 75
+        }
+      ]
+    },
+    {
+      "id": "push",
+      "name": "push",
+      "value": "An unsolicited app event",
+      "meaning": "This queued event is the app notification that was missing; it has no request identifier because the app did not ask for it.",
+      "definition": {
+        "path": "tools/boss/engine/app/src/app/merge_reconciliation_flag_tests.rs",
+        "line": 68,
+        "text": "        let push = app.queue.lock().unwrap().pop_front().expect(\"live app flag update\");"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/engine/app/src/app/merge_reconciliation_flag_tests.rs",
+          "start": 65,
+          "end": 75
+        }
+      ]
+    },
+    {
+      "id": "app",
+      "name": "app",
+      "value": "A registered in-memory app connection",
+      "meaning": "The same connection stays registered across both requests, proving the update does not require reconnecting.",
+      "definition": {
+        "path": "tools/boss/engine/app/src/app/merge_reconciliation_flag_tests.rs",
+        "line": 36,
+        "text": "    let app = make_session_sink();"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/engine/feature-flags/src/flags/coordinator_chat_agent_status_clock.rs",
+          "start": 6,
+          "end": 15
+        },
+        {
+          "path": "tools/boss/engine/app/src/app/merge_reconciliation_flag_tests.rs",
+          "start": 34,
+          "end": 54
+        },
+        {
+          "path": "tools/boss/engine/app/src/app/merge_reconciliation_flag_tests.rs",
+          "start": 65,
+          "end": 75
+        }
+      ]
+    },
+    {
+      "id": "MERGE_REQUEST_STATE_RECONCILIATION_FLAG",
+      "name": "MERGE_REQUEST_STATE_RECONCILIATION_FLAG",
+      "value": "On by default",
+      "meaning": "An existing app-consumed switch already takes this notification path; the clock switch is being added alongside it.",
+      "definition": {
+        "path": "tools/boss/engine/feature-flags/src/flags/merge_request_state_reconciliation.rs",
+        "line": 3,
+        "text": "pub const MERGE_REQUEST_STATE_RECONCILIATION_FLAG: &str = \"merge_request_state_reconciliation\";"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/engine/app/src/app/engine_meta.rs",
+          "start": 1361,
+          "end": 1364
+        }
+      ]
+    },
+    {
+      "id": "COALESCE_REJECTED_WORK_TREE_REFETCH_FLAG",
+      "name": "COALESCE_REJECTED_WORK_TREE_REFETCH_FLAG",
+      "value": "On by default",
+      "meaning": "Another switch already delivered to open apps; it controls combining refreshes after rejected work-tree updates.",
+      "definition": {
+        "path": "tools/boss/engine/feature-flags/src/flags/coalesce_rejected_work_tree_refetch.rs",
+        "line": 3,
+        "text": "pub const COALESCE_REJECTED_WORK_TREE_REFETCH_FLAG: &str = \"coalesce_rejected_work_tree_refetch\";"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/engine/app/src/app/engine_meta.rs",
+          "start": 1369,
+          "end": 1379
+        }
+      ]
+    }
   ]
 }

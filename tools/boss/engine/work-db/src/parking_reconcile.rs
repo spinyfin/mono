@@ -301,14 +301,12 @@ impl WorkDb {
     /// When the grace waiver was last stamped on `work_item_id` (epoch seconds),
     /// if it has been and has not been consumed.
     pub fn progression_grace_waived_at(&self, work_item_id: &str) -> Result<Option<i64>> {
-        let conn = self.connect()?;
-        let stamp: Option<String> = conn
-            .query_row(
+        let stamp: Option<String> = self
+            .query_opt(
                 "SELECT progression_grace_waived_at FROM tasks WHERE id = ?1",
                 [work_item_id],
                 |row| row.get(0),
-            )
-            .optional()?
+            )?
             .flatten();
         Ok(stamp.and_then(|at| at.parse().ok()))
     }

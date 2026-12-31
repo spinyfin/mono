@@ -16,3 +16,16 @@ pub use validate::{Validate, ValidationError};
 
 /// Response trailer naming the feature flag whose kill switch disabled an RPC.
 pub const DISABLED_FLAG_TRAILER: &str = "x-boss-disabled-flag";
+
+/// Maximum inbound/outbound gRPC message size (`M_frame`): 32 MiB.
+///
+/// Covers `SendMessageRequest` at the engine's 15 MB raw multi-image limit
+/// (`15,016,717` B encoded, 2.23× headroom) and extreme 500-item
+/// `ConversationSnapshot` frames (`1,897,799` B encoded, 17.7× headroom).
+pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
+
+/// Default byte budget for a single unary response page/chunk on unbounded
+/// operator reads (`ListExecutions`, `ListWorkerProposals`, `ListAttachments`,
+/// `GetExecutionTranscript`). Kept at half of [`MAX_FRAME_BYTES`] so protobuf
+/// framing overhead always stays comfortably below the transport frame limit.
+pub const DEFAULT_PAGE_BYTES: usize = 16 * 1024 * 1024;

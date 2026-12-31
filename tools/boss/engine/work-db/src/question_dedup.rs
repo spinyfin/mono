@@ -594,8 +594,6 @@ pub(super) struct ItemAnswerContext<'a> {
     #[builder(default = true)]
     pub classified_routing: bool,
     #[builder(default = true)]
-    pub owner_approved_ci_rerun: bool,
-    #[builder(default = true)]
     pub post_merge_pr_metadata_followup_completion: bool,
 }
 
@@ -677,6 +675,11 @@ pub(super) fn apply_item_answer_in_tx(
         )?
     {
         return Ok(ItemAnswerEffect::default());
+    }
+    // Saved left-out work is decided the same way: only work records change,
+    // unless the owner asked for it to be done in this PR.
+    if ctx.is_canonical && crate::left_out_work::is_leftover_question(tx, &question.question.id)? {
+        return crate::left_out_work::answer_in_tx(pending, tx, task, question, ctx);
     }
     let forwarded_followup_card = ctx.is_canonical && is_forwarded_followup_card(tx, &task.id, &question.question.id)?;
     let mut effect = ItemAnswerEffect::default();
@@ -1053,7 +1056,7 @@ pub(super) fn apply_item_answer_in_tx(
             cascade_dependents_after_prereq_status_change(pending, tx, &task.id, "done", ctx.now)?;
         }
         (OperatorAnswer::YesNo { value: true }, OperatorAnswerType::YesNo | OperatorAnswerType::YesNoWait { .. })
-            if ctx.owner_approved_ci_rerun && question.ci_rerun_on_yes.is_some() && ctx.is_canonical =>
+            if question.ci_rerun_on_yes.is_some() && ctx.is_canonical =>
         {
             anyhow::ensure!(
                 ctx.actor == boss_protocol::LAST_STATUS_ACTOR_HUMAN,
@@ -1397,6 +1400,11 @@ pub(super) fn apply_item_answer_in_tx(
             ctx.actor == LAST_STATUS_ACTOR_HUMAN,
             "only the owner can choose to archive an item"
         );
+        let cause = boss_engine_storage_values::work_item_history::QUESTION_CARD_ARCHIVE_ANSWERED_CAUSE;
+        let provenance = match ctx.provenance.map(str::trim).filter(|value| !value.is_empty()) {
+            Some(provenance) => format!("{cause} {provenance}"),
+            None => cause.to_owned(),
+        };
         db.update_task_in_tx(
             tx,
             pending,
@@ -1407,7 +1415,7 @@ pub(super) fn apply_item_answer_in_tx(
                 .build(),
             crate::task_status_audit::WriteAttribution {
                 actor: ctx.actor,
-                provenance: Some(ctx.provenance.unwrap_or("operator_question_archive")),
+                provenance: Some(&provenance),
             },
         )?;
     }

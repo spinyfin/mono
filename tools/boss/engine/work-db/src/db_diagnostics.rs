@@ -152,7 +152,8 @@ where
         background: format!("{} @ {caller}", std::any::type_name::<F>()),
         ..Attribution::default()
     });
-    tokio::task::spawn_blocking(move || CONTEXT.sync_scope(attribution, work))
+    let callback_context = boss_engine_callback_registry::CallbackContext::capture();
+    tokio::task::spawn_blocking(move || callback_context.sync_scope(|| CONTEXT.sync_scope(attribution, work)))
 }
 
 boss_metrics::register_counter!(
@@ -164,6 +165,7 @@ boss_metrics::register_counter!(
 pub fn register_metrics(registry: &boss_metrics::Registry) {
     registry.register_counter(&DATABASE_BUSY);
     read_volume::register_metrics(registry);
+    crate::route_shadow::register_metrics(registry);
 }
 
 #[derive(bon::Builder)]

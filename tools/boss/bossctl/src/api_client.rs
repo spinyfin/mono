@@ -14,7 +14,11 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use boss_client::{BossClient, Discovery, RetryPolicy};
 use boss_protocol_client::DISABLED_FLAG_TRAILER;
+use boss_protocol_client::MAX_FRAME_BYTES;
 use boss_protocol_client::negotiate::{WIRE_EPOCH, WIRE_EPOCH_METADATA};
+use boss_protocol_client::v1::board_service_client::BoardServiceClient;
+use boss_protocol_client_operator::v1::runs_service_client::RunsServiceClient;
+use boss_protocol_client_operator::v1::work_catalog_service_client::WorkCatalogServiceClient;
 use hyper_util::rt::TokioIo;
 use prost::Message;
 use prost_types::FileDescriptorSet;
@@ -30,8 +34,9 @@ const NO_RETRY_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Outcome of an operator gRPC call.
 ///
-/// `DisabledByFlag` is the **only** signal that selects a command's direct
-/// `state.db` path. Missing sockets, `UNIMPLEMENTED`, unreachable engines, and
+/// `DisabledByFlag` is the engine reporting that the operation is disabled by a
+/// feature flag. Callers print the flag name and the `bossctl flags set <flag> on`
+/// command and exit 1. Missing sockets, `UNIMPLEMENTED`, unreachable engines, and
 /// all other errors return `Err`.
 #[derive(Debug)]
 pub(crate) enum ApiCallOutcome<T> {
@@ -87,6 +92,10 @@ pub(crate) fn method_idempotency(path: &str) -> IdempotencyLevel {
 fn is_retry_safe(level: IdempotencyLevel) -> bool {
     matches!(level, IdempotencyLevel::NoSideEffects | IdempotencyLevel::Idempotent)
 }
+
+/// Largest reply a list read accepts: the engine's frame limit, above the
+/// client library's 4 MiB default.
+pub(crate) const MAX_REPLY_BYTES: usize = 32 * 1024 * 1024;
 
 /// The engine serves `<stem>.grpc.sock` beside its `<stem>.sock` frontend socket.
 pub(crate) fn grpc_socket_path(frontend_socket: &Path) -> PathBuf {
@@ -217,6 +226,18 @@ impl ApiClient {
         }))
     }
 
+    pub(crate) fn runs_client(&self) -> RunsServiceClient<Channel> {
+        RunsServiceClient::new(self.channel()).max_decoding_message_size(MAX_FRAME_BYTES)
+    }
+
+    pub(crate) fn board_client(&self) -> BoardServiceClient<Channel> {
+        BoardServiceClient::new(self.channel()).max_decoding_message_size(MAX_FRAME_BYTES)
+    }
+
+    pub(crate) fn work_catalog_client(&self) -> WorkCatalogServiceClient<Channel> {
+        WorkCatalogServiceClient::new(self.channel()).max_decoding_message_size(MAX_FRAME_BYTES)
+    }
+
     /// Invoke `method_path`, deciding resend behaviour strictly from the
     /// method's protobuf `idempotency_level` option. Returns `Err` for every
     /// failure except a kill-switch refusal carrying `x-boss-disabled-flag`.
@@ -225,33 +246,75 @@ impl ApiClient {
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<T, Status>>,
     {
-        self.call_outcome_with_error_text(method_path, call, false, None).await
+        self.call_outcome_with_error_text(method_path, call, false, TimeoutOverride::Default)
+            .await
     }
 
     /// Preserve an existing command's domain-error text while retaining the
     /// shared transport, permission, retry, and disabled-by-flag handling.
-    pub(crate) async fn call_domain_outcome<T, F, Fut>(&self, method_path: &str, call: F) -> Result<ApiCallOutcome<T>>
+    pub(crate) async fn call_domain<T, F, Fut>(&self, method_path: &str, call: F) -> Result<T>
     where
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<T, Status>>,
     {
-        self.call_outcome_with_error_text(method_path, call, true, None).await
+        self.unwrap_outcome(
+            method_path,
+            self.call_outcome_with_error_text(method_path, call, true, TimeoutOverride::Default)
+                .await?,
+        )
     }
 
-    /// Like [`Self::call_domain_outcome`], but overrides the single-attempt
+    /// Like [`Self::call_domain`], but overrides the remaining
     /// response budget independently of `--no-retry` / `--engine-max-wait`.
-    pub(crate) async fn call_domain_outcome_with_timeout<T, F, Fut>(
+    pub(crate) async fn call_domain_with_timeout<T, F, Fut>(
         &self,
         method_path: &str,
         response_timeout: Duration,
         call: F,
-    ) -> Result<ApiCallOutcome<T>>
+    ) -> Result<T>
     where
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<T, Status>>,
     {
-        self.call_outcome_with_error_text(method_path, call, true, Some(response_timeout))
-            .await
+        self.unwrap_outcome(
+            method_path,
+            self.call_outcome_with_error_text(
+                method_path,
+                call,
+                true,
+                TimeoutOverride::RemainingBudget(response_timeout),
+            )
+            .await?,
+        )
+    }
+
+    /// Like [`Self::call_domain`], but overrides the per-attempt
+    /// timeout regardless of `--no-retry`. Use for long server-side operations
+    /// that may wait on an internal lock.
+    pub(crate) async fn call_domain_with_attempt_timeout<T, F, Fut>(
+        &self,
+        method_path: &str,
+        attempt_timeout: Duration,
+        call: F,
+    ) -> Result<T>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<T, Status>>,
+    {
+        self.unwrap_outcome(
+            method_path,
+            self.call_outcome_with_error_text(method_path, call, true, TimeoutOverride::PerAttempt(attempt_timeout))
+                .await?,
+        )
+    }
+
+    fn unwrap_outcome<T>(&self, method_path: &str, outcome: ApiCallOutcome<T>) -> Result<T> {
+        match outcome {
+            ApiCallOutcome::Ok(value) => Ok(value),
+            ApiCallOutcome::DisabledByFlag { flag, message } => {
+                Err(disabled_by_flag_error(method_path, &flag, &message))
+            }
+        }
     }
 
     async fn call_outcome_with_error_text<T, F, Fut>(
@@ -259,27 +322,25 @@ impl ApiClient {
         method_path: &str,
         call: F,
         preserve_domain_text: bool,
-        response_timeout: Option<Duration>,
+        timeout: TimeoutOverride,
     ) -> Result<ApiCallOutcome<T>>
     where
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<T, Status>>,
     {
         let level = method_idempotency(method_path);
-        self.invoke_outcome(level, response_timeout, call)
-            .await
-            .map_err(|status| {
-                if preserve_domain_text
-                    && matches!(
-                        status.code(),
-                        Code::InvalidArgument | Code::NotFound | Code::AlreadyExists | Code::FailedPrecondition
-                    )
-                {
-                    anyhow!(status.message().to_owned())
-                } else {
-                    self.explain_for_method(method_path, level, *status)
-                }
-            })
+        self.invoke_outcome(level, timeout, call).await.map_err(|status| {
+            if preserve_domain_text
+                && matches!(
+                    status.code(),
+                    Code::InvalidArgument | Code::NotFound | Code::AlreadyExists | Code::FailedPrecondition
+                )
+            {
+                anyhow!(status.message().to_owned())
+            } else {
+                self.explain_for_method(method_path, level, *status)
+            }
+        })
     }
 
     /// Like [`Self::call_outcome`], but returns a non-disabled engine status
@@ -294,20 +355,20 @@ impl ApiClient {
         Fut: Future<Output = Result<T, Status>>,
     {
         let level = method_idempotency(method_path);
-        self.invoke_outcome(level, None, call).await
+        self.invoke_outcome(level, TimeoutOverride::Default, call).await
     }
 
     async fn invoke_outcome<T, F, Fut>(
         &self,
         level: IdempotencyLevel,
-        response_timeout: Option<Duration>,
+        timeout: TimeoutOverride,
         call: F,
     ) -> Result<ApiCallOutcome<T>, Box<Status>>
     where
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<T, Status>>,
     {
-        match invoke_with_policy_and_timeout(&self.retry, &self.socket, level, response_timeout, call).await {
+        match invoke_with_policy_and_timeout(&self.retry, &self.socket, level, timeout, call).await {
             Ok(value) => Ok(ApiCallOutcome::Ok(value)),
             Err(status) => match disabled_flag_from_status(&status) {
                 Some(flag) => Ok(ApiCallOutcome::DisabledByFlag {
@@ -326,18 +387,22 @@ impl ApiClient {
         self.explain_for_method(method_path, level, status)
     }
 
+    /// [`Self::call_domain`] for a read that requires a responding engine.
+    pub(crate) async fn read<T, F, Fut>(&self, method_path: &str, call: F) -> Result<T>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<T, Status>>,
+    {
+        self.call_domain(method_path, call).await
+    }
+
     /// Convenience wrapper for operations with no fallback path.
     pub(crate) async fn call<T, F, Fut>(&self, method_path: &str, call: F) -> Result<T>
     where
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<T, Status>>,
     {
-        match self.call_outcome(method_path, call).await? {
-            ApiCallOutcome::Ok(value) => Ok(value),
-            ApiCallOutcome::DisabledByFlag { flag, message } => {
-                bail!("engine disabled `{method_path}`: {message}; run `bossctl flags set {flag} on`")
-            }
-        }
+        self.unwrap_outcome(method_path, self.call_outcome(method_path, call).await?)
     }
 
     fn explain_for_method(&self, method_path: &str, level: IdempotencyLevel, status: Status) -> anyhow::Error {
@@ -371,6 +436,12 @@ impl ApiClient {
             code => anyhow!("engine refused ({code:?}): {message}"),
         }
     }
+}
+
+/// Format a disabled-by-flag refusal from an older engine, naming the flag and
+/// the command that turns it back on.
+pub(crate) fn disabled_by_flag_error(method_path: &str, flag: &str, message: &str) -> anyhow::Error {
+    anyhow!("engine disabled `{method_path}`: {message}; run `bossctl flags set {flag} on`")
 }
 
 /// Extract the kill-switch flag name iff `status` represents a disabled-by-flag
@@ -469,21 +540,33 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T, Status>>,
 {
-    invoke_with_policy_and_timeout(retry, socket, level, None, call).await
+    invoke_with_policy_and_timeout(retry, socket, level, TimeoutOverride::Default, call).await
+}
+
+/// How a caller overrides the default per-call wait.
+#[derive(Clone, Copy)]
+enum TimeoutOverride {
+    /// Use `--no-retry` / `--engine-max-wait` as usual.
+    Default,
+    /// One remaining budget shared across attempts (host provisioning).
+    RemainingBudget(Duration),
+    /// Fixed timeout for every attempt (long on-demand retention).
+    PerAttempt(Duration),
 }
 
 /// Run `call`, retrying transient statuses with exponential backoff and jitter
-/// only when the method's protobuf `idempotency_level` allows resending. All
-/// attempts share one budget: `response_timeout` when set (replacing both
-/// `retry.max_wait` and the no-retry attempt timeout), otherwise
-/// `retry.max_wait` when retry is enabled or the no-retry attempt timeout.
-/// An attempt that outlives the budget ends the call with `DeadlineExceeded`
-/// and is never resent.
+/// only when the method's protobuf `idempotency_level` allows resending.
+/// `TimeoutOverride::RemainingBudget` replaces both `retry.max_wait` and the
+/// no-retry attempt timeout with one shrinking budget. `PerAttempt` uses a
+/// fixed timeout on every attempt. Otherwise `retry.max_wait` applies when
+/// retry is enabled, or the no-retry attempt timeout. An attempt that
+/// outlives the budget ends the call with `DeadlineExceeded` and is never
+/// resent.
 async fn invoke_with_policy_and_timeout<T, F, Fut>(
     retry: &RetryPolicy,
     socket: &Path,
     level: IdempotencyLevel,
-    response_timeout: Option<Duration>,
+    timeout: TimeoutOverride,
     mut call: F,
 ) -> Result<T, Box<Status>>
 where
@@ -495,15 +578,16 @@ where
     let mut attempt: u32 = 0;
     let mut last_notice: Option<Instant> = None;
     loop {
-        let budget = if let Some(timeout) = response_timeout {
-            timeout.saturating_sub(started.elapsed()).max(MIN_ATTEMPT_TIMEOUT)
-        } else if retry.is_enabled() {
-            retry
+        let budget = match timeout {
+            TimeoutOverride::RemainingBudget(timeout) => {
+                timeout.saturating_sub(started.elapsed()).max(MIN_ATTEMPT_TIMEOUT)
+            }
+            TimeoutOverride::PerAttempt(timeout) => timeout,
+            TimeoutOverride::Default if retry.is_enabled() => retry
                 .max_wait
                 .saturating_sub(started.elapsed())
-                .max(MIN_ATTEMPT_TIMEOUT)
-        } else {
-            NO_RETRY_ATTEMPT_TIMEOUT
+                .max(MIN_ATTEMPT_TIMEOUT),
+            TimeoutOverride::Default => NO_RETRY_ATTEMPT_TIMEOUT,
         };
         let pending = call();
         let outcome = tokio::time::timeout(budget, async {

@@ -15,8 +15,7 @@
 //! turns into registered resolvers. This crate is standalone and
 //! unit-tested against fixture conflicts; it is wired into
 //! `conflict_watch` via `boss_engine_core::conflict_ladder::attempt_rung0`,
-//! live by default (see that module's `RUNG0_APPLY_LIVE`) whenever the
-//! `conflict_ladder_mechanical_rebase` feature flag is enabled.
+//! live by default (see that module's `RUNG0_APPLY_LIVE`).
 
 mod command;
 pub mod conflict_lockfiles;

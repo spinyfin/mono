@@ -52,9 +52,9 @@ impl WorkDb {
     /// connection. Revision rows use the same archived-row rule as board
     /// projection: deleted and archived revisions do not consume an R-number.
     pub fn revision_family_projection(&self, chain_root_id: &str) -> Result<RevisionFamilyProjection> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(&format!(
-            "{LIVE_FAMILY_CTE}
+        let rows = self.query_vec(
+            &format!(
+                "{LIVE_FAMILY_CTE}
              SELECT t.id, t.created_at,
                     EXISTS(
                         SELECT 1 FROM work_executions we
@@ -66,18 +66,19 @@ impl WorkDb {
                FROM family
                JOIN tasks t ON t.id = family.id
               WHERE family.depth > 0"
-        ))?;
-        let rows = stmt.query_map(params![chain_root_id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, bool>(2)?,
-            ))
-        })?;
+            ),
+            params![chain_root_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, bool>(2)?,
+                ))
+            },
+        )?;
         let mut revisions = Vec::new();
         let mut has_run = std::collections::HashMap::new();
-        for row in rows {
-            let (id, created_at, ran) = row?;
+        for (id, created_at, ran) in rows {
             has_run.insert(id.clone(), ran);
             revisions.push((id, created_at));
         }

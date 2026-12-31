@@ -4,7 +4,8 @@
 //! 100 — decides how work that dispatches on its own row's driver is divided
 //! among the `grok`, `claude`, `codex`, `agy`, `agy-3p`, `kiro`, `bedrock`, and
 //! `openrouter` shares. Kiro, Bedrock and OpenRouter default to zero allocated
-//! traffic. OpenRouter's share is offered to small coding work only (see
+//! traffic. OpenRouter's share is offered to small coding work and small
+//! revisions of implementation tasks only (see
 //! [`openrouter_eligibility`]), so it is a fraction of that work rather than of
 //! all of it. This generalises the earlier
 //! single Codex percentage; see [`boss_protocol::DriverTrafficSplit`]
@@ -132,6 +133,11 @@ pub(crate) fn bedrock_traffic_allocation_enabled(conn: &Connection) -> Result<bo
 /// OpenRouter from automatic routing only; pins still launch.
 pub(crate) fn openrouter_traffic_allocation_enabled(conn: &Connection) -> Result<bool> {
     metadata_flag_enabled(conn, boss_feature_flags::OPENROUTER_TRAFFIC_ALLOCATION_FLAG)
+}
+
+/// Mirror of the `openrouter_model_scoped_holds` kill switch. Absent is on.
+pub(crate) fn openrouter_model_scoped_holds_enabled(conn: &Connection) -> Result<bool> {
+    metadata_flag_enabled(conn, boss_feature_flags::OPENROUTER_MODEL_SCOPED_HOLDS_FLAG)
 }
 
 /// Default-off 5% Bedrock OpenCode route trial. Absent is off: only an
@@ -1869,7 +1875,7 @@ pub(crate) fn record_execution_driver_decision(
     decision: &DriverDecision,
     now: &str,
     exhausted_drivers: &[String],
-) -> Result<()> {
+) -> Result<bool> {
     record_execution_driver_decision_with_overflow(
         conn,
         execution_id,
@@ -1879,14 +1885,17 @@ pub(crate) fn record_execution_driver_decision(
     )
 }
 
+/// Returns `true` when the row was inserted or any of `(driver, reason,
+/// split_at_decision)` changed from the previous row for `execution_id`.
 pub(crate) fn record_execution_driver_decision_with_overflow(
     conn: &Connection,
     execution_id: &str,
     work_item_id: &str,
     now: &str,
     routing: &ProbeDriverRouting,
-) -> Result<()> {
+) -> Result<bool> {
     let decision = &routing.decision;
+    let now_epoch_s = boss_engine_utils::epoch_time::now_epoch_secs();
     let split_json = {
         let mut snapshot = match decision.split_at_decision {
             Some(split) => serde_json::to_value(split)?,
@@ -1898,7 +1907,7 @@ pub(crate) fn record_execution_driver_decision_with_overflow(
         if !snapshot.is_null() {
             if let Some(split) = decision.split_at_decision {
                 let mut exclusions = split.zero_share_exclusions();
-                let now = boss_engine_utils::epoch_time::now_epoch_secs();
+                let now = now_epoch_s;
                 let entries = crate::driver_exhaustion::effective_exhaustion(conn)?;
                 let refusals = crate::driver_cli_admission::refusals(conn)?;
                 if traffic_split_host_capability_enabled(conn)?
@@ -1924,10 +1933,12 @@ pub(crate) fn record_execution_driver_decision_with_overflow(
                         }
                     }
                     if let Some(until) = crate::driver_exhaustion::driver_blocking_until(&entries, driver, None, now) {
-                        exclusions.push(format!(
-                            "{driver}: quota exhausted until {}",
+                        let until = if entries.get(driver).is_some_and(|entry| entry.is_rolling_probe_hold()) {
+                            "<probe-hold>".to_owned()
+                        } else {
                             boss_engine_utils::iso8601::format_epoch_iso8601(until)
-                        ));
+                        };
+                        exclusions.push(format!("{driver}: quota exhausted until {until}"));
                     }
                 }
                 snapshot["exclusions"] = serde_json::to_value(exclusions)?;
@@ -1958,6 +1969,27 @@ pub(crate) fn record_execution_driver_decision_with_overflow(
             None
         }
     };
+    let previous: Option<(Option<String>, String, Option<String>)> = conn
+        .query_row(
+            "SELECT driver, reason, split_at_decision
+               FROM execution_driver_decisions
+              WHERE execution_id = ?1",
+            [execution_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let changed = match previous {
+        None => true,
+        Some((prev_driver, prev_reason, prev_split)) => {
+            prev_driver != decision.driver
+                || prev_reason != decision.reason
+                || !crate::driver_exhaustion::split_json_equal_ignoring_rolling_probe_hold(
+                    prev_split.as_deref(),
+                    split_json.as_deref(),
+                    now_epoch_s,
+                )
+        }
+    };
     conn.execute(
         "INSERT INTO execution_driver_decisions
             (execution_id, work_item_id, driver, reason, split_at_decision, created_at)
@@ -1978,7 +2010,7 @@ pub(crate) fn record_execution_driver_decision_with_overflow(
         ],
     )?;
     stamp_allocated_driver(conn, execution_id, decision)?;
-    Ok(())
+    Ok(changed)
 }
 
 /// Keep unlaunched execution identity in sync with allocation, including withdrawal.

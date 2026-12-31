@@ -830,11 +830,9 @@ const CLAUDE_AGENT_RULES_PREAMBLE_TEMPLATE: &str = agent_rules_preamble!("via cl
 /// credentials, never a stray key from the user's shell profile; the engine
 /// keeps the var in its own process for pane-summary LLM calls, so the unset
 /// is scoped to the worker pane shell).
-fn spawn_env(options: &LaunchOptions) -> Vec<EnvDirective> {
+fn spawn_env() -> Vec<EnvDirective> {
     let mut env = vec![EnvDirective::Unset("ANTHROPIC_API_KEY".to_owned())];
-    if !options.disable_claude_noninteractive {
-        env.extend(noninteractive::spawn_env());
-    }
+    env.extend(noninteractive::spawn_env());
     env
 }
 
@@ -843,7 +841,7 @@ fn spawn_env(options: &LaunchOptions) -> Vec<EnvDirective> {
 /// Shared between [`ClaudeDriver::spawn_invocation_with_options`] and the
 /// conformance CLI flag-acceptance check so the exact production arguments are
 /// validated against the installed Claude binary without drifting.
-pub fn claude_spawn_args(request: SpawnRequest<'_>, options: &LaunchOptions) -> Vec<String> {
+pub fn claude_spawn_args(request: SpawnRequest<'_>) -> Vec<String> {
     let SpawnRequest {
         model,
         effort,
@@ -871,9 +869,7 @@ pub fn claude_spawn_args(request: SpawnRequest<'_>, options: &LaunchOptions) -> 
     // so a space-separated value would swallow any positional argument
     // appended after it as a second tool name.
     let mut disallowed: Vec<&str> = CLAUDE_BASE_DISALLOWED_TOOLS.to_vec();
-    if !options.disable_claude_noninteractive {
-        disallowed.extend_from_slice(&["EnterPlanMode", "ExitPlanMode"]);
-    }
+    disallowed.extend_from_slice(&["EnterPlanMode", "ExitPlanMode"]);
     args.push(format!("--disallowedTools={}", disallowed.join(",")));
     if let Some(mode) = permission_mode_override {
         // Forced mode (e.g. `dontAsk` for the capability-restricted answer
@@ -1014,8 +1010,8 @@ impl AgentDriver for ClaudeDriver {
         self.spawn_invocation_with_options(request, &LaunchOptions::default())
     }
 
-    fn spawn_invocation_with_options(&self, request: SpawnRequest<'_>, options: &LaunchOptions) -> SpawnPlan {
-        let args = claude_spawn_args(request, options);
+    fn spawn_invocation_with_options(&self, request: SpawnRequest<'_>, _options: &LaunchOptions) -> SpawnPlan {
+        let args = claude_spawn_args(request);
         let binary = self
             .local_binary_lookup()
             .path_spawn_token()
@@ -1040,7 +1036,7 @@ impl AgentDriver for ClaudeDriver {
         cmd.push('\n');
         let cmd = super::initial_prompt::launcher_command(CLAUDE_DESCRIPTOR.config_dir, &cmd);
         SpawnPlan {
-            env: spawn_env(options),
+            env: spawn_env(),
             command: cmd,
         }
     }

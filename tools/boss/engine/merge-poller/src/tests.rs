@@ -21,88 +21,7 @@ use crate::work::{
     WorkDb, WorkItemPatch,
 };
 
-pub struct StubProbe {
-    pub states: std::sync::Mutex<std::collections::HashMap<String, Result<PrLifecycleProbe, String>>>,
-    pub calls: std::sync::Mutex<Vec<String>>,
-}
-
-impl StubProbe {
-    pub fn new() -> Arc<Self> {
-        Arc::new(Self {
-            states: std::sync::Mutex::new(Default::default()),
-            calls: std::sync::Mutex::new(Vec::new()),
-        })
-    }
-
-    pub fn call_count(&self, url: &str) -> usize {
-        self.calls
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|seen| seen.as_str() == url)
-            .count()
-    }
-
-    pub fn set_probe(&self, url: &str, probe: PrLifecycleProbe) {
-        self.states.lock().unwrap().insert(url.to_owned(), Ok(probe));
-    }
-
-    pub fn set(&self, url: &str, state: PrLifecycleState) {
-        self.set_with_base(url, state, None);
-    }
-
-    pub fn set_with_base(&self, url: &str, state: PrLifecycleState, base_ref_oid: Option<&str>) {
-        self.states.lock().unwrap().insert(
-            url.to_owned(),
-            Ok(PrLifecycleProbe::builder()
-                .url(url.to_owned())
-                .state(state)
-                .maybe_base_ref_oid(base_ref_oid.map(str::to_owned))
-                .labels(Vec::new())
-                .review(PrReviewState::Unknown)
-                .build()),
-        );
-    }
-
-    /// Set a probe with both `base_ref_oid` and `head_ref_oid`
-    /// populated. The conflict attempt's unique key is keyed on the
-    /// base sha; the CI remediation's unique key needs the head sha
-    /// (and `on_ci_failure_detected` defers entirely when it is
-    /// missing). Stranded-recovery regression tests vary both across
-    /// sweeps so a fresh attempt row (and a fresh revision) can be
-    /// inserted for the re-conflict / re-failure.
-    pub fn set_with_base_head(&self, url: &str, state: PrLifecycleState, base_ref_oid: &str, head_ref_oid: &str) {
-        self.states.lock().unwrap().insert(
-            url.to_owned(),
-            Ok(PrLifecycleProbe::builder()
-                .url(url.to_owned())
-                .state(state)
-                .base_ref_oid(base_ref_oid.to_owned())
-                .head_ref_oid(head_ref_oid.to_owned())
-                .head_ref_name("feature-branch")
-                .base_ref_name("main")
-                .labels(Vec::new())
-                .review(PrReviewState::Unknown)
-                .build()),
-        );
-    }
-
-    pub fn set_with_labels(&self, url: &str, state: PrLifecycleState, labels: &[&str]) {
-        self.states.lock().unwrap().insert(
-            url.to_owned(),
-            Ok(PrLifecycleProbe::builder()
-                .url(url.to_owned())
-                .state(state)
-                .labels(labels.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>())
-                .review(PrReviewState::Unknown)
-                .build()),
-        );
-    }
-
-    pub fn set_err(&self, url: &str, msg: &str) {
-        self.states.lock().unwrap().insert(url.to_owned(), Err(msg.to_owned()));
-    }
-}
+boss_merge_poller_fixture_recipes::stub_probe!(crate);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tier {
@@ -173,7 +92,6 @@ impl MergeProbe for TierProbe {
 /// Sweep host that records `disarm_stopped_merge` and no-ops everything else.
 #[derive(Default)]
 pub struct NoopSweepHost {
-    pub size_eligible_family: Option<String>,
     pub disarms: AtomicUsize,
 }
 
@@ -181,8 +99,6 @@ struct NoopSweepPasses;
 
 #[async_trait]
 impl SweepPasses for NoopSweepPasses {
-    async fn run_speculative_pass(&mut self, _: &WorkDb, _: &dyn CubeClient, _: &Registry, _: &[PendingMergeCheck]) {}
-
     fn stacking_pass_due(&self, _: Instant) -> bool {
         false
     }
@@ -246,33 +162,11 @@ impl PopulationRequests for NoopSweepHost {
     fn enqueue_from_merge(&self, _: &WorkDb, _: PopulationRequest) {}
 }
 
-impl crate::host::SweepHost for NoopSweepHost {
-    fn post_merge_size_eligibility(&self, cycle_root_id: &str) -> bool {
-        self.size_eligible_family.as_deref() == Some(cycle_root_id)
-    }
-}
+impl crate::host::SweepHost for NoopSweepHost {}
 
 impl LoopPasses for NoopSweepHost {
     fn start_passes(&self) -> Box<dyn SweepPasses> {
         Box::new(NoopSweepPasses)
-    }
-}
-
-#[async_trait]
-impl MergeProbe for StubProbe {
-    async fn probe(&self, pr_url: &str) -> Result<PrLifecycleProbe> {
-        self.calls.lock().unwrap().push(pr_url.to_owned());
-        let map = self.states.lock().unwrap();
-        match map.get(pr_url) {
-            Some(Ok(state)) => Ok(state.clone()),
-            Some(Err(msg)) => Err(anyhow!(msg.clone())),
-            None => Ok(PrLifecycleProbe::builder()
-                .url(pr_url.to_owned())
-                .state(PrLifecycleState::Open(OpenPrStatus::clean()))
-                .labels(Vec::new())
-                .review(PrReviewState::Unknown)
-                .build()),
-        }
     }
 }
 

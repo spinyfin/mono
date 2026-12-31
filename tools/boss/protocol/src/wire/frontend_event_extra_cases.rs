@@ -6,6 +6,38 @@ use super::*;
 pub(super) fn tag_cases() -> Vec<TagCase> {
     vec![
         TagCase {
+            label: "CandidateUpdated",
+            event: FrontendEvent::CandidateUpdated {
+                candidate: candidate_details(),
+            },
+            expected_tag: "candidate_updated",
+        },
+        TagCase {
+            label: "RouteDecisions",
+            event: FrontendEvent::RouteDecisions { decisions: vec![] },
+            expected_tag: "route_decisions",
+        },
+        TagCase {
+            label: "ExecutionRouteDecisions",
+            event: FrontendEvent::ExecutionRouteDecisions {
+                execution_id: "exec_one".into(),
+                decisions: vec![],
+            },
+            expected_tag: "execution_route_decisions",
+        },
+        TagCase {
+            label: "RouterState",
+            event: FrontendEvent::RouterState {
+                report: crate::RouterStateReport {
+                    generated_at_epoch_s: 100,
+                    policy_digest: "policy".into(),
+                    drivers: vec![],
+                    single_driver_classes: vec![],
+                },
+            },
+            expected_tag: "router_state",
+        },
+        TagCase {
             label: "ActivityFeed",
             event: FrontendEvent::ActivityFeed {
                 feed: Box::new(crate::ActivityFeed {

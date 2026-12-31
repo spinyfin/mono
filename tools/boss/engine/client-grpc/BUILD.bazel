@@ -4,6 +4,7 @@ load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 exports_files(["Cargo.toml"])
 
 DEPS = [
+    "//tools/boss/engine/merge-request",
     "//tools/boss/engine/board-projection",
     "//tools/boss/engine/client-auth",
     "//tools/boss/engine/coordinator-chat",
@@ -13,6 +14,7 @@ DEPS = [
     "//tools/boss/engine/work-db",
     "//tools/boss/protocol",
     "//tools/boss/protocol-client",
+    "//tools/boss/protocol-client-convert",
 ]
 
 # Tests call `boss_work_db::test_support`; the production library does not

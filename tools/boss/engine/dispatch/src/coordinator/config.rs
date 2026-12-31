@@ -649,7 +649,7 @@ impl ExecutionCoordinator {
     /// site in another module) reaches the same bus `kick()` and
     /// `spawn_dispatch_ready_subscriber` use through
     /// `server_state.execution_coordinator.event_bus()`, rather than
-    /// constructing an unreachable bus of its own. `serve_with_merge_probe`
+    /// constructing an unreachable bus of its own. `serve_with_overrides`
     /// also uses this to log the subscriber count once the dispatch-ready
     /// subscriber has attached, as a boot-time sanity check that the
     /// injected bus in [`Self::set_event_bus`] is actually the one wired up.

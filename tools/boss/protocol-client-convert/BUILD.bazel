@@ -10,11 +10,15 @@ rust_library(
     edition = "2024",
     visibility = [
         "//tools/boss/bossctl:__pkg__",
+        "//tools/boss/engine/client-grpc:__pkg__",
         "//tools/boss/engine/client-operator:__pkg__",
     ],
     deps = [
+        "//tools/boss/engine/host-load",
         "//tools/boss/protocol",
+        "//tools/boss/protocol-client",
         "//tools/boss/protocol-client:protocol-client-operator",
+        "@mono_crates_rs//serde_json",
     ],
 )
 
@@ -24,7 +28,10 @@ rust_test(
     crate = ":protocol-client-convert",
     edition = "2024",
     deps = [
+        "//tools/boss/engine/host-load",
         "//tools/boss/protocol",
+        "//tools/boss/protocol-client",
         "//tools/boss/protocol-client:protocol-client-operator",
+        "@mono_crates_rs//serde_json",
     ],
 )

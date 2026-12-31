@@ -1,9 +1,10 @@
 //! Inspect and resolve the engine's background question evaluations.
 use crate::{CliError, RunContext, connect_for_work, print_entity, unexpected_event};
 use boss_protocol::{
-    CandidateRejectReason, CandidateReviewVerdict, CiCoordinatorClassification, FollowupMemberOverride, FrontendEvent,
-    FrontendRequest, GatekeeperFollowupAction, GatekeeperResolution, GatekeeperSplitPiece, GatekeeperSplitPlan,
-    OperatorAnswer, OperatorAnswerType, OperatorQuestion, ProjectPlanReviewVerdict,
+    CandidateRejectReason, CandidateReviewVerdict, CiCoordinatorClassification, FollowupMemberOverride, FollowupPart,
+    FrontendEvent, FrontendRequest, GatekeeperFollowupAction, GatekeeperResolution, GatekeeperSplitPiece,
+    GatekeeperSplitPlan, OperatorAnswer, OperatorAnswerType, OperatorQuestion, ProjectPlanReviewVerdict,
+    ProposedOutcome,
 };
 use clap::{Args, Subcommand, ValueEnum};
 
@@ -254,6 +255,7 @@ enum Outcome {
     FleetEpisode,
     DeferredScope,
     CandidateReview,
+    RequiredHumanSetup,
     ProjectPlanReview,
     Answer,
     Rerun,
@@ -278,13 +280,20 @@ enum CiClassificationArg {
 
 #[derive(Debug, Args)]
 pub(crate) struct ResolveArgs {
+    /// Reviewed required setup JSON; acceptance requires all setup fields.
+    #[arg(long)]
+    human_setup_file: Option<std::path::PathBuf>,
+    /// Merge into an existing open human task in the originating project.
+    #[arg(long)]
+    existing_task: Option<String>,
     event: String,
     #[arg(long)]
     outcome: Outcome,
     /// Verdict for deferred-scope (`start`, `keep`, `reject`, `raise`),
     /// candidate-review (`keep`, `reject`, `raise`), or project-plan-review
     /// (`approve`, `merge-signoff`, `request-changes`, `escalate`), or fleet-episode (`acted`, `waited`).
-    #[arg(long, value_parser = ["start", "keep", "reject", "raise", "approve", "merge-signoff", "request-changes", "escalate", "acted", "waited"])]
+    /// Required-human-setup accepts `accept` or `reject`.
+    #[arg(long, value_parser = ["accept", "start", "keep", "reject", "raise", "approve", "merge-signoff", "request-changes", "escalate", "acted", "waited"])]
     verdict: Option<String>,
     /// Repeatable editorial finding for `--outcome project-plan-review`.
     #[arg(long = "finding")]
@@ -295,6 +304,16 @@ pub(crate) struct ResolveArgs {
     /// Closed-set reject reason for `--outcome candidate-review --verdict reject`.
     #[arg(long)]
     reason: Option<String>,
+    /// What you propose for left-out work kept by `--outcome candidate-review`.
+    #[arg(long = "follow-up", value_parser = ["file", "drop"])]
+    follow_up: Option<String>,
+    /// JSON list of `{title, brief, fits_one_pr}` correcting or splitting a
+    /// `--follow-up file` proposal; omit to confirm the proposed one.
+    #[arg(long = "parts-file")]
+    parts_file: Option<std::path::PathBuf>,
+    /// Why `--follow-up drop` proposes dropping; omit to confirm a proposed drop.
+    #[arg(long = "drop-reason")]
+    drop_reason: Option<String>,
     /// JSON outcome with situation, decision, reason, and actions (a list of Markdown strings).
     #[arg(long)]
     summary: Option<String>,
@@ -403,6 +422,35 @@ fn parse_bool_choice(raw: &str, flag: &str) -> Result<bool, CliError> {
     }
 }
 
+/// The `--follow-up` outcome. Without parts or a reason it confirms what is
+/// already proposed.
+fn follow_up_outcome(
+    follow_up: Option<&str>,
+    parts_file: Option<std::path::PathBuf>,
+    drop_reason: Option<String>,
+) -> Result<Option<Box<ProposedOutcome>>, CliError> {
+    let outcome = match follow_up {
+        Some("file") if drop_reason.is_none() => {
+            let parts = match parts_file {
+                Some(path) => serde_json::from_str::<Vec<FollowupPart>>(&read_file(&path)?)
+                    .map_err(|error| CliError::usage(format!("Invalid parts JSON: {error}")))?,
+                None => Vec::new(),
+            };
+            ProposedOutcome::File { parts }
+        }
+        Some("drop") if parts_file.is_none() => ProposedOutcome::Drop {
+            reason: drop_reason.unwrap_or_default(),
+        },
+        None if parts_file.is_none() && drop_reason.is_none() => return Ok(None),
+        _ => {
+            return Err(CliError::usage(
+                "--parts-file needs --follow-up file; --drop-reason needs --follow-up drop.",
+            ));
+        }
+    };
+    Ok(Some(Box::new(outcome)))
+}
+
 impl ResolveArgs {
     fn request(self) -> Result<FrontendRequest, CliError> {
         let raw_outcome = match (self.summary, self.summary_file) {
@@ -427,6 +475,13 @@ impl ResolveArgs {
             || self.size_reason.is_some()
             || !self.scope_decisions.is_empty()
             || self.scope_decisions_file.is_some();
+        if (self.follow_up.is_some() || self.parts_file.is_some() || self.drop_reason.is_some())
+            && !matches!(self.outcome, Outcome::CandidateReview)
+        {
+            return Err(CliError::usage(
+                "--follow-up, --parts-file and --drop-reason only apply to --outcome candidate-review.",
+            ));
+        }
         if self.convergence_file.is_some() && !matches!(self.outcome, Outcome::ProjectPlanReview) {
             return Err(CliError::usage(
                 "--convergence-file requires --outcome project-plan-review.",
@@ -437,7 +492,33 @@ impl ResolveArgs {
                 "--size-signoff, --size-reason, --scope-decision, and --scope-decisions-file are only valid with --outcome project-plan-review --verdict merge-signoff.",
             ));
         }
+        if (self.human_setup_file.is_some() || self.existing_task.is_some())
+            && !matches!(self.outcome, Outcome::RequiredHumanSetup)
+        {
+            return Err(CliError::usage("setup flags require --outcome required-human-setup"));
+        }
         let resolution = match self.outcome {
+            Outcome::RequiredHumanSetup => {
+                let setup = match self.verdict.as_deref() {
+                    Some("accept") => {
+                        let setup: boss_protocol::RequiredHumanSetup =
+                            serde_json::from_str(&read_file(&required(self.human_setup_file, "human-setup-file")?)?)
+                                .map_err(|error| CliError::usage(format!("invalid human setup: {error}")))?;
+                        setup.validate().map_err(CliError::usage)?;
+                        Some(Box::new(setup))
+                    }
+                    Some("reject") if self.human_setup_file.is_none() && self.existing_task.is_none() => None,
+                    _ => {
+                        return Err(CliError::usage(
+                            "required-human-setup needs accept with --human-setup-file, or reject without setup flags",
+                        ));
+                    }
+                };
+                GatekeeperResolution::RequiredHumanSetup {
+                    setup,
+                    existing_task_id: self.existing_task,
+                }
+            }
             Outcome::FleetEpisode => GatekeeperResolution::FleetEpisode {
                 decision: match self.verdict.as_deref() {
                     Some("acted") => boss_protocol::FleetReviewDecision::Acted,
@@ -508,10 +589,16 @@ impl ResolveArgs {
                     }
                     None
                 };
-                GatekeeperResolution::CandidateReview {
-                    verdict,
-                    reason,
-                    question,
+                match follow_up_outcome(self.follow_up.as_deref(), self.parts_file, self.drop_reason)? {
+                    None => GatekeeperResolution::CandidateReview {
+                        verdict,
+                        reason,
+                        question,
+                    },
+                    Some(follow_up) if verdict == CandidateReviewVerdict::Keep => {
+                        GatekeeperResolution::CandidateKeep { follow_up }
+                    }
+                    Some(_) => return Err(CliError::usage("Only KEEP takes --follow-up")),
                 }
             }
             Outcome::ProjectPlanReview => {
@@ -1535,6 +1622,41 @@ mod tests {
             } if event_id == "gk_batch"
                 && member_id == "prp_3"
                 && question.text == "Approve changing the retention policy follow-up?"
+        ));
+    }
+
+    #[test]
+    fn required_human_setup_accept_requires_instructions_and_reject_creates_no_setup() {
+        let args = [
+            "boss",
+            "gatekeeper",
+            "resolve",
+            "gk_setup",
+            "--outcome",
+            "required-human-setup",
+            "--verdict",
+            "accept",
+            "--summary",
+            OUTCOME_JSON,
+        ];
+        let GatekeeperCommand::Resolve(accept) = parse(&args) else {
+            panic!("expected resolve")
+        };
+        assert!(accept.request().unwrap_err().to_string().contains("human-setup-file"));
+        let mut reject_args = args;
+        reject_args[7] = "reject";
+        let GatekeeperCommand::Resolve(reject) = parse(&reject_args) else {
+            panic!("expected resolve")
+        };
+        assert!(matches!(
+            reject.request().unwrap(),
+            FrontendRequest::ResolveGatekeeperEvent {
+                resolution: GatekeeperResolution::RequiredHumanSetup {
+                    setup: None,
+                    existing_task_id: None
+                },
+                ..
+            }
         ));
     }
 

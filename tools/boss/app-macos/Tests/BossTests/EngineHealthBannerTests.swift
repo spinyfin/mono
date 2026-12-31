@@ -11,17 +11,6 @@ import XCTest
 @MainActor
 final class EngineHealthBannerTests: XCTestCase {
 
-    func testConditionsFeedEnabledStateUpdatesIndependentlyOfEmptyConditions() {
-        let model = makeModel()
-        XCTAssertFalse(model.engineConditionsEnabled)
-        model.applyEventForTest(.engineHealthResult(apiKeyPresent: true, issues: [], conditionsEnabled: true))
-        XCTAssertTrue(model.engineConditionsEnabled)
-        XCTAssertTrue(model.engineConditions.isEmpty)
-        model.applyEventForTest(.engineHealthResult(apiKeyPresent: true, issues: [], conditionsEnabled: false))
-        XCTAssertFalse(model.engineConditionsEnabled)
-        XCTAssertTrue(model.engineConditions.isEmpty)
-    }
-
     func testTmuxCrashWarningRendersEngineTextAndClearsAfterUpgrade() {
         let model = makeModel()
         let warning = EngineHealthIssue(
@@ -470,8 +459,7 @@ final class EngineHealthBannerTests: XCTestCase {
         model.applyEventForTest(.engineHealthResult(
             apiKeyPresent: true,
             issues: [alert],
-            conditions: [condition],
-            conditionsEnabled: true
+            conditions: [condition]
         ))
         XCTAssertEqual(model.bannerHealthIssues, [alert])
         XCTAssertEqual(model.engineConditions, [condition])
@@ -486,8 +474,7 @@ final class EngineHealthBannerTests: XCTestCase {
         model.applyEventForTest(.engineHealthResult(
             apiKeyPresent: true,
             issues: [],
-            conditions: [],
-            conditionsEnabled: true
+            conditions: []
         ))
         XCTAssertEqual(model.driverTrafficSplit.bedrock, 0)
         XCTAssertTrue(model.bannerHealthIssues.isEmpty)

@@ -102,26 +102,9 @@ pub enum DraftAttemptFailure {
 pub(super) fn load(conn: &Connection, pr_url: &str) -> Result<Option<DraftPublication>> {
     Ok(conn
         .query_row(
-            "SELECT pr_url, work_item_id, manual, delivered_head, delivered_execution_id, delivered_at,
-                    attempts, next_attempt_at, stopped, published_head, published_at, reason
-             FROM pr_draft_publications WHERE pr_url = ?1",
+            &format!("{SELECT_DRAFT_PUBLICATION} WHERE pr_url = ?1"),
             params![pr_url],
-            |row| {
-                Ok(DraftPublication {
-                    pr_url: row.get(0)?,
-                    work_item_id: row.get(1)?,
-                    manual: row.get(2)?,
-                    delivered_head: row.get(3)?,
-                    delivered_execution_id: row.get(4)?,
-                    delivered_at: row.get(5)?,
-                    attempts: row.get(6)?,
-                    next_attempt_at: row.get(7)?,
-                    stopped: row.get(8)?,
-                    published_head: row.get(9)?,
-                    published_at: row.get(10)?,
-                    reason: row.get(11)?,
-                })
-            },
+            map_draft_publication,
         )
         .optional()?)
 }
@@ -307,6 +290,13 @@ fn blocker(
 
 type HaltedSignoffAttempt = (String, String, String, Option<i64>, Option<i64>);
 
+sql_table_mapper! {
+    const SELECT_DRAFT_PUBLICATION from "pr_draft_publications";
+    fn map_draft_publication -> DraftPublication {
+        pr_url, work_item_id, manual, delivered_head, delivered_execution_id, delivered_at, attempts, next_attempt_at, stopped, published_head, published_at, reason,
+    }
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     pub fn draft_publication(&self, pr_url: &str) -> Result<Option<DraftPublication>> {
@@ -449,10 +439,8 @@ impl WorkDb {
     /// the push was halted, so a later flag change cannot alter the result.
     /// Returns whether delivery moved.
     pub fn advance_draft_pr_delivery_after_deletion_signoff(&self, work_item_id: &str) -> Result<bool> {
-        let conn = self.connect()?;
-        let attempt: Option<HaltedSignoffAttempt> = conn
-            .query_row(
-                "SELECT cr.pr_url, cr.head_sha_before, cr.head_sha_after,
+        let attempt: Option<HaltedSignoffAttempt> = self.query_opt(
+            "SELECT cr.pr_url, cr.head_sha_before, cr.head_sha_after,
                         json_extract(outcome.value, '$.carry_forward_enabled'),
                         json_extract(outcome.value, '$.declarations_required')
                  FROM conflict_resolutions cr,
@@ -464,11 +452,9 @@ impl WorkDb {
                    AND NULLIF(cr.head_sha_after, '') IS NOT NULL
                  ORDER BY cr.created_at DESC, cr.id DESC, outcome.key DESC
                  LIMIT 1",
-                params![work_item_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-            )
-            .optional()?;
-        drop(conn);
+            params![work_item_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )?;
         let Some((pr_url, previous_head, new_head, enabled, declarations_required)) = attempt else {
             return Ok(false);
         };

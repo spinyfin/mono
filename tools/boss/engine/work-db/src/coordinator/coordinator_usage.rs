@@ -32,6 +32,7 @@
 //! reason instead of replacing them. A full replacement that would lower a
 //! session's stored totals is downgraded to that merge.
 
+use crate::sql_table_mapper;
 use anyhow::Result;
 use boss_engine_storage_values::CostRunRecord;
 use boss_protocol::{
@@ -625,32 +626,17 @@ struct StoredFact {
     inbound_turns: Option<i64>,
 }
 
-impl StoredFact {
-    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
-        Ok(Self {
-            bucket_start_epoch_s: row.get(0)?,
-            model_key: row.get(1)?,
-            model: row.get(2)?,
-            assistant_message_id: row.get(3)?,
-            first_event_at: row.get(4)?,
-            last_event_at: row.get(5)?,
-            input_tokens: row.get(6)?,
-            output_tokens: row.get(7)?,
-            cache_creation_tokens: row.get(8)?,
-            cache_creation_5m_tokens: row.get(9)?,
-            cache_creation_1h_tokens: row.get(10)?,
-            cache_read_tokens: row.get(11)?,
-            rounds: row.get(12)?,
-            agent_active_ms: row.get(13)?,
-            usage_unavailable: row.get(14)?,
-            source_missing: row.get::<_, i64>(15)? != 0,
-            peak_context_tokens: row.get(16)?,
-            context_unknown: row.get::<_, i64>(17)? != 0,
-            compactions: row.get(18)?,
-            inbound_turns: row.get(19)?,
-        })
+sql_table_mapper! {
+    const SELECT_STORED_FACT from "coordinator_usage_facts";
+    fn map_stored_fact -> StoredFact {
+        bucket_start_epoch_s, model_key, model, assistant_message_id, first_event_at, last_event_at,
+        input_tokens, output_tokens, cache_creation_tokens, cache_creation_5m_tokens,
+        cache_creation_1h_tokens, cache_read_tokens, rounds, agent_active_ms, usage_unavailable,
+        source_missing: flag, peak_context_tokens, context_unknown: flag, compactions, inbound_turns,
     }
+}
 
+impl StoredFact {
     fn from_incoming(incoming: &CoordinatorUsageSlice) -> Self {
         let model_key = incoming.model.as_deref().unwrap_or("").to_owned();
         Self {
@@ -768,15 +754,6 @@ struct CaptureStateRow {
     effort_source: Option<String>,
 }
 
-const SELECT_FACT_SQL: &str = "
-    SELECT bucket_start_epoch_s, model_key, model, assistant_message_id,
-           first_event_at, last_event_at, input_tokens, output_tokens,
-           cache_creation_tokens, cache_creation_5m_tokens, cache_creation_1h_tokens,
-           cache_read_tokens, rounds, agent_active_ms, usage_unavailable, source_missing,
-           peak_context_tokens, context_unknown, compactions, inbound_turns
-    FROM coordinator_usage_facts
-    WHERE session_id = ?1 AND fact_id = ?2";
-
 const UPSERT_FACT_SQL: &str = "
     INSERT INTO coordinator_usage_facts (
         session_id, fact_id, bucket_start_epoch_s, model_key, model,
@@ -847,15 +824,6 @@ fn execute_fact_upsert(
     ])?;
     Ok(())
 }
-
-const SELECT_BUCKET_FACTS_SQL: &str = "
-    SELECT bucket_start_epoch_s, model_key, model, assistant_message_id,
-           first_event_at, last_event_at, input_tokens, output_tokens,
-           cache_creation_tokens, cache_creation_5m_tokens, cache_creation_1h_tokens,
-           cache_read_tokens, rounds, agent_active_ms, usage_unavailable, source_missing,
-           peak_context_tokens, context_unknown, compactions, inbound_turns
-    FROM coordinator_usage_facts
-    WHERE session_id = ?1 AND bucket_start_epoch_s = ?2 AND model_key = ?3";
 
 fn upsert_facts_snapshot(
     conn: &Connection,
@@ -989,7 +957,7 @@ fn upsert_facts_snapshot(
         .or_else(|| incoming_facts.values().next().map(|s| s.status.clone()))
         .unwrap_or_else(|| "active".to_owned());
 
-    let mut select_fact_stmt = conn.prepare(SELECT_FACT_SQL)?;
+    let mut select_fact_stmt = conn.prepare(&format!("{SELECT_STORED_FACT} WHERE session_id = ?1 AND fact_id = ?2"))?;
     let mut upsert_fact_stmt = conn.prepare(UPSERT_FACT_SQL)?;
     let mut touched_buckets: BTreeSet<(i64, String)> = BTreeSet::new();
 
@@ -1007,7 +975,7 @@ fn upsert_facts_snapshot(
 
     for (key, incoming) in message_facts {
         let previous = select_fact_stmt
-            .query_row(params![snapshot.session_id, key], StoredFact::from_row)
+            .query_row(params![snapshot.session_id, key], map_stored_fact)
             .optional()?;
         let mut fact = StoredFact::from_incoming(incoming);
         if let Some(prev) = &previous {
@@ -1043,7 +1011,7 @@ fn upsert_facts_snapshot(
 
     for (key, incoming) in duration_facts {
         let previous = select_fact_stmt
-            .query_row(params![snapshot.session_id, key], StoredFact::from_row)
+            .query_row(params![snapshot.session_id, key], map_stored_fact)
             .optional()?;
         let mut fact = StoredFact::from_incoming(incoming);
         if let Some(prev) = &previous {
@@ -1053,7 +1021,7 @@ fn upsert_facts_snapshot(
             && let Some(msg) = select_fact_stmt
                 .query_row(
                     params![snapshot.session_id, format!("message:{msg_id}")],
-                    StoredFact::from_row,
+                    map_stored_fact,
                 )
                 .optional()?
         {
@@ -1147,7 +1115,9 @@ fn upsert_facts_snapshot(
 
     let mut written = 0usize;
     if !touched_buckets.is_empty() {
-        let mut bucket_facts_stmt = conn.prepare(SELECT_BUCKET_FACTS_SQL)?;
+        let mut bucket_facts_stmt = conn.prepare(&format!(
+            "{SELECT_STORED_FACT} WHERE session_id = ?1 AND bucket_start_epoch_s = ?2 AND model_key = ?3"
+        ))?;
         let mut upsert_slice_stmt = conn.prepare(&upsert_sql(false))?;
         let mut delete_slice_stmt = conn.prepare(
             "DELETE FROM coordinator_usage_slices
@@ -1158,7 +1128,7 @@ fn upsert_facts_snapshot(
             let bucket_facts: Vec<StoredFact> = bucket_facts_stmt
                 .query_map(
                     params![snapshot.session_id, bucket_start_epoch_s, model_key],
-                    StoredFact::from_row,
+                    map_stored_fact,
                 )?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let has_missing_fact = bucket_facts.iter().any(|f| f.source_missing);

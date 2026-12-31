@@ -41,7 +41,8 @@ enum KeyExcerpt {
                 guard priorEnd[range.path] == nil else {
                     throw PrototypeError("Group ranges by file for \(passage.id)")
                 }
-                output += "diff --git a/\(range.path) b/\(range.path)\n--- a/\(range.path)\n+++ b/\(range.path)\n"
+                let oldPath = file?.id.oldPath.map { "a/" + $0 } ?? "/dev/null"
+                output += "diff --git a/\(range.path) b/\(range.path)\n--- \(oldPath)\n+++ b/\(range.path)\n"
                 currentPath = range.path
             }
             var selected: [Row] = []
@@ -72,7 +73,10 @@ enum KeyExcerpt {
               result.files.flatMap(\.hunks).flatMap(\.lines).contains(where: {
                   result.text(in: $0.byteRange)?.contains(passage.key) == true
               }) else { throw PrototypeError("Invalid key excerpt for \(passage.id)") }
-        return result
+        guard let excerpt = document.excerpt(patch: Data(output.utf8)) else {
+            throw PrototypeError("Excerpt does not match complete source for \(passage.id)")
+        }
+        return excerpt
     }
 
     private static func rows(at number: Int, file: DiffFile?, document: DiffDocument) -> [Row]? {

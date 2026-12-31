@@ -17,16 +17,14 @@ use boss_execution_contracts::DispatchAdmission;
 /// `transient_recovery` uses for its local tail read.
 const REMOTE_TRANSCRIPT_TAIL_BYTES: u64 = 256 * 1024;
 
-pub(super) async fn handle_create_execution(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_create_execution(ctx: Dispatch, req: boss_protocol::rpc::CreateExecution) {
     let Dispatch {
         work_db,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::CreateExecution { input } = req else {
-        unreachable!()
-    };
+    let boss_protocol::rpc::CreateExecution { input } = req;
     match work_db.create_execution(input) {
         Ok(execution) => {
             send_response(&sink, &request_id, FrontendEvent::ExecutionCreated { execution });
@@ -37,7 +35,7 @@ pub(super) async fn handle_create_execution(ctx: Dispatch, req: FrontendRequest)
     }
 }
 
-pub(super) async fn handle_request_execution(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_request_execution(ctx: Dispatch, req: boss_protocol::rpc::RequestExecution) {
     let Dispatch {
         server_state,
         work_db,
@@ -47,9 +45,7 @@ pub(super) async fn handle_request_execution(ctx: Dispatch, req: FrontendRequest
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::RequestExecution { mut input } = req else {
-        unreachable!()
-    };
+    let boss_protocol::rpc::RequestExecution { mut input } = req;
     // This RPC is the human-facing start verb (kanban drag, `bossctl work
     // start`); automatic recovery calls the DB layer directly.
     input.explicit_start = true;
@@ -249,16 +245,17 @@ pub(super) async fn handle_request_execution(ctx: Dispatch, req: FrontendRequest
 /// matches what a confirmed board drag honors. CLI `bossctl work start --force`
 /// consults `evaluate_dispatch_admission` directly via
 /// `dispatch_with_pause_bypass`.
-pub(super) async fn handle_evaluate_dispatch_admission(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_evaluate_dispatch_admission(
+    ctx: Dispatch,
+    req: boss_protocol::rpc::EvaluateDispatchAdmission,
+) {
     let Dispatch {
         server_state,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::EvaluateDispatchAdmission { work_item_id } = req else {
-        unreachable!()
-    };
+    let boss_protocol::rpc::EvaluateDispatchAdmission { work_item_id } = req;
     let work_item_id = match server_state.resolve_work_item_id(&work_item_id).await {
         Ok(id) => id,
         Err(err) => {
@@ -284,10 +281,8 @@ pub(super) async fn handle_evaluate_dispatch_admission(ctx: Dispatch, req: Front
     }
 }
 
-pub(super) async fn handle_query_executions(ctx: Dispatch, req: FrontendRequest) {
-    let FrontendRequest::QueryExecutions { query } = req else {
-        unreachable!()
-    };
+pub(super) async fn handle_query_executions(ctx: Dispatch, req: boss_protocol::rpc::QueryExecutions) {
+    let boss_protocol::rpc::QueryExecutions { query } = req;
     match ctx.work_db.query_executions(&query) {
         Ok(result) => send_response(
             &ctx.sink,
@@ -298,7 +293,7 @@ pub(super) async fn handle_query_executions(ctx: Dispatch, req: FrontendRequest)
     }
 }
 
-pub(super) async fn handle_list_executions(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_list_executions(ctx: Dispatch, req: boss_protocol::rpc::ListExecutions) {
     let started = Instant::now();
     let admission_ms = ctx.recv_instant.elapsed().as_secs_f64() * 1000.0;
     let Dispatch {
@@ -308,13 +303,10 @@ pub(super) async fn handle_list_executions(ctx: Dispatch, req: FrontendRequest) 
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::ListExecutions {
+    let boss_protocol::rpc::ListExecutions {
         work_item_id,
         include_revision_chain,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     let work_item_id = match work_item_id {
         // Resolution must use the admitted connection too. The shared writer
         // can be occupied by unrelated snapshots even when this read is cheap.
@@ -389,7 +381,7 @@ pub(super) async fn handle_list_executions(ctx: Dispatch, req: FrontendRequest) 
     }
 }
 
-pub(super) async fn handle_get_task_runtime(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_get_task_runtime(ctx: Dispatch, req: boss_protocol::rpc::GetTaskRuntime) {
     let Dispatch {
         server_state,
         work_db,
@@ -397,9 +389,7 @@ pub(super) async fn handle_get_task_runtime(ctx: Dispatch, req: FrontendRequest)
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::GetTaskRuntime { work_item_id } = req else {
-        unreachable!()
-    };
+    let boss_protocol::rpc::GetTaskRuntime { work_item_id } = req;
     let work_item_id = match server_state.resolve_work_item_id(&work_item_id).await {
         Ok(id) => id,
         Err(err) => {
@@ -419,7 +409,7 @@ pub(super) async fn handle_get_task_runtime(ctx: Dispatch, req: FrontendRequest)
     }
 }
 
-pub(super) async fn handle_get_execution(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_get_execution(ctx: Dispatch, req: boss_protocol::rpc::GetExecution) {
     let Dispatch {
         server_state,
         work_db,
@@ -427,9 +417,7 @@ pub(super) async fn handle_get_execution(ctx: Dispatch, req: FrontendRequest) {
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::GetExecution { id } = req else {
-        unreachable!()
-    };
+    let boss_protocol::rpc::GetExecution { id } = req;
     match work_db.get_execution(&id) {
         Ok(mut execution) => {
             match work_db.execution_experiments(
@@ -473,20 +461,20 @@ pub(super) fn experiment_applicable_drivers(key: &str) -> Option<&'static [&'sta
 const LAUNCH_PROMPT_MAX_BYTES: u32 = 16 * 1024 * 1024;
 
 /// `GetExecutionLaunchPrompt`: the launch prompt as persisted at launch.
-pub(super) async fn handle_get_execution_launch_prompt(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_get_execution_launch_prompt(
+    ctx: Dispatch,
+    req: boss_protocol::rpc::GetExecutionLaunchPrompt,
+) {
     let Dispatch {
         work_db,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::GetExecutionLaunchPrompt {
+    let boss_protocol::rpc::GetExecutionLaunchPrompt {
         execution_id,
         launch_id,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     match work_db.launch_prompt_view(&execution_id, launch_id, LAUNCH_PROMPT_MAX_BYTES) {
         Ok(view) => send_response(
             &sink,
@@ -504,30 +492,26 @@ pub(super) async fn handle_get_execution_launch_prompt(ctx: Dispatch, req: Front
 
 /// `ResolveExecutionLabels`: the work-item label of each requested execution,
 /// resolved from durable rows so a released run keeps its title and PR.
-pub(super) async fn handle_resolve_execution_labels(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_resolve_execution_labels(ctx: Dispatch, req: boss_protocol::rpc::ResolveExecutionLabels) {
     let Dispatch {
         work_db,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::ResolveExecutionLabels { execution_ids } = req else {
-        unreachable!()
-    };
+    let boss_protocol::rpc::ResolveExecutionLabels { execution_ids } = req;
     let labels = boss_engine_runtime::execution_label::resolve_execution_labels(&work_db, &execution_ids);
     send_response(&sink, &request_id, FrontendEvent::ExecutionLabelsResolved { labels });
 }
 
-pub(super) async fn handle_create_run(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_create_run(ctx: Dispatch, req: boss_protocol::rpc::CreateRun) {
     let Dispatch {
         work_db,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::CreateRun { input } = req else {
-        unreachable!()
-    };
+    let boss_protocol::rpc::CreateRun { input } = req;
     match work_db.create_run(input) {
         Ok(run) => {
             send_response(&sink, &request_id, FrontendEvent::RunCreated { run });
@@ -538,16 +522,14 @@ pub(super) async fn handle_create_run(ctx: Dispatch, req: FrontendRequest) {
     }
 }
 
-pub(super) async fn handle_list_runs(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_list_runs(ctx: Dispatch, req: boss_protocol::rpc::ListRuns) {
     let Dispatch {
         work_db,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::ListRuns { execution_id } = req else {
-        unreachable!()
-    };
+    let boss_protocol::rpc::ListRuns { execution_id } = req;
     match work_db.list_runs(&execution_id) {
         Ok(runs) => {
             send_response(&sink, &request_id, FrontendEvent::RunsList { execution_id, runs });
@@ -558,16 +540,14 @@ pub(super) async fn handle_list_runs(ctx: Dispatch, req: FrontendRequest) {
     }
 }
 
-pub(super) async fn handle_get_run(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_get_run(ctx: Dispatch, req: boss_protocol::rpc::GetRun) {
     let Dispatch {
         work_db,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::GetRun { id } = req else {
-        unreachable!()
-    };
+    let boss_protocol::rpc::GetRun { id } = req;
     {
         // Try the run_* namespace first, then fall back to the
         // exec_* namespace. Callers such as `bossctl agents
@@ -622,7 +602,7 @@ pub(super) async fn handle_get_run(ctx: Dispatch, req: FrontendRequest) {
 ///
 /// Both are preceded by the same up-front deliverability check, so a run with
 /// no live pane is still refused before a probe id is minted.
-pub(super) async fn handle_probe_run(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_probe_run(ctx: Dispatch, req: boss_protocol::rpc::ProbeRun) {
     let Dispatch {
         server_state,
         sink,
@@ -630,15 +610,12 @@ pub(super) async fn handle_probe_run(ctx: Dispatch, req: FrontendRequest) {
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::ProbeRun {
+    let boss_protocol::rpc::ProbeRun {
         run_id,
         text,
         urgent,
         interrupt,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     {
         // `bossctl probe` is a coordinator-essential verb (the
         // coordinator contract names probing as the right tool
@@ -947,7 +924,7 @@ pub(super) fn probe_delivery_expectation(
     }
 }
 
-pub(super) async fn handle_probe_status(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_probe_status(ctx: Dispatch, req: boss_protocol::rpc::ProbeStatus) {
     let Dispatch {
         server_state,
         sink,
@@ -955,9 +932,7 @@ pub(super) async fn handle_probe_status(ctx: Dispatch, req: FrontendRequest) {
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::ProbeStatus { probe_id } = req else {
-        unreachable!()
-    };
+    let boss_protocol::rpc::ProbeStatus { probe_id } = req;
     {
         // Same tier as `ProbeRun`: whoever may issue a probe may read what
         // became of it, including from a worker pane.
@@ -1000,7 +975,7 @@ pub(super) async fn handle_probe_status(ctx: Dispatch, req: FrontendRequest) {
     }
 }
 
-pub(super) async fn handle_stop_run(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_stop_run(ctx: Dispatch, req: boss_protocol::rpc::StopRun) {
     let Dispatch {
         server_state,
         sink,
@@ -1008,9 +983,7 @@ pub(super) async fn handle_stop_run(ctx: Dispatch, req: FrontendRequest) {
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::StopRun { run_id } = req else {
-        unreachable!()
-    };
+    let boss_protocol::rpc::StopRun { run_id } = req;
     {
         // `bossctl agents stop` is the coordinator superset's
         // imperative kill switch, and the human invokes it
@@ -1063,7 +1036,7 @@ pub(super) async fn handle_stop_run(ctx: Dispatch, req: FrontendRequest) {
 /// `bossctl agents hold`. Errors if `run_id` is not a currently-live run —
 /// a hold on a run that has already ended (or never existed) would sit in
 /// the registry forever with nothing left to protect.
-pub(super) async fn handle_hold_run(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_hold_run(ctx: Dispatch, req: boss_protocol::rpc::HoldRun) {
     let Dispatch {
         server_state,
         sink,
@@ -1071,9 +1044,7 @@ pub(super) async fn handle_hold_run(ctx: Dispatch, req: FrontendRequest) {
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::HoldRun { run_id, reason } = req else {
-        unreachable!()
-    };
+    let boss_protocol::rpc::HoldRun { run_id, reason } = req;
     if !server_state.authorize_rpc(RpcTier::AppOrBoss, peer_pid) {
         tracing::warn!(
             peer_pid = ?peer_pid,
@@ -1110,7 +1081,7 @@ pub(super) async fn handle_hold_run(ctx: Dispatch, req: FrontendRequest) {
 /// idle-park/auto-reap sweep behavior. Idempotent — releasing a run with
 /// no hold in place still replies `RunHoldReleased`. Backs `bossctl
 /// agents release-hold`.
-pub(super) async fn handle_release_hold_run(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_release_hold_run(ctx: Dispatch, req: boss_protocol::rpc::ReleaseHoldRun) {
     let Dispatch {
         server_state,
         sink,
@@ -1118,9 +1089,7 @@ pub(super) async fn handle_release_hold_run(ctx: Dispatch, req: FrontendRequest)
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::ReleaseHoldRun { run_id } = req else {
-        unreachable!()
-    };
+    let boss_protocol::rpc::ReleaseHoldRun { run_id } = req;
     if !server_state.authorize_rpc(RpcTier::AppOrBoss, peer_pid) {
         tracing::warn!(
             peer_pid = ?peer_pid,
@@ -1142,7 +1111,7 @@ pub(super) async fn handle_release_hold_run(ctx: Dispatch, req: FrontendRequest)
     send_response(&sink, &request_id, FrontendEvent::RunHoldReleased { run_id });
 }
 
-pub(super) async fn handle_cancel_execution(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_cancel_execution(ctx: Dispatch, req: boss_protocol::rpc::CancelExecution) {
     let Dispatch {
         server_state,
         sink,
@@ -1150,14 +1119,11 @@ pub(super) async fn handle_cancel_execution(ctx: Dispatch, req: FrontendRequest)
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::CancelExecution {
+    let boss_protocol::rpc::CancelExecution {
         execution_id,
         reason,
         queued_only,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     {
         if !server_state.authorize_rpc(RpcTier::AppOrBoss, peer_pid) {
             tracing::warn!(
@@ -1245,7 +1211,7 @@ pub(super) async fn handle_cancel_execution(ctx: Dispatch, req: FrontendRequest)
     }
 }
 
-pub(super) async fn handle_reap_run(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_reap_run(ctx: Dispatch, req: boss_protocol::rpc::ReapRun) {
     let Dispatch {
         server_state,
         sink,
@@ -1253,9 +1219,7 @@ pub(super) async fn handle_reap_run(ctx: Dispatch, req: FrontendRequest) {
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::ReapRun { run_id } = req else {
-        unreachable!()
-    };
+    let boss_protocol::rpc::ReapRun { run_id } = req;
     {
         // `bossctl agents reap` is the manual escape hatch for
         // orphans the engine startup probe missed (e.g. the
@@ -1334,7 +1298,7 @@ pub(super) async fn handle_reap_run(ctx: Dispatch, req: FrontendRequest) {
     }
 }
 
-pub(super) async fn handle_tail_run_transcript(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_tail_run_transcript(ctx: Dispatch, req: boss_protocol::rpc::TailRunTranscript) {
     let Dispatch {
         server_state,
         sink,
@@ -1342,9 +1306,7 @@ pub(super) async fn handle_tail_run_transcript(ctx: Dispatch, req: FrontendReque
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::TailRunTranscript { run_id, lines } = req else {
-        unreachable!()
-    };
+    let boss_protocol::rpc::TailRunTranscript { run_id, lines } = req;
     {
         // `bossctl agents transcript` is a documented
         // coordinator verb. The earlier strict subtree-only
@@ -1497,7 +1459,7 @@ pub(super) async fn handle_tail_run_transcript(ctx: Dispatch, req: FrontendReque
     }
 }
 
-pub(super) async fn handle_execution_transcript(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_execution_transcript(ctx: Dispatch, req: boss_protocol::rpc::ExecutionTranscript) {
     let Dispatch {
         server_state,
         work_db,
@@ -1506,9 +1468,7 @@ pub(super) async fn handle_execution_transcript(ctx: Dispatch, req: FrontendRequ
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::ExecutionTranscript { execution_id, run_id } = req else {
-        unreachable!()
-    };
+    let boss_protocol::rpc::ExecutionTranscript { execution_id, run_id } = req;
     {
         if !server_state.authorize_rpc(RpcTier::AppOrBoss, peer_pid) {
             send_response(
@@ -1635,7 +1595,7 @@ pub(super) async fn handle_execution_transcript(ctx: Dispatch, req: FrontendRequ
     }
 }
 
-pub(super) async fn handle_list_engine_attempts(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_list_engine_attempts(ctx: Dispatch, req: boss_protocol::rpc::ListEngineAttempts) {
     let Dispatch {
         server_state,
         work_db,
@@ -1643,7 +1603,7 @@ pub(super) async fn handle_list_engine_attempts(ctx: Dispatch, req: FrontendRequ
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::ListEngineAttempts {
+    let boss_protocol::rpc::ListEngineAttempts {
         open_prs_only,
         kinds,
         product_id,
@@ -1651,10 +1611,7 @@ pub(super) async fn handle_list_engine_attempts(ctx: Dispatch, req: FrontendRequ
         work_item_id,
         limit,
         include_background_work,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     let work_item_id = match work_item_id {
         Some(id) => match server_state.resolve_work_item_id(&id).await {
             Ok(id) => Some(id),

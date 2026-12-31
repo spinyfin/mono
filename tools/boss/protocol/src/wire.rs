@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use serde::{Deserialize, Serialize};
 
 mod type_imports;
@@ -7,13 +5,12 @@ use type_imports::*;
 
 mod topics;
 pub use topics::*;
-mod serde_defaults;
+pub(crate) mod serde_defaults;
 
 mod envelope;
 pub use envelope::{FrontendEventEnvelope, FrontendRequestEnvelope, TaskListQuery, UnpopulatePreservedTask};
 
-mod requests;
-pub use requests::FrontendRequest;
+pub use crate::rpc::FrontendRequest;
 
 mod coordinator_chat;
 pub use coordinator_chat::{

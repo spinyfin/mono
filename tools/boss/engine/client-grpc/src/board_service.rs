@@ -18,7 +18,7 @@ use crate::auth_interceptor::{CallerIdentity, ClientAuthInterceptor, LocalPeerCl
 use crate::coordinator_service::buffered_stream_with_shutdown;
 use crate::document::chunks_from_markdown;
 use crate::limits::ClientApiLimits;
-use crate::method_policy::MethodPolicy;
+use crate::method_policy::{AuthMode, LocalAccess, MethodPolicy};
 use crate::owner_questions;
 use crate::review_guide::{chunks_from_response, refuse_unary_oversize};
 use crate::stream_gate::{RemoteStreamGate, gated_replay};
@@ -26,6 +26,7 @@ use boss_feature_flags::{
     CLIENT_ANSWER_OWNER_QUESTIONS_FLAG, CLIENT_MERGE_WHEN_READY_FLAG, CLIENT_OWNER_QUESTIONS_FLAG,
     CLIENT_REVIEW_GUIDE_FLAG, CLIENT_WORK_ITEM_DOCUMENT_FLAG, CLIENT_WORK_ITEM_SCREENSHOTS_FLAG,
 };
+use boss_protocol::CoordinatorAccess;
 use boss_protocol_client::Validate;
 
 /// Per-operation caller policies for `BoardService`.
@@ -51,6 +52,16 @@ pub(crate) const POLICIES: &[MethodPolicy] = &[
         kill_switch: Some(CLIENT_WORK_ITEM_SCREENSHOTS_FLAG),
     },
     MethodPolicy::operator_device_rpc("/boss.client.v1.BoardService/GetWorkItemDocumentStream"),
+    MethodPolicy {
+        path: "/boss.client.v1.BoardService/ListAttachments",
+        auth_mode: AuthMode::Standard,
+        device_allowed: false,
+        local_access: LocalAccess::CoordinatorPolicy {
+            access: CoordinatorAccess::Allow,
+            is_read: true,
+        },
+        kill_switch: None,
+    },
 ];
 
 /// One screenshot row, projected from `work_attachments` by the engine
@@ -191,6 +202,12 @@ pub trait BoardRuntime: Send + Sync {
         Err(Status::unimplemented("work-item-screenshots/1 is not available").into())
     }
 
+    /// List stored screenshot evidence across all work items, or scoped to one
+    /// work item (canonical or friendly reference), newest first.
+    async fn list_attachments(&self, work_item_id: Option<&str>) -> Result<ListAttachmentsResponse, Box<Status>> {
+        let _ = work_item_id;
+        Err(Status::unimplemented("list_attachments is not available").into())
+    }
     /// Subscribe to board invalidation events emitted as products change.
     fn subscribe_board_changes(&self) -> broadcast::Receiver<BoardChange>;
 
@@ -720,12 +737,12 @@ impl board_service_server::BoardService for Boards {
             .await
             .map_err(|error| *error)?;
         let flags = self.auth.flags.clone();
-        let include_questions = filter.needs_attention && flags.is_enabled(CLIENT_OWNER_QUESTIONS_FLAG);
+        let questions_enabled = flags.is_enabled(CLIENT_OWNER_QUESTIONS_FLAG);
         for frame in &mut catch_up {
             if !flags.is_enabled(CLIENT_MERGE_WHEN_READY_FLAG) {
                 strip_merge_from_frame(frame);
             }
-            owner_questions::strip_owner_questions_from_frame(frame, include_questions);
+            owner_questions::strip_owner_questions_from_frame(frame, filter.needs_attention, questions_enabled);
         }
         let mut cursor_state = StreamCursor::default();
         for frame in &catch_up {
@@ -770,7 +787,8 @@ impl board_service_server::BoardService for Boards {
                                 }
                                 owner_questions::strip_owner_questions_from_frame(
                                     &mut frame,
-                                    filter.needs_attention && stream_flags.is_enabled(CLIENT_OWNER_QUESTIONS_FLAG),
+                                    filter.needs_attention,
+                                    stream_flags.is_enabled(CLIENT_OWNER_QUESTIONS_FLAG),
                                 );
                                 cursor_state.observe_frame(&frame);
                                 gate.check().map_err(|error| *error)?;
@@ -784,7 +802,8 @@ impl board_service_server::BoardService for Boards {
                         }
                         owner_questions::strip_owner_questions_from_frame(
                             &mut frame,
-                            filter.needs_attention && stream_flags.is_enabled(CLIENT_OWNER_QUESTIONS_FLAG),
+                            filter.needs_attention,
+                                    stream_flags.is_enabled(CLIENT_OWNER_QUESTIONS_FLAG),
                         );
                         cursor_state.observe_frame(&frame);
                         yield frame;
@@ -800,7 +819,8 @@ impl board_service_server::BoardService for Boards {
                             }
                             owner_questions::strip_owner_questions_from_frame(
                                 &mut frame,
-                                filter.needs_attention && stream_flags.is_enabled(CLIENT_OWNER_QUESTIONS_FLAG),
+                                filter.needs_attention,
+                                    stream_flags.is_enabled(CLIENT_OWNER_QUESTIONS_FLAG),
                             );
                             cursor_state.observe_frame(&frame);
                             gate.check().map_err(|error| *error)?;
@@ -819,7 +839,8 @@ impl board_service_server::BoardService for Boards {
                             }
                             owner_questions::strip_owner_questions_from_frame(
                                 &mut frame,
-                                filter.needs_attention && stream_flags.is_enabled(CLIENT_OWNER_QUESTIONS_FLAG),
+                                filter.needs_attention,
+                                    stream_flags.is_enabled(CLIENT_OWNER_QUESTIONS_FLAG),
                             );
                             cursor_state.observe_frame(&frame);
                             gate.check().map_err(|error| *error)?;
@@ -1092,6 +1113,31 @@ impl board_service_server::BoardService for Boards {
             .map_err(|error| *error)?;
         Ok(Response::new(response))
     }
+
+    async fn list_attachments(
+        &self,
+        request: Request<ListAttachmentsRequest>,
+    ) -> Result<Response<ListAttachmentsResponse>, Status> {
+        request
+            .get_ref()
+            .validate()
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        let req = request.into_inner();
+        let offset = usize::try_from(req.offset).map_err(|_| Status::invalid_argument("offset out of range"))?;
+        let response = self
+            .hub()
+            .map_err(|error| *error)?
+            .runtime()
+            .list_attachments(req.work_item_id.as_deref())
+            .await
+            .map_err(|error| *error)?;
+        let (attachments, next_offset) =
+            crate::paginate_by_bytes(response.attachments, offset, boss_protocol_client::DEFAULT_PAGE_BYTES);
+        Ok(Response::new(ListAttachmentsResponse {
+            attachments,
+            next_offset,
+        }))
+    }
 }
 
 fn strip_merge_from_frame(frame: &mut NavigatorFrame) {
@@ -1306,14 +1352,26 @@ pub fn navigator_card_from_task_with_facts(
     let projection = task.navigator.as_deref()?;
     let root = projection.root.as_ref()?;
     let has_open_questions = !owner_questions.is_empty();
-    let mut section = if has_open_questions {
+    let is_human_task_attention = root.section == boss_protocol::NavigatorSection::NeedsAttention
+        && root.actions.iter().any(|action| {
+            matches!(
+                action,
+                boss_protocol::NavigatorAction::Attention {
+                    kind: boss_protocol::NavigatorHumanAction::HumanTask,
+                    ..
+                }
+            )
+        });
+    let mut section = if has_open_questions || is_human_task_attention {
         NavigatorSection::NeedsAttention
     } else {
         proto_navigator_section(root.section)
     };
     if section == NavigatorSection::Unspecified
-        && merge_facts.is_some()
-        && crate::merge_status::retain_in_ready_section(task)
+        && merge_facts.is_some_and(|facts| {
+            crate::merge_status::retain_in_ready_section(task)
+                || (!task.status.is_terminal() && facts.preparations.contains_key(&task.id))
+        })
     {
         section = NavigatorSection::Ready;
     }
@@ -1357,8 +1415,13 @@ pub fn navigator_card_from_task_with_facts(
         .map(|status| status.tone.clone())
         .unwrap_or_default();
     let merge = merge_facts.map(|facts| crate::merge_status::work_item_merge_from_task(task, facts));
+    // Keep all open questions ("0|" and "1|") strictly ahead of human tasks.
+    // Also carried on the card so that stripping questions can keep it.
+    let human_task_sort_key = is_human_task_attention.then(|| format!("2|{}", root.sort_key));
     let sort_key = if has_open_questions {
         owner_questions::sort_key(owner_questions, &projection.root_task_id)
+    } else if let Some(key) = &human_task_sort_key {
+        key.clone()
     } else {
         merge
             .as_ref()
@@ -1386,6 +1449,8 @@ pub fn navigator_card_from_task_with_facts(
         short_id: task.short_id.and_then(|id| u64::try_from(id).ok()),
         merge,
         owner_questions: owner_questions.to_vec(),
+        human_driven: task.human_driven,
+        human_task_sort_key,
     })
 }
 
@@ -1437,6 +1502,8 @@ fn screenshot_to_proto(screenshot: &ScreenshotMetadata) -> WorkItemScreenshot {
     }
 }
 
+pub use boss_protocol_client_convert::attachment_to_proto;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1461,6 +1528,8 @@ mod tests {
             short_id: None,
             merge: None,
             owner_questions: vec![],
+            human_driven: false,
+            human_task_sort_key: None,
         }
     }
 
@@ -1572,5 +1641,125 @@ mod tests {
         assert!(navigator_card_from_task(&task, true).is_none());
         let backlog_card = navigator_card_from_task(&task, false).expect("non-v1 card for detail sheet");
         assert_eq!(backlog_card.section, NavigatorSection::Unspecified as i32);
+    }
+
+    #[test]
+    fn human_task_cards_surface_in_needs_attention_after_questions() {
+        let make = |id: &str, action: boss_protocol::NavigatorHumanAction, sort_key: &str, label: &str| {
+            let mut task = boss_protocol::Task::builder()
+                .id(id)
+                .product_id("prod-1")
+                .kind(TaskKind::Chore)
+                .name(id)
+                .description("Instructions")
+                .status(TaskStatus::Todo)
+                .human_driven(true)
+                .created_at("2026-12-20T00:00:00Z")
+                .updated_at("2026-12-20T00:00:00Z")
+                .build();
+            task.navigator = Some(Box::new(boss_protocol::NavigatorProjection {
+                version: boss_protocol::NAVIGATOR_PROJECTION_VERSION,
+                root_task_id: id.into(),
+                root: Some(
+                    NavigatorRoot::builder()
+                        .actions(vec![boss_protocol::NavigatorAction::Attention {
+                            attention_id: format!("att:{id}"),
+                            kind: action,
+                            task_id: id.into(),
+                        }])
+                        .default_detail(boss_protocol::NavigatorDetail::Activity)
+                        .reason(NavigatorReason::Human { action })
+                        .reason_label(label)
+                        .revisions(NavigatorRevisionSummary::default())
+                        .section(boss_protocol::NavigatorSection::NeedsAttention)
+                        .sort_key(sort_key)
+                        .build(),
+                ),
+            }));
+            task
+        };
+
+        let q = OwnerQuestionSummary {
+            question_id: "q1".into(),
+            work_item_id: "q-task".into(),
+            text: "Ship?".into(),
+            kind: boss_protocol_client::v1::OwnerQuestionKind::YesNo as i32,
+            asked_at: "not-a-timestamp".into(),
+            preparing: false,
+            content_version: "1".into(),
+        };
+        let q_task = make(
+            "q-task",
+            boss_protocol::NavigatorHumanAction::Question,
+            "2|000|1|1|q-task",
+            "Ship?",
+        );
+        let ready = make(
+            "h-ready",
+            boss_protocol::NavigatorHumanAction::HumanTask,
+            "2|002|1|1|h-ready",
+            "Your task",
+        );
+
+        let q_card = navigator_card_from_task_with_facts(&q_task, true, None, &[q]).expect("question card");
+        let ready_card = navigator_card_from_task_with_facts(&ready, true, None, &[]).expect("ready human card");
+
+        assert_eq!(q_card.section, NavigatorSection::NeedsAttention as i32);
+        assert_eq!(ready_card.section, NavigatorSection::NeedsAttention as i32);
+        assert!(ready_card.human_driven);
+        assert!(ready_card.owner_questions.is_empty());
+        assert_eq!(ready_card.reason_label, "Your task");
+        assert!(q_card.sort_key < ready_card.sort_key);
+    }
+
+    #[test]
+    fn eligible_human_task_with_intervention_primary_reason_stays_in_needs_attention() {
+        let mut task = boss_protocol::Task::builder()
+            .id("h-intervention")
+            .product_id("prod_1")
+            .kind(boss_protocol::TaskKind::Task)
+            .name("Check blocked human task")
+            .description("Follow these steps.")
+            .status(boss_protocol::TaskStatus::Blocked)
+            .blocked_reason("ci_failure_exhausted")
+            .human_driven(true)
+            .created_at("2026-12-20T00:00:00Z")
+            .updated_at("2026-12-20T00:00:00Z")
+            .build();
+        task.navigator = Some(Box::new(boss_protocol::NavigatorProjection {
+            version: boss_protocol::NAVIGATOR_PROJECTION_VERSION,
+            root_task_id: task.id.clone(),
+            root: Some(
+                NavigatorRoot::builder()
+                    .actions(vec![
+                        boss_protocol::NavigatorAction::Attention {
+                            attention_id: "intervention:h-intervention:ci_failure_exhausted".into(),
+                            kind: boss_protocol::NavigatorHumanAction::Intervention,
+                            task_id: task.id.clone(),
+                        },
+                        boss_protocol::NavigatorAction::Attention {
+                            attention_id: "human_task:h-intervention".into(),
+                            kind: boss_protocol::NavigatorHumanAction::HumanTask,
+                            task_id: task.id.clone(),
+                        },
+                    ])
+                    .default_detail(boss_protocol::NavigatorDetail::Attention)
+                    .reason(NavigatorReason::Human {
+                        action: boss_protocol::NavigatorHumanAction::Intervention,
+                    })
+                    .reason_label("Intervention")
+                    .revisions(NavigatorRevisionSummary::default())
+                    .section(boss_protocol::NavigatorSection::NeedsAttention)
+                    .sort_key("2|001|1|1|h-intervention")
+                    .build(),
+            ),
+        }));
+
+        let card = navigator_card_from_task_with_facts(&task, true, None, &[])
+            .expect("eligible human task with intervention reason must not be dropped");
+        assert_eq!(card.section, NavigatorSection::NeedsAttention as i32);
+        assert!(card.human_driven);
+        assert!(card.owner_questions.is_empty());
+        assert_eq!(card.reason_label, "Intervention");
     }
 }

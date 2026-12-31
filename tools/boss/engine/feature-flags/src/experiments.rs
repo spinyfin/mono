@@ -888,11 +888,20 @@ impl ExperimentArmSet {
 
 /// Whether `key` can name an experiment: non-empty lowercase snake case. The
 /// restriction keeps the canonical text free of anything JSON would escape.
-pub fn is_valid_key(key: &str) -> bool {
-    !key.is_empty()
-        && key
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+pub const fn is_valid_key(key: &str) -> bool {
+    if key.is_empty() {
+        return false;
+    }
+    let bytes = key.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if !(byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_') {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// Take a `"..."` string with no escapes off the front of `text`.

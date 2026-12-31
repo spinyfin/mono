@@ -50,7 +50,7 @@ bossctl metrics host --window 6h
 bossctl --json metrics host --window 2d
 ```
 
-It reads `state.db` directly, so it works with the engine wedged. Text output is in local time and thins long windows to ~120 rows; `--json` returns every sample with `ts_ms` in UTC epoch milliseconds:
+It queries the running engine's client API and needs a responding engine. Text output is in local time and thins long windows to ~120 rows; `--json` returns every sample with `ts_ms` in UTC epoch milliseconds:
 
 ```json
 {

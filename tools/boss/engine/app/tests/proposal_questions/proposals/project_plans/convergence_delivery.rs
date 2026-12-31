@@ -16,6 +16,12 @@ fn convergence_assessment() -> boss_protocol::ProjectPlanConvergence {
             dropped_requirement: "Execution proof for every flag before removal.".into(),
         }),
         no_simpler_approach: None,
+        summary: Some(boss_protocol::ProjectPlanConvergenceSummary {
+            cause: "Proving every guarded path ran keeps adding rules.".into(),
+            approach: Some("Existing records already show when a flag is safe to remove.".into()),
+            gives_up: Some("Proof that every guarded path ran.".into()),
+            no_simpler_approach: None,
+        }),
     }
 }
 

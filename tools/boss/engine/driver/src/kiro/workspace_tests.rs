@@ -4,7 +4,7 @@
 use std::fs;
 
 use super::home::{KiroRuntimeState, reclaim_kiro_run};
-use super::integrity::{INTEGRITY_MANIFEST_FILENAME, read_manifest, verify_workspace_scopes, workspace_root_key};
+use super::integrity::{INTEGRITY_MANIFEST_FILENAME, read_manifest, verify_workspace_scopes};
 use super::tests::{KiroTestFixture, assert_python_gate_rejects, python_gate_output};
 use super::{KIRO_SONNET_MODEL, KiroDriver};
 use crate::{AgentDriver, SpawnRequest};
@@ -142,35 +142,6 @@ async fn preexisting_root_and_gitignore_survive_teardown() {
 }
 
 #[tokio::test]
-async fn disabled_reclamation_leaves_workspace_untouched() {
-    let fx = KiroTestFixture::new(None, true);
-    let driver = KiroDriver::with_workspace_reclamation(false);
-    driver
-        .provision_workspace(&fx.workspace, "brief", "workspace-disabled")
-        .await
-        .unwrap();
-    assert!(!fx.workspace.join(".kiro").exists());
-    let runtime = provision(&fx, "workspace-enabled").await;
-    let error = driver
-        .provision_workspace(&fx.workspace, "brief", "workspace-disabled-retry")
-        .await
-        .unwrap_err();
-    assert!(format!("{error:#}").contains("foreign workspace Kiro directory"));
-    driver
-        .teardown_workspace(
-            Some(&fx.workspace),
-            &runtime.run_id,
-            Some(&runtime.to_driver_runtime_state()),
-        )
-        .await
-        .unwrap();
-    assert!(fx.workspace.join(".kiro/agents").is_dir());
-    let next = provision(&fx, "workspace-reenabled").await;
-    reclaim_kiro_run(&next).unwrap();
-    assert!(!fx.workspace.join(".kiro").exists());
-}
-
-#[tokio::test]
 async fn stale_receipt_against_gitignore_only_workspace_is_dropped() {
     let fx = KiroTestFixture::new(None, true);
     let crashed = provision(&fx, "workspace-stale-receipt").await;
@@ -233,24 +204,5 @@ async fn injected_cross_device_publish_does_not_leave_a_stale_receipt() {
     let runtime = provision(&fx, "workspace-after-exdev").await;
     verify_workspace_scopes(&fx.workspace).unwrap();
     reclaim_kiro_run(&runtime).unwrap();
-    assert!(!fx.workspace.join(".kiro").exists());
-}
-
-#[tokio::test]
-async fn disabled_reclamation_ignores_ownership_receipts() {
-    let fx = KiroTestFixture::new(None, true);
-    let ownership_root = super::workspace::ownership_root().unwrap();
-    fs::create_dir_all(&ownership_root).unwrap();
-    let key = workspace_root_key(std::slice::from_ref(&fx.workspace));
-    fs::write(ownership_root.join(format!("{key}.json")), b"{not-json").unwrap();
-    let driver = KiroDriver::with_workspace_reclamation(false);
-    let state = driver
-        .provision_workspace(&fx.workspace, "brief", "workspace-corrupt-receipt")
-        .await
-        .unwrap()
-        .unwrap();
-    let runtime = KiroRuntimeState::from_driver_runtime_state(&state).unwrap();
-    let manifest = read_manifest(&runtime.control_dir.join(INTEGRITY_MANIFEST_FILENAME)).unwrap();
-    assert!(manifest.workspace_agents_identity.is_none());
     assert!(!fx.workspace.join(".kiro").exists());
 }

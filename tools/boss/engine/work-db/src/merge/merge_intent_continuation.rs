@@ -498,15 +498,12 @@ impl WorkDb {
         head: &str,
         recover: bool,
     ) -> Result<Option<(i64, bool)>> {
-        self.connect()?
-            .query_row(
-                "SELECT attempts, coalesce(error_class = 'main_snapshot' AND ?3, 0)
+        self.query_opt(
+            "SELECT attempts, coalesce(error_class = 'main_snapshot' AND ?3, 0)
                    FROM merge_intent_review_attempts WHERE intent_id = ?1 AND head_sha = ?2",
-                params![intent_id, head, recover],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .map_err(Into::into)
+            params![intent_id, head, recover],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
     }
 
     /// Count a review execution that started without going through the claim.
@@ -1777,9 +1774,8 @@ impl WorkDb {
         if target.is_empty() {
             return Ok(None);
         }
-        let conn = self.connect()?;
-        let approved: Option<String> = conn
-            .query_row(
+        let approved: Option<String> = self
+            .query_opt(
                 "SELECT NULLIF(TRIM(approved_head_sha), '') FROM merge_intents
                  WHERE work_item_id = ?1
                    AND status = 'active'
@@ -1791,8 +1787,7 @@ impl WorkDb {
                     target,
                 ],
                 |row| row.get(0),
-            )
-            .optional()?
+            )?
             .flatten();
         Ok(approved.filter(|sha| sha != target))
     }

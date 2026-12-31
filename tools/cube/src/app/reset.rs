@@ -381,7 +381,7 @@ pub(super) struct PreservedWorkingCopy {
 /// `cube workspace release` used to reset unconditionally unless the caller
 /// passed `--keep-dirty`. The Boss engine has more than a dozen release call
 /// sites (normal completion, conflict watch, terminal-work sweep, host
-/// reconcile, speculative conflict, …) and exactly one of them needs to be
+/// reconcile, …) and exactly one of them needs to be
 /// the "the worker crashed, keep the tree" one. Getting that classification
 /// right at every site, forever, is not a property any codebase has; the one
 /// site that got it wrong (`cube_commands.rs`, which issues a bare

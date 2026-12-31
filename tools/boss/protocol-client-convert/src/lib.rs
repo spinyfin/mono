@@ -6,10 +6,14 @@
 
 use std::fmt;
 
+mod attachments;
+pub use attachments::*;
 mod hosts;
 mod plan_review;
 pub use hosts::*;
 use plan_review::{round_from_proto, round_to_proto};
+mod metrics;
+pub use metrics::*;
 
 use boss_protocol::{
     Confidence, EffortLevel, ProjectPlan, ProjectPlanEditorialReview, ProjectPlanEntry, ProjectPlanGeneratedDeletions,
@@ -18,6 +22,9 @@ use boss_protocol::{
 };
 use boss_protocol_client_operator::v1 as proto;
 
+mod runs;
+pub use runs::*;
+
 /// Error returned when a protobuf message cannot be converted back to the
 /// corresponding `boss_protocol` domain value.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,6 +32,7 @@ pub enum ConvertError {
     MissingField(&'static str),
     UnknownEnum { name: &'static str, value: i32 },
     OutOfRange { field: &'static str, value: u64 },
+    InvalidJson { field: &'static str, message: String },
 }
 
 impl fmt::Display for ConvertError {
@@ -33,11 +41,55 @@ impl fmt::Display for ConvertError {
             Self::MissingField(field) => write!(f, "missing required field `{field}`"),
             Self::UnknownEnum { name, value } => write!(f, "unknown `{name}` enum value {value}"),
             Self::OutOfRange { field, value } => write!(f, "field `{field}` value {value} is out of range"),
+            Self::InvalidJson { field, message } => write!(f, "invalid JSON in `{field}`: {message}"),
         }
     }
 }
 
 impl std::error::Error for ConvertError {}
+
+/// Defines both directions of a domain enum's mapping from one variant list.
+/// The match on the domain value is exhaustive, so a new variant fails to
+/// compile until it is listed; the protobuf zero value is never accepted.
+macro_rules! proto_enum {
+    ($to:ident, $from:ident, $domain:ident, $proto:ident, [$($variant:ident),+ $(,)?]) => {
+        pub fn $to(value: $domain) -> boss_protocol_client_operator::v1::$proto {
+            match value {
+                $($domain::$variant => boss_protocol_client_operator::v1::$proto::$variant,)+
+            }
+        }
+
+        pub fn $from(value: i32) -> Result<$domain, $crate::ConvertError> {
+            match boss_protocol_client_operator::v1::$proto::try_from(value) {
+                $(Ok(boss_protocol_client_operator::v1::$proto::$variant) => Ok($domain::$variant),)+
+                Ok(boss_protocol_client_operator::v1::$proto::Unspecified) | Err(_) => {
+                    Err($crate::ConvertError::UnknownEnum {
+                        name: stringify!($proto),
+                        value,
+                    })
+                }
+            }
+        }
+    };
+}
+
+pub mod comments;
+pub mod review;
+
+/// Every non-zero value the protobuf enum declares must map to a domain value
+/// and back to itself.
+#[cfg(test)]
+pub(crate) fn assert_enum_round_trips<D, P: TryFrom<i32> + Into<i32>>(
+    from: fn(i32) -> Result<D, ConvertError>,
+    to: fn(D) -> P,
+) {
+    assert!(from(0).is_err(), "the unspecified value must be refused");
+    let declared = (1..).take_while(|value| P::try_from(*value).is_ok());
+    for value in declared {
+        let domain = from(value).expect("declared value converts");
+        assert_eq!(to(domain).into(), value);
+    }
+}
 
 fn u64_to_usize(field: &'static str, value: u64) -> Result<usize, ConvertError> {
     usize::try_from(value).map_err(|_| ConvertError::OutOfRange { field, value })
@@ -93,7 +145,7 @@ fn task_kind_from_proto(value: i32) -> Result<TaskKind, ConvertError> {
     }
 }
 
-fn effort_to_proto(value: EffortLevel) -> proto::PlanEffortLevel {
+pub(crate) fn effort_to_proto(value: EffortLevel) -> proto::PlanEffortLevel {
     match value {
         EffortLevel::Trivial => proto::PlanEffortLevel::Trivial,
         EffortLevel::Small => proto::PlanEffortLevel::Small,
@@ -103,7 +155,7 @@ fn effort_to_proto(value: EffortLevel) -> proto::PlanEffortLevel {
     }
 }
 
-fn effort_from_proto(value: i32) -> Result<EffortLevel, ConvertError> {
+pub(crate) fn effort_from_proto(value: i32) -> Result<EffortLevel, ConvertError> {
     match proto::PlanEffortLevel::try_from(value) {
         Ok(proto::PlanEffortLevel::Trivial) => Ok(EffortLevel::Trivial),
         Ok(proto::PlanEffortLevel::Small) => Ok(EffortLevel::Small),
@@ -402,7 +454,10 @@ fn approval_from_proto(approval: proto::ProjectPlanMergeApproval) -> ProjectPlan
 #[cfg(test)]
 mod tests {
     use super::*;
-    use boss_protocol::{ProjectPlanConvergence, ProjectPlanReviewRound, ProjectPlanSimplerApproach, ProjectPlanSize};
+    use boss_protocol::{
+        ProjectPlanConvergence, ProjectPlanConvergenceSummary, ProjectPlanReviewRound, ProjectPlanSimplerApproach,
+        ProjectPlanSize,
+    };
 
     fn sample_record() -> ProjectPlanRecord {
         ProjectPlanRecord::builder()
@@ -498,6 +553,12 @@ mod tests {
                             dropped_requirement: "Prove execution before removing each flag.".into(),
                         }),
                         no_simpler_approach: None,
+                        summary: Some(ProjectPlanConvergenceSummary {
+                            cause: "Execution proof keeps adding gaps.".into(),
+                            approach: Some("Duration history already answers the question.".into()),
+                            gives_up: Some("Proof that each path ran.".into()),
+                            no_simpler_approach: None,
+                        }),
                     }),
                 }],
             })

@@ -486,6 +486,94 @@ final class OperatorQuestionKanbanTests: XCTestCase {
         XCTAssertEqual(section.items.map(\.id), ["task_a", "task_b", "task_0"])
     }
 
+    func testNeedsAttentionPlacesActionableHumanTasksAfterQuestionsWithoutDuplicates() throws {
+        func human(id: String, status: String, createdAt: String, actionable: Bool) -> WorkTask {
+            var task = makeTask(id: id, status: status, reason: nil, question: nil)
+            task.humanDriven = true
+            task.createdAt = createdAt
+            task.reviewSection = actionable ? .needsAttention : nil
+            task.reviewSectionReported = true
+            task.navigator = NavigatorProjection.parse([
+                "version": 1,
+                "root_task_id": id,
+                "root": [
+                    "section": actionable ? "needs_attention" : "backlog",
+                    "sort_key": actionable ? "2|002|\(id)" : "3|001|\(id)",
+                    "default_detail": "activity",
+                    "reason": actionable
+                        ? (["type": "human", "action": "human_task"] as [String: Any])
+                        : (["type": "waiting", "wait": ["kind": "human_work"]] as [String: Any]),
+                    "reason_label": actionable ? "Your task" : "Human work",
+                    "revisions": ["open": 0, "total": 0],
+                    "actions": actionable
+                        ? [["type": "attention", "attention_id": "human_task:\(id)", "kind": "human_task", "task_id": id]]
+                        : [],
+                ] as [String: Any],
+            ])
+            return task
+        }
+
+        let q = awaiting(id: "task_q", askedAt: "1790000100")
+        let waiting = human(id: "task_wait", status: "todo", createdAt: "2026-10-01T00:00:00Z", actionable: false)
+        let readyTodo = human(id: "task_ready", status: "todo", createdAt: "2026-10-06T00:00:00Z", actionable: true)
+        let readyActive = human(id: "task_active_human", status: "active", createdAt: "2026-10-07T00:00:00Z", actionable: true)
+
+        let model = makeModel()
+        model.choresByProductID = ["prod_test": [waiting, readyActive, q, readyTodo]]
+
+        let reviewItems = model.workSections(in: .review).flatMap(\.items).map(\.id)
+        XCTAssertEqual(reviewItems, ["task_q", "task_ready", "task_active_human"])
+        XCTAssertEqual(model.workItems(in: .backlog).map(\.id), ["task_wait"])
+        XCTAssertTrue(model.workItems(in: .doing).isEmpty)
+
+        let mixed = try XCTUnwrap(ChatViewModel.needsAttentionSection(items: [readyActive, readyTodo, q]))
+        XCTAssertEqual(mixed.countLabel, "1 decision, 2 tasks")
+        let humanOnly = try XCTUnwrap(ChatViewModel.needsAttentionSection(items: [readyActive, readyTodo]))
+        XCTAssertEqual(humanOnly.countLabel, "2 tasks")
+        XCTAssertEqual(model.navigatorSection(for: readyTodo), .needsAttention)
+        XCTAssertEqual(model.navigatorSection(for: readyActive), .needsAttention)
+        XCTAssertEqual(model.navigatorSection(for: waiting), .backlog)
+    }
+
+    func testNeedsAttentionSortsHumanTasksByPriorityBeforeCreationDate() throws {
+        func human(id: String, priority: String, createdAt: String) -> WorkTask {
+            var task = WorkTask(
+                id: id,
+                productID: "prod_test",
+                projectID: nil,
+                kind: "chore",
+                name: id,
+                description: "",
+                status: "todo",
+                priority: priority,
+                ordinal: nil,
+                prURL: nil,
+                deletedAt: nil,
+                createdAt: createdAt,
+                updatedAt: createdAt,
+                autostart: false
+            )
+            task.humanDriven = true
+            task.reviewSection = .needsAttention
+            task.reviewSectionReported = true
+            return task
+        }
+
+        let olderLow = human(id: "low_old", priority: "low", createdAt: "2026-10-01T00:00:00Z")
+        let olderMedium = human(id: "med_old", priority: "medium", createdAt: "2026-10-02T00:00:00Z")
+        let newerMedium = human(id: "med_new", priority: "medium", createdAt: "2026-10-03T00:00:00Z")
+        let newerHigh = human(id: "high_new", priority: "high", createdAt: "2026-10-04T00:00:00Z")
+        let newestCritical = human(id: "crit_new", priority: "critical", createdAt: "2026-10-05T00:00:00Z")
+
+        let section = try XCTUnwrap(
+            ChatViewModel.needsAttentionSection(items: [olderLow, newerMedium, newerHigh, olderMedium, newestCritical])
+        )
+        XCTAssertEqual(
+            section.items.map(\.id),
+            ["crit_new", "high_new", "med_old", "med_new", "low_old"]
+        )
+    }
+
     // MARK: - workSections(in: .doing)
 
     func testDoingFlatGroupingSplitsQuestionsFromOtherCardsWithoutWorkers() {

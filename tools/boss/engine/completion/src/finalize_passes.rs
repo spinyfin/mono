@@ -922,10 +922,6 @@ impl WorkerCompletionHandler {
                             &execution.id,
                             &raw_output,
                             &capture.packet,
-                            boss_review_guide::ConciseCheckPolicy::from_concise_enabled(
-                                self.feature_flags
-                                    .is_enabled(crate::feature_flags::REVIEW_GUIDE_CONCISE_FORMAT_FLAG),
-                            ),
                         ) {
                             Ok(validated) => {
                                 match self.work_db.publish_pr_review_guide_version(
@@ -1602,20 +1598,15 @@ impl WorkerCompletionHandler {
         // would not answer the same query and would require a second gh call
         // on every review finalize.
         let teardown = self.begin_teardown(&execution.id);
-        let completion = match self
-            .work_db
-            .as_ref()
-            .clone()
-            .with_design_plan_completion_gate(self.feature_flags.is_enabled("design_plan_completion_gate"))
-            .record_worker_pr_completion_with_extras(
-                &execution.id,
-                &pr_url,
-                completion_target,
-                crate::work::WorkerPrCompletionExtras::builder()
-                    .review_verdict(review_verdict)
-                    .completion_source(completion_source)
-                    .build(),
-            ) {
+        let completion = match self.work_db.record_worker_pr_completion_with_extras(
+            &execution.id,
+            &pr_url,
+            completion_target,
+            crate::work::WorkerPrCompletionExtras::builder()
+                .review_verdict(review_verdict)
+                .completion_source(completion_source)
+                .build(),
+        ) {
             Ok(Some(completion)) => completion,
             Ok(None) => return StopOutcome::AlreadyTerminal,
             Err(err) => {

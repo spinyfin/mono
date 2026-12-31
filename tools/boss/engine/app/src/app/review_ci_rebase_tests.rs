@@ -453,8 +453,8 @@ fn make_session_sink() -> Arc<SessionSink> {
     ))
 }
 
-fn merge_when_ready_request(work_item_id: impl Into<String>) -> FrontendRequest {
-    FrontendRequest::MergeWhenReady {
+fn merge_when_ready_request(work_item_id: impl Into<String>) -> boss_protocol::rpc::MergeWhenReady {
+    boss_protocol::rpc::MergeWhenReady {
         work_item_id: work_item_id.into(),
         confirmed_revisions: vec![],
         design_plan_consent: None,
@@ -1259,44 +1259,6 @@ async fn rebase_conflict_on_trunk_records_superseded_intent_for_resubmit() {
         Some(boss_engine_merge_poller::trunk_merge::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT)
     );
     server.verify().await;
-}
-
-/// Merge on a behind CI-failed card refuses when mechanical rebase is off.
-#[tokio::test]
-async fn mechanical_rebase_flag_off_refuses_behind_ci_failed_merge() {
-    let server = MockServer::start().await;
-    let pr_url = "https://github.com/spinyfin/mono/pull/411";
-    let direct_executor = Arc::new(FakeDirectMergeExecutor::returning("head-rebased"));
-    let cube = RebaseCube::clean_pushed();
-    let probe = ScriptedMergeProbe::new(failing_probe(pr_url, "head-old", "BEHIND"), true);
-    let (state, _temp) = test_server(
-        trunk_client_for(server.uri()),
-        direct_executor.clone(),
-        cube.clone(),
-        probe.clone(),
-    );
-    state
-        .feature_flags
-        .set("conflict_ladder_mechanical_rebase", false)
-        .unwrap();
-    let (_product_id, chore_id) = seed_ci_blocked_chore(&state.work_db, "ci-flag-off", pr_url, false, false);
-    let sink = make_session_sink();
-
-    handle_merge_when_ready(dispatch_ctx(&state, &sink), merge_when_ready_request(chore_id.clone())).await;
-
-    let envelope = next_reply(&sink, "expected refusal").await;
-    match envelope.payload {
-        FrontendEvent::WorkError { message } => {
-            assert!(
-                message.contains("automatic rebasing is disabled"),
-                "unexpected refusal message: {message}"
-            );
-            assert_plain_merge_message(&message);
-        }
-        other => panic!("expected WorkError refusal, got {other:?}"),
-    }
-    assert_eq!(cube.rebase_calls(), 0);
-    assert!(direct_executor.calls().is_empty());
 }
 
 /// GitHub still reporting the pre-rebase head after a successful rebase is

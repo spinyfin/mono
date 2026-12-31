@@ -16,9 +16,8 @@ const EXCERPT_READ_DEADLINE: std::time::Duration = std::time::Duration::from_sec
 /// because CI-fix workers may lack CI provider credentials, without an excerpt
 /// the worker may have no CI log evidence.
 ///
-/// With `failing_test_lines` the excerpt names the failing test cases found in
-/// the full logs; without it, it is the last 100 lines of the first failing
-/// job's log.
+/// The excerpt names the failing test cases found in the full logs of up to
+/// four failing jobs.
 ///
 /// `make_reader` is the injectable factory (production:
 /// [`crate::ci_log_reader::reader_for`]; tests: no-op or a recording fake).
@@ -29,7 +28,6 @@ pub(super) async fn fetch_and_store_log_excerpt(
     attempt: &CiRemediation,
     failures: &[RequiredCheckFailure],
     make_reader: crate::ci_log_reader::CiLogReaderFactory,
-    failing_test_lines: bool,
 ) {
     // `BuildkiteLogReader` needs pipeline + build number to avoid `bk`
     // resolving its pipeline from cwd (which fails outside a repo
@@ -42,28 +40,7 @@ pub(super) async fn fetch_and_store_log_excerpt(
         Some(factory) => factory(provider, url),
         None => make_reader(provider, url),
     };
-    let excerpt = if failing_test_lines {
-        crate::ci_log_reader::gather_brief_excerpt(failures, make_reader, EXCERPT_READ_DEADLINE).await
-    } else {
-        let Some((first_with_job, job_id)) = failures
-            .iter()
-            .find_map(|f| f.provider_job_id.as_deref().map(|id| (f, id)))
-        else {
-            return;
-        };
-        let reader = make_reader(first_with_job.provider, &first_with_job.target_url);
-        match reader.read_log_tail(job_id, 100).await {
-            Ok(log) => log,
-            Err(err) => {
-                tracing::debug!(
-                    attempt_id = %attempt.id,
-                    ?err,
-                    "ci_watch: pre-spawn log fetch failed; excerpt will be absent",
-                );
-                return;
-            }
-        }
-    };
+    let excerpt = crate::ci_log_reader::gather_brief_excerpt(failures, make_reader, EXCERPT_READ_DEADLINE).await;
     if !excerpt.is_empty()
         && let Err(err) = work_db.set_ci_remediation_log_excerpt(&attempt.id, &excerpt)
     {

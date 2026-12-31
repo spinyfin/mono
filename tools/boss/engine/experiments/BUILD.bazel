@@ -1,0 +1,13 @@
+load("@rules_rust//rust:defs.bzl", "rust_library")
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "experiments",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "boss_experiments",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//tools/boss/engine/app:__pkg__"],
+    deps = ["//tools/boss/engine/feature-flags"],
+)

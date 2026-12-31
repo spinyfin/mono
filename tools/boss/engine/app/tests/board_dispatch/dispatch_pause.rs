@@ -589,7 +589,7 @@ async fn restored_focus_and_pause_readmit_after_reconnect_and_gate_change() {
         restarted.restore_dispatch_focus();
         assert!(restarted.work_db.review_batch(&batch_id).unwrap().is_none());
         assert!(restarted.work_db.list_dead_pr_review_candidates().unwrap().is_empty());
-        let held = boss_engine_merge_poller::test_support::sweep_deferred_review_admission(
+        let held = boss_engine_app_fixtures::merge_poller::sweep_deferred_review_admission(
             &restarted.work_db,
             &AdmissionEnqueuer,
         )
@@ -620,7 +620,7 @@ async fn restored_focus_and_pause_readmit_after_reconnect_and_gate_change() {
             .await;
             sole_response(&sink).await;
         }
-        let recovered = boss_engine_merge_poller::test_support::sweep_deferred_review_admission(
+        let recovered = boss_engine_app_fixtures::merge_poller::sweep_deferred_review_admission(
             &restarted.work_db,
             &AdmissionEnqueuer,
         )

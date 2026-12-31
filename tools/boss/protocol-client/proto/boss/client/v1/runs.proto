@@ -1,0 +1,367 @@
+syntax = "proto3";
+package boss.client.v1;
+
+import "boss/client/v1/work_catalog.proto";
+
+// Operator execution, proposal, and transcript read operations (local Unix
+// socket only; excluded from the iOS Swift proto bundle until a mobile client
+// needs them).
+service RunsService {
+  // Full execution history for a work item, oldest first, with fallback runs
+  // for failed executions lacking `last_error` and the item's reconciliation
+  // audit entries. Accepts canonical or friendly work-item references; returns
+  // the resolved `work_item_id`.
+  rpc ListExecutions(ListExecutionsRequest) returns (ListExecutionsResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  // Worker proposals from the durable ledger, newest first, optionally
+  // filtered. Absent `limit` means unlimited.
+  rpc ListWorkerProposals(ListWorkerProposalsRequest) returns (ListWorkerProposalsResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  // Full stored record for one worker proposal (`prp_...`).
+  rpc GetWorkerProposal(GetWorkerProposalRequest) returns (GetWorkerProposalResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  // Tail of a run or execution transcript, bounded by `lines` (0 = full
+  // transcript; remote hosts remain bounded by the existing remote tail byte
+  // limit). For TEXT/MARKDOWN formats the engine parses, driver-normalizes,
+  // and renders the events; for JSONL it returns raw lines.
+  rpc GetExecutionTranscript(GetExecutionTranscriptRequest) returns (GetExecutionTranscriptResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+}
+
+message ListExecutionsRequest {
+  string work_item_id = 1;
+  uint64 offset = 2;
+  uint64 reconciliation_offset = 3;
+}
+
+message ListExecutionsResponse {
+  string work_item_id = 1;
+  repeated ExecutionWithRuns executions = 2;
+  repeated TaskFieldAuditRow reconciliation = 3;
+  optional uint64 next_offset = 4;
+  optional uint64 next_reconciliation_offset = 5;
+}
+
+message ExecutionWithRuns {
+  WorkExecution execution = 1;
+  repeated WorkRun runs = 2;
+}
+
+enum ExecutionKind {
+  EXECUTION_KIND_UNSPECIFIED = 0;
+  EXECUTION_KIND_ANSWER_AGENT = 1;
+  EXECUTION_KIND_AUTOMATION_TRIAGE = 2;
+  EXECUTION_KIND_CHORE_IMPLEMENTATION = 3;
+  EXECUTION_KIND_CI_REMEDIATION = 4;
+  EXECUTION_KIND_CONFLICT_RESOLUTION = 5;
+  EXECUTION_KIND_INVESTIGATION_IMPLEMENTATION = 6;
+  EXECUTION_KIND_PR_REVIEW = 7;
+  EXECUTION_KIND_PR_REVIEW_GUIDE = 8;
+  EXECUTION_KIND_PRODUCT_DESIGN = 9;
+  EXECUTION_KIND_PROJECT_DESIGN = 10;
+  EXECUTION_KIND_PROGRESSION = 11;
+  EXECUTION_KIND_REVISION_IMPLEMENTATION = 12;
+  EXECUTION_KIND_TASK_IMPLEMENTATION = 13;
+}
+
+enum ExecutionStatus {
+  EXECUTION_STATUS_UNSPECIFIED = 0;
+  EXECUTION_STATUS_QUEUED = 1;
+  EXECUTION_STATUS_READY = 2;
+  EXECUTION_STATUS_WAITING_DEPENDENCY = 3;
+  EXECUTION_STATUS_CLAIMED = 4;
+  EXECUTION_STATUS_RUNNING = 5;
+  EXECUTION_STATUS_WAITING_HUMAN = 6;
+  EXECUTION_STATUS_WAITING_REVIEW = 7;
+  EXECUTION_STATUS_WAITING_MERGE = 8;
+  EXECUTION_STATUS_COMPLETED = 9;
+  EXECUTION_STATUS_FAILED = 10;
+  EXECUTION_STATUS_ABANDONED = 11;
+  EXECUTION_STATUS_CANCELLED = 12;
+  EXECUTION_STATUS_ORPHANED = 13;
+}
+
+message BranchNaming {
+  oneof kind {
+    bool boss_exec_prefix = 1;
+    bool opaque_hash = 2;
+    string custom_prefix = 3;
+  }
+}
+
+enum FamilyEnrolmentStatus {
+  FAMILY_ENROLMENT_STATUS_UNSPECIFIED = 0;
+  FAMILY_ENROLMENT_STATUS_ENROLLED = 1;
+  FAMILY_ENROLMENT_STATUS_MIXED = 2;
+  FAMILY_ENROLMENT_STATUS_STOPPED = 3;
+  FAMILY_ENROLMENT_STATUS_NOT_ENROLLED = 4;
+  FAMILY_ENROLMENT_STATUS_NOT_APPLICABLE = 5;
+  FAMILY_ENROLMENT_STATUS_NOT_RECORDED = 6;
+}
+
+message ExperimentArms {
+  map<string, string> entries = 1;
+}
+
+message ExperimentApplication {
+  bool applied = 1;
+  optional string reason = 2;
+  optional string channel = 3;
+}
+
+message ExperimentLaunch {
+  int64 launch_id = 1;
+  map<string, ExperimentApplication> applications = 2;
+}
+
+message FamilyExperiment {
+  FamilyEnrolmentStatus status = 1;
+  optional string counted_arm = 2;
+}
+
+message ExperimentFamily {
+  string root_id = 1;
+  bool report_eligible = 2;
+  optional string first_execution_id = 3;
+  optional ExperimentArms first_launch_arms = 4;
+  map<string, FamilyExperiment> experiments = 5;
+  FamilyEnrolmentStatus unlisted_status = 6;
+}
+
+message ExecutionExperiments {
+  optional ExperimentArms arms = 1;
+  optional ExperimentLaunch launch = 2;
+  optional ExperimentFamily family = 3;
+}
+
+message WorkExecution {
+  ExecutionExperiments experiments = 1;
+  string id = 2;
+  string work_item_id = 3;
+  optional string owning_task_id = 4;
+  optional string driver = 5;
+  optional string model = 6;
+  optional PlanEffortLevel effort_level = 7;
+  bool allow_dirty = 8;
+  BranchNaming branch_naming = 9;
+  string created_at = 10;
+  ExecutionKind kind = 11;
+  int64 pre_start_failure_count = 12;
+  optional string last_error = 13;
+  optional string superseded_by_pr = 14;
+  optional string host_id = 15;
+  optional string dispatch_wait_blocker_id = 16;
+  optional string created_via = 17;
+  bool launch_failed = 18;
+  bool force_launched = 19;
+  bool operator_forced_admission = 20;
+  optional string progression_disposition = 21;
+  bool prefer_is_soft = 22;
+  int64 priority = 23;
+  string repo_remote_url = 24;
+  ExecutionStatus status = 25;
+  int64 transient_failure_count = 26;
+  optional string completion_source = 27;
+  optional string cube_lease_id = 28;
+  optional string cube_repo_id = 29;
+  optional string cube_workspace_id = 30;
+  optional string dispatch_not_before = 31;
+  optional string dispatch_wait_reason = 32;
+  optional string dispatch_wait_since = 33;
+  optional string driver_runtime_state_json = 34;
+  optional string finished_at = 35;
+  optional string pr_head_before = 36;
+  optional string pr_head_after = 37;
+  optional string pr_url = 38;
+  optional string preferred_workspace_id = 39;
+  optional string started_at = 40;
+  optional string worker_branch_prefix = 41;
+  optional string workspace_path = 42;
+}
+
+message WorkRun {
+  optional string persona = 1;
+  string id = 2;
+  string agent_id = 3;
+  string execution_id = 4;
+  string created_at = 5;
+  string status = 6;
+  optional string artifacts_path = 7;
+  optional string error_text = 8;
+  optional string finished_at = 9;
+  optional string result_summary = 10;
+  optional string started_at = 11;
+  optional string transcript_path = 12;
+}
+
+message TaskFieldAuditRow {
+  string property = 1;
+  optional string old_value = 2;
+  optional string new_value = 3;
+  string actor = 4;
+  string basis = 5;
+  string changed_at = 6;
+  bool age_is_lower_bound = 7;
+  optional string reason_code = 8;
+  optional string detail = 9;
+  optional string operation_id = 10;
+  optional string execution_id = 11;
+  optional string failure_stamp = 12;
+  optional string failure_error = 13;
+  optional bool execution_ever_ran = 14;
+  optional bool item_ever_ran = 15;
+}
+
+enum ProposalKind {
+  PROPOSAL_KIND_UNSPECIFIED = 0;
+  PROPOSAL_KIND_ATTENTION = 1;
+  PROPOSAL_KIND_EFFORT_ESCALATION = 2;
+  PROPOSAL_KIND_BLOCKED = 3;
+  PROPOSAL_KIND_DEFERRED_SCOPE = 4;
+  PROPOSAL_KIND_FOLLOWUP_TASK = 5;
+  PROPOSAL_KIND_AUTOMATION_OUTCOME = 6;
+  PROPOSAL_KIND_PR_CREATED = 7;
+  PROPOSAL_KIND_PROJECT_PLAN = 8;
+  PROPOSAL_KIND_REVIEW_GUIDE = 9;
+  PROPOSAL_KIND_REVIEW_REPORT = 10;
+  PROPOSAL_KIND_REVIEW_VERDICT = 11;
+  PROPOSAL_KIND_FINDING_DISPOSITION = 12;
+  PROPOSAL_KIND_FINDING_DECISION = 13;
+  PROPOSAL_KIND_REVIEW_OUTCOMES = 14;
+  PROPOSAL_KIND_RUN_DONE = 15;
+  PROPOSAL_KIND_WAIT = 16;
+  PROPOSAL_KIND_REVISE = 17;
+  PROPOSAL_KIND_SUPERSEDE_REVISION = 18;
+  PROPOSAL_KIND_PRECURSOR = 19;
+  PROPOSAL_KIND_DEPEND = 20;
+  PROPOSAL_KIND_UNDEPEND = 21;
+  PROPOSAL_KIND_REDISPATCH = 22;
+  PROPOSAL_KIND_CLEAR_SIGNAL = 23;
+  PROPOSAL_KIND_ARCHIVE_REVISION = 24;
+  PROPOSAL_KIND_UNBLOCK = 25;
+  PROPOSAL_KIND_MERGE_INTENT_REVIEW = 26;
+}
+
+enum ProposalState {
+  PROPOSAL_STATE_UNSPECIFIED = 0;
+  PROPOSAL_STATE_PROPOSED = 1;
+  PROPOSAL_STATE_APPLIED = 2;
+  PROPOSAL_STATE_REJECTED = 3;
+  PROPOSAL_STATE_SUPERSEDED = 4;
+  PROPOSAL_STATE_EXPIRED = 5;
+}
+
+enum ProposalDecider {
+  PROPOSAL_DECIDER_UNSPECIFIED = 0;
+  PROPOSAL_DECIDER_POLICY = 1;
+  PROPOSAL_DECIDER_COORDINATOR = 2;
+  PROPOSAL_DECIDER_HUMAN = 3;
+}
+
+message WorkerProposal {
+  string id = 1;
+  string execution_id = 2;
+  string created_at = 3;
+  string idempotency_key = 4;
+  ProposalKind kind = 5;
+  string payload_json = 6;
+  ProposalState state = 7;
+  optional string applied_ref = 8;
+  optional string decided_at = 9;
+  optional ProposalDecider decided_by = 10;
+  optional string decision_reason = 11;
+  optional string work_item_id = 12;
+}
+
+message ListWorkerProposalsRequest {
+  optional string execution_id = 1;
+  optional string work_item_id = 2;
+  ProposalKind kind = 3;
+  ProposalState state = 4;
+  // Absent means unlimited.
+  optional uint64 limit = 5;
+  uint64 offset = 6;
+}
+
+message ListWorkerProposalsResponse {
+  repeated WorkerProposal proposals = 1;
+  optional uint64 next_offset = 2;
+}
+
+message GetWorkerProposalRequest {
+  string proposal_id = 1;
+}
+
+message GetWorkerProposalResponse {
+  WorkerProposal proposal = 1;
+}
+
+enum TranscriptFormat {
+  TRANSCRIPT_FORMAT_UNSPECIFIED = 0;
+  TRANSCRIPT_FORMAT_TEXT = 1;
+  TRANSCRIPT_FORMAT_JSONL = 2;
+  TRANSCRIPT_FORMAT_MARKDOWN = 3;
+}
+
+message TranscriptToolUse {
+  string name = 1;
+  string input_json = 2;
+}
+
+message TranscriptToolResult {
+  string output = 1;
+  bool is_error = 2;
+}
+
+message TranscriptSystemEvent {
+  optional string subtype = 1;
+  string body = 2;
+}
+
+message TranscriptEvent {
+  uint64 seq = 1;
+  optional string timestamp = 2;
+  optional string model = 3;
+  oneof kind {
+    string user_text = 4;
+    string assistant_text = 5;
+    string thinking = 6;
+    TranscriptToolUse tool_use = 7;
+    TranscriptToolResult tool_result = 8;
+    TranscriptSystemEvent system = 9;
+  }
+}
+
+message GetExecutionTranscriptRequest {
+  string run_id = 1;
+  // Number of lines to return from the end (0 = full transcript; remote hosts
+  // remain bounded by the existing remote tail byte limit).
+  uint64 lines = 2;
+  TranscriptFormat format = 3;
+  bool no_tools = 4;
+  // Starting offset for unary chunking: byte offset for TEXT/MARKDOWN, line
+  // index for JSONL, event index for UNSPECIFIED.
+  uint64 chunk_offset = 5;
+  // Optional per-chunk byte budget; 0 uses the server default (16 MiB) and
+  // larger values are clamped to the server default.
+  uint64 max_response_bytes = 6;
+}
+
+message GetExecutionTranscriptResponse {
+  string run_id = 1;
+  string transcript_path = 2;
+  repeated string lines = 3;
+  bool truncated = 4;
+  uint64 line_count = 5;
+  repeated TranscriptEvent events = 6;
+  optional string rendered = 7;
+  // Present when more chunks remain; pass back as `chunk_offset`.
+  optional uint64 next_chunk_offset = 8;
+}

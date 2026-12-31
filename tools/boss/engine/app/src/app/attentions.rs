@@ -9,16 +9,14 @@ use super::*;
 
 use boss_protocol::WorkAttentionItem;
 
-pub(super) async fn handle_create_attention_item(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_create_attention_item(ctx: Dispatch, req: rpc::CreateAttentionItem) {
     let Dispatch {
         work_db,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::CreateAttentionItem { input } = req else {
-        unreachable!()
-    };
+    let rpc::CreateAttentionItem { input } = req;
     {
         match work_db.create_attention_item(input) {
             Ok(item) => {
@@ -31,16 +29,14 @@ pub(super) async fn handle_create_attention_item(ctx: Dispatch, req: FrontendReq
     }
 }
 
-pub(super) async fn handle_list_attention_items(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_list_attention_items(ctx: Dispatch, req: rpc::ListAttentionItems) {
     let Dispatch {
         work_db,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::ListAttentionItems { execution_id } = req else {
-        unreachable!()
-    };
+    let rpc::ListAttentionItems { execution_id } = req;
     {
         match work_db.list_attention_items(&execution_id) {
             Ok(items) => {
@@ -57,16 +53,14 @@ pub(super) async fn handle_list_attention_items(ctx: Dispatch, req: FrontendRequ
     }
 }
 
-pub(super) async fn handle_get_attention_item(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_get_attention_item(ctx: Dispatch, req: rpc::GetAttentionItem) {
     let Dispatch {
         work_db,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::GetAttentionItem { id } = req else {
-        unreachable!()
-    };
+    let rpc::GetAttentionItem { id } = req;
     match work_db.get_attention_item(&id) {
         Ok(item) => {
             send_response(&sink, &request_id, FrontendEvent::AttentionItemResult { item });
@@ -77,7 +71,7 @@ pub(super) async fn handle_get_attention_item(ctx: Dispatch, req: FrontendReques
     }
 }
 
-pub(super) async fn handle_list_attention_items_for_work_item(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_list_attention_items_for_work_item(ctx: Dispatch, req: rpc::ListAttentionItemsForWorkItem) {
     let Dispatch {
         server_state,
         work_db,
@@ -85,9 +79,7 @@ pub(super) async fn handle_list_attention_items_for_work_item(ctx: Dispatch, req
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::ListAttentionItemsForWorkItem { work_item_id } = req else {
-        unreachable!()
-    };
+    let rpc::ListAttentionItemsForWorkItem { work_item_id } = req;
     let work_item_id = match server_state.resolve_work_item_id_with_db(&work_db, &work_item_id).await {
         Ok(id) => id,
         Err(err) => {
@@ -114,7 +106,7 @@ pub(super) async fn handle_list_attention_items_for_work_item(ctx: Dispatch, req
 /// Accept an open `deferred_scope` attention item without producing a
 /// followup task. See [`boss_work_db::WorkDb::resolve_deferred_scope_attention`]
 /// for the validation rules (must be kind `deferred_scope`, must be open).
-pub(super) async fn handle_accept_deferred_scope_attention(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_accept_deferred_scope_attention(ctx: Dispatch, req: rpc::AcceptDeferredScopeAttention) {
     let Dispatch {
         server_state,
         work_db,
@@ -122,9 +114,7 @@ pub(super) async fn handle_accept_deferred_scope_attention(ctx: Dispatch, req: F
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::AcceptDeferredScopeAttention { id } = req else {
-        unreachable!()
-    };
+    let rpc::AcceptDeferredScopeAttention { id } = req;
     match work_db.resolve_deferred_scope_attention(&id) {
         Ok(item) => {
             if let Some(product_id) = deferred_scope_item_product_id(&work_db, &item) {
@@ -148,7 +138,10 @@ pub(super) async fn handle_accept_deferred_scope_attention(ctx: Dispatch, req: F
 /// flip it to `converted`. See
 /// [`boss_work_db::WorkDb::create_task_from_deferred_scope_attention`] for
 /// how the new task's name/description/provenance are derived.
-pub(super) async fn handle_create_task_from_deferred_scope_attention(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_create_task_from_deferred_scope_attention(
+    ctx: Dispatch,
+    req: rpc::CreateTaskFromDeferredScopeAttention,
+) {
     let Dispatch {
         server_state,
         work_db,
@@ -157,9 +150,7 @@ pub(super) async fn handle_create_task_from_deferred_scope_attention(ctx: Dispat
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::CreateTaskFromDeferredScopeAttention { attention_id } = req else {
-        unreachable!()
-    };
+    let rpc::CreateTaskFromDeferredScopeAttention { attention_id } = req;
     match work_db.create_task_from_deferred_scope_attention(&attention_id) {
         Ok((item, task)) => {
             server_state
@@ -202,16 +193,14 @@ pub(super) async fn handle_create_task_from_deferred_scope_attention(ctx: Dispat
 /// List every open `deferred_scope` attention item across a product, each
 /// paired with the id of the work item whose execution recorded it. Backs
 /// the kanban review-lane card affordance (badge + popup).
-pub(super) async fn handle_list_deferred_scope_attentions(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_list_deferred_scope_attentions(ctx: Dispatch, req: rpc::ListDeferredScopeAttentions) {
     let Dispatch {
         work_db,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::ListDeferredScopeAttentions { product_id } = req else {
-        unreachable!()
-    };
+    let rpc::ListDeferredScopeAttentions { product_id } = req;
     match work_db.list_open_deferred_scope_attentions_for_product(&product_id) {
         Ok(items) => {
             send_response(
@@ -243,16 +232,14 @@ fn deferred_scope_item_product_id(work_db: &WorkDb, item: &WorkAttentionItem) ->
 /// The Notifications UI's merge-provenance affordance reads the
 /// `attention_merges` ledger for one canonical `Attention` id, on demand.
 /// Returns an empty list when no merges were recorded for that id.
-pub(super) async fn handle_list_attention_merges(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_list_attention_merges(ctx: Dispatch, req: rpc::ListAttentionMerges) {
     let Dispatch {
         work_db,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::ListAttentionMerges { attention_id } = req else {
-        unreachable!()
-    };
+    let rpc::ListAttentionMerges { attention_id } = req;
     match work_db.list_attention_merges_for_canonical(&attention_id) {
         Ok(merges) => {
             send_response(
@@ -267,7 +254,7 @@ pub(super) async fn handle_list_attention_merges(ctx: Dispatch, req: FrontendReq
     }
 }
 
-pub(super) async fn handle_list_attention_groups(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_list_attention_groups(ctx: Dispatch, req: rpc::ListAttentionGroups) {
     let Dispatch {
         server_state,
         work_db,
@@ -275,16 +262,13 @@ pub(super) async fn handle_list_attention_groups(ctx: Dispatch, req: FrontendReq
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::ListAttentionGroups {
+    let rpc::ListAttentionGroups {
         product_id,
         project_id,
         task_id,
         kind,
         state,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     // `product_id` is always the canonical id the app's chooser reports
     // (see `FrontendRequest::ListAttentionGroups`), never a short id, so
     // it is left as-is. `project_id`/`task_id` are caller-supplied
@@ -338,16 +322,14 @@ pub(super) async fn handle_list_attention_groups(ctx: Dispatch, req: FrontendReq
     }
 }
 
-pub(super) async fn handle_get_attention_group(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_get_attention_group(ctx: Dispatch, req: rpc::GetAttentionGroup) {
     let Dispatch {
         work_db,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::GetAttentionGroup { id } = req else {
-        unreachable!()
-    };
+    let rpc::GetAttentionGroup { id } = req;
     {
         let fetched = work_db.get_attention_group(&id).and_then(|group| {
             let members = work_db.list_attentions_for_group(&group.id)?;
@@ -368,7 +350,7 @@ pub(super) async fn handle_get_attention_group(ctx: Dispatch, req: FrontendReque
     }
 }
 
-pub(super) async fn handle_create_attention(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_create_attention(ctx: Dispatch, req: rpc::CreateAttention) {
     let Dispatch {
         server_state,
         work_db,
@@ -376,9 +358,7 @@ pub(super) async fn handle_create_attention(ctx: Dispatch, req: FrontendRequest)
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::CreateAttention { input } = req else {
-        unreachable!()
-    };
+    let rpc::CreateAttention { input } = req;
     {
         match work_db.create_attention(*input) {
             Ok((attention, group)) => {
@@ -403,7 +383,7 @@ pub(super) async fn handle_create_attention(ctx: Dispatch, req: FrontendRequest)
     }
 }
 
-pub(super) async fn handle_answer_attention(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_answer_attention(ctx: Dispatch, req: rpc::AnswerAttention) {
     let Dispatch {
         server_state,
         work_db,
@@ -413,15 +393,12 @@ pub(super) async fn handle_answer_attention(ctx: Dispatch, req: FrontendRequest)
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::AnswerAttention {
+    let rpc::AnswerAttention {
         id,
         answer,
         skip,
         dismiss,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     let actor = if server_state.classify_peer(peer_pid).is_worker() {
         boss_protocol::LAST_STATUS_ACTOR_ENGINE
     } else {
@@ -526,7 +503,7 @@ pub(super) async fn handle_answer_attention(ctx: Dispatch, req: FrontendRequest)
     }
 }
 
-pub(super) async fn handle_dismiss_attention(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_dismiss_attention(ctx: Dispatch, req: rpc::DismissAttention) {
     let Dispatch {
         server_state,
         work_db,
@@ -534,9 +511,7 @@ pub(super) async fn handle_dismiss_attention(ctx: Dispatch, req: FrontendRequest
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::DismissAttention { id, reason } = req else {
-        unreachable!()
-    };
+    let rpc::DismissAttention { id, reason } = req;
     {
         match work_db.dismiss_attention(&id, reason) {
             Ok(group) => {
@@ -564,7 +539,7 @@ pub(super) async fn handle_dismiss_attention(ctx: Dispatch, req: FrontendRequest
     }
 }
 
-pub(super) async fn handle_action_attention_group(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_action_attention_group(ctx: Dispatch, req: rpc::ActionAttentionGroup) {
     let Dispatch {
         server_state,
         sink,
@@ -573,14 +548,11 @@ pub(super) async fn handle_action_attention_group(ctx: Dispatch, req: FrontendRe
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::ActionAttentionGroup {
+    let rpc::ActionAttentionGroup {
         id,
         skip_unanswered,
         member_overrides,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     let actor = if server_state.classify_peer(peer_pid).is_worker() {
         boss_protocol::LAST_STATUS_ACTOR_ENGINE
     } else {
@@ -996,7 +968,7 @@ mod submission_tests {
                 };
                 handle_answer_attention(
                     dispatch(&state, &sink, peer),
-                    FrontendRequest::AnswerAttention {
+                    rpc::AnswerAttention {
                         id: member_id,
                         answer: Some("Stop".into()),
                         skip: false,
@@ -1006,7 +978,7 @@ mod submission_tests {
                 .await;
                 handle_action_attention_group(
                     dispatch(&state, &sink, peer),
-                    FrontendRequest::ActionAttentionGroup {
+                    rpc::ActionAttentionGroup {
                         id: group_id.clone(),
                         skip_unanswered: false,
                         member_overrides: Default::default(),
@@ -1095,7 +1067,7 @@ mod submission_tests {
         let sink = crate::app::tests::make_session_sink();
         handle_answer_attention(
             dispatch(&state, &sink, None),
-            FrontendRequest::AnswerAttention {
+            rpc::AnswerAttention {
                 id: member.id.clone(),
                 answer: None,
                 skip: true,

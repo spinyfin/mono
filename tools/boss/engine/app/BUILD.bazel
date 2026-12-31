@@ -8,6 +8,8 @@ load(
     "APP_TEST_SWAPS",
     "app_fixture_aliases",
 )
+load("//tools/boss/engine/core:tests/attention_sources.bzl", "attention_sources")
+load("//tools/rustc-profile:defs.bzl", "RUSTC_PROFILE_ENV", "RUSTC_SELF_PROFILE_EVENTS")
 
 exports_files(["Cargo.toml"])
 
@@ -59,6 +61,7 @@ APP_DEPS = [
     "//tools/boss/engine/effort",
     "//tools/boss/engine/event-bus",
     "//tools/boss/engine-handoff",
+    "//tools/boss/engine/experiments",
     "//tools/boss/engine/feature-flags",
     "//tools/boss/engine/frame-lanes",
     "//tools/boss/engine/gh-invocation",
@@ -92,7 +95,9 @@ APP_DEPS = [
     "//tools/boss/engine/worker-policy",
     "//tools/boss/gh_telemetry",
     "//tools/boss/engine/capture",
+    "//tools/boss/engine/callback-registry",
     "//tools/boss/github",
+    "//tools/boss/http_retry",
     "//tools/boss/credential-store",
     "//tools/boss/log-files",
     "//tools/boss/protocol",
@@ -105,9 +110,7 @@ APP_DEPS = [
 
 _APP_PRODUCTION_SWAPS = APP_TEST_SWAPS + ["//tools/boss/engine/core:runtime"]
 
-APP_FIXTURE_LIB_DEPS = [d for d in APP_DEPS if d not in _APP_PRODUCTION_SWAPS] + APP_TEST_DEPS + [
-    "//tools/boss/worker-processes",
-]
+APP_FIXTURE_LIB_DEPS = [d for d in APP_DEPS if d not in _APP_PRODUCTION_SWAPS] + APP_TEST_DEPS
 
 rust_library(
     name = "app",
@@ -117,6 +120,7 @@ rust_library(
     edition = "2024",
     rustc_env = {"BOSS_ENGINE_BAZEL_RUN_COMMAND": ENGINE_BINARY_BAZEL_RUN_COMMAND},
     visibility = ["//tools/boss/engine/core:__pkg__"],
+    zself_profile_events = RUSTC_SELF_PROFILE_EVENTS,
     deps = APP_DEPS + all_crate_deps(
         cargo_only = True,
         normal = True,
@@ -142,6 +146,7 @@ rust_library(
     edition = "2024",
     rustc_env = {"BOSS_ENGINE_BAZEL_RUN_COMMAND": ENGINE_BINARY_BAZEL_RUN_COMMAND},
     visibility = ["//tools/boss/engine/app-fixtures:__pkg__"],
+    zself_profile_events = RUSTC_SELF_PROFILE_EVENTS,
     deps = APP_FIXTURE_LIB_DEPS + all_crate_deps(
         cargo_only = True,
         normal = True,
@@ -462,6 +467,7 @@ rust_test(
         "//tools/boss/engine/capture:test_support": "boss_engine_capture",
     },
     compile_data = [
+        "//tools/boss/comment_anchor:testdata/selection_revision_fixture.json",
         "//tools/boss/engine/driver:kiro_throttle_turn_end_credits",
         "//tools/boss/engine/driver:kiro_throttle_turn_end_requests",
     ],
@@ -490,9 +496,10 @@ rust_test(
     rustc_env = {
         "KIRO_THROTTLE_TURN_END_CREDITS": "$(execpath //tools/boss/engine/driver:kiro_throttle_turn_end_credits)",
         "KIRO_THROTTLE_TURN_END_REQUESTS": "$(execpath //tools/boss/engine/driver:kiro_throttle_turn_end_requests)",
-    },
+    } | RUSTC_PROFILE_ENV,
     shard_count = 8,
     visibility = ["//tools/boss/engine/core:__pkg__"],
+    zself_profile_events = RUSTC_SELF_PROFILE_EVENTS,
     deps = ["//tools/boss/engine/capture:test_support"] + APP_TEST_DEPS + [
         "//tools/boss/engine/app-test-fakes",
         "//tools/boss/engine/app-test-support",
@@ -503,7 +510,6 @@ rust_test(
         "//tools/boss/engine/task-scope",
         "//tools/boss/engine/test-git",
         "//tools/boss/protocol-spoke",
-        "//tools/boss/worker-processes",
     ] + all_crate_deps(
         cargo_only = True,
         normal = True,
@@ -607,6 +613,7 @@ rust_test(
     srcs = glob(["tests/probe_progress/**/*.rs"]),
     aliases = app_fixture_aliases(_PROBE_PROGRESS_DEPS),
     compile_data = [
+        "//tools/boss/comment_anchor:testdata/selection_revision_fixture.json",
         "//tools/boss/engine/driver:kiro_throttle_turn_end_credits",
         "//tools/boss/engine/driver:kiro_throttle_turn_end_requests",
     ],
@@ -644,6 +651,31 @@ rust_test(
     ),
 )
 
+rust_test(
+    name = "production_fixture_controls_test",
+    size = "small",
+    srcs = ["tests/production_fixture_controls.rs"],
+    crate_root = "tests/production_fixture_controls.rs",
+    edition = "2024",
+    env = {"HOME": "/tmp"},
+    visibility = ["//visibility:private"],
+    deps = [
+        ":app",
+        "//tools/boss/command-runner",
+        "//tools/boss/credential-store",
+        "//tools/boss/engine/core:runtime",
+        "//tools/boss/engine/driver",
+        "//tools/boss/engine/service-fixture-adapters",
+        "//tools/boss/engine/work-db",
+        "//tools/boss/protocol",
+        "//tools/boss/tmux",
+        "@mono_crates_rs//async-trait",
+        "@mono_crates_rs//serde_json",
+        "@mono_crates_rs//tempfile",
+        "@mono_crates_rs//tokio",
+    ],
+)
+
 # Compile one recipe against the production queue and the existing app fixture
 # adapter together; neither library is rebuilt with another fixture variant.
 rust_test(
@@ -661,5 +693,64 @@ rust_test(
         "//tools/boss/protocol",
         "@mono_crates_rs//async-trait",
         "@mono_crates_rs//tokio",
+    ],
+)
+
+_PHONE_MERGE_DEPS = [
+    "//tools/boss/protocol-client",
+    "//tools/boss/engine/execution-contracts:execution_contracts_test_support",
+    "//tools/boss/engine/app-fixtures",
+    ":app_test_support",
+    "//tools/boss/engine/client-auth",
+    "//tools/boss/engine/client-grpc",
+    "//tools/boss/engine/core:runtime_test_support",
+    "//tools/boss/engine/feature-flags",
+    "//tools/boss/engine/recovery",
+    "//tools/boss/engine/merge-poller:merge_poller_test_support",
+    "//tools/boss/engine/work-db:work_db_test_support",
+    "//tools/boss/protocol",
+    "//tools/boss/trunk_client",
+]
+
+rust_test(
+    name = "phone_merge_test",
+    size = "small",
+    timeout = "moderate",
+    srcs = glob(["tests/phone_merge/**/*.rs"]),
+    aliases = app_fixture_aliases(_PHONE_MERGE_DEPS),
+    crate_root = "tests/phone_merge/main.rs",
+    edition = "2024",
+    visibility = ["//visibility:private"],
+    deps = _PHONE_MERGE_DEPS + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+attention_sources(
+    name = "flag_wiring_sources",
+    deps = [":app"],
+)
+
+rust_test(
+    name = "flag_wiring_test",
+    size = "small",
+    srcs = [
+        "tests/flag_wiring_scan/mod.rs",
+        "tests/flag_wiring_test.rs",
+    ],
+    crate_root = "tests/flag_wiring_test.rs",
+    data = [
+        ":flag_wiring_sources",
+        "//tools/boss/engine/feature-flags:declaration_srcs",
+    ],
+    edition = "2024",
+    deps = [
+        ":app",
+        "//tools/boss/engine/feature-flags",
+        "@mono_crates_rs//syn",
+        "@mono_crates_rs//tempfile",
+        "@mono_crates_rs//toml",
     ],
 )

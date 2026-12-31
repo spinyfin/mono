@@ -1,7 +1,34 @@
+import CryptoKit
 import DiffModel
 import Foundation
 
 enum FixtureVerification {
+    /// The patch's Git blob identities cover bytes outside its visible hunks,
+    /// catching a later merge parent's unrelated edits as well as wrong context.
+    static func sourceBlobs(_ document: DiffDocument, original: DiffDocument) throws {
+        let pattern = try NSRegularExpression(pattern: #"(?m)^index ([0-9a-f]+)\.\.([0-9a-f]+)"#)
+        for file in document.files {
+            guard let source = original.files.first(where: { $0.id == file.id }) else { throw PrototypeError("Missing source file") }
+            let raw = String(decoding: original.bytes[source.rawByteRange], as: UTF8.self)
+            guard let match = pattern.firstMatch(in: raw, range: NSRange(raw.startIndex..., in: raw)) else {
+                throw PrototypeError("Missing original blob identities")
+            }
+            for (side, group) in [(DiffSide.old, 1), (.new, 2)] {
+                let expected = (raw as NSString).substring(with: match.range(at: group))
+                let content = document.fullContent(for: file, side: side) ?? Data()
+                if expected.allSatisfy({ $0 == "0" }) {
+                    guard content.isEmpty else { throw PrototypeError("Absent side has contents") }
+                    continue
+                }
+                let bytes = Data("blob \(content.count)\0".utf8) + content
+                let actual = Insecure.SHA1.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+                guard actual.hasPrefix(expected) else {
+                    throw PrototypeError("Fixture differs from original \(side) blob: \(file.id), expected \(expected), got \(actual)")
+                }
+            }
+        }
+    }
+
     static func check(_ passage: Passage, sample: ReviewSample, excerpt: DiffDocument) throws {
         for range in passage.keyRanges {
             guard let file = excerpt.files.first(where: { $0.id.newPath == range.path }),
@@ -17,7 +44,11 @@ enum FixtureVerification {
                 }
             }
         }
-        let visible = String(decoding: excerpt.bytes, as: UTF8.self)
+        let visible = excerpt.files.map { file in
+            (file.id.newPath ?? "") + "\n" + file.hunks.flatMap(\.lines).compactMap {
+                excerpt.text(in: $0.byteRange)
+            }.joined(separator: "\n")
+        }.joined(separator: "\n")
         for reference in passage.elsewhere {
             guard passage.explanation.localizedCaseInsensitiveContains("elsewhere")
                 || passage.explanation.contains("omitted") else {

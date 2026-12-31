@@ -1,10 +1,13 @@
 //! Server constructors shared by proposal integration suites.
 
 pub use super::ServerStateOverrides;
+#[doc(inline)]
 pub use super::TestServer as ServerState;
+#[doc(inline)]
 pub use super::TestServer;
 #[cfg(test)]
 pub use super::test_credentials;
+#[doc(inline)]
 pub use crate::app::Credentials;
 use anyhow::Result;
 use boss_engine_runtime::config::RuntimeConfig;
@@ -16,17 +19,6 @@ use std::sync::Arc;
 #[cfg(test)]
 pub fn test_server_state() -> (Arc<ServerState>, tempfile::TempDir) {
     test_server_state_with_overrides(ServerStateOverrides::default())
-}
-
-#[cfg(test)]
-pub fn test_server_state_with_flag_registries(
-    flags: Vec<boss_feature_flags::FeatureFlagSpec>,
-    experiments: Vec<boss_feature_flags::ExperimentSpec>,
-) -> (Arc<ServerState>, tempfile::TempDir) {
-    test_server_state_with_overrides(ServerStateOverrides {
-        feature_flag_registries: Some((flags, experiments)),
-        ..Default::default()
-    })
 }
 
 #[cfg(test)]
@@ -114,13 +106,6 @@ pub fn test_server_state_with_fakes_pr_detector_and_verifier(
 pub use super::proposal_fakes::{FixedPrDetector, PerPrHeadRefVerifier, SettableHeadRefVerifier};
 
 #[cfg(test)]
-pub fn test_server_state_with_fakes_and_branch_verifier(
-    branch_verifier: Arc<dyn boss_engine_completion::BranchVerifier>,
-) -> (Arc<ServerState>, tempfile::TempDir) {
-    test_server_state_with_fakes_branch_verifier_and_pr_state(branch_verifier, None)
-}
-
-#[cfg(test)]
 pub fn test_server_state_with_fakes_branch_verifier_and_pr_state(
     branch_verifier: Arc<dyn boss_engine_completion::BranchVerifier>,
     pr_state_checker: Option<Arc<dyn boss_work_db::PrStateChecker>>,
@@ -134,21 +119,9 @@ pub fn test_server_state_with_fakes_branch_verifier_and_pr_state(
     (Arc::new(state), temp)
 }
 
-/// Register a worker with activity at
-/// [`boss_protocol::WorkerActivity::Working`] (a PreToolUse with no
-/// balancing Stop). Used to assert the typed-input guard refuses
-/// mid-turn injection.
-#[cfg(test)]
-pub fn register_working_worker(server_state: &ServerState, run_id: &str, slot_id: u8) {
-    register_working_worker_inner(&server_state.inner, run_id, slot_id);
-}
-
-#[cfg(test)]
-pub(in crate::app) fn register_working_worker_inner(server_state: &crate::app::ServerState, run_id: &str, slot_id: u8) {
-    boss_engine_app_test_support::worker_helpers::register_working_worker(server_state, run_id, slot_id);
-}
-
 impl TestServer {
+    /// Fixture-only forwarder of the production `refresh_decisions` operation. Shipped binaries
+    /// must not call this.
     pub async fn refresh_decisions(&self, force: bool) {
         use crate::app::decision_notifications::DecisionNotifications;
         self.topic_broker.refresh_decisions(&self.work_db, force).await;
@@ -164,6 +137,8 @@ impl TestServer {
         Self::new_arc_with_credentials(cfg, app_pid, control_token, overrides, test_credentials())
     }
 
+    /// Fixture-only forwarder of the production `new_arc_with_credentials` operation. Shipped
+    /// binaries must not call this.
     pub fn new_arc_with_credentials(
         cfg: Arc<RuntimeConfig>,
         app_pid: Option<libc::pid_t>,
@@ -176,18 +151,26 @@ impl TestServer {
         Ok(Arc::new(super::wrap_state(state)))
     }
 
+    /// Fixture-only forwarder of the production `set_bg_coordinator_pid` operation. Shipped
+    /// binaries must not call this.
     pub fn set_bg_coordinator_pid(&self, pid: Option<libc::pid_t>) {
         self.inner.set_bg_coordinator_pid(pid);
     }
 
+    /// Fixture-only forwarder of the production `bind_gatekeeper_event` operation. Shipped binaries
+    /// must not call this.
     pub fn bind_gatekeeper_event(&self, binding: Option<boss_work_db::gatekeeper_guard::GatekeeperBinding>) {
         self.inner.bind_gatekeeper_event(binding);
     }
 
+    /// Fixture-only forwarder of the production `classify_peer` operation. Shipped binaries must
+    /// not call this.
     pub fn classify_peer(&self, pid: Option<libc::pid_t>) -> crate::app::PeerClass {
         self.inner.classify_peer(pid)
     }
 
+    /// Fixture-only forwarder of the production `live_worker_states_snapshot` operation. Shipped
+    /// binaries must not call this.
     pub fn live_worker_states_snapshot(&self) -> Vec<boss_protocol::LiveWorkerState> {
         self.inner.live_worker_states_snapshot()
     }

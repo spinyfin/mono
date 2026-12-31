@@ -1180,14 +1180,11 @@ final class EngineClient: @unchecked Sendable {
             let projects = (payload["projects"] as? [[String: Any]] ?? []).compactMap(parseProject)
             emit(.projectsList(productId: productId, projects: projects))
         case "work_tree":
-            let repositoryHistory = doneRequests.takeRepositoryRequest(envelopeRequestId)
             let selection = doneRequests.take(requestID: envelopeRequestId)
             let revision = envelope["revision"] as? UInt64
             let snapshot: ParsedWorkTreeDeltaCache.Snapshot
-            let repositoryURLs: [String]?
             if let predecodedSnapshot {
                 snapshot = predecodedSnapshot
-                repositoryURLs = nil
             } else {
                 guard let productPayload = payload["product"] as? [String: Any],
                       let product = parseProduct(productPayload)
@@ -1199,14 +1196,13 @@ final class EngineClient: @unchecked Sendable {
                 let doneReferences = (payload["dependency_refs"] as? [[String: Any]] ?? []).compactMap {
                     parseTask(ParsedWorkTreeDeltaCache.enrichReference($0, productID: product.id))
                 }
-                if doneCountsOnly || repositoryHistory {
+                if doneCountsOnly {
                     snapshot = ParsedWorkTreeDeltaCache.Snapshot(
                         product: product, projects: [], tasks: [], chores: [], taskRuntimes: [],
                         dependencies: [], ideas: [], attentionItems: [], attentionGroups: [],
                         attentionMembers: [], plannerRuns: [], doneSummaries: doneSummaries,
                         doneReferences: doneReferences, parsedTaskCount: 0, parsedChoreCount: 0
                     )
-                    repositoryURLs = repositoryHistory ? Self.repositoryURLs(in: payload) : nil
                 } else {
                     let projects = (payload["projects"] as? [[String: Any]] ?? []).compactMap(parseProject)
                     let tasks = (payload["tasks"] as? [[String: Any]] ?? []).compactMap(parseTask)
@@ -1234,7 +1230,6 @@ final class EngineClient: @unchecked Sendable {
                         parsedTaskCount: tasks.count,
                         parsedChoreCount: chores.count
                     )
-                    repositoryURLs = nil
                 }
             }
             let doneMetadata = WorkDoneMetadata(
@@ -1244,10 +1239,9 @@ final class EngineClient: @unchecked Sendable {
                 countsOnly: doneCountsOnly,
                 deltaSequence: deltaSequence,
                 deltaBaseSequence: deltaBaseSequence,
-                repositoryURLs: repositoryURLs,
                 changedItemIDs: snapshot.changedItemIDs
             )
-            if doneCountsOnly || repositoryHistory {
+            if doneCountsOnly {
                 emit(.workTree(product: snapshot.product, projects: [], tasks: [], chores: [], taskRuntimes: [],
                                dependencies: [], ideas: [], requestId: envelopeRequestId,
                                revision: revision, doneMetadata: doneMetadata))
@@ -1885,8 +1879,7 @@ final class EngineClient: @unchecked Sendable {
             emit(.engineHealthResult(
                 apiKeyPresent: apiKeyPresent,
                 issues: issues,
-                conditions: conditions,
-                conditionsEnabled: Self.optionalBool(from: report, key: "conditions_enabled") ?? false
+                conditions: conditions
             ))
         case "driver_traffic_split_result":
             let raw = payload["split"] as? [String: Any] ?? [:]
@@ -2036,6 +2029,24 @@ final class EngineClient: @unchecked Sendable {
                 emit(.workItemCostReport(report: report, requestId: envelopeRequestId))
             } else {
                 emit(.error(message: "received invalid work_item_cost_report payload", requestId: envelopeRequestId))
+            }
+        case "route_decisions":
+            if let raw = payload["decisions"], let decisions = RouteDecision.parseList(raw) {
+                emit(.routeDecisions(decisions: decisions, requestId: envelopeRequestId))
+            } else {
+                emit(.error(message: "received invalid route_decisions payload", requestId: envelopeRequestId))
+            }
+        case "execution_route_decisions":
+            let executionId = payload["execution_id"] as? String ?? ""
+            if let raw = payload["decisions"], let decisions = RouteDecision.parseList(raw) {
+                emit(.executionRouteDecisions(
+                    executionId: executionId, decisions: decisions, requestId: envelopeRequestId
+                ))
+            } else {
+                emit(.error(
+                    message: "received invalid execution_route_decisions payload",
+                    requestId: envelopeRequestId
+                ))
             }
         case "work_item_history":
             if let raw = payload["history"], let history = WorkItemHistory.parse(raw) {
@@ -2418,10 +2429,10 @@ final class EngineClient: @unchecked Sendable {
             guard let outcomePayload = payload["outcome"] as? [String: Any],
                   let outcome = decodeWire(ReviseDocOutcome.self, from: outcomePayload)
             else {
-                emit(.error(message: "received invalid comments_revise_doc_result payload"))
+                emit(.error(message: "received invalid comments_revise_doc_result payload", requestId: envelopeRequestId))
                 break
             }
-            emit(.commentsReviseDocResult(outcome: outcome))
+            emit(.commentsReviseDocResult(outcome: outcome, requestId: envelopeRequestId))
         case "coordinator_chat_result":
             guard let outcomePayload = payload["outcome"] as? [String: Any],
                   let outcome = parseCoordinatorChatOutcome(outcomePayload)

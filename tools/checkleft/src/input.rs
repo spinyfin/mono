@@ -117,7 +117,8 @@ impl ChangeSet {
         self
     }
 
-    pub fn with_file_line_delta(mut self, path: PathBuf, delta: FileLineDelta) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_file_line_delta(mut self, path: PathBuf, delta: FileLineDelta) -> Self {
         self.file_line_deltas.insert(path, delta);
         self
     }
@@ -180,14 +181,6 @@ impl FileDiff {
             delta.removed_lines = delta.removed_lines.saturating_add(hunk.removed_lines);
         }
         delta
-    }
-
-    /// Whether post-image line `line` (1-based) falls inside one of this diff's
-    /// added-line ranges.
-    pub fn contains_added_line(&self, line: u32) -> bool {
-        self.added_line_ranges
-            .iter()
-            .any(|&(start, end)| line >= start && line <= end)
     }
 }
 

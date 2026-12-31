@@ -6,7 +6,9 @@ import DiffModel
 /// their code scrolls sideways. Clicking a file header collapses or expands
 /// the file. Source text can be selected with the mouse or keyboard and copied,
 /// from one column at a time when side by side. `]` and `[` go to the next and
-/// previous file, `n` and `p` to the next and previous hunk.
+/// previous file, `n` and `p` to the next and previous hunk. `=` or `+` reveals
+/// 20 more unchanged lines at the nearest gap, `*` the rest of that gap, and `-`
+/// the file's original hunks.
 @MainActor
 public final class DiffNSView: NSView {
     /// Each new document snapshot is laid out again. Collapsed files and the
@@ -39,6 +41,11 @@ public final class DiffNSView: NSView {
     /// Set before `document`: a change takes effect with the next snapshot.
     public var contents: (any DiffContentProvider)?
 
+    /// Initial context for files not yet drawn. Set before the next document.
+    /// Default preserves the supplied patch; late parsing never expands a file
+    /// that the reader has already seen.
+    public var contextPolicy: DiffContextPolicy = .patch
+
     /// Called when a different file reaches the top of the view.
     public var onVisibleFileChange: ((DiffFileID) -> Void)?
 
@@ -50,8 +57,9 @@ public final class DiffNSView: NSView {
         }
     }
 
-    /// Soft-wraps `.md` / `.markdown` files inside the column. Other files never
-    /// wrap. Default on; turning it off restores sideways scrolling for Markdown.
+    /// Soft-wraps Markdown files and prose in comments / multi-line strings
+    /// inside the column. Code and mixed lines stay on one line. Default on;
+    /// turning it off restores sideways scrolling for everything.
     public var wrapsLines = true {
         didSet {
             if wrapsLines != oldValue { changeWrapsLines() }
@@ -65,6 +73,20 @@ public final class DiffNSView: NSView {
     /// when `showsMoves` is false.
     public var moves: DiffMoves { model?.moves ?? .empty }
 
+    /// Names to mark, on lines of `document`. They are not checked against the
+    /// text, so replace them along with the document. Empty by default, when the
+    /// view tracks no pointer movement and does no work for them.
+    public var annotations: [DiffAnnotation] = [] {
+        didSet {
+            if annotations != oldValue { canvas.setAnnotations(annotations) }
+        }
+    }
+
+    /// What the user does with `annotations`, and when to close what a host
+    /// opened for it. Called on the main actor as it happens, possibly while the
+    /// view is laying out: do not change the view from `dismissed`.
+    public var onAnnotationEvent: ((DiffAnnotationEvent) -> Void)?
+
     /// The file at the top of the view, or the last one `scroll(to:)` asked for
     /// until the view scrolls again.
     public private(set) var visibleFile: DiffFileID?
@@ -77,13 +99,17 @@ public final class DiffNSView: NSView {
         didSet {
             canvas.layoutModel = model
             stickyHeader.layoutModel = model
+            if !suppressAnnotationDismissal {
+                canvas.dismissAnnotations(.geometryChanged)
+            }
         }
     }
+    private var suppressAnnotationDismissal = false
     /// Kept while the offset stays put, so a file too near the end to reach the
     /// top still counts as visible after it is asked for.
     var request: (file: Int, offset: CGFloat)?
     /// The hunk last gone to, while the view stays where that put it.
-    var hunkCursor: (row: DiffRowPosition, offset: CGFloat)?
+    package var hunkCursor: (row: DiffRowPosition, offset: CGFloat)?
     /// What the last mode switch kept at the top.
     var modeAnchor: DiffTopAnchor?
     /// Where `copy` writes.
@@ -93,7 +119,10 @@ public final class DiffNSView: NSView {
     /// The widest text seen, which sizes horizontal scrolling.
     private var textWidth: CGFloat = 0
     private var lastOriginX: CGFloat = 0
+    /// Tells a scroll from a resize.
+    private var lastClipBounds = CGRect.zero
     private var measuring = false
+    private var measurementGeneration: UInt64 = 0
     /// Set while the content has changed but the offset is not yet where it
     /// belongs, so no file is reported for it.
     private(set) var isRepositioning = false
@@ -161,12 +190,19 @@ public final class DiffNSView: NSView {
         canvas.onClickHeader = { [weak self] in self?.toggle(file: $0) }
         canvas.onClickMoveLabel = { [weak self] in self?.scroll(to: $0) }
         canvas.onClickSourceFile = { [weak self] in self?.scroll(to: $0) }
+        canvas.onClickContext = { [weak self] in
+            self?.expandContextFromControl($0.amount, file: $0.file, gap: $0.gap)
+        }
+        canvas.onResetContext = { [weak self] in self?.resetContext(file: $0) }
         canvas.onMouseDown = { [weak self] in
             guard let self else { return }
             window?.makeFirstResponder(self)
         }
+        canvas.onAnnotationEvent = { [weak self] in self?.onAnnotationEvent?($0) }
+        canvas.onPerformAnnotation = { [weak self] in self?.performAnnotation($0, by: .accessibility) ?? false }
         stickyHeader.onClick = { [weak self] in self?.toggle(file: $0) }
         stickyHeader.onClickSourceFile = { [weak self] in self?.scroll(to: $0) }
+        stickyHeader.onResetContext = { [weak self] in self?.resetContext(file: $0) }
         canvas.onWiderContent = { [weak self] width in
             // Resizing during a draw is not allowed.
             Task { self?.widen(to: width) }
@@ -305,7 +341,15 @@ public final class DiffNSView: NSView {
         flushDeferredWrapping()
     }
 
+    public override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil { canvas.dismissAnnotations(.geometryChanged) }
+    }
+
     private func reload() {
+        canvas.displayedFiles.removeAll()
+        canvas.dismissAnnotations(.documentChanged)
+        canvas.annotations.focused = nil
         let previous = model
         let top = scrollView.contentView.bounds.minY
         let anchor = previous.flatMap { old in
@@ -367,19 +411,31 @@ public final class DiffNSView: NSView {
         needsLayout = true
     }
 
-    /// Finds the widest line off the main thread, to size horizontal scrolling.
-    private func measure(_ layout: DiffLayout) {
+    /// Finds the widest unwrapped line off the main thread, to size horizontal scrolling.
+    func measure(_ layout: DiffLayout, shrink: Bool = false) {
         let documents = layout.documents
         let snapshot = layout.document.snapshotID
         let wrappingMarkdown = layout.wrapsLines
+        let wrapInfo = layout.wrapsLines ? layout.wrapInfoByFileID : [:]
+        measurementGeneration &+= 1
+        let generation = measurementGeneration
         measuring = true
         Task { [weak self] in
             let columns = await Task.detached {
-                documents.map { DiffLayout.widestLine(in: $0, wrappingMarkdown: wrappingMarkdown) }.max() ?? 0
+                documents.map {
+                    DiffLayout.widestLine(in: $0, wrappingMarkdown: wrappingMarkdown, wrapInfo: wrapInfo)
+                }.max() ?? 0
             }.value
-            guard let self, let model, model.document.snapshotID == snapshot else { return }
+            guard let self, measurementGeneration == generation,
+                  let model, model.document.snapshotID == snapshot else { return }
             measuring = false
-            widen(to: CGFloat(columns) * model.metrics.advance)
+            let measured = CGFloat(columns) * model.metrics.advance
+            if shrink {
+                textWidth = measured
+                updateGeometry()
+            } else {
+                widen(to: measured)
+            }
         }
     }
 
@@ -545,6 +601,13 @@ public final class DiffNSView: NSView {
     }
 
     @objc private func clipDidChange() {
+        let bounds = scrollView.contentView.bounds
+        if bounds.size != lastClipBounds.size {
+            canvas.dismissAnnotations(.geometryChanged)
+        } else if bounds.origin != lastClipBounds.origin {
+            canvas.dismissAnnotations(.scrolled)
+        }
+        lastClipBounds = bounds
         // Scroll bars that take space resize the clip view as they come and go.
         if canvas.frame.size != canvasSize { updateGeometry() }
         if let model, !model.staleWrappingFiles.isEmpty {
@@ -719,6 +782,125 @@ public final class DiffNSView: NSView {
         reposition {
             updateGeometry()
             if headerScrolledAway { scrollClip(toY: clamped(model.headerTop(index))) }
+        }
+    }
+
+    // MARK: Hidden context
+
+    /// Rebuilds one file's rows and keeps the line under the sticky header, and
+    /// the selection, where they were.
+    ///
+    /// When `isBackgroundContextUpdate` is true and `file` is given, only that
+    /// file's cached lines are dropped (unless `numberDigits` changed), and
+    /// annotations are dismissed and accessibility elements are reset only when
+    /// that file sits in or above the visible area.
+    func mutateLayoutKeepingPlace(
+        file: Int? = nil,
+        isBackgroundContextUpdate: Bool = false,
+        _ change: (inout DiffLayout) -> Void
+    ) {
+        guard var model else { return }
+        let clip = scrollView.contentView.bounds
+        let top = model.position(atOffset: clip.minY + canvas.coveredHeight)
+        let inset = top.map { model.offset(of: $0) - clip.minY }
+        let covered = canvas.coveredHeight
+        let topAnchor = top.map { model.anchor(of: $0) }
+        let selection = canvas.selection
+        let cursor = hunkCursor
+        let cursorWasCurrent = cursor.map {
+            abs($0.offset - clip.minY) <= 2
+                || ($0.row.row < model.rowCount(inFile: $0.row.file)
+                    && abs(model.offset(of: $0.row) - model.metrics.fileHeaderHeight - clip.minY) <= 2)
+        } ?? false
+        let hunkAnchor = cursor.map { model.anchor(of: $0.row) }
+        let dragOrigin = canvas.drag?.origin
+        let previous = model
+        change(&model)
+        let digitsChanged = model.numberDigits != previous.numberDigits
+        let affectsVisibleArea: Bool
+        if let file, !digitsChanged {
+            affectsVisibleArea = file < previous.fileCount && previous.fileTop(file) < clip.maxY
+        } else {
+            affectsVisibleArea = true
+        }
+        if let file, !digitsChanged {
+            canvas.cache.removeLines(inFile: file)
+        } else {
+            canvas.cache.removeAll()
+        }
+        if isBackgroundContextUpdate && !affectsVisibleArea {
+            suppressAnnotationDismissal = true
+            self.model = model
+            suppressAnnotationDismissal = false
+        } else {
+            self.model = model
+        }
+        if let selection { canvas.selection = previous.remapped(selection, onto: model) }
+        if var drag = canvas.drag, let origin = dragOrigin,
+           let remapped = previous.remapped(origin, onto: model) {
+            drag.origin = remapped
+            canvas.drag = drag
+        }
+        if let file, !digitsChanged {
+            canvas.resetAccessibility(inFile: file, notify: affectsVisibleArea || !isBackgroundContextUpdate)
+        } else {
+            canvas.resetAccessibility()
+        }
+        reposition {
+            updateGeometry()
+            guard let topAnchor, let inset, let current = self.model,
+                  let position = current.position(of: topAnchor) else { return }
+            scrollClip(toY: clamped(current.offset(of: position, keepingInset: inset, coveredHeight: covered)))
+            let newTop = scrollView.contentView.bounds.minY
+            let delta = newTop - clip.minY
+            request?.offset += delta
+            if let hunkAnchor, let mapped = current.position(of: hunkAnchor), let cursor {
+                hunkCursor = (mapped, cursorWasCurrent ? newTop : cursor.offset + delta)
+            } else if cursorWasCurrent, case .hunkHeader = current[position] {
+                hunkCursor = (position, newTop)
+            } else if let cursor {
+                hunkCursor = (cursor.row, cursor.offset + delta)
+            }
+            modeAnchor?.offset += delta
+        }
+        stickyHeader.needsDisplay = true
+    }
+
+    /// Records wrap offsets for `file` without rebuilding heights, dropping
+    /// other files' caches, resetting accessibility, or dismissing annotations.
+    /// Colour arrival then repaints that file only.
+    func storeWrapInfoWithoutLayoutChange(_ info: DiffLayout.FileWrapInfo?, ofFile file: Int) {
+        guard var model else { return }
+        _ = model.setWrapInfo(info, ofFile: file)
+        suppressAnnotationDismissal = true
+        self.model = model
+        suppressAnnotationDismissal = false
+    }
+
+    @discardableResult
+    package func expandContext(_ amount: DiffContextExpand, file: Int, gap: Int) -> Bool {
+        guard model?.expansion(ofFile: file) != nil else { return false }
+        mutateLayoutKeepingPlace(file: file) { $0.expandContext(amount, file: file, gap: gap) }
+        return true
+    }
+
+    @discardableResult
+    package func resetContext(file: Int) -> Bool {
+        guard model?.expansion(ofFile: file)?.isExpanded == true else { return false }
+        mutateLayoutKeepingPlace(file: file) { $0.resetContext(file: file) }
+        return true
+    }
+
+    /// Opens every remaining gap in every file. Used by the demo capture flags.
+    package func expandEveryGap(_ amount: DiffContextExpand) {
+        guard let model else { return }
+        mutateLayoutKeepingPlace { layout in
+            for file in 0..<model.fileCount {
+                guard let expansion = layout.expansion(ofFile: file) else { continue }
+                for gap in expansion.gaps.indices where expansion.gaps[gap].count > 0 {
+                    layout.expandContext(amount, file: file, gap: gap)
+                }
+            }
         }
     }
 }

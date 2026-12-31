@@ -9,13 +9,13 @@ use boss_engine_storage_values::{
     StructuredHandoffSnapshot, V1CarryoverState, carryover_write_marker,
 };
 use boss_protocol::SharedFactKind;
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use super::coordinator_handoff_store::{
     HANDOFF_METADATA_KEY, LAST_V2_MIRROR_WRITE_ID_KEY, MAIN_WORKING_NOTES_ARCHIVE_KEY, MAIN_WORKING_NOTES_KEY,
-    V1_ARCHIVE_METADATA_KEY, V1_CARRYOVER_METADATA_KEY, V1_CARRYOVER_STATE_KEY, private_reset_notes_metadata_key,
+    V1_ARCHIVE_METADATA_KEY, V1_CARRYOVER_METADATA_KEY, V1_CARRYOVER_STATE_KEY,
 };
-use crate::WorkDb;
+use crate::{WorkDb, sql_table_mapper};
 
 /// Independent migration id for `coordinator_shared_facts` and `coordinator_fact_cursors`.
 pub(crate) const MIGRATION_ID: &str = "20261228_1656_coordinator_shared_facts";
@@ -191,13 +191,13 @@ pub enum RetireLegacyOutcome {
     },
 }
 
-fn get_meta(tx: &Transaction<'_>, key: &str) -> Result<Option<String>> {
+pub(super) fn get_meta(tx: &Transaction<'_>, key: &str) -> Result<Option<String>> {
     Ok(tx
         .query_row("SELECT value FROM metadata WHERE key = ?1", [key], |row| row.get(0))
         .optional()?)
 }
 
-fn set_meta(tx: &Transaction<'_>, key: &str, value: &str) -> Result<()> {
+pub(super) fn set_meta(tx: &Transaction<'_>, key: &str, value: &str) -> Result<()> {
     tx.execute(
         "INSERT INTO metadata (key, value) VALUES (?1, ?2)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -206,38 +206,18 @@ fn set_meta(tx: &Transaction<'_>, key: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-fn delete_meta(tx: &Transaction<'_>, key: &str) -> Result<()> {
+pub(super) fn delete_meta(tx: &Transaction<'_>, key: &str) -> Result<()> {
     tx.execute("DELETE FROM metadata WHERE key = ?1", [key])?;
     Ok(())
 }
 
-fn map_shared_fact(row: &Row<'_>) -> rusqlite::Result<SharedFact> {
-    let kind_raw: String = row.get(1)?;
-    let kind = kind_raw.parse::<SharedFactKind>().map_err(|err| {
-        rusqlite::Error::FromSqlConversionFailure(1, rusqlite::types::Type::Text, Box::new(std::io::Error::other(err)))
-    })?;
-    Ok(SharedFact {
-        id: row.get(0)?,
-        kind,
-        product_id: row.get(2)?,
-        body: row.get(3)?,
-        revision: row.get(4)?,
-        updated_seq: row.get(5)?,
-        created_at: row.get(6)?,
-        updated_at: row.get(7)?,
-        created_by_instance: row.get(8)?,
-        updated_by_instance: row.get(9)?,
-        updated_by_spawn_token: row.get(10)?,
-        expires_at: row.get(11)?,
-        removed_at: row.get(12)?,
-        removed_by_instance: row.get(13)?,
-        removal_reason: row.get(14)?,
-    })
+sql_table_mapper! {
+    const FACT_SELECT from "coordinator_shared_facts";
+    fn map_shared_fact -> SharedFact {
+        id, kind: parsed, product_id, body, revision, updated_seq, created_at, updated_at, created_by_instance,
+        updated_by_instance, updated_by_spawn_token, expires_at, removed_at, removed_by_instance, removal_reason,
+    }
 }
-
-const FACT_SELECT: &str = "SELECT id, kind, product_id, body, revision, updated_seq, created_at, updated_at, \
-     created_by_instance, updated_by_instance, updated_by_spawn_token, expires_at, removed_at, \
-     removed_by_instance, removal_reason FROM coordinator_shared_facts";
 
 fn current_max_seq_in_tx(tx: &Transaction<'_>) -> Result<i64> {
     let stored_next = get_meta(tx, SHARED_FACTS_NEXT_SEQ_KEY)?
@@ -655,6 +635,13 @@ fn ensure_v1_readable(reconcile: &V1ReconcileOutcome) -> Result<()> {
     Ok(())
 }
 
+sql_table_mapper! {
+    const SELECT_FACT_CURSOR from "coordinator_fact_cursors";
+    fn map_fact_cursor -> SharedFactCursor {
+        consumer_id, spawn_token, last_seen_seq, last_seen_carryover_write_id, last_delivered_at,
+    }
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Reconcile an existing or off-mode-modified `metadata["coordinator.handoff"]`
@@ -734,23 +721,15 @@ impl WorkDb {
         now_epoch_secs: i64,
     ) -> Result<StructuredHandoffSnapshot> {
         let mut conn = self.connect()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let active_facts = list_active_facts_in_tx(&tx, now_epoch_secs)?;
         let (v1_carryover_state, raw_carryover) = load_carryover_in_tx(&tx)?;
         let v1_carryover = (v1_carryover_state == V1CarryoverState::Active)
             .then_some(raw_carryover)
             .flatten();
-        let notes_key = private_reset_notes_metadata_key(instance_id);
-        let working_notes = match get_meta(&tx, &notes_key)? {
-            None => HandoffState::Missing,
-            Some(raw) => match serde_json::from_str::<CoordinatorHandoff>(&raw) {
-                Ok(h) => HandoffState::Present(h),
-                Err(error) => {
-                    HandoffState::Unreadable(format!("stored coordinator reset notes are not valid JSON: {error}"))
-                }
-            },
-        };
+        let working_notes = super::working_notes::working_notes_state_in_tx(&tx, instance_id)?;
         let current_seq = current_max_seq_in_tx(&tx)?;
+        tx.commit()?;
         Ok(StructuredHandoffSnapshot {
             active_facts,
             v1_carryover,
@@ -1137,25 +1116,14 @@ impl WorkDb {
 
     /// Read a consumer's durable cursor only when it matches `spawn_token`.
     pub fn coordinator_fact_cursor(&self, consumer_id: &str, spawn_token: &str) -> Result<Option<SharedFactCursor>> {
-        let conn = self.connect()?;
-        let row: Option<SharedFactCursor> = conn
-            .query_row(
-                "SELECT consumer_id, spawn_token, last_seen_seq, last_seen_carryover_write_id, last_delivered_at
-                 FROM coordinator_fact_cursors
-                 WHERE consumer_id = ?1 AND spawn_token = ?2",
-                params![consumer_id, spawn_token],
-                |row| {
-                    Ok(SharedFactCursor {
-                        consumer_id: row.get(0)?,
-                        spawn_token: row.get(1)?,
-                        last_seen_seq: row.get(2)?,
-                        last_seen_carryover_write_id: row.get(3)?,
-                        last_delivered_at: row.get(4)?,
-                    })
-                },
-            )
-            .optional()?;
-        Ok(row)
+        self.query_opt(
+            &format!(
+                "{SELECT_FACT_CURSOR}
+                 WHERE consumer_id = ?1 AND spawn_token = ?2"
+            ),
+            params![consumer_id, spawn_token],
+            map_fact_cursor,
+        )
     }
 
     /// Compute pending fact mutations, newly expired entries, and carry-over
@@ -1173,19 +1141,12 @@ impl WorkDb {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
         let cursor: Option<SharedFactCursor> = tx
             .query_row(
-                "SELECT consumer_id, spawn_token, last_seen_seq, last_seen_carryover_write_id, last_delivered_at
-                 FROM coordinator_fact_cursors
-                 WHERE consumer_id = ?1 AND spawn_token = ?2",
+                &format!(
+                    "{SELECT_FACT_CURSOR}
+                 WHERE consumer_id = ?1 AND spawn_token = ?2"
+                ),
                 params![consumer_id, spawn_token],
-                |row| {
-                    Ok(SharedFactCursor {
-                        consumer_id: row.get(0)?,
-                        spawn_token: row.get(1)?,
-                        last_seen_seq: row.get(2)?,
-                        last_seen_carryover_write_id: row.get(3)?,
-                        last_delivered_at: row.get(4)?,
-                    })
-                },
+                map_fact_cursor,
             )
             .optional()?;
         let Some(cursor) = cursor else {
@@ -1342,12 +1303,11 @@ impl WorkDb {
     /// Return all rows in `coordinator_shared_facts` (including soft-removed tombstones), for diagnostics/tests.
     #[cfg(test)]
     pub(crate) fn all_shared_fact_rows(&self) -> Result<Vec<SharedFact>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(&format!("{FACT_SELECT} ORDER BY updated_seq ASC, id ASC"))?;
-        let rows = stmt
-            .query_map([], map_shared_fact)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
+        self.query_vec(
+            &format!("{FACT_SELECT} ORDER BY updated_seq ASC, id ASC"),
+            [],
+            map_shared_fact,
+        )
     }
 }
 

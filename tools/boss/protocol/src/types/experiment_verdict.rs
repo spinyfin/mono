@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "snake_case")]
 pub enum ExperimentVerdictState {
     TooEarly,
+    /// A rule about the sample decided, not the interval. See
+    /// [`ExperimentVerdict::cannot_tell_reason`].
+    CannotTell,
     NoClearDifference,
     Promising,
     NotPromising,
@@ -29,4 +32,29 @@ pub struct ExperimentVerdict {
     /// Plain-language one-sentence summary of the verdict criteria and observed values.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub explanation: Option<String>,
+    /// Why the state is [`ExperimentVerdictState::CannotTell`], short enough to
+    /// follow "Cannot tell: " in a title. `None` for every other state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cannot_tell_reason: Option<String>,
+    /// Limits on the comparison that did not stop it, such as units left out
+    /// for missing token data.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub caveats: Vec<String>,
+}
+
+impl ExperimentVerdict {
+    /// The headline, worded as the app words it.
+    pub fn title(&self) -> String {
+        match self.state {
+            ExperimentVerdictState::TooEarly => "Too early".to_owned(),
+            ExperimentVerdictState::CannotTell => match &self.cannot_tell_reason {
+                Some(reason) => format!("Cannot tell: {reason}"),
+                None => "Cannot tell".to_owned(),
+            },
+            ExperimentVerdictState::NoClearDifference => "No clear difference yet".to_owned(),
+            ExperimentVerdictState::Promising => "Promising".to_owned(),
+            ExperimentVerdictState::NotPromising => "Not promising".to_owned(),
+        }
+    }
 }

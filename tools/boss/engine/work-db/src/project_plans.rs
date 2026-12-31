@@ -39,28 +39,10 @@ use boss_protocol::{
     ProjectPlanReviewStatus, ProjectPlanReviewVerdict, ProjectPlanValidationContext,
 };
 
-pub(crate) const PROJECT_PLAN_REVIEW_DELIVERY_METADATA_KEY: &str = "project_plan_review_delivery";
-
 pub(crate) use self::owner_decision::{
     PlanCardAnswer, bound_pr_owes_a_run, enabled as design_plan_answer_restart_enabled, has_live_revision_writer,
 };
 
-pub(crate) fn project_plan_review_delivery_enabled(conn: &Connection) -> Result<bool> {
-    let raw: Option<String> = conn
-        .query_row(
-            "SELECT value FROM metadata WHERE key = ?1",
-            [PROJECT_PLAN_REVIEW_DELIVERY_METADATA_KEY],
-            |row| row.get(0),
-        )
-        .optional()?;
-    Ok(match raw.as_deref() {
-        Some("false" | "0" | "off") => false,
-        Some(_) | None => true,
-    })
-}
-
-pub(crate) const PROJECT_PLAN_VALUE_REVIEW_METADATA_KEY: &str = "project_plan_value_review";
-pub(crate) const PROJECT_PLAN_SCOPE_REVIEW_METADATA_KEY: &str = "project_plan_scope_review";
 pub(crate) const PROJECT_PLAN_UNREQUESTED_SCOPE_REVIEW_METADATA_KEY: &str = "project_plan_unrequested_scope_review";
 
 pub use boss_plan_review::guidance::*;
@@ -240,20 +222,20 @@ pub(super) fn validation_context_for_execution(
     })
 }
 
+sql_table_mapper! {
+    const PROJECT_PLAN_EXISTING_TASK_COLUMNS columns;
+    fn map_project_plan_existing_task -> ProjectPlanExistingTask { id, name }
+    else { prerequisite_task_ids: Vec::new() }
+}
+
 fn existing_tasks_for_project(conn: &Connection, project_id: &str) -> Result<Vec<ProjectPlanExistingTask>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, name FROM tasks
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {PROJECT_PLAN_EXISTING_TASK_COLUMNS} FROM tasks
          WHERE project_id = ?1 AND deleted_at IS NULL
-         ORDER BY ordinal, created_at, id",
-    )?;
+         ORDER BY ordinal, created_at, id"
+    ))?;
     let mut existing_tasks = stmt
-        .query_map([project_id], |row| {
-            Ok(ProjectPlanExistingTask {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                prerequisite_task_ids: Vec::new(),
-            })
-        })?
+        .query_map([project_id], map_project_plan_existing_task)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(stmt);
 
@@ -448,9 +430,6 @@ fn format_project_plan_decision_reason(stored: &ProjectPlanRecord, prefix_note: 
 }
 
 fn sync_project_plan_proposal_decision_reason_in_tx(tx: &Connection, design_task_id: &str) -> Result<()> {
-    if !project_plan_review_delivery_enabled(tx)? {
-        return Ok(());
-    }
     let proposal_id: Option<String> = tx
         .query_row(
             "SELECT proposal_id FROM project_plan_proposals WHERE design_task_id = ?1",
@@ -1136,19 +1115,10 @@ pub(crate) fn project_plan_requires_editorial_approval_in_tx(
 type PendingPlanReviewRow = (String, String, String, String, i64, String, i64, Option<String>);
 
 impl WorkDb {
-    /// Snapshot the runtime completion gate for this database handle's operation.
-    /// Clones share storage, but retain their own gate setting.
-    pub fn with_design_plan_completion_gate(mut self, enabled: bool) -> Self {
-        self.design_plan_completion_gate = enabled;
-        self
-    }
-
     /// Read-only admission check; terminal writes repeat it transactionally.
     pub fn require_project_plan_for_completion(&self, execution_id: &str) -> Result<()> {
-        if self.design_plan_completion_gate {
-            let conn = self.connect()?;
-            require_complete(&conn, execution_id)?;
-        }
+        let conn = self.connect()?;
+        require_complete(&conn, execution_id)?;
         Ok(())
     }
 
@@ -1307,7 +1277,6 @@ impl WorkDb {
 
     /// Latest valid project plan for the project's design task.
     pub fn project_plan_for_project(&self, project_id: &str) -> Result<Option<ProjectPlanRecord>> {
-        let conn = self.connect()?;
         let sql = format!(
             "{SELECT_PROJECT_PLAN}
              WHERE design_task_id IN (
@@ -1317,9 +1286,7 @@ impl WorkDb {
              ORDER BY updated_at DESC, design_task_id DESC
              LIMIT 1"
         );
-        conn.query_row(&sql, [project_id], map_project_plan_record)
-            .optional()
-            .map_err(Into::into)
+        self.query_opt(&sql, [project_id], map_project_plan_record)
     }
 
     /// Engine-derived context used when validating a new project plan.
@@ -1429,64 +1396,6 @@ impl WorkDb {
         Ok(enqueued)
     }
 
-    /// Mirror `project_plan_review_delivery` into the transactional read model.
-    /// Missing metadata defaults to `true` (matching the default-on kill switch).
-    pub fn set_project_plan_review_delivery(&self, enabled: bool) -> Result<()> {
-        let conn = self.connect()?;
-        conn.execute(
-            "INSERT INTO metadata(key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![PROJECT_PLAN_REVIEW_DELIVERY_METADATA_KEY, enabled.to_string()],
-        )?;
-        Ok(())
-    }
-
-    /// Read the mirrored `project_plan_review_delivery` kill switch from the
-    /// transactional read model (defaults to `true` when absent).
-    pub fn project_plan_review_delivery_enabled(&self) -> Result<bool> {
-        let conn = self.connect()?;
-        project_plan_review_delivery_enabled(&conn)
-    }
-
-    /// Mirror the `project_plan_keep_approved_entries` kill switch into metadata.
-    pub fn set_project_plan_keep_approved_entries(&self, enabled: bool) -> Result<()> {
-        self.set_metadata(
-            keep_approved::PROJECT_PLAN_KEEP_APPROVED_ENTRIES_METADATA_KEY,
-            &enabled.to_string(),
-        )
-    }
-
-    /// Read the mirrored `project_plan_keep_approved_entries` kill switch
-    /// (defaults to `true` when absent).
-    pub fn project_plan_keep_approved_entries_enabled(&self) -> Result<bool> {
-        let conn = self.connect()?;
-        keep_approved::keep_approved_entries_enabled(&conn)
-    }
-
-    /// Mirror the `project_plan_value_review` kill switch into metadata.
-    pub fn set_project_plan_value_review(&self, enabled: bool) -> Result<()> {
-        self.set_metadata(PROJECT_PLAN_VALUE_REVIEW_METADATA_KEY, &enabled.to_string())
-    }
-
-    /// Read the mirrored `project_plan_value_review` kill switch (defaults to
-    /// `true` when absent).
-    pub fn project_plan_value_review_enabled(&self) -> Result<bool> {
-        let raw = self.get_metadata(PROJECT_PLAN_VALUE_REVIEW_METADATA_KEY)?;
-        Ok(!matches!(raw.as_deref(), Some("false" | "0" | "off")))
-    }
-
-    /// Mirror the `project_plan_scope_review` kill switch into metadata.
-    pub fn set_project_plan_scope_review(&self, enabled: bool) -> Result<()> {
-        self.set_metadata(PROJECT_PLAN_SCOPE_REVIEW_METADATA_KEY, &enabled.to_string())
-    }
-
-    /// Read the mirrored `project_plan_scope_review` kill switch (defaults to
-    /// `true` when absent).
-    pub fn project_plan_scope_review_enabled(&self) -> Result<bool> {
-        let raw = self.get_metadata(PROJECT_PLAN_SCOPE_REVIEW_METADATA_KEY)?;
-        Ok(!matches!(raw.as_deref(), Some("false" | "0" | "off")))
-    }
-
     /// Mirror the `project_plan_unrequested_scope_review` kill switch into
     /// metadata.
     pub fn set_project_plan_unrequested_scope_review(&self, enabled: bool) -> Result<()> {
@@ -1576,7 +1485,7 @@ pub(super) fn apply_project_plan(
         )));
     }
     let mut context = validation_context_for_execution(tx, execution_id)?;
-    let gated = flags.background_coordinator && flags.project_plan_submission_gate;
+    let gated = flags.background_coordinator;
     // The engine fills the payload head from the live PR when it can; the task
     // column only catches up with a push on the next merge-poller pass.
     if gated && let Some(head) = payload.pr_head_sha.as_ref() {
@@ -1634,9 +1543,7 @@ pub(super) fn apply_project_plan(
         return Ok(proposal_apply::ApplyDecision::Rejected(reason));
     }
 
-    let delivery_fix_enabled = project_plan_review_delivery_enabled(tx)?;
     if flags.background_coordinator
-        && delivery_fix_enabled
         && let Some(ref prev) = previous
         && prev.plan == payload.plan
         && prev.pr_head_sha == context.pr_head_sha
@@ -1780,7 +1687,7 @@ pub(super) fn apply_project_plan(
         Some(prev) => {
             let round = if !flags.background_coordinator {
                 0
-            } else if delivery_fix_enabled {
+            } else {
                 match prev.review.status {
                     ProjectPlanReviewStatus::Pending if prev.review.round > 0 => prev.review.round,
                     ProjectPlanReviewStatus::Approved
@@ -1792,14 +1699,6 @@ pub(super) fn apply_project_plan(
                         .round
                         .saturating_add(1)
                         .min(DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS),
-                }
-            } else {
-                match prev.review.status {
-                    ProjectPlanReviewStatus::Approved | ProjectPlanReviewStatus::AwaitingMergeApproval => 1,
-                    ProjectPlanReviewStatus::Pending if prev.review.round > 0 => prev.review.round,
-                    ProjectPlanReviewStatus::Pending
-                    | ProjectPlanReviewStatus::ChangesRequested
-                    | ProjectPlanReviewStatus::Escalated => prev.review.round.saturating_add(1),
                 }
             };
             (round, prev.review.history)
@@ -2115,6 +2014,10 @@ pub(crate) fn resolve_project_plan_review_in_tx(
             }
             boss_plan_review::validate_assessment(assessment)
                 .map_err(|err| refuse(GatekeeperRefusal::InvalidResolution, err))?;
+            if convergence::summaries_required(tx)? {
+                boss_plan_review::validate_summary(assessment)
+                    .map_err(|err| refuse(GatekeeperRefusal::InvalidResolution, err))?;
+            }
             Some(assessment)
         }
         _ => None,

@@ -368,14 +368,13 @@ impl WorkDb {
         if item_uids.is_empty() {
             return Ok(None);
         }
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
+
+        let uids = self.query_vec(
             "SELECT DISTINCT turn_uid FROM coordinator_history_items
              WHERE item_uid IN (SELECT value FROM json_each(?1))",
+            [serde_json::to_string(item_uids)?],
+            |row| row.get::<_, String>(0),
         )?;
-        let uids = stmt
-            .query_map([serde_json::to_string(item_uids)?], |row| row.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
         match uids.as_slice() {
             [] => Ok(None),
             [one] => Ok(Some(one.clone())),
@@ -530,16 +529,11 @@ impl WorkDb {
         &self,
         turn_uids: &[String],
     ) -> Result<std::collections::HashMap<String, Vec<String>>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
-            "SELECT DISTINCT turn_uid,thread_id FROM coordinator_thread_items WHERE turn_uid IN (SELECT value FROM json_each(?1)) AND tag_source IN ('active_filter','cli_manual') ORDER BY turn_uid,thread_id",
-        )?;
-        let rows = stmt.query_map([serde_json::to_string(turn_uids)?], |row| {
+        let rows = self.query_vec("SELECT DISTINCT turn_uid,thread_id FROM coordinator_thread_items WHERE turn_uid IN (SELECT value FROM json_each(?1)) AND tag_source IN ('active_filter','cli_manual') ORDER BY turn_uid,thread_id", [serde_json::to_string(turn_uids)?], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?;
         let mut result = std::collections::HashMap::<String, Vec<String>>::new();
-        for row in rows {
-            let (turn, thread) = row?;
+        for (turn, thread) in rows {
             result.entry(turn).or_default().push(thread);
         }
         Ok(result)

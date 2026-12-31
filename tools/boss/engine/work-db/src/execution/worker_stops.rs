@@ -87,12 +87,7 @@ impl WorkDb {
 
     /// Include every interrupted or unconfirmed stop, even without a durable pid.
     pub fn worker_stops_to_retry(&self) -> Result<Vec<String>> {
-        let conn = self.connect()?;
-        let mut stmt =
-            conn.prepare("SELECT execution_id FROM execution_worker_stops WHERE completed = 0 AND (owner != ?1 OR retry_requested = 1)")?;
-        Ok(stmt
-            .query_map([owner()], |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?)
+        self.query_vec("SELECT execution_id FROM execution_worker_stops WHERE completed = 0 AND (owner != ?1 OR retry_requested = 1)", [owner()], |row| row.get(0))
     }
 }
 

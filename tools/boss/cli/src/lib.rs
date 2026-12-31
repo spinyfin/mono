@@ -85,9 +85,7 @@ pub(crate) use boss_protocol::WorkAttentionItem;
 pub(crate) use boss_protocol::WorkComment;
 pub(crate) use boss_protocol::WorkExecution;
 pub(crate) use boss_protocol::WorkItem;
-pub(crate) use boss_protocol::WorkItemDependency;
 pub(crate) use boss_protocol::WorkItemDependencyDetail;
-pub(crate) use boss_protocol::WorkItemDependencyView;
 pub(crate) use boss_protocol::WorkItemPatch;
 pub(crate) use boss_protocol::{RunsListReport, TopCostReport};
 pub(crate) use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
@@ -142,17 +140,10 @@ macro_rules! rpc_call {
     (@run $client:expr, $req:expr, $label:expr, $happy:pat => $result:expr) => {
         match $client.send_request(&$req).await.map_err(CliError::internal)? {
             $happy => $result,
-            FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
-                Err(CliError::application(message))
-            }
-            FrontendEvent::DependencyCycleRejected { error } => Err(CliError::application(error.to_string())),
-            // Worker-tier refusal. Handled in the shared macro rather than
-            // per verb because any verb can draw one: the engine's gate runs
-            // before dispatch and applies to the whole surface. The denial's
-            // own message already names the refused verb and the `boss
-            // propose …` to use instead, so it renders as-is.
-            FrontendEvent::WorkerTierDenied { denial } => Err(CliError::application(denial.message)),
-            other => Err(unexpected_event($label, &other)),
+            other => Err(CliError::rpc(
+                $label,
+                boss_client::RpcCallError::Reply(Box::new(other)),
+            )),
         }
     };
     // Happy arm already yields a `Result`; return it unchanged.
@@ -164,6 +155,8 @@ macro_rules! rpc_call {
         rpc_call!(@run $client, $req, $label, $happy => Ok($value))
     };
 }
+
+use boss_protocol::rpc;
 
 mod activity_cmds;
 mod automation_cmds;
@@ -193,6 +186,8 @@ mod output;
 mod project_create_args;
 mod project_deps;
 mod report;
+mod route_cmds;
+mod route_format;
 mod selector_scope;
 mod status_args;
 mod task_list;
@@ -275,6 +270,19 @@ impl From<boss_cli_capture::CaptureError> for CliError {
 }
 
 impl CliError {
+    pub(crate) fn rpc(context: &str, error: boss_client::RpcCallError) -> Self {
+        match error {
+            boss_client::RpcCallError::Transport(error) => Self::internal(error),
+            boss_client::RpcCallError::Reply(event) => match *event {
+                FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
+                    Self::application(message)
+                }
+                FrontendEvent::DependencyCycleRejected { error } => Self::application(error.to_string()),
+                other => unexpected_event(context, &other),
+            },
+        }
+    }
+
     pub(crate) fn internal(err: impl Into<anyhow::Error>) -> Self {
         let err = err.into();
         // A transport failure that survived the client's retry policy is an
@@ -470,6 +478,10 @@ pub(crate) async fn run_cli(cli: Cli) -> Result<(), CliError> {
         Commands::Report { command } => {
             let ctx = RunContext::from_flags(&cli.global)?;
             report::run(command, &ctx).await
+        }
+        Commands::Route { command } => {
+            let ctx = RunContext::from_flags(&cli.global)?;
+            route_cmds::run(command, &ctx).await
         }
         Commands::Execution { command } => {
             let ctx = RunContext::from_flags(&cli.global)?;

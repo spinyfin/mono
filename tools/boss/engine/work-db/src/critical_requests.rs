@@ -39,21 +39,20 @@ impl WorkDb {
     }
 
     pub fn list_critical_requests(&self) -> Result<Vec<serde_json::Value>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
+        let rows = self.query_vec(
             "SELECT id, items, ask, expires_at FROM critical_requests
              WHERE resolved_at IS NULL AND expires_at > unixepoch() ORDER BY expires_at, id",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            },
         )?;
-        let rows = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, i64>(3)?,
-            ))
-        })?;
-        rows.map(|row| {
-            let (id, items, ask, expires_at) = row?;
+        rows.into_iter().map(|(id, items, ask, expires_at)| {
             Ok(serde_json::json!({"id": id, "items": serde_json::from_str::<serde_json::Value>(&items)?, "ask": ask, "expires_at": expires_at}))
         }).collect()
     }

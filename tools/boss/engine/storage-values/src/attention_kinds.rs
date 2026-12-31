@@ -153,6 +153,15 @@ declare_attention_kinds! {
         "Same audit-record reasoning as `codex_unobserved_command`, and the overflow variant additionally \
          records that further unobserved commands went uncounted — a gap no later run fills in.";
 
+    /// Filed when a comment asking for a revision has no revision created (a
+    /// failed creation attempt, or a pre-existing stuck comment discovered on
+    /// upgrade). Lowered once every uncreated revision comment on the target
+    /// is claimed by a revision, dismissed, resolved, or reclassified.
+    COMMENT_REVISION_UNCREATED_ATTENTION_KIND = "comment_revision_uncreated",
+        ClearedBy::ProducerReconciles,
+        "The comment lifecycle reconciles this attention item whenever a revision claims the comment, \
+         or the comment is dismissed, resolved, or reclassified away from `revision`.";
+
     /// A no-op completion contradicted by a PR still owned by the work item.
     COMPLETION_WITH_BOUND_PR_ATTENTION_KIND = "completion_with_bound_pr",
         ClearedBy::HumanDecision,
@@ -295,14 +304,18 @@ declare_attention_kinds! {
          resolution is the operator's re-enable gesture, not an observation.";
 
     /// Engine-owned `work_attention_items.kind` for a prominent coordinator/app notice
-    /// when an auto-applied effort escalation honours `requested_level = max`
-    /// (human-reserved for planning). Distinct from [`WORKER_ESCALATION_ATTENTION_KIND`]
-    /// so it surfaces prominently without pausing auto-nudge or holding a worker slot.
+    /// when a worker proposes `requested_level = max` (human-reserved for planning).
+    /// Distinct from [`WORKER_ESCALATION_ATTENTION_KIND`] so it surfaces without
+    /// pausing auto-nudge or holding a worker slot. With
+    /// `worker_effort_escalation_caps_at_large` on (default), the notice records a
+    /// request that was not applied; with that kill switch off, it records that
+    /// auto-apply honoured `max`.
     EFFORT_ESCALATION_MAX_NOTICE_ATTENTION_KIND = "effort_escalation_max_notice",
         ClearedBy::HumanDecision,
-        "Records that an auto-applied escalation to the human-reserved `max` level was already honoured; \
-         no later run undoes that level change, and the notice exists so a human sees it. It pauses \
-         nothing, so leaving it open until a human dismisses it blocks no work.";
+        "Records a worker request for the human-reserved `max` effort level. With the \
+         default cap, effort is unchanged and the run continues; the notice exists so a \
+         human can set `max`. It pauses nothing, so leaving it open until a human \
+         dismisses it blocks no work.";
 
     /// Product-scoped engine-health notice: coordinator recovery hit repeated
     /// restart failures. Filed as at most one operational alert per active product
@@ -442,6 +455,13 @@ declare_attention_kinds! {
     LEGACY_STORE_CLEANUP_FAILED_ATTENTION_KIND = "legacy_store_cleanup_failed",
         ClearedBy::HumanDecision,
         "A store cleanup failed at least three times. Filed once per store against a recorded execution; retries continue while archive cleanup stays protected. Inspect the host, path and error before dismissing.";
+
+    /// A merge-queue requeue submission failed before an automatic CI repair
+    /// could take over. The repair is still minted; this records why the
+    /// one-shot retry did not happen.
+    MERGE_QUEUE_REQUEUE_FAILED_ATTENTION_KIND = "merge_queue_requeue_failed",
+        ClearedBy::HumanDecision,
+        "The engine already fell back to the ordinary CI repair, so the item is not stranded. The attention records the failed retry for an operator to inspect rather than hiding a lost queue submission.";
 
     /// `work_attention_items.kind` filed when the tripwire halts a task
     /// pending explicit sign-off. Shared by the worker-driven `pr_review`

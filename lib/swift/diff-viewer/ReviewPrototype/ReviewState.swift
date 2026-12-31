@@ -54,8 +54,10 @@ struct RevealRequest: Equatable {
 @MainActor
 final class ReviewState: ObservableObject {
     let samples: [ReviewSample]
+    let highlighter: any SyntaxHighlighting
     @Published var sampleIndex = 1
-    @Published var design = ReviewDesign.baseline
+    @Published var design = ReviewDesign.demand
+    @Published var diffMode = DiffMode.unified
     @Published var appearance = "Light"
     @Published var selected = 0
     @Published var depth = DetailDepth.keyLines
@@ -77,7 +79,10 @@ final class ReviewState: ObservableObject {
     var passageFrameObserver: (@MainActor (Int, CGRect) -> Void)?
     var chromeFrameObserver: (@MainActor (String, CGRect) -> Void)?
 
-    init(samples: [ReviewSample]) { self.samples = samples }
+    init(samples: [ReviewSample], highlighter: any SyntaxHighlighting = ReviewStyle.highlighter) {
+        self.samples = samples
+        self.highlighter = highlighter
+    }
     var sample: ReviewSample { samples[sampleIndex] }
     var passage: Passage { sample.fixture.passages[selected] }
     var showsDetail: Bool { detailOpen }

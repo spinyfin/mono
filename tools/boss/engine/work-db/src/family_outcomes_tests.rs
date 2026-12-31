@@ -1629,9 +1629,6 @@ fn experiment_comparison_records_give_review_runs_their_round() {
         .find(|record| record.family_root == followup.id)
         .expect("the follow-up is its own family");
     assert_eq!(family.runs[0].review_round, Some(PreMergeRound1));
-
-    db.set_cost_review_attribution_enabled(false).unwrap();
-    assert_eq!(rounds(), [None, None, None]);
 }
 
 #[test]

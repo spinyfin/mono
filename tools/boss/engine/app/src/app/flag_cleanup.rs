@@ -116,15 +116,12 @@ fn on_off(enabled: bool) -> &'static str {
     if enabled { "ON" } else { "OFF" }
 }
 
-pub(in crate::app) async fn handle(ctx: Dispatch, req: FrontendRequest) {
-    let FrontendRequest::FeatureFlagCleanup {
+pub(in crate::app) async fn handle(ctx: Dispatch, req: rpc::FeatureFlagCleanup) {
+    let rpc::FeatureFlagCleanup {
         name,
         keep_enabled,
         app_local_enabled,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     let result = prepare(&ctx, &name, keep_enabled, app_local_enabled);
     match result {
         Ok(event) => {

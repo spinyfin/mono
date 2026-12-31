@@ -961,7 +961,7 @@ async fn on_demand_refresh_keeps_newer_green_when_older_failed_probe_finishes_la
     let old_join = tokio::spawn(async move {
         crate::merge_queue::TEST_DEQUEUE_EVENTS
             .scope(std::collections::HashMap::new(), async {
-                crate::reconcile_pr_on_demand(&db_old, &old_probe, &publisher_old, &candidate_old).await
+                crate::reconcile_pr_on_demand(&db_old, &old_probe, &publisher_old, &candidate_old, None).await
             })
             .await
     });
@@ -972,7 +972,7 @@ async fn on_demand_refresh_keeps_newer_green_when_older_failed_probe_finishes_la
     let new_join = tokio::spawn(async move {
         crate::merge_queue::TEST_DEQUEUE_EVENTS
             .scope(std::collections::HashMap::new(), async {
-                crate::reconcile_pr_on_demand(&db_new, new_probe.as_ref(), &publisher_new, &candidate).await
+                crate::reconcile_pr_on_demand(&db_new, new_probe.as_ref(), &publisher_new, &candidate, None).await
             })
             .await
     });
@@ -1147,7 +1147,7 @@ async fn full_sweep_cannot_overwrite_newer_click_with_older_failed_snapshot() {
     let new_join = tokio::spawn(async move {
         crate::merge_queue::TEST_DEQUEUE_EVENTS
             .scope(std::collections::HashMap::new(), async {
-                crate::reconcile_pr_on_demand(&db_new, new_probe.as_ref(), &publisher_new, &candidate).await
+                crate::reconcile_pr_on_demand(&db_new, new_probe.as_ref(), &publisher_new, &candidate, None).await
             })
             .await
     });

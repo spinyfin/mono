@@ -23,6 +23,17 @@ service SettingsService {
   rpc GetAppUpdateStatus(GetAppUpdateStatusRequest) returns (AppUpdateResponse) {
     option idempotency_level = NO_SIDE_EFFECTS;
   }
+  rpc ListMetrics(ListMetricsRequest) returns (ListMetricsResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+  rpc ResetMetrics(ResetMetricsRequest) returns (ResetMetricsResponse);
+  rpc GetGithubApiUsage(GetGithubApiUsageRequest) returns (GetGithubApiUsageResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+  rpc GetHostLoad(GetHostLoadRequest) returns (GetHostLoadResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+  rpc RunRetentionPass(RunRetentionPassRequest) returns (RunRetentionPassResponse);
 }
 
 message Host {
@@ -118,4 +129,127 @@ message AppUpdateResponse {
   optional string reason = 5;
   string app_version = 6;
   string engine_version = 7;
+}
+
+// One stored or live metric. `kind` is "counter" or "gauge".
+message MetricEntry {
+  string name = 1;
+  string description = 2;
+  string kind = 3;
+  int64 value = 4;
+  int64 timestamp_ms = 5;
+  // True when the metric was rehydrated from state.db but no handle in
+  // the current engine binary owns it. Always false for stored reads.
+  bool stale = 6;
+}
+message ListMetricsRequest {
+  optional string prefix = 1;
+  // Read the engine's in-memory atomics instead of the stored rows.
+  bool live = 2;
+}
+message ListMetricsResponse {
+  repeated MetricEntry entries = 1;
+}
+message ResetMetricsRequest {
+  // Absent resets every metric.
+  optional string name = 1;
+}
+message ResetMetricsResponse {
+  optional string name = 1;
+  uint64 counters_reset = 2;
+  uint64 gauges_reset = 3;
+}
+
+message GithubApiUsageBucket {
+  string caller = 1;
+  string api = 2;
+  int64 calls = 3;
+  int64 points = 4;
+  int64 calls_without_reading = 5;
+  int64 errors = 6;
+  int64 rate_limited = 7;
+}
+message GetGithubApiUsageRequest {
+  int64 since_epoch_ms = 1;
+}
+message GetGithubApiUsageResponse {
+  int64 since_epoch_ms = 1;
+  int64 observed_span_ms = 2;
+  repeated GithubApiUsageBucket usage = 3;
+}
+
+// One host-load observation. Every measurement is optional because each
+// kernel read can fail independently; an absent value means "not measured".
+message HostLoadSample {
+  int64 ts_ms = 1;
+  optional int64 logical_cpus = 2;
+  optional double load_avg_1m = 3;
+  optional double load_avg_5m = 4;
+  optional double load_avg_15m = 5;
+  optional double cpu_busy_pct = 6;
+  optional double cpu_user_pct = 7;
+  optional double cpu_system_pct = 8;
+  optional double cpu_idle_pct = 9;
+  optional int64 mem_total_bytes = 10;
+  optional int64 mem_used_bytes = 11;
+  optional int64 mem_compressor_bytes = 12;
+  optional int64 mem_free_bytes = 13;
+  optional int64 mem_available_bytes = 14;
+  optional int64 mem_pressure_level_pct = 15;
+  optional int64 swap_total_bytes = 16;
+  optional int64 swap_used_bytes = 17;
+}
+message GetHostLoadRequest {
+  int64 since_epoch_ms = 1;
+  int64 until_epoch_ms = 2;
+}
+message GetHostLoadResponse {
+  HostLoadSample current = 1;
+  repeated HostLoadSample samples = 2;
+}
+
+enum RetentionTarget {
+  RETENTION_TARGET_UNSPECIFIED = 0;
+  RETENTION_TARGET_EXECUTIONS = 1;
+  RETENTION_TARGET_ATTACHMENTS = 2;
+  RETENTION_TARGET_CODEX_HOMES = 3;
+  RETENTION_TARGET_GROK_HOMES = 4;
+  RETENTION_TARGET_AGY_HOMES = 5;
+}
+
+// The knobs shared by the five retention passes. `max_age_secs` applies to
+// executions, attachments and homes; `max_total_bytes` to attachments and
+// homes; `keep_per_work_item` to executions.
+message RetentionPolicy {
+  int64 max_age_secs = 1;
+  uint64 max_total_bytes = 2;
+  uint32 keep_per_work_item = 3;
+}
+
+// Superset of the per-target pass counts. Each command renders the fields
+// its target has always printed.
+message RetentionReport {
+  uint64 scanned = 1;
+  uint64 deleted = 2;
+  uint64 deleted_bytes = 3;
+  uint64 skipped_live = 4;
+  uint64 kept_in_policy = 5;
+  uint64 errors = 6;
+  uint64 already_absent = 7;
+  uint64 kept_for_transcripts = 8;
+  uint64 kept_for_transcripts_bytes = 9;
+  uint64 reclaimed_rows = 10;
+  uint64 deleted_blobs = 11;
+  uint64 reclaimed_bytes = 12;
+  uint64 orphans_deleted = 13;
+  uint64 driver_homes_reclaimed = 14;
+}
+message RunRetentionPassRequest {
+  RetentionTarget target = 1;
+  // Absent selects the engine's hourly policy.
+  RetentionPolicy policy = 2;
+  bool dry_run = 3;
+}
+message RunRetentionPassResponse {
+  RetentionReport report = 1;
 }

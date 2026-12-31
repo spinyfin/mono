@@ -3,6 +3,12 @@ load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 
 exports_files(["Cargo.toml"])
 
+filegroup(
+    name = "fixture_boundary_srcs",
+    srcs = glob(["src/**/*.rs"]),
+    visibility = ["//tools/boss/engine/service-fixture-adapters:__pkg__"],
+)
+
 rust_library(
     name = "execution-contracts",
     srcs = glob(["src/**/*.rs"]),
@@ -14,6 +20,7 @@ rust_library(
         "//tools/boss/bossctl-offline:__pkg__",
         "//tools/boss/engine/app:__pkg__",
         "//tools/boss/engine/completion:__pkg__",
+        "//tools/boss/engine/completion-service-fixtures:__pkg__",
         "//tools/boss/engine/core:__pkg__",
         "//tools/boss/engine/dispatch:__pkg__",
         "//tools/boss/engine/execution-runner:__pkg__",

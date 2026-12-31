@@ -1,6 +1,6 @@
 --- a/Sources/Textual/Internal/TextInteraction/AppKit/NSTextInteractionView.swift	2026-12-17 01:23:11
 +++ b/Sources/Textual/Internal/TextInteraction/AppKit/NSTextInteractionView.swift	2026-12-17 01:23:11
-@@ -10,7 +10,90 @@
+@@ -10,7 +10,132 @@
    // so embedded scrollable regions continue to receive input events. Link taps are forwarded to
    // `openURL`.
  
@@ -15,8 +15,18 @@
 +    var selectedAttributedText: NSAttributedString? { get }
 +    /// Link destinations in the current selection, in document order.
 +    var selectedLinkURLs: [URL] { get }
++    /// The selected text in AttributedString.characters projection form.
++    var selectedProjectionText: String? { get }
++    /// Projection text preceding the current selection within this view.
++    var projectionTextBeforeSelection: String? { get }
++    /// Projection text following the current selection within this view.
++    var projectionTextAfterSelection: String? { get }
++    /// Full projection text of this view's laid-out text fragments.
++    var fullProjectionText: String { get }
 +    /// Larger for the view the user selected in more recently.
 +    var selectionOrder: UInt64 { get }
++    /// Caret rectangle in view coordinates for a UTF-16 offset into fullProjectionText.
++    func caretRectInView(atUTF16Offset offset: Int) -> CGRect?
 +    func clearSelection()
 +    /// Copies the selection using the same types as Copy, onto `pasteboard`.
 +    func copySelection(to pasteboard: NSPasteboard)
@@ -60,6 +70,38 @@
 +      return urls
 +    }
 +
++    var selectedProjectionText: String? {
++      guard let selectedRange = model.selectedRange, !selectedRange.isCollapsed else {
++        return nil
++      }
++      return model.text(in: selectedRange)
++    }
++
++    var projectionTextBeforeSelection: String? {
++      guard let selectedRange = model.selectedRange, !selectedRange.isCollapsed else {
++        return nil
++      }
++      return model.text(in: TextRange(start: model.startPosition, end: selectedRange.start))
++    }
++
++    var projectionTextAfterSelection: String? {
++      guard let selectedRange = model.selectedRange, !selectedRange.isCollapsed else {
++        return nil
++      }
++      return model.text(in: TextRange(start: selectedRange.end, end: model.endPosition))
++    }
++
++    var fullProjectionText: String {
++      model.text(in: TextRange(start: model.startPosition, end: model.endPosition))
++    }
++
++    func caretRectInView(atUTF16Offset offset: Int) -> CGRect? {
++      guard let position = model.position(from: model.startPosition, offset: offset) else {
++        return nil
++      }
++      return model.caretRect(for: position)
++    }
++
 +    func clearSelection() {
 +      resetSelection()
 +    }
@@ -92,7 +134,7 @@
      var model: TextSelectionModel
      var exclusionRects: [CGRect]
      var openURL: OpenURLAction
-@@ -53,6 +127,7 @@
+@@ -53,6 +178,7 @@
  
      override func mouseDown(with event: NSEvent) {
        window?.makeFirstResponder(self)
@@ -100,7 +142,7 @@
        let location = convert(event.locationInWindow, from: nil)
  
        switch event.clickCount {
-@@ -112,6 +186,7 @@
+@@ -112,6 +238,7 @@
      }
  
      override func selectAll(_ sender: Any?) {
@@ -108,7 +150,7 @@
        model.selectedRange = TextRange(start: model.startPosition, end: model.endPosition)
      }
  
-@@ -178,6 +252,7 @@
+@@ -178,6 +305,7 @@
          return
        }
  
@@ -116,7 +158,7 @@
        model.selectedRange = model.wordRange(for: position)
      }
  
-@@ -274,18 +348,7 @@
+@@ -274,18 +402,7 @@
      }
  
      @objc private func copy(_ sender: Any?) {

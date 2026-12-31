@@ -69,6 +69,8 @@ mod tests {
             ("bedrock", "opus", false),
             ("openrouter", super::openrouter::MODEL, true),
             ("openrouter", super::openrouter::MODEL_OPTION, true),
+            ("openrouter", super::openrouter::ERGO_MODEL, true),
+            ("openrouter", super::openrouter::ERGO_MODEL_OPTION, true),
             ("openrouter", "deepseek/deepseek-v4.1-flash", false),
             ("openrouter", "global.amazon.ergo-1.0", false),
             ("agy", "gemini-helium-xhigh", true),

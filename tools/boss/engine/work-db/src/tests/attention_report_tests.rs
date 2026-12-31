@@ -1565,18 +1565,10 @@ fn reviewer_filter_candidate_overrides_survive_restore_clearing_candidate_review
         other => panic!("expected created candidate, got {other:?}"),
     };
 
-    let cand_restored = intake("deferred-scope:e2e-restore", &origin_restore.id, "Restore after reject");
-    let cand_accepted = intake("deferred-scope:e2e-accept", &origin_accept.id, "Accept after reject");
-    let cand_rej_keep = intake(
-        "deferred-scope:e2e-rej-keep",
-        &origin_reject_keep.id,
-        "Reject after keep",
-    );
-    let cand_acc_keep = intake(
-        "deferred-scope:e2e-acc-keep",
-        &origin_accept_keep.id,
-        "Accept after keep",
-    );
+    let cand_restored = intake("followup:e2e-restore", &origin_restore.id, "Restore after reject");
+    let cand_accepted = intake("followup:e2e-accept", &origin_accept.id, "Accept after reject");
+    let cand_rej_keep = intake("followup:e2e-rej-keep", &origin_reject_keep.id, "Reject after keep");
+    let cand_acc_keep = intake("followup:e2e-acc-keep", &origin_accept_keep.id, "Accept after keep");
 
     db.enqueue_candidate_reviews().unwrap();
 

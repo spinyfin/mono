@@ -68,8 +68,25 @@ enum OwnerQuestionFormatting {
         )
     }
 
+    static func stuckPlan(for question: Boss_Client_V1_OwnerQuestion) -> StuckPlanQuestion? {
+        StuckPlanQuestion(
+            questionText: question.text, explanation: question.explanation, choices: question.choices)
+    }
+
+    /// The explanation's "Details:" text, minus anything a stuck plan already
+    /// shows under its own heading.
+    static func technicalDetails(for question: Boss_Client_V1_OwnerQuestion) -> String? {
+        let details =
+            if let plan = stuckPlan(for: question) {
+                plan.otherDetails
+            } else {
+                parsedExplanation(for: question)?.details
+            }
+        return details?.isEmpty == false ? details : nil
+    }
+
     static func hasTechnicalDetails(for question: Boss_Client_V1_OwnerQuestion) -> Bool {
-        if parsedExplanation(for: question)?.details?.isEmpty == false {
+        if technicalDetails(for: question) != nil {
             return true
         }
         if question.hasPrerequisiteTask, !question.prerequisiteTask.confirmedByPerson {
@@ -170,107 +187,138 @@ struct OwnerQuestionBlockView: View {
     @State private var showingTechnicalDetails = false
     @State private var showingOriginalQuestion = false
     @State private var stoppedReasonExpanded = false
+    @Environment(\.simulatorCaptureFlags) private var captureFlags
 
+    /// One list row, except for a stuck plan: its reasoning gets a row per
+    /// passage below the answer choices.
     var body: some View {
+        if let plan = OwnerQuestionFormatting.stuckPlan(for: question) {
+            row { decision(plan) }
+            ForEach(plan.passages) { passage in
+                OwnerQuestionStuckPlanPassageRow(
+                    passage: passage, expanded: captureFlags.expandPlanPassages)
+            }
+            row { reference }
+        } else {
+            row {
+                decision(nil)
+                reference
+            }
+        }
+    }
+
+    private func row(@ViewBuilder content: () -> some View) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            if question.hasSubject {
-                OwnerQuestionSubjectView(subject: question.subject)
-            }
-
-            questionBody
-
-            if question.kind == .yesNoWait, question.hasPrerequisiteTask, question.prerequisiteTask.confirmedByPerson {
-                OwnerQuestionPersonConfirmationView(condition: question.prerequisiteTask)
-            }
-
-            if question.hasScopeDeferral {
-                OwnerQuestionScopeDeferralView(status: question.scopeDeferral)
-            }
-
-            if question.preparing {
-                Text("Preparing a plain-language explanation and recommendation…")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            optionsView
-
-            answerStatusView
-
-            if question.hasProvenance, question.provenance.hasOriginalQuestion {
-                let original = question.provenance.originalQuestion
-                DisclosureGroup(
-                    question.provenance.forwardedRewrite ? "Worker’s raw report" : "Worker’s original question",
-                    isExpanded: $showingOriginalQuestion
-                ) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        labeledSection("Question", original.text, markdown: true)
-                        labeledSection("Explanation", original.explanation, markdown: true)
-                        if original.hasRunSummary, !original.runSummary.isEmpty {
-                            labeledSection("Run summary", original.runSummary, markdown: true)
-                        }
-                    }
-                    .padding(.top, 4)
-                }
-            }
-
-            if OwnerQuestionFormatting.hasTechnicalDetails(for: question) {
-                DisclosureGroup("Details", isExpanded: $showingTechnicalDetails) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        if let details = OwnerQuestionFormatting.parsedExplanation(for: question)?.details,
-                            !details.isEmpty
-                        {
-                            labeledSection("Technical details", details, markdown: true)
-                        }
-                        if question.hasPrerequisiteTask {
-                            let proposed = question.prerequisiteTask
-                            if proposed.existing {
-                                labeledSection("Existing task", proposed.name)
-                                if proposed.hasPrURL, !proposed.prURL.isEmpty {
-                                    if let url = WorkPresentation.safeWebURL(proposed.prURL) {
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            sectionHeading("Pull request")
-                                            Link(proposed.prURL, destination: url)
-                                                .font(.callout)
-                                        }
-                                    } else {
-                                        labeledSection("Pull request", proposed.prURL)
-                                    }
-                                }
-                            } else if !proposed.confirmedByPerson {
-                                labeledSection("Proposed task", proposed.name)
-                                if !proposed.brief.isEmpty {
-                                    labeledSection("Proposed brief", proposed.brief, markdown: true)
-                                }
-                            }
-                        }
-                        if question.hasProvenance, question.provenance.forwardedRewrite,
-                            question.provenance.hasDecisionSummary,
-                            !question.provenance.decisionSummary.isEmpty
-                        {
-                            labeledSection("Internal notes", question.provenance.decisionSummary, markdown: true)
-                        }
-                        if question.hasRunSummary, !question.runSummary.isEmpty {
-                            labeledSection("Run summary", question.runSummary, markdown: true)
-                        }
-                    }
-                    .padding(.top, 4)
-                }
-            }
-
-            if let asked = OwnerQuestionFormatting.askedLabel(question.askedAt) {
-                labeledSection("Asked", asked)
-            }
+            content()
         }
         .padding(.vertical, 4)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    /// The question and its answer choices.
+    @ViewBuilder
+    private func decision(_ plan: StuckPlanQuestion?) -> some View {
+        if question.hasSubject {
+            OwnerQuestionSubjectView(subject: question.subject)
+        }
+
+        if let plan {
+            OwnerQuestionStuckPlanDecisionView(plan: plan)
+        } else {
+            questionBody
+        }
+
+        if question.kind == .yesNoWait, question.hasPrerequisiteTask, question.prerequisiteTask.confirmedByPerson {
+            OwnerQuestionPersonConfirmationView(condition: question.prerequisiteTask)
+        }
+
+        if question.hasScopeDeferral {
+            OwnerQuestionScopeDeferralView(status: question.scopeDeferral)
+        }
+
+        if question.preparing {
+            Text("Preparing a plain-language explanation and recommendation…")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+
+        optionsView
+
+        answerStatusView
+    }
+
+    /// Where the question came from, its technical details, and when it was asked.
+    @ViewBuilder
+    private var reference: some View {
+        if question.hasProvenance, question.provenance.hasOriginalQuestion {
+            let original = question.provenance.originalQuestion
+            DisclosureGroup(
+                question.provenance.forwardedRewrite ? "Worker’s raw report" : "Worker’s original question",
+                isExpanded: $showingOriginalQuestion
+            ) {
+                VStack(alignment: .leading, spacing: 10) {
+                    labeledSection("Question", original.text, markdown: true)
+                    labeledSection("Explanation", original.explanation, markdown: true)
+                    if original.hasRunSummary, !original.runSummary.isEmpty {
+                        labeledSection("Run summary", original.runSummary, markdown: true)
+                    }
+                }
+                .padding(.top, 4)
+            }
+        }
+
+        if OwnerQuestionFormatting.hasTechnicalDetails(for: question) {
+            DisclosureGroup("Details", isExpanded: $showingTechnicalDetails) {
+                VStack(alignment: .leading, spacing: 10) {
+                    if let details = OwnerQuestionFormatting.technicalDetails(for: question) {
+                        labeledSection("Technical details", details, markdown: true)
+                    }
+                    if question.hasPrerequisiteTask {
+                        let proposed = question.prerequisiteTask
+                        if proposed.existing {
+                            labeledSection("Existing task", proposed.name)
+                            if proposed.hasPrURL, !proposed.prURL.isEmpty {
+                                if let url = WorkPresentation.safeWebURL(proposed.prURL) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        sectionHeading("Pull request")
+                                        Link(proposed.prURL, destination: url)
+                                            .font(.callout)
+                                    }
+                                } else {
+                                    labeledSection("Pull request", proposed.prURL)
+                                }
+                            }
+                        } else if !proposed.confirmedByPerson {
+                            labeledSection("Proposed task", proposed.name)
+                            if !proposed.brief.isEmpty {
+                                labeledSection("Proposed brief", proposed.brief, markdown: true)
+                            }
+                        }
+                    }
+                    if question.hasProvenance, question.provenance.forwardedRewrite,
+                        question.provenance.hasDecisionSummary,
+                        !question.provenance.decisionSummary.isEmpty
+                    {
+                        labeledSection("Internal notes", question.provenance.decisionSummary, markdown: true)
+                    }
+                    if question.hasRunSummary, !question.runSummary.isEmpty {
+                        labeledSection("Run summary", question.runSummary, markdown: true)
+                    }
+                }
+                .padding(.top, 4)
+            }
+        }
+
+        if let asked = OwnerQuestionFormatting.askedLabel(question.askedAt) {
+            labeledSection("Asked", asked)
+        }
+    }
+
     @ViewBuilder
     private var questionBody: some View {
         if let finding = OwnerQuestionFormatting.parsedFindingExplanation(for: question) {
-            ChatMarkdownText(text: question.text, replaceUnservedImages: true)
+            ChatMarkdownText(text: question.text, replaceUnservedImages: true, preservesLineBreaks: true)
                 .fontWeight(.medium)
             OwnerQuestionFindingExplanationView(explanation: finding)
         } else if let explanation = OwnerQuestionFormatting.parsedExplanation(for: question) {
@@ -278,8 +326,8 @@ struct OwnerQuestionBlockView: View {
                 if let reason = OwnerQuestionFormatting.stoppedReason(for: question) {
                     OwnerQuestionStoppedReasonView(reason: reason, expanded: $stoppedReasonExpanded)
                 }
-                ChatMarkdownText(text: explanation.context, replaceUnservedImages: true)
-                ChatMarkdownText(text: question.text, replaceUnservedImages: true)
+                ChatMarkdownText(text: explanation.context, replaceUnservedImages: true, preservesLineBreaks: true)
+                ChatMarkdownText(text: question.text, replaceUnservedImages: true, preservesLineBreaks: true)
                     .fontWeight(.medium)
                 if let yes = explanation.yes {
                     effectRow(explanation.yesLabel, yes)
@@ -293,7 +341,7 @@ struct OwnerQuestionBlockView: View {
                 effectRow("Recommendation", explanation.recommendation)
             }
         } else {
-            ChatMarkdownText(text: question.text, replaceUnservedImages: true)
+            ChatMarkdownText(text: question.text, replaceUnservedImages: true, preservesLineBreaks: true)
                 .fontWeight(.medium)
             if !question.explanation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 labeledSection("Why the worker is asking", question.explanation, markdown: true)
@@ -464,7 +512,7 @@ struct OwnerQuestionBlockView: View {
             Text(title)
                 .font(.callout.weight(.semibold))
                 .fixedSize(horizontal: false, vertical: true)
-            ChatMarkdownText(text: text, replaceUnservedImages: true)
+            ChatMarkdownText(text: text, replaceUnservedImages: true, preservesLineBreaks: true)
         }
     }
 
@@ -480,7 +528,7 @@ struct OwnerQuestionBlockView: View {
         VStack(alignment: .leading, spacing: 2) {
             sectionHeading(title)
             if markdown {
-                ChatMarkdownText(text: body, replaceUnservedImages: true)
+                ChatMarkdownText(text: body, replaceUnservedImages: true, preservesLineBreaks: true)
             } else {
                 Text(body)
                     .font(.callout)
@@ -502,16 +550,16 @@ private struct OwnerQuestionFindingExplanationView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(FindingDecisionExplanation.headings[index])
                         .font(.callout.weight(.semibold))
-                    ChatMarkdownText(text: text, replaceUnservedImages: true)
+                    ChatMarkdownText(text: text, replaceUnservedImages: true, preservesLineBreaks: true)
                 }
             }
             Text("Recommendation: \(explanation.choice)")
                 .font(.callout.weight(.semibold))
                 .fixedSize(horizontal: false, vertical: true)
-            ChatMarkdownText(text: explanation.reason, replaceUnservedImages: true)
+            ChatMarkdownText(text: explanation.reason, replaceUnservedImages: true, preservesLineBreaks: true)
             if let details = explanation.details, !details.isEmpty {
                 DisclosureGroup("Technical details", isExpanded: $showingDetails) {
-                    ChatMarkdownText(text: details, replaceUnservedImages: true)
+                    ChatMarkdownText(text: details, replaceUnservedImages: true, preservesLineBreaks: true)
                         .foregroundStyle(.secondary)
                         .padding(.top, 4)
                 }
@@ -631,7 +679,7 @@ private struct OwnerQuestionPersonConfirmationView: View {
                 .font(.callout)
                 .foregroundStyle(.secondary)
             if !condition.brief.isEmpty {
-                ChatMarkdownText(text: condition.brief, replaceUnservedImages: true)
+                ChatMarkdownText(text: condition.brief, replaceUnservedImages: true, preservesLineBreaks: true)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -793,9 +841,9 @@ private struct OwnerQuestionItemRowView: View {
                             .font(.caption2)
                             .foregroundStyle(Color.accentColor)
                             .accessibilityHidden(true)
-                        ChatMarkdownText(text: "**Recommendation:** \(item.recommendation)", replaceUnservedImages: true)
+                        ChatMarkdownText(text: "**Recommendation:** \(item.recommendation)", replaceUnservedImages: true, preservesLineBreaks: true)
                     } else {
-                        ChatMarkdownText(text: item.recommendation, replaceUnservedImages: true)
+                        ChatMarkdownText(text: item.recommendation, replaceUnservedImages: true, preservesLineBreaks: true)
                             .foregroundStyle(.secondary)
                     }
                 }
@@ -819,7 +867,7 @@ private struct OwnerQuestionItemRowView: View {
                 OwnerQuestionFindingExplanationView(explanation: explanation)
             } else if item.hasDetail, !item.detail.isEmpty {
                 DisclosureGroup("Details", isExpanded: $showingDetail) {
-                    ChatMarkdownText(text: item.detail, replaceUnservedImages: true)
+                    ChatMarkdownText(text: item.detail, replaceUnservedImages: true, preservesLineBreaks: true)
                         .foregroundStyle(.secondary)
                         .padding(.top, 4)
                 }
@@ -847,7 +895,11 @@ private struct OwnerQuestionItemRowView: View {
                         )
                     }
                     if item.hasScopeDeferral {
-                        let effect = index == 0 ? item.scopeDeferral.confirmEffect : item.scopeDeferral.rejectEffect
+                        let perChoice = item.scopeDeferral.choiceEffects
+                        let effect =
+                            perChoice.count == choices.count
+                            ? perChoice[index]
+                            : index == 0 ? item.scopeDeferral.confirmEffect : item.scopeDeferral.rejectEffect
                         if !effect.isEmpty {
                             Text(effect)
                                 .font(.caption)

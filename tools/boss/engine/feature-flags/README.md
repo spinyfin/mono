@@ -1,7 +1,7 @@
 # Engine feature flags
 
 `boss-feature-flags` provides toggleable on/off switches for optional or
-risk-bearing engine behaviours. Each flag is a human-flippable kill switch:
+risk-bearing engine behaviours. Each flag is a human-flippable toggle:
 the engine consults it on every consumer-side check, so flipping a flag
 changes behaviour live with no rebuild and no redeploy. Flags surface in the
 macOS app under **Debug → Feature Flags**; toggling one there sends a
@@ -28,7 +28,7 @@ that map to a TOML file. `set` writes an explicit override, `unset` removes
 the override so the flag falls back to its registry default again, and
 `is_overridden` (also surfaced as `overridden` on `FeatureFlagSnapshot`)
 distinguishes an explicit on-disk override from a registry default. Consumers
-call one method — `is_enabled("name")` — at the site they want to gate.
+call one method — `is_enabled(&SOME_FLAG)` — at the site they want to gate.
 
 `boss-feature-flags` is a leaf crate with no internal dependencies. It is
 consumed by `boss-engine`, which re-exports it as `crate::feature_flags`,
@@ -41,113 +41,80 @@ a flag needs no protocol or UI change.
 
 ## Adding a flag
 
-Two steps; the first adds one new file and edits nothing shared.
-
-**1. Register the flag.** Create `src/flags/<your_flag_name>.rs`:
-
-```rust
-use crate::FeatureFlagSpec;
-
-/// Debug-pane position: lower sorts first, ties break by name.
-pub const RANK: u32 = 1000;
-
-pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
-    name: "your_flag_name",
-    description: "What this flag does and what the off-position means.",
-    category: "completion", // group label in the debug pane
-    default_enabled: true,  // see §Safety contract
-    capability_id: None,
-};
-```
-
-That is all. The build collects every file in `src/flags/` into `REGISTRY`
-(a Bazel genrule over `glob(["src/flags/*.rs"])`; `build.rs` does the same
-under Cargo), so neither `lib.rs` nor `BUILD.bazel` names the flag and two
-PRs adding flags never conflict. The file name is the module name, so use
-the flag name. Each file is spliced into a module, so use `//` comments, not
-`//!`. `REGISTRY` sorts per-file flags by `RANK` (ties by name). Ranks may share
-values, so independent additions need no rank allocation or shared edits.
-`registry_baseline_order_is_pinned` protects existing order while allowing new entries.
-Public string key constants and `u64` treatment constants in entry files are
-re-exported automatically at the crate root; no central export list is needed.
-
-**Experiments and companion flags.** A `src/flags/` file may also declare,
-alongside or instead of `SPEC`:
+Declare each new flag next to its implementation in `<owning-crate>/src/flags.rs`.
+New files under this crate’s legacy `src/flags/` directory are forbidden;
+existing declarations can still be edited or deleted during migration.
 
 ```rust
-use crate::{ApplicableDrivers, ExperimentFocus, ExperimentLane, ExperimentSpec, FeatureFlagSpec};
+use boss_feature_flags::{declare_flags, FlagDate, KillSwitch};
 
-pub const YOUR_EXPERIMENT_EXPERIMENT: &str = "your_experiment";
-pub const YOUR_EXPERIMENT_AB_SPLIT_FLAG: &str = "your_experiment_ab_split";
-pub const EXPERIMENT_PRIORITY: u32 = 15; // lower wins a lane first
-pub const EXPERIMENT: ExperimentSpec = ExperimentSpec {
-    key: YOUR_EXPERIMENT_EXPERIMENT,
-    lane: Some(ExperimentLane::WorkerPrompt),
-    requires: &[],
-    splits: true,
-    focus: ExperimentFocus {
-        primary_stage: "filed_work", // must name a pipeline stage; see usage-report
-        applicable_drivers: ApplicableDrivers::All,
-        run_predicate: None,
-    },
-};
-// Companion flags (e.g. the `_ab_split` flag), each with a rank.
-pub const COMPANIONS: &[(u32, FeatureFlagSpec)] = &[/* ... */];
-```
-
-The build collects them into `EXPERIMENT_REGISTRY` (ordered by priority, ties
-by key) and
-`REGISTRY`. Lane precedence is the priority order, not file order.
-`primary_stage` must name a known pipeline stage; usage-report tests enforce this.
-
-**Typed experiment keys.** The file name must equal the experiment's key
-(`src/flags/<key>.rs`); the build fails otherwise. For each file declaring
-`EXPERIMENT` the build generates `ExperimentKey::<KEY>` (for example
-`ExperimentKey::YOUR_EXPERIMENT`), which carries the registry entry:
-`ExperimentKey::YOUR_EXPERIMENT.spec()` needs no lookup and cannot fail. Each
-`src/retired/<key>.rs` file likewise generates `RetiredExperimentKey::<KEY>`, a
-separate type for historical reports that never converts into an
-`ExperimentKey`. Retiring an experiment deletes its `EXPERIMENT` declaration, so
-its `ExperimentKey` constant disappears and every remaining reference stops
-compiling: the build and Clippy catch it, not a test run. Refer to registered
-experiments through `ExperimentKey`, never through `experiment_spec("…")` with
-`expect`. Text from outside the engine (CLI arguments, recorded arm sets,
-protocol input) becomes a key only through `ExperimentKey::parse`,
-`RetiredExperimentKey::parse` or `KnownExperimentKey::parse`, which return
-`UnknownExperimentKey` rather than panicking. The string-keyed functions and
-`*_EXPERIMENT` string constants remain while call sites migrate.
-
-Per-file modules are public under `boss_feature_flags::flags`. Declare constants
-with entry-specific names such as `YOUR_EXPERIMENT_EXPERIMENT` and
-`YOUR_EXPERIMENT_AB_SPLIT_FLAG` in the same file. Exported string and treatment
-constant names must be unique across `src/flags/`, because they are automatically
-re-exported at the crate root. Import them downstream as
-`boss_feature_flags::YOUR_EXPERIMENT_EXPERIMENT` or through
-`boss_feature_flags::flags::your_experiment::YOUR_EXPERIMENT_EXPERIMENT`. No shared
-root export list needs editing; existing root exports remain available for compatibility.
-
-**2. Check it at the consumer site.** Anywhere the engine wants to
-gate optional behaviour:
-
-```rust
-if !self.feature_flags.is_enabled("your_flag_name") {
-    return /* the off-path outcome */;
+declare_flags! {
+    pub const EXAMPLE: KillSwitch = KillSwitch {
+        name: "example",
+        category: "completion",
+        description: "Enable the new completion behaviour; off restores the old path.",
+        default_enabled: true,
+        capability_id: None,
+        added_on: FlagDate::new(2026, 12, 31),
+    };
 }
 ```
 
-`feature_flags` is `Arc<FeatureFlagsStore>`; the completion handler
-holds one (`with_feature_flags(...)`), and any subsystem that needs
-its own can take an `Arc<FeatureFlagsStore>` parameter from
-`ServerState::feature_flags`.
+The macro emits typed constants, `FLAGS: &[FlagEntry]`, and `FLAG_DECLARATION`.
+Export the module, add the owning crate’s `FLAG_DECLARATION` to
+`app/src/flags.rs::ENGINE_DECLARATIONS`, and read `flags.is_enabled(&EXAMPLE)`.
+The app joins declarations with the legacy registry and injects the result
+into `FeatureFlagsStore::with_registries` at boot. New declarations follow
+legacy entries; declaration order determines lane priority for new experiments.
+The settings RPCs continue to use the injected store, with no schema change.
 
-That's it. No protocol changes, no UI changes — the debug pane lists
-every registered flag automatically, and the engine RPC handlers
-(`list_feature_flags`, `set_feature_flag`) operate against the
-registry without knowing which flags exist.
+Choose one required lifecycle type. **Only `KillSwitch` and `LastingOption`
+are wired for typed lookups today.**
+
+- `KillSwitch`: requires a valid UTC `added_on: FlagDate`. Seven continuous
+  days on is the retirement condition; turning it off resets the soak clock.
+  Read with `flags.is_enabled(&EXAMPLE)`.
+- `LastingOption`: requires an owner-facing `keep_reason` of at least 15
+  non-whitespace characters, without placeholder text. It never auto-expires.
+- `ExperimentFlag` and `RouteTrialFlag` exist as declaration types (keys are
+  checked at const evaluation) but **must not be declared yet**. Arm
+  assignment, `ExperimentKey::parse`, `is_token_experiment_flag`, retired
+  lookups, routing, admission, and `bossctl` still iterate the legacy static
+  registries (`EXPERIMENT_REGISTRY`, `ROUTE_TRIAL_REGISTRY`,
+  `RETIRED_EXPERIMENTS`). A typed trial would show a toggle that never
+  assigns anyone. `flag_wiring_test` rejects joined `ExperimentFlag`,
+  `RouteTrialFlag`, and typed retired records until those readers consume
+  `ENGINE_EXPERIMENTS` / `ENGINE_ROUTE_TRIALS` / `ENGINE_RETIRED_EXPERIMENTS`.
+  Keep editing existing `src/flags/` experiment and trial files; new files
+  there remain forbidden.
+
+Cross-crate experiments belong in `boss-experiments` once the joined-list
+readers land. Change kind by editing the typed declaration, preserving its
+name and default. A kill switch becoming permanent replaces `added_on` with
+`keep_reason`; experiment retirement retains its historical outcome. Never
+delete an option merely because it has not changed.
+
+`bazel test //tools/boss/engine/app:flag_wiring_test` scans production modules
+in the actual engine dependency graph. It rejects unjoined declarations,
+duplicate names, non-legacy string lookups, duplicate experiment/trial keys,
+retired-key reuse, and typed experiment/trial/retired declarations. It also
+checks saved settings and state timestamps. Legacy `&str` and borrowed
+`String` lookups remain compatible until migration completes. New kill
+switches and lasting options use typed constants.
+
+**Spoke and ad-hoc stores.** `FeatureFlagsStore::new` loads only the legacy
+registry. A typed `is_enabled(&SOME_FLAG)` call against that store still
+honours the declaration's `default_enabled`; it does not silently read as
+`false` when the name is absent from the legacy list. On-disk overrides apply
+only when the store was built with `with_registries` (app boot injects
+`ENGINE_FLAGS`). Spoke hosts use `peek_enabled` with a legacy name constant
+and a `FeatureFlagsStore::new` replica; they do not see joined typed specs.
+To honour overrides for a typed flag, pass the joined list into
+`with_registries` rather than constructing `FeatureFlagsStore::new`.
 
 ## Safety contract
 
-**Default ON unless the flag is known-risky.** A new flag's default
+**Default kill switches ON; default OFF only for an explicitly requested dark launch.** A new flag's default
 governs the behaviour of every install that has never opened the
 debug pane. If you flip the default to OFF, every running engine
 that hasn't toggled the flag loses the gated behaviour on the next
@@ -162,9 +129,8 @@ release. The default-ON rule means:
 
 **The flag is the kill switch, not the design.** Flags are for cases
 where you want a human-toggleable escape hatch from a behaviour that
-is broadly correct but occasionally wrong. They are not for permanent
-configuration knobs (use the metadata KV or a config file for those)
-and they are not for hiding incomplete features (don't ship code
+is broadly correct but occasionally wrong. Permanent optional capabilities use `LastingOption` with a reason.
+Kill switches are not for hiding incomplete features (don't ship code
 that doesn't work yet).
 
 ## Experiments
@@ -202,67 +168,20 @@ arm set once per launch (`FeatureFlagsStore::resolve_experiment_arms`), turns
 it into plain options for the prompt composer and the drivers, and passes the
 rest of the engine the recorded set.
 
-To add an experiment: create a per-file declaration with `EXPERIMENT`,
-`EXPERIMENT_PRIORITY` and flags with category `experiments` (a test fails if the two
-registries disagree), and add its section to the operator doc. A key names one
-treatment for its whole life: change a threshold under a new key, and never
-reuse a key. Retire an experiment by removing its `EXPERIMENT` declaration (which
-removes `ExperimentKey::<KEY>`) and adding `src/retired/<key>.rs` with a
-`pub const RETIRED: RetiredExperiment` and a `pub const ORDER: u32` for its
-retirement order. Bazel and the Cargo fallback collect these files into
-`RETIRED_EXPERIMENTS`
-(dropping one removes its treatment, flags, and registry entry);
-`boss cost experiment <key>` still reports recorded arms and says the
-experiment is retired.
+Do not declare new experiments with `ExperimentFlag` until routing and
+lookup helpers consume `ENGINE_EXPERIMENTS`. Legacy per-file declarations
+and generated `ExperimentKey` constants remain the live path. Existing
+historical outcomes remain readable.
 
 ## Route trials
 
 A route trial gives a new driver, model, tier or role a fixed share of
-eligible work and measures it against comparable work routed normally. It is
-declared in the same per-file way as an experiment: one `src/flags/<key>.rs`
-file that exports `SPEC` (the on/off flag, default **off**, category
-`experiments`) plus `TRIAL` and `TRIAL_PRIORITY`. The build collects every
-`pub const TRIAL` into `ROUTE_TRIAL_REGISTRY`, ordered by priority, ties by
-key. Tests specific to one trial live in its flag file; shared lane and key
-tests live in `src/experiments/tests.rs`.
-
-```rust
-use crate::{
-    EXPERIMENT_FLAG_CATEGORY, FeatureFlagSpec, Products, Repos, RouteTrialSpec, TrialCandidate,
-    TrialEligibility, TrialGuardrails, TrialRootEligibility,
-};
-
-pub const RANK: u32 = 2000;
-pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
-    name: "route_trial_example",
-    description: "What this trial sends to the candidate, and that it ships off.",
-    category: EXPERIMENT_FLAG_CATEGORY,
-    default_enabled: false,
-    capability_id: None,
-};
-pub const TRIAL_PRIORITY: u32 = 10; // lower wins the Routing lane first
-pub const TRIAL: RouteTrialSpec = RouteTrialSpec {
-    key: "route_trial_example",
-    candidate: TrialCandidate::Driver("agy-3p"),
-    eligibility: TrialEligibility {
-        classes: &["implementation"],
-        roles: &[],
-        root: TrialRootEligibility {
-            effort_levels: &["trivial", "small", "medium"],
-            reasoning: &["standard"],
-            products: Products::All,
-            repos: Repos::All,
-        },
-    },
-    treatment_buckets: 10, // of 100
-    guardrails: TrialGuardrails::DEFAULT,
-};
-```
-
-The file name must equal the trial's key (`src/flags/<key>.rs`); the build
-fails otherwise. Candidate, eligibility, share and guardrails are named by
-string, so this crate has no engine dependency. An engine test fails if a
-trial names an unknown class or driver.
+eligible work and measures it against comparable work routed normally.
+`RouteTrialFlag` is the future declaration type; production routing and
+admission still iterate `ROUTE_TRIAL_REGISTRY`, so a typed trial is not
+assigned. Existing per-file trials retain their legacy registration.
+`flag_wiring_test` rejects a joined `RouteTrialFlag` until those readers
+consume `ENGINE_ROUTE_TRIALS`.
 
 **The share is part of the key.** Flags are booleans, and a changeable share
 would change who is enrolled, which is a new population. The owner's control

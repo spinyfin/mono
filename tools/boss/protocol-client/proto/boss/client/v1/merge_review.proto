@@ -1,0 +1,344 @@
+syntax = "proto3";
+package boss.client.v1;
+
+// Operator reads over merge review state (local Unix socket only; excluded from
+// the iOS Swift proto bundle until a mobile client needs them).
+//
+// A request the engine cannot satisfy is answered with NOT_FOUND,
+// INVALID_ARGUMENT or FAILED_PRECONDITION and a message suitable for display
+// unchanged.
+service MergeReviewService {
+  // Everything known about the review of one work item's PR. Accepts canonical
+  // or friendly work-item references.
+  rpc GetReviewSummary(GetReviewSummaryRequest) returns (GetReviewSummaryResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+  // Review batches, either for one work item's review cycle or every batch
+  // still in progress.
+  rpc ListReviewBatches(ListReviewBatchesRequest) returns (ListReviewBatchesResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+  // One reviewer's submitted report, by batch member id or proposal id.
+  rpc GetReviewerReport(GetReviewerReportRequest) returns (GetReviewerReportResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+  // Review scope-gate statistics over an optional product and time window.
+  rpc GetReviewScopeStats(GetReviewScopeStatsRequest) returns (GetReviewScopeStatsResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+}
+
+enum ReviewProfile {
+  REVIEW_PROFILE_UNSPECIFIED = 0;
+  REVIEW_PROFILE_LIGHT = 1;
+  REVIEW_PROFILE_STANDARD = 2;
+  REVIEW_PROFILE_DEEP = 3;
+}
+
+enum ReviewComplexityFlag {
+  REVIEW_COMPLEXITY_FLAG_UNSPECIFIED = 0;
+  REVIEW_COMPLEXITY_FLAG_DATABASE_SCHEMA_MIGRATION = 1;
+  REVIEW_COMPLEXITY_FLAG_AUTH_PERMISSIONS_SANDBOX = 2;
+  REVIEW_COMPLEXITY_FLAG_SCHEDULER_CONCURRENCY_LIFECYCLE = 3;
+  REVIEW_COMPLEXITY_FLAG_BUILD_RELEASE_DEPENDENCY = 4;
+}
+
+enum ReviewLanguageBucket {
+  REVIEW_LANGUAGE_BUCKET_UNSPECIFIED = 0;
+  REVIEW_LANGUAGE_BUCKET_RUST = 1;
+  REVIEW_LANGUAGE_BUCKET_SWIFT = 2;
+  REVIEW_LANGUAGE_BUCKET_STARLARK = 3;
+  REVIEW_LANGUAGE_BUCKET_SHELL = 4;
+  REVIEW_LANGUAGE_BUCKET_WEB = 5;
+  REVIEW_LANGUAGE_BUCKET_OTHER = 6;
+}
+
+enum ReviewMetadataField {
+  REVIEW_METADATA_FIELD_UNSPECIFIED = 0;
+  REVIEW_METADATA_FIELD_ADDITIONS = 1;
+  REVIEW_METADATA_FIELD_DELETIONS = 2;
+  REVIEW_METADATA_FIELD_CHANGED_FILES = 3;
+}
+
+enum ReviewBatchPhase {
+  REVIEW_BATCH_PHASE_UNSPECIFIED = 0;
+  REVIEW_BATCH_PHASE_PRE_MERGE = 1;
+  REVIEW_BATCH_PHASE_POST_MERGE = 2;
+}
+
+enum ReviewBatchStatus {
+  REVIEW_BATCH_STATUS_UNSPECIFIED = 0;
+  REVIEW_BATCH_STATUS_COLLECTING = 1;
+  REVIEW_BATCH_STATUS_SUPERVISING = 2;
+  REVIEW_BATCH_STATUS_APPLYING = 3;
+  REVIEW_BATCH_STATUS_COMPLETED = 4;
+  REVIEW_BATCH_STATUS_FAILED = 5;
+}
+
+enum ReviewBatchMemberRole {
+  REVIEW_BATCH_MEMBER_ROLE_UNSPECIFIED = 0;
+  REVIEW_BATCH_MEMBER_ROLE_AGY_REVIEWER = 1;
+  REVIEW_BATCH_MEMBER_ROLE_CLAUDE_REVIEWER = 2;
+  REVIEW_BATCH_MEMBER_ROLE_CODEX_REVIEWER = 3;
+  REVIEW_BATCH_MEMBER_ROLE_GROK_REVIEWER = 4;
+  REVIEW_BATCH_MEMBER_ROLE_SUPERVISOR = 5;
+  REVIEW_BATCH_MEMBER_ROLE_POST_MERGE_REVIEWER = 6;
+}
+
+enum ReviewBatchMemberStatus {
+  REVIEW_BATCH_MEMBER_STATUS_UNSPECIFIED = 0;
+  REVIEW_BATCH_MEMBER_STATUS_PENDING = 1;
+  REVIEW_BATCH_MEMBER_STATUS_RUNNING = 2;
+  REVIEW_BATCH_MEMBER_STATUS_REPORTED = 3;
+  REVIEW_BATCH_MEMBER_STATUS_FAILED = 4;
+}
+
+enum DeltaRereviewBatchArm {
+  DELTA_REREVIEW_BATCH_ARM_UNSPECIFIED = 0;
+  DELTA_REREVIEW_BATCH_ARM_CONTROL = 1;
+  DELTA_REREVIEW_BATCH_ARM_TREATMENT = 2;
+}
+
+enum ReviewProposalState {
+  REVIEW_PROPOSAL_STATE_UNSPECIFIED = 0;
+  REVIEW_PROPOSAL_STATE_PROPOSED = 1;
+  REVIEW_PROPOSAL_STATE_APPLIED = 2;
+  REVIEW_PROPOSAL_STATE_REJECTED = 3;
+  REVIEW_PROPOSAL_STATE_SUPERSEDED = 4;
+  REVIEW_PROPOSAL_STATE_EXPIRED = 5;
+}
+
+// The merge poller's last stored observation of a work item's PR.
+message PrStatus {
+  optional string pr_url = 1;
+  optional string mergeable = 2;
+  optional string merge_state_status = 3;
+  optional string head_sha = 4;
+  optional string observed_at = 5;
+}
+
+// The outcome of one review pass.
+message ReviewVerdict {
+  string id = 1;
+  string execution_id = 2;
+  string work_item_id = 3;
+  optional string head_sha = 4;
+  int64 findings_count = 5;
+  repeated string held_back_finding_ids = 6;
+  bool revision_warranted = 7;
+  string gate_outcome = 8;
+  optional string revision_task_id = 9;
+  string created_at = 10;
+  // Whether the pass produced a review result, as opposed to being skipped or
+  // dropped.
+  bool informative = 11;
+}
+
+message ReviewClassification {
+  repeated string changed_files = 1;
+  repeated ReviewComplexityFlag complexity_flags = 2;
+  bool has_production_code = 3;
+  repeated ReviewMetadataField metadata_missing = 4;
+  repeated ReviewLanguageBucket production_languages = 5;
+  ReviewProfile profile = 6;
+  repeated string subsystem_buckets = 7;
+  optional int64 additions = 8;
+  optional int64 deletions = 9;
+}
+
+message ReviewBatch {
+  string id = 1;
+  int64 generation = 2;
+  string cycle_root_id = 3;
+  string base_sha = 4;
+  ReviewClassification classification = 5;
+  string created_at = 6;
+  ReviewBatchPhase phase = 7;
+  int64 pr_number = 8;
+  string pr_url = 9;
+  ReviewBatchStatus status = 10;
+  string target_sha = 11;
+  string updated_at = 12;
+  optional string completed_at = 13;
+  optional string final_verdict_proposal_id = 14;
+  optional string merge_sha = 15;
+  bool explicit = 16;
+  optional string producing_work_item_id = 17;
+  bool single_reviewer = 18;
+  optional DeltaRereviewBatchArm delta_rereview_arm = 19;
+  optional string quota_parked_reason = 20;
+  optional int64 quota_parked_until = 21;
+}
+
+message ReviewBatchMember {
+  string id = 1;
+  string batch_id = 2;
+  int64 attempt = 3;
+  string created_at = 4;
+  string provider_effort = 5;
+  string requested_driver = 6;
+  string resolved_model = 7;
+  ReviewBatchMemberRole role = 8;
+  ReviewBatchMemberStatus status = 9;
+  string updated_at = 10;
+  optional string execution_id = 11;
+  optional string report_proposal_id = 12;
+  optional string terminal_at = 13;
+}
+
+// A document a reviewer or supervisor submitted, or why the stored submission
+// could not be read.
+message SubmittedDocument {
+  string proposal_id = 1;
+  oneof content {
+    // The submitted report or verdict, as JSON.
+    string json = 2;
+    string error = 3;
+  }
+}
+
+message ReviewBatchMemberDetail {
+  ReviewBatchMember member = 1;
+  // Set only when reports were asked for and the member has submitted one.
+  SubmittedDocument report = 2;
+}
+
+message ReviewBatchDetail {
+  ReviewBatch batch = 1;
+  // Absent when no verdict has been staged for the batch.
+  SubmittedDocument verdict = 2;
+  // Empty in a review summary.
+  repeated ReviewBatchMemberDetail members = 3;
+}
+
+// One set of per-finding outcomes submitted against a review verdict.
+message ReviewFindingOutcomeRecord {
+  string execution_id = 1;
+  string proposal_id = 2;
+  ReviewProposalState state = 3;
+  string submitted_at = 4;
+  // The stored submission, as JSON.
+  string payload_json = 5;
+}
+
+message ReviewFindingOutcomes {
+  string verdict_id = 1;
+  repeated ReviewFindingOutcomeRecord records = 2;
+  // Whether the verdict raised findings, so outcomes are expected for it.
+  bool needs_outcomes = 3;
+}
+
+message GetReviewSummaryRequest {
+  string work_item = 1;
+}
+
+message GetReviewSummaryResponse {
+  // The resolved work item.
+  string work_item_id = 1;
+  // Absent when the work item does not exist or was deleted; nothing below is
+  // set then.
+  PrStatus pr_status = 2;
+  // Newest first.
+  repeated ReviewVerdict verdicts = 3;
+  // Newest first, without members.
+  repeated ReviewBatchDetail batches = 4;
+  // In the order of `verdicts`.
+  repeated ReviewFindingOutcomes finding_outcomes = 5;
+}
+
+message LiveReviewBatches {
+  uint32 limit = 1;
+}
+
+message ListReviewBatchesRequest {
+  oneof selector {
+    // Every batch in this work item's review cycle, newest first.
+    string work_item = 1;
+    // Batches not yet finished, across all work items, oldest first.
+    LiveReviewBatches live = 2;
+  }
+  bool include_reports = 3;
+}
+
+message ListReviewBatchesResponse {
+  // Both set only for the `work_item` selector.
+  optional string work_item_id = 1;
+  optional string cycle_root_id = 2;
+  repeated ReviewBatchDetail batches = 3;
+}
+
+message GetReviewerReportRequest {
+  string member_or_proposal_id = 1;
+}
+
+message GetReviewerReportResponse {
+  // Absent when the proposal belongs to no batch member.
+  ReviewBatchMember member = 1;
+  SubmittedDocument report = 2;
+}
+
+message ReviewScopeTriggerCounts {
+  uint64 a = 1;
+  uint64 b = 2;
+  uint64 c = 3;
+  uint64 d = 4;
+}
+
+message ReviewScopeAnswerCounts {
+  uint64 in_scope = 1;
+  uint64 dropped = 2;
+  uint64 follow_up = 3;
+  uint64 unanswered = 4;
+}
+
+// A rate that is absent when nothing was counted for it.
+message ReviewScopeRate {
+  optional double value = 1;
+}
+
+message ReviewScopeStatsBucket {
+  uint64 decisions_raised = 1;
+  uint64 findings_held = 2;
+  ReviewScopeTriggerCounts by_trigger = 3;
+  ReviewScopeAnswerCounts by_answer = 4;
+  map<string, ReviewScopeAnswerCounts> by_trigger_answer = 5;
+  optional int64 median_time_to_answer_secs = 6;
+  map<string, ReviewScopeRate> trigger_rates = 7;
+  map<string, ReviewScopeRate> answer_rates = 8;
+}
+
+message ReviewScopeProductStats {
+  string product_id = 1;
+  string product_name = 2;
+  string product_slug = 3;
+  ReviewScopeStatsBucket stats = 4;
+}
+
+message ReviewScopeFindingRow {
+  string id = 1;
+  string product_id = 2;
+  string work_item_id = 3;
+  string work_item_name = 4;
+  optional string pr_url = 5;
+  string finding_id = 6;
+  string finding_title = 7;
+  string scope_reason = 8;
+  string answer = 9;
+  int64 raised_at = 10;
+  optional int64 time_to_answer_secs = 11;
+}
+
+message GetReviewScopeStatsRequest {
+  // Product id or slug.
+  optional string product = 1;
+  optional int64 since_epoch_s = 2;
+  optional int64 until_epoch_s = 3;
+}
+
+message GetReviewScopeStatsResponse {
+  optional int64 since_epoch_s = 1;
+  optional int64 until_epoch_s = 2;
+  repeated ReviewScopeProductStats products = 3;
+  ReviewScopeStatsBucket totals = 4;
+  repeated ReviewScopeFindingRow rows = 5;
+}

@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Terminal below Split Workbench</title>
+    <link rel="stylesheet" href="runbook-ui.css" />
+  </head>
+  <body>
+    <div class="app">
+      <div class="traffic">
+        <span class="dot r"></span><span class="dot y"></span><span class="dot g"></span>
+        <div class="titlebar">Boss — Release Boss iOS to TestFlight</div>
+      </div>
+      <div class="body">
+        <aside class="nav">
+          <h2>Needs Attention</h2>
+          <div class="card selected">
+            <div class="name">Release Boss iOS to TestFlight</div>
+            <div class="meta">human-driven · runbook</div>
+            <div class="progress"><span></span></div>
+            <div class="turn">Your turn: S5 Store four new Buildkite cluster secrets</div>
+          </div>
+        </aside>
+        <section class="main">
+          <div class="banner">
+            <div class="topline">
+              <h1>Release Boss iOS to TestFlight</h1>
+              <span class="pill">Boss iOS</span>
+              <span style="flex: 1"></span>
+              <button class="btn">Check all</button>
+            </div>
+            <div class="counts">
+              <span><b>4</b> checked</span><span><b>1</b> waiting for you</span>
+            </div>
+            <div class="next">
+              <span>What to do next · S5 Store four new Buildkite cluster secrets</span>
+            </div>
+          </div>
+          <div class="split">
+            <div class="outline">
+              <div class="filters">
+                <span class="filter on">All (8)</span>
+                <span class="filter">Needs you (1)</span>
+                <span class="filter">Agent steps (2)</span>
+              </div>
+              <div class="section-label">App Store Connect &amp; Buildkite</div>
+              <div class="step">
+                <div class="icon"></div>
+                <div>
+                  <div>
+                    <span class="code">S4</span>
+                    <span class="stitle">Create app record &amp; group</span>
+                  </div>
+                  <div class="sub teal">Ready for agent</div>
+                </div>
+              </div>
+              <div class="step sel need">
+                <svg class="icon" viewBox="0 0 16 16">
+                  <circle cx="8" cy="8" r="7" fill="#fff1e0" stroke="#b15c12" />
+                </svg>
+                <div>
+                  <div>
+                    <span class="code">S5</span>
+                    <span class="stitle">Store four new Buildkite cluster secrets</span>
+                  </div>
+                  <div class="sub amber">Your turn (you)</div>
+                </div>
+              </div>
+              <div class="step">
+                <div class="icon"></div>
+                <div>
+                  <div>
+                    <span class="code">S6</span> <span class="stitle">Create inert pipeline</span>
+                  </div>
+                  <div class="sub green">Checked 3 minutes ago</div>
+                </div>
+              </div>
+            </div>
+            <div class="workbench">
+              <div class="work">
+                <div class="box">
+                  <div class="kicker">Step 5 of 8</div>
+                  <h2>
+                    <span class="code">S5</span> Store four new Buildkite cluster secrets
+                    <span class="badge amber">Your turn</span>
+                  </h2>
+                </div>
+                <div class="box">
+                  <div class="cmd">
+                    <div>base64 -i ~/Desktop/dist.p12 | tr -d '\n' | pbcopy</div>
+                    <div class="cmd-actions">
+                      <button class="btn">Put next line</button><button class="btn">Copy</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="terminal">
+            <div class="term-head">
+              <b>Your Terminal</b>
+              <span>~</span>
+              <span class="lock">Private · Not read by agents or saved</span>
+              <span style="flex: 1"></span>
+              <span>Following S5</span>
+              <span>Auto-check step</span>
+              <button class="btn">Ask about selection…</button>
+              <span>Below</span>
+              <span>×</span>
+            </div>
+            <div class="staged">
+              Typed at prompt for S5 (not run) — press Return when you have read it
+            </div>
+            <div class="term-body">
+              <span class="prompt">brianduff@mac ~ %</span> base64 -i ~/Desktop/dist.p12 | tr -d
+              '\n' | pbcopy<span class="cursor"></span>
+            </div>
+          </div>
+        </section>
+      </div>
+    </div>
+    <p class="caption">
+      Default Below placement: the owner’s private GhosttyKit terminal docks under the Split
+      Workbench. Put in terminal typed the S5 command with no Return; the owner still runs it.
+    </p>
+  </body>
+</html>

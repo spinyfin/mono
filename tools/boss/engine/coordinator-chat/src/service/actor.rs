@@ -133,6 +133,8 @@ pub(super) enum Command {
         reply: oneshot::Sender<Vec<AgentLifecycleEntry>>,
     },
     FreezeIfQuiescent {
+        /// Set for an idle reap, which judges running subagents differently.
+        idle_reap_wait_for_subagents: Option<bool>,
         reply: oneshot::Sender<Result<(), ChatActivitySnapshot>>,
     },
     Unfreeze {
@@ -564,9 +566,16 @@ impl Actor {
             Command::AgentLifecycle { reply } => {
                 let _ = reply.send(self.agent_lifecycle());
             }
-            Command::FreezeIfQuiescent { reply } => {
+            Command::FreezeIfQuiescent {
+                idle_reap_wait_for_subagents,
+                reply,
+            } => {
                 let snap = self.activity_snapshot();
-                if snap.is_quiescent() {
+                let quiescent = match idle_reap_wait_for_subagents {
+                    Some(wait) => snap.is_quiescent_for_idle_reap(wait, now_unix_ms()),
+                    None => snap.is_quiescent(),
+                };
+                if quiescent {
                     self.upkeep.frozen_for_upgrade = true;
                     let _ = reply.send(Ok(()));
                 } else {
@@ -1208,6 +1217,7 @@ impl Actor {
             .has_active_turn(self.convo.reducer.has_active_turn_now() || queue.has_pending_steering())
             .queued_prompts(queue.queued().len() + queue.dispatched_awaiting_wire().len())
             .running_subagents(self.convo.reducer.running_subagent_count())
+            .maybe_latest_running_subagent_started_ms(self.convo.reducer.latest_running_subagent_started_ms())
             .maybe_agent_version(state.agent_version.clone())
             .last_wire_seq(self.convo.reducer.last_wire_seq())
             .last_intent_seq(self.convo.reducer.last_intent_seq())
@@ -1994,4 +2004,10 @@ async fn until(deadline: Option<Instant>) {
         Some(deadline) => sleep_until(TokioInstant::from_std(deadline)).await,
         None => pending::<()>().await,
     }
+}
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
 }

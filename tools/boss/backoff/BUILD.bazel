@@ -1,5 +1,5 @@
 load("@mono_crates_rs//boss-backoff:data.bzl", "all_crate_deps")
-load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("@rules_rust//rust:defs.bzl", "rust_library")
 
 exports_files(["Cargo.toml"])
 
@@ -23,20 +23,10 @@ rust_library(
         "//tools/boss/engine/work-db:__pkg__",
         "//tools/boss/http_retry:__pkg__",
     ],
-    deps = all_crate_deps(
+    deps = [
+        "//lib/rust/backoff",
+    ] + all_crate_deps(
         cargo_only = True,
         normal = True,
-    ),
-)
-
-rust_test(
-    name = "backoff_test",
-    size = "small",
-    crate = ":backoff",
-    edition = "2024",
-    deps = all_crate_deps(
-        cargo_only = True,
-        normal = True,
-        normal_dev = True,
     ),
 )

@@ -17,11 +17,6 @@ pub fn is_pr_bookmark(name: &str) -> bool {
     !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit())
 }
 
-/// Returns the canonical local bookmark name for PR number `n` (e.g. `"pr/42"`).
-pub fn pr_bookmark_name(n: u64) -> String {
-    format!("pr/{n}")
-}
-
 /// Guard used by all push paths: returns an error if `bookmark` matches the
 /// reserved `pr/<digits>` pattern, preventing a local-only bookmark from
 /// accidentally leaking to a remote.
@@ -60,13 +55,6 @@ mod tests {
         assert!(!is_pr_bookmark(""));
         assert!(!is_pr_bookmark("pr"));
         assert!(!is_pr_bookmark("xpr/1"));
-    }
-
-    #[test]
-    fn pr_bookmark_name_formats_correctly() {
-        assert_eq!(pr_bookmark_name(1), "pr/1");
-        assert_eq!(pr_bookmark_name(42), "pr/42");
-        assert_eq!(pr_bookmark_name(1364), "pr/1364");
     }
 
     #[test]

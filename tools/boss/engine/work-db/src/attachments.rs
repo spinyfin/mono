@@ -111,38 +111,25 @@ pub struct SubmitAttachmentOutcome {
     pub already_stored: bool,
 }
 
-const SELECT_WORK_ATTACHMENT: &str = "SELECT id, execution_id, work_item_id, caption, content_digest,
-            media_type, pixel_width, pixel_height, size_bytes, source_name,
-            created_at, reclaimed_at
-     FROM work_attachments";
+// `media_type` is stored as TEXT with no `CHECK` (matching every sibling
+// table's enum-as-TEXT convention). An unparseable value is a corrupt row,
+// and failing the read is deliberate — coercing it to a default would mean
+// serving a JPEG with `Content-Type: image/png`.
+sql_table_mapper! {
+    const SELECT_WORK_ATTACHMENT from "work_attachments";
+    fn map_work_attachment -> WorkAttachment {
+        id, execution_id, work_item_id, caption, content_digest, media_type: parsed,
+        pixel_width: (u32_column), pixel_height: (u32_column), size_bytes: (u64_column), source_name, created_at,
+        reclaimed_at,
+    }
+}
 
-/// Map a `work_attachments` row positionally from the `SELECT` above, per the
-/// DB-mapper convention: adding a column without mapping it is a compile
-/// error rather than a silent omission.
-///
-/// `media_type` is stored as TEXT with no `CHECK` (matching every sibling
-/// table's enum-as-TEXT convention). An unparseable value is a corrupt row,
-/// and failing the read is deliberate — coercing it to a default would mean
-/// serving a JPEG with `Content-Type: image/png`.
-fn map_work_attachment(row: &Row<'_>) -> rusqlite::Result<WorkAttachment> {
-    let media_raw: String = row.get(5)?;
-    let media_type = media_raw
-        .parse::<AttachmentMediaType>()
-        .map_err(|err| rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, err.into()))?;
-    Ok(WorkAttachment {
-        id: row.get(0)?,
-        execution_id: row.get(1)?,
-        work_item_id: row.get(2)?,
-        caption: row.get(3)?,
-        content_digest: row.get(4)?,
-        media_type,
-        pixel_width: row.get::<_, i64>(6)?.max(0) as u32,
-        pixel_height: row.get::<_, i64>(7)?.max(0) as u32,
-        size_bytes: row.get::<_, i64>(8)?.max(0) as u64,
-        source_name: row.get(9)?,
-        created_at: row.get(10)?,
-        reclaimed_at: row.get(11)?,
-    })
+fn u32_column(row: &Row<'_>, index: usize) -> rusqlite::Result<u32> {
+    Ok(row.get::<_, i64>(index)?.max(0) as u32)
+}
+
+fn u64_column(row: &Row<'_>, index: usize) -> rusqlite::Result<u64> {
+    Ok(row.get::<_, i64>(index)?.max(0) as u64)
 }
 
 fn find_by_replay_key(
@@ -343,45 +330,47 @@ impl WorkDb {
     /// Liveness comes from the execution's *status*, never from file mtime —
     /// the same rule the Codex/Grok home sweeps follow.
     pub fn list_retained_attachments(&self) -> Result<Vec<RetainedAttachment>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
+        self.query_vec(
             "SELECT a.id, a.content_digest, a.media_type, a.size_bytes, a.created_at, e.status
              FROM work_attachments a
              LEFT JOIN work_executions e ON e.id = a.execution_id
              WHERE a.reclaimed_at IS NULL",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            let media_raw: String = row.get(2)?;
-            let media_type = media_raw
-                .parse::<AttachmentMediaType>()
-                .map_err(|err| rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, err.into()))?;
-            let created_at: String = row.get(4)?;
-            let status: Option<String> = row.get(5)?;
-            Ok(RetainedAttachment {
-                id: row.get(0)?,
-                content_digest: row.get(1)?,
-                media_type,
-                // A row whose execution is missing (pruned out from under it)
-                // is not live: nothing is going to link it again.
-                is_live: status
-                    .and_then(|s| s.parse::<boss_protocol::ExecutionStatus>().ok())
-                    .is_some_and(|s| !s.is_terminal()),
-                age_anchor_epoch: created_at.parse::<i64>().unwrap_or(0),
-                size_bytes: row.get::<_, i64>(3)?.max(0) as u64,
-            })
-        })?;
-        rows.map(|r| r.map_err(Into::into)).collect()
+            [],
+            |row| {
+                let media_raw: String = row.get(2)?;
+                let media_type = media_raw.parse::<AttachmentMediaType>().map_err(|err| {
+                    rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, err.into())
+                })?;
+                let created_at: String = row.get(4)?;
+                let status: Option<String> = row.get(5)?;
+                Ok(RetainedAttachment {
+                    id: row.get(0)?,
+                    content_digest: row.get(1)?,
+                    media_type,
+                    // A row whose execution is missing (pruned out from under it)
+                    // is not live: nothing is going to link it again.
+                    is_live: status
+                        .and_then(|s| s.parse::<boss_protocol::ExecutionStatus>().ok())
+                        .is_some_and(|s| !s.is_terminal()),
+                    age_anchor_epoch: created_at.parse::<i64>().unwrap_or(0),
+                    size_bytes: row.get::<_, i64>(3)?.max(0) as u64,
+                })
+            },
+        )
     }
 
     /// Every content digest still referenced by a live (non-reclaimed) row.
     /// The orphan sweep uses this to tell "a blob whose rows are all gone"
     /// from "a blob a row still points at".
     pub fn referenced_attachment_digests(&self) -> Result<std::collections::HashSet<String>> {
-        let conn = self.connect()?;
-        let mut stmt =
-            conn.prepare("SELECT DISTINCT content_digest FROM work_attachments WHERE reclaimed_at IS NULL")?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-        rows.map(|r| r.map_err(Into::into)).collect()
+        Ok(self
+            .query_vec(
+                "SELECT DISTINCT content_digest FROM work_attachments WHERE reclaimed_at IS NULL",
+                [],
+                |row| row.get::<_, String>(0),
+            )?
+            .into_iter()
+            .collect())
     }
 
     /// Stamp `reclaimed_at` on rows whose bytes retention has taken back.

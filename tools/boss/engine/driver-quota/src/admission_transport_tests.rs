@@ -181,10 +181,24 @@ async fn grok_network_and_deadline_are_distinct_and_reset_is_retained() {
     assert_eq!(report.outcome, AdmissionOutcome::Failed(AdmissionFailure::Network));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
+    // The HTTP-date Retry-After is judged against the live clock, so it must
+    // be well in the future: a 429 counts as exhaustion only when the reset is
+    // far enough ahead of now.
+    let reset_at = chrono::Utc::now() + chrono::Duration::days(1);
+    let reset_at_epoch_s = reset_at.timestamp();
+    let retry_after = reset_at.format("%a, %d %b %Y %H:%M:%S GMT").to_string();
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         let _request = read_request(&mut socket).await;
-        socket.write_all(b"HTTP/1.1 429 Limited\r\nRetry-After: Fri, 01 Jan 2027 00:00:00 GMT\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+        socket
+            .write_all(
+                format!(
+                    "HTTP/1.1 429 Limited\r\nRetry-After: {retry_after}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
     });
     let report = GrokQuotaProbe::with_base_url(auth, url, Arc::new(NoRefresh))
         .probe_admission("test-model")
@@ -193,7 +207,7 @@ async fn grok_network_and_deadline_are_distinct_and_reset_is_retained() {
     assert_eq!(
         report.outcome,
         AdmissionOutcome::Exhausted {
-            resets_at_epoch_s: Some(1798761600)
+            resets_at_epoch_s: Some(reset_at_epoch_s)
         }
     );
 }

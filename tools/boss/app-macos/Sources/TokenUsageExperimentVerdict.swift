@@ -22,10 +22,19 @@ struct ExperimentVerdict: Codable, Equatable, Hashable, Sendable {
     var controlMeasuredFamilies: UInt64
     var detail: String
     var explanation: String? = nil
+    /// Why a guard held the verdict back, when `state` is `cannot_tell`.
+    var cannotTellReason: String? = nil
+    /// How the comparison was made, when it was not on everything recorded.
+    var caveats: [String]? = nil
 
+    /// Matches `ExperimentVerdict::title` in the protocol, which `boss cost
+    /// experiment` prints.
     var title: String {
         switch state {
         case "too_early": return "Too early"
+        case "cannot_tell":
+            guard let reason = cannotTellReason, !reason.isEmpty else { return "Cannot tell" }
+            return "Cannot tell: \(reason)"
         case "promising": return "Promising"
         case "not_promising": return "Not promising"
         default: return "No clear difference yet"
@@ -52,6 +61,7 @@ struct TokenUsageExperimentVerdictView: View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 Text(verdict.title).font(.title2.weight(.semibold)).foregroundStyle(verdict.color)
+                    .fixedSize(horizontal: false, vertical: true)
                 Text("Token signal").font(.caption).foregroundStyle(.secondary)
             }
             if let explanation = verdict.explanation, !explanation.isEmpty {
@@ -69,6 +79,11 @@ struct TokenUsageExperimentVerdictView: View {
             } else {
                 Text("Delta & uncertainty available after the sample threshold")
                     .font(.caption).foregroundStyle(.secondary)
+            }
+            ForEach(verdict.caveats ?? [], id: \.self) { caveat in
+                Label(caveat, systemImage: "info.circle")
+                    .font(.caption)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             Text(verdict.detail).font(.caption).foregroundStyle(.secondary)
         }

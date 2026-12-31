@@ -21,7 +21,6 @@ pub struct AnswerFlags {
     pub suppress_start: bool,
     pub candidate_decisions: bool,
     pub classified_routing: bool,
-    pub owner_approved_ci_rerun: bool,
     pub post_merge_pr_metadata_followup_completion: bool,
 }
 
@@ -445,7 +444,6 @@ impl WorkDb {
                 suppress_start,
                 candidate_decisions,
                 classified_routing,
-                owner_approved_ci_rerun: true,
                 post_merge_pr_metadata_followup_completion: true,
             },
         )
@@ -464,7 +462,6 @@ impl WorkDb {
             suppress_start,
             candidate_decisions,
             classified_routing,
-            owner_approved_ci_rerun,
             post_merge_pr_metadata_followup_completion,
         } = flags;
         let mut conn = self.connect()?;
@@ -505,9 +502,13 @@ impl WorkDb {
             .into());
         }
         let origin_gap = crate::origin_gaps::is_open_gap_question(&tx, &question.question.id)?;
+        // A card about saved left-out work sits on an item that is in review or
+        // done, and leaves that item where it is.
+        let leftover = crate::left_out_work::is_leftover_question(&tx, &question.question.id)?;
+        let beside_the_item = origin_gap || leftover;
         if (task.status != TaskStatus::Blocked || task.blocked_reason.as_deref() != Some("awaiting_operator_answer"))
             && !crate::candidate_review::is_open_raise_question(&tx, &question.question.id)?
-            && !origin_gap
+            && !beside_the_item
             && !crate::project_plans::is_open_plan_escalation_question(&tx, &question.question.id)?
         {
             return Err(OperatorQuestionError::Conflict {
@@ -578,7 +579,6 @@ impl WorkDb {
             .is_canonical(true)
             .candidate_decisions(candidate_decisions)
             .classified_routing(classified_routing)
-            .owner_approved_ci_rerun(owner_approved_ci_rerun)
             .post_merge_pr_metadata_followup_completion(post_merge_pr_metadata_followup_completion)
             .build();
         let mut effect = crate::question_dedup::apply_item_answer_in_tx(
@@ -592,7 +592,7 @@ impl WorkDb {
             },
             &ctx,
         )?;
-        if !origin_gap {
+        if !beside_the_item {
             let linked_ctx = crate::question_dedup::ItemAnswerContext::builder()
                 .pr_checker(pr_checker)
                 .chosen(&answer)
@@ -631,7 +631,10 @@ impl WorkDb {
                 &mut effect,
             )?;
         }
-        if !origin_gap && disposition != Some(boss_protocol::ChoiceDisposition::Archive) && !queued_behind.is_empty() {
+        if !beside_the_item
+            && disposition != Some(boss_protocol::ChoiceDisposition::Archive)
+            && !queued_behind.is_empty()
+        {
             crate::gatekeeper::restore_and_promote_queued_questions_in_tx(
                 &tx,
                 &mut pending,

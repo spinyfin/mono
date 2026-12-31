@@ -41,11 +41,11 @@ pub(crate) async fn report_implicit_resolution(client: &mut BossClient, id: &str
     let WorkItemSelector::ShortId(n) = parse_work_item_selector(id) else {
         return;
     };
-    let Ok(FrontendEvent::SelectedProductResult {
+    let Ok(rpc::replies::SelectedProductResult {
         state: boss_protocol::SelectedProductState::Selected {
             product_id, name, slug, ..
         },
-    }) = client.send_request(&FrontendRequest::GetSelectedProduct).await
+    }) = client.call(rpc::GetSelectedProduct).await
     else {
         return;
     };
@@ -59,12 +59,11 @@ pub(crate) async fn report_implicit_resolution(client: &mut BossClient, id: &str
 
 pub(crate) async fn get_work_item(client: &mut BossClient, id: &str) -> Result<WorkItem, CliError> {
     let scoped = scope_environment_selector(client, id).await?;
-    let item = rpc_call!(
-        client,
-        FrontendRequest::GetWorkItem { id: scoped.clone() },
-        "work item fetch",
-        FrontendEvent::WorkItemResult { item } => item,
-    )?;
+    let item = client
+        .call(rpc::GetWorkItem { id: scoped.clone() })
+        .await
+        .map_err(|err| CliError::rpc("work item fetch", err))?
+        .item;
     // A qualified selector (including BOSS_PRODUCT) needs no implicit notice.
     report_implicit_resolution(client, &scoped, Some(item.product_id())).await;
     Ok(item)

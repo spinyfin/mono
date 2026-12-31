@@ -17,6 +17,7 @@ struct DiffViewerDemo {
             case .capture: try capture(options)
             case .bench: try Benchmark(options).run()
             case .time: try time(options)
+            case .context: try ContextEvaluation.run(options)
             }
         } catch {
             let failure = error as? DemoError ?? DemoError(message: error.localizedDescription)
@@ -47,6 +48,8 @@ struct DiffViewerDemo {
         let view = DiffNSView(frame: frame, theme: options.appearance.theme, mode: options.mode,
                               highlighter: DiffHighlighter(), contents: contents)
         view.showsMoves = options.showsMoves
+        view.wrapsLines = options.wrapsLines
+        view.contextPolicy = options.contextPolicy
         window.contentView = view
         // Whether scroll bars show depends on this machine's settings.
         view.scrollView.hasVerticalScroller = false
@@ -67,6 +70,10 @@ struct DiffViewerDemo {
             } while !view.isSettled
         }
         try drawAndSettle()
+        if let expand = options.expand {
+            view.expandEveryGap(expand)
+            try drawAndSettle()
+        }
         // Scrolling sideways needs the line widths found above.
         view.scroll(by: options.scrollBy)
         try drawAndSettle()

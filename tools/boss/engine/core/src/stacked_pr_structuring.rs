@@ -2,8 +2,8 @@
 //! (`future / not a v1 blocker` in
 //! `docs/designs/merge-conflict-reduction-and-fast-resolution-for-parallel-tasks.md`).
 //!
-//! T10 ([`crate::speculative_conflict`]) predicts whether one in-flight PR
-//! branch conflicts with **`main`**. T11 asks the complementary question:
+//! Rather than asking whether one in-flight PR branch conflicts with
+//! **`main`**, this pass asks a pairwise question:
 //! do two *in-flight* branches conflict with **each other**? When they do,
 //! the design's remedy is to *offer* to convert the would-be conflict into
 //! an ordered **stack** — restack the newer PR on top of the older one so
@@ -99,8 +99,7 @@ pub fn init(registry: &Registry) {
 
 /// Increment the per-product offered-proposal counter. Layer 0's hard
 /// requirement ("every counter must be scopable per-product") applies here
-/// too — mirrors [`crate::speculative_conflict`]'s per-product outcome
-/// counter.
+/// too.
 fn record_offer_counter(registry: &Registry, product_id: &str) {
     let name = format!(
         "stacked_pr_structuring.{}.offered",
@@ -232,8 +231,7 @@ impl PrChangedFilesFetcher for GhPrChangedFiles {
     }
 }
 
-/// In-memory, best-effort rate limiter for the stacking pass. Like
-/// [`crate::speculative_conflict`]'s schedule this is purely in-memory: a
+/// In-memory, best-effort rate limiter for the stacking pass. A
 /// restart just means the next pass runs immediately and pairs may be
 /// re-offered once, never a correctness problem for an advisory,
 /// never-mutating path.
@@ -342,8 +340,8 @@ pub async fn run_stacking_pass(
     }
     let mut branches: Vec<InFlightBranch> = Vec::with_capacity(considered);
     for candidate in window {
-        // Same unified opt-out the escalation ladder, conflict_watch, and the
-        // speculative sweep honour (design Q7): an opted-out product gets no
+        // Same unified opt-out the escalation ladder, and conflict_watch
+        // honour (design Q7): an opted-out product gets no
         // engine-driven PR activity, not even read-only offers.
         match work_db.product_auto_pr_maintenance_enabled(&candidate.product_id) {
             Ok(false) => continue,

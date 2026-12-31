@@ -28,18 +28,15 @@ impl WorkDb {
         &self,
         execution_id: &str,
     ) -> Result<(String, boss_protocol::EditorialRules, Option<String>)> {
-        let conn = self.connect()?;
-        let row: Option<(String, Option<String>, Option<String>)> = conn
-            .query_row(
-                "SELECT p.id, p.editorial_rules, e.workspace_path
+        let row: Option<(String, Option<String>, Option<String>)> = self.query_opt(
+            "SELECT p.id, p.editorial_rules, e.workspace_path
                    FROM work_executions e
                    JOIN tasks t ON t.id = e.work_item_id
                    JOIN products p ON p.id = t.product_id
                   WHERE e.id = ?1",
-                [execution_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()?;
+            [execution_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
         let (product_id, rules_json, workspace_path) = row.unwrap_or_default();
         let rules = rules_json
             .as_deref()
@@ -89,28 +86,28 @@ impl WorkDb {
         limit: Option<u32>,
         pr_url_filter: Option<&str>,
     ) -> Result<Vec<boss_protocol::EditorialAction>> {
-        let conn = self.connect()?;
         let cap = limit.unwrap_or(LIST_EDITORIAL_ACTIONS_DEFAULT_LIMIT) as i64;
-        let rows = if let Some(pr_url) = pr_url_filter {
-            let mut stmt = conn.prepare(
+        if let Some(pr_url) = pr_url_filter {
+            self.query_vec(
                 "SELECT id, product_id, execution_id, pr_url, tool_command, action, reason, created_at
                    FROM editorial_actions
                   WHERE product_id = ?1 AND pr_url = ?2
                   ORDER BY created_at DESC, id DESC
                   LIMIT ?3",
-            )?;
-            collect_rows(stmt.query_map(params![product_id, pr_url, cap], map_editorial_action)?)?
+                params![product_id, pr_url, cap],
+                map_editorial_action,
+            )
         } else {
-            let mut stmt = conn.prepare(
+            self.query_vec(
                 "SELECT id, product_id, execution_id, pr_url, tool_command, action, reason, created_at
                    FROM editorial_actions
                   WHERE product_id = ?1
                   ORDER BY created_at DESC, id DESC
                   LIMIT ?2",
-            )?;
-            collect_rows(stmt.query_map(params![product_id, cap], map_editorial_action)?)?
-        };
-        Ok(rows)
+                params![product_id, cap],
+                map_editorial_action,
+            )
+        }
     }
 }
 

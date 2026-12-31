@@ -431,6 +431,7 @@ fn cohort(
             observed_unknown: t_gate.observed_unknown || c_gate.observed_unknown,
         });
     let verdict_context = super::verdict::VerdictContext {
+        legacy_rules: options.legacy_verdict_rules,
         ratio_warning,
         sample_ratio: Some(super::verdict::SampleRatioCheck {
             treatment_families: sample_ratio.treatment_families,

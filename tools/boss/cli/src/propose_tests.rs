@@ -632,6 +632,21 @@ fn effort_escalation_parses() {
 }
 
 #[test]
+fn effort_escalation_help_says_max_is_human_only() {
+    use clap::CommandFactory;
+    let mut cmd = Cli::command();
+    let propose = cmd.find_subcommand_mut("propose").expect("propose");
+    let sub = propose
+        .find_subcommand_mut("effort-escalation")
+        .expect("effort-escalation");
+    let mut buf = Vec::new();
+    sub.write_long_help(&mut buf).unwrap();
+    let help = String::from_utf8(buf).unwrap();
+    assert!(help.contains("Automatic application stops at `large`"), "{help}");
+    assert!(help.contains("only a human can set `max`"), "{help}");
+}
+
+#[test]
 fn project_plan_parses_file_and_render_only_mode() {
     let submit = parse_propose(&["project-plan", "--file", "plan.json"]);
     match submit.command {
@@ -1319,6 +1334,43 @@ fn payload_for_blocked_pins_wire_shape() {
     let (kind, payload, _) = payload_for(command_for(&["blocked", "--reason", "need direction"])).unwrap();
     assert_eq!(kind, ProposalKind::Blocked);
     assert_eq!(payload, serde_json::json!({ "reason": "need direction" }));
+}
+
+#[test]
+fn required_human_setup_file_is_validated_and_carried_with_a_blocked_gap() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("setup.json");
+    let setup = serde_json::json!({
+        "action": "Enable distribution signing", "nonfunctional_without": "Releases cannot be signed",
+        "human_only_reason": "Only the account owner can export the credential",
+        "steps": ["Sign in and export the distribution credential", "Store the credential in Buildkite"],
+        "before_merge": "The credential can be created before merge", "completion": "Buildkite has the signing credential"
+    });
+    std::fs::write(&path, setup.to_string()).unwrap();
+    let args = [
+        "deferred-scope",
+        "--category",
+        "blocked",
+        "--blocker-kind",
+        "credentials",
+        "--summary",
+        "Distribution setup",
+        "--reason",
+        "Owner account needed",
+        "--unblock",
+        "Export signing credential",
+        "--human-setup-file",
+        path.to_str().unwrap(),
+    ];
+    let (_, payload, _) = payload_for(command_for(&args)).unwrap();
+    assert_eq!(payload["human_setup"]["steps"], setup["steps"]);
+    std::fs::write(&path, r#"{"action":"Verify the release"}"#).unwrap();
+    assert!(
+        payload_for(command_for(&args))
+            .unwrap_err()
+            .to_string()
+            .contains("invalid human setup")
+    );
 }
 
 #[test]

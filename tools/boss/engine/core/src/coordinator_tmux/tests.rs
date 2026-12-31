@@ -284,6 +284,21 @@ fn start_brief(dir: &Path) -> String {
         .expect("start_new must write the session-start brief")
 }
 
+fn assert_no_credential(path: &Path, credential: &str) {
+    for entry in std::fs::read_dir(path).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            assert_no_credential(&path, credential);
+        } else {
+            assert!(
+                !std::fs::read_to_string(&path).unwrap().contains(credential),
+                "{}",
+                path.display()
+            );
+        }
+    }
+}
+
 fn send_keys_calls(calls: &[Vec<String>]) -> Vec<&Vec<String>> {
     calls
         .iter()
@@ -1113,20 +1128,6 @@ async fn fresh_session_launches_with_the_start_brief_as_its_initial_prompt() {
     assert!(brief.contains("first coordinator session on this engine"), "{brief}");
     let authorization = db.coordinator_handoff_authorization().unwrap().unwrap();
     assert!(!brief.contains(&authorization));
-    fn assert_no_credential(path: &Path, credential: &str) {
-        for entry in std::fs::read_dir(path).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                assert_no_credential(&path, credential);
-            } else {
-                assert!(
-                    !std::fs::read_to_string(&path).unwrap().contains(credential),
-                    "{}",
-                    path.display()
-                );
-            }
-        }
-    }
     assert_no_credential(dir.path(), &authorization);
     assert!(
         !server.calls().iter().flatten().any(|arg| arg.contains(&authorization)),
@@ -1359,4 +1360,70 @@ async fn a_later_handoff_is_not_shadowed_by_an_old_idle_reap_note() {
     let brief = start_brief(dir.path());
     assert!(brief.contains("- newer fact"), "{brief}");
     assert!(!brief.contains("- idle note"), "{brief}");
+}
+
+const ORPHANED_PHONE_NOTE: &str = "- phone note for main";
+
+/// Hand revoked-phone notes to `main`, then start a real main session.
+async fn start_main_after_revoked_phone_notes(structured: bool) -> (WorkDb, tempfile::TempDir, String) {
+    let (db, tmux, _server, dir) = fixture(FakeTmux::new(vec![], None, "0"));
+    std::fs::write(dir.path().join(RENDERED_PROMPT_FILENAME), "prompt v1").unwrap();
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    db.set_coordinator_reset_notes(ORPHANED_PHONE_NOTE, "tok-phone", "device:lost", now)
+        .unwrap();
+    db.hand_over_revoked_device_notes("device:lost", None, true, now)
+        .unwrap();
+    assert_eq!(db.pending_orphaned_working_notes().unwrap().len(), 1);
+
+    let mut spawn = spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe);
+    spawn.structured_handoff_enabled = structured;
+    ensure_for_attach(&spawn).await.unwrap();
+    let brief = start_brief(dir.path());
+    (db, dir, brief)
+}
+
+#[tokio::test]
+async fn main_session_start_includes_orphaned_working_notes_once_and_deletes_them() {
+    let (db, dir, brief) = start_main_after_revoked_phone_notes(true).await;
+    assert!(brief.contains("## Notes from revoked phones"), "{brief}");
+    assert_eq!(
+        brief.matches(ORPHANED_PHONE_NOTE).count(),
+        1,
+        "revoked-phone notes must appear once in main's start brief: {brief}"
+    );
+    assert!(
+        db.pending_orphaned_working_notes().unwrap().is_empty(),
+        "session start must retire delivered revoked-phone notes"
+    );
+    let authorization = db.coordinator_handoff_authorization().unwrap().unwrap();
+    assert_no_credential(dir.path(), &authorization);
+    let delivered = std::fs::read_to_string(
+        dir.path()
+            .with_extension("coordinator-input")
+            .join("initial-prompt.txt"),
+    )
+    .unwrap();
+    assert!(
+        delivered.contains(ORPHANED_PHONE_NOTE),
+        "delivered prompt must include revoked-phone notes: {delivered}"
+    );
+    assert!(
+        delivered.contains(&authorization),
+        "delivered prompt must include the write credential"
+    );
+}
+
+#[tokio::test]
+async fn main_session_start_omits_orphaned_working_notes_when_structured_handoff_is_off() {
+    let (db, _dir, brief) = start_main_after_revoked_phone_notes(false).await;
+    assert!(!brief.contains("## Notes from revoked phones"), "{brief}");
+    assert!(
+        !brief.contains(ORPHANED_PHONE_NOTE),
+        "flag-off start brief must omit revoked-phone notes: {brief}"
+    );
+    assert_eq!(
+        db.pending_orphaned_working_notes().unwrap().len(),
+        1,
+        "flag-off start must leave the revoked-phone row pending"
+    );
 }

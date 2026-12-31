@@ -310,6 +310,21 @@ pub enum SpokeRelease {
     Force(String),
 }
 
+sql_table_mapper! {
+    const SELECT_LEASE_COMMAND from "host_commands";
+    fn map_lease_command -> StoredLeaseCommand {
+        command_id, wire, result,
+    }
+}
+
+sql_table_mapper! {
+    const SELECT_HOST_COMMAND from "host_commands";
+    fn map_host_command -> StoredHostCommand {
+        sequence: (|row: &Row<'_>, index| row.get::<_, i64>(index).map(|n| n as u64)),
+        wire,
+    }
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Whether dispatch must retain ownership while a host command is unresolved.
@@ -348,8 +363,7 @@ impl WorkDb {
 
     /// List recovery candidates without mutating assignment or attention state.
     pub fn list_in_doubt_spoke_execution_ids(&self) -> Result<Vec<String>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
+        let ids = self.query_vec(
             "SELECT a.execution_id FROM spoke_assignments a
              JOIN work_executions e ON e.id = a.execution_id
              WHERE a.resolved_at_ms IS NULL AND (
@@ -360,12 +374,9 @@ impl WorkDb {
                      AND r.id = (SELECT latest.id FROM work_runs latest
                          WHERE latest.execution_id = a.execution_id
                          ORDER BY latest.created_at DESC, latest.id DESC LIMIT 1)))",
+            [],
+            |row| row.get::<_, String>(0),
         )?;
-        let ids = stmt
-            .query_map([], |row| row.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        drop(stmt);
-        drop(conn);
         let mut pending = Vec::new();
         for id in ids {
             match self.spoke_assignment_needs_recovery(&id) {
@@ -447,20 +458,16 @@ impl WorkDb {
 
     /// The latest recorded release owns teardown; retry it without another stop.
     pub fn spoke_assignment_release(&self, execution_id: &str) -> Result<Option<SpokeRelease>> {
-        use rusqlite::OptionalExtension;
-        let conn = self.connect()?;
-        let wire: Option<Vec<u8>> = conn
-            .query_row(
-                "SELECT c.wire FROM host_commands c
+        let wire: Option<Vec<u8>> = self.query_opt(
+            "SELECT c.wire FROM host_commands c
              JOIN spoke_assignments a ON c.host_id = a.host_id AND c.run_id = a.run_id
              WHERE a.execution_id = ?1 AND a.resolved_at_ms IS NULL
              AND (c.command_id LIKE 'release-%' OR c.command_id LIKE 'release_reset-%'
                  OR c.command_id LIKE 'force_release-%')
              ORDER BY c.created_at_ms DESC, c.command_id DESC LIMIT 1",
-                [execution_id],
-                |row| row.get(0),
-            )
-            .optional()?;
+            [execution_id],
+            |row| row.get(0),
+        )?;
         use boss_protocol_spoke::v1::{Command, WorkspaceKind, command};
         use prost::Message;
         let Some(wire) = wire else { return Ok(None) };
@@ -486,22 +493,15 @@ impl WorkDb {
     /// wire and optional result. `None` when no lease was ever stored.
     pub fn current_lease_command(&self, host_id: &str, run_id: &str) -> Result<Option<StoredLeaseCommand>> {
         let prefix = format!("{HOST_COMMAND_LEASE_PREFIX}{run_id}-%");
-        Ok(self
-            .connect()?
-            .query_row(
-                "SELECT command_id, wire, result FROM host_commands
+        self.query_opt(
+            &format!(
+                "{SELECT_LEASE_COMMAND}
                   WHERE host_id = ?1 AND command_id LIKE ?2
-                  ORDER BY created_at_ms DESC LIMIT 1",
-                params![host_id, prefix],
-                |row| {
-                    Ok(StoredLeaseCommand {
-                        command_id: row.get(0)?,
-                        wire: row.get(1)?,
-                        result: row.get(2)?,
-                    })
-                },
-            )
-            .optional()?)
+                  ORDER BY created_at_ms DESC LIMIT 1"
+            ),
+            params![host_id, prefix],
+            map_lease_command,
+        )
     }
 
     /// How long the execution's open assignment has been held, in milliseconds.
@@ -509,14 +509,12 @@ impl WorkDb {
     /// and dispatch passes still measures from the first reservation.
     pub fn spoke_assignment_age_ms(&self, execution_id: &str) -> Result<Option<i64>> {
         Ok(self
-            .connect()?
-            .query_row(
+            .query_opt(
                 "SELECT created_at_ms FROM spoke_assignments
                  WHERE execution_id = ?1 AND resolved_at_ms IS NULL",
                 [execution_id],
                 |row| row.get::<_, i64>(0),
-            )
-            .optional()?
+            )?
             .map(|created| (now_ms() - created).max(0)))
     }
 
@@ -746,30 +744,24 @@ impl WorkDb {
     /// or could have held a run (not one retired as `never_started`). Recovery
     /// operations stay addressable after the lease is released.
     pub fn spoke_assignment_for_execution(&self, execution_id: &str) -> Result<Option<SpokeAssignment>> {
-        Ok(self
-            .connect()?
-            .query_row(
-                &format!(
-                    "SELECT {ASSIGNMENT_COLUMNS} FROM spoke_assignments
+        self.query_opt(
+            &format!(
+                "SELECT {ASSIGNMENT_COLUMNS} FROM spoke_assignments
                      WHERE execution_id = ?1 AND COALESCE(resolution, '') <> 'never_started'
                      ORDER BY resolved_at_ms IS NULL DESC, assignment_generation DESC LIMIT 1"
-                ),
-                [execution_id],
-                map_assignment,
-            )
-            .optional()?)
+            ),
+            [execution_id],
+            map_assignment,
+        )
     }
 
     /// The assignment that holds `lease_id` on `host_id`. Lease ids are not reused.
     pub fn spoke_assignment_for_lease(&self, host_id: &str, lease_id: &str) -> Result<Option<SpokeAssignment>> {
-        Ok(self
-            .connect()?
-            .query_row(
-                &format!("SELECT {ASSIGNMENT_COLUMNS} FROM spoke_assignments WHERE host_id = ?1 AND lease_id = ?2"),
-                params![host_id, lease_id],
-                map_assignment,
-            )
-            .optional()?)
+        self.query_opt(
+            &format!("SELECT {ASSIGNMENT_COLUMNS} FROM spoke_assignments WHERE host_id = ?1 AND lease_id = ?2"),
+            params![host_id, lease_id],
+            map_assignment,
+        )
     }
 
     /// The open assignment using `workspace_id` on `host_id`. Workspaces are
@@ -890,14 +882,11 @@ impl WorkDb {
     }
 
     pub fn host_transport(&self, host_id: &str) -> Result<HostTransport> {
-        let stored: Option<String> = self
-            .connect()?
-            .query_row(
-                "SELECT transport FROM host_transports WHERE host_id = ?1",
-                [host_id],
-                |row| row.get(0),
-            )
-            .optional()?;
+        let stored: Option<String> = self.query_opt(
+            "SELECT transport FROM host_transports WHERE host_id = ?1",
+            [host_id],
+            |row| row.get(0),
+        )?;
         match stored {
             None => Ok(HostTransport::LegacySsh),
             Some(text) => HostTransport::parse(&text).with_context(|| format!("unknown host transport {text:?}")),
@@ -1128,20 +1117,14 @@ impl WorkDb {
 
     /// The stored command with wire sequence `after + 1`, if any.
     pub fn host_command_after(&self, host_id: &str, after: u64) -> Result<Option<StoredHostCommand>> {
-        Ok(self
-            .connect()?
-            .query_row(
-                "SELECT sequence, wire FROM host_commands
-                 WHERE host_id = ?1 AND sequence > ?2 ORDER BY sequence LIMIT 1",
-                params![host_id, after as i64],
-                |row| {
-                    Ok(StoredHostCommand {
-                        sequence: row.get::<_, i64>(0)? as u64,
-                        wire: row.get(1)?,
-                    })
-                },
-            )
-            .optional()?)
+        self.query_opt(
+            &format!(
+                "{SELECT_HOST_COMMAND}
+                 WHERE host_id = ?1 AND sequence > ?2 ORDER BY sequence LIMIT 1"
+            ),
+            params![host_id, after as i64],
+            map_host_command,
+        )
     }
 
     /// Settle an unreceipted command with a terminal result and close the hole
@@ -1270,26 +1253,21 @@ impl WorkDb {
 
     /// The stored wire bytes of a command, whether or not it has settled.
     pub fn host_command_wire(&self, host_id: &str, command_id: &str) -> Result<Option<Vec<u8>>> {
-        Ok(self
-            .connect()?
-            .query_row(
-                "SELECT wire FROM host_commands WHERE host_id = ?1 AND command_id = ?2",
-                params![host_id, command_id],
-                |row| row.get(0),
-            )
-            .optional()?)
+        self.query_opt(
+            "SELECT wire FROM host_commands WHERE host_id = ?1 AND command_id = ?2",
+            params![host_id, command_id],
+            |row| row.get(0),
+        )
     }
 
     /// The terminal result stored for a command, for a retry of the same id.
     pub fn host_command_result(&self, host_id: &str, command_id: &str) -> Result<Option<Vec<u8>>> {
         Ok(self
-            .connect()?
-            .query_row(
+            .query_opt(
                 "SELECT result FROM host_commands WHERE host_id = ?1 AND command_id = ?2",
                 params![host_id, command_id],
                 |row| row.get(0),
-            )
-            .optional()?
+            )?
             .flatten())
     }
 

@@ -20,6 +20,7 @@ rust_library(
         "//tools/boss/cli-capture:__pkg__",
         "//tools/boss/engine/capture:__pkg__",
         "//tools/boss/engine/completion:__pkg__",
+        "//tools/boss/engine/completion-service-fixtures:__pkg__",
         "//tools/boss/engine/core:__pkg__",
         "//tools/boss/engine/design-doc-fetcher:__pkg__",
         "//tools/boss/engine/design-docs:__pkg__",

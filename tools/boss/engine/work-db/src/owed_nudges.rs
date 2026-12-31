@@ -7,7 +7,7 @@
 //! restart. There is at most one row per execution; a newer one replaces it.
 
 use anyhow::Result;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 
 use crate::*;
 
@@ -55,6 +55,13 @@ pub struct OwedNudge {
     pub declaration_id: Option<String>,
 }
 
+sql_table_mapper! {
+    const SELECT_OWED_NUDGE from "execution_owed_nudges";
+    fn map_owed_nudge -> OwedNudge {
+        execution_id, probe_text, fingerprint, bound_pr_url, proceed_outcome, build_wait_since_epoch, declaration_id,
+    }
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     pub fn upsert_owed_nudge(&self, nudge: &OwedNudge) -> Result<()> {
@@ -84,36 +91,19 @@ impl WorkDb {
     }
 
     pub fn owed_nudge(&self, execution_id: &str) -> Result<Option<OwedNudge>> {
-        let nudge = self
-            .connect()?
-            .query_row(
-                "SELECT execution_id, probe_text, fingerprint, bound_pr_url, proceed_outcome, build_wait_since_epoch,
-                        declaration_id
-                 FROM execution_owed_nudges WHERE execution_id = ?1",
-                [execution_id],
-                |row| {
-                    Ok(OwedNudge {
-                        execution_id: row.get(0)?,
-                        probe_text: row.get(1)?,
-                        fingerprint: row.get(2)?,
-                        bound_pr_url: row.get(3)?,
-                        proceed_outcome: row.get(4)?,
-                        build_wait_since_epoch: row.get(5)?,
-                        declaration_id: row.get(6)?,
-                    })
-                },
-            )
-            .optional()?;
-        Ok(nudge)
+        self.query_opt(
+            &format!("{SELECT_OWED_NUDGE} WHERE execution_id = ?1"),
+            [execution_id],
+            map_owed_nudge,
+        )
     }
 
     pub fn owed_nudge_execution_ids(&self) -> Result<Vec<String>> {
-        let conn = self.connect()?;
-        let mut statement = conn.prepare("SELECT execution_id FROM execution_owed_nudges ORDER BY execution_id")?;
-        let ids = statement
-            .query_map([], |row| row.get(0))?
-            .collect::<rusqlite::Result<Vec<String>>>()?;
-        Ok(ids)
+        self.query_vec(
+            "SELECT execution_id FROM execution_owed_nudges ORDER BY execution_id",
+            [],
+            |row| row.get(0),
+        )
     }
 
     pub fn delete_owed_nudge(&self, execution_id: &str) -> Result<()> {

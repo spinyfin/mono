@@ -213,19 +213,15 @@ impl WorkDb {
         publish: impl FnOnce(&Path, &str, &[u8]) -> Result<String>,
     ) -> Result<PrSourceCapturePersistOutcome> {
         let mut publish = Some(publish);
-        let conn = self.connect()?;
-        let latest: Option<i64> = conn
-            .query_row(
-                "SELECT latest_observation_sequence FROM pr_review_guide_source_series
+        let latest: Option<i64> = self.query_opt(
+            "SELECT latest_observation_sequence FROM pr_review_guide_source_series
              WHERE canonical_pr_url = ?1 AND root_task_id = ?2",
-                params![packet.canonical_pr_url, root_task_id],
-                |row| row.get(0),
-            )
-            .optional()?;
+            params![packet.canonical_pr_url, root_task_id],
+            |row| row.get(0),
+        )?;
         if latest.is_some_and(|latest| observation_sequence < latest) {
             return Ok(PrSourceCapturePersistOutcome::IgnoredStaleObservation);
         }
-        drop(conn);
         let packet_bytes = serde_json::to_vec(packet).context("serialize captured PR source packet")?;
         let packet_hash = packet.content_hash()?;
         let complete = packet.is_complete();
@@ -505,9 +501,8 @@ impl WorkDb {
         &self,
         root_task_id: &str,
     ) -> Result<Option<PrReviewGuideSourceCapture>> {
-        let conn = self.connect()?;
         let artifact_root = self.artifact_root()?;
-        conn.query_row(
+        self.query_opt(
             "SELECT s.id, s.root_task_id, c.observation_sequence, c.trigger, c.packet_hash,
                     c.complete, c.captured_at, c.id, c.packet_path, c.omission_count, c.omission_summary_json, c.attempt_count
              FROM pr_review_guide_source_series s
@@ -516,8 +511,6 @@ impl WorkDb {
             [root_task_id],
             |row| map_capture(row, &artifact_root),
         )
-        .optional()
-        .map_err(Into::into)
     }
 
     /// Look up a persisted immutable source packet for `(root_task_id, head_sha)`,
@@ -527,9 +520,8 @@ impl WorkDb {
         root_task_id: &str,
         head_sha: &str,
     ) -> Result<Option<PrReviewGuideSourceCapture>> {
-        let conn = self.connect()?;
         let artifact_root = self.artifact_root()?;
-        conn.query_row(
+        self.query_opt(
             "SELECT s.id, s.root_task_id, c.observation_sequence, c.trigger, c.packet_hash,
                     c.complete, c.captured_at, c.id, c.packet_path, c.omission_count, c.omission_summary_json, c.attempt_count
              FROM pr_review_guide_source_series s
@@ -541,8 +533,6 @@ impl WorkDb {
             params![root_task_id, head_sha],
             |row| map_capture(row, &artifact_root),
         )
-        .optional()
-        .map_err(Into::into)
     }
 
     /// Look up one immutable comparison by its own id — the review-guide job
@@ -654,29 +644,26 @@ impl WorkDb {
     ) -> Result<bool> {
         let probe = mode.probe();
         let validate_artifact = mode.validate_artifact();
-        let conn = self.connect()?;
-        let existing: Option<(String, String, String, i64, String, Option<String>)> = conn
-            .query_row(
-                "SELECT s.id, c.id, s.root_task_id, s.latest_observation_sequence, c.packet_hash, c.packet_path
+        let existing: Option<(String, String, String, i64, String, Option<String>)> = self.query_opt(
+            "SELECT s.id, c.id, s.root_task_id, s.latest_observation_sequence, c.packet_hash, c.packet_path
              FROM pr_review_guide_source_series s
              JOIN pr_review_guide_source_comparisons c ON c.series_id = s.id
              WHERE s.canonical_pr_url = ?1 AND c.head_sha = ?3
              AND (CASE WHEN ?4 THEN COALESCE(c.probe_base_sha, c.observed_base_sha) ELSE c.observed_base_sha END) = ?2
              AND (c.complete = 1 OR c.attempt_count >= ?5)
              ORDER BY c.observation_sequence DESC LIMIT 1",
-                params![pr_url, base_sha, head_sha, probe, MAX_CAPTURE_ATTEMPTS],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        row.get(5)?,
-                    ))
-                },
-            )
-            .optional()?;
+            params![pr_url, base_sha, head_sha, probe, MAX_CAPTURE_ATTEMPTS],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )?;
         let Some((series, comparison, root, _, hash, path)) = existing else {
             return Ok(false);
         };
@@ -684,7 +671,6 @@ impl WorkDb {
             root == root_task_id,
             "canonical PR is already associated with another root task"
         );
-        drop(conn);
         let artifact_root = self.artifact_root()?;
         let validation = if validate_artifact {
             Some(load_packet(&artifact_root, path.as_deref(), &hash))

@@ -4,11 +4,16 @@ import DiffModel
 /// A file header as VoiceOver presses it.
 final class DiffHeaderElement: NSAccessibilityElement {
     var press: (@MainActor () -> Void)?
+    var actions: [NSAccessibilityCustomAction] = []
 
     override func accessibilityPerformPress() -> Bool {
         guard let press else { return false }
         MainActor.assumeIsolated { press() }
         return true
+    }
+
+    override func accessibilityCustomActions() -> [NSAccessibilityCustomAction]? {
+        actions.isEmpty ? nil : actions
     }
 }
 
@@ -23,6 +28,15 @@ extension DiffLayout {
             return Self.notice(for: file)
         case let .hunkHeader(hunk):
             return "Hunk, \(hunkTitle(file: row.file, hunk: hunk))"
+        case let .contextGap(gap):
+            return spokenGap(gap, inFile: row.file)
+        case let .expandedContext(gap, offset):
+            if let expansion = expansion(ofFile: row.file), expansion.gaps.indices.contains(gap),
+               let contents = expansion.contents {
+                let line = contents.line(in: expansion.gaps[gap], offset: offset)
+                return spokenLine(line, inFile: row.file, bytes: contents.bytes(in: expansion.gaps[gap], offset: offset))
+            }
+            return "Unchanged line"
         case let .lines(hunk, old, new):
             let lines = file.hunks[hunk].lines
             // A context row is one line, even where two columns show it; a
@@ -32,7 +46,22 @@ extension DiffLayout {
         }
     }
 
-    private func spokenLine(_ line: DiffLine, inFile file: Int) -> String {
+    private func spokenGap(_ gap: Int, inFile file: Int) -> String {
+        guard let expansion = expansion(ofFile: file), expansion.gaps.indices.contains(gap) else {
+            return "Hidden unchanged lines"
+        }
+        let remaining = expansion.revealed[gap].remaining(in: expansion.gaps[gap])
+        if expansion.loading || expansion.contents == nil {
+            return remaining > 0
+                ? "\(remaining) unchanged \(remaining == 1 ? "line" : "lines") hidden, loading file"
+                : "Loading file contents"
+        }
+        var parts = [remaining == 1 ? "1 unchanged line hidden" : "\(remaining) unchanged lines hidden"]
+        parts.append(contentsOf: contextGapActions(file: file, gap: gap).map(\.name))
+        return parts.joined(separator: ", ")
+    }
+
+    private func spokenLine(_ line: DiffLine, inFile file: Int, bytes: ArraySlice<UInt8>? = nil) -> String {
         let fileID = diffFile(at: file).id
         let side: DiffSide = line.kind == .deletion ? .old : .new
         let address = line.address(in: fileID, side: side)
@@ -51,7 +80,7 @@ extension DiffLayout {
             }
         }
         let number = (line.kind == .deletion ? line.oldLineNumber : line.newLineNumber) ?? 0
-        let shown = LineText(bytes(of: line, inFile: file))
+        let shown = LineText(bytes ?? self.bytes(of: line, inFile: file))
         var text = shown.string.allSatisfy(\.isWhitespace) ? "blank" : shown.string
         if shown.isTruncated { text += ", line truncated" }
         if line.hasNoFinalNewline { text += ", no newline at end of file" }
@@ -74,7 +103,7 @@ extension DiffLayout {
             parts.append(change)
         }
         if let label = mostlyMoved(ofFile: index)?.label { parts.append(label) }
-        if let note = headerNote(ofFile: index) { parts.append(note) }
+        if let note = headerNote(ofFile: index) { parts.append(note.text) }
         parts.append(collapsed.contains(index) ? "collapsed" : "expanded")
         return parts.joined(separator: ", ")
     }
@@ -125,7 +154,33 @@ extension DiffCanvasView {
             header.press = { [weak self] in self?.onClickHeader?(row.file) }
             header.setAccessibilityRole(.button)
             header.setAccessibilityLabel(description)
+            if layout.headerNote(ofFile: row.file) == .hideExtraContext {
+                let file = row.file
+                header.actions = [
+                    NSAccessibilityCustomAction(name: DiffLayout.HeaderNote.hideExtraContext.text) { [weak self] in
+                        MainActor.assumeIsolated { self?.onResetContext?(file) }
+                        return true
+                    },
+                ]
+            }
             element = header
+        } else if case let .contextGap(gap) = layout[row] {
+            let button = DiffHeaderElement()
+            button.press = { [weak self] in
+                self?.onClickContext?(DiffContextHit(frame: .zero, file: row.file, gap: gap, amount: .all))
+            }
+            button.setAccessibilityRole(.button)
+            button.setAccessibilityLabel(description)
+            let file = row.file
+            button.actions = layout.contextGapActions(file: file, gap: gap).map { action in
+                NSAccessibilityCustomAction(name: action.name) { [weak self] in
+                    MainActor.assumeIsolated {
+                        self?.onClickContext?(DiffContextHit(frame: .zero, file: file, gap: gap, amount: action.amount))
+                    }
+                    return true
+                }
+            }
+            element = button
         } else if let destination = moveDestination(for: row, in: layout) {
             let button = DiffHeaderElement()
             button.press = { [weak self] in self?.onClickMoveLabel?(destination) }
@@ -138,6 +193,8 @@ extension DiffCanvasView {
             element.setAccessibilityValue(description)
         }
         element.setAccessibilityParent(self)
+        let actions = annotationActions(for: row)
+        if !actions.isEmpty { element.setAccessibilityCustomActions(actions) }
         return element
     }
 
@@ -169,6 +226,14 @@ extension DiffCanvasView {
         accessibilityElements = [:]
         NSAccessibility.post(element: self, notification: .layoutChanged)
     }
+
+    /// Drops cached elements for one file without disturbing unaffected files.
+    func resetAccessibility(inFile file: Int, notify: Bool) {
+        accessibilityElements = accessibilityElements.filter { $0.key.file != file }
+        if notify {
+            NSAccessibility.post(element: self, notification: .layoutChanged)
+        }
+    }
 }
 
 extension StickyHeaderView {
@@ -184,5 +249,17 @@ extension StickyHeaderView {
         guard let file else { return false }
         onClick?(file)
         return true
+    }
+
+    package override func accessibilityCustomActions() -> [NSAccessibilityCustomAction]? {
+        guard let layoutModel, let file, file < layoutModel.fileCount,
+              layoutModel.headerNote(ofFile: file) == .hideExtraContext else { return nil }
+        let target = file
+        return [
+            NSAccessibilityCustomAction(name: DiffLayout.HeaderNote.hideExtraContext.text) { [weak self] in
+                MainActor.assumeIsolated { self?.onResetContext?(target) }
+                return true
+            },
+        ]
     }
 }

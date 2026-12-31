@@ -140,5 +140,371 @@
         }
       ]
     }
+  ],
+  "annotations": [
+    {
+      "id": "consecutiveFailureThreshold",
+      "name": "consecutiveFailureThreshold",
+      "value": "3 by default",
+      "meaning": "How many checks in a row must fail before Boss can schedule a restart; a successful check resets the count.",
+      "definition": {
+        "path": "tools/boss/app-macos/Sources/EngineProcessController.swift",
+        "line": 15,
+        "text": "        consecutiveFailureThreshold: 3"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/app-macos/Sources/EngineSupervisor.swift",
+          "start": 44,
+          "end": 66
+        },
+        {
+          "path": "tools/boss/app-macos/Sources/EngineProcessController.swift",
+          "start": 10,
+          "end": 16
+        },
+        {
+          "path": "tools/boss/app-macos/Sources/EngineProcessController.swift",
+          "start": 414,
+          "end": 425
+        }
+      ]
+    },
+    {
+      "id": "maximumAttempts",
+      "name": "maximumAttempts",
+      "value": "6 by default",
+      "meaning": "Caps scheduled restarts independently of the missed-check streak, preventing endless recovery attempts.",
+      "definition": {
+        "path": "tools/boss/app-macos/Sources/EngineProcessController.swift",
+        "line": 12,
+        "text": "        maximumAttempts: 6,"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/app-macos/Sources/EngineSupervisor.swift",
+          "start": 44,
+          "end": 66
+        },
+        {
+          "path": "tools/boss/app-macos/Sources/EngineProcessController.swift",
+          "start": 10,
+          "end": 16
+        },
+        {
+          "path": "tools/boss/app-macos/Sources/EngineProcessController.swift",
+          "start": 414,
+          "end": 425
+        }
+      ]
+    },
+    {
+      "id": "pollInterval",
+      "name": "pollInterval",
+      "value": "1 second by default",
+      "meaning": "Sets the supervision sampling interval; the failure threshold counts observations rather than measuring elapsed time.",
+      "definition": {
+        "path": "tools/boss/app-macos/Sources/EngineProcessController.swift",
+        "line": 13,
+        "text": "        pollInterval: 1,"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/app-macos/Sources/EngineProcessController.swift",
+          "start": 10,
+          "end": 16
+        }
+      ]
+    },
+    {
+      "id": "healthyResetInterval",
+      "name": "healthyResetInterval",
+      "value": "60 seconds by default",
+      "meaning": "A sustained healthy period restores the restart budget, so brief successes clear the failure streak without immediately replenishing every attempt.",
+      "definition": {
+        "path": "tools/boss/app-macos/Sources/EngineProcessController.swift",
+        "line": 14,
+        "text": "        healthyResetInterval: 60,"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/app-macos/Sources/EngineProcessController.swift",
+          "start": 10,
+          "end": 16
+        }
+      ]
+    },
+    {
+      "id": "backoffSchedule",
+      "name": "backoffSchedule",
+      "value": "1, 2, 4, 8, 16, 30 seconds",
+      "meaning": "Spaces successive restart attempts farther apart; attempts beyond the schedule reuse its last delay.",
+      "definition": {
+        "path": "tools/boss/app-macos/Sources/EngineProcessController.swift",
+        "line": 11,
+        "text": "        backoffSchedule: [1, 2, 4, 8, 16, 30],"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/app-macos/Sources/EngineProcessController.swift",
+          "start": 10,
+          "end": 16
+        }
+      ]
+    },
+    {
+      "id": "consecutiveFailures",
+      "name": "consecutiveFailures",
+      "value": "Starts at 0",
+      "meaning": "Counts uninterrupted missed checks and clears on success or at the restart threshold, so another recovery attempt needs fresh evidence.",
+      "definition": {
+        "path": "tools/boss/app-macos/Sources/EngineSupervisor.swift",
+        "line": 17,
+        "text": "    private var consecutiveFailures = 0"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/app-macos/Sources/EngineSupervisor.swift",
+          "start": 32,
+          "end": 34
+        },
+        {
+          "path": "tools/boss/app-macos/Sources/EngineSupervisor.swift",
+          "start": 44,
+          "end": 66
+        }
+      ]
+    },
+    {
+      "id": "restartAttempts",
+      "name": "restartAttempts",
+      "value": "Starts at 0",
+      "meaning": "Counts scheduled restarts rather than missed checks; the new streak gate returns before spending this budget.",
+      "definition": {
+        "path": "tools/boss/app-macos/Sources/EngineSupervisor.swift",
+        "line": 16,
+        "text": "    private var restartAttempts = 0"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/app-macos/Sources/EngineSupervisor.swift",
+          "start": 44,
+          "end": 66
+        }
+      ]
+    },
+    {
+      "id": "restartBudgetExhausted",
+      "name": "restartBudgetExhausted",
+      "value": "false initially",
+      "meaning": "Once the restart limit is reached this blocks further attempts until sustained health resets the budget.",
+      "definition": {
+        "path": "tools/boss/app-macos/Sources/EngineSupervisor.swift",
+        "line": 19,
+        "text": "    private var restartBudgetExhausted = false"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/app-macos/Sources/EngineSupervisor.swift",
+          "start": 44,
+          "end": 66
+        }
+      ]
+    },
+    {
+      "id": "runningFP",
+      "name": "runningFP",
+      "value": "Optional fingerprint; initially absent",
+      "meaning": "Identifies the running engine build when it answers; a missing answer now preserves the reachable process instead of treating uncertainty as an upgrade.",
+      "definition": {
+        "path": "tools/boss/app-macos/Sources/EngineProcessController.swift",
+        "line": 186,
+        "text": "                var runningFP: String?"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/app-macos/Sources/EngineProcessController.swift",
+          "start": 195,
+          "end": 204
+        },
+        {
+          "path": "tools/boss/app-macos/Sources/EngineProcessController.swift",
+          "start": 186,
+          "end": 198
+        }
+      ]
+    },
+    {
+      "id": "bundledFP",
+      "name": "bundledFP",
+      "value": "Computed from the bundled engine binary",
+      "meaning": "This is the build identity the app expects; only a known different running identity now reaches replacement.",
+      "definition": {
+        "path": "tools/boss/app-macos/Sources/EngineProcessController.swift",
+        "line": 176,
+        "text": "                guard let bundledFP = computeBinaryFingerprint(path: bundledPath) else {"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/app-macos/Sources/EngineProcessController.swift",
+          "start": 195,
+          "end": 204
+        },
+        {
+          "path": "tools/boss/app-macos/Sources/EngineProcessController.swift",
+          "start": 186,
+          "end": 198
+        }
+      ]
+    },
+    {
+      "id": "maxFingerprintAttempts",
+      "name": "maxFingerprintAttempts",
+      "value": "3 attempts",
+      "meaning": "Bounds identity requests before the controller decides the check is inconclusive and keeps the reachable engine.",
+      "definition": {
+        "path": "tools/boss/app-macos/Sources/EngineProcessController.swift",
+        "line": 188,
+        "text": "                let maxFingerprintAttempts = 3"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/app-macos/Sources/EngineProcessController.swift",
+          "start": 186,
+          "end": 198
+        }
+      ]
+    },
+    {
+      "id": "timeoutSeconds",
+      "name": "timeoutSeconds",
+      "value": "3.0 seconds for each request",
+      "meaning": "Bounds one fingerprint request; a missing answer contributes to the attempt count but is no longer evidence that the reachable engine should be replaced.",
+      "definition": {
+        "path": "tools/boss/app-macos/Sources/EngineProcessController.swift",
+        "line": 191,
+        "text": "                    runningFP = socketControl.fingerprint(socketPath: running.socketPath, timeoutSeconds: 3.0)"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/app-macos/Sources/EngineProcessController.swift",
+          "start": 186,
+          "end": 198
+        }
+      ]
+    },
+    {
+      "id": "fingerprintAttempts",
+      "name": "fingerprintAttempts",
+      "value": "Starts at 0",
+      "meaning": "Counts identity requests, including missing replies, so the controller eventually reaches the inconclusive outcome.",
+      "definition": {
+        "path": "tools/boss/app-macos/Sources/EngineProcessController.swift",
+        "line": 187,
+        "text": "                var fingerprintAttempts = 0"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/app-macos/Sources/EngineProcessController.swift",
+          "start": 195,
+          "end": 204
+        },
+        {
+          "path": "tools/boss/app-macos/Sources/EngineProcessController.swift",
+          "start": 186,
+          "end": 198
+        }
+      ]
+    },
+    {
+      "id": "livenessProbe",
+      "name": "livenessProbe",
+      "value": "nil by default",
+      "meaning": "An injected client-connection check takes priority when present; a false result does not trigger a second socket probe.",
+      "definition": {
+        "path": "tools/boss/app-macos/Sources/EngineProcessController.swift",
+        "line": 114,
+        "text": "        livenessProbe: (@Sendable () -> Bool)? = nil"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/app-macos/Sources/EngineProcessController.swift",
+          "start": 393,
+          "end": 402
+        }
+      ]
+    },
+    {
+      "id": "fingerprintAvailable",
+      "name": "fingerprintAvailable",
+      "value": "true by default; false here",
+      "meaning": "Makes the fake engine reachable but unable to provide its identity, exercising the case that previously caused an unnecessary replacement.",
+      "definition": {
+        "path": "tools/boss/app-macos/Tests/BossTests/BossCaptureTests.swift",
+        "line": 356,
+        "text": "            fingerprintAvailable: Bool = true"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/app-macos/Tests/BossTests/BossCaptureTests.swift",
+          "start": 224,
+          "end": 226
+        }
+      ]
+    },
+    {
+      "id": "fingerprintRequests",
+      "name": "fingerprintRequests",
+      "value": "Expected: 3 requests",
+      "meaning": "Records the identity checks so the test proves the retry limit was reached before keeping the engine.",
+      "definition": {
+        "path": "tools/boss/app-macos/Tests/BossTests/BossCaptureTests.swift",
+        "line": 303,
+        "text": "        var fingerprintRequests: [String] {"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/app-macos/Tests/BossTests/BossCaptureTests.swift",
+          "start": 233,
+          "end": 238
+        }
+      ]
+    },
+    {
+      "id": "shutdownRequests",
+      "name": "shutdownRequests",
+      "value": "Expected: empty",
+      "meaning": "Records destructive shutdown requests, allowing the test to prove that an inconclusive identity check leaves the engine running.",
+      "definition": {
+        "path": "tools/boss/app-macos/Tests/BossTests/BossCaptureTests.swift",
+        "line": 307,
+        "text": "        var shutdownRequests: [String] {"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/app-macos/Tests/BossTests/BossCaptureTests.swift",
+          "start": 233,
+          "end": 238
+        }
+      ]
+    },
+    {
+      "id": "socketPaths",
+      "name": "socketPaths",
+      "value": "Expected: empty",
+      "meaning": "The launch recorder remains empty when the existing engine is preserved, ruling out a replacement process as well as a shutdown.",
+      "definition": {
+        "path": "tools/boss/app-macos/Tests/BossTests/BossCaptureTests.swift",
+        "line": 338,
+        "text": "        var socketPaths: [String] {"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/app-macos/Tests/BossTests/BossCaptureTests.swift",
+          "start": 233,
+          "end": 238
+        }
+      ]
+    }
   ]
 }

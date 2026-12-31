@@ -12,6 +12,38 @@ pub const GUIDE_DISPATCH_FAILED_BASIS: &str = "stamp_dispatch_failed_preserving_
 /// stamps `dispatch_failed_reason` on its PR-bound owning item.
 pub const PR_REVIEW_DISPATCH_FAILED_BASIS: &str = "pr_review_dispatch_failed";
 
+pub const QUESTION_CARD_SCOPE_GATE_PREFIX: &str = "pr_review:scope:";
+
+pub const QUESTION_CARD_MERGE_DECISION_PREFIX: &str = "merge_intent:decision:";
+
+/// The work item a question-only card was raised about, as recorded in the
+/// card's `created_via`. `None` for any other provenance.
+pub fn question_card_owner_id(created_via: &str) -> Option<&str> {
+    let owner = if let Some(rest) = created_via.strip_prefix(QUESTION_CARD_SCOPE_GATE_PREFIX) {
+        rest.rsplit_once(':')?.0
+    } else {
+        created_via
+            .strip_prefix(QUESTION_CARD_MERGE_DECISION_PREFIX)?
+            .split(':')
+            .next()?
+    };
+    (!owner.is_empty()).then_some(owner)
+}
+
+pub const QUESTION_CARD_ARCHIVE_ANSWERED_CAUSE: &str = "operator_question_archive";
+
+pub const QUESTION_CARD_ARCHIVE_WITHDRAWN_CAUSE: &str = "operator_question_dismissed";
+
+pub const QUESTION_CARD_ARCHIVE_RETIRED_CAUSE: &str = "merge_intent_decision_retired";
+
+pub const QUESTION_CARD_ARCHIVE_SUPERSEDED_CAUSE: &str = "merge_intent_decision_superseded";
+
+pub const SCOPE_GATE_CHOICE_IN_SCOPE: &str = "In scope: add to a revision";
+
+pub const SCOPE_GATE_CHOICE_OUT_OF_SCOPE: &str = "Out of scope: drop";
+
+pub const SCOPE_GATE_CHOICE_FOLLOW_UP: &str = "Separate work: propose a follow-up";
+
 /// Complete raw database snapshot for one work item's revision family and
 /// bound PR. All timestamp fields remain in their stored string form so the
 /// pure assembly crate can normalize them uniformly and treat missing or
@@ -295,6 +327,8 @@ pub struct ActivityFeedSnapshot {
     pub context_rows: Vec<HistoryAuditRow>,
     #[builder(default)]
     pub tasks: Vec<HistoryTaskRecord>,
+    #[builder(default)]
+    pub operator_questions: Vec<HistoryOperatorQuestionRecord>,
     pub scan_first_id: Option<i64>,
     pub scan_last_id: Option<i64>,
     pub next_cursor: Option<i64>,

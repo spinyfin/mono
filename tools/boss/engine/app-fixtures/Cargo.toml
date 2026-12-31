@@ -5,6 +5,8 @@ edition.workspace = true
 workspace = "../../../.."
 
 [dependencies]
+boss-execution-fixture-recipes = { path = "../execution-fixture-recipes" }
+boss-merge-poller-fixture-recipes = { path = "../merge-poller-fixture-recipes" }
 boss-work-db-test-support = { path = "../work-db-test-support" }
 anyhow = { workspace = true }
 async-trait = { workspace = true }

@@ -100,7 +100,7 @@ fn only_launches_that_implement_or_revise_code_qualify() {
 }
 
 #[test]
-fn a_revision_also_needs_a_small_implementation_task_at_the_root_of_its_chain() {
+fn a_revision_qualifies_on_its_own_size_when_its_root_is_implementation_work() {
     let (_dir, db) = open_db();
     let product = create_test_product(&db);
     let root = small_chore(&db, &product.id, "root");
@@ -108,18 +108,120 @@ fn a_revision_also_needs_a_small_implementation_task_at_the_root_of_its_chain() 
     let second = small_revision(&db, &product.id, &first, "revision of a revision");
     let revision = |task: &str| allows(&db, task, ExecutionKind::RevisionImplementation, TaskKind::Revision);
 
-    assert!(revision(&first));
-    assert!(revision(&second));
-
-    for effort in [Some("medium"), Some("large"), None] {
+    for effort in [
+        Some("trivial"),
+        Some("small"),
+        Some("medium"),
+        Some("large"),
+        Some("max"),
+        None,
+    ] {
         set(&db, &root, "effort_level", effort);
-        assert!(!revision(&first), "root effort={effort:?}");
-        assert!(!revision(&second), "root effort={effort:?}");
+        assert!(revision(&first), "root effort={effort:?}");
+        assert!(revision(&second), "root effort={effort:?}");
     }
     set(&db, &root, "effort_level", Some("trivial"));
     for kind in ["design", "investigation", "design_postmortem"] {
         set(&db, &root, "kind", Some(kind));
         assert!(!revision(&first), "root kind={kind}");
+        assert!(!revision(&second), "root kind={kind}");
+    }
+
+    set(&db, &root, "kind", Some("task"));
+    set(&db, &root, "effort_level", Some("large"));
+    for effort in [Some("medium"), Some("large"), None] {
+        set(&db, &first, "effort_level", effort);
+        assert!(!revision(&first), "revision effort={effort:?}");
+    }
+    set(&db, &first, "effort_level", Some("small"));
+    for reasoning in [Some("investigation"), None] {
+        set(&db, &first, "reasoning", reasoning);
+        assert!(!revision(&first), "revision reasoning={reasoning:?}");
+    }
+}
+
+#[test]
+fn a_small_revision_with_a_critical_finding_is_excluded() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let root = small_chore(&db, &product.id, "root");
+    set(&db, &root, "effort_level", Some("large"));
+    let task = small_revision(&db, &product.id, &root, "review-fix");
+    let revision = || allows(&db, &task, ExecutionKind::RevisionImplementation, TaskKind::Revision);
+
+    set(&db, &task, "description", Some("Tighten the retry check."));
+    assert!(revision(), "no finding sections");
+
+    set(
+        &db,
+        &task,
+        "description",
+        Some(
+            "### [high] Missing error context\n**File:** `a.rs`\nAdd context.\n\n\
+             ### [medium] Unclear name\n**File:** `b.rs`\nRename.\n\n\
+             ### [low] Doc typo\n**File:** `c.rs`\nFix typo.",
+        ),
+    );
+    assert!(revision(), "lower-severity findings only");
+
+    set(
+        &db,
+        &task,
+        "description",
+        Some(
+            "### [low] Doc typo\n**File:** `c.rs`\nFix typo.\n\n\
+             ### [critical] Auth check bypassed\n**File:** `d.rs`\nEnforce check.",
+        ),
+    );
+    assert!(!revision(), "contains a critical finding");
+}
+
+#[test]
+fn zero_share_leaves_every_assignment_unchanged() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let baseline = DriverTrafficSplit::new(10, 50, 30, 10);
+    assert_eq!(baseline.openrouter, 0);
+    db.set_driver_traffic_split(baseline).unwrap();
+
+    let without_openrouter = [DRIVER_SLUG_CLAUDE, "codex", "grok", "agy"];
+    let with_openrouter = [DRIVER_SLUG_CLAUDE, "codex", "grok", "agy", DRIVER_SLUG_OPENROUTER];
+    for bucket in 0..100u8 {
+        assert_eq!(
+            baseline.driver_for_bucket_among(bucket, &with_openrouter).unwrap(),
+            baseline.driver_for_bucket_among(bucket, &without_openrouter).unwrap(),
+            "bucket={bucket}"
+        );
+    }
+
+    let root = small_chore(&db, &product.id, "large root");
+    set(&db, &root, "effort_level", Some("large"));
+    let revision = small_revision(&db, &product.id, &root, "small revision");
+    let chore = small_chore(&db, &product.id, "small chore");
+
+    for (task_id, kind, task_kind) in [
+        (chore.as_str(), ExecutionKind::ChoreImplementation, TaskKind::Chore),
+        (
+            revision.as_str(),
+            ExecutionKind::RevisionImplementation,
+            TaskKind::Revision,
+        ),
+    ] {
+        assert!(allows(&db, task_id, kind.clone(), task_kind));
+        let execution = db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(task_id)
+                    .kind(kind.clone())
+                    .status(ExecutionStatus::Ready)
+                    .build(),
+            )
+            .unwrap();
+        let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
+        let expected = baseline
+            .driver_for_bucket_among(hash_bucket(task_id), &without_openrouter)
+            .unwrap();
+        assert_eq!(decision.driver.as_deref(), Some(expected), "{kind}");
     }
 }
 

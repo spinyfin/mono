@@ -413,20 +413,20 @@ impl WorkDb {
         Ok(())
     }
 
-    /// Record the prompt wording the run bound to `execution_id` receives in
-    /// `format`. An incremental update, identified by its
-    /// `pr_review_guide_updates` row, records the update contract's version.
-    pub fn record_pr_review_guide_attempt_prompt_version(
-        &self,
-        execution_id: &str,
-        format: boss_review_guide::GuideFormat,
-    ) -> Result<()> {
+    /// Record the prompt wording the run bound to `execution_id` receives. An
+    /// incremental update, identified by its `pr_review_guide_updates` row,
+    /// records the update contract's version.
+    pub fn record_pr_review_guide_attempt_prompt_version(&self, execution_id: &str) -> Result<()> {
         self.connect()?.execute(
             "UPDATE pr_review_guide_attempts SET prompt_version =
                  CASE WHEN EXISTS(SELECT 1 FROM pr_review_guide_updates u WHERE u.attempt_id = pr_review_guide_attempts.id)
                  THEN ?3 ELSE ?2 END
              WHERE execution_id = ?1",
-            params![execution_id, format.prompt_version(), format.update_prompt_version()],
+            params![
+                execution_id,
+                boss_review_guide::PROMPT_VERSION,
+                boss_review_guide::UPDATE_PROMPT_VERSION
+            ],
         )?;
         Ok(())
     }
@@ -821,6 +821,17 @@ impl WorkDb {
         )
     }
 
+    /// Re-label a recovered single-call attempt with the prompt version it now
+    /// runs under, so its usage and published guide name the wording that
+    /// produced them and a later Retry can correct a reply it refused.
+    pub fn update_pr_review_guide_attempt_prompt_version(&self, attempt_id: &str, prompt_version: &str) -> Result<()> {
+        self.connect()?.execute(
+            "UPDATE pr_review_guide_attempts SET prompt_version = ?2 WHERE id = ?1",
+            params![attempt_id, prompt_version],
+        )?;
+        Ok(())
+    }
+
     /// Record the token usage of a single-call attempt. A call has no execution
     /// and so no `work_runs` row; the attempt is the only place its usage lives.
     pub fn record_pr_review_guide_attempt_usage(&self, attempt_id: &str, usage_json: &str) -> Result<()> {
@@ -958,16 +969,14 @@ impl WorkDb {
         known_live_execution_ids: &HashSet<String>,
         execution_is_alive: &dyn Fn(&str) -> bool,
     ) -> Result<usize> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {PR_REVIEW_GUIDE_ATTEMPT_COLUMNS} FROM pr_review_guide_attempts
+        let attempts = self.query_vec(
+            &format!(
+                "SELECT {PR_REVIEW_GUIDE_ATTEMPT_COLUMNS} FROM pr_review_guide_attempts
              WHERE status NOT IN ('succeeded', 'failed', 'cancelled', 'superseded')"
-        ))?;
-        let attempts = stmt
-            .query_map([], map_pr_review_guide_attempt)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        drop(stmt);
-        drop(conn);
+            ),
+            [],
+            map_pr_review_guide_attempt,
+        )?;
 
         let mut acted = 0usize;
         for attempt in attempts {
@@ -1202,10 +1211,8 @@ impl WorkDb {
             root_task_id: String,
             pr_url: String,
         }
-        let candidates = {
-            let conn = self.connect()?;
-            let mut stmt = conn.prepare(
-                "SELECT a.id, s.root_task_id, s.canonical_pr_url
+        let candidates = self.query_vec(
+            "SELECT a.id, s.root_task_id, s.canonical_pr_url
                  FROM pr_review_guide_attempts a
                  JOIN pr_review_guide_source_series s ON s.id = a.series_id
                  JOIN tasks t ON t.id = s.root_task_id
@@ -1227,16 +1234,15 @@ impl WorkDb {
                        WHERE v.series_id = a.series_id AND published.head_sha = c.head_sha
                    )
                  ORDER BY a.finished_at, a.id",
-            )?;
-            stmt.query_map(params![running_build, root_id], |row| {
+            params![running_build, root_id],
+            |row| {
                 Ok(Candidate {
                     attempt_id: row.get(0)?,
                     root_task_id: row.get(1)?,
                     pr_url: row.get(2)?,
                 })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-        };
+            },
+        )?;
 
         let mut report = ReviewGuideReenqueueReport {
             build: running_build.to_owned(),
@@ -1338,10 +1344,11 @@ impl WorkDb {
     /// RPC's content half, fetched only when the caller actually wants the
     /// Markdown (board/task-detail replies use the summary alone).
     pub fn get_pr_review_guide_version(&self, version_id: &str) -> Result<Option<PrReviewGuideVersion>> {
-        self.query_opt("SELECT id, series_id, comparison_id, attempt_id, markdown, raw_output, content_hash, prompt_version, generated_at
-             FROM pr_review_guide_versions WHERE id = ?1",
+        self.query_opt(
+            &format!("{SELECT_PR_REVIEW_GUIDE_VERSION} WHERE id = ?1"),
             [version_id],
-            map_pr_review_guide_version)
+            map_pr_review_guide_version,
+        )
     }
 
     /// Idempotently create the next attempt for a series' current desired
@@ -1546,18 +1553,11 @@ sql_table_mapper! {
     }
 }
 
-fn map_pr_review_guide_version(row: &Row<'_>) -> rusqlite::Result<PrReviewGuideVersion> {
-    Ok(PrReviewGuideVersion {
-        id: row.get(0)?,
-        series_id: row.get(1)?,
-        comparison_id: row.get(2)?,
-        attempt_id: row.get(3)?,
-        markdown: row.get(4)?,
-        raw_output: row.get(5)?,
-        content_hash: row.get(6)?,
-        prompt_version: row.get(7)?,
-        generated_at: row.get(8)?,
-    })
+sql_table_mapper! {
+    const SELECT_PR_REVIEW_GUIDE_VERSION from "pr_review_guide_versions";
+    fn map_pr_review_guide_version -> PrReviewGuideVersion {
+        id, series_id, comparison_id, attempt_id, markdown, raw_output, content_hash, prompt_version, generated_at,
+    }
 }
 
 fn insert_review_guide_execution(
@@ -2012,13 +2012,9 @@ pub mod guide_updates {
                 .optional()?;
             let requires_update: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pr_review_guide_attempts a WHERE a.execution_id = ?1
-                 AND (a.prompt_version IN (?2, ?3)
+                 AND (a.prompt_version IN (?2, 'review-guide-update-v7')
                      OR EXISTS(SELECT 1 FROM pr_review_guide_updates u WHERE u.attempt_id = a.id)))",
-                params![
-                    execution,
-                    boss_review_guide::UPDATE_PROMPT_VERSION,
-                    boss_review_guide::PREVIOUS_UPDATE_PROMPT_VERSION
-                ],
+                params![execution, boss_review_guide::UPDATE_PROMPT_VERSION],
                 |row| row.get(0),
             )?;
             anyhow::ensure!(
@@ -2171,28 +2167,6 @@ pub mod guide_updates {
                 .create_automatic_pr_review_guide_attempt(&series, &new.comparison_id)
                 .unwrap();
             assert_eq!(update.prompt_version, boss_review_guide::UPDATE_PROMPT_VERSION);
-            // With the concise format switched off, a launched update records
-            // the previous update wording; a full run records the previous one.
-            let bind = |attempt_id: &str, execution: Option<&str>| {
-                db.connect()
-                    .unwrap()
-                    .execute(
-                        "UPDATE pr_review_guide_attempts SET execution_id = ?2 WHERE id = ?1",
-                        params![attempt_id, execution],
-                    )
-                    .unwrap();
-            };
-            for (attempt, expected) in [
-                (&update, boss_review_guide::PREVIOUS_UPDATE_PROMPT_VERSION),
-                (&first, boss_review_guide::PREVIOUS_PROMPT_VERSION),
-            ] {
-                bind(&attempt.id, Some(&attempt.id));
-                db.record_pr_review_guide_attempt_prompt_version(&attempt.id, boss_review_guide::GuideFormat::Previous)
-                    .unwrap();
-                let recorded = db.get_pr_review_guide_attempt(&attempt.id).unwrap().unwrap();
-                assert_eq!(recorded.prompt_version, expected);
-                bind(&attempt.id, None);
-            }
             let conn = db.connect().unwrap();
             conn.execute("UPDATE tasks SET status = 'done' WHERE id = ?1", [&root])
                 .unwrap();
@@ -2247,6 +2221,71 @@ pub mod guide_updates {
             let summary = db.get_pr_review_guide_summary_for_root(&root).unwrap().unwrap();
             assert_eq!(summary.lifecycle, "ready");
             assert_eq!(summary.readable_version_id, Some(newer.id));
+        }
+
+        #[test]
+        fn prompt_version_is_recorded_for_full_and_update_attempts() {
+            let (_dir, db) = open_db();
+            let product = create_product(&db);
+            let root = create_active_chore(&db, &product, "guide prompt version");
+            let (series, comparison) = seed_review_guide_series(&db, &root);
+            let full = db.create_pr_review_guide_attempt(&series, &comparison, "test").unwrap();
+            let PublishReviewGuideOutcome::Published(_) = db
+                .publish_pr_review_guide_version(&full.id, "# Original", "original")
+                .unwrap()
+            else {
+                panic!("publish");
+            };
+            let PrSourceCapturePersistOutcome::Stored(new) = db
+                .persist_pr_review_guide_source_capture(
+                    &root,
+                    2,
+                    PrSourceCaptureTrigger::Completion,
+                    &review_guide_source_packet("base", "new-head"),
+                )
+                .unwrap()
+            else {
+                panic!("capture");
+            };
+            let url = db
+                .get_pr_review_guide_summary_for_root(&root)
+                .unwrap()
+                .unwrap()
+                .canonical_pr_url;
+            db.record_review_guide_revision_head(&root, &url, "new-head", "revision", 2)
+                .unwrap();
+            let update = db
+                .create_automatic_pr_review_guide_attempt(&series, &new.comparison_id)
+                .unwrap();
+            assert_eq!(update.prompt_version, boss_review_guide::UPDATE_PROMPT_VERSION);
+            let conn = db.connect().unwrap();
+            conn.execute(
+                "UPDATE pr_review_guide_attempts SET execution_id = 'full-exec', prompt_version = 'placeholder' WHERE id = ?1",
+                [&full.id],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE pr_review_guide_attempts SET execution_id = 'update-exec', prompt_version = 'placeholder' WHERE id = ?1",
+                [&update.id],
+            )
+            .unwrap();
+            drop(conn);
+            db.record_pr_review_guide_attempt_prompt_version("full-exec").unwrap();
+            db.record_pr_review_guide_attempt_prompt_version("update-exec").unwrap();
+            assert_eq!(
+                db.get_pr_review_guide_attempt(&full.id)
+                    .unwrap()
+                    .unwrap()
+                    .prompt_version,
+                boss_review_guide::PROMPT_VERSION
+            );
+            assert_eq!(
+                db.get_pr_review_guide_attempt(&update.id)
+                    .unwrap()
+                    .unwrap()
+                    .prompt_version,
+                boss_review_guide::UPDATE_PROMPT_VERSION
+            );
         }
 
         #[test]

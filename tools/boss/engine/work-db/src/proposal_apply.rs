@@ -54,6 +54,7 @@ use rusqlite::{OptionalExtension, Transaction};
 
 use super::automations::query_automation;
 use super::*;
+use crate::effort_escalation_release::{EFFORT_ESCALATION_REF, EFFORT_RELEASE_AT_STORED_REF};
 use crate::event_publish::PendingEvents;
 use boss_engine_storage_values::attention_kinds::{
     EFFORT_ESCALATION_MAX_NOTICE_ATTENTION_KIND, RUN_UNDECLARED_ATTENTION_KIND, WORKER_BLOCKED_ATTENTION_KIND,
@@ -229,14 +230,9 @@ pub(super) fn apply_in_transaction(
 ) -> Result<ApplyDecision> {
     match kind {
         ProposalKind::Attention => apply_attention(tx, execution_id, payload_json).map(ApplyDecision::Applied),
-        ProposalKind::EffortEscalation => apply_effort_escalation(
-            tx,
-            execution_id,
-            payload_json,
-            proposal_id,
-            ctx.flags.background_coordinator,
-            ctx.flags.auto_apply_effort_escalation,
-        ),
+        ProposalKind::EffortEscalation => {
+            apply_effort_escalation(tx, execution_id, payload_json, proposal_id, ctx.flags)
+        }
         ProposalKind::Blocked => apply_blocked(
             tx,
             execution_id,
@@ -750,23 +746,34 @@ fn apply_attention(tx: &Transaction<'_>, execution_id: &str, payload_json: &str)
 
 /// `effort_escalation` proposal applier.
 ///
-/// When `auto_apply_effort_escalation_enabled` is `true` (default ON), the
-/// engine applies the escalation synchronously in this transaction:
+/// When `auto_apply_effort_escalation` is `true` (default ON), the engine
+/// applies the escalation synchronously in this transaction:
 /// 1. Updates the work item's `effort_level` with provenance
 ///    (`effort_matched_rule = "worker escalation"`, `effort_reasons` set to
 ///    the worker's reason verbatim).
 /// 2. Appends an `effort_escalations` audit row (recording original level,
 ///    new level, matched heuristic markers, and prior matched rule) and
 ///    stages an `effort_escalation_applied` engine-audit record.
-/// 3. For `requested_level == max` (human-reserved for planning), honours the
-///    escalation and files a prominent `effort_escalation_max_notice`
-///    attention item (distinct from `worker_escalation`, so it surfaces
-///    prominently without pausing auto-nudge or holding a worker slot).
-/// 4. Populates `decision_reason` telling the worker that the new effort
-///    level applies on next dispatch and that this run is being released.
+/// 3. Automatic application stops at `large` when
+///    `worker_effort_escalation_caps_at_large` is on (default). A request
+///    for `max` is recorded on the proposal, files a prominent
+///    `effort_escalation_max_notice` (distinct from `worker_escalation`, so
+///    it surfaces without pausing auto-nudge or holding a worker slot),
+///    leaves stored effort and the running execution unchanged, and tells
+///    the worker only a human can set `max`. Turning that flag off restores
+///    honouring worker `max` (update effort, notice, coordinator ingress,
+///    and run release).
+///    If stored effort is already at or above the request (and so above
+///    the run's level), the cap flag also keeps stored effort and its
+///    provenance untouched and still releases the run, so the successor
+///    dispatches at the stored level. Flag off overwrites stored effort with
+///    the requested level.
+/// 4. Populates `decision_reason` telling the worker that an applied new
+///    effort level takes effect on next dispatch and that this run is being
+///    released, or that a `max` request was recorded without changing effort.
 ///
-/// When `auto_apply_effort_escalation_enabled` is `false` (runtime kill
-/// switch), preserves the prior behaviour: files an open `worker_escalation`
+/// When `auto_apply_effort_escalation` is `false` (runtime kill switch),
+/// preserves the prior behaviour: files an open `worker_escalation`
 /// attention item that pauses the auto-nudge loop until acknowledged.
 fn file_effort_escalation_attention(
     tx: &Transaction<'_>,
@@ -806,16 +813,140 @@ fn file_effort_escalation_attention(
     Ok(outcome)
 }
 
+/// Record a worker `max` request without changing stored effort or releasing
+/// the run. `max` is human-only while `worker_effort_escalation_caps_at_large`
+/// is on. Non-task work items have no stored effort row, so their notice
+/// reports the execution's own level for both lines.
+fn record_human_only_max_request(
+    tx: &Transaction<'_>,
+    execution: &boss_protocol::WorkExecution,
+    payload: &EffortEscalationProposalPayload,
+    proposal_id: &str,
+    task: Option<&boss_protocol::Task>,
+    current_level: Option<boss_protocol::EffortLevel>,
+) -> Result<ApplyDecision> {
+    let execution_id = execution.id.as_str();
+    let work_item_id = task
+        .map(|task| task.id.clone())
+        .unwrap_or_else(|| execution.work_item_id.clone());
+    let original_level = task
+        .and_then(|task| task.effort_level)
+        .or(current_level)
+        .unwrap_or(boss_protocol::EffortLevel::Small);
+    let run_level = current_level.unwrap_or(original_level);
+    let label = task
+        .map(|task| boss_protocol::short_id_label(task.short_id).unwrap_or_else(|| task.id.clone()))
+        .unwrap_or_else(|| work_item_id.clone());
+    let name = task
+        .map(|task| task.name.clone())
+        .unwrap_or_else(|| work_item_id.clone());
+    let body = format!(
+        "Worker requested `max` for `{label}` ({name}); this was not applied.\n\n\
+         - work item: `{work_item_id}`\n\
+         - execution: `{execution_id}`\n\
+         - stored effort remains: `{original_level}`\n\
+         - proposal: `{proposal_id}`\n\n\
+         Reason (verbatim):\n\n{reason}\n\n\
+         `max` can only be set by a human (app or `--effort max`). The request is \
+         recorded here; the current run continues at `{run_level}`.",
+        reason = payload.reason,
+    );
+    let input = CreateAttentionItemInput::builder()
+        .execution_id(execution_id.to_owned())
+        .kind(EFFORT_ESCALATION_MAX_NOTICE_ATTENTION_KIND.to_owned())
+        .title(format!("Worker requested max for {label} (human-only; not applied)"))
+        .body_markdown(body)
+        .build();
+    let notice = crate::workitems::insert_attention_item_row(tx, &input)?;
+    let decision_reason = format!(
+        "`max` can only be set by a human. This request was recorded and is visible \
+         in the audit trail; the stored effort level stays `{original_level}` and this \
+         run continues. Continue the work at the current level."
+    );
+    let mut pending_events = PendingEvents::new();
+    pending_events.push_audit(
+        "effort_escalation_max_human_only",
+        serde_json::json!({
+            "proposal_id": proposal_id,
+            "execution_id": execution_id,
+            "work_item_id": work_item_id,
+            "product_id": task.map(|task| task.product_id.clone()),
+            "original_level": original_level.as_str(),
+            "requested_level": payload.requested_level.as_str(),
+            "reason": payload.reason,
+            "max_notice_id": notice.id,
+        }),
+    );
+    Ok(ApplyDecision::Applied(ApplyOutcome {
+        applied_ref: Some(notice.id),
+        decision_reason: Some(decision_reason),
+        pending_events,
+        ..ApplyOutcome::default()
+    }))
+}
+
+/// Accept an escalation that stored effort already covers. The request passed
+/// the run-level check, so this execution is below the stored level: release it
+/// for the successor to dispatch there, leaving stored effort and its
+/// provenance untouched. No `effort_escalations` row is written, because
+/// stored effort did not change.
+fn release_at_stored_effort(
+    tx: &Transaction<'_>,
+    execution_id: &str,
+    payload: &EffortEscalationProposalPayload,
+    proposal_id: &str,
+    payload_json: &str,
+    task: &boss_protocol::Task,
+    background_coordinator_enabled: bool,
+) -> Result<ApplyDecision> {
+    let stored_level = task.effort_level.unwrap_or(boss_protocol::EffortLevel::Small);
+    let mut pending_events = PendingEvents::new();
+    pending_events.push_audit(
+        "effort_escalation_released_at_stored_level",
+        serde_json::json!({
+            "proposal_id": proposal_id,
+            "execution_id": execution_id,
+            "work_item_id": task.id,
+            "product_id": task.product_id,
+            "stored_level": stored_level.as_str(),
+            "requested_level": payload.requested_level.as_str(),
+            "reason": payload.reason,
+        }),
+    );
+    if background_coordinator_enabled {
+        let ingress = crate::gatekeeper::ingress_live_signal_in_tx(
+            tx,
+            execution_id,
+            Some(proposal_id),
+            boss_protocol::GatekeeperTriggerKind::EffortEscalation,
+            payload_json,
+        )?;
+        tracing::debug!(?ingress, execution_id, "gatekeeper ingress decision");
+    }
+    Ok(ApplyDecision::Applied(ApplyOutcome {
+        applied_ref: Some(next_id(EFFORT_RELEASE_AT_STORED_REF)),
+        decision_reason: Some(format!(
+            "Stored effort for this work item is already `{stored_level}`, at or above the \
+             requested `{requested}`. Stored effort was not changed; this run is being released \
+             so the work item can re-dispatch at `{stored_level}`.",
+            requested = payload.requested_level,
+        )),
+        pending_events,
+        ..ApplyOutcome::default()
+    }))
+}
+
 fn apply_effort_escalation(
     tx: &Transaction<'_>,
     execution_id: &str,
     payload_json: &str,
     proposal_id: &str,
-    background_coordinator_enabled: bool,
-    auto_apply_effort_escalation_enabled: bool,
+    flags: super::proposals::ProposalApplyFlags,
 ) -> Result<ApplyDecision> {
     let payload: EffortEscalationProposalPayload =
         serde_json::from_str(payload_json).context("effort_escalation proposal payload_json did not deserialize")?;
+    let background_coordinator_enabled = flags.background_coordinator;
+    let auto_apply_effort_escalation_enabled = flags.auto_apply_effort_escalation;
 
     let execution = query_execution(tx, execution_id).require("execution", execution_id)?;
     let task = query_task(tx, &execution.work_item_id)?;
@@ -853,8 +984,16 @@ fn apply_effort_escalation(
     // dispatch. Reviewers, guides, conflict-resolution and CI-remediation runs
     // are retried at their own persisted level, so rewriting the parent task's
     // effort (and cancelling the run) would have no effect for them. Route
-    // those to the coordinator-visible attention path instead.
+    // those to the coordinator-visible attention path instead. `max` is the
+    // exception: it is human-only for every kind, so record the request
+    // without pausing the run instead of filing a worker_escalation.
+    let max_is_human_only = auto_apply_effort_escalation_enabled
+        && flags.worker_effort_escalation_caps_at_large
+        && payload.requested_level == boss_protocol::EffortLevel::Max;
     if !is_generic_successor_kind {
+        if max_is_human_only {
+            return record_human_only_max_request(tx, &execution, &payload, proposal_id, task.as_ref(), current_level);
+        }
         return Ok(ApplyDecision::Applied(file_effort_escalation_attention(
             tx,
             execution_id,
@@ -868,7 +1007,11 @@ fn apply_effort_escalation(
         // Product/project design, automation triage, and similar non-task
         // work items have no `tasks.effort_level` to update. File the same
         // coordinator-visible attention the flag-off path files rather than
-        // silently rejecting the worker's request.
+        // silently rejecting the worker's request. A `max` request still gets
+        // the non-pausing human-only notice; it reports the execution's level.
+        if max_is_human_only {
+            return record_human_only_max_request(tx, &execution, &payload, proposal_id, None, current_level);
+        }
         return Ok(ApplyDecision::Applied(file_effort_escalation_attention(
             tx,
             execution_id,
@@ -886,6 +1029,22 @@ fn apply_effort_escalation(
     }
 
     let original_level = task.effort_level.unwrap_or(boss_protocol::EffortLevel::Small);
+    if max_is_human_only {
+        return record_human_only_max_request(tx, &execution, &payload, proposal_id, Some(&task), current_level);
+    }
+    // A human may have raised stored effort while this run was in flight.
+    // Never lower it back to a level the worker asked for.
+    if flags.worker_effort_escalation_caps_at_large && original_level >= payload.requested_level {
+        return release_at_stored_effort(
+            tx,
+            execution_id,
+            &payload,
+            proposal_id,
+            payload_json,
+            &task,
+            background_coordinator_enabled,
+        );
+    }
     let original_rule = task.effort_matched_rule.clone();
     let new_level = payload.requested_level;
     let now = now_string();
@@ -912,7 +1071,7 @@ fn apply_effort_escalation(
         .map(str::to_owned)
         .collect();
     let markers_json = serde_json::to_string(&markers).context("serialise effort escalation markers")?;
-    let escalation_id = next_id("esc");
+    let escalation_id = next_id(EFFORT_ESCALATION_REF);
     tx.execute(
         "INSERT INTO effort_escalations
              (id, product_id, work_item_id, original_level, new_level, markers, rule_id, created_at)
@@ -1120,7 +1279,15 @@ fn apply_deferred_scope(
         && let Some(detection) =
             crate::deferred_scope_owner_gate::detect_major_deferral(&payload.summary, &payload.reason)
     {
-        match crate::deferred_scope_owner_gate::route_major_deferral_to_owner_in_tx(
+        // Apply runs before the proposal row is inserted; preserve its payload
+        // directly before the major-scope route builds the owner's question.
+        if flags.deferred_scope_classified_routing
+            && payload.category == Some(DeferredScopeCategory::Later)
+            && crate::left_out_work::enabled(tx)?
+        {
+            crate::left_out_proposals::prepare_major_payload(tx, execution_id, proposal_id, &payload)?;
+        }
+        let route = crate::deferred_scope_owner_gate::route_major_deferral_to_owner_in_tx(
             tx,
             &mut pending_events,
             preserved_attentions,
@@ -1132,7 +1299,15 @@ fn apply_deferred_scope(
                 reason: &payload.reason,
                 detection: &detection,
             },
-        )? {
+        )?;
+        if flags.background_coordinator
+            && crate::left_out_work::enabled(tx)?
+            && let Some(id) = crate::left_out_proposals::candidate_for_proposal(tx, proposal_id)?
+        {
+            crate::candidate_review::enqueue_candidate_review_in_transaction(tx, &id, Some(execution_id))?;
+            crate::deferred_scope_owner_gate::refresh_candidate_question(tx, &mut pending_events, &id)?;
+        }
+        match route {
             crate::deferred_scope_owner_gate::MajorDeferralRoute::Gated { question_id } => {
                 return Ok(ApplyDecision::Applied(
                     ApplyOutcome::builder()
@@ -1188,50 +1363,7 @@ fn apply_deferred_scope(
     let (applied_ref, decision_reason) = match payload.category {
         None => anyhow::bail!("classified deferred_scope routing requires category"),
         Some(DeferredScopeCategory::Later) => {
-            let trimmed_summary = payload.summary.trim();
-            let name = if trimmed_summary.starts_with("Deferred: ") {
-                crate::workitems::truncate_chars(trimmed_summary, 110)
-            } else {
-                format!("Deferred: {}", crate::workitems::truncate_chars(trimmed_summary, 100))
-            };
-            let finding_line = payload
-                .finding
-                .as_deref()
-                .map(|id| {
-                    format!(
-                        "**Review finding:** `{id}`
-
-"
-                    )
-                })
-                .unwrap_or_default();
-            let description = format!(
-                "{finding_line}**Deferred:** {}
-
-**Reason:** {}
-
----
-Recorded by execution `{execution_id}` (`{proposal_id}`).
-
-Marker (verbatim):
-
-```
-{marker_line}
-```",
-                payload.summary.trim(),
-                payload.reason.trim(),
-            );
-            let intake = crate::candidate_tasks::CandidateIntake::builder()
-                .source_key(crate::deferred_scope::deferral_candidate_source_key(
-                    proposal_id,
-                    payload.finding.as_deref(),
-                ))
-                .work_item_id(&execution.work_item_id)
-                .name(name)
-                .description(description)
-                .rationale(payload.reason.trim())
-                .build();
-            match crate::candidate_tasks::intake_candidate_in_transaction(tx, &intake)? {
+            match crate::left_out_proposals::intake(tx, execution_id, proposal_id, &payload)? {
                 crate::candidate_tasks::CandidateIntakeOutcome::Created(id)
                 | crate::candidate_tasks::CandidateIntakeOutcome::Merged(id) => {
                     if flags.background_coordinator {
@@ -1279,7 +1411,10 @@ Marker (verbatim):
                 | crate::origin_gaps::OriginGapIntakeOutcome::Existing(gap) => gap,
             };
             crate::stage_task_board_change(&mut pending_events, tx, &gap.origin_task_id)?;
-            let reason = if blocker_kind == crate::origin_gaps::BlockerKind::OwnerDecision {
+            let setup_review = crate::human_setup::record_in_tx(tx, &gap, payload.human_setup.as_ref())?;
+            let reason = if setup_review {
+                "Recorded blocked gap for required human setup review; no task is created before acceptance"
+            } else if blocker_kind == crate::origin_gaps::BlockerKind::OwnerDecision {
                 "Recorded blocked gap with an owner decision request on the origin; no task created"
             } else {
                 "Recorded blocked capability gap on the origin; no task created"
@@ -1533,8 +1668,7 @@ fn apply_pr_created(
     if let Err(reason) = boss_github::pr_url::validate_pr_url(&payload.pr_url, repo_remote_url) {
         // A design doc may live outside the product's code repo. The plan
         // submission gate needs that PR bound here, so accept it too.
-        let in_design_repo = flags.project_plan_submission_gate
-            && task.kind == TaskKind::Design
+        let in_design_repo = task.kind == TaskKind::Design
             && crate::exec_status_helpers::resolve_repo_for_work_item(tx, &task.id)?
                 .is_some_and(|repo| boss_github::pr_url::validate_pr_url(&payload.pr_url, &repo).is_ok());
         if !in_design_repo {
@@ -1778,9 +1912,7 @@ fn apply_run_done(
     let payload: RunDoneProposalPayload =
         serde_json::from_str(payload_json).context("run_done proposal payload_json did not deserialize")?;
     let execution = query_execution(tx, execution_id).require("execution", execution_id)?;
-    if flags.design_plan_completion_gate
-        && let Some(reason) = super::project_plans::refuse_completion_without_plan(tx, execution_id, payload.outcome)?
-    {
+    if let Some(reason) = super::project_plans::refuse_completion_without_plan(tx, execution_id, payload.outcome)? {
         return Ok(ApplyDecision::Rejected(reason));
     }
     let allowance_kind = matches!(

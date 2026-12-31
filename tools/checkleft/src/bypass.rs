@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
+#[cfg(test)]
 use std::path::PathBuf;
 
+#[cfg(test)]
 use crate::input::ChangeSet;
 use crate::output::{Finding, Location, Severity};
 
@@ -118,7 +120,8 @@ pub fn bypass_applied_finding(bypass_name: &str, reason: &str, location: Option<
     }
 }
 
-pub fn maybe_bypass_findings(
+#[cfg(test)]
+fn maybe_bypass_findings(
     changeset: &ChangeSet,
     allow_bypass: bool,
     bypass_name: &str,

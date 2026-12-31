@@ -570,7 +570,7 @@ pub fn codex_homes_root_and_home_for_run(run_id: &str) -> anyhow::Result<(PathBu
 /// PreToolUse guard remain in force. This is the single source of truth for
 /// [`CodexDriver::write_permission_config`]'s `extra_args`; the spawn plan
 /// emits no `--sandbox` of its own, so these args are the only source of
-/// sandbox policy (see [`build_codex_command`]).
+/// sandbox policy (see [`build_codex_command_with_options`]).
 pub fn codex_sandbox_for_worker_kind(worker_kind: WorkerKind, sandbox_enforced: bool) -> Option<&'static str> {
     match worker_kind {
         WorkerKind::Reviewer => None,
@@ -1151,8 +1151,10 @@ pub fn toml_basic_string(s: &str) -> String {
 // Spawn command (pane-safe)
 // ---------------------------------------------------------------------------
 
-/// Build the bare `codex …` command body — the interactive TUI, no
-/// subcommand. Retired `codex exec` for the one-shape decision recorded in
+/// Build the bare interactive `codex …` command (no subcommand) with the
+/// launch knobs the runner resolved from the arm set.
+///
+/// Retired `codex exec` for the one-shape decision recorded in
 /// `docs/investigations/codex-tui-pivot-pricing-2026-07-30.md`: two of the
 /// three flags the old `exec` contract required are hard argument errors on
 /// this shape, and the flag this shape needs is a hard argument error on
@@ -1189,16 +1191,10 @@ pub fn toml_basic_string(s: &str) -> String {
 /// home — so the flag this contract already requires is the guarantee.
 /// `--no-daemon` would add nothing on 0.160.1 and is a hard argument error on
 /// 0.153.4, which production hosts may still be running.
-pub fn build_codex_command(request: &SpawnRequest<'_>) -> String {
-    build_codex_command_with_options(request, &LaunchOptions::default())
-}
-
-/// [`build_codex_command`] with the launch knobs the runner resolved from
-/// the arm set. With [`LaunchOptions::default`] the line is byte-identical
-/// to [`build_codex_command`]; a set
-/// [`LaunchOptions::codex_background_terminal_timeout_ms`] appends one
-/// per-launch `-c background_terminal_max_timeout=<ms>` override, which
-/// `--strict-config` accepts on the pinned Codex.
+///
+/// Setting [`LaunchOptions::codex_background_terminal_timeout_ms`] appends
+/// one per-launch `-c background_terminal_max_timeout=<ms>` override,
+/// which `--strict-config` accepts on the pinned Codex.
 pub fn build_codex_command_with_options(request: &SpawnRequest<'_>, options: &LaunchOptions) -> String {
     let SpawnRequest {
         model,
@@ -1822,7 +1818,8 @@ impl CodexDriver {
     /// Construct a driver whose [`AgentDriver::write_permission_config`] uses
     /// `observe_timeout` for the `codex app-server` `hooks/list` trust
     /// observation instead of the production 10s deadline.
-    pub fn with_observe_timeout(observe_timeout: Duration) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_observe_timeout(observe_timeout: Duration) -> Self {
         Self {
             observe_timeout: Some(observe_timeout),
             ..Self::default()

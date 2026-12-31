@@ -86,6 +86,7 @@ impl ReviewVerdictExperiments {
     }
 
     /// Observe the remediation diff through `observer` instead of live GitHub compare calls.
+    #[cfg(test)]
     #[must_use]
     pub fn with_remediation_diff_observer(mut self, observer: Arc<RemediationDiffObserver>) -> Self {
         self.remediation_diff_observer = Some(observer);
@@ -431,7 +432,7 @@ pub async fn run_one_pass(
     publisher: Arc<dyn boss_execution_contracts::ExecutionPublisher>,
 ) -> ReviewVerdictApplyStats {
     let work_db_clone = work_db.clone();
-    let stats = match tokio::task::spawn_blocking(move || {
+    let stats = match crate::work::db_diagnostics::spawn_blocking(move || {
         apply_pending_review_verdicts_with(
             &work_db_clone,
             &GhPrStateChecker,

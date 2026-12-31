@@ -49,10 +49,11 @@ fn seeded_state() -> (Arc<TestServices>, impl Sized) {
 }
 
 /// Runs one request through `handler` and returns its single reply.
-async fn reply<F, Fut>(state: &Arc<TestServices>, handler: F, request: FrontendRequest) -> FrontendEvent
+async fn reply<R, F, Fut>(state: &Arc<TestServices>, handler: F, request: FrontendRequest) -> FrontendEvent
 where
-    F: FnOnce(Dispatch, FrontendRequest) -> Fut,
-    Fut: std::future::Future<Output = ()>,
+    F: FnOnce(Dispatch, R) -> Fut,
+    Fut: std::future::Future<Output = boss_rpc_handler_context::RpcResult<R::Reply>>,
+    R: rpc::RpcRequest + TryFrom<FrontendRequest, Error = Box<FrontendRequest>>,
 {
     let sink = make_session_sink();
     let dispatch = Dispatch::builder()
@@ -62,7 +63,7 @@ where
         .session_id("session-cost-guide")
         .request_id("req-cost-guide")
         .build();
-    handler(dispatch, request).await;
+    boss_rpc_handler_context::respond(dispatch, request.try_into().unwrap(), handler).await;
     sink.close();
     let envelope = sink.next().await.expect("the handler sends a reply");
     assert!(sink.next().await.is_none(), "the handler sends exactly one reply");

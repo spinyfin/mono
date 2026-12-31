@@ -100,6 +100,8 @@ fn synthetic_navigator_card(idx: u64, section: NavigatorSection, title_len: usiz
         short_id: Some(idx),
         merge: None,
         owner_questions: vec![],
+        human_driven: false,
+        human_task_sort_key: None,
     }
 }
 

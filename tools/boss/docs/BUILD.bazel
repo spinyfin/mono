@@ -1,6 +1,15 @@
 package(default_visibility = ["//visibility:private"])
 
 filegroup(
+    name = "runbook_format_examples",
+    srcs = [
+        "designs/runbooks-steps-that-check-themselves-and-that-agents-can-do.md",
+        "runbooks/boss-ios-testflight-release.md",
+    ],
+    visibility = ["//tools/boss/runbook-format:__pkg__"],
+)
+
+filegroup(
     name = "bedrock_trial_manual_checks",
     srcs = ["bedrock-opencode-trial-manual-checks.md"],
     visibility = ["//tools/boss/engine/work-db:__pkg__"],

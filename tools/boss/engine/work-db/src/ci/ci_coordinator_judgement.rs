@@ -11,8 +11,8 @@ use boss_protocol::{
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::gatekeeper::{
-    GATEKEEPER_EVENT_SELECT, GatekeeperIngressOutcome, insert_gatekeeper_event_row, map_gatekeeper_action,
-    map_gatekeeper_event, task_description_sha256,
+    GATEKEEPER_ACTION_SELECT, GATEKEEPER_EVENT_SELECT, GatekeeperIngressOutcome, insert_gatekeeper_event_row,
+    map_gatekeeper_action, map_gatekeeper_event, task_description_sha256,
 };
 use crate::gatekeeper_guard::refuse;
 use crate::*;
@@ -57,20 +57,13 @@ pub struct ResolvedAmbiguousClassification {
     pub reason: String,
 }
 
-fn map_extra_attempt(row: &Row<'_>) -> rusqlite::Result<CiCoordinatorExtraAttempt> {
-    Ok(CiCoordinatorExtraAttempt {
-        id: row.get(0)?,
-        product_id: row.get(1)?,
-        work_item_id: row.get(2)?,
-        pr_url: row.get(3)?,
-        head_sha: row.get(4)?,
-        gatekeeper_event_id: row.get(5)?,
-        granted: row.get::<_, i64>(6)? != 0,
-        focus: row.get(7)?,
-        reason: row.get(8)?,
-        consumed_attempt_id: row.get(9)?,
-        created_at: row.get(10)?,
-    })
+sql_table_mapper! {
+    const SELECT_EXTRA_ATTEMPT from "ci_coordinator_extra_attempts";
+    const EXTRA_ATTEMPT_G_COLUMNS columns "g.";
+    fn map_extra_attempt -> CiCoordinatorExtraAttempt {
+        id, product_id, work_item_id, pr_url, head_sha, gatekeeper_event_id, granted: flag, focus, reason,
+        consumed_attempt_id, created_at,
+    }
 }
 
 pub(crate) fn has_granted_extra_attempt_in_tx(conn: &Connection, work_item_id: &str, pr_url: &str) -> Result<bool> {
@@ -113,10 +106,7 @@ pub(crate) fn record_extra_attempt_in_tx(
         ],
     )?;
     Ok(conn.query_row(
-        "SELECT id, product_id, work_item_id, pr_url, head_sha, gatekeeper_event_id,
-                granted, focus, reason, consumed_attempt_id, created_at
-           FROM ci_coordinator_extra_attempts
-          WHERE id = ?1",
+        &format!("{SELECT_EXTRA_ATTEMPT} WHERE id = ?1"),
         [&id],
         map_extra_attempt,
     )?)
@@ -179,11 +169,12 @@ fn lookup_ci_judgement_in_conn(
     if event.state == GatekeeperEventState::Resolved && event.disposition == Some(GatekeeperDisposition::Judged) {
         let action = conn
             .query_row(
-                "SELECT id, gatekeeper_event_id, action_kind, target_id, detail_json, created_at
-                   FROM gatekeeper_actions
-                  WHERE gatekeeper_event_id = ?1
-                  ORDER BY CAST(created_at AS INTEGER) DESC, id DESC
-                  LIMIT 1",
+                &format!(
+                    "{GATEKEEPER_ACTION_SELECT}
+                      WHERE gatekeeper_event_id = ?1
+                      ORDER BY CAST(created_at AS INTEGER) DESC, id DESC
+                      LIMIT 1"
+                ),
                 [&event.id],
                 map_gatekeeper_action,
             )
@@ -430,39 +421,37 @@ impl WorkDb {
         work_item_id: &str,
         pr_url: &str,
     ) -> Result<Option<CiCoordinatorExtraAttempt>> {
-        let conn = self.connect()?;
-        Ok(conn
-            .query_row(
-                "SELECT id, product_id, work_item_id, pr_url, head_sha, gatekeeper_event_id,
-                        granted, focus, reason, consumed_attempt_id, created_at
-                   FROM ci_coordinator_extra_attempts
+        self.query_opt(
+            &format!(
+                "{SELECT_EXTRA_ATTEMPT}
                   WHERE work_item_id = ?1
                     AND pr_url = ?2
                     AND granted = 1
                     AND (consumed_attempt_id IS NULL OR EXISTS (
                         SELECT 1 FROM ci_remediations c WHERE c.id = consumed_attempt_id
                           AND c.revision_task_id IS NULL AND c.status IN ('pending', 'running')
-                    ))",
-                params![work_item_id, pr_url],
-                map_extra_attempt,
-            )
-            .optional()?)
+                    ))"
+            ),
+            params![work_item_id, pr_url],
+            map_extra_attempt,
+        )
     }
 
     /// Grants whose remediation row is reserved but has no revision yet: the
     /// dispatch was interrupted between the two.
     pub fn list_reserved_coordinator_extra_attempts(&self) -> Result<Vec<CiCoordinatorExtraAttempt>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
-            "SELECT g.id, g.product_id, g.work_item_id, g.pr_url, g.head_sha, g.gatekeeper_event_id,
-                    g.granted, g.focus, g.reason, g.consumed_attempt_id, g.created_at
+        self.query_vec(
+            &format!(
+                "SELECT {EXTRA_ATTEMPT_G_COLUMNS}
                FROM ci_coordinator_extra_attempts g
                JOIN ci_remediations c ON c.id = g.consumed_attempt_id
               WHERE g.granted = 1
                 AND c.revision_task_id IS NULL
-                AND c.status IN ('pending', 'running')",
-        )?;
-        collect_rows(stmt.query_map([], map_extra_attempt)?)
+                AND c.status IN ('pending', 'running')"
+            ),
+            [],
+            map_extra_attempt,
+        )
     }
 
     /// Atomically consume a coordinator-granted extra attempt and insert its

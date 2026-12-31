@@ -20,6 +20,84 @@ pub const CLAUDE_CREDIT_FRESH_SECS: i64 = 2 * crate::DRIVER_QUOTA_SAMPLE_INTERVA
 pub const DRIVER_PROBE_HOLD_SECS: i64 = 120;
 const KEY: &str = "driver_exhaustion";
 
+/// `now + `[`DRIVER_PROBE_HOLD_SECS`], the instant a preparing probe hold
+/// is renewed to on every dispatch reconcile.
+pub(crate) fn rolling_probe_hold_epoch(now_epoch_s: i64) -> i64 {
+    now_epoch_s.saturating_add(DRIVER_PROBE_HOLD_SECS)
+}
+
+/// True when two `split_at_decision` JSON blobs name the same decision after
+/// stripping probe-hold timestamps from `exclusions`.
+///
+/// A hold is renewed only after its stored timestamp expires, so an expired
+/// timestamp and the renewed now+120 timestamp are the same hold. A real
+/// reported reset stays outside the rolling window and still counts as a
+/// change.
+pub(crate) fn split_json_equal_ignoring_rolling_probe_hold(
+    left: Option<&str>,
+    right: Option<&str>,
+    now_epoch_s: i64,
+) -> bool {
+    match (left, right) {
+        (None, None) => true,
+        (Some(left), Some(right)) if left == right => true,
+        (Some(left), Some(right)) => {
+            let Ok(mut left_value) = serde_json::from_str::<serde_json::Value>(left) else {
+                return false;
+            };
+            let Ok(mut right_value) = serde_json::from_str::<serde_json::Value>(right) else {
+                return false;
+            };
+            normalize_probe_hold_in_split_value(&mut left_value, now_epoch_s, true);
+            normalize_probe_hold_in_split_value(&mut right_value, now_epoch_s, true);
+            left_value == right_value
+        }
+        _ => false,
+    }
+}
+
+/// In-place rewrite of `split_at_decision.exclusions` so a renewed now+120
+/// probe hold does not look like a new legacy decision. Any `until <iso>`
+/// timestamp in `(now, now+PROBE_HOLD]` is the rolling hold from this or a
+/// recent retry, not a distinct reset.
+pub(crate) fn normalize_rolling_probe_hold_in_split_value(split: &mut serde_json::Value, now_epoch_s: i64) {
+    normalize_probe_hold_in_split_value(split, now_epoch_s, false);
+}
+
+fn normalize_probe_hold_in_split_value(split: &mut serde_json::Value, now_epoch_s: i64, include_expired: bool) {
+    let Some(exclusions) = split.get_mut("exclusions").and_then(|value| value.as_array_mut()) else {
+        return;
+    };
+    for item in exclusions {
+        let Some(text) = item.as_str() else {
+            continue;
+        };
+        if let Some(normalized) = replace_rolling_probe_hold_until(text, now_epoch_s, include_expired) {
+            *item = serde_json::Value::String(normalized);
+        }
+    }
+}
+
+/// Replace a rolling probe-hold timestamp with a stable marker. A hold is
+/// renewed only after its stored timestamp expires, so for the `changed`
+/// comparison an expired timestamp is the same hold; the comparison must not
+/// treat it as a new reset.
+fn replace_rolling_probe_hold_until(text: &str, now_epoch_s: i64, include_expired: bool) -> Option<String> {
+    const MARKER: &str = " until ";
+    let stamp_at = text.rfind(MARKER)? + MARKER.len();
+    let epoch = boss_engine_utils::iso8601::parse_iso8601_to_epoch(text[stamp_at..].trim())?;
+    let in_rolling_window = epoch > now_epoch_s && epoch <= rolling_probe_hold_epoch(now_epoch_s);
+    // Renewal happens just after the stored now+120 timestamp expires. A real
+    // reported reset is hours away and stays a change even after it elapses.
+    let recently_expired_probe_hold =
+        include_expired && epoch <= now_epoch_s && now_epoch_s.saturating_sub(epoch) <= DRIVER_PROBE_HOLD_SECS;
+    if in_rolling_window || recently_expired_probe_hold {
+        Some(format!("{}<probe-hold>", &text[..stamp_at]))
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub enum DriverExhaustionSource {
     FailedRun { execution_id: String },
@@ -65,9 +143,36 @@ pub struct DriverExhaustion {
     pub first_seen_epoch_s: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_seen_epoch_s: Option<i64>,
+    /// OpenRouter throttling and host-policy refusals keyed by canonical model
+    /// id. A model hold does not by itself exclude the driver from routing.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[builder(default)]
+    pub model_holds: BTreeMap<String, OpenRouterModelHold>,
+}
+
+/// One OpenRouter model's 30-minute hold for throttling or a host-policy refusal.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct OpenRouterModelHold {
+    pub provider_message: String,
+    pub until_epoch_s: i64,
+    pub reset_reported: bool,
 }
 
 impl DriverExhaustion {
+    fn has_active_model_holds(&self, now: i64) -> bool {
+        self.model_holds.values().any(|hold| hold.until_epoch_s > now)
+    }
+
+    /// True when this entry only holds individual OpenRouter models and has
+    /// no active or in-flight driver-wide hold or refusal to probe.
+    fn is_model_only(&self, now: i64) -> bool {
+        !self.model_holds.is_empty()
+            && self.until_epoch_s <= now
+            && self.probe_execution_id.is_none()
+            && self.refusal_probe_execution_id.is_none()
+            && self.refusal_until_epoch_s.is_none_or(|until| until <= now)
+    }
+
     pub(crate) fn covered_by_credits(&self) -> bool {
         self.credits_available
             && !self.refusal_on_credits
@@ -102,6 +207,20 @@ impl DriverExhaustion {
                 .then_some(self.probe_execution_id.as_deref())
                 .flatten()
         })
+    }
+
+    /// The quota deadline is a rolling probe hold: an unreported reset kept
+    /// alive by a claimed, unstarted probe owner. `reconcile_view_at` renews
+    /// it from `now` on every read, so the exact timestamp is not a routing
+    /// input.
+    pub(crate) fn is_rolling_probe_hold(&self) -> bool {
+        !self.reset_reported && self.probe_execution_id.is_some()
+    }
+
+    /// The independent refusal deadline is a rolling probe hold, renewed from
+    /// `now` while its probe owner is preparing.
+    pub(crate) fn is_rolling_refusal_probe_hold(&self) -> bool {
+        !self.refusal_reset_is_reported() && self.effective_refusal_probe().is_some()
     }
 }
 
@@ -390,6 +509,13 @@ pub(crate) fn record_exhaustion(
         return clear_own_probe(conn, driver, execution_id);
     }
     let mut entries = load_exhaustion(conn)?;
+    if driver == boss_protocol::DRIVER_SLUG_OPENROUTER
+        && crate::driver_allocation::openrouter_model_scoped_holds_enabled(conn)?
+        && boss_engine_driver::opencode::openrouter::hold_scope_for_message(&signal.provider_message)
+            == boss_engine_driver::opencode::openrouter::OpenRouterHoldScope::Model
+    {
+        return record_openrouter_model_hold(&mut entries, conn, driver, execution_id, signal, now);
+    }
     // A new real refusal is current evidence even if its reset hint is stale.
     // Treat that hint as unknown rather than making fresh exhaustion inert.
     let reset = signal.reset_epoch_s.filter(|reset| *reset > now);
@@ -401,6 +527,10 @@ pub(crate) fn record_exhaustion(
     let window_label = longer.and_then(|old| old.window_label.clone());
     let until = longer.map_or(refusal_until, |old| old.until_epoch_s);
     let provider_message = preserved_non_credit_rate_hold(driver, active_old, &signal.provider_message);
+    let model_holds = entries
+        .get(driver)
+        .map(|old| old.model_holds.clone())
+        .unwrap_or_default();
     entries.insert(
         driver.to_owned(),
         DriverExhaustion::builder()
@@ -417,9 +547,108 @@ pub(crate) fn record_exhaustion(
             .refusal_message(signal.provider_message.clone())
             .first_seen_epoch_s(first_seen)
             .last_seen_epoch_s(now)
+            .model_holds(model_holds)
             .build(),
     );
     store(conn, &entries)
+}
+
+/// Canonical OpenRouter model a run is held against. Unpinned work is DeepSeek.
+fn canonical_openrouter_model(candidate: Option<&str>) -> &'static str {
+    candidate
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .and_then(boss_engine_driver::opencode::openrouter_models::normalize_model)
+        .unwrap_or(boss_engine_driver::opencode::openrouter_models::MODEL)
+}
+
+fn execution_openrouter_model(conn: &Connection, execution_id: &str) -> Result<String> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT COALESCE(we.model, edd.model, (SELECT t.model_override FROM tasks t WHERE t.id = we.work_item_id))
+               FROM work_executions we
+               LEFT JOIN execution_driver_decisions edd ON edd.execution_id = we.id
+              WHERE we.id = ?1",
+            [execution_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(canonical_openrouter_model(raw.as_deref()).to_owned())
+}
+
+fn record_openrouter_model_hold(
+    entries: &mut BTreeMap<String, DriverExhaustion>,
+    conn: &Connection,
+    driver: &str,
+    execution_id: &str,
+    signal: &boss_engine_driver::ProviderLimitSignal,
+    now: i64,
+) -> Result<()> {
+    let reset = signal.reset_epoch_s.filter(|reset| *reset > now);
+    let until = reset.unwrap_or_else(|| now.saturating_add(DRIVER_REPROBE_SECS));
+    let model = execution_openrouter_model(conn, execution_id)?;
+    let hold = OpenRouterModelHold {
+        provider_message: signal.provider_message.clone(),
+        until_epoch_s: until,
+        reset_reported: reset.is_some(),
+    };
+    match entries.get_mut(driver) {
+        Some(entry) => {
+            entry.model_holds.insert(model, hold);
+            entry.last_seen_epoch_s = Some(now);
+            if entry.probe_execution_id.as_deref() == Some(execution_id) {
+                entry.probe_execution_id = None;
+            }
+            if entry.refusal_probe_execution_id.as_deref() == Some(execution_id) {
+                entry.refusal_probe_execution_id = None;
+            }
+        }
+        None => {
+            let mut model_holds = BTreeMap::new();
+            model_holds.insert(model, hold);
+            entries.insert(
+                driver.to_owned(),
+                DriverExhaustion::builder()
+                    .provider_message(signal.provider_message.clone())
+                    .until_epoch_s(now)
+                    .source(DriverExhaustionSource::FailedRun {
+                        execution_id: execution_id.to_owned(),
+                    })
+                    .reset_reported(false)
+                    .first_seen_epoch_s(now)
+                    .last_seen_epoch_s(now)
+                    .model_holds(model_holds)
+                    .build(),
+            );
+        }
+    }
+    store(conn, entries)
+}
+
+/// When the kill switch is off, an active per-model hold also withholds the
+/// whole OpenRouter driver, restoring the previous driver-wide 30-minute hold.
+fn project_openrouter_model_holds_driver_wide(entries: &mut BTreeMap<String, DriverExhaustion>, now: i64) {
+    let Some(entry) = entries.get_mut(boss_protocol::DRIVER_SLUG_OPENROUTER) else {
+        return;
+    };
+    let Some(until) = entry
+        .model_holds
+        .values()
+        .filter(|hold| hold.until_epoch_s > now)
+        .map(|hold| hold.until_epoch_s)
+        .min()
+    else {
+        return;
+    };
+    if entry.until_epoch_s > now {
+        return;
+    }
+    if let Some(hold) = entry.model_holds.values().find(|hold| hold.until_epoch_s == until) {
+        entry.provider_message = hold.provider_message.clone();
+        entry.reset_reported = hold.reset_reported;
+    }
+    entry.until_epoch_s = until;
 }
 
 /// Keep an active balance/quota `provider_message` so a later credit-rate
@@ -458,6 +687,10 @@ pub(crate) fn record_hard_driver_refusal_in(
     let window_label = longer.and_then(|old| old.window_label.clone());
     let until = longer.map_or(refusal_until, |old| old.until_epoch_s);
     let provider_message = preserved_non_credit_rate_hold(driver, active_old, &refusal.reason);
+    let model_holds = entries
+        .get(driver)
+        .map(|old| old.model_holds.clone())
+        .unwrap_or_default();
     entries.insert(
         driver.to_owned(),
         DriverExhaustion::builder()
@@ -474,6 +707,7 @@ pub(crate) fn record_hard_driver_refusal_in(
             .refusal_message(refusal.reason.clone())
             .first_seen_epoch_s(first_seen)
             .last_seen_epoch_s(now)
+            .model_holds(model_holds)
             .build(),
     );
     store(conn, &entries)?;
@@ -565,7 +799,7 @@ pub(crate) fn reconcile_view_at(conn: &Connection, now: i64) -> Result<(BTreeMap
         }
     }
     for driver in clear {
-        entries.remove(&driver);
+        clear_driver_hold_preserving_models(&mut entries, &driver, now);
     }
     Ok((entries, changed))
 }
@@ -646,6 +880,9 @@ pub(crate) fn available_drivers<'a>(
     credits::project(conn, &mut entries)?;
     let refusals = crate::driver_cli_admission::refusals(conn)?;
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    if !crate::driver_allocation::openrouter_model_scoped_holds_enabled(conn)? {
+        project_openrouter_model_holds_driver_wide(&mut entries, now);
+    }
     let credentials = crate::driver_credentials::active(conn)?;
     let bedrock_budget_wait = drivers
         .contains(&boss_protocol::DRIVER_SLUG_BEDROCK)
@@ -713,11 +950,24 @@ pub(crate) fn available_drivers_with_model<'a>(
     probe: Option<&str>,
     candidate_model: Option<&str>,
 ) -> Result<AvailableDrivers<'a>> {
-    let AvailableDrivers { available, exhausted } = available_drivers(conn, drivers, probe)?;
+    let AvailableDrivers {
+        mut available,
+        mut exhausted,
+    } = available_drivers(conn, drivers, probe)?;
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    if let Some(until) = apply_openrouter_model_hold(conn, &mut available, &mut exhausted, candidate_model, now)?
+        && available.is_empty()
+        && !drivers.is_empty()
+    {
+        return Err(DriverAllocationWait::builder()
+            .drivers(drivers.iter().map(|s| (*s).to_owned()).collect())
+            .until_epoch_s(until)
+            .build()
+            .into());
+    }
     if available.is_empty() {
         return Ok(AvailableDrivers { available, exhausted });
     }
-    let now = boss_engine_utils::epoch_time::now_epoch_secs();
     let mut entries = load_and_reconcile_exhaustion(conn)?;
     credits::project(conn, &mut entries)?;
     let exhaustion_untils: std::collections::BTreeMap<String, i64> = drivers
@@ -762,6 +1012,9 @@ pub(crate) fn available_drivers_for_review_pool<'a>(
     credits::project(conn, &mut entries)?;
     let refusals = crate::driver_cli_admission::refusals(conn)?;
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    if !crate::driver_allocation::openrouter_model_scoped_holds_enabled(conn)? {
+        project_openrouter_model_holds_driver_wide(&mut entries, now);
+    }
     let credentials = crate::driver_credentials::active(conn)?;
     let bedrock_budget_wait = drivers
         .contains(&boss_protocol::DRIVER_SLUG_BEDROCK)
@@ -841,6 +1094,13 @@ fn reserve_refusal_probe(conn: &Connection, execution_id: &str, driver: &str) ->
     let Some(entry) = entries.get_mut(driver) else {
         return Ok(false);
     };
+    if entry.is_model_only(now) {
+        if !entry.has_active_model_holds(now) {
+            entries.remove(driver);
+            store(conn, &entries)?;
+        }
+        return Ok(false);
+    }
     credits::project_refusal_coverage(conn, driver, entry, now)?;
     let Some(refusal_until) = entry.active_refusal_until() else {
         return Ok(false);
@@ -852,7 +1112,7 @@ fn reserve_refusal_probe(conn: &Connection, execution_id: &str, driver: &str) ->
     match owner.as_deref() {
         Some(owner) if owner == execution_id => match probe_owner_state(conn, execution_id)? {
             ProbeOwnerState::Launched => {
-                clear_entry_refusal(&mut entries, driver, now);
+                clear_entry_refusal(&mut entries, driver, now, false);
             }
             _ => {
                 entry.refusal_until_epoch_s = Some(now.saturating_add(DRIVER_PROBE_HOLD_SECS));
@@ -864,7 +1124,7 @@ fn reserve_refusal_probe(conn: &Connection, execution_id: &str, driver: &str) ->
                 entry.refusal_until_epoch_s = Some(now.saturating_add(DRIVER_PROBE_HOLD_SECS));
             }
             ProbeOwnerState::Launched => {
-                clear_entry_refusal(&mut entries, driver, now);
+                clear_entry_refusal(&mut entries, driver, now, false);
             }
             ProbeOwnerState::Abandoned => {
                 entry.refusal_until_epoch_s = Some(now.saturating_add(DRIVER_PROBE_HOLD_SECS));
@@ -880,22 +1140,97 @@ fn reserve_refusal_probe(conn: &Connection, execution_id: &str, driver: &str) ->
     Ok(true)
 }
 
-fn clear_entry_refusal(entries: &mut BTreeMap<String, DriverExhaustion>, driver: &str, now: i64) -> bool {
+/// Remove driver-wide hold and probe state while keeping any unexpired
+/// per-model OpenRouter holds. Drops the entry once nothing remains.
+fn clear_driver_hold_preserving_models(entries: &mut BTreeMap<String, DriverExhaustion>, driver: &str, now: i64) {
+    let Some(entry) = entries.get_mut(driver) else {
+        return;
+    };
+    entry.model_holds.retain(|_, hold| hold.until_epoch_s > now);
+    if entry.model_holds.is_empty() {
+        entries.remove(driver);
+        return;
+    }
+    entry.until_epoch_s = now;
+    entry.reset_reported = false;
+    entry.window_label = None;
+    entry.probe_execution_id = None;
+    entry.refusal_until_epoch_s = None;
+    entry.refusal_reset_reported = None;
+    entry.refusal_message = None;
+    entry.refusal_probe_execution_id = None;
+}
+
+fn clear_entry_refusal(
+    entries: &mut BTreeMap<String, DriverExhaustion>,
+    driver: &str,
+    now: i64,
+    clear_model_holds: bool,
+) -> bool {
     let Some(entry) = entries.get_mut(driver) else {
         return false;
     };
-    if entry.active_refusal_until().is_none() {
+    let had_model_holds = if clear_model_holds {
+        let had = !entry.model_holds.is_empty();
+        entry.model_holds.clear();
+        had
+    } else {
+        let before = entry.model_holds.len();
+        entry.model_holds.retain(|_, hold| hold.until_epoch_s > now);
+        before != entry.model_holds.len()
+    };
+    let had_refusal = entry.active_refusal_until().is_some();
+    if !had_refusal && !had_model_holds {
         return false;
     }
-    entry.refusal_until_epoch_s = None;
-    entry.refusal_message = None;
-    entry.refusal_probe_execution_id = None;
+    if had_refusal {
+        entry.refusal_until_epoch_s = None;
+        entry.refusal_message = None;
+        entry.refusal_probe_execution_id = None;
+    }
     if entry.until_epoch_s > now && entry.window_label.is_some() {
         entry.source = DriverExhaustionSource::QuotaRead;
-    } else {
+    } else if !entry.has_active_model_holds(now) && (had_refusal || entry.until_epoch_s <= now) {
         entries.remove(driver);
+    } else if had_refusal && entry.until_epoch_s <= now {
+        entry.reset_reported = false;
+        entry.probe_execution_id = None;
     }
     true
+}
+
+/// Hold OpenRouter for `candidate_model` when that model has an unexpired
+/// throttle or host-policy refusal. Returns the hold deadline when it moved
+/// OpenRouter out of `available`.
+fn apply_openrouter_model_hold(
+    conn: &Connection,
+    available: &mut Vec<&str>,
+    exhausted: &mut Vec<String>,
+    candidate_model: Option<&str>,
+    now: i64,
+) -> Result<Option<i64>> {
+    if !crate::driver_allocation::openrouter_model_scoped_holds_enabled(conn)? {
+        return Ok(None);
+    }
+    if !available.contains(&boss_protocol::DRIVER_SLUG_OPENROUTER) {
+        return Ok(None);
+    }
+    let entries = load_exhaustion(conn)?;
+    let Some(entry) = entries.get(boss_protocol::DRIVER_SLUG_OPENROUTER) else {
+        return Ok(None);
+    };
+    let model = canonical_openrouter_model(candidate_model);
+    let Some(hold) = entry.model_holds.get(model).filter(|hold| hold.until_epoch_s > now) else {
+        return Ok(None);
+    };
+    available.retain(|driver| *driver != boss_protocol::DRIVER_SLUG_OPENROUTER);
+    if !exhausted
+        .iter()
+        .any(|driver| driver == boss_protocol::DRIVER_SLUG_OPENROUTER)
+    {
+        exhausted.push(boss_protocol::DRIVER_SLUG_OPENROUTER.to_owned());
+    }
+    Ok(Some(hold.until_epoch_s))
 }
 
 /// Returns whether the stored availability changed (a probe was reserved or
@@ -910,13 +1245,20 @@ pub(crate) fn reserve_probe(conn: &Connection, execution_id: &str, driver: &str)
     let Some(entry) = entries.get_mut(driver) else {
         return Ok(false);
     };
+    if entry.is_model_only(now) {
+        if !entry.has_active_model_holds(now) {
+            entries.remove(driver);
+            store(conn, &entries)?;
+        }
+        return Ok(false);
+    }
     if entry.reset_reported || entry.until_epoch_s > now {
         return Ok(false);
     }
     match entry.probe_execution_id.as_deref() {
         Some(owner) if owner == execution_id => match probe_owner_state(conn, execution_id)? {
             ProbeOwnerState::Launched => {
-                entries.remove(driver);
+                clear_driver_hold_preserving_models(&mut entries, driver, now);
             }
             _ => {
                 entry.until_epoch_s = now.saturating_add(DRIVER_PROBE_HOLD_SECS);
@@ -927,7 +1269,7 @@ pub(crate) fn reserve_probe(conn: &Connection, execution_id: &str, driver: &str)
                 entry.until_epoch_s = now.saturating_add(DRIVER_PROBE_HOLD_SECS);
             }
             ProbeOwnerState::Launched => {
-                entries.remove(driver);
+                clear_driver_hold_preserving_models(&mut entries, driver, now);
             }
             ProbeOwnerState::Abandoned => {
                 entry.until_epoch_s = now.saturating_add(DRIVER_PROBE_HOLD_SECS);
@@ -949,12 +1291,12 @@ pub(crate) fn clear_own_probe(conn: &Connection, driver: &str, execution_id: &st
         .get(driver)
         .is_some_and(|e| e.probe_execution_id.as_deref() == Some(execution_id))
     {
-        entries.remove(driver);
+        clear_driver_hold_preserving_models(&mut entries, driver, now);
         store(conn, &entries)?;
     } else if entries
         .get(driver)
         .is_some_and(|e| e.refusal_probe_execution_id.as_deref() == Some(execution_id))
-        && clear_entry_refusal(&mut entries, driver, now)
+        && clear_entry_refusal(&mut entries, driver, now, false)
     {
         store(conn, &entries)?;
     }
@@ -1040,11 +1382,29 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
     let (mut entries, _) = reconcile_view(conn)?;
     credits::project(conn, &mut entries)?;
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    let model_scoped_holds = crate::driver_allocation::openrouter_model_scoped_holds_enabled(conn)?;
+    if !model_scoped_holds {
+        project_openrouter_model_holds_driver_wide(&mut entries, now);
+    }
     let refusals = crate::driver_cli_admission::refusals(conn)?;
     let mut blocked = Vec::new();
     let mut exclusions = configured.zero_share_exclusions();
     let mut available = Vec::new();
     for driver in boss_protocol::DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
+        if model_scoped_holds
+            && driver == boss_protocol::DRIVER_SLUG_OPENROUTER
+            && let Some(entry) = entries.get(driver)
+        {
+            for (model, hold) in &entry.model_holds {
+                if hold.until_epoch_s > now {
+                    let until = boss_engine_utils::iso8601::format_epoch_iso8601(hold.until_epoch_s);
+                    exclusions.push(format!(
+                        "OpenRouter model {model} excluded: provider hold until {until}: {}",
+                        hold.provider_message
+                    ));
+                }
+            }
+        }
         if let Some(entry) = active_hold(&entries, driver, None, now)
             && !crate::kiro_concurrency::is_kiro_credit_rate_entry(driver, entry)
         {
@@ -1148,32 +1508,27 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
         }
     }
     crate::driver_quota_failures::annotate(conn, &mut exclusions)?;
-    let pacing = if crate::driver_pacing::short_window_pacing_enabled(conn)? {
-        let pacing = crate::driver_pacing::driver_pacing_statuses_conn(conn, now, false)?;
-        for status in &pacing {
-            let already_blocked = blocked.iter().any(|b| b.driver == status.driver);
-            if !already_blocked
-                && configured.share_for(&status.driver).is_some_and(|s| s > 0)
-                && let Some(cap) = status.cap
-                && (cap == 0 || status.active_workers >= cap)
-            {
-                exclusions.push(format!("{} paced: {}", status.driver, status.reason));
-            }
+    let pacing = crate::driver_pacing::driver_pacing_statuses_conn(conn, now, false)?;
+    for status in &pacing {
+        let already_blocked = blocked.iter().any(|b| b.driver == status.driver);
+        if !already_blocked
+            && configured.share_for(&status.driver).is_some_and(|s| s > 0)
+            && let Some(cap) = status.cap
+            && (cap == 0 || status.active_workers >= cap)
+        {
+            exclusions.push(format!("{} paced: {}", status.driver, status.reason));
         }
-        // Drop only time-held (`cap == 0`) drivers from effective routing.
-        // Slot-full drivers (`active >= cap >= 1`) still have quota: work waits
-        // for a free slot rather than treating the pool as unavailable.
-        available.retain(|driver| {
-            pacing
-                .iter()
-                .find(|p| p.driver == *driver)
-                .and_then(|p| p.cap)
-                .is_none_or(|cap| cap > 0)
-        });
+    }
+    // Drop only time-held (`cap == 0`) drivers from effective routing.
+    // Slot-full drivers (`active >= cap >= 1`) still have quota: work waits
+    // for a free slot rather than treating the pool as unavailable.
+    available.retain(|driver| {
         pacing
-    } else {
-        Vec::new()
-    };
+            .iter()
+            .find(|p| p.driver == *driver)
+            .and_then(|p| p.cap)
+            .is_none_or(|cap| cap > 0)
+    });
     let (effective, all_unavailable) = match configured.renormalised_over(&available) {
         Ok(split) => (Some(split), false),
         Err(_) => (None, true),
@@ -1484,8 +1839,10 @@ impl WorkDb {
             .is_some_and(|e| matches!(e.kind, ExecutionKind::PrReview | ExecutionKind::PrReviewGuide));
         let candidate_model: Option<String> = tx
             .query_row(
-                "SELECT COALESCE(we.model, (SELECT t.model_override FROM tasks t WHERE t.id = we.work_item_id))
-                   FROM work_executions we WHERE we.id = ?1",
+                "SELECT COALESCE(we.model, edd.model, (SELECT t.model_override FROM tasks t WHERE t.id = we.work_item_id))
+                   FROM work_executions we
+                   LEFT JOIN execution_driver_decisions edd ON edd.execution_id = we.id
+                  WHERE we.id = ?1",
                 [execution_id],
                 |r| r.get(0),
             )
@@ -1557,7 +1914,7 @@ impl WorkDb {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut entries = load_exhaustion(&tx)?;
         let now = boss_engine_utils::epoch_time::now_epoch_secs();
-        let cleared = clear_entry_refusal(&mut entries, driver, now);
+        let cleared = clear_entry_refusal(&mut entries, driver, now, true);
         let mut pending = PendingEvents::new();
         if cleared {
             store(&tx, &entries)?;
@@ -1628,12 +1985,13 @@ impl WorkDb {
         let mut entries = load_exhaustion(&tx)?;
         let now = boss_engine_utils::epoch_time::now_epoch_secs();
         let owned = entries.get(driver).is_some_and(|entry| {
-            matches!(
-                &entry.source,
-                DriverExhaustionSource::FailedRun { execution_id: owner } if owner == execution_id
-            ) || entry.refusal_probe_execution_id.as_deref() == Some(execution_id)
+            !entry.is_model_only(now)
+                && (matches!(
+                    &entry.source,
+                    DriverExhaustionSource::FailedRun { execution_id: owner } if owner == execution_id
+                ) || entry.refusal_probe_execution_id.as_deref() == Some(execution_id))
         });
-        if owned && clear_entry_refusal(&mut entries, driver, now) {
+        if owned && clear_entry_refusal(&mut entries, driver, now, false) {
             store(&tx, &entries)?;
         }
         let mut pending = PendingEvents::new();
@@ -1755,3 +2113,59 @@ pub(crate) fn refresh_quota_waiters(conn: &Connection, pending: &mut PendingEven
 #[cfg(test)]
 #[path = "quota_recovery_tests.rs"]
 mod quota_recovery_tests;
+
+#[cfg(test)]
+mod rolling_probe_hold_split_tests {
+    use super::*;
+
+    #[test]
+    fn renewed_probe_hold_iso_is_stripped_from_exclusions() {
+        let now = 1_700_000_000_i64;
+        let at = |epoch| boss_engine_utils::iso8601::format_epoch_iso8601(epoch);
+        let split = |until: i64| format!(r#"{{"exclusions":["agy: quota exhausted until {}"]}}"#, at(until));
+        let placeholder = r#"{"exclusions":["agy: quota exhausted until <probe-hold>"]}"#;
+        // Renewal happens only after the stored hold expired. At `renewed_at`
+        // the previous row holds `now + 120`, which is already in the past.
+        let renewed_at = rolling_probe_hold_epoch(now) + 1;
+        assert!(
+            split_json_equal_ignoring_rolling_probe_hold(
+                Some(&split(rolling_probe_hold_epoch(now))),
+                Some(&split(rolling_probe_hold_epoch(renewed_at))),
+                renewed_at,
+            ),
+            "a hold renewed after the previous timestamp expired must compare as the same hold"
+        );
+        assert!(
+            split_json_equal_ignoring_rolling_probe_hold(
+                Some(&split(rolling_probe_hold_epoch(now))),
+                Some(placeholder),
+                renewed_at,
+            ),
+            "the expired timestamp must also match the rendered probe-hold marker"
+        );
+        assert!(
+            !split_json_equal_ignoring_rolling_probe_hold(
+                Some(&split(rolling_probe_hold_epoch(renewed_at))),
+                Some(&split(renewed_at + 3_600)),
+                renewed_at,
+            ),
+            "a real later reset must still compare as a change"
+        );
+        assert!(
+            !split_json_equal_ignoring_rolling_probe_hold(
+                Some(&split(now + 60)),
+                Some(&split(renewed_at + 3_600)),
+                renewed_at,
+            ),
+            "a real reported reset must not be swallowed by probe-hold normalisation"
+        );
+        assert!(
+            !split_json_equal_ignoring_rolling_probe_hold(
+                Some(&split(renewed_at - 3_600)),
+                Some(&split(rolling_probe_hold_epoch(renewed_at))),
+                renewed_at,
+            ),
+            "an expired reported reset must still compare as a change against a new probe hold"
+        );
+    }
+}

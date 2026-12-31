@@ -5,9 +5,13 @@ exports_files(["Cargo.toml"])
 
 DEPS = [
     "//tools/boss/engine/client-grpc",
+    "//tools/boss/engine/driver",
     "//tools/boss/engine/feature-flags",
+    "//tools/boss/engine/storage-values",
+    "//tools/boss/engine/transcript-markdown:transcript_markdown",
     "//tools/boss/engine/work-db",
     "//tools/boss/protocol",
+    "//tools/boss/protocol-client",
     "//tools/boss/protocol-client:protocol-client-operator",
     "//tools/boss/protocol-client-convert",
 ]
@@ -28,12 +32,32 @@ rust_library(
     ),
 )
 
+rust_library(
+    name = "test_support",
+    testonly = True,
+    srcs = glob(["tests/support/*.rs"]),
+    crate_name = "boss_client_operator_test_support",
+    crate_root = "tests/support/mod.rs",
+    edition = "2024",
+    visibility = ["//tools/boss/bossctl:__pkg__"],
+    deps = [
+        ":client-operator",
+        "//tools/boss/engine/work-db-fixtures",
+    ] + DEPS + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
 rust_test(
     name = "work_catalog_test",
     size = "small",
     srcs = [
         "tests/app_update.rs",
         "tests/hosts.rs",
+        "tests/metrics.rs",
+        "tests/retention.rs",
         "tests/work_catalog_test.rs",
     ],
     aliases = {
@@ -46,12 +70,68 @@ rust_test(
     env = {"CLIENT_OPERATOR_V1_DESCRIPTOR": "$(rootpath //tools/boss/protocol-client:client_operator_v1_proto)"},
     deps = [
         ":client-operator",
+        ":test_support",
         "//tools/boss/engine/client-auth",
+        "//tools/boss/engine/host-load",
         "//tools/boss/engine/work-db:work_db_test_support",
-        "//tools/boss/protocol-client",
     ] + DEPS + all_crate_deps(
         cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
 )
+
+rust_test(
+    name = "runs_reads_test",
+    size = "small",
+    srcs = ["tests/runs_reads.rs"],
+    aliases = {
+        "//tools/boss/engine/work-db:work-db": "boss_work_db_production",
+        "//tools/boss/engine/work-db:work_db_test_support": "boss_work_db",
+    },
+    edition = "2024",
+    deps = [
+        ":client-operator",
+        "//tools/boss/engine/client-auth",
+        "//tools/boss/engine/work-db:work_db_test_support",
+    ] + DEPS + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+rust_test(
+    name = "transcript_test",
+    size = "small",
+    srcs = ["tests/transcript.rs"],
+    edition = "2024",
+    deps = [
+        ":client-operator",
+    ] + DEPS + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+[
+    rust_test(
+        name = name,
+        size = "small",
+        srcs = ["tests/%s.rs" % name],
+        edition = "2024",
+        deps = [
+            ":client-operator",
+            ":test_support",
+        ] + DEPS + all_crate_deps(
+            cargo_only = True,
+            normal = True,
+            normal_dev = True,
+        ),
+    )
+    for name in [
+        "attention_reads",
+        "merge_review_reads",
+    ]
+]

@@ -1,9 +1,9 @@
 //! Test-only construction, seeding, credentials, and worker/proposal fixtures.
 //!
-//! This crate never depends on the app. WorkerFixture and ProposalServer expose
+//! This crate never depends on the app. `WorkerFixture` and `ProposalServer` expose
 //! only protocol/storage values and narrow operations needed by the recipes.
-//! Concrete runtime and service variants belong to the app-fixtures wrapper
-//! and the app's private test adapters.
+//! External-suite adapters live in `boss_engine_app_fixtures`; concrete runtime
+//! and service variants belong there and in the app's private test adapters.
 
 pub mod prelude;
 pub mod probe_helpers;

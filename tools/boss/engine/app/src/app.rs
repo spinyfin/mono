@@ -51,7 +51,7 @@ use boss_protocol::{
     FrontendEvent, FrontendEventEnvelope, FrontendRequest, GitHubAuthStateDto, HostedPaneState, HostedPaneStatus,
     InvalidationClass, ListHostedPanesInput, OpenDocumentInput, OrgAuthState, RequestExecutionInput,
     RevealWorkItemInput, TOPIC_DRIVER_TRAFFIC_SPLIT, TOPIC_ENGINE_HEALTH, TOPIC_GITHUB_AUTH, TOPIC_WORK_PRODUCTS,
-    TOPIC_WORKER_LIVE_STATES, TopicEventPayload, comment_topic, editorial_actions_topic, probe_topic,
+    TOPIC_WORKER_LIVE_STATES, TopicEventPayload, comment_topic, editorial_actions_topic, probe_topic, rpc,
     work_product_topic,
 };
 use boss_rpc_reporting::{activity, attention_report, cost, history};
@@ -195,10 +195,12 @@ mod review_conflict_merge;
 mod review_guide;
 mod review_start;
 mod rpc_handlers;
+pub use rpc_handlers::register_rpc_handler_adapter;
 mod run_writes;
 mod selected_product;
 mod server;
 mod server_post_bind;
+mod server_state_auto_traits;
 #[path = "app/session_peer.rs"]
 mod session_end;
 use boss_rpc_session_queue::session_queue;
@@ -215,7 +217,13 @@ mod spoke_projection;
 mod subscriptions;
 mod task_update_notice;
 mod terminal_preparation;
-#[cfg(any(test, feature = "test-support"))]
+/// Internal test-only fixture API for opaque app state access.
+///
+/// Compiled on the production library so shared fixture helpers can operate
+/// against production types without a duplicate `app_test_support` crate.
+/// Shipped production callers must never import or call this module; access is
+/// enforced by `fixture_control_boundary_test`.
+#[doc(hidden)]
 pub mod test_api;
 #[cfg(test)]
 mod tests;
@@ -744,39 +752,32 @@ struct ServerState {
     live_status_manager: Arc<LiveStatusManager>,
     /// Test-only override for Grok's pre-reap `turn_completed` settle window.
     /// Production leaves this `None` and uses `GROK_TEARDOWN_SETTLE_WINDOW`.
-    #[cfg(any(test, feature = "test-support"))]
     #[builder(default)]
     grok_teardown_settle_window_override: std::sync::Mutex<Option<Duration>>,
     /// Test-only separate budget for Grok's `spawn_blocking` driver lookup.
     /// When set, lookup runs under this budget and the settle window starts
     /// after lookup completes so short-window tests do not race `spawn_blocking`.
-    /// Production leaves this uncompiled and uses a single deadline covering
-    /// lookup, poll, interrupt, and ingest.
-    #[cfg(any(test, feature = "test-support"))]
+    /// When unset (production), a single deadline covers lookup, poll,
+    /// interrupt, and ingest.
     #[builder(default)]
     grok_teardown_lookup_budget_override: std::sync::Mutex<Option<Duration>>,
     /// Test-only separate budget for Grok's initial transcript poll.
     /// When set, the first poll runs under this budget and the short settle
     /// window starts after the first poll completes.
-    #[cfg(any(test, feature = "test-support"))]
     #[builder(default)]
     grok_teardown_first_poll_budget_override: std::sync::Mutex<Option<Duration>>,
     /// Test-only handshake so Grok driver lookup can be paused deterministically.
-    #[cfg(any(test, feature = "test-support"))]
     #[builder(default)]
     grok_lookup_gate: std::sync::Mutex<Option<(std::sync::mpsc::SyncSender<()>, std::sync::mpsc::Receiver<()>)>>,
     /// Test-only handshake so Grok's initial transcript poll can be paused deterministically.
-    #[cfg(any(test, feature = "test-support"))]
     #[builder(default)]
     grok_first_poll_gate: std::sync::Mutex<Option<(std::sync::mpsc::SyncSender<()>, std::sync::mpsc::Receiver<()>)>>,
     /// Test-only diagnostic snapshot of the most recent Grok pre-reap settle.
-    #[cfg(any(test, feature = "test-support"))]
     #[builder(default)]
     grok_teardown_settle_diag: std::sync::Mutex<Option<tmux_teardown::GrokTeardownSettleDiag>>,
     /// Test-only handshake so Grok ingest can be stalled after driver lookup.
     /// `started` fires when the detached ingest task begins; ingest then waits
     /// on `proceed` so the test can take an exclusive DB lock first.
-    #[cfg(any(test, feature = "test-support"))]
     #[builder(default)]
     grok_ingest_gate: std::sync::Mutex<Option<(std::sync::mpsc::SyncSender<()>, std::sync::mpsc::Receiver<()>)>>,
     /// One prepared/active run-correlated JSONL file source per execution.
@@ -1270,7 +1271,11 @@ impl ServerState {
             Some((flags, experiments)) => {
                 boss_feature_flags::FeatureFlagsStore::with_registries(flags_path, flags, experiments)
             }
-            None => boss_feature_flags::FeatureFlagsStore::new(flags_path),
+            None => boss_feature_flags::FeatureFlagsStore::with_registries(
+                flags_path,
+                crate::flags::ENGINE_FLAGS.clone(),
+                crate::flags::ENGINE_EXPERIMENTS.clone(),
+            ),
         });
         if let Err(err) = feature_flags.load() {
             tracing::warn!(
@@ -1452,21 +1457,10 @@ impl ServerState {
         boss_engine_driver::codex::set_batched_command_results_enabled(
             feature_flags.is_enabled(boss_feature_flags::CODEX_BATCHED_COMMAND_RESULTS_FLAG),
         );
-        boss_engine_driver::set_agy_helium_default_enabled(
-            feature_flags
-                .get(boss_feature_flags::AGY_HELIUM_DEFAULT_FLAG)
-                .unwrap_or(true),
-        );
         work_db.set_metadata(
             boss_feature_flags::COORDINATOR_THREAD_PER_REQUEST_FLAG,
             &feature_flags
                 .is_enabled(boss_feature_flags::COORDINATOR_THREAD_PER_REQUEST_FLAG)
-                .to_string(),
-        )?;
-        work_db.set_metadata(
-            boss_feature_flags::BEDROCK_USAGE_CAPTURE_FLAG,
-            &feature_flags
-                .is_enabled(boss_feature_flags::BEDROCK_USAGE_CAPTURE_FLAG)
                 .to_string(),
         )?;
         work_db.set_metadata(
@@ -1478,19 +1472,10 @@ impl ServerState {
         work_db
             .set_review_driver_recovery(feature_flags.is_enabled(boss_feature_flags::REVIEW_DRIVER_RECOVERY_FLAG))?;
         work_db.set_metadata(
-            boss_feature_flags::REVIEW_CURRENT_PAIR_FALLBACK_FLAG,
-            &feature_flags
-                .is_enabled(boss_feature_flags::REVIEW_CURRENT_PAIR_FALLBACK_FLAG)
-                .to_string(),
-        )?;
-        work_db.set_metadata(
             boss_feature_flags::REVIEW_BATCH_HEAD_FRESHNESS_FLAG,
             &feature_flags
                 .is_enabled(boss_feature_flags::REVIEW_BATCH_HEAD_FRESHNESS_FLAG)
                 .to_string(),
-        )?;
-        work_db.set_light_review_agy_fallback(
-            feature_flags.is_enabled(boss_feature_flags::LIGHT_REVIEW_AGY_FALLBACK_FLAG),
         )?;
         work_db.set_agy_credit_aware(feature_flags.is_enabled(boss_feature_flags::AGY_CREDIT_AWARE_FLAG))?;
         work_db.set_metadata(
@@ -1505,6 +1490,12 @@ impl ServerState {
                 .is_enabled(boss_feature_flags::HUMAN_GATE_QUESTION_GUARD_FLAG)
                 .to_string(),
         )?;
+        work_db.set_metadata(
+            boss_work_db::human_setup::REQUIRED_HUMAN_SETUP_TASKS.name,
+            &feature_flags
+                .is_enabled(&boss_work_db::human_setup::REQUIRED_HUMAN_SETUP_TASKS)
+                .to_string(),
+        )?;
         work_db.set_review_waiting_on_person_in_ready(
             feature_flags.is_enabled(boss_feature_flags::REVIEW_WAITING_ON_PERSON_IN_READY_FLAG),
         )?;
@@ -1515,6 +1506,8 @@ impl ServerState {
         work_db.set_deferred_scope_classified_routing(
             feature_flags.is_enabled(boss_feature_flags::DEFERRED_SCOPE_CLASSIFIED_ROUTING_FLAG),
         )?;
+        work_db
+            .set_left_out_work_outcomes(feature_flags.is_enabled(boss_feature_flags::LEFT_OUT_WORK_OUTCOMES_FLAG))?;
         boss_engine_merge_poller::set_merge_mutation_rate_limit_guard_enabled(
             feature_flags.is_enabled(boss_feature_flags::MERGE_MUTATION_RATE_LIMIT_GUARD_FLAG),
         );
@@ -1535,9 +1528,6 @@ impl ServerState {
         work_db.set_usage_credit_refusal_recovery(
             feature_flags.is_enabled(boss_feature_flags::USAGE_CREDIT_REFUSAL_RECOVERY_FLAG),
         )?;
-        work_db.set_driver_short_window_pacing(
-            feature_flags.is_enabled(boss_feature_flags::DRIVER_SHORT_WINDOW_PACING_FLAG),
-        )?;
         work_db
             .set_bedrock_concurrency_cap(feature_flags.is_enabled(boss_feature_flags::BEDROCK_CONCURRENCY_CAP_FLAG))?;
         work_db.set_metadata(
@@ -1551,6 +1541,12 @@ impl ServerState {
         )?;
         work_db.set_openrouter_weekly_budget_enforcement(
             feature_flags.is_enabled(boss_feature_flags::OPENROUTER_WEEKLY_BUDGET_FLAG),
+        )?;
+        work_db.set_metadata(
+            boss_feature_flags::OPENROUTER_WEEK_SCOPED_SPEND_READ_FLAG,
+            &feature_flags
+                .is_enabled(boss_feature_flags::OPENROUTER_WEEK_SCOPED_SPEND_READ_FLAG)
+                .to_string(),
         )?;
         work_db.set_bedrock_adaptive_concurrency(
             feature_flags.is_enabled(boss_feature_flags::BEDROCK_ADAPTIVE_CONCURRENCY_FLAG),
@@ -1577,6 +1573,7 @@ impl ServerState {
         for flag in [
             boss_feature_flags::BEDROCK_TRAFFIC_ALLOCATION_FLAG,
             boss_feature_flags::OPENROUTER_TRAFFIC_ALLOCATION_FLAG,
+            boss_feature_flags::OPENROUTER_MODEL_SCOPED_HOLDS_FLAG,
         ] {
             work_db.set_metadata(flag, &feature_flags.is_enabled(flag).to_string())?;
         }
@@ -1691,15 +1688,13 @@ impl ServerState {
         work_db.set_merge_conflict_engine_owned(
             feature_flags.is_enabled(boss_feature_flags::MERGE_CONFLICT_ENGINE_OWNED_FLAG),
         )?;
-        work_db.set_bg_coordinator_resume_answers(
-            feature_flags.is_enabled(boss_feature_flags::BG_COORDINATOR_RESUME_ANSWERS_FLAG),
-        )?;
         work_db.set_bg_coordinator_resume_question_repair(
             feature_flags.is_enabled(boss_feature_flags::BG_COORDINATOR_RESUME_QUESTION_REPAIR_FLAG),
         )?;
         work_db.set_owner_question_placement(
             feature_flags.is_enabled(boss_feature_flags::OWNER_QUESTION_PLACEMENT_FLAG),
         )?;
+        work_db.set_human_task_placement(feature_flags.is_enabled(&crate::flags::HUMAN_TASK_PLACEMENT))?;
         work_db.set_forwarded_question_rewrites(
             feature_flags.is_enabled(boss_feature_flags::FORWARDED_QUESTION_REWRITES_FLAG),
         )?;
@@ -1710,14 +1705,6 @@ impl ServerState {
         )?;
         work_db.set_gatekeeper_card_effect_guard(
             feature_flags.is_enabled(boss_feature_flags::GATEKEEPER_CARD_EFFECT_GUARD_FLAG),
-        )?;
-        work_db.set_bg_coordinator_infra_ci_rerun(
-            feature_flags.is_enabled(boss_feature_flags::BG_COORDINATOR_INFRA_CI_RERUN_FLAG),
-        )?;
-        work_db
-            .set_owner_approved_ci_rerun(feature_flags.is_enabled(boss_feature_flags::OWNER_APPROVED_CI_RERUN_FLAG))?;
-        work_db.set_gatekeeper_over_limit_split_guard(
-            feature_flags.is_enabled(boss_feature_flags::GATEKEEPER_OVER_LIMIT_SPLIT_GUARD_FLAG),
         )?;
         work_db.set_churn_guard_ignores_accepted_splits(
             feature_flags.is_enabled(boss_feature_flags::CHURN_GUARD_IGNORES_ACCEPTED_SPLITS_FLAG),
@@ -1757,9 +1744,6 @@ impl ServerState {
                 "false"
             },
         )?;
-        work_db.set_bg_coordinator_workspace_retry(
-            feature_flags.is_enabled(boss_feature_flags::BG_COORDINATOR_WORKSPACE_RETRY_FLAG),
-        )?;
         engine_meta::mirror_project_plan_flags(&work_db, &feature_flags)?;
         match work_db.reset_zero_share_post_start_streaks(
             feature_flags.is_enabled(boss_feature_flags::ZERO_SHARE_FAILURE_STREAK_RESET_FLAG),
@@ -1778,9 +1762,6 @@ impl ServerState {
                 );
             }
         }
-        work_db.set_cost_review_attribution_enabled(
-            feature_flags.is_enabled(boss_feature_flags::COST_REVIEW_ATTRIBUTION_FLAG),
-        )?;
         work_db.set_work_item_provenance_enabled(
             feature_flags.is_enabled(boss_feature_flags::WORK_ITEM_PROVENANCE_FLAG),
         )?;
@@ -2111,7 +2092,7 @@ impl ServerState {
             // same bus via `ExecutionCoordinator::event_bus()` (through
             // `server_state.execution_coordinator`) instead of standing up
             // a second, unreachable one — see the boot-time wiring check in
-            // `serve_with_merge_probe`.
+            // `serve_with_overrides`.
             execution_coordinator_inner.set_event_bus(Arc::new(boss_event_bus::EventBus::new()));
             // Bounded merge_order dispatch stagger (direction 2, default off).
             // Already clamped to MAX_MERGE_ORDER_STAGGER_SECS at config load.

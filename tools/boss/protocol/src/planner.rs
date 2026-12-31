@@ -391,13 +391,35 @@ pub struct ProjectPlanSimplerApproach {
 }
 
 /// Causal explanation of stalled review, including the owner's alternative.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(bon::Builder, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[builder(on(String, into))]
 #[serde(deny_unknown_fields)]
 pub struct ProjectPlanConvergence {
     pub trend: String,
     pub cause: String,
     pub cost_assessment: String,
     pub simpler_approach: Option<ProjectPlanSimplerApproach>,
+    pub no_simpler_approach: Option<String>,
+    /// Absent on rounds recorded before reviewers were asked for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<ProjectPlanConvergenceSummary>,
+}
+
+/// Short, complete versions of the passages an owner reads first. The owner
+/// card leads with these and keeps the full passages below. An over-long
+/// version is refused, never truncated.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectPlanConvergenceSummary {
+    pub cause: String,
+    /// Why to take the simpler approach. Required with `simpler_approach`.
+    #[serde(default)]
+    pub approach: Option<String>,
+    /// What the simpler approach gives up. Required with `simpler_approach`.
+    #[serde(default)]
+    pub gives_up: Option<String>,
+    /// Why nothing is better. Required when there is no simpler approach.
+    #[serde(default)]
     pub no_simpler_approach: Option<String>,
 }
 

@@ -3,6 +3,14 @@ load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 
 exports_files(["Cargo.toml"])
 
+# Shared prototype-first rule for very visual projects. Embedded by both
+# coordinator-prompt and execution-runner's design directive.
+filegroup(
+    name = "visual_prototype_rule_txt",
+    srcs = ["src/visual_prototype_rule.txt"],
+    visibility = ["//tools/boss/engine/execution-runner:__pkg__"],
+)
+
 # Canonical coordinator session-directory renderer: CLAUDE.md, AGENTS.md, and
 # the non-clobbering .claude/settings.local.json merge. Classification rules
 # and the permissions JSON stay in engine/core and are embedded here so this
@@ -12,6 +20,7 @@ rust_library(
     srcs = glob(["src/**/*.rs"]),
     compile_data = [
         "src/prompt_template.txt",
+        "src/visual_prototype_rule.txt",
         "//tools/boss/engine/core:coordinator_classification_rules_md",
         "//tools/boss/engine/core:coordinator_permissions_json",
     ],
@@ -21,6 +30,7 @@ rust_library(
     rustc_env = {
         "COORDINATOR_CLASSIFICATION_RULES": "$(execpath //tools/boss/engine/core:coordinator_classification_rules_md)",
         "COORDINATOR_PERMISSIONS_JSON": "$(execpath //tools/boss/engine/core:coordinator_permissions_json)",
+        "VISUAL_PROTOTYPE_RULE": "$(execpath src/visual_prototype_rule.txt)",
     },
     visibility = [
         "//tools/boss/engine/coordinator-instances:__pkg__",
@@ -39,11 +49,13 @@ rust_test(
     size = "small",
     compile_data = [
         "src/prompt_template.txt",
+        "src/visual_prototype_rule.txt",
         "//tools/boss/engine/core:coordinator_classification_rules_md",
         "//tools/boss/engine/core:coordinator_permissions_json",
     ],
     crate = ":coordinator-prompt",
     data = [
+        "src/visual_prototype_rule.txt",
         "//tools/boss/engine/core:coordinator_classification_rules_md",
         "//tools/boss/engine/core:coordinator_permissions_json",
     ],
@@ -51,6 +63,7 @@ rust_test(
     rustc_env = {
         "COORDINATOR_CLASSIFICATION_RULES": "$(execpath //tools/boss/engine/core:coordinator_classification_rules_md)",
         "COORDINATOR_PERMISSIONS_JSON": "$(execpath //tools/boss/engine/core:coordinator_permissions_json)",
+        "VISUAL_PROTOTYPE_RULE": "$(execpath src/visual_prototype_rule.txt)",
     },
     deps = [
         "//tools/boss/engine/utils",

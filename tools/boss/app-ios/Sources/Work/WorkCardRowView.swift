@@ -40,6 +40,15 @@ struct WorkCardRowView: View {
 
             if let first = visibleQuestions.first {
                 questionSummaryView(first, totalCount: visibleQuestions.count)
+            } else if card.humanDriven && card.section == .needsAttention {
+                StatusBadgeView(
+                    badge: .init(
+                        label: "Your task",
+                        systemImage: "person.fill",
+                        tone: .info
+                    ),
+                    allowsWrapping: detailsAllowWrapping
+                )
             }
 
             if hasDetailsRow {
@@ -146,6 +155,8 @@ struct WorkCardRowView: View {
         let hideReason = reasonRepeatsActivity
             || card.reasonLabel.isEmpty
             || (!visibleQuestions.isEmpty && card.reasonLabel.caseInsensitiveCompare("question") == .orderedSame)
+            || (card.humanDriven && visibleQuestions.isEmpty
+                && card.reasonLabel.caseInsensitiveCompare("Your task") == .orderedSame)
         let parts = [
             WorkPresentation.shortIDLabel(card.shortID),
             hideReason ? nil : card.reasonLabel,

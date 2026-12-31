@@ -8,7 +8,6 @@ boss-merge-request = { path = "../merge-request" }
 boss-client-auth = { path = "../client-auth" }
 boss-client-grpc = { path = "../client-grpc" }
 boss-client-operator = { path = "../client-operator" }
-boss-worker-processes = { path = "../../worker-processes", optional = true }
 boss-rpc-handler-context = { path = "../rpc-handler-context" }
 boss-rpc-read-admission = { path = "../rpc-read-admission" }
 boss-rpc-reporting = { path = "../rpc-reporting" }
@@ -22,6 +21,7 @@ boss-engine-propose-agent = { path = "../propose-agent" }
 boss-spoke-adapter = { path = "../spoke-adapter" }
 boss-command-runner = { path = "../../command-runner" }
 boss-engine-runtime = { path = "../core/runtime" }
+boss-engine-callback-registry = { path = "../callback-registry" }
 boss-execution-runner = { path = "../execution-runner" }
 boss-execution-contracts = { path = "../execution-contracts" }
 boss-engine-research-workspace = { path = "../research-workspace" }
@@ -36,6 +36,7 @@ boss-engine-comment-classifier = { path = "../comment-classifier" }
 boss-engine-coordinator-thread-classifier = { path = "../coordinator-thread-classifier" }
 boss-gh-telemetry = { path = "../../gh_telemetry" }
 boss-github = { path = "../../github" }
+boss-http-retry = { path = "../../http_retry" }
 boss-credential-store = { path = "../../credential-store" }
 boss-trunk-auth = { path = "../../trunk_auth" }
 boss-trunk-client = { path = "../../trunk_client" }
@@ -67,6 +68,7 @@ boss-engine-attachments = { path = "../attachments" }
 boss-engine-offsite-backup = { path = "../offsite-backup" }
 boss-engine-pr-diff = { path = "../pr-diff" }
 boss-engine-effort = { path = "../effort" }
+boss-experiments = { path = "../experiments" }
 boss-feature-flags = { path = "../feature-flags" }
 boss-frame-lanes = { path = "../frame-lanes" }
 boss-engine-handoff = { path = "../../engine-handoff" }
@@ -98,12 +100,10 @@ tokio = { workspace = true, features = ["full"] }
 tracing = { workspace = true }
 rusqlite = { workspace = true }
 reqwest = { workspace = true, features = ["json"] }
-rustls = { workspace = true }
 sha2 = { workspace = true }
 
 [features]
 test-support = [
-  "dep:boss-worker-processes",
   "boss-engine-completion/test-support",
   "boss-engine-live-worker-state/test-support",
   "boss-engine-runtime/test-support",
@@ -111,6 +111,8 @@ test-support = [
 ]
 
 [dev-dependencies]
+syn = { workspace = true, features = ["visit"] }
+toml = { workspace = true }
 boss-engine-app-test-fakes = { path = "../app-test-fakes" }
 boss-engine-app-test-support = { path = "../app-test-support" }
 boss-engine-test-support = { path = "../engine-test-support" }
@@ -121,10 +123,10 @@ boss-rpc-reporting = { path = "../rpc-reporting", features = ["test-support"] }
 boss-rpc-session-queue = { path = "../rpc-session-queue", features = ["test-support"] }
 boss-rpc-work-catalog = { path = "../rpc-work-catalog", features = ["test-support"] }
 rcgen = { workspace = true }
+rustls = { workspace = true }
 prost = { workspace = true }
 tokio-stream = { workspace = true }
 tonic = { workspace = true }
-boss-worker-processes = { path = "../../worker-processes" }
 boss-engine-runtime = { path = "../core/runtime", features = ["test-support"] }
 boss-engine-completion = { path = "../completion", features = ["test-support"] }
 boss-engine-live-status-runtime = { path = "../live-status-runtime", features = ["test-support"] }

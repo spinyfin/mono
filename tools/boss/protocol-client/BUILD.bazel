@@ -24,6 +24,9 @@ proto_library(
 proto_library(
     name = "client_operator_v1_proto",
     srcs = [
+        "proto/boss/client/v1/attention.proto",
+        "proto/boss/client/v1/merge_review.proto",
+        "proto/boss/client/v1/runs.proto",
         "proto/boss/client/v1/settings.proto",
         "proto/boss/client/v1/work_catalog.proto",
     ],
@@ -83,9 +86,11 @@ rust_library(
     },
     visibility = [
         "//tools/boss/bossctl:__pkg__",
+        "//tools/boss/engine/app:__pkg__",
         "//tools/boss/engine/client-grpc:__pkg__",
         "//tools/boss/engine/client-operator:__pkg__",
         "//tools/boss/engine/merge-request:__pkg__",
+        "//tools/boss/protocol-client-convert:__pkg__",
     ],
     deps = [":client_v1_rust_proto"],
 )

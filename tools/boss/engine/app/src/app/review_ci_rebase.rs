@@ -17,9 +17,8 @@ use super::review::{
 };
 use super::*;
 
-/// Publish in-progress rebase text on a CI-blocked card. Progress is not a
-/// failure: if CI polling already moved the card off `ci_failure`, the update
-/// is dropped and no attention item is filed.
+/// Publish the durable preparation even if CI polling already cleared the
+/// CI block. The optional blocked-detail update never files a failure attention.
 pub(super) async fn publish_ci_rebase_progress(
     work_db: &WorkDb,
     publisher: &dyn boss_execution_contracts::ExecutionPublisher,
@@ -29,14 +28,12 @@ pub(super) async fn publish_ci_rebase_progress(
     detail: &str,
     publish_reason: &str,
 ) {
-    if work_db
-        .set_ci_failure_blocked_detail(work_item_id, pr_url, detail)
-        .unwrap_or(false)
-    {
-        publisher
-            .publish_work_item_changed(product_id, work_item_id, publish_reason)
-            .await;
+    if let Err(err) = work_db.set_ci_failure_blocked_detail(work_item_id, pr_url, detail) {
+        tracing::warn!(%work_item_id, %err, "could not update CI-rebase progress detail");
     }
+    publisher
+        .publish_work_item_changed(product_id, work_item_id, publish_reason)
+        .await;
 }
 
 /// Surface a CI-merge rebase failure on the card, or, when the card has left
@@ -50,6 +47,14 @@ pub(super) async fn surface_ci_rebase_card_detail(
     detail: &str,
     publish_reason: &str,
 ) {
+    if let Err(err) = work_db.fail_merge_preparation(
+        work_item_id,
+        pr_url,
+        boss_work_db::MergePreparationFailure::Arming,
+        detail,
+    ) {
+        tracing::error!(%work_item_id, %err, "could not persist ended merge preparation");
+    }
     if work_db
         .set_ci_failure_blocked_detail(work_item_id, pr_url, detail)
         .unwrap_or(false)
@@ -78,7 +83,6 @@ pub(super) async fn surface_ci_rebase_card_detail(
             ?err,
             "merge_when_ready: failed to file CI-merge rebase attention after card left ci_failure",
         );
-        return;
     }
     publisher
         .publish_work_item_changed(product_id, work_item_id, publish_reason)
@@ -96,7 +100,7 @@ const REBASED_HEAD_DELAY: Duration = Duration::from_millis(5);
 pub(super) struct CiFailureMergeRebaseContext {
     pub server_state: Arc<ServerState>,
     pub work_db: Arc<WorkDb>,
-    pub sink: Arc<SessionSink>,
+    pub sink: Arc<dyn super::review::MergeReplySink>,
     pub request_id: String,
     pub product_id: String,
     pub product_name: String,
@@ -139,9 +143,6 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
     let merge_probe = server_state.merge_probe.clone();
     let cube_client = server_state.cube_client.clone();
     let publisher = server_state.publisher.clone();
-    let mechanical_rebase_enabled = server_state
-        .feature_flags
-        .is_enabled("conflict_ladder_mechanical_rebase");
     let carry_policy = boss_engine_runtime::conflict_ladder::DraftCarryForwardPolicy::from_feature_flags(Some(
         server_state.feature_flags.as_ref(),
     ));
@@ -283,22 +284,44 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
             );
             return;
         }
-        if !mechanical_rebase_enabled {
-            refuse_merge_when_ready_typed(
-                &sink,
-                &request_id,
-                &work_item_id,
-                boss_client_grpc::ClientMergeRefusalReason::ConflictMaintenanceDisabled,
-                "This PR needs an update before merging, and automatic rebasing is disabled; enable automatic rebasing or push an updated branch, then request merge again.".to_owned(),
-            );
-            return;
-        }
         // Guard against double-clicking Merge before GitHub surfaces the head
         // pushed by an already-completed rebase click.
         if let Some(existing) = existing_rebase
             && probe.head_ref_oid.is_some()
             && existing.head_sha_before == probe.head_ref_oid
         {
+            if server_state
+                .feature_flags
+                .is_enabled(boss_feature_flags::CLIENT_MERGE_WHEN_READY_FLAG)
+            {
+                match work_db.merge_preparation(&work_item_id) {
+                    Ok(Some(preparation)) if preparation.failure.is_some() => {
+                        refuse_merge_when_ready_typed(
+                            &sink,
+                            &request_id,
+                            &work_item_id,
+                            boss_client_grpc::ClientMergeRefusalReason::GithubRefused,
+                            "GitHub still reports the previous PR commit; wait for the updated commit to appear, then try merging again.".to_owned(),
+                        );
+                        return;
+                    }
+                    Err(err) => {
+                        merge_storage_error(
+                            &sink,
+                            &request_id,
+                            &work_item_id,
+                            merge_error(
+                                &work_item_id,
+                                Some(&pr_url),
+                                super::review::MERGE_REQUEST_SAVE_FAILED,
+                                &err,
+                            ),
+                        );
+                        return;
+                    }
+                    Ok(_) => {}
+                }
+            }
             merge_already_requested(
                 &sink,
                 &request_id,
@@ -397,6 +420,38 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
         // outcomes are surfaced through card state (blocked_detail / Merging
         // transition / conflict handoff).
         let progress_detail = format!("Rebasing onto {base_branch} before merging...");
+        if server_state
+            .feature_flags
+            .is_enabled(boss_feature_flags::CLIENT_MERGE_WHEN_READY_FLAG)
+        {
+            match work_db.begin_merge_preparation(&work_item_id, &pr_url, &progress_detail) {
+                Ok(true) => {}
+                Ok(false) => {
+                    merge_already_requested(
+                        &sink,
+                        &request_id,
+                        work_item_id,
+                        pr_url,
+                        merge_when_ready::MergeAction::RebasingOntoBase,
+                    );
+                    return;
+                }
+                Err(err) => {
+                    merge_storage_error(
+                        &sink,
+                        &request_id,
+                        &work_item_id,
+                        merge_error(
+                            &work_item_id,
+                            Some(&pr_url),
+                            super::review::MERGE_REQUEST_SAVE_FAILED,
+                            &err,
+                        ),
+                    );
+                    return;
+                }
+            }
+        }
         publish_ci_rebase_progress(
             &work_db,
             publisher.as_ref(),
@@ -429,6 +484,47 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
         )
         .await;
 
+        use boss_engine_runtime::conflict_watch::CiMergeRebaseOutcome;
+        use boss_work_db::MergePreparationFailure;
+        let ended = match &outcome {
+            CiMergeRebaseOutcome::RebasedAndPushed | CiMergeRebaseOutcome::HandedOffToConflictLadder { .. } => None,
+            CiMergeRebaseOutcome::HaltedForSignoff => Some((
+                MergePreparationFailure::Signoff,
+                "Review and sign off on the flagged deletions before merging.",
+            )),
+            CiMergeRebaseOutcome::LockfileRegenerationFailed => Some((
+                MergePreparationFailure::Conflict,
+                "This PR’s lockfile could not be updated automatically; request merge to retry the conflict fix.",
+            )),
+            CiMergeRebaseOutcome::DeferredForLiveWriter => Some((
+                MergePreparationFailure::BaseUpdate,
+                "This PR is being updated; wait for the worker to finish before merging.",
+            )),
+            CiMergeRebaseOutcome::MechanicalRungsUnavailable => Some((
+                MergePreparationFailure::BaseUpdate,
+                "This PR could not be updated because no workspace was available; try again.",
+            )),
+            CiMergeRebaseOutcome::WorkspacePreparationFailed => Some((
+                MergePreparationFailure::BaseUpdate,
+                "This PR could not be updated; try merging again.",
+            )),
+            CiMergeRebaseOutcome::Busy(_) => Some((
+                MergePreparationFailure::BaseUpdate,
+                "Another merge preparation is already running; wait for it to finish and try again.",
+            )),
+            CiMergeRebaseOutcome::Failed(_) => Some((
+                MergePreparationFailure::BaseUpdate,
+                "This PR could not be updated; check its branch and try again.",
+            )),
+        };
+        if let Some((reason, detail)) = ended {
+            if let Err(err) = work_db.fail_merge_preparation(&work_item_id, &pr_url, reason, detail) {
+                tracing::error!(%work_item_id, %err, "could not record failed rebase request");
+            }
+            publisher
+                .publish_work_item_changed(&product_id, &work_item_id, "ci_merge_preparation_ended")
+                .await;
+        }
         match outcome {
             boss_engine_runtime::conflict_watch::CiMergeRebaseOutcome::RebasedAndPushed => {
                 // Record the rebase immediately after the push succeeds so a
@@ -464,6 +560,14 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
                     match wait_for_rebased_head(merge_probe.as_ref(), &pr_url, probe.head_ref_oid.as_deref()).await {
                         Ok(sha) => sha,
                         Err(message) => {
+                            if let Err(err) = work_db.fail_merge_preparation(
+                                &work_item_id,
+                                &pr_url,
+                                MergePreparationFailure::HeadWait,
+                                "GitHub has not picked up the updated PR yet; try merging again shortly.",
+                            ) {
+                                tracing::error!(%work_item_id, %err, "could not record failed head wait");
+                            }
                             surface_ci_rebase_card_detail(
                                 &work_db,
                                 publisher.as_ref(),
@@ -521,6 +625,19 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
                         let started = work_db
                             .start_merge_conflict_resolution(&work_item_id, &pr_url, &base_branch)
                             .unwrap_or(false);
+                        if !started {
+                            surface_ci_rebase_card_detail(
+                                &work_db,
+                                publisher.as_ref(),
+                                &product_id,
+                                &work_item_id,
+                                &pr_url,
+                                super::review::MERGE_REQUEST_SAVE_FAILED,
+                                "ci_merge_conflict_handoff_failed",
+                            )
+                            .await;
+                            return;
+                        }
                         if started
                             && let Ok(confirmation) =
                                 work_db.remember_confirmed_merge_revisions(&work_item_id, &pr_url, &confirmed_revisions)
@@ -539,22 +656,26 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
                                 "{message}; click Merge again after the conflict is resolved to submit to the Trunk queue"
                             );
                             tracing::warn!(%work_item_id, %pr_url, error = %full, "merge_when_ready: failed to record trunk conflict continuation");
-                            let _ = work_db.create_attention_item(boss_work_db::CreateAttentionItemInput {
-                                work_item_id: Some(work_item_id.clone()),
-                                kind:
-                                    boss_engine_storage_values::attention_kinds::CI_MERGE_REBASE_FAILED_ATTENTION_KIND
-                                        .to_owned(),
-                                title: "Merge queue continuation could not be recorded".to_owned(),
-                                body_markdown: "The merge request could not be saved; click Merge again after the conflicts are resolved.".to_owned(),
-                                execution_id: None,
-                                status: None,
-                                resolved_at: None,
-                            });
+                            surface_ci_rebase_card_detail(&work_db, publisher.as_ref(), &product_id, &work_item_id, &pr_url,
+                                "The merge request could not be saved; click Merge again after the conflicts are resolved.",
+                                "ci_merge_conflict_handoff_failed").await;
                             return;
                         }
                     }
                 }
-                remember_merge_request(&work_db, &work_item_id, &pr_url, None);
+                if !remember_merge_request(&work_db, &work_item_id, &pr_url, None) {
+                    surface_ci_rebase_card_detail(
+                        &work_db,
+                        publisher.as_ref(),
+                        &product_id,
+                        &work_item_id,
+                        &pr_url,
+                        super::review::MERGE_REQUEST_SAVE_FAILED,
+                        "ci_merge_conflict_intent_failed",
+                    )
+                    .await;
+                    return;
+                }
                 publisher
                     .publish_work_item_changed(&product_id, &work_item_id, "merge_conflict_resolution_requested")
                     .await;
@@ -710,7 +831,7 @@ struct ArmAfterCiRebaseArgs {
     pin_caller_head: bool,
     server_state: Arc<ServerState>,
     work_db: Arc<WorkDb>,
-    sink: Arc<SessionSink>,
+    sink: Arc<dyn super::review::MergeReplySink>,
     request_id: String,
     product_id: String,
     product_name: String,

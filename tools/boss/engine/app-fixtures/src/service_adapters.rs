@@ -74,3 +74,11 @@ pub fn config_at(path: &std::path::Path) -> Arc<boss_engine_runtime::config::Run
         None,
     ))
 }
+
+pub fn has_live_status_slot(manager: &boss_engine_runtime::live_status_loop::LiveStatusManager, slot: u8) -> bool {
+    manager.__fixture_has_slot(slot)
+}
+
+pub fn handoff_config() -> (Arc<boss_engine_runtime::config::RuntimeConfig>, tempfile::TempDir) {
+    boss_engine_app_test_support::handoff_config!(boss_engine_runtime)
+}

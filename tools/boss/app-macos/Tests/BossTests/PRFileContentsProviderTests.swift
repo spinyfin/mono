@@ -2,7 +2,10 @@ import os
 import XCTest
 @testable import Boss
 #if canImport(DiffViewer)
+import AppKit
 import DiffModel
+import SwiftUI
+import DiffViewer
 #endif
 
 @MainActor
@@ -82,6 +85,91 @@ final class PRFileContentsProviderTests: XCTestCase {
         XCTAssertEqual(sent.value.last?.path, "src/new.swift")
         XCTAssertEqual(sent.value.last?.sides, "old")
         XCTAssertEqual(renamedContents.old, Data("hello\n".utf8))
+    }
+
+    func testHiddenLinesOpenOnAModifiedNotesFile() async throws {
+        let oldLines = (1...40).map { "note \($0)" }
+        let oldText = oldLines.joined(separator: "\n") + "\n"
+        let patch = """
+        @@ -9,7 +9,7 @@
+         note 9
+         note 10
+         note 11
+        -note 12
+        +changed
+         note 13
+         note 14
+         note 15
+        """
+        let file = PRDiffFile(path: "notes.txt", additions: 1, deletions: 1, status: "modified",
+                              omissionReason: nil, patch: patch, previousPath: nil)
+        let diff = snapshot([file])
+        let provider = PRFileContentsProvider(limits: .init(
+            inFlight: 6, deadline: .seconds(5), maxAttempts: 1, backoff: .milliseconds(1)
+        ))
+        var requestedSides: [String] = []
+        provider.send = { query, id in
+            requestedSides.append(query.sides)
+            provider.receive(
+                PRFileContents(prUrl: diff.prUrl, baseSha: diff.baseSha, headSha: diff.headSha,
+                               path: query.path, mergeBaseSha: "merge",
+                               old: .text(oldText), new: .missing(reason: "unneeded")),
+                requestID: id
+            )
+            return id
+        }
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 960, height: 760),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView:
+            PRDiffContent(url: diff.prUrl, state: .loaded(diff), nativeViewerEnabled: true,
+                          contents: provider, refresh: {}))
+        window.contentView?.layoutSubtreeIfNeeded()
+        defer {
+            window.contentView = nil
+            window.close()
+        }
+        try await waitUntil {
+            self.spokenTexts(in: window).contains {
+                $0.contains("unchanged") && $0.contains("hidden") && !$0.contains("loading")
+            }
+        }
+        XCTAssertEqual(requestedSides, ["old"])
+        let pressed = AccessibilityTestHelpers.withAccessibilityTree {
+            guard let root = window.contentView,
+                  let gap = AccessibilityTestHelpers.findFirst(in: root, matching: {
+                      let label = AccessibilityTestHelpers.label(of: $0) ?? ""
+                      return label.contains("hidden") && !label.contains("loading")
+                  }) else { return false }
+            return AccessibilityTestHelpers.performPress(gap)
+        }
+        XCTAssertTrue(pressed, "Could not press the hidden-lines control")
+        try await waitUntil {
+            let texts = self.spokenTexts(in: window)
+            return texts.contains { $0.contains("Line 1,") && $0.contains("note 1") }
+                && texts.contains { $0.contains("Line 8,") && $0.contains("note 8") }
+        }
+    }
+
+    /// Gap rows speak through `accessibilityLabel`; source rows through `accessibilityValue`.
+    private func spokenTexts(in window: NSWindow) -> [String] {
+        AccessibilityTestHelpers.withAccessibilityTree {
+            guard let root = window.contentView else { return [] }
+            var texts: [String] = []
+            var stack: [NSObject] = [root]
+            while let node = stack.popLast() {
+                if let label = AccessibilityTestHelpers.label(of: node), !label.isEmpty {
+                    texts.append(label)
+                }
+                if let value = AccessibilityTestHelpers.value(of: node) as? String, !value.isEmpty {
+                    texts.append(value)
+                }
+                for child in AccessibilityTestHelpers.children(of: node) {
+                    if let object = child as? NSObject { stack.append(object) }
+                }
+            }
+            return texts
+        }
     }
 
     func testInFlightCapQueueAndFileListJump() async throws {

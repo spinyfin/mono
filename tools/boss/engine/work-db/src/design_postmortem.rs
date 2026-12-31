@@ -23,6 +23,11 @@ pub struct TriggerTaskSnapshot {
     pub completed_at: Option<String>,
 }
 
+sql_table_mapper! {
+    const SELECT_TRIGGER_TASK from "tasks";
+    fn map_trigger_task -> TriggerTaskSnapshot { kind: parsed, status: parsed, completed_at: nonempty }
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Every live (non-deleted) trigger-count task
@@ -30,38 +35,16 @@ impl WorkDb {
     /// `completed_at` populated. See [`TriggerTaskSnapshot`] for why this
     /// is a dedicated query rather than `list_tasks`.
     pub fn list_project_trigger_tasks(&self, product_id: &str, project_id: &str) -> Result<Vec<TriggerTaskSnapshot>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
-            "SELECT kind, status, completed_at
-             FROM tasks
+        self.query_vec(
+            &format!(
+                "{SELECT_TRIGGER_TASK}
              WHERE product_id = ?1 AND project_id = ?2
                AND kind IN ('project_task', 'design', 'investigation')
-               AND deleted_at IS NULL",
-        )?;
-        let rows = stmt.query_map(params![product_id, project_id], |row| {
-            let kind_raw: String = row.get(0)?;
-            let kind = kind_raw.parse::<TaskKind>().map_err(|e| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    0,
-                    rusqlite::types::Type::Text,
-                    Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
-                )
-            })?;
-            let status_raw: String = row.get(1)?;
-            let status = status_raw.parse::<TaskStatus>().map_err(|e| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    1,
-                    rusqlite::types::Type::Text,
-                    Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
-                )
-            })?;
-            Ok(TriggerTaskSnapshot {
-                kind,
-                status,
-                completed_at: row.get::<_, Option<String>>(2)?.filter(|s| !s.is_empty()),
-            })
-        })?;
-        collect_rows(rows)
+               AND deleted_at IS NULL"
+            ),
+            params![product_id, project_id],
+            map_trigger_task,
+        )
     }
 }
 

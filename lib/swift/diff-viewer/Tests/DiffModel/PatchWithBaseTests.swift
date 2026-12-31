@@ -3,6 +3,54 @@ import XCTest
 import DiffModel
 
 final class PatchWithBaseTests: XCTestCase {
+    func testExcerptRetainsFullSourceWhenOmittedEditsShiftLineNumbers() throws {
+        let patch = "@@ -1,3 +1,4 @@\n-let value = 1\n+let value = 2\n+// inserted above the excerpt\n let other = 3\n print(other)\n"
+        let base = "let value = 1\nlet other = 3\nprint(other)\n"
+        let source = DiffDocument(files: [DiffFileInput(oldPath: "a.swift", newPath: "a.swift", status: .modified,
+            source: .patchWithBase(patch, base: Data(base.utf8)))])
+        let excerpt = "diff --git a/a.swift b/a.swift\n--- a/a.swift\n+++ b/a.swift\n@@ -2,2 +3,2 @@\n let other = 3\n print(other)\n"
+        let projected = try XCTUnwrap(source.excerpt(patch: Data(excerpt.utf8)))
+        let file = try XCTUnwrap(projected.files.first)
+        XCTAssertEqual(projected.fullText(for: file, side: .old), base)
+        XCTAssertEqual(projected.fullText(for: file, side: .new),
+                       "let value = 2\n// inserted above the excerpt\nlet other = 3\nprint(other)\n")
+        XCTAssertEqual(file.hunks.flatMap(\.lines).compactMap(\.oldLineNumber), [2, 3])
+        XCTAssertEqual(file.hunks.flatMap(\.lines).compactMap(\.newLineNumber), [3, 4])
+        XCTAssertTrue(file.hasCompleteContents)
+        XCTAssertTrue(file.isExcerpt)
+        XCTAssertFalse(file.canRevealHiddenContext, "Omitted edits must not become unchanged context")
+        XCTAssertFalse(source.files[0].isExcerpt)
+        XCTAssertTrue(source.files[0].canRevealHiddenContext)
+        XCTAssertNil(source.excerpt(patch: Data(excerpt.replacingOccurrences(of: "other = 3", with: "other = 9").utf8)))
+        XCTAssertNil(source.excerpt(patch: Data(excerpt.replacingOccurrences(of: "+3,2", with: "+4,2").utf8)))
+        let inventedAddition = excerpt.replacingOccurrences(of: "-2,2", with: "-3,1")
+            .replacingOccurrences(of: "\n let other = 3", with: "\n+let other = 3")
+        XCTAssertNil(source.excerpt(patch: Data(inventedAddition.utf8)), "An unchanged line cannot become an addition")
+        let partial = DiffDocument(files: [DiffFileInput(oldPath: "a.swift", newPath: "a.swift", status: .modified,
+            source: .patch(patch))])
+        XCTAssertNil(partial.excerpt(patch: Data(excerpt.utf8)), "Unverified source cannot back an excerpt")
+    }
+
+    func testExcerptPreservesAbsentSidesAndMissingFinalNewline() throws {
+        let contents = Data("first\nlast".utf8)
+        let source = DiffDocument(files: [
+            DiffFileInput(oldPath: nil, newPath: "added.txt", status: .added, source: .contents(old: nil, new: contents)),
+            DiffFileInput(oldPath: "deleted.txt", newPath: nil, status: .deleted, source: .contents(old: contents, new: nil)),
+        ])
+        let patch = "diff --git a/added.txt b/added.txt\n--- /dev/null\n+++ b/added.txt\n@@ -0,0 +2,1 @@\n+last\n\\ No newline at end of file\n"
+            + "diff --git a/deleted.txt b/deleted.txt\n--- a/deleted.txt\n+++ /dev/null\n@@ -2,1 +0,0 @@\n-last\n\\ No newline at end of file\n"
+        let projected = try XCTUnwrap(source.excerpt(patch: Data(patch.utf8)))
+        let added = try XCTUnwrap(projected.files.first { $0.status == .added })
+        let deleted = try XCTUnwrap(projected.files.first { $0.status == .deleted })
+        XCTAssertNil(projected.fullContent(for: added, side: .old))
+        XCTAssertEqual(projected.fullContent(for: added, side: .new), contents)
+        XCTAssertEqual(projected.fullContent(for: deleted, side: .old), contents)
+        XCTAssertNil(projected.fullContent(for: deleted, side: .new))
+        XCTAssertTrue(added.hunks.flatMap(\.lines).allSatisfy(\.hasNoFinalNewline))
+        XCTAssertTrue(deleted.hunks.flatMap(\.lines).allSatisfy(\.hasNoFinalNewline))
+        XCTAssertNil(source.excerpt(patch: Data(patch.replacingOccurrences(of: "\\ No newline at end of file\n", with: "").utf8)))
+    }
+
     func testPatchWithBaseDerivesNewFileAcrossMultipleHunks() {
         let base = (1...20).map { "line \($0)\n" }.joined()
         let patch = """

@@ -76,14 +76,15 @@ struct ChangeInventory: View {
             HStack {
                 Text(state.currentPath).font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
                 Spacer()
+                DiffModePicker(state: state)
                 Button("Comment on line") { state.linePickerOpen = true }
                 Button(state.reviewed.contains("\(state.sample.id):\(state.currentPath)") ? "Reviewed ✓" : "Mark reviewed") {
                     let key = "\(state.sample.id):\(state.currentPath)"
                     if !state.reviewed.insert(key).inserted { state.reviewed.remove(key) }
                 }
             }.padding(14)
-            DiffView(document: state.fileDocument, theme: colorScheme == .dark ? .dark : .light,
-                     highlighter: ReviewStyle.highlighter)
+            AnnotatedDiff(document: state.fileDocument, sample: state.sample,
+                          theme: colorScheme == .dark ? .dark : .light, mode: state.diffMode, highlighter: state.highlighter)
                 .overlay { if state.linePickerOpen { LinePicker(state: state) } }
             if state.feedbackAnchor != nil { FeedbackPanel(state: state) }
         }

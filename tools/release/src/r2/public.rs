@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail, ensure};
 use reqwest::StatusCode;
 use tokio::io::AsyncWriteExt;
 
-use crate::http_runtime::{ensure_rustls_provider, tokio_runtime};
+use crate::http_runtime::tokio_runtime;
 use crate::runner::STALL_TIMEOUT;
 
 const METADATA_ATTEMPTS: usize = 3;
@@ -30,7 +30,7 @@ pub(crate) fn fetch_bytes(url: &str) -> Result<Option<Vec<u8>>> {
 }
 
 async fn fetch_bytes_with_backoff(url: &str, base_backoff: Duration) -> Result<Option<Vec<u8>>> {
-    ensure_rustls_provider();
+    http_retry::ensure_rustls_provider();
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(METADATA_CONNECT_TIMEOUT)
@@ -38,45 +38,67 @@ async fn fetch_bytes_with_backoff(url: &str, base_backoff: Duration) -> Result<O
         .build()
         .context("could not build HTTP client for public R2 read")?;
 
-    let mut last_error = String::new();
-    for attempt in 1..=METADATA_ATTEMPTS {
-        let response = client
-            .get(url)
-            .header(reqwest::header::USER_AGENT, USER_AGENT)
-            .header(reqwest::header::CACHE_CONTROL, "no-cache")
-            .send()
-            .await;
-        match response {
-            Ok(response) => {
-                let status = response.status();
-                if status == StatusCode::NOT_FOUND {
-                    return Ok(None);
-                }
-                if status == StatusCode::OK {
-                    match read_bounded_body(response).await {
-                        Ok(bytes) => return Ok(Some(bytes)),
-                        Err(error) => last_error = format!("{error:#}"),
-                    }
-                } else if is_retryable_status(status) {
-                    last_error = format!("HTTP {}", status.as_u16());
-                } else {
-                    bail!("public R2 GET {url} failed: HTTP {}", status.as_u16());
-                }
-            }
-            Err(error) => {
-                last_error = format!("{:#}", anyhow::Error::new(error.without_url()));
-            }
-        }
-        if attempt < METADATA_ATTEMPTS {
-            let delay = base_backoff.saturating_mul(attempt as u32);
-            eprintln!(
-                "public R2 GET {url} attempt {attempt}/{METADATA_ATTEMPTS} failed ({last_error}); retrying in {}s",
-                delay.as_secs()
-            );
-            tokio::time::sleep(delay).await;
-        }
+    enum FetchError {
+        Retryable(String),
+        Fatal(anyhow::Error),
     }
-    bail!("public R2 GET {url} failed after {METADATA_ATTEMPTS} attempts: {last_error}")
+
+    http_retry::retry_typed(
+        METADATA_ATTEMPTS as u32,
+        |_attempt| {
+            let client = &client;
+            async move {
+                let response = client
+                    .get(url)
+                    .header(reqwest::header::USER_AGENT, USER_AGENT)
+                    .header(reqwest::header::CACHE_CONTROL, "no-cache")
+                    .send()
+                    .await;
+                match response {
+                    Ok(response) => {
+                        let status = response.status();
+                        if status == StatusCode::NOT_FOUND {
+                            return Ok(None);
+                        }
+                        if status == StatusCode::OK {
+                            match read_bounded_body(response).await {
+                                Ok(bytes) => Ok(Some(bytes)),
+                                Err(error) => Err(FetchError::Retryable(format!("{error:#}"))),
+                            }
+                        } else if is_retryable_status(status) {
+                            Err(FetchError::Retryable(format!("HTTP {}", status.as_u16())))
+                        } else {
+                            Err(FetchError::Fatal(anyhow::anyhow!(
+                                "public R2 GET {url} failed: HTTP {}",
+                                status.as_u16()
+                            )))
+                        }
+                    }
+                    Err(error) => Err(FetchError::Retryable(format!(
+                        "{:#}",
+                        anyhow::Error::new(error.without_url())
+                    ))),
+                }
+            }
+        },
+        |err| matches!(err, FetchError::Retryable(_)),
+        |_err, attempt| base_backoff.saturating_mul(attempt),
+        |attempt, max_attempts, err, delay| {
+            if let FetchError::Retryable(last_error) = err {
+                eprintln!(
+                    "public R2 GET {url} attempt {attempt}/{max_attempts} failed ({last_error}); retrying in {}s",
+                    delay.as_secs()
+                );
+            }
+        },
+    )
+    .await
+    .map_err(|err| match err {
+        FetchError::Fatal(error) => error,
+        FetchError::Retryable(last_error) => {
+            anyhow::anyhow!("public R2 GET {url} failed after {METADATA_ATTEMPTS} attempts: {last_error}")
+        }
+    })
 }
 
 /// Streams a public R2 object to `dest`, checking `expected_size` and bounding
@@ -98,36 +120,45 @@ async fn download_file_with_config(
     stall_timeout: Duration,
     base_backoff: Duration,
 ) -> Result<()> {
-    ensure_rustls_provider();
+    http_retry::ensure_rustls_provider();
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
         .build()
         .context("could not build HTTP client for public R2 download")?;
 
-    let mut last_error = String::new();
-    for attempt in 1..=DOWNLOAD_ATTEMPTS {
-        eprintln!("R2 download {url} attempt {attempt}/{DOWNLOAD_ATTEMPTS} ({expected_size} bytes)");
-        match download_once(&client, url, dest, expected_size, stall_timeout).await {
-            Ok(()) => return Ok(()),
-            Err(error) => {
-                let _ = std::fs::remove_file(dest);
-                if error.downcast_ref::<NonRetryableDownload>().is_some() {
-                    return Err(error);
+    http_retry::retry_typed(
+        DOWNLOAD_ATTEMPTS as u32,
+        |attempt| {
+            let client = &client;
+            async move {
+                eprintln!("R2 download {url} attempt {attempt}/{DOWNLOAD_ATTEMPTS} ({expected_size} bytes)");
+                match download_once(client, url, dest, expected_size, stall_timeout).await {
+                    Ok(()) => Ok(()),
+                    Err(error) => {
+                        let _ = std::fs::remove_file(dest);
+                        Err(error)
+                    }
                 }
-                last_error = format!("{error:#}");
             }
-        }
-        if attempt < DOWNLOAD_ATTEMPTS {
-            let delay = base_backoff.saturating_mul(attempt as u32);
+        },
+        |error| error.downcast_ref::<NonRetryableDownload>().is_none(),
+        |_error, attempt| base_backoff.saturating_mul(attempt),
+        |attempt, max_attempts, error, delay| {
             eprintln!(
-                "R2 download attempt {attempt}/{DOWNLOAD_ATTEMPTS} failed: {last_error}; retrying in {}s",
+                "R2 download attempt {attempt}/{max_attempts} failed: {error:#}; retrying in {}s",
                 delay.as_secs()
             );
-            tokio::time::sleep(delay).await;
+        },
+    )
+    .await
+    .map_err(|error| {
+        if error.downcast_ref::<NonRetryableDownload>().is_some() {
+            error
+        } else {
+            anyhow::anyhow!("R2 download {url} failed after {DOWNLOAD_ATTEMPTS} attempts: {error:#}")
         }
-    }
-    bail!("R2 download {url} failed after {DOWNLOAD_ATTEMPTS} attempts: {last_error}")
+    })
 }
 
 #[derive(Debug)]
@@ -385,7 +416,7 @@ mod tests {
         let dest = dir.path().join("stalled.zip");
         // This test builds its own client, so it cannot rely on another test
         // having installed the provider first.
-        ensure_rustls_provider();
+        http_retry::ensure_rustls_provider();
         let client = reqwest::Client::new();
         let err = download_once(
             &client,

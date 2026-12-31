@@ -1,6 +1,13 @@
 import AppKit
 import DiffModel
 
+package struct DiffContextHit {
+    package let frame: CGRect
+    package let file: Int
+    package let gap: Int
+    package let amount: DiffContextExpand
+}
+
 /// The document view: as tall as the whole diff, drawing only the rows that
 /// meet the rectangle it is asked for.
 @MainActor
@@ -22,10 +29,17 @@ package final class DiffCanvasView: NSView {
     /// How much of the top of the view the sticky header hides.
     var coveredHeight: CGFloat = 0
     var accessibilityElements: [DiffRowPosition: NSAccessibilityElement] = [:]
+    var annotations = DiffAnnotationState()
+    var annotationTracking: NSTrackingArea?
+    var onAnnotationEvent: ((DiffAnnotationEvent) -> Void)?
+    /// Scrolls to a mark and activates it, for VoiceOver.
+    var onPerformAnnotation: ((DiffMark) -> Bool)?
     var onMouseDown: (() -> Void)?
     var onClickHeader: ((Int) -> Void)?
     var onClickMoveLabel: ((DiffLineAddress) -> Void)?
     var onClickSourceFile: ((DiffFileID) -> Void)?
+    var onClickContext: ((DiffContextHit) -> Void)?
+    var onResetContext: ((Int) -> Void)?
     /// Reports a drawn line that reaches further right than the view does.
     var onWiderContent: ((CGFloat) -> Void)?
     /// Move labels painted in the last draw, in canvas coordinates.
@@ -34,6 +48,9 @@ package final class DiffCanvasView: NSView {
     package var moveLabelHits: [(frame: CGRect, destination: DiffLineAddress)] { moveLabels }
     private var sourceLabels: [(frame: CGRect, source: DiffFileID)] = []
     package var sourceLabelHits: [(frame: CGRect, source: DiffFileID)] { sourceLabels }
+    private var contextHits: [DiffContextHit] = []
+    package var contextGapHits: [DiffContextHit] { contextHits }
+    private var resetHits: [(frame: CGRect, file: Int)] = []
 
     /// Rows painted by the last draw, so tests can bound the work.
     package private(set) var paintedRows = 0
@@ -60,11 +77,15 @@ package final class DiffCanvasView: NSView {
     package override var isFlipped: Bool { true }
     package override var isOpaque: Bool { true }
 
+    package var displayedFiles: Set<Int> = []
+
     package override func draw(_ dirtyRect: NSRect) {
         paintedRows = 0
         // A partial redraw would otherwise drop labels that are still on screen.
         moveLabels.removeAll { $0.frame.intersects(dirtyRect) }
         sourceLabels.removeAll { $0.frame.intersects(dirtyRect) }
+        contextHits.removeAll { $0.frame.intersects(dirtyRect) }
+        resetHits.removeAll { $0.frame.intersects(dirtyRect) }
         guard let context = NSGraphicsContext.current?.cgContext else { return }
         context.setFillColor(theme.background.cgColor)
         context.fill(dirtyRect)
@@ -78,6 +99,7 @@ package final class DiffCanvasView: NSView {
             let row = CGRect(x: bounds.minX, y: layoutModel.offset(of: position),
                              width: bounds.width, height: layoutModel.height(of: position))
             if row.minY >= dirtyRect.maxY { break }
+            if row.intersects(visible) { displayedFiles.insert(position.file) }
             widest = max(widest, paint(position, row: row, with: painter, in: layoutModel))
             paintedRows += 1
             next = layoutModel.position(after: position)
@@ -86,6 +108,8 @@ package final class DiffCanvasView: NSView {
         let keep = visible.insetBy(dx: 0, dy: -visible.height)
         moveLabels.removeAll { !$0.frame.intersects(keep) }
         sourceLabels.removeAll { !$0.frame.intersects(keep) }
+        contextHits.removeAll { !$0.frame.intersects(keep) }
+        resetHits.removeAll { !$0.frame.intersects(keep) }
         cache.prune(keeping: (visible.minY - visible.height)...(visible.maxY + visible.height))
         if layoutModel.canvasWidth(textWidth: widest, viewport: visible.width) > bounds.width {
             onWiderContent?(widest)
@@ -97,13 +121,21 @@ package final class DiffCanvasView: NSView {
                        in layout: DiffLayout) -> CGFloat {
         switch layout[position] {
         case .fileHeader:
-            if let hit = painter.drawFileHeader(file: position.file, in: row) {
+            let header = painter.drawFileHeader(file: position.file, in: row)
+            if let hit = header.source {
                 sourceLabels.append((hit.frame, hit.source))
+            }
+            if let reset = header.resetContext {
+                resetHits.append((reset, position.file))
             }
         case .notice:
             painter.drawNotice(DiffLayout.notice(for: layout.diffFile(at: position.file)), in: row)
         case let .hunkHeader(hunk):
             painter.drawHunkHeader(layout.hunkTitle(file: position.file, hunk: hunk), in: row)
+        case let .contextGap(gap):
+            contextHits.append(contentsOf: painter.drawContextGap(file: position.file, gap: gap, in: row))
+        case let .expandedContext(gap, offset):
+            return paintExpanded(gap: gap, offset: offset, at: position, row: row, with: painter, in: layout)
         case let .lines(hunk, old, new):
             let lines = layout.diffFile(at: position.file).hunks[hunk].lines
             let columns = layout.columns(inWidth: painter.visible.width, file: position.file)
@@ -134,6 +166,23 @@ package final class DiffCanvasView: NSView {
         return 0
     }
 
+    private func paintExpanded(gap: Int, offset: Int, at position: DiffRowPosition, row: CGRect,
+                               with painter: RowPainter, in layout: DiffLayout) -> CGFloat {
+        guard let expansion = layout.expansion(ofFile: position.file),
+              expansion.gaps.indices.contains(gap),
+              let contents = expansion.contents else { return 0 }
+        let line = contents.line(in: expansion.gaps[gap], offset: offset)
+        let columns = layout.columns(inWidth: painter.visible.width, file: position.file)
+        var widest: CGFloat = 0
+        for column in columns {
+            let painted = paint(line, at: position, in: column, words: [], moved: false, moveLabel: nil,
+                                row: row, with: painter, in: layout)
+            widest = max(widest, painted.width)
+        }
+        if columns.count > 1 { painter.drawDivider(before: columns[1], in: row) }
+        return widest
+    }
+
     private func paint(_ line: DiffLine, at position: DiffRowPosition, in column: DiffColumn, words: [Range<Int>],
                        moved: Bool, moveLabel: String?, row: CGRect, with painter: RowPainter,
                        in layout: DiffLayout) -> (width: CGFloat, label: CGRect?) {
@@ -146,23 +195,28 @@ package final class DiffCanvasView: NSView {
             let length = laidOut.text.isTruncated ? Int.max : laidOut.text.string.utf16.count
             selected = selection.span(at: position, length: length)
         }
+        let marks = annotations.indices(of: line, in: layout.diffFile(at: position.file).id, column: column.side)
+            .map { (range: annotations.items[$0].range, focused: annotations.focused == $0) }
         return painter.drawCode(line, laidOut, words: words, selected: selected, moved: moved, moveLabel: moveLabel,
-                                in: column, of: row)
+                                marks: marks, in: column, of: row)
     }
 
     /// The line as drawn and hit-tested, in whatever colour is known for it.
     func laidOutLine(_ line: DiffLine, at position: DiffRowPosition, side: DiffSide?,
                      in layout: DiffLayout) -> LaidOutLine {
-        let wrapWidth = layout.wraps(position.file)
+        let lineWrapOffset = layout.wrapOffset(for: line, side: side, inFile: position.file)
+        let wrapWidth = lineWrapOffset != nil
             ? layout.wrapWidth(layout.column(side, inWidth: visibleArea.width, file: position.file))
             : nil
         return cache.line(at: position, side: side, top: layout.offset(of: position), metrics: layout.metrics,
-                          wrapWidth: wrapWidth,
-                          bytes: { layout.bytes(of: line, inFile: position.file) },
+                          wrapWidth: wrapWidth, wrapOffset: lineWrapOffset,
+                          bytes: {
+                              layout.bytes(at: position, side: side) ?? layout.bytes(of: line, inFile: position.file)
+                          },
                           spans: { syntax?.spans(for: line, inFile: position.file) ?? [] })
     }
 
-    /// Toggles the file whose header is at `point`.
+    /// Toggles the file whose header is at `point`, or expands a gap control.
     package func click(at point: CGPoint) {
         if let destination = moveLabels.first(where: { $0.frame.contains(point) })?.destination {
             onClickMoveLabel?(destination)
@@ -170,6 +224,14 @@ package final class DiffCanvasView: NSView {
         }
         if let source = sourceLabels.first(where: { $0.frame.contains(point) })?.source {
             onClickSourceFile?(source)
+            return
+        }
+        if let hit = contextHits.first(where: { $0.frame.contains(point) }) {
+            onClickContext?(hit)
+            return
+        }
+        if let reset = resetHits.first(where: { $0.frame.contains(point) }) {
+            onResetContext?(reset.file)
             return
         }
         if let file = layoutModel?.headerFile(atOffset: point.y) { onClickHeader?(file) }
@@ -183,9 +245,14 @@ package final class DiffCanvasView: NSView {
             onClickMoveLabel?(destination)
         } else if let source = sourceLabels.first(where: { $0.frame.contains(point) })?.source {
             onClickSourceFile?(source)
+        } else if let hit = contextHits.first(where: { $0.frame.contains(point) }) {
+            onClickContext?(hit)
+        } else if let reset = resetHits.first(where: { $0.frame.contains(point) }) {
+            onResetContext?(reset.file)
         } else if layoutModel?.headerFile(atOffset: point.y) != nil {
             click(at: point)
         } else {
+            pressAnnotation(at: point, event: event)
             beginSelection(at: point, clickCount: event.clickCount,
                            extending: event.modifierFlags.contains(.shift), event: event)
         }
@@ -200,22 +267,30 @@ package final class StickyHeaderView: NSView {
     package var file: Int?
     var onClick: ((Int) -> Void)?
     var onClickSourceFile: ((DiffFileID) -> Void)?
+    var onResetContext: ((Int) -> Void)?
     weak var scrollView: NSScrollView?
     private var sourceHit: (source: DiffFileID, frame: CGRect)?
+    private var resetHit: CGRect?
 
     package override var isFlipped: Bool { true }
 
     package override func draw(_ dirtyRect: NSRect) {
         guard let layoutModel, let file, file < layoutModel.fileCount,
               let context = NSGraphicsContext.current?.cgContext else { return }
-        sourceHit = RowPainter(layout: layoutModel, theme: theme, context: context, visible: bounds)
+        let hits = RowPainter(layout: layoutModel, theme: theme, context: context, visible: bounds)
             .drawFileHeader(file: file, in: bounds)
+        sourceHit = hits.source
+        resetHit = hits.resetContext
     }
 
     package override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
         if let sourceHit, sourceHit.frame.contains(point) {
             onClickSourceFile?(sourceHit.source)
+            return
+        }
+        if let resetHit, resetHit.contains(point), let file {
+            onResetContext?(file)
             return
         }
         if let file { onClick?(file) }

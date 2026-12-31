@@ -3,41 +3,37 @@
 
 use boss_protocol::ReviewBatchMember;
 
-use crate::review_batches::map_review_batch_member;
+use crate::review_batches::{REVIEW_BATCH_MEMBER_COLUMNS, map_review_batch_member};
 use crate::*;
 
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Look up one review-batch member by its durable `rvm_…` id.
     pub fn review_batch_member(&self, member_id: &str) -> Result<Option<ReviewBatchMember>> {
-        let conn = self.connect()?;
-        conn.prepare_cached(
-            "SELECT id, batch_id, attempt, created_at, provider_effort,
-                    requested_driver, resolved_model, role, status, updated_at,
-                    execution_id, report_proposal_id, terminal_at
+        self.query_opt(
+            &format!(
+                "SELECT {REVIEW_BATCH_MEMBER_COLUMNS}
              FROM pr_review_batch_members
-             WHERE id = ?1",
-        )?
-        .query_row(params![member_id], map_review_batch_member)
-        .optional()
-        .map_err(Into::into)
+             WHERE id = ?1"
+            ),
+            params![member_id],
+            map_review_batch_member,
+        )
     }
 
     /// Look up the review-batch member linked to a `review_report` proposal id.
     pub fn review_batch_member_for_report_proposal(&self, proposal_id: &str) -> Result<Option<ReviewBatchMember>> {
-        let conn = self.connect()?;
-        conn.prepare_cached(
-            "SELECT id, batch_id, attempt, created_at, provider_effort,
-                    requested_driver, resolved_model, role, status, updated_at,
-                    execution_id, report_proposal_id, terminal_at
+        self.query_opt(
+            &format!(
+                "SELECT {REVIEW_BATCH_MEMBER_COLUMNS}
              FROM pr_review_batch_members
              WHERE report_proposal_id = ?1
              ORDER BY attempt DESC, id DESC
-             LIMIT 1",
-        )?
-        .query_row(params![proposal_id], map_review_batch_member)
-        .optional()
-        .map_err(Into::into)
+             LIMIT 1"
+            ),
+            params![proposal_id],
+            map_review_batch_member,
+        )
     }
 }
 

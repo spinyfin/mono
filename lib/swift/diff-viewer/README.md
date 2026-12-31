@@ -27,7 +27,7 @@ Set `scrollTarget` to bring a file to the top; the view sets it back to `nil`. I
 
 `mode` is `.unified` (the default) or `.sideBySide`, set with `DiffView(document:mode:)` or `DiffNSView.mode` and switchable at any time. Side by side shows the old file on the left and the new one on the right, each with its own gutter. A change pairs its deletions and additions by position and fills the shorter side, and a context line appears in both columns. One row draws both columns, so they cannot scroll apart, and one horizontal offset moves both. Switching keeps the line at the top of the view and the collapsed files; switching straight back returns to exactly the same place. It clears the selection.
 
-The view has a line-number gutter, change backgrounds, changed-word highlights, and file and hunk headers. The top file's header stays visible while it scrolls, and clicking a header collapses the file. Markdown files (`.md`, `.markdown`) wrap inside the column by default: continuation lines have no extra line number, the gutter number and `+`/`−` marker belong to the whole wrapped block, and in side-by-side view a row is as tall as the taller of its two sides so hunks stay aligned. Other files do not wrap: the gutter stays put while the code scrolls sideways. Pass `wrapsLines: false` to `DiffView`, or set `DiffNSView.wrapsLines`, to turn wrapping off for Markdown. A file with nothing to draw, such as a binary file, a rename without changes or an unreadable diff, shows a one-line notice instead. `DiffTheme` has `.light`, `.dark` and `.system` (the default, which follows the appearance).
+The view has a line-number gutter, change backgrounds, changed-word highlights, and file and hunk headers. The top file's header stays visible while it scrolls, and clicking a header collapses the file. Markdown files (`.md`, `.markdown`) wrap inside the column by default: continuation lines have no extra line number, the gutter number and `+`/`−` marker belong to the whole wrapped block, and in side-by-side view a row is as tall as the taller of its two sides so hunks stay aligned. Source files parsed with full file contents also wrap prose lines inside comments (including documentation comments) and multi-line strings: continuation lines line up with the start of the text after leading indentation and any comment marker, and copying returns the original line. Code lines, mixed lines (such as a statement with a trailing comment or a single-line string), interpolation lines, and strings holding SQL, JSON, tables, ASCII diagrams, or fenced code blocks stay on one line. With no file contents, a failed parse, or a file over the size limit, source lines do not wrap. When wrap information arrives after a file is shown, the line being read stays pinned at the same vertical position. Pass `wrapsLines: false` to `DiffView`, or set `DiffNSView.wrapsLines`, to turn wrapping off (demo captures and benchmarks take `--wrap off`). A file with nothing to draw, such as a binary file, a rename without changes or an unreadable diff, shows a one-line notice instead. `DiffTheme` has `.light`, `.dark` and `.system` (the default, which follows the appearance).
 
 ### Moved code
 
@@ -52,14 +52,77 @@ Clicking the text gives the view the keyboard; a host can also make it first res
 | Home, End, Command-Up, Command-Down                                    | Go to the start or end                                              |
 | `]`, `[`                                                               | Next or previous file (`showNextFile`, `showPreviousFile`)          |
 | `n`, `p`                                                               | Next or previous hunk (`showNextHunk`, `showPreviousHunk`)          |
+| `=`, `+`                                                               | Reveal 20 more unchanged lines at the nearest gap                   |
+| `*`                                                                    | Reveal the rest of the nearest gap                                  |
+| `-`                                                                    | Restore the file's original hunks                                   |
 | Shift with arrows, Home, End or Page keys; also with Option or Command | Extend the selection by character, line, word, line end or document |
 | Command-A, Command-C                                                   | Select all, copy                                                    |
+| `a`, Shift-A, Return, Escape                                           | With [annotations](#name-annotations): move, open, dismiss          |
 
 The file and hunk commands and `copy` are Objective-C actions, so host menu items can send them up the responder chain. Without a selection, extending starts at the first line fully in view. Side by side, that is in the new column unless only the old one has a line there, and Command-A takes the selection's column, or else the new one.
 
-VoiceOver gets an element for each row in view. A source line reads its line number, whether it was added, removed, moved or unchanged, and its text; a deleted line uses its old number. A moved line also reads the partner file and line. Side by side, a row holding a deletion and an addition reads both. A file header reads the path, status, counts and state, and pressing it collapses or expands the file. Pressing a move label jumps to the other end.
+Between hunks, and above the first and below the last hunk of a file, a row says how many unchanged lines are hidden. It offers 20 more from the hunk above, 20 more from the hunk below, or all of them; when 20 or fewer remain, only all. Opening a gap does not change added, removed or moved counts, and rebuilding that file keeps the line under the sticky header and the selection. A fully open gap joins the hunks on either side, with correct old and new line numbers; the file header's "Hide extra context" control, or `-`, restores the original hunks. The hidden lines come from the verified old side of the file, never guessed: while that side is loading the row says so, and if it is missing, too large or does not match the patch the control is omitted.
+
+VoiceOver gets an element for each row in view. A source line reads its line number, whether it was added, removed, moved or unchanged, and its text; a deleted line uses its old number. A moved line also reads the partner file and line. Side by side, a row holding a deletion and an addition reads both. A file header reads the path, status, counts and state, and pressing it collapses or expands the file. Pressing a move label jumps to the other end. A hidden-context row reads how many lines remain and the offers, and pressing it shows all of them.
 
 Only rows in the area being redrawn are laid out and drawn, and only lines near the viewport stay cached. Changed words and the widest line are computed off the main thread. A line is cut at 4,096 UTF-16 units.
+
+### Name annotations
+
+A host can mark names in the source text and hear what the user does with them, for example to show a card explaining a name. It is opt-in: with no annotations the view draws, scrolls and selects as before, tracks no pointer movement and does no work for them.
+
+```swift
+view.annotations = [DiffAnnotation(id: "parse", address: address, range: 4..<9)]
+view.onAnnotationEvent = { event in
+    switch event {
+    case let .hoverEntered(target): // start a delay, then show a card by target.rect
+    case let .hoverExited(target): // cancel the delay
+    case let .activated(target, _): // show the card now, and keep it
+    case .dismissed: // close whatever is open
+    }
+}
+```
+
+`DiffView` takes the same two as `annotations:` and `onAnnotationEvent:`, and delivers events a turn of the main actor after they happen.
+
+An annotation has a `DiffLineAddress` (file, old or new side, line number), a text range and an identifier, which the viewer returns and never interprets. The range counts UTF-16 code units from the start of the line's text, decoded from UTF-8 and without the patch's `+`, `-` or space prefix or the line terminator, so `"a😀b"` has `b` at `3..<4`. A range that splits a surrogate pair, combining sequence or joined emoji is widened to whole characters. It is clipped to the part of the line that is drawn (lines are cut at 4,096 units); an empty result, or a line that is not shown (collapsed, or outside the diff), marks nothing. A context line has an address on each side: unified diffs show both, and side by side each shows in its own column.
+
+A marked name gets a dotted line beneath it; syntax colours and changed-word backgrounds stay. `target.rect` is the visible part of the name in the coordinates of the `DiffNSView` or `DiffView`, with the origin at the top left and y growing downwards: what lies under a gutter, the other column or the sticky header is cut off. A wrapped name has one rectangle per visual line, and the event reports the one under the pointer, or else the first in view. A plain single click activates; dragging from a name selects text as usual, and double and triple clicks still select.
+
+The host owns:
+
+- What an identifier means, and everything it shows for it.
+- Any hover delay, and whether a card stays after `hoverExited` (a pointer moving onto the host's own card ends the hover).
+- Closing what it opened on `dismissed`. Its rectangle is stale: the view scrolled, or the document, mode, annotations or geometry changed, or the user pressed Escape. It is sent once, only after a target was reported, and may arrive while the view is laying out, so do not change the view in response. A hover that a dismissal ends gets no `hoverExited`.
+- Replacing `annotations` along with `document`. They are matched by address alone and are not checked against the text.
+
+With annotations set, `a` and Shift-A move to the next or previous marked name (`showNextAnnotation`, `showPreviousAnnotation`), scrolling to it and outlining it, Return activates it (`activateAnnotation`), and Escape dismisses. The actions are Objective-C, so hosts can also offer them in menus, which makes them discoverable. VoiceOver gets an "Open _name_" action on each row for each marked name in it.
+
+### Initial code context
+
+Hosts can opt into `DiffView(contextPolicy: .syntax())` or set
+`DiffNSView.contextPolicy = .syntax()` before assigning a document. The default
+is `.patch`, which keeps the supplied hunk context. The syntax budget defaults to
+12 lines per complete piece. Boss enables code context
+by default and exposes a **Code context** checkbox above the diff.
+
+Whole-file highlighting extracts a compact syntax index from the same Tree-sitter
+parse used for colour. `SyntaxContext.ranges(changed:lineBudget:)` selects additional
+line ranges without depending on drawing or diff types. It includes the smallest
+complete statement, condition, list or declaration that fits the budget, and the
+enclosing function or type. Longer pieces contribute their opening, with an
+expandable gap before the changed lines. Attached comments and attributes stay
+with their declaration. Touching ranges merge; original hunk lines are retained.
+
+Context is applied only before a file's first draw. Parsing never delays the
+first frame, and a late result leaves a displayed file in place, including after
+scrolling away and back. Prefetched files can receive context before they appear.
+Missing, oversized, mismatched or locally unparseable contents keep patch context.
+Manual expansion, copying, counts, line numbers and **Hide extra context** use the
+same verified file contents as ordinary expansion.
+
+The [context evaluation](docs/syntax-context.md) records the budget comparison,
+recent merged-hunk corpus and optimised viewer benchmark.
 
 ### Syntax highlighting and file contents
 
@@ -90,19 +153,33 @@ DiffView(document: document, highlighter: highlighter, contents: Checkout(base: 
 
 In AppKit, pass both to `DiffNSView(highlighter:contents:)` or set `highlighter` and `contents` before `document`; a later change applies to the next document. The language comes from the file's extension. `DiffTheme.syntax` holds the colours.
 
-Text is drawn plain at once, and colour arrives by repainting rows: no row changes height and nothing scrolls. Work is done for files within a viewport of the visible area, those in view first, and is cancelled when the document changes.
+Text is drawn plain at once. Colour and prose wrap offsets arrive together: wrapping can make rows taller, and the scroll offset adjusts to keep the line being read at the same vertical position. Work is done for files within a viewport of the visible area, those in view first, and is cancelled when the document changes.
 
-| File in the document                   | What the provider is asked for | What is shown                                                             |
-| -------------------------------------- | ------------------------------ | ------------------------------------------------------------------------- |
-| Patch                                  | The old side                   | Hunk-only colour, then whole-file colour once the base has been verified  |
-| `.unavailable` with `canCompute`       | Both sides                     | The message, then the computed diff, marked "Computed from file contents" |
-| Both sides already held by `DiffModel` | Nothing                        | Whole-file colour                                                         |
+| File in the document                   | What the provider is asked for | What is shown                                                                                          |
+| -------------------------------------- | ------------------------------ | ------------------------------------------------------------------------------------------------------ |
+| Patch                                  | The old side                   | Hunk-only colour, then whole-file colour once the base has been verified; hidden context can be opened |
+| `.unavailable` with `canCompute`       | Both sides                     | The message, then the computed diff, marked "Computed from file contents"                              |
+| Both sides already held by `DiffModel` | Nothing                        | Whole-file colour; hidden context can be opened                                                        |
 
-The new side of a patched file is derived from the base and the patch, never taken from the provider. A base is not asked for when it could give no colour, as with a language the highlighter does not cover. A provider that throws or returns no base leaves hunk-only colour, or the message. A base that does not match the patch does the same, and the file header says "File contents do not match the patch". A computed diff needs every side the file has, and keeps the line at the top of the view where it was. The view asks for each file at most once per document and does not limit requests in flight; queueing and retries belong to the provider.
+The new side of a patched file is derived from the base and the patch, never taken from the provider. The old side is asked for every expandable text file, including languages the highlighter does not cover and when no highlighter is set, so hidden context can be named. A provider that throws or returns no base leaves hunk-only colour, or the message, and no expand control. A base that does not match the patch does the same, and the file header says "File contents do not match the patch". A computed diff needs every side the file has, and keeps the line at the top of the view where it was. The view asks for each file at most once per document and does not limit requests in flight; queueing and retries belong to the provider.
 
 ```sh
 bazel test //lib/swift/diff-viewer/...
 ```
+
+### Selected excerpts
+
+`completeDocument.excerpt(patch:)` projects selected lines from a document whose
+full contents have already been verified. Supply a patch with the original file
+paths, side line numbers, text and change kinds. It returns `nil` if a file lacks
+complete contents, a displayed line differs, or an edit was not in the original
+diff. The result retains both complete sides for whole-file syntax highlighting,
+even when omitted earlier edits shifted the selected lines.
+
+Each resulting `DiffFile` has `isExcerpt == true`. Its omitted regions cannot
+expand as unchanged context, since they may contain other edits. A host should
+provide navigation to the complete diff. Ordinary documents keep their existing
+context expansion and contents validation.
 
 ### Demo
 
@@ -123,7 +200,7 @@ bazel run //lib/swift/diff-viewer/Demo:diff_viewer_demo -- \
     capture old.swift new.swift --output diff.png
 ```
 
-Relative paths are resolved against the directory `bazel run` was called from. `--size 1200x800` and `--scale 2` set the image size, `--mode side-by-side` picks the layout, `--collapse <path>` collapses a file, `--scroll-to <path>` brings a file to the top, and `--scroll-by <x>,<y>` then scrolls by that many points. `--select <x>,<y>,<x>,<y>` selects between two points of the view, measured from its top left. `--moves off` keeps ordinary added and removed colours. Scroll bars are left out, so the result does not depend on the machine's scroll bar setting.
+Relative paths are resolved against the directory `bazel run` was called from. `--size 1200x800` and `--scale 2` set the image size, `--mode side-by-side` picks the layout, `--collapse <path>` collapses a file, `--scroll-to <path>` brings a file to the top, and `--scroll-by <x>,<y>` then scrolls by that many points. `--select <x>,<y>,<x>,<y>` selects between two points of the view, measured from its top left. `--moves off` keeps ordinary added and removed colours. `--expand step` or `--expand all` opens hidden context after the view settles (`closed` is the default). Scroll bars are left out, so the result does not depend on the machine's scroll bar setting.
 
 `time` prints how long the diff of two files takes to compute. The target is 25 ms off the main thread for two 3,000-line files with one line in ten changed; measure an optimised build.
 
@@ -204,7 +281,23 @@ let colors = try await highlighter.highlights(
 
 Every context and deleted line must match the old contents, and every context and added line must match the new contents, including line numbers and final-newline markers. Comparison uses exact bytes, treating CRLF and LF terminators as equivalent. One mismatch rejects the entire side; `oldStatus` and `newStatus` explain rejection, missing input, invalid UTF-8, unsupported languages and the 2 MiB per-side limit. Rejected sides produce no spans. Deleted lines use old-side addresses; added and context lines use new-side addresses.
 
-The parser and query cache belong to a background actor. Whole-file state includes comments and strings opened outside the hunks. Markdown runs block and inline queries and highlights supported fenced languages one level deep. Unknown fences stay plain. `SyntaxSpan` stores line-relative UTF-8 offsets and a semantic color for the host's theme. `highlight(contents:language:)` also exposes compact whole-file results without a patch.
+The parser and query cache belong to a background actor. Whole-file state includes comments and strings opened outside the hunks. Markdown runs block and inline queries and highlights supported fenced languages one level deep. Unknown fences stay plain. `SyntaxSpan` stores line-relative UTF-8 offsets and a semantic color for the host's theme. `highlight(contents:language:)` also exposes compact whole-file results without a patch, including per-line `wrapOffsets` computed by `ProseWrapping` from a per-language Tree-sitter node-kind table (`line_comment`/`block_comment`/`comment`/`multiline_comment`, multi-line strings, and interpolation nodes).
+
+### Prose wrapping heuristic
+
+`ProseWrapping` wraps a line only when all of it (apart from leading indentation and any comment marker) lies inside a comment or multi-line string without parse errors or interpolation expressions, and the text reads as prose:
+
+- Fenced code blocks (` ``` ` / `~~~`) inside comments or multi-line strings are tracked across lines and never wrap.
+- Opening and closing quote lines wrap when only indentation and the delimiter surround the prose (`"""Long summary…` / `…end."""`). Assignment openers such as `query = """…` stay on one line.
+- Multi-line strings that look like structured data (a SQL statement opening in any case, two or more lines starting with an uppercase SQL or clause keyword such as `FROM` or `AND`, two or more lower- or mixed-case keyword lines that together form a statement, two or more JSON key-value lines, or outer `{...}` / `[...]` / `<...>` delimiters) or like a shell script (a shebang, `set -` / `set +` options, `$` parameter expansions other than a bare amount such as `$5`, `if [` / `if [[`, a recognized command such as `echo` / `mkdir` / `bazel`, or an ambiguous English-word command such as `make` / `source` / `declare` followed by shell shape such as a flag, quote, path, or variable; `${…}` on a row holding a native template substitution is not shell evidence) are skipped as a whole. Detection includes the opening delimiter row's payload and the last row's payload before any real closing delimiter; a YAML block scalar has no closing delimiter, so its final content line is inspected as content.
+- Individual lines are rejected if they start with table/box/fence markers (`|`, `{`, `}`, ` ``` `, `~~~`, `+-`, `+=`, `---`, `===`, `***`), end with `;` or `{`, contain two or more `|` characters, contain box-drawing characters (U+2500–U+257F) or runs of 3+ interior spaces (aligned columns), contain heavy code punctuation (`&&`, `||`, `===`, `!==`, or >10% code symbols), or fail the word check (at least 4 non-marker tokens and 4 word-like tokens, >=65% word-like tokens, and >=65% letters + spaces). Inline backticked identifiers (including prose starting with `` `name` ``) remain word-like.
+
+Known conservative false negatives and false positives observed on this repository:
+
+- Prose lines that list alternatives with inline `|` inside backticks (e.g. `` `codex | claude | grok | ...` ``) are skipped because of the two-pipe table guard.
+- Long shell/CLI command comments with few code symbols (e.g. `log stream --predicate 'subsystem == "..." AND ...'`) can still pass the word-ratio test and wrap.
+- Custom CLI invocations in multi-line strings that do not use `$`, a shebang, `set`, or a recognized command prefix (e.g. `releaser publish the production bundle for every remaining target`) can still wrap those lines.
+- Documentation strings whose prose begins a line with an unambiguous shell command (`echo`, `git`, `bazel`, …) stay unwrapped. Ambiguous English-word commands (`make`, `source`, `declare`, `local`, `wait`, `head`, `sort`, `cut`, `node`, `touch`, `exit`, `cat`, …) only suppress wrapping when followed by shell shape (a flag, quote, path, variable, or assignment), so ordinary prose lines beginning with those words still wrap.
 
 Completed results use a 64 MiB LRU by default, keyed by SHA-256 of the exact contents and language. The byte accounting includes allocated span and line-index arrays plus entry bookkeeping; the cache retains no source text or parse trees. The initializer accepts a smaller fixed limit for hosts with a tighter memory allowance. Concurrent requests for the same key share a parse. Cancellation immediately detaches a subscriber and cancels shared parsing when its last subscriber leaves; cancelled or failed results never enter the cache.
 

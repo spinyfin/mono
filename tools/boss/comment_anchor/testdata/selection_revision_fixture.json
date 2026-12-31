@@ -1,0 +1,11 @@
+{
+  "markdown": "# Merge Manager\n\n1. Keep merge poller authoritative while dark-launching queue shadows.\n2. Gate cutover per product behind an explicit merge mechanism setting.\n3. Stage daemon topology and placement carefully:\n   1. Keep spoke workers stateless across queue handoffs.\n   2. **Decision S2 (ship local Unix-socket daemon placement first, proven alongside remote spoke execution)** so local restarts stay sub-second.\n",
+  "plain_text": "Merge ManagerKeep merge poller authoritative while dark-launching queue shadows.Gate cutover per product behind an explicit merge mechanism setting.Stage daemon topology and placement carefully:Keep spoke workers stateless across queue handoffs.Decision S2 (ship local Unix-socket daemon placement first, proven alongside remote spoke execution) so local restarts stay sub-second.",
+  "selected_text": "Unix-socket daemon placement first",
+  "comment_body": "Split local socket lifecycle from remote spoke transport.",
+  "expected_anchor": {
+    "exact": "Unix-socket daemon placement first",
+    "prefix": "workers stateless across queue handoffs.Decision S2 (ship local ",
+    "suffix": ", proven alongside remote spoke execution) so local restarts sta"
+  }
+}

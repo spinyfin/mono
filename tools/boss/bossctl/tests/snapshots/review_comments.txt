@@ -1,0 +1,377 @@
+=== review show <task>
+--- text
+work item: <task>
+  pr:           https://github.com/spinyfin/mono/pull/77
+  current head: head_new (as of 1700000500)
+
+latest informative verdict:
+  outcome:            completed_with_findings
+  findings:           1
+  held back on re-raise: 
+  revision warranted: true
+  revision task:      (none)
+  reviewed head:      head_old
+  recorded at:        1700000200
+  ** STALE — the PR has moved since this review; current head is head_new **
+
+full history (2 pass(es), most recent first):
+  [skipped    ] dropped_duplicate_head     findings=0   head=head_new   1700000300 held back on re-raise: 
+  [informative] completed_with_findings    findings=1   head=head_old   1700000200 held back on re-raise: 
+finding outcome history for rvv_informative:
+  applied outcome set:
+  f1: fixed — Indexes len - 1. commit abc123 (execution <codex-execution>)
+batch <live-batch> verdict (head head_new):
+    (verdict unreadable: reading verdict proposal wp_missing: unknown proposal: wp_missing)
+batch <completed-batch> verdict (head head_old):
+    1 finding(s), 0 rejected leaf finding(s), 0 contradiction(s)
+    finding f1 [high] Off-by-one slice index (sources: codex:0)
+--- json
+{"work_item_id":"<task>","pr_url":"https://github.com/spinyfin/mono/pull/77","current_head_sha":"head_new","current_head_observed_at":"1700000500","latest_informative_verdict":{"id":"rvv_informative","execution_id":"<codex-execution>","work_item_id":"<task>","head_sha":"head_old","findings_count":1,"held_back_finding_ids":[],"revision_warranted":true,"gate_outcome":"completed_with_findings","revision_task_id":null,"created_at":"1700000200"},"reviewed_head_is_stale":true,"history":[{"id":"rvv_dropped","execution_id":"<claude-execution>","work_item_id":"<task>","head_sha":"head_new","findings_count":0,"held_back_finding_ids":[],"revision_warranted":false,"gate_outcome":"dropped_duplicate_head","revision_task_id":null,"created_at":"1700000300","informative":false},{"id":"rvv_informative","execution_id":"<codex-execution>","work_item_id":"<task>","head_sha":"head_old","findings_count":1,"held_back_finding_ids":[],"revision_warranted":true,"gate_outcome":"completed_with_findings","revision_task_id":null,"created_at":"1700000200","informative":true}],"finding_outcomes":[{"verdict_id":"rvv_dropped","records":[],"needs_outcomes":false},{"verdict_id":"rvv_informative","records":[{"execution_id":"<codex-execution>","proposal_id":"wp_outcomes","state":"applied","submitted_at":"1700000400","pr_url":"https://github.com/spinyfin/mono/pull/77","outcomes":[{"finding_id":"f1","outcome":"fixed","reason":"Indexes len - 1.","commit_sha":"abc123"}]}],"needs_outcomes":true}],"batch_verdicts":[{"batch_id":"<live-batch>","target_sha":"head_new","verdict":{"unreadable":"reading verdict proposal wp_missing: unknown proposal: wp_missing"}},{"batch_id":"<completed-batch>","target_sha":"head_old","verdict":{"batch_id":"<completed-batch>","pr_url":"https://github.com/spinyfin/mono/pull/77","target_sha":"head_old","phase":"pre_merge","summary":"One high finding.","revision_warranted":true,"findings":[{"id":"f1","severity":"high","category":"correctness","confidence":"high","file":"src/lib.rs","location":"42","title":"Off-by-one slice index","detail":"Index with len - 1.","sources":["codex:0"],"scope_expanding":false}],"contradictions":[]}}]}
+=== review show task_missing
+--- stderr
+bossctl: could not resolve id task_missing: no matching work item
+--- json-stderr
+bossctl: could not resolve id task_missing: no matching work item
+=== review batches <task>
+--- text
+review batches for <task> (2 total, newest first):
+batch <live-batch> [pre_merge/collecting]
+  pr:          https://github.com/spinyfin/mono/pull/77
+  profile:     standard
+  target sha:  head_new
+  created at:  1700000600
+  updated at:  1700000600
+  completed:   (not yet)
+  verdict:     wp_missing
+    (verdict unreadable: reading verdict proposal wp_missing: unknown proposal: wp_missing)
+  members:
+    [grok_reviewer] id=<live-member> attempt=1 status=running driver=claude model=claude-opus-4-6 effort=high
+      execution=<supervisor-execution> created=1700000600 updated=1700000600 terminal=(not yet) report=<blocked-proposal>
+batch <completed-batch> [pre_merge/completed]
+  pr:          https://github.com/spinyfin/mono/pull/77
+  profile:     standard
+  target sha:  head_old
+  created at:  1700000000
+  updated at:  1700000150
+  completed:   1700000150
+  verdict:     wp_verdict
+    1 finding(s), 0 rejected leaf finding(s), 0 contradiction(s)
+    finding f1 [high] Off-by-one slice index (sources: codex:0)
+  members:
+    [claude_reviewer] id=<pending-member> attempt=1 status=pending driver=claude model=claude-opus-4-6 effort=high
+      execution=<claude-execution> created=1700000000 updated=1700000050 terminal=(not yet) report=(none)
+    [codex_reviewer] id=<reported-member> attempt=1 status=reported driver=claude model=claude-opus-4-6 effort=high
+      execution=<codex-execution> created=1700000000 updated=1700000050 terminal=1700000050 report=<report-proposal>
+--- json
+{"work_item_id":"<task>","cycle_root_id":"<task>","batches":[{"id":"<live-batch>","cycle_root_id":"<task>","phase":"pre_merge","status":"collecting","profile":"standard","pr_url":"https://github.com/spinyfin/mono/pull/77","pr_number":77,"target_sha":"head_new","merge_sha":null,"created_at":"1700000600","updated_at":"1700000600","completed_at":null,"final_verdict_proposal_id":"wp_missing","quota_parked_reason":null,"quota_parked_until":null,"verdict":{"unreadable":"reading verdict proposal wp_missing: unknown proposal: wp_missing"},"members":[{"id":"<live-member>","role":"grok_reviewer","attempt":1,"status":"running","requested_driver":"claude","resolved_model":"claude-opus-4-6","provider_effort":"high","execution_id":"<supervisor-execution>","created_at":"1700000600","updated_at":"1700000600","terminal_at":null,"report_proposal_id":"<blocked-proposal>"}]},{"id":"<completed-batch>","cycle_root_id":"<task>","phase":"pre_merge","status":"completed","profile":"standard","pr_url":"https://github.com/spinyfin/mono/pull/77","pr_number":77,"target_sha":"head_old","merge_sha":null,"created_at":"1700000000","updated_at":"1700000150","completed_at":"1700000150","final_verdict_proposal_id":"wp_verdict","quota_parked_reason":null,"quota_parked_until":null,"verdict":{"batch_id":"<completed-batch>","pr_url":"https://github.com/spinyfin/mono/pull/77","target_sha":"head_old","phase":"pre_merge","summary":"One high finding.","revision_warranted":true,"findings":[{"id":"f1","severity":"high","category":"correctness","confidence":"high","file":"src/lib.rs","location":"42","title":"Off-by-one slice index","detail":"Index with len - 1.","sources":["codex:0"],"scope_expanding":false}],"contradictions":[]},"members":[{"id":"<pending-member>","role":"claude_reviewer","attempt":1,"status":"pending","requested_driver":"claude","resolved_model":"claude-opus-4-6","provider_effort":"high","execution_id":"<claude-execution>","created_at":"1700000000","updated_at":"1700000050","terminal_at":null,"report_proposal_id":null},{"id":"<reported-member>","role":"codex_reviewer","attempt":1,"status":"reported","requested_driver":"claude","resolved_model":"claude-opus-4-6","provider_effort":"high","execution_id":"<codex-execution>","created_at":"1700000000","updated_at":"1700000050","terminal_at":"1700000050","report_proposal_id":"<report-proposal>"}]}]}
+=== review batches <task> --reports
+--- text
+review batches for <task> (2 total, newest first):
+batch <live-batch> [pre_merge/collecting]
+  pr:          https://github.com/spinyfin/mono/pull/77
+  profile:     standard
+  target sha:  head_new
+  created at:  1700000600
+  updated at:  1700000600
+  completed:   (not yet)
+  verdict:     wp_missing
+    (verdict unreadable: reading verdict proposal wp_missing: unknown proposal: wp_missing)
+  members:
+    [grok_reviewer] id=<live-member> attempt=1 status=running driver=claude model=claude-opus-4-6 effort=high
+      execution=<supervisor-execution> created=1700000600 updated=1700000600 terminal=(not yet) report=<blocked-proposal>
+      (report unreadable: proposal <blocked-proposal> has kind blocked, expected review_report)
+batch <completed-batch> [pre_merge/completed]
+  pr:          https://github.com/spinyfin/mono/pull/77
+  profile:     standard
+  target sha:  head_old
+  created at:  1700000000
+  updated at:  1700000150
+  completed:   1700000150
+  verdict:     wp_verdict
+    1 finding(s), 0 rejected leaf finding(s), 0 contradiction(s)
+    finding f1 [high] Off-by-one slice index (sources: codex:0)
+  members:
+    [claude_reviewer] id=<pending-member> attempt=1 status=pending driver=claude model=claude-opus-4-6 effort=high
+      execution=<claude-execution> created=1700000000 updated=1700000050 terminal=(not yet) report=(none)
+    [codex_reviewer] id=<reported-member> attempt=1 status=reported driver=claude model=claude-opus-4-6 effort=high
+      execution=<codex-execution> created=1700000000 updated=1700000050 terminal=1700000050 report=<report-proposal>
+      summary: Found one bounds bug.
+      coverage:
+        files inspected (1): src/lib.rs
+        files omitted (1): generated/schema.rs
+        limitations (1):
+          - Static inspection only.
+      findings (1):
+        - [high/correctness, confidence=high] codex-1 src/lib.rs:42 — Off-by-one slice index
+          problem:       Indexes items[len].
+          impact:        Panics on non-empty input.
+          suggested fix: Use items.last().
+          evidence:      Line 42 indexes items[items.len()].
+          runtime check: required
+--- json
+{"work_item_id":"<task>","cycle_root_id":"<task>","batches":[{"id":"<live-batch>","cycle_root_id":"<task>","phase":"pre_merge","status":"collecting","profile":"standard","pr_url":"https://github.com/spinyfin/mono/pull/77","pr_number":77,"target_sha":"head_new","merge_sha":null,"created_at":"1700000600","updated_at":"1700000600","completed_at":null,"final_verdict_proposal_id":"wp_missing","quota_parked_reason":null,"quota_parked_until":null,"verdict":{"unreadable":"reading verdict proposal wp_missing: unknown proposal: wp_missing"},"members":[{"id":"<live-member>","role":"grok_reviewer","attempt":1,"status":"running","requested_driver":"claude","resolved_model":"claude-opus-4-6","provider_effort":"high","execution_id":"<supervisor-execution>","created_at":"1700000600","updated_at":"1700000600","terminal_at":null,"report_proposal_id":"<blocked-proposal>","report":{"unreadable":"proposal <blocked-proposal> has kind blocked, expected review_report"}}]},{"id":"<completed-batch>","cycle_root_id":"<task>","phase":"pre_merge","status":"completed","profile":"standard","pr_url":"https://github.com/spinyfin/mono/pull/77","pr_number":77,"target_sha":"head_old","merge_sha":null,"created_at":"1700000000","updated_at":"1700000150","completed_at":"1700000150","final_verdict_proposal_id":"wp_verdict","quota_parked_reason":null,"quota_parked_until":null,"verdict":{"batch_id":"<completed-batch>","pr_url":"https://github.com/spinyfin/mono/pull/77","target_sha":"head_old","phase":"pre_merge","summary":"One high finding.","revision_warranted":true,"findings":[{"id":"f1","severity":"high","category":"correctness","confidence":"high","file":"src/lib.rs","location":"42","title":"Off-by-one slice index","detail":"Index with len - 1.","sources":["codex:0"],"scope_expanding":false}],"contradictions":[]},"members":[{"id":"<pending-member>","role":"claude_reviewer","attempt":1,"status":"pending","requested_driver":"claude","resolved_model":"claude-opus-4-6","provider_effort":"high","execution_id":"<claude-execution>","created_at":"1700000000","updated_at":"1700000050","terminal_at":null,"report_proposal_id":null,"report":null},{"id":"<reported-member>","role":"codex_reviewer","attempt":1,"status":"reported","requested_driver":"claude","resolved_model":"claude-opus-4-6","provider_effort":"high","execution_id":"<codex-execution>","created_at":"1700000000","updated_at":"1700000050","terminal_at":"1700000050","report_proposal_id":"<report-proposal>","report":{"batch_id":"<completed-batch>","pr_url":"https://github.com/spinyfin/mono/pull/77","target_sha":"head_old","phase":"pre_merge","summary":"Found one bounds bug.","coverage":{"files_inspected":["src/lib.rs"],"files_omitted":["generated/schema.rs"],"limitations":["Static inspection only."]},"findings":[{"id":"codex-1","severity":"high","category":"correctness","confidence":"high","file":"src/lib.rs","location":"42","title":"Off-by-one slice index","problem":"Indexes items[len].","impact":"Panics on non-empty input.","suggested_fix":"Use items.last().","static_evidence":"Line 42 indexes items[items.len()].","needs_runtime_verification":true}]}}]}]}
+=== review batches typo
+--- stderr
+bossctl: could not resolve id typo: no matching work item
+--- json-stderr
+bossctl: could not resolve id typo: no matching work item
+=== review report <reported-member>
+--- text
+report <report-proposal> (batch <completed-batch>, pre_merge, head head_old)
+  pr:      https://github.com/spinyfin/mono/pull/77
+  member:  <reported-member> [codex_reviewer] attempt=1 status=reported model=claude-opus-4-6
+  summary: Found one bounds bug.
+  coverage:
+    files inspected (1): src/lib.rs
+    files omitted (1): generated/schema.rs
+    limitations (1):
+      - Static inspection only.
+  findings (1):
+    - [high/correctness, confidence=high] codex-1 src/lib.rs:42 — Off-by-one slice index
+      problem:       Indexes items[len].
+      impact:        Panics on non-empty input.
+      suggested fix: Use items.last().
+      evidence:      Line 42 indexes items[items.len()].
+      runtime check: required
+--- json
+{"batch_id":"<completed-batch>","pr_url":"https://github.com/spinyfin/mono/pull/77","target_sha":"head_old","phase":"pre_merge","summary":"Found one bounds bug.","coverage":{"files_inspected":["src/lib.rs"],"files_omitted":["generated/schema.rs"],"limitations":["Static inspection only."]},"findings":[{"id":"codex-1","severity":"high","category":"correctness","confidence":"high","file":"src/lib.rs","location":"42","title":"Off-by-one slice index","problem":"Indexes items[len].","impact":"Panics on non-empty input.","suggested_fix":"Use items.last().","static_evidence":"Line 42 indexes items[items.len()].","needs_runtime_verification":true}]}
+=== review report <report-proposal>
+--- text
+report <report-proposal> (batch <completed-batch>, pre_merge, head head_old)
+  pr:      https://github.com/spinyfin/mono/pull/77
+  member:  <reported-member> [codex_reviewer] attempt=1 status=reported model=claude-opus-4-6
+  summary: Found one bounds bug.
+  coverage:
+    files inspected (1): src/lib.rs
+    files omitted (1): generated/schema.rs
+    limitations (1):
+      - Static inspection only.
+  findings (1):
+    - [high/correctness, confidence=high] codex-1 src/lib.rs:42 — Off-by-one slice index
+      problem:       Indexes items[len].
+      impact:        Panics on non-empty input.
+      suggested fix: Use items.last().
+      evidence:      Line 42 indexes items[items.len()].
+      runtime check: required
+--- json
+{"batch_id":"<completed-batch>","pr_url":"https://github.com/spinyfin/mono/pull/77","target_sha":"head_old","phase":"pre_merge","summary":"Found one bounds bug.","coverage":{"files_inspected":["src/lib.rs"],"files_omitted":["generated/schema.rs"],"limitations":["Static inspection only."]},"findings":[{"id":"codex-1","severity":"high","category":"correctness","confidence":"high","file":"src/lib.rs","location":"42","title":"Off-by-one slice index","problem":"Indexes items[len].","impact":"Panics on non-empty input.","suggested_fix":"Use items.last().","static_evidence":"Line 42 indexes items[items.len()].","needs_runtime_verification":true}]}
+=== review report <pending-member>
+--- stderr
+bossctl: review batch member <pending-member> (claude_reviewer, status=pending) has not submitted a report yet
+--- json-stderr
+bossctl: review batch member <pending-member> (claude_reviewer, status=pending) has not submitted a report yet
+=== review report <blocked-proposal>
+--- stderr
+bossctl: proposal <blocked-proposal> has kind blocked, expected review_report
+--- json-stderr
+bossctl: proposal <blocked-proposal> has kind blocked, expected review_report
+=== review report typo
+--- stderr
+bossctl: no review batch member or proposal found for id typo
+--- json-stderr
+bossctl: no review batch member or proposal found for id typo
+=== review live-batches
+--- text
+1 live review batch(es), oldest first:
+batch <live-batch> [pre_merge/collecting]
+  cycle root:  <task>
+  pr:          https://github.com/spinyfin/mono/pull/77
+  profile:     standard
+  target sha:  head_new
+  created at:  1700000600
+  updated at:  1700000600
+  completed:   (not yet)
+  verdict:     wp_missing
+    (verdict unreadable: reading verdict proposal wp_missing: unknown proposal: wp_missing)
+  members:
+    [grok_reviewer] id=<live-member> attempt=1 status=running driver=claude model=claude-opus-4-6 effort=high
+      execution=<supervisor-execution> created=1700000600 updated=1700000600 terminal=(not yet) report=<blocked-proposal>
+--- json
+{"batches":[{"id":"<live-batch>","cycle_root_id":"<task>","phase":"pre_merge","status":"collecting","profile":"standard","pr_url":"https://github.com/spinyfin/mono/pull/77","pr_number":77,"target_sha":"head_new","merge_sha":null,"created_at":"1700000600","updated_at":"1700000600","completed_at":null,"final_verdict_proposal_id":"wp_missing","quota_parked_reason":null,"quota_parked_until":null,"verdict":{"unreadable":"reading verdict proposal wp_missing: unknown proposal: wp_missing"},"members":[{"id":"<live-member>","role":"grok_reviewer","attempt":1,"status":"running","requested_driver":"claude","resolved_model":"claude-opus-4-6","provider_effort":"high","execution_id":"<supervisor-execution>","created_at":"1700000600","updated_at":"1700000600","terminal_at":null,"report_proposal_id":"<blocked-proposal>"}]}]}
+=== review live-batches --reports
+--- text
+1 live review batch(es), oldest first:
+batch <live-batch> [pre_merge/collecting]
+  cycle root:  <task>
+  pr:          https://github.com/spinyfin/mono/pull/77
+  profile:     standard
+  target sha:  head_new
+  created at:  1700000600
+  updated at:  1700000600
+  completed:   (not yet)
+  verdict:     wp_missing
+    (verdict unreadable: reading verdict proposal wp_missing: unknown proposal: wp_missing)
+  members:
+    [grok_reviewer] id=<live-member> attempt=1 status=running driver=claude model=claude-opus-4-6 effort=high
+      execution=<supervisor-execution> created=1700000600 updated=1700000600 terminal=(not yet) report=<blocked-proposal>
+      (report unreadable: proposal <blocked-proposal> has kind blocked, expected review_report)
+--- json
+{"batches":[{"id":"<live-batch>","cycle_root_id":"<task>","phase":"pre_merge","status":"collecting","profile":"standard","pr_url":"https://github.com/spinyfin/mono/pull/77","pr_number":77,"target_sha":"head_new","merge_sha":null,"created_at":"1700000600","updated_at":"1700000600","completed_at":null,"final_verdict_proposal_id":"wp_missing","quota_parked_reason":null,"quota_parked_until":null,"verdict":{"unreadable":"reading verdict proposal wp_missing: unknown proposal: wp_missing"},"members":[{"id":"<live-member>","role":"grok_reviewer","attempt":1,"status":"running","requested_driver":"claude","resolved_model":"claude-opus-4-6","provider_effort":"high","execution_id":"<supervisor-execution>","created_at":"1700000600","updated_at":"1700000600","terminal_at":null,"report_proposal_id":"<blocked-proposal>","report":{"unreadable":"proposal <blocked-proposal> has kind blocked, expected review_report"}}]}]}
+=== review stats
+--- text
+product                  decisions findings   A   B   C   D in_scope dropped follow_up unanswered median_tta
+review-parity                    1        2   1   0   1   0        1       0         0          1      1m40s
+TOTAL                            1        2   1   0   1   0        1       0         0          1      1m40s
+product trigger in_scope dropped follow_up unanswered
+review-parity A 0 0 0 1
+review-parity B 0 0 0 0
+review-parity C 1 0 0 0
+review-parity D 0 0 0 0
+TOTAL A 0 0 0 1
+TOTAL B 0 0 0 0
+TOTAL C 1 0 0 0
+TOTAL D 0 0 0 0
+--- json
+{"since_epoch_s":null,"until_epoch_s":null,"products":[{"product_id":"<product>","product_name":"Review Parity","product_slug":"review-parity","decisions_raised":1,"findings_held":2,"by_trigger":{"a":1,"b":0,"c":1,"d":0},"by_answer":{"in_scope":1,"dropped":0,"follow_up":0,"unanswered":1},"by_trigger_answer":{"a":{"in_scope":0,"dropped":0,"follow_up":0,"unanswered":1},"b":{"in_scope":0,"dropped":0,"follow_up":0,"unanswered":0},"c":{"in_scope":1,"dropped":0,"follow_up":0,"unanswered":0},"d":{"in_scope":0,"dropped":0,"follow_up":0,"unanswered":0}},"median_time_to_answer_secs":100,"trigger_rates":{"a":0.5,"b":0.0,"c":0.5,"d":0.0},"answer_rates":{"dropped":0.0,"follow_up":0.0,"in_scope":0.5,"unanswered":0.5}}],"totals":{"decisions_raised":1,"findings_held":2,"by_trigger":{"a":1,"b":0,"c":1,"d":0},"by_answer":{"in_scope":1,"dropped":0,"follow_up":0,"unanswered":1},"by_trigger_answer":{"a":{"in_scope":0,"dropped":0,"follow_up":0,"unanswered":1},"b":{"in_scope":0,"dropped":0,"follow_up":0,"unanswered":0},"c":{"in_scope":1,"dropped":0,"follow_up":0,"unanswered":0},"d":{"in_scope":0,"dropped":0,"follow_up":0,"unanswered":0}},"median_time_to_answer_secs":100,"trigger_rates":{"a":0.5,"b":0.0,"c":0.5,"d":0.0},"answer_rates":{"dropped":0.0,"follow_up":0.0,"in_scope":0.5,"unanswered":0.5}},"rows":[{"id":"rsd_1","product_id":"<product>","work_item_id":"<task>","work_item_name":"Reviewed chore","pr_url":"https://github.com/spinyfin/mono/pull/77","finding_id":"f1","finding_title":"Widens the change","scope_reason":"A","answer":"unanswered","raised_at":1700000700,"time_to_answer_secs":null},{"id":"rsd_2","product_id":"<product>","work_item_id":"<task>","work_item_name":"Reviewed chore","pr_url":"https://github.com/spinyfin/mono/pull/77","finding_id":"f2","finding_title":"Widens the change","scope_reason":"A","answer":"in_scope","raised_at":1700000800,"time_to_answer_secs":100}]}
+=== review stats --product review-parity
+--- text
+product                  decisions findings   A   B   C   D in_scope dropped follow_up unanswered median_tta
+review-parity                    1        2   1   0   1   0        1       0         0          1      1m40s
+TOTAL                            1        2   1   0   1   0        1       0         0          1      1m40s
+product trigger in_scope dropped follow_up unanswered
+review-parity A 0 0 0 1
+review-parity B 0 0 0 0
+review-parity C 1 0 0 0
+review-parity D 0 0 0 0
+TOTAL A 0 0 0 1
+TOTAL B 0 0 0 0
+TOTAL C 1 0 0 0
+TOTAL D 0 0 0 0
+--- json
+{"since_epoch_s":null,"until_epoch_s":null,"products":[{"product_id":"<product>","product_name":"Review Parity","product_slug":"review-parity","decisions_raised":1,"findings_held":2,"by_trigger":{"a":1,"b":0,"c":1,"d":0},"by_answer":{"in_scope":1,"dropped":0,"follow_up":0,"unanswered":1},"by_trigger_answer":{"a":{"in_scope":0,"dropped":0,"follow_up":0,"unanswered":1},"b":{"in_scope":0,"dropped":0,"follow_up":0,"unanswered":0},"c":{"in_scope":1,"dropped":0,"follow_up":0,"unanswered":0},"d":{"in_scope":0,"dropped":0,"follow_up":0,"unanswered":0}},"median_time_to_answer_secs":100,"trigger_rates":{"a":0.5,"b":0.0,"c":0.5,"d":0.0},"answer_rates":{"dropped":0.0,"follow_up":0.0,"in_scope":0.5,"unanswered":0.5}}],"totals":{"decisions_raised":1,"findings_held":2,"by_trigger":{"a":1,"b":0,"c":1,"d":0},"by_answer":{"in_scope":1,"dropped":0,"follow_up":0,"unanswered":1},"by_trigger_answer":{"a":{"in_scope":0,"dropped":0,"follow_up":0,"unanswered":1},"b":{"in_scope":0,"dropped":0,"follow_up":0,"unanswered":0},"c":{"in_scope":1,"dropped":0,"follow_up":0,"unanswered":0},"d":{"in_scope":0,"dropped":0,"follow_up":0,"unanswered":0}},"median_time_to_answer_secs":100,"trigger_rates":{"a":0.5,"b":0.0,"c":0.5,"d":0.0},"answer_rates":{"dropped":0.0,"follow_up":0.0,"in_scope":0.5,"unanswered":0.5}},"rows":[{"id":"rsd_1","product_id":"<product>","work_item_id":"<task>","work_item_name":"Reviewed chore","pr_url":"https://github.com/spinyfin/mono/pull/77","finding_id":"f1","finding_title":"Widens the change","scope_reason":"A","answer":"unanswered","raised_at":1700000700,"time_to_answer_secs":null},{"id":"rsd_2","product_id":"<product>","work_item_id":"<task>","work_item_name":"Reviewed chore","pr_url":"https://github.com/spinyfin/mono/pull/77","finding_id":"f2","finding_title":"Widens the change","scope_reason":"A","answer":"in_scope","raised_at":1700000800,"time_to_answer_secs":100}]}
+=== review stats --product no-such-product
+--- text
+no review scope-gate decisions recorded in window
+--- json
+{"since_epoch_s":null,"until_epoch_s":null,"products":[],"totals":{"decisions_raised":0,"findings_held":0,"by_trigger":{"a":0,"b":0,"c":0,"d":0},"by_answer":{"in_scope":0,"dropped":0,"follow_up":0,"unanswered":0},"by_trigger_answer":{},"median_time_to_answer_secs":null,"trigger_rates":{"a":null,"b":null,"c":null,"d":null},"answer_rates":{"dropped":null,"follow_up":null,"in_scope":null,"unanswered":null}},"rows":[]}
+=== review stats --since 1700000750 --until 1700000900
+--- text
+product                  decisions findings   A   B   C   D in_scope dropped follow_up unanswered median_tta
+review-parity                    1        1   0   0   1   0        1       0         0          0      1m40s
+TOTAL                            1        1   0   0   1   0        1       0         0          0      1m40s
+product trigger in_scope dropped follow_up unanswered
+review-parity A 0 0 0 0
+review-parity B 0 0 0 0
+review-parity C 1 0 0 0
+review-parity D 0 0 0 0
+TOTAL A 0 0 0 0
+TOTAL B 0 0 0 0
+TOTAL C 1 0 0 0
+TOTAL D 0 0 0 0
+--- json
+{"since_epoch_s":1700000750,"until_epoch_s":1700000900,"products":[{"product_id":"<product>","product_name":"Review Parity","product_slug":"review-parity","decisions_raised":1,"findings_held":1,"by_trigger":{"a":0,"b":0,"c":1,"d":0},"by_answer":{"in_scope":1,"dropped":0,"follow_up":0,"unanswered":0},"by_trigger_answer":{"a":{"in_scope":0,"dropped":0,"follow_up":0,"unanswered":0},"b":{"in_scope":0,"dropped":0,"follow_up":0,"unanswered":0},"c":{"in_scope":1,"dropped":0,"follow_up":0,"unanswered":0},"d":{"in_scope":0,"dropped":0,"follow_up":0,"unanswered":0}},"median_time_to_answer_secs":100,"trigger_rates":{"a":0.0,"b":0.0,"c":1.0,"d":0.0},"answer_rates":{"dropped":0.0,"follow_up":0.0,"in_scope":1.0,"unanswered":0.0}}],"totals":{"decisions_raised":1,"findings_held":1,"by_trigger":{"a":0,"b":0,"c":1,"d":0},"by_answer":{"in_scope":1,"dropped":0,"follow_up":0,"unanswered":0},"by_trigger_answer":{"a":{"in_scope":0,"dropped":0,"follow_up":0,"unanswered":0},"b":{"in_scope":0,"dropped":0,"follow_up":0,"unanswered":0},"c":{"in_scope":1,"dropped":0,"follow_up":0,"unanswered":0},"d":{"in_scope":0,"dropped":0,"follow_up":0,"unanswered":0}},"median_time_to_answer_secs":100,"trigger_rates":{"a":0.0,"b":0.0,"c":1.0,"d":0.0},"answer_rates":{"dropped":0.0,"follow_up":0.0,"in_scope":1.0,"unanswered":0.0}},"rows":[{"id":"rsd_2","product_id":"<product>","work_item_id":"<task>","work_item_name":"Reviewed chore","pr_url":"https://github.com/spinyfin/mono/pull/77","finding_id":"f2","finding_title":"Widens the change","scope_reason":"A","answer":"in_scope","raised_at":1700000800,"time_to_answer_secs":100}]}
+=== comments list
+--- text
+<question-comment>  [active]  intent=question  thread=2  [answer-agent running]
+  Why is this retried?
+<doc-comment>  [active]  intent=(unclassified)  thread=0
+  Name the flag here.
+--- json
+{"artifact_kind":null,"artifact_id":null,"scope":"all_artifacts","comments":[{"comment":{"id":"<question-comment>","artifact_id":"<task>","anchor":{"exact":"the anchored text","prefix":"before ","suffix":" after"},"artifact_kind":"work_item","author":"human","body":"Why is this retried?","created_at":"1700001000","doc_version":"v1","plain_text_projection_version":0,"status":"active","updated_at":"1700001000","intent":"question","intent_confidence":0.9,"intent_classified_at":"1700001001"},"thread_entries":[{"id":"cte_answer","comment_id":"<question-comment>","entry_kind":"answer","author":"answer-agent","body":"Because the call can time out.","answer_agent_run_id":"aar_done","created_at":"1700001020","proposed_edit":{"proposal":{"version":1,"title":"Explain the retry","instruction":"Say why the call is retried.","replacements":[{"path":"docs/a.md","old_text":"Retried.","new_text":"Retried on timeout."}]},"state":"proposed","revision_id":null}},{"id":"cte_followup","comment_id":"<question-comment>","entry_kind":"operator_followup","author":"human","body":"How often?","created_at":"1700001025"}],"answer_agent_running":true,"answer_agent_failed":true},{"comment":{"id":"<doc-comment>","artifact_id":"pr_doc:git@github.com:spinyfin/mono.git:main:docs/a.md","anchor":{"exact":"the anchored text","prefix":"before ","suffix":" after"},"artifact_kind":"pr_doc","author":"human","body":"Name the flag here.","created_at":"1700001200","doc_version":"v1","plain_text_projection_version":0,"status":"active","updated_at":"1700001200"},"thread_entries":[],"answer_agent_running":false,"answer_agent_failed":false}]}
+=== comments list --include-resolved
+--- text
+<question-comment>  [active]  intent=question  thread=2  [answer-agent running]
+  Why is this retried?
+<resolved-comment>  [resolved]  intent=change  thread=0
+  Fix the typo.
+<doc-comment>  [active]  intent=(unclassified)  thread=0
+  Name the flag here.
+--- json
+{"artifact_kind":null,"artifact_id":null,"scope":"all_artifacts","comments":[{"comment":{"id":"<question-comment>","artifact_id":"<task>","anchor":{"exact":"the anchored text","prefix":"before ","suffix":" after"},"artifact_kind":"work_item","author":"human","body":"Why is this retried?","created_at":"1700001000","doc_version":"v1","plain_text_projection_version":0,"status":"active","updated_at":"1700001000","intent":"question","intent_confidence":0.9,"intent_classified_at":"1700001001"},"thread_entries":[{"id":"cte_answer","comment_id":"<question-comment>","entry_kind":"answer","author":"answer-agent","body":"Because the call can time out.","answer_agent_run_id":"aar_done","created_at":"1700001020","proposed_edit":{"proposal":{"version":1,"title":"Explain the retry","instruction":"Say why the call is retried.","replacements":[{"path":"docs/a.md","old_text":"Retried.","new_text":"Retried on timeout."}]},"state":"proposed","revision_id":null}},{"id":"cte_followup","comment_id":"<question-comment>","entry_kind":"operator_followup","author":"human","body":"How often?","created_at":"1700001025"}],"answer_agent_running":true,"answer_agent_failed":true},{"comment":{"id":"<resolved-comment>","artifact_id":"<task>","anchor":{"exact":"the anchored text","prefix":"before ","suffix":" after"},"artifact_kind":"work_item","author":"human","body":"Fix the typo.","created_at":"1700001100","doc_version":"v1","plain_text_projection_version":0,"status":"resolved","updated_at":"1700001100","status_actor":"human","intent":"change"},"thread_entries":[],"answer_agent_running":false,"answer_agent_failed":false},{"comment":{"id":"<doc-comment>","artifact_id":"pr_doc:git@github.com:spinyfin/mono.git:main:docs/a.md","anchor":{"exact":"the anchored text","prefix":"before ","suffix":" after"},"artifact_kind":"pr_doc","author":"human","body":"Name the flag here.","created_at":"1700001200","doc_version":"v1","plain_text_projection_version":0,"status":"active","updated_at":"1700001200"},"thread_entries":[],"answer_agent_running":false,"answer_agent_failed":false}]}
+=== comments list --task <task>
+--- text
+<question-comment>  [active]  intent=question  thread=2  [answer-agent running]
+  Why is this retried?
+--- json
+{"artifact_kind":"work_item","artifact_id":"<task>","scope":"artifact","comments":[{"comment":{"id":"<question-comment>","artifact_id":"<task>","anchor":{"exact":"the anchored text","prefix":"before ","suffix":" after"},"artifact_kind":"work_item","author":"human","body":"Why is this retried?","created_at":"1700001000","doc_version":"v1","plain_text_projection_version":0,"status":"active","updated_at":"1700001000","intent":"question","intent_confidence":0.9,"intent_classified_at":"1700001001"},"thread_entries":[{"id":"cte_answer","comment_id":"<question-comment>","entry_kind":"answer","author":"answer-agent","body":"Because the call can time out.","answer_agent_run_id":"aar_done","created_at":"1700001020","proposed_edit":{"proposal":{"version":1,"title":"Explain the retry","instruction":"Say why the call is retried.","replacements":[{"path":"docs/a.md","old_text":"Retried.","new_text":"Retried on timeout."}]},"state":"proposed","revision_id":null}},{"id":"cte_followup","comment_id":"<question-comment>","entry_kind":"operator_followup","author":"human","body":"How often?","created_at":"1700001025"}],"answer_agent_running":true,"answer_agent_failed":true}]}
+=== comments list --artifact pr_doc:spinyfin/mono:main:docs/a.md
+--- text
+<doc-comment>  [active]  intent=(unclassified)  thread=0
+  Name the flag here.
+--- json
+{"artifact_kind":"pr_doc","artifact_id":"pr_doc:git@github.com:spinyfin/mono.git:main:docs/a.md","scope":"artifact","comments":[{"comment":{"id":"<doc-comment>","artifact_id":"pr_doc:git@github.com:spinyfin/mono.git:main:docs/a.md","anchor":{"exact":"the anchored text","prefix":"before ","suffix":" after"},"artifact_kind":"pr_doc","author":"human","body":"Name the flag here.","created_at":"1700001200","doc_version":"v1","plain_text_projection_version":0,"status":"active","updated_at":"1700001200"},"thread_entries":[],"answer_agent_running":false,"answer_agent_failed":false}]}
+=== comments list --artifact pr_doc:gitlab.example/x/y:main:docs/a.md
+--- text
+no comments on pr_doc:pr_doc:gitlab.example/x/y:main:docs/a.md
+  hint: a row exists with the same branch + path under a different repo spelling: pr_doc:git@github.com:spinyfin/mono.git:main:docs/a.md
+--- json
+{"artifact_kind":"pr_doc","artifact_id":"pr_doc:gitlab.example/x/y:main:docs/a.md","scope":"artifact","comments":[]}
+=== comments list --intent question
+--- text
+<question-comment>  [active]  intent=question  thread=2  [answer-agent running]
+  Why is this retried?
+--- json
+{"artifact_kind":null,"artifact_id":null,"scope":"all_artifacts","comments":[{"comment":{"id":"<question-comment>","artifact_id":"<task>","anchor":{"exact":"the anchored text","prefix":"before ","suffix":" after"},"artifact_kind":"work_item","author":"human","body":"Why is this retried?","created_at":"1700001000","doc_version":"v1","plain_text_projection_version":0,"status":"active","updated_at":"1700001000","intent":"question","intent_confidence":0.9,"intent_classified_at":"1700001001"},"thread_entries":[{"id":"cte_answer","comment_id":"<question-comment>","entry_kind":"answer","author":"answer-agent","body":"Because the call can time out.","answer_agent_run_id":"aar_done","created_at":"1700001020","proposed_edit":{"proposal":{"version":1,"title":"Explain the retry","instruction":"Say why the call is retried.","replacements":[{"path":"docs/a.md","old_text":"Retried.","new_text":"Retried on timeout."}]},"state":"proposed","revision_id":null}},{"id":"cte_followup","comment_id":"<question-comment>","entry_kind":"operator_followup","author":"human","body":"How often?","created_at":"1700001025"}],"answer_agent_running":true,"answer_agent_failed":true}]}
+=== comments list --awaiting-answer
+--- text
+no matching comments across all artifacts
+--- json
+{"artifact_kind":null,"artifact_id":null,"scope":"all_artifacts","comments":[]}
+=== comments list --awaiting-answer --older-than 1h
+--- text
+no matching comments across all artifacts
+--- json
+{"artifact_kind":null,"artifact_id":null,"scope":"all_artifacts","comments":[]}
+=== comments show <question-comment>
+--- text
+<question-comment>
+  artifact:        work_item:<task>
+  doc_version:     v1
+  status:          active
+  anchor:          exact="the anchored text" prefix="before " suffix=" after"
+  author:          human
+  body:            Why is this retried?
+  intent:          question  (confidence=0.9)
+  classified_at:   1700001001
+  created_at:      1700001000
+  updated_at:      1700001000
+thread (2):
+  1700001020  [answer]  answer-agent  Because the call can time out.
+  1700001025  [operator_followup]  human  How often?
+answer_agent_runs (3):
+  aar_done  [completed]  execution=<codex-execution>  workspace=mono-agent-007  turn=0  created=1700001010  error=-
+    reply: Because the call can time out.
+  aar_queued  [running]  execution=-  workspace=-  turn=1  created=1700001030  error=-
+  aar_lost  [failed]  execution=exec_missing  workspace=<error>  turn=2  created=1700001040  error=spawn_failed
+--- json
+{"comment":{"id":"<question-comment>","artifact_id":"<task>","anchor":{"exact":"the anchored text","prefix":"before ","suffix":" after"},"artifact_kind":"work_item","author":"human","body":"Why is this retried?","created_at":"1700001000","doc_version":"v1","plain_text_projection_version":0,"status":"active","updated_at":"1700001000","intent":"question","intent_confidence":0.9,"intent_classified_at":"1700001001"},"thread_entries":[{"id":"cte_answer","comment_id":"<question-comment>","entry_kind":"answer","author":"answer-agent","body":"Because the call can time out.","answer_agent_run_id":"aar_done","created_at":"1700001020","proposed_edit":{"proposal":{"version":1,"title":"Explain the retry","instruction":"Say why the call is retried.","replacements":[{"path":"docs/a.md","old_text":"Retried.","new_text":"Retried on timeout."}]},"state":"proposed","revision_id":null}},{"id":"cte_followup","comment_id":"<question-comment>","entry_kind":"operator_followup","author":"human","body":"How often?","created_at":"1700001025"}],"answer_agent_runs":[{"id":"aar_done","comment_id":"<question-comment>","artifact_kind":"work_item","artifact_id":"<task>","doc_version":"v1","thread_turn":0,"status":"completed","created_at":"1700001010","execution_id":"<codex-execution>","reply_body":"Because the call can time out.","completed_at":"1700001020","workspace":"mono-agent-007"},{"id":"aar_queued","comment_id":"<question-comment>","artifact_kind":"work_item","artifact_id":"<task>","doc_version":"v1","thread_turn":1,"status":"running","created_at":"1700001030","workspace":null},{"id":"aar_lost","comment_id":"<question-comment>","artifact_kind":"work_item","artifact_id":"<task>","doc_version":"v1","thread_turn":2,"status":"failed","created_at":"1700001040","execution_id":"exec_missing","error_kind":"spawn_failed","completed_at":"1700001050","workspace":"<error>"}]}
+=== comments runs <question-comment>
+--- text
+answer_agent_runs (3):
+  aar_done  [completed]  execution=<codex-execution>  workspace=mono-agent-007  turn=0  created=1700001010  error=-
+    reply: Because the call can time out.
+  aar_queued  [running]  execution=-  workspace=-  turn=1  created=1700001030  error=-
+  aar_lost  [failed]  execution=exec_missing  workspace=<error>  turn=2  created=1700001040  error=spawn_failed
+--- json
+{"comment_id":"<question-comment>","answer_agent_runs":[{"id":"aar_done","comment_id":"<question-comment>","artifact_kind":"work_item","artifact_id":"<task>","doc_version":"v1","thread_turn":0,"status":"completed","created_at":"1700001010","execution_id":"<codex-execution>","reply_body":"Because the call can time out.","completed_at":"1700001020","workspace":"mono-agent-007"},{"id":"aar_queued","comment_id":"<question-comment>","artifact_kind":"work_item","artifact_id":"<task>","doc_version":"v1","thread_turn":1,"status":"running","created_at":"1700001030","workspace":null},{"id":"aar_lost","comment_id":"<question-comment>","artifact_kind":"work_item","artifact_id":"<task>","doc_version":"v1","thread_turn":2,"status":"failed","created_at":"1700001040","execution_id":"exec_missing","error_kind":"spawn_failed","completed_at":"1700001050","workspace":"<error>"}]}
+=== comments show <resolved-comment>
+--- text
+<resolved-comment>
+  artifact:        work_item:<task>
+  doc_version:     v1
+  status:          resolved
+  anchor:          exact="the anchored text" prefix="before " suffix=" after"
+  author:          human
+  body:            Fix the typo.
+  intent:          change  (confidence=-)
+  created_at:      1700001100
+  updated_at:      1700001100
+thread: (empty)
+answer_agent_runs: (none)
+--- json
+{"comment":{"id":"<resolved-comment>","artifact_id":"<task>","anchor":{"exact":"the anchored text","prefix":"before ","suffix":" after"},"artifact_kind":"work_item","author":"human","body":"Fix the typo.","created_at":"1700001100","doc_version":"v1","plain_text_projection_version":0,"status":"resolved","updated_at":"1700001100","status_actor":"human","intent":"change"},"thread_entries":[],"answer_agent_runs":[]}
+=== comments runs <resolved-comment>
+--- text
+answer_agent_runs: (none)
+--- json
+{"comment_id":"<resolved-comment>","answer_agent_runs":[]}
+=== comments show typo
+--- stderr
+bossctl: unknown comment: typo
+--- json-stderr
+bossctl: unknown comment: typo
+=== comments runs typo
+--- stderr
+bossctl: unknown comment: typo
+--- json-stderr
+bossctl: unknown comment: typo

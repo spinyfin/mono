@@ -46,7 +46,7 @@ async fn submission_binds_the_live_pr_head() {
 }
 
 #[tokio::test]
-async fn submission_without_a_doc_pr_is_rejected_until_the_gate_is_switched_off() {
+async fn submission_without_a_doc_pr_is_rejected() {
     let fx = design_fixture_with(open_pr_at("live-head"));
     fx.server_state
         .work_db
@@ -59,14 +59,6 @@ async fn submission_without_a_doc_pr_is_rejected_until_the_gate_is_switched_off(
     assert_eq!(rejected.state, ProposalState::Rejected);
     assert!(rejected.decision_reason.unwrap().contains("has no pull request"));
     assert!(stored_plan(&fx).is_none());
-
-    fx.server_state
-        .feature_flags
-        .set(boss_feature_flags::PROJECT_PLAN_SUBMISSION_GATE_FLAG, false)
-        .unwrap();
-    let (accepted, _) = submitted(submit(&fx, ProposalKind::ProjectPlan, project_plan_payload()).await);
-    assert_eq!(accepted.state, ProposalState::Applied);
-    assert_eq!(stored_plan(&fx).unwrap().review.round, 1);
 }
 
 #[tokio::test]

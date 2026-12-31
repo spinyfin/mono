@@ -526,6 +526,7 @@ pub(crate) async fn reconcile_batch_unlocked(
             host,
             probe_results: Some(&probe_results),
             merge_in_flight: merge_in_flight.as_ref(),
+            requeuer: host.and_then(|host| host.queue_requeuer()),
         },
         &mut outcome,
     )
@@ -597,6 +598,7 @@ pub async fn reconcile_pr_on_demand(
     probe: &dyn MergeProbe,
     publisher: &dyn ExecutionPublisher,
     candidate: &PendingMergeCheck,
+    requeuer: Option<&dyn crate::queue_ci_contract::QueueRequeuer>,
 ) -> std::result::Result<SweepOutcome, String> {
     gh_scope(callers::MERGE_POLLER_REQUESTED, async {
         match tokio::time::timeout(
@@ -604,7 +606,9 @@ pub async fn reconcile_pr_on_demand(
             with_pr_apply_locks(
                 work_db,
                 std::slice::from_ref(&candidate.pr_url),
-                Box::pin(reconcile_pr_on_demand_inner(work_db, probe, publisher, candidate)),
+                Box::pin(reconcile_pr_on_demand_inner(
+                    work_db, probe, publisher, candidate, requeuer,
+                )),
             ),
         )
         .await
@@ -621,6 +625,7 @@ async fn reconcile_pr_on_demand_inner(
     probe: &dyn MergeProbe,
     publisher: &dyn ExecutionPublisher,
     candidate: &PendingMergeCheck,
+    requeuer: Option<&dyn crate::queue_ci_contract::QueueRequeuer>,
 ) -> std::result::Result<SweepOutcome, String> {
     let mut outcome = SweepOutcome::default();
     let urls = std::slice::from_ref(&candidate.pr_url);
@@ -774,6 +779,7 @@ async fn reconcile_pr_on_demand_inner(
             host: None,
             probe_results: Some(&probe_results),
             merge_in_flight: merge_in_flight.as_ref(),
+            requeuer,
         },
         &mut outcome,
     )
@@ -1536,28 +1542,26 @@ async fn sweep_one_inner(
                     // known-open; feed that observation to the gate via a
                     // static checker rather than a redundant `gh pr view`.
                     //
-                    // Escalation ladder: enabled while the
-                    // `conflict_ladder_mechanical_rebase` flag is on (its
-                    // default). Set to false (or no completion handler) →
-                    // `Disabled` takes the worker-only path.
+                    // Escalation ladder: always enabled for a freshly observed
+                    // conflict. The host still takes the worker-only path when
+                    // the cube client is missing, and recovery re-arm uses
+                    // `ConflictResponse::WORKER_ONLY`.
                     //
-                    // When it IS on, the ladder must never be awaited here.
-                    // This function is the detection path: `run_one_pass`
-                    // awaits it one candidate at a time on the poller's single
-                    // task, so a rung-1 rebase awaited inline (cube lease +
-                    // real rebase + push-gate, observed at 1.5–8.75 minutes
-                    // per PR) stops every other PR's merge/conflict state from
-                    // being observed for that entire window — the 32-minute
+                    // The ladder must never be awaited here. This function is
+                    // the detection path: `run_one_pass` awaits it one
+                    // candidate at a time on the poller's single task, so a
+                    // rung-1 rebase awaited inline (cube lease + real rebase +
+                    // push-gate, observed at 1.5–8.75 minutes per PR) stops
+                    // every other PR's merge/conflict state from being
+                    // observed for that entire window — the 32-minute
                     // detection blackout `e64dda13b` (#1968) introduced.
                     // `Deferred` hands the ladder to the bounded background
                     // remediator and returns immediately.
                     //
                     // Which remediator runs (the host's bounded background
                     // queue, an inline ladder, or none) is the host's call;
-                    // the sweep supplies only the flag and the cube client.
-                    let ladder_enabled = completion_handler
-                        .map(|h| h.mechanical_rebase_enabled())
-                        .unwrap_or(false);
+                    // the sweep supplies the cube client when it has one.
+                    let ladder_enabled = true;
                     if parked_for_action() {
                         tracing::debug!(
                             work_item_id = %candidate.work_item_id,
@@ -1747,6 +1751,16 @@ async fn sweep_one_inner(
     // the columns stay fresh even when no status transition fired.
     // Merged / closed-unmerged probes are skipped — the row will
     // transition away from `in_review` and the indicators become moot.
+    if !matches!(probe_result.state, PrLifecycleState::ClosedUnmerged)
+        && let Err(err) = work_db.reopen_required_human_setup_pr(&candidate.product_id, &candidate.pr_url)
+    {
+        tracing::warn!(
+            work_item_id = %candidate.work_item_id,
+            pr_url = %candidate.pr_url,
+            ?err,
+            "merge poller: failed to restore required setup for reopened PR",
+        );
+    }
     if let PrLifecycleState::Open(open) = &probe_result.state {
         if let Err(err) = work_db.clear_pr_review_guide_terminal_observation(&candidate.work_item_id, &candidate.pr_url)
         {
@@ -2634,6 +2648,14 @@ pub(crate) async fn update_pr_poll_state_with_generation(
         }
     }
     let preserve_merge_queue_state = preserve_trunk_merge_queue_state || preserve_github_merge_queue_state;
+    if !preserve_merge_queue_state && (merge_queue_state.is_some() || merge_queue_detail.is_some()) {
+        merge_queue_detail = crate::ci_watch::queue_requeue_card_detail(
+            work_db,
+            candidate,
+            probe.head_ref_oid.as_deref().unwrap_or_default(),
+            merge_queue_detail,
+        );
+    }
 
     let outcome = match work_db.update_task_pr_poll_state_with_raw_ci_and_generation(
         &candidate.work_item_id,

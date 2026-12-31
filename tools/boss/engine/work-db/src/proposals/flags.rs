@@ -12,20 +12,19 @@ pub struct ProposalApplyFlags {
     pub bg_coordinator_followup_triage: bool,
     #[builder(default)]
     pub auto_apply_effort_escalation: bool,
+    /// Automatic worker effort application stops at `large`. A request for
+    /// `max` is recorded and the run continues. Defaults on to match the
+    /// registry; off restores honouring worker `max`.
+    #[builder(default = true)]
+    pub worker_effort_escalation_caps_at_large: bool,
     #[builder(default)]
     pub file_count_small_overage_allowance: bool,
     #[builder(default = true)]
     pub major_deferred_scope_owner_gate: bool,
-    #[builder(default = true)]
-    pub design_plan_completion_gate: bool,
     /// Kill switch for classified deferred-scope admission and routing.
     /// Defaults on to match the registry; off restores legacy gated follow-ups.
     #[builder(default = true)]
     pub deferred_scope_classified_routing: bool,
-    /// Refuse a project plan that has no readable design doc PR, or that
-    /// changes nothing since a review that returned findings.
-    #[builder(default)]
-    pub project_plan_submission_gate: bool,
     /// Accept a recorded mechanical-refactor file-count bypass on project-plan
     /// entries. Defaults on to match the registry; off restores over-limit
     /// rejection and ignores bypass text.
@@ -65,12 +64,6 @@ impl ProposalApplyFlags {
     #[must_use]
     pub fn with_background_coordinator(mut self, enabled: bool) -> Self {
         self.background_coordinator = enabled;
-        self
-    }
-
-    #[must_use]
-    pub fn with_project_plan_submission_gate(mut self, enabled: bool) -> Self {
-        self.project_plan_submission_gate = enabled;
         self
     }
 

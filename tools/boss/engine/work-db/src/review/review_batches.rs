@@ -22,7 +22,7 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehav
 
 use crate::{
     CreateExecutionInput, DeadPrReviewCandidate, PendingEvents, WorkDb, WorkExecution, commit_and_publish,
-    existing_nonterminal_pr_review_execution, insert_execution, next_id, now_string, query_execution,
+    existing_nonterminal_pr_review_execution, insert_execution, next_id, now_string, query_execution, sql_table_mapper,
     stage_execution_terminal,
 };
 
@@ -273,22 +273,13 @@ pub(crate) fn map_review_batch(row: &Row<'_>) -> rusqlite::Result<ReviewBatch> {
     })
 }
 
-pub(crate) fn map_review_batch_member(row: &Row<'_>) -> rusqlite::Result<ReviewBatchMember> {
-    Ok(ReviewBatchMember {
-        id: row.get(0)?,
-        batch_id: row.get(1)?,
-        attempt: row.get(2)?,
-        created_at: row.get(3)?,
-        provider_effort: row.get(4)?,
-        requested_driver: row.get(5)?,
-        resolved_model: row.get(6)?,
-        role: parse_discriminator(row, 7)?,
-        status: parse_discriminator(row, 8)?,
-        updated_at: row.get(9)?,
-        execution_id: row.get(10)?,
-        report_proposal_id: row.get(11)?,
-        terminal_at: row.get(12)?,
-    })
+sql_table_mapper! {
+    pub(crate) const REVIEW_BATCH_MEMBER_COLUMNS columns;
+    pub(crate) fn map_review_batch_member -> ReviewBatchMember {
+        id, batch_id, attempt, created_at, provider_effort,
+        requested_driver, resolved_model, role: (parse_discriminator),
+        status: (parse_discriminator), updated_at, execution_id, report_proposal_id, terminal_at
+    }
 }
 
 /// Look up the persisted batch member that owns an execution.
@@ -296,13 +287,11 @@ pub(crate) fn member_for_execution_in(
     conn: &rusqlite::Connection,
     execution_id: &str,
 ) -> Result<Option<ReviewBatchMember>> {
-    conn.prepare_cached(
-        "SELECT id, batch_id, attempt, created_at, provider_effort,
-                requested_driver, resolved_model, role, status, updated_at,
-                execution_id, report_proposal_id, terminal_at
+    conn.prepare_cached(&format!(
+        "SELECT {REVIEW_BATCH_MEMBER_COLUMNS}
          FROM pr_review_batch_members
-         WHERE execution_id = ?1",
-    )?
+         WHERE execution_id = ?1"
+    ))?
     .query_row(params![execution_id], map_review_batch_member)
     .optional()
     .map_err(Into::into)
@@ -641,14 +630,12 @@ pub(crate) fn review_batch_by_id_in(conn: &rusqlite::Connection, batch_id: &str)
 }
 
 pub(crate) fn review_batch_members_in(conn: &rusqlite::Connection, batch_id: &str) -> Result<Vec<ReviewBatchMember>> {
-    let mut statement = conn.prepare(
-        "SELECT id, batch_id, attempt, created_at, provider_effort,
-                requested_driver, resolved_model, role, status, updated_at,
-                execution_id, report_proposal_id, terminal_at
+    let mut statement = conn.prepare(&format!(
+        "SELECT {REVIEW_BATCH_MEMBER_COLUMNS}
          FROM pr_review_batch_members
          WHERE batch_id = ?1
-         ORDER BY role ASC, attempt ASC, id ASC",
-    )?;
+         ORDER BY role ASC, attempt ASC, id ASC"
+    ))?;
     Ok(statement
         .query_map(params![batch_id], map_review_batch_member)?
         .collect::<rusqlite::Result<Vec<_>>>()?)
@@ -2217,25 +2204,25 @@ impl WorkDb {
 
     /// Return all persisted batches for a review cycle root, newest first.
     pub fn review_batches_for_cycle_root(&self, cycle_root_id: &str) -> Result<Vec<ReviewBatch>> {
-        let conn = self.connect()?;
-        let mut statement = conn.prepare(&format!(
-            "SELECT {REVIEW_BATCH_COLUMNS} FROM pr_review_batches \
+        self.query_vec(
+            &format!(
+                "SELECT {REVIEW_BATCH_COLUMNS} FROM pr_review_batches \
              WHERE cycle_root_id = ?1 ORDER BY created_at DESC, generation DESC, id DESC"
-        ))?;
-        Ok(statement
-            .query_map(params![cycle_root_id], map_review_batch)?
-            .collect::<rusqlite::Result<Vec<_>>>()?)
+            ),
+            params![cycle_root_id],
+            map_review_batch,
+        )
     }
 
     pub fn list_live_review_batches(&self, limit: i64) -> Result<Vec<ReviewBatch>> {
-        let conn = self.connect()?;
-        let mut statement = conn.prepare(&format!(
-            "SELECT {REVIEW_BATCH_COLUMNS} FROM pr_review_batches \
+        self.query_vec(
+            &format!(
+                "SELECT {REVIEW_BATCH_COLUMNS} FROM pr_review_batches \
              WHERE status NOT IN ('completed', 'failed') ORDER BY created_at ASC, id ASC LIMIT ?1"
-        ))?;
-        Ok(statement
-            .query_map(params![limit], map_review_batch)?
-            .collect::<rusqlite::Result<Vec<_>>>()?)
+            ),
+            params![limit],
+            map_review_batch,
+        )
     }
 
     /// Return every role-specific attempt in deterministic role/attempt order.
@@ -2289,17 +2276,14 @@ impl WorkDb {
     /// reviewer from "cycle root is done/archived" reap heuristics that are
     /// correct for every other execution bound to that root.
     pub fn is_post_merge_review_batch_member(&self, execution_id: &str) -> Result<bool> {
-        let conn = self.connect()?;
-        let phase: Option<String> = conn
-            .query_row(
-                "SELECT b.phase
+        let phase: Option<String> = self.query_opt(
+            "SELECT b.phase
                  FROM pr_review_batch_members m
                  JOIN pr_review_batches b ON b.id = m.batch_id
                  WHERE m.execution_id = ?1",
-                params![execution_id],
-                |row| row.get(0),
-            )
-            .optional()?;
+            params![execution_id],
+            |row| row.get(0),
+        )?;
         Ok(phase.as_deref() == Some(ReviewBatchPhase::PostMerge.as_str()))
     }
 
@@ -2356,9 +2340,7 @@ impl WorkDb {
         execution_id: &str,
         other_execution_id: &str,
     ) -> Result<bool> {
-        let conn = self.connect()?;
-        let found = conn
-            .query_row(
+        let found = self.query_opt(
                 "SELECT 1
                  FROM pr_review_batch_members current
                  JOIN pr_review_batches current_batch ON current_batch.id = current.batch_id
@@ -2375,8 +2357,7 @@ impl WorkDb {
                         OR other.role != 'supervisor')",
                 params![execution_id, other_execution_id],
                 |_| Ok(()),
-            )
-            .optional()?;
+            )?;
         Ok(found.is_some())
     }
 
@@ -2406,7 +2387,6 @@ impl WorkDb {
     /// extra arm is deliberate, not an accident. Once
     /// the batch is `failed` it drops out via `batch.status NOT IN (...)`.
     pub fn list_dead_review_batch_member_candidates(&self) -> Result<Vec<DeadPrReviewCandidate>> {
-        let conn = self.connect()?;
         let unproductive_completed = crate::review_verdicts::unproductive_completed_pr_review_sql();
         let upkeep = crate::parking::upkeep_eligible_task_sql("task");
         // A refused start is held, not dead: the role resumes only after the hold clears.
@@ -2440,8 +2420,7 @@ impl WorkDb {
                AND (we.status IN ('orphaned', 'abandoned', 'failed', 'cancelled') OR {unproductive_completed})
              ORDER BY task.updated_at ASC, we.id ASC"
         );
-        let mut statement = conn.prepare(&sql)?;
-        let rows = statement.query_map([], |row| {
+        self.query_vec(&sql, [], |row| {
             let status: String = row.get(2)?;
             Ok(DeadPrReviewCandidate {
                 work_item_id: row.get(0)?,
@@ -2450,8 +2429,7 @@ impl WorkDb {
                     .parse()
                     .map_err(|error: String| rusqlite::Error::FromSqlConversionFailure(2, Type::Text, error.into()))?,
             })
-        })?;
-        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+        })
     }
 
     /// List each dead `PostMergeReviewer` member — the post-merge analogue
@@ -2466,7 +2444,6 @@ impl WorkDb {
     /// once rather than costing a lookup on every sweep for the remaining
     /// life of the (already-closed) work item.
     pub fn list_dead_post_merge_review_batch_member_candidates(&self) -> Result<Vec<DeadPrReviewCandidate>> {
-        let conn = self.connect()?;
         let unproductive_completed = crate::review_verdicts::unproductive_completed_pr_review_sql();
         let sql = format!(
             "SELECT we.work_item_id, we.id, we.status
@@ -2489,8 +2466,7 @@ impl WorkDb {
                AND (we.status IN ('orphaned', 'abandoned', 'failed', 'cancelled') OR {unproductive_completed})
              ORDER BY task.updated_at ASC, we.id ASC"
         );
-        let mut statement = conn.prepare(&sql)?;
-        let rows = statement.query_map([], |row| {
+        self.query_vec(&sql, [], |row| {
             let status: String = row.get(2)?;
             Ok(DeadPrReviewCandidate {
                 work_item_id: row.get(0)?,
@@ -2499,8 +2475,7 @@ impl WorkDb {
                     .parse()
                     .map_err(|error: String| rusqlite::Error::FromSqlConversionFailure(2, Type::Text, error.into()))?,
             })
-        })?;
-        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+        })
     }
 
     /// Mark a dead leaf or supervisor attempt failed and create its one

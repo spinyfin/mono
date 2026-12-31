@@ -481,7 +481,7 @@ async fn codex_tool_calls_persist_without_usage_or_duration_records() {
 }
 
 #[tokio::test]
-async fn bedrock_sidecar_replays_into_exact_metered_cost_and_live_capture_can_stop() {
+async fn bedrock_sidecar_replays_into_exact_metered_cost() {
     let (dir, db) = open_db();
     let product = create_product(&db);
     let task = create_test_chore(&db, &product, "Bedrock usage");
@@ -564,19 +564,7 @@ async fn bedrock_sidecar_replays_into_exact_metered_cost_and_live_capture_can_st
             assert_eq!(cell.measurement.estimated_usd, report.overall.estimated_usd);
         }
     }
-    db.set_metadata("bedrock_usage_capture", "false").unwrap();
     std::fs::write(&sidecar, &root).unwrap();
-    assert!(
-        !capture
-            .capture_and_persist(&db, &execution.id, &journal, Some(dir.path()))
-            .await
-            .unwrap()
-    );
-    assert_eq!(
-        db.cost_records_for_window(0, i64::MAX).unwrap()[0].output_tokens,
-        Some(14)
-    );
-    db.set_metadata("bedrock_usage_capture", "true").unwrap();
     capture
         .capture_and_persist(&db, &execution.id, &journal, Some(dir.path()))
         .await
@@ -605,8 +593,6 @@ async fn openrouter_sidecars_record_tokens_and_per_provider_requests_once() {
             .build(),
     )
     .unwrap();
-    // OpenRouter runs are not Bedrock runs: that switch must not drop them.
-    db.set_metadata("bedrock_usage_capture", "false").unwrap();
     let journal = dir.path().join("acp-journal.jsonl");
     let usage = json!({"session_id":"root", "message_id":"message", "part_id":"first", "model":MODEL,
         "input_tokens":40, "cache_write_tokens":0, "cache_read_tokens":60, "output_tokens":10,

@@ -30,8 +30,8 @@ use boss_protocol::{
 use crate::merge_conflict_handoff::{ConflictReport, ConflictReportOutcome, ConflictSource, report_conflict};
 use crate::merge_mechanism::MergeMechanism;
 use crate::merge_when_ready::{
-    DirectMergeExecutor, MergeNotAnswered, MergeabilityUnsettled, WaitingForChecks, is_merge_conflict,
-    merge_transient_retry_enabled, schedule_merge_retry,
+    DirectMergeExecutor, DirectMergeSuccess, MergeNotAnswered, MergeabilityUnsettled, WaitingForChecks,
+    is_merge_conflict, merge_transient_retry_enabled, schedule_merge_retry,
 };
 use crate::work::{
     MergeIntentDeltaFindingsWait, MergeIntentDeltaReviewStatus, MergeIntentEnd, MergeIntentRearm,
@@ -224,7 +224,8 @@ impl Drop for ParkedRequestClaimGuard {
 }
 
 /// Register `intent_id` as actively being settled by an in-process task.
-pub fn track_parked_request_claim(intent_id: impl Into<String>) -> ParkedRequestClaimGuard {
+#[cfg(test)]
+pub(crate) fn track_parked_request_claim(intent_id: impl Into<String>) -> ParkedRequestClaimGuard {
     let intent_id = intent_id.into();
     IN_FLIGHT_PARKED_CLAIMS
         .lock()
@@ -582,35 +583,6 @@ pub async fn settle_after_clean_probe(
         review,
         None,
         SettleOptions::default(),
-    )
-    .await;
-}
-
-/// Like [`settle_after_clean_probe`], passing the live `merge_intent_keep_minor_review_fix`
-/// kill-switch state so held human merge requests can run review-fix significance
-/// review when enabled and fall back immediately to ending the request when disabled.
-pub async fn settle_after_clean_probe_with_review_fix(
-    db: &WorkDb,
-    publisher: &dyn ExecutionPublisher,
-    candidate: &PendingMergeCheck,
-    executor: &dyn DirectMergeExecutor,
-    review: &dyn boss_engine_merge_intent_review::RepairReview,
-    keep_minor_review_fix: bool,
-) {
-    settle_after_clean_probe_with_options(
-        db,
-        publisher,
-        candidate,
-        executor,
-        review,
-        None,
-        SettleOptions {
-            auto_review_bounce: false,
-            repair_return_to_ready: false,
-            keep_minor_review_fix,
-            delta_ai_review: false,
-            review_wakeup: false,
-        },
     )
     .await;
 }
@@ -1544,6 +1516,96 @@ fn merges_directly(db: &WorkDb, product_id: &str) -> bool {
     }
 }
 
+/// What became of a standing request's submit attempt.
+#[derive(Debug)]
+enum StandingSubmit {
+    Submitted(DirectMergeSuccess),
+    HeldForBaseUpdate,
+}
+
+/// Submit `head` through the same executor path a repair remerge uses. The
+/// caller owns the surrounding policy: repair resubmission, queue-failure
+/// requeue, or any other standing-request continuation.
+async fn submit_merge_request_at_head(
+    db: &WorkDb,
+    candidate: &PendingMergeCheck,
+    executor: &dyn DirectMergeExecutor,
+    head: &str,
+    basis: &str,
+) -> anyhow::Result<StandingSubmit> {
+    // An old base is brought up to date first; the request keeps waiting.
+    if executor.hold_before_submit(candidate, head).await {
+        return Ok(StandingSubmit::HeldForBaseUpdate);
+    }
+    db.observe_merge_lifecycle(&candidate.work_item_id, MergeLedgerEvent::MergeAttempted, basis);
+    Ok(StandingSubmit::Submitted(
+        executor.execute_matching_head(&candidate.pr_url, Some(head)).await?,
+    ))
+}
+
+/// Put the head of a failed merge-queue construction back into the queue once,
+/// under the person's still-active merge request.
+///
+/// `HeldForBaseUpdate` means a base update now owns the next submission and
+/// the standing request will continue after it. `NoActiveRequest` means there
+/// is nothing safe to submit. An error means GitHub was called and did not
+/// accept, or an accepted merge could not be recorded, so the caller must fall
+/// back to the ordinary repair path without leaving the PR stranded.
+pub(crate) async fn requeue_after_queue_failure(
+    db: &WorkDb,
+    candidate: &PendingMergeCheck,
+    executor: &dyn DirectMergeExecutor,
+    head: &str,
+) -> anyhow::Result<boss_engine_merge_poller::queue_ci_contract::QueueRequeueSubmission> {
+    use boss_engine_merge_poller::queue_ci_contract::QueueRequeueSubmission;
+    let Some(intent) = db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)? else {
+        return Ok(QueueRequeueSubmission::NoActiveRequest);
+    };
+    if db.active_merge_intent_is_requested_by_person(&candidate.work_item_id, &candidate.pr_url)? != Some(true) {
+        return Ok(QueueRequeueSubmission::NoActiveRequest);
+    }
+    // Capture the GitHub submission this request already owns so a failed
+    // rearm after GitHub accepts can disarm that row instead of treating it
+    // as a newer request that should keep the merge armed.
+    let prior_github = db
+        .get_active_github_merge_intent(&candidate.work_item_id, &candidate.pr_url)?
+        .map(|github| github.id);
+    let accepted = match submit_merge_request_at_head(db, candidate, executor, head, "merge_queue_requeue").await? {
+        StandingSubmit::HeldForBaseUpdate => return Ok(QueueRequeueSubmission::HeldForBaseUpdate),
+        StandingSubmit::Submitted(accepted) => accepted,
+    };
+    match db.record_merge_queue_requeue_rearm(&intent.id, &accepted.head_sha) {
+        Ok(MergeIntentRearm::Recorded { .. } | MergeIntentRearm::Superseded) => Ok(QueueRequeueSubmission::Submitted),
+        Ok(MergeIntentRearm::Ended) => {
+            // The request ended while GitHub was being called. Do not leave
+            // an untracked queue entry behind, and do not report a requeue.
+            db.record_unrecorded_merge_disarm(
+                &candidate.work_item_id,
+                &candidate.pr_url,
+                &accepted.head_sha,
+                prior_github.as_deref(),
+            )?;
+            Ok(QueueRequeueSubmission::RequestEnded)
+        }
+        Err(err) => {
+            if let Err(disarm_err) = db.record_unrecorded_merge_disarm(
+                &candidate.work_item_id,
+                &candidate.pr_url,
+                &accepted.head_sha,
+                prior_github.as_deref(),
+            ) {
+                tracing::warn!(
+                    work_item_id = %candidate.work_item_id,
+                    pr_url = %candidate.pr_url,
+                    ?disarm_err,
+                    "merge intent: could not record a disarm after an unrecorded merge-queue requeue",
+                );
+            }
+            Err(err)
+        }
+    }
+}
+
 /// Request the merge again for a request that still stands, pinned to the
 /// head that was just checked, and record the submission against it.
 async fn remerge(
@@ -1566,15 +1628,11 @@ async fn remerge(
         return Ok(None);
     }
     // An old base is brought up to date first; the request keeps waiting.
-    if executor.hold_before_submit(candidate, &head).await {
-        return Ok(None);
-    }
-    db.observe_merge_lifecycle(
-        &candidate.work_item_id,
-        MergeLedgerEvent::MergeAttempted,
-        basis.as_str(),
-    );
-    let result = executor.execute_matching_head(&candidate.pr_url, Some(&head)).await;
+    let result = match submit_merge_request_at_head(db, candidate, executor, &head, basis.as_str()).await {
+        Ok(StandingSubmit::Submitted(accepted)) => Ok(accepted),
+        Ok(StandingSubmit::HeldForBaseUpdate) => return Ok(None),
+        Err(err) => Err(err),
+    };
     let _failure = result.as_ref().err().map(|err| {
         crate::merge_when_ready::FailedMergeObservation::new(db, candidate, err, Some(&head), "remerge_error")
     });

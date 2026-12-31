@@ -171,6 +171,7 @@ struct ExperimentDrillDownState: Equatable, Sendable {
     var groupPrimary: UsageDimension?
     var groupSecondary: UsageDimension?
     var selectedFilterValues: [UsageDimension: Set<String>]
+    var range: TokenUsageRangePreset
 }
 
 enum ExperimentNavigation {
@@ -179,14 +180,21 @@ enum ExperimentNavigation {
     }
 
     /// Clicking a usage cell opens Breakdown filtered to that arm with the
-    /// experiment selected.
-    static func drillDownToBreakdown(experiment: String, arm: String) -> ExperimentDrillDownState {
+    /// experiment selected. Whole experiment carries all history into the
+    /// destination; Window range keeps the range already on the window.
+    static func drillDownToBreakdown(
+        experiment: String,
+        arm: String,
+        period: ExperimentPeriod,
+        currentRange: TokenUsageRangePreset
+    ) -> ExperimentDrillDownState {
         ExperimentDrillDownState(
             tab: .breakdown,
             selectedExperiment: experiment,
             groupPrimary: nil,
             groupSecondary: nil,
-            selectedFilterValues: [.experimentArm: [arm]]
+            selectedFilterValues: [.experimentArm: [arm]],
+            range: period.destinationRange(current: currentRange)
         )
     }
 
@@ -194,14 +202,17 @@ enum ExperimentNavigation {
     /// experiment, clearing any single-arm filter so both arms plot together.
     static func jumpToOverTime(
         experiment: String,
-        existingFilters: [UsageDimension: Set<String>]
+        existingFilters: [UsageDimension: Set<String>],
+        period: ExperimentPeriod,
+        currentRange: TokenUsageRangePreset
     ) -> ExperimentDrillDownState {
         ExperimentDrillDownState(
             tab: .overTime,
             selectedExperiment: experiment,
             groupPrimary: .experimentArm,
             groupSecondary: nil,
-            selectedFilterValues: TokenUsageTree.filtersAfterExperimentChange(existingFilters)
+            selectedFilterValues: TokenUsageTree.filtersAfterExperimentChange(existingFilters),
+            range: period.destinationRange(current: currentRange)
         )
     }
 }
@@ -463,6 +474,9 @@ extension TokenUsageFormatter {
         case "off":
             parts.append("off")
             tone = .inactive
+        case "finished":
+            // A closed experiment holds no lane.
+            return ("finished", .inactive)
         default:
             parts.append(entry.state)
             tone = .inactive
@@ -492,9 +506,12 @@ enum ExperimentComparisonBuilder {
     /// Picker options for the Experiments tab: live registered experiments
     /// (`split`/`all`) first in engine registration order, followed by non-live
     /// registered entries (`off`/`held`/`waiting`) in registration order,
-    /// followed by any observed retired keys, followed by the Sol/Astra adapter.
+    /// followed by finished experiments, then any other observed keys, followed
+    /// by the Sol/Astra adapter. Finished experiments are listed whether or not
+    /// the window's range observed them.
     static func pickerOptions(
         registered: [ExperimentListEntry]?,
+        finished: [ExperimentListEntry] = [],
         observed: [UsageObservedExperiment]
     ) -> [ExperimentPickerOption] {
         // Absence is an unavailable registry, not proof that every key is retired.
@@ -503,7 +520,7 @@ enum ExperimentComparisonBuilder {
         let inactive = registered.filter { $0.state != "split" && $0.state != "all" }
         var options: [ExperimentPickerOption] = []
         var seen = Set<String>()
-        for entry in live + inactive {
+        for entry in live + inactive + finished {
             seen.insert(entry.key)
             options.append(ExperimentPickerOption(
                 target: .experiment(entry.key),
@@ -549,9 +566,10 @@ enum ExperimentComparisonBuilder {
         estimateUsd: Bool,
         driverFilter: String? = nil,
         outcomesLoading: Bool = false,
-        outcomesError: String? = nil
+        outcomesError: String? = nil,
+        isAllTime: Bool = false
     ) -> ExperimentComparisonSnapshot {
-        let entries = outcomesReport?.experiments ?? registryEntries
+        let entries = outcomesReport.map { $0.experiments + ($0.finishedExperiments ?? []) } ?? registryEntries
         let entry = entries?.first(where: { $0.key == key })
         let resolvedMasterSwitchOn = outcomesReport?.masterSwitchOn ?? masterSwitchOn ?? true
         let hasRegistry = outcomesReport != nil || registryEntries != nil
@@ -681,11 +699,13 @@ enum ExperimentComparisonBuilder {
         } else if !applicableDrivers.isEmpty {
             scopeNotes.append("applicable drivers: \(applicableDrivers.joined(separator: ", "))")
         }
+        let period = isAllTime ? "over all recorded time" : "over the selected time range"
         let outcomeSubtitle = if scopeNotes.isEmpty {
-            "Per-family outcomes from first launch to merge over the selected time range."
+            "Per-family outcomes from first launch to merge \(period)."
         } else {
-            "Per-family outcomes from first launch to merge over the selected time range (\(scopeNotes.joined(separator: " · ")))."
+            "Per-family outcomes from first launch to merge \(period) (\(scopeNotes.joined(separator: " · ")))."
         }
+        let usageScope = isAllTime ? "All recorded usage" : "Window-scoped usage"
 
         let executionDurationsState: ExperimentDurationAvailability
         if let durations = matchedOutcomes?.executionDurations {
@@ -726,8 +746,8 @@ enum ExperimentComparisonBuilder {
             excluded: excluded,
             excludedNotApplicableReason: nil,
             usageSubtitle: activeDriver.map {
-                "Window-scoped usage grouped by experiment arm for \(TokenUsageFormatter.experimentDriverLabel($0)). Click a Treatment or Control cell to inspect those runs in Breakdown."
-            } ?? "Window-scoped usage grouped by experiment arm. Click a Treatment or Control cell to inspect those runs in Breakdown.",
+                "\(usageScope) grouped by experiment arm for \(TokenUsageFormatter.experimentDriverLabel($0)). Click a Treatment or Control cell to inspect those runs in Breakdown."
+            } ?? "\(usageScope) grouped by experiment arm. Click a Treatment or Control cell to inspect those runs in Breakdown.",
             usageRows: usage.rows,
             usageWarnings: usage.warnings,
             captureStartEpochS: usageReport?.spansCaptureBoundary == true ? usageReport?.captureStartEpochS : nil,

@@ -6,11 +6,15 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::{Result, bail};
 use boss_activity_ledger::ActivityTarget;
-use boss_engine_storage_values::work_item_history::{ActivityFeedSnapshot, HistoryAuditRow, HistoryTaskRecord};
+use boss_engine_storage_values::work_item_history::{
+    ActivityFeedSnapshot, HistoryAuditRow, HistoryOperatorQuestionRecord, HistoryTaskRecord, question_card_owner_id,
+};
 use rusqlite::{Connection, params, params_from_iter};
 
 use crate::WorkDb;
-use crate::work_item_history::{TASK_SELECT_COLS, map_history_audit_row, map_history_task};
+use crate::work_item_history::{
+    HISTORY_AUDIT_COLUMNS, TASK_SELECT_COLS, load_operator_questions, map_history_audit_row, map_history_task,
+};
 
 /// Ledger rows one feed page may examine. The feed reads newest-first by
 /// primary key, so this is a bounded page of the ledger, not a table walk.
@@ -116,6 +120,10 @@ fn snapshot_for_window(
 
     let mut tasks = load_scan_tasks(conn, &rows)?;
     let family_ids: Vec<String> = tasks.keys().cloned().collect();
+    let operator_questions = load_operator_questions(conn, &family_ids)?;
+    for related in load_related_question_card_tasks(conn, &tasks, &operator_questions)? {
+        tasks.entry(related.id.clone()).or_insert(related);
+    }
     let Some(mut context_rows) = context_rows(conn, &family_ids, scan_first_id, context_limit)? else {
         return Ok(None);
     };
@@ -130,6 +138,7 @@ fn snapshot_for_window(
             .rows(rows)
             .context_rows(context_rows)
             .tasks(tasks.drain().map(|(_, task)| task).collect())
+            .operator_questions(operator_questions)
             .maybe_scan_first_id(scan_first_id)
             .maybe_scan_last_id(scan_last_id)
             .maybe_next_cursor(next_cursor)
@@ -137,15 +146,39 @@ fn snapshot_for_window(
     ))
 }
 
+fn load_related_question_card_tasks(
+    conn: &Connection,
+    tasks: &HashMap<String, HistoryTaskRecord>,
+    questions: &[HistoryOperatorQuestionRecord],
+) -> Result<Vec<HistoryTaskRecord>> {
+    let mut ids = HashSet::new();
+    for task in tasks.values() {
+        if let Some(owner) = question_card_owner_id(&task.created_via) {
+            ids.insert(owner.to_owned());
+        }
+    }
+    for question in questions {
+        if let Ok(parsed) = serde_json::from_str::<boss_protocol::OperatorQuestion>(&question.question_json)
+            && let boss_protocol::OperatorAnswerType::PerItemChoice {
+                subject: Some(subject), ..
+            } = parsed.answer_type
+            && let Some(id) = subject.work_item_id
+        {
+            ids.insert(id);
+        }
+    }
+    ids.retain(|id| !tasks.contains_key(id));
+    load_task_rows(conn, &ids.into_iter().collect::<Vec<_>>())
+}
+
 fn scan_rows(conn: &Connection, before_id: Option<i64>, limit: usize) -> Result<Vec<HistoryAuditRow>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, work_item_id, property, old_value, new_value, actor, changed_at, basis,
-                age_is_lower_bound, reason_code, detail, operation_id, execution_id, failure_error
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {HISTORY_AUDIT_COLUMNS}
          FROM task_status_audit
          WHERE (?1 IS NULL OR id < ?1)
          ORDER BY id DESC
-         LIMIT ?2",
-    )?;
+         LIMIT ?2"
+    ))?;
     let rows = stmt
         .query_map(params![before_id, limit as i64], map_history_audit_row)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -281,8 +314,7 @@ fn context_rows(
             String::new()
         };
         let sql = format!(
-            "SELECT id, work_item_id, property, old_value, new_value, actor, changed_at, basis,
-                    age_is_lower_bound, reason_code, detail, operation_id, execution_id, failure_error
+            "SELECT {HISTORY_AUDIT_COLUMNS}
              FROM task_status_audit
              WHERE work_item_id IN ({})
                AND property IN ({properties})

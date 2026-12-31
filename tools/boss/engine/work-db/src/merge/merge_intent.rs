@@ -1204,9 +1204,9 @@ impl WorkDb {
     /// unique index on that table, so the cost follows the number of merges
     /// in flight, not the history of merges.
     pub fn list_work_item_ids_with_pending_merge(&self) -> Result<std::collections::HashSet<String>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(&format!(
-            "SELECT work_item_id FROM merge_intents
+        let rows = self.query_vec(
+            &format!(
+                "SELECT work_item_id FROM merge_intents
               WHERE status = '{MERGE_INTENT_ACTIVE}'
              UNION
              SELECT work_item_id FROM github_merge_intents
@@ -1214,33 +1214,36 @@ impl WorkDb {
              UNION
              SELECT work_item_id FROM trunk_merge_intents
               WHERE status = 'active'"
-        ))?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-        Ok(collect_rows(rows)?.into_iter().collect())
+            ),
+            [],
+            |row| row.get::<_, String>(0),
+        )?;
+        Ok(rows.into_iter().collect())
     }
 
     /// Active standing merge intents joined with their non-deleted work item
     /// (`PendingMergeCheck`), for the merge-flow event subscriber's startup
     /// and crash-recovery reconcile pass.
     pub fn list_active_merge_intent_candidates(&self) -> Result<Vec<PendingMergeCheck>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(&format!(
-            "SELECT mi.work_item_id, t.product_id, mi.pr_url
+        self.query_vec(
+            &format!(
+                "SELECT mi.work_item_id, t.product_id, mi.pr_url
                FROM merge_intents mi
                JOIN tasks t ON t.id = mi.work_item_id AND t.deleted_at IS NULL
               WHERE mi.status = '{MERGE_INTENT_ACTIVE}'
                 AND t.pr_url = mi.pr_url AND {}
               ORDER BY CAST(mi.created_at AS INTEGER) ASC, mi.rowid ASC",
-            crate::parking::upkeep_eligible_task_sql("t"),
-        ))?;
-        let rows = stmt.query_map([], |row| {
-            Ok(PendingMergeCheck {
-                work_item_id: row.get(0)?,
-                product_id: row.get(1)?,
-                pr_url: row.get(2)?,
-            })
-        })?;
-        collect_rows(rows)
+                crate::parking::upkeep_eligible_task_sql("t"),
+            ),
+            [],
+            |row| {
+                Ok(PendingMergeCheck {
+                    work_item_id: row.get(0)?,
+                    product_id: row.get(1)?,
+                    pr_url: row.get(2)?,
+                })
+            },
+        )
     }
 
     /// The PR's merge attempt left GitHub's merge queue for `queue_reason`.
@@ -1407,6 +1410,24 @@ impl WorkDb {
     /// (see [`MergeIntentRearm`]). `approved_head_sha` keeps the head the
     /// person approved; `decided_head_sha` records the head merged instead.
     pub fn record_merge_intent_rearm(&self, intent_id: &str, head_sha: &str) -> Result<MergeIntentRearm> {
+        self.record_merge_intent_rearm_inner(intent_id, head_sha, false)
+    }
+
+    /// Record the same rearm for the one merge-queue requeue of a failed queue
+    /// construction. The failed-checks dequeue stamped this request as owed a
+    /// CI fix; the requeue answers that obligation without a `ci_remediations`
+    /// row, so the stamp is cleared in the same transaction. Remerge callers
+    /// keep their existing behaviour through [`Self::record_merge_intent_rearm`].
+    pub fn record_merge_queue_requeue_rearm(&self, intent_id: &str, head_sha: &str) -> Result<MergeIntentRearm> {
+        self.record_merge_intent_rearm_inner(intent_id, head_sha, true)
+    }
+
+    fn record_merge_intent_rearm_inner(
+        &self,
+        intent_id: &str,
+        head_sha: &str,
+        clears_fix_owed: bool,
+    ) -> Result<MergeIntentRearm> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let Some(intent) = query_intent(&tx, "id = ?1", [intent_id])? else {
@@ -1454,12 +1475,16 @@ impl WorkDb {
         } else {
             1
         };
+        let clear_fix_owed = if clears_fix_owed { ", fix_owed_since = NULL" } else { "" };
         tx.execute(
-            "UPDATE merge_intents
+            &format!(
+                "UPDATE merge_intents
              SET automatic_merges = ?3,
                  decided_head_sha = ?2,
                  reason = CASE WHEN reason = ?4 THEN NULL ELSE reason END
-             WHERE id = ?1",
+                 {clear_fix_owed}
+             WHERE id = ?1"
+            ),
             params![
                 intent_id,
                 head_sha,

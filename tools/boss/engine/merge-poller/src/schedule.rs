@@ -944,32 +944,6 @@ pub fn spawn_loop<C: CompletionRequests + 'static>(
                     }
                 }
 
-                // Layer 4: piggyback the speculative conflict-prediction
-                // sweep on this same full-sweep cadence. Gated by its own
-                // feature flag (default OFF) — off, this is a single cheap
-                // local-DB read with no cube/GitHub activity.
-                if completion_handler.speculative_conflict_prediction_enabled() {
-                    // Parked rows are not nominated: a prediction exists only to
-                    // act on the PR it concerns.
-                    match work_db.list_chores_pending_upkeep_check() {
-                        Ok(candidates) => {
-                            gh_scope(
-                                callers::SPECULATIVE_CONFLICT,
-                                passes.run_speculative_pass(
-                                    work_db.as_ref(),
-                                    cube_client.as_ref(),
-                                    &metrics,
-                                    &candidates,
-                                ),
-                            )
-                            .await;
-                        }
-                        Err(err) => {
-                            tracing::warn!(?err, "merge poller: failed to list candidates for speculative sweep");
-                        }
-                    }
-                }
-
                 // Layer 4: stacked-PR auto-structuring. Also piggybacks on
                 // the full-sweep cadence and its own default-OFF feature flag —
                 // off, this block is skipped entirely (not even the local-DB

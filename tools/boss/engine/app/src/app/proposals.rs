@@ -452,7 +452,7 @@ pub(super) fn send_rejection(sink: &SessionSink, request_id: &str, error: Propos
     send_response(sink, request_id, FrontendEvent::ProposalRejected { error });
 }
 
-pub(super) async fn handle_submit_proposal(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_submit_proposal(ctx: Dispatch, req: rpc::SubmitProposal) {
     let Dispatch {
         server_state,
         work_db,
@@ -461,15 +461,12 @@ pub(super) async fn handle_submit_proposal(ctx: Dispatch, req: FrontendRequest) 
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::SubmitProposal {
+    let rpc::SubmitProposal {
         run_id,
         kind,
         payload,
         idempotency_key,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
 
     let caller = match attribute_peer(&server_state, &work_db, peer_pid, &run_id, true) {
         Ok(caller) => caller,
@@ -969,15 +966,11 @@ pub(super) async fn submit_for_caller(
     };
 
     let background_coordinator_enabled = server_state.feature_flags.is_enabled("background_coordinator");
-    let project_plan_submission_gate = server_state
-        .feature_flags
-        .is_enabled(boss_feature_flags::PROJECT_PLAN_SUBMISSION_GATE_FLAG);
-    let plan_at_live_head =
-        if kind == ProposalKind::ProjectPlan && project_plan_submission_gate && background_coordinator_enabled {
-            Some(with_live_design_doc_head(server_state, work_db, caller, canonical_json, idempotency_key).await?)
-        } else {
-            None
-        };
+    let plan_at_live_head = if kind == ProposalKind::ProjectPlan && background_coordinator_enabled {
+        Some(with_live_design_doc_head(server_state, work_db, caller, canonical_json, idempotency_key).await?)
+    } else {
+        None
+    };
     let submission = SubmitWorkerProposalInput {
         execution_id: &caller.execution_id,
         work_item_id: &caller.work_item_id,
@@ -985,11 +978,6 @@ pub(super) async fn submit_for_caller(
         payload_json: plan_at_live_head.as_deref().unwrap_or(canonical_json),
         idempotency_key,
     };
-    let check_policy = boss_review_guide::ConciseCheckPolicy::from_concise_enabled(
-        server_state
-            .feature_flags
-            .is_enabled(boss_feature_flags::REVIEW_GUIDE_CONCISE_FORMAT_FLAG),
-    );
     // A progression verb mutates the taxonomy, so it never takes the generic
     // auto-apply route: it is scope-checked and applied in its own transaction,
     // and only a live progression run may submit one (a worker's identical
@@ -1001,7 +989,6 @@ pub(super) async fn submit_for_caller(
             work_db,
             submission,
             boss_engine_completion::proposal_flags::proposal_apply_flags(&server_state.feature_flags),
-            check_policy,
             verified_ci.as_ref(),
             ci_probe_error.as_deref(),
         )
@@ -1026,9 +1013,6 @@ pub(super) async fn submit_for_caller(
                 && kind == ProposalKind::ProjectPlan
                 && proposal.state == boss_protocol::ProposalState::Applied
                 && background_coordinator_enabled
-                && server_state
-                    .feature_flags
-                    .is_enabled(boss_feature_flags::PROJECT_PLAN_REVIEW_DELIVERY_FLAG)
             {
                 server_state.wake_bg_coordinator();
             }
@@ -1391,9 +1375,9 @@ fn guide_accepted(kind: ProposalKind, state: boss_protocol::ProposalState) -> bo
     kind == ProposalKind::ReviewGuide && state == boss_protocol::ProposalState::Applied
 }
 
-/// Whether this accepted proposal actually applied an effort change and
-/// therefore still owes a run release. Discriminated by the durable
-/// `applied_ref` prefix (`esc_` from the `effort_escalations` row), not
+/// Whether this accepted effort escalation still owes a run release: it
+/// applied an effort change, or stored effort already covered the request.
+/// Discriminated by the durable `applied_ref` prefix, not
 /// the live `auto_apply_effort_escalation` flag: a flag-off attention-only
 /// submit stores `attn_…`, and replaying that key after the flag is turned
 /// on must not cancel the worker.
@@ -1404,7 +1388,7 @@ fn effort_escalation_run_release_owed(
 ) -> bool {
     kind == ProposalKind::EffortEscalation
         && state == boss_protocol::ProposalState::Applied
-        && applied_ref.is_some_and(|applied_ref| applied_ref.starts_with("esc_"))
+        && applied_ref.is_some_and(boss_work_db::effort_escalation_ref_releases_run)
 }
 
 impl Accepted {
@@ -1630,11 +1614,11 @@ impl Accepted {
             let detail = serde_json::from_str::<boss_protocol::EffortEscalationProposalPayload>(canonical_json)
                 .map(|payload| {
                     format!(
-                        "Effort escalated to `{}` by worker proposal: {}",
+                        "Effort escalation to `{}` accepted from worker proposal: {}",
                         payload.requested_level, payload.reason
                     )
                 })
-                .unwrap_or_else(|_| "Effort escalated by worker proposal".to_owned());
+                .unwrap_or_else(|_| "Effort escalation accepted from worker proposal".to_owned());
             let outcome = Box::pin(
                 server_state
                     .completion_handler
@@ -1696,7 +1680,7 @@ impl Accepted {
     }
 }
 
-pub(super) async fn handle_list_proposals(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_list_proposals(ctx: Dispatch, req: rpc::ListProposals) {
     let Dispatch {
         server_state,
         work_db,
@@ -1705,9 +1689,7 @@ pub(super) async fn handle_list_proposals(ctx: Dispatch, req: FrontendRequest) {
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::ListProposals { run_id, kind, state } = req else {
-        unreachable!()
-    };
+    let rpc::ListProposals { run_id, kind, state } = req;
 
     let caller = match attribute_caller(&server_state, &work_db, peer_pid, &run_id) {
         Ok(caller) => caller,
@@ -1756,6 +1738,15 @@ mod effort_escalation_release_owed_tests {
             ProposalKind::EffortEscalation,
             boss_protocol::ProposalState::Applied,
             Some("esc_abc"),
+        ));
+    }
+
+    #[test]
+    fn release_at_stored_level_ref_owes_release() {
+        assert!(effort_escalation_run_release_owed(
+            ProposalKind::EffortEscalation,
+            boss_protocol::ProposalState::Applied,
+            Some("escrel_abc"),
         ));
     }
 

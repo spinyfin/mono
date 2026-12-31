@@ -51,9 +51,12 @@ func boardTaskSort(_ lhs: WorkTask, _ rhs: WorkTask) -> Bool {
     return taskSort(lhs, rhs)
 }
 
-/// Shared ordering for Needs Attention (Review ▸ Needs Attention and
-/// Navigator ▸ Needs attention): oldest question first (`askedAt` ascending;
-/// missing or unparseable timestamps last, ties by id).
+/// Ordering for Needs Attention (Review ▸ Needs Attention and
+/// Navigator ▸ Needs attention): open questions first in their existing order
+/// (`askedAt` ascending; missing or unparseable timestamps last, ties by id),
+/// then actionable human-driven tasks (descending priority matching engine
+/// `navigator_projection::priority_rank`, then oldest `createdAt` first, ties
+/// by id).
 func needsAttentionDateSort(lhsAsked: Date?, lhsID: String, rhsAsked: Date?, rhsID: String) -> Bool {
     switch (lhsAsked, rhsAsked) {
     case let (l?, r?) where l != r: return l < r
@@ -63,11 +66,29 @@ func needsAttentionDateSort(lhsAsked: Date?, lhsID: String, rhsAsked: Date?, rhs
     }
 }
 
+private func needsAttentionRank(for task: WorkTask) -> Int {
+    (task.humanDriven && task.operatorQuestion == nil) ? 1 : 0
+}
+
 func needsAttentionSort(_ lhs: WorkTask, _ rhs: WorkTask) -> Bool {
-    needsAttentionDateSort(
-        lhsAsked: lhs.operatorQuestion.flatMap { AutomationTime.parse($0.askedAt) },
+    let lhsRank = needsAttentionRank(for: lhs)
+    let rhsRank = needsAttentionRank(for: rhs)
+    if lhsRank != rhsRank { return lhsRank < rhsRank }
+    if lhsRank == 0 {
+        return needsAttentionDateSort(
+            lhsAsked: lhs.operatorQuestion.flatMap { AutomationTime.parse($0.askedAt) },
+            lhsID: lhs.id,
+            rhsAsked: rhs.operatorQuestion.flatMap { AutomationTime.parse($0.askedAt) },
+            rhsID: rhs.id
+        )
+    }
+    let lhsPriority = WorkPriority.parse(lhs.priority).rank
+    let rhsPriority = WorkPriority.parse(rhs.priority).rank
+    if lhsPriority != rhsPriority { return lhsPriority > rhsPriority }
+    return needsAttentionDateSort(
+        lhsAsked: AutomationTime.parse(lhs.createdAt),
         lhsID: lhs.id,
-        rhsAsked: rhs.operatorQuestion.flatMap { AutomationTime.parse($0.askedAt) },
+        rhsAsked: AutomationTime.parse(rhs.createdAt),
         rhsID: rhs.id
     )
 }
@@ -95,10 +116,16 @@ extension ChatViewModel {
         )
         if let root = task.navigator?.root,
            root.knownSection == .needsAttention,
-           hasOpenOwnerQuestion(in: root, for: task) {
+           hasOpenOwnerQuestion(in: root, for: task) || isHumanTaskAction(in: root) {
             return .needsAttention
         }
         return boardSection
+    }
+
+    func isHumanTaskAction(in root: NavigatorRoot) -> Bool {
+        root.actions.contains { action in
+            action.kind == "human_task"
+        }
     }
 
     /// True when a navigator question action is a real owner question: some

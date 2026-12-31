@@ -145,7 +145,7 @@ pub(super) fn follow(server_state: &Arc<ServerState>, run_id: &str) {
     }
 }
 
-pub(super) async fn handle_worker_conversation(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_worker_conversation(ctx: Dispatch, req: rpc::WorkerConversation) {
     let Dispatch {
         server_state,
         sink,
@@ -153,14 +153,11 @@ pub(super) async fn handle_worker_conversation(ctx: Dispatch, req: FrontendReque
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::WorkerConversation {
+    let rpc::WorkerConversation {
         run_id,
         before_seq,
         limit,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     if !coordinator_chat::is_app_session(&server_state, &session_id).await {
         let message = "only the app session may read a worker conversation".to_owned();
         send_response(&sink, &request_id, FrontendEvent::Error { message });

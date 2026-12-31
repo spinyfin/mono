@@ -23,41 +23,74 @@ package struct DiffLayout {
     private var rejected: Set<Int> = []
     private var projection: DiffRowProjection
     private var heights: DiffHeightIndex
-    private struct WrapCacheKey: Hashable {
-        let byteStart: Int
-        let byteEnd: Int
-        // Initial layout uses greatestFiniteMagnitude until the view has a
-        // viewport. Keep that valid width representable without an Int conversion.
-        let width: CGFloat
+    /// Per-file wrap continuation offsets (in UTF-8 bytes) returned by
+    /// whole-file parsing. Empty entries or `-1` values mean "do not wrap".
+    package struct FileWrapInfo: Equatable, Sendable {
+        package var old: [Int32]
+        package var new: [Int32]
+
+        package init(old: [Int32], new: [Int32]) {
+            self.old = old
+            self.new = new
+        }
+
+        package var hasWrappableLine: Bool {
+            old.contains { $0 >= 0 } || new.contains { $0 >= 0 }
+        }
+
+        package func offset(for line: DiffLine, side: DiffSide?) -> Int? {
+            let resolvedSide = side ?? (line.kind == .deletion ? .old : .new)
+            let lineNumber = resolvedSide == .old ? line.oldLineNumber : line.newLineNumber
+            guard let lineNumber, lineNumber > 0 else { return nil }
+            let table = resolvedSide == .old ? old : new
+            guard lineNumber <= table.count else { return nil }
+            let value = table[lineNumber - 1]
+            return value >= 0 ? Int(value) : nil
+        }
     }
+
+    private enum WrapCacheKey: Hashable {
+        case patch(byteStart: Int, byteEnd: Int, width: CGFloat, wrapOffset: Int)
+        // File-buffer line key kept separate from patch byte ranges.
+        case expanded(side: DiffSide, lineNumber: Int, width: CGFloat, wrapOffset: Int)
+    }
+
+    /// Per-file revealed context. Missing means the file has no expand control.
+    private var expansions: [Int: DiffFileExpansion] = [:]
 
     /// Overlay computed off the main thread. Applying it does not change heights
     /// unless a wrapped Markdown move label wraps onto an extra line.
     package private(set) var moves = DiffMoves.empty
-    /// Soft-wrap Markdown by default. Other files never wrap.
+    /// Soft-wrap Markdown and prose in comments / multi-line strings by default.
     package private(set) var wrapsLines: Bool
+    /// Per-file prose wrap info from whole-file parsing (non-Markdown files only).
+    private var fileWrapInfo: [Int: FileWrapInfo] = [:]
     /// Viewport width that sizes wrap columns. Infinite until the view has a size.
     package private(set) var viewportWidth: CGFloat
     /// During live resize, wrapping files keep columns and heights at the applied width.
     package var holdsViewportWidth = false
-    /// Cached wrap counts (text lines only) per file, keyed by byte range and
-    /// wrap width.
+    /// Cached wrap counts (text lines only) per file, keyed by byte range or
+    /// expanded line and wrap width.
     private var wrapCache: [Int: [WrapCacheKey: Int]] = [:]
+    /// Number of uncached `LineText.wrapCount` calls performed on this layout.
+    package private(set) var wrapMeasurements = 0
     /// Wrapping Markdown files whose heights were deferred during a resize.
     package private(set) var staleWrappingFiles: Set<Int> = []
 
     package init(document: DiffDocument, metrics: DiffMetrics, mode: DiffMode = .unified,
                  collapsed: Set<Int> = [], wrapsLines: Bool = true,
-                 viewportWidth: CGFloat = .greatestFiniteMagnitude) {
+                 viewportWidth: CGFloat = .greatestFiniteMagnitude,
+                 fileWrapInfo: [Int: FileWrapInfo] = [:]) {
         self.document = document
         self.metrics = metrics
         self.collapsed = collapsed
         self.wrapsLines = wrapsLines
         self.viewportWidth = viewportWidth
-        let projection = DiffRowProjection(document: document, mode: mode, collapsedFiles: collapsed)
-        self.projection = projection
+        self.fileWrapInfo = fileWrapInfo
         counts = document.files.map(Self.counts(of:))
         numberDigits = Self.digits(for: document.files)
+        projection = DiffRowProjection(document: document, mode: mode, collapsedFiles: collapsed,
+                                       expansions: expansions)
         heights = DiffHeightIndex(files: [])
         var fileHeights: [[Double]] = []
         fileHeights.reserveCapacity(projection.files.count)
@@ -65,6 +98,10 @@ package struct DiffLayout {
             fileHeights.append(heights(ofFile: index))
         }
         heights = DiffHeightIndex(files: fileHeights)
+    }
+
+    private static func digits(forLineCount count: Int) -> Int {
+        max(3, String(max(count, 0)).count)
     }
 
     private static func counts(of file: DiffFile) -> ChangeCounts {
@@ -104,6 +141,23 @@ package struct DiffLayout {
         source(ofFile: index).document.bytes[line.byteRange]
     }
 
+    package func bytes(at row: DiffRowPosition, side: DiffSide?) -> ArraySlice<UInt8>? {
+        switch self[row] {
+        case let .expandedContext(gap, offset):
+            guard let expansion = expansions[row.file], expansion.gaps.indices.contains(gap) else { return nil }
+            return expansion.contents?.bytes(in: expansion.gaps[gap], offset: offset)
+        default:
+            return line(at: row, side: side).map { bytes(of: $0, inFile: row.file) }
+        }
+    }
+
+    package func expansion(ofFile file: Int) -> DiffFileExpansion? { expansions[file] }
+
+    package func contextGap(_ index: Int, inFile file: Int) -> DiffContextGap? {
+        guard let expansion = expansions[file], expansion.gaps.indices.contains(index) else { return nil }
+        return expansion.gaps[index]
+    }
+
     /// The document and every diff computed since.
     package var documents: [DiffDocument] { [document] + computed.values }
 
@@ -118,9 +172,15 @@ package struct DiffLayout {
     /// Shows a diff computed from a file's contents in place of its message.
     /// Rebuilds other wrapping files too if the line-number gutter widened.
     package mutating func replaceFile(at index: Int, with computedDocument: DiffDocument) {
+        installComputedFile(at: index, with: computedDocument, preservingWrapInfo: false)
+    }
+
+    private mutating func installComputedFile(at index: Int, with computedDocument: DiffDocument,
+                                              preservingWrapInfo: Bool) {
         computed[index] = computedDocument
         counts[index] = Self.counts(of: diffFile(at: index))
         counts[index].moved = moves.movedLineCount(in: document.files[index].id)
+        if !preservingWrapInfo { fileWrapInfo.removeValue(forKey: index) }
         wrapCache.removeValue(forKey: index)
         staleWrappingFiles.remove(index)
         let previousDigits = numberDigits
@@ -134,27 +194,128 @@ package struct DiffLayout {
 
     package mutating func rejectContents(ofFile index: Int) {
         rejected.insert(index)
+        expansions.removeValue(forKey: index)
+        wrapCache.removeValue(forKey: index)
+        rebuildRows(ofFile: index)
     }
 
     /// What a file's header says about where its colour or its diff came from.
-    package func headerNote(ofFile index: Int) -> String? {
-        if rejected.contains(index) || document.files[index].baseRejection != nil {
-            return "File contents do not match the patch"
+    package enum HeaderNote: Equatable {
+        case mismatch
+        case hideExtraContext
+        case computedFromContents
+
+        package var text: String {
+            switch self {
+            case .mismatch: return "File contents do not match the patch"
+            case .hideExtraContext: return "Hide extra context"
+            case .computedFromContents: return "Computed from file contents"
+            }
         }
-        return computed[index]?.files[0].hunks.isEmpty == false ? "Computed from file contents" : nil
+    }
+
+    package func headerNote(ofFile index: Int) -> HeaderNote? {
+        if rejected.contains(index) || document.files[index].baseRejection != nil {
+            return .mismatch
+        }
+        if expansions[index]?.isExpanded == true {
+            return .hideExtraContext
+        }
+        return computed[index]?.files[0].hunks.isEmpty == false ? .computedFromContents : nil
+    }
+
+    /// VoiceOver names for the current expand offers of a gap.
+    package func contextGapActions(file: Int, gap: Int) -> [(name: String, amount: DiffContextExpand)] {
+        guard let expansion = expansion(ofFile: file) else { return [] }
+        let offers = expansion.offers(gap: gap)
+        var actions: [(String, DiffContextExpand)] = []
+        if offers.fromAbove { actions.append(("20 more below", .fromAbove)) }
+        if offers.fromBelow { actions.append(("20 more above", .fromBelow)) }
+        if offers.all { actions.append(("show all", .all)) }
+        return actions
+    }
+
+    package mutating func setContextLoading(file index: Int) {
+        guard expansions[index] == nil else { return }
+        let expansion = DiffFileExpansion.loading(file: diffFile(at: index))
+        guard expansion.gaps.contains(where: { $0.count > 0 }) else { return }
+        expansions[index] = expansion
+        rebuildRows(ofFile: index)
+    }
+
+    package mutating func setContextContents(_ contents: DiffContextContents, ofFile index: Int, windows: DiffContextWindows? = nil) {
+        guard contents.gaps.contains(where: { $0.count > 0 }) else {
+            if expansions.removeValue(forKey: index) != nil {
+                wrapCache.removeValue(forKey: index)
+                rebuildRows(ofFile: index)
+            }
+            return
+        }
+        let previousDigits = numberDigits
+        var expansion = expansions[index] ?? DiffFileExpansion(contents: contents)
+        expansion.apply(contents)
+        if let windows { expansion.open(windows) }
+        expansions[index] = expansion
+        wrapCache.removeValue(forKey: index)
+        numberDigits = max(numberDigits, Self.digits(forLineCount: max(contents.oldLineCount,
+                                                                      contents.newLineCount)))
+        rebuildRows(ofFile: index)
+        if numberDigits != previousDigits, hasWrappingFile {
+            staleWrappingFiles.removeAll()
+            rebuildWrappingHeights(excluding: index)
+        }
+    }
+
+    package mutating func clearContext(ofFile index: Int) {
+        guard expansions.removeValue(forKey: index) != nil else { return }
+        wrapCache.removeValue(forKey: index)
+        rebuildRows(ofFile: index)
+    }
+
+    @discardableResult
+    package mutating func expandContext(_ amount: DiffContextExpand, file: Int, gap: Int) -> Bool {
+        guard expansions[file] != nil else { return false }
+        expansions[file]?.expand(amount, gap: gap)
+        rebuildRows(ofFile: file)
+        return true
+    }
+
+    @discardableResult
+    package mutating func resetContext(file: Int) -> Bool {
+        guard expansions[file]?.isExpanded == true else { return false }
+        expansions[file]?.reset()
+        rebuildRows(ofFile: file)
+        return true
     }
 
     /// The same diff laid out again, keeping what has been learnt about it.
     package func rebuilt(metrics: DiffMetrics, mode: DiffMode) -> DiffLayout {
         var layout = DiffLayout(document: document, metrics: metrics, mode: mode, collapsed: collapsed,
-                                wrapsLines: wrapsLines, viewportWidth: viewportWidth)
+                                wrapsLines: wrapsLines, viewportWidth: viewportWidth,
+                                fileWrapInfo: fileWrapInfo)
         layout.holdsViewportWidth = holdsViewportWidth
         layout.rejected = rejected
         // `setMoves` rebuilds wrapping heights so a move label that needs its own
         // visual line is counted. Assigning `moves` would leave those rows short.
         layout.setMoves(moves)
         for (index, computedDocument) in computed {
-            layout.replaceFile(at: index, with: computedDocument)
+            layout.installComputedFile(at: index, with: computedDocument, preservingWrapInfo: true)
+        }
+        let previousDigits = layout.numberDigits
+        for (index, expansion) in expansions {
+            layout.expansions[index] = expansion
+            if let contents = expansion.contents {
+                layout.numberDigits = max(layout.numberDigits,
+                                          Self.digits(forLineCount: max(contents.oldLineCount,
+                                                                        contents.newLineCount)))
+            }
+        }
+        for index in expansions.keys.sorted() {
+            layout.rebuildRows(ofFile: index)
+        }
+        if layout.numberDigits != previousDigits, layout.hasWrappingFile {
+            layout.staleWrappingFiles.removeAll()
+            layout.rebuildWrappingHeights()
         }
         return layout
     }
@@ -212,9 +373,43 @@ package struct DiffLayout {
         rebuildWrappingHeights()
     }
 
-    /// Markdown files wrap when wrapping is on.
+    /// Markdown files wrap when wrapping is on; source files wrap when whole-file
+    /// parsing found at least one prose comment or multi-line string line.
     package func wraps(_ file: Int) -> Bool {
-        wrapsLines && LineText.wrapsMarkdown(diffFile(at: file))
+        wrapsLines && (LineText.wrapsMarkdown(diffFile(at: file)) || fileWrapInfo[file] != nil)
+    }
+
+    /// Continuation alignment byte offset for `line` in `file`, or `nil` when
+    /// `line` must stay on one visual line. Returns `0` for Markdown files.
+    package func wrapOffset(for line: DiffLine, side: DiffSide?, inFile index: Int) -> Int? {
+        guard wrapsLines else { return nil }
+        if LineText.wrapsMarkdown(diffFile(at: index)) { return 0 }
+        return fileWrapInfo[index]?.offset(for: line, side: side)
+    }
+
+    package func wrapInfo(ofFile index: Int) -> FileWrapInfo? {
+        fileWrapInfo[index]
+    }
+
+    package var wrapInfoByFileID: [DiffFileID: FileWrapInfo] {
+        var map: [DiffFileID: FileWrapInfo] = [:]
+        for (index, info) in fileWrapInfo {
+            map[document.files[index].id] = info
+        }
+        return map
+    }
+
+    /// Applies prose wrap info for `index`. Returns true when heights changed.
+    @discardableResult
+    package mutating func setWrapInfo(_ info: FileWrapInfo?, ofFile index: Int) -> Bool {
+        let normalized = info?.hasWrappableLine == true ? info : nil
+        guard fileWrapInfo[index] != normalized else { return false }
+        fileWrapInfo[index] = normalized
+        wrapCache.removeValue(forKey: index)
+        staleWrappingFiles.remove(index)
+        guard wrapsLines else { return false }
+        heights.replaceFile(at: index, heights: heights(ofFile: index))
+        return true
     }
 
     package var hasWrappingFile: Bool {
@@ -222,7 +417,8 @@ package struct DiffLayout {
     }
 
     private mutating func rebuildWrappingHeights(excluding excluded: Int? = nil) {
-        for file in 0..<fileCount where file != excluded && LineText.wrapsMarkdown(diffFile(at: file)) {
+        for file in 0..<fileCount where file != excluded
+            && (LineText.wrapsMarkdown(diffFile(at: file)) || fileWrapInfo[file] != nil) {
             heights.replaceFile(at: file, heights: heights(ofFile: file))
         }
     }
@@ -266,7 +462,8 @@ package struct DiffLayout {
     }
 
     private mutating func rebuildRows(ofFile file: Int) {
-        projection.replaceFile(at: file, with: diffFile(at: file), isCollapsed: collapsed.contains(file))
+        projection.replaceFile(at: file, with: diffFile(at: file), isCollapsed: collapsed.contains(file),
+                               expansion: expansions[file])
         heights.replaceFile(at: file, heights: heights(ofFile: file))
     }
 
@@ -279,10 +476,25 @@ package struct DiffLayout {
             switch row {
             case .fileHeader:
                 return Double(metrics.fileHeaderHeight + (index == 0 ? 0 : metrics.fileSpacing))
-            case .hunkHeader:
+            case .hunkHeader, .contextGap:
                 return Double(metrics.hunkHeight)
             case .notice:
                 return Double(metrics.noticeHeight)
+            case let .expandedContext(gap, offset):
+                guard wrapping, let expansion = expansions[index],
+                      expansion.gaps.indices.contains(gap),
+                      let contents = expansion.contents else {
+                    return Double(metrics.lineHeight)
+                }
+                let line = contents.line(in: expansion.gaps[gap], offset: offset)
+                var count = 1
+                for column in columns {
+                    count = max(count, wrappedLineCount(for: line, inFile: index,
+                                                        side: column.side, column: column,
+                                                        expandedBytes: contents.bytes(in: expansion.gaps[gap],
+                                                                                      offset: offset)))
+                }
+                return Double(metrics.lineHeight) * Double(count)
             case let .lines(hunk, old, new):
                 guard wrapping else { return Double(metrics.lineHeight) }
                 let lines = file.hunks[hunk].lines
@@ -298,10 +510,12 @@ package struct DiffLayout {
     }
 
     private mutating func wrappedLineCount(for line: DiffLine, inFile index: Int, side: DiffSide?,
-                                           column: DiffColumn) -> Int {
+                                           column: DiffColumn,
+                                           expandedBytes: ArraySlice<UInt8>? = nil) -> Int {
+        guard let lineWrapOffset = wrapOffset(for: line, side: side, inFile: index) else { return 1 }
         let width = wrapWidth(column)
         guard width.isFinite, width > 0 else { return 1 }
-        let raw = bytes(of: line, inFile: index)
+        let raw = expandedBytes ?? bytes(of: line, inFile: index)
         let file = diffFile(at: index)
         let moveSide = side ?? (line.kind == .deletion ? .old : .new)
         let moveLabel = line.address(in: file.id, side: moveSide)
@@ -313,18 +527,40 @@ package struct DiffLayout {
             if raw.isEmpty || LineText.fitsSingleLineASCII(raw, advance: metrics.advance, width: width) {
                 return 1
             }
-            let key = WrapCacheKey(byteStart: line.byteRange.lowerBound, byteEnd: line.byteRange.upperBound,
-                                   width: width)
+            let key: WrapCacheKey
+            if expandedBytes != nil {
+                let cacheSide: DiffSide = side ?? (line.kind == .deletion ? .old : .new)
+                guard let lineNumber = (cacheSide == .old ? line.oldLineNumber : line.newLineNumber)
+                    ?? line.oldLineNumber ?? line.newLineNumber else {
+                    let text = LineText(raw)
+                    let indent = LineText.continuationIndent(for: text.string, utf8Offset: lineWrapOffset,
+                                                             metrics: metrics, availableWidth: width)
+                    return LineText.wrapCount(text.string, font: metrics.font,
+                                              tabInterval: metrics.tabInterval, width: width,
+                                              continuationIndent: indent)
+                }
+                key = .expanded(side: cacheSide, lineNumber: lineNumber, width: width,
+                                wrapOffset: lineWrapOffset)
+            } else {
+                key = .patch(byteStart: line.byteRange.lowerBound, byteEnd: line.byteRange.upperBound,
+                             width: width, wrapOffset: lineWrapOffset)
+            }
             if let cached = wrapCache[index]?[key] { return cached }
+            wrapMeasurements += 1
             let text = LineText(raw)
+            let indent = LineText.continuationIndent(for: text.string, utf8Offset: lineWrapOffset,
+                                                     metrics: metrics, availableWidth: width)
             let count = LineText.wrapCount(text.string, font: metrics.font,
-                                           tabInterval: metrics.tabInterval, width: width)
+                                           tabInterval: metrics.tabInterval, width: width,
+                                           continuationIndent: indent)
             if (wrapCache[index]?.count ?? 0) > 8_192 { wrapCache[index] = [:] }
             wrapCache[index, default: [:]][key] = count
             return count
         }
 
         let text = LineText(raw)
+        let indent = LineText.continuationIndent(for: text.string, utf8Offset: lineWrapOffset,
+                                                 metrics: metrics, availableWidth: width)
         var badgeWidths: [CGFloat] = []
         if text.isTruncated {
             badgeWidths.append(LineText.badgeWidth(LineText.truncatedBadge, font: metrics.font))
@@ -336,13 +572,17 @@ package struct DiffLayout {
             badgeWidths.append(LineText.badgeWidth(moveLabel, font: metrics.font))
         }
         if badgeWidths.isEmpty {
-            return LineText.wrapCount(text.string, font: metrics.font, tabInterval: metrics.tabInterval, width: width)
+            return LineText.wrapCount(text.string, font: metrics.font, tabInterval: metrics.tabInterval,
+                                      width: width, continuationIndent: indent)
         }
-        let fragments = LineText.wrap(text.string, font: metrics.font, tabInterval: metrics.tabInterval, width: width)
+        let fragments = LineText.wrap(text.string, font: metrics.font, tabInterval: metrics.tabInterval,
+                                      width: width, continuationIndent: indent)
+        let lastLine = max(0, fragments.count - 1)
         let lastWidth = fragments.last?.width ?? 0
+        let availableForBadge = lastLine == 0 ? width : max(0, width - indent)
         return fragments.count + LineText.extraBadgeLines(
             lastFragmentWidth: lastWidth, badgeWidths: badgeWidths,
-            advance: metrics.advance, availableWidth: width)
+            advance: metrics.advance, availableWidth: availableForBadge)
     }
 
     // MARK: Rows
@@ -373,6 +613,102 @@ package struct DiffLayout {
     /// The row of a file showing a line, if any.
     package func row(side: DiffSide, lineNumber: Int, inFile file: Int) -> Int? {
         projection.files[file].row(side: side, lineNumber: lineNumber)
+    }
+
+    /// The gap a keyboard command at `row` should open. Prefers the gap the
+    /// row sits in, then the one above the current hunk, then the one below.
+    package func nearestContextGap(at row: DiffRowPosition) -> (file: Int, gap: Int)? {
+        guard row.file < fileCount, row.row < rowCount(inFile: row.file),
+              let expansion = expansions[row.file], expansion.contents != nil else { return nil }
+        func remaining(_ gap: Int) -> Bool {
+            expansion.gaps.indices.contains(gap) && expansion.revealed[gap].remaining(in: expansion.gaps[gap]) > 0
+        }
+        switch self[row] {
+        case let .contextGap(gap):
+            return remaining(gap) ? (row.file, gap) : nil
+        case let .expandedContext(gap, _):
+            if remaining(gap) { return (row.file, gap) }
+            if remaining(gap - 1) { return (row.file, gap - 1) }
+            if remaining(gap + 1) { return (row.file, gap + 1) }
+            return expansion.gaps.indices.filter(remaining)
+                .min { abs($0 - gap) < abs($1 - gap) }
+                .map { (row.file, $0) }
+        case let .hunkHeader(hunk), let .lines(hunk, _, _):
+            // A boundary can hold several pieces, ordered top to bottom: the
+            // nearest one above the hunk is the last, below it the first.
+            let above = expansion.gaps.indices.last { expansion.gaps[$0].index == hunk && remaining($0) }
+            let below = expansion.gaps.indices.first { expansion.gaps[$0].index == hunk + 1 && remaining($0) }
+            return (above ?? below).map { (row.file, $0) }
+        case .fileHeader, .notice:
+            return expansion.gaps.indices.first { remaining($0) }.map { (row.file, $0) }
+        }
+    }
+
+    package func remapped(_ selection: DiffSelection, onto new: DiffLayout) -> DiffSelection? {
+        func remap(_ position: DiffTextPosition) -> DiffTextPosition? {
+            let file = position.row.file
+            guard file < fileCount, file < new.fileCount else { return nil }
+            let oldCount = rowCount(inFile: file)
+            if oldCount == 0 {
+                let newCount = new.rowCount(inFile: file)
+                return DiffTextPosition(file: file, row: min(position.row.row, newCount),
+                                        offset: position.offset, affinity: position.affinity)
+            }
+            if position.row.row >= oldCount {
+                let last = DiffRowPosition(file: file, row: oldCount - 1)
+                if let mappedLast = new.position(of: anchor(of: last))
+                    ?? new.nearestSurvivingLine(from: last, in: self) {
+                    return DiffTextPosition(file: mappedLast.file, row: mappedLast.row + 1,
+                                            offset: 0, affinity: position.affinity)
+                }
+                return DiffTextPosition(file: file, row: new.rowCount(inFile: file),
+                                        offset: 0, affinity: position.affinity)
+            }
+            if let mapped = new.position(of: anchor(of: position.row)) {
+                return DiffTextPosition(row: mapped, offset: position.offset, affinity: position.affinity)
+            }
+            guard let nearest = new.nearestSurvivingLine(from: position.row, in: self) else { return nil }
+            return DiffTextPosition(row: nearest, offset: position.offset, affinity: position.affinity)
+        }
+        let start = remap(selection.anchor)
+        let head = remap(selection.head)
+        if let start, let head {
+            return DiffSelection(anchor: start, head: head, side: selection.side)
+        }
+        if let start { return DiffSelection(caret: start, side: selection.side) }
+        if let head { return DiffSelection(caret: head, side: selection.side) }
+        return nil
+    }
+
+    func nearestSurvivingLine(from oldRow: DiffRowPosition, in previous: DiffLayout) -> DiffRowPosition? {
+        let file = oldRow.file
+        guard file < fileCount, file < previous.fileCount,
+              oldRow.row < previous.rowCount(inFile: file) else {
+            guard file < fileCount, rowCount(inFile: file) > 0 else { return nil }
+            return DiffRowPosition(file: file, row: min(oldRow.row, rowCount(inFile: file) - 1))
+        }
+        switch previous[oldRow] {
+        case let .lines(hunk, _, _):
+            return firstLine(ofHunk: hunk, inFile: file)
+        case let .expandedContext(gap, offset):
+            if let gapInfo = contextGap(gap, inFile: file) {
+                let number = gapInfo.oldStart + offset
+                if let row = row(side: .old, lineNumber: number, inFile: file) {
+                    return DiffRowPosition(file: file, row: row)
+                }
+                return coveringGapRow(file: file, side: .old, lineNumber: number)
+                    ?? nearestShownLine(file: file, side: .old, number: number)
+            }
+        case let .hunkHeader(hunk):
+            return firstLine(ofHunk: hunk, inFile: file)
+        case let .contextGap(gap):
+            return position(of: previous.anchor(of: oldRow))
+                ?? firstLine(ofHunk: gap, inFile: file)
+        default:
+            break
+        }
+        let last = max(0, rowCount(inFile: file) - 1)
+        return DiffRowPosition(file: file, row: min(oldRow.row, last))
     }
 
     /// Where a file starts, including the space above its header.
@@ -406,13 +742,17 @@ package struct DiffLayout {
 
     /// The widest line in character cells. An estimate that avoids laying out
     /// every line; a line that turns out wider grows the view when it is drawn.
-    /// Markdown files that wrap do not contribute: they stay inside the column.
-    package static func widestLine(in document: DiffDocument, wrappingMarkdown: Bool = true) -> Int {
+    /// Markdown files and prose lines that wrap do not contribute: they stay
+    /// inside the column.
+    package static func widestLine(in document: DiffDocument, wrappingMarkdown: Bool = true,
+                                   wrapInfo: [DiffFileID: FileWrapInfo] = [:]) -> Int {
         var widest = 0
         for file in document.files {
             if wrappingMarkdown, LineText.wrapsMarkdown(file) { continue }
+            let fileWrap = wrappingMarkdown ? wrapInfo[file.id] : nil
             for hunk in file.hunks {
                 for line in hunk.lines {
+                    if let fileWrap, fileWrap.offset(for: line, side: nil) != nil { continue }
                     var columns = 0
                     for byte in document.bytes[line.byteRange] {
                         if byte == UInt8(ascii: "\t") {

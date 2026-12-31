@@ -266,8 +266,7 @@ indirect enum EngineEvent {
     case engineHealthResult(
         apiKeyPresent: Bool,
         issues: [EngineHealthIssue],
-        conditions: [EngineCondition] = [],
-        conditionsEnabled: Bool = false
+        conditions: [EngineCondition] = []
     )
     /// Response to `get_driver_traffic_split` / `set_driver_traffic_split`
     /// — `split` is the stored configured allocation (shares always sum
@@ -366,6 +365,10 @@ indirect enum EngineEvent {
     case topCostConsumers(report: TopCostReport, requestId: String?)
     /// Reply to `get_work_item_cost_report`; same request-id rule as the rows reply.
     case workItemCostReport(report: TaskCostReport, requestId: String?)
+    /// Reply to `list_route_decisions`.
+    case routeDecisions(decisions: [RouteDecision], requestId: String?)
+    /// Reply to `get_execution_route_decisions`.
+    case executionRouteDecisions(executionId: String, decisions: [RouteDecision], requestId: String?)
     case workItemHistory(history: WorkItemHistory, requestId: String?)
     /// Reply to `get_activity_feed`: one newest-first page.
     case activityFeed(page: ActivityFeedPage, requestId: String?)
@@ -529,10 +532,10 @@ indirect enum EngineEvent {
     /// Reply to `comments_banner_state` — a read-only `[Revise]`-banner summary
     /// for the artifact.
     case commentsBannerState(artifactKind: String, artifactId: String, state: CommentsBannerState)
-    /// Reply to `comments_revise_doc`. Carries no artifact identity (see
-    /// `ReviseDocOutcome`'s definition in `wire.rs`), so the bridge correlates
-    /// it to the call that issued it by send order.
-    case commentsReviseDocResult(outcome: ReviseDocOutcome)
+    /// Reply to `comments_revise_doc`. Correlated to its issuing request by
+    /// the envelope `requestId` so errors, reconnects, and discards never
+    /// shift replies onto another artifact's layer.
+    case commentsReviseDocResult(outcome: ReviseDocOutcome, requestId: String? = nil)
     // MARK: Background coordinator gatekeeper digest
     /// Reply to `get_gatekeeper_digest`: recent gatekeeper events with their
     /// recorded actions plus the rolling background-coordinator notes.

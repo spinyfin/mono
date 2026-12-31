@@ -551,8 +551,7 @@ impl WorkDb {
     /// Pre-flight check for a background coordinator CI job retry: validates
     /// active evaluating turn ownership, verifies `pr_url` belongs to the
     /// active event's work item or PR revision chain, and enforces the
-    /// per-head-SHA bound (or 1-hour fallback when `head_sha` is unknown or
-    /// `bg_coordinator_infra_ci_rerun` is off).
+    /// per-head-SHA bound (or the 1-hour fallback when `head_sha` is unknown).
     pub fn check_bg_ci_retry_allowed(
         &self,
         binding: &GatekeeperBinding,
@@ -720,20 +719,17 @@ impl WorkDb {
     /// path resume idempotently after a provider timeout or a failure that
     /// happened after the provider retry already succeeded.
     pub fn owner_question_ci_retry_action(&self, question_id: &str) -> Result<Option<OwnerCiRetryAction>> {
-        let conn = self.connect()?;
-        let row = conn
-            .query_row(
-                "SELECT id, COALESCE(json_extract(detail_json, '$.status'), 'pending')
+        let row = self.query_opt(
+            "SELECT id, COALESCE(json_extract(detail_json, '$.status'), 'pending')
                    FROM gatekeeper_actions
                   WHERE action_kind = 'retry_ci_job'
                     AND json_extract(detail_json, '$.owner_question_id') = ?1
                     AND COALESCE(json_extract(detail_json, '$.status'), 'pending') != 'failed'
                   ORDER BY CAST(created_at AS INTEGER) DESC, rowid DESC
                   LIMIT 1",
-                [question_id],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-            )
-            .optional()?;
+            [question_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )?;
         Ok(row.map(|(action_id, status)| OwnerCiRetryAction {
             action_id,
             succeeded: status == "succeeded",
@@ -813,39 +809,6 @@ impl WorkDb {
             .context("reading recorded owner-approved retry_ci_job gatekeeper action")?;
         Ok(action_id)
     }
-
-    /// Mirror `owner_approved_ci_rerun` into the transactional read model.
-    /// Missing metadata defaults to `true` (matching the default-on kill switch).
-    pub fn set_owner_approved_ci_rerun(&self, enabled: bool) -> Result<()> {
-        let conn = self.connect()?;
-        conn.execute(
-            "INSERT INTO metadata(key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![OWNER_APPROVED_CI_RERUN_METADATA_KEY, enabled.to_string()],
-        )?;
-        Ok(())
-    }
-
-    /// Read the mirrored `owner_approved_ci_rerun` kill switch from the
-    /// transactional read model (defaults to `true` when absent).
-    pub fn owner_approved_ci_rerun_enabled(&self) -> Result<bool> {
-        let conn = self.connect()?;
-        owner_approved_ci_rerun_enabled(&conn)
-    }
-}
-
-/// Metadata key mirroring the `owner_approved_ci_rerun` kill switch.
-pub(crate) const OWNER_APPROVED_CI_RERUN_METADATA_KEY: &str = "owner_approved_ci_rerun";
-
-pub(crate) fn owner_approved_ci_rerun_enabled(conn: &Connection) -> Result<bool> {
-    let value: Option<String> = conn
-        .query_row(
-            "SELECT value FROM metadata WHERE key = ?1",
-            [OWNER_APPROVED_CI_RERUN_METADATA_KEY],
-            |row| row.get(0),
-        )
-        .optional()?;
-    Ok(value.as_deref() != Some("false"))
 }
 
 /// Shared post-update sequence for returning an item to `in_review` after a
@@ -1075,7 +1038,7 @@ pub(crate) fn check_ci_rerun_pr_scope_for_item(
 }
 
 /// Rolling fallback rate-limit window for background coordinator CI job retries
-/// when `head_sha` is unknown or `bg_coordinator_infra_ci_rerun` is off.
+/// when `head_sha` is unknown.
 pub const BG_CI_RETRY_RATE_LIMIT_WINDOW_SECS: i64 = 3600;
 
 /// Maximum automatic background-coordinator CI retries allowed per
@@ -1144,9 +1107,8 @@ fn check_bg_ci_retry_rate_limit(
         .filter(|s| !s.is_empty())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let per_head_enabled = crate::gatekeeper_resolution::infra_ci_rerun_enabled(conn)?;
     let cutoff = now_epoch.saturating_sub(BG_CI_RETRY_RATE_LIMIT_WINDOW_SECS);
-    if per_head_enabled && let Some(head) = head_sha.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(head) = head_sha.map(str::trim).filter(|s| !s.is_empty()) {
         let normalized_head = head.to_ascii_lowercase();
         let head_retries: i64 = conn.query_row(
             &format!(

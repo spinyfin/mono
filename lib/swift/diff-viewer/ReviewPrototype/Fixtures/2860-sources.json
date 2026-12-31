@@ -318,6 +318,48 @@
         "            .await",
         "            .unwrap();"
       ]
+    },
+    {
+      "path": "tools/boss/engine/core/src/coordinator_handoff.rs",
+      "start": 51,
+      "lines": ["pub(crate) const HANDOFF_METADATA_KEY: &str = \"coordinator.handoff\";"]
+    },
+    {
+      "path": "tools/boss/engine/core/src/coordinator_handoff.rs",
+      "start": 73,
+      "lines": ["    pub(crate) writer_spawn_token: String,"]
+    },
+    {
+      "path": "tools/boss/engine/core/src/coordinator_handoff.rs",
+      "start": 69,
+      "lines": ["    pub(crate) written_at: i64,"]
+    },
+    {
+      "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
+      "start": 26,
+      "lines": ["pub const COORDINATOR_SESSION_NAME: &str = \"boss-coordinator\";"]
+    },
+    {
+      "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
+      "start": 782,
+      "lines": ["fn prepare_session_start_brief("]
+    },
+    {
+      "path": "tools/boss/protocol/src/wire.rs",
+      "start": 800,
+      "lines": ["    GetCoordinatorHandoff,"]
+    },
+    {
+      "path": "tools/boss/protocol/src/wire.rs",
+      "start": 2193,
+      "lines": ["    SetCoordinatorHandoff {"]
+    },
+    {
+      "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
+      "start": 95,
+      "lines": [
+        "pub(crate) async fn ensure_for_attach(spawn: &CoordinatorSpawn<'_>) -> Result<CoordinatorTmuxRecord> {"
+      ]
     }
   ]
 }

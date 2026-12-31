@@ -12,6 +12,8 @@
 //! Writes require a session credential and coordinator process ancestry.
 //! Worker denial applies even with the general worker-tier flag disabled.
 
+pub(in crate::app) mod working_notes;
+
 use super::*;
 
 use std::collections::HashMap;
@@ -43,7 +45,7 @@ fn caller_instance_id_or_main(state: &ServerState, peer_pid: Option<libc::pid_t>
         .unwrap_or_else(|| boss_work_db::MAIN_COORDINATOR_INSTANCE_ID.to_owned())
 }
 
-pub(super) async fn handle_get_coordinator_handoff(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_get_coordinator_handoff(ctx: Dispatch, req: boss_protocol::rpc::GetCoordinatorHandoff) {
     let Dispatch {
         work_db,
         server_state,
@@ -52,9 +54,7 @@ pub(super) async fn handle_get_coordinator_handoff(ctx: Dispatch, req: FrontendR
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::GetCoordinatorHandoff { redeliver } = req else {
-        unreachable!()
-    };
+    let boss_protocol::rpc::GetCoordinatorHandoff { redeliver } = req;
     let peer_class = server_state.classify_peer(peer_pid);
     if peer_class.is_agent() {
         let expected = work_db.coordinator_handoff_authorization().ok().flatten();
@@ -302,7 +302,10 @@ pub fn authorization_prompt(
     )
 }
 
-pub(super) async fn handle_verify_coordinator_reset_request(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_verify_coordinator_reset_request(
+    ctx: Dispatch,
+    req: boss_protocol::rpc::VerifyCoordinatorResetRequest,
+) {
     let Dispatch {
         server_state,
         sink,
@@ -310,13 +313,10 @@ pub(super) async fn handle_verify_coordinator_reset_request(ctx: Dispatch, req: 
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::VerifyCoordinatorResetRequest {
+    let boss_protocol::rpc::VerifyCoordinatorResetRequest {
         request_id: pending_id,
         authorization,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     let peer_class = server_state.classify_peer(peer_pid);
     if peer_class.is_agent() || peer_class == PeerClass::BackgroundCoordinator {
         let expected = server_state.work_db.coordinator_handoff_authorization().ok().flatten();
@@ -747,7 +747,7 @@ pub(super) async fn deliver_authorization_for_instance(
     }
 }
 
-pub(super) async fn handle_set_coordinator_handoff(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_set_coordinator_handoff(ctx: Dispatch, req: boss_protocol::rpc::SetCoordinatorHandoff) {
     let Dispatch {
         work_db,
         server_state,
@@ -756,15 +756,12 @@ pub(super) async fn handle_set_coordinator_handoff(ctx: Dispatch, req: FrontendR
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::SetCoordinatorHandoff {
+    let boss_protocol::rpc::SetCoordinatorHandoff {
         body,
         authorization,
         expected_write_id,
         mutation,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     let caller_instance_id = server_state.coordinator_instance_for_pid(peer_pid);
     let instance_id = caller_instance_id
         .as_deref()
@@ -832,6 +829,24 @@ pub(super) async fn handle_set_coordinator_handoff(ctx: Dispatch, req: FrontendR
                 &request_id,
                 "structured handoff mutations are unavailable while coordinator_structured_handoff is off; use `boss handoff write`".to_owned(),
             );
+        }
+        let notes = match &mutation {
+            boss_protocol::CoordinatorHandoffMutation::NotesWrite { body } => Some(Some(body.clone())),
+            boss_protocol::CoordinatorHandoffMutation::NotesNone {} => Some(None),
+            _ => None,
+        };
+        if let Some(body) = notes {
+            working_notes::NotesWrite::builder()
+                .server_state(&server_state)
+                .sink(&sink)
+                .request_id(&request_id)
+                .maybe_peer_pid(peer_pid)
+                .instance_id(&instance_id)
+                .writer(writer)
+                .now(now)
+                .build()
+                .run(body);
+            return;
         }
         handle_structured_mutation(
             &work_db,
@@ -1192,6 +1207,9 @@ fn handle_structured_mutation(
     };
 
     match mutation {
+        CoordinatorHandoffMutation::NotesWrite { .. } | CoordinatorHandoffMutation::NotesNone {} => {
+            unreachable!("working-notes mutations are dispatched before structured fact mutations")
+        }
         CoordinatorHandoffMutation::FactAdd {
             kind,
             product,
@@ -1483,22 +1501,43 @@ pub(super) fn handoff_delta_source_for_instance(
                 let delta = prepare_db
                     .pending_structured_handoff_delta(&prepare_instance_id, &record.spawn_token, now)
                     .ok()
-                    .flatten()?;
-                let text =
-                    boss_engine_runtime::coordinator_handoff::compose_structured_handoff_delta(&delta, now, false);
+                    .flatten();
+                let orphaned = if prepare_instance_id == boss_work_db::MAIN_COORDINATOR_INSTANCE_ID {
+                    prepare_db.pending_orphaned_working_notes().unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let mut blocks = Vec::new();
+                if !orphaned.is_empty() {
+                    blocks.push(
+                        boss_engine_runtime::coordinator_handoff::compose_orphaned_working_notes_notice(&orphaned, now),
+                    );
+                }
+                let structured = delta.map(|delta| {
+                    blocks.push(
+                        boss_engine_runtime::coordinator_handoff::compose_structured_handoff_delta(&delta, now, false),
+                    );
+                    boss_engine_coordinator_chat::PendingStructuredDelta {
+                        spawn_token: delta.spawn_token,
+                        baseline_seq: delta.baseline_seq,
+                        new_seq: delta.new_seq,
+                        baseline_carryover_write_id: delta.baseline_carryover_write_id,
+                        new_carryover_write_id: delta.new_carryover_write_id,
+                        delivered_at: delta.delivered_at,
+                    }
+                });
+                let write_id = match (&structured, orphaned.first()) {
+                    (Some(structured), _) => format!("seq:{}", structured.new_seq),
+                    (None, Some(note)) => format!("revoked-notes:{}", note.write_id),
+                    (None, None) => return None,
+                };
                 return Some(
                     boss_engine_coordinator_chat::PendingHandoffDelta::builder()
-                        .write_id(format!("seq:{}", delta.new_seq))
+                        .write_id(write_id)
                         .notified_body(String::new())
-                        .text(text)
-                        .structured(boss_engine_coordinator_chat::PendingStructuredDelta {
-                            spawn_token: delta.spawn_token,
-                            baseline_seq: delta.baseline_seq,
-                            new_seq: delta.new_seq,
-                            baseline_carryover_write_id: delta.baseline_carryover_write_id,
-                            new_carryover_write_id: delta.new_carryover_write_id,
-                            delivered_at: delta.delivered_at,
-                        })
+                        .text(blocks.join("\n\n"))
+                        .maybe_structured(structured)
+                        .orphaned_notes(orphaned.iter().map(|note| note.delivery_key()).collect::<Vec<_>>())
                         .build(),
                 );
             }
@@ -1541,6 +1580,17 @@ pub(super) fn handoff_delta_source_for_instance(
             };
             if record.chat_generation_id.as_deref() != Some(generation_id) {
                 return;
+            }
+            if !pending.orphaned_notes.is_empty() {
+                if let Err(err) = mark_db.delete_delivered_orphaned_notes(&pending.orphaned_notes) {
+                    tracing::warn!(
+                        error = %format!("{err:#}"),
+                        "failed to retire delivered revoked-phone notes after wire echo"
+                    );
+                }
+                if pending.structured.is_none() {
+                    return;
+                }
             }
             if let Some(structured) = &pending.structured {
                 // Confirmation replaces the cursor, so a delta composed for

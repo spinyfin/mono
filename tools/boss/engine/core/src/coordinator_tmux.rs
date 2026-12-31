@@ -144,7 +144,7 @@ impl CoordinatorSpawn<'_> {
     /// (`main_working_directory` differs from `working_directory`), always
     /// link Claude project memory to the canonical `main` memory directory and
     /// point Codex `AGENTS.md` there.
-    pub(crate) fn ensure_session_directory(&self) -> Result<()> {
+    pub fn ensure_session_directory(&self) -> Result<()> {
         let secondary_main = self
             .main_working_directory
             .filter(|main_dir| *main_dir != self.working_directory);
@@ -391,6 +391,11 @@ async fn recreate_and_record(
     })
 }
 
+#[cfg(test)]
+async fn ensure_for_attach(spawn: &CoordinatorSpawn<'_>) -> Result<CoordinatorTmuxRecord> {
+    ensure_for_attach_with_chat(spawn).await.map(|outcome| outcome.record)
+}
+
 /// Create or recover the coordinator for an app that has just registered.
 ///
 /// A model mismatch leaves the live conversation intact; the app compares the
@@ -399,12 +404,8 @@ async fn recreate_and_record(
 /// resolve it once via [`coordinator_working_directory`]. `spawn.version_probe`
 /// is only ever consulted when this call actually creates a new session (see
 /// [`start_new`]).
-pub async fn ensure_for_attach(spawn: &CoordinatorSpawn<'_>) -> Result<CoordinatorTmuxRecord> {
-    ensure_for_attach_with_chat(spawn).await.map(|outcome| outcome.record)
-}
-
-/// Like [`ensure_for_attach`], also returning the started or adopted
-/// [`ChatService`] when the coordinator runs on the chat backend.
+///
+/// Also returns the started or adopted [`ChatService`] for the chat backend.
 pub async fn ensure_for_attach_with_chat(spawn: &CoordinatorSpawn<'_>) -> Result<CoordinatorLifecycleOutcome> {
     let mut timing = crate::startup_timing::StartupTimeline::begin_runtime("coordinator_session_lookup");
     let record = spawn.work_db.coordinator_tmux_record_for_instance(spawn.instance_id)?;
@@ -668,13 +669,8 @@ async fn record_live_pane_observation(spawn: &CoordinatorSpawn<'_>, record: &mut
     }
 }
 
-/// Recreate the coordinator after an explicit UI confirmation — either a
-/// model-mismatch replacement or an operator-initiated reset. The expected
-/// token prevents a delayed confirmation from killing a newer session
-/// created by a concurrent restart recovery. `reason` is recorded to the
-/// audit log so a manual reset is distinguishable there both from the
-/// automatic model-mismatch path and from a crash/session-loss restart.
-pub async fn recreate_after_confirmation(
+#[cfg(test)]
+async fn recreate_after_confirmation(
     spawn: &CoordinatorSpawn<'_>,
     expected_spawn_token: &str,
     reason: CoordinatorRecreateReason,
@@ -719,8 +715,14 @@ pub async fn preflight_target_without_disturbing_source(spawn: &CoordinatorSpawn
     Ok(())
 }
 
-/// Like [`recreate_after_confirmation`], also returning the started
-/// [`ChatService`] when the replacement session runs on the chat backend.
+/// Recreate the coordinator after an explicit UI confirmation — either a
+/// model-mismatch replacement or an operator-initiated reset. The expected
+/// token prevents a delayed confirmation from killing a newer session
+/// created by a concurrent restart recovery. `reason` is recorded to the
+/// audit log so a manual reset is distinguishable there both from the
+/// automatic model-mismatch path and from a crash/session-loss restart.
+///
+/// Also returns the started or adopted [`ChatService`] for the chat backend.
 pub async fn recreate_after_confirmation_with_chat(
     spawn: &CoordinatorSpawn<'_>,
     expected_spawn_token: &str,
@@ -935,8 +937,8 @@ const LEGACY_SESSION_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 /// `socket_tmux`. A duplicate session on the legacy server is ignored
 /// when the durable socket already has the coordinator.
 ///
-/// Every coordinator lifecycle entry point (`ensure_for_attach`,
-/// `restart_if_dead`, `recreate_after_confirmation`) takes a single `&Tmux`
+/// Every coordinator lifecycle entry point (`ensure_for_attach_with_chat`,
+/// `restart_if_dead`, `recreate_after_confirmation_with_chat`) takes a single `&Tmux`
 /// and, before this routing existed, every caller always passed the socket
 /// handle. That meant `session_exists(tmux, ...)` reported "absent" for a
 /// coordinator the boot-time drain had adopted on the legacy server (it

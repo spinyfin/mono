@@ -25,57 +25,38 @@ const CONVERGENCE_GUIDANCE: &str = r#"Before detailed checks, assess convergence
 - At the round limit, use this same explained escalation for remaining findings: explain why the plan is stuck and propose an alternative, or explicitly say none is better.
 - The reviewer proposes; only the owner decides. NEVER drop or weaken a requested requirement, rewrite the plan, or treat an earlier suggestion as permission. An accepted owner direction in history supersedes only findings about the explicitly dropped requirement; keep unrelated checks and findings.
 Record the convergence assessment in the review summary even when continuing the detailed checks. To escalate, write --convergence-file scratch/convergence.json and use `boss gatekeeper resolve <event-id> --outcome project-plan-review --verdict escalate --convergence-file scratch/convergence.json [--finding "..."] --summary-file scratch/outcome.json`. Do not supply --question: the engine builds the existing structured owner-choice card with Use simpler approach, Approve as-is, and Send back.
-The convergence JSON has these fields (plain language in all fields): {"trend":"comparison across rounds", "cause":"requirement or design choice and why it drives findings", "cost_assessment":"is its benefit worth its complexity, and why", "simpler_approach":{"description":"specific replacement, naming existing data where useful", "gives_up":"explicit tradeoff", "dropped_requirement":"exact scope the owner would release"}, "no_simpler_approach":null}. If there is no better approach, set simpler_approach to null and no_simpler_approach to an explanation; the card then offers approval or send-back only.
+The convergence JSON has these fields (plain language in all fields): {"trend":"comparison across rounds", "cause":"requirement or design choice and why it drives findings", "cost_assessment":"is its benefit worth its complexity, and why", "simpler_approach":{"description":"specific replacement, naming existing data where useful", "gives_up":"explicit tradeoff", "dropped_requirement":"exact scope the owner would release"}, "no_simpler_approach":null, "summary":{"cause":"why the plan is stuck, at most 200 characters", "approach":"why to take the simpler approach, at most 240", "gives_up":"what the owner gives up, at most 200", "no_simpler_approach":null}}. If there is no better approach, set simpler_approach to null and no_simpler_approach to an explanation; the card then offers approval or send-back only. In that case summary.approach and summary.gives_up are null and summary.no_simpler_approach (at most 240) says why nothing is better.
+`summary` is what the owner reads first. Write each value as one or two complete plain sentences on one line, ending in punctuation, understandable without the longer fields. Over-long or incomplete values are refused, never trimmed.
 
 "#;
 
-/// Turn guidance for a `project_plan_review` event. `value_review` is the
-/// `project_plan_value_review` kill switch; `scope_review` is the
-/// `project_plan_scope_review` kill switch; `merge_approval` is the
+/// Turn guidance for a `project_plan_review` event. `merge_approval` is the
 /// `project_plan_merge_approval` kill switch; `unrequested_scope_review` is the
 /// `project_plan_unrequested_scope_review` kill switch. Off restores the
-/// previous scope guidance while leaving `project_plan_scope_review` active.
+/// previous scope guidance while leaving scope review active.
 /// `convergence_review` is the `project_plan_convergence_review` kill switch.
 /// The coordinator reviews only; it never rewrites the plan or generates tasks
 /// itself. Pass every kill switch from the live metadata so a caller cannot
 /// silently ignore one.
 pub fn editorial_review_guidance_with_flags(
-    value_review: bool,
-    scope_review: bool,
     merge_approval: bool,
     unrequested_scope_review: bool,
     convergence_review: bool,
 ) -> String {
-    let value_checks = if value_review {
-        editorial_review_value_checks(merge_approval)
+    let value_checks = editorial_review_value_checks(merge_approval);
+    let scope_checks = editorial_review_scope_checks(merge_approval, unrequested_scope_review);
+    let value_approve = EDITORIAL_REVIEW_VALUE_APPROVE_CLAUSE;
+    let scope_approve = if unrequested_scope_review {
+        EDITORIAL_REVIEW_UNREQUESTED_SCOPE_APPROVE_CLAUSE
     } else {
-        String::new()
+        EDITORIAL_REVIEW_SCOPE_APPROVE_CLAUSE
     };
-    let scope_checks = if scope_review {
-        editorial_review_scope_checks(merge_approval, unrequested_scope_review)
-    } else {
-        String::new()
-    };
-    let value_approve = if value_review {
-        EDITORIAL_REVIEW_VALUE_APPROVE_CLAUSE
-    } else {
-        ""
-    };
-    let scope_approve = if scope_review {
-        if unrequested_scope_review {
-            EDITORIAL_REVIEW_UNREQUESTED_SCOPE_APPROVE_CLAUSE
-        } else {
-            EDITORIAL_REVIEW_SCOPE_APPROVE_CLAUSE
-        }
-    } else {
-        ""
-    };
-    let doc_read_verdicts = if merge_approval && (value_review || scope_review) {
+    let doc_read_verdicts = if merge_approval {
         "`--verdict approve` and `--verdict merge-signoff`"
     } else {
         "`--verdict approve`"
     };
-    let merge_signoff_verdict = if merge_approval && (value_review || scope_review) {
+    let merge_signoff_verdict = if merge_approval {
         EDITORIAL_REVIEW_MERGE_SIGNOFF_VERDICT_CLAUSE
     } else {
         ""
@@ -188,8 +169,7 @@ Also check `## Scope vs. the ask` against the project goal or design brief (the 
 /// `project_plan_unrequested_scope_review` is off.
 pub const EDITORIAL_REVIEW_SCOPE_APPROVE_CLAUSE: &str = ", and confirms `## Scope vs. the ask` is present, matches the ask, has no unlisted scope changes or out-of-scope rows, and lists no scope decisions";
 
-/// Extra condition on `approve` while both `project_plan_scope_review` and
-/// `project_plan_unrequested_scope_review` are on.
+/// Extra condition on `approve` while `project_plan_unrequested_scope_review` is on.
 pub const EDITORIAL_REVIEW_UNREQUESTED_SCOPE_APPROVE_CLAUSE: &str = ", and confirms `## Scope vs. the ask` is present, matches the original ask, has no unlisted scope changes, unneeded unrequested additions, false removal decisions, or out-of-scope rows, and lists no scope decisions";
 
 /// Verdict clause documenting `--verdict merge-signoff` while `project_plan_merge_approval` is on.

@@ -308,7 +308,7 @@ async fn parked_turn_state_is_restored_from_durable_rows() {
     state.work_db.reserve_spoke_assignment(&run_id, "spoke").unwrap();
     state.record_spoke_turn_event(&run_id, &stop(), false).unwrap();
     assert!(super::spoke_probes::spoke_parked_for_delivery(&state, &run_id));
-    state.spoke_turns.clear();
+    state.spoke_turns.clear_spoke_turns_for_test();
     assert!(!super::spoke_probes::spoke_parked_for_delivery(&state, &run_id));
     state.restore_spoke_turns().unwrap();
     assert!(super::spoke_probes::spoke_parked_for_delivery(&state, &run_id));

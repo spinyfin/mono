@@ -143,6 +143,19 @@ fn candidate_owner_reject_restore_and_lapse_keep_history() {
     assert!(restored_after_delete.candidate.owner_final);
 }
 
+/// The KEEP a reviewer must give work left out of an unfinished item.
+fn keep_and_file() -> boss_protocol::GatekeeperResolution {
+    boss_protocol::GatekeeperResolution::CandidateKeep {
+        follow_up: Box::new(boss_protocol::ProposedOutcome::File {
+            parts: vec![boss_protocol::FollowupPart {
+                title: "Finish the later unit".into(),
+                brief: "Do the work left out of the original item.".into(),
+                fits_one_pr: true,
+            }],
+        }),
+    }
+}
+
 #[test]
 fn candidate_restore_preserves_kept_deferred_candidate_after_origin_deletion_and_accepts() {
     let db = crate::test_support::open_with_cached_schema(temp_db_path("candidate-restore-kept-deferred")).unwrap();
@@ -162,16 +175,8 @@ fn candidate_restore_preserves_kept_deferred_candidate_after_origin_deletion_and
         event_id: event.id,
         spawn_token: "tok-keep".into(),
     };
-    db.resolve_gatekeeper_event(
-        &binding,
-        "Coherent later work",
-        boss_protocol::GatekeeperResolution::CandidateReview {
-            verdict: boss_protocol::CandidateReviewVerdict::Keep,
-            reason: None,
-            question: None,
-        },
-    )
-    .unwrap();
+    db.resolve_gatekeeper_event(&binding, "Coherent later work", keep_and_file())
+        .unwrap();
     assert_eq!(db.get_candidate(&id).unwrap().unwrap().state, "kept");
 
     db.delete_work_item(&origin.id).unwrap();
@@ -867,16 +872,8 @@ fn later_deferral_creates_candidate_and_kept_candidate_waits_for_unfinished_orig
         event_id: gk_event.id,
         spawn_token: "tok-1".into(),
     };
-    db.resolve_gatekeeper_event(
-        &binding,
-        "Coherent later unit",
-        boss_protocol::GatekeeperResolution::CandidateReview {
-            verdict: boss_protocol::CandidateReviewVerdict::Keep,
-            reason: None,
-            question: None,
-        },
-    )
-    .unwrap();
+    db.resolve_gatekeeper_event(&binding, "Coherent later unit", keep_and_file())
+        .unwrap();
     assert_eq!(db.get_candidate(&cand_id).unwrap().unwrap().state, "kept");
     // KEEP still creates no task on its own.
     assert_eq!(db.list_tasks(&product.id, None, None, false).unwrap().len(), 3);

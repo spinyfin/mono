@@ -5,7 +5,7 @@
 
 use super::*;
 
-mod client_grpc;
+pub(super) mod client_grpc;
 
 pub async fn run(cli: Cli, credentials: Credentials) -> Result<()> {
     boss_engine_runtime::startup_timing::begin_engine_to_coordinator();
@@ -184,7 +184,6 @@ impl boss_engine_runtime::terminal_work_sweep::WorkerReaper for ServerState {
 #[async_trait::async_trait]
 impl boss_engine_runtime::husk_pane_sweep::HuskPaneSweepSource for ServerState {
     async fn list_husk_candidates(&self) -> Option<Vec<boss_engine_runtime::tmux_adoption::UntrackedTmuxSession>> {
-        #[cfg(any(test, feature = "test-support"))]
         let resolved = self
             .tmux
             .test_override
@@ -193,8 +192,6 @@ impl boss_engine_runtime::husk_pane_sweep::HuskPaneSweepSource for ServerState {
             .clone()
             .map(Ok)
             .unwrap_or_else(|| self.resolve_tmux());
-        #[cfg(not(any(test, feature = "test-support")))]
-        let resolved = self.resolve_tmux();
         let tmux = match resolved {
             Ok(tmux) => tmux,
             Err(err) => {
@@ -393,6 +390,13 @@ pub struct ServeOverrides {
     /// tests so host CLI installations cannot race in-process `WorkDb` assertions.
     #[builder(default)]
     pub skip_cli_admission_probes: bool,
+    /// Catalog receiving the engine's production callback registrations.
+    /// `None` creates a private catalog for this engine lifetime.
+    /// Set [`boss_engine_callback_registry::CallbackRegistry::set_scheduling_mode`]
+    /// to [`boss_engine_callback_registry::SchedulingMode::Fixture`] before
+    /// serve starts to suppress boot and timer invocations while keeping the
+    /// same invokable registrations.
+    pub callback_registry: Option<boss_engine_callback_registry::CallbackRegistry>,
 }
 
 /// Bound on the whole local-capability probe (`gh auth status` plus per-driver
@@ -471,16 +475,18 @@ pub async fn serve_with_overrides(
     watched_parent_pid: Option<libc::pid_t>,
     dependencies: ServeDependencies,
 ) -> Result<()> {
-    let result = boss_task_scope::run(Box::pin(serve_scoped(
-        cfg,
-        socket_path,
-        pid_file_path,
-        events_socket_path,
-        control_token_path,
-        watched_parent_pid,
-        dependencies,
-    )))
-    .await;
+    let callback_registry = dependencies.overrides.callback_registry.clone().unwrap_or_default();
+    let result = callback_registry
+        .scope(boss_task_scope::run(Box::pin(serve_scoped(
+            cfg,
+            socket_path,
+            pid_file_path,
+            events_socket_path,
+            control_token_path,
+            watched_parent_pid,
+            dependencies,
+        ))))
+        .await;
     if result.is_ok() {
         tracing::info!("engine shutdown complete");
     }
@@ -1460,6 +1466,7 @@ async fn serve_scoped(
         boss_engine_utils::epoch_time::now_epoch_secs(),
     );
     post_bind.mark("guardrail_reconcile");
+    super::comments::flag_interrupted_comment_revisions_on_startup(&server_state);
 
     // Re-drive pane spawn for Live `running` executions whose lease was
     // just re-adopted but whose pane was never issued (the previous
@@ -2288,8 +2295,10 @@ async fn serve_scoped(
     // Periodic PR-recovery sweeps (abandoned pushed branches with no PR;
     // rows bound to a PR their own branch did not open). Both fire on boot;
     // see `pr_recovery_sweeps` and the two sweep modules.
+    let callback_registry = boss_engine_callback_registry::current_registry()
+        .expect("serve installs the callback registry before starting sweeps");
     let (_abandoned_branch_pr_sweep_handle, _pr_binding_repair_sweep_handle) =
-        pr_recovery_sweeps::spawn_pr_recovery_sweeps(&server_state);
+        pr_recovery_sweeps::spawn_pr_recovery_sweeps(&server_state, &callback_registry);
 
     // Re-arm first-CI watchers a restart interrupted, so a family's first head
     // is still resolved after the engine comes back.

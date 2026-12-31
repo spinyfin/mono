@@ -11,7 +11,7 @@
 //! Design: `tools/boss/docs/designs/worker-proposal-api-replace-fragile-worker-to-engine-seams.md`
 //! §"Read-only model access and the exposure boundary".
 
-use boss_protocol::{FrontendEvent, FrontendRequest, PrBodyView, PrChecksOutcome, PrChecksView, PrStatusView};
+use boss_protocol::{FrontendEvent, FrontendRequest, PrBodyView, PrChecksOutcome, PrChecksView, PrStatusView, rpc};
 
 use crate::propose::parse_wait_duration_secs;
 use crate::propose::render_proposal_rejection;
@@ -98,20 +98,18 @@ fn print_pr_status_human(status: &PrStatusView) {
 async fn run_pr_body_command(ctx: &RunContext) -> Result<(), CliError> {
     let run_id = require_run_id()?;
     let mut client = connect_for_work(ctx).await?;
-    let response = client
-        .send_request(&FrontendRequest::GetPrBody { run_id })
-        .await
-        .map_err(|err| {
-            CliError::engine_unavailable(format!("boss pr body lost the engine connection mid-request: {err}"))
-        })?;
-
-    match response {
-        FrontendEvent::PrBodyResult { body } => print_entity(ctx, &body, || print_pr_body_human(&body)),
-        FrontendEvent::ProposalRejected { error } => Err(render_proposal_rejection(None, error)),
-        FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
-            Err(CliError::application(message))
-        }
-        other => Err(unexpected_event("pr body", &other)),
+    match client.call(rpc::GetPrBody { run_id }).await {
+        Ok(rpc::replies::PrBodyResult { body }) => print_entity(ctx, &body, || print_pr_body_human(&body)),
+        Err(boss_client::RpcCallError::Transport(err)) => Err(CliError::engine_unavailable(format!(
+            "boss pr body lost the engine connection mid-request: {err}"
+        ))),
+        Err(boss_client::RpcCallError::Reply(event)) => match *event {
+            FrontendEvent::ProposalRejected { error } => Err(render_proposal_rejection(None, error)),
+            other => Err(CliError::rpc(
+                "pr body",
+                boss_client::RpcCallError::Reply(Box::new(other)),
+            )),
+        },
     }
 }
 

@@ -4,6 +4,7 @@ load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 exports_files(["Cargo.toml"])
 
 _DEPS = [
+    "//tools/boss/engine/router-fleet",
     "//tools/boss/engine/rpc-handler-context",
     "//tools/boss/engine/work-db",
     "//tools/boss/engine/cost-report",

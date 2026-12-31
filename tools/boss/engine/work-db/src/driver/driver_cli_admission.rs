@@ -163,10 +163,8 @@ impl WorkDb {
         Ok(relevant)
     }
     pub fn driver_cli_admission_enabled(&self) -> Result<bool> {
-        let conn = self.connect()?;
-        let enabled: Option<String> = conn
-            .query_row("SELECT value FROM metadata WHERE key=?1", [FLAG], |r| r.get(0))
-            .optional()?;
+        let enabled: Option<String> =
+            self.query_opt("SELECT value FROM metadata WHERE key=?1", [FLAG], |r| r.get(0))?;
         Ok(enabled.as_deref() != Some("false"))
     }
     /// Bound the await and store only timely results while admission is enabled.

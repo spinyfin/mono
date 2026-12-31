@@ -7,9 +7,15 @@ use anyhow::Result;
 use boss_engine_runtime::cli::Cli;
 use boss_engine_runtime::config::RuntimeConfig;
 use boss_engine_runtime::external_tracker::github_oauth;
-use boss_engine_runtime::merge_poller::MergeProbe;
 
-pub use boss_engine_app::app::*;
+// Explicit facade: never glob-re-export `boss_engine_app::app`, which would
+// leak `test_api` as `boss_engine::app::test_api` to engine_lib consumers.
+pub use boss_engine_app::app::{
+    AppChannelHealth, AppChannelHealthSnapshot, BgCoordinatorOverrides, BrokerExecutionPublisher, CaptureRuntime,
+    CaptureSubmitSpec, CaptureTransportError, Credentials, Dispatch, LEGACY_PID_PATH, LEGACY_SOCKET_PATH, PeerClass,
+    RpcTier, SendToAppError, ServeDependencies, ServeOverrides, ServerStateOverrides, default_pid_path,
+    default_socket_path, isolation, process_is_alive,
+};
 
 fn native_credentials() -> Credentials {
     Credentials {
@@ -48,31 +54,6 @@ pub async fn serve(
         control_token_path,
         watched_parent_pid,
         ServeOverrides::default(),
-    )
-    .await
-}
-
-/// Serve with a fixture merge probe and the production credential composition.
-pub async fn serve_with_merge_probe(
-    cfg: Arc<RuntimeConfig>,
-    socket_path: PathBuf,
-    pid_file_path: Option<PathBuf>,
-    events_socket_path: Option<PathBuf>,
-    control_token_path: Option<PathBuf>,
-    watched_parent_pid: Option<libc::pid_t>,
-    merge_probe: Option<Arc<dyn MergeProbe>>,
-) -> Result<()> {
-    serve_with_overrides(
-        cfg,
-        socket_path,
-        pid_file_path,
-        events_socket_path,
-        control_token_path,
-        watched_parent_pid,
-        ServeOverrides {
-            merge_probe,
-            ..Default::default()
-        },
     )
     .await
 }

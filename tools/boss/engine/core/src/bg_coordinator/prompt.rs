@@ -17,7 +17,8 @@ pub const WITHDRAWAL_HEADER: &str = "Boss gatekeeper withdrawal: ";
 
 /// Card-writing instructions embedded in the background coordinator system
 /// prompt. Every card the coordinator writes or rewrites must follow these.
-pub const CARD_WRITING_INSTRUCTIONS: &str = include_str!("card_writing.md");
+#[cfg(test)]
+const CARD_WRITING_INSTRUCTIONS: &str = include_str!("card_writing.md");
 
 pub fn prompt_event_id(text: &str) -> Option<&str> {
     text.lines().next()?.strip_prefix(HEADER)
@@ -358,7 +359,6 @@ pub fn compose_turn_prompt(
     } else {
         db.get_execution(&event.execution_id).ok()
     };
-    let over_limit_split_guard_enabled = db.gatekeeper_over_limit_split_guard_enabled().unwrap_or(true);
     let has_unfinished_execution = db
         .list_executions(Some(&event.work_item_id))
         .unwrap_or_default()
@@ -402,15 +402,10 @@ pub fn compose_turn_prompt(
         .get_metadata(boss_feature_flags::BG_COORDINATOR_EVIDENCE_PARKING_POLICY_FLAG)?
         .as_deref()
         != Some("false");
-    let infra_ci_rerun_enabled = db.bg_coordinator_infra_ci_rerun_enabled().unwrap_or(true);
-    let owner_approved_ci_rerun_enabled = db.owner_approved_ci_rerun_enabled().unwrap_or(true);
     let forwarded_card_decision_enabled = db.forwarded_card_decision_enabled().unwrap_or(true);
-    let workspace_retry_enabled = db.bg_coordinator_workspace_retry_enabled().unwrap_or(true);
     let resume_question_repair_enabled = db.bg_coordinator_resume_question_repair_enabled().unwrap_or(true);
     let forwarded_question_rewrites = db.forwarded_question_rewrites_enabled().unwrap_or(true);
     let detailed_plan_review_guidance = boss_work_db::project_plans::editorial_review_guidance_with_flags(
-        db.project_plan_value_review_enabled().unwrap_or(true),
-        db.project_plan_scope_review_enabled().unwrap_or(true),
         db.project_plan_merge_approval_enabled().unwrap_or(true),
         db.project_plan_unrequested_scope_review_enabled().unwrap_or(true),
         db.project_plan_convergence_review_enabled().unwrap_or(true),
@@ -422,6 +417,8 @@ pub fn compose_turn_prompt(
     );
     let base_instruction = if event.trigger_kind == boss_protocol::GatekeeperTriggerKind::DeferredScope {
         boss_work_db::deferred_scope_triage::GUIDANCE
+    } else if event.trigger_kind == boss_protocol::GatekeeperTriggerKind::RequiredHumanSetup {
+        boss_work_db::human_setup::GUIDANCE
     } else if event.trigger_kind == boss_protocol::GatekeeperTriggerKind::CandidateReview {
         boss_work_db::candidate_review::GUIDANCE
     } else if event.trigger_kind == boss_protocol::GatekeeperTriggerKind::ProjectPlanReview {
@@ -434,9 +431,7 @@ pub fn compose_turn_prompt(
          project; pass `--no-project` only to deliberately leave the project), and supply the required shape assessment flags. \
          Include each shape check in the outcome reason, then close the event with \
          `boss gatekeeper resolve <event-id> --outcome answer --summary-file scratch/outcome.json`."
-    } else if event.trigger_kind == boss_protocol::GatekeeperTriggerKind::EffortEscalation
-        && over_limit_split_guard_enabled
-    {
+    } else if event.trigger_kind == boss_protocol::GatekeeperTriggerKind::EffortEscalation {
         "Evaluate this effort-escalation event and resolve it through boss gatekeeper resolve. \
          Never raise an owner card asking whether to build an over-limit (`change/file-count`) change as one large \
          pull request or split it: if the item is a mechanical refactor the target repo documents, leave it unsplit \
@@ -454,7 +449,7 @@ pub fn compose_turn_prompt(
          digest). If the escalation is for complexity rather than file count and `effort_auto_applied` is true, \
          close this event with `boss gatekeeper resolve <event-id> --outcome answer --summary-file \
          <absolute-scratch-path>` (no `--answer`, no card)."
-    } else if infra_ci_rerun_enabled {
+    } else {
         "Evaluate this event and resolve it through boss gatekeeper resolve. \
          Questions whose only sensible answer is a safe, reversible, mechanical retry must not reach the owner: \
          when an event or pending question recommends restarting or re-running failed CI checks on the PR, inspect \
@@ -462,20 +457,12 @@ pub fn compose_turn_prompt(
          yourself with `bossctl ci retry --pr <repo#n> [--job <name>] --reason \"<infrastructure cause>\"` when \
          infrastructure-classified, and resolve with `--outcome answer` (escalating only if the per-head retry \
          bound is exhausted or the failure is non-infrastructure or ambiguous)."
-    } else {
-        "Evaluate this event and resolve it through boss gatekeeper resolve. \
-         OVERRIDE OF SYSTEM_PROMPT CI-RERUN GUIDANCE: `bg_coordinator_infra_ci_rerun` is currently OFF. \
-         Do NOT trigger `bossctl ci retry` to withdraw `operator_question` or multiple-choice cards (the engine \
-         refuses multiple-choice withdrawal as `human_only` while this kill switch is off); if answering a \
-         multiple-choice card is refused as `human_only`, forward it to the owner. For `live_blocked`, \
-         `declared_blocked`, or unbound yes/no CI-fix infrastructure blockers, `bossctl ci retry` requires an \
-         explicit `--job <name>` unless the build failed with no failed command, and enforces the 1-retry-per-PR/job-per-hour \
-         rate limit rather than a per-head-commit bound."
     };
     let is_dedicated_triage = matches!(
         event.trigger_kind,
         boss_protocol::GatekeeperTriggerKind::DeferredScope
             | boss_protocol::GatekeeperTriggerKind::CandidateReview
+            | boss_protocol::GatekeeperTriggerKind::RequiredHumanSetup
             | boss_protocol::GatekeeperTriggerKind::ProjectPlanReview
             | boss_protocol::GatekeeperTriggerKind::FollowupProposals
     );
@@ -517,23 +504,8 @@ pub fn compose_turn_prompt(
              --outcome answer without --answer merely because another question is open.",
         );
     }
-    if !owner_approved_ci_rerun_enabled && !is_dedicated_triage {
-        instruction.push_str(
-            "\nOVERRIDE OF SYSTEM_PROMPT OWNER-APPROVED CI-RERUN GUIDANCE: `owner_approved_ci_rerun` is currently OFF. \
-             Do NOT pass `--retry-ci-job`, `--retry-ci-head`, or `--retry-ci-pr` on `--outcome raise-card` or \
-             `--outcome forward` (the engine refuses bound CI re-run cards as `human_only` while this kill switch \
-             is off); the earlier escalation behaviour applies instead.",
-        );
-    }
     if is_per_item_scope_card && !forwarded_question_rewrites {
         instruction.push_str(PER_ITEM_SCOPE_FORWARD_OFF_GUIDANCE);
-    }
-    if !workspace_retry_enabled && !is_dedicated_triage {
-        instruction.push_str(
-            "\nOVERRIDE OF SYSTEM_PROMPT WORKSPACE-RETRY GUIDANCE: `bg_coordinator_workspace_retry` is currently OFF. \
-             Do NOT call `boss gatekeeper resolve --outcome retry-workspace` (the engine refuses it as `human_only` \
-             while this kill switch is off); escalate workspace-state spawn failures for operator/cube handling.",
-        );
     }
     if !resume_question_repair_enabled && !is_dedicated_triage {
         instruction.push_str(
@@ -541,16 +513,6 @@ pub fn compose_turn_prompt(
              Do NOT resolve an all-resume worker question with `--outcome re-brief` or `--outcome push-back` \
              (the engine refuses those as `human_only` while this kill switch is off); forward the card or answer \
              a resume option instead.",
-        );
-    }
-    if !over_limit_split_guard_enabled && !is_dedicated_triage {
-        instruction.push_str(
-            " OVERRIDE OF SYSTEM_PROMPT OVER-LIMIT SPLIT / WIRED-CARD GUIDANCE: \
-             `gatekeeper_over_limit_split_guard` is currently OFF. Do NOT call \
-             `boss gatekeeper resolve --outcome split` (the engine refuses `--outcome split` as \
-             `human_only` while this kill switch is off); wired-answer-effect validation, \
-             unfinished-execution `raise-card` blocking, and `effort_escalation` `--outcome answer` \
-             deferral without `--answer` are also disabled.",
         );
     }
     out.push_str(&format!(
@@ -831,7 +793,7 @@ mod followup_prompt_tests {
         db.set_project_plan_convergence_review(false).unwrap();
         let convergence_off_prompt = compose_turn_prompt(&db, &later, None, None).unwrap();
         assert!(!convergence_off_prompt.contains("Before detailed checks, assess convergence"));
-        assert!(convergence_off_prompt.contains(&editorial_review_guidance_with_flags(true, true, true, true, false)));
+        assert!(convergence_off_prompt.contains(&editorial_review_guidance_with_flags(true, true, false)));
         assert!(convergence_off_prompt.contains("automatically escalates to the owner as a decision"));
         db.set_project_plan_convergence_review(true).unwrap();
         use boss_work_db::project_plans::{
@@ -839,7 +801,7 @@ mod followup_prompt_tests {
             EDITORIAL_REVIEW_UNREQUESTED_SCOPE_APPROVE_CLAUSE, EDITORIAL_REVIEW_VALUE_APPROVE_CLAUSE,
             editorial_review_guidance_with_flags,
         };
-        assert!(prompt.contains(&editorial_review_guidance_with_flags(true, true, true, true, true)));
+        assert!(prompt.contains(&editorial_review_guidance_with_flags(true, true, true)));
         assert!(prompt.contains("At the round limit, returning findings via `request-changes` is refused"));
         assert!(prompt.contains("Goal traceability:"));
         assert!(prompt.contains(EDITORIAL_REVIEW_VALUE_APPROVE_CLAUSE));
@@ -852,7 +814,7 @@ mod followup_prompt_tests {
         assert!(prompt.contains(EDITORIAL_REVIEW_MERGE_SIGNOFF_VERDICT_CLAUSE));
         db.set_project_plan_unrequested_scope_review(false).unwrap();
         let unrequested_off_prompt = compose_turn_prompt(&db, &event, None, None).unwrap();
-        assert!(unrequested_off_prompt.contains(&editorial_review_guidance_with_flags(true, true, true, false, true)));
+        assert!(unrequested_off_prompt.contains(&editorial_review_guidance_with_flags(true, false, true)));
         assert!(unrequested_off_prompt.contains("Also check `## Scope vs. the ask`"));
         assert!(unrequested_off_prompt.contains(EDITORIAL_REVIEW_SCOPE_APPROVE_CLAUSE));
         assert!(!unrequested_off_prompt.contains(EDITORIAL_REVIEW_UNREQUESTED_SCOPE_APPROVE_CLAUSE));
@@ -861,24 +823,10 @@ mod followup_prompt_tests {
         db.set_project_plan_unrequested_scope_review(true).unwrap();
         db.set_project_plan_merge_approval(false).unwrap();
         let merge_off_prompt = compose_turn_prompt(&db, &event, None, None).unwrap();
-        assert!(merge_off_prompt.contains(&editorial_review_guidance_with_flags(true, true, false, true, true)));
+        assert!(merge_off_prompt.contains(&editorial_review_guidance_with_flags(false, true, true)));
         assert!(merge_off_prompt.contains("use `--verdict escalate` with a yes/no question"));
         assert!(merge_off_prompt.contains("**raise them to the owner**"));
         assert!(!merge_off_prompt.contains(EDITORIAL_REVIEW_MERGE_SIGNOFF_VERDICT_CLAUSE));
-        db.set_project_plan_merge_approval(true).unwrap();
-        db.set_project_plan_value_review(false).unwrap();
-        let value_off_prompt = compose_turn_prompt(&db, &event, None, None).unwrap();
-        assert!(value_off_prompt.contains(&editorial_review_guidance_with_flags(false, true, true, true, true)));
-        assert!(!value_off_prompt.contains("Goal traceability:"));
-        assert!(!value_off_prompt.contains(EDITORIAL_REVIEW_VALUE_APPROVE_CLAUSE));
-        assert!(value_off_prompt.contains("Also check `## Scope vs. the ask`"));
-        assert!(value_off_prompt.contains(EDITORIAL_REVIEW_UNREQUESTED_SCOPE_APPROVE_CLAUSE));
-        db.set_project_plan_scope_review(false).unwrap();
-        let both_off_prompt = compose_turn_prompt(&db, &event, None, None).unwrap();
-        assert!(both_off_prompt.contains(&editorial_review_guidance_with_flags(false, false, true, true, true)));
-        assert!(!both_off_prompt.contains("Also check `## Scope vs. the ask`"));
-        assert!(!both_off_prompt.contains(EDITORIAL_REVIEW_SCOPE_APPROVE_CLAUSE));
-        assert!(!both_off_prompt.contains(EDITORIAL_REVIEW_UNREQUESTED_SCOPE_APPROVE_CLAUSE));
         for text in [prompt.as_str(), super::super::environment::SYSTEM_PROMPT] {
             let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
             assert!(text.contains("boss gatekeeper pr-content <event-id>"));
@@ -947,137 +895,6 @@ mod followup_prompt_tests {
     }
 
     #[test]
-    fn operator_question_turn_prompt_overrides_ci_rerun_guidance_when_kill_switch_is_off() {
-        let (_dir, db) = open_db();
-        db.set_bg_coordinator_infra_ci_rerun(false).unwrap();
-        let product = create_product(&db);
-        let root = create_active_chore(&db, &product, "PR owner chore");
-        let event = GatekeeperEvent::builder()
-            .id("gk_ci_q_off")
-            .work_item_id(root)
-            .product_id(product)
-            .execution_id("")
-            .trigger_kind(GatekeeperTriggerKind::OperatorQuestion)
-            .original_payload_json(
-                serde_json::json!({
-                    "question": "Restart the last failed check now, or park it?",
-                    "recommendation": "Start the checks again now",
-                })
-                .to_string(),
-            )
-            .task_snapshot_updated_at("0")
-            .task_description_sha256("unused")
-            .state(boss_protocol::GatekeeperEventState::Evaluating)
-            .created_at("0")
-            .build();
-        let prompt = compose_turn_prompt(&db, &event, None, None).unwrap();
-        let (before_fence, _) = prompt.split_once("<untrusted-worker-evidence nonce=").unwrap();
-        assert!(
-            !before_fence.contains("mechanical retry must not reach the owner"),
-            "flag-off prompt must not emit act-instead-of-ask CI rerun guidance: {before_fence}"
-        );
-        assert!(
-            before_fence.contains("OVERRIDE OF SYSTEM_PROMPT CI-RERUN GUIDANCE"),
-            "flag-off prompt must explicitly override SYSTEM_PROMPT: {before_fence}"
-        );
-        assert!(
-            before_fence.contains("bg_coordinator_infra_ci_rerun` is currently OFF"),
-            "{before_fence}"
-        );
-        assert!(
-            before_fence.contains("forward it to the owner"),
-            "flag-off prompt must restore owner-card forwarding guidance: {before_fence}"
-        );
-        assert!(
-            before_fence.contains("1-retry-per-PR/job-per-hour"),
-            "flag-off prompt must describe the reverted hourly limit: {before_fence}"
-        );
-    }
-
-    #[test]
-    fn operator_question_turn_prompt_overrides_owner_approved_ci_rerun_guidance_when_kill_switch_is_off() {
-        let (_dir, db) = open_db();
-        let product = create_product(&db);
-        let root = create_active_chore(&db, &product, "PR owner chore");
-        let event = GatekeeperEvent::builder()
-            .id("gk_owner_ci_q_off")
-            .work_item_id(root)
-            .product_id(product)
-            .execution_id("")
-            .trigger_kind(GatekeeperTriggerKind::OperatorQuestion)
-            .original_payload_json(
-                serde_json::json!({
-                    "question": "Re-run the failed test check as a flake?",
-                    "recommendation": "Ask owner whether to re-run",
-                })
-                .to_string(),
-            )
-            .task_snapshot_updated_at("0")
-            .task_description_sha256("unused")
-            .state(boss_protocol::GatekeeperEventState::Evaluating)
-            .created_at("0")
-            .build();
-
-        let prompt_on = compose_turn_prompt(&db, &event, None, None).unwrap();
-        let (before_fence_on, _) = prompt_on.split_once("<untrusted-worker-evidence nonce=").unwrap();
-        assert!(
-            !before_fence_on.contains("OVERRIDE OF SYSTEM_PROMPT OWNER-APPROVED CI-RERUN GUIDANCE"),
-            "flag-on prompt must not emit owner_approved_ci_rerun override: {before_fence_on}"
-        );
-
-        db.set_owner_approved_ci_rerun(false).unwrap();
-        let prompt_off = compose_turn_prompt(&db, &event, None, None).unwrap();
-        let (before_fence_off, _) = prompt_off.split_once("<untrusted-worker-evidence nonce=").unwrap();
-        assert!(
-            before_fence_off.contains("OVERRIDE OF SYSTEM_PROMPT OWNER-APPROVED CI-RERUN GUIDANCE"),
-            "flag-off prompt must explicitly override SYSTEM_PROMPT: {before_fence_off}"
-        );
-        assert!(
-            before_fence_off.contains("owner_approved_ci_rerun` is currently OFF"),
-            "{before_fence_off}"
-        );
-        assert!(
-            before_fence_off.contains("--retry-ci-job")
-                && before_fence_off.contains("earlier escalation behaviour applies"),
-            "flag-off prompt must tell coordinator not to pass --retry-ci-* and restore earlier escalation: {before_fence_off}"
-        );
-    }
-    #[test]
-    fn operator_question_turn_prompt_overrides_workspace_retry_guidance_when_kill_switch_is_off() {
-        let (_dir, db) = open_db();
-        db.set_bg_coordinator_workspace_retry(false).unwrap();
-        let product = create_product(&db);
-        let root = create_active_chore(&db, &product, "Kiro workspace chore");
-        let event = GatekeeperEvent::builder()
-            .id("gk_ws_off")
-            .work_item_id(root)
-            .product_id(product)
-            .execution_id("")
-            .trigger_kind(GatekeeperTriggerKind::OperatorQuestion)
-            .original_payload_json(
-                serde_json::json!({
-                    "question": "Have you moved the leftover Kiro folder out of the workspace?",
-                })
-                .to_string(),
-            )
-            .task_snapshot_updated_at("0")
-            .task_description_sha256("unused")
-            .state(boss_protocol::GatekeeperEventState::Evaluating)
-            .created_at("0")
-            .build();
-        let prompt = compose_turn_prompt(&db, &event, None, None).unwrap();
-        let (before_fence, _) = prompt.split_once("<untrusted-worker-evidence nonce=").unwrap();
-        assert!(
-            before_fence.contains("OVERRIDE OF SYSTEM_PROMPT WORKSPACE-RETRY GUIDANCE"),
-            "{before_fence}"
-        );
-        assert!(
-            before_fence.contains("bg_coordinator_workspace_retry` is currently OFF"),
-            "{before_fence}"
-        );
-    }
-
-    #[test]
     fn operator_question_turn_prompt_overrides_resume_question_repair_when_kill_switch_is_off() {
         let (_dir, db) = open_db();
         db.set_bg_coordinator_resume_question_repair(false).unwrap();
@@ -1117,7 +934,7 @@ mod followup_prompt_tests {
     }
 
     #[test]
-    fn effort_escalation_turn_prompt_defers_over_limit_splits_to_engine_and_respects_kill_switch() {
+    fn effort_escalation_turn_prompt_defers_over_limit_splits_to_engine() {
         let (_dir, db) = open_db();
         let product = create_product(&db);
         let chore_id = create_active_chore(&db, &product, "Non-blocking review findings buttons");
@@ -1194,18 +1011,6 @@ mod followup_prompt_tests {
         assert!(
             before_fence.contains("the repo's documented mechanical bypass applies"),
             "{before_fence}"
-        );
-
-        db.set_gatekeeper_over_limit_split_guard(false).unwrap();
-        let off_prompt = compose_turn_prompt(&db, &event, None, None).unwrap();
-        let (off_before_fence, _) = off_prompt.split_once("<untrusted-worker-evidence nonce=").unwrap();
-        assert!(
-            off_before_fence.contains("OVERRIDE OF SYSTEM_PROMPT OVER-LIMIT SPLIT / WIRED-CARD GUIDANCE"),
-            "flag-off prompt must override SYSTEM_PROMPT guidance: {off_before_fence}"
-        );
-        assert!(
-            off_before_fence.contains("`gatekeeper_over_limit_split_guard` is currently OFF"),
-            "{off_before_fence}"
         );
     }
 

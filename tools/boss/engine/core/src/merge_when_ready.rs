@@ -140,7 +140,7 @@ fn is_transient_gh_failure(output: &str) -> bool {
 /// to the current head SHA. Returns that SHA on success or an `Err` carrying
 /// a plain-language error when rejected, or [`WaitingForChecks`] when the
 /// caller must durably hold the approved head for the merge poller.
-pub async fn gh_merge_when_ready(pr_url: &str) -> Result<DirectMergeSuccess> {
+async fn gh_merge_when_ready(pr_url: &str) -> Result<DirectMergeSuccess> {
     gh_merge_when_ready_matching_head(pr_url, None).await
 }
 
@@ -152,7 +152,7 @@ pub async fn gh_merge_when_ready(pr_url: &str) -> Result<DirectMergeSuccess> {
 /// GitHub accepts anything if GitHub's view of the PR head does not match
 /// that SHA (preventing a lagged probe from re-introducing a pre-rebase SHA).
 /// When `None`, the current head is probed first as in [`gh_merge_when_ready`].
-pub async fn gh_merge_when_ready_matching_head(
+async fn gh_merge_when_ready_matching_head(
     pr_url: &str,
     expected_head_sha: Option<&str>,
 ) -> Result<DirectMergeSuccess> {
@@ -167,7 +167,7 @@ use orchestration::{GithubMergeClient, orchestrate};
 mod disarm;
 
 /// Remove queued and automatic merge requests, confirming GitHub's state.
-pub async fn gh_disarm_auto_merge(pr_url: &str) -> Result<()> {
+async fn gh_disarm_auto_merge(pr_url: &str) -> Result<()> {
     let github = disarm::Github {
         runner: &boss_github::gh_runner::CommandGhRunner,
     };
@@ -797,7 +797,7 @@ impl DirectMergeExecutor for CommandDirectMergeExecutor {
 }
 
 /// Whether GitHub still has a queued or automatic merge request for `pr_url`.
-pub async fn gh_auto_merge_enabled(pr_url: &str) -> Result<bool> {
+async fn gh_auto_merge_enabled(pr_url: &str) -> Result<bool> {
     use disarm::Client;
     let github = disarm::Github {
         runner: &boss_github::gh_runner::CommandGhRunner,

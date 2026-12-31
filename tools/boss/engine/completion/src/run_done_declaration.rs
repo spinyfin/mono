@@ -859,20 +859,16 @@ impl WorkerCompletionHandler {
                     .build(),
             )
         } else {
-            self.work_db
-                .as_ref()
-                .clone()
-                .with_design_plan_completion_gate(self.feature_flags.is_enabled("design_plan_completion_gate"))
-                .record_worker_pr_completion_with_extras(
-                    &execution.id,
-                    &pr_url,
-                    target,
-                    crate::work::WorkerPrCompletionExtras::builder()
-                        .maybe_pr_head_after(delivered_head.as_deref())
-                        .maybe_ci_acceptance(ci_acceptance)
-                        .completion_source(boss_protocol::execution_completion_source::PROPOSAL)
-                        .build(),
-                )
+            self.work_db.record_worker_pr_completion_with_extras(
+                &execution.id,
+                &pr_url,
+                target,
+                crate::work::WorkerPrCompletionExtras::builder()
+                    .maybe_pr_head_after(delivered_head.as_deref())
+                    .maybe_ci_acceptance(ci_acceptance)
+                    .completion_source(boss_protocol::execution_completion_source::PROPOSAL)
+                    .build(),
+            )
         };
         let completion = match completion_result {
             Ok(Some(completion)) => completion,

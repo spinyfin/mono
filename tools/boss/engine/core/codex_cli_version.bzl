@@ -25,7 +25,7 @@ Bump procedure:
    confirm the TUI prints `Running without the shared background server` and
    that no `codex app-server` process or `app-server-daemon/` directory
    appears for the run's CODEX_HOME (`--strict-config` forcing embedded mode
-   is what keeps the daemon away; see build_codex_command in
+   is what keeps the daemon away; see build_codex_command_with_options in
    driver/src/codex.rs); see
    tools/boss/docs/investigations/codex-0.160.1-qualification-2026-10-06.md
    for the harness and the checklist.

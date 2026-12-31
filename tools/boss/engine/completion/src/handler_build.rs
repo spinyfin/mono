@@ -417,14 +417,6 @@ impl WorkerCompletionHandler {
         self
     }
 
-    /// Whether the rung-1 engine-direct mechanical rebase is enabled on the
-    /// conflict-watch path. Read by the merge poller's conflict sweep to
-    /// decide whether to hand `on_conflict_detected` a live `CubeClient` for
-    /// the escalation ladder. Enabled by default; setting the flag to false disables it.
-    pub fn mechanical_rebase_enabled(&self) -> bool {
-        self.feature_flags.is_enabled("conflict_ladder_mechanical_rebase")
-    }
-
     /// Queue the rollout-gated immutable source capture after a lifecycle
     /// seam has already verified and bound a PR to this execution. The
     /// reconciler resolves revision executions to the owning root series.
@@ -615,14 +607,6 @@ impl WorkerCompletionHandler {
         self
     }
 
-    /// Whether the speculative conflict-prediction sweep is enabled (Layer 4).
-    /// Read by the merge poller's periodic loop to decide whether to
-    /// run `speculative_conflict::run_speculative_pass` alongside
-    /// the normal full sweep. Default OFF (see the flag registry).
-    pub fn speculative_conflict_prediction_enabled(&self) -> bool {
-        self.feature_flags.is_enabled("speculative_conflict_prediction")
-    }
-
     /// Whether the stacked-PR auto-structuring sweep is enabled (Layer 4).
     /// Read by the merge poller's periodic loop to decide whether to
     /// run `stacked_pr_structuring::run_stacking_pass` alongside the
@@ -736,8 +720,8 @@ impl WorkerCompletionHandler {
     /// Override the clock the auto-nudge debounce guard
     /// ([`crate::nudge_breaker::MIN_RENUDGE_INTERVAL`]) reads. See the
     /// `now_fn` field doc. `app.rs` does not need to call this — the
-    /// default real wall clock is correct for production.
-    #[cfg(any(test, feature = "test-support"))]
+    /// default real wall clock is correct for production. Public so test
+    /// facades linked against the production library can inject a clock.
     pub fn with_now_fn(mut self, now_fn: Arc<dyn Fn() -> std::time::Instant + Send + Sync>) -> Self {
         self.now_fn = now_fn;
         self
@@ -826,16 +810,8 @@ impl CompletionRequests for WorkerCompletionHandler {
         WorkerCompletionHandler::release_ci_continuation(self, row).await;
     }
 
-    fn speculative_conflict_prediction_enabled(&self) -> bool {
-        WorkerCompletionHandler::speculative_conflict_prediction_enabled(self)
-    }
-
     fn stacked_pr_auto_structuring_enabled(&self) -> bool {
         WorkerCompletionHandler::stacked_pr_auto_structuring_enabled(self)
-    }
-
-    fn mechanical_rebase_enabled(&self) -> bool {
-        WorkerCompletionHandler::mechanical_rebase_enabled(self)
     }
 
     fn review_batch_enqueuer(&self) -> &dyn ReviewBatchEnqueuer {

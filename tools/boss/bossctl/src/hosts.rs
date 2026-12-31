@@ -6,14 +6,10 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use boss_engine::host_provisioning::{RemoteProvisionOutcome, provision_remote_host};
 use boss_engine::host_registry::{Host, HostCapability};
-use boss_engine::remote_wrapper::expected_version;
-use boss_engine::work::WorkDb;
 use clap::Subcommand;
 
 use crate::hosts_api::{self, HostCommand};
-use crate::open_state_db;
 use boss_protocol::WrapperPushOutcome as EagerPushOutcome;
 use boss_protocol_client_operator::v1::AddHostRequest;
 
@@ -139,7 +135,7 @@ pub(crate) async fn hosts_add(
         tags,
         skip_wrapper_push,
     } = body;
-    let (host, caps, push_outcome) = if let Some(reply) = hosts_api::call(
+    let reply = hosts_api::call(
         socket_path,
         state_root.as_deref(),
         HostCommand::Add(AddHostRequest {
@@ -150,23 +146,9 @@ pub(crate) async fn hosts_add(
             skip_wrapper_push,
         }),
     )
-    .await?
-    {
-        let (host, outcome) = reply.required_host()?;
-        let (host, caps) = snapshot_parts(host);
-        (host, caps, outcome)
-    } else {
-        let db = open_state_db(state_root)?;
-        let host = db.add_host(&id, &ssh_target, pool_size, &tags)?;
-        let outcome = if skip_wrapper_push {
-            None
-        } else {
-            Some(eager_push_wrapper(&db, &host.id, &ssh_target, &SshHostProvisioner).await)
-        };
-        let host = db.get_host(&host.id)?.context("host disappeared after registration")?;
-        let caps = db.list_host_capabilities(&host.id)?;
-        (host, caps, outcome)
-    };
+    .await?;
+    let (host, push_outcome) = reply.required_host()?;
+    let (host, caps) = snapshot_parts(host);
     if json {
         let mut obj = host_to_json(&host, &caps);
         if let Some(outcome) = push_outcome.as_ref() {
@@ -198,84 +180,6 @@ pub(crate) async fn hosts_add(
     Ok(())
 }
 
-/// Provision a freshly-registered host and record the result on its row.
-///
-/// The remote sequence itself — control master, wrapper push, `cube`
-/// probe, capability discovery — lives in
-/// [`boss_engine::host_provisioning`] and is shared verbatim with the
-/// engine's `AddHost` RPC, so registering a host through the CLI and
-/// through the app cannot diverge. This function only maps the outcome to
-/// the CLI's reporting shape and performs the DB writes it implies.
-#[async_trait::async_trait]
-trait HostProvisioner: Send + Sync {
-    async fn provision(&self, host_id: &str, ssh_target: &str) -> RemoteProvisionOutcome;
-}
-
-struct SshHostProvisioner;
-
-#[async_trait::async_trait]
-impl HostProvisioner for SshHostProvisioner {
-    async fn provision(&self, host_id: &str, ssh_target: &str) -> RemoteProvisionOutcome {
-        provision_remote_host(host_id, ssh_target).await
-    }
-}
-
-async fn eager_push_wrapper(
-    db: &WorkDb,
-    host_id: &str,
-    ssh_target: &str,
-    provisioner: &dyn HostProvisioner,
-) -> EagerPushOutcome {
-    match provisioner.provision(host_id, ssh_target).await {
-        RemoteProvisionOutcome::Ok { capabilities } => {
-            // A successful provision is a real contact with the host, so
-            // record the complete healthy state before callers re-read the
-            // row to render their summary.
-            if let Err(err) = db.record_host_contact_success(host_id) {
-                eprintln!("bossctl: warning: failed to record successful contact for {host_id}: {err:#}");
-            }
-            if let Err(err) = db.replace_auto_host_capabilities(host_id, &capabilities) {
-                eprintln!("bossctl: warning: failed to persist discovered capabilities for {host_id}: {err:#}");
-            }
-            EagerPushOutcome::Ok {
-                version: expected_version(),
-                capabilities,
-            }
-        }
-        RemoteProvisionOutcome::Skipped { reason } => EagerPushOutcome::Skipped { reason },
-        RemoteProvisionOutcome::Failed { kind, detail } => {
-            // Every failure arm records both: a disabled host with an empty
-            // `last_error` gives the operator nothing to act on.
-            let _ = db.set_host_enabled(host_id, false);
-            let _ = db.set_host_last_error(host_id, Some(&detail));
-            EagerPushOutcome::Failed {
-                kind: kind.to_owned(),
-                detail,
-            }
-        }
-    }
-}
-
-async fn probe_host_with(
-    db: &WorkDb,
-    id: &str,
-    provisioner: &dyn HostProvisioner,
-) -> Result<(EagerPushOutcome, Host, Vec<HostCapability>)> {
-    let host = db.get_host(id)?.context("host not found")?;
-    let ssh_target = host
-        .ssh_target
-        .as_deref()
-        .context("the built-in local host does not need remote probing")?;
-
-    let outcome = eager_push_wrapper(db, id, ssh_target, provisioner).await;
-    if matches!(outcome, EagerPushOutcome::Ok { .. }) {
-        db.set_host_enabled(id, true)?;
-    }
-    let host = db.get_host(id)?.context("host disappeared after probe")?;
-    let caps = db.list_host_capabilities(id)?;
-    Ok((outcome, host, caps))
-}
-
 /// Re-run provisioning and discovery for an existing remote host.
 pub(crate) async fn hosts_probe(
     socket_path: &Option<String>,
@@ -283,16 +187,10 @@ pub(crate) async fn hosts_probe(
     state_root: Option<PathBuf>,
     id: String,
 ) -> Result<()> {
-    let (outcome, host, caps) = if let Some(reply) =
-        hosts_api::call(socket_path, state_root.as_deref(), HostCommand::Probe(id.clone())).await?
-    {
-        let (host, outcome) = reply.required_host()?;
-        let (host, caps) = snapshot_parts(host);
-        (outcome.context("engine response is missing wrapper_push")?, host, caps)
-    } else {
-        let db = open_state_db(state_root)?;
-        probe_host_with(&db, &id, &SshHostProvisioner).await?
-    };
+    let reply = hosts_api::call(socket_path, state_root.as_deref(), HostCommand::Probe(id.clone())).await?;
+    let (host, outcome) = reply.required_host()?;
+    let (host, caps) = snapshot_parts(host);
+    let outcome = outcome.context("engine response is missing wrapper_push")?;
     if json {
         let mut obj = host_to_json(&host, &caps);
         obj["wrapper_push"] = serde_json::to_value(&outcome).unwrap_or(serde_json::Value::Null);
@@ -316,21 +214,12 @@ pub(crate) async fn hosts_list(
     state_root: Option<PathBuf>,
     only_enabled: bool,
 ) -> Result<()> {
-    let hosts = if let Some(reply) =
-        hosts_api::call(socket_path, state_root.as_deref(), HostCommand::List(only_enabled)).await?
-    {
-        reply.hosts.into_iter().map(snapshot_parts).collect::<Vec<_>>()
-    } else {
-        let db = open_state_db(state_root)?;
-        db.list_hosts()?
-            .into_iter()
-            .filter(|host| !only_enabled || host.enabled)
-            .map(|host| {
-                let caps = db.list_host_capabilities(&host.id).unwrap_or_default();
-                (host, caps)
-            })
-            .collect()
-    };
+    let hosts = hosts_api::call(socket_path, state_root.as_deref(), HostCommand::List(only_enabled))
+        .await?
+        .hosts
+        .into_iter()
+        .map(snapshot_parts)
+        .collect::<Vec<_>>();
     if json {
         let arr: Vec<_> = hosts.iter().map(|(host, caps)| host_to_json(host, caps)).collect();
         println!("{}", serde_json::json!({ "hosts": arr }));
@@ -350,19 +239,11 @@ pub(crate) async fn hosts_show(
     state_root: Option<PathBuf>,
     id: String,
 ) -> Result<()> {
-    let found = if let Some(mut reply) =
-        hosts_api::call(socket_path, state_root.as_deref(), HostCommand::Get(id.clone())).await?
-    {
-        reply.hosts.pop().map(snapshot_parts)
-    } else {
-        let db = open_state_db(state_root)?;
-        db.get_host(&id)?
-            .map(|host| {
-                let caps = db.list_host_capabilities(&host.id)?;
-                Ok::<_, anyhow::Error>((host, caps))
-            })
-            .transpose()?
-    };
+    let found = hosts_api::call(socket_path, state_root.as_deref(), HostCommand::Get(id.clone()))
+        .await?
+        .hosts
+        .pop()
+        .map(snapshot_parts);
     match found {
         None => {
             if json {
@@ -389,23 +270,16 @@ pub(crate) async fn hosts_tag_add(
     id: String,
     tags: Vec<String>,
 ) -> Result<()> {
-    let (host, caps) = if let Some(reply) = hosts_api::call(
-        socket_path,
-        state_root.as_deref(),
-        HostCommand::Tags(id.clone(), tags.clone(), Vec::new()),
-    )
-    .await?
-    {
-        snapshot_parts(reply.required_host()?.0)
-    } else {
-        let db = open_state_db(state_root)?;
-        for tag in &tags {
-            db.add_user_host_capability(&id, tag)?;
-        }
-        let host = db.get_host(&id)?.context("host disappeared after update")?;
-        let caps = db.list_host_capabilities(&id)?;
-        (host, caps)
-    };
+    let (host, caps) = snapshot_parts(
+        hosts_api::call(
+            socket_path,
+            state_root.as_deref(),
+            HostCommand::Tags(id.clone(), tags.clone(), Vec::new()),
+        )
+        .await?
+        .required_host()?
+        .0,
+    );
     if json {
         println!("{}", host_to_json(&host, &caps));
     } else {
@@ -422,23 +296,16 @@ pub(crate) async fn hosts_tag_remove(
     id: String,
     tags: Vec<String>,
 ) -> Result<()> {
-    let (host, caps) = if let Some(reply) = hosts_api::call(
-        socket_path,
-        state_root.as_deref(),
-        HostCommand::Tags(id.clone(), Vec::new(), tags.clone()),
-    )
-    .await?
-    {
-        snapshot_parts(reply.required_host()?.0)
-    } else {
-        let db = open_state_db(state_root)?;
-        for tag in &tags {
-            db.remove_user_host_capability(&id, tag)?;
-        }
-        let host = db.get_host(&id)?.context("host disappeared after update")?;
-        let caps = db.list_host_capabilities(&id)?;
-        (host, caps)
-    };
+    let (host, caps) = snapshot_parts(
+        hosts_api::call(
+            socket_path,
+            state_root.as_deref(),
+            HostCommand::Tags(id.clone(), Vec::new(), tags.clone()),
+        )
+        .await?
+        .required_host()?
+        .0,
+    );
     if json {
         println!("{}", host_to_json(&host, &caps));
     } else {
@@ -455,21 +322,16 @@ pub(crate) async fn hosts_set_enabled(
     id: String,
     enabled: bool,
 ) -> Result<()> {
-    let (host, caps) = if let Some(reply) = hosts_api::call(
-        socket_path,
-        state_root.as_deref(),
-        HostCommand::SetEnabled(id.clone(), enabled),
-    )
-    .await?
-    {
-        snapshot_parts(reply.required_host()?.0)
-    } else {
-        let db = open_state_db(state_root)?;
-        db.set_host_enabled(&id, enabled)?;
-        let host = db.get_host(&id)?.context("host disappeared after update")?;
-        let caps = db.list_host_capabilities(&id)?;
-        (host, caps)
-    };
+    let (host, caps) = snapshot_parts(
+        hosts_api::call(
+            socket_path,
+            state_root.as_deref(),
+            HostCommand::SetEnabled(id.clone(), enabled),
+        )
+        .await?
+        .required_host()?
+        .0,
+    );
     if json {
         println!("{}", host_to_json(&host, &caps));
     } else {
@@ -485,12 +347,7 @@ pub(crate) async fn hosts_remove(
     state_root: Option<PathBuf>,
     id: String,
 ) -> Result<()> {
-    if hosts_api::call(socket_path, state_root.as_deref(), HostCommand::Remove(id.clone()))
-        .await?
-        .is_none()
-    {
-        open_state_db(state_root)?.remove_host(&id)?;
-    }
+    hosts_api::call(socket_path, state_root.as_deref(), HostCommand::Remove(id.clone())).await?;
     if json {
         println!("{}", serde_json::json!({ "status": "removed", "id": id }));
     } else {
@@ -606,17 +463,6 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    struct SuccessProvisioner;
-
-    #[async_trait::async_trait]
-    impl HostProvisioner for SuccessProvisioner {
-        async fn provision(&self, _host_id: &str, _ssh_target: &str) -> RemoteProvisionOutcome {
-            RemoteProvisionOutcome::Ok {
-                capabilities: vec!["os=macos".to_owned(), "arch=arm64".to_owned()],
-            }
-        }
-    }
-
     /// Build a `Host` fixture. Callers override the fields that matter to
     /// each test (ssh_target, last_seen_at, last_error_text,
     /// consecutive_failures, enabled) so the formatting/serialization
@@ -640,31 +486,6 @@ mod tests {
             capability: capability.to_owned(),
             source: source.to_owned(),
         }
-    }
-
-    #[tokio::test]
-    async fn probe_re_reads_healthy_host_after_successful_provision() {
-        let db = WorkDb::open(":memory:".into()).unwrap();
-        db.add_host("anaplian", "user@anaplian", 3, &[]).unwrap();
-        db.record_host_dispatch_failure("anaplian", "prior connection failure")
-            .unwrap();
-
-        let (outcome, host, caps) = probe_host_with(&db, "anaplian", &SuccessProvisioner).await.unwrap();
-
-        assert!(matches!(outcome, EagerPushOutcome::Ok { .. }));
-        assert!(host.enabled);
-        assert!(host.last_seen_at.is_some());
-        assert_eq!(host.last_error_text, None);
-        assert_eq!(host.consecutive_failures, 0);
-        assert_eq!(
-            caps.into_iter()
-                .map(|cap| (cap.capability, cap.source))
-                .collect::<Vec<_>>(),
-            vec![
-                ("arch=arm64".to_owned(), "auto".to_owned()),
-                ("os=macos".to_owned(), "auto".to_owned()),
-            ],
-        );
     }
 
     // ---- host_to_json ------------------------------------------------------

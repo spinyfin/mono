@@ -225,6 +225,8 @@ struct Inputs {
     #[builder(default)]
     cycle_decisions: HashSet<String>,
     #[builder(default)]
+    uncreated_comment_revisions: HashMap<String, i64>,
+    #[builder(default)]
     live: HashMap<String, Vec<LiveExecution>>,
     /// Open typed question and follow-up groups by the task they are
     /// associated with: `(group id, kind, state, created_at)`.
@@ -237,11 +239,21 @@ struct Inputs {
     /// Merge evidence rows by root task: `(canonical pr url, observed_at)`.
     #[builder(default)]
     evidence: HashMap<String, Vec<(String, String)>>,
+    /// Unfinished, unparked human-driven root tasks with no unfinished
+    /// dependency.
+    #[builder(default)]
+    human_tasks: HashSet<String>,
 }
 
-fn read_inputs(conn: &Connection, families: &BTreeMap<&str, FamilyCards<'_>>) -> Result<Inputs> {
+fn read_inputs(
+    conn: &Connection,
+    families: &BTreeMap<&str, FamilyCards<'_>>,
+    tasks: &[Task],
+    chores: &[Task],
+) -> Result<Inputs> {
     let mut inputs = Inputs::builder()
         .owner_question_priority(crate::owner_question_placement::enabled(conn)?)
+        .human_tasks(crate::status_reason::actionable_human_tasks(conn, tasks, chores)?)
         .build();
     let open_members = id_array(
         &families
@@ -339,6 +351,10 @@ fn read_inputs(conn: &Connection, families: &BTreeMap<&str, FamilyCards<'_>>) ->
          SELECT work_item_id, id, 'cycle_decision', 'open', created_at FROM work_attention_items
          WHERE work_item_id IN (SELECT value FROM json_each(?1))
            AND kind = 'pr_review_cycle_bound' AND status = 'open'
+         UNION ALL
+         SELECT work_item_id, id, 'comment_revision_uncreated', 'open', created_at FROM work_attention_items
+         WHERE work_item_id IN (SELECT value FROM json_each(?1))
+           AND kind = 'comment_revision_uncreated' AND status = 'open'
          ORDER BY created_at ASC, id ASC",
     )?;
     let rows = stmt.query_map([&questions_for], |row| {
@@ -354,6 +370,13 @@ fn read_inputs(conn: &Connection, families: &BTreeMap<&str, FamilyCards<'_>>) ->
         let (task_id, id, kind, state, created_at) = row?;
         if kind == "cycle_decision" {
             inputs.cycle_decisions.insert(task_id);
+            continue;
+        }
+        if kind == "comment_revision_uncreated" {
+            inputs
+                .uncreated_comment_revisions
+                .entry(task_id)
+                .or_insert_with(|| epoch(&created_at));
             continue;
         }
         let state = if state == "open" {
@@ -411,7 +434,7 @@ fn project(
 ) -> Result<HashMap<String, NavigatorProjection>> {
     let extras = load_off_board_family_members(conn, tasks, chores)?;
     let families = group_families(tasks, chores, &extras);
-    let inputs = read_inputs(conn, &families)?;
+    let inputs = read_inputs(conn, &families, tasks, chores)?;
     let mut projections = HashMap::new();
     for family in families.values() {
         // Automation-owned work stays out of the Work view, as it does the board.
@@ -697,6 +720,14 @@ fn attentions(task: &Task, runtime: Option<&TaskRuntime>, inputs: &Inputs) -> Ve
     if task.status.is_terminal() {
         return attentions;
     }
+    if inputs.human_tasks.contains(&task.id) {
+        attentions.push(nav::Attention {
+            id: format!("human_task:{}", task.id),
+            kind: nav::HumanAction::HumanTask,
+            state: nav::AttentionState::Open,
+            actionable_since: epoch(&task.created_at),
+        });
+    }
     // A worker or its recovery stopped and the engine says a person must act,
     // or automatic CI repair ran out of attempts.
     let since = |runtime: Option<&TaskRuntime>| {
@@ -724,6 +755,14 @@ fn attentions(task: &Task, runtime: Option<&TaskRuntime>, inputs: &Inputs) -> Ve
             kind: nav::HumanAction::Intervention,
             state: nav::AttentionState::Open,
             actionable_since: epoch(&task.updated_at),
+        });
+    }
+    if let Some(&created_at) = inputs.uncreated_comment_revisions.get(&task.id) {
+        attentions.push(nav::Attention {
+            id: format!("intervention:{}:comment_revision_uncreated", task.id),
+            kind: nav::HumanAction::Intervention,
+            state: nav::AttentionState::Open,
+            actionable_since: created_at,
         });
     }
     attentions
@@ -1091,6 +1130,7 @@ fn wire_human(action: nav::HumanAction) -> boss_protocol::NavigatorHumanAction {
         nav::HumanAction::Question => boss_protocol::NavigatorHumanAction::Question,
         nav::HumanAction::Input => boss_protocol::NavigatorHumanAction::Input,
         nav::HumanAction::Intervention => boss_protocol::NavigatorHumanAction::Intervention,
+        nav::HumanAction::HumanTask => boss_protocol::NavigatorHumanAction::HumanTask,
         nav::HumanAction::Review => boss_protocol::NavigatorHumanAction::Review,
         nav::HumanAction::Merge => boss_protocol::NavigatorHumanAction::Merge,
     }
@@ -1206,11 +1246,17 @@ fn question_reason_label(
         boss_protocol::NavigatorReason::Human {
             action: boss_protocol::NavigatorHumanAction::Intervention
         }
-    ) && actions.iter().any(|action| {
-        matches!(action,
-        nav::Action::Attention { attention_id, .. } if attention_id.ends_with(":human_review"))
-    }) {
-        return Some("Review decision".into());
+    ) {
+        for action in actions {
+            if let nav::Action::Attention { attention_id, .. } = action {
+                if attention_id.ends_with(":human_review") {
+                    return Some("Review decision".into());
+                }
+                if attention_id.ends_with(":comment_revision_uncreated") {
+                    return Some("Comment revision needed".into());
+                }
+            }
+        }
     }
     if !matches!(
         reason,

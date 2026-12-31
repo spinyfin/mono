@@ -231,7 +231,7 @@ struct OperatorQuestionItemChoiceButtons: View {
                 .help(choice)
                 .accessibilityAddTraits(selected ? .isSelected : [])
                 .accessibilityIdentifier("operator-question-item-\(itemID)-choice-\(index)")
-                if let effect = index == 0 ? scopeDeferral?.confirmEffect : scopeDeferral?.rejectEffect {
+                if let effect = scopeDeferral?.effect(ofChoiceAt: index, count: choices.count) {
                     Text(effect)
                         .font(.caption)
                         .foregroundStyle(.secondary)

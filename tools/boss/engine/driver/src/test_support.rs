@@ -27,10 +27,11 @@ use super::{
 };
 
 thread_local! {
+    pub(crate) static OPENCODE_TEXT_PROGRESS_BATCHING_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
     pub(crate) static OPENCODE_HOMES_OVERRIDE: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
     pub(crate) static BEDROCK_OPENCODE_SKIP_LOW_REASONING_EFFORT_OVERRIDE: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
-    pub(crate) static AGY_HELIUM_DEFAULT_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(crate) static RESTRICTED_POSTURE_GATE_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(crate) static CLAUDE_CONFIG_PATH: std::cell::RefCell<Option<std::path::PathBuf>> = const {
         std::cell::RefCell::new(None)
@@ -95,23 +96,23 @@ impl Drop for RestrictedPostureGateOverride {
 }
 
 /// Thread-scoped switch for current-thread runtime tests of the
-/// `agy_helium_default` flag. Set/unset RPCs update this override instead of
+/// `opencode_text_progress_batching` flag. Set/unset RPCs update this override instead of
 /// racing unrelated tests' process-wide selection.
-pub struct AgyHeliumDefaultOverride {
+pub struct OpencodeTextProgressBatchingOverride {
     prior: Option<bool>,
     _thread: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
-pub fn agy_helium_default_override(enabled: bool) -> AgyHeliumDefaultOverride {
-    AgyHeliumDefaultOverride {
-        prior: AGY_HELIUM_DEFAULT_OVERRIDE.with(|value| value.replace(Some(enabled))),
+pub fn opencode_text_progress_batching_override(enabled: bool) -> OpencodeTextProgressBatchingOverride {
+    OpencodeTextProgressBatchingOverride {
+        prior: OPENCODE_TEXT_PROGRESS_BATCHING_OVERRIDE.with(|value| value.replace(Some(enabled))),
         _thread: std::marker::PhantomData,
     }
 }
 
-impl Drop for AgyHeliumDefaultOverride {
+impl Drop for OpencodeTextProgressBatchingOverride {
     fn drop(&mut self) {
-        AGY_HELIUM_DEFAULT_OVERRIDE.with(|value| value.set(self.prior));
+        OPENCODE_TEXT_PROGRESS_BATCHING_OVERRIDE.with(|value| value.set(self.prior));
     }
 }
 

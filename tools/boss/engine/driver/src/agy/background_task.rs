@@ -6,7 +6,9 @@
 //! `boss_engine_completion` on top of `boss_transcript_tail`.
 
 use std::collections::{HashMap, VecDeque};
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 
 use serde_json::Value;
 
@@ -38,7 +40,8 @@ impl BackgroundTaskCorrelation {
         self.pending_launches.clear();
     }
 
-    pub fn has_unmatched_running(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn has_unmatched_running(&self) -> bool {
         !self.active_tasks.is_empty() || !self.anonymous_running_epochs.is_empty()
     }
 
@@ -73,7 +76,8 @@ impl BackgroundTaskCorrelation {
     }
 
     /// Task log paths recorded on currently active `RUNNING` rows.
-    pub fn active_log_paths(&self) -> impl Iterator<Item = &Path> {
+    #[cfg(test)]
+    pub(crate) fn active_log_paths(&self) -> impl Iterator<Item = &Path> {
         self.active_tasks.values().filter_map(|task| task.log_path.as_deref())
     }
 

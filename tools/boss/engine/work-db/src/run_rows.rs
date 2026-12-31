@@ -546,12 +546,11 @@ impl WorkDb {
         execution_id: &str,
         run_id: &str,
     ) -> Result<Option<(Option<String>, Option<String>)>> {
-        let conn = self.connect()?;
-        let mut stmt = conn
-            .prepare_cached("SELECT transcript_path, finished_at FROM work_runs WHERE id = ?1 AND execution_id = ?2")?;
-        stmt.query_row(params![run_id, execution_id], |row| Ok((row.get(0)?, row.get(1)?)))
-            .optional()
-            .map_err(Into::into)
+        self.query_opt(
+            "SELECT transcript_path, finished_at FROM work_runs WHERE id = ?1 AND execution_id = ?2",
+            params![run_id, execution_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
     }
 
     /// Atomically claim the one current provider session id for an execution.
@@ -812,16 +811,14 @@ impl WorkDb {
     /// for a local pane slot. When the same slot has been reused, the newest
     /// local row is the current occupant.
     pub fn latest_local_execution_id_for_agent_id(&self, agent_id: &str) -> Result<Option<String>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare_cached(
+        self.query_opt(
             "SELECT execution_id FROM work_runs
              WHERE host_id = 'local' AND agent_id = ?1
              ORDER BY created_at DESC, id DESC
              LIMIT 1",
-        )?;
-        stmt.query_row(params![agent_id], |row| row.get(0))
-            .optional()
-            .map_err(Into::into)
+            params![agent_id],
+            |row| row.get(0),
+        )
     }
 
     /// `agent_id` of the newest local `work_runs` row for `execution_id`,
@@ -1231,13 +1228,13 @@ impl WorkDb {
     /// [`resolve_run_id_for_execution_hooks`] uses, so a resumed execution
     /// yields its current run rather than an ancient one.
     pub fn list_live_remote_runs(&self) -> Result<Vec<RemoteRunHandle>> {
-        let conn = self.connect()?;
         // Driven from unfinished executions through the status index, then
         // the preferred run of each. Starting from `host_id != 'local'`
         // would visit every historical remote run, settled or live.
         let unfinished = super::recurring_read_indexes::unfinished_execution_statuses_sql();
-        let mut stmt = conn.prepare(&format!(
-            "SELECT r.id, r.execution_id, r.host_id, r.remote_pid
+        self.query_vec(
+            &format!(
+                "SELECT r.id, r.execution_id, r.host_id, r.remote_pid
              FROM work_executions e INDEXED BY work_executions_ready_idx
              CROSS JOIN work_runs r ON r.id = (
                    SELECT r2.id FROM work_runs r2
@@ -1250,21 +1247,18 @@ impl WorkDb {
                )
              WHERE e.status IN ({unfinished})
                AND r.host_id != 'local'
-             ORDER BY r.created_at ASC, r.id ASC",
-        ))?;
-        let rows = stmt.query_map([], |row| {
-            Ok(RemoteRunHandle {
-                run_id: row.get(0)?,
-                execution_id: row.get(1)?,
-                host_id: row.get(2)?,
-                remote_pid: row.get(3)?,
-            })
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+             ORDER BY r.created_at ASC, r.id ASC"
+            ),
+            [],
+            |row| {
+                Ok(RemoteRunHandle {
+                    run_id: row.get(0)?,
+                    execution_id: row.get(1)?,
+                    host_id: row.get(2)?,
+                    remote_pid: row.get(3)?,
+                })
+            },
+        )
     }
 
     /// The latest run of `execution_id` when it was dispatched to a remote
@@ -1298,12 +1292,11 @@ impl WorkDb {
     /// cleanup also has a bounded fallback. No-pid rows stop matching after
     /// persona release. Tmux-owned executions are excluded.
     pub fn terminal_remote_cleanup_runs(&self) -> Result<Vec<RemoteRunHandle>> {
-        let conn = self.connect()?;
         // Driven from the rows that still hold a resource: finished
         // executions with a cube lease, and runs with an active persona.
         // Starting from every remote run would visit settled history that
         // holds neither.
-        let mut stmt = conn.prepare(
+        let ids: Vec<String> = self.query_vec(
             "SELECT DISTINCT r.execution_id FROM (
                    SELECT id FROM work_executions INDEXED BY work_executions_terminal_lease_idx
                    WHERE status IN ('completed', 'failed', 'abandoned', 'cancelled', 'orphaned')
@@ -1324,12 +1317,9 @@ impl WorkDb {
                AND NOT EXISTS (SELECT 1 FROM work_runs t
                    WHERE t.execution_id = r.execution_id AND t.tmux_spawn_token IS NOT NULL)
              ORDER BY r.created_at ASC, r.id ASC",
+            [],
+            |row| row.get(0),
         )?;
-        let ids = stmt
-            .query_map([], |row| row.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        drop(stmt);
-        drop(conn);
         let mut out = Vec::new();
         for id in ids {
             if let Some(handle) = self.latest_remote_run_for_execution(&id)? {

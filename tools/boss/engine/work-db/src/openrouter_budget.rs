@@ -1,3 +1,4 @@
+use boss_engine_driver::opencode::openrouter_models::{self, OpenRouterModel, TokenRatesMicroUsd};
 use boss_engine_storage_values::provider_requests::OPENROUTER_GATEWAY;
 use boss_engine_utils::iso8601::{format_epoch_iso8601, parse_stored_timestamp};
 use boss_protocol::{
@@ -7,15 +8,13 @@ use boss_protocol::{
 #[cfg(test)]
 use chrono::{Datelike, FixedOffset, NaiveDate, TimeZone};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use std::collections::HashMap;
 
 use super::*;
 
 pub const METADATA_KEY_OPENROUTER_WEEKLY_BUDGET_USD: &str = "openrouter_weekly_budget_usd";
 pub const OPENROUTER_WEEKLY_BUDGET_UNAVAILABLE_RECHECK_SECS: i64 = 60;
 pub const OPENROUTER_UNMEASURED_RUN_RESERVATION_MICROUSD: i64 = 500_000;
-pub const OPENROUTER_ESTIMATE_INPUT_MICROUSD_PER_MILLION: i128 = 100_000;
-pub const OPENROUTER_ESTIMATE_CACHE_READ_MICROUSD_PER_MILLION: i128 = 2_500;
-pub const OPENROUTER_ESTIMATE_OUTPUT_MICROUSD_PER_MILLION: i128 = 375_000;
 const MICROS_PER_MILLION: i128 = 1_000_000;
 const NANOS_PER_MICROUSD: i128 = 1_000;
 
@@ -137,6 +136,8 @@ fn unavailable_status(window: WeekWindow, limit_usd: Option<u32>, reason: String
 #[builder(on(String, into))]
 struct RunRow {
     id: String,
+    run_model: Option<String>,
+    execution_model: Option<String>,
     status: String,
     provider_never_reached: bool,
     created_at: String,
@@ -146,7 +147,12 @@ struct RunRow {
     output_tokens: Option<i64>,
     cache_creation_tokens: Option<i64>,
     cache_read_tokens: Option<i64>,
-    request_rows: i64,
+}
+
+#[derive(Debug, Clone, bon::Builder)]
+#[builder(on(String, into))]
+struct ProviderRow {
+    serving_provider: String,
     requests: i64,
     failed: i64,
     uncosted: i64,
@@ -155,6 +161,14 @@ struct RunRow {
     cache_write_tokens: i64,
     completion_tokens: i64,
     reported_cost_nanos: i64,
+}
+
+sql_table_mapper! {
+    const PROVIDER_ROW_COLUMNS columns "p.";
+    fn map_provider_row -> ProviderRow {
+        serving_provider, requests, failed, uncosted, prompt_tokens, cached_tokens, cache_write_tokens,
+        completion_tokens, reported_cost_nanos,
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -184,15 +198,11 @@ impl PricedTokens {
         }
     }
 
-    fn estimate_microusd(self) -> i64 {
+    fn estimate_microusd(self, rates: TokenRatesMicroUsd) -> i64 {
         let micros = i128::from(self.net_input.max(0))
-            .saturating_mul(OPENROUTER_ESTIMATE_INPUT_MICROUSD_PER_MILLION)
-            .saturating_add(
-                i128::from(self.cache_read.max(0)).saturating_mul(OPENROUTER_ESTIMATE_CACHE_READ_MICROUSD_PER_MILLION),
-            )
-            .saturating_add(
-                i128::from(self.output.max(0)).saturating_mul(OPENROUTER_ESTIMATE_OUTPUT_MICROUSD_PER_MILLION),
-            );
+            .saturating_mul(rates.input)
+            .saturating_add(i128::from(self.cache_read.max(0)).saturating_mul(rates.cache_read))
+            .saturating_add(i128::from(self.output.max(0)).saturating_mul(rates.output));
         i64::try_from(div_ceil_positive(micros, MICROS_PER_MILLION)).unwrap_or(i64::MAX)
     }
 }
@@ -207,15 +217,41 @@ fn run_tokens(run: &RunRow) -> PricedTokens {
     }
 }
 
-fn request_tokens(run: &RunRow) -> PricedTokens {
+fn provider_row_tokens(row: &ProviderRow) -> PricedTokens {
     PricedTokens {
-        net_input: run
+        net_input: row
             .prompt_tokens
-            .saturating_sub(run.cached_tokens)
-            .saturating_sub(run.cache_write_tokens),
-        cache_read: run.cached_tokens,
-        output: run.completion_tokens,
+            .saturating_sub(row.cached_tokens)
+            .saturating_sub(row.cache_write_tokens),
+        cache_read: row.cached_tokens,
+        output: row.completion_tokens,
     }
+}
+
+/// The model a run is priced at: the first recorded name the table knows. A run
+/// that records no model is priced as DeepSeek. One that records only unknown
+/// names is priced at the dearest model, so it cannot understate spend.
+fn resolve_run_model(run: &RunRow) -> &'static OpenRouterModel {
+    let mut recorded = [run.run_model.as_deref(), run.execution_model.as_deref()]
+        .into_iter()
+        .flatten()
+        .filter(|model| !model.is_empty() && *model != "<synthetic>")
+        .peekable();
+    if recorded.peek().is_none() {
+        return &openrouter_models::DEEPSEEK_FLASH;
+    }
+    recorded.find_map(openrouter_models::find).unwrap_or_else(dearest_model)
+}
+
+fn dearest_model() -> &'static OpenRouterModel {
+    openrouter_models::OpenRouterModelId::ALL
+        .iter()
+        .map(|&model| openrouter_models::definition(model))
+        .max_by_key(|model| {
+            let rates = model.fallback_estimate_rates;
+            (rates.output, rates.input)
+        })
+        .unwrap_or(&openrouter_models::DEEPSEEK_FLASH)
 }
 
 fn has_run_tokens(run: &RunRow) -> bool {
@@ -256,26 +292,13 @@ fn touches_week(run: &RunRow, window: &WeekWindow) -> std::result::Result<bool, 
     Ok(start < window.resets_at_epoch_s && ended_in_or_after_week)
 }
 
-fn query_runs(conn: &Connection) -> Result<Vec<RunRow>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT wr.id, wr.status, wr.provider_never_reached, wr.created_at, wr.started_at, wr.finished_at,
-                wr.input_tokens, wr.output_tokens, wr.cache_creation_tokens, wr.cache_read_tokens,
-                COALESCE(p.row_count, 0), COALESCE(p.requests, 0), COALESCE(p.failed, 0),
-                COALESCE(p.uncosted, 0), COALESCE(p.prompt_tokens, 0), COALESCE(p.cached_tokens, 0),
-                COALESCE(p.cache_write_tokens, 0), COALESCE(p.completion_tokens, 0),
-                COALESCE(p.reported_cost_nanos, 0)
+/// The read used while the week-scoped one is switched off: every run ever
+/// made, filtered to the OpenRouter ones.
+const ALL_RUNS_SQL: &str = "SELECT wr.id, wr.model, we.model, wr.status, wr.provider_never_reached,
+                wr.created_at, wr.started_at, wr.finished_at,
+                wr.input_tokens, wr.output_tokens, wr.cache_creation_tokens, wr.cache_read_tokens
            FROM work_runs wr
            JOIN work_executions we ON we.id = wr.execution_id
-           LEFT JOIN (
-               SELECT run_id, COUNT(*) AS row_count, SUM(requests) AS requests, SUM(failed) AS failed,
-                      SUM(uncosted) AS uncosted, SUM(prompt_tokens) AS prompt_tokens,
-                      SUM(cached_tokens) AS cached_tokens, SUM(cache_write_tokens) AS cache_write_tokens,
-                      SUM(completion_tokens) AS completion_tokens,
-                      SUM(reported_cost_nanos) AS reported_cost_nanos
-                 FROM run_provider_requests
-                WHERE gateway = ?1
-                GROUP BY run_id
-           ) p ON p.run_id = wr.id
           WHERE we.driver = ?2
              OR (we.driver IS NULL AND EXISTS (
                  SELECT 1 FROM execution_driver_decisions d
@@ -285,32 +308,83 @@ fn query_runs(conn: &Connection) -> Result<Vec<RunRow>> {
                  SELECT 1 FROM run_provider_requests gateway_rows
                   WHERE gateway_rows.run_id = wr.id AND gateway_rows.gateway = ?1
              )
-          ORDER BY wr.id",
-    )?;
-    let rows = stmt.query_map(params![OPENROUTER_GATEWAY, DRIVER_SLUG_OPENROUTER], |row| {
+          ORDER BY wr.id";
+
+fn week_scoped_read_enabled(conn: &Connection) -> bool {
+    conn.query_row(
+        "SELECT value FROM metadata WHERE key = ?1",
+        [boss_feature_flags::OPENROUTER_WEEK_SCOPED_SPEND_READ_FLAG],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .is_none_or(|value| value != "false")
+}
+
+/// The OpenRouter runs that may touch `window`. The caller still applies
+/// [`touches_week`].
+fn query_runs(conn: &Connection, window: &WeekWindow, week_scoped: bool) -> Result<Vec<RunRow>> {
+    let mut stmt = conn.prepare_cached(if week_scoped {
+        crate::openrouter_run_index::WEEK_RUNS_SQL
+    } else {
+        ALL_RUNS_SQL
+    })?;
+    let bindings: [&dyn rusqlite::ToSql; 2] = if week_scoped {
+        [&OPENROUTER_GATEWAY, &window.start_epoch_s]
+    } else {
+        [&OPENROUTER_GATEWAY, &DRIVER_SLUG_OPENROUTER]
+    };
+    let rows = stmt.query_map(bindings, |row| {
         Ok(RunRow {
             id: row.get(0)?,
-            status: row.get(1)?,
-            provider_never_reached: row.get::<_, i64>(2)? != 0,
-            created_at: row.get(3)?,
-            started_at: row.get(4)?,
-            finished_at: row.get(5)?,
-            input_tokens: row.get(6)?,
-            output_tokens: row.get(7)?,
-            cache_creation_tokens: row.get(8)?,
-            cache_read_tokens: row.get(9)?,
-            request_rows: row.get(10)?,
-            requests: row.get(11)?,
-            failed: row.get(12)?,
-            uncosted: row.get(13)?,
-            prompt_tokens: row.get(14)?,
-            cached_tokens: row.get(15)?,
-            cache_write_tokens: row.get(16)?,
-            completion_tokens: row.get(17)?,
-            reported_cost_nanos: row.get(18)?,
+            run_model: row.get(1)?,
+            execution_model: row.get(2)?,
+            status: row.get(3)?,
+            provider_never_reached: row.get::<_, i64>(4)? != 0,
+            created_at: row.get(5)?,
+            started_at: row.get(6)?,
+            finished_at: row.get(7)?,
+            input_tokens: row.get(8)?,
+            output_tokens: row.get(9)?,
+            cache_creation_tokens: row.get(10)?,
+            cache_read_tokens: row.get(11)?,
         })
     })?;
     rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+}
+
+/// The request-row read, by run. The week-scoped one takes only the rows of the
+/// runs [`query_runs`] selects; the other, used while it is switched off, takes
+/// every OpenRouter row. `?1` is the gateway and `?2` the week's start.
+pub(crate) fn provider_rows_sql(week_scoped: bool) -> String {
+    let from = if week_scoped {
+        crate::openrouter_run_index::WEEK_PROVIDER_ROWS_FROM
+    } else {
+        " FROM run_provider_requests p WHERE p.gateway = ?1"
+    };
+    format!("SELECT {PROVIDER_ROW_COLUMNS}, p.run_id{from}")
+}
+
+/// The OpenRouter request rows, by run.
+fn query_provider_rows(
+    conn: &Connection,
+    window: &WeekWindow,
+    week_scoped: bool,
+) -> Result<HashMap<String, Vec<ProviderRow>>> {
+    let mut stmt = conn.prepare_cached(&provider_rows_sql(week_scoped))?;
+    let bindings: &[&dyn rusqlite::ToSql] = if week_scoped {
+        &[&OPENROUTER_GATEWAY, &window.start_epoch_s]
+    } else {
+        &[&OPENROUTER_GATEWAY]
+    };
+    let mut by_run: HashMap<String, Vec<ProviderRow>> = HashMap::new();
+    let rows = stmt.query_map(bindings, |row| Ok((row.get::<_, String>(9)?, map_provider_row(row)?)))?;
+    for row in rows {
+        let (run_id, provider) = row?;
+        by_run.entry(run_id).or_default().push(provider);
+    }
+    Ok(by_run)
 }
 
 fn evaluate_inner(conn: &Connection, now_epoch_s: i64, tz: WeekZone) -> Result<OpenRouterWeeklyBudgetStatus> {
@@ -325,37 +399,65 @@ fn evaluate_inner(conn: &Connection, now_epoch_s: i64, tz: WeekZone) -> Result<O
     let mut reserved_microusd: i128 = 0;
     let mut uncosted_runs: u32 = 0;
     let mut unmeasured_runs: u32 = 0;
+    let week_scoped = week_scoped_read_enabled(conn);
+    let runs = query_runs(conn, &window, week_scoped)?;
+    let provider_rows_by_run = query_provider_rows(conn, &window, week_scoped)?;
 
-    for run in query_runs(conn)? {
+    for run in runs {
         if !touches_week(&run, &window).map_err(anyhow::Error::msg)? {
             continue;
         }
         if run.provider_never_reached {
             continue;
         }
-        reported_nanos = reported_nanos.saturating_add(i128::from(run.reported_cost_nanos.max(0)));
-        let successful = run.requests.saturating_sub(run.failed).max(0);
+        let model = resolve_run_model(&run);
         let run_has_tokens = has_run_tokens(&run);
-        let row_tokens = request_tokens(&run);
-        let rows_have_tokens = !row_tokens.is_zero();
-        if run.request_rows > 0 {
-            if run.uncosted > 0 {
-                uncosted_runs = uncosted_runs.saturating_add(1);
-                let tokens = if run_has_tokens {
-                    run_tokens(&run)
-                } else if rows_have_tokens {
-                    row_tokens
+        let provider_rows = provider_rows_by_run.get(&run.id).map(Vec::as_slice).unwrap_or(&[]);
+        if !provider_rows.is_empty() {
+            let mut total_requests: i64 = 0;
+            let mut total_failed: i64 = 0;
+            let mut run_uncosted = false;
+            let mut fallback_uncosted: i64 = 0;
+            for row in provider_rows {
+                reported_nanos = reported_nanos.saturating_add(i128::from(row.reported_cost_nanos.max(0)));
+                total_requests = total_requests.saturating_add(row.requests);
+                total_failed = total_failed.saturating_add(row.failed);
+                if row.uncosted <= 0 {
+                    continue;
+                }
+                run_uncosted = true;
+                let row_tokens = provider_row_tokens(row);
+                let row_successful = row.requests.saturating_sub(row.failed).max(1);
+                // The row's own tokens are used where they change the price (the
+                // host lists its own rates) or are the only ones there are.
+                let host_priced = model.host_rates(&row.serving_provider).is_some();
+                if !row_tokens.is_zero() && (host_priced || !run_has_tokens) {
+                    let rates = model.estimate_rates(Some(&row.serving_provider));
+                    estimated_microusd = estimated_microusd.saturating_add(i128::from(
+                        row_tokens
+                            .scaled(row.uncosted.min(row_successful), row_successful)
+                            .estimate_microusd(rates),
+                    ));
                 } else {
-                    PricedTokens::default()
-                };
+                    fallback_uncosted = fallback_uncosted.saturating_add(row.uncosted);
+                }
+            }
+            if run_uncosted {
+                uncosted_runs = uncosted_runs.saturating_add(1);
+            }
+            if fallback_uncosted > 0 && run_has_tokens {
+                let successful = total_requests.saturating_sub(total_failed).max(1);
+                let rates = model.estimate_rates(None);
                 estimated_microusd = estimated_microusd.saturating_add(i128::from(
-                    tokens
-                        .scaled(run.uncosted.min(successful.max(1)), successful.max(1))
-                        .estimate_microusd(),
+                    run_tokens(&run)
+                        .scaled(fallback_uncosted.min(successful), successful)
+                        .estimate_microusd(rates),
                 ));
             }
         } else if run_has_tokens {
-            estimated_microusd = estimated_microusd.saturating_add(i128::from(run_tokens(&run).estimate_microusd()));
+            let rates = model.estimate_rates(None);
+            estimated_microusd =
+                estimated_microusd.saturating_add(i128::from(run_tokens(&run).estimate_microusd(rates)));
         } else {
             let run_is_finished = run.finished_at.is_some()
                 || !matches!(
@@ -969,5 +1071,211 @@ mod tests {
         assert_eq!(status.spent_microusd, Some(20_000_000));
         assert_eq!(status.state, OpenRouterBudgetState::LimitReached);
         assert_eq!(db.bedrock_monthly_budget_status().unwrap().spent_microusd, Some(0));
+    }
+
+    #[test]
+    fn ergo_and_deepseek_share_the_weekly_limit_with_model_and_host_rates() {
+        let (_dir, db) = open_db();
+        let conn = db.connect().unwrap();
+        let insert_model_exec = |id: &str, model: &str| {
+            conn.execute(
+                "INSERT INTO work_executions(id, work_item_id, kind, status, repo_remote_url, created_at, driver, model)
+                 VALUES (?1, ?2, 'chore_implementation', 'completed', 'repo', '100', ?3, ?4)",
+                params![id, format!("item-{id}"), DRIVER_SLUG_OPENROUTER, model],
+            )
+            .unwrap();
+        };
+        let insert_host_provider =
+            |run_id: &str, host: &str, uncosted: i64, tokens: (i64, i64, i64, i64), cost: i64| {
+                conn.execute(
+                    "INSERT INTO run_provider_requests(
+                     run_id, gateway, serving_provider, requests, throttled, failed, uncosted,
+                     prompt_tokens, cached_tokens, cache_write_tokens, completion_tokens,
+                     reported_cost_nanos
+                 ) VALUES (?1, 'openrouter', ?2, 1, 0, 0, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![run_id, host, uncosted, tokens.0, tokens.1, tokens.2, tokens.3, cost],
+                )
+                .unwrap();
+            };
+
+        // 1. DeepSeek reported cost: $3.00
+        insert_model_exec("ds-exec", openrouter_models::DEEPSEEK_FLASH_MODEL);
+        insert_run(
+            &conn,
+            "ds-run",
+            "ds-exec",
+            "completed",
+            (now() - 100, Some(now() - 100), Some(now())),
+            None,
+            false,
+        );
+        insert_host_provider("ds-run", "Morph", 0, (0, 0, 0, 0), cost_nanos(3));
+
+        // 2. Ergo reported cost: $4.00
+        insert_model_exec("ergo-reported-exec", openrouter_models::ERGO_MODEL);
+        insert_run(
+            &conn,
+            "ergo-reported-run",
+            "ergo-reported-exec",
+            "completed",
+            (now() - 100, Some(now() - 100), Some(now())),
+            None,
+            false,
+        );
+        insert_host_provider("ergo-reported-run", "Reka", 0, (0, 0, 0, 0), cost_nanos(4));
+
+        // 3. Ergo uncosted response from InferenceNet ($0.90/$0.03/$2.10 per M):
+        //    100k net input ($0.09) + 900k cached ($0.027) + 100k output ($0.21) = $0.327
+        insert_model_exec("ergo-host-exec", openrouter_models::ERGO_MODEL);
+        insert_run(
+            &conn,
+            "ergo-host-run",
+            "ergo-host-exec",
+            "completed",
+            (now() - 100, Some(now() - 100), Some(now())),
+            None,
+            false,
+        );
+        insert_host_provider("ergo-host-run", "InferenceNet", 1, (1_000_000, 900_000, 0, 100_000), 0);
+
+        // 4. Ergo run without request rows (dearest approved host: $1.00/$0.03/$3.00 per M):
+        //    1M net input ($1.00) + 1M output ($3.00) = $4.00
+        insert_model_exec("ergo-tokens-exec", openrouter_models::ERGO_MODEL);
+        insert_run(
+            &conn,
+            "ergo-tokens-run",
+            "ergo-tokens-exec",
+            "completed",
+            (now() - 100, Some(now() - 100), Some(now())),
+            Some((1_000_000, 1_000_000, 0, 0)),
+            false,
+        );
+        drop(conn);
+
+        let status = status_at(&db, now());
+        assert_eq!(status.reported_microusd, Some(7_000_000));
+        assert_eq!(status.estimated_microusd, Some(4_327_000));
+        assert_eq!(status.spent_microusd, Some(11_327_000));
+        assert_eq!(status.uncosted_runs, 1);
+        assert_eq!(status.state, OpenRouterBudgetState::LimitReached);
+        assert!(status.held);
+    }
+
+    fn insert_model_run(
+        conn: &Connection,
+        id: &str,
+        run_model: &str,
+        execution_model: &str,
+        tokens: Option<(i64, i64, i64, i64)>,
+    ) {
+        let exec_id = format!("{id}-exec");
+        conn.execute(
+            "INSERT INTO work_executions(id, work_item_id, kind, status, repo_remote_url, created_at, driver, model)
+             VALUES (?1, ?2, 'chore_implementation', 'completed', 'repo', '100', ?3, ?4)",
+            params![exec_id, format!("item-{id}"), DRIVER_SLUG_OPENROUTER, execution_model],
+        )
+        .unwrap();
+        insert_run(
+            conn,
+            id,
+            &exec_id,
+            "completed",
+            (now() - 100, Some(now() - 100), Some(now())),
+            tokens,
+            false,
+        );
+        conn.execute("UPDATE work_runs SET model = ?2 WHERE id = ?1", params![id, run_model])
+            .unwrap();
+    }
+
+    fn insert_host_row(
+        conn: &Connection,
+        run_id: &str,
+        host: &str,
+        uncosted: i64,
+        tokens: (i64, i64, i64),
+        cost_nanos: i64,
+    ) {
+        conn.execute(
+            "INSERT INTO run_provider_requests(
+                 run_id, gateway, serving_provider, requests, throttled, failed, uncosted,
+                 prompt_tokens, cached_tokens, cache_write_tokens, completion_tokens,
+                 reported_cost_nanos
+             ) VALUES (?1, 'openrouter', ?2, 1, 0, 0, ?3, ?4, ?5, 0, ?6, ?7)",
+            params![run_id, host, uncosted, tokens.0, tokens.1, tokens.2, cost_nanos],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn an_uncosted_response_uses_its_host_rates_even_when_the_run_has_token_totals() {
+        let (_dir, db) = open_db();
+        let conn = db.connect().unwrap();
+        // InferenceNet: 100k net input at $0.90, 900k cached at $0.03,
+        // 100k output at $2.10 per million = $0.327.
+        insert_model_run(
+            &conn,
+            "matching",
+            openrouter_models::ERGO_MODEL,
+            openrouter_models::ERGO_MODEL,
+            Some((1_000_000, 100_000, 0, 900_000)),
+        );
+        insert_host_row(&conn, "matching", "InferenceNet", 1, (1_000_000, 900_000, 100_000), 0);
+        drop(conn);
+        let status = status_at(&db, now());
+        assert_eq!(status.estimated_microusd, Some(327_000));
+        assert_eq!(status.spent_microusd, Some(327_000));
+    }
+
+    #[test]
+    fn costed_and_uncosted_hosts_in_one_run_are_each_counted_once() {
+        let (_dir, db) = open_db();
+        let conn = db.connect().unwrap();
+        insert_model_run(
+            &conn,
+            "mixed",
+            openrouter_models::ERGO_MODEL,
+            openrouter_models::ERGO_MODEL,
+            Some((2_000_000, 200_000, 0, 1_800_000)),
+        );
+        insert_host_row(&conn, "mixed", "Reka", 0, (1_000_000, 900_000, 100_000), cost_nanos(2));
+        insert_host_row(&conn, "mixed", "InferenceNet", 1, (1_000_000, 900_000, 100_000), 0);
+        drop(conn);
+        let status = status_at(&db, now());
+        assert_eq!(status.reported_microusd, Some(2_000_000));
+        assert_eq!(status.estimated_microusd, Some(327_000));
+        assert_eq!(status.spent_microusd, Some(2_327_000));
+    }
+
+    #[test]
+    fn unrecorded_and_unrecognized_models_are_priced_without_understating() {
+        // (run model, execution model, model it must be priced as)
+        for (run_model, execution_model, priced_as) in [
+            (
+                "vendor/unknown",
+                openrouter_models::DEEPSEEK_FLASH_MODEL,
+                &openrouter_models::DEEPSEEK_FLASH,
+            ),
+            ("vendor/unknown", "vendor/other", &openrouter_models::ERGO),
+            ("", "vendor/other", &openrouter_models::ERGO),
+            ("<synthetic>", "", &openrouter_models::DEEPSEEK_FLASH),
+        ] {
+            let (_dir, db) = open_db();
+            let conn = db.connect().unwrap();
+            insert_model_run(
+                &conn,
+                "run",
+                run_model,
+                execution_model,
+                Some((1_000_000, 1_000_000, 0, 0)),
+            );
+            drop(conn);
+            let rates = priced_as.fallback_estimate_rates;
+            assert_eq!(
+                status_at(&db, now()).estimated_microusd.map(i128::from),
+                Some(rates.input + rates.output),
+                "{run_model:?} / {execution_model:?}",
+            );
+        }
     }
 }

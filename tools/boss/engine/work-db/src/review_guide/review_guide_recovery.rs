@@ -52,8 +52,7 @@ impl WorkDb {
     /// running attempt, where that attempt is still the one the series wants
     /// a guide for. Newest body per execution first.
     pub fn list_orphaned_review_guide_submissions(&self) -> Result<Vec<OrphanedGuideSubmission>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
+        let rows = self.query_vec(
             "SELECT p.id, p.execution_id, a.id, a.comparison_id, p.payload_json
              FROM worker_proposals p
              JOIN work_executions e ON e.id = p.execution_id
@@ -78,19 +77,19 @@ impl WorkDb {
                    WHERE q.execution_id = p.execution_id AND q.kind = 'review_guide' AND q.state = 'applied'
                )
              ORDER BY p.execution_id, p.created_at DESC, p.id DESC",
+            [crate::review_guide_submission::NO_RUNNING_ATTEMPT_REASON],
+            |row| {
+                Ok(OrphanedGuideSubmission {
+                    proposal_id: row.get(0)?,
+                    execution_id: row.get(1)?,
+                    attempt_id: row.get(2)?,
+                    comparison_id: row.get(3)?,
+                    payload_json: row.get(4)?,
+                })
+            },
         )?;
-        let rows = stmt.query_map([crate::review_guide_submission::NO_RUNNING_ATTEMPT_REASON], |row| {
-            Ok(OrphanedGuideSubmission {
-                proposal_id: row.get(0)?,
-                execution_id: row.get(1)?,
-                attempt_id: row.get(2)?,
-                comparison_id: row.get(3)?,
-                payload_json: row.get(4)?,
-            })
-        })?;
         let mut candidates: Vec<OrphanedGuideSubmission> = Vec::new();
         for row in rows {
-            let row = row?;
             // The newest body per execution is the one the worker meant.
             if candidates
                 .last()

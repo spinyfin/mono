@@ -20,7 +20,7 @@ use boss_protocol::{
     WorkItemDependencyDetail, WorkerContextBundle, WorkerContextSiblingTask,
 };
 
-pub(super) async fn handle_get_worker_context(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_get_worker_context(ctx: Dispatch, req: rpc::GetWorkerContext) {
     let Dispatch {
         server_state,
         work_db,
@@ -29,9 +29,7 @@ pub(super) async fn handle_get_worker_context(ctx: Dispatch, req: FrontendReques
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::GetWorkerContext { run_id } = req else {
-        unreachable!()
-    };
+    let rpc::GetWorkerContext { run_id } = req;
 
     let caller = match attribute_caller(&server_state, &work_db, peer_pid, &run_id) {
         Ok(caller) => caller,

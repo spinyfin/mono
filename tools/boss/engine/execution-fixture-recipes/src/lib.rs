@@ -62,20 +62,9 @@ macro_rules! stub_cube_client {
     // macro emits nothing and the default applies — matching how the many
     // pre-ladder stubs behave (they never drive rung 1).
     (@munch [$($contracts:tt)*] $ty:ty [$($acc:tt)*] @rebase_workspace async fn rebase_workspace $a:tt -> $r:ty $b:block $($rest:tt)*) => {
-        $crate::stub_cube_client!(@munch [$($contracts)*] $ty [$($acc)* async fn rebase_workspace $a -> $r $b] @rebase_workspace_no_push $($rest)*);
+        $crate::stub_cube_client!(@munch [$($contracts)*] $ty [$($acc)* async fn rebase_workspace $a -> $r $b] @push_resolution $($rest)*);
     };
     (@munch [$($contracts:tt)*] $ty:ty [$($acc:tt)*] @rebase_workspace $($rest:tt)*) => {
-        $crate::stub_cube_client!(@munch [$($contracts)*] $ty [$($acc)*] @rebase_workspace_no_push $($rest)*);
-    };
-
-    // ── rebase_workspace_no_push ────────────────────────────────────────────
-    // Also has a trait default (erroring) — same "unlisted keeps the default"
-    // behaviour as `rebase_workspace`, used by the speculative-conflict
-    // prediction sweep.
-    (@munch [$($contracts:tt)*] $ty:ty [$($acc:tt)*] @rebase_workspace_no_push async fn rebase_workspace_no_push $a:tt -> $r:ty $b:block $($rest:tt)*) => {
-        $crate::stub_cube_client!(@munch [$($contracts)*] $ty [$($acc)* async fn rebase_workspace_no_push $a -> $r $b] @push_resolution $($rest)*);
-    };
-    (@munch [$($contracts:tt)*] $ty:ty [$($acc:tt)*] @rebase_workspace_no_push $($rest:tt)*) => {
         $crate::stub_cube_client!(@munch [$($contracts)*] $ty [$($acc)*] @push_resolution $($rest)*);
     };
 
@@ -365,3 +354,241 @@ macro_rules! session_sink_adapter {
         }
     };
 }
+
+/// `RecordingPublisher` and `RecordingPublisherWithFlag`, the recording
+/// execution publisher.
+///
+/// Requires in scope: `ExecutionPublisher`, `FrontendEvent`, tokio `Mutex`,
+/// `async_trait` and every other name the publisher trait signature mentions.
+#[macro_export]
+macro_rules! recording_publisher {
+    () => {
+        /// Test-only [`ExecutionPublisher`] that records every call it receives.
+        ///
+        /// All three [`ExecutionPublisher`] call kinds are captured behind public
+        /// fields, so a single recorder serves every module that needs to assert on
+        /// publisher activity:
+        ///
+        /// - `publish_calls` — `(execution_id, work_item_id, status, reason)` 4-tuples
+        ///   from [`publish`](ExecutionPublisher::publish).
+        /// - `events` — `(product_id, work_item_id, reason)` triples from
+        ///   [`publish_work_item_changed`](ExecutionPublisher::publish_work_item_changed).
+        /// - `typed_events` — `(product_id, event)` pairs from
+        ///   [`publish_frontend_event_on_product`](ExecutionPublisher::publish_frontend_event_on_product).
+        ///
+        /// One recorder serves every test module that asserts on publisher
+        /// activity. Query helpers live in the `impl` block below.
+        #[derive(Default)]
+        pub struct RecordingPublisher {
+            pub publish_calls: Mutex<Vec<(String, String, String, String)>>,
+            pub events: Mutex<Vec<(String, String, String)>>,
+            /// The subset of `events` published through
+            /// `publish_work_item_runtime_changed` (runtime-class invalidations).
+            pub runtime_events: Mutex<Vec<(String, String, String)>>,
+            pub typed_events: Mutex<Vec<(String, FrontendEvent)>>,
+            pub pr_reconcile_requests: Mutex<Vec<String>>,
+        }
+
+        /// [`RecordingPublisher`] that reports one extra feature flag as enabled.
+        ///
+        /// Default recorders keep `feature_flag_enabled` false so a test must opt
+        /// into a default-ON production flag when it exercises that path.
+        pub struct RecordingPublisherWithFlag {
+            inner: RecordingPublisher,
+            flag: String,
+        }
+
+        impl Deref for RecordingPublisherWithFlag {
+            type Target = RecordingPublisher;
+
+            fn deref(&self) -> &RecordingPublisher {
+                &self.inner
+            }
+        }
+
+        impl RecordingPublisher {
+            /// Recorder that reports `flag` as enabled.
+            pub fn with_enabled_flag(flag: impl Into<String>) -> RecordingPublisherWithFlag {
+                RecordingPublisherWithFlag {
+                    inner: Self::default(),
+                    flag: flag.into(),
+                }
+            }
+
+            /// Reasons published as runtime-class invalidations, in order.
+            pub async fn runtime_reasons(&self) -> Vec<String> {
+                self.runtime_events
+                    .lock()
+                    .await
+                    .iter()
+                    .map(|(_, _, reason)| reason.clone())
+                    .collect()
+            }
+
+            /// `publish_work_item_changed` reasons with poll-state housekeeping
+            /// (`pr_poll_state_updated`) filtered out, so lifecycle-focused assertions
+            /// don't have to account for the background sweep's bookkeeping writes.
+            pub async fn lifecycle_reasons(&self) -> Vec<String> {
+                self.events
+                    .lock()
+                    .await
+                    .iter()
+                    .filter(|(_, _, reason)| reason != "pr_poll_state_updated")
+                    .map(|(_, _, reason)| reason.clone())
+                    .collect()
+            }
+
+            /// Count of `CiFailureCleared` frontend events broadcast for `pr_url`.
+            pub async fn ci_failure_cleared_count(&self, pr_url: &str) -> usize {
+                self.typed_events
+                    .lock()
+                    .await
+                    .iter()
+                    .filter(|(_, e)| {
+                        matches!(
+                            e,
+                            FrontendEvent::CiFailureCleared { pr_url: p, .. } if p == pr_url
+                        )
+                    })
+                    .count()
+            }
+
+            /// Count of `AttentionCreated` frontend events published.
+            pub async fn attentions_created(&self) -> usize {
+                self.typed_events
+                    .lock()
+                    .await
+                    .iter()
+                    .filter(|(_, e)| matches!(e, FrontendEvent::AttentionCreated { .. }))
+                    .count()
+            }
+
+            /// Count of legacy `AttentionItemCreated` frontend events published.
+            /// `FrontendEvent::AttentionItemCreated` is still a live wire variant
+            /// published from several production sites outside the populator (e.g.
+            /// `completion.rs`, `conflict_ladder.rs`) — this counter stays
+            /// alongside `attentions_created` rather than replacing it.
+            pub async fn attention_items_created(&self) -> usize {
+                self.typed_events
+                    .lock()
+                    .await
+                    .iter()
+                    .filter(|(_, e)| matches!(e, FrontendEvent::AttentionItemCreated { .. }))
+                    .count()
+            }
+
+            /// `Some(n)` — a `WorkItemsCreated` event was published carrying `n`
+            /// items. `None` if no such event was published.
+            pub async fn work_items_created_len(&self) -> Option<usize> {
+                self.typed_events.lock().await.iter().find_map(|(_, e)| match e {
+                    FrontendEvent::WorkItemsCreated { items } => Some(items.len()),
+                    _ => None,
+                })
+            }
+        }
+
+        #[async_trait]
+        impl ExecutionPublisher for RecordingPublisher {
+            async fn request_pr_reconcile(&self, pr_url: &str) {
+                self.pr_reconcile_requests.lock().await.push(pr_url.to_owned());
+            }
+
+            async fn publish(&self, execution_id: &str, work_item_id: &str, status: &str, reason: &str) {
+                self.publish_calls.lock().await.push((
+                    execution_id.to_owned(),
+                    work_item_id.to_owned(),
+                    status.to_owned(),
+                    reason.to_owned(),
+                ));
+            }
+            async fn publish_work_item_changed(&self, product_id: &str, work_item_id: &str, reason: &str) {
+                self.events
+                    .lock()
+                    .await
+                    .push((product_id.to_owned(), work_item_id.to_owned(), reason.to_owned()));
+            }
+            async fn publish_work_item_runtime_changed(&self, product_id: &str, work_item_id: &str, reason: &str) {
+                self.runtime_events
+                    .lock()
+                    .await
+                    .push((product_id.to_owned(), work_item_id.to_owned(), reason.to_owned()));
+                self.publish_work_item_changed(product_id, work_item_id, reason).await;
+            }
+            async fn publish_frontend_event_on_product(&self, product_id: &str, event: FrontendEvent) {
+                let projection = match &event {
+                    FrontendEvent::ConflictResolutionStarted {
+                        attempt, attempt_id, ..
+                    }
+                    | FrontendEvent::CiRemediationStarted {
+                        attempt, attempt_id, ..
+                    } => Some((attempt, attempt_id, "started")),
+                    FrontendEvent::ConflictResolutionSucceeded {
+                        attempt, attempt_id, ..
+                    }
+                    | FrontendEvent::CiRemediationSucceeded {
+                        attempt, attempt_id, ..
+                    } => Some((attempt, attempt_id, "succeeded")),
+                    FrontendEvent::ConflictResolutionFailed {
+                        attempt, attempt_id, ..
+                    }
+                    | FrontendEvent::CiRemediationFailed {
+                        attempt, attempt_id, ..
+                    } => Some((attempt, attempt_id, "failed")),
+                    FrontendEvent::ConflictResolutionAbandoned {
+                        attempt, attempt_id, ..
+                    }
+                    | FrontendEvent::CiRemediationAbandoned {
+                        attempt, attempt_id, ..
+                    } => Some((attempt, attempt_id, "abandoned")),
+                    _ => None,
+                };
+                if let Some((row, id, status)) = projection {
+                    assert_eq!(&row.id, id);
+                    assert_eq!(row.product_id, product_id);
+                    assert!(row.work_item_id.is_some());
+                    assert!(!row.created_at.is_empty());
+                    if status == "started" {
+                        assert!(matches!(row.status.as_str(), "pending" | "running"));
+                    } else {
+                        assert_eq!(row.status, status);
+                        assert!(row.finished_at.is_some());
+                    }
+                }
+                self.typed_events.lock().await.push((product_id.to_owned(), event));
+            }
+        }
+
+        #[async_trait]
+        impl ExecutionPublisher for RecordingPublisherWithFlag {
+            fn feature_flag_enabled(&self, flag_name: &str) -> bool {
+                flag_name == self.flag
+            }
+
+            async fn request_pr_reconcile(&self, pr_url: &str) {
+                self.inner.request_pr_reconcile(pr_url).await;
+            }
+
+            async fn publish(&self, execution_id: &str, work_item_id: &str, status: &str, reason: &str) {
+                self.inner.publish(execution_id, work_item_id, status, reason).await;
+            }
+
+            async fn publish_work_item_changed(&self, product_id: &str, work_item_id: &str, reason: &str) {
+                self.inner
+                    .publish_work_item_changed(product_id, work_item_id, reason)
+                    .await;
+            }
+
+            async fn publish_work_item_runtime_changed(&self, product_id: &str, work_item_id: &str, reason: &str) {
+                self.inner
+                    .publish_work_item_runtime_changed(product_id, work_item_id, reason)
+                    .await;
+            }
+
+            async fn publish_frontend_event_on_product(&self, product_id: &str, event: FrontendEvent) {
+                self.inner.publish_frontend_event_on_product(product_id, event).await;
+            }
+        }
+    };
+}
+
+mod host_adapter;

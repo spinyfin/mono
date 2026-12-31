@@ -32,7 +32,6 @@ use crate::conflict_watch::{self, ConflictRemediationMode, ConflictSignal};
 use crate::merge_conflict_handoff::ConflictSource;
 use crate::metrics::Registry;
 use crate::populator;
-use crate::speculative_conflict::{self, SpeculativeCheckSchedule};
 use crate::stacked_pr_structuring::{self, GhPrChangedFiles, StackingSchedule};
 use crate::work::{DraftWatch, PendingMergeCheck, PrStateChecker, WorkDb};
 
@@ -837,6 +836,19 @@ impl PopulationRequests for CoreSweepHost {
 }
 
 #[async_trait]
+impl boss_engine_merge_poller::queue_ci_contract::QueueRequeuer for CoreSweepHost {
+    async fn requeue_same_head(
+        &self,
+        work_db: &WorkDb,
+        candidate: &PendingMergeCheck,
+        pr_head_sha: &str,
+    ) -> anyhow::Result<boss_engine_merge_poller::queue_ci_contract::QueueRequeueSubmission> {
+        crate::merge_intent::requeue_after_queue_failure(work_db, candidate, self.merge.executor.as_ref(), pr_head_sha)
+            .await
+    }
+}
+
+#[async_trait]
 impl boss_engine_merge_poller::SweepHost for CoreSweepHost {
     async fn reconcile_ci_continuations(
         &self,
@@ -896,13 +908,6 @@ impl boss_engine_merge_poller::SweepHost for CoreSweepHost {
         }
     }
 
-    fn post_merge_size_eligibility(&self, cycle_root_id: &str) -> bool {
-        let key = boss_feature_flags::POST_MERGE_SIZE_ELIGIBILITY_EXPERIMENT;
-        self.feature_flags
-            .as_ref()
-            .is_some_and(|flags| flags.is_experiment_treated(key, crate::work::experiment_bucket(cycle_root_id, key)))
-    }
-
     fn emit_merge_intent_audit(&self, work_db: &WorkDb) {
         if self
             .feature_flags
@@ -916,6 +921,10 @@ impl boss_engine_merge_poller::SweepHost for CoreSweepHost {
             tracing::warn!(?err, "could not emit merge intent audit");
         }
     }
+
+    fn queue_requeuer(&self) -> Option<&dyn boss_engine_merge_poller::queue_ci_contract::QueueRequeuer> {
+        Some(self)
+    }
 }
 
 impl LoopPasses for CoreSweepHost {
@@ -924,27 +933,15 @@ impl LoopPasses for CoreSweepHost {
     }
 }
 
-/// The speculative conflict-prediction and stacked-PR structuring passes, each with
-/// the throttle schedule it keeps across the loop's ticks.
+/// The stacked-PR structuring pass with the throttle schedule it keeps across
+/// the loop's ticks.
 #[derive(Default)]
 struct CorePasses {
-    speculative: SpeculativeCheckSchedule,
     stacking: StackingSchedule,
 }
 
 #[async_trait]
 impl SweepPasses for CorePasses {
-    async fn run_speculative_pass(
-        &mut self,
-        work_db: &WorkDb,
-        cube_client: &dyn CubeClient,
-        metrics: &Registry,
-        candidates: &[PendingMergeCheck],
-    ) {
-        speculative_conflict::run_speculative_pass(work_db, cube_client, metrics, &mut self.speculative, candidates)
-            .await;
-    }
-
     fn stacking_pass_due(&self, now: Instant) -> bool {
         self.stacking.pass_due(now)
     }
@@ -1378,31 +1375,6 @@ mod tests {
             verifier.requests.lock().unwrap().is_empty(),
             "production flag dispatch must not invoke the verifier when the flag is off"
         );
-    }
-
-    #[test]
-    fn post_merge_size_policy_uses_family_bucket_and_live_flags() {
-        use boss_engine_merge_poller::SweepHost;
-        let dir = tempfile::tempdir().unwrap();
-        let flags = Arc::new(FeatureFlagsStore::new(dir.path().join("flags.toml")));
-        flags.load().unwrap();
-        let host = CoreSweepHost::with_remediation(None).with_feature_flags(flags.clone());
-        let key = boss_feature_flags::POST_MERGE_SIZE_ELIGIBILITY_EXPERIMENT;
-        for family in ["family-alpha", "family-beta", "family-gamma", "family-delta"] {
-            assert!(!host.post_merge_size_eligibility(family));
-        }
-        flags.set(key, true).unwrap();
-        for index in 0..100 {
-            let family = format!("family-{index}");
-            assert_eq!(
-                host.post_merge_size_eligibility(&family),
-                crate::work::experiment_bucket(&family, key) < 50
-            );
-        }
-        flags.set("post_merge_size_eligibility_ab_split", false).unwrap();
-        assert!(host.post_merge_size_eligibility("family-alpha"));
-        flags.set(boss_feature_flags::TOKEN_EXPERIMENTS_FLAG, false).unwrap();
-        assert!(!host.post_merge_size_eligibility("family-alpha"));
     }
 
     #[test]

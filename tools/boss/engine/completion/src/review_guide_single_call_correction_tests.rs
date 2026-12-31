@@ -268,6 +268,73 @@ async fn a_test_determinism_pr_with_pass_rate_tables_gets_a_guide_without_a_verd
     assert_eq!(stored.status, "succeeded", "{:?}", stored.error);
     let prompts = model.prompts();
     assert!(prompts[0].contains("| before | 37/50 | 74% |"), "{}", prompts[0]);
-    assert!(model.systems()[0].contains("A PR whose purpose is not performance must have no `Verdict:` line"),);
+    assert!(model.systems()[0].contains("A non-performance PR must have no `Verdict:` line"),);
     assert!(prompts[1].contains("delete the `Verdict:` line"), "{}", prompts[1]);
+}
+
+fn seed_v5_attempt(f: &Fixture) -> PrReviewGuideAttempt {
+    let attempt = f.started_attempt();
+    f.db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE pr_review_guide_attempts SET prompt_version = 'review-guide-single-call-v5' WHERE id = ?1",
+            [&attempt.id],
+        )
+        .unwrap();
+    f.attempt(&attempt.id)
+}
+
+#[tokio::test]
+async fn a_recovered_v5_attempt_runs_and_publishes_under_the_current_prompt() {
+    let f = Fixture::new();
+    let seeded = seed_v5_attempt(&f);
+    let model = ScriptedModel::new([Ok(VALID_GUIDE.to_owned())]);
+    let (handler, _) = harness(&f, model.clone());
+
+    run_to_completion(&handler).await;
+
+    let stored = f.attempt(&seeded.id);
+    assert_eq!(stored.status, "succeeded", "{:?}", stored.error);
+    assert_eq!(stored.prompt_version, boss_review_guide::SINGLE_CALL_PROMPT_VERSION);
+    assert_eq!(
+        model.systems(),
+        vec![boss_review_guide::SINGLE_CALL_INSTRUCTIONS.to_owned()]
+    );
+    let prompts = model.prompts();
+    assert!(prompts[0].contains("### Numbered patches"), "{}", prompts[0]);
+    assert!(prompts[0].contains("### Linkable sources"), "{}", prompts[0]);
+    let usage: serde_json::Value = serde_json::from_str(&stored.provider_usage_json.unwrap()).unwrap();
+    assert_eq!(usage["prompt_version"], boss_review_guide::SINGLE_CALL_PROMPT_VERSION);
+    let summary = f.db.get_pr_review_guide_summary_for_root(&f.root).unwrap().unwrap();
+    let version =
+        f.db.get_pr_review_guide_version(summary.readable_version_id.as_deref().unwrap())
+            .unwrap()
+            .unwrap();
+    assert_eq!(version.prompt_version, boss_review_guide::SINGLE_CALL_PROMPT_VERSION);
+}
+
+#[tokio::test]
+async fn a_rejected_reply_from_a_recovered_v5_attempt_is_corrected_by_the_retry() {
+    let f = Fixture::new();
+    let seeded = seed_v5_attempt(&f);
+    let replies = std::iter::repeat_n(Ok(verdict_without_values()), 1 + SINGLE_CALL_CORRECTION_LIMIT)
+        .chain([Ok(VALID_GUIDE.to_owned())]);
+    let model = ScriptedModel::new(replies);
+    let (handler, _) = harness(&f, model.clone());
+    run_to_completion(&handler).await;
+
+    let first = f.attempt(&seeded.id);
+    assert_eq!(first.status, "failed");
+    assert_eq!(first.prompt_version, boss_review_guide::SINGLE_CALL_PROMPT_VERSION);
+
+    let second = retry(&f);
+    run_to_completion(&handler).await;
+
+    let stored = f.attempt(&second.id);
+    assert_eq!(stored.status, "succeeded", "{:?}", stored.error);
+    let prompts = model.prompts();
+    let retried = prompts.last().unwrap();
+    assert!(retried.contains("an earlier attempt"), "{retried}");
+    assert!(retried.contains(&verdict_without_values()), "{retried}");
+    assert!(retried.contains("each quantity must show"), "{retried}");
 }

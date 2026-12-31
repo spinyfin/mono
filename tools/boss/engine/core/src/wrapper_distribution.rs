@@ -291,11 +291,6 @@ fn chmod_mv_script() -> String {
     )
 }
 
-/// Run-failure-reason string for the design's `host_wrapper_push_failed`.
-/// Stored verbatim on the `work_runs.error_text` and surfaced as an
-/// attention item; the sub-classification goes into `last_error_text`.
-pub const RUN_FAILURE_REASON_WRAPPER_PUSH_FAILED: &str = "host_wrapper_push_failed";
-
 /// Human-readable subcategory shorthand used on `hosts.last_error_text`
 /// when a push fails. Matches the design's verbatim labels so docs and
 /// code stay in sync.
@@ -472,14 +467,6 @@ mod tests {
         );
         assert!(text.starts_with("#!/bin/sh\n"));
         let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn run_failure_reason_constant_matches_design() {
-        // The design names the reason verbatim; this constant must
-        // match so attention items / failure tables can be filtered
-        // by string compare.
-        assert_eq!(RUN_FAILURE_REASON_WRAPPER_PUSH_FAILED, "host_wrapper_push_failed");
     }
 
     #[test]

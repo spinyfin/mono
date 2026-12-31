@@ -162,7 +162,7 @@ fn cross_item_execution_diagnostics_are_replayable_coordinator_reads() {
 }
 
 fn task(force: bool) -> FrontendRequest {
-    FrontendRequest::CreateTask {
+    crate::rpc::CreateTask {
         input: CreateTaskInput::builder()
             .product_id("prod_1")
             .project_id("proj_1")
@@ -170,26 +170,29 @@ fn task(force: bool) -> FrontendRequest {
             .force_duplicate(force)
             .build(),
     }
+    .into()
 }
 
 fn chore(force: bool) -> FrontendRequest {
-    FrontendRequest::CreateChore {
+    crate::rpc::CreateChore {
         input: CreateChoreInput::builder()
             .product_id("prod_1")
             .name("a chore")
             .force_duplicate(force)
             .build(),
     }
+    .into()
 }
 
 fn investigation(force: bool) -> FrontendRequest {
-    FrontendRequest::CreateInvestigation {
+    crate::rpc::CreateInvestigation {
         input: CreateInvestigationInput::builder()
             .product_id("prod_1")
             .name("an investigation")
             .force_duplicate(force)
             .build(),
     }
+    .into()
 }
 
 /// The live lane's membership is an audit: each handler reads only local
@@ -607,9 +610,12 @@ fn worker_allow_does_not_imply_progression_allow() {
 
 #[test]
 fn update_work_item_redirect_follows_the_patch() {
-    let request = |patch: WorkItemPatch| FrontendRequest::UpdateWorkItem {
-        id: "task_1".into(),
-        patch: Box::new(patch),
+    let request = |patch: WorkItemPatch| -> FrontendRequest {
+        crate::rpc::UpdateWorkItem {
+            id: "task_1".into(),
+            patch: Box::new(patch),
+        }
+        .into()
     };
     assert_eq!(
         request_contract(&request(WorkItemPatch::default())).worker,
@@ -781,21 +787,11 @@ fn per_variant_contract_matches_snapshot() {
             .filter(|c| !c.is_whitespace() && *c != ',')
             .collect()
     }
-    let source = include_str!("request_contract.rs");
-    let table = source.split("    match request {").nth(1).unwrap();
-    let table = table.split("\n    }\n}").next().unwrap();
-    let rows: Vec<_> = table.split("\n        R::").skip(1).collect();
-    let names: Vec<_> = rows
+    // The generated arms come from the declarations rather than a second
+    // hand-maintained request inventory. Keep the original contract snapshot.
+    let mut actual: Vec<_> = crate::rpc::CONTRACT_ROWS
         .iter()
-        .map(|row| row.split([' ', '{', '(']).next().unwrap())
-        .collect();
-    assert!(!names.is_empty());
-    for pair in names.windows(2) {
-        assert!(pair[0] < pair[1], "contract arms must be unique and sorted: {pair:?}");
-    }
-    let mut actual: Vec<_> = rows
-        .iter()
-        .map(|row| compact(row.trim().trim_end_matches(',')))
+        .map(|row| compact(row).strip_prefix("R::").unwrap().to_owned())
         .collect();
     let mut expected = CONTRACT_SNAPSHOT
         .split("\nR::")
@@ -983,6 +979,7 @@ R::GetEnginePoolConfig => live_read(WorkerAccess::Runtime, ProgressionAccess::De
 R::GetEngineVersion => live_read(WorkerAccess::Allow, ProgressionAccess::Allow),
 R::GetExecution { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
 R::GetExecutionLaunchPrompt { .. } => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::GetExecutionRouteDecisions { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Deny),
 R::GetExperimentOutcomes { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::GetFindingDispositionReport { filter } => {
             if filter.work_item_id.is_some() {
@@ -1013,7 +1010,10 @@ R::GetPrChecks {
             ProgressionAccess::Allow,
             CoordinatorAccess::Allow,
         ),
-R::GetPrDiff { .. } | R::GetPrFileContents { .. } => {
+R::GetPrDiff { .. } => {
+    bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny)
+},
+R::GetPrFileContents { .. } => {
     bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny)
 },
 R::GetPrStatus { refresh, .. } => RequestContract::new(
@@ -1033,6 +1033,7 @@ R::GetReviewDrivers => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny)
 R::GetReviewGuideContent { .. } => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::GetReviewGuideSummary { .. } => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::GetReviewYieldReport(_) => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::GetRouterState => bulk_read(WorkerAccess::Allow, ProgressionAccess::Deny),
 R::GetRun { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
 R::GetRunHistory(_) => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::GetSelectedProduct => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
@@ -1098,6 +1099,7 @@ R::ListProducts => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
 R::ListProjects { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
 R::ListProposals { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
 R::ListRevisions { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
+R::ListRouteDecisions { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Deny),
 R::ListRuns { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
 R::ListTaskFieldAudit { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
 R::ListTasks { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
@@ -1126,7 +1128,10 @@ R::ProbeStatus { .. } => live_read(WorkerAccess::Runtime, ProgressionAccess::Den
 R::QueryExecutions { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::ReadCiJobLog { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Deny),
 R::ReapRun { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
-R::RecheckPrChecks { .. } | R::RecheckWorkerLiveness { .. } => {
+R::RecheckPrChecks { .. } => {
+    ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny)
+}
+R::RecheckWorkerLiveness { .. } => {
     ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny)
 }
 R::RecordEffortEscalation { .. } => ordered_unreplayable(

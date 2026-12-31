@@ -396,14 +396,12 @@ impl WorkDb {
     /// Whether the owner explicitly launched `work_item_id` (a manual review
     /// start, a forced work start, ...). A missing item reads as not launched.
     pub fn is_explicitly_launched(&self, work_item_id: &str) -> Result<bool> {
-        let conn = self.connect()?;
-        Ok(conn
-            .query_row(
+        Ok(self
+            .query_opt(
                 "SELECT explicitly_launched FROM tasks WHERE id = ?1",
                 [work_item_id],
                 |row| row.get::<_, bool>(0),
-            )
-            .optional()?
+            )?
             .unwrap_or(false))
     }
 

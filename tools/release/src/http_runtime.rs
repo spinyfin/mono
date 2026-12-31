@@ -1,4 +1,4 @@
-//! Shared runtime and TLS provider for release transfers.
+//! Shared runtime for release transfers.
 
 use std::sync::OnceLock;
 
@@ -10,11 +10,4 @@ pub(crate) fn tokio_runtime() -> &'static tokio::runtime::Runtime {
             .build()
             .expect("build tokio runtime for release transfers")
     })
-}
-
-pub(crate) fn ensure_rustls_provider() {
-    static INIT: OnceLock<()> = OnceLock::new();
-    INIT.get_or_init(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    });
 }

@@ -3,6 +3,18 @@ load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_doc_test", "rust_library
 
 exports_files(["Cargo.toml"])
 
+# Per-file declarations are include!'d into generated_flags rather than
+# listed on the library srcs. The wiring scan needs the original files so
+# `boss_feature_flags::SOME_FLAG` string constants can be resolved.
+filegroup(
+    name = "declaration_srcs",
+    srcs = glob([
+        "src/flags/*.rs",
+        "src/retired/*.rs",
+    ]),
+    visibility = ["//tools/boss/engine/app:__pkg__"],
+)
+
 # One file per flag under src/flags/ and retired experiment under src/retired/.
 # Globs collect new declarations without a list in BUILD.bazel or lib.rs.
 #
@@ -124,11 +136,13 @@ rust_library(
         "//tools/boss/engine/client-grpc:__pkg__",
         "//tools/boss/engine/client-operator:__pkg__",
         "//tools/boss/engine/completion:__pkg__",
+        "//tools/boss/engine/completion-service-fixtures:__pkg__",
         "//tools/boss/engine/core:__pkg__",
         "//tools/boss/engine/cost-report:__pkg__",
         "//tools/boss/engine/dispatch:__pkg__",
         "//tools/boss/engine/driver:__pkg__",
         "//tools/boss/engine/execution-runner:__pkg__",
+        "//tools/boss/engine/experiments:__pkg__",
         "//tools/boss/engine/host-execution:__pkg__",
         "//tools/boss/engine/merge-poller:__pkg__",
         "//tools/boss/engine/pr-review:__pkg__",
@@ -227,5 +241,9 @@ rust_test(
     size = "small",
     srcs = ["public_flags_test.rs"],
     edition = "2024",
-    deps = [":feature-flags"],
+    deps = [
+        ":feature-flags",
+        "@mono_crates_rs//tempfile",
+        "@mono_crates_rs//toml",
+    ],
 )

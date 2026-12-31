@@ -50,7 +50,7 @@ struct SourceText {
         return result
     }
 
-    func compact(_ colors: [SyntaxColor]) throws -> FileSyntaxHighlights {
+    func compact(_ colors: [SyntaxColor], wrapOffsets: [Int32] = []) throws -> FileSyntaxHighlights {
         var spans: [SyntaxSpan] = []
         var offsets = [0]
         for (index, range) in lines.enumerated() {
@@ -69,7 +69,7 @@ struct SourceText {
             }
             offsets.append(spans.count)
         }
-        return FileSyntaxHighlights(spans: spans, lineOffsets: offsets)
+        return FileSyntaxHighlights(spans: spans, lineOffsets: offsets, wrapOffsets: wrapOffsets)
     }
 }
 

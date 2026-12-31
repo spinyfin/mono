@@ -9,7 +9,10 @@ rust_library(
     crate_name = "boss_engine_router_fleet",
     crate_root = "src/lib.rs",
     edition = "2024",
-    visibility = ["//tools/boss/engine/app:__pkg__"],
+    visibility = [
+        "//tools/boss/engine/app:__pkg__",
+        "//tools/boss/engine/rpc-reporting:__pkg__",
+    ],
     deps = [
         "//tools/boss/engine/router",
         "//tools/boss/engine/work-db",
@@ -66,6 +69,39 @@ rust_test(
     name = "shadow_test",
     size = "small",
     srcs = ["tests/shadow.rs"],
+    edition = "2024",
+    deps = [
+        ":router-fleet",
+        "//tools/boss/engine/work-db",
+        "//tools/boss/protocol",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+rust_test(
+    name = "unit_test",
+    size = "small",
+    crate = ":router-fleet",
+    edition = "2024",
+    deps = all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+# Strict 20 ms timing assertions compile only in an optimized build. CI
+# (fastbuild) still checks a generous 200 ms bound on the warm prepared
+# decision, which fails if a decision starts doing work proportional to the
+# retained quota history again. Run with `--compilation_mode=opt` to check the
+# 20 ms budgets.
+rust_test(
+    name = "perf_test",
+    size = "medium",
+    srcs = ["tests/perf.rs"],
     edition = "2024",
     deps = [
         ":router-fleet",

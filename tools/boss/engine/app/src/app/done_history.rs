@@ -1,36 +1,31 @@
 //! Read-only history resources never enter the live board's projection/delta caches.
 use super::*;
 
-pub(super) async fn handle(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_get_done_history(ctx: Dispatch, req: rpc::GetDoneHistory) {
     let Dispatch {
-        server_state,
         work_db,
         sink,
         request_id,
         ..
-    } = ctx;
-    if !server_state
-        .feature_flags
-        .is_enabled(boss_feature_flags::PAGED_DONE_HISTORY_FLAG)
-    {
-        return send_work_error(
-            &sink,
-            &request_id,
-            "Paged history is disabled (paged_done_history is off).",
-        );
+    } = &ctx;
+    let rpc::GetDoneHistory { query } = req;
+    match work_db.done_history_page(&query) {
+        Ok(page) => send_response(sink, request_id, FrontendEvent::DoneHistoryPage { page }),
+        Err(err) => send_work_error(sink, request_id, err.to_string()),
     }
-    let result = match req {
-        FrontendRequest::GetDoneHistory { query } => work_db
-            .done_history_page(&query)
-            .map(|page| FrontendEvent::DoneHistoryPage { page }),
-        FrontendRequest::GetWorkRepositoryUrls { product_id } => work_db
-            .work_repository_urls(&product_id)
-            .map(|urls| FrontendEvent::WorkRepositoryUrls { product_id, urls }),
-        _ => unreachable!(),
-    };
-    match result {
-        Ok(event) => send_response(&sink, &request_id, event),
-        Err(err) => send_work_error(&sink, &request_id, err.to_string()),
+}
+
+pub(super) async fn handle_get_work_repository_urls(ctx: Dispatch, req: rpc::GetWorkRepositoryUrls) {
+    let Dispatch {
+        work_db,
+        sink,
+        request_id,
+        ..
+    } = &ctx;
+    let rpc::GetWorkRepositoryUrls { product_id } = req;
+    match work_db.work_repository_urls(&product_id) {
+        Ok(urls) => send_response(sink, request_id, FrontendEvent::WorkRepositoryUrls { product_id, urls }),
+        Err(err) => send_work_error(sink, request_id, err.to_string()),
     }
 }
 
@@ -54,7 +49,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn history_and_repository_reads_preserve_the_live_board_baseline_and_obey_kill_switch() {
+    async fn history_and_repository_reads_preserve_the_live_board_baseline() {
         let (state, _dir) = test_server_state();
         let product = boss_engine_runtime::test_support::create_test_product_named(&state.work_db, "history");
         let sink = make_session_sink();
@@ -97,41 +92,5 @@ mod tests {
         };
         assert_eq!(next.base_sequence, Some(initial.sequence));
         assert_eq!(next.changes, serde_json::json!({}));
-        state
-            .feature_flags
-            .set(boss_feature_flags::PAGED_DONE_HISTORY_FLAG, false)
-            .unwrap();
-        assert!(matches!(
-            request(&state, &sink, history()).await,
-            FrontendEvent::WorkError { .. }
-        ));
-    }
-    #[tokio::test]
-    async fn cli_history_kill_switch_reaches_the_registered_app() {
-        let (state, _dir) = test_server_state();
-        let app = make_session_sink();
-        state.register_app_session("history-app".into(), app.clone()).await;
-        let cli = make_session_sink();
-        let name = boss_feature_flags::PAGED_DONE_HISTORY_FLAG;
-        for enabled in [false, true] {
-            assert!(matches!(
-                request(
-                    &state,
-                    &cli,
-                    FrontendRequest::SetFeatureFlag {
-                        name: name.into(),
-                        enabled,
-                        source: Some("cli".into()),
-                    }
-                )
-                .await,
-                FrontendEvent::FeatureFlagSet { .. }
-            ));
-            let push = app.queue.lock().unwrap().pop_front().expect("live app flag update");
-            let FrontendEvent::FeatureFlagsList { flags, .. } = push.payload else {
-                panic!("expected flag snapshot");
-            };
-            assert_eq!(flags.iter().find(|flag| flag.name == name).unwrap().enabled, enabled);
-        }
     }
 }

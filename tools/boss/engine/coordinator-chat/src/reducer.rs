@@ -325,6 +325,26 @@ impl ConversationReducer {
         native_running + self.wire.turns.pending_background_launches.len()
     }
 
+    /// Launch time (journal wall-clock milliseconds) of the newest subagent
+    /// still counted by [`Self::running_subagent_count`].
+    pub fn latest_running_subagent_started_ms(&self) -> Option<u64> {
+        let pending = &self.wire.turns.pending_background_launches;
+        self.items
+            .items
+            .iter()
+            .filter(|item| match &item.kind {
+                CoordinatorChatItemKind::Agent(agent) => {
+                    agent.status == boss_protocol::CoordinatorChatAgentStatus::Running
+                }
+                CoordinatorChatItemKind::ToolCall(tool) => {
+                    pending.iter().any(|launch| launch.tool_call_id == tool.tool_call_id)
+                }
+                _ => false,
+            })
+            .map(|item| item.ts_ms)
+            .max()
+    }
+
     /// Recovered thread filters, for sends on the wire and still queued.
     pub fn thread_bindings(&self) -> ThreadBindings {
         let queue = &self.queue_state.queue;
@@ -2565,6 +2585,11 @@ mod notice_and_activity_tests {
             }),
         ));
         assert_eq!(reducer.running_subagent_count(), 2);
+        // The newest running launch dates the pair: the legacy one at seq 4.
+        assert_eq!(
+            reducer.latest_running_subagent_started_ms(),
+            reducer.items().iter().map(|item| item.ts_ms).max()
+        );
 
         // Native subagent completes -> count = 1.
         reducer.apply_record(&wire(

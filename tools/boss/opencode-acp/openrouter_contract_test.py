@@ -14,6 +14,7 @@ from acp_bridge import bridge, emit_failure_diagnostics, pythonpath_for_subproce
 
 FAKE_SECRET = "FAKE_OPENROUTER_SECRET"
 MODEL = "deepseek/deepseek-v4.1-flash-1214"
+APPROVED_PROVIDERS = ["Morph", "Doubleword", "Parasail", "DeepInfra", "Cohere"]
 PROVIDER_POLICY = {
     "zdr": True,
     "data_collection": "deny",
@@ -58,7 +59,15 @@ def write_openrouter_workspace(root, plugin, shared, mock, *, guards_json):
     key_file.write_text(FAKE_SECRET)
     key_file.chmod(0o600)
     (root / "openrouter-policy.json").write_text(
-        json.dumps({"model": MODEL, "base_url": mock.base_url(), "provider": PROVIDER_POLICY})
+        json.dumps(
+            {
+                "model": MODEL,
+                "base_url": mock.base_url(),
+                "approved_providers": APPROVED_PROVIDERS,
+                "check_response_host": True,
+                "provider": PROVIDER_POLICY,
+            }
+        )
     )
     guards = root / "guards.json"
     guards.write_text(json.dumps(guards_json))
@@ -134,7 +143,7 @@ def contract(runtime, plugin, shared, host, probe):
         lambda p: str(Path(p).resolve()), (runtime, plugin, shared, host, probe)
     )
     root = Path(tempfile.mkdtemp(prefix="oc-or-", dir=os.environ["TEST_TMPDIR"]))
-    mock = MockOpenRouter(model=MODEL, provider_policy=PROVIDER_POLICY, expected_secret=FAKE_SECRET)
+    mock = MockOpenRouter(model=MODEL, expected_secret=FAKE_SECRET)
     threading.Thread(target=mock.serve_forever, daemon=True).start()
 
     guard = root / "guard.py"
@@ -246,6 +255,10 @@ print(json.dumps({"decision": "approve"}))
         stage = "assertions"
         assert result.returncode == 0, result.returncode
         assert not mock.errors, scrub_secret(str(mock.errors))
+        assert mock.requests, "contract sent no model request"
+        assert all(req.get("provider") == PROVIDER_POLICY for req in mock.requests), [
+            req.get("provider") for req in mock.requests
+        ]
 
         wire = [json.loads(r["line"]) for r in lines(root / "wire.jsonl")]
         prompts = [r for r in wire if r.get("method") == "session/prompt"]
@@ -402,7 +415,7 @@ def contract_structured_output(runtime, plugin, shared):
 
     runtime, plugin, shared = map(lambda p: str(Path(p).resolve()), (runtime, plugin, shared))
     root = Path(tempfile.mkdtemp(prefix="oc-or-so-", dir=os.environ["TEST_TMPDIR"]))
-    mock = MockOpenRouter(model=MODEL, provider_policy=PROVIDER_POLICY, expected_secret=FAKE_SECRET)
+    mock = MockOpenRouter(model=MODEL, expected_secret=FAKE_SECRET)
 
     def responder(handler, number, _body):
         handler._sse_ok(
@@ -515,7 +528,7 @@ def contract_agent_generate(runtime, plugin, shared):
 
     runtime, plugin, shared = map(lambda p: str(Path(p).resolve()), (runtime, plugin, shared))
     root = Path(tempfile.mkdtemp(prefix="oc-or-ag-", dir=os.environ["TEST_TMPDIR"]))
-    mock = MockOpenRouter(model=MODEL, provider_policy=PROVIDER_POLICY, expected_secret=FAKE_SECRET)
+    mock = MockOpenRouter(model=MODEL, expected_secret=FAKE_SECRET)
     generated = {
         "identifier": "contract-reviewer",
         "whenToUse": "Use this agent to exercise the contract.",

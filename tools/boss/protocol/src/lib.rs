@@ -23,6 +23,7 @@ mod metrics_wire;
 pub mod planner;
 mod queued_dispatch;
 mod request_contract;
+pub mod rpc;
 mod tmux_worker_status;
 mod types;
 mod wire;
@@ -49,10 +50,10 @@ pub use live_worker_state::*;
 pub use metrics_wire::*;
 pub use planner::{
     ApplyResult, Confidence, DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS, PlannerOutput, ProjectPlan,
-    ProjectPlanConvergence, ProjectPlanEditorialReview, ProjectPlanEntry, ProjectPlanExistingTask,
-    ProjectPlanGeneratedDeletions, ProjectPlanProposalPayload, ProjectPlanRecord, ProjectPlanReviewRound,
-    ProjectPlanReviewStatus, ProjectPlanReviewVerdict, ProjectPlanSimplerApproach, ProjectPlanSize,
-    ProjectPlanValidationContext, ProposedEdge, ProposedMergeOrderHint, ProposedTask,
+    ProjectPlanConvergence, ProjectPlanConvergenceSummary, ProjectPlanEditorialReview, ProjectPlanEntry,
+    ProjectPlanExistingTask, ProjectPlanGeneratedDeletions, ProjectPlanProposalPayload, ProjectPlanRecord,
+    ProjectPlanReviewRound, ProjectPlanReviewStatus, ProjectPlanReviewVerdict, ProjectPlanSimplerApproach,
+    ProjectPlanSize, ProjectPlanValidationContext, ProposedEdge, ProposedMergeOrderHint, ProposedTask,
 };
 pub use queued_dispatch::*;
 pub use request_contract::{

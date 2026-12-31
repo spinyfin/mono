@@ -624,3 +624,32 @@ async fn client_api_admission_confines_each_caller_by_access_class() {
         assert!(message.contains("not available to worker sessions"), "{message}");
     }
 }
+
+#[tokio::test]
+async fn typed_reads_withheld_from_the_background_coordinator_are_denied() {
+    let (state, _dir) = test_server_state();
+    state.set_bg_coordinator_pid(Some(pid()));
+    let requests = [
+        json!({"type": "capture_status", "run_id": "run_1", "request_id": "req_1"}),
+        json!({"type": "download_capture_result_chunk", "run_id": "run_1", "request_id": "req_1", "artifact": "a", "max_bytes": 1}),
+        json!({"type": "get_non_blocking_review_findings", "work_item_id": "task_1"}),
+        json!({"type": "get_review_drivers"}),
+        json!({"type": "get_review_yield_report", "since_epoch_s": 0, "until_epoch_s": 1}),
+        json!({"type": "get_run_history"}),
+        json!({"type": "query_executions", "query": {}}),
+        json!({"type": "verify_coordinator_reset_request", "request_id": "req_1"}),
+        json!({"type": "worker_conversation", "run_id": "run_1"}),
+    ];
+    for (request, reply) in requests.iter().zip(child_requests(state.clone(), &requests).await) {
+        assert_eq!(reply["payload"]["type"], "worker_tier_denied", "{request}: {reply}");
+        assert_eq!(
+            reply["payload"]["denial"]["reason"], "background_event_required",
+            "{request}: {reply}"
+        );
+    }
+
+    // Control: the same caller is admitted to a read that is open to it.
+    let open = [json!({"type": "get_engine_version"})];
+    let reply = &child_requests(state, &open).await[0];
+    assert_ne!(reply["payload"]["type"], "worker_tier_denied", "{reply}");
+}

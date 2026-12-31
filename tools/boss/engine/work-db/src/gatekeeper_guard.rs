@@ -318,6 +318,15 @@ impl WorkDb {
                 "Deferred scope can only be changed through its recorded triage verdict.",
             ));
         }
+        if event.trigger_kind == boss_protocol::GatekeeperTriggerKind::RequiredHumanSetup
+            && kind != GatekeeperActionKind::WriteNotes
+            && (kind != GatekeeperActionKind::ResolveEvent || detail.get("verdict").is_none())
+        {
+            return Err(refuse(
+                GatekeeperRefusal::Scope,
+                "Required human setup can only change through its recorded review verdict.",
+            ));
+        }
         if event.trigger_kind == boss_protocol::GatekeeperTriggerKind::CandidateReview
             && kind != GatekeeperActionKind::WriteNotes
             && (!matches!(
@@ -348,11 +357,12 @@ impl WorkDb {
                 "Project plan editorial review can only record its verdict; it cannot modify tasks or rewrite the plan.",
             ));
         }
-        let created = {
-            let mut statement = tx.prepare("SELECT id, autostart FROM tasks WHERE rowid > ?1")?;
+        let mut created = {
+            let mut statement = tx.prepare("SELECT id, autostart, created_via FROM tasks WHERE rowid > ?1")?;
             statement
                 .query_map([last_task_row], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+                    let via: String = row.get(2)?;
+                    Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?, via))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?
         };
@@ -375,6 +385,10 @@ impl WorkDb {
                 "Project plan editorial review must not create work items.",
             ));
         }
+        // Answering a left-out work card files the work that card named. It
+        // waits for the originating PR, so the limits below on work the
+        // coordinator starts itself do not apply to it.
+        created.retain(|(_, _, via)| !via.starts_with(boss_protocol::CREATED_VIA_CANDIDATE_PREFIX));
         let is_followup_triage =
             event.trigger_kind == boss_protocol::GatekeeperTriggerKind::FollowupProposals && !is_bug_filing;
         if is_bug_filing && (created.len() != 1 || created[0].0 != target || !created[0].1) {
@@ -392,7 +406,7 @@ impl WorkDb {
             }
             // A repair keeps the old item's autostart; it is not a newly
             // filed follow-up and must not trip this triage hold.
-            if kind != GatekeeperActionKind::RepairMisfiledItem && created.iter().any(|(_, autostart)| *autostart) {
+            if kind != GatekeeperActionKind::RepairMisfiledItem && created.iter().any(|(_, autostart, _)| *autostart) {
                 return Err(refuse(
                     GatekeeperRefusal::Scope,
                     "Follow-up tasks created by automatic triage must have autostart off.",
@@ -428,7 +442,7 @@ impl WorkDb {
                 ));
             }
         }
-        for (id, autostart) in created {
+        for (id, autostart, _) in created {
             // A repair replaces an item that was already queued for dispatch,
             // so it grants no new autonomy and keeps the old autostart setting.
             if autostart && !is_bug_filing && kind != GatekeeperActionKind::RepairMisfiledItem {

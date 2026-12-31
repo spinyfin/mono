@@ -14,187 +14,127 @@ use boss_usage_report::{
     UsageRowsQuery, UsageSeriesQuery, build_usage_rows_report_with_coverage, build_usage_series_report,
 };
 
-pub async fn handle_stuck_report(ctx: Dispatch, req: FrontendRequest) {
-    let FrontendRequest::GetStuckReport {
+pub async fn handle_stuck_report(ctx: Dispatch, req: rpc::GetStuckReport) -> RpcResult<replies::StuckReport> {
+    let rpc::GetStuckReport {
         minimum_age_secs,
         entered_since_epoch_s,
-    } = req
-    else {
-        unreachable!()
-    };
-    match ctx.work_db.stuck_report_filtered(
+    } = req;
+    let report = ctx.work_db.stuck_report_filtered(
         minimum_age_secs,
         entered_since_epoch_s,
         boss_engine_utils::epoch_time::now_epoch_secs(),
         &|pid| ctx.services.probe_recorded_pid(pid),
-    ) {
-        Ok(report) => send_response(&ctx.sink, &ctx.request_id, FrontendEvent::StuckReport { report }),
-        Err(error) => send_work_error(&ctx.sink, &ctx.request_id, error),
-    }
+    )?;
+    Ok(replies::StuckReport { report })
 }
 
-pub async fn handle_finding_disposition_report(ctx: Dispatch, req: FrontendRequest) {
-    let FrontendRequest::GetFindingDispositionReport { filter } = req else {
-        unreachable!()
-    };
+pub async fn handle_finding_disposition_report(
+    ctx: Dispatch,
+    req: rpc::GetFindingDispositionReport,
+) -> RpcResult<replies::FindingDispositionReport> {
+    let rpc::GetFindingDispositionReport { filter } = req;
     let result = if filter.rows_only {
         ctx.work_db.finding_disposition_rows(&filter)
     } else {
         ctx.work_db.finding_disposition_report(&filter)
     };
-    match result {
-        Ok(report) => send_response(
-            &ctx.sink,
-            &ctx.request_id,
-            FrontendEvent::FindingDispositionReport { report },
-        ),
-        Err(error) => send_work_error(&ctx.sink, &ctx.request_id, error),
-    }
+    let report = result?;
+    Ok(replies::FindingDispositionReport { report })
 }
 
-pub async fn handle_get_work_item_cost_report(ctx: Dispatch, req: FrontendRequest) {
-    let Dispatch {
-        services,
-        work_db,
-        sink,
-        request_id,
-        ..
-    } = ctx;
-    let FrontendRequest::GetWorkItemCostReport {
+pub async fn handle_get_work_item_cost_report(
+    ctx: Dispatch,
+    req: rpc::GetWorkItemCostReport,
+) -> RpcResult<replies::WorkItemCostReport> {
+    let Dispatch { services, work_db, .. } = ctx;
+    let rpc::GetWorkItemCostReport {
         work_item_id,
         estimate_usd,
         include_revisions,
-    } = req
-    else {
-        unreachable!()
-    };
-    let work_item_id = match services.resolve_work_item_id(&work_item_id).await {
-        Ok(id) => id,
-        Err(err) => {
-            send_work_error(&sink, &request_id, &err);
-            return;
+    } = req;
+    let work_item_id = services.resolve_work_item_id(&work_item_id).await?;
+
+    let task = match work_db.get_work_item(&work_item_id)? {
+        WorkItem::Task(task) | WorkItem::Chore(task) => task,
+        WorkItem::Product(_) | WorkItem::Project(_) => {
+            return Err(anyhow::anyhow!(
+                "{work_item_id} is a product/project, not a task — cost reports run/execution rows, which only tasks have"
+            ));
         }
     };
-    {
-        let task = match work_db.get_work_item(&work_item_id) {
-            Ok(WorkItem::Task(task) | WorkItem::Chore(task)) => task,
-            Ok(WorkItem::Product(_) | WorkItem::Project(_)) => {
-                return send_work_error(
-                    &sink,
-                    &request_id,
-                    format!(
-                        "{work_item_id} is a product/project, not a task — cost reports run/execution rows, which only tasks have"
-                    ),
-                );
-            }
-            Err(err) => return send_work_error(&sink, &request_id, &err),
-        };
-        let (records, revisions_included) = if include_revisions {
-            match work_db.cost_records_for_work_item_with_revisions(&task.id) {
-                Ok(found) => found,
-                Err(err) => return send_work_error(&sink, &request_id, &err),
-            }
-        } else {
-            match work_db.cost_records_for_work_item(&task.id) {
-                Ok(records) => (records, 0),
-                Err(err) => return send_work_error(&sink, &request_id, &err),
-            }
-        };
-        let generated_at_epoch_s = boss_engine_utils::epoch_time::now_epoch_secs();
-        let mut report = boss_cost_report::build_task_cost_report(
-            &task.id,
-            task.short_id,
-            &task.name,
-            &records,
-            estimate_usd,
-            generated_at_epoch_s,
-        );
-        report.revisions_included = revisions_included;
-        send_response(&sink, &request_id, FrontendEvent::WorkItemCostReport { report });
-    }
+    let (records, revisions_included) = if include_revisions {
+        work_db.cost_records_for_work_item_with_revisions(&task.id)?
+    } else {
+        (work_db.cost_records_for_work_item(&task.id)?, 0)
+    };
+    let generated_at_epoch_s = boss_engine_utils::epoch_time::now_epoch_secs();
+    let mut report = boss_cost_report::build_task_cost_report(
+        &task.id,
+        task.short_id,
+        &task.name,
+        &records,
+        estimate_usd,
+        generated_at_epoch_s,
+    );
+    report.revisions_included = revisions_included;
+    Ok(replies::WorkItemCostReport { report })
 }
 
-pub async fn handle_get_cost_window_report(ctx: Dispatch, req: FrontendRequest) {
-    let Dispatch {
-        services,
-        work_db,
-        sink,
-        request_id,
-        ..
-    } = ctx;
-    let FrontendRequest::GetCostWindowReport {
+pub async fn handle_get_cost_window_report(
+    ctx: Dispatch,
+    req: rpc::GetCostWindowReport,
+) -> RpcResult<replies::CostWindowReport> {
+    let Dispatch { services, work_db, .. } = ctx;
+    let rpc::GetCostWindowReport {
         since_epoch_s,
         until_epoch_s,
         estimate_usd,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     services.clone().spawn_coordinator_usage_refresh();
-    {
-        let mut records = match work_db.cost_records_for_window(since_epoch_s, until_epoch_s) {
-            Ok(records) => records,
-            Err(err) => return send_work_error(&sink, &request_id, &err),
-        };
-        work_db.resolve_cost_record_drivers(&mut records);
-        let generated_at_epoch_s = boss_engine_utils::epoch_time::now_epoch_secs();
-        let report = boss_cost_report::build_window_cost_report(
-            since_epoch_s,
-            until_epoch_s,
-            &records,
-            estimate_usd,
-            generated_at_epoch_s,
-        );
-        send_response(&sink, &request_id, FrontendEvent::CostWindowReport { report });
-    }
+
+    let mut records = work_db.cost_records_for_window(since_epoch_s, until_epoch_s)?;
+    work_db.resolve_cost_record_drivers(&mut records);
+    let generated_at_epoch_s = boss_engine_utils::epoch_time::now_epoch_secs();
+    let report = boss_cost_report::build_window_cost_report(
+        since_epoch_s,
+        until_epoch_s,
+        &records,
+        estimate_usd,
+        generated_at_epoch_s,
+    );
+    Ok(replies::CostWindowReport { report })
 }
 
-pub async fn handle_get_top_cost_consumers(ctx: Dispatch, req: FrontendRequest) {
-    let Dispatch {
-        services,
-        work_db,
-        sink,
-        request_id,
-        ..
-    } = ctx;
-    let FrontendRequest::GetTopCostConsumers {
+pub async fn handle_get_top_cost_consumers(
+    ctx: Dispatch,
+    req: rpc::GetTopCostConsumers,
+) -> RpcResult<replies::TopCostConsumers> {
+    let Dispatch { services, work_db, .. } = ctx;
+    let rpc::GetTopCostConsumers {
         since_epoch_s,
         until_epoch_s,
         limit,
         estimate_usd,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     services.clone().spawn_coordinator_usage_refresh();
-    {
-        let mut records = match work_db.cost_records_for_window(since_epoch_s, until_epoch_s) {
-            Ok(records) => records,
-            Err(err) => return send_work_error(&sink, &request_id, &err),
-        };
-        work_db.resolve_cost_record_drivers(&mut records);
-        let generated_at_epoch_s = boss_engine_utils::epoch_time::now_epoch_secs();
-        let report = boss_cost_report::build_top_cost_report(
-            since_epoch_s,
-            until_epoch_s,
-            limit,
-            &records,
-            estimate_usd,
-            generated_at_epoch_s,
-        );
-        send_response(&sink, &request_id, FrontendEvent::TopCostConsumers { report });
-    }
+
+    let mut records = work_db.cost_records_for_window(since_epoch_s, until_epoch_s)?;
+    work_db.resolve_cost_record_drivers(&mut records);
+    let generated_at_epoch_s = boss_engine_utils::epoch_time::now_epoch_secs();
+    let report = boss_cost_report::build_top_cost_report(
+        since_epoch_s,
+        until_epoch_s,
+        limit,
+        &records,
+        estimate_usd,
+        generated_at_epoch_s,
+    );
+    Ok(replies::TopCostConsumers { report })
 }
 
-pub async fn handle_get_run_history(ctx: Dispatch, req: FrontendRequest) {
-    let Dispatch {
-        services,
-        work_db,
-        sink,
-        request_id,
-        ..
-    } = ctx;
-    let FrontendRequest::GetRunHistory(boss_protocol::GetRunHistoryRequest {
+pub async fn handle_get_run_history(ctx: Dispatch, req: rpc::GetRunHistory) -> RpcResult<replies::RunHistory> {
+    let Dispatch { services, work_db, .. } = ctx;
+    let rpc::GetRunHistory(boss_protocol::GetRunHistoryRequest {
         since_epoch_s,
         until_epoch_s,
         driver,
@@ -202,19 +142,10 @@ pub async fn handle_get_run_history(ctx: Dispatch, req: FrontendRequest) {
         status,
         work_item_id,
         limit,
-    }) = req
-    else {
-        unreachable!()
-    };
+    }) = req;
 
     let resolved_work_item_id = match work_item_id {
-        Some(raw) => match services.resolve_work_item_id(&raw).await {
-            Ok(id) => Some(id),
-            Err(err) => {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
-        },
+        Some(raw) => Some(services.resolve_work_item_id(&raw).await?),
         None => None,
     };
 
@@ -222,7 +153,7 @@ pub async fn handle_get_run_history(ctx: Dispatch, req: FrontendRequest) {
     let (since_epoch_s, until_epoch_s) =
         resolve_run_history_bounds(since_epoch_s, until_epoch_s, resolved_work_item_id.is_some(), now);
 
-    let mut records = match work_db.run_records(
+    let mut records = work_db.run_records(
         &boss_work_db::RunQueryFilter::builder()
             .maybe_since_epoch_s(since_epoch_s)
             .maybe_until_epoch_s(until_epoch_s)
@@ -233,10 +164,7 @@ pub async fn handle_get_run_history(ctx: Dispatch, req: FrontendRequest) {
             .maybe_limit(run_history_fetch_limit(limit))
             .newest_first(true)
             .build(),
-    ) {
-        Ok(records) => records,
-        Err(err) => return send_work_error(&sink, &request_id, &err),
-    };
+    )?;
 
     let truncated = truncate_run_history_rows(&mut records, limit);
 
@@ -254,47 +182,37 @@ pub async fn handle_get_run_history(ctx: Dispatch, req: FrontendRequest) {
         truncated,
         now,
     );
-    send_response(&sink, &request_id, FrontendEvent::RunHistory { report });
+    Ok(replies::RunHistory { report })
 }
 
 /// PR-family outcomes per arm of one experiment (or for every family), plus the
 /// registered experiments and where each stands. The flag store is read only for
 /// the listing: which arm a family is in comes from what its executions recorded
 /// at launch, never from the flags as they are now.
-pub async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendRequest) {
-    let Dispatch {
-        services,
-        work_db,
-        sink,
-        request_id,
-        ..
-    } = ctx;
-    let FrontendRequest::GetExperimentOutcomes {
+pub async fn handle_get_experiment_outcomes(
+    ctx: Dispatch,
+    req: rpc::GetExperimentOutcomes,
+) -> RpcResult<replies::ExperimentOutcomesReport> {
+    let Dispatch { services, work_db, .. } = ctx;
+    let rpc::GetExperimentOutcomes {
         experiment,
         since_epoch_s,
         until_epoch_s,
         reached_stage,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     if let Some(key) = experiment.as_deref()
         && !boss_feature_flags::is_valid_key(key)
     {
-        return send_work_error(
-            &sink,
-            &request_id,
-            format!("{key:?} is not an experiment key: keys are lowercase snake case, like `batched_search`"),
-        );
+        return Err(anyhow::anyhow!(
+            "{key:?} is not an experiment key: keys are lowercase snake case, like `batched_search`"
+        ));
     }
     if let (Some(since), Some(until)) = (since_epoch_s, until_epoch_s)
         && until <= since
     {
-        return send_work_error(
-            &sink,
-            &request_id,
-            format!("until_epoch_s ({until}) must be greater than since_epoch_s ({since})"),
-        );
+        return Err(anyhow::anyhow!(
+            "until_epoch_s ({until}) must be greater than since_epoch_s ({since})"
+        ));
     }
     let focus = experiment.as_deref().and_then(|key| {
         services
@@ -308,27 +226,22 @@ pub async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendRequest)
     if reached_stage {
         match (experiment.as_deref(), focus) {
             (None, _) => {
-                return send_work_error(&sink, &request_id, "--reached-stage requires an experiment key");
+                anyhow::bail!("--reached-stage requires an experiment key");
             }
             (Some(key), None) => {
-                return send_work_error(
-                    &sink,
-                    &request_id,
-                    format!("`{key}` has no registered primary stage, so --reached-stage cannot restrict it"),
-                );
+                return Err(anyhow::anyhow!(
+                    "`{key}` has no registered primary stage, so --reached-stage cannot restrict it"
+                ));
             }
             (Some(_), Some(_)) => {}
         }
     }
     let (records, event_records) = match experiment.as_deref() {
-        Some(key) => match work_db.experiment_comparison_records(key, since_epoch_s, until_epoch_s) {
-            Ok(pair) => pair,
-            Err(err) => return send_work_error(&sink, &request_id, &err),
-        },
-        None => match work_db.family_outcome_records(None, since_epoch_s, until_epoch_s) {
-            Ok(records) => (records, Vec::new()),
-            Err(err) => return send_work_error(&sink, &request_id, &err),
-        },
+        Some(key) => work_db.experiment_comparison_records(key, since_epoch_s, until_epoch_s)?,
+        None => (
+            work_db.family_outcome_records(None, since_epoch_s, until_epoch_s)?,
+            Vec::new(),
+        ),
     };
     let applicable_drivers = focus.and_then(|s| s.applicable_drivers.drivers());
     let run_predicate = focus.and_then(|s| s.run_predicate);
@@ -344,10 +257,14 @@ pub async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendRequest)
             }
         });
     let observed_at = boss_engine_utils::epoch_time::now_epoch_secs();
+    let tolerant_verdict_guards = services
+        .feature_flags()
+        .is_enabled("experiment_verdict_tolerant_guards");
     let quota_calibration = services.quota_calibration();
     let kiro = services.kiro_allowance();
     let options = boss_cost_report::outcomes::ExperimentOutcomesOptions {
         legacy_live_verdict: !services.feature_flags().is_enabled("experiment_completed_run_verdict"),
+        legacy_verdict_rules: !tolerant_verdict_guards,
         event_records: Some(&event_records),
         guardrail: focus.and_then(|s| s.guardrail),
         qualification_source: focus.map(|s| s.qualification_source),
@@ -376,10 +293,7 @@ pub async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendRequest)
             .map(|entry| entry.spec.description.to_owned());
         if flags.is_enabled("experiment_readout_intervals") {
             boss_cost_report::outcomes::attach_readout(&mut outcomes, &records, &options);
-            let first_launch = match work_db.experiment_first_launch_epoch_s(key) {
-                Ok(first_launch) => first_launch,
-                Err(err) => return send_work_error(&sink, &request_id, &err),
-            };
+            let first_launch = work_db.experiment_first_launch_epoch_s(key)?;
             outcomes.timing = Some(boss_cost_report::outcomes::experiment_timing(
                 first_launch,
                 flags.experiment_switch_time(key),
@@ -397,16 +311,13 @@ pub async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendRequest)
             .capture_start_epoch_s(boss_cost_report::TOKEN_CAPTURE_START_EPOCH_S)
             .retention_max_age_secs(boss_work_db::DEFAULT_RETENTION_MAX_AGE_SECS)
             .build();
-        let (duration_records, off_stage_executions) = match work_db.usage_duration_records_for_window(
+        let (duration_records, off_stage_executions) = work_db.usage_duration_records_for_window(
             duration_query.since_epoch_s,
             duration_query.until_epoch_s,
             run_predicate.is_some(),
             Some(key),
             focus.map(|s| s.primary_stage),
-        ) {
-            Ok(pair) => pair,
-            Err(err) => return send_work_error(&sink, &request_id, &err),
-        };
+        )?;
         // The family report above already read every launch of the families it
         // covers; only families outside its window need a separate read.
         let execution_roots: std::collections::BTreeSet<&str> = duration_records
@@ -436,24 +347,15 @@ pub async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendRequest)
                 .copied()
                 .filter(|root| !covered.contains(root))
                 .collect();
-            match work_db.experiment_family_enrolment_records(key, &uncovered) {
-                Ok(extra) => family_enrolments.extend(extra),
-                Err(err) => return send_work_error(&sink, &request_id, &err),
-            }
+            family_enrolments.extend(work_db.experiment_family_enrolment_records(key, &uncovered)?);
         }
         let execution_ids: Vec<_> = duration_records
             .duration_executions
             .iter()
             .map(|e| e.execution_id.clone())
             .collect();
-        let guardrail_events = match work_db.execution_guardrail_counts(&execution_ids, observed_at) {
-            Ok(events) => events,
-            Err(err) => return send_work_error(&sink, &request_id, &err),
-        };
-        let guardrails_since = match work_db.execution_guardrails_since() {
-            Ok(since) => since,
-            Err(err) => return send_work_error(&sink, &request_id, &err),
-        };
+        let guardrail_events = work_db.execution_guardrail_counts(&execution_ids, observed_at)?;
+        let guardrails_since = work_db.execution_guardrails_since()?;
         outcomes.execution_durations = Some(
             boss_cost_report::duration_outcomes::build_experiment_execution_outcomes(
                 &duration_query,
@@ -521,23 +423,25 @@ pub async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendRequest)
             .into_iter()
             .map(boss_cost_report::outcomes::experiment_list_entry)
             .collect(),
+        finished_experiments: boss_feature_flags::RETIRED_EXPERIMENTS
+            .iter()
+            .filter(|_| tolerant_verdict_guards)
+            .map(boss_cost_report::outcomes::finished_experiment_entry)
+            .collect(),
         outcomes,
     };
-    send_response(&sink, &request_id, FrontendEvent::ExperimentOutcomesReport { report });
+    Ok(replies::ExperimentOutcomesReport { report })
 }
 
 /// Run-grain usage rows for the window. The engine constants the report
 /// depends on (capture start, retention bound, rate table) are handed to the
 /// pure builder as data, so the builder crate owns none of them.
-pub async fn handle_get_token_usage_rows(ctx: Dispatch, req: FrontendRequest) {
-    let Dispatch {
-        services,
-        work_db,
-        sink,
-        request_id,
-        ..
-    } = ctx;
-    let FrontendRequest::GetTokenUsageRows(boss_protocol::TokenUsageRowsRequest {
+pub async fn handle_get_token_usage_rows(
+    ctx: Dispatch,
+    req: rpc::GetTokenUsageRows,
+) -> RpcResult<replies::TokenUsageRows> {
+    let Dispatch { services, work_db, .. } = ctx;
+    let rpc::GetTokenUsageRows(boss_protocol::TokenUsageRowsRequest {
         time_zone,
         since_epoch_s,
         until_epoch_s,
@@ -547,10 +451,7 @@ pub async fn handle_get_token_usage_rows(ctx: Dispatch, req: FrontendRequest) {
         roll_up_revisions,
         estimate_usd,
         page,
-    }) = req
-    else {
-        unreachable!()
-    };
+    }) = req;
     let query = UsageRowsQuery::builder()
         .maybe_time_zone(time_zone)
         .since_epoch_s(since_epoch_s)
@@ -563,9 +464,7 @@ pub async fn handle_get_token_usage_rows(ctx: Dispatch, req: FrontendRequest) {
         .group_by(group_by)
         .roll_up_revisions(roll_up_revisions)
         .build();
-    if let Err(message) = query.validate() {
-        return send_work_error(&sink, &request_id, message);
-    }
+    query.validate().map_err(anyhow::Error::msg)?;
     services.clone().spawn_coordinator_usage_refresh();
     let build = || {
         work_db
@@ -597,31 +496,23 @@ pub async fn handle_get_token_usage_rows(ctx: Dispatch, req: FrontendRequest) {
         ),
         None => build(),
     };
-    match report {
-        Ok(report) => send_response(&sink, &request_id, FrontendEvent::TokenUsageRows { report }),
-        Err(err) => send_work_error(&sink, &request_id, &err),
-    }
+    let report = report?;
+    Ok(replies::TokenUsageRows { report })
 }
 
 /// Spend by pipeline stage and driver for the window. Folds the same facts as
 /// the rows handler but through the stage-breakdown builder, which applies no
 /// run cap, so a long window is aggregated in full.
-pub async fn handle_get_token_usage_stage_breakdown(ctx: Dispatch, req: FrontendRequest) {
-    let Dispatch {
-        services,
-        work_db,
-        sink,
-        request_id,
-        ..
-    } = ctx;
-    let FrontendRequest::GetTokenUsageStageBreakdown(boss_protocol::TokenUsageStageBreakdownRequest {
+pub async fn handle_get_token_usage_stage_breakdown(
+    ctx: Dispatch,
+    req: rpc::GetTokenUsageStageBreakdown,
+) -> RpcResult<replies::TokenUsageStageBreakdown> {
+    let Dispatch { services, work_db, .. } = ctx;
+    let rpc::GetTokenUsageStageBreakdown(boss_protocol::TokenUsageStageBreakdownRequest {
         since_epoch_s,
         until_epoch_s,
         estimate_usd,
-    }) = req
-    else {
-        unreachable!()
-    };
+    }) = req;
     let query = UsageRowsQuery::builder()
         .since_epoch_s(since_epoch_s)
         .until_epoch_s(until_epoch_s)
@@ -630,33 +521,25 @@ pub async fn handle_get_token_usage_stage_breakdown(ctx: Dispatch, req: Frontend
         .retention_max_age_secs(boss_work_db::DEFAULT_RETENTION_MAX_AGE_SECS)
         .build();
     services.clone().spawn_coordinator_usage_refresh();
-    let mut records = match work_db.usage_records_for_window(since_epoch_s, until_epoch_s) {
-        Ok(records) => records,
-        Err(err) => return send_work_error(&sink, &request_id, &err),
-    };
+    let mut records = work_db.usage_records_for_window(since_epoch_s, until_epoch_s)?;
     // The waste breakdown needs each PR's revision history from before the window.
-    if let Err(err) = work_db.fill_usage_chain_executions(&mut records) {
-        return send_work_error(&sink, &request_id, &err);
-    }
+    work_db.fill_usage_chain_executions(&mut records)?;
     let report = boss_usage_report::build_usage_stage_breakdown_report(
         &query,
         &records,
         estimate_usd.then_some(&RateTableUsdEstimator),
     );
-    send_response(&sink, &request_id, FrontendEvent::TokenUsageStageBreakdown { report });
+    Ok(replies::TokenUsageStageBreakdown { report })
 }
 
 /// Bucketed token usage series over time with engine-computed normalizers and
 /// range coverage notes.
-pub async fn handle_get_token_usage_series(ctx: Dispatch, req: FrontendRequest) {
-    let Dispatch {
-        services,
-        work_db,
-        sink,
-        request_id,
-        ..
-    } = ctx;
-    let FrontendRequest::GetTokenUsageSeries(boss_protocol::TokenUsageSeriesRequest {
+pub async fn handle_get_token_usage_series(
+    ctx: Dispatch,
+    req: rpc::GetTokenUsageSeries,
+) -> RpcResult<replies::TokenUsageSeries> {
+    let Dispatch { services, work_db, .. } = ctx;
+    let rpc::GetTokenUsageSeries(boss_protocol::TokenUsageSeriesRequest {
         time_zone,
         since_epoch_s,
         until_epoch_s,
@@ -665,10 +548,7 @@ pub async fn handle_get_token_usage_series(ctx: Dispatch, req: FrontendRequest) 
         experiment,
         filters,
         estimate_usd,
-    }) = req
-    else {
-        unreachable!()
-    };
+    }) = req;
     let query = UsageSeriesQuery::builder()
         .maybe_time_zone(time_zone)
         .since_epoch_s(since_epoch_s)
@@ -682,20 +562,15 @@ pub async fn handle_get_token_usage_series(ctx: Dispatch, req: FrontendRequest) 
         .filters(filters)
         .maybe_experiment(experiment)
         .build();
-    if let Err(message) = query.validate() {
-        return send_work_error(&sink, &request_id, message);
-    }
+    query.validate().map_err(anyhow::Error::msg)?;
     services.clone().spawn_coordinator_usage_refresh();
-    let records = match work_db.usage_series_records_for_window(since_epoch_s, until_epoch_s) {
-        Ok(records) => records,
-        Err(err) => return send_work_error(&sink, &request_id, &err),
-    };
+    let records = work_db.usage_series_records_for_window(since_epoch_s, until_epoch_s)?;
     let mut report = build_usage_series_report(&query, &records, estimate_usd.then_some(&RateTableUsdEstimator));
     attach_quota_history(
         &mut report,
         load_quota_history(&work_db, Some(since_epoch_s), Some(until_epoch_s)).await,
     );
-    send_response(&sink, &request_id, FrontendEvent::TokenUsageSeries { report });
+    Ok(replies::TokenUsageSeries { report })
 }
 
 fn quota_series_max_gap_seconds() -> i64 {
@@ -762,33 +637,26 @@ pub(crate) fn truncate_run_history_rows<T>(rows: &mut Vec<T>, limit: Option<u32>
 /// What automated reviews in the window found and what became of it. A
 /// fetch-then-build shim over one `WorkDb` read; the builder is pure and lives
 /// with the classifier it shares its definitions with.
-pub async fn handle_get_review_yield_report(ctx: Dispatch, req: FrontendRequest) {
-    let Dispatch {
-        work_db,
-        sink,
-        request_id,
-        ..
-    } = ctx;
-    let FrontendRequest::GetReviewYieldReport(request) = req else {
-        unreachable!()
-    };
+pub async fn handle_get_review_yield_report(
+    ctx: Dispatch,
+    req: rpc::GetReviewYieldReport,
+) -> RpcResult<replies::ReviewYieldReport> {
+    let rpc::GetReviewYieldReport(request) = req;
     if request.until_epoch_s <= request.since_epoch_s {
-        return send_work_error(&sink, &request_id, "the window is empty: `until` must be after `since`");
+        anyhow::bail!("the window is empty: `until` must be after `since`");
     }
     if let Some(key) = &request.experiment
         && !boss_feature_flags::is_valid_key(key)
     {
-        return send_work_error(
-            &sink,
-            &request_id,
-            format!("`{key}` is not an experiment key: use lowercase letters, digits and underscores"),
-        );
+        return Err(anyhow::anyhow!(
+            "`{key}` is not an experiment key: use lowercase letters, digits and underscores"
+        ));
     }
     let generated_at_epoch_s = boss_engine_utils::epoch_time::now_epoch_secs();
-    match work_db.review_yield_report_with_pricing(&request, generated_at_epoch_s, Some(&RateTableUsdEstimator)) {
-        Ok(report) => send_response(&sink, &request_id, FrontendEvent::ReviewYieldReport { report }),
-        Err(err) => send_work_error(&sink, &request_id, &err),
-    }
+    let report =
+        ctx.work_db
+            .review_yield_report_with_pricing(&request, generated_at_epoch_s, Some(&RateTableUsdEstimator))?;
+    Ok(replies::ReviewYieldReport { report })
 }
 
 pub async fn load_quota_history(
@@ -832,15 +700,16 @@ mod tests {
         ask_handler(state, request, request_id, handle_get_token_usage_rows).await
     }
 
-    async fn ask_handler<Handler, Done>(
+    async fn ask_handler<R, Handler, Done>(
         state: &Arc<TestServices>,
         request: FrontendRequest,
         request_id: &str,
         handler: Handler,
     ) -> (Option<String>, FrontendEvent)
     where
-        Handler: FnOnce(Dispatch, FrontendRequest) -> Done,
-        Done: std::future::Future<Output = ()>,
+        Handler: FnOnce(Dispatch, R) -> Done,
+        Done: std::future::Future<Output = RpcResult<R::Reply>>,
+        R: rpc::RpcRequest + TryFrom<FrontendRequest, Error = Box<FrontendRequest>>,
     {
         let sink = make_session_sink();
         let dispatch = Dispatch::builder()
@@ -850,7 +719,7 @@ mod tests {
             .session_id("session-usage")
             .request_id(request_id)
             .build();
-        handler(dispatch, request).await;
+        boss_rpc_handler_context::respond(dispatch, request.try_into().unwrap(), handler).await;
         sink.close();
         let envelope = sink.next().await.expect("the handler sends a reply");
         assert!(sink.next().await.is_none(), "the handler sends exactly one reply");
@@ -1023,7 +892,7 @@ mod tests {
             .session_id("session-usage-series")
             .request_id(request_id)
             .build();
-        handle_get_token_usage_series(dispatch, request).await;
+        boss_rpc_handler_context::respond(dispatch, (request).try_into().unwrap(), handle_get_token_usage_series).await;
         sink.close();
         let envelope = sink.next().await.expect("the handler sends a reply");
         assert!(sink.next().await.is_none(), "the handler sends exactly one reply");
@@ -1218,7 +1087,7 @@ mod tests {
         assert_eq!(series_report.buckets[0].cells[0].measurement.total_tokens, 2_000);
 
         let window_sink = make_session_sink();
-        handle_get_cost_window_report(
+        boss_rpc_handler_context::respond(
             Dispatch::builder()
                 .services(state.clone())
                 .work_db(state.work_db.clone())
@@ -1226,11 +1095,14 @@ mod tests {
                 .session_id("session-cost-window")
                 .request_id("req-coord-window")
                 .build(),
-            FrontendRequest::GetCostWindowReport {
+            (FrontendRequest::GetCostWindowReport {
                 since_epoch_s: 1_000,
                 until_epoch_s: 9_000,
                 estimate_usd: false,
-            },
+            })
+            .try_into()
+            .unwrap(),
+            handle_get_cost_window_report,
         )
         .await;
         window_sink.close();
@@ -1242,7 +1114,7 @@ mod tests {
         assert_eq!(window_report.by_kind[0].label, boss_protocol::COORDINATOR_USAGE_KIND);
 
         let top_sink = make_session_sink();
-        handle_get_top_cost_consumers(
+        boss_rpc_handler_context::respond(
             Dispatch::builder()
                 .services(state.clone())
                 .work_db(state.work_db.clone())
@@ -1250,12 +1122,15 @@ mod tests {
                 .session_id("session-cost-top")
                 .request_id("req-coord-top")
                 .build(),
-            FrontendRequest::GetTopCostConsumers {
+            (FrontendRequest::GetTopCostConsumers {
                 since_epoch_s: 1_000,
                 until_epoch_s: 9_000,
                 limit: 10,
                 estimate_usd: false,
-            },
+            })
+            .try_into()
+            .unwrap(),
+            handle_get_top_cost_consumers,
         )
         .await;
         top_sink.close();
@@ -1307,7 +1182,8 @@ mod tests {
             until_epoch_s,
             reached_stage,
         };
-        handle_get_experiment_outcomes(dispatch, request).await;
+        boss_rpc_handler_context::respond(dispatch, (request).try_into().unwrap(), handle_get_experiment_outcomes)
+            .await;
         sink.close();
         let envelope = sink.next().await.expect("the handler sends a reply");
         assert!(sink.next().await.is_none(), "the handler sends exactly one reply");

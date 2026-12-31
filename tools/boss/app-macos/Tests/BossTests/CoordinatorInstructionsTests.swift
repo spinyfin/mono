@@ -113,7 +113,7 @@ final class CoordinatorInstructionsTests: XCTestCase {
         XCTAssertFalse(claude.contains("--text"))
         XCTAssertTrue(claude.contains("from stdin with a heredoc"))
         for prompt in [codex, claude] {
-            XCTAssertTrue(prompt.contains("run the `boss handoff write` command that reset message names"))
+            XCTAssertTrue(prompt.contains("run the `boss handoff` command that reset message names"))
         }
     }
 

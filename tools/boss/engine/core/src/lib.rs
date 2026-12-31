@@ -177,6 +177,7 @@ pub mod progression_timeout_sweep;
 pub mod project_postmortem_sweep;
 pub use boss_execution_runner::prompt_fragments;
 pub mod proposal_expiry_sweep;
+pub mod retention_pass;
 #[cfg(test)]
 pub(crate) use boss_prose_vocabulary as prose_vocabulary;
 mod adopted_prompt_confirmation;
@@ -202,7 +203,6 @@ pub mod sleep_assertion;
 pub mod spawn_ack_sweep;
 pub mod spawn_flow;
 pub mod spawn_health;
-pub mod speculative_conflict;
 pub mod ssh_spawn;
 pub use boss_engine_settings as settings;
 pub use boss_ssh_transport as ssh_transport;

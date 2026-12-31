@@ -81,8 +81,11 @@ pub(crate) async fn run(command: ExecutionCommand, ctx: &RunContext) -> Result<(
     let ExecutionCommand::List(args) = command;
     let query = args.into_query()?;
     let mut client = connect_for_work(ctx).await?;
-    let result = rpc_call!(client, FrontendRequest::QueryExecutions { query }, "execution list",
-        FrontendEvent::ExecutionQueryResult { result } => result)?;
+    let result = client
+        .call(rpc::QueryExecutions { query })
+        .await
+        .map_err(|err| CliError::rpc("execution list", err))?
+        .result;
     print_entity(ctx, &result, || println!("{}", table(&result)))
 }
 

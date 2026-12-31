@@ -227,7 +227,7 @@ enum ReadingPositionVerification {
             throw PrototypeError("\(design.rawValue) moved the visible passage during \(operation): \(frame.minY) → \(current.minY)")
         }
         guard abs(current.width - frame.width) < 1, abs(current.height - frame.height) < 1 else {
-            throw PrototypeError("\(design.rawValue) rewrapped the passage during \(operation): \(frame.size) → \(current.size)")
+            throw PrototypeError("\(design.rawValue) rewrapped the passage during \(operation): \(frame.size) → \(current.size); scroll=\(scroll.bounds), clip=\(scroll.contentView.bounds), style=\(scroll.scrollerStyle.rawValue)")
         }
     }
 

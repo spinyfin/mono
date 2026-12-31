@@ -48,16 +48,14 @@ impl TrunkTokenSource for boss_trunk_auth::TrunkTokenStore {
     }
 }
 
-pub(super) async fn handle_trunk_set_token(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_trunk_set_token(ctx: Dispatch, req: rpc::TrunkSetToken) {
     let Dispatch {
         server_state,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::TrunkSetToken { token } = req else {
-        unreachable!()
-    };
+    let rpc::TrunkSetToken { token } = req;
     let token = token.trim();
     if token.is_empty() {
         send_response(
@@ -83,16 +81,13 @@ pub(super) async fn handle_trunk_set_token(ctx: Dispatch, req: FrontendRequest) 
     send_response(&sink, &request_id, trunk_status_event(&server_state).await);
 }
 
-pub(super) async fn handle_trunk_status(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_trunk_status(ctx: Dispatch, _req: rpc::TrunkStatus) {
     let Dispatch {
         server_state,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::TrunkStatus = req else {
-        unreachable!()
-    };
     send_response(&sink, &request_id, trunk_status_event(&server_state).await);
 }
 
@@ -317,7 +312,7 @@ mod tests {
 
         handle_trunk_set_token(
             ctx,
-            FrontendRequest::TrunkSetToken {
+            rpc::TrunkSetToken {
                 token: "trunk_tok_abc".to_owned(),
             },
         )
@@ -341,7 +336,7 @@ mod tests {
 
         handle_trunk_set_token(
             ctx,
-            FrontendRequest::TrunkSetToken {
+            rpc::TrunkSetToken {
                 token: "   ".to_owned(),
             },
         )
@@ -362,7 +357,7 @@ mod tests {
         let sink = make_session_sink();
         let ctx = dispatch_ctx(&server_state, &sink);
 
-        handle_trunk_status(ctx, FrontendRequest::TrunkStatus).await;
+        handle_trunk_status(ctx, rpc::TrunkStatus).await;
 
         let envelope = sink.next().await.expect("a response should be enqueued");
         match envelope.payload {
@@ -386,7 +381,7 @@ mod tests {
         let sink = make_session_sink();
         let ctx = dispatch_ctx(&server_state, &sink);
 
-        handle_trunk_status(ctx, FrontendRequest::TrunkStatus).await;
+        handle_trunk_status(ctx, rpc::TrunkStatus).await;
 
         let envelope = sink.next().await.expect("a response should be enqueued");
         match envelope.payload {
@@ -405,7 +400,7 @@ mod tests {
         let sink = make_session_sink();
         let ctx = dispatch_ctx(&server_state, &sink);
 
-        handle_trunk_status(ctx, FrontendRequest::TrunkStatus).await;
+        handle_trunk_status(ctx, rpc::TrunkStatus).await;
 
         let envelope = sink.next().await.expect("a response should be enqueued");
         match envelope.payload {
@@ -458,7 +453,7 @@ mod tests {
         let sink = make_session_sink();
         let ctx = dispatch_ctx(&server_state, &sink);
 
-        handle_trunk_status(ctx, FrontendRequest::TrunkStatus).await;
+        handle_trunk_status(ctx, rpc::TrunkStatus).await;
 
         let envelope = sink.next().await.expect("a response should be enqueued");
         match envelope.payload {
@@ -506,7 +501,7 @@ mod tests {
         let sink = make_session_sink();
         let ctx = dispatch_ctx(&server_state, &sink);
 
-        handle_trunk_status(ctx, FrontendRequest::TrunkStatus).await;
+        handle_trunk_status(ctx, rpc::TrunkStatus).await;
 
         let envelope = sink.next().await.expect("a response should be enqueued");
         match envelope.payload {

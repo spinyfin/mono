@@ -174,9 +174,6 @@ pub struct ExternalCheckLimits {
     pub max_memory_mb: Option<u64>,
 }
 
-/// Backwards-compatible name for [`ExternalCheckLimits`].
-pub type ExternalCheckComponentLimits = ExternalCheckLimits;
-
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExternalCheckArtifactProvenance {
@@ -204,7 +201,7 @@ pub use runtime::{
 };
 pub(crate) use runtime::{ImportCoverageFn, with_import_coverage};
 pub mod sandbox;
-pub use sandbox::{AccessScope, CopyMode, HostCeiling, SandboxResult, create_sandbox, create_sandbox_with_mode};
+pub use sandbox::{AccessScope, CopyMode, HostCeiling, SandboxResult, create_sandbox_with_mode};
 
 /// Test-only helpers shared across the component-runtime test modules
 /// (`runtime::tests`, `runner::tests`). Gated on `#[cfg(test)]` so the

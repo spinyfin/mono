@@ -46,7 +46,7 @@ enum HeadingVerification {
 
     // SwiftUI's virtual AX nodes expose selectors without adopting the full
     // AppKit protocol, as in the app's hosted-view interaction tests.
-    private static func property(_ name: String, of node: NSObject) -> Any? {
+    static func property(_ name: String, of node: NSObject) -> Any? {
         let selector = NSSelectorFromString(name)
         guard node.responds(to: selector) else { return nil }
         return node.perform(selector)?.takeUnretainedValue()

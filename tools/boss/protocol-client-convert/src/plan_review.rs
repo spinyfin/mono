@@ -1,5 +1,8 @@
 use super::{ConvertError, proto, review_verdict_from_proto, review_verdict_to_proto, u64_to_usize};
-use boss_protocol::{ProjectPlanConvergence, ProjectPlanReviewRound, ProjectPlanSimplerApproach, ProjectPlanSize};
+use boss_protocol::{
+    ProjectPlanConvergence, ProjectPlanConvergenceSummary, ProjectPlanReviewRound, ProjectPlanSimplerApproach,
+    ProjectPlanSize,
+};
 
 pub(super) fn round_to_proto(round: &ProjectPlanReviewRound) -> proto::ProjectPlanReviewRound {
     proto::ProjectPlanReviewRound {
@@ -65,6 +68,15 @@ fn convergence_to_proto(assessment: &ProjectPlanConvergence) -> proto::ProjectPl
                 dropped_requirement: approach.dropped_requirement.clone(),
             }),
         no_simpler_approach: assessment.no_simpler_approach.clone(),
+        summary: assessment
+            .summary
+            .as_ref()
+            .map(|summary| proto::ProjectPlanConvergenceSummary {
+                cause: summary.cause.clone(),
+                approach: summary.approach.clone(),
+                gives_up: summary.gives_up.clone(),
+                no_simpler_approach: summary.no_simpler_approach.clone(),
+            }),
     }
 }
 
@@ -79,5 +91,11 @@ fn convergence_from_proto(assessment: proto::ProjectPlanConvergence) -> ProjectP
             dropped_requirement: approach.dropped_requirement,
         }),
         no_simpler_approach: assessment.no_simpler_approach,
+        summary: assessment.summary.map(|summary| ProjectPlanConvergenceSummary {
+            cause: summary.cause,
+            approach: summary.approach,
+            gives_up: summary.gives_up,
+            no_simpler_approach: summary.no_simpler_approach,
+        }),
     }
 }

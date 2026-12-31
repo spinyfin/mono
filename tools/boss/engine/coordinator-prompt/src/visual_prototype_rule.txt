@@ -1,0 +1,11 @@
+**When:** the main unknown is how something looks, reads, or feels to use, and it is a new screen or a large change to one. Not for engine work, a small change to an existing screen, or a settled layout. If in doubt, ask the owner in one line.
+
+**How:**
+1. The project's first task is a small stand-alone prototype app that runs with one command, outside the real app, with two to four designs that really differ.
+2. It uses real content (actual PRs, tasks, or runbooks) in easy, hard, and unfinished states; sample text hides the problems.
+3. After each round, build and open it for the owner, who should not have to build it.
+4. Owner feedback becomes revisions of that PR. Batch feedback that arrives close together into one revision: revisions of a PR run one at a time, so many small ones make a queue.
+5. Keep decisions in a "Settled by the owner's feedback" list, which the design must follow.
+6. Reusable parts the prototype reveals become their own tasks right away, built properly without waiting for the design.
+7. Create feature-build tasks only after the owner chooses. A design for unseen parts (storage, safety, protocols) may be written in parallel, but does not merge until the prototype's lessons are folded in.
+8. The prototype is replaced, never imported by the app. State what happens to it at the end.

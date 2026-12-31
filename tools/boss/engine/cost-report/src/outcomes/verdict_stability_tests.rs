@@ -62,6 +62,14 @@ fn verdict(families: &[FamilyOutcomeRecord], options: &ExperimentOutcomesOptions
         .unwrap()
 }
 
+fn assert_arm_size_mismatch(verdict: &ExperimentVerdict) {
+    assert_eq!(verdict.state, ExperimentVerdictState::CannotTell);
+    assert_eq!(
+        verdict.cannot_tell_reason.as_deref(),
+        Some("arm sizes do not match the configured split")
+    );
+}
+
 #[test]
 fn live_capture_cannot_flip_a_completed_sample_and_rollback_reproduces_the_flip() {
     let mut families = families();
@@ -78,9 +86,19 @@ fn live_capture_cannot_flip_a_completed_sample_and_rollback_reproduces_the_flip(
     live.cache_read_tokens = None;
     families[0].post_merge_runs.push(live);
     assert_eq!(verdict(&families, &options), baseline);
-    let legacy = ExperimentOutcomesOptions {
+    let live_sample = ExperimentOutcomesOptions {
         legacy_live_verdict: true,
         ..options.clone()
+    };
+    // The live sample picks up the run without tokens. One run in 61 is within
+    // the tolerance, so it is reported as left out.
+    assert_eq!(
+        verdict(&families, &live_sample).caveats,
+        ["Left out for missing or partial token data: 1 of 31 treatment and 0 of 30 control runs."]
+    );
+    let legacy = ExperimentOutcomesOptions {
+        legacy_verdict_rules: true,
+        ..live_sample
     };
     assert_eq!(
         verdict(&families, &legacy).state,
@@ -131,9 +149,7 @@ fn live_only_families_do_not_change_verdict_ratio_but_remain_in_sample_health() 
         completed_health.arms[0].guardrail_projection.as_ref().unwrap().observed,
         130
     );
-    let completed = completed_health.verdict.unwrap();
-    assert_eq!(completed.state, ExperimentVerdictState::NoClearDifference);
-    assert!(completed.detail.contains("Sample-ratio mismatch"));
+    assert_arm_size_mismatch(&completed_health.verdict.unwrap());
 }
 
 #[test]
@@ -175,9 +191,26 @@ fn terminal_failures_and_missing_final_measurements_are_not_hidden() {
         assert_eq!(verdict(&families, &options), baseline);
     }
     families[0].post_merge_runs[0].output_tokens = None;
-    let incomplete = verdict(&families, &options);
-    assert_eq!(incomplete.state, ExperimentVerdictState::NoClearDifference);
-    assert!(incomplete.detail.contains("partially measured"));
+    let one_gap = verdict(&families, &options);
+    assert_eq!(one_gap.state, ExperimentVerdictState::Promising);
+    assert_eq!(
+        one_gap.caveats,
+        ["Left out for missing or partial token data: 1 of 30 treatment and 0 of 30 control runs."]
+    );
+    let legacy = ExperimentOutcomesOptions {
+        legacy_verdict_rules: true,
+        ..options.clone()
+    };
+    let legacy_verdict = verdict(&families, &legacy);
+    assert_eq!(legacy_verdict.state, ExperimentVerdictState::NoClearDifference);
+    assert!(legacy_verdict.detail.contains("partially measured"));
+    families[1].post_merge_runs[0].output_tokens = None;
+    let two_gaps = verdict(&families, &options);
+    assert_eq!(two_gaps.state, ExperimentVerdictState::CannotTell);
+    assert_eq!(
+        two_gaps.cannot_tell_reason.as_deref(),
+        Some("too much token data is missing")
+    );
 }
 
 #[test]
@@ -276,8 +309,8 @@ fn sonnet_gate_counts_exclude_live_runs_and_families_until_settled_on_both_paths
         assert_eq!(before.arms[1].comparison_projection.observed, 31);
         assert_eq!(before.arms[1].guardrail_projection.as_ref().unwrap().observed, 31);
         assert_eq!(
-            before.verdict.as_ref().unwrap().state,
-            ExperimentVerdictState::NoClearDifference
+            before.verdict.as_ref().unwrap().cannot_tell_reason.as_deref(),
+            Some("too much token data is missing")
         );
 
         // Flag on (settled): live runs and live-only families leave both gates
@@ -434,8 +467,7 @@ fn settled_enrolment_ratio_mismatch_withholds_verdict_even_when_headline_is_bala
     let v = health.verdict.unwrap();
     assert_eq!(v.treatment_measured_families, 30);
     assert_eq!(v.control_measured_families, 30);
-    assert_eq!(v.state, ExperimentVerdictState::NoClearDifference);
-    assert!(v.detail.contains("Sample-ratio mismatch"));
+    assert_arm_size_mismatch(&v);
 
     // Conversely, balanced settled enrolment (100 vs 100) with an
     // outcome-dependent stage-reach difference (80 vs 30) must not be vetoed
@@ -517,8 +549,7 @@ fn live_no_pr_families_do_not_change_verdict_ratio_until_terminal() {
         .overall
         .verdict
         .unwrap();
-    assert_eq!(settled.state, ExperimentVerdictState::NoClearDifference);
-    assert!(settled.detail.contains("Sample-ratio mismatch"));
+    assert_arm_size_mismatch(&settled);
 }
 
 #[test]
@@ -596,6 +627,10 @@ fn post_merge_kiro_review_only_excludes_matching_per_run_stages() {
                 &options,
                 Some(scope),
                 HeadlineMetric::StagePerRun(stage),
+                Counting {
+                    legacy_rules: false,
+                    without_cache_writes: false,
+                },
             );
             assert_eq!(sample.mean(), expected, "{stage}");
             assert_eq!(sample.unmeasured_runs, 0);

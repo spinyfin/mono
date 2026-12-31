@@ -371,6 +371,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "backon"
+version = "1.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bb749c29d5eec277b9d87fa91883d43b3c11057adf8c4c6e1a257943ecbcdf9b"
+dependencies = [
+ "fastrand 2.4.1",
+ "gloo-timers",
+ "tokio",
+]
+
+[[package]]
 name = "base16ct"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -568,7 +579,7 @@ dependencies = [
 name = "boss-backoff"
 version = "0.1.0"
 dependencies = [
- "fastrand 2.4.1",
+ "spinyfin-backoff",
 ]
 
 [[package]]
@@ -713,8 +724,10 @@ dependencies = [
  "boss-engine-coordinator-instances",
  "boss-engine-utils",
  "boss-feature-flags",
+ "boss-merge-request",
  "boss-protocol",
  "boss-protocol-client",
+ "boss-protocol-client-convert",
  "boss-work-db",
  "futures",
  "hyper-util",
@@ -743,16 +756,23 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "bon",
  "boss-client-auth",
  "boss-client-grpc",
+ "boss-engine-driver",
+ "boss-engine-host-load",
+ "boss-engine-storage-values",
  "boss-feature-flags",
  "boss-protocol",
  "boss-protocol-client",
  "boss-protocol-client-convert",
+ "boss-transcript-markdown",
  "boss-work-db",
+ "boss-work-db-fixtures",
  "hyper-util",
  "prost",
  "prost-types",
+ "rusqlite",
  "serde_json",
  "tempfile",
  "tokio",
@@ -790,6 +810,36 @@ name = "boss-comment-anchor"
 version = "0.1.0"
 dependencies = [
  "boss-protocol",
+]
+
+[[package]]
+name = "boss-completion-fixture-recipes"
+version = "0.1.0"
+
+[[package]]
+name = "boss-completion-service-fixtures"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "bon",
+ "boss-completion-fixture-recipes",
+ "boss-engine-completion",
+ "boss-engine-recovery",
+ "boss-execution-contracts",
+ "boss-execution-fixture-recipes",
+ "boss-feature-flags",
+ "boss-host-execution",
+ "boss-observation-contracts",
+ "boss-pr-review-sources",
+ "boss-protocol",
+ "boss-review-guide",
+ "boss-work-db",
+ "boss-work-db-test-support",
+ "git-utils",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -1006,6 +1056,7 @@ dependencies = [
  "boss-engine-planner-validation",
  "boss-engine-recovery",
  "boss-engine-runtime",
+ "boss-engine-storage-values",
  "boss-engine-test-support",
  "boss-engine-utils",
  "boss-engine-worker-bin",
@@ -1017,6 +1068,7 @@ dependencies = [
  "boss-review-guide",
  "boss-tmux",
  "boss-trunk-auth",
+ "boss-work-db",
  "boss-work-db-fixtures",
  "clap",
  "libc",
@@ -1085,6 +1137,7 @@ dependencies = [
  "boss-engine-app-test-support",
  "boss-engine-attachments",
  "boss-engine-board-gesture",
+ "boss-engine-callback-registry",
  "boss-engine-capture",
  "boss-engine-comment-classifier",
  "boss-engine-completion",
@@ -1124,11 +1177,13 @@ dependencies = [
  "boss-event-bus",
  "boss-execution-contracts",
  "boss-execution-runner",
+ "boss-experiments",
  "boss-feature-flags",
  "boss-finding-decision",
  "boss-frame-lanes",
  "boss-gh-telemetry",
  "boss-github",
+ "boss-http-retry",
  "boss-log-files",
  "boss-merge-request",
  "boss-metrics",
@@ -1153,7 +1208,6 @@ dependencies = [
  "boss-trunk-client",
  "boss-usage-report",
  "boss-work-db",
- "boss-worker-processes",
  "chrono",
  "fs4",
  "libc",
@@ -1165,10 +1219,12 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "syn 2.0.117",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
  "tokio-stream",
+ "toml",
  "tonic",
  "tracing",
  "wiremock",
@@ -1191,7 +1247,9 @@ dependencies = [
  "boss-engine-test-support",
  "boss-event-bus",
  "boss-execution-contracts",
+ "boss-execution-fixture-recipes",
  "boss-feature-flags",
+ "boss-merge-poller-fixture-recipes",
  "boss-protocol",
  "boss-rpc-session-queue",
  "boss-tmux",
@@ -1248,6 +1306,7 @@ dependencies = [
  "anyhow",
  "axum",
  "bon",
+ "boss-engine-storage-values",
  "boss-engine-utils",
  "boss-protocol",
  "boss-task-scope",
@@ -1278,6 +1337,13 @@ version = "0.1.0"
 dependencies = [
  "bon",
  "boss-protocol",
+]
+
+[[package]]
+name = "boss-engine-callback-registry"
+version = "0.1.0"
+dependencies = [
+ "tokio",
 ]
 
 [[package]]
@@ -1350,6 +1416,7 @@ dependencies = [
  "boss-ci-log-reader",
  "boss-claude-client",
  "boss-command-runner",
+ "boss-completion-fixture-recipes",
  "boss-dispatch-events",
  "boss-engine-driver",
  "boss-engine-effort",
@@ -1781,6 +1848,7 @@ dependencies = [
  "boss-gh-telemetry",
  "boss-github",
  "boss-github-graphql-schema",
+ "boss-merge-poller-fixture-recipes",
  "boss-metrics",
  "boss-observation-contracts",
  "boss-pr-review",
@@ -2024,6 +2092,7 @@ dependencies = [
  "boss-engine-acp-worker",
  "boss-engine-attachments",
  "boss-engine-automation-schedule",
+ "boss-engine-callback-registry",
  "boss-engine-codex-hook-trust",
  "boss-engine-codex-rollout",
  "boss-engine-comment-classifier",
@@ -2220,6 +2289,7 @@ dependencies = [
  "async-trait",
  "bon",
  "boss-coordinator-fixtures",
+ "boss-engine-app-test-support",
  "boss-engine-recovery",
  "boss-engine-runtime",
  "boss-engine-storage-values",
@@ -2424,6 +2494,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "boss-experiments"
+version = "0.1.0"
+dependencies = [
+ "boss-feature-flags",
+]
+
+[[package]]
 name = "boss-feature-flags"
 version = "0.1.0"
 dependencies = [
@@ -2481,11 +2558,11 @@ dependencies = [
  "boss-gh-telemetry",
  "boss-pr-reference",
  "git-utils",
- "jsonwebtoken",
  "reqwest",
- "rustls",
  "serde",
  "serde_json",
+ "spinyfin-github-app-auth",
+ "spinyfin-http-retry",
  "thiserror 1.0.69",
  "tokio",
  "tracing",
@@ -2586,9 +2663,8 @@ dependencies = [
 name = "boss-http-retry"
 version = "0.1.0"
 dependencies = [
- "boss-backoff",
  "reqwest",
- "rustls",
+ "spinyfin-http-retry",
 ]
 
 [[package]]
@@ -2634,9 +2710,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "boss-merge-poller-fixture-recipes"
+version = "0.1.0"
+
+[[package]]
 name = "boss-merge-request"
 version = "0.1.0"
 dependencies = [
+ "boss-engine-storage-values",
+ "boss-pr-reference",
+ "boss-protocol",
  "boss-protocol-client",
  "tokio",
  "tonic",
@@ -2818,8 +2901,10 @@ dependencies = [
 name = "boss-protocol-client-convert"
 version = "0.1.0"
 dependencies = [
+ "boss-engine-host-load",
  "boss-protocol",
  "boss-protocol-client",
+ "serde_json",
 ]
 
 [[package]]
@@ -2931,6 +3016,7 @@ dependencies = [
  "async-trait",
  "boss-cost-pricing",
  "boss-cost-report",
+ "boss-engine-router-fleet",
  "boss-engine-storage-values",
  "boss-engine-utils",
  "boss-feature-flags",
@@ -3006,6 +3092,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "boss-runbook-format"
+version = "0.1.0"
+dependencies = [
+ "bon",
+ "pulldown-cmark",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2",
+]
+
+[[package]]
 name = "boss-service-fixture-adapters"
 version = "0.1.0"
 dependencies = [
@@ -3016,12 +3114,15 @@ dependencies = [
  "boss-engine-driver",
  "boss-engine-effort",
  "boss-engine-live-worker-state",
+ "boss-engine-merge-poller",
  "boss-engine-recovery",
  "boss-engine-runtime",
  "boss-execution-contracts",
  "boss-execution-fixture-recipes",
  "boss-host-execution",
+ "boss-merge-poller-fixture-recipes",
  "boss-metrics",
+ "boss-observation-contracts",
  "boss-protocol",
  "boss-rpc-session-queue",
  "boss-work-db",
@@ -3324,6 +3425,7 @@ dependencies = [
 name = "boss-task-scope"
 version = "0.1.0"
 dependencies = [
+ "boss-engine-callback-registry",
  "tokio",
  "tracing",
 ]
@@ -3455,6 +3557,7 @@ dependencies = [
  "boss-engine-attachments",
  "boss-engine-automation-dedup",
  "boss-engine-board-gesture",
+ "boss-engine-callback-registry",
  "boss-engine-driver",
  "boss-engine-driver-pacing",
  "boss-engine-effort",
@@ -3611,6 +3714,7 @@ dependencies = [
  "boss-client-grpc",
  "boss-client-operator",
  "boss-engine",
+ "boss-engine-storage-values",
  "boss-engine-utils",
  "boss-execution-contracts",
  "boss-feature-flags",
@@ -3627,6 +3731,7 @@ dependencies = [
  "prost",
  "prost-types",
  "qrcode",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
@@ -3915,22 +4020,19 @@ dependencies = [
  "flate2",
  "globset",
  "hashbrown 0.15.5",
- "httpdate",
  "ignore",
  "jaq-core",
  "jaq-interpret",
  "jaq-parse",
- "jsonwebtoken",
- "rand 0.8.6",
  "rayon",
  "regex",
  "reqwest",
- "rsa",
- "rustls",
  "serde",
  "serde_json",
  "serde_yaml",
  "sha2",
+ "spinyfin-github-app-auth",
+ "spinyfin-http-retry",
  "syn 2.0.117",
  "tempfile",
  "test-git",
@@ -5295,6 +5397,18 @@ dependencies = [
  "log",
  "regex-automata",
  "regex-syntax",
+]
+
+[[package]]
+name = "gloo-timers"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a4460540da666acdb5722b2a62ac47d18f627fcfc0c728d04dc7226b3f6d40a7"
+dependencies = [
+ "futures-channel",
+ "futures-core",
+ "js-sys",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -7280,10 +7394,10 @@ dependencies = [
  "r2-client",
  "release-process",
  "reqwest",
- "rustls",
  "serde",
  "serde_json",
  "sha2",
+ "spinyfin-http-retry",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
@@ -8012,6 +8126,43 @@ name = "spin"
 version = "0.9.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6980e8d7511241f8acf4aebddbb1ff938df5eebe98691418c4468d0b72a96a67"
+
+[[package]]
+name = "spinyfin-backoff"
+version = "0.1.0"
+dependencies = [
+ "fastrand 2.4.1",
+]
+
+[[package]]
+name = "spinyfin-github-app-auth"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "jsonwebtoken",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "spinyfin-http-retry",
+ "tokio",
+ "tracing",
+ "wiremock",
+]
+
+[[package]]
+name = "spinyfin-http-retry"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "backon",
+ "httpdate",
+ "reqwest",
+ "rustls",
+ "spinyfin-backoff",
+ "tokio",
+ "tracing",
+ "wiremock",
+]
 
 [[package]]
 name = "spki"

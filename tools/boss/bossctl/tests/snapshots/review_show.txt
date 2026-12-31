@@ -1,0 +1,28 @@
+--- text
+work item: <task>
+  pr:           https://github.com/spinyfin/mono/pull/77
+  current head: head_new (as of 1700000500)
+
+latest informative verdict:
+  outcome:            completed_with_findings
+  findings:           1
+  held back on re-raise: 
+  revision warranted: true
+  revision task:      (none)
+  reviewed head:      head_old
+  recorded at:        1700000200
+  ** STALE — the PR has moved since this review; current head is head_new **
+
+full history (2 pass(es), most recent first):
+  [skipped    ] dropped_duplicate_head     findings=0   head=head_new   1700000300 held back on re-raise: 
+  [informative] completed_with_findings    findings=1   head=head_old   1700000200 held back on re-raise: 
+finding outcome history for rvv_informative:
+  applied outcome set:
+  f1: fixed — Indexes len - 1. commit abc123 (execution <codex-execution>)
+batch <live-batch> verdict (head head_new):
+    (verdict unreadable: reading verdict proposal wp_missing: unknown proposal: wp_missing)
+batch <completed-batch> verdict (head head_old):
+    1 finding(s), 0 rejected leaf finding(s), 0 contradiction(s)
+    finding f1 [high] Off-by-one slice index (sources: codex:0)
+--- json
+{"work_item_id":"<task>","pr_url":"https://github.com/spinyfin/mono/pull/77","current_head_sha":"head_new","current_head_observed_at":"1700000500","latest_informative_verdict":{"id":"rvv_informative","execution_id":"<codex-execution>","work_item_id":"<task>","head_sha":"head_old","findings_count":1,"held_back_finding_ids":[],"revision_warranted":true,"gate_outcome":"completed_with_findings","revision_task_id":null,"created_at":"1700000200"},"reviewed_head_is_stale":true,"history":[{"id":"rvv_dropped","execution_id":"<claude-execution>","work_item_id":"<task>","head_sha":"head_new","findings_count":0,"held_back_finding_ids":[],"revision_warranted":false,"gate_outcome":"dropped_duplicate_head","revision_task_id":null,"created_at":"1700000300","informative":false},{"id":"rvv_informative","execution_id":"<codex-execution>","work_item_id":"<task>","head_sha":"head_old","findings_count":1,"held_back_finding_ids":[],"revision_warranted":true,"gate_outcome":"completed_with_findings","revision_task_id":null,"created_at":"1700000200","informative":true}],"finding_outcomes":[{"verdict_id":"rvv_dropped","records":[],"needs_outcomes":false},{"verdict_id":"rvv_informative","records":[{"execution_id":"<codex-execution>","proposal_id":"wp_outcomes","state":"applied","submitted_at":"1700000400","pr_url":"https://github.com/spinyfin/mono/pull/77","outcomes":[{"finding_id":"f1","outcome":"fixed","reason":"Indexes len - 1.","commit_sha":"abc123"}]}],"needs_outcomes":true}],"batch_verdicts":[{"batch_id":"<live-batch>","target_sha":"head_new","verdict":{"unreadable":"reading verdict proposal wp_missing: unknown proposal: wp_missing"}},{"batch_id":"<completed-batch>","target_sha":"head_old","verdict":{"batch_id":"<completed-batch>","pr_url":"https://github.com/spinyfin/mono/pull/77","target_sha":"head_old","phase":"pre_merge","summary":"One high finding.","revision_warranted":true,"findings":[{"id":"f1","severity":"high","category":"correctness","confidence":"high","file":"src/lib.rs","location":"42","title":"Off-by-one slice index","detail":"Index with len - 1.","sources":["codex:0"],"scope_expanding":false}],"contradictions":[]}}]}

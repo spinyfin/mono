@@ -22,6 +22,8 @@
          STABLE_BOSS_BASE_VERSION and STABLE_BOSS_VERSION. -->
     <key>LSRequiresIPhoneOS</key>
     <true/>
+    <key>ITSAppUsesNonExemptEncryption</key>
+    <false/>
     <key>NSCameraUsageDescription</key>
     <string>Boss uses the camera to scan the pairing QR code shown by bossctl devices pair on your Mac.</string>
     <key>NSPhotoLibraryAddUsageDescription</key>

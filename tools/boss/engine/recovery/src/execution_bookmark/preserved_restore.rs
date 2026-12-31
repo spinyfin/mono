@@ -8,8 +8,7 @@
 //! command (and both conflict resolvers) refuses. Such a commit is restaged
 //! as the pushed commit's successor under a fresh change id instead, or
 //! dropped when it holds nothing the pushed commit lacks; see
-//! [`boss_jj_divergence::split_from_published`]. The
-//! `recovery_divergence_split` feature flag turns this exception off.
+//! [`boss_jj_divergence::split_from_published`].
 use super::preserved::{OP_VIEW_LOAD_LIMIT, RecordedPresence, log, operations, resolve_recorded_presence, unpublished};
 use super::*;
 
@@ -171,18 +170,6 @@ pub async fn restore_preserved(
     workspace: &Path,
     recorded: Option<&PreservedTip>,
 ) -> Result<Option<RestoreReport>> {
-    restore_preserved_with(jj, record, workspace, recorded, true).await
-}
-
-/// [`restore_preserved`] with the separation of amended pushed commits
-/// switched by `split_divergence` (the `recovery_divergence_split` flag).
-pub async fn restore_preserved_with(
-    jj: &dyn Jj,
-    record: &ExecutionBookmark,
-    workspace: &Path,
-    recorded: Option<&PreservedTip>,
-    split_divergence: bool,
-) -> Result<Option<RestoreReport>> {
     if jj.shared_repo(workspace).await? != record.repo_path {
         return Err(pointer_integrity_error("preserved work belongs to another store"));
     }
@@ -254,7 +241,7 @@ pub async fn restore_preserved_with(
     let effective_base = rebased_trunk.as_deref().unwrap_or(base);
     let pr_bound = rebased_trunk.is_some();
     let work = format!("({}) ~ ::{effective_base}", unpublished(&tip));
-    let split = split_divergence && !log(jj, &record.repo_path, &work, "commit_id").await?.trim().is_empty();
+    let split = !log(jj, &record.repo_path, &work, "commit_id").await?.trim().is_empty();
     let (divergence_repairs, tip) = if split {
         let destination = format!("::{effective_base}");
         boss_jj_divergence::split_from_published(

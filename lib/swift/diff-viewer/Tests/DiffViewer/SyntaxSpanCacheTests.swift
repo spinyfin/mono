@@ -107,6 +107,84 @@ final class SyntaxSpanCacheTests: XCTestCase {
         XCTAssertEqual(requests, priorRequests)
     }
 
+    func testWholeFileHighlightsCountTowardTheByteLimitAndAreReleased() {
+        let cache = SyntaxSpanCache(fileLimit: 2, byteLimit: 10_000)
+        let big = FileSyntaxHighlights(
+            spans: Array(repeating: SyntaxSpan(start: 0, length: 3, color: .keyword), count: 200),
+            lineOffsets: Array(0...200))
+        cache.insert(spans(), oldFile: big, newFile: big, for: 0)
+        XCTAssertNotNil(cache.fileHighlights(of: 0).old)
+        XCTAssertGreaterThan(cache.spanBytes, MemoryLayout<SyntaxSpan>.stride)
+        cache.need([1])
+        cache.insert(spans(), for: 1)
+        cache.insert(spans(), for: 2)
+        XCTAssertNil(cache[0])
+        XCTAssertNil(cache.fileHighlights(of: 0).old)
+        XCTAssertNil(cache.fileHighlights(of: 0).new)
+    }
+
+    func testRevisitingAnEvictedFileRestoresFullFileAndRevealedColour() async throws {
+        let oldLines = (1...40).map { "line \($0)" }
+        var newLines = oldLines
+        newLines[11] = "changed"
+        let old = Data((oldLines.joined(separator: "\n") + "\n").utf8)
+        let new = Data((newLines.joined(separator: "\n") + "\n").utf8)
+        let patch = """
+        @@ -9,7 +9,7 @@
+         line 9
+         line 10
+         line 11
+        -line 12
+        +changed
+         line 13
+         line 14
+         line 15
+
+        """
+        let document = DiffDocument(files: (0..<12).map {
+            DiffFileInput(oldPath: "file\($0).swift", newPath: "file\($0).swift", status: .modified,
+                          source: .patch(patch))
+        })
+        let highlighter = FileColourHighlighter()
+        let provider = FixedOldContents(old)
+        let store = SyntaxStore(document: document, highlighter: highlighter, contents: provider)
+        for file in document.files.indices {
+            store.need([file])
+            try await settle(store)
+        }
+        let contents = try XCTUnwrap(DiffContextContents.make(old: old, new: new, file: document.files[0]))
+        let revealed = contents.line(in: contents.gaps[0], offset: 0)
+        XCTAssertTrue(store.spans(for: revealed, inFile: 0).isEmpty)
+        XCTAssertNil(store.fileHighlights(of: 0).old)
+        store.need([0])
+        try await settle(store)
+        let hunkLine = try XCTUnwrap(document.files[0].hunks[0].lines.first { $0.kind == .addition })
+        XCTAssertEqual(store.spans(for: hunkLine, inFile: 0).first?.color, .keyword)
+        XCTAssertEqual(store.spans(for: revealed, inFile: 0).first?.color, .string)
+        XCTAssertNotNil(store.fileHighlights(of: 0).old)
+        store.cancel()
+    }
+
+    func testVisitingEnoughFilesReleasesWholeFileColourWithHunkSpans() async throws {
+        let old = Data("let value = 1\n".utf8)
+        let new = Data("let value = 2\n".utf8)
+        let document = DiffDocument(files: (0..<12).map {
+            DiffFileInput(oldPath: "file\($0).swift", newPath: "file\($0).swift", status: .modified,
+                          source: .contents(old: old, new: new))
+        })
+        let highlighter = FileColourHighlighter()
+        let store = SyntaxStore(document: document, highlighter: highlighter, contents: nil)
+        for file in document.files.indices {
+            store.need([file])
+            try await settle(store)
+        }
+        XCTAssertNil(store.fileHighlights(of: 0).old)
+        XCTAssertNil(store.fileHighlights(of: 0).new)
+        XCTAssertNotNil(store.fileHighlights(of: 11).old)
+        store.cancel()
+        XCTAssertEqual(store.spanBytes, 0)
+    }
+
     private func settle(_ store: SyntaxStore) async throws {
         let deadline = ContinuousClock.now + .seconds(10)
         while !store.isIdle {
@@ -134,5 +212,38 @@ private actor CountingHighlighter: SyntaxHighlighting {
         let address = DiffLineAddress(file: file, side: .new, lineNumber: 1)
         return DiffSyntaxHighlights(lines: [address: [.init(start: 0, length: 3, color: .keyword)]],
                                     oldStatus: .highlighted, newStatus: .highlighted)
+    }
+}
+
+private actor FixedOldContents: DiffContentProvider {
+    private let old: Data
+
+    init(_ old: Data) { self.old = old }
+
+    func contents(for _: DiffFileID, needing _: DiffSides) async throws -> DiffFileContents {
+        DiffFileContents(old: old)
+    }
+}
+
+private actor FileColourHighlighter: SyntaxHighlighting {
+    func highlights(document: DiffDocument, file: DiffFileID, oldContents: Data?, newContents: Data?,
+                    language _: String) async throws -> DiffSyntaxHighlights {
+        let hunkColor: SyntaxColor = oldContents == nil ? .comment : .keyword
+        var lines: [DiffLineAddress: [SyntaxSpan]] = [:]
+        for docFile in document.files where docFile.id == file {
+            for line in docFile.hunks.flatMap(\.lines) {
+                guard let address = line.address(in: file, side: line.kind == .deletion ? .old : .new) else { continue }
+                lines[address] = [SyntaxSpan(start: 0, length: 4, color: hunkColor)]
+            }
+        }
+        func wholeFile(_ contents: Data?) -> FileSyntaxHighlights? {
+            guard let contents else { return nil }
+            let count = max(1, contents.filter { $0 == 10 }.count)
+            return FileSyntaxHighlights(
+                spans: Array(repeating: SyntaxSpan(start: 0, length: 4, color: .string), count: count),
+                lineOffsets: Array(0...count))
+        }
+        return DiffSyntaxHighlights(lines: lines, oldStatus: .highlighted, newStatus: .highlighted,
+                                    oldFile: wholeFile(oldContents), newFile: wholeFile(newContents ?? oldContents))
     }
 }

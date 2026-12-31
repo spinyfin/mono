@@ -1,77 +1,12 @@
 //! Shared typed reply bridge and caller-scoped idempotency for phone
 //! `BoardService.MergeWhenReady`, routing through [`super::execute_merge_when_ready`].
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
-
+use super::*;
 use boss_client_grpc::{
     BoardWriteCaller, ClientMergeOutcome, ClientMergeRefusalReason, ClientMergeWhenReadyRequest,
     ClientMergeWhenReadyResponse, Status as GrpcStatus,
 };
-use tokio::sync::oneshot;
-
-use super::*;
-
-pub(super) const PHONE_MERGE_REQUEST_PREFIX: &str = "phone-merge:";
-
 pub(super) use boss_merge_request::SharedMergeOutcome;
-
-static NEXT_PHONE_MERGE_SEQ: AtomicU64 = AtomicU64::new(1);
-static PHONE_MERGE_REPLIES: LazyLock<Mutex<HashMap<String, oneshot::Sender<SharedMergeOutcome>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-pub(super) struct PhoneMergeReplyGuard {
-    request_id: String,
-    rx: Option<oneshot::Receiver<SharedMergeOutcome>>,
-}
-
-impl PhoneMergeReplyGuard {
-    pub(super) fn register() -> (String, Self) {
-        let seq = NEXT_PHONE_MERGE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let request_id = format!("{PHONE_MERGE_REQUEST_PREFIX}{seq}");
-        let (tx, rx) = oneshot::channel();
-        PHONE_MERGE_REPLIES
-            .lock()
-            .expect("phone merge reply registry lock")
-            .insert(request_id.clone(), tx);
-        (
-            request_id.clone(),
-            Self {
-                request_id,
-                rx: Some(rx),
-            },
-        )
-    }
-
-    pub(super) async fn wait(mut self) -> Result<SharedMergeOutcome, Box<GrpcStatus>> {
-        let rx = self.rx.take().expect("phone merge reply awaited once");
-        rx.await
-            .map_err(|_| Box::new(GrpcStatus::internal("merge request ended without producing an outcome")))
-    }
-}
-
-impl Drop for PhoneMergeReplyGuard {
-    fn drop(&mut self) {
-        PHONE_MERGE_REPLIES
-            .lock()
-            .expect("phone merge reply registry lock")
-            .remove(&self.request_id);
-    }
-}
-
-pub(super) fn deliver_phone_outcome(request_id: &str, outcome: SharedMergeOutcome) {
-    if !request_id.starts_with(PHONE_MERGE_REQUEST_PREFIX) {
-        return;
-    }
-    if let Some(tx) = PHONE_MERGE_REPLIES
-        .lock()
-        .expect("phone merge reply registry lock")
-        .remove(request_id)
-    {
-        let _ = tx.send(outcome);
-    }
-}
 
 pub(super) fn action_detail(action: &merge_when_ready::MergeAction) -> &'static str {
     match action {
@@ -174,9 +109,8 @@ pub(crate) async fn execute_phone_merge_when_ready(
         }
     };
 
-    let (internal_request_id, reply_guard) = PhoneMergeReplyGuard::register();
-    let (closed_tx, _closed_rx) = oneshot::channel();
-    let sink = Arc::new(SessionSink::new(closed_tx, server_state.metrics.clone()));
+    let (sink, reply) = super::reply::phone_reply();
+    let internal_request_id = request.client_request_id.clone();
 
     super::execute_merge_when_ready(
         super::MergeExecutionInput::builder()
@@ -195,7 +129,11 @@ pub(crate) async fn execute_phone_merge_when_ready(
     )
     .await;
 
-    match reply_guard.wait().await? {
+    match reply.await.map_err(|_| {
+        Box::new(GrpcStatus::internal(
+            "Merge request ended before an outcome was recorded; try again.",
+        ))
+    })? {
         SharedMergeOutcome::Accepted { detail, .. } => Ok(ClientMergeWhenReadyResponse {
             root_id,
             client_request_id: request.client_request_id,
@@ -223,6 +161,13 @@ pub(crate) async fn execute_phone_merge_when_ready(
             outcome: ClientMergeOutcome::Refused.into(),
             refusal_reason: reason.into(),
             detail,
+        }),
+        SharedMergeOutcome::ConfirmationRequired { .. } => Ok(ClientMergeWhenReadyResponse {
+            root_id,
+            client_request_id: request.client_request_id,
+            outcome: ClientMergeOutcome::Refused.into(),
+            refusal_reason: ClientMergeRefusalReason::OpenRevisions.into(),
+            detail: "Wait for open revisions on this item to finish before merging.".to_owned(),
         }),
         SharedMergeOutcome::StorageError { message } => Err(Box::new(GrpcStatus::internal(message))),
     }

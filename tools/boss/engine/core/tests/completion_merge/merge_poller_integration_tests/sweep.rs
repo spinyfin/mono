@@ -431,17 +431,10 @@ async fn merge_poller_recovers_conflict_resolution_when_signal_missed() {
     let cube = Arc::new(RecordingCubeClient::default());
 
     // Pass 1: flip to blocked, then install the attempt (mirroring
-    // the worker-spawn path).
+    // the worker-spawn path). No cube client: this test is the retire
+    // recovery, not an inline mechanical rebase.
     probe.set(pr, PrLifecycleState::Open(OpenPrStatus::conflict_only()));
-    run_one_pass(
-        &db,
-        probe.as_ref(),
-        publisher.as_ref(),
-        Some(cube.as_ref() as &dyn CubeClient),
-        None,
-        Some(&core_host()),
-    )
-    .await;
+    run_one_pass(&db, probe.as_ref(), publisher.as_ref(), None, None, Some(&core_host())).await;
     let attempt = db
         .insert_conflict_resolution(ConflictResolutionInsertInput {
             product_id: product.clone(),
@@ -1191,17 +1184,10 @@ async fn sweep_with_attempt_runs_retire_path_end_to_end() {
 
     // Pass 1: flip to blocked. Then install the attempt (mirroring
     // the worker-spawn path) so the next pass exercises the
-    // attempt-aware retire path.
+    // attempt-aware retire path. No cube client: this pass is the
+    // worker-spawn detection, not an inline mechanical rebase.
     probe.set(pr, PrLifecycleState::Open(OpenPrStatus::conflict_only()));
-    run_one_pass(
-        &db,
-        probe.as_ref(),
-        publisher.as_ref(),
-        Some(cube.as_ref() as &dyn CubeClient),
-        None,
-        Some(&core_host()),
-    )
-    .await;
+    run_one_pass(&db, probe.as_ref(), publisher.as_ref(), None, None, Some(&core_host())).await;
     let attempt = db
         .insert_conflict_resolution(boss_engine_runtime::work::ConflictResolutionInsertInput {
             product_id: product.clone(),

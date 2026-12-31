@@ -321,7 +321,7 @@ impl boss_engine_merge_poller::ActiveProducts for PollerActiveProducts {
     }
 }
 
-pub(super) async fn handle_get_selected_product(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_get_selected_product(ctx: Dispatch, _req: rpc::GetSelectedProduct) {
     let Dispatch {
         server_state,
         sink,
@@ -329,9 +329,6 @@ pub(super) async fn handle_get_selected_product(ctx: Dispatch, req: FrontendRequ
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::GetSelectedProduct = req else {
-        unreachable!()
-    };
     // Same tier as `reveal_work_item`: a read of the app's UI state,
     // asked by the coordinator pane or the app shell.
     if !server_state.authorize_rpc(RpcTier::AppOrBoss, peer_pid) {
@@ -352,7 +349,7 @@ pub(super) async fn handle_get_selected_product(ctx: Dispatch, req: FrontendRequ
     send_response(&sink, &request_id, FrontendEvent::SelectedProductResult { state });
 }
 
-pub(super) async fn handle_report_selected_product(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_report_selected_product(ctx: Dispatch, req: rpc::ReportSelectedProduct) {
     let Dispatch {
         server_state,
         sink,
@@ -360,9 +357,7 @@ pub(super) async fn handle_report_selected_product(ctx: Dispatch, req: FrontendR
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::ReportSelectedProduct { product_id } = req else {
-        unreachable!()
-    };
+    let rpc::ReportSelectedProduct { product_id } = req;
     let accepted = server_state
         .record_selected_product(&session_id, product_id.clone())
         .await;

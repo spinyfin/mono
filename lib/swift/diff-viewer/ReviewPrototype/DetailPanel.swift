@@ -87,12 +87,13 @@ struct DetailPanel: View {
                 Text(state.depth == .keyLines ? "Selected lines · gaps labeled below" : "Complete file patch")
                     .font(.system(size: 10)).foregroundStyle(.secondary)
                 Spacer()
+                DiffModePicker(state: state)
                 Button { state.linePickerOpen.toggle() } label: { Label("Comment on line", systemImage: "plus.bubble") }
                     .font(.system(size: 11)).buttonStyle(.plain)
             }.padding(.horizontal, 14).padding(.vertical, 8)
-            DiffView(document: state.depth == .keyLines ? state.keyDocument : state.fileDocument,
-                     theme: colorScheme == .dark ? .dark : .light,
-                     highlighter: ReviewStyle.highlighter)
+            AnnotatedDiff(document: state.depth == .keyLines ? state.keyDocument : state.fileDocument,
+                          sample: state.sample, theme: colorScheme == .dark ? .dark : .light,
+                          mode: state.diffMode, highlighter: state.highlighter)
                 .frame(minHeight: 0, maxHeight: .infinity)
                 .background(ChromeReporter(state: state, name: "code"))
                 .overlay {
@@ -112,6 +113,17 @@ struct DetailPanel: View {
         .background(ChromeReporter(state: state, name: "explanation"))
     }
 
+}
+
+struct DiffModePicker: View {
+    @ObservedObject var state: ReviewState
+    var body: some View {
+        Picker("Diff layout", selection: $state.diffMode) {
+            Text("Unified").tag(DiffMode.unified)
+            Text("Side by side").tag(DiffMode.sideBySide)
+        }.labelsHidden().frame(width: 116)
+            .help("Hover dotted names for explanations. Click to pin, or focus code and press A then Return. Escape closes.")
+    }
 }
 
 struct LinePicker: View {

@@ -286,7 +286,7 @@ pub async fn post_check_run(
     head_sha: &str,
     results: &[CheckResult],
 ) -> Result<u64> {
-    crate::vcs::ensure_rustls_provider();
+    http_retry::ensure_rustls_provider();
     let client = reqwest::Client::new();
 
     let counts = count_findings(results);

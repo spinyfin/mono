@@ -59,7 +59,7 @@ fn rejection(event_id: Option<String>, reason: GatekeeperRefusal, message: &str)
     }
 }
 
-pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
+fn authenticated_peer(ctx: &Dispatch) -> Option<PeerClass> {
     let peer = ctx.server_state.classify_peer(ctx.peer_pid);
     if peer.is_agent() || ctx.peer_pid.is_none() {
         send_response(
@@ -71,32 +71,17 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
                 "Gatekeeper access requires an authenticated coordinator or human.",
             ),
         );
-        return;
+        return None;
     }
-    let read = match &request {
-        FrontendRequest::GetGatekeeperDigest {
-            product_id,
-            work_item_id,
-            limit,
-        } => Some(
-            ctx.work_db
-                .gatekeeper_digest_filtered(product_id.as_deref(), work_item_id.as_deref(), limit.unwrap_or(20))
-                .map(|digest| FrontendEvent::GatekeeperDigest { digest }),
-        ),
-        FrontendRequest::GetGatekeeperEvent { event_id } => Some(
-            ctx.work_db
-                .gatekeeper_event_detail(event_id)
-                .map(|detail| FrontendEvent::GatekeeperEvent { detail }),
-        ),
-        _ => None,
-    };
-    if let Some(result) = read {
-        match result {
-            Ok(event) => send_response(&ctx.sink, &ctx.request_id, event),
-            Err(error) => send_work_error(&ctx.sink, &ctx.request_id, &error),
-        }
-        return;
-    }
+    Some(peer)
+}
+
+fn event_binding(
+    ctx: &Dispatch,
+    requested_event: Option<&str>,
+    resolving: bool,
+) -> Option<boss_work_db::gatekeeper_guard::GatekeeperBinding> {
+    let peer = authenticated_peer(ctx)?;
     if peer != PeerClass::BackgroundCoordinator {
         send_response(
             &ctx.sink,
@@ -107,11 +92,12 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
                 "Only the engine's background coordinator may resolve events, read their pull requests or write background notes.",
             ),
         );
-        return;
+        return None;
     }
     // A retired turn no longer has a binding. Preserve its terminal diagnostic
     // instead of suggesting that retrying another resolution could succeed.
-    if let FrontendRequest::ResolveGatekeeperEvent { event_id, .. } = &request
+    if resolving
+        && let Some(event_id) = requested_event
         && let Ok(Some(event)) = ctx.work_db.get_gatekeeper_event(event_id)
         && event.disposition == Some(boss_protocol::GatekeeperDisposition::QuestionWithdrawn)
     {
@@ -127,7 +113,7 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
                     .unwrap_or("question withdrawn: unknown reason"),
             ),
         );
-        return;
+        return None;
     }
     let binding = ctx
         .server_state
@@ -142,7 +128,7 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
             &ctx.request_id,
             rejection(None, GatekeeperRefusal::EventRequired, "No evaluating turn is bound."),
         );
-        return;
+        return None;
     };
     if boss_work_db::fleet_episodes::is_fleet_event(&binding.event_id)
         && (!ctx
@@ -169,19 +155,9 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
                 "Fleet episode review is disabled.",
             ),
         );
-        return;
+        return None;
     }
-    let requested_event = match &request {
-        FrontendRequest::ResolveGatekeeperEvent { event_id, .. }
-        | FrontendRequest::GatekeeperBossBug { event_id, .. }
-        | FrontendRequest::GetGatekeeperPrFile { event_id, .. }
-        | FrontendRequest::TriageFollowupProposal { event_id, .. }
-        | FrontendRequest::RepairMisfiledItem { event_id, .. }
-        | FrontendRequest::AddGatekeeperHumanGate { event_id, .. } => Some(event_id),
-        FrontendRequest::WriteGatekeeperNotes { input } => Some(&input.event_id),
-        _ => None,
-    };
-    if requested_event.is_some_and(|id| id != &binding.event_id) {
+    if requested_event.is_some_and(|id| id != binding.event_id) {
         send_response(
             &ctx.sink,
             &ctx.request_id,
@@ -191,8 +167,86 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
                 "The request names a different event from the engine's active turn.",
             ),
         );
+        return None;
+    }
+    Some(binding)
+}
+
+pub(super) async fn handle_get_gatekeeper_digest(ctx: Dispatch, request: rpc::GetGatekeeperDigest) {
+    if authenticated_peer(&ctx).is_none() {
         return;
     }
+    match ctx.work_db.gatekeeper_digest_filtered(
+        request.product_id.as_deref(),
+        request.work_item_id.as_deref(),
+        request.limit.unwrap_or(20),
+    ) {
+        Ok(digest) => send_response(&ctx.sink, &ctx.request_id, FrontendEvent::GatekeeperDigest { digest }),
+        Err(error) => send_work_error(&ctx.sink, &ctx.request_id, &error),
+    }
+}
+
+pub(super) async fn handle_get_gatekeeper_event(ctx: Dispatch, request: rpc::GetGatekeeperEvent) {
+    if authenticated_peer(&ctx).is_none() {
+        return;
+    }
+    match ctx.work_db.gatekeeper_event_detail(&request.event_id) {
+        Ok(detail) => send_response(&ctx.sink, &ctx.request_id, FrontendEvent::GatekeeperEvent { detail }),
+        Err(error) => send_work_error(&ctx.sink, &ctx.request_id, &error),
+    }
+}
+
+pub(super) async fn handle_get_gatekeeper_pr_file(ctx: Dispatch, request: rpc::GetGatekeeperPrFile) {
+    let Some(binding) = event_binding(&ctx, Some(&request.event_id), false) else {
+        return;
+    };
+    boss_engine_utils::heap_future::on_heap(|| {
+        gatekeeper_pr_files::handle_read(ctx, binding, request.path, request.page)
+    })
+    .await;
+}
+
+pub(super) async fn handle_add_gatekeeper_human_gate(ctx: Dispatch, request: rpc::AddGatekeeperHumanGate) {
+    handle(ctx, request.into()).await;
+}
+
+pub(super) async fn handle_gatekeeper_boss_bug(ctx: Dispatch, request: rpc::GatekeeperBossBug) {
+    handle(ctx, request.into()).await;
+}
+
+pub(super) async fn handle_repair_misfiled_item(ctx: Dispatch, request: rpc::RepairMisfiledItem) {
+    handle(ctx, request.into()).await;
+}
+
+pub(super) async fn handle_resolve_gatekeeper_event(ctx: Dispatch, request: rpc::ResolveGatekeeperEvent) {
+    handle(ctx, request.into()).await;
+}
+
+pub(super) async fn handle_triage_followup_proposal(ctx: Dispatch, request: rpc::TriageFollowupProposal) {
+    handle(ctx, request.into()).await;
+}
+
+pub(super) async fn handle_write_gatekeeper_notes(ctx: Dispatch, request: rpc::WriteGatekeeperNotes) {
+    handle(ctx, request.into()).await;
+}
+
+pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
+    let requested_event = match &request {
+        FrontendRequest::ResolveGatekeeperEvent { event_id, .. }
+        | FrontendRequest::GatekeeperBossBug { event_id, .. }
+        | FrontendRequest::TriageFollowupProposal { event_id, .. }
+        | FrontendRequest::RepairMisfiledItem { event_id, .. }
+        | FrontendRequest::AddGatekeeperHumanGate { event_id, .. } => Some(event_id.as_str()),
+        FrontendRequest::WriteGatekeeperNotes { input } => Some(input.event_id.as_str()),
+        _ => None,
+    };
+    let Some(binding) = event_binding(
+        &ctx,
+        requested_event,
+        matches!(request, FrontendRequest::ResolveGatekeeperEvent { .. }),
+    ) else {
+        return;
+    };
     let result = match request {
         FrontendRequest::UpdateWorkItem { id, patch } if patch.pr_url.is_some() => {
             bind_published_pr(&ctx, &binding, &id, *patch).await
@@ -206,7 +260,10 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
                 .record_gatekeeper_probe(&binding, run_id, serde_json::json!({"attempt": request}));
             match result {
                 Ok(()) => {
-                    boss_engine_utils::heap_future::on_heap(|| executions::handle_probe_run(ctx, request)).await;
+                    boss_engine_utils::heap_future::on_heap(|| {
+                        executions::handle_probe_run(ctx, request.try_into().expect("matching typed request"))
+                    })
+                    .await;
                     return;
                 }
                 Err(error) => Err(error),
@@ -246,11 +303,6 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
             );
             return;
         }
-        FrontendRequest::GetGatekeeperPrFile { page, path, .. } => {
-            boss_engine_utils::heap_future::on_heap(|| gatekeeper_pr_files::handle_read(ctx, binding, path, page))
-                .await;
-            return;
-        }
         FrontendRequest::RetryCiJob { pr, job, reason } => {
             boss_engine_utils::heap_future::on_heap(|| ci_jobs::handle_bg_retry_ci_job(ctx, binding, pr, job, reason))
                 .await;
@@ -262,60 +314,27 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
             ..
         } => {
             let is_retry_workspace = matches!(resolution, boss_protocol::GatekeeperResolution::RetryWorkspace { .. });
-            if is_retry_workspace
-                && !ctx
-                    .server_state
-                    .feature_flags
-                    .is_enabled(boss_feature_flags::BG_COORDINATOR_WORKSPACE_RETRY_FLAG)
-            {
-                send_response(
-                    &ctx.sink,
-                    &ctx.request_id,
-                    rejection(
-                        Some(binding.event_id),
-                        GatekeeperRefusal::HumanOnly,
-                        "Background workspace-retry resolution is disabled (`bg_coordinator_workspace_retry` is off).",
-                    ),
-                );
-                return;
-            }
             let retry_ci_spec = match &mut resolution {
                 boss_protocol::GatekeeperResolution::RaiseCard { retry_ci_on_yes, .. }
                 | boss_protocol::GatekeeperResolution::Forward { retry_ci_on_yes, .. } => retry_ci_on_yes.as_mut(),
                 _ => None,
             };
-            if let Some(spec) = retry_ci_spec {
-                if !ctx
-                    .server_state
-                    .feature_flags
-                    .is_enabled(boss_feature_flags::OWNER_APPROVED_CI_RERUN_FLAG)
-                {
-                    send_response(
-                        &ctx.sink,
-                        &ctx.request_id,
-                        rejection(
-                            Some(binding.event_id),
-                            GatekeeperRefusal::HumanOnly,
-                            "Owner-approved CI re-run cards are disabled (`owner_approved_ci_rerun` is off).",
-                        ),
-                    );
-                    return;
-                }
-                if !spec.pr_url.trim().is_empty() {
-                    match ci_jobs::resolve_pr_url(&ctx.work_db, &spec.pr_url) {
-                        Ok(url) => spec.pr_url = url,
-                        Err(err) => {
-                            send_response(
-                                &ctx.sink,
-                                &ctx.request_id,
-                                rejection(
-                                    Some(binding.event_id),
-                                    GatekeeperRefusal::InvalidResolution,
-                                    &format!("{err:#}"),
-                                ),
-                            );
-                            return;
-                        }
+            if let Some(spec) = retry_ci_spec
+                && !spec.pr_url.trim().is_empty()
+            {
+                match ci_jobs::resolve_pr_url(&ctx.work_db, &spec.pr_url) {
+                    Ok(url) => spec.pr_url = url,
+                    Err(err) => {
+                        send_response(
+                            &ctx.sink,
+                            &ctx.request_id,
+                            rejection(
+                                Some(binding.event_id),
+                                GatekeeperRefusal::InvalidResolution,
+                                &format!("{err:#}"),
+                            ),
+                        );
+                        return;
                     }
                 }
             }
@@ -500,11 +519,6 @@ async fn bind_published_pr(
             message: message.to_owned(),
         })
     };
-    if !ctx.server_state.feature_flags.is_enabled("bg_coordinator_pr_binding") {
-        return Err(refuse(
-            "Background PR binding is disabled (bg_coordinator_pr_binding is off).",
-        ));
-    }
     let only_pr = boss_protocol::WorkItemPatch {
         pr_url: patch.pr_url.clone(),
         ..Default::default()
@@ -522,10 +536,6 @@ async fn bind_published_pr(
         )
         .await
         .map_err(|error| refuse(&format!("PR binding refused: {error:#}")))?;
-    // Recheck the kill switch after the network read.
-    if !ctx.server_state.feature_flags.is_enabled("bg_coordinator_pr_binding") {
-        return Err(refuse("Background PR binding was disabled during verification."));
-    }
     ctx.work_db
         .bind_gatekeeper_pr(binding, &proof)
         .map(|item| FrontendEvent::WorkItemUpdated { item })
@@ -685,7 +695,6 @@ fn queue_and_dispatch_project_plan_probe(
     work_item_id: &str,
     message: String,
     log_context: &str,
-    delivery_fix_enabled: bool,
 ) -> bool {
     let candidate_run_id = submitted_execution_id
         .filter(|s| !s.is_empty())
@@ -700,11 +709,7 @@ fn queue_and_dispatch_project_plan_probe(
     let Some(run_id) = candidate_run_id else {
         return false;
     };
-    let probe_id = if delivery_fix_enabled {
-        server_state.queue_project_plan_review_probe(run_id.clone(), message)
-    } else {
-        server_state.queue_probe(run_id.clone(), message, false)
-    };
+    let probe_id = server_state.queue_project_plan_review_probe(run_id.clone(), message);
     if !server_state.run_can_take_queued_probes(&run_id) {
         server_state.abandon_pending_probes_for_terminated_run(
             &run_id,
@@ -720,15 +725,13 @@ fn queue_and_dispatch_project_plan_probe(
     );
     let server = server_state.clone();
     boss_task_scope::spawn(async move {
-        if delivery_fix_enabled || !server.has_in_flight_probe(&run_id) {
-            let outcome = super::worker_events::dispatch_probe_now(&server, &run_id).await;
-            tracing::debug!(
-                run_id = %run_id,
-                probe_id = %probe_id,
-                outcome = outcome.as_str(),
-                "project-plan-review: immediate feedback dispatch attempted"
-            );
-        }
+        let outcome = super::worker_events::dispatch_probe_now(&server, &run_id).await;
+        tracing::debug!(
+            run_id = %run_id,
+            probe_id = %probe_id,
+            outcome = outcome.as_str(),
+            "project-plan-review: immediate feedback dispatch attempted"
+        );
     });
     true
 }
@@ -745,16 +748,11 @@ pub(super) fn deliver_project_plan_escalation_answer_feedback(
 ) {
     use boss_work_db::project_plans::ProjectPlanEscalationDecision;
 
-    let delivery_fix_enabled = server_state
-        .feature_flags
-        .is_enabled(boss_feature_flags::PROJECT_PLAN_REVIEW_DELIVERY_FLAG);
-    if delivery_fix_enabled {
-        release_project_plan_review_wait(
-            server_state,
-            Some(&escalation.submitted_execution_id),
-            &escalation.work_item_id,
-        );
-    }
+    release_project_plan_review_wait(
+        server_state,
+        Some(&escalation.submitted_execution_id),
+        &escalation.work_item_id,
+    );
     let approved = matches!(decision, ProjectPlanEscalationDecision::Approve);
     let (message, log_context) = match decision {
         ProjectPlanEscalationDecision::Approve => (
@@ -803,17 +801,15 @@ pub(super) fn deliver_project_plan_escalation_answer_feedback(
         &escalation.work_item_id,
         message,
         log_context,
-        delivery_fix_enabled,
     );
     if !probed {
-        let stuck = delivery_fix_enabled
-            && surface_unroutable_project_plan_review_if_needed(
-                server_state,
-                work_db,
-                Some(&escalation.submitted_execution_id),
-                &escalation.work_item_id,
-                log_context,
-            );
+        let stuck = surface_unroutable_project_plan_review_if_needed(
+            server_state,
+            work_db,
+            Some(&escalation.submitted_execution_id),
+            &escalation.work_item_id,
+            log_context,
+        );
         if !stuck {
             let _ = work_db.requeue_active_work_item_after_project_plan_escalation(&escalation.work_item_id);
             server_state.publisher.kick_scheduler();
@@ -834,12 +830,6 @@ pub(super) fn deliver_project_plan_escalation_dismissal_feedback(
     escalation: &boss_work_db::project_plans::OpenProjectPlanEscalation,
     note: Option<&str>,
 ) {
-    let delivery_fix_enabled = server_state
-        .feature_flags
-        .is_enabled(boss_feature_flags::PROJECT_PLAN_REVIEW_DELIVERY_FLAG);
-    if !delivery_fix_enabled {
-        return;
-    }
     release_project_plan_review_wait(
         server_state,
         Some(&escalation.submitted_execution_id),
@@ -862,9 +852,8 @@ pub(super) fn deliver_project_plan_escalation_dismissal_feedback(
         &escalation.work_item_id,
         message,
         "escalation_owner_dismissed",
-        delivery_fix_enabled,
     );
-    if !probed && delivery_fix_enabled {
+    if !probed {
         let _ = surface_unroutable_project_plan_review_if_needed(
             server_state,
             work_db,
@@ -912,10 +901,6 @@ fn deliver_project_plan_review_feedback(ctx: &Dispatch, detail: &boss_protocol::
         .filter(|s| !s.is_empty())
         .unwrap_or(&detail.event.work_item_id);
     let submitted_execution_id = data["submitted_execution_id"].as_str();
-    let delivery_fix_enabled = ctx
-        .server_state
-        .feature_flags
-        .is_enabled(boss_feature_flags::PROJECT_PLAN_REVIEW_DELIVERY_FLAG);
     let message = match review_status {
         "changes_requested" => {
             let bullets = raw_findings
@@ -942,12 +927,10 @@ fn deliver_project_plan_review_feedback(ctx: &Dispatch, detail: &boss_protocol::
         _ => return,
     };
 
-    if delivery_fix_enabled
-        && matches!(
-            review_status,
-            "approved" | "awaiting_merge_approval" | "changes_requested"
-        )
-    {
+    if matches!(
+        review_status,
+        "approved" | "awaiting_merge_approval" | "changes_requested"
+    ) {
         release_project_plan_review_wait(&ctx.server_state, submitted_execution_id, target_work_item_id);
     }
 
@@ -958,21 +941,18 @@ fn deliver_project_plan_review_feedback(ctx: &Dispatch, detail: &boss_protocol::
         target_work_item_id,
         message,
         &log_context,
-        delivery_fix_enabled,
     );
     if !probed {
-        let stuck = delivery_fix_enabled
-            && matches!(
-                review_status,
-                "approved" | "awaiting_merge_approval" | "changes_requested"
-            )
-            && surface_unroutable_project_plan_review_if_needed(
-                &ctx.server_state,
-                &ctx.work_db,
-                submitted_execution_id,
-                target_work_item_id,
-                &log_context,
-            );
+        let stuck = matches!(
+            review_status,
+            "approved" | "awaiting_merge_approval" | "changes_requested"
+        ) && surface_unroutable_project_plan_review_if_needed(
+            &ctx.server_state,
+            &ctx.work_db,
+            submitted_execution_id,
+            target_work_item_id,
+            &log_context,
+        );
         if !stuck && review_status == "changes_requested" {
             match ctx
                 .work_db
