@@ -1239,7 +1239,9 @@ dependencies = [
  "boss-engine-test-support",
  "boss-event-bus",
  "boss-execution-contracts",
+ "boss-execution-fixture-recipes",
  "boss-feature-flags",
+ "boss-merge-poller-fixture-recipes",
  "boss-protocol",
  "boss-rpc-session-queue",
  "boss-tmux",
@@ -1831,6 +1833,7 @@ dependencies = [
  "boss-gh-telemetry",
  "boss-github",
  "boss-github-graphql-schema",
+ "boss-merge-poller-fixture-recipes",
  "boss-metrics",
  "boss-observation-contracts",
  "boss-pr-review",
@@ -2270,6 +2273,7 @@ dependencies = [
  "async-trait",
  "bon",
  "boss-coordinator-fixtures",
+ "boss-engine-app-test-support",
  "boss-engine-recovery",
  "boss-engine-runtime",
  "boss-engine-storage-values",
@@ -2683,6 +2687,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "boss-merge-poller-fixture-recipes"
+version = "0.1.0"
+
+[[package]]
 name = "boss-merge-request"
 version = "0.1.0"
 dependencies = [
@@ -3066,12 +3074,15 @@ dependencies = [
  "boss-engine-driver",
  "boss-engine-effort",
  "boss-engine-live-worker-state",
+ "boss-engine-merge-poller",
  "boss-engine-recovery",
  "boss-engine-runtime",
  "boss-execution-contracts",
  "boss-execution-fixture-recipes",
  "boss-host-execution",
+ "boss-merge-poller-fixture-recipes",
  "boss-metrics",
+ "boss-observation-contracts",
  "boss-protocol",
  "boss-rpc-session-queue",
  "boss-work-db",

@@ -1140,9 +1140,15 @@ async fn assert_replacement_survives(server: &TestServer) {
         Some("replacement")
     );
     assert_eq!(server.live_worker_states.get(1).unwrap().run_id, "replacement");
-    assert!(server.live_status_manager.has_slot(1));
+    assert!(boss_engine_app_fixtures::has_live_status_slot(
+        &server.live_status_manager,
+        1
+    ));
     server.live_status_manager.stop_slot_for_run(1, "retired-run");
-    assert!(server.live_status_manager.has_slot(1));
+    assert!(boss_engine_app_fixtures::has_live_status_slot(
+        &server.live_status_manager,
+        1
+    ));
 }
 
 #[tokio::test]
@@ -1154,7 +1160,10 @@ async fn run_scoped_cleanup_removes_only_the_matching_occupant() {
     assert_eq!(server.live_worker_states.release_slot_for_run("replacement"), Some(1));
     assert!(server.live_worker_states.get(1).is_none());
     server.live_status_manager.stop_slot_for_run(1, "replacement");
-    assert!(!server.live_status_manager.has_slot(1));
+    assert!(!boss_engine_app_fixtures::has_live_status_slot(
+        &server.live_status_manager,
+        1
+    ));
 }
 
 #[tokio::test]
@@ -1688,7 +1697,7 @@ async fn untracked_detach_preserves_replacement_assigned_during_detach_ack() {
         .await;
     assert_eq!(release.await.unwrap(), PaneReleaseOutcome::Reaped);
     assert!(
-        server.live_status_manager.has_slot(1),
+        boss_engine_app_fixtures::has_live_status_slot(&server.live_status_manager, 1),
         "the replacement's live-status task must survive the untracked viewer's stop_slot_for_run"
     );
     assert_replacement_survives(&server).await;

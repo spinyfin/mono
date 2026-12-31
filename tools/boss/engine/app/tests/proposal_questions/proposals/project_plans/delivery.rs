@@ -965,7 +965,7 @@ async fn merge_signoff_end_to_end_delivery_human_only_merge_retry_and_exactly_on
     );
 
     // 6. Merge poller observes the PR merged at head1 -> finalizes Approved and Populator stages tasks once.
-    let probe = boss_engine_runtime::merge_poller::tests::StubProbe::new();
+    let probe = boss_engine_app_fixtures::merge_poller::StubProbe::new();
     probe.set_probe(
         design_doc_read::PR_URL,
         boss_engine_runtime::merge_poller::PrLifecycleProbe::builder()
@@ -1135,7 +1135,7 @@ async fn unsigned_external_merge_blocks_populator_until_owner_yes_and_kill_switc
         .unwrap();
 
     // External merge on GitHub WITHOUT Boss Merge approval raises owner card and blocks Populator.
-    let probe = boss_engine_runtime::merge_poller::tests::StubProbe::new();
+    let probe = boss_engine_app_fixtures::merge_poller::StubProbe::new();
     probe.set_probe(
         design_doc_read::PR_URL,
         boss_engine_runtime::merge_poller::PrLifecycleProbe::builder()

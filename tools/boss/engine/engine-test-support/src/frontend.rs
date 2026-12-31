@@ -181,15 +181,7 @@ pub fn handoff_config() -> (
     std::sync::Arc<boss_engine_runtime::config::RuntimeConfig>,
     tempfile::TempDir,
 ) {
-    let temp = tempfile::tempdir().unwrap();
-    let cfg = std::sync::Arc::new(boss_engine_runtime::config::RuntimeConfig::from_parts(
-        boss_engine_runtime::config::WorkConfig::builder()
-            .cwd(temp.path().to_path_buf())
-            .db_path(temp.path().join("state.db"))
-            .build(),
-        None,
-    ));
-    (cfg, temp)
+    boss_engine_app_test_support::handoff_config!(boss_engine_runtime)
 }
 
 pub fn seed_handoff(db: &boss_work_db::WorkDb) {

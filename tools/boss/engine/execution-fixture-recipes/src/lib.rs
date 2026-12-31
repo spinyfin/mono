@@ -601,3 +601,5 @@ macro_rules! recording_publisher {
         }
     };
 }
+
+mod host_adapter;

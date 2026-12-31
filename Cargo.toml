@@ -91,6 +91,7 @@ members = [
   "tools/boss/engine/merge-intent-review",
   "tools/boss/engine/merge-intent-review-runner",
   "tools/boss/engine/merge-poller",
+  "tools/boss/engine/merge-poller-fixture-recipes",
   "tools/boss/engine/pr-publication",
   "tools/boss/engine/shell-guard",
   "tools/boss/engine/single-flight",

@@ -15,3 +15,23 @@ pub fn prepare_server(work_db: &mut Option<WorkDb>) -> tempfile::TempDir {
         tempfile::tempdir().unwrap()
     }
 }
+
+#[doc(hidden)]
+pub use tempfile;
+
+/// Construct handoff configuration with the caller's runtime identity, retaining the directory.
+#[macro_export]
+macro_rules! handoff_config {
+    ($runtime:path) => {{
+        use $runtime as runtime;
+        let temp = $crate::server_config::tempfile::tempdir().unwrap();
+        let cfg = std::sync::Arc::new(runtime::config::RuntimeConfig::from_parts(
+            runtime::config::WorkConfig::builder()
+                .cwd(temp.path().to_path_buf())
+                .db_path(temp.path().join("state.db"))
+                .build(),
+            None,
+        ));
+        (cfg, temp)
+    }};
+}

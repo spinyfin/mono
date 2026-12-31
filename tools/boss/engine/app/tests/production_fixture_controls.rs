@@ -17,7 +17,6 @@ use boss_engine_app::app::test_api::{
     coordinator_history::{HistoryImportSourceOverrides, run_startup_history_import},
 };
 use boss_engine_driver::grok::GROK_TEARDOWN_SETTLE_WINDOW;
-use boss_engine_runtime::config::{RuntimeConfig, WorkConfig};
 use boss_engine_runtime::coordinator_tmux::chat_backend::ChatLaunchContext;
 use boss_protocol::{
     CreateChoreInput, CreateExecutionInput, CreateProductInput, CreationTrigger, ExecutionKind, ExecutionStatus,
@@ -122,16 +121,10 @@ impl CommandRunner for TmuxEnvRunner {
 }
 
 fn fresh_production_server() -> (TestServer, tempfile::TempDir) {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let db_path = dir.path().join("state.db");
-    let work_db = WorkDb::open(db_path.clone()).expect("open production WorkDb");
-    let cfg = Arc::new(RuntimeConfig::from_parts(
-        WorkConfig::builder()
-            .cwd(dir.path().to_path_buf())
-            .db_path(db_path)
-            .build(),
-        None,
-    ));
+    let (cfg, dir) = boss_service_fixture_adapters::handoff_config();
+    assert_eq!(cfg.work.cwd, dir.path());
+    assert_eq!(cfg.work.db_path, dir.path().join("state.db"));
+    let work_db = WorkDb::open(cfg.work.db_path.clone()).expect("open production WorkDb");
     let credentials = Credentials {
         github: Arc::new(IsolatedCredentialStore::default()),
         trunk: Arc::new(IsolatedCredentialStore::default()),

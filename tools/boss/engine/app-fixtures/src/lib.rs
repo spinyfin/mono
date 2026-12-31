@@ -81,3 +81,10 @@ pub mod tmux_stub {
 
 pub use boss_execution_contracts::ExecutionPublisher;
 pub use boss_rpc_session_queue::session_queue::*;
+
+pub use boss_execution_fixture_recipes::stub_host_adapter;
+pub use service_adapters::{handoff_config, has_live_status_slot};
+pub mod merge_poller {
+    boss_merge_poller_fixture_recipes::stub_probe!(boss_engine_runtime::merge_poller);
+    pub use boss_engine_runtime::merge_poller::test_support::sweep_deferred_review_admission;
+}
