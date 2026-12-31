@@ -460,3 +460,28 @@ pub(super) fn review_yield_report() -> crate::ReviewYieldReport {
         .until_epoch_s(1_747_000_000)
         .build()
 }
+
+pub(super) fn candidate_details() -> crate::CandidateDetails {
+    crate::CandidateDetails {
+        candidate: crate::CandidateTask::builder()
+            .id("cand_one")
+            .product_id("prod_one")
+            .name("Repair parser")
+            .description("Keep final record")
+            .rationale("Reproduced data loss")
+            .state("kept")
+            .created_at("100")
+            .updated_at("200")
+            .build(),
+        age_seconds: 100,
+        origins: vec![
+            crate::CandidateOrigin::builder()
+                .source_key("proposal_one")
+                .work_item_id("task_one")
+                .chain_root_id("task_one")
+                .rationale("Record missing")
+                .created_at("100")
+                .build(),
+        ],
+    }
+}

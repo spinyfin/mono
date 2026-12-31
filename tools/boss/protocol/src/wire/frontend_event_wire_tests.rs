@@ -2971,27 +2971,3 @@ fn driver_throttling_storm_condition_round_trips_over_conditions_result_wire() {
 
 #[path = "frontend_event_field_tests.rs"]
 mod field_tests;
-fn candidate_details() -> crate::CandidateDetails {
-    crate::CandidateDetails {
-        candidate: crate::CandidateTask::builder()
-            .id("cand_one")
-            .product_id("prod_one")
-            .name("Repair parser")
-            .description("Keep final record")
-            .rationale("Reproduced data loss")
-            .state("kept")
-            .created_at("100")
-            .updated_at("200")
-            .build(),
-        age_seconds: 100,
-        origins: vec![
-            crate::CandidateOrigin::builder()
-                .source_key("proposal_one")
-                .work_item_id("task_one")
-                .chain_root_id("task_one")
-                .rationale("Record missing")
-                .created_at("100")
-                .build(),
-        ],
-    }
-}
