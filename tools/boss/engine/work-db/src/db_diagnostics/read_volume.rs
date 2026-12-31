@@ -252,6 +252,12 @@ pub(super) unsafe fn statement_finished(stmt: *mut ffi::sqlite3_stmt, nanos: i64
         if let Some(observation) = active.get(&(db as usize)) {
             let elapsed = Duration::from_nanos(u64::try_from(nanos).unwrap_or(0));
             observation.reads.statement_finished(db, stmt, elapsed);
+            if super::statement_recorder::is_active() {
+                let caller = observation.caller.to_string();
+                let attribution = label(&observation.attribution);
+                // SAFETY: `stmt` is live for the duration of the trace callback.
+                unsafe { super::statement_recorder::record_stmt(stmt, &caller, &attribution) };
+            }
         }
     });
 }

@@ -11,6 +11,7 @@ use std::{
 
 pub mod read_volume;
 pub mod size_report;
+pub mod statement_recorder;
 
 // Tests can observe annotation SQL even while its statement counter owns
 // SQLite's single trace hook. The observer is scoped to the test thread.

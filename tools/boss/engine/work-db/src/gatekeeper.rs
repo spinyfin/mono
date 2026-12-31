@@ -2256,7 +2256,7 @@ impl WorkDb {
             // triage the follow-ups).
             let prior_payloads: Vec<String> = {
                 let mut stmt = tx.prepare(
-                    "SELECT original_payload_json FROM gatekeeper_events
+                    "SELECT original_payload_json FROM gatekeeper_events INDEXED BY gatekeeper_followup_proposals_by_item_idx
                      WHERE work_item_id = ?1
                        AND trigger_kind = 'followup_proposals'
                        AND COALESCE(disposition, '') != 'superseded_by_newer_event'",

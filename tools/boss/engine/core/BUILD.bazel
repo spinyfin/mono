@@ -1047,6 +1047,29 @@ rust_test(
 )
 
 rust_test(
+    name = "repeated_query_plans_test",
+    size = "small",
+    timeout = "moderate",
+    srcs = [
+        "tests/common/mod.rs",
+        "tests/repeated_query_plans.rs",
+    ],
+    crate_root = "tests/repeated_query_plans.rs",
+    edition = "2024",
+    env = {"HOME": "/tmp"},
+    deps = [
+        ":engine_lib",
+        ":test_cube_isolation",
+        "//tools/boss/client",
+        "//tools/boss/protocol",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+rust_test(
     name = "shutdown_rpc_test",
     size = "small",
     timeout = "moderate",

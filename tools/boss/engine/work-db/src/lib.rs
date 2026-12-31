@@ -955,6 +955,7 @@ mod reconcile_history;
 mod recurring_read_indexes;
 mod remediation_state;
 pub mod remote_input_cleanup;
+mod repeated_query_indexes;
 mod review;
 mod review_guide;
 mod revise_doc;

@@ -234,17 +234,19 @@ impl WorkDb {
         generation: &str,
         now: i64,
     ) -> Result<Vec<CoordinatorThreadSummary>> {
-        self.clear_agent_activity_matching(
+        let start = format!("{generation}:");
+        let end = format!("{generation};");
+        self.clear_agent_activity_matching_range(
             // Only threads still showing a running caption, and not already
             // carrying an agent of another generation whose caption this is.
             "SELECT DISTINCT l.thread_id FROM coordinator_thread_links l
              JOIN coordinator_thread_agent_activity a ON a.thread_id=l.thread_id
-             WHERE l.target_kind='subagent' AND substr(l.target_id,1,length(?1)+1)=?1||':'
+             WHERE l.target_kind='subagent' AND l.target_id>=?1 AND l.target_id<?2
                AND NOT EXISTS(
                 SELECT 1 FROM coordinator_thread_links o
                 WHERE o.thread_id=l.thread_id AND o.target_kind='subagent'
-                  AND substr(o.target_id,1,length(?1)+1)!=?1||':')",
-            generation,
+                  AND NOT (o.target_id>=?1 AND o.target_id<?2))",
+            params![start, end],
             now,
         )
     }
@@ -257,32 +259,34 @@ impl WorkDb {
         now: i64,
     ) -> Result<Vec<CoordinatorThreadSummary>> {
         // An agent of an ended session has no result left to report.
+        let start = format!("{live_generation}:");
+        let end = format!("{live_generation};");
         self.connect()?.execute(
             "UPDATE coordinator_thread_requests SET agent_reported_at=agent_at
              WHERE agent_at>COALESCE(agent_reported_at,-1) AND NOT EXISTS(
                 SELECT 1 FROM coordinator_thread_links l
                 WHERE l.thread_id=coordinator_thread_requests.thread_id AND l.target_kind='subagent'
-                  AND substr(l.target_id,1,length(?1)+1)=?1||':')",
-            [live_generation],
+                  AND l.target_id>=?1 AND l.target_id<?2)",
+            params![start, end],
         )?;
-        self.clear_agent_activity_matching(
+        self.clear_agent_activity_matching_range(
             "SELECT a.thread_id FROM coordinator_thread_agent_activity a
              WHERE NOT EXISTS(
                 SELECT 1 FROM coordinator_thread_links l
                 WHERE l.thread_id=a.thread_id AND l.target_kind='subagent'
-                  AND substr(l.target_id,1,length(?1)+1)=?1||':')",
-            live_generation,
+                  AND l.target_id>=?1 AND l.target_id<?2)",
+            params![start, end],
             now,
         )
     }
 
-    fn clear_agent_activity_matching(
+    fn clear_agent_activity_matching_range(
         &self,
         select_sql: &str,
-        generation: &str,
+        bound: impl rusqlite::Params,
         now: i64,
     ) -> Result<Vec<CoordinatorThreadSummary>> {
-        let ids = self.query_vec(select_sql, [generation], |r| r.get::<_, String>(0))?;
+        let ids = self.query_vec(select_sql, bound, |r| r.get::<_, String>(0))?;
         if ids.is_empty() {
             return Ok(Vec::new());
         }

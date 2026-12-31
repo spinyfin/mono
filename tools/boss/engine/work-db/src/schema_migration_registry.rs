@@ -447,6 +447,10 @@ pub(super) fn all() -> Vec<Migration> {
             apply: crate::schema_provider_never_reached::migrate,
         },
         Migration {
+            id: repeated_query_indexes::MIGRATION_ID.into(),
+            apply: repeated_query_indexes::migrate,
+        },
+        Migration {
             id: review_guide_rejected_replies::MIGRATION_ID.into(),
             apply: review_guide_rejected_replies::migrate,
         },
