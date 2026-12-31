@@ -275,7 +275,7 @@ async fn captured_selection_fixture_creates_persisted_exact_revision() {
     // Some(INTENT_REVISION) -> dispatch_auto_comment_revision pipeline.
     handle_comments_create(
         dispatch_ctx(&server_state, &work_db, &sink),
-        FrontendRequest::CommentsCreate {
+        rpc::CommentsCreate {
             input: CreateCommentInput {
                 artifact_id: artifact_id.clone(),
                 anchor: fixture.expected_anchor.clone(),
@@ -396,7 +396,7 @@ async fn orphaned_design_comment_still_creates_revision_with_original_quote_and_
         .unwrap();
     handle_comments_resolve(
         dispatch_ctx(&server_state, &work_db, &sink),
-        FrontendRequest::CommentsResolve {
+        rpc::CommentsResolve {
             guide_version_id: None,
             artifact_kind: "pr_doc".into(),
             artifact_id: artifact_id.clone(),
