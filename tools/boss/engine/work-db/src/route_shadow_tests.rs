@@ -881,6 +881,52 @@ fn a_family_input_change_triggers_shadow_decision_for_a_revision() {
 }
 
 #[test]
+fn bedrock_probe_progress_does_not_rerun_shadow_router() {
+    let db = WorkDb::open_in_memory().unwrap();
+    db.set_bedrock_concurrency_config(crate::kiro_concurrency::BedrockConcurrencyConfig {
+        max_limit: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = Arc::clone(&calls);
+    install(&db, move |_| {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(chosen())
+    });
+    let task = chore(&db, "bedrock-probe");
+    let id = create_ready_chore_execution(&db, task.id).id;
+    let cycle = || {
+        assert_eq!(db.claim_execution_for_dispatch(&id).unwrap(), DispatchClaimOutcome::Won);
+        db.release_dispatch_claim(&id).unwrap();
+        db.flush_route_shadow();
+    };
+    let bedrock = || {
+        crate::kiro_concurrency::bedrock_limit_status(&db.connect().unwrap())
+            .unwrap()
+            .unwrap()
+    };
+    cycle();
+    let before = bedrock();
+
+    db.observe_bedrock_throttle(
+        &crate::kiro_concurrency::BedrockActivitySample::builder()
+            .active_occupancy(before.limit)
+            .active_ms(60_000)
+            .admitted_requests(10)
+            .build(),
+        now_epoch_secs(),
+    )
+    .unwrap();
+    let after = bedrock();
+    assert_eq!(after.limit, before.limit);
+    assert_ne!(after.progress_line, before.progress_line);
+    cycle();
+
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[test]
 fn a_mark_made_while_switched_off_does_not_suppress_the_next_one() {
     let db = WorkDb::open_in_memory().unwrap();
     install(&db, |request| {

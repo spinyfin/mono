@@ -142,11 +142,13 @@ pub(crate) fn router_fleet_signature_conn(
             entry.refusal_until_epoch_s = Some(0);
         }
     }
-    // Probe window counters accumulate without changing what may be admitted.
+    // Probe window counters accumulate without changing what may be admitted,
+    // and the progress sentence is rendered from them.
     if let Some(bedrock) = state.bedrock_concurrency.as_mut() {
         bedrock.probe_active_secs = None;
         bedrock.probe_admitted_requests = None;
         bedrock.probe_throttled_attempts = None;
+        bedrock.progress_line = None;
     }
     // Quota samples are append-only history: a marker stands for them.
     let quota_marker = super::driver_quota_history::quota_sample_marker(conn)?;

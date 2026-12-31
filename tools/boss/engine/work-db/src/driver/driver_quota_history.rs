@@ -120,9 +120,6 @@ fn map_sample_row(row: &Row<'_>) -> rusqlite::Result<QuotaSampleRow> {
     })
 }
 
-/// Snapshots in `[since_epoch_s, until_epoch_s]`, oldest first. Callers that
-/// already hold a transaction pass that connection so the read stays in one
-/// snapshot.
 /// Cheap marker that moves whenever a quota sample is added or pruned:
 /// `(count, newest id, newest observation)`.
 pub(crate) fn quota_sample_marker(conn: &Connection) -> Result<(i64, i64, i64)> {
@@ -135,6 +132,9 @@ pub(crate) fn quota_sample_marker(conn: &Connection) -> Result<(i64, i64, i64)> 
     .map_err(Into::into)
 }
 
+/// Snapshots in `[since_epoch_s, until_epoch_s]`, oldest first. Callers that
+/// already hold a transaction pass that connection so the read stays in one
+/// snapshot.
 pub(crate) fn load_quota_samples(
     conn: &Connection,
     since_epoch_s: i64,
