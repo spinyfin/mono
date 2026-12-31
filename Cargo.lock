@@ -713,6 +713,7 @@ dependencies = [
  "boss-engine-coordinator-instances",
  "boss-engine-utils",
  "boss-feature-flags",
+ "boss-merge-request",
  "boss-protocol",
  "boss-protocol-client",
  "boss-work-db",
@@ -2638,6 +2639,9 @@ dependencies = [
 name = "boss-merge-request"
 version = "0.1.0"
 dependencies = [
+ "boss-engine-storage-values",
+ "boss-pr-reference",
+ "boss-protocol",
  "boss-protocol-client",
  "tokio",
  "tonic",

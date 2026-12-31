@@ -6,7 +6,7 @@ pub(super) async fn accept(
     publisher: &dyn boss_execution_contracts::ExecutionPublisher,
     event_bus: &EventBus,
     identity: (&str, &str, &str),
-    reply: (&Arc<SessionSink>, &str),
+    reply: (&dyn MergeReplySink, &str),
     (head_sha, confirmation): (&str, &str),
     reply_already_sent: bool,
 ) {
@@ -14,6 +14,7 @@ pub(super) async fn accept(
     let (sink, request_id) = reply;
     match work_db.record_confirmed_waiting_merge_intent(work_item_id, pr_url, head_sha, confirmation) {
         Ok(_) => {
+            finish_preparation(work_db, work_item_id, pr_url);
             // The fresh reconciliation supplies a queue URL only after verifying
             // that this PR's repository and base branch have a GitHub queue.
             if !reply_already_sent {
@@ -60,7 +61,7 @@ pub(super) async fn accept_retry(
     publisher: &dyn boss_execution_contracts::ExecutionPublisher,
     event_bus: &EventBus,
     identity: (&str, &str, &str),
-    reply: (&Arc<SessionSink>, &str),
+    reply: (&dyn MergeReplySink, &str),
     (error, confirmation): (&merge_when_ready::MergeNotAnswered, &str),
     reply_already_sent: bool,
 ) {
@@ -79,6 +80,7 @@ pub(super) async fn accept_retry(
     );
     match saved {
         Ok(true) => {
+            finish_preparation(work_db, work_item_id, pr_url);
             if !reply_already_sent {
                 super::merge_accepted(
                     sink,
@@ -112,5 +114,11 @@ pub(super) async fn accept_retry(
                 super::merge_storage_error(sink, request_id, work_item_id, message);
             }
         }
+    }
+}
+
+fn finish_preparation(db: &WorkDb, item: &str, pr: &str) {
+    if let Err(err) = db.finish_merge_preparation(item, pr) {
+        tracing::warn!(work_item_id = item, %err, "could not finish merge preparation");
     }
 }

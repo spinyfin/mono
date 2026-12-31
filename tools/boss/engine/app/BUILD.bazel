@@ -688,3 +688,34 @@ rust_test(
         "@mono_crates_rs//tokio",
     ],
 )
+
+_PHONE_MERGE_DEPS = [
+    "//tools/boss/protocol-client",
+    "//tools/boss/engine/execution-contracts:execution_contracts_test_support",
+    ":app_test_support",
+    "//tools/boss/engine/client-auth",
+    "//tools/boss/engine/client-grpc",
+    "//tools/boss/engine/core:runtime_test_support",
+    "//tools/boss/engine/feature-flags",
+    "//tools/boss/engine/recovery",
+    "//tools/boss/engine/merge-poller:merge_poller_test_support",
+    "//tools/boss/engine/work-db:work_db_test_support",
+    "//tools/boss/protocol",
+    "//tools/boss/trunk_client",
+]
+
+rust_test(
+    name = "phone_merge_test",
+    size = "small",
+    timeout = "moderate",
+    srcs = glob(["tests/phone_merge/**/*.rs"]),
+    aliases = app_fixture_aliases(_PHONE_MERGE_DEPS),
+    crate_root = "tests/phone_merge/main.rs",
+    edition = "2024",
+    visibility = ["//visibility:private"],
+    deps = _PHONE_MERGE_DEPS + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)

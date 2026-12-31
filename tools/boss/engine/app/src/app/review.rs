@@ -17,6 +17,8 @@ use boss_engine_storage_values::merge_ledger::MergeLedgerEvent;
 
 mod phone_answer;
 mod phone_merge;
+mod reply;
+pub(super) use reply::MergeReplySink;
 mod waiting;
 
 pub(crate) use boss_merge_request::PhoneMergeIdempotencyStore;
@@ -28,8 +30,7 @@ pub(crate) use phone_merge::execute_phone_merge_when_ready;
 /// Shown when a merge request could not be recorded, including when a
 /// conflict handoff could not start.
 pub(super) const MERGE_REQUEST_SAVE_FAILED: &str = "This PR’s merge request could not be saved; try merging again.";
-pub(super) const AUTO_PR_MAINTENANCE_DISABLED_FOR_CONFLICT: &str =
-    "Automatic PR repairs are turned off for this product; resolve the PR conflicts on GitHub before merging.";
+pub(super) use boss_merge_request::AUTO_PR_MAINTENANCE_DISABLED_MESSAGE as AUTO_PR_MAINTENANCE_DISABLED_FOR_CONFLICT;
 
 /// Keep diagnostic context in the engine log, never in a Merge banner.
 pub(super) fn merge_error(
@@ -56,108 +57,83 @@ pub(crate) fn assert_plain_merge_message(message: &str) {
     }
 }
 
-pub(super) fn merge_status(
-    sink: &Arc<SessionSink>,
-    request_id: &str,
-    work_item_id: String,
-    pr_url: String,
-    action: &str,
-) {
-    send_response(
-        sink,
-        request_id,
-        FrontendEvent::MergeWhenReadyAccepted {
-            work_item_id,
-            pr_url,
-            action: action.to_owned(),
-        },
-    );
-}
-
 pub(super) fn merge_accepted(
-    sink: &Arc<SessionSink>,
+    sink: &dyn MergeReplySink,
     request_id: &str,
     work_item_id: String,
     pr_url: String,
     action: merge_when_ready::MergeAction,
 ) {
-    phone_merge::deliver_phone_outcome(
+    sink.reply(
         request_id,
         phone_merge::SharedMergeOutcome::Accepted {
-            work_item_id: work_item_id.clone(),
+            work_item_id,
+            pr_url,
+            action: action.as_str().to_owned(),
             detail: phone_merge::action_detail(&action).to_owned(),
         },
     );
-    merge_status(sink, request_id, work_item_id, pr_url, action.as_str());
 }
 
 pub(super) fn merge_already_requested(
-    sink: &Arc<SessionSink>,
+    sink: &dyn MergeReplySink,
     request_id: &str,
     work_item_id: String,
     pr_url: String,
     action: merge_when_ready::MergeAction,
 ) {
-    phone_merge::deliver_phone_outcome(
+    sink.reply(
         request_id,
         phone_merge::SharedMergeOutcome::AlreadyRequested {
-            work_item_id: work_item_id.clone(),
+            work_item_id,
+            pr_url,
+            action: action.as_str().to_owned(),
             detail: phone_merge::action_detail(&action).to_owned(),
         },
     );
-    merge_status(sink, request_id, work_item_id, pr_url, action.as_str());
 }
 
-pub(super) fn merge_already_merged(sink: &Arc<SessionSink>, request_id: &str, work_item_id: String, pr_url: String) {
+pub(super) fn merge_already_merged(sink: &dyn MergeReplySink, request_id: &str, work_item_id: String, pr_url: String) {
     let action = merge_when_ready::MergeAction::AlreadyMerged;
-    phone_merge::deliver_phone_outcome(
+    sink.reply(
         request_id,
         phone_merge::SharedMergeOutcome::AlreadyMerged {
-            work_item_id: work_item_id.clone(),
+            work_item_id,
+            pr_url,
+            action: action.as_str().to_owned(),
             detail: phone_merge::action_detail(&action).to_owned(),
         },
     );
-    merge_status(sink, request_id, work_item_id, pr_url, action.as_str());
 }
 
 pub(super) fn merge_confirmation_required(
-    sink: &Arc<SessionSink>,
+    sink: &dyn MergeReplySink,
     request_id: &str,
     work_item_id: String,
     revisions: Vec<boss_protocol::OpenMergeRevision>,
 ) {
-    phone_merge::deliver_phone_outcome(
+    sink.reply(
         request_id,
-        phone_merge::SharedMergeOutcome::Refused {
-            work_item_id: work_item_id.clone(),
-            reason: ClientMergeRefusalReason::OpenRevisions,
-            detail: "Wait for open revisions on this item to finish before merging.".to_owned(),
-        },
-    );
-    send_response(
-        sink,
-        request_id,
-        FrontendEvent::MergeConfirmationRequired {
+        phone_merge::SharedMergeOutcome::ConfirmationRequired {
             work_item_id,
             revisions,
         },
     );
 }
 
-pub(super) fn merge_storage_error(sink: &Arc<SessionSink>, request_id: &str, work_item_id: &str, message: String) {
+pub(super) fn merge_storage_error(sink: &dyn MergeReplySink, request_id: &str, work_item_id: &str, message: String) {
     tracing::warn!(
         %work_item_id,
         reason = %message,
         outcome = "error",
         "merge_when_ready: storage error",
     );
-    phone_merge::deliver_phone_outcome(
+    sink.reply(
         request_id,
         phone_merge::SharedMergeOutcome::StorageError {
             message: message.clone(),
         },
     );
-    send_response(sink, request_id, FrontendEvent::WorkError { message });
 }
 
 #[derive(bon::Builder)]
@@ -165,7 +141,7 @@ pub(super) fn merge_storage_error(sink: &Arc<SessionSink>, request_id: &str, wor
 pub(super) struct MergeExecutionInput {
     pub server_state: Arc<ServerState>,
     pub work_db: Arc<WorkDb>,
-    pub sink: Arc<SessionSink>,
+    pub sink: Arc<dyn MergeReplySink>,
     pub request_id: String,
     pub recv_instant: std::time::Instant,
     pub work_item_id: String,
@@ -313,23 +289,12 @@ pub(super) async fn execute_merge_when_ready(input: MergeExecutionInput) {
                 return;
             }
         };
-        let (
-            pr_url,
-            task_status,
-            blocked_reason,
-            product_id,
-            is_parked,
-            review_required_state,
-            pr_mergeable_state,
-            ai_review_state,
-        ) = match &item {
+        let (pr_url, task_status, blocked_reason, product_id, pr_mergeable_state, ai_review_state) = match &item {
             WorkItem::Task(task) | WorkItem::Chore(task) => (
                 task.pr_url.clone(),
                 task.status.clone(),
                 task.blocked_reason.clone(),
                 task.product_id.clone(),
-                task.is_parked(),
-                task.review_required_state.clone(),
                 task.pr_mergeable_state.clone(),
                 task.ai_review_state.clone(),
             ),
@@ -350,26 +315,68 @@ pub(super) async fn execute_merge_when_ready(input: MergeExecutionInput) {
             merge_already_merged(&sink, &request_id, work_item_id, url.to_owned());
             return;
         }
-        if is_parked {
-            refuse_merge_when_ready_typed(
-                &sink,
-                &request_id,
-                &work_item_id,
-                ClientMergeRefusalReason::Parked,
-                "Unpark this item before merging.".to_owned(),
-            );
-            return;
-        }
-        if review_required_state.as_deref() == Some("changes_requested") {
-            refuse_merge_when_ready_typed(
-                &sink,
-                &request_id,
-                &work_item_id,
-                ClientMergeRefusalReason::ChangesRequested,
-                "Address the requested review changes before merging.".to_owned(),
-            );
-            return;
-        }
+        let task = match &item {
+            WorkItem::Task(task) | WorkItem::Chore(task) => task,
+            _ => unreachable!(),
+        };
+        let facts = match work_db.load_board_merge_facts(&product_id, std::slice::from_ref(&work_item_id)) {
+            Ok(facts) => facts,
+            Err(err) => {
+                merge_storage_error(
+                    &sink,
+                    &request_id,
+                    &work_item_id,
+                    merge_error(&work_item_id, pr_url.as_deref(), MERGE_REQUEST_SAVE_FAILED, &err),
+                );
+                return;
+            }
+        };
+        let mechanism = match boss_merge_request::evaluate_merge_gates(
+            task,
+            &boss_merge_request::MergeGateFacts {
+                merge_mechanism: facts.merge_mechanism.as_deref(),
+                auto_pr_maintenance_enabled: facts.auto_pr_maintenance_enabled,
+                open_revisions: facts.open_revisions.get(&task.id).map(Vec::as_slice),
+                retry_conflict_revision: facts.retry_conflict_revisions.get(&task.id).map(String::as_str),
+                queue: if facts.mismatched_trunk_pr_roots.contains(&task.id) {
+                    boss_merge_request::QueueGate::OtherPullRequest
+                } else if facts.withdrawing_trunk_roots.contains(&task.id) {
+                    boss_merge_request::QueueGate::Withdrawing
+                } else {
+                    boss_merge_request::QueueGate::Clear
+                },
+            },
+            facts.pr_head_shas.get(&work_item_id).map(String::as_str),
+            expected_head_sha.is_some(),
+            &confirmed_revisions,
+        ) {
+            Ok(mechanism) => mechanism,
+            Err((ClientMergeRefusalReason::OpenRevisions, _)) => {
+                let retry = facts
+                    .retry_conflict_revisions
+                    .get(&work_item_id)
+                    .filter(|_| boss_merge_request::has_known_merge_conflict(task));
+                let revisions = facts
+                    .open_revisions
+                    .get(&work_item_id)
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|revision| Some(&revision.id) != retry)
+                    .collect();
+                work_db.observe_merge_lifecycle(
+                    &work_item_id,
+                    MergeLedgerEvent::ConfirmationRequired,
+                    "open_revisions",
+                );
+                merge_confirmation_required(&sink, &request_id, work_item_id, revisions);
+                return;
+            }
+            Err((reason, message)) => {
+                refuse_merge_when_ready_typed(&sink, &request_id, &work_item_id, reason, message);
+                return;
+            }
+        };
         let is_conflict_blocked = task_status == TaskStatus::Blocked
             && blocked_reason.as_deref() == Some("merge_conflict")
             && pr_mergeable_state.as_deref() != Some("mergeable");
@@ -393,54 +400,9 @@ pub(super) async fn execute_merge_when_ready(input: MergeExecutionInput) {
         {
             blocked_reason
         } else {
-            let (reason_code, reason_msg) = match (task_status == TaskStatus::Blocked, blocked_reason.as_deref()) {
-                (true, Some("review_feedback")) => (
-                    ClientMergeRefusalReason::ReviewFindings,
-                    "Address the open review findings before merging.",
-                ),
-                (true, Some("deletion_signoff")) => (
-                    ClientMergeRefusalReason::DeletionSignoff,
-                    "Sign off on the flagged file deletions before merging.",
-                ),
-                (true, Some("awaiting_operator_answer" | "question_dismissed")) => (
-                    ClientMergeRefusalReason::OpenQuestion,
-                    "Answer the open question on this item before merging.",
-                ),
-                (true, Some("dependency")) => (
-                    ClientMergeRefusalReason::PrerequisitePending,
-                    "Wait for this item’s prerequisite work to finish before merging.",
-                ),
-                (true, Some("changes_requested")) => (
-                    ClientMergeRefusalReason::ChangesRequested,
-                    "Address the requested review changes before merging.",
-                ),
-                _ => (
-                    ClientMergeRefusalReason::NotInReview,
-                    "This PR is not ready for review; wait until it returns to Review before merging.",
-                ),
-            };
-            refuse_merge_when_ready_typed(
-                &sink,
-                &request_id,
-                &work_item_id,
-                reason_code,
-                merge_error(&work_item_id, pr_url.as_deref(), reason_msg, &task_status),
-            );
-            return;
+            None
         };
-        let pr_url = match pr_url.filter(|s| !s.is_empty()) {
-            Some(u) => u,
-            None => {
-                refuse_merge_when_ready_typed(
-                    &sink,
-                    &request_id,
-                    &work_item_id,
-                    ClientMergeRefusalReason::NoPullRequest,
-                    "This card has no PR to merge; wait for a PR to be created.".to_owned(),
-                );
-                return;
-            }
-        };
+        let pr_url = task.pr_url.as_deref().unwrap_or_default().trim().to_owned();
         let is_known_conflict = task_status == TaskStatus::InReview
             && ci_blocked_reason.is_none()
             && pr_mergeable_state.as_deref() == Some("conflicting");
@@ -581,45 +543,14 @@ pub(super) async fn execute_merge_when_ready(input: MergeExecutionInput) {
         // The open revisions the person confirmed with this request. They are
         // stored with the request only once it is about to reach GitHub, so
         // every refusal before that point leaves nothing behind.
-        let confirmed_now = match work_db.open_merge_revisions(&work_item_id) {
-            Ok(mut revisions) => {
-                if let Some(ref retry_id) = retry_conflict_revision_id {
-                    revisions.retain(|revision| revision.id != *retry_id);
-                }
-                if revisions.iter().any(|revision| !confirmed_revisions.contains(revision)) {
-                    tracing::info!(%work_item_id, %request_id, revision_count = revisions.len(), "merge confirmation required: open revisions");
-                    if let Err(err) = work_db.record_merge_observation(
-                        &work_item_id,
-                        MergeLedgerEvent::ConfirmationRequired,
-                        "open_revisions",
-                        (
-                            "engine",
-                            "engine_internal",
-                            "handle_merge_when_ready:open_merge_revisions",
-                        ),
-                    ) {
-                        tracing::warn!(?err, %work_item_id, "could not record merge confirmation observation");
-                    }
-                    merge_confirmation_required(&sink, &request_id, work_item_id, revisions);
-                    return;
-                }
-                revisions
-            }
-            Err(err) => {
-                merge_storage_error(
-                    &sink,
-                    &request_id,
-                    &work_item_id,
-                    merge_error(
-                        &work_item_id,
-                        Some(&pr_url),
-                        "This merge request could not be saved; try again.",
-                        &err,
-                    ),
-                );
-                return;
-            }
-        };
+        let confirmed_now: Vec<_> = facts
+            .open_revisions
+            .get(&work_item_id)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|revision| Some(&revision.id) != retry_conflict_revision_id.as_ref())
+            .collect();
         let product = match work_db.get_product(&product_id) {
             Ok(Some(product)) => product,
             Ok(None) => {
@@ -651,25 +582,6 @@ pub(super) async fn execute_merge_when_ready(input: MergeExecutionInput) {
                 return;
             }
         };
-        let mechanism =
-            match boss_engine_runtime::merge_mechanism::MergeMechanism::parse(product.merge_mechanism.as_deref()) {
-                Ok(mechanism) => mechanism,
-                Err(err) => {
-                    refuse_merge_when_ready_typed(
-                        &sink,
-                        &request_id,
-                        &work_item_id,
-                        ClientMergeRefusalReason::MergeMechanismUnavailable,
-                        merge_error(
-                            &work_item_id,
-                            Some(&pr_url),
-                            "This PR could not be prepared for merging; check the product’s merge settings.",
-                            &err,
-                        ),
-                    );
-                    return;
-                }
-            };
         if (is_conflict_blocked || is_known_conflict)
             && matches!(
                 &mechanism,
@@ -896,7 +808,12 @@ pub(super) fn remember_merge_request(
     approved_head_sha: Option<&str>,
 ) -> bool {
     match work_db.record_merge_intent(work_item_id, pr_url, approved_head_sha) {
-        Ok(_) => true,
+        Ok(_) => {
+            if let Err(err) = work_db.finish_merge_preparation(work_item_id, pr_url) {
+                tracing::warn!(%work_item_id, %err, "could not finish merge preparation");
+            }
+            true
+        }
         Err(err) => {
             tracing::warn!(%work_item_id, %pr_url, ?err, "merge_when_ready: could not record the standing merge request");
             false
@@ -910,7 +827,7 @@ pub(super) fn remember_merge_request(
 #[builder(on(String, into))]
 pub(super) struct DirectMergeArmRequest {
     pub work_db: Arc<WorkDb>,
-    pub sink: Arc<SessionSink>,
+    pub sink: Arc<dyn MergeReplySink>,
     pub request_id: String,
     pub product_id: String,
     pub product_name: String,
@@ -1626,7 +1543,7 @@ async fn verify_trunk_caller_head(
 pub(super) async fn handle_trunk_queue_merge(
     server_state: Arc<ServerState>,
     work_db: Arc<WorkDb>,
-    sink: Arc<SessionSink>,
+    sink: Arc<dyn MergeReplySink>,
     request_id: String,
     req: TrunkQueueMergeRequest,
 ) {
@@ -2442,6 +2359,9 @@ fn hold_trunk_merge_for_draft(
 }
 
 fn record_after_rebase(work_db: &WorkDb, work_item_id: &str, pr_url: &str, after_rebase: Option<&AfterRebaseRecord>) {
+    if let Err(err) = work_db.finish_merge_preparation(work_item_id, pr_url) {
+        tracing::warn!(%work_item_id, %err, "could not finish merge preparation");
+    }
     // Every caller reaches here only once a merge request was accepted, which
     // supersedes an earlier failed CI-merge rebase report for this work item.
     if let Err(err) = work_db.resolve_work_item_attention_kind(
@@ -2479,7 +2399,7 @@ fn rebase_arm_error(after_rebase: Option<&AfterRebaseRecord>, detail: &str) -> S
 /// "already in the queue" from "intent exists but is not advancing" so
 /// a click is never reported as a submission that did not happen.
 pub(super) fn reply_duplicate_trunk_merge_click(
-    sink: &Arc<SessionSink>,
+    sink: &dyn MergeReplySink,
     request_id: &str,
     work_item_id: String,
     pr_url: String,
@@ -2573,7 +2493,7 @@ pub(super) fn reply_duplicate_trunk_merge_click(
 /// Pre-branch Merge-click refusal: log a production-visible record, then
 /// send the matching `WorkError`.
 pub(super) fn refuse_merge_when_ready_typed(
-    sink: &Arc<SessionSink>,
+    sink: &dyn MergeReplySink,
     request_id: &str,
     work_item_id: &str,
     reason: ClientMergeRefusalReason,
@@ -2585,7 +2505,7 @@ pub(super) fn refuse_merge_when_ready_typed(
         outcome = "refused",
         "merge_when_ready: refused",
     );
-    phone_merge::deliver_phone_outcome(
+    sink.reply(
         request_id,
         phone_merge::SharedMergeOutcome::Refused {
             work_item_id: work_item_id.to_owned(),
@@ -2593,7 +2513,6 @@ pub(super) fn refuse_merge_when_ready_typed(
             detail: message.clone(),
         },
     );
-    send_response(sink, request_id, FrontendEvent::WorkError { message });
 }
 
 pub(super) async fn handle_open_review_terminal(ctx: Dispatch, req: FrontendRequest) {

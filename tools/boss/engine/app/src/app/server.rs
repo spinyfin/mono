@@ -5,7 +5,7 @@
 
 use super::*;
 
-mod client_grpc;
+pub(super) mod client_grpc;
 
 pub async fn run(cli: Cli, credentials: Credentials) -> Result<()> {
     boss_engine_runtime::startup_timing::begin_engine_to_coordinator();

@@ -10,18 +10,32 @@ use crate::{ItemKind, WorkDb, chain_helpers, classify_id, merge_evidence, query_
 
 /// Per-product merge facts loaded in one read transaction for phone
 /// `NavigatorCard.merge` projection.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, bon::Builder)]
+#[builder(on(String, into))]
 pub struct BoardMergeFacts {
+    #[builder(default)]
+    pub preparations: HashMap<String, crate::MergePreparation>,
+    #[builder(default)]
+    pub open_revisions: HashMap<String, Vec<boss_protocol::OpenMergeRevision>>,
+    #[builder(default)]
+    pub retry_conflict_revisions: HashMap<String, String>,
+    #[builder(default = true)]
     pub auto_pr_maintenance_enabled: bool,
     pub merge_mechanism: Option<String>,
+    #[builder(default)]
     pub pr_head_shas: HashMap<String, String>,
+    #[builder(default)]
     pub withdrawing_trunk_roots: HashSet<String>,
+    #[builder(default)]
     pub mismatched_trunk_pr_roots: HashSet<String>,
 }
 
 impl Default for BoardMergeFacts {
     fn default() -> Self {
         Self {
+            preparations: HashMap::new(),
+            open_revisions: HashMap::new(),
+            retry_conflict_revisions: HashMap::new(),
             auto_pr_maintenance_enabled: true,
             merge_mechanism: None,
             pr_head_shas: HashMap::new(),
@@ -33,6 +47,11 @@ impl Default for BoardMergeFacts {
 
 #[work_db_boundary::instrument]
 impl WorkDb {
+    /// The failed conflict revision a fresh merge press retries instead of confirming past.
+    pub fn parked_conflict_revision_to_retry(&self, work_item_id: &str) -> Result<Option<String>> {
+        parked_conflict_revision_on(&*self.connect()?, work_item_id)
+    }
+
     /// Whether `work_item_id`'s bound `pr_url` has already been recorded as
     /// merged (`pr_merge_evidence`, `merge_intents.status = 'merged'`,
     /// `tasks.merge_queue_state = 'merged'`, or an active Trunk submission
@@ -182,7 +201,22 @@ impl WorkDb {
                 }
             }
         }
+        let mut open_revisions = HashMap::new();
+        let mut retry_conflict_revisions = HashMap::new();
+        for root in root_ids {
+            open_revisions.insert(
+                root.clone(),
+                crate::review_guide_findings::open_merge_revisions_on(&tx, root)?,
+            );
+            if let Some(revision) = parked_conflict_revision_on(&tx, root)? {
+                retry_conflict_revisions.insert(root.clone(), revision);
+            }
+        }
+        let preparations = crate::merge_preparation::load_on(&tx, root_ids)?;
         Ok(BoardMergeFacts {
+            preparations,
+            open_revisions,
+            retry_conflict_revisions,
             auto_pr_maintenance_enabled,
             merge_mechanism,
             pr_head_shas,
@@ -190,4 +224,28 @@ impl WorkDb {
             mismatched_trunk_pr_roots,
         })
     }
+}
+
+fn parked_conflict_revision_on(conn: &rusqlite::Connection, work_item_id: &str) -> Result<Option<String>> {
+    let Some(latest) = crate::conflict_stop::latest_actionable_conflict_resolution_on(conn, work_item_id)? else {
+        return Ok(None);
+    };
+    if !matches!(latest.status.as_str(), "failed" | "abandoned") {
+        return Ok(None);
+    }
+    let Some(revision_id) = latest.revision_task_id else {
+        return Ok(None);
+    };
+    let Some(task) = query_task(conn, &revision_id)? else {
+        return Ok(None);
+    };
+    Ok((task.kind == boss_protocol::TaskKind::Revision
+        && task
+            .created_via
+            .starts_with(boss_protocol::CREATED_VIA_MERGE_CONFLICT_PREFIX)
+        && task.status.can_still_change_pr()
+        && task.deleted_at.is_none()
+        && task.archived_at.is_none()
+        && task.archived_by.is_none())
+    .then_some(revision_id))
 }

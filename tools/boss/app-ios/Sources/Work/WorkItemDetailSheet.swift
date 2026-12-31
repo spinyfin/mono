@@ -245,6 +245,12 @@ struct WorkItemDetailSheet: View {
     @ViewBuilder private var mergeDetailSection: some View {
         if case let .visible(viewState) = mergeController.presentation {
             MergeWhenReadyDetailSectionView(viewState: viewState)
+            if mergeController.requiresDetailReload {
+                Section {
+                    Button("Reload details") { Task { await load() } }
+                        .disabled(isLoading)
+                }
+            }
         }
     }
 
@@ -719,7 +725,8 @@ struct WorkItemDetailSheet: View {
         let mergeCapable = await board.hasMergeWhenReadyCapability()
         hasOwnerQuestionsCapability = await board.hasOwnerQuestionsCapability()
         answerController.applyCapability(await board.hasAnswerOwnerQuestionsCapability())
-        mergeController.applyLoaded(workItem: workItem, hasCapability: mergeCapable)
+        // No head counts as reviewed until this load's content is on screen.
+        mergeController.applyLoaded(workItem: nil, hasCapability: mergeCapable)
         mergeController.observeStreamState()
         if let fetched = await detailModel.load() {
             hasCapability = await board.hasReviewGuideCapability()
@@ -727,7 +734,6 @@ struct WorkItemDetailSheet: View {
             hasOwnerQuestionsCapability = await board.hasOwnerQuestionsCapability()
             answerController.applyCapability(await board.hasAnswerOwnerQuestionsCapability())
             hasDocumentCapability = await board.hasWorkItemDocumentCapability()
-            mergeController.applyLoaded(workItem: fetched, hasCapability: mergeCapable)
             let shouldLoadScreenshots = WorkPresentation.screenshotLoadDecision(
                 hasCapability: screenshotCapability,
                 screenshotsAvailable: fetched.screenshotsAvailable
@@ -748,11 +754,18 @@ struct WorkItemDetailSheet: View {
             }()
             async let guideTask: Void = {
                 if shouldLoadGuide { await guideLoader.load() }
-                // Fetched after any guide load, which can change what leads, and
-                // off the screenshot path; merge readiness is already applied.
+                // Pin the reviewed head only once the guide has loaded, off the
+                // screenshot path.
+                mergeController.applyLoaded(workItem: fetched, hasCapability: mergeCapable)
+                mergeController.observeStreamState()
+                // Fetched after any guide load, which can change what leads.
                 await loadLeadingDocumentIfNeeded()
             }()
             _ = await (screenshotsTask, guideTask)
+        } else {
+            // A failed reload keeps the earlier detail on screen, so pin that.
+            mergeController.applyLoaded(workItem: workItem, hasCapability: mergeCapable)
+            mergeController.observeStreamState()
         }
         if captureFlags.presentMergeConfirmation {
             try? await Task.sleep(for: .milliseconds(150))

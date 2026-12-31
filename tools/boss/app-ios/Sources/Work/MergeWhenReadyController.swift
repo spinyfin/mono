@@ -96,6 +96,7 @@ final class MergeWhenReadyController {
     private var retryToken: (clientRequestID: String, expectedHeadSHA: String)?
     private var preSubmissionMerge: Boss_Client_V1_WorkItemMerge?
     private var observedSubmittedActive = false
+    private var reviewedHeadSHA: String?
     private var latestMerge: Boss_Client_V1_WorkItemMerge?
     private var consumedConfirmationIDs: Set<UUID> = []
     private var sawLiveCardOnStream = false
@@ -120,6 +121,9 @@ final class MergeWhenReadyController {
 
     func applyLoaded(workItem: Boss_Client_V1_WorkItem?, hasCapability: Bool) {
         self.latestMerge = workItem?.card.hasMerge == true ? workItem?.card.merge : nil
+        self.reviewedHeadSHA = workItem?.card.hasMerge == true
+            ? nonEmpty(workItem?.card.merge.prHeadSha ?? "") : nil
+        self.pendingConfirmation = nil
         self.loadedWorkItem = workItem
         self.hasCapability = hasCapability
         reconcileLocalStateWithEngine()
@@ -167,14 +171,14 @@ final class MergeWhenReadyController {
 
     /// Opens the confirmation dialog naming the work item and pull request.
     func requestConfirmation() {
+        observeStreamState()
         guard hasCapability, !isSubmitting, submittedPendingDetail == nil, rpcConfirmedMergedDetail == nil else {
             return
         }
         guard let merge = effectiveMerge, merge.canMerge, merge.hasPrHeadSha else {
             return
         }
-        let sha = merge.prHeadSha.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !sha.isEmpty else { return }
+        guard let sha = reviewedHeadSHA, !requiresDetailReload else { return }
         let card = effectiveCard
         let title = effectiveTitle
         let shortID = effectiveShortID
@@ -203,10 +207,15 @@ final class MergeWhenReadyController {
     /// `pendingConfirmation` before the button closure's `Task` runs cannot
     /// drop a deliberate confirmation.
     func confirmMerge(_ explicitConfirmation: PendingConfirmation? = nil) async {
+        observeStreamState()
         guard hasCapability, !isSubmitting, submittedPendingDetail == nil, rpcConfirmedMergedDetail == nil else {
             return
         }
         guard let confirmation = explicitConfirmation ?? pendingConfirmation else {
+            return
+        }
+        guard !requiresDetailReload, confirmation.expectedHeadSHA == reviewedHeadSHA else {
+            pendingConfirmation = nil
             return
         }
         guard !consumedConfirmationIDs.contains(confirmation.id) else {
@@ -487,9 +496,22 @@ final class MergeWhenReadyController {
         return state == .requested || state == .waiting || state == .inQueue
     }
 
+    var requiresDetailReload: Bool {
+        guard let reviewedHeadSHA else { return false }
+        return effectiveMerge?.prHeadSha != reviewedHeadSHA
+    }
+
     private func makeButton(for merge: Boss_Client_V1_WorkItemMerge) -> ButtonState {
         let headReady = merge.hasPrHeadSha && !merge.prHeadSha.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        if merge.canMerge && headReady {
+        if requiresDetailReload {
+            return ButtonState(
+                title: "Merge When Ready",
+                isEnabled: false,
+                isSubmitting: false,
+                disabledReason: "This pull request changed. Reload its details and review the latest commit before merging."
+            )
+        }
+        if merge.canMerge && headReady && reviewedHeadSHA != nil {
             return ButtonState(
                 title: "Merge When Ready",
                 isEnabled: true,
@@ -533,6 +555,7 @@ final class MergeWhenReadyController {
 
     private func reconcileLocalStateWithEngine() {
         guard let merge = effectiveMerge else { return }
+        if requiresDetailReload { pendingConfirmation = nil }
         if let submitted = submittedIdentity,
             now() >= submitted.expiresAt || effectiveCard.prURL != submitted.prURL || merge.prHeadSha != submitted.head
         {

@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+boss-protocol = { path = "../../protocol" }
+boss-engine-storage-values = { path = "../storage-values" }
+boss-pr-reference = { path = "../../pr-reference" }
 boss-protocol-client = { path = "../../protocol-client" }
 tokio = { workspace = true }
 tonic = { workspace = true }

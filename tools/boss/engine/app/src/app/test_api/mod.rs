@@ -15,6 +15,8 @@
 //!   inside their private module (unreachable outside `test_api`) and
 //!   re-exported with `pub use` from `test_api`.
 
+mod phone_merge;
+pub use phone_merge::TestBoardRuntime;
 mod conversation;
 #[doc(inline)]
 pub use conversation::*;

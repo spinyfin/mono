@@ -121,6 +121,8 @@ struct FixtureBoardTransport: BoardTransport {
     }
     private let resolvedQuestionFlag = FlagBox()
 
+    var changesHeadAfterLoad = false
+
     static var fixtureProducts: [Boss_Client_V1_ProductSummary] {
         var mono = Boss_Client_V1_ProductSummary()
         mono.productID = "prod-mono"
@@ -171,6 +173,17 @@ struct FixtureBoardTransport: BoardTransport {
                 frame.cursor = deltaCursor
                 frame.body = .delta(delta)
                 _ = await deliver(frame)
+            }
+            if changesHeadAfterLoad {
+                // The detail response remains on the head the person opened.
+                try await Task.sleep(for: .seconds(1))
+                for index in snapshot.cards.indices where snapshot.cards[index].rootID == Self.readyGuideRootID {
+                    snapshot.cards[index].merge.prHeadSha = "updated-commit"
+                }
+                cursor.seq = 2
+                first.cursor = cursor
+                first.body = .snapshot(snapshot)
+                _ = await deliver(first)
             }
             try await Task.sleep(for: .seconds(3600))
         }

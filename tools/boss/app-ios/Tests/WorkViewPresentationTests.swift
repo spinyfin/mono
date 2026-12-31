@@ -1384,6 +1384,59 @@ final class MergeWhenReadyControllerTests: XCTestCase {
         )
     }
 
+    func testStreamHeadChangeRequiresReloadBeforeConfirmingMerge() async throws {
+        let initial = makeReadyCardWithMerge(
+            rootID: "task-head-change",
+            merge: makeMerge(state: .none, canMerge: true, sha: "reviewed-head")
+        )
+        var changed = initial
+        changed.merge.prHeadSha = "unseen-head"
+        let changedCard = changed
+        let transport = StubBoardTransport(
+            subscribe: { _, deliver in
+                for frame in snapshotFrames(cards: [changedCard]) {
+                    guard await deliver(frame) else { return }
+                }
+                try await Task.sleep(for: .seconds(60))
+            },
+            getWorkItem: { _ in makeWorkItem(for: changedCard) },
+            hasCapability: { _ in true },
+            mergeWhenReady: { _ in
+                return Boss_Client_V1_MergeWhenReadyResponse.with { $0.outcome = .accepted }
+            }
+        )
+        let board = WorkBoardViewModel(transport: transport)
+        let controller = MergeWhenReadyController(card: initial, board: board)
+        controller.applyLoaded(workItem: makeWorkItem(for: initial), hasCapability: true)
+        controller.requestConfirmation()
+        let oldConfirmation = try XCTUnwrap(controller.pendingConfirmation)
+        XCTAssertEqual(oldConfirmation.expectedHeadSHA, "reviewed-head")
+
+        board.syncProducts([makeProduct("prod-a", "Alpha")])
+        board.activate()
+        let deadline = ContinuousClock.now + .seconds(2)
+        while board.status != .live, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        controller.observeStreamState()
+        controller.requestConfirmation()
+        XCTAssertNil(controller.pendingConfirmation)
+        XCTAssertTrue(controller.requiresDetailReload)
+        guard case let .visible(presentation) = controller.presentation else {
+            return XCTFail("Expected disabled merge button")
+        }
+        XCTAssertEqual(presentation.button?.isEnabled, false)
+        XCTAssertTrue(presentation.button?.disabledReason?.contains("Reload") == true)
+        await controller.confirmMerge(oldConfirmation)
+        XCTAssertTrue(transport.recordedMergeCalls.isEmpty)
+
+        controller.applyLoaded(workItem: makeWorkItem(for: changedCard), hasCapability: true)
+        XCTAssertFalse(controller.requiresDetailReload)
+        controller.requestConfirmation()
+        XCTAssertEqual(controller.pendingConfirmation?.expectedHeadSHA, "unseen-head")
+        board.stop()
+    }
+
     func testMergeStartedElsewhereUpdatesFromLiveNavigatorStreamThroughCompletion() async throws {
         let initialCard = makeReadyCardWithMerge(
             rootID: "task-mac-merge",
