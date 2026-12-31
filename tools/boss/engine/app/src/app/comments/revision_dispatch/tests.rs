@@ -174,7 +174,7 @@ async fn auto_comment_revision_flag_gates_auto_dispatch_but_keeps_explicit_revis
     // Banner read exposes auto_revise_enabled = false.
     handle_comments_banner_state(
         dispatch_ctx(&server_state, &work_db, &sink),
-        FrontendRequest::CommentsBannerState {
+        rpc::CommentsBannerState {
             artifact_kind: "pr_doc".into(),
             artifact_id: artifact_id.clone(),
         },
@@ -189,7 +189,7 @@ async fn auto_comment_revision_flag_gates_auto_dispatch_but_keeps_explicit_revis
     // Explicit Revise still works while the kill switch is off.
     handle_comments_revise_doc(
         dispatch_ctx(&server_state, &work_db, &sink),
-        FrontendRequest::CommentsReviseDoc {
+        rpc::CommentsReviseDoc {
             input: boss_work_db::ReviseDocInput {
                 artifact_kind: "pr_doc".into(),
                 artifact_id: artifact_id.clone(),
@@ -524,7 +524,7 @@ async fn failed_revision_records_reason_on_comment_and_can_be_retried() {
     let (design_id, _product_id, _) = seed_open_design_doc(&work_db);
     handle_comments_revise_doc(
         dispatch_ctx(&server_state, &work_db, &sink),
-        FrontendRequest::CommentsReviseDoc {
+        rpc::CommentsReviseDoc {
             input: boss_work_db::ReviseDocInput {
                 artifact_kind: "pr_doc".into(),
                 artifact_id: artifact_id.clone(),

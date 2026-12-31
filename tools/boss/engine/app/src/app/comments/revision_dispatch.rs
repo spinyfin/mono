@@ -149,7 +149,7 @@ async fn record_revise_failure_and_publish(
 /// Batch-address every unaddressed `revision` comment (or a specific subset
 /// when `input.comment_ids` is supplied, such as per-comment **Retry**) on a
 /// design/investigation-owned `pr_doc` artifact or a `pr_review_guide` series.
-pub(in crate::app) async fn handle_comments_revise_doc(ctx: Dispatch, req: FrontendRequest) {
+pub(in crate::app) async fn handle_comments_revise_doc(ctx: Dispatch, req: rpc::CommentsReviseDoc) {
     let Dispatch {
         server_state,
         work_db,
@@ -159,9 +159,7 @@ pub(in crate::app) async fn handle_comments_revise_doc(ctx: Dispatch, req: Front
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::CommentsReviseDoc { mut input } = req else {
-        unreachable!()
-    };
+    let rpc::CommentsReviseDoc { mut input } = req;
     if !server_state.authorize_rpc(RpcTier::AppOrBoss, peer_pid) {
         tracing::warn!(
             peer_pid = ?peer_pid,
