@@ -1350,12 +1350,15 @@ pub fn navigator_card_from_task_with_facts(
     let root = projection.root.as_ref()?;
     let has_open_questions = !owner_questions.is_empty();
     let is_human_task_attention = root.section == boss_protocol::NavigatorSection::NeedsAttention
-        && matches!(
-            root.reason,
-            boss_protocol::NavigatorReason::Human {
-                action: boss_protocol::NavigatorHumanAction::HumanTask
-            }
-        );
+        && root.actions.iter().any(|action| {
+            matches!(
+                action,
+                boss_protocol::NavigatorAction::Attention {
+                    kind: boss_protocol::NavigatorHumanAction::HumanTask,
+                    ..
+                }
+            )
+        });
     let mut section = if has_open_questions || is_human_task_attention {
         NavigatorSection::NeedsAttention
     } else {
@@ -1652,6 +1655,11 @@ mod tests {
                 root_task_id: id.into(),
                 root: Some(
                     NavigatorRoot::builder()
+                        .actions(vec![boss_protocol::NavigatorAction::Attention {
+                            attention_id: format!("att:{id}"),
+                            kind: action,
+                            task_id: id.into(),
+                        }])
                         .default_detail(boss_protocol::NavigatorDetail::Activity)
                         .reason(NavigatorReason::Human { action })
                         .reason_label(label)
@@ -1695,5 +1703,56 @@ mod tests {
         assert!(ready_card.owner_questions.is_empty());
         assert_eq!(ready_card.reason_label, "Your task");
         assert!(q_card.sort_key < ready_card.sort_key);
+    }
+
+    #[test]
+    fn eligible_human_task_with_intervention_primary_reason_stays_in_needs_attention() {
+        let mut task = boss_protocol::Task::builder()
+            .id("h-intervention")
+            .product_id("prod_1")
+            .kind(boss_protocol::TaskKind::Task)
+            .name("Check blocked human task")
+            .description("Follow these steps.")
+            .status(boss_protocol::TaskStatus::Blocked)
+            .blocked_reason("ci_failure_exhausted")
+            .human_driven(true)
+            .created_at("2026-12-20T00:00:00Z")
+            .updated_at("2026-12-20T00:00:00Z")
+            .build();
+        task.navigator = Some(Box::new(boss_protocol::NavigatorProjection {
+            version: boss_protocol::NAVIGATOR_PROJECTION_VERSION,
+            root_task_id: task.id.clone(),
+            root: Some(
+                NavigatorRoot::builder()
+                    .actions(vec![
+                        boss_protocol::NavigatorAction::Attention {
+                            attention_id: "intervention:h-intervention:ci_failure_exhausted".into(),
+                            kind: boss_protocol::NavigatorHumanAction::Intervention,
+                            task_id: task.id.clone(),
+                        },
+                        boss_protocol::NavigatorAction::Attention {
+                            attention_id: "human_task:h-intervention".into(),
+                            kind: boss_protocol::NavigatorHumanAction::HumanTask,
+                            task_id: task.id.clone(),
+                        },
+                    ])
+                    .default_detail(boss_protocol::NavigatorDetail::Attention)
+                    .reason(NavigatorReason::Human {
+                        action: boss_protocol::NavigatorHumanAction::Intervention,
+                    })
+                    .reason_label("Intervention")
+                    .revisions(NavigatorRevisionSummary::default())
+                    .section(boss_protocol::NavigatorSection::NeedsAttention)
+                    .sort_key("2|001|1|1|h-intervention")
+                    .build(),
+            ),
+        }));
+
+        let card = navigator_card_from_task_with_facts(&task, true, None, &[])
+            .expect("eligible human task with intervention reason must not be dropped");
+        assert_eq!(card.section, NavigatorSection::NeedsAttention as i32);
+        assert!(card.human_driven);
+        assert!(card.owner_questions.is_empty());
+        assert_eq!(card.reason_label, "Intervention");
     }
 }

@@ -952,7 +952,11 @@ fn summarize_open_revisions(
 /// Ids of unfinished, unparked human-driven root tasks with no unfinished
 /// gating dependency (checked against direct and project-level parking via
 /// `parking::parked_task_sql` and dependencies via `deps::gating_prereqs_for`).
+/// Returns an empty set when the `human_task_placement` kill switch is off.
 pub(crate) fn actionable_human_tasks(conn: &Connection, tasks: &[Task], chores: &[Task]) -> Result<HashSet<String>> {
+    if !crate::human_task_placement::enabled(conn)? {
+        return Ok(HashSet::new());
+    }
     let candidates: Vec<&Task> = tasks
         .iter()
         .chain(chores.iter())
@@ -984,6 +988,17 @@ pub(crate) fn actionable_human_tasks(conn: &Connection, tasks: &[Task], chores: 
         }
     }
     Ok(result)
+}
+
+impl crate::WorkDb {
+    /// Whether `task` is currently an actionable human-driven root task
+    /// (unfinished, unparked directly or via its project, with no unfinished
+    /// gating dependency, and with `human_task_placement` enabled). Shares
+    /// the exact predicate used by the review-section and navigator projections.
+    pub fn is_actionable_human_task(&self, task: &Task) -> Result<bool> {
+        let conn = self.connect()?;
+        Ok(actionable_human_tasks(&conn, std::slice::from_ref(task), &[])?.contains(&task.id))
+    }
 }
 
 /// Attach `blocked_status_summary` on every `status == blocked` card and

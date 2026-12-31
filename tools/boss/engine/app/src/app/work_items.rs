@@ -1110,15 +1110,7 @@ fn board_row_for_id(work_db: &WorkDb, id: &str) -> Result<BoardRow> {
             bail!("{id} is a revision rolled up into its parent card: it has no board position")
         }
         WorkItem::Task(task) | WorkItem::Chore(task) => {
-            let is_actionable_human_task = task.human_driven
-                && !task.status.is_terminal()
-                && task.kind != boss_protocol::TaskKind::Revision
-                && !task.is_parked()
-                && !work_db.is_parked_or_assume_not(&task.id, "board_row_for_id")
-                && work_db
-                    .gating_prereqs_for(&task.id)
-                    .map(|prereqs| prereqs.is_empty())
-                    .unwrap_or(true);
+            let is_actionable_human_task = work_db.is_actionable_human_task(&task)?;
             Ok(BoardRow {
                 status: task.status,
                 autostart: task.autostart,

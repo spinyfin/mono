@@ -231,3 +231,31 @@ fn completed_archived_and_deleted_human_tasks_leave_needs_attention() {
     assert!(!tree.tasks.iter().chain(&tree.chores).any(|t| t.id == archived));
     assert!(!tree.tasks.iter().chain(&tree.chores).any(|t| t.id == deleted));
 }
+
+#[test]
+fn human_task_placement_toggle_restores_and_reapplies_placement_without_task_edit() {
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("navigator-human-flag")).unwrap();
+    let product = make_revision_product(&db, "navigator-human-flag");
+    let human = make_human_task(&db, &product, None, "Rotate staging token");
+
+    let mut model = None;
+    step(&db, &product, &mut model);
+    assert_eq!(row(&model, &human).section, NavigatorSection::NeedsAttention);
+    assert_eq!(card(&model, &human).review_section, Some(ReviewSection::NeedsAttention));
+    assert!(db.is_actionable_human_task(card(&model, &human)).unwrap());
+
+    // Turning the kill switch off restores the previous column, navigator section,
+    // and board-gesture predicate without editing the task.
+    db.set_human_task_placement(false).unwrap();
+    step(&db, &product, &mut model);
+    assert_eq!(row(&model, &human).section, NavigatorSection::Backlog);
+    assert_eq!(card(&model, &human).review_section, None);
+    assert!(!db.is_actionable_human_task(card(&model, &human)).unwrap());
+
+    // Turning it back on restores Needs Attention without editing the task.
+    db.set_human_task_placement(true).unwrap();
+    step(&db, &product, &mut model);
+    assert_eq!(row(&model, &human).section, NavigatorSection::NeedsAttention);
+    assert_eq!(card(&model, &human).review_section, Some(ReviewSection::NeedsAttention));
+    assert!(db.is_actionable_human_task(card(&model, &human)).unwrap());
+}

@@ -2,8 +2,8 @@ import BossClientProtocol
 import SwiftUI
 
 /// Review tab listing Needs Attention (open questions and unparked human-driven
-/// tasks, omitted when empty) followed by Ready to Merge. When both are empty,
-/// renders one empty state.
+/// tasks with no unfinished dependency, omitted when empty) followed by Ready
+/// to Merge. When both are empty, renders one empty state.
 struct ReadyToMergeListView: View {
     @Bindable var board: WorkBoardViewModel
     let products: [Boss_Client_V1_ProductSummary]

@@ -61,9 +61,9 @@ pub struct BoardRow {
     /// the same fact must drive drop resolution so a gesture cannot withdraw
     /// a question the owner has not answered.
     pub has_open_question: bool,
-    /// `true` when the card is an unfinished, unparked human-driven task.
-    /// Such a card renders in Review's Needs Attention section regardless of
-    /// its stored status.
+    /// `true` when the card is an unfinished, unparked human-driven task with
+    /// no unfinished dependency. Such a card renders in Review's Needs
+    /// Attention section regardless of its stored status.
     #[builder(default)]
     pub is_actionable_human_task: bool,
     /// A standing merge request for this card may be withdrawn by dragging it

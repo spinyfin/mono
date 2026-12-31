@@ -45,9 +45,9 @@ final class WorkBoardViewModel {
     }
 
     /// Tasks needing the owner's attention: open questions first (oldest
-    /// question first, then id), then ready human-driven tasks, then waiting
-    /// human-driven tasks, ordered by engine `sort_key`. Always empty when
-    /// `owner-questions/1` is disabled or absent.
+    /// question first, then id), then ready human-driven tasks, ordered by
+    /// engine `sort_key`. Always empty when `owner-questions/1` is disabled or
+    /// absent.
     var needsAttentionCards: [Boss_Client_V1_NavigatorCard] {
         guard ownerQuestionsCapability else { return [] }
         return sortedCards(
@@ -94,8 +94,8 @@ final class WorkBoardViewModel {
         card.section == .needsAttention && !card.ownerQuestions.isEmpty
     }
 
-    /// True for unfinished, unparked human-driven tasks placed in Needs Attention
-    /// by the engine.
+    /// True for unfinished, unparked human-driven tasks with no unfinished
+    /// dependency placed in Needs Attention by the engine.
     static func isHumanTaskNeedsAttention(_ card: Boss_Client_V1_NavigatorCard) -> Bool {
         card.section == .needsAttention && card.humanDriven
     }

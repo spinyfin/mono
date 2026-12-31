@@ -4,6 +4,7 @@
 
 use super::super::*;
 use super::super::{attentions, executions, ideas, planner_ops, projects, work_items};
+use super::feature_flags::next_event;
 use boss_engine_runtime::test_support::{
     create_ready_chore_execution, create_test_chore, create_test_chore_manual, create_test_product_named,
     create_test_product_with_repo, finish_run_worker_pane_alive,
@@ -114,6 +115,148 @@ async fn dropping_a_queued_card_into_backlog_records_the_board_gesture() {
             socket_basis("board_drop:clear_autostart", "req-drop")
         ))
     );
+}
+
+#[tokio::test]
+async fn move_human_task_to_doing_refuses_only_when_ready_and_unparked() {
+    let (state, _dir) = test_server_state();
+    let db = &state.work_db;
+    let product = create_test_product_named(db, "Human drag");
+    let sink = make_session_sink();
+
+    let ready = db
+        .create_chore(
+            CreateChoreInput::builder()
+                .product_id(product.id.clone())
+                .name("Ready human task")
+                .description("Do this yourself.")
+                .human_driven(true)
+                .build(),
+        )
+        .unwrap();
+
+    // Ready human task dragged to Doing is refused with the Needs Attention message.
+    work_items::handle_move_work_item_on_board(
+        dispatch(&state, &sink, "human-ready-to-doing"),
+        FrontendRequest::MoveWorkItemOnBoard {
+            id: ready.id.clone(),
+            target: BoardDropTarget::new(BoardColumn::Doing, None),
+            bypass_dispatch_pause: false,
+            observed_pause_since_epoch_s: None,
+            explicit_status: None,
+        },
+    )
+    .await;
+    match next_event(&sink, "human-ready-to-doing").await {
+        FrontendEvent::WorkItemRefused { message, .. } => {
+            assert!(
+                message.contains("Needs Attention"),
+                "expected Needs Attention refusal, got: {message}"
+            );
+        }
+        other => panic!("expected WorkItemRefused for ready human task, got: {other:?}"),
+    }
+
+    // Human task with an unfinished dependency does not get the Needs Attention refusal.
+    let prereq = create_test_chore(db, product.id.clone(), "Prerequisite");
+    let blocked_human = db
+        .create_chore(
+            CreateChoreInput::builder()
+                .product_id(product.id.clone())
+                .name("Blocked human task")
+                .description("Wait for prerequisite.")
+                .human_driven(true)
+                .build(),
+        )
+        .unwrap();
+    db.add_dependency(boss_protocol::AddDependencyInput {
+        prerequisite: prereq.id,
+        dependent: blocked_human.id.clone(),
+        relation: None,
+    })
+    .unwrap();
+    work_items::handle_move_work_item_on_board(
+        dispatch(&state, &sink, "human-blocked-to-doing"),
+        FrontendRequest::MoveWorkItemOnBoard {
+            id: blocked_human.id.clone(),
+            target: BoardDropTarget::new(BoardColumn::Doing, None),
+            bypass_dispatch_pause: false,
+            observed_pause_since_epoch_s: None,
+            explicit_status: None,
+        },
+    )
+    .await;
+    if let FrontendEvent::WorkItemRefused { message, .. } = next_event(&sink, "human-blocked-to-doing").await {
+        assert!(
+            !message.contains("Needs Attention"),
+            "blocked human task must not get Needs Attention refusal, got: {message}"
+        );
+    }
+
+    // Human task inside a parked project does not get the Needs Attention refusal.
+    let project = db
+        .create_project(
+            CreateProjectInput::builder()
+                .product_id(product.id.clone())
+                .name("Parked project")
+                .build(),
+        )
+        .unwrap();
+    let parked_human = db
+        .create_task(
+            CreateTaskInput::builder()
+                .product_id(product.id.clone())
+                .project_id(project.id.clone())
+                .name("Parked human task")
+                .description("Wait until unparked.")
+                .human_driven(true)
+                .build(),
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE projects SET parked_at = '1700000000', parked_by = 'human', parked_via = 'direct' WHERE id = ?1",
+            [&project.id],
+        )
+        .unwrap();
+    work_items::handle_move_work_item_on_board(
+        dispatch(&state, &sink, "human-parked-to-doing"),
+        FrontendRequest::MoveWorkItemOnBoard {
+            id: parked_human.id.clone(),
+            target: BoardDropTarget::new(BoardColumn::Doing, None),
+            bypass_dispatch_pause: false,
+            observed_pause_since_epoch_s: None,
+            explicit_status: None,
+        },
+    )
+    .await;
+    if let FrontendEvent::WorkItemRefused { message, .. } = next_event(&sink, "human-parked-to-doing").await {
+        assert!(
+            !message.contains("Needs Attention"),
+            "parked human task must not get Needs Attention refusal, got: {message}"
+        );
+    }
+
+    // With human_task_placement off, the ready human task does not get the Needs Attention refusal.
+    db.set_human_task_placement(false).unwrap();
+    work_items::handle_move_work_item_on_board(
+        dispatch(&state, &sink, "human-flag-off-to-doing"),
+        FrontendRequest::MoveWorkItemOnBoard {
+            id: ready.id.clone(),
+            target: BoardDropTarget::new(BoardColumn::Doing, None),
+            bypass_dispatch_pause: false,
+            observed_pause_since_epoch_s: None,
+            explicit_status: None,
+        },
+    )
+    .await;
+    if let FrontendEvent::WorkItemRefused { message, .. } = next_event(&sink, "human-flag-off-to-doing").await {
+        assert!(
+            !message.contains("Needs Attention"),
+            "flag-off human task must not get Needs Attention refusal, got: {message}"
+        );
+    }
 }
 
 #[tokio::test]
