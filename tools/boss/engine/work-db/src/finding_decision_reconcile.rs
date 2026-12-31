@@ -4,17 +4,15 @@
 use super::*;
 
 pub(crate) fn reconcile(db: &WorkDb) -> Result<()> {
-    let conn = db.connect()?;
-    let mut stmt = conn.prepare(
+    let ids = db.query_vec(
         "SELECT DISTINCT d.work_item_id FROM pr_review_finding_dispositions d
          JOIN tasks t ON t.id = d.work_item_id
          WHERE d.owner_answer IS NULL AND d.confirmation_question_id IS NULL
            AND (d.disposition = 'scope_disposition' OR d.triggered_confirmation = 1)
            AND t.deleted_at IS NULL AND t.status IN ('active', 'todo', 'in_review', 'blocked')",
+        [],
+        |row| row.get::<_, String>(0),
     )?;
-    let ids = collect_rows(stmt.query_map([], |row| row.get::<_, String>(0))?)?;
-    drop(stmt);
-    drop(conn);
     for id in ids {
         if let Err(error) = reconcile_item(db, &id) {
             tracing::warn!(work_item_id = id, %error, "finding decision recovery failed; continuing sweep");
