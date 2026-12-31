@@ -297,14 +297,11 @@ impl WorkDb {
     /// Whether the draft asked of `work_item_id` is left for a person to
     /// publish. `None` when no draft was asked for.
     pub fn draft_pr_intent(&self, work_item_id: &str) -> Result<Option<bool>> {
-        Ok(self
-            .connect()?
-            .query_row(
-                "SELECT manual FROM pr_draft_intents WHERE work_item_id = ?1",
-                params![work_item_id],
-                |r| r.get(0),
-            )
-            .optional()?)
+        self.query_opt(
+            "SELECT manual FROM pr_draft_intents WHERE work_item_id = ?1",
+            params![work_item_id],
+            |r| r.get(0),
+        )
     }
 
     pub fn clear_draft_pr_intent(&self, work_item_id: &str) -> Result<()> {
@@ -338,8 +335,7 @@ impl WorkDb {
     /// that are finished, archived, deleted or bound to another PR are no
     /// longer watched.
     pub fn draft_publication_watches(&self) -> Result<Vec<DraftWatch>> {
-        let conn = self.connect()?;
-        let mut statement = conn.prepare(
+        self.query_vec(
             "SELECT p.pr_url, p.work_item_id, t.pr_head_observation_generation, p.manual, 1, t.product_id, NULL
              FROM pr_draft_publications p JOIN tasks t ON t.id = p.work_item_id
              WHERE p.published_at IS NULL AND t.deleted_at IS NULL AND t.status NOT IN ('done', 'archived')
@@ -349,9 +345,8 @@ impl WorkDb {
              FROM pr_draft_intents i JOIN tasks t ON t.id = i.work_item_id
              WHERE COALESCE(t.pr_url, '') != '' AND t.deleted_at IS NULL AND t.status NOT IN ('done', 'archived')
                AND NOT EXISTS (SELECT 1 FROM pr_draft_publications p WHERE p.pr_url = t.pr_url)",
-        )?;
-        Ok(statement
-            .query_map([], |r| {
+            [],
+            |r| {
                 Ok(DraftWatch {
                     pr_url: r.get(0)?,
                     work_item_id: r.get(1)?,
@@ -361,8 +356,8 @@ impl WorkDb {
                     product_id: r.get(5)?,
                     expected_branch: r.get(6)?,
                 })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?)
+            },
+        )
     }
 
     /// Resolve open `kind` attention items of items that are no longer watched.

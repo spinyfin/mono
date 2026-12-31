@@ -720,20 +720,17 @@ impl WorkDb {
     /// path resume idempotently after a provider timeout or a failure that
     /// happened after the provider retry already succeeded.
     pub fn owner_question_ci_retry_action(&self, question_id: &str) -> Result<Option<OwnerCiRetryAction>> {
-        let conn = self.connect()?;
-        let row = conn
-            .query_row(
-                "SELECT id, COALESCE(json_extract(detail_json, '$.status'), 'pending')
+        let row = self.query_opt(
+            "SELECT id, COALESCE(json_extract(detail_json, '$.status'), 'pending')
                    FROM gatekeeper_actions
                   WHERE action_kind = 'retry_ci_job'
                     AND json_extract(detail_json, '$.owner_question_id') = ?1
                     AND COALESCE(json_extract(detail_json, '$.status'), 'pending') != 'failed'
                   ORDER BY CAST(created_at AS INTEGER) DESC, rowid DESC
                   LIMIT 1",
-                [question_id],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-            )
-            .optional()?;
+            [question_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )?;
         Ok(row.map(|(action_id, status)| OwnerCiRetryAction {
             action_id,
             succeeded: status == "succeeded",

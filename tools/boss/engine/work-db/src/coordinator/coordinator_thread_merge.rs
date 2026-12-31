@@ -160,14 +160,12 @@ impl WorkDb {
 
     /// Work items the turn filed that opened no thread of their own.
     pub fn coordinator_turn_latent_work(&self, turn: &str) -> Result<Vec<String>> {
-        self.connect()?
-            .prepare(
-                "SELECT j.value FROM coordinator_history_turns h, json_each(h.latent_work_items_json) j
+        self.query_vec(
+            "SELECT j.value FROM coordinator_history_turns h, json_each(h.latent_work_items_json) j
                  WHERE h.turn_uid=?1 ORDER BY j.key",
-            )?
-            .query_map([turn], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()
-            .map_err(Into::into)
+            [turn],
+            |r| r.get(0),
+        )
     }
 
     /// The thread each merged-away id now resolves to. Ids that were never

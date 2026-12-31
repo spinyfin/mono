@@ -30,6 +30,13 @@ impl FeedbackTarget {
     }
 }
 
+sql_table_mapper! {
+    const SELECT_TASK_LIFECYCLE from "tasks";
+    fn map_task_lifecycle -> TaskLifecycle {
+        deleted_at, status, pr_url,
+    }
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Resolve a comment artifact to a typed feedback target.
@@ -69,15 +76,9 @@ struct TaskLifecycle {
 
 fn task_lifecycle_row(conn: &Connection, task_id: &str) -> Result<Option<TaskLifecycle>> {
     conn.query_row(
-        "SELECT deleted_at, status, pr_url FROM tasks WHERE id = ?1",
+        &format!("{SELECT_TASK_LIFECYCLE} WHERE id = ?1"),
         [task_id],
-        |row| {
-            Ok(TaskLifecycle {
-                deleted_at: row.get(0)?,
-                status: row.get(1)?,
-                pr_url: row.get(2)?,
-            })
-        },
+        map_task_lifecycle,
     )
     .optional()
     .map_err(Into::into)

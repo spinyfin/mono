@@ -502,9 +502,11 @@ impl WorkDb {
 
     /// Every hold that has not been released.
     pub fn open_ci_continuations(&self) -> Result<Vec<CiContinuation>> {
-        let conn = self.connect()?;
-        let mut statement = conn.prepare(&format!("{SELECT} WHERE c.state != 'released' ORDER BY c.accepted_at"))?;
-        Ok(statement.query_map([], map)?.collect::<rusqlite::Result<Vec<_>>>()?)
+        self.query_vec(
+            &format!("{SELECT} WHERE c.state != 'released' ORDER BY c.accepted_at"),
+            [],
+            map,
+        )
     }
 
     /// Held cards the merge poller owes ordinary open-PR upkeep, whether or

@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 
 use boss_protocol::{CreationTrigger, TriggerDoc};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 
 use crate::schema_init::table_exists;
 use crate::work_provenance::{is_enabled, to_rusqlite_error};
@@ -47,14 +47,11 @@ impl WorkDb {
                 None => self.project_plan_for_project(project_id)?,
             };
             if let Some(record) = record {
-                let plan_proposal_id = self
-                    .connect()?
-                    .query_row(
-                        "SELECT proposal_id FROM project_plan_proposals WHERE design_task_id = ?1",
-                        [&record.design_task_id],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
+                let plan_proposal_id = self.query_opt(
+                    "SELECT proposal_id FROM project_plan_proposals WHERE design_task_id = ?1",
+                    [&record.design_task_id],
+                    |row| row.get(0),
+                )?;
                 let approved = record.review.status == boss_protocol::ProjectPlanReviewStatus::Approved;
                 if !approved {
                     return Ok(CreationTrigger::StoredDesignPlan {
@@ -77,16 +74,13 @@ impl WorkDb {
 
         let design_task_id = match run_design_task_id {
             Some(id) => Some(id),
-            None => self
-                .connect()?
-                .query_row(
-                    "SELECT id FROM tasks
+            None => self.query_opt(
+                "SELECT id FROM tasks
                      WHERE project_id = ?1 AND kind = 'design' AND deleted_at IS NULL
                      ORDER BY ordinal, id LIMIT 1",
-                    [project_id],
-                    |row| row.get(0),
-                )
-                .optional()?,
+                [project_id],
+                |row| row.get(0),
+            )?,
         };
         Ok(CreationTrigger::DesignPlanner {
             design_task_id,

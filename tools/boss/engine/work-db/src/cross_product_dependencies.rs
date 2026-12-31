@@ -78,15 +78,14 @@ impl WorkDb {
     /// Items at the far end of `item_id`'s dependency edges, in either
     /// direction. Read this before an operation that removes those edges.
     pub fn dependency_peer_item_ids(&self, item_id: &str) -> Result<Vec<String>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
+        self.query_vec(
             "SELECT dependent_id FROM work_item_dependencies WHERE prerequisite_id = ?1
              UNION
              SELECT prerequisite_id FROM work_item_dependencies WHERE dependent_id = ?1
              ORDER BY 1",
-        )?;
-        let rows = stmt.query_map([item_id], |row| row.get(0))?;
-        collect_rows(rows)
+            [item_id],
+            |row| row.get(0),
+        )
     }
 
     /// Products other than `origin_product_id` whose boards show one of
@@ -97,8 +96,8 @@ impl WorkDb {
         if item_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
+
+        self.query_vec(
             "WITH changed(id) AS (SELECT value FROM json_each(?1)),
              edge_items(id) AS (
                  SELECT id FROM changed
@@ -109,10 +108,8 @@ impl WorkDb {
              UNION
              SELECT product_id FROM projects WHERE id IN (SELECT id FROM edge_items) AND product_id != ?2
              ORDER BY product_id",
-        )?;
-        let rows = stmt.query_map(params![serde_json::to_string(item_ids)?, origin_product_id], |row| {
-            row.get(0)
-        })?;
-        collect_rows(rows)
+            params![serde_json::to_string(item_ids)?, origin_product_id],
+            |row| row.get(0),
+        )
     }
 }

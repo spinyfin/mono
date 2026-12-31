@@ -632,11 +632,10 @@ impl WorkDb {
     /// Returns `Ok(None)` when the execution row is missing, no driver
     /// has been allocated, or spawn has not yet written the launch tuple.
     pub fn launched_driver_slug(&self, execution_id: &str) -> Result<Option<String>> {
-        let conn = self.connect()?;
-        Ok(conn.query_row(
+        Ok(self.query_opt(
             "SELECT driver FROM work_executions WHERE id = ?1 AND model IS NOT NULL AND model != '' AND driver != ''",
             [execution_id], |row| row.get::<_, Option<String>>(0),
-        ).optional()?.flatten())
+        )?.flatten())
     }
 
     /// `products.default_driver` for the product owning the document

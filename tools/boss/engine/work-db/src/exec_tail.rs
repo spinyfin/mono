@@ -1,6 +1,15 @@
+use boss_engine_storage_values::ChoreForAudit;
 use sha2::{Digest, Sha256};
 
 use super::*;
+
+sql_table_mapper! {
+    const SELECT_CHORE_FOR_AUDIT from "tasks";
+    fn map_chore_for_audit -> ChoreForAudit {
+        name,
+        description,
+    }
+}
 
 /// Compute a SHA-256 checksum over a canonical combination of title and body.
 ///
@@ -332,20 +341,16 @@ impl WorkDb {
     /// per-marker `matches` denominator. Excludes deleted rows and
     /// non-chore kinds — the audit is a per-product chore-corpus
     /// snapshot, not a cross-kind scan.
-    pub fn list_chores_for_audit(&self, product_id: &str) -> Result<Vec<boss_engine_storage_values::ChoreForAudit>> {
+    pub fn list_chores_for_audit(&self, product_id: &str) -> Result<Vec<ChoreForAudit>> {
         self.query_vec(
-            "SELECT name, description
-             FROM tasks
+            &format!(
+                "{SELECT_CHORE_FOR_AUDIT}
              WHERE product_id = ?1
                AND kind = 'chore'
-               AND deleted_at IS NULL",
+               AND deleted_at IS NULL"
+            ),
             [product_id],
-            |row| {
-                Ok(boss_engine_storage_values::ChoreForAudit {
-                    name: row.get(0)?,
-                    description: row.get(1)?,
-                })
-            },
+            map_chore_for_audit,
         )
     }
 

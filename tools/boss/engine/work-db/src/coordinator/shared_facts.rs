@@ -635,6 +635,13 @@ fn ensure_v1_readable(reconcile: &V1ReconcileOutcome) -> Result<()> {
     Ok(())
 }
 
+sql_table_mapper! {
+    const SELECT_FACT_CURSOR from "coordinator_fact_cursors";
+    fn map_fact_cursor -> SharedFactCursor {
+        consumer_id, spawn_token, last_seen_seq, last_seen_carryover_write_id, last_delivered_at,
+    }
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Reconcile an existing or off-mode-modified `metadata["coordinator.handoff"]`
@@ -1110,19 +1117,12 @@ impl WorkDb {
     /// Read a consumer's durable cursor only when it matches `spawn_token`.
     pub fn coordinator_fact_cursor(&self, consumer_id: &str, spawn_token: &str) -> Result<Option<SharedFactCursor>> {
         self.query_opt(
-            "SELECT consumer_id, spawn_token, last_seen_seq, last_seen_carryover_write_id, last_delivered_at
-                 FROM coordinator_fact_cursors
-                 WHERE consumer_id = ?1 AND spawn_token = ?2",
+            &format!(
+                "{SELECT_FACT_CURSOR}
+                 WHERE consumer_id = ?1 AND spawn_token = ?2"
+            ),
             params![consumer_id, spawn_token],
-            |row| {
-                Ok(SharedFactCursor {
-                    consumer_id: row.get(0)?,
-                    spawn_token: row.get(1)?,
-                    last_seen_seq: row.get(2)?,
-                    last_seen_carryover_write_id: row.get(3)?,
-                    last_delivered_at: row.get(4)?,
-                })
-            },
+            map_fact_cursor,
         )
     }
 
@@ -1141,19 +1141,12 @@ impl WorkDb {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
         let cursor: Option<SharedFactCursor> = tx
             .query_row(
-                "SELECT consumer_id, spawn_token, last_seen_seq, last_seen_carryover_write_id, last_delivered_at
-                 FROM coordinator_fact_cursors
-                 WHERE consumer_id = ?1 AND spawn_token = ?2",
+                &format!(
+                    "{SELECT_FACT_CURSOR}
+                 WHERE consumer_id = ?1 AND spawn_token = ?2"
+                ),
                 params![consumer_id, spawn_token],
-                |row| {
-                    Ok(SharedFactCursor {
-                        consumer_id: row.get(0)?,
-                        spawn_token: row.get(1)?,
-                        last_seen_seq: row.get(2)?,
-                        last_seen_carryover_write_id: row.get(3)?,
-                        last_delivered_at: row.get(4)?,
-                    })
-                },
+                map_fact_cursor,
             )
             .optional()?;
         let Some(cursor) = cursor else {

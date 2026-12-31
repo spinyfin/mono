@@ -3,6 +3,13 @@ use crate::dispatch_admission::{
 };
 use crate::*;
 
+sql_table_mapper! {
+    const PRODUCT_DEPENDENCY_COLUMNS columns "d.";
+    fn map_product_dependency -> WorkItemDependency {
+        dependent_id, prerequisite_id, relation, created_at,
+    }
+}
+
 mod runtime;
 
 pub use runtime::ComputedRuntime;
@@ -389,8 +396,8 @@ pub(crate) fn ensure_execution_exists(conn: &Connection, execution_id: &str) -> 
 /// Sorted to match `prerequisites_of` / `dependents_of` so consumers see a
 /// stable order.
 pub(crate) fn collect_product_dependencies(conn: &Connection, product_id: &str) -> Result<Vec<WorkItemDependency>> {
-    let mut stmt = conn.prepare(
-        "SELECT d.dependent_id, d.prerequisite_id, d.relation, d.created_at
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {PRODUCT_DEPENDENCY_COLUMNS}
          FROM work_item_dependencies d
          WHERE EXISTS (
              SELECT 1 FROM tasks t
@@ -416,15 +423,8 @@ pub(crate) fn collect_product_dependencies(conn: &Connection, product_id: &str) 
              )
          )
          ORDER BY d.created_at ASC, d.dependent_id ASC, d.prerequisite_id ASC",
-    )?;
-    let rows = stmt.query_map([product_id], |row| {
-        Ok(WorkItemDependency {
-            dependent_id: row.get(0)?,
-            prerequisite_id: row.get(1)?,
-            relation: row.get(2)?,
-            created_at: row.get(3)?,
-        })
-    })?;
+    ))?;
+    let rows = stmt.query_map([product_id], map_product_dependency)?;
     collect_rows(rows)
 }
 

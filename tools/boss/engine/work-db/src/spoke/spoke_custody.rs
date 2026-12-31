@@ -106,31 +106,20 @@ fn now_ms() -> i64 {
     boss_engine_utils::epoch_time::now_epoch_ms() as i64
 }
 
-const COLUMNS: &str = "execution_id, assignment_generation, resource, host_id, run_id, kind, state, path,
-    materialized, total_bytes, artifact_kind, expected_digest, metadata_json, caught_up, reason,
-    source_sequence, created_at_ms, updated_at_ms";
-
-fn map_custody(row: &Row<'_>) -> rusqlite::Result<SpokeCustody> {
-    Ok(SpokeCustody {
-        execution_id: row.get(0)?,
-        assignment_generation: row.get::<_, i64>(1)? as u64,
-        resource: row.get(2)?,
-        host_id: row.get(3)?,
-        run_id: row.get(4)?,
-        kind: row.get(5)?,
-        state: CustodyState::parse(&row.get::<_, String>(6)?),
-        path: row.get(7)?,
-        materialized: row.get::<_, i64>(8)? as u64,
-        total_bytes: row.get::<_, Option<i64>>(9)?.map(|n| n as u64),
-        artifact_kind: row.get(10)?,
-        expected_digest: row.get(11)?,
-        metadata_json: row.get(12)?,
-        caught_up: row.get::<_, i64>(13)? != 0,
-        reason: row.get(14)?,
-        source_sequence: row.get::<_, i64>(15)? as u64,
-        created_at_ms: row.get(16)?,
-        updated_at_ms: row.get(17)?,
-    })
+sql_table_mapper! {
+    const COLUMNS columns;
+    fn map_custody -> SpokeCustody {
+        execution_id,
+        assignment_generation: (|row: &Row<'_>, index| Ok::<_, rusqlite::Error>(row.get::<_, i64>(index)? as u64)),
+        resource, host_id, run_id, kind,
+        state: (|row: &Row<'_>, index| Ok::<_, rusqlite::Error>(CustodyState::parse(&row.get::<_, String>(index)?))),
+        path,
+        materialized: (|row: &Row<'_>, index| Ok::<_, rusqlite::Error>(row.get::<_, i64>(index)? as u64)),
+        total_bytes: (|row: &Row<'_>, index| Ok::<_, rusqlite::Error>(row.get::<_, Option<i64>>(index)?.map(|n| n as u64))),
+        artifact_kind, expected_digest, metadata_json, caught_up: flag, reason,
+        source_sequence: (|row: &Row<'_>, index| Ok::<_, rusqlite::Error>(row.get::<_, i64>(index)? as u64)),
+        created_at_ms, updated_at_ms,
+    }
 }
 
 #[work_db_boundary::instrument]
@@ -142,42 +131,37 @@ impl WorkDb {
         assignment_generation: u64,
         resource: &str,
     ) -> Result<Option<SpokeCustody>> {
-        Ok(self
-            .connect()?
-            .query_row(
-                &format!(
-                    "SELECT {COLUMNS} FROM spoke_custody
+        self.query_opt(
+            &format!(
+                "SELECT {COLUMNS} FROM spoke_custody
                       WHERE execution_id = ?1 AND assignment_generation = ?2 AND resource = ?3"
-                ),
-                params![execution_id, assignment_generation as i64, resource],
-                map_custody,
-            )
-            .optional()?)
+            ),
+            params![execution_id, assignment_generation as i64, resource],
+            map_custody,
+        )
     }
 
     /// The row whose file is at `path`, relative to the custody root. How a
     /// caller holding only a recorded transcript path learns it is one of ours.
     pub fn spoke_custody_at(&self, path: &str) -> Result<Option<SpokeCustody>> {
-        Ok(self
-            .connect()?
-            .query_row(
-                &format!("SELECT {COLUMNS} FROM spoke_custody WHERE path = ?1 LIMIT 1"),
-                [path],
-                map_custody,
-            )
-            .optional()?)
+        self.query_opt(
+            &format!("SELECT {COLUMNS} FROM spoke_custody WHERE path = ?1 LIMIT 1"),
+            [path],
+            map_custody,
+        )
     }
 
     /// Every resource held for an execution, newest assignment and newest
     /// record first, so a caller that wants "the latest" takes the head.
     pub fn spoke_custody_for_execution(&self, execution_id: &str) -> Result<Vec<SpokeCustody>> {
-        let conn = self.connect()?;
-        let mut statement = conn.prepare(&format!(
-            "SELECT {COLUMNS} FROM spoke_custody WHERE execution_id = ?1
+        self.query_vec(
+            &format!(
+                "SELECT {COLUMNS} FROM spoke_custody WHERE execution_id = ?1
               ORDER BY assignment_generation DESC, source_sequence DESC, resource"
-        ))?;
-        let rows = statement.query_map([execution_id], map_custody)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+            ),
+            [execution_id],
+            map_custody,
+        )
     }
 
     /// Insert `next`, or replace the stored row when it still reads
@@ -244,10 +228,11 @@ impl WorkDb {
 
     /// Executions that hold custody rows, for the retention pass.
     pub fn spoke_custody_executions(&self) -> Result<Vec<String>> {
-        let conn = self.connect()?;
-        let mut statement = conn.prepare("SELECT DISTINCT execution_id FROM spoke_custody ORDER BY execution_id")?;
-        let rows = statement.query_map([], |row| row.get(0))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        self.query_vec(
+            "SELECT DISTINCT execution_id FROM spoke_custody ORDER BY execution_id",
+            [],
+            |row| row.get(0),
+        )
     }
 
     /// Forget an execution's custody rows once its files are reclaimed.

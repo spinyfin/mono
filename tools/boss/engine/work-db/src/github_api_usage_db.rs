@@ -98,8 +98,7 @@ impl WorkDb {
     /// `since_epoch_ms`, ordered by points spent descending — the
     /// attribution table, biggest consumer first.
     pub fn github_api_usage_by_caller(&self, since_epoch_ms: i64) -> Result<Vec<GithubApiUsageBucket>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
+        self.query_vec(
             "SELECT caller,
                     api,
                     COUNT(*)                                              AS calls,
@@ -111,9 +110,8 @@ impl WorkDb {
               WHERE started_at_ms >= ?1
               GROUP BY caller, api
               ORDER BY points DESC, calls DESC",
-        )?;
-        let rows = stmt
-            .query_map([since_epoch_ms], |row| {
+            [since_epoch_ms],
+            |row| {
                 Ok(GithubApiUsageBucket {
                     caller: row.get(0)?,
                     api: row.get(1)?,
@@ -123,9 +121,8 @@ impl WorkDb {
                     errors: row.get(5)?,
                     rate_limited: row.get(6)?,
                 })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
+            },
+        )
     }
 
     /// The observation window actually covered by rows at or after

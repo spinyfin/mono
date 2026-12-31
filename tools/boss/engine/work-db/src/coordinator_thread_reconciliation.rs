@@ -17,6 +17,13 @@ pub struct CoordinatorThreadNotice {
     pub thread_ids: Vec<String>,
 }
 
+sql_table_mapper! {
+    const SELECT_THREAD_RPC from "coordinator_thread_rpc_observations";
+    fn map_thread_rpc -> CoordinatorThreadRpc {
+        turn_id, target_id, operation, started,
+    }
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Persist one request's observations in one transaction.
@@ -72,21 +79,14 @@ impl WorkDb {
     }
 
     pub fn coordinator_thread_rpcs(&self, generation: &str) -> Result<Vec<CoordinatorThreadRpc>> {
-        let conn = self.connect()?;
-        conn.prepare(
-            "SELECT turn_id,target_id,operation,started FROM coordinator_thread_rpc_observations
-            WHERE generation=?1 ORDER BY turn_id,target_id,operation",
-        )?
-        .query_map([generation], |r| {
-            Ok(CoordinatorThreadRpc {
-                turn_id: r.get(0)?,
-                target_id: r.get(1)?,
-                operation: r.get(2)?,
-                started: r.get(3)?,
-            })
-        })?
-        .collect::<rusqlite::Result<_>>()
-        .map_err(Into::into)
+        self.query_vec(
+            &format!(
+                "{SELECT_THREAD_RPC}
+            WHERE generation=?1 ORDER BY turn_id,target_id,operation"
+            ),
+            [generation],
+            map_thread_rpc,
+        )
     }
 
     /// Merge latent anchors, preserving observations from earlier snapshots.
@@ -112,15 +112,12 @@ impl WorkDb {
     }
 
     pub fn coordinator_turn_product(&self, turn: &str) -> Result<Option<(String, String)>> {
-        self.connect()?
-            .query_row(
-                "SELECT primary_product_id,product_source FROM coordinator_history_turns
+        self.query_opt(
+            "SELECT primary_product_id,product_source FROM coordinator_history_turns
              WHERE turn_uid=?1 AND primary_product_id IS NOT NULL",
-                [turn],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-            .map_err(Into::into)
+            [turn],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
     }
 
     /// Include resolved threads for explicit follow-ups, but never revive a
