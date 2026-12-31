@@ -351,4 +351,421 @@ final class DiffLinePickingTests: XCTestCase {
         XCTAssertTrue(actionNames.contains("Extend Picked Range to Line"))
         XCTAssertTrue(actionNames.contains("Question"))
     }
+
+    // MARK: C1 — keyboard line cursor
+
+    func testKeyboardCursorReachesEveryLineInNonScrollingDiffAndPicksOwnSide() async throws {
+        let document = diffDocument("""
+        diff --git a/a.swift b/a.swift
+        --- a/a.swift
+        +++ b/a.swift
+        @@ -1,3 +1,3 @@
+         keep
+        -old
+        +new
+         tail
+        """)
+        let view = try await makeView(document, picking: true)
+        XCTAssertLessThanOrEqual(view.model!.totalHeight, view.scrollView.contentView.bounds.height)
+
+        try press(view, "a")
+        XCTAssertEqual(view.pickedRange, DiffLineRange(first: address(view, "a.swift", .new, 1),
+                                                       last: address(view, "a.swift", .new, 1)))
+        // Move down to removed line (old:2) and pick it on its own side.
+        try press(view, "j")
+        try press(view, "a")
+        XCTAssertEqual(view.pickedRange, DiffLineRange(first: address(view, "a.swift", .old, 2),
+                                                       last: address(view, "a.swift", .old, 2)))
+        // Move down to added line (new:2); `a` must pick new:2, NOT skip to an old line.
+        try press(view, "j")
+        try press(view, "a")
+        XCTAssertEqual(view.pickedRange, DiffLineRange(first: address(view, "a.swift", .new, 2),
+                                                       last: address(view, "a.swift", .new, 2)))
+        // Move to tail (new:3) and extend with `A`.
+        try press(view, "j")
+        try press(view, "A")
+        XCTAssertEqual(view.pickedRange?.firstLine, 2)
+        XCTAssertEqual(view.pickedRange?.lastLine, 3)
+        XCTAssertEqual(view.pickedRange?.side, .new)
+        // Move back up with `k` and pick.
+        try press(view, "k")
+        try press(view, "k")
+        try press(view, "a")
+        XCTAssertEqual(view.pickedRange, DiffLineRange(first: address(view, "a.swift", .old, 2),
+                                                       last: address(view, "a.swift", .old, 2)))
+    }
+
+    func testKeyboardCursorPicksRemovedOppositeAddedInSideBySide() async throws {
+        let document = diffDocument("""
+        diff --git a/a.swift b/a.swift
+        --- a/a.swift
+        +++ b/a.swift
+        @@ -1,3 +1,3 @@
+         keep
+        -old
+        +new
+         tail
+        """)
+        let view = try await makeView(document, mode: .sideBySide, picking: true)
+        try press(view, "a")
+        XCTAssertEqual(view.pickedRange?.first, address(view, "a.swift", .new, 1))
+        // Step onto the change row: old column first, then new column.
+        try press(view, "j")
+        try press(view, "a")
+        XCTAssertEqual(view.pickedRange?.first, address(view, "a.swift", .old, 2))
+        XCTAssertEqual(view.pickedRange?.side, .old)
+        try press(view, "j")
+        try press(view, "a")
+        XCTAssertEqual(view.pickedRange?.first, address(view, "a.swift", .new, 2))
+        XCTAssertEqual(view.pickedRange?.side, .new)
+        // Tab toggles back to old column on the same row.
+        try press(view, "\t")
+        try press(view, "a")
+        XCTAssertEqual(view.pickedRange?.first, address(view, "a.swift", .old, 2))
+    }
+
+    // MARK: C2 — unresolved marks and collapsed files
+
+    func testMarkNavigationSkipsUnresolvedMarkBetweenValidOnes() async throws {
+        let firstDoc = diffDocument(addedFile("a", lines: (1...10).map { "a\($0)" }))
+        let view = try await makeView(firstDoc)
+        let first = address(view, "a", .new, 2)
+        let removed = address(view, "a", .new, 10)
+        let last = address(view, "a", .new, 5)
+        view.marks = [
+            DiffLineMark(id: "first", address: first, symbol: "1", accessibilityLabel: "first"),
+            DiffLineMark(id: "gone", address: removed, symbol: "?", accessibilityLabel: "gone"),
+            DiffLineMark(id: "last", address: last, symbol: "2", accessibilityLabel: "last"),
+        ]
+        // Replace document so line 10 is no longer in any hunk.
+        let shorter = diffDocument(addedFile("a", lines: (1...6).map { "a\($0)" }))
+        view.document = shorter
+        view.scroll(to: address(view, "a", .new, 1))
+        try press(view, "m")
+        XCTAssertEqual(view.markCursor?.address, first)
+        try press(view, "m")
+        XCTAssertEqual(view.markCursor?.address, last)
+        try press(view, "m")
+        XCTAssertEqual(view.markCursor?.address, first)
+        try press(view, "M")
+        XCTAssertEqual(view.markCursor?.address, last)
+        try press(view, "M")
+        XCTAssertEqual(view.markCursor?.address, first)
+    }
+
+    func testMarkNavigationExpandsCollapsedFileAndAdvancesToNextMark() async throws {
+        let document = diffDocument(
+            addedFile("a", lines: (1...20).map { "a\($0)" }),
+            addedFile("b", lines: (1...20).map { "b\($0)" }))
+        let view = try await makeView(document)
+        let first = address(view, "a", .new, 3)
+        let second = address(view, "b", .new, 3)
+        view.marks = [
+            DiffLineMark(id: "1", address: first, symbol: "1", accessibilityLabel: "first"),
+            DiffLineMark(id: "2", address: second, symbol: "2", accessibilityLabel: "second"),
+        ]
+        view.setCollapsed(true, file: first.file)
+        XCTAssertTrue(view.isCollapsed(first.file))
+
+        try press(view, "m")
+        XCTAssertFalse(view.isCollapsed(first.file))
+        XCTAssertEqual(view.markCursor?.address, first)
+
+        try press(view, "m")
+        XCTAssertEqual(view.markCursor?.address, second)
+    }
+
+    // MARK: C3 — Shift-click in code extends text selection, not picked range
+
+    func testShiftClickInCodeExtendsTextSelectionWithoutChangingPickedRange() async throws {
+        let document = diffDocument(addedFile("a.swift", lines: ["alpha beta gamma", "delta epsilon zeta"]))
+        let view = try await makeView(document, picking: true)
+        draw(view)
+        let picked = address(view, "a.swift", .new, 1)
+        try click(view, at: center(try addHit(view, picked).frame))
+        let originalRange = view.pickedRange
+        XCTAssertEqual(originalRange, DiffLineRange(first: picked, last: picked))
+
+        let layout = try XCTUnwrap(view.model)
+        let row = try XCTUnwrap(layout.position(of: picked))
+        let codeStart = layout.codeX(layout.column(nil, inWidth: view.scrollView.contentView.bounds.width))
+        let y = layout.offset(of: row) + layout.metrics.lineHeight / 2
+        // Plain click leaves a caret; Shift-click further right selects text.
+        try click(view, at: CGPoint(x: codeStart + 2, y: y))
+        XCTAssertNil(view.selectedText)
+        try click(view, at: CGPoint(x: codeStart + 80, y: y), modifiers: .shift)
+        XCTAssertNotNil(view.selectedText)
+        XCTAssertFalse(view.selectedText?.isEmpty ?? true)
+        XCTAssertEqual(view.pickedRange, originalRange)
+    }
+
+    // MARK: C4 — picking with wrapping, collapse, replace, mode switch, drag selection
+
+    func testPickingFromContinuationRowOfWrappedLine() async throws {
+        let long = String(repeating: "wrap me ", count: 60)
+        let document = diffDocument(modifiedFile("README.md", old: "short", new: long))
+        let view = try await makeView(document, mode: .unified, picking: true)
+        view.wrapsLines = true
+        draw(view)
+        let target = address(view, "README.md", .new, 1)
+        let layout = try XCTUnwrap(view.model)
+        let row = try XCTUnwrap(layout.position(of: target))
+        let height = layout.height(of: row)
+        XCTAssertGreaterThan(height, metrics.lineHeight * 1.5)
+        let continuationY = layout.offset(of: row) + height - metrics.lineHeight / 2
+        try click(view, at: CGPoint(x: 4, y: continuationY))
+        XCTAssertEqual(view.pickedRange, DiffLineRange(first: target, last: target))
+        XCTAssertEqual(view.pickedLines(for: view.pickedRange!)?.firstText, long)
+    }
+
+    func testPickedRangeSurvivesCollapseAndExpand() async throws {
+        let document = diffDocument(addedFile("a.swift", lines: ["one", "two", "three"]))
+        let view = try await makeView(document, picking: true)
+        let target = address(view, "a.swift", .new, 2)
+        view.pickedRange = DiffLineRange(first: target, last: target)
+        view.setCollapsed(true, file: target.file)
+        draw(view)
+        XCTAssertEqual(view.pickedRange, DiffLineRange(first: target, last: target))
+        view.setCollapsed(false, file: target.file)
+        draw(view)
+        XCTAssertEqual(view.pickedRange, DiffLineRange(first: target, last: target))
+        XCTAssertEqual(view.pickedLines(for: view.pickedRange!)?.firstText, "two")
+    }
+
+    func testPickedRangeAcrossDocumentReplacementMovedAndGone() async throws {
+        let first = diffDocument(addedFile("a.swift", lines: ["one", "two", "three"]))
+        let view = try await makeView(first, picking: true)
+        let target = address(view, "a.swift", .new, 2)
+        view.pickedRange = DiffLineRange(first: target, last: target)
+
+        let moved = diffDocument(
+            addedFile("0.swift", lines: ["header"]),
+            addedFile("a.swift", lines: ["one", "two", "three"]))
+        view.document = moved
+        draw(view)
+        XCTAssertEqual(view.pickedRange, DiffLineRange(first: target, last: target))
+        XCTAssertEqual(view.pickedLines(for: view.pickedRange!)?.firstText, "two")
+
+        let gone = diffDocument(addedFile("other.swift", lines: ["x"]))
+        view.document = gone
+        draw(view)
+        XCTAssertEqual(view.pickedRange, DiffLineRange(first: target, last: target))
+        XCTAssertNil(view.pickedLines(for: view.pickedRange!))
+    }
+
+    func testPickedRangeSurvivesModeSwitch() async throws {
+        let document = diffDocument(modifiedFile("a.swift", old: "old", new: "new"))
+        let view = try await makeView(document, mode: .unified, picking: true)
+        let target = address(view, "a.swift", .new, 1)
+        view.pickedRange = DiffLineRange(first: target, last: target)
+        draw(view)
+
+        view.mode = .sideBySide
+        draw(view)
+        XCTAssertEqual(view.pickedRange, DiffLineRange(first: target, last: target))
+        let layout = try XCTUnwrap(view.model)
+        let row = try XCTUnwrap(layout.position(of: target))
+        let bitmap = try XCTUnwrap(view.bitmap(scale: 1))
+        try assertPixel(DiffTheme.light.pickedBackground, in: bitmap,
+                        at: CGPoint(x: view.frame.width - 8, y: layout.offset(of: row) + 2))
+
+        view.mode = .unified
+        draw(view)
+        XCTAssertEqual(view.pickedRange, DiffLineRange(first: target, last: target))
+    }
+
+    func testDraggingTextSelectionWorksWithPickingEnabled() async throws {
+        let document = diffDocument(addedFile("a.swift", lines: ["hello world", "second line"]))
+        let view = try await makeView(document, picking: true)
+        draw(view)
+        let layout = try XCTUnwrap(view.model)
+        let row = try XCTUnwrap(layout.position(of: address(view, "a.swift", .new, 1)))
+        let codeStart = layout.codeX(layout.column(nil, inWidth: view.scrollView.contentView.bounds.width))
+        let y = layout.offset(of: row) + layout.metrics.lineHeight / 2
+        try mouse(.leftMouseDown, view, at: CGPoint(x: codeStart + 2, y: y))
+        try mouse(.leftMouseDragged, view, at: CGPoint(x: codeStart + 80, y: y))
+        try mouse(.leftMouseUp, view, at: CGPoint(x: codeStart + 80, y: y))
+        XCTAssertNotNil(view.selectedText)
+        XCTAssertNil(view.pickedRange)
+    }
+
+    // MARK: C5 — unified mark lane fits both addresses of a shifted context line
+
+    func testUnifiedDrawsAndClicksBothMarksOnShiftedContextLine() async throws {
+        let document = diffDocument("""
+        diff --git a/a.swift b/a.swift
+        --- a/a.swift
+        +++ b/a.swift
+        @@ -1,2 +1,5 @@
+        +ins1
+        +ins2
+        +ins3
+         shifted
+         tail
+        """)
+        let view = try await makeView(document, mode: .sideBySide)
+        let oldAddr = address(view, "a.swift", .old, 1)
+        let newAddr = address(view, "a.swift", .new, 4)
+        view.marks = [
+            DiffLineMark(id: "m-old", address: oldAddr, symbol: "A", accessibilityLabel: "Old"),
+            DiffLineMark(id: "m-new", address: newAddr, symbol: "B", accessibilityLabel: "New"),
+        ]
+        var clicked: [String] = []
+        view.onMarkClick = { clicked.append($0.id) }
+        draw(view)
+        XCTAssertNotNil(try? markHit(view, id: "m-old"))
+        XCTAssertNotNil(try? markHit(view, id: "m-new"))
+
+        view.mode = .unified
+        draw(view)
+        let oldHit = try markHit(view, id: "m-old")
+        let newHit = try markHit(view, id: "m-new")
+        try click(view, at: center(oldHit.frame))
+        try click(view, at: center(newHit.frame))
+        XCTAssertEqual(clicked, ["m-old", "m-new"])
+    }
+
+    // MARK: C6 — upward extension preserves starting anchor
+
+    func testUpwardExtensionAndReversalPreserveAnchor() async throws {
+        let document = diffDocument(addedFile("a.swift", lines: (1...15).map { "line \($0)" }))
+        let view = try await makeView(document, picking: true)
+        draw(view)
+        let line10 = address(view, "a.swift", .new, 10)
+        let line5 = address(view, "a.swift", .new, 5)
+        let line4 = address(view, "a.swift", .new, 4)
+        let line12 = address(view, "a.swift", .new, 12)
+
+        try click(view, at: center(try addHit(view, line10).frame))
+        try click(view, at: center(try addHit(view, line5).frame), modifiers: .shift)
+        XCTAssertEqual(view.pickedRange?.firstLine, 5)
+        XCTAssertEqual(view.pickedRange?.lastLine, 10)
+
+        try click(view, at: center(try addHit(view, line4).frame), modifiers: .shift)
+        XCTAssertEqual(view.pickedRange?.firstLine, 4)
+        XCTAssertEqual(view.pickedRange?.lastLine, 10)
+
+        try click(view, at: center(try addHit(view, line12).frame), modifiers: .shift)
+        XCTAssertEqual(view.pickedRange?.firstLine, 10)
+        XCTAssertEqual(view.pickedRange?.lastLine, 12)
+
+        // Drag after upward Shift-click must keep line 10 as anchor.
+        try click(view, at: center(try addHit(view, line10).frame))
+        let down5 = center(try addHit(view, line5).frame)
+        let drag4 = center(try addHit(view, line4).frame)
+        try mouse(.leftMouseDown, view, at: down5, modifiers: .shift)
+        try mouse(.leftMouseDragged, view, at: drag4, modifiers: .shift)
+        try mouse(.leftMouseUp, view, at: drag4, modifiers: .shift)
+        XCTAssertEqual(view.pickedRange?.firstLine, 4)
+        XCTAssertEqual(view.pickedRange?.lastLine, 10)
+
+        // Keyboard upward extension preserves anchor.
+        view.pickedRange = nil
+        view.scroll(to: line10)
+        try press(view, "a")
+        view.scroll(to: line5)
+        try press(view, "A")
+        XCTAssertEqual(view.pickedRange?.firstLine, 5)
+        XCTAssertEqual(view.pickedRange?.lastLine, 10)
+        view.scroll(to: line4)
+        try press(view, "A")
+        XCTAssertEqual(view.pickedRange?.firstLine, 4)
+        XCTAssertEqual(view.pickedRange?.lastLine, 10)
+    }
+
+    // MARK: C7 — mark navigation follows display order
+
+    func testMarkNavigationFollowsScreenOrderInBothModes() async throws {
+        let document = diffDocument("""
+        diff --git a/a.swift b/a.swift
+        --- a/a.swift
+        +++ b/a.swift
+        @@ -1,4 +1,6 @@
+        +ins1
+        +ins2
+         ctx
+        -old1
+        -old2
+        +new1
+        +new2
+         end
+        """)
+        let old1 = DiffLineAddress(file: document.files[0].id, side: .old, lineNumber: 2)
+        let old2 = DiffLineAddress(file: document.files[0].id, side: .old, lineNumber: 3)
+        let new1 = DiffLineAddress(file: document.files[0].id, side: .new, lineNumber: 4)
+        let new2 = DiffLineAddress(file: document.files[0].id, side: .new, lineNumber: 5)
+        let marks = [
+            DiffLineMark(id: "new2", address: new2, symbol: "4", accessibilityLabel: "new2"),
+            DiffLineMark(id: "old2", address: old2, symbol: "2", accessibilityLabel: "old2"),
+            DiffLineMark(id: "new1", address: new1, symbol: "3", accessibilityLabel: "new1"),
+            DiffLineMark(id: "old1", address: old1, symbol: "1", accessibilityLabel: "old1"),
+        ]
+
+        // Unified: old1, old2, new1, new2
+        let unified = try await makeView(document, mode: .unified)
+        unified.marks = marks
+        try press(unified, "m")
+        XCTAssertEqual(unified.markCursor?.address, old1)
+        try press(unified, "m")
+        XCTAssertEqual(unified.markCursor?.address, old2)
+        try press(unified, "m")
+        XCTAssertEqual(unified.markCursor?.address, new1)
+        try press(unified, "m")
+        XCTAssertEqual(unified.markCursor?.address, new2)
+        try press(unified, "M")
+        XCTAssertEqual(unified.markCursor?.address, new1)
+
+        // Side by side: (old1, new1) on row A, (old2, new2) on row B
+        let sbs = try await makeView(document, mode: .sideBySide)
+        sbs.marks = marks
+        try press(sbs, "m")
+        XCTAssertEqual(sbs.markCursor?.address, old1)
+        try press(sbs, "m")
+        XCTAssertEqual(sbs.markCursor?.address, new1)
+        try press(sbs, "m")
+        XCTAssertEqual(sbs.markCursor?.address, old2)
+        try press(sbs, "m")
+        XCTAssertEqual(sbs.markCursor?.address, new2)
+    }
+
+    // MARK: C8 — cancelOperation forwards when nothing is picked
+
+    func testCancelOperationForwardsWhenNothingIsPicked() async throws {
+        final class ParentResponder: NSView {
+            var cancelCount = 0
+            override func cancelOperation(_ sender: Any?) {
+                cancelCount += 1
+            }
+        }
+        let document = diffDocument(addedFile("a.swift", lines: ["one", "two"]))
+        let view = try await makeView(document, picking: true)
+        let parent = ParentResponder(frame: view.frame)
+        parent.addSubview(view)
+        view.window?.contentView = parent
+
+        view.cancelOperation(nil)
+        XCTAssertEqual(parent.cancelCount, 1)
+
+        let target = address(view, "a.swift", .new, 1)
+        view.pickedRange = DiffLineRange(first: target, last: target)
+        view.cancelOperation(nil)
+        XCTAssertNil(view.pickedRange)
+        XCTAssertEqual(parent.cancelCount, 1)
+    }
+
+    // MARK: C11 — VoiceOver value updates when line is picked
+
+    func testVoiceOverRowValueChangesAfterPickAction() async throws {
+        let document = diffDocument(modifiedFile("a.swift", old: "old", new: "new"))
+        let view = try await makeView(document, picking: true)
+        draw(view)
+        let elements = view.canvas.accessibilityChildren() as? [NSAccessibilityElement] ?? []
+        let line = try XCTUnwrap(elements.first {
+            ($0.accessibilityValue() as? String)?.contains("Line 1, added: new") == true
+        })
+        let pickAction = try XCTUnwrap(line.accessibilityCustomActions()?.first { $0.name == "Pick Line" })
+        _ = pickAction.handler?()
+        let updated = try XCTUnwrap(line.accessibilityValue() as? String)
+        XCTAssertTrue(updated.contains("picked"))
+    }
 }

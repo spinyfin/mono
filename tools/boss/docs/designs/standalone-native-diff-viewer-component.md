@@ -365,9 +365,9 @@ Keys: `=` / `+` open 20 more lines at the nearest gap, `*` the rest of that gap,
 
 ### Future extensibility
 
-Line wrapping for Markdown and expanding unchanged context are in the library. Find-in-diff and host-supplied inline content remain future additions.
+Line picking, marks, line wrapping and expanding unchanged context are built; inline host content between lines and find-in-diff remain future additions.
 
-Line picking and marks are built. They attach at these points:
+Line picking and marks are built and attach at these points:
 
 | Need                | What supports it                                                                                                                                                         |
 | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -376,13 +376,14 @@ Line picking and marks are built. They attach at these points:
 | Marks in the gutter | Gutter drawing looks marks up by address, so they survive collapsing, mode switches and wrapping; each has an identifier, symbol, accessibility label and optional count |
 | Public API          | `DiffView` takes an optional `pickedRange` binding, `onPickedLinesChange`, `marks` and `onMarkClick`; `DiffNSView` exposes the same operations and no row index          |
 
-Pointing at a line shows an add button; clicking picks the line, dragging in the gutter or Shift-clicking extends it, and Escape clears it. `a` and `A` pick and extend from the keyboard, `m` and `M` move between marks, and VoiceOver exposes pick/extend and mark actions on each row. With no host supplied picking or marks, the viewer reserves no gutter and draws as before.
+Pointing at a line shows an add button; clicking picks the line, dragging in the gutter or Shift-clicking extends it, and Escape clears it. `j` and `k` move the current line cursor, `Tab` switches sides in side-by-side view, `a` and `A` pick and extend from the keyboard, `m` and `M` move between marks, and VoiceOver exposes pick/extend and mark actions on each row. With no host supplied picking or marks, the viewer reserves no gutter and draws as before.
 
 The remaining additions would build on these parts:
 
-| Addition                 | What already supports it                                                                                                                                       | What would be new                                                                                                    |
-| ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| Find-in-diff             | Text is held as searchable bytes with a range per line; a match becomes a `DiffLineAddress`, which already maps to a row in either mode and can be scrolled to | Background search, match backgrounds drawn like changed words, opening a collapsed file that has a match, a find bar |
+| Addition                 | What already supports it                                                                                                                                        | What would be new                                                                                                    |
+| ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| Space between lines      | Rows already differ in height, and the index updates one file without rebuilding the rest; an inserted row would be a new row kind holding a host-supplied view | A new row kind for host-supplied inline content (for example inline comments) and per-address layout updates         |
+| Find-in-diff             | Text is held as searchable bytes with a range per line; a match becomes a `DiffLineAddress`, which already maps to a row in either mode and can be scrolled to  | Background search, match backgrounds drawn like changed words, opening a collapsed file that has a match, a find bar |
 
 Line wrapping is also built; its remaining work is measuring wrapped heights off the main thread. A side-by-side row already takes the taller of its two sides.
 

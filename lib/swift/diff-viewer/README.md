@@ -158,12 +158,14 @@ With no `pickedRange` binding (or `linePickingEnabled == false`) and no marks, t
 
 The keys add:
 
-| Keys            | Action                                                         |
-| --------------- | -------------------------------------------------------------- |
-| `a`             | Pick the first line fully in view (or the picked range's side) |
-| `A` (Shift-`a`) | Extend the picked range to that line                           |
-| `m`, `M`        | Go to the next or previous mark, wrapping at the ends          |
-| Escape          | Clear the picked range                                         |
+| Keys            | Action                                                                          |
+| --------------- | ------------------------------------------------------------------------------- |
+| `j`, `k`        | Move the current line cursor down or up (including within a non-scrolling diff) |
+| Tab             | In side-by-side view, switch the current line cursor between old and new sides  |
+| `a`             | Pick the current line on its own side                                           |
+| `A` (Shift-`a`) | Extend the picked range to the current line on the range's side                 |
+| `m`, `M`        | Go to the next or previous mark, wrapping at the ends                           |
+| Escape          | Clear the picked range (forwarded to the host when nothing is picked)           |
 
 VoiceOver reads a row's marks after its line, and a source row offers pick and extend custom actions. A row with marks also offers an action per mark.
 

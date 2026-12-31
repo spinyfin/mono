@@ -210,8 +210,16 @@ extension DiffCanvasView {
 
     package override func mouseDragged(with event: NSEvent) {
         if pickDrag != nil {
-            autoscroll(with: event)
-            continuePick(at: convert(event.locationInWindow, from: nil))
+            pickDrag?.event = event
+            if pickDrag?.timer == nil {
+                let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] timer in
+                    guard let self else { return timer.invalidate() }
+                    MainActor.assumeIsolated { self.continuePickDrag() }
+                }
+                RunLoop.main.add(timer, forMode: .common)
+                pickDrag?.timer = timer
+            }
+            continuePickDrag()
             return
         }
         guard drag != nil else { return }
@@ -226,6 +234,12 @@ extension DiffCanvasView {
             drag?.timer = timer
         }
         continueDrag()
+    }
+
+    private func continuePickDrag() {
+        guard let event = pickDrag?.event else { return }
+        autoscroll(with: event)
+        continuePick(at: convert(event.locationInWindow, from: nil))
     }
 
     private func continueDrag() {

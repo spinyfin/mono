@@ -20,6 +20,9 @@ extension DiffNSView: NSUserInterfaceValidations {
             case "-": return resetCurrentFileContext()
             case " ": return scrollPage(forward: !event.modifierFlags.contains(.shift))
             case "\u{1b}" where pickedRange != nil: return clearPickedRange()
+            case "j" where linePickingEnabled: return moveLineCursor(forward: true)
+            case "k" where linePickingEnabled: return moveLineCursor(forward: false)
+            case "\t" where linePickingEnabled && model?.mode == .sideBySide: return toggleLineCursorSide()
             case "a" where linePickingEnabled: return pickCurrentLine()
             case "A" where linePickingEnabled: return extendPickedRange()
             case "m" where !marks.isEmpty: return showMark(forward: true)
@@ -262,7 +265,33 @@ extension DiffNSView: NSUserInterfaceValidations {
     }
 
     public override func cancelOperation(_ sender: Any?) {
+        guard pickedRange != nil else {
+            nextResponder?.tryToPerform(#selector(cancelOperation(_:)), with: sender)
+            return
+        }
         clearPickedRange()
+    }
+
+    private func selectableAddresses(in row: DiffRowPosition, layout: DiffLayout) -> [DiffLineAddress] {
+        guard case let .lines(hunk, old, new) = layout[row] else { return [] }
+        let file = layout.diffFile(at: row.file)
+        let lines = file.hunks[hunk].lines
+        if layout.mode == .sideBySide {
+            if let old, let new, old == new {
+                return lines[new].address(in: file.id, side: .new).map { [$0] } ?? []
+            }
+            var result: [DiffLineAddress] = []
+            if let old, let address = lines[old].address(in: file.id, side: .old) {
+                result.append(address)
+            }
+            if let new, let address = lines[new].address(in: file.id, side: .new) {
+                result.append(address)
+            }
+            return result
+        }
+        guard let index = old ?? new else { return [] }
+        let side: DiffSide = lines[index].kind == .deletion ? .old : .new
+        return lines[index].address(in: file.id, side: side).map { [$0] } ?? []
     }
 
     private func address(in row: DiffRowPosition, side: DiffSide?) -> DiffLineAddress? {
@@ -285,7 +314,7 @@ extension DiffNSView: NSUserInterfaceValidations {
         return line.address(in: fileID, side: line.kind == .deletion ? .old : .new)
     }
 
-    private func currentLineAddress(side: DiffSide? = nil) -> DiffLineAddress? {
+    private func firstVisibleLineAddress(side: DiffSide? = nil) -> DiffLineAddress? {
         guard let model, model.fileCount > 0 else { return nil }
         let top = scrollView.contentView.bounds.minY
         let covered = stickyHeader.isHidden ? 0 : model.metrics.fileHeaderHeight
@@ -300,55 +329,153 @@ extension DiffNSView: NSUserInterfaceValidations {
         return nil
     }
 
+    private func currentLineAddress(side: DiffSide? = nil) -> DiffLineAddress? {
+        guard let model else { return nil }
+        if let cursor = lineCursor, let row = model.position(of: cursor) {
+            if let side {
+                return address(in: row, side: side)
+            }
+            return cursor
+        }
+        return firstVisibleLineAddress(side: side)
+    }
+
+    private func reveal(row: DiffRowPosition) {
+        guard let model else { return }
+        let clip = scrollView.contentView.bounds
+        let covered = stickyHeader.isHidden ? 0 : model.metrics.fileHeaderHeight
+        let rowTop = model.offset(of: row)
+        let rowBottom = rowTop + model.height(of: row)
+        if rowTop < clip.minY + covered {
+            scrollClip(toY: clamped(rowTop - covered))
+        } else if rowBottom > clip.maxY {
+            scrollClip(toY: clamped(rowBottom - clip.height))
+        }
+    }
+
+    private func adjacentRow(from row: DiffRowPosition, forward: Bool, in model: DiffLayout) -> DiffRowPosition? {
+        var file = row.file
+        var index = row.row
+        while file >= 0, file < model.fileCount {
+            index += forward ? 1 : -1
+            if forward ? index >= model.rowCount(inFile: file) : index < 0 {
+                file += forward ? 1 : -1
+                if file >= 0, file < model.fileCount { index = forward ? -1 : model.rowCount(inFile: file) }
+                continue
+            }
+            return DiffRowPosition(file: file, row: index)
+        }
+        return nil
+    }
+
+    private func moveLineCursor(forward: Bool) {
+        guard let model, model.fileCount > 0 else { return }
+        guard let current = lineCursor, let currentRow = model.position(of: current) else {
+            if let first = firstVisibleLineAddress(side: nil) {
+                lineCursor = first
+                if let row = model.position(of: first) { reveal(row: row) }
+            }
+            return
+        }
+        let inCurrentRow = selectableAddresses(in: currentRow, layout: model)
+        if let index = inCurrentRow.firstIndex(of: current) {
+            let nextIndex = forward ? index + 1 : index - 1
+            if inCurrentRow.indices.contains(nextIndex) {
+                lineCursor = inCurrentRow[nextIndex]
+                reveal(row: currentRow)
+                return
+            }
+        }
+        var row = currentRow
+        while let nextRow = adjacentRow(from: row, forward: forward, in: model) {
+            let addresses = selectableAddresses(in: nextRow, layout: model)
+            if let target = forward ? addresses.first : addresses.last {
+                lineCursor = target
+                reveal(row: nextRow)
+                return
+            }
+            row = nextRow
+        }
+    }
+
+    private func toggleLineCursorSide() {
+        guard let model, model.mode == .sideBySide else { return }
+        guard let cursor = currentLineAddress(side: nil), let row = model.position(of: cursor) else { return }
+        let other: DiffSide = cursor.side == .old ? .new : .old
+        if let toggled = address(in: row, side: other) {
+            lineCursor = toggled
+            reveal(row: row)
+        }
+    }
+
     private func pickCurrentLine() {
-        let side = pickedRange?.side
-        guard let address = currentLineAddress(side: side) else { return }
-        guard let range = DiffLineRange(first: address, last: address) else { return }
-        commitPickedRange(range)
+        guard let address = currentLineAddress(side: nil) else { return }
+        lineCursor = address
+        canvas.pick(address, extending: false)
     }
 
     private func extendPickedRange() {
         guard let current = pickedRange else { return pickCurrentLine() }
-        guard let address = currentLineAddress(side: current.side), address.file == current.file,
-              let range = DiffLineRange(first: current.first, last: address) else { return }
-        commitPickedRange(range)
+        guard let address = currentLineAddress(side: current.side), address.file == current.file else { return }
+        canvas.pick(address, extending: true)
     }
 
     private struct MarkKey: Comparable {
         let file: Int
-        let line: Int
+        let row: Int
         let side: Int
 
         static func < (left: Self, right: Self) -> Bool {
-            (left.file, left.line, left.side) < (right.file, right.line, right.side)
+            (left.file, left.row, left.side) < (right.file, right.row, right.side)
         }
     }
 
-    private func markKey(_ address: DiffLineAddress, in model: DiffLayout) -> MarkKey? {
+    private func markKey(_ address: DiffLineAddress, in model: DiffLayout,
+                         collapsedRows: inout [Int: DiffFileRows]) -> MarkKey? {
         guard let file = model.document.files.firstIndex(where: { $0.id == address.file }) else { return nil }
-        return MarkKey(file: file, line: address.lineNumber, side: address.side == .old ? 0 : 1)
+        let row: Int
+        if let visible = model.position(of: address) {
+            row = visible.row
+        } else if model.collapsed.contains(file) {
+            let rows: DiffFileRows
+            if let cached = collapsedRows[file] {
+                rows = cached
+            } else {
+                let built = DiffFileRows(file: model.diffFile(at: file), mode: model.mode)
+                collapsedRows[file] = built
+                rows = built
+            }
+            guard let found = rows.row(side: address.side, lineNumber: address.lineNumber) else { return nil }
+            row = found
+        } else {
+            return nil
+        }
+        return MarkKey(file: file, row: row, side: address.side == .old ? 0 : 1)
     }
 
-    private func currentMarkKey(in model: DiffLayout) -> MarkKey? {
-        if let markCursor, abs(markCursor.offset - scrollView.contentView.bounds.minY) <= 0.5 {
-            return markKey(markCursor.address, in: model)
+    private func currentMarkKey(in model: DiffLayout, collapsedRows: inout [Int: DiffFileRows]) -> MarkKey? {
+        if let markCursor, abs(markCursor.offset - scrollView.contentView.bounds.minY) <= 0.5,
+           let key = markKey(markCursor.address, in: model, collapsedRows: &collapsedRows) {
+            return key
         }
         let top = scrollView.contentView.bounds.minY
         guard let row = model.position(atOffset: top) else { return nil }
         let side = pickedRange?.side
-        if let address = address(in: row, side: side), let key = markKey(address, in: model) {
+        if let address = address(in: row, side: side),
+           let key = markKey(address, in: model, collapsedRows: &collapsedRows) {
             return key
         }
-        return MarkKey(file: row.file, line: 0, side: 0)
+        return MarkKey(file: row.file, row: row.row, side: 0)
     }
 
     func showMark(forward: Bool) {
         guard let model, !marks.isEmpty else { return }
+        var collapsedRows: [Int: DiffFileRows] = [:]
         let ordered = marks.compactMap { mark -> (key: MarkKey, address: DiffLineAddress)? in
-            markKey(mark.address, in: model).map { ($0, mark.address) }
+            markKey(mark.address, in: model, collapsedRows: &collapsedRows).map { ($0, mark.address) }
         }.sorted { $0.key < $1.key }
         guard !ordered.isEmpty else { return }
-        let current = currentMarkKey(in: model)
+        let current = currentMarkKey(in: model, collapsedRows: &collapsedRows)
         let target: (key: MarkKey, address: DiffLineAddress)?
         if forward {
             target = ordered.first { entry in current.map { entry.key > $0 } ?? true } ?? ordered.first
@@ -357,9 +484,8 @@ extension DiffNSView: NSUserInterfaceValidations {
         }
         guard let target else { return }
         scroll(to: target.address)
-        if let position = model.position(of: target.address) {
-            markCursor = (target.address, clamped(model.offset(of: position) - model.metrics.fileHeaderHeight))
-        }
+        guard let currentModel = self.model, let position = currentModel.position(of: target.address) else { return }
+        markCursor = (target.address, clamped(currentModel.offset(of: position) - currentModel.metrics.fileHeaderHeight))
     }
 
     // MARK: Scrolling

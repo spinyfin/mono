@@ -49,15 +49,21 @@ package final class DiffCanvasView: NSView {
     package var onMarkNavigate: ((Bool) -> Void)?
     package var pickedRange: DiffLineRange? {
         didSet {
-            if pickedRange != oldValue { needsDisplay = true }
+            if pickedRange != oldValue {
+                if pickedRange == nil { pickAnchor = nil }
+                refreshPickedAccessibility()
+                needsDisplay = true
+            }
         }
     }
+    /// The line where the current pick began, kept separate from the ordered range.
+    var pickAnchor: DiffLineAddress?
     private var hover: (row: DiffRowPosition, side: DiffSide?)? {
         didSet {
             if hover?.row != oldValue?.row || hover?.side != oldValue?.side { needsDisplay = true }
         }
     }
-    var pickDrag: (anchor: DiffLineAddress, side: DiffSide)?
+    var pickDrag: (anchor: DiffLineAddress, side: DiffSide, event: NSEvent?, timer: Timer?)?
     /// Reports a drawn line that reaches further right than the view does.
     var onWiderContent: ((CGFloat) -> Void)?
     /// Move labels painted in the last draw, in canvas coordinates.
@@ -334,12 +340,6 @@ package final class DiffCanvasView: NSView {
             onToggleContext?(toggle.file)
         } else if layoutModel?.headerFile(atOffset: point.y) != nil {
             click(at: point)
-        } else if event.modifierFlags.contains(.shift), layoutModel?.picksLines == true,
-                  let current = pickedRange,
-                  selection?.isEmpty != false,
-                  let target = address(at: point, side: current.side),
-                  target.file == current.file {
-            beginPick(at: target, extending: true)
         } else {
             pressAnnotation(at: point, event: event)
             beginSelection(at: point, clickCount: event.clickCount,
@@ -415,7 +415,8 @@ package final class DiffCanvasView: NSView {
         var anchor = address
         var target = address
         if extending, let current = pickedRange, current.file == address.file {
-            anchor = current.first
+            let stored = pickAnchor.flatMap { $0.file == current.file && $0.side == current.side ? $0 : nil }
+            anchor = stored ?? current.first
             if current.side != address.side,
                let row = layoutModel?.position(of: address),
                let line = layoutModel?.line(at: row, side: current.side),
@@ -425,12 +426,16 @@ package final class DiffCanvasView: NSView {
             if target.side != current.side { target = address }
         }
         guard let range = DiffLineRange(first: anchor, last: target) else { return }
+        pickAnchor = anchor
         setPickedRange(range)
     }
 
     private func beginPick(at address: DiffLineAddress, extending: Bool) {
         pick(address, extending: extending)
-        if let range = pickedRange { pickDrag = (range.first, range.side) }
+        if let range = pickedRange {
+            let anchor = pickAnchor.flatMap { $0.file == range.file && $0.side == range.side ? $0 : nil } ?? range.first
+            pickDrag = (anchor, range.side, nil, nil)
+        }
     }
 
     private func setPickedRange(_ range: DiffLineRange?) {
@@ -446,6 +451,7 @@ package final class DiffCanvasView: NSView {
     }
 
     func endPickDrag() {
+        pickDrag?.timer?.invalidate()
         pickDrag = nil
     }
 }

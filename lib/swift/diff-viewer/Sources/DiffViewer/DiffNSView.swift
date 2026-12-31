@@ -77,7 +77,12 @@ public final class DiffNSView: NSView {
 
     public var pickedRange: DiffLineRange? {
         didSet {
-            if pickedRange != oldValue { canvas.pickedRange = pickedRange }
+            if pickedRange != oldValue {
+                canvas.pickedRange = pickedRange
+                if !isCommittingPick {
+                    canvas.pickAnchor = pickedRange?.first
+                }
+            }
         }
     }
 
@@ -132,7 +137,9 @@ public final class DiffNSView: NSView {
     var request: (file: Int, offset: CGFloat)?
     /// The hunk last gone to, while the view stays where that put it.
     package var hunkCursor: (row: DiffRowPosition, offset: CGFloat)?
-    var markCursor: (address: DiffLineAddress, offset: CGFloat)?
+    package var markCursor: (address: DiffLineAddress, offset: CGFloat)?
+    var lineCursor: DiffLineAddress?
+    private var isCommittingPick = false
     /// What the last mode switch kept at the top.
     var modeAnchor: DiffTopAnchor?
     /// Where `copy` writes.
@@ -286,6 +293,7 @@ public final class DiffNSView: NSView {
         guard let model, let position = model.position(of: address) else { return }
         hunkCursor = nil
         request = nil
+        lineCursor = address
         scrollClip(toY: clamped(model.offset(of: position) - model.metrics.fileHeaderHeight))
     }
 
@@ -390,6 +398,7 @@ public final class DiffNSView: NSView {
         request = nil
         hunkCursor = nil
         markCursor = nil
+        lineCursor = nil
         modeAnchor = nil
         textWidth = 0
         canvas.cache.removeAll()
@@ -814,7 +823,9 @@ public final class DiffNSView: NSView {
     }
 
     func commitPickedRange(_ range: DiffLineRange?) {
+        isCommittingPick = true
         pickedRange = range
+        isCommittingPick = false
         onPickedRangeChange?(range)
         onPickedLinesChange?(range.flatMap { pickedLines(for: $0) })
     }

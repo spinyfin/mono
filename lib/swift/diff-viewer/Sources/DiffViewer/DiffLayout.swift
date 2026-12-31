@@ -101,7 +101,7 @@ package struct DiffLayout {
         for mark in marks { byAddress[mark.address, default: []].append(mark) }
         marksByAddress = byAddress
         addLaneWidth = picksLines ? metrics.lineHeight + 2 : 0
-        markLaneWidth = Self.markLaneWidth(marks, mode: mode, metrics: metrics)
+        markLaneWidth = Self.markLaneWidth(marks, document: document, mode: mode, metrics: metrics)
         counts = document.files.map(Self.counts(of:))
         numberDigits = Self.digits(for: document.files)
         projection = DiffRowProjection(document: document, mode: mode, collapsedFiles: collapsed,
@@ -792,19 +792,36 @@ package struct DiffLayout {
         marksByAddress[address] ?? []
     }
 
-    private static func markLaneWidth(_ marks: [DiffLineMark], mode: DiffMode,
-                                      metrics: DiffMetrics) -> CGFloat {
+    private static func markLaneWidth(_ marks: [DiffLineMark], document: DiffDocument,
+                                      mode: DiffMode, metrics: DiffMetrics) -> CGFloat {
         guard !marks.isEmpty else { return 0 }
+        let fileIndices = Dictionary(grouping: document.files.indices) { document.files[$0].id }
+        var fileRows: [Int: DiffFileRows] = [:]
         struct LaneKey: Hashable {
-            let file: DiffFileID
-            let line: Int
+            let file: Int
+            let row: Int
             let side: DiffSide?
         }
         var lanes: [LaneKey: CGFloat] = [:]
         for mark in marks {
-            let key = LaneKey(file: mark.address.file, line: mark.address.lineNumber,
-                              side: mode == .sideBySide ? mark.address.side : nil)
-            lanes[key, default: 0] += GutterMarkStyle.width(of: mark, font: metrics.font)
+            guard let indices = fileIndices[mark.address.file] else { continue }
+            let width = GutterMarkStyle.width(of: mark, font: metrics.font)
+            for fileIndex in indices {
+                let rows: DiffFileRows
+                if let cached = fileRows[fileIndex] {
+                    rows = cached
+                } else {
+                    let built = DiffFileRows(file: document.files[fileIndex], mode: mode)
+                    fileRows[fileIndex] = built
+                    rows = built
+                }
+                guard let row = rows.row(side: mark.address.side, lineNumber: mark.address.lineNumber) else {
+                    continue
+                }
+                let key = LaneKey(file: fileIndex, row: row,
+                                  side: mode == .sideBySide ? mark.address.side : nil)
+                lanes[key, default: 0] += width
+            }
         }
         return lanes.values.max() ?? 0
     }

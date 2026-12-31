@@ -19,7 +19,7 @@ final class DiffHeaderElement: NSAccessibilityElement {
 
 extension DiffLayout {
     /// What VoiceOver says for a row.
-    package func spokenDescription(of row: DiffRowPosition) -> String {
+    package func spokenDescription(of row: DiffRowPosition, pickedRange: DiffLineRange? = nil) -> String {
         let file = diffFile(at: row.file)
         switch self[row] {
         case .fileHeader:
@@ -43,7 +43,8 @@ extension DiffLayout {
             // side-by-side change may hold two.
             let indices = old == new ? [old] : [old, new]
             var spoken = indices.compactMap { $0 }
-                .map { spokenLine(lines[$0], inFile: row.file) }.joined(separator: "; ")
+                .map { spokenLine(lines[$0], inFile: row.file, pickedRange: picksLines ? pickedRange : nil) }
+                .joined(separator: "; ")
             let marks = marks(in: row, file: file, hunk: hunk, indices: indices)
             if !marks.isEmpty {
                 spoken += ". Marks: " + marks.map(\.accessibilityLabel).joined(separator: ", ")
@@ -83,7 +84,8 @@ extension DiffLayout {
         return parts.joined(separator: ", ")
     }
 
-    private func spokenLine(_ line: DiffLine, inFile file: Int, bytes: ArraySlice<UInt8>? = nil) -> String {
+    private func spokenLine(_ line: DiffLine, inFile file: Int, bytes: ArraySlice<UInt8>? = nil,
+                            pickedRange: DiffLineRange? = nil) -> String {
         let fileID = diffFile(at: file).id
         let side: DiffSide = line.kind == .deletion ? .old : .new
         let address = line.address(in: fileID, side: side)
@@ -101,12 +103,19 @@ extension DiffLayout {
             case .context: "unchanged"
             }
         }
+        let isPicked = pickedRange.map { range in
+            if let address, range.contains(address) { return true }
+            if line.kind == .context, let oldAddress = line.address(in: fileID, side: .old),
+               range.contains(oldAddress) { return true }
+            return false
+        } ?? false
+        let pickedSuffix = isPicked ? ", picked" : ""
         let number = (line.kind == .deletion ? line.oldLineNumber : line.newLineNumber) ?? 0
         let shown = LineText(bytes ?? self.bytes(of: line, inFile: file))
         var text = shown.string.allSatisfy(\.isWhitespace) ? "blank" : shown.string
         if shown.isTruncated { text += ", line truncated" }
         if line.hasNoFinalNewline { text += ", no newline at end of file" }
-        return "Line \(number), \(kind)\(destination): \(text)"
+        return "Line \(number), \(kind)\(pickedSuffix)\(destination): \(text)"
     }
 
     package func spokenHeader(file index: Int) -> String {
@@ -187,7 +196,7 @@ extension DiffCanvasView {
     }
 
     private func makeElement(for row: DiffRowPosition, in layout: DiffLayout) -> NSAccessibilityElement {
-        let description = layout.spokenDescription(of: row)
+        let description = layout.spokenDescription(of: row, pickedRange: pickedRange)
         let element: NSAccessibilityElement
         if row.row == 0 {
             let header = DiffHeaderElement()
@@ -308,6 +317,16 @@ extension DiffCanvasView {
             if let child = children.first(where: { $0.accessibilityFrame().contains(point) }) { found = child }
         }
         return found
+    }
+
+    func refreshPickedAccessibility() {
+        guard let layoutModel else { return }
+        for (row, element) in accessibilityElements where row.row != 0 {
+            if case .lines = layoutModel[row] {
+                element.setAccessibilityValue(layoutModel.spokenDescription(of: row, pickedRange: pickedRange))
+            }
+        }
+        NSAccessibility.post(element: self, notification: .layoutChanged)
     }
 
     /// Drops the elements of a layout that has been replaced.
