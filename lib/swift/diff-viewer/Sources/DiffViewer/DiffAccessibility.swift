@@ -241,10 +241,8 @@ extension DiffCanvasView {
             element.setAccessibilityRole(.staticText)
             element.setAccessibilityValue(description)
         }
-        element.setAccessibilityCustomActions(customActions(for: row, in: layout))
+        element.setAccessibilityCustomActions(customActions(for: row, in: layout) + annotationActions(for: row))
         element.setAccessibilityParent(self)
-        let actions = annotationActions(for: row)
-        if !actions.isEmpty { element.setAccessibilityCustomActions(actions) }
         return element
     }
 
@@ -323,7 +321,12 @@ extension DiffCanvasView {
         guard let layoutModel else { return }
         for (row, element) in accessibilityElements where row.row != 0 {
             if case .lines = layoutModel[row] {
-                element.setAccessibilityValue(layoutModel.spokenDescription(of: row, pickedRange: pickedRange))
+                let description = layoutModel.spokenDescription(of: row, pickedRange: pickedRange)
+                if element.accessibilityRole() == .button {
+                    element.setAccessibilityLabel(description)
+                } else {
+                    element.setAccessibilityValue(description)
+                }
             }
         }
         NSAccessibility.post(element: self, notification: .layoutChanged)

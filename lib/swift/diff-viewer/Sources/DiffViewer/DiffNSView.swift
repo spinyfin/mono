@@ -138,7 +138,9 @@ public final class DiffNSView: NSView {
     /// The hunk last gone to, while the view stays where that put it.
     package var hunkCursor: (row: DiffRowPosition, offset: CGFloat)?
     package var markCursor: (address: DiffLineAddress, offset: CGFloat)?
-    var lineCursor: DiffLineAddress?
+    var lineCursor: DiffLineAddress? {
+        didSet { canvas.lineCursor = lineCursor }
+    }
     private var isCommittingPick = false
     /// What the last mode switch kept at the top.
     var modeAnchor: DiffTopAnchor?
@@ -228,6 +230,7 @@ public final class DiffNSView: NSView {
             self?.expandContextFromControl($0.amount, file: $0.file, gap: $0.gap)
         }
         canvas.onToggleContext = { [weak self] in self?.toggleExtraContext(file: $0) }
+        canvas.onLineCursorChange = { [weak self] in self?.lineCursor = $0 }
         canvas.onPickRange = { [weak self] range in self?.commitPickedRange(range) }
         canvas.onMarkClick = { [weak self] mark in self?.onMarkClick?(mark) }
         canvas.onMarkNavigate = { [weak self] forward in self?.showMark(forward: forward) }

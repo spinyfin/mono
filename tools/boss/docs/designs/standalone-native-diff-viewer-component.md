@@ -376,7 +376,7 @@ Line picking and marks are built and attach at these points:
 | Marks in the gutter | Gutter drawing looks marks up by address, so they survive collapsing, mode switches and wrapping; each has an identifier, symbol, accessibility label and optional count |
 | Public API          | `DiffView` takes an optional `pickedRange` binding, `onPickedLinesChange`, `marks` and `onMarkClick`; `DiffNSView` exposes the same operations and no row index          |
 
-Pointing at a line shows an add button; clicking picks the line, dragging in the gutter or Shift-clicking extends it, and Escape clears it. `j` and `k` move the current line cursor, `Tab` switches sides in side-by-side view, `a` and `A` pick and extend from the keyboard, `m` and `M` move between marks, and VoiceOver exposes pick/extend and mark actions on each row. With no host supplied picking or marks, the viewer reserves no gutter and draws as before.
+Pointing at a line shows an add button; clicking picks the line, dragging in the gutter or Shift-clicking extends it, and Escape clears it. `j` and `k` move a visible gutter cursor (announced to VoiceOver), `s` switches sides in side-by-side view, `a` and `A` pick and extend from the keyboard, `m` and `M` move between marks, and VoiceOver exposes pick/extend and mark actions on each row. With no host supplied picking or marks, the viewer reserves no gutter and draws as before.
 
 The remaining additions would build on these parts:
 

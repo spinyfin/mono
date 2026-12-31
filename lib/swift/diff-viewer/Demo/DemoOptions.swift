@@ -69,6 +69,7 @@ struct DemoOptions {
                                show the add button on a line
       --mark <path>:<side>:<line>:<symbol>[:<count>]
                                add a gutter mark; repeatable
+      --keys <characters>     send keys before capture (enables line picking)
       --moves on|off           show moved code as moves, default on
       --wrap on|off            wrap Markdown and prose in comments/strings,
                                default on
@@ -100,6 +101,7 @@ struct DemoOptions {
     var contextPolicy = DiffContextPolicy.patch
     /// Nil leaves gaps as the view loaded them.
     var expand: DiffContextExpand?
+    var keys = ""
     var pick: LineSpec?
     var hover: LineSpec?
     var marks: [MarkSpec] = []
@@ -197,6 +199,8 @@ struct DemoOptions {
                 let parts = value.split(separator: ",").compactMap { Double($0) }
                 guard parts.count == 4 else { throw invalid }
                 select = (CGPoint(x: parts[0], y: parts[1]), CGPoint(x: parts[2], y: parts[3]))
+            case "--keys":
+                keys = value
             case "--pick":
                 pick = try Self.lineSpec(value, invalid: invalid)
             case "--hover":

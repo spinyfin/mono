@@ -22,7 +22,7 @@ extension DiffNSView: NSUserInterfaceValidations {
             case "\u{1b}" where pickedRange != nil: return clearPickedRange()
             case "j" where linePickingEnabled: return moveLineCursor(forward: true)
             case "k" where linePickingEnabled: return moveLineCursor(forward: false)
-            case "\t" where linePickingEnabled && model?.mode == .sideBySide: return toggleLineCursorSide()
+            case "s" where linePickingEnabled && model?.mode == .sideBySide: return toggleLineCursorSide()
             case "a" where linePickingEnabled: return pickCurrentLine()
             case "A" where linePickingEnabled: return extendPickedRange()
             case "m" where !marks.isEmpty: return showMark(forward: true)
@@ -316,10 +316,12 @@ extension DiffNSView: NSUserInterfaceValidations {
 
     private func firstVisibleLineAddress(side: DiffSide? = nil) -> DiffLineAddress? {
         guard let model, model.fileCount > 0 else { return nil }
-        let top = scrollView.contentView.bounds.minY
+        let clip = scrollView.contentView.bounds
+        let top = clip.minY
         let covered = stickyHeader.isHidden ? 0 : model.metrics.fileHeaderHeight
         var next = model.position(atOffset: top)
         while let row = next {
+            guard model.offset(of: row) < clip.maxY else { return nil }
             if model.offset(of: row) >= top + covered - 0.5,
                let address = address(in: row, side: side) {
                 return address
@@ -331,13 +333,21 @@ extension DiffNSView: NSUserInterfaceValidations {
 
     private func currentLineAddress(side: DiffSide? = nil) -> DiffLineAddress? {
         guard let model else { return nil }
-        if let cursor = lineCursor, let row = model.position(of: cursor) {
+        if let cursor = lineCursor, let row = model.position(of: cursor), isLineVisible(row) {
             if let side {
                 return address(in: row, side: side)
             }
             return cursor
         }
         return firstVisibleLineAddress(side: side)
+    }
+
+    private func isLineVisible(_ row: DiffRowPosition) -> Bool {
+        guard let model else { return false }
+        let clip = scrollView.contentView.bounds
+        let covered = stickyHeader.isHidden ? 0 : model.metrics.fileHeaderHeight
+        let top = model.offset(of: row)
+        return top >= clip.minY + covered - 0.5 && top < clip.maxY
     }
 
     private func reveal(row: DiffRowPosition) {
@@ -353,24 +363,9 @@ extension DiffNSView: NSUserInterfaceValidations {
         }
     }
 
-    private func adjacentRow(from row: DiffRowPosition, forward: Bool, in model: DiffLayout) -> DiffRowPosition? {
-        var file = row.file
-        var index = row.row
-        while file >= 0, file < model.fileCount {
-            index += forward ? 1 : -1
-            if forward ? index >= model.rowCount(inFile: file) : index < 0 {
-                file += forward ? 1 : -1
-                if file >= 0, file < model.fileCount { index = forward ? -1 : model.rowCount(inFile: file) }
-                continue
-            }
-            return DiffRowPosition(file: file, row: index)
-        }
-        return nil
-    }
-
     private func moveLineCursor(forward: Bool) {
         guard let model, model.fileCount > 0 else { return }
-        guard let current = lineCursor, let currentRow = model.position(of: current) else {
+        guard let current = lineCursor, let currentRow = model.position(of: current), isLineVisible(currentRow) else {
             if let first = firstVisibleLineAddress(side: nil) {
                 lineCursor = first
                 if let row = model.position(of: first) { reveal(row: row) }
@@ -386,15 +381,12 @@ extension DiffNSView: NSUserInterfaceValidations {
                 return
             }
         }
-        var row = currentRow
-        while let nextRow = adjacentRow(from: row, forward: forward, in: model) {
+        if let nextRow = model.row(from: currentRow, forward: forward, matching: {
+            !selectableAddresses(in: $0, layout: model).isEmpty
+        }) {
             let addresses = selectableAddresses(in: nextRow, layout: model)
-            if let target = forward ? addresses.first : addresses.last {
-                lineCursor = target
-                reveal(row: nextRow)
-                return
-            }
-            row = nextRow
+            lineCursor = forward ? addresses.first : addresses.last
+            reveal(row: nextRow)
         }
     }
 

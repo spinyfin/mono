@@ -89,7 +89,8 @@ final class DiffLinePickingTests: XCTestCase {
         let event = try XCTUnwrap(NSEvent.keyEvent(
             with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0,
             windowNumber: view.window?.windowNumber ?? 0, context: nil, characters: characters,
-            charactersIgnoringModifiers: characters, isARepeat: false, keyCode: 0))
+            charactersIgnoringModifiers: characters, isARepeat: false,
+            keyCode: characters == "\t" || characters == "\u{19}" ? 48 : 0))
         view.keyDown(with: event)
     }
 
@@ -352,7 +353,7 @@ final class DiffLinePickingTests: XCTestCase {
         XCTAssertTrue(actionNames.contains("Question"))
     }
 
-    // MARK: C1 — keyboard line cursor
+    // MARK: keyboard line cursor
 
     func testKeyboardCursorReachesEveryLineInNonScrollingDiffAndPicksOwnSide() async throws {
         let document = diffDocument("""
@@ -418,13 +419,13 @@ final class DiffLinePickingTests: XCTestCase {
         try press(view, "a")
         XCTAssertEqual(view.pickedRange?.first, address(view, "a.swift", .new, 2))
         XCTAssertEqual(view.pickedRange?.side, .new)
-        // Tab toggles back to old column on the same row.
-        try press(view, "\t")
+        // The side key toggles back to old column on the same row.
+        try press(view, "s")
         try press(view, "a")
         XCTAssertEqual(view.pickedRange?.first, address(view, "a.swift", .old, 2))
     }
 
-    // MARK: C2 — unresolved marks and collapsed files
+    // MARK: unresolved marks and collapsed files
 
     func testMarkNavigationSkipsUnresolvedMarkBetweenValidOnes() async throws {
         let firstDoc = diffDocument(addedFile("a", lines: (1...10).map { "a\($0)" }))
@@ -475,7 +476,7 @@ final class DiffLinePickingTests: XCTestCase {
         XCTAssertEqual(view.markCursor?.address, second)
     }
 
-    // MARK: C3 — Shift-click in code extends text selection, not picked range
+    // MARK: Shift-click in code extends text selection, not picked range
 
     func testShiftClickInCodeExtendsTextSelectionWithoutChangingPickedRange() async throws {
         let document = diffDocument(addedFile("a.swift", lines: ["alpha beta gamma", "delta epsilon zeta"]))
@@ -499,7 +500,7 @@ final class DiffLinePickingTests: XCTestCase {
         XCTAssertEqual(view.pickedRange, originalRange)
     }
 
-    // MARK: C4 — picking with wrapping, collapse, replace, mode switch, drag selection
+    // MARK: picking with wrapping, collapse, replace, mode switch, drag selection
 
     func testPickingFromContinuationRowOfWrappedLine() async throws {
         let long = String(repeating: "wrap me ", count: 60)
@@ -589,7 +590,7 @@ final class DiffLinePickingTests: XCTestCase {
         XCTAssertNil(view.pickedRange)
     }
 
-    // MARK: C5 — unified mark lane fits both addresses of a shifted context line
+    // MARK: unified mark lane fits both addresses of a shifted context line
 
     func testUnifiedDrawsAndClicksBothMarksOnShiftedContextLine() async throws {
         let document = diffDocument("""
@@ -625,7 +626,7 @@ final class DiffLinePickingTests: XCTestCase {
         XCTAssertEqual(clicked, ["m-old", "m-new"])
     }
 
-    // MARK: C6 — upward extension preserves starting anchor
+    // MARK: upward extension preserves starting anchor
 
     func testUpwardExtensionAndReversalPreserveAnchor() async throws {
         let document = diffDocument(addedFile("a.swift", lines: (1...15).map { "line \($0)" }))
@@ -673,7 +674,7 @@ final class DiffLinePickingTests: XCTestCase {
         XCTAssertEqual(view.pickedRange?.lastLine, 10)
     }
 
-    // MARK: C7 — mark navigation follows display order
+    // MARK: mark navigation follows display order
 
     func testMarkNavigationFollowsScreenOrderInBothModes() async throws {
         let document = diffDocument("""
@@ -728,7 +729,7 @@ final class DiffLinePickingTests: XCTestCase {
         XCTAssertEqual(sbs.markCursor?.address, new2)
     }
 
-    // MARK: C8 — cancelOperation forwards when nothing is picked
+    // MARK: cancelOperation forwards when nothing is picked
 
     func testCancelOperationForwardsWhenNothingIsPicked() async throws {
         final class ParentResponder: NSView {
@@ -753,7 +754,7 @@ final class DiffLinePickingTests: XCTestCase {
         XCTAssertEqual(parent.cancelCount, 1)
     }
 
-    // MARK: C11 — VoiceOver value updates when line is picked
+    // MARK: VoiceOver value updates when line is picked
 
     func testVoiceOverRowValueChangesAfterPickAction() async throws {
         let document = diffDocument(modifiedFile("a.swift", old: "old", new: "new"))
@@ -768,4 +769,143 @@ final class DiffLinePickingTests: XCTestCase {
         let updated = try XCTUnwrap(line.accessibilityValue() as? String)
         XCTAssertTrue(updated.contains("picked"))
     }
+    func testKeyboardCursorDrawsInANonScrollingDiff() async throws {
+        let view = try await makeView(diffDocument(twoHunks), picking: true)
+        let before = try XCTUnwrap(view.bitmap(scale: 1))
+        try press(view, "j")
+        let after = try XCTUnwrap(view.bitmap(scale: 1))
+        let target = address(view, "a.swift", .new, 1)
+        let layout = try XCTUnwrap(view.model)
+        let row = try XCTUnwrap(layout.position(of: target))
+        let column = layout.column(nil, inWidth: view.scrollView.contentView.bounds.width)
+        let x = column.minX + layout.addLaneWidth + layout.markLaneWidth + layout.numberColumn + 2
+        let y = layout.offset(of: row) + 1
+        var oldPixel = [Int](repeating: 0, count: 4)
+        var newPixel = oldPixel
+        before.getPixel(&oldPixel, atX: Int(x), y: Int(y))
+        after.getPixel(&newPixel, atX: Int(x), y: Int(y))
+        XCTAssertNotEqual(oldPixel, newPixel, "j must paint the cursor even when no scrolling occurs")
+        try assertPixel(view.theme.text, in: after, at: CGPoint(x: x, y: y))
+    }
+
+    func testPickAfterScrollingAwayUsesAVisibleLine() async throws {
+        let document = diffDocument(addedFile("a.swift", lines: (1...100).map { "line \($0)" }))
+        let view = try await makeView(document, frame: NSRect(x: 0, y: 0, width: 640, height: 180), picking: true)
+        try press(view, "j")
+        try press(view, "a")
+        let initial = view.pickedRange
+        view.scroll(by: CGPoint(x: 0, y: 600))
+        try press(view, "a")
+        let picked = try XCTUnwrap(view.pickedRange)
+        XCTAssertNotEqual(picked, initial)
+        let layout = try XCTUnwrap(view.model)
+        let row = try XCTUnwrap(layout.position(of: picked.first))
+        let top = layout.offset(of: row)
+        let clip = view.scrollView.contentView.bounds
+        XCTAssertGreaterThanOrEqual(top, clip.minY + layout.metrics.fileHeaderHeight - 0.5)
+        XCTAssertLessThan(top, clip.maxY)
+    }
+
+    func testMouseAndVoiceOverPicksMoveTheKeyboardCursor() async throws {
+        let view = try await makeView(diffDocument(twoHunks), picking: true)
+        try press(view, "j")
+        let target = address(view, "a.swift", .new, 11)
+        try click(view, at: center(try addHit(view, target).frame))
+        try press(view, "a")
+        XCTAssertEqual(view.pickedRange?.first, target)
+        let children = view.canvas.accessibilityChildren() as? [NSAccessibilityElement] ?? []
+        let row = try XCTUnwrap(children.first {
+            ($0.accessibilityValue() as? String)?.contains("Line 2, added: 2") == true
+        })
+        let action = try XCTUnwrap(row.accessibilityCustomActions()?.first { $0.name == "Pick Line" })
+        XCTAssertTrue(action.handler?() == true)
+        try press(view, "a")
+        XCTAssertEqual(view.pickedRange?.first, address(view, "a.swift", .new, 2))
+    }
+
+    func testTabReachesTheNextResponderWithPickingEnabled() async throws {
+        final class ParentResponder: NSResponder {
+            var received: [UInt16] = []
+            override func keyDown(with event: NSEvent) {
+                received.append(event.keyCode)
+            }
+        }
+        let view = try await makeView(diffDocument(twoHunks), mode: .sideBySide, picking: true)
+        let parent = ParentResponder()
+        view.nextResponder = parent
+        try press(view, "j")
+        try press(view, "\t")
+        try press(view, "\u{19}", modifiers: .shift)
+        XCTAssertEqual(parent.received, [48, 48])
+    }
+
+    func testComputedDiffMarksDrawAndClickAcrossModeSwitches() async throws {
+        struct Provider: DiffContentProvider {
+            func contents(for file: DiffFileID, needing sides: DiffSides) async throws -> DiffFileContents {
+                DiffFileContents(old: Data("one\ntwo\nthree\n".utf8),
+                                 new: Data("one\n2\nthree\n".utf8))
+            }
+        }
+        let document = DiffDocument(files: [
+            DiffFileInput(oldPath: "a.swift", newPath: "a.swift", status: .modified,
+                          source: .unavailable(message: "No patch", canCompute: true)),
+        ])
+        for initial in [DiffMode.unified, .sideBySide] {
+            let view = try await makeView(diffDocument(""), mode: initial)
+            view.contents = Provider()
+            let target = DiffLineAddress(file: document.files[0].id, side: .new, lineNumber: 2)
+            view.marks = [DiffLineMark(id: "computed", address: target, symbol: "?", accessibilityLabel: "Question")]
+            view.document = document
+            view.layoutSubtreeIfNeeded()
+            try await settle(view)
+            var clicks = 0
+            view.onMarkClick = { _ in clicks += 1 }
+            for mode in [initial, initial == .unified ? .sideBySide : .unified] {
+                view.mode = mode
+                draw(view)
+                let hit = try markHit(view, id: "computed")
+                XCTAssertGreaterThan(hit.frame.width, 0)
+                try click(view, at: center(hit.frame))
+            }
+            XCTAssertEqual(clicks, 2)
+        }
+    }
+
+    func testComputedMarkLaneRewrapsOtherMarkdownFiles() throws {
+        let computed = diffDocument(modifiedFile("a.swift", old: "old", new: "new"))
+        let longLine = String(repeating: "words that wrap ", count: 40)
+        let markdown = addedFile("notes.md", lines: [longLine])
+        let hunk = String(markdown[try XCTUnwrap(markdown.range(of: "@@")).lowerBound...])
+        let document = DiffDocument(files: [
+            DiffFileInput(oldPath: "a.swift", newPath: "a.swift", status: .modified,
+                          source: .unavailable(message: "No patch", canCompute: true)),
+            DiffFileInput(oldPath: nil, newPath: "notes.md", status: .added, source: .patch(hunk)),
+        ])
+        let target = DiffLineAddress(file: computed.files[0].id, side: .new, lineNumber: 1)
+        let marks = (0..<6).map {
+            DiffLineMark(id: String($0), address: target, symbol: "?", accessibilityLabel: "Question")
+        }
+        var layout = DiffLayout(document: document, metrics: metrics, viewportWidth: 600, marks: marks)
+        let markdownAddress = DiffLineAddress(file: document.files[1].id, side: .new, lineNumber: 1)
+        let row = try XCTUnwrap(layout.position(of: markdownAddress))
+        let height = layout.height(of: row)
+        layout.replaceFile(at: 0, with: computed)
+        XCTAssertGreaterThan(layout.markLaneWidth, 0)
+        XCTAssertGreaterThan(layout.height(of: row), height)
+    }
+
+    func testAnnotatedRowsKeepTheirPickAndOpenActions() async throws {
+        let view = try await makeView(diffDocument(twoHunks), picking: true)
+        let target = address(view, "a.swift", .new, 2)
+        view.annotations = [DiffAnnotation(id: "name", address: target, range: 0..<1)]
+        draw(view)
+        let children = view.canvas.accessibilityChildren() as? [NSAccessibilityElement] ?? []
+        let row = try XCTUnwrap(children.first {
+            ($0.accessibilityValue() as? String)?.contains("Line 2, added: 2") == true
+        })
+        let names = row.accessibilityCustomActions()?.map(\.name) ?? []
+        XCTAssertTrue(names.contains("Pick Line"))
+        XCTAssertTrue(names.contains { $0.hasPrefix("Open ") })
+    }
+
 }

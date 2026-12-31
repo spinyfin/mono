@@ -58,6 +58,19 @@ package final class DiffCanvasView: NSView {
     }
     /// The line where the current pick began, kept separate from the ordered range.
     var pickAnchor: DiffLineAddress?
+    var onLineCursorChange: ((DiffLineAddress) -> Void)?
+    var lineCursor: DiffLineAddress? {
+        didSet {
+            guard lineCursor != oldValue else { return }
+            needsDisplay = true
+            guard let address = lineCursor, let layoutModel, layoutModel.picksLines,
+                  let row = layoutModel.position(of: address) else { return }
+            let description = "\(address.side == .old ? "Old" : "New") side, "
+                + layoutModel.spokenDescription(of: row, pickedRange: pickedRange)
+            NSAccessibility.post(element: self, notification: .announcementRequested,
+                                 userInfo: [.announcement: description, .priority: NSAccessibilityPriorityLevel.medium.rawValue])
+        }
+    }
     private var hover: (row: DiffRowPosition, side: DiffSide?)? {
         didSet {
             if hover?.row != oldValue?.row || hover?.side != oldValue?.side { needsDisplay = true }
@@ -280,7 +293,12 @@ package final class DiffCanvasView: NSView {
         }
         let showsAdd = layout.picksLines && hover?.row == position && hover?.side == column.side
             && addAddress != nil
-        return (GutterDecorations(showsAddButton: showsAdd, marks: marks, picked: picked), addAddress)
+        let cursor = layout.picksLines && lineCursor.map { address in
+            (column.side == nil || column.side == address.side)
+                && line.address(in: fileID, side: address.side) == address
+        } == true
+        return (GutterDecorations(showsAddButton: showsAdd, marks: marks, picked: picked,
+                                  cursorSide: cursor ? lineCursor?.side : nil), addAddress)
     }
 
     /// The line as drawn and hit-tested, in whatever colour is known for it.
@@ -427,6 +445,7 @@ package final class DiffCanvasView: NSView {
         }
         guard let range = DiffLineRange(first: anchor, last: target) else { return }
         pickAnchor = anchor
+        onLineCursorChange?(target)
         setPickedRange(range)
     }
 
@@ -447,6 +466,7 @@ package final class DiffCanvasView: NSView {
         guard let pickDrag, let target = address(at: point, side: pickDrag.side),
               target.file == pickDrag.anchor.file,
               let range = DiffLineRange(first: pickDrag.anchor, last: target) else { return }
+        onLineCursorChange?(target)
         if range != pickedRange { setPickedRange(range) }
     }
 

@@ -5,6 +5,7 @@ struct GutterDecorations {
     var showsAddButton = false
     var marks: [DiffLineMark] = []
     var picked = false
+    var cursorSide: DiffSide?
 }
 
 package struct GutterHit<Value> {

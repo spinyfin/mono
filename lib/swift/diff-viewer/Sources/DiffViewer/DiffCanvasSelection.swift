@@ -212,12 +212,7 @@ extension DiffCanvasView {
         if pickDrag != nil {
             pickDrag?.event = event
             if pickDrag?.timer == nil {
-                let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] timer in
-                    guard let self else { return timer.invalidate() }
-                    MainActor.assumeIsolated { self.continuePickDrag() }
-                }
-                RunLoop.main.add(timer, forMode: .common)
-                pickDrag?.timer = timer
+                pickDrag?.timer = dragTimer { $0.continuePickDrag() }
             }
             continuePickDrag()
             return
@@ -226,14 +221,18 @@ extension DiffCanvasView {
         dragAnnotation(to: convert(event.locationInWindow, from: nil))
         drag?.event = event
         if drag?.timer == nil {
-            let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] timer in
-                guard let self else { return timer.invalidate() }
-                MainActor.assumeIsolated { self.continueDrag() }
-            }
-            RunLoop.main.add(timer, forMode: .common)
-            drag?.timer = timer
+            drag?.timer = dragTimer { $0.continueDrag() }
         }
         continueDrag()
+    }
+
+    private func dragTimer(_ action: @escaping @MainActor (DiffCanvasView) -> Void) -> Timer {
+        let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] timer in
+            guard let self else { return timer.invalidate() }
+            MainActor.assumeIsolated { action(self) }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        return timer
     }
 
     private func continuePickDrag() {

@@ -96,33 +96,7 @@ The host owns:
 - Closing what it opened on `dismissed`. Its rectangle is stale: the view scrolled, or the document, mode, annotations or geometry changed, or the user pressed Escape. It is sent once, only after a target was reported, and may arrive while the view is laying out, so do not change the view in response. A hover that a dismissal ends gets no `hoverExited`.
 - Replacing `annotations` along with `document`. They are matched by address alone and are not checked against the text.
 
-With annotations set, `a` and Shift-A move to the next or previous marked name (`showNextAnnotation`, `showPreviousAnnotation`), scrolling to it and outlining it, Return activates it (`activateAnnotation`), and Escape dismisses. The actions are Objective-C, so hosts can also offer them in menus, which makes them discoverable. VoiceOver gets an "Open _name_" action on each row for each marked name in it.
-
-### Initial code context
-
-Hosts can opt into `DiffView(contextPolicy: .syntax())` or set
-`DiffNSView.contextPolicy = .syntax()` before assigning a document. The default
-is `.patch`, which keeps the supplied hunk context. The syntax budget defaults to
-12 lines per complete piece. Boss enables code context
-by default and exposes a **Code context** checkbox above the diff.
-
-Whole-file highlighting extracts a compact syntax index from the same Tree-sitter
-parse used for colour. `SyntaxContext.ranges(changed:lineBudget:)` selects additional
-line ranges without depending on drawing or diff types. It includes the smallest
-complete statement, condition, list or declaration that fits the budget, and the
-enclosing function or type. Longer pieces contribute their opening, with an
-expandable gap before the changed lines. Attached comments and attributes stay
-with their declaration. Touching ranges merge; original hunk lines are retained.
-
-Context is applied only before a file's first draw. Parsing never delays the
-first frame, and a late result leaves a displayed file in place, including after
-scrolling away and back. Prefetched files can receive context before they appear.
-Missing, oversized, mismatched or locally unparseable contents keep patch context.
-Manual expansion, copying, counts, line numbers and **Hide extra context** use the
-same verified file contents as ordinary expansion.
-
-The [context evaluation](docs/syntax-context.md) records the budget comparison,
-recent merged-hunk corpus and optimised viewer benchmark.
+With annotations set and line picking disabled, `a` and Shift-A move to the next or previous marked name (`showNextAnnotation`, `showPreviousAnnotation`), scrolling to it and outlining it, Return activates it (`activateAnnotation`), and Escape dismisses. The actions are Objective-C, so hosts can also offer them in menus, which makes them discoverable. VoiceOver gets an "Open _name_" action on each row for each marked name in it.
 
 ### Picking lines and marks
 
@@ -161,13 +135,41 @@ The keys add:
 | Keys            | Action                                                                          |
 | --------------- | ------------------------------------------------------------------------------- |
 | `j`, `k`        | Move the current line cursor down or up (including within a non-scrolling diff) |
-| Tab             | In side-by-side view, switch the current line cursor between old and new sides  |
+| `s`             | In side-by-side view, switch the current line cursor between old and new sides  |
 | `a`             | Pick the current line on its own side                                           |
 | `A` (Shift-`a`) | Extend the picked range to the current line on the range's side                 |
 | `m`, `M`        | Go to the next or previous mark, wrapping at the ends                           |
 | Escape          | Clear the picked range (forwarded to the host when nothing is picked)           |
 
+The current line cursor is outlined in its side's line-number gutter and announced to VoiceOver; after it scrolls out of view, picking uses the first visible line. Tab retains ordinary focus navigation.
+
 VoiceOver reads a row's marks after its line, and a source row offers pick and extend custom actions. A row with marks also offers an action per mark.
+
+### Initial code context
+
+Hosts can opt into `DiffView(contextPolicy: .syntax())` or set
+`DiffNSView.contextPolicy = .syntax()` before assigning a document. The default
+is `.patch`, which keeps the supplied hunk context. The syntax budget defaults to
+12 lines per complete piece. Boss enables code context
+by default and exposes a **Code context** checkbox above the diff.
+
+Whole-file highlighting extracts a compact syntax index from the same Tree-sitter
+parse used for colour. `SyntaxContext.ranges(changed:lineBudget:)` selects additional
+line ranges without depending on drawing or diff types. It includes the smallest
+complete statement, condition, list or declaration that fits the budget, and the
+enclosing function or type. Longer pieces contribute their opening, with an
+expandable gap before the changed lines. Attached comments and attributes stay
+with their declaration. Touching ranges merge; original hunk lines are retained.
+
+Context is applied only before a file's first draw. Parsing never delays the
+first frame, and a late result leaves a displayed file in place, including after
+scrolling away and back. Prefetched files can receive context before they appear.
+Missing, oversized, mismatched or locally unparseable contents keep patch context.
+Manual expansion, copying, counts, line numbers and **Hide extra context** use the
+same verified file contents as ordinary expansion.
+
+The [context evaluation](docs/syntax-context.md) records the budget comparison,
+recent merged-hunk corpus and optimised viewer benchmark.
 
 ### Syntax highlighting and file contents
 

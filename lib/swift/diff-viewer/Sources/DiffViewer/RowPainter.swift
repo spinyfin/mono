@@ -199,6 +199,16 @@ struct RowPainter {
             let right = numberX + CGFloat(index + 1) * layout.numberColumn - 7
             draw(text, theme.secondaryText, x: right - width(of: text), baseline: baseline)
         }
+        if let side = decorations.cursorSide {
+            let index = column.side == nil && side == .new ? 1 : 0
+            let frame = CGRect(x: numberX + CGFloat(index) * layout.numberColumn + 1,
+                               y: row.minY + 1, width: layout.numberColumn - 2, height: row.height - 2)
+            context.saveGState()
+            context.setStrokeColor(theme.text.cgColor)
+            context.setLineWidth(1)
+            context.stroke(frame.insetBy(dx: 0.5, dy: 0.5))
+            context.restoreGState()
+        }
         if let sign = colors.sign {
             draw(LineText.layOut(sign, font: metrics.font), theme.text,
                  x: numberX + CGFloat(numbers.count) * layout.numberColumn + metrics.advance / 2,

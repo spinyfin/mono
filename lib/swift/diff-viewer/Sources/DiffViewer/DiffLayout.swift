@@ -16,7 +16,7 @@ package struct DiffLayout {
     package let marks: [DiffLineMark]
     private let marksByAddress: [DiffLineAddress: [DiffLineMark]]
     package let addLaneWidth: CGFloat
-    package let markLaneWidth: CGFloat
+    package private(set) var markLaneWidth: CGFloat
     package private(set) var collapsed: Set<Int>
     package private(set) var counts: [ChangeCounts]
     /// Digits in the largest line number, which sizes the two number columns.
@@ -101,7 +101,7 @@ package struct DiffLayout {
         for mark in marks { byAddress[mark.address, default: []].append(mark) }
         marksByAddress = byAddress
         addLaneWidth = picksLines ? metrics.lineHeight + 2 : 0
-        markLaneWidth = Self.markLaneWidth(marks, document: document, mode: mode, metrics: metrics)
+        markLaneWidth = Self.markLaneWidth(marks, files: document.files, mode: mode, metrics: metrics)
         counts = document.files.map(Self.counts(of:))
         numberDigits = Self.digits(for: document.files)
         projection = DiffRowProjection(document: document, mode: mode, collapsedFiles: collapsed,
@@ -198,10 +198,13 @@ package struct DiffLayout {
         if !preservingWrapInfo { fileWrapInfo.removeValue(forKey: index) }
         wrapCache.removeValue(forKey: index)
         staleWrappingFiles.remove(index)
+        let previousLaneWidth = markLaneWidth
+        markLaneWidth = Self.markLaneWidth(marks, files: (0..<fileCount).map { diffFile(at: $0) },
+                                          mode: mode, metrics: metrics)
         let previousDigits = numberDigits
         numberDigits = max(numberDigits, Self.digits(for: computedDocument.files))
         rebuildRows(ofFile: index)
-        if numberDigits != previousDigits, hasWrappingFile {
+        if numberDigits != previousDigits || markLaneWidth != previousLaneWidth, hasWrappingFile {
             staleWrappingFiles.removeAll()
             rebuildWrappingHeights(excluding: index)
         }
@@ -792,10 +795,10 @@ package struct DiffLayout {
         marksByAddress[address] ?? []
     }
 
-    private static func markLaneWidth(_ marks: [DiffLineMark], document: DiffDocument,
+    private static func markLaneWidth(_ marks: [DiffLineMark], files: [DiffFile],
                                       mode: DiffMode, metrics: DiffMetrics) -> CGFloat {
         guard !marks.isEmpty else { return 0 }
-        let fileIndices = Dictionary(grouping: document.files.indices) { document.files[$0].id }
+        let fileIndices = Dictionary(grouping: files.indices) { files[$0].id }
         var fileRows: [Int: DiffFileRows] = [:]
         struct LaneKey: Hashable {
             let file: Int
@@ -811,7 +814,7 @@ package struct DiffLayout {
                 if let cached = fileRows[fileIndex] {
                     rows = cached
                 } else {
-                    let built = DiffFileRows(file: document.files[fileIndex], mode: mode)
+                    let built = DiffFileRows(file: files[fileIndex], mode: mode)
                     fileRows[fileIndex] = built
                     rows = built
                 }
