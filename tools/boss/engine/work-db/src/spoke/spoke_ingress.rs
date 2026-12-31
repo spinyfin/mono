@@ -96,8 +96,8 @@ sql_table_mapper! {
     const SELECT_JOURNAL_ADMISSION from "spoke_journals";
     fn map_journal_admission -> SpokeJournalAdmission {
         journal_id,
-        generation: (|row: &Row<'_>, index| Ok::<_, rusqlite::Error>(row.get::<_, i64>(index)? as u64)),
-        received: (|row: &Row<'_>, index| Ok::<_, rusqlite::Error>(row.get::<_, i64>(index)? as u64)),
+        generation: (|row: &Row<'_>, index| row.get::<_, i64>(index).map(|n| n as u64)),
+        received: (|row: &Row<'_>, index| row.get::<_, i64>(index).map(|n| n as u64)),
     }
 }
 

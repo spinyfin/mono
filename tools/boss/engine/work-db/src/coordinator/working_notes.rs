@@ -284,22 +284,21 @@ impl WorkDb {
 
     /// Revoked phones' notes `main` has not been handed yet, oldest first.
     pub fn pending_orphaned_working_notes(&self) -> Result<Vec<OrphanedWorkingNotes>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
+        self.query_vec(
             "SELECT instance_id, orphaned_device_label, write_id, body, written_at
              FROM coordinator_working_notes WHERE orphaned_for_main_at IS NOT NULL
              ORDER BY orphaned_for_main_at, instance_id",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(OrphanedWorkingNotes {
-                instance_id: row.get(0)?,
-                device_label: row.get(1)?,
-                write_id: row.get(2)?,
-                body: row.get(3)?,
-                written_at: row.get(4)?,
-            })
-        })?;
-        rows.collect::<rusqlite::Result<_>>().map_err(Into::into)
+            [],
+            |row| {
+                Ok(OrphanedWorkingNotes {
+                    instance_id: row.get(0)?,
+                    device_label: row.get(1)?,
+                    write_id: row.get(2)?,
+                    body: row.get(3)?,
+                    written_at: row.get(4)?,
+                })
+            },
+        )
     }
 
     /// Drop handed-over notes once `main` has received them.
