@@ -3,9 +3,9 @@
 //!
 //! Asks the engine over its API. While the `client_operator_api` flag is off
 //! the engine refuses, and these commands read `state.db` directly via
-//! [`super::resolve_db_path`] as they did before. Exists so diagnosing a stuck
-//! comment thread or a missing answer-agent reply doesn't require raw
-//! `sqlite3` against `state.db`.
+//! [`super::resolve_db_path`]. Exists so diagnosing a stuck comment thread or
+//! a missing answer-agent reply doesn't require raw `sqlite3` against
+//! `state.db`.
 
 use std::{
     collections::HashMap,

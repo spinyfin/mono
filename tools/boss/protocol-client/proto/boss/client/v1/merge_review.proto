@@ -5,8 +5,8 @@ package boss.client.v1;
 // the iOS Swift proto bundle until a mobile client needs them).
 //
 // A request the engine cannot satisfy is answered with NOT_FOUND,
-// INVALID_ARGUMENT or FAILED_PRECONDITION and a message meant to be shown to
-// the operator as it stands.
+// INVALID_ARGUMENT or FAILED_PRECONDITION and a message suitable for display
+// unchanged.
 service MergeReviewService {
   // Everything known about the review of one work item's PR. Accepts canonical
   // or friendly work-item references.
