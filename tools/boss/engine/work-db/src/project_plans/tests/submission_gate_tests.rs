@@ -23,6 +23,7 @@ fn submit_flagged(
         pr_url: Some(PR_URL.to_owned()),
         pr_head_sha: Some(head.to_owned()),
         plan: plan.clone(),
+        continues: vec![],
     };
     db.submit_worker_proposal_with_apply_flags(
         SubmitWorkerProposalInput {

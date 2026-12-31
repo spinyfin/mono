@@ -2666,6 +2666,7 @@ mod observation_seam_tests {
             entries: vec![boss_protocol::ProjectPlanEntry {
                 target_repo_remote_url: None,
                 handle: Some("unit".into()),
+                id: None,
                 title: "Implement feature".into(),
                 kind: boss_protocol::TaskKind::ProjectTask,
                 deliverables: vec!["Ship feature".into()],
@@ -2690,6 +2691,7 @@ mod observation_seam_tests {
             pr_url: Some(PR.into()),
             pr_head_sha: Some("head-1".into()),
             plan,
+            continues: vec![],
         };
         db.submit_worker_proposal_with_apply_flags(
             crate::work::SubmitWorkerProposalInput {

@@ -530,6 +530,7 @@ async fn phone_merge_covers_every_typed_refusal_reason_and_merges_nothing() {
             entries: vec![boss_protocol::ProjectPlanEntry {
                 target_repo_remote_url: None,
                 handle: None,
+                id: None,
                 title: "Ship phone merge".to_owned(),
                 kind: boss_protocol::TaskKind::ProjectTask,
                 deliverables: vec!["Merge When Ready RPC".to_owned()],
@@ -548,6 +549,7 @@ async fn phone_merge_covers_every_typed_refusal_reason_and_merges_nothing() {
             confidence: boss_protocol::Confidence::High,
             notes: "Bounded plan.".to_owned(),
         },
+        continues: vec![],
     };
     state
         .work_db

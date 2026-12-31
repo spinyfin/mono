@@ -642,6 +642,11 @@ pub(super) fn for_item(
     latest: Option<&WorkExecution>,
     now: i64,
 ) -> Result<DispatchWait> {
+    if crate::project_plans::correction_enabled(conn)?
+        && let Some(reason) = crate::project_plans::hold_reason_for_task(conn, &task.id)?
+    {
+        return Ok(DispatchWait::named(&reason));
+    }
     if latest.is_some_and(|execution| {
         matches!(
             execution.status,

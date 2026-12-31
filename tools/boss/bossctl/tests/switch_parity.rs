@@ -119,6 +119,7 @@ fn seed_fixture(dir: &Path) -> SeededFixture {
         entries: vec![ProjectPlanEntry {
             target_repo_remote_url: None,
             handle: Some("foundation".into()),
+            id: None,
             title: "Operator API foundation".into(),
             kind: TaskKind::ProjectTask,
             deliverables: vec!["Caller policy".into(), "Shared client".into()],
@@ -143,6 +144,7 @@ fn seed_fixture(dir: &Path) -> SeededFixture {
         pr_url: Some("https://github.com/spinyfin/mono/pull/42".into()),
         pr_head_sha: Some("abcdef123456".into()),
         plan,
+        continues: vec![],
     };
     let submitted = db
         .submit_worker_proposal(SubmitWorkerProposalInput {

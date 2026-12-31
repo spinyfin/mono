@@ -459,6 +459,10 @@ pub(super) fn all() -> Vec<Migration> {
             apply: pr_metadata_followup_baseline::migrate,
         },
         Migration {
+            id: project_plans::CORRECTION_MIGRATION_ID.into(),
+            apply: project_plans::migrate_correction,
+        },
+        Migration {
             id: project_plans::MERGE_SIGNOFF_MIGRATION_ID.into(),
             apply: project_plans::migrate_merge_signoff,
         },

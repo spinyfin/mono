@@ -158,8 +158,10 @@ fn classify_with_diagnostics(
     let mut waits = HashMap::new();
     let ids: Vec<&str> = candidates.iter().map(|candidate| candidate.task.id.as_str()).collect();
     let mut hold_messages = HashMap::new();
+    let mut plan_holds = HashMap::new();
     let mut holds = measured(counter, usize::from(!ids.is_empty()), || {
         hold_messages = open_positioning_hold_messages(conn, &ids)?;
+        plan_holds = plan_correction_hold_reasons(conn, &ids)?;
         Ok(())
     })?;
     let (mut queued, mut idle_active, mut review) = (Vec::new(), Vec::new(), Vec::new());
@@ -195,6 +197,11 @@ fn classify_with_diagnostics(
         // `merge_conflict` / `ci_failure`, so the attention set is what names
         // them here — ahead of the Review branch, which would otherwise call
         // them a review-batch or human-review wait.
+        if !terminal && let Some(reason) = plan_holds.get(&candidate.task.id) {
+            held_cards += 1;
+            waits.insert(candidate.task.id.clone(), DispatchWait::named(reason));
+            continue;
+        }
         if !terminal
             && (candidate.task.blocked_reason.as_deref() == Some(DISPATCH_WAIT_REASON_WORKSPACE_POSITIONING_REFUSED)
                 || hold_messages.contains_key(&candidate.task.id))
@@ -581,8 +588,22 @@ fn positioning_hold_label(blocked_detail: Option<&str>, attention_body: Option<&
     })
 }
 
-/// Open positioning-refusal attention bodies, keyed by work item. One
-/// statement for the whole candidate set, matching [`open_attention_among`].
+/// Open plan-correction hold reasons, keyed by work item. One statement for
+/// the whole candidate set.
+fn plan_correction_hold_reasons(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, String>> {
+    if ids.is_empty() || !crate::project_plans::correction_enabled(conn)? {
+        return Ok(HashMap::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT task_id, reason FROM project_plan_holds
+         WHERE task_id IN (SELECT value FROM json_each(?1))",
+    )?;
+    let rows = stmt.query_map([id_array(ids)], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 fn open_positioning_hold_messages(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, String>> {
     if ids.is_empty() {
         return Ok(HashMap::new());

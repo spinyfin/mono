@@ -52,6 +52,11 @@ pub struct ProjectPlanEntry {
     /// Optional proposal-local edge identifier. Edges may use this or `title`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handle: Option<String>,
+    /// Stable identity kept across plan corrections so the engine can match
+    /// this entry to its existing task. Optional on plans stored before this
+    /// field existed; an updated plan should keep the value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     #[serde(alias = "name")]
     pub title: String,
     pub kind: TaskKind,
@@ -484,6 +489,20 @@ pub struct ProjectPlanEditorialReview {
     pub history: Vec<ProjectPlanReviewRound>,
 }
 
+/// Worker-stated identity mapping from a new plan entry to an old one.
+///
+/// Used when the stored plan has entries without [`ProjectPlanEntry::id`].
+/// `previous` is the old entry's handle or exact title; the engine never
+/// guesses from similar titles.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanEntryContinuation {
+    /// New entry identity: its `id`, else handle, else exact title.
+    pub new: String,
+    /// Old entry identity: handle or exact title of the stored entry.
+    pub previous: String,
+}
+
 /// A row in `project_plan_proposals`: the latest valid plan for a design task.
 #[derive(bon::Builder, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[builder(on(String, into))]
@@ -505,13 +524,21 @@ pub struct ProjectPlanRecord {
 /// Workers submit [`ProjectPlan`] itself. The engine fills the binding fields
 /// from the attributed execution and its current PR row, so a worker cannot
 /// claim a different design task or PR head.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(bon::Builder, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[builder(on(String, into))]
 pub struct ProjectPlanProposalPayload {
     pub design_task_id: String,
     pub submitted_execution_id: String,
     pub pr_url: Option<String>,
     pub pr_head_sha: Option<String>,
     pub plan: ProjectPlan,
+    /// Worker-stated mapping of new entries onto old ones when the stored
+    /// plan has entries without `id`. Extracted from the worker JSON before
+    /// `ProjectPlan` is decoded. Empty on first-time plans and when every
+    /// stored entry already has an id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub continues: Vec<PlanEntryContinuation>,
 }
 
 /// Existing task identity accepted as an edge endpoint.
@@ -808,6 +835,7 @@ mod tests {
                 ProjectPlanEntry {
                     target_repo_remote_url: None,
                     handle: Some("storage".into()),
+                    id: None,
                     title: "Add storage".into(),
                     kind: TaskKind::ProjectTask,
                     deliverables: vec!["Create the table".into()],
@@ -824,6 +852,7 @@ mod tests {
                 ProjectPlanEntry {
                     target_repo_remote_url: None,
                     handle: None,
+                    id: None,
                     title: "Wire the CLI".into(),
                     kind: TaskKind::Investigation,
                     deliverables: vec!["Submit the plan".into()],

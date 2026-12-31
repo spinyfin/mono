@@ -578,6 +578,7 @@ fn background_coordinator_off_short_circuits_editorial_approval_for_every_status
                     pr_url: Some("https://github.com/o/r/pull/7".into()),
                     pr_head_sha: Some("head-1".into()),
                     plan: plan("Flag-off replacement"),
+                    continues: vec![],
                 })
                 .unwrap(),
                 idempotency_key: "plan-flag-off-replace",
@@ -1206,6 +1207,7 @@ fn large_plan_with_entries(count: usize, files_each: usize, extra_first: usize) 
         .map(|idx| ProjectPlanEntry {
             target_repo_remote_url: None,
             handle: Some(format!("unit-{}", idx + 1)),
+            id: None,
             title: format!("Capability slice {}", idx + 1),
             kind: TaskKind::ProjectTask,
             deliverables: vec![format!("Deliver slice {}", idx + 1)],
@@ -1252,6 +1254,7 @@ fn merge_signoff_advances_large_plan_with_scope_decisions_to_review_and_approves
             pr_url: Some("https://github.com/spinyfin/mono/pull/5366".to_owned()),
             pr_head_sha: Some(reviewed_head.to_owned()),
             plan: large_plan_with_entries(13, 14, 8 + round),
+            continues: vec![],
         };
         let _ = db
             .submit_worker_proposal_with_apply_flags(
@@ -1288,6 +1291,7 @@ fn merge_signoff_advances_large_plan_with_scope_decisions_to_review_and_approves
         pr_url: Some("https://github.com/spinyfin/mono/pull/5366".to_owned()),
         pr_head_sha: Some(reviewed_head.to_owned()),
         plan: round3_plan,
+        continues: vec![],
     };
     let proposal_r3 = db
         .submit_worker_proposal_with_apply_flags(

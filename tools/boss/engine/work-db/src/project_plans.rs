@@ -13,6 +13,7 @@ use super::*;
 
 mod cards;
 mod convergence;
+pub(crate) mod correction;
 mod keep_approved;
 pub(crate) mod merge_signoff;
 mod owner_decision;
@@ -22,6 +23,10 @@ mod submission_gate;
 use self::cards::{
     DisclosuresCard, PlanOwnerCard, RoundLimit, build_merged_design_plan_question, build_recovered_escalation_question,
     build_stalled_review_question, stopped_at_round_limit,
+};
+pub(crate) use self::correction::{
+    CORRECTION_MIGRATION_ID, apply_merged_correction_in_tx, correction_enabled, correction_summary_for_work_item,
+    hold_reason_for_task, migrate_correction, restore_closed_correction_in_tx,
 };
 pub use self::merge_signoff::DesignPlanMergePreflight;
 pub(crate) use self::merge_signoff::{
@@ -178,7 +183,8 @@ pub(super) fn refuse_completion_without_plan(
     }))
 }
 
-/// Resolve a design execution or a revision of a design task.
+/// Resolve a design execution, a revision of a design task, or a follow-up
+/// in a project whose design already has a materialized plan.
 pub(super) fn validation_context_for_execution(
     conn: &Connection,
     execution_id: &str,
@@ -202,17 +208,18 @@ pub(super) fn validation_context_for_execution(
             },
         )
         .optional()?;
-    let Some((design_task_id, kind, project_id, pr_url, pr_head_sha)) = row else {
-        anyhow::bail!("execution `{execution_id}` is not attached to a design task");
+    let Some((owner_task_id, kind, project_id, pr_url, pr_head_sha)) = row else {
+        anyhow::bail!("execution `{execution_id}` is not attached to a work item");
     };
-    if kind != boss_protocol::TaskKind::Design.as_str() {
-        anyhow::bail!("project-plan proposals require a design task execution, got `{kind}`");
-    }
     let Some(project_id) = project_id else {
-        anyhow::bail!("design task `{design_task_id}` is not attached to a project");
+        anyhow::bail!("work item `{owner_task_id}` is not attached to a project");
     };
+    let design_task_id = correction::design_task_id_for_plan_submission(conn, owner_task_id, &kind, &project_id)?;
 
-    let existing_tasks = existing_tasks_for_project(conn, &project_id)?;
+    let mut existing_tasks = existing_tasks_for_project(conn, &project_id)?;
+    if correction::correction_enabled(conn)? {
+        correction::exclude_mapped_plan_tasks(conn, &design_task_id, &mut existing_tasks)?;
+    }
 
     Ok(ProjectPlanValidationContext {
         design_task_id,
@@ -1674,6 +1681,14 @@ pub(super) fn apply_project_plan(
         return Ok(decision);
     }
 
+    if correction::correction_enabled(tx)?
+        && let Some(applied) = correction::load_applied_plan(tx, &context.design_task_id)?
+        && !keep_approved::same_plan_entries(&applied.plan, &payload.plan)
+        && let Err(reason) = correction::match_plan_entries(&applied.plan, &payload.plan, &payload.continues)
+    {
+        return Ok(proposal_apply::ApplyDecision::Rejected(reason));
+    }
+
     let (next_round, history) = match previous {
         None => (u32::from(flags.background_coordinator), Vec::new()),
         Some(prev) => {
@@ -1791,14 +1806,21 @@ pub(super) fn apply_project_plan(
         String::new()
     };
 
+    let mut decision_reason = format!(
+        "stored project plan ({} entries, {} edges){review_note}",
+        payload.plan.entries.len(),
+        payload.plan.edges.len(),
+    );
+    if let Some(summary) =
+        correction::on_correction_submitted_in_tx(tx, &context.design_task_id, &payload, execution_id)?
+    {
+        decision_reason.push_str(&format!("; {summary}"));
+    }
+
     Ok(proposal_apply::ApplyDecision::Applied(
         proposal_apply::ApplyOutcome::builder()
             .applied_ref(context.design_task_id)
-            .decision_reason(format!(
-                "stored project plan ({} entries, {} edges){review_note}",
-                payload.plan.entries.len(),
-                payload.plan.edges.len(),
-            ))
+            .decision_reason(decision_reason)
             .build(),
     ))
 }

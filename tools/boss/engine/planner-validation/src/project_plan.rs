@@ -75,6 +75,19 @@ pub fn validate_project_plan_with_options(
         ));
     }
 
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    for (index, entry) in plan.entries.iter().enumerate() {
+        let Some(id) = entry.id.as_deref().map(str::trim).filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        if !seen_ids.insert(id.to_owned()) {
+            errors.push(ProposalFieldError::new(
+                format!("entries[{index}].id"),
+                format!("duplicate plan entry id `{id}`; each id must be unique"),
+            ));
+        }
+    }
+
     // Reference aliases: an entry's title and optional handle. Edge endpoints
     // may name either, and may also name an existing task by id or title.
     let mut entry_aliases: HashMap<String, usize> = HashMap::new();
@@ -374,6 +387,7 @@ mod tests {
         ProjectPlanEntry {
             target_repo_remote_url: None,
             handle: None,
+            id: None,
             title: title.to_owned(),
             kind: TaskKind::ProjectTask,
             deliverables: vec!["Ship it".to_owned()],

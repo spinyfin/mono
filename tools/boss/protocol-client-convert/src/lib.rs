@@ -299,6 +299,7 @@ fn entry_to_proto(entry: &ProjectPlanEntry) -> proto::ProjectPlanEntry {
     proto::ProjectPlanEntry {
         target_repo_remote_url: entry.target_repo_remote_url.clone(),
         handle: entry.handle.clone(),
+        id: entry.id.clone(),
         title: entry.title.clone(),
         kind: task_kind_to_proto(&entry.kind) as i32,
         deliverables: entry.deliverables.clone(),
@@ -324,6 +325,7 @@ fn entry_from_proto(entry: proto::ProjectPlanEntry) -> Result<ProjectPlanEntry, 
     Ok(ProjectPlanEntry {
         target_repo_remote_url: entry.target_repo_remote_url,
         handle: entry.handle,
+        id: entry.id,
         title: entry.title,
         kind: task_kind_from_proto(entry.kind)?,
         deliverables: entry.deliverables,
@@ -469,6 +471,7 @@ mod tests {
                 entries: vec![ProjectPlanEntry {
                     target_repo_remote_url: Some("spinyfin/nativelink".into()),
                     handle: Some("foundation".into()),
+                    id: None,
                     title: "Foundation".into(),
                     kind: TaskKind::ProjectTask,
                     deliverables: vec!["Caller policy".into(), "Operator crate".into()],

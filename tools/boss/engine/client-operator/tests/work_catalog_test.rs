@@ -346,6 +346,7 @@ impl Fixture {
             entries: vec![ProjectPlanEntry {
                 target_repo_remote_url: None,
                 handle: Some("foundation".into()),
+                id: None,
                 title: "Foundation".into(),
                 kind: TaskKind::ProjectTask,
                 deliverables: vec!["Caller policy".into()],
@@ -370,6 +371,7 @@ impl Fixture {
             pr_url: Some("https://github.com/spinyfin/mono/pull/100".into()),
             pr_head_sha: Some("deadbeef".into()),
             plan,
+            continues: vec![],
         };
         let submitted = self
             .db

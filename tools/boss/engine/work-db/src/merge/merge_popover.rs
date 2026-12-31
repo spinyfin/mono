@@ -365,6 +365,11 @@ pub(crate) fn attach(
                     status.detail, signoff.size_summary, signoff.approval_statement
                 );
             }
+            if let Ok(Some(summary)) = crate::project_plans::correction_summary_for_work_item(conn, &card.id)
+                && !status.detail.contains(&summary)
+            {
+                status.detail = format!("{}\nPlan correction: {summary}", status.detail);
+            }
             status
         });
     }
