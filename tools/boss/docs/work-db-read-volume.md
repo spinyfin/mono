@@ -137,6 +137,14 @@ Place a copy of the database to measure at `/tmp/boss-test-<id>.db` first. The e
 
 Figures in this doc come from a synthetic fixture. To measure a real database, copy it, including its `-wal` file, outside the engine state directory and run the recipe above against the copy. A `VACUUM INTO` backup is compacted and cannot show the original free-page count.
 
+### Board refreshes
+
+`tests/board_refresh_scale.rs` applies a fixed mix of 160 writes, one board refresh each, and prints pages, hold time and refresh reason per kind of write. It runs on the wait-scale board and on a variant whose cards in review carry long revision histories. The cards a write should read are described in [Board projection](board-projection.md#which-cards-a-change-reads). On a running engine, compare `board.projection.incremental` with the `board.projection.snapshot.<reason>` counters.
+
+```sh
+bazel test //tools/boss/engine/work-db:work_db_scale_test --test_filter=board_refresh_mix_scale --test_output=all
+```
+
 ## Reads that still walk
 
 Measured on the same fixture after migration `20261122_0630_work_db_periodic_sweep_indexes`. Both run hourly (`3600 s`):

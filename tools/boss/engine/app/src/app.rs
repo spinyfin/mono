@@ -1601,6 +1601,7 @@ impl ServerState {
         for flag in [
             boss_feature_flags::COORDINATOR_THREAD_TOPIC_GROUPING_FLAG,
             boss_feature_flags::ACTIVITY_EVENTS_FLAG,
+            boss_feature_flags::SCOPED_BOARD_REFRESH_FLAG,
         ] {
             work_db.set_metadata(flag, &feature_flags.is_enabled(flag).to_string())?;
         }

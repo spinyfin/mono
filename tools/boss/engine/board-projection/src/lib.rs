@@ -71,16 +71,47 @@ impl Projection {
         self.tree.external_dependency_refs = refs;
     }
 
+    pub fn set_projects(&mut self, projects: Vec<boss_protocol::Project>) {
+        self.tree.projects = projects;
+    }
+
+    pub fn set_ideas(&mut self, ideas: Vec<boss_protocol::Idea>) {
+        self.tree.ideas = ideas;
+    }
+
+    pub fn set_attention_items(&mut self, items: Vec<boss_protocol::WorkAttentionItem>) {
+        self.tree.attention_items = items;
+    }
+
+    pub fn set_attentions(
+        &mut self,
+        groups: Vec<boss_protocol::AttentionGroup>,
+        members: Vec<boss_protocol::Attention>,
+    ) {
+        self.tree.attention_groups = groups;
+        self.tree.attention_members = members;
+    }
+
+    pub fn set_planner_runs(&mut self, runs: Vec<boss_protocol::PlannerRunSummary>) {
+        self.tree.planner_runs = runs;
+    }
+
     /// Expand the OLD graph before reading the new one. Both ends of a link
     /// matter: ancestors read descendant status, descendants read root PRs.
-    pub fn affected(&self, seeds: impl IntoIterator<Item = String>) -> Result<BTreeSet<String>, Recovery> {
+    /// `limit` bounds the ids walked; [`Self::apply`] separately bounds the
+    /// cards replaced.
+    pub fn affected(
+        &self,
+        seeds: impl IntoIterator<Item = String>,
+        limit: usize,
+    ) -> Result<BTreeSet<String>, Recovery> {
         let mut ids = BTreeSet::new();
         let mut pending: Vec<_> = seeds.into_iter().collect();
         while let Some(id) = pending.pop() {
             if !ids.insert(id.clone()) {
                 continue;
             }
-            if ids.len() > MAX_AFFECTED {
+            if ids.len() > limit {
                 return Err(Recovery::TooManyAffected);
             }
             if let Some(related) = self.relatives.get(&id) {
@@ -274,7 +305,7 @@ mod board_projection_tests {
     fn removed_child_retains_its_old_parent_until_atomic_apply() {
         let mut model = model();
         assert_eq!(
-            model.affected(["child".into()]).unwrap(),
+            model.affected(["child".into()], MAX_AFFECTED).unwrap(),
             BTreeSet::from(["child".into(), "root".into()])
         );
         model
@@ -288,7 +319,7 @@ mod board_projection_tests {
             .unwrap();
         assert_eq!(model.tree().tasks.len(), 1);
         assert_eq!(
-            model.affected(["root".into()]).unwrap(),
+            model.affected(["root".into()], MAX_AFFECTED).unwrap(),
             BTreeSet::from(["root".into()])
         );
     }

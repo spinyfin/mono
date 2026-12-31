@@ -266,7 +266,7 @@ rust_test(
 # explicit `--test_filter` replaces it, for running one measurement.
 #
 # size/timeout/sharding: `:work_db_test` enables sharding, so `shard_count = 8`
-# partitions the 26 ignored `scale` tests across 8 isolated shard processes.
+# partitions the 28 ignored `scale` tests across 8 isolated shard processes.
 # Heavy tail cases (`usage_overview_refresh_at_scale` and
 # `work_tree_production_scale_measurement`) start immediately without waiting
 # behind two dozen earlier cases, and the 61- and 64-thread contention tests no

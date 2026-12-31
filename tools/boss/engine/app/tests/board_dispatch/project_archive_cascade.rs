@@ -234,7 +234,7 @@ async fn archive_with_children(child_count: usize) -> Cost {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        assert_eq!(change, (None, "projects".to_owned()));
+        assert_eq!(change, (Some(project.id.clone()), "projects".to_owned()));
         (conn.total_changes(), revision, rows)
     };
     let cost = Cost {

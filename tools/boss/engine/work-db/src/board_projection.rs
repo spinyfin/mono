@@ -4,7 +4,13 @@
 use super::*;
 use boss_board_projection::{Change, MAX_AFFECTED, MAX_CARDS, Projection};
 use boss_metrics::population_timing::{PopulationTrace, elapsed_ms, segment};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
+
+mod collections;
+mod scope;
+
+use collections::Collections;
+use scope::{Affected, Journal};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Refresh {
@@ -212,6 +218,15 @@ fn record_bytes(record: &impl serde::Serialize) -> Result<usize> {
     Ok(serde_json::to_vec(record)?.len() + 1)
 }
 
+/// Bytes of a tree list that is left out, name and all, while it is empty.
+fn optional_list_bytes(name: &str, list: &[impl serde::Serialize]) -> Result<usize> {
+    if list.is_empty() {
+        return Ok(0);
+    }
+    // Quoted name, colon and separating comma.
+    Ok(name.len() + 4 + serde_json::to_vec(list)?.len())
+}
+
 fn provenance_entry_bytes(id: &str, value: &Option<Box<boss_protocol::WorkProvenance>>) -> Result<usize> {
     // Encoded map key, colon, value and a conservative trailing comma.
     Ok(serde_json::to_vec(id)?.len() + 1 + record_bytes(value)?)
@@ -227,17 +242,28 @@ fn references_changed_item(source: &boss_protocol::WorkProvenanceSource, changed
             ..
         } => changed.contains(event_id) || handled_work_item_id.as_ref().is_some_and(|id| changed.contains(id)),
         SplitFollowup {
-            origin_work_item_id, ..
-        } => origin_work_item_id.as_ref().is_some_and(|id| changed.contains(id)),
+            origin_work_item_id,
+            proposal_id,
+            attention_id,
+            idea_id,
+            ..
+        } => [origin_work_item_id, proposal_id, attention_id, idea_id]
+            .into_iter()
+            .flatten()
+            .any(|id| changed.contains(id)),
+        Project { id, .. } => changed.contains(id),
+        Automation { automation_id, .. } => changed.contains(automation_id),
+        ReviewBatch {
+            batch_id, proposal_id, ..
+        } => [batch_id, proposal_id]
+            .into_iter()
+            .flatten()
+            .any(|id| changed.contains(id)),
         WorkerExecution { work_item_id, .. } => work_item_id.as_ref().is_some_and(|id| changed.contains(id)),
-        // Project writes already invalidate the whole projection.
         PullRequest { .. }
-        | Project { .. }
         | DesignDoc { .. }
         | CiBuild { .. }
         | PrComment { .. }
-        | Automation { .. }
-        | ReviewBatch { .. }
         | CoordinatorChat { .. }
         | ExternalTracker { .. }
         | Thread { .. } => false,
@@ -250,80 +276,47 @@ fn incremental(
     revision: u64,
     now: i64,
 ) -> Result<std::result::Result<usize, &'static str>> {
-    let model = &mut cached.model;
-    let mut stmt = conn.prepare("SELECT item_id FROM board_changes WHERE sequence > ?1 ORDER BY sequence")?;
-    let changes: Vec<Option<String>> = collect_rows(stmt.query_map([model.revision()], |row| row.get(0))?)?;
-    if changes.iter().any(Option::is_none) {
+    let scoped: bool = conn.query_row(
+        "SELECT COALESCE((SELECT value != 'false' FROM metadata WHERE key = ?1), 1)",
+        [boss_feature_flags::SCOPED_BOARD_REFRESH_FLAG],
+        |row| row.get(0),
+    )?;
+    let journal = Journal::since(conn, cached.model.revision())?;
+    if journal.is_broad(scoped) {
         return Ok(Err("broad_input"));
     }
-    let mut seeds: BTreeSet<_> = changes.into_iter().flatten().collect();
-    // Cross-item reads and elapsed deadlines need refresh without a write.
-    for (id, (cacheable, expires_at)) in &cached.validity {
-        if !cacheable || expires_at.is_some_and(|at| at <= now) {
-            seeds.insert(id.clone());
-        }
-    }
-    // Union the old and new graphs to a fixed point, with a hard bound on
-    // both recursive SQL output and in-memory expansion (cycles included).
-    let affected = loop {
-        let previous = seeds.clone();
-        // Retained sources also form dependency edges, including references
-        // outside this product and sources that have since been deleted.
-        let dependents: Vec<_> = cached
-            .provenance
-            .iter()
-            .filter_map(|(id, provenance)| {
-                provenance
-                    .as_ref()
-                    .filter(|p| p.sources.iter().any(|source| references_changed_item(source, &seeds)))
-                    .map(|_| id.clone())
-            })
-            .collect();
-        seeds.extend(dependents);
-        let Ok(old) = model.affected(seeds.clone()) else {
-            return Ok(Err("affected_limit"));
-        };
-        let mut stmt = conn.prepare(
-            "WITH RECURSIVE affected(id) AS (
-                 SELECT value FROM json_each(?1)
-                 UNION SELECT t.parent_task_id FROM tasks t JOIN affected a ON t.id = a.id WHERE t.parent_task_id IS NOT NULL
-                 UNION SELECT t.id FROM tasks t JOIN affected a ON t.parent_task_id = a.id
-                 UNION SELECT d.dependent_id
-                       FROM work_item_dependencies d
-                       JOIN affected a ON d.prerequisite_id = a.id
-                       JOIN tasks t ON t.id = d.dependent_id
-                       WHERE d.relation = 'blocks' AND t.human_driven = 1
-                 LIMIT ?2
-             ) SELECT id FROM affected")?;
-        let current: BTreeSet<String> = collect_rows(
-            stmt.query_map(params![serde_json::to_string(&old)?, MAX_AFFECTED + 1], |row| {
-                row.get(0)
-            })?,
-        )?
-        .into_iter()
-        .collect();
-        if current.len() > MAX_AFFECTED {
-            return Ok(Err("affected_limit"));
-        }
-        if current == previous {
-            break current;
-        }
-        seeds = current;
-    };
-    let product = model.tree().product.id.clone();
+    let product = cached.tree().product.id.clone();
     let dependencies = collect_product_dependencies(conn, &product)?;
+    let collections = Collections::changed(conn, &product, &journal)?;
+    let affected = if scoped {
+        // A project's parking and settings show on all of its cards.
+        let project_cards = scope::cards_in_projects(cached, &journal.ids_from("projects"));
+        scope::affected_cards(conn, cached, journal.ids(), project_cards, &dependencies, now)?
+    } else {
+        scope::affected_cards_unscoped(conn, cached, journal.ids(), now)?
+    };
+    let Some(Affected {
+        cards: affected,
+        changed,
+        rechecked,
+    }) = affected
+    else {
+        return Ok(Err("affected_limit"));
+    };
+    let model = &mut cached.model;
+    let projects = collections.projects().unwrap_or(&model.tree().projects);
     // Peers in other products are journalled like any row, so a rename or
-    // status change over there lands in `affected`.
-    let next_external_refs = if dependencies != model.tree().dependencies
+    // status change over there lands in `changed`.
+    let next_external_refs = if collections.projects().is_some()
+        || dependencies != model.tree().dependencies
         || model
             .tree()
             .external_dependency_refs
             .iter()
-            .any(|peer| affected.contains(&peer.id))
+            .any(|peer| changed.contains(&peer.id))
     {
         let tree = model.tree();
-        let local_ids = tree
-            .projects
+        let local_ids = projects
             .iter()
             .map(|project| project.id.as_str())
             .chain(tree.tasks.iter().chain(&tree.chores).map(|task| task.id.as_str()));
@@ -340,15 +333,12 @@ fn incremental(
         let Some(index) = cached.selective_index.as_mut() else {
             return Ok(Err("selective_index_missing"));
         };
-        let parked_projects: std::collections::HashSet<&str> = model
-            .tree()
-            .projects
+        let parked_projects: HashSet<&str> = projects
             .iter()
             .filter(|p| p.parked_at.is_some())
             .map(|p| p.id.as_str())
             .collect();
-        let project_ids: std::collections::HashSet<&str> =
-            model.tree().projects.iter().map(|p| p.id.as_str()).collect();
+        let project_ids: HashSet<&str> = projects.iter().map(|p| p.id.as_str()).collect();
         let visibility_changed = index.apply_affected(conn, &product, &parked_projects, selection, &affected)?;
         let visible_affected: BTreeSet<String> = affected
             .iter()
@@ -356,12 +346,13 @@ fn incremental(
             .cloned()
             .collect();
         let needs_dep_refs_refresh = visibility_changed
+            || collections.projects().is_some()
             || dependencies != model.tree().dependencies
             || model
                 .tree()
                 .dependency_refs
                 .iter()
-                .any(|dep_ref| affected.contains(&dep_ref.id));
+                .any(|dep_ref| changed.contains(&dep_ref.id));
         let dependency_refs = if needs_dep_refs_refresh {
             Some(super::done_sections::collect_hidden_dependency_refs(
                 conn,
@@ -378,6 +369,21 @@ fn incremental(
     } else {
         (affected.clone(), None, None)
     };
+    // Hidden family members were needed to classify the ones on the board, but
+    // are neither read nor replaced.
+    let replaced: BTreeSet<String> = model
+        .tree()
+        .tasks
+        .iter()
+        .chain(&model.tree().chores)
+        .map(|task| &task.id)
+        .filter(|id| affected.contains(*id))
+        .chain(&read_ids)
+        .cloned()
+        .collect();
+    if replaced.len() > MAX_AFFECTED {
+        return Ok(Err("affected_limit"));
+    }
     let mut patch = if read_ids.is_empty() {
         board_patch::WorkRuntimePatch::default()
     } else {
@@ -398,9 +404,9 @@ fn incremental(
         }
     }
     let mut removed_bytes = serde_json::to_vec(&model.tree().dependencies)?.len()
-        + serde_json::to_vec(&model.tree().done_sections)?.len()
-        + serde_json::to_vec(&model.tree().dependency_refs)?.len()
-        + serde_json::to_vec(&model.tree().external_dependency_refs)?.len();
+        + optional_list_bytes("done_sections", &model.tree().done_sections)?
+        + optional_list_bytes("dependency_refs", &model.tree().dependency_refs)?
+        + optional_list_bytes("external_dependency_refs", &model.tree().external_dependency_refs)?;
     for task in model.tree().tasks.iter().chain(&model.tree().chores) {
         if affected.contains(&task.id) {
             removed_bytes += record_bytes(task)?;
@@ -415,14 +421,23 @@ fn incremental(
         }
     }
     let mut added_bytes = serde_json::to_vec(&dependencies)?.len()
-        + serde_json::to_vec(next_done_sections.as_deref().unwrap_or(&model.tree().done_sections))?.len()
-        + serde_json::to_vec(next_dependency_refs.as_deref().unwrap_or(&model.tree().dependency_refs))?.len()
-        + serde_json::to_vec(
+        + optional_list_bytes(
+            "done_sections",
+            next_done_sections.as_deref().unwrap_or(&model.tree().done_sections),
+        )?
+        + optional_list_bytes(
+            "dependency_refs",
+            next_dependency_refs.as_deref().unwrap_or(&model.tree().dependency_refs),
+        )?
+        + optional_list_bytes(
+            "external_dependency_refs",
             next_external_refs
                 .as_deref()
                 .unwrap_or(&model.tree().external_dependency_refs),
-        )?
-        .len();
+        )?;
+    let (replaced_bytes, replacing_bytes) = collections.bytes(model.tree())?;
+    removed_bytes += replaced_bytes;
+    added_bytes += replacing_bytes;
     for entry in &patch.items {
         let task = match &entry.item {
             WorkItem::Task(task) | WorkItem::Chore(task) => task,
@@ -446,6 +461,7 @@ fn incremental(
         })
         .unzip();
     cached.validity.retain(|id, _| !affected.contains(id));
+    cached.validity.extend(rechecked);
     cached.validity.extend(patch.validity);
     cached.provenance.retain(|id, _| !affected.contains(id));
     cached.provenance.extend(patch_provenance);
@@ -453,11 +469,12 @@ fn incremental(
         .apply(Change {
             base: model.revision(),
             revision,
-            affected,
+            affected: replaced,
             tasks,
             runtimes,
         })
         .expect("bounded change against the locked projection");
+    collections.store(model);
     model.set_dependencies(dependencies);
     if let Some(done_sections) = next_done_sections {
         model.set_done_sections(done_sections);

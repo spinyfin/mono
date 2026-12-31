@@ -310,6 +310,10 @@ pub(super) fn all() -> Vec<Migration> {
             apply: kiro_concurrency::migrate_bedrock_step_up_max_throttled_bps,
         },
         Migration {
+            id: board_journal_scope::MIGRATION_ID.into(),
+            apply: board_journal_scope::migrate,
+        },
+        Migration {
             id: crate::ci_continuation::NO_REPAIR_REASON_MIGRATION_ID.into(),
             apply: crate::ci_continuation::migrate_no_repair_reason,
         },
