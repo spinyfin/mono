@@ -85,7 +85,7 @@ public final class DiffNSView: NSView {
     /// top still counts as visible after it is asked for.
     var request: (file: Int, offset: CGFloat)?
     /// The hunk last gone to, while the view stays where that put it.
-    var hunkCursor: (row: DiffRowPosition, offset: CGFloat)?
+    package var hunkCursor: (row: DiffRowPosition, offset: CGFloat)?
     /// What the last mode switch kept at the top.
     var modeAnchor: DiffTopAnchor?
     /// Where `copy` writes.
@@ -739,20 +739,34 @@ public final class DiffNSView: NSView {
         let covered = canvas.coveredHeight
         let topAnchor = top.map { model.anchor(of: $0) }
         let selection = canvas.selection
+        let hunkAnchor = hunkCursor.map { model.anchor(of: $0.row) }
+        let dragOrigin = canvas.drag?.origin
         let previous = model
         change(&model)
         canvas.cache.removeAll()
         self.model = model
         if let selection { canvas.selection = previous.remapped(selection, onto: model) }
+        if var drag = canvas.drag, let origin = dragOrigin,
+           let remapped = previous.remapped(origin, onto: model) {
+            drag.origin = remapped
+            canvas.drag = drag
+        }
         canvas.resetAccessibility()
         reposition {
             updateGeometry()
             guard let topAnchor, let inset, let current = self.model,
                   let position = current.position(of: topAnchor) else { return }
             scrollClip(toY: clamped(current.offset(of: position, keepingInset: inset, coveredHeight: covered)))
-            let delta = scrollView.contentView.bounds.minY - clip.minY
+            let newTop = scrollView.contentView.bounds.minY
+            let delta = newTop - clip.minY
             request?.offset += delta
-            hunkCursor?.offset += delta
+            if case .hunkHeader = current[position] {
+                hunkCursor = (position, newTop)
+            } else if let hunkAnchor, let mapped = current.position(of: hunkAnchor) {
+                hunkCursor = (mapped, newTop)
+            } else if let cursor = hunkCursor {
+                hunkCursor = (cursor.row, cursor.offset + delta)
+            }
             modeAnchor?.offset += delta
         }
         stickyHeader.needsDisplay = true

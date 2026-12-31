@@ -7,6 +7,7 @@ import XCTest
 final class DiffContextExpansionViewTests: XCTestCase {
     private let metrics = DiffMetrics(fontSize: 12)
     private let frame = NSRect(x: 0, y: 0, width: 700, height: 360)
+    private var windows: [NSWindow] = []
 
     /// 60 old lines, one line inserted after line 12, old line 50 deleted.
     private func sample() -> (document: DiffDocument, old: Data, new: Data) {
@@ -25,14 +26,28 @@ final class DiffContextExpansionViewTests: XCTestCase {
 
     private func makeView(_ document: DiffDocument, highlighter: (any SyntaxHighlighting)? = nil,
                           contents: (any DiffContentProvider)? = nil,
+                          mode: DiffMode = .unified,
                           frame: NSRect? = nil) async throws -> DiffNSView {
-        let view = DiffNSView(theme: .light, highlighter: highlighter, contents: contents)
+        let frame = frame ?? self.frame
+        let window = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        windows.append(window)
+        let view = DiffNSView(frame: frame, theme: .light, mode: mode, highlighter: highlighter, contents: contents)
         view.scrollView.scrollerStyle = .overlay
-        view.frame = frame ?? self.frame
+        window.contentView = view
         view.document = document
         view.layoutSubtreeIfNeeded()
         repeat { try await Task.sleep(for: .milliseconds(5)) } while !view.isSettled
         return view
+    }
+
+    private func waitForExpansion(_ view: DiffNSView, file: Int = 0) async throws {
+        let deadline = ContinuousClock.now + .seconds(2)
+        while ContinuousClock.now < deadline {
+            if view.model?.expansion(ofFile: file) != nil { return }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTFail("hidden-context expansion never arrived for file \(file)")
     }
 
     private func top(_ view: DiffNSView) -> CGFloat { view.scrollView.contentView.bounds.minY }
@@ -43,9 +58,15 @@ final class DiffContextExpansionViewTests: XCTestCase {
         XCTAssertEqual(layout.counts[0].deletions, deletions, file: file, line: line)
     }
 
+    private func layoutWithContext(_ document: DiffDocument, mode: DiffMode = .unified) -> DiffLayout {
+        var layout = DiffLayout(document: document, metrics: metrics, mode: mode)
+        for file in 0..<document.files.count { layout.loadDocumentContext(ofFile: file) }
+        return layout
+    }
+
     func testLayoutShowsFirstLastAndBetweenGapsAndKeepsCounts() {
         let sample = sample()
-        let layout = DiffLayout(document: sample.document, metrics: metrics)
+        let layout = layoutWithContext(sample.document)
         XCTAssertNotNil(layout.expansion(ofFile: 0))
         let rows = (0..<layout.rowCount(inFile: 0)).map { layout[DiffRowPosition(file: 0, row: $0)] }
         XCTAssertTrue(rows.contains { if case .contextGap(0) = $0 { return true }; return false })
@@ -57,7 +78,7 @@ final class DiffContextExpansionViewTests: XCTestCase {
 
     func testPartialAndFullExpansionKeepLineNumbersAndJoinHunks() throws {
         let sample = sample()
-        var layout = DiffLayout(document: sample.document, metrics: metrics)
+        var layout = layoutWithContext(sample.document)
         XCTAssertTrue(layout.expandContext(.fromAbove, file: 0, gap: 1))
         let mid = try XCTUnwrap(layout.expansion(ofFile: 0)?.gaps[1])
         XCTAssertNotNil(layout.row(side: .old, lineNumber: mid.oldStart, inFile: 0))
@@ -95,7 +116,7 @@ final class DiffContextExpansionViewTests: XCTestCase {
 
     func testMismatchedContentsYieldNoExpandControl() {
         let sample = sample()
-        var layout = DiffLayout(document: sample.document, metrics: metrics)
+        var layout = layoutWithContext(sample.document)
         layout.rejectContents(ofFile: 0)
         XCTAssertNil(layout.expansion(ofFile: 0))
         XCTAssertFalse((0..<layout.rowCount(inFile: 0)).contains {
@@ -221,6 +242,333 @@ final class DiffContextExpansionViewTests: XCTestCase {
         let labels = (view.canvas.accessibilityChildren() as? [NSAccessibilityElement] ?? [])
             .compactMap { $0.accessibilityLabel() }
         XCTAssertTrue(labels.contains { $0.contains("do not match") })
+    }
+
+    func testOversizedBaseIsUnavailableNotAMismatch() async throws {
+        let patch = DiffDocument(files: [
+            DiffFileInput(oldPath: "f.rs", newPath: "f.rs", status: .modified,
+                          source: .patch("""
+                          @@ -9,7 +9,7 @@
+                           line 9
+                           line 10
+                           line 11
+                          -line 12
+                          +changed
+                           line 13
+                           line 14
+                           line 15
+
+                          """)),
+        ])
+        let huge = Data(repeating: 32, count: DiffContextContents.maximumBytes + 1)
+        let provider = RecordingProvider(DiffFileContents(old: huge))
+        let view = try await makeView(patch, highlighter: CommentThenKeyword(), contents: provider)
+        XCTAssertNil(view.model?.expansion(ofFile: 0))
+        let labels = (view.canvas.accessibilityChildren() as? [NSAccessibilityElement] ?? [])
+            .compactMap { $0.accessibilityLabel() }
+        XCTAssertFalse(labels.contains { $0.contains("do not match") })
+        XCTAssertFalse((0..<(view.model?.rowCount(inFile: 0) ?? 0)).contains {
+            if case .contextGap = view.model?[DiffRowPosition(file: 0, row: $0)] { return true }
+            return false
+        })
+    }
+
+    func testDoubleClickAndKeyboardOnARevealedLineUseTheFileBuffer() async throws {
+        let oldLines = (1...80).map { "unique word\($0) line" }
+        let old = Data((oldLines.joined(separator: "\n") + "\n").utf8)
+        let patch = DiffDocument(files: [
+            DiffFileInput(oldPath: "notes.txt", newPath: "notes.txt", status: .modified,
+                          source: .patch("""
+                          @@ -9,7 +9,7 @@
+                           unique word9 line
+                           unique word10 line
+                           unique word11 line
+                          -unique word12 line
+                          +changed twelve
+                           unique word13 line
+                           unique word14 line
+                           unique word15 line
+
+                          """)),
+        ])
+        XCTAssertLessThan(patch.bytes.count, 400)
+        for mode in [DiffMode.unified, .sideBySide] {
+            let provider = RecordingProvider(DiffFileContents(old: old))
+            let view = try await makeView(patch, contents: provider, mode: mode)
+            try await waitForExpansion(view)
+            XCTAssertTrue(view.expandContext(.all, file: 0, gap: 0))
+            view.layoutSubtreeIfNeeded()
+            try click(view, at: point(view, lineNumber: 1, column: 8, side: mode == .sideBySide ? .old : nil), clicks: 2)
+            XCTAssertEqual(view.selectedText, "word1")
+            try press(view, .right, .shift)
+            XCTAssertEqual(view.selectedText, "word1 ")
+            try press(view, .right, [.shift, .option])
+            XCTAssertEqual(view.selectedText, "word1 line")
+            try press(view, .right, [.shift, .command])
+            XCTAssertEqual(view.selectedText, "word1 line")
+            try press(view, .down, .shift)
+            XCTAssertTrue(view.selectedText?.contains("unique word2 line") == true)
+            try press(view, .up, .shift)
+            XCTAssertEqual(view.selectedText, "word1 line")
+        }
+    }
+
+    func testASelectionPastTheLastRowSurvivesContextUpdates() async throws {
+        let firstOld = Data(((1...20).map { "end \($0)" }.joined(separator: "\n") + "\n").utf8)
+        var firstNewLines = (1...20).map { "end \($0)" }
+        firstNewLines[19] = "changed last"
+        let firstNew = Data((firstNewLines.joined(separator: "\n") + "\n").utf8)
+        let secondOld = Data(((1...40).map { "other \($0)" }.joined(separator: "\n") + "\n").utf8)
+        var secondNewLines = (1...40).map { "other \($0)" }
+        secondNewLines[9] = "changed other"
+        let secondNew = Data((secondNewLines.joined(separator: "\n") + "\n").utf8)
+        let document = DiffDocument(files: [
+            DiffFileInput(oldPath: "f.rs", newPath: "f.rs", status: .modified,
+                          source: .contents(old: firstOld, new: firstNew)),
+            DiffFileInput(oldPath: "g.rs", newPath: "g.rs", status: .modified,
+                          source: .contents(old: secondOld, new: secondNew)),
+        ])
+        let layout = layoutWithContext(document)
+        let last = layout.rowCount(inFile: 0)
+        let selection = DiffSelection(
+            anchor: DiffTextPosition(file: 0, row: last - 1, offset: 0),
+            head: DiffTextPosition(file: 0, row: last, offset: 0))
+        XCTAssertNotNil(layout.remapped(selection, onto: layout))
+        var other = layout
+        XCTAssertTrue(other.expandContext(.all, file: 0, gap: 0))
+        XCTAssertNotNil(layout.remapped(selection, onto: other))
+        XCTAssertTrue(other.resetContext(file: 0))
+        XCTAssertNotNil(layout.remapped(selection, onto: other))
+        XCTAssertTrue(other.expandContext(.fromAbove, file: 1, gap: 0))
+        XCTAssertNotNil(layout.remapped(selection, onto: other))
+
+        let view = try await makeView(document)
+        try await waitForExpansion(view)
+        let shown = try XCTUnwrap(view.model)
+        let lastSource = try XCTUnwrap((0..<shown.rowCount(inFile: 0)).reversed().first {
+            switch shown[DiffRowPosition(file: 0, row: $0)] {
+            case .lines, .expandedContext: return true
+            default: return false
+            }
+        })
+        try click(view, at: point(view, row: lastSource, column: 2), clicks: 3)
+        XCTAssertEqual(view.canvas.selection?.head.row.row, lastSource + 1)
+        _ = view.resetContext(file: 0)
+        XCTAssertNotNil(view.canvas.selection)
+        XCTAssertTrue(view.expandContext(.fromAbove, file: 1, gap: 0))
+        XCTAssertNotNil(view.canvas.selection)
+        _ = view.resetContext(file: 0)
+        XCTAssertNotNil(view.canvas.selection)
+    }
+
+    func testOpeningAndResettingGapsKeepTheTopRowAndHunkCursor() async throws {
+        for mode in [DiffMode.unified, .sideBySide] {
+            let view = try await makeView(threeHunkDocument(), mode: mode)
+            try await waitForExpansion(view)
+            try goToHunk(view, hunk: 1)
+            let afterN = try XCTUnwrap(view.model)
+            let hunkRow = try XCTUnwrap((0..<afterN.rowCount(inFile: 0)).first {
+                afterN[DiffRowPosition(file: 0, row: $0)] == .hunkHeader(hunk: 1)
+            })
+            XCTAssertEqual(top(view) + afterN.metrics.fileHeaderHeight,
+                           afterN.offset(of: DiffRowPosition(file: 0, row: hunkRow)), accuracy: 2)
+            try press(view, "*")
+            let afterStar = try XCTUnwrap(view.model)
+            XCTAssertFalse((0..<afterStar.rowCount(inFile: 0)).contains {
+                afterStar[DiffRowPosition(file: 0, row: $0)] == .hunkHeader(hunk: 1)
+            })
+            let firstLine = try XCTUnwrap(afterStar.row(side: .old, lineNumber:
+                afterStar.diffFile(at: 0).hunks[1].id.oldStart, inFile: 0))
+            XCTAssertEqual(top(view) + afterStar.metrics.fileHeaderHeight,
+                           afterStar.offset(of: DiffRowPosition(file: 0, row: firstLine)), accuracy: 2)
+
+            let view2 = try await makeView(threeHunkDocument(), mode: mode)
+            try await waitForExpansion(view2)
+            XCTAssertTrue(view2.expandContext(.fromAbove, file: 0, gap: 1))
+            let partial = try XCTUnwrap(view2.model)
+            let gapRow = try XCTUnwrap((0..<partial.rowCount(inFile: 0)).first {
+                partial[DiffRowPosition(file: 0, row: $0)] == .contextGap(gap: 1)
+            })
+            let gapTarget = partial.offset(of: DiffRowPosition(file: 0, row: gapRow)) - partial.metrics.fileHeaderHeight
+            view2.scroll(by: CGPoint(x: 0, y: gapTarget - top(view2)))
+            view2.layoutSubtreeIfNeeded()
+            let kept = partial.offset(of: DiffRowPosition(file: 0, row: gapRow)) - top(view2)
+            XCTAssertTrue(view2.expandContext(.all, file: 0, gap: 1))
+            let opened = try XCTUnwrap(view2.model)
+            let replacement = try XCTUnwrap(opened.position(of: partial.anchor(of: DiffRowPosition(file: 0, row: gapRow))))
+            XCTAssertEqual(opened.offset(of: replacement) - top(view2), kept, accuracy: 2)
+
+            let view3 = try await makeView(threeHunkDocument(), mode: mode)
+            try await waitForExpansion(view3)
+            XCTAssertTrue(view3.expandContext(.all, file: 0, gap: 0))
+            let revealed = try XCTUnwrap(view3.model)
+            let revealedRow = try XCTUnwrap(revealed.row(side: .old, lineNumber: 1, inFile: 0))
+            let revealedTarget = revealed.offset(of: DiffRowPosition(file: 0, row: revealedRow))
+                - revealed.metrics.fileHeaderHeight
+            view3.scroll(by: CGPoint(x: 0, y: revealedTarget - top(view3)))
+            view3.layoutSubtreeIfNeeded()
+            XCTAssertTrue(view3.resetContext(file: 0))
+            let reset = try XCTUnwrap(view3.model)
+            XCTAssertNotNil(reset.position(atOffset: top(view3) + reset.metrics.fileHeaderHeight))
+
+            let view4 = try await makeView(threeHunkDocument(), mode: mode)
+            try await waitForExpansion(view4)
+            try goToHunk(view4, hunk: 1)
+            let before = try XCTUnwrap(view4.model)
+            let hunk1Before = try XCTUnwrap((0..<before.rowCount(inFile: 0)).first {
+                before[DiffRowPosition(file: 0, row: $0)] == .hunkHeader(hunk: 1)
+            })
+            XCTAssertTrue(view4.expandContext(.fromBelow, file: 0, gap: 1))
+            let expanded = try XCTUnwrap(view4.model)
+            let hunk1After = try XCTUnwrap((0..<expanded.rowCount(inFile: 0)).first {
+                expanded[DiffRowPosition(file: 0, row: $0)] == .hunkHeader(hunk: 1)
+            })
+            XCTAssertGreaterThan(hunk1After, hunk1Before)
+            try press(view4, "n")
+            let after = try XCTUnwrap(view4.model)
+            XCTAssertEqual(view4.hunkCursor.map { after[$0.row] }, .hunkHeader(hunk: 2))
+            let third = try XCTUnwrap((0..<after.rowCount(inFile: 0)).first {
+                after[DiffRowPosition(file: 0, row: $0)] == .hunkHeader(hunk: 2)
+            })
+            let target = after.offset(of: DiffRowPosition(file: 0, row: third)) - after.metrics.fileHeaderHeight
+            let bottom = max(0, after.totalHeight - view4.scrollView.contentView.bounds.height)
+            XCTAssertEqual(top(view4), min(target, bottom), accuracy: 2)
+        }
+    }
+
+    func testVoiceOverGapAndHeaderActionsMatchTheOffers() async throws {
+        let view = try await makeView(sample().document)
+        try await waitForExpansion(view)
+        view.layoutSubtreeIfNeeded()
+        let layout = try XCTUnwrap(view.model)
+        let gapIndex = try XCTUnwrap((0..<layout.rowCount(inFile: 0)).first {
+            guard case let .contextGap(gap) = layout[DiffRowPosition(file: 0, row: $0)] else { return false }
+            return layout.contextGapActions(file: 0, gap: gap).contains { $0.name.contains("20 more") }
+        })
+        guard case let .contextGap(gap) = layout[DiffRowPosition(file: 0, row: gapIndex)] else {
+            return XCTFail("expected a gap row")
+        }
+        let offered = layout.contextGapActions(file: 0, gap: gap)
+        XCTAssertTrue(offered.contains { $0.name == "show all" })
+        XCTAssertTrue(offered.contains { $0.name == "20 more above" || $0.name == "20 more below" })
+        let gapTarget = layout.offset(of: DiffRowPosition(file: 0, row: gapIndex)) - layout.metrics.fileHeaderHeight
+        view.scroll(by: CGPoint(x: 0, y: gapTarget - top(view)))
+        view.layoutSubtreeIfNeeded()
+        let children = view.canvas.accessibilityChildren() as? [NSAccessibilityElement] ?? []
+        let gapElement = try XCTUnwrap(children.first {
+            $0.accessibilityLabel()?.contains("hidden") == true
+        })
+        let names = gapElement.accessibilityCustomActions()?.map(\.name) ?? []
+        XCTAssertEqual(Set(names), Set(offered.map(\.name)))
+        let showAll = try XCTUnwrap(gapElement.accessibilityCustomActions()?.first { $0.name == "show all" })
+        XCTAssertEqual(showAll.handler?(), true)
+        XCTAssertEqual(view.model?.expansion(ofFile: 0)?.isExpanded, true)
+
+        view.scroll(by: CGPoint(x: 0, y: -top(view)))
+        view.layoutSubtreeIfNeeded()
+        let after = view.canvas.accessibilityChildren() as? [NSAccessibilityElement] ?? []
+        let header = try XCTUnwrap(after.first {
+            $0.accessibilityCustomActions()?.contains { $0.name == "Hide extra context" } == true
+        })
+        let hide = try XCTUnwrap(header.accessibilityCustomActions()?.first { $0.name == "Hide extra context" })
+        XCTAssertEqual(hide.handler?(), true)
+        XCTAssertEqual(view.model?.expansion(ofFile: 0)?.isExpanded, false)
+
+        XCTAssertTrue(view.expandContext(.fromAbove, file: 0, gap: 1))
+        view.stickyHeader.file = 0
+        let sticky = try XCTUnwrap(view.stickyHeader.accessibilityCustomActions())
+        XCTAssertEqual(sticky.map(\.name), ["Hide extra context"])
+        XCTAssertEqual(sticky[0].handler?(), true)
+        XCTAssertEqual(view.model?.expansion(ofFile: 0)?.isExpanded, false)
+    }
+
+    private func threeHunkDocument() -> DiffDocument {
+        let oldLines = (1...90).map { "line \($0)" }
+        var newLines = oldLines
+        newLines[11] = "changed 12"
+        newLines[41] = "changed 42"
+        newLines[71] = "changed 72"
+        let old = Data((oldLines.joined(separator: "\n") + "\n").utf8)
+        let new = Data((newLines.joined(separator: "\n") + "\n").utf8)
+        return DiffDocument(files: [
+            DiffFileInput(oldPath: "f.rs", newPath: "f.rs", status: .modified,
+                          source: .contents(old: old, new: new)),
+        ])
+    }
+
+    private func point(_ view: DiffNSView, row: Int, column: CGFloat, file: Int = 0,
+                       side: DiffSide? = nil) -> CGPoint {
+        let layout = view.model ?? DiffLayout(document: view.document!, metrics: metrics)
+        let position = DiffRowPosition(file: file, row: row)
+        let shown = layout.column(side, inWidth: view.scrollView.contentView.bounds.width, file: file)
+        return CGPoint(x: layout.codeX(shown) + column * layout.metrics.advance,
+                       y: layout.offset(of: position) + layout.height(of: position) / 2)
+    }
+
+    private func point(_ view: DiffNSView, lineNumber: Int, column: CGFloat,
+                       side: DiffSide?) throws -> CGPoint {
+        let layout = try XCTUnwrap(view.model)
+        let row = try XCTUnwrap(layout.row(side: side ?? .old, lineNumber: lineNumber, inFile: 0))
+        return point(view, row: row, column: column, side: side)
+    }
+
+    private func click(_ view: DiffNSView, at point: CGPoint, clicks: Int = 1) throws {
+        try mouse(.leftMouseDown, view, at: point, clicks: clicks)
+        try mouse(.leftMouseUp, view, at: point, clicks: clicks)
+    }
+
+    private func mouse(_ type: NSEvent.EventType, _ view: DiffNSView, at point: CGPoint, clicks: Int) throws {
+        let event = try XCTUnwrap(NSEvent.mouseEvent(
+            with: type, location: view.canvas.convert(point, to: nil), modifierFlags: [], timestamp: 0,
+            windowNumber: view.window?.windowNumber ?? 0, context: nil, eventNumber: 0, clickCount: clicks,
+            pressure: 1))
+        switch type {
+        case .leftMouseDown: view.canvas.mouseDown(with: event)
+        case .leftMouseUp: view.canvas.mouseUp(with: event)
+        default: break
+        }
+    }
+
+    private func goToHunk(_ view: DiffNSView, hunk: Int) throws {
+        for _ in 0..<8 {
+            try press(view, "n")
+            guard let model = view.model else { continue }
+            guard let row = (0..<model.rowCount(inFile: 0)).first(where: {
+                model[DiffRowPosition(file: 0, row: $0)] == .hunkHeader(hunk: hunk)
+            }) else { continue }
+            if abs(top(view) + model.metrics.fileHeaderHeight
+                   - model.offset(of: DiffRowPosition(file: 0, row: row))) <= 2 {
+                return
+            }
+        }
+        XCTFail("hunk \(hunk) never reached the top")
+    }
+
+    private func press(_ view: DiffNSView, _ characters: String, code: UInt16 = 0,
+                       modifiers: NSEvent.ModifierFlags = []) throws {
+        let event = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0,
+            windowNumber: view.window?.windowNumber ?? 0, context: nil, characters: characters,
+            charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code))
+        view.keyDown(with: event)
+    }
+
+    private enum Arrow {
+        case up, down, left, right
+        var event: (characters: String, code: UInt16, flags: NSEvent.ModifierFlags) {
+            let (scalar, code): (Int, UInt16) = switch self {
+            case .up: (NSUpArrowFunctionKey, 126)
+            case .down: (NSDownArrowFunctionKey, 125)
+            case .left: (NSLeftArrowFunctionKey, 123)
+            case .right: (NSRightArrowFunctionKey, 124)
+            }
+            return (String(UnicodeScalar(UInt16(scalar))!), code, [.function, .numericPad])
+        }
+    }
+
+    private func press(_ view: DiffNSView, _ key: Arrow, _ modifiers: NSEvent.ModifierFlags = []) throws {
+        let event = key.event
+        try press(view, event.characters, code: event.code, modifiers: event.flags.union(modifiers))
     }
 }
 

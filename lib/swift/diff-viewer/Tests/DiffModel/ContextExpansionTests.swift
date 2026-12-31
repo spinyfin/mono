@@ -160,6 +160,28 @@ final class ContextExpansionTests: XCTestCase {
             new: sample.new, file: sample.file))
     }
 
+    func testParseDistinguishesUnusableContentsFromAMismatch() {
+        let sample = sample()
+        let other = Data("totally different\n".utf8)
+        let oversized = Data(repeating: 32, count: DiffContextContents.maximumBytes + 1)
+        if case .mismatch = DiffContextContents.parse(old: other, new: sample.new, file: sample.file) {
+        } else {
+            XCTFail("different text is a mismatch")
+        }
+        if case .unusable = DiffContextContents.parse(old: oversized, new: sample.new, file: sample.file) {
+        } else {
+            XCTFail("a too-large side is unusable, not a mismatch")
+        }
+        if case .unusable = DiffContextContents.parse(old: Data([0xFF, 0xFE]), new: sample.new, file: sample.file) {
+        } else {
+            XCTFail("non-UTF-8 is unusable, not a mismatch")
+        }
+        if case .ready = DiffContextContents.parse(old: sample.old, new: sample.new, file: sample.file) {
+        } else {
+            XCTFail("matching sides should parse")
+        }
+    }
+
     func testSideBySideExpandedRowsShareBothSides() throws {
         let sample = sample()
         var expansion = DiffFileExpansion(contents: try XCTUnwrap(

@@ -6,7 +6,10 @@ extension DiffNSView {
 
     /// A store for a new snapshot, when there is anything it could get.
     func contentStore(for document: DiffDocument) -> SyntaxStore? {
-        guard highlighter != nil || contents != nil else { return nil }
+        let hasLocalContext = document.files.contains {
+            $0.canRevealHiddenContext && $0.hasCompleteContents
+        }
+        guard highlighter != nil || contents != nil || hasLocalContext else { return nil }
         let store = SyntaxStore(document: document, highlighter: highlighter, contents: contents)
         store.onUpdate = { [weak self] in self?.apply($0) }
         return store

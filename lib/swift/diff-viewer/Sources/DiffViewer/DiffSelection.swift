@@ -98,8 +98,9 @@ extension DiffLayout {
         return string(of: line, inFile: file)
     }
 
-    /// The whole line, however much of it is drawn.
-    func string(of line: DiffLine, inFile file: Int) -> String {
+    /// The whole patch line. Revealed context must go through the row-aware
+    /// overload so the range is taken from the file contents, not the patch.
+    private func string(of line: DiffLine, inFile file: Int) -> String {
         String(decoding: bytes(of: line, inFile: file), as: UTF8.self)
     }
 

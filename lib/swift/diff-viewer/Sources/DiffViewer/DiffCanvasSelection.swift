@@ -19,7 +19,7 @@ enum DiffMovement {
 struct DiffDrag {
     let granularity: DiffGranularity
     /// The unit first pressed, which stays selected whichever way the drag goes.
-    let origin: DiffSelection
+    var origin: DiffSelection
     var event: NSEvent
     /// Keeps scrolling while the pointer rests outside the view.
     var timer: Timer?
@@ -169,7 +169,7 @@ extension DiffCanvasView {
         case .character:
             return caret
         case .word:
-            let string = layoutModel.string(of: line, inFile: position.row.file)
+            let string = layoutModel.string(of: line, inFile: position.row.file, at: position.row)
             let length = string.utf16.count
             guard length > 0 else { return caret }
             let word = NSAttributedString(string: string).doubleClick(at: min(position.offset, length - 1))
@@ -267,7 +267,7 @@ extension DiffCanvasView {
                     let isLast = fragIndex == laidOut.fragments.count - 1
                     if forward {
                         let offset = isLast && laidOut.text.isTruncated
-                            ? layoutModel.string(of: line, inFile: head.row.file).utf16.count
+                            ? layoutModel.string(of: line, inFile: head.row.file, at: head.row).utf16.count
                             : fragmentEnd(fragment, isLast: isLast, in: laidOut.text.string)
                         selection.head.offset = offset
                         selection.head.affinity = caretAffinity(offset: offset, fragment: fragment, isLast: isLast)
@@ -276,7 +276,8 @@ extension DiffCanvasView {
                         selection.head.affinity = .downstream
                     }
                 } else {
-                    selection.head.offset = forward ? layoutModel.string(of: line, inFile: head.row.file).utf16.count : 0
+                    selection.head.offset = forward
+                        ? layoutModel.string(of: line, inFile: head.row.file, at: head.row).utf16.count : 0
                     selection.head.affinity = .downstream
                 }
             }
@@ -300,7 +301,7 @@ extension DiffCanvasView {
     private func step(from head: DiffTextPosition, forward: Bool, side: DiffSide?, in layout: DiffLayout,
                       within: (String, Int) -> Int) -> DiffTextPosition {
         if let line = layout.line(at: head.row, side: side) {
-            let string = layout.string(of: line, inFile: head.row.file)
+            let string = layout.string(of: line, inFile: head.row.file, at: head.row)
             let length = string.utf16.count
             let offset = min(head.offset, length)
             if forward ? offset < length : offset > 0 {
@@ -309,7 +310,7 @@ extension DiffCanvasView {
         }
         guard let row = layout.lineRow(from: head.row, forward: forward, side: side),
               let line = layout.line(at: row, side: side) else { return head }
-        return DiffTextPosition(row: row, offset: forward ? 0 : layout.string(of: line, inFile: row.file).utf16.count)
+        return DiffTextPosition(row: row, offset: forward ? 0 : layout.string(of: line, inFile: row.file, at: row).utf16.count)
     }
 
     private func vertical(from head: DiffTextPosition, count: Int, x: CGFloat, side: DiffSide?,
@@ -337,7 +338,7 @@ extension DiffCanvasView {
             }
             guard let next = layout.lineRow(from: row, forward: forward, side: side) else {
                 guard let line = current else { return head }
-                let end = forward ? layout.string(of: line, inFile: row.file).utf16.count : 0
+                let end = forward ? layout.string(of: line, inFile: row.file, at: row).utf16.count : 0
                 return DiffTextPosition(row: row, offset: end)
             }
             remaining -= 1
@@ -358,7 +359,7 @@ extension DiffCanvasView {
         let fragment = laidOut.fragments[fragIndex]
         let isLast = fragIndex == laidOut.fragments.count - 1
         if laidOut.text.isTruncated, isLast, x >= fragment.width {
-            return (layout.string(of: line, inFile: row.file).utf16.count, .downstream)
+            return (layout.string(of: line, inFile: row.file, at: row).utf16.count, .downstream)
         }
         let upper = fragmentEnd(fragment, isLast: isLast, in: laidOut.text.string)
         let raw = x >= fragment.width

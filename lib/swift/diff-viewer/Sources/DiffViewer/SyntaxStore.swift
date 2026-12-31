@@ -37,9 +37,10 @@ final class SyntaxStore {
     }
 
     private enum Outcome: Sendable {
-        case colors(DiffSyntaxHighlights, old: Data?, new: Data?)
+        case colors(DiffSyntaxHighlights, parse: DiffContextContents.Parse?)
         case computed(DiffDocument, columns: Int)
-        case context(old: Data, new: Data)
+        case context(DiffContextContents)
+        case contextUnusable
         case rejected
         case failed
     }
@@ -55,10 +56,11 @@ final class SyntaxStore {
         /// Sides a cancelled contents fetch should ask for again if the file
         /// returns to the viewport.
         var fetchingSides: DiffSides?
-        var oldFile: FileSyntaxHighlights?
-        var newFile: FileSyntaxHighlights?
         /// The old side was asked for so hidden context can be named.
         var askedForContext = false
+        /// Hidden context has already been published, so a colour rebuild must
+        /// not show the loading row or replace the expansion.
+        var publishedContext = false
     }
 
     /// Jobs running at once. Requests to the host are not limited here.
@@ -112,6 +114,7 @@ final class SyntaxStore {
                 // Recreate evicted colour from the retained document. Computed
                 // diffs keep their geometry and do not request contents again.
                 records[file]?.colored = false
+                records[file]?.askedForContext = false
                 records[file]?.job = record.document.files[0].hasCompleteContents ? .complete : .hunks
             } else if let record = records[file], record.task == nil, record.job == nil,
                       let sides = record.fetchingSides {
@@ -126,9 +129,13 @@ final class SyntaxStore {
         let side: DiffSide = line.kind == .deletion ? .old : .new
         guard let address = line.address(in: record.document.files[0].id, side: side) else { return [] }
         if let spans = colors[file]?[address], !spans.isEmpty { return spans }
-        let highlights = side == .old ? record.oldFile : record.newFile
+        let highlights = side == .old ? colors.fileHighlights(of: file).old : colors.fileHighlights(of: file).new
         let fileSpans = highlights.map { $0[address.lineNumber] } ?? []
         return fileSpans.isEmpty ? [] : Array(fileSpans)
+    }
+
+    func fileHighlights(of file: Int) -> (old: FileSyntaxHighlights?, new: FileSyntaxHighlights?) {
+        colors.fileHighlights(of: file)
     }
 
     // MARK: Steps
@@ -143,8 +150,12 @@ final class SyntaxStore {
         }
         if highlighter != nil, !planned.hunks.isEmpty {
             records[file]?.job = planned.hasCompleteContents ? .complete : .hunks
-        } else if wantsContext(forFile: file), !planned.hasCompleteContents {
-            requestContext(forFile: file)
+        } else if wantsContext(forFile: file) {
+            if planned.hasCompleteContents {
+                records[file]?.job = .complete
+            } else {
+                requestContext(forFile: file)
+            }
         }
     }
 
@@ -163,7 +174,8 @@ final class SyntaxStore {
         guard contents != nil else { return }
         guard wantsBase(forFile: file) || wantsContext(forFile: file) else { return }
         records[file]?.askedForContext = true
-        if wantsContext(forFile: file),
+        if records[file]?.publishedContext != true,
+           wantsContext(forFile: file),
            let planned = records[file]?.document.files[0],
            DiffFileExpansion.loading(file: planned).gaps.contains(where: { $0.count > 0 }) {
             onUpdate?(.contextLoading(file: file))
@@ -217,19 +229,17 @@ final class SyntaxStore {
         runningJobs -= 1
         records[file]?.task = nil
         switch outcome {
-        case let .colors(highlights, old, new):
+        case let .colors(highlights, parse):
             let hadColor = colors[file]?.isEmpty == false
-            colors.insert(highlights.lines, for: file)
+            colors.insert(highlights.lines, oldFile: highlights.oldFile, newFile: highlights.newFile, for: file)
             records[file]?.colored = true
-            records[file]?.oldFile = highlights.oldFile
-            records[file]?.newFile = highlights.newFile
             if !highlights.lines.isEmpty || hadColor { onUpdate?(.colored(file: file)) }
             if case .hunks = job {
                 if (Self.canUseBase(highlights) && wantsBase(forFile: file)) || wantsContext(forFile: file) {
                     requestContext(forFile: file)
                 }
             } else {
-                publishContext(old: old, new: new, forFile: file)
+                publishParse(parse, forFile: file)
             }
         case let .computed(computed, columns):
             records[file]?.document = computed
@@ -237,8 +247,10 @@ final class SyntaxStore {
                 records[file]?.job = .complete
             }
             onUpdate?(.computed(file: file, document: computed, columns: columns))
-        case let .context(old, new):
-            publishContext(old: old, new: new, forFile: file)
+        case let .context(contents):
+            publishParse(.ready(contents), forFile: file)
+        case .contextUnusable:
+            publishParse(.unusable, forFile: file)
         case .rejected:
             onUpdate?(.rejected(file: file))
         case .failed:
@@ -249,17 +261,21 @@ final class SyntaxStore {
         startJobs()
     }
 
-    private func publishContext(old: Data?, new: Data?, forFile file: Int) {
-        guard let old, let planned = records[file]?.document.files[0],
-              planned.canRevealHiddenContext, !planned.hasCompleteContents else { return }
-        guard let contents = DiffContextContents.make(old: old, new: new ?? Data(), file: planned) else {
-            onUpdate?(.rejected(file: file))
-            return
-        }
-        if contents.gaps.contains(where: { $0.count > 0 }) {
-            onUpdate?(.context(file: file, contents: contents))
-        } else {
+    private func publishParse(_ parse: DiffContextContents.Parse?, forFile file: Int) {
+        guard let parse else { return }
+        switch parse {
+        case let .ready(contents):
+            records[file]?.publishedContext = true
+            if contents.gaps.contains(where: { $0.count > 0 }) {
+                onUpdate?(.context(file: file, contents: contents))
+            } else {
+                onUpdate?(.contextUnavailable(file: file))
+            }
+        case .unusable:
+            records[file]?.publishedContext = true
             onUpdate?(.contextUnavailable(file: file))
+        case .mismatch:
+            onUpdate?(.rejected(file: file))
         }
     }
 
@@ -275,7 +291,6 @@ final class SyntaxStore {
 
     private func wantsContext(forFile file: Int) -> Bool {
         records[file]?.document.files[0].canRevealHiddenContext == true
-            && records[file]?.document.files[0].hasCompleteContents == false
     }
 
     // MARK: Off the main thread
@@ -289,11 +304,14 @@ final class SyntaxStore {
         case .hunks:
             break
         case let .base(base), let .contextBase(base):
+            if base.count > DiffContextContents.maximumBytes { return .contextUnusable }
             guard case let .applied(derived) = document.applyPatch(of: file, toBase: base) else { return .rejected }
+            if let derived, derived.count > DiffContextContents.maximumBytes { return .contextUnusable }
             old = base
             new = derived
             if case .contextBase = job {
-                return derived.map { .context(old: base, new: $0) } ?? .context(old: base, new: Data())
+                return parseOutcome(DiffContextContents.parse(old: base, new: derived ?? Data(), file: file))
+                    ?? .failed
             }
         case .complete:
             old = document.fullContent(for: file, side: .old)
@@ -304,18 +322,31 @@ final class SyntaxStore {
             let computed = DiffDocument(files: [input])
             return .computed(computed, columns: DiffLayout.widestLine(in: computed, wrappingMarkdown: false))
         }
+        let parse = contextParse(old: old, new: new, file: file)
         do {
             guard let highlighter else {
-                if let old, let new { return .context(old: old, new: new) }
-                return .failed
+                return parseOutcome(parse) ?? .failed
             }
             let highlights = try await highlighter.highlights(
                 document: document, file: file.id, oldContents: old, newContents: new,
                 language: language(of: file.id))
-            return .colors(highlights, old: old, new: new)
+            return .colors(highlights, parse: parse)
         } catch {
-            if let old, let new { return .context(old: old, new: new) }
-            return .failed
+            return parseOutcome(parse) ?? .failed
+        }
+    }
+
+    private nonisolated static func contextParse(old: Data?, new: Data?, file: DiffFile) -> DiffContextContents.Parse? {
+        guard file.canRevealHiddenContext, let old else { return nil }
+        return DiffContextContents.parse(old: old, new: new ?? Data(), file: file)
+    }
+
+    private nonisolated static func parseOutcome(_ parse: DiffContextContents.Parse?) -> Outcome? {
+        switch parse {
+        case let .ready(contents): return .context(contents)
+        case .unusable: return .contextUnusable
+        case .mismatch: return .rejected
+        case nil: return nil
         }
     }
 

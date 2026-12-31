@@ -7,6 +7,8 @@ import DiffModel
 final class SyntaxSpanCache {
     private struct Entry {
         let lines: [DiffLineAddress: [SyntaxSpan]]
+        let oldFile: FileSyntaxHighlights?
+        let newFile: FileSyntaxHighlights?
         let spanBytes: Int
         let cost: Int
         var used: UInt64
@@ -28,6 +30,11 @@ final class SyntaxSpanCache {
 
     subscript(file: Int) -> [DiffLineAddress: [SyntaxSpan]]? { entries[file]?.lines }
 
+    func fileHighlights(of file: Int) -> (old: FileSyntaxHighlights?, new: FileSyntaxHighlights?) {
+        guard let entry = entries[file] else { return (nil, nil) }
+        return (entry.oldFile, entry.newFile)
+    }
+
     func need(_ files: [Int]) {
         wanted = Set(files)
         for file in files.reversed() {
@@ -37,14 +44,20 @@ final class SyntaxSpanCache {
         trim()
     }
 
-    func insert(_ lines: [DiffLineAddress: [SyntaxSpan]], for file: Int) {
+    func insert(_ lines: [DiffLineAddress: [SyntaxSpan]],
+                oldFile: FileSyntaxHighlights? = nil,
+                newFile: FileSyntaxHighlights? = nil,
+                for file: Int) {
         remove(file)
-        let payload = lines.values.reduce(0) { $0 + $1.capacity * MemoryLayout<SyntaxSpan>.stride }
+        let linePayload = lines.values.reduce(0) { $0 + $1.capacity * MemoryLayout<SyntaxSpan>.stride }
+        let filePayload = (oldFile?.cacheByteCost ?? 0) + (newFile?.cacheByteCost ?? 0)
+        let payload = linePayload + filePayload
         // Array allocation headers, dictionary buckets, and entry bookkeeping.
         let cost = payload + lines.count * 32 + lines.capacity *
             (MemoryLayout<DiffLineAddress>.stride + MemoryLayout<[SyntaxSpan]>.stride + 16) + 256
         clock &+= 1
-        entries[file] = Entry(lines: lines, spanBytes: payload, cost: cost, used: clock)
+        entries[file] = Entry(lines: lines, oldFile: oldFile, newFile: newFile,
+                              spanBytes: payload, cost: cost, used: clock)
         byteCount += cost
         spanBytes += payload
         trim()

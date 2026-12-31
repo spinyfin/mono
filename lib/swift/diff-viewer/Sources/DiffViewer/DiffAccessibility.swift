@@ -4,11 +4,16 @@ import DiffModel
 /// A file header as VoiceOver presses it.
 final class DiffHeaderElement: NSAccessibilityElement {
     var press: (@MainActor () -> Void)?
+    var actions: [NSAccessibilityCustomAction] = []
 
     override func accessibilityPerformPress() -> Bool {
         guard let press else { return false }
         MainActor.assumeIsolated { press() }
         return true
+    }
+
+    override func accessibilityCustomActions() -> [NSAccessibilityCustomAction]? {
+        actions.isEmpty ? nil : actions
     }
 }
 
@@ -101,7 +106,7 @@ extension DiffLayout {
             parts.append(change)
         }
         if let label = mostlyMoved(ofFile: index)?.label { parts.append(label) }
-        if let note = headerNote(ofFile: index) { parts.append(note) }
+        if let note = headerNote(ofFile: index) { parts.append(note.text) }
         parts.append(collapsed.contains(index) ? "collapsed" : "expanded")
         return parts.joined(separator: ", ")
     }
@@ -152,6 +157,15 @@ extension DiffCanvasView {
             header.press = { [weak self] in self?.onClickHeader?(row.file) }
             header.setAccessibilityRole(.button)
             header.setAccessibilityLabel(description)
+            if layout.headerNote(ofFile: row.file) == .hideExtraContext {
+                let file = row.file
+                header.actions = [
+                    NSAccessibilityCustomAction(name: DiffLayout.HeaderNote.hideExtraContext.text) { [weak self] in
+                        MainActor.assumeIsolated { self?.onResetContext?(file) }
+                        return true
+                    },
+                ]
+            }
             element = header
         } else if case let .contextGap(gap) = layout[row] {
             let button = DiffHeaderElement()
@@ -160,6 +174,15 @@ extension DiffCanvasView {
             }
             button.setAccessibilityRole(.button)
             button.setAccessibilityLabel(description)
+            let file = row.file
+            button.actions = layout.contextGapActions(file: file, gap: gap).map { action in
+                NSAccessibilityCustomAction(name: action.name) { [weak self] in
+                    MainActor.assumeIsolated {
+                        self?.onClickContext?(DiffContextHit(frame: .zero, file: file, gap: gap, amount: action.amount))
+                    }
+                    return true
+                }
+            }
             element = button
         } else if let destination = moveDestination(for: row, in: layout) {
             let button = DiffHeaderElement()
@@ -219,5 +242,17 @@ extension StickyHeaderView {
         guard let file else { return false }
         onClick?(file)
         return true
+    }
+
+    package override func accessibilityCustomActions() -> [NSAccessibilityCustomAction]? {
+        guard let layoutModel, let file, file < layoutModel.fileCount,
+              layoutModel.headerNote(ofFile: file) == .hideExtraContext else { return nil }
+        let target = file
+        return [
+            NSAccessibilityCustomAction(name: DiffLayout.HeaderNote.hideExtraContext.text) { [weak self] in
+                MainActor.assumeIsolated { self?.onResetContext?(target) }
+                return true
+            },
+        ]
     }
 }

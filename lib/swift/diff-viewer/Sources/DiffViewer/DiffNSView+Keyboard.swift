@@ -129,10 +129,17 @@ extension DiffNSView: NSUserInterfaceValidations {
     private func showHunk(forward: Bool) {
         guard let model, model.fileCount > 0, let current = currentFile else { return }
         let top = scrollView.contentView.bounds.minY
-        // Near the end several hunks share one offset, so step from the last one shown.
-        let last = hunkCursor.flatMap { abs($0.offset - top) <= 0.5 ? $0.row : nil }
         // Where a hunk's header sits below the file's own, held at the top.
         func offset(_ row: DiffRowPosition) -> CGFloat { model.offset(of: row) - model.metrics.fileHeaderHeight }
+        // Near the end several hunks share one offset, so step from the last one shown.
+        let last = hunkCursor.flatMap { cursor -> DiffRowPosition? in
+            if abs(cursor.offset - top) <= 2 { return cursor.row }
+            if cursor.row.row < model.rowCount(inFile: cursor.row.file),
+               abs(offset(cursor.row) - top) <= 2 {
+                return cursor.row
+            }
+            return nil
+        }
         func isBeyond(_ row: DiffRowPosition) -> Bool {
             if let last {
                 let order = (row.file, row.row)

@@ -242,13 +242,13 @@ struct RowPainter {
         if let old = file.oldMode, let new = file.newMode, old != new { notes.append("\(old) → \(new)") }
         var resetContext: CGRect?
         if let note = layout.headerNote(ofFile: index) {
-            if note == "Hide extra context" {
-                let badgeWidth = width(of: LineText.layOut(note, font: metrics.font)) + 8
+            if note == .hideExtraContext {
+                let badgeWidth = width(of: LineText.layOut(note.text, font: metrics.font)) + 8
                 right -= badgeWidth
-                resetContext = drawBadge(note, x: right, in: band).frame
+                resetContext = drawBadge(note.text, x: right, in: band).frame
                 right -= metrics.advance
             } else {
-                notes.append(note)
+                notes.append(note.text)
             }
         }
         for note in notes {

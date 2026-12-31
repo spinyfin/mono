@@ -49,30 +49,42 @@ package struct DiffContextContents: Sendable {
     package var oldLineCount: Int { oldLines.count }
     package var newLineCount: Int { newLines.count }
 
-    /// Nil when the sides are too large, not UTF-8, or the hidden lines do not
-    /// match on both sides. Never invents text for a gap that cannot be proven.
-    package static func make(old: Data, new: Data, file: DiffFile) -> DiffContextContents? {
-        guard old.count <= maximumBytes, new.count <= maximumBytes else { return nil }
+    /// Too large or not UTF-8 is not a patch mismatch: the diff may still be valid.
+    package enum Parse: Sendable {
+        case ready(DiffContextContents)
+        case unusable
+        case mismatch
+    }
+
+    /// Classifies the sides so a too-large file is not reported as a mismatch.
+    package static func parse(old: Data, new: Data, file: DiffFile) -> Parse {
+        guard old.count <= maximumBytes, new.count <= maximumBytes else { return .unusable }
         let oldBytes = Array(old)
         let newBytes = Array(new)
-        guard isUTF8Text(oldBytes), isUTF8Text(newBytes) else { return nil }
+        guard isUTF8Text(oldBytes), isUTF8Text(newBytes) else { return .unusable }
         let oldLines = splitFileLines(oldBytes, in: 0..<oldBytes.count)
         let newLines = splitFileLines(newBytes, in: 0..<newBytes.count)
         guard let gaps = DiffContextGaps.gaps(
             in: file, oldLineCount: oldLines.count, newLineCount: newLines.count)
-        else { return nil }
+        else { return .mismatch }
         for gap in gaps where gap.count > 0 {
             for offset in 0..<gap.count {
                 let oldLine = oldLines[gap.oldStart + offset - 1]
                 let newLine = newLines[gap.newStart + offset - 1]
                 guard content(oldBytes, oldLine).elementsEqual(content(newBytes, newLine)),
                       oldLine.hasNoFinalNewline == newLine.hasNoFinalNewline else {
-                    return nil
+                    return .mismatch
                 }
             }
         }
-        return DiffContextContents(oldBytes: oldBytes, newBytes: newBytes,
-                                   oldLines: oldLines, newLines: newLines, gaps: gaps)
+        return .ready(DiffContextContents(oldBytes: oldBytes, newBytes: newBytes,
+                                          oldLines: oldLines, newLines: newLines, gaps: gaps))
+    }
+
+    /// Nil when the sides are unusable or the hidden lines do not match.
+    package static func make(old: Data, new: Data, file: DiffFile) -> DiffContextContents? {
+        if case let .ready(contents) = parse(old: old, new: new, file: file) { return contents }
+        return nil
     }
 
     package func line(in gap: DiffContextGap, offset: Int) -> DiffLine {

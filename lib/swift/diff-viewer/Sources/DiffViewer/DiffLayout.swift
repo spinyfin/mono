@@ -59,13 +59,6 @@ package struct DiffLayout {
         self.viewportWidth = viewportWidth
         counts = document.files.map(Self.counts(of:))
         numberDigits = Self.digits(for: document.files)
-        for (index, file) in document.files.enumerated() {
-            if let contents = Self.contextContents(in: document, file: file) {
-                expansions[index] = DiffFileExpansion(contents: contents)
-                numberDigits = max(numberDigits, Self.digits(forLineCount: max(contents.oldLineCount,
-                                                                              contents.newLineCount)))
-            }
-        }
         projection = DiffRowProjection(document: document, mode: mode, collapsedFiles: collapsed,
                                        expansions: expansions)
         heights = DiffHeightIndex(files: [])
@@ -164,12 +157,6 @@ package struct DiffLayout {
         staleWrappingFiles.remove(index)
         let previousDigits = numberDigits
         numberDigits = max(numberDigits, Self.digits(for: computedDocument.files))
-        let computedFile = computedDocument.files[0]
-        if let contents = Self.contextContents(in: computedDocument, file: computedFile) {
-            expansions[index] = DiffFileExpansion(contents: contents)
-            numberDigits = max(numberDigits, Self.digits(forLineCount: max(contents.oldLineCount,
-                                                                          contents.newLineCount)))
-        }
         rebuildRows(ofFile: index)
         if numberDigits != previousDigits, hasWrappingFile {
             staleWrappingFiles.removeAll()
@@ -184,14 +171,50 @@ package struct DiffLayout {
     }
 
     /// What a file's header says about where its colour or its diff came from.
-    package func headerNote(ofFile index: Int) -> String? {
+    package enum HeaderNote: Equatable {
+        case mismatch
+        case hideExtraContext
+        case computedFromContents
+
+        package var text: String {
+            switch self {
+            case .mismatch: return "File contents do not match the patch"
+            case .hideExtraContext: return "Hide extra context"
+            case .computedFromContents: return "Computed from file contents"
+            }
+        }
+    }
+
+    package func headerNote(ofFile index: Int) -> HeaderNote? {
         if rejected.contains(index) || document.files[index].baseRejection != nil {
-            return "File contents do not match the patch"
+            return .mismatch
         }
         if expansions[index]?.isExpanded == true {
-            return "Hide extra context"
+            return .hideExtraContext
         }
-        return computed[index]?.files[0].hunks.isEmpty == false ? "Computed from file contents" : nil
+        return computed[index]?.files[0].hunks.isEmpty == false ? .computedFromContents : nil
+    }
+
+    /// VoiceOver names for the current expand offers of a gap.
+    package func contextGapActions(file: Int, gap: Int) -> [(name: String, amount: DiffContextExpand)] {
+        guard let expansion = expansion(ofFile: file) else { return [] }
+        let offers = expansion.offers(gap: gap)
+        var actions: [(String, DiffContextExpand)] = []
+        if offers.fromAbove { actions.append(("20 more below", .fromAbove)) }
+        if offers.fromBelow { actions.append(("20 more above", .fromBelow)) }
+        if offers.all { actions.append(("show all", .all)) }
+        return actions
+    }
+
+    /// Builds hidden-context rows from contents the document already holds, for
+    /// one file. The view loads this off the main thread through SyntaxStore;
+    /// tests that construct a layout directly call it themselves.
+    package mutating func loadDocumentContext(ofFile index: Int) {
+        let source = source(ofFile: index)
+        let file = source.document.files[source.index]
+        if let contents = Self.contextContents(in: source.document, file: file) {
+            setContextContents(contents, ofFile: index)
+        }
     }
 
     package mutating func setContextLoading(file index: Int) {
@@ -253,14 +276,21 @@ package struct DiffLayout {
         for (index, computedDocument) in computed {
             layout.replaceFile(at: index, with: computedDocument)
         }
+        let previousDigits = layout.numberDigits
         for (index, expansion) in expansions {
             layout.expansions[index] = expansion
-            layout.rebuildRows(ofFile: index)
             if let contents = expansion.contents {
                 layout.numberDigits = max(layout.numberDigits,
                                           Self.digits(forLineCount: max(contents.oldLineCount,
                                                                         contents.newLineCount)))
             }
+        }
+        for index in expansions.keys.sorted() {
+            layout.rebuildRows(ofFile: index)
+        }
+        if layout.numberDigits != previousDigits, layout.hasWrappingFile {
+            layout.staleWrappingFiles.removeAll()
+            layout.rebuildWrappingHeights()
         }
         return layout
     }
@@ -525,12 +555,69 @@ package struct DiffLayout {
 
     package func remapped(_ selection: DiffSelection, onto new: DiffLayout) -> DiffSelection? {
         func remap(_ position: DiffTextPosition) -> DiffTextPosition? {
-            new.position(of: anchor(of: position.row)).map {
-                DiffTextPosition(row: $0, offset: position.offset, affinity: position.affinity)
+            let file = position.row.file
+            guard file < fileCount, file < new.fileCount else { return nil }
+            let oldCount = rowCount(inFile: file)
+            if oldCount == 0 {
+                let newCount = new.rowCount(inFile: file)
+                return DiffTextPosition(file: file, row: min(position.row.row, newCount),
+                                        offset: position.offset, affinity: position.affinity)
             }
+            if position.row.row >= oldCount {
+                let last = DiffRowPosition(file: file, row: oldCount - 1)
+                if let mappedLast = new.position(of: anchor(of: last))
+                    ?? new.nearestSurvivingLine(from: last, in: self) {
+                    return DiffTextPosition(file: mappedLast.file, row: mappedLast.row + 1,
+                                            offset: 0, affinity: position.affinity)
+                }
+                return DiffTextPosition(file: file, row: new.rowCount(inFile: file),
+                                        offset: 0, affinity: position.affinity)
+            }
+            if let mapped = new.position(of: anchor(of: position.row)) {
+                return DiffTextPosition(row: mapped, offset: position.offset, affinity: position.affinity)
+            }
+            guard let nearest = new.nearestSurvivingLine(from: position.row, in: self) else { return nil }
+            return DiffTextPosition(row: nearest, offset: position.offset, affinity: position.affinity)
         }
-        guard let start = remap(selection.anchor), let head = remap(selection.head) else { return nil }
-        return DiffSelection(anchor: start, head: head, side: selection.side)
+        let start = remap(selection.anchor)
+        let head = remap(selection.head)
+        if let start, let head {
+            return DiffSelection(anchor: start, head: head, side: selection.side)
+        }
+        if let start { return DiffSelection(caret: start, side: selection.side) }
+        if let head { return DiffSelection(caret: head, side: selection.side) }
+        return nil
+    }
+
+    func nearestSurvivingLine(from oldRow: DiffRowPosition, in previous: DiffLayout) -> DiffRowPosition? {
+        let file = oldRow.file
+        guard file < fileCount, file < previous.fileCount,
+              oldRow.row < previous.rowCount(inFile: file) else {
+            guard file < fileCount, rowCount(inFile: file) > 0 else { return nil }
+            return DiffRowPosition(file: file, row: min(oldRow.row, rowCount(inFile: file) - 1))
+        }
+        switch previous[oldRow] {
+        case let .lines(hunk, _, _):
+            return firstLine(ofHunk: hunk, inFile: file)
+        case let .expandedContext(gap, offset):
+            if let gapInfo = contextGap(gap, inFile: file) {
+                let number = gapInfo.oldStart + offset
+                if let row = row(side: .old, lineNumber: number, inFile: file) {
+                    return DiffRowPosition(file: file, row: row)
+                }
+                return coveringGapRow(file: file, side: .old, lineNumber: number)
+                    ?? nearestShownLine(file: file, side: .old, number: number)
+            }
+        case let .hunkHeader(hunk):
+            return firstLine(ofHunk: hunk, inFile: file)
+        case let .contextGap(gap):
+            return position(of: previous.anchor(of: oldRow))
+                ?? firstLine(ofHunk: gap, inFile: file)
+        default:
+            break
+        }
+        let last = max(0, rowCount(inFile: file) - 1)
+        return DiffRowPosition(file: file, row: min(oldRow.row, last))
     }
 
     /// Where a file starts, including the space above its header.
