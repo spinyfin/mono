@@ -1589,9 +1589,36 @@ fn dropping_shared_work_records_a_final_decision_for_every_origin() {
         params![fixture.split, other, now_string()],
     )
     .unwrap();
+    let saved = crate::candidate_tasks::get_candidate_in_tx(&conn, &fixture.split)
+        .unwrap()
+        .unwrap();
+    let mut parts = crate::left_out_work::candidate_parts(&conn, &saved).unwrap();
+    parts[0].fits_one_pr = false;
+    crate::left_out_work::store_outcome(&conn, &fixture.split, &ProposedOutcome::File { parts }).unwrap();
+    crate::candidate_review::enqueue_candidate_review_in_transaction(&conn, &fixture.split, Some(&fixture.execution))
+        .unwrap();
+    let tx = conn.transaction().unwrap();
+    crate::left_out_filing::file_candidate_in_tx(&mut PendingEvents::new(), &tx, &fixture.split, "human").unwrap();
+    tx.commit().unwrap();
+    let approved: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM metadata WHERE key = ?1)",
+            [crate::left_out_filing::approval_key(&fixture.split)],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap();
+    assert!(approved);
     let tx = conn.transaction().unwrap();
     crate::left_out_work::drop_candidate_in_tx(&mut PendingEvents::new(), &tx, &fixture.split, "human").unwrap();
     tx.commit().unwrap();
+    let approved: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM metadata WHERE key = ?1)",
+            [crate::left_out_filing::approval_key(&fixture.split)],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!approved, "dropping shared work revokes the earlier filing approval");
     let candidate = crate::candidate_tasks::get_candidate_in_tx(&conn, &fixture.split)
         .unwrap()
         .unwrap();
@@ -1748,4 +1775,54 @@ fn a_design_seed_does_not_move_later_single_pr_parts_into_its_project() {
     assert_eq!(tasks[1].kind, TaskKind::Chore);
     assert!(tasks[1].project_id.is_none(), "the origin has no project");
     assert!(blockers(&fixture.db, &tasks[1].id).contains(&tasks[0].id));
+}
+
+#[test]
+fn a_covered_oversized_part_does_not_delay_its_uncovered_successor() {
+    let fixture = leftovers();
+    let (product, mut parts) = {
+        let conn = fixture.db.connect().unwrap();
+        let candidate = crate::candidate_tasks::get_candidate_in_tx(&conn, &fixture.split)
+            .unwrap()
+            .unwrap();
+        (
+            candidate.product_id.clone(),
+            crate::left_out_work::candidate_parts(&conn, &candidate).unwrap(),
+        )
+    };
+    let covering = fixture
+        .db
+        .create_chore(
+            CreateChoreInput::builder()
+                .product_id(product)
+                .name(&parts[0].title)
+                .description(&parts[0].brief)
+                .build(),
+        )
+        .unwrap();
+    parts[0].fits_one_pr = false;
+    let expected_title = parts[1].title.clone();
+    let mut conn = fixture.db.connect().unwrap();
+    crate::left_out_work::store_outcome(&conn, &fixture.split, &ProposedOutcome::File { parts }).unwrap();
+    assert!(
+        crate::candidate_review::enqueue_candidate_review_in_transaction(
+            &conn,
+            &fixture.split,
+            Some(&fixture.execution)
+        )
+        .unwrap()
+        .is_some()
+    );
+    let tx = conn.transaction().unwrap();
+    let mut pending = PendingEvents::new();
+    crate::left_out_filing::file_candidate_in_tx(&mut pending, &tx, &fixture.split, "human").unwrap();
+    crate::left_out_filing::file_candidate_in_tx(&mut pending, &tx, &fixture.split, "human").unwrap();
+    tx.commit().unwrap();
+    drop(conn);
+    let filed = created_via(&fixture.db, "candidate:%");
+    assert_eq!(filed.len(), 1);
+    assert_eq!(filed[0].name, expected_title);
+    assert_eq!(filed[0].status, TaskStatus::Blocked);
+    assert!(blockers(&fixture.db, &filed[0].id).contains(&covering.id));
+    assert!(blockers(&fixture.db, &filed[0].id).contains(&fixture.origin));
 }

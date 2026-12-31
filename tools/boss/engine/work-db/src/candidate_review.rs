@@ -490,6 +490,15 @@ pub(crate) fn finish_candidate_review_in_transaction(
     reason: &str,
     withdrawn_reason: &str,
 ) -> Result<()> {
+    let closed: bool = tx.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM candidate_tasks WHERE id = ?1
+         AND state IN ('unreviewed', 'kept') AND closure_reason IS NULL AND accepted_task_id IS NULL)",
+        [candidate_id],
+        |row| row.get(0),
+    )?;
+    if closed {
+        crate::left_out_filing::cancel_approval(tx, candidate_id)?;
+    }
     let review: Option<(Option<String>, Option<String>, Option<String>)> = tx
         .query_row(
             "SELECT r.event_id, r.verdict, q.id
@@ -759,6 +768,7 @@ pub(crate) fn resolve_in_tx(
                  WHERE id = ?1 AND state = 'unreviewed' AND closure_reason IS NULL",
                 params![candidate.id, reject_reason.as_deref(), now],
             )?;
+            crate::left_out_filing::cancel_approval(tx, &candidate.id)?;
         }
         Verdict::Raise => {
             let question = question.as_ref().expect("RAISE requires a question");

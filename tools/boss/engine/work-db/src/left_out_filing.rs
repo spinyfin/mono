@@ -8,6 +8,17 @@ use crate::left_out_work::candidate_parts;
 use boss_protocol::{CREATED_VIA_CANDIDATE_PREFIX, CreationTrigger, FollowupPart};
 use std::collections::HashSet;
 
+const APPROVAL_PREFIX: &str = "file-after-split:";
+
+pub(crate) fn approval_key(candidate_id: &str) -> String {
+    format!("{APPROVAL_PREFIX}{candidate_id}")
+}
+
+pub(crate) fn cancel_approval(conn: &Connection, candidate_id: &str) -> Result<()> {
+    conn.execute("DELETE FROM metadata WHERE key = ?1", [approval_key(candidate_id)])?;
+    Ok(())
+}
+
 pub(crate) fn part_duplicate(
     conn: &Connection,
     candidate: &CandidateTask,
@@ -56,10 +67,17 @@ pub(crate) fn file_candidate_in_tx(
         return Ok(());
     }
     let parts = candidate_parts(tx, &candidate)?;
-    if parts.iter().any(|part| !part.fits_one_pr) && awaiting_split(tx, candidate_id)? {
+    let mut requires_split = false;
+    for part in &parts {
+        if !part.fits_one_pr && part_duplicate(tx, &candidate, part)?.is_none() {
+            requires_split = true;
+            break;
+        }
+    }
+    if requires_split && awaiting_split(tx, candidate_id)? {
         tx.execute(
             "INSERT OR REPLACE INTO metadata(key, value) VALUES (?1, ?2)",
-            params![format!("file-after-split:{candidate_id}"), actor],
+            params![approval_key(candidate_id), actor],
         )?;
         return Ok(());
     }
@@ -173,10 +191,18 @@ pub(crate) fn file_ready_in_tx(conn: &Connection, pending: &mut PendingEvents) -
         .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (key, actor) in approvals {
-        let id = key.trim_start_matches("file-after-split:");
+        let id = key.trim_start_matches(APPROVAL_PREFIX);
         let Some(candidate) = get_candidate_in_tx(conn, id)? else {
+            cancel_approval(conn, id)?;
             continue;
         };
+        if !matches!(candidate.state.as_str(), "unreviewed" | "kept")
+            || candidate.closure_reason.is_some()
+            || candidate.accepted_task_id.is_some()
+        {
+            cancel_approval(conn, id)?;
+            continue;
+        }
         let ready = candidate.state == "kept" || (candidate.state == "unreviewed" && !awaiting_split(conn, id)?);
         if !ready {
             continue;
@@ -185,11 +211,11 @@ pub(crate) fn file_ready_in_tx(conn: &Connection, pending: &mut PendingEvents) -
             crate::left_out_work::stored_outcome(conn, id)?,
             Some(boss_protocol::ProposedOutcome::File { .. })
         ) {
-            conn.execute("DELETE FROM metadata WHERE key = ?1", [&key])?;
+            cancel_approval(conn, id)?;
             continue;
         }
         file_candidate_in_tx(pending, conn, id, &actor)?;
-        conn.execute("DELETE FROM metadata WHERE key = ?1", [&key])?;
+        cancel_approval(conn, id)?;
     }
     Ok(())
 }
