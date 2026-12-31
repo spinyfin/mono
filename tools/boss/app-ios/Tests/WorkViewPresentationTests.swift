@@ -21,6 +21,7 @@ private final class StubBoardTransport: BoardTransport, Sendable {
     private let capabilityHandler: @Sendable (String) async -> Bool
     private let guideHandler: @Sendable (String, Bool) async throws -> Boss_Client_V1_GetReviewGuideResponse
     private let mergeHandler: @Sendable (RecordedMergeRequest) async throws -> Boss_Client_V1_MergeWhenReadyResponse
+    private let documentHandler: @Sendable (String) async throws -> String
     private let guideOpens = Mutex<[Bool]>([])
     private let mergeCalls = Mutex<[RecordedMergeRequest]>([])
 
@@ -37,6 +38,9 @@ private final class StubBoardTransport: BoardTransport, Sendable {
         },
         mergeWhenReady: @escaping @Sendable (RecordedMergeRequest) async throws -> Boss_Client_V1_MergeWhenReadyResponse = { _ in
             throw RPCError(code: .unimplemented, message: "merge-when-ready/1 is not available")
+        },
+        getWorkItemDocument: @escaping @Sendable (String) async throws -> String = { _ in
+            throw RPCError(code: .unimplemented, message: "documents are not available")
         }
     ) {
         self.subscribeHandler = subscribe
@@ -44,6 +48,7 @@ private final class StubBoardTransport: BoardTransport, Sendable {
         self.capabilityHandler = hasCapability
         self.guideHandler = getReviewGuide
         self.mergeHandler = mergeWhenReady
+        self.documentHandler = getWorkItemDocument
     }
 
     var recordedGuideOpens: [Bool] { guideOpens.withLock { $0 } }
@@ -66,6 +71,10 @@ private final class StubBoardTransport: BoardTransport, Sendable {
 
     func getWorkItem(workItemID: String) async throws -> Boss_Client_V1_WorkItem {
         try await itemHandler(workItemID)
+    }
+
+    func getWorkItemDocument(workItemID: String) async throws -> String {
+        try await documentHandler(workItemID)
     }
 
     func hasCapability(_ name: String) async -> Bool {
@@ -2136,5 +2145,94 @@ final class MergeWhenReadyControllerTests: XCTestCase {
                 )
             )
         )
+    }
+
+    func testReloadRefetchesALeadingDocumentBeforeEnablingMerge() async throws {
+        let documents = GatedDocuments()
+        let board = WorkBoardViewModel(
+            selectionStore: MemoryProductSelectionStore(),
+            transport: StubBoardTransport(getWorkItemDocument: { _ in await documents.next() }))
+        let oldCard = makeReadyCardWithMerge(merge: makeMerge(sha: "head-1"))
+        let newCard = makeReadyCardWithMerge(merge: makeMerge(sha: "head-2"))
+        let document = WorkItemDocumentLoader(board: board, workItemID: oldCard.rootID)
+        let controller = MergeWhenReadyController(card: oldCard, board: board)
+
+        let first = Task {
+            await controller.applyLoaded(
+                workItem: makeWorkItem(for: oldCard), hasCapability: true, after: document, lead: .document)
+        }
+        try await documents.waitForRequests(1)
+        controller.requestConfirmation()
+        XCTAssertNil(controller.pendingConfirmation, "nothing is on screen yet")
+        await documents.reply("old document")
+        await first.value
+        controller.requestConfirmation()
+        XCTAssertEqual(controller.pendingConfirmation?.expectedHeadSHA, "head-1")
+
+        // Reload details after a push: the sheet unpins, then loads again.
+        controller.applyLoaded(workItem: nil, hasCapability: true)
+        let reload = Task {
+            await controller.applyLoaded(
+                workItem: makeWorkItem(for: newCard), hasCapability: true, after: document, lead: .document)
+        }
+        try await documents.waitForRequests(2)
+        controller.requestConfirmation()
+        XCTAssertNil(controller.pendingConfirmation, "the old document is still on screen")
+        await documents.reply("new document")
+        await reload.value
+        XCTAssertEqual(document.markdown, "new document")
+        controller.requestConfirmation()
+        XCTAssertEqual(controller.pendingConfirmation?.expectedHeadSHA, "head-2")
+    }
+
+    func testSheetLoadWaitsOutAnEarlierDocumentLoadAndReadsAgain() async throws {
+        let documents = GatedDocuments()
+        let board = WorkBoardViewModel(
+            selectionStore: MemoryProductSelectionStore(),
+            transport: StubBoardTransport(getWorkItemDocument: { _ in await documents.next() }))
+        let card = makeReadyCardWithMerge(merge: makeMerge(sha: "head-2"))
+        let document = WorkItemDocumentLoader(board: board, workItemID: card.rootID)
+        let controller = MergeWhenReadyController(card: card, board: board)
+
+        // The load a live move to Ready starts, possibly before the last push.
+        let earlier = Task { await document.loadIfLeading(.document) }
+        try await documents.waitForRequests(1)
+        let sheetLoad = Task {
+            await controller.applyLoaded(
+                workItem: makeWorkItem(for: card), hasCapability: true, after: document, lead: .document)
+        }
+        await documents.reply("old document")
+        try await documents.waitForRequests(2)
+        controller.requestConfirmation()
+        XCTAssertNil(controller.pendingConfirmation)
+        await documents.reply("new document")
+        await sheetLoad.value
+        await earlier.value
+        XCTAssertEqual(document.markdown, "new document")
+        controller.requestConfirmation()
+        XCTAssertEqual(controller.pendingConfirmation?.expectedHeadSHA, "head-2")
+    }
+}
+
+/// Holds each document request until the test replies to it.
+private actor GatedDocuments {
+    private var requests = 0
+    private var waiting: [CheckedContinuation<String, Never>] = []
+
+    func next() async -> String {
+        requests += 1
+        return await withCheckedContinuation { waiting.append($0) }
+    }
+
+    func reply(_ markdown: String) {
+        waiting.removeFirst().resume(returning: markdown)
+    }
+
+    func waitForRequests(_ count: Int) async throws {
+        let deadline = ContinuousClock.now + .seconds(2)
+        while requests < count, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(requests, count)
     }
 }

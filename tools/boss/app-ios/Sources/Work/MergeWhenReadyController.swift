@@ -129,6 +129,20 @@ final class MergeWhenReadyController {
         reconcileLocalStateWithEngine()
     }
 
+    /// Ends a sheet load: brings the sheet's document up to date, then pins the
+    /// head of `workItem`. Pinning is what enables the merge button, so it must
+    /// not happen while the document on screen is older than that head.
+    func applyLoaded(
+        workItem: Boss_Client_V1_WorkItem?,
+        hasCapability: Bool,
+        after document: WorkItemDocumentLoader,
+        lead: WorkPresentation.DetailLead
+    ) async {
+        await document.loadForSheet(lead)
+        applyLoaded(workItem: workItem, hasCapability: hasCapability)
+        observeStreamState()
+    }
+
     /// Observe stream transitions; if a watched active-merge item leaves the
     /// stream (for example when it finishes merging and transitions to Done),
     /// refresh `GetWorkItem` once so the detail sheet reflects `MERGED`.

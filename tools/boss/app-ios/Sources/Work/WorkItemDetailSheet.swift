@@ -754,18 +754,17 @@ struct WorkItemDetailSheet: View {
             }()
             async let guideTask: Void = {
                 if shouldLoadGuide { await guideLoader.load() }
-                // Pin the reviewed head only once the guide has loaded, off the
-                // screenshot path.
-                await mergeController.applyLoaded(workItem: fetched, hasCapability: mergeCapable)
-                await mergeController.observeStreamState()
-                // Fetched after any guide load, which can change what leads.
-                await loadLeadingDocumentIfNeeded()
+                // Pin the reviewed head only once the guide and document have
+                // loaded, off the screenshot path. The guide load comes first
+                // because it can change what leads.
+                await mergeController.applyLoaded(
+                    workItem: fetched, hasCapability: mergeCapable, after: documentLoader, lead: lead)
             }()
             _ = await (screenshotsTask, guideTask)
         } else {
             // A failed reload keeps the earlier detail on screen, so pin that.
-            mergeController.applyLoaded(workItem: workItem, hasCapability: mergeCapable)
-            mergeController.observeStreamState()
+            await mergeController.applyLoaded(
+                workItem: workItem, hasCapability: mergeCapable, after: documentLoader, lead: lead)
         }
         if captureFlags.presentMergeConfirmation {
             try? await Task.sleep(for: .milliseconds(150))
