@@ -79,7 +79,7 @@ pub struct RouteTrialFlag { pub spec: RouteTrialSpec, pub description: &'static 
 ```
 
 - **Lookup and coexistence during migration:** Each crate declares its flags in `<crate>/src/flags.rs` via `declare_flags!`, which emits typed `pub const` values and `pub const FLAGS: &[FlagEntry]`. `FeatureFlagsStore::is_enabled(&self, flag: impl FlagQuery) -> bool` takes a sealed `FlagQuery` trait implemented in Row 1 for `&'static T where T: TypedFlag` **and** temporarily for `&str`, so new and migrated callers write `flags.is_enabled(&SOME_FLAG)` while all ~880 existing `flags.is_enabled("legacy_name")` call sites keep compiling untouched until Row 30 deletes `impl FlagQuery for &str` (making string lookups a hard compile error). Lookups whose flag name is only known at run time (CLI and RPC input, and the experiment machinery walking a joined list) use a separate `is_enabled_by_name(&str)`, added in Row 21. Changing a flag's kind (for example promoting a `KillSwitch` to a `LastingOption`) is a reviewed one-file edit in `<crate>/src/flags.rs` replacing `added_on` with a `keep_reason` (or retiring an `ExperimentFlag` into `RETIRED_EXPERIMENTS`).
-- **Crate destinations and joined registry:** Only the 22 non-expiring subsystem flags (`18` engine `LastingOption`s excluding `token_experiments`, and `4` dark-launched `off` switches) move into `<owning-crate>/src/flags.rs` (Rows 28–29: `engine/work-db` 8, `engine/app` 5, `engine/driver` 3, `engine/execution-runner` 2, `engine/client-grpc` 1, `engine/core` 1, `engine/merge-poller` 1, `engine/storage-values` 1 — verified acyclic against workspace `Cargo.toml` dependencies), while the 132 `< 7d` switches and the 2 soaking switches (`review_quota_hold`, `gatekeeper_pickup_deadlines`) remain in `feature-flags/src/flags/` until deleted in place by Row 2's sweep. Cross-crate experiments (including `worker_rpc_tier` and `codex_sandbox_enforced`, reclassified first by Row 20), `token_experiments`, `bedrock_opencode_trial_5pct`, and the 28 `RetiredExperiment` records (today's 27 plus `blocking_waits`) move in Rows 22–27 into `tools/boss/engine/experiments` (stubbed in Row 1 so new or newly retired experiments have an immediate home once `feature-flags/src/flags/` is frozen). The 14 files in `src/flags/` that declare no flag (`batched_search`, `ci_as_build`, `claude_lean_environment_v2`, `codex_review_sol`, `delta_rereview`, `investigation_routing`, `post_merge_review_slim`, `post_merge_review_sonnet`, `ranged_reads`, `review_guide_when_ready`, `revision_gate_bar`, `supervisor_standard_tier`, `terse_worker_output`, `worker_autocompact`) are **not dead**: they hold experiment key constants and tests that the retired records, other flag files and production code import. They move with those records in Rows 22–27; First Cleanup deletes none of them. `boss-experiments` depends on `boss-feature-flags`, so the old crate cannot re-export a moved constant and each relocation PR edits every importer and adds the crate dependency (`Cargo.toml`, `BUILD.bazel`) where needed. `tools/boss/engine/app/src/flags.rs` joins every crate's `FLAGS` slice into `ENGINE_FLAGS` (plus `ENGINE_EXPERIMENTS`, `ENGINE_RETIRED_EXPERIMENTS` and `ENGINE_ROUTE_TRIALS`) and injects them into `FeatureFlagsStore::with_registries`, `core`, `execution-runner`, `rpc-reporting`, and `work-db` (`Arc<FeatureFlagsStore>`). The experiment assignment machinery stays in `boss-feature-flags` and reads only the injected lists.
+- **Crate destinations and joined registry:** Only the 22 non-expiring subsystem flags (`18` engine `LastingOption`s excluding `token_experiments`, and `4` dark-launched `off` switches) move into `<owning-crate>/src/flags.rs` (Rows 28–29; the owning crate of each is fixed in "Owning crates of the 22 non-expiring flags" in Section 6, checked acyclic against workspace `Cargo.toml` dependencies), while the 132 `< 7d` switches and the 2 soaking switches (`review_quota_hold`, `gatekeeper_pickup_deadlines`) remain in `feature-flags/src/flags/` until deleted in place by Row 2's sweep. Cross-crate experiments (including `worker_rpc_tier` and `codex_sandbox_enforced`, reclassified first by Row 20), `token_experiments`, `bedrock_opencode_trial_5pct`, and the 28 `RetiredExperiment` records (today's 27 plus `blocking_waits`) move in Rows 22–27 into `tools/boss/engine/experiments` (stubbed in Row 1 so new or newly retired experiments have an immediate home once `feature-flags/src/flags/` is frozen). The 14 files in `src/flags/` that declare no flag (`batched_search`, `ci_as_build`, `claude_lean_environment_v2`, `codex_review_sol`, `delta_rereview`, `investigation_routing`, `post_merge_review_slim`, `post_merge_review_sonnet`, `ranged_reads`, `review_guide_when_ready`, `revision_gate_bar`, `supervisor_standard_tier`, `terse_worker_output`, `worker_autocompact`) are **not dead**: they hold experiment key constants and tests that the retired records, other flag files and production code import. They move with those records in Rows 22–27; First Cleanup deletes none of them. `boss-experiments` depends on `boss-feature-flags`, so the old crate cannot re-export a moved constant and each relocation PR edits every importer and adds the crate dependency (`Cargo.toml`, `BUILD.bazel`) where needed. `tools/boss/engine/app/src/flags.rs` joins every crate's `FLAGS` slice into `ENGINE_FLAGS` (plus `ENGINE_EXPERIMENTS`, `ENGINE_RETIRED_EXPERIMENTS` and `ENGINE_ROUTE_TRIALS`) and injects them into `FeatureFlagsStore::with_registries`, `core`, `execution-runner`, `rpc-reporting`, and `work-db` (`Arc<FeatureFlagsStore>`). The experiment assignment machinery stays in `boss-feature-flags` and reads only the injected lists.
 - **Saved settings and wiring tests:** `feature-flags.toml` (`name = bool`) and `feature-flags-state.toml` (`enabled`, `since_epoch_secs`, `exact`) keep their exact TOML schemas. `flag_wiring_test` (Row 1) fails on any `declare_flags!` block missing from `ENGINE_FLAGS`, any duplicate flag name, any placeholder `keep_reason`, or any saved-settings round-trip regression.
 - **Four-stage rollout and build benchmark:** (1) Land typed flags (`FlagQuery`), `flag_wiring_test`, the `CHECKS.yaml` freeze on new files in `feature-flags/src/flags/`, the 7-day rule in `BOSS_COORDINATOR.md` and `AGENTS.md`, and the 7-day automatic sweep (`Rows 1–2`); (2) remove all 153 settled switches and the `blocking_waits` experiment, and turn `gatekeeper_pickup_deadlines` on to soak (`Rows 3–19`); (3) reclassify the two new experiments (`Row 20`), then move the experiments and 22 non-expiring subsystem flags in 9 mechanical PRs (`Rows 21–29`) while Row 2's sweep deletes the 132 `< 7d` switches in place; (4) once Row 2's sweep has drained the legacy `< 7d` and soaking switches, relocate the few leftovers, delete `generated_flags`, `build.rs`, `REGISTRY`, and `impl FlagQuery for &str`, and record like-for-like incremental Bazel build timings reproducing `mono#5652` and `mono#5214` (`Row 30`).
 
@@ -92,7 +92,7 @@ A flag is expired if and only if:
 
 **Flags added between this design and the freeze.** This table covers `main` as of 2026-12-31. Flags keep landing until Row 1 freezes `src/flags/`, so Row 2 classifies every name in `REGISTRY` as it stands when Row 2 lands, into exactly one of three lists: `CLASSIFIED_LEGACY_KILL_SWITCHES`, `PROTECTED_NON_KILL_SWITCH_FLAGS`, or `FIRST_CLEANUP_FLAGS` (the kill switches Rows 3–19 delete; the sweep ignores them, and a name that has already been deleted is harmless, so those PRs never edit the list). A unit test walks `REGISTRY` and fails on any name in none of the three or in more than one. A new name is a legacy `KillSwitch` if it is a default-on off switch for a behaviour; it is protected if it is an experiment, a route trial, or a budget, traffic or provider control, and also when it is unclear, in which case Row 2's PR asks the owner. Row 2 updates this table with the names it adds. Each extra kill switch is drained by the sweep at no extra planned PR; each extra protected flag goes to the Move PR for its owning crate, or to the teardown.
 
-A record with `state_since_exact == false` means the engine first observed the flag already `on` at `since_epoch_secs` ("on for at least this long"), which is a safe lower bound for a `>= 7d` threshold. Flipping a switch `off` writes a new `enabled: false` timestamp, so flipping it back `on` starts a fresh 7-day clock from zero. Switches that are `off` are never auto-removed; instead, `bossctl flags list` appends a short `disabled kill switches:` summary naming every `KillSwitch` currently `off` and how long it has been `off`, matching the debug pane's off-state filter so the owner can decide whether to fix or delete them.
+A record with `state_since_exact == false` means the engine first observed the flag already `on` at `since_epoch_secs` ("on for at least this long"), which is a safe lower bound for a `>= 7d` threshold. Flipping a switch `off` writes a new `enabled: false` timestamp, so flipping it back `on` starts a fresh 7-day clock from zero. Switches that are `off` are never auto-removed; instead, `bossctl flags list` appends a short `disabled kill switches:` summary naming every `KillSwitch` currently `off` and how long it has been `off`, matching the debug pane's off-state filter so the owner can decide whether to fix them, delete them or keep them as lasting options (Section 3).
 
 ### 3. Automatic batched cleanup and enforcement
 
@@ -102,7 +102,7 @@ A record with `state_since_exact == false` means the engine first observed the f
   1. `tools/boss/CHECKS.yaml` adds `file/forbidden-path` (`when: [added, renamed]`) on `engine/feature-flags/src/flags/**`, rejecting new legacy flag files at push time while allowing edits and deletions of existing files.
   2. `flag_wiring_test` rejects `.is_enabled("<name>")` string literals for any flag name not in the remaining legacy `src/flags/*.rs` set (until Row 30 deletes `impl FlagQuery for &str` outright), so unrelated PRs editing lines near legacy lookups never fail.
   3. Overdue backstop: `bossctl flags list` highlights any legacy or typed `KillSwitch` continuously `on` for `> 21 days` that is not already claimed by an open `flag_cleanup` task, and `.buildkite/pipeline-integrity.yml` (`mono-integrity`, scheduled on `main` and never run on PRs) runs `bazel test //tools/boss/engine/app:overdue_kill_switches_integrity_test` (`tags = ["manual"]`), which fails if any `default_enabled: true` **typed** `KillSwitch` remains in git more than **45 days** after `added_on`. The test covers typed declarations only, because legacy `src/flags/` switches carry no start date; those are covered by the sweep, the teardown drain gate and the 21-day highlight. A legacy switch that Row 30 converts to a typed declaration takes the conversion date as `added_on`.
-- **A default-on switch the owner keeps off:** the sweep never removes an `off` switch, and the integrity test cannot read live state, so the declaration has to change instead. When a typed `default_enabled: true` `KillSwitch` has been `off` for 7 days, or is `off` and 30 or more days past `added_on`, the sweep files one reclassification chore (not a removal): declare it `LastingOption` with `keep_reason` "owner keeps this off since <date>". The saved `off` setting still wins, so live behaviour does not change, and the `off` fallback stays. The chore is filed once per flag and does not count against the cleanup cap. The owner reviews that PR and can ask for removal as `off` instead. The integrity test's failure message names both fixes.
+- **A default-on switch that stays off:** the sweep never removes an `off` switch, and the integrity test cannot read live state, so the owner has to decide what the declaration becomes. A short incident switch-off does not count. Only when a typed `default_enabled: true` `KillSwitch` has been continuously `off` for at least 7 days **and** is 30 or more days past `added_on` (within 15 days of the 45-day backstop, or past it) does the sweep file one decision chore. The chore changes nothing until the owner picks one of three: keep it as a `LastingOption` (with `keep_reason` "owner keeps this off since <date>"); remove it as `off`, deleting the flag and the guarded behaviour; or fix it and turn it back on. The fix PR sets `added_on` to its own date, which restarts the backstop, and the 7-day clock starts when the switch is turned on. Until the owner answers, the saved `off` setting and both code paths stay as they are. The chore is filed once per switch-off and does not count against the cleanup cap. The integrity test's failure message names the same three choices, which also covers a switch turned off too late for the chore to arrive before day 45.
 
 ### 4. Replacement kill-switch rule in `BOSS_COORDINATOR.md` and `AGENTS.md`
 
@@ -111,7 +111,7 @@ Both files state the rule, and workers follow `AGENTS.md` (`CLAUDE.md` links to 
 > ## Kill switches
 >
 > - **Potentially breaking runtime behaviour changes ship behind a typed `KillSwitch` (`declare_flags!` in `<owning-crate>/src/flags.rs`), and retire automatically after 7 days continuously on.** Require a `KillSwitch` (default `true`, read via `flags.is_enabled(&SOME_FLAG)`) on any change that could break or degrade Boss at runtime and needs an immediate no-rebuild off switch: blocking, gating, rerouting or refusing work; quota, budget or admission enforcement; routing changes; new or changed external service calls (GitHub, providers, polling, sweeps, watchers and their rates); new periodic background activity; and changes to merge, review, CI or dispatch control flow. Default `false` only when the brief explicitly asks for a dark launch; use `ExperimentFlag` / `RouteTrialFlag` for A/B evaluations, and `LastingOption` (with an owner-facing `keep_reason`) only for permanent optional capabilities or emergency traffic stops meant to stay indefinitely.
-> - **Exit condition (7 days on):** Once a `KillSwitch` has been continuously `on` for 7 days in `feature-flags-state.toml`, the engine's automatic cleanup sweep files a batched removal chore that deletes the flag, the `off` fallback branch, and `off`-branch tests (where the live value differs from the code default, the live value wins). Never remove a flag by leaving dead branches behind. A `KillSwitch` turned `off` resets its clock and appears under `disabled kill switches` in `bossctl flags list` so it is fixed or removed as `off`, not left dormant.
+> - **Exit condition (7 days on):** Once a `KillSwitch` has been continuously `on` for 7 days in `feature-flags-state.toml`, the engine's automatic cleanup sweep files a batched removal chore that deletes the flag, the `off` fallback branch, and `off`-branch tests (where the live value differs from the code default, the live value wins). Never remove a flag by leaving dead branches behind. A `KillSwitch` turned `off` resets its clock and appears under `disabled kill switches` in `bossctl flags list` so it is fixed, removed as `off`, or kept as a `LastingOption` by the owner's choice, not left dormant.
 > - **Changes that do NOT need a kill switch:** Documentation, comments, and test-only changes; purely mechanical refactors, file moves, and crate extractions with no behaviour change; narrow bug fixes restoring an already-documented contract without adding new gating, external traffic, or background loops; and additive read-only UI/CLI display fields that do not alter dispatch, merge, review, or CI decisions.
 
 It replaces `## Kill switches for engine changes` in `AGENTS.md` with:
@@ -192,6 +192,21 @@ Row 26 (for `token_experiments`), Rows 28–29 (for the 18 other engine options)
 - `boss.engine.lockRecovery` (macOS app-local `UserDefaults`): _"Pre-connection app-local emergency toggle in UserDefaults so lock-holder adoption and launch retries can be disabled when the engine binary itself cannot start or serve RPCs."_
 - `boss.uiStalls.monitoring` (macOS app-local `UserDefaults`): _"App-local diagnostic toggle enabling main-thread heartbeat sampling and backtrace capture on demand with zero background timers while off."_
 
+#### Owning crates of the 22 non-expiring flags
+
+This table is the split between the two relocation PRs: Row 28 (Move 8) takes the `work-db` and `driver` rows, and Row 29 (Move 9) takes the rest. Each crate is one that every typed consumer of its flags already depends on, or is that consumer. `storage-values` is the only one that does not depend on `boss-feature-flags` yet. `engine/core` means the runtime library built from `engine/core/src` (`boss-engine-runtime`).
+
+| Owning crate              | Flags                                                                                                                                                                                       | Count | PR     |
+| :------------------------ | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----: | :----- |
+| `engine/work-db`          | `bedrock_concurrency_cap`, `bedrock_monthly_budget`, `bedrock_traffic_allocation`, `claude_credit_aware`, `codex_credit_aware`, `openrouter_traffic_allocation`, `openrouter_weekly_budget` |     7 | Move 8 |
+| `engine/driver`           | `agy_credit_aware` (the driver reads it and cannot depend on `work-db`), `bedrock_opencode_skip_low_reasoning_effort`, `openrouter_opencode_acp`                                            |     3 | Move 8 |
+| `engine/app`              | `coordinator_codex_auto_review`, `coordinator_native_chat`, `driver_quota_background_sample`, `merge_poller_sweep`, `remote_screenshot_capture`                                             |     5 | Move 9 |
+| `engine/execution-runner` | `editorial_controls`, `kiro_early_compaction`                                                                                                                                               |     2 | Move 9 |
+| `engine/storage-values`   | `background_coordinator` (read by `completion`, `merge-poller`, `core` and `app`), `progression_agents`                                                                                     |     2 | Move 9 |
+| `engine/client-grpc`      | `client_network_api`                                                                                                                                                                        |     1 | Move 9 |
+| `engine/core`             | `fleet_episode_review`                                                                                                                                                                      |     1 | Move 9 |
+| `engine/merge-poller`     | `ci_stall_detection`                                                                                                                                                                        |     1 | Move 9 |
+
 #### Owner decisions on the open flags
 
 The owner answered all eight open flags (`9` registry entries including `blocking_waits_ab_split`) on 2026-12-30; the comments are quoted in "Scope vs. the ask". Three flags added since then are still open; they are listed under "Open for the owner" below.
@@ -217,7 +232,7 @@ The owner answered all eight open flags (`9` registry entries including `blockin
 
 #### Open for the owner
 
-Each of these stays protected from the sweep until answered; the teardown (Row 30) declares it with the answered kind.
+Each of these stays protected from the sweep until answered; the teardown (Row 30) declares it with the answered kind in `engine/work-db/src/flags.rs`, the lowest crate that every typed consumer of the three already depends on.
 
 | Flag                        | Question                                                                                  | Recommendation                                                         |
 | :-------------------------- | :---------------------------------------------------------------------------------------- | :--------------------------------------------------------------------- |
@@ -645,7 +660,7 @@ Major deliverables:
 
 1. Add `PROTECTED_NON_KILL_SWITCH_FLAGS` (every `LastingOption`, `ExperimentFlag`, and `RouteTrialFlag`, including `editorial_controls`, `worker_rpc_tier`, and `codex_sandbox_enforced` under their new kinds, and every flag awaiting an owner answer), `CLASSIFIED_LEGACY_KILL_SWITCHES` (132 `< 7d`, 4 dark-launched `off`, and `review_quota_hold` and `gatekeeper_pickup_deadlines`, which the owner wants soaked), `FIRST_CLEANUP_FLAGS`, a test that every `REGISTRY` name is in exactly one of the three (classifying anything added since this design by the Section 2 rule), and `FeatureFlagsStore::expired_kill_switches(now_epoch_s)` (`enabled && now - state_since_epoch_s >= 7 * 86_400`, typed `KillSwitch` or `CLASSIFIED_LEGACY_KILL_SWITCHES` only), with unit tests asserting no lasting option, experiment, route trial, `off` switch, or unclassified post-baseline legacy flag is ever queued
 2. Extend `WorkDb::flag_cleanup_tasks_batch` (`created_via = "feature-flag-cleanup:<sorted_flags>"` in an `IMMEDIATE` transaction deduplicating against single-flag UI cleanups) and `engine/app/src/app/flag_cleanup.rs`, spawn a 6-hour sweep (`AUTO_FLAG_CLEANUP: LastingOption`, default `true`) filing batches of up to 10 expired switches (`<= 35` non-deleted files, `MAX_ACTIVE_AUTO_FLAG_CLEANUPS = 1`) with flag names and recorded days-on in the brief, and gate only `[teardown-after-legacy-drain]` (stamping `autostart = false` once on release and linking each legacy cleanup task until zero `on` `CLASSIFIED_LEGACY_KILL_SWITCHES` remain in `REGISTRY`)
-3. Extend `bossctl flags list` with summaries of disabled (`off`) and overdue (`> 21d` continuously `on`, not in an open cleanup task) kill switches, and wire `//tools/boss/engine/app:overdue_kill_switches_integrity_test` (`tags = ["manual"]`, failing on any `default_enabled: true` typed `KillSwitch` `> 45d` past `added_on`; legacy switches have no `added_on` and are not covered) into `.buildkite/pipeline-integrity.yml` (`mono-integrity`, never blocking PRs), and file the reclassification chore for a typed default-on switch the owner keeps `off` (Section 3), with tests that it changes no saved setting and is filed once per flag
+3. Extend `bossctl flags list` with summaries of disabled (`off`) and overdue (`> 21d` continuously `on`, not in an open cleanup task) kill switches, and wire `//tools/boss/engine/app:overdue_kill_switches_integrity_test` (`tags = ["manual"]`, failing on any `default_enabled: true` typed `KillSwitch` `> 45d` past `added_on`; legacy switches have no `added_on` and are not covered) into `.buildkite/pipeline-integrity.yml` (`mono-integrity`, never blocking PRs), and file the decision chore (Section 3) only for a typed default-on switch continuously `off` for at least 7 days and 30 or more days past `added_on`, asking the owner to choose between keeping it as a `LastingOption`, removing it as `off`, or fixing it and turning it back on, with tests that a shorter switch-off or a younger switch files nothing, that the chore changes no saved setting, and that it is filed once per switch-off
 
 Likely changed files:
 
@@ -739,7 +754,7 @@ Task kind: project_task
 
 Major deliverables:
 
-1. Make 10 expired `>= 7d`-on kill switches permanently ON (`bedrock_opencode_acp`, `bg_cross_product_creation`, `cross_product_dependencies`, `merge_request_current_head_review`, `merge_transient_retry`, `review_driver_recovery`, `review_skip_settlement`, `traffic_split_host_capability`, `unpin_automation_triage`, `usage_credit_refusal_recovery`, `zero_share_capability_fallback`), deleting each flag file, all flag checks, the dead OFF fallback branches, and OFF-branch tests; and remove 1 superseded `off` switch (`attentions_questions_backstop`) as permanently OFF, deleting the unused feature code paths, registrations, and tests
+1. Make 10 expired `>= 7d`-on kill switches permanently ON (`bg_cross_product_creation`, `cross_product_dependencies`, `merge_request_current_head_review`, `merge_transient_retry`, `review_driver_recovery`, `review_skip_settlement`, `traffic_split_host_capability`, `unpin_automation_triage`, `usage_credit_refusal_recovery`, `zero_share_capability_fallback`), deleting each flag file, all flag checks, the dead OFF fallback branches, and OFF-branch tests; and remove 1 superseded `off` switch (`attentions_questions_backstop`) as permanently OFF, deleting the unused feature code paths, registrations, and tests
 2. Update affected unit and integration tests for the permanent behaviour and verify relevant `bazel test` targets and `bin/checkleft run` pass
 
 Likely changed files:
@@ -1629,7 +1644,7 @@ Dependencies: Move 1: inject joined registries and open the experiment declarati
 
 ### Move 8: relocate the work-db and driver lasting and dark-off flags
 
-Mechanical relocation of the 11 non-expiring flags owned by `engine/work-db` (8) and `engine/driver` (3).
+Mechanical relocation of the 10 non-expiring flags owned by `engine/work-db` (7) and `engine/driver` (3).
 
 - `BYPASS_CHANGE_FILE_COUNT=Mechanical refactor: move lasting-option and dark-launched feature flag declarations from boss-feature-flags into their owning engine crates`
 
@@ -1637,14 +1652,16 @@ Task kind: project_task
 
 Major deliverables:
 
-1. Declare those of the 22 non-expiring flags that `work-db` and `driver` own (provider budgets, traffic allocation, caps and credit awareness among them, including `openrouter_weekly_budget` and `openrouter_traffic_allocation`) in each crate's `src/flags.rs` with the Section 6 `keep_reason` texts, and delete their central files
+1. Declare the `work-db` and `driver` flags listed in Section 6, "Owning crates of the 22 non-expiring flags", in each crate's `src/flags.rs` with the Section 6 `keep_reason` texts, and delete their central files
 2. Convert every string lookup (`is_enabled("...")`) for these flags to typed values (`flags.is_enabled(&SOME_FLAG)`) and join each crate's `FLAGS` slice into `ENGINE_FLAGS`
 3. Verify `flag_wiring_test`, saved-settings loading and affected crate `bazel test` targets pass with no behaviour change, leaving the 132 `< 7d` and 2 soaking switches where they are
 
 Likely changed files:
 
-- `tools/boss/engine/feature-flags/src/flags/*.rs` (~11 files)
+- `tools/boss/engine/feature-flags/src/flags/*.rs` (~10 files)
 - `tools/boss/engine/app/src/flags.rs`
+- `tools/boss/engine/core/src/{agy_quota_probe.rs,grok_quota_refresh.rs}`
+- `tools/boss/engine/execution-runner/src/runner/pane_spawn.rs`
 - `tools/boss/engine/work-db/src/flags.rs`
 - `tools/boss/engine/work-db/src/lib.rs`
 - `tools/boss/engine/driver/src/flags.rs`
@@ -1667,7 +1684,7 @@ Dependencies: Move 1: inject joined registries and open the experiment declarati
 
 ### Move 9: relocate the remaining lasting and dark-off flags
 
-Mechanical relocation of the other 11 non-expiring flags: `engine/app` 5, `execution-runner` 2, `client-grpc` 1, `core` 1, `merge-poller` 1, `storage-values` 1.
+Mechanical relocation of the other 12 non-expiring flags: `engine/app` 5, `execution-runner` 2, `storage-values` 2, `client-grpc` 1, `core` 1, `merge-poller` 1.
 
 - `BYPASS_CHANGE_FILE_COUNT=Mechanical refactor: move lasting-option and dark-launched feature flag declarations from boss-feature-flags into their owning engine crates`
 
@@ -1675,13 +1692,18 @@ Task kind: project_task
 
 Major deliverables:
 
-1. Declare the remaining non-expiring flags (the 22 are `agy_credit_aware`, `background_coordinator`, `bedrock_concurrency_cap`, `bedrock_monthly_budget`, `bedrock_opencode_skip_low_reasoning_effort`, `bedrock_traffic_allocation`, `ci_stall_detection`, `claude_credit_aware`, `client_network_api`, `codex_credit_aware`, `coordinator_codex_auto_review`, `coordinator_native_chat`, `driver_quota_background_sample`, `editorial_controls`, `fleet_episode_review`, `kiro_early_compaction`, `merge_poller_sweep`, `openrouter_opencode_acp`, `openrouter_traffic_allocation`, `openrouter_weekly_budget`, `progression_agents`, `remote_screenshot_capture`; this PR takes those Move 8 did not) in their owning crates' `src/flags.rs` with the Section 6 `keep_reason` texts, and delete their central files
-2. Convert every string lookup (`is_enabled("...")`) for these flags to typed values (`flags.is_enabled(&SOME_FLAG)`) and join each crate's `FLAGS` slice into `ENGINE_FLAGS`
-3. Verify `flag_wiring_test`, saved-settings loading and affected crate `bazel test` targets pass with no behaviour change, leaving the 132 `< 7d` and 2 soaking switches where they are
+1. Declare the Move 9 flags listed in Section 6, "Owning crates of the 22 non-expiring flags", in their owning crates' `src/flags.rs` with the Section 6 `keep_reason` texts, and delete their central files; add the `boss-feature-flags` dependency to `storage-values` (`Cargo.toml`, `BUILD.bazel`, `Cargo.lock`) and `//tools/boss/engine/storage-values` to that target's visibility list in `feature-flags/BUILD.bazel`
+2. Remove the references to these flags inside `boss-feature-flags`: delete `DRIVER_QUOTA_BACKGROUND_SAMPLE_FLAG` from `src/lib.rs` (it moves to `app`), point the subscription test in `src/watch.rs` at a local fixture instead of `CLIENT_NETWORK_API_FLAG`, and drop `editorial_controls`, `progression_agents` and `coordinator_native_chat` from the order pins in `src/tests.rs`
+3. Convert every string lookup (`is_enabled("...")`) for these flags to typed values (`flags.is_enabled(&SOME_FLAG)`) and join each crate's `FLAGS` slice into `ENGINE_FLAGS`
+4. Verify `flag_wiring_test`, saved-settings loading and affected crate `bazel test` targets pass with no behaviour change, leaving the 132 `< 7d` and 2 soaking switches where they are
 
 Likely changed files:
 
-- `tools/boss/engine/feature-flags/src/flags/*.rs` (~11 files)
+- `tools/boss/engine/feature-flags/src/flags/*.rs` (~12 files)
+- `tools/boss/engine/feature-flags/src/{lib.rs,watch.rs,tests.rs}`
+- `tools/boss/engine/feature-flags/BUILD.bazel`
+- `tools/boss/engine/storage-values/{BUILD.bazel,Cargo.toml}`
+- `Cargo.lock`
 - `tools/boss/engine/app/src/flags.rs`
 - `tools/boss/engine/app/src/lib.rs`
 - `tools/boss/engine/client-grpc/src/flags.rs`
@@ -1704,9 +1726,10 @@ Likely changed files:
 - `tools/boss/engine/merge-poller/**/*.rs` (~3 files)
 - `tools/boss/engine/engine-test-support/src/frontend.rs`
 - `tools/boss/engine/storage-values/src/progression.rs`
+- `tools/boss/engine/execution-runner/src/runner/pane_spawn.rs`
 - `tools/boss/protocol/src/{request_contract_tests.rs,wire/frontend_event_wire_tests.rs}`
 
-Estimated size: ~90 files / ~800 changed lines
+Estimated size: ~100 files / ~850 changed lines
 
 Reasoning: Delivers "move whatever flags are left after the cleanup, with no waiting period or gate" (flag group 2 of 2), split so each PR stays within 1,500 changed lines.
 
@@ -1724,7 +1747,7 @@ Task kind: project_task
 
 Major deliverables:
 
-1. Relocate any remaining `off` switch (turned `off` during its 7-day soak) and the flags that waited on an owner answer (`db_schema_floor_check`, `router_shadow`, `kiro_experiment_enrolment`) from `tools/boss/engine/feature-flags/src/flags/` into `<owning-crate>/src/flags.rs` as typed flags (`added_on` = this PR's date), confirm `src/flags/` and `src/retired/` are empty, and delete `generated_flags`, `build.rs`, `route_trial_fixture.rs`, `public_flags_test.rs`, `REGISTRY`, `EXPERIMENT_REGISTRY`, `ROUTE_TRIAL_REGISTRY`, the three legacy classification lists and `impl FlagQuery for &str` from `boss-feature-flags`
+1. Relocate any remaining `off` switch (turned `off` during its 7-day soak) and the flags that waited on an owner answer (`db_schema_floor_check`, `router_shadow`, `kiro_experiment_enrolment`) from `tools/boss/engine/feature-flags/src/flags/` into `<owning-crate>/src/flags.rs` as typed flags (`added_on` = this PR's date). The three owner-pending flags go to `engine/work-db/src/flags.rs`; switch their production and test consumers in `app`, `rpc-reporting`, `work-db` and the `core` tests to the typed values and new imports (`.name` where a name string is needed). `KIRO_EXPERIMENT_ENROLMENT_FLAG` stays a name constant in `boss-feature-flags` (Move 1), because the experiment machinery there reads it by name; the `work-db` declaration uses that constant as its `name`, so the machinery and its tests do not change. No new crate dependency or visibility entry is needed. Then confirm `src/flags/` and `src/retired/` are empty, and delete `generated_flags`, `build.rs`, `route_trial_fixture.rs`, `public_flags_test.rs`, `REGISTRY`, `EXPERIMENT_REGISTRY`, `ROUTE_TRIAL_REGISTRY`, the three legacy classification lists and `impl FlagQuery for &str` from `boss-feature-flags`
 2. Tighten `flag_wiring_test` and `tools/boss/CHECKS.yaml` (`text/forbidden-pattern` rejecting `.is_enabled("...")`) so `boss-feature-flags` permanently contains only typed flag definitions, `FeatureFlagsStore`, and `CapabilityRegistry`
 3. Record like-for-like before/after Bazel incremental compile timings reproducing `mono#5652` (best-case leaf flag edit) and `mono#5214` (typical multi-crate change) on the same host and cache state in the PR evidence
 
@@ -1733,7 +1756,13 @@ Likely changed files:
 - `tools/boss/CHECKS.yaml`
 - `tools/boss/bossctl/src/flags.rs`
 - `tools/boss/engine/app/src/flags.rs`
+- `tools/boss/engine/app/src/app.rs`
+- `tools/boss/engine/app/src/app/doing_sections.rs`
+- `tools/boss/engine/app/src/app/executions.rs`
 - `tools/boss/engine/app/tests/flag_wiring_test.rs`
+- `tools/boss/engine/app/tests/policy_rpc/cases/feature_flags.rs`
+- `tools/boss/engine/core/tests/coordinator_launch/route_shadow.rs`
+- `tools/boss/engine/rpc-reporting/src/cost.rs`
 - `tools/boss/engine/feature-flags/BUILD.bazel`
 - `tools/boss/engine/feature-flags/Cargo.toml`
 - `tools/boss/engine/feature-flags/README.md`
@@ -1745,9 +1774,9 @@ Likely changed files:
 - `tools/boss/engine/feature-flags/src/tests.rs`
 - `tools/boss/engine/feature-flags/src/typed.rs`
 - `tools/boss/engine/feature-flags/src/flags/{db_schema_floor_check,router_shadow,kiro_experiment_enrolment}.rs`
-- `tools/boss/engine/work-db/src/{flags.rs,route_shadow.rs,schema_init.rs}`
+- `tools/boss/engine/work-db/src/{flags.rs,route_shadow.rs,route_shadow_tests.rs,schema_init.rs}`
 
-Estimated size: ~20 files / ~1100 changed lines
+Estimated size: ~27 files / ~1200 changed lines
 
 Reasoning: Delivers "Target: a small, stable crate holds only the flag types and the lookup... then delete the old mechanism" and "For a real before and after, time https://github.com/spinyfin/mono/pull/5652 (best case) and https://github.com/spinyfin/mono/pull/5214 (typical)" once Row 2's automatic sweep finishes deleting the 132 `< 7d` and 2 soaking legacy switches in place.
 
@@ -1771,3 +1800,4 @@ Non-blocking merge-order hints:
 - Move 4: relocate worker output and cost experiments into engine/experiments / Move 6: relocate driver and budget experiments into engine/experiments: Both edit 6 shared call-site files (tools/boss/engine/core/src/runner/pane_spawn/pane_spawn_tests.rs, tools/boss/engine/execution-runner/src/runner/experiment_arms.rs, ...); later merger keeps both relocations.
 - Move 4: relocate worker output and cost experiments into engine/experiments / Move 7: relocate coordinator and worker-tier experiments into engine/experiments: Both edit 5 shared call-site files (tools/boss/engine/execution-runner/src/runner/experiment_arms.rs, tools/boss/engine/execution-runner/src/runner/pane_spawn.rs, ...); later merger keeps both relocations.
 - Move 6: relocate driver and budget experiments into engine/experiments / Move 7: relocate coordinator and worker-tier experiments into engine/experiments: Both edit 5 shared call-site files (tools/boss/engine/app/tests/coordinator_conversation/coordinator_reset/size_rotation.rs, tools/boss/engine/execution-runner/src/runner/experiment_arms.rs, ...); later merger keeps both relocations.
+- Move 8: relocate the work-db and driver lasting and dark-off flags / Move 9: relocate the remaining lasting and dark-off flags: Both edit the joined registry and shared consumers (tools/boss/engine/app/src/flags.rs, tools/boss/engine/app/src/app.rs, tools/boss/engine/app/src/app/engine_meta.rs, ...); later merger keeps both relocations.
