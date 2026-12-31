@@ -1060,7 +1060,7 @@ pub use draft_publication::{
 };
 pub use draft_publication_watch::{DraftProducers, DraftWatch, TRUNK_INTENT_AWAITING_PUBLICATION};
 pub use driver::*;
-pub use effort_escalation_release::EffortEscalationRelease;
+pub use effort_escalation_release::{EffortEscalationRelease, effort_escalation_ref_releases_run};
 pub use engine_rebase_hold::{EngineRebaseBlocker, EngineRebaseHold};
 pub use event_publish::set_engine_audit_sink;
 pub use exec_status_helpers::*;

@@ -967,10 +967,19 @@ fn auto_apply_effort_escalation_large_does_not_lower_human_set_max() {
         .decision_reason
         .as_deref()
         .expect("stored-effort guard must return a decision reason");
-    assert!(decision.contains("max"), "got: {decision}");
+    assert!(decision.contains("re-dispatch at `max`"), "got: {decision}");
+    assert!(
+        outcome
+            .proposal
+            .applied_ref
+            .as_deref()
+            .is_some_and(crate::effort_escalation_ref_releases_run),
+        "the run is below stored effort and must be released; got {:?}",
+        outcome.proposal.applied_ref,
+    );
     assert!(
         outcome.effort_escalation_applied.is_none(),
-        "refusing to lower stored max must not release the run"
+        "stored effort did not change"
     );
     let WorkItem::Chore(task) = db.get_work_item(&chore_id).unwrap() else {
         panic!("expected chore");
@@ -984,11 +993,40 @@ fn auto_apply_effort_escalation_large_does_not_lower_human_set_max() {
             .is_empty(),
         "refusing to lower stored effort must not write an effort_escalations row"
     );
-    assert_eq!(
-        db.get_execution(&execution_id).unwrap().status,
-        ExecutionStatus::Running,
-        "refusing to lower stored effort must leave the run live"
+}
+
+#[test]
+fn auto_apply_effort_escalation_cap_off_overwrites_higher_stored_effort() {
+    let (_dir, db) = open_db();
+    let (execution_id, chore_id) = execution_for_new_chore(&db, "Kill switch with raised effort");
+    set_effort(&db, &chore_id, "max");
+    start_run(&db, &execution_id, "run-cap-off-stored-max");
+    db.record_execution_launch_config(
+        &execution_id,
+        "claude",
+        "sonnet",
+        Some(boss_protocol::EffortLevel::Small),
+    )
+    .unwrap();
+
+    let outcome = submit_effort(
+        &db,
+        &execution_id,
+        &chore_id,
+        "large",
+        "needs large",
+        "esc-cap-off-stored-max",
+        ProposalApplyFlags {
+            worker_effort_escalation_caps_at_large: false,
+            ..auto_apply_flags()
+        },
     );
+
+    assert!(outcome.effort_escalation_applied.is_some());
+    let WorkItem::Chore(task) = db.get_work_item(&chore_id).unwrap() else {
+        panic!("expected chore");
+    };
+    assert_eq!(task.effort_level, Some(boss_protocol::EffortLevel::Large));
 }
 
 #[test]

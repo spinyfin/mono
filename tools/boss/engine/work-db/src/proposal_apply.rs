@@ -54,6 +54,7 @@ use rusqlite::{OptionalExtension, Transaction};
 
 use super::automations::query_automation;
 use super::*;
+use crate::effort_escalation_release::{EFFORT_ESCALATION_REF, EFFORT_RELEASE_AT_STORED_REF};
 use crate::event_publish::PendingEvents;
 use boss_engine_storage_values::attention_kinds::{
     EFFORT_ESCALATION_MAX_NOTICE_ATTENTION_KIND, RUN_UNDECLARED_ATTENTION_KIND, WORKER_BLOCKED_ATTENTION_KIND,
@@ -762,6 +763,11 @@ fn apply_attention(tx: &Transaction<'_>, execution_id: &str, payload_json: &str)
 ///    the worker only a human can set `max`. Turning that flag off restores
 ///    honouring worker `max` (update effort, notice, coordinator ingress,
 ///    and run release).
+///    If stored effort is already at or above the request (and so above
+///    the run's level), the cap flag also keeps stored effort and its
+///    provenance untouched and still releases the run, so the successor
+///    dispatches at the stored level. Flag off overwrites stored effort with
+///    the requested level.
 /// 4. Populates `decision_reason` telling the worker that an applied new
 ///    effort level takes effect on next dispatch and that this run is being
 ///    released, or that a `max` request was recorded without changing effort.
@@ -879,6 +885,57 @@ fn record_human_only_max_request(
     }))
 }
 
+/// Accept an escalation that stored effort already covers. The request passed
+/// the run-level check, so this execution is below the stored level: release it
+/// for the successor to dispatch there, leaving stored effort and its
+/// provenance untouched. No `effort_escalations` row is written, because
+/// stored effort did not change.
+fn release_at_stored_effort(
+    tx: &Transaction<'_>,
+    execution_id: &str,
+    payload: &EffortEscalationProposalPayload,
+    proposal_id: &str,
+    payload_json: &str,
+    task: &boss_protocol::Task,
+    background_coordinator_enabled: bool,
+) -> Result<ApplyDecision> {
+    let stored_level = task.effort_level.unwrap_or(boss_protocol::EffortLevel::Small);
+    let mut pending_events = PendingEvents::new();
+    pending_events.push_audit(
+        "effort_escalation_released_at_stored_level",
+        serde_json::json!({
+            "proposal_id": proposal_id,
+            "execution_id": execution_id,
+            "work_item_id": task.id,
+            "product_id": task.product_id,
+            "stored_level": stored_level.as_str(),
+            "requested_level": payload.requested_level.as_str(),
+            "reason": payload.reason,
+        }),
+    );
+    if background_coordinator_enabled {
+        let ingress = crate::gatekeeper::ingress_live_signal_in_tx(
+            tx,
+            execution_id,
+            Some(proposal_id),
+            boss_protocol::GatekeeperTriggerKind::EffortEscalation,
+            payload_json,
+        )?;
+        tracing::debug!(?ingress, execution_id, "gatekeeper ingress decision");
+    }
+    Ok(ApplyDecision::Applied(ApplyOutcome {
+        applied_ref: Some(next_id(EFFORT_RELEASE_AT_STORED_REF)),
+        decision_reason: Some(format!(
+            "Stored effort for this work item is already `{stored_level}`, at or above the \
+             requested `{requested}`. Stored effort was not changed; this run is being released \
+             so the work item can re-dispatch at `{stored_level}`.",
+            requested = payload.requested_level,
+        )),
+        pending_events,
+        ..ApplyOutcome::default()
+    }))
+}
+
 fn apply_effort_escalation(
     tx: &Transaction<'_>,
     execution_id: &str,
@@ -976,18 +1033,17 @@ fn apply_effort_escalation(
         return record_human_only_max_request(tx, &execution, &payload, proposal_id, Some(&task), current_level);
     }
     // A human may have raised stored effort while this run was in flight.
-    // Never lower it back to a level the worker asked for, and leave the
-    // human's provenance untouched.
-    if original_level >= payload.requested_level {
-        return Ok(ApplyDecision::Applied(ApplyOutcome {
-            decision_reason: Some(format!(
-                "Stored effort for this work item is already `{original_level}`, at or above \
-                 the requested `{requested}`. Effort was not changed; continue the work at the \
-                 current level.",
-                requested = payload.requested_level,
-            )),
-            ..ApplyOutcome::default()
-        }));
+    // Never lower it back to a level the worker asked for.
+    if flags.worker_effort_escalation_caps_at_large && original_level >= payload.requested_level {
+        return release_at_stored_effort(
+            tx,
+            execution_id,
+            &payload,
+            proposal_id,
+            payload_json,
+            &task,
+            background_coordinator_enabled,
+        );
     }
     let original_rule = task.effort_matched_rule.clone();
     let new_level = payload.requested_level;
@@ -1015,7 +1071,7 @@ fn apply_effort_escalation(
         .map(str::to_owned)
         .collect();
     let markers_json = serde_json::to_string(&markers).context("serialise effort escalation markers")?;
-    let escalation_id = next_id("esc");
+    let escalation_id = next_id(EFFORT_ESCALATION_REF);
     tx.execute(
         "INSERT INTO effort_escalations
              (id, product_id, work_item_id, original_level, new_level, markers, rule_id, created_at)
