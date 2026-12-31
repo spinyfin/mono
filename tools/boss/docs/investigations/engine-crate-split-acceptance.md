@@ -44,22 +44,22 @@ As in the baseline, jobs are sorted by build number and API job order and sample
 
 The 100 jobs reference 356 compact-log artifacts totaling 260,713,651 bytes. Seven jobs have no compact log. One artifact from build 42550 is truncated zstd data but has the published byte count and SHA-1; replay salvages 7,076,337 complete bytes (11,320 records, 466 compiler spawns) and marks it. Missing artifacts remain unknown, not zero-second compiles.
 
-GitHub CI builds the PR head without merging `main`, so a job is eligible for a post-boundary cohort only when the _built SHA_ is an ancestor of the boundary commit **or** has equivalent content. For the broad #5375 boundary, equivalent content means the suite directory `tools/boss/engine/app/tests/coordinator_conversation` is present. Builds **40383** (`3580a1b37389`, #5401) and **40443** (`c0f4861d1e53`, #5034) do not contain that suite; they remain in the frozen 100-job sample as originally drawn, and they are not post-#5375 trees. Statistics below keep the frozen 100-job draw; they mix two source states for those two jobs.
+GitHub CI builds the PR head without merging `main`, so a job is eligible for a post-boundary cohort only when the boundary commit is an ancestor of the _built SHA_ **or** the built tree has equivalent content. For the broad #5375 boundary, equivalent content means the suite directory `tools/boss/engine/app/tests/coordinator_conversation` is present. Builds **40383** (`3580a1b37389`, #5401) and **40443** (`c0f4861d1e53`, #5034) do not contain that suite; they remain in the frozen 100-job sample as originally drawn, and they are not post-#5375 trees. Statistics below keep the frozen 100-job draw; they mix two source states for those two jobs.
 
 ### Strict post-final-fixture cohort
 
-Late fixture-library work changed the final compile graph after the suite split, so the strict boundary is PR #5762 (`aaafb55cab463fb8eb062f92c7ca0d099834b4bd`) rather than #5375. Eligibility is the built SHA, not job start time: the SHA must be an ancestor of `aaafb55c` **or** equivalent post-#5762 content. Equivalent content means `tools/boss/engine/app/src/app/tests.rs` re-exports `boss_engine_app_test_support::tmux_stub` and the tree does **not** still define `install_teardown_inner` / `seed_teardown_inner` adapters. GitHub CI builds the PR head without merging `main`, so a rebase of a pre-boundary branch can still be equivalent, and a post-merge-time job can still be pre-boundary.
+Late fixture-library work changed the final compile graph after the suite split, so the strict boundary is PR #5762 (`aaafb55cab463fb8eb062f92c7ca0d099834b4bd`) rather than #5375. Eligibility is the built SHA, not job start time: `aaafb55c` must be an ancestor of the built SHA **or** the built tree has equivalent post-#5762 content. Equivalent content means `tools/boss/engine/app/src/app/tests.rs` re-exports `boss_engine_app_test_support::tmux_stub` and the tree does **not** still define `install_teardown_inner` / `seed_teardown_inner` adapters. GitHub CI builds the PR head without merging `main`, so a rebase of a pre-boundary branch can still be equivalent, and a post-merge-time job can still be pre-boundary.
 
 From that merge to the freeze, 73 `bazel-build-test` job records were found; 67 had no PR association, leaving six time-window candidates. Two of those six are excluded:
 
 | Build |    PR | Built SHA      | Result | Eligible?    | Why                                                                                     |
 | ----: | ----: | -------------- | ------ | ------------ | --------------------------------------------------------------------------------------- |
 | 43364 | #5690 | `d95c91f40ae1` | passed | **excluded** | Diverges from `aaafb55c`; still contains the teardown-inner adapters; also lacks #5755. |
-| 43373 | #5688 | `73b493b3df73` | passed | yes          | No teardown-inner adapters (equivalent post-#5762 content).                             |
-| 43391 | #5838 | `a2a3fe3419e2` | failed | yes          | Equivalent content; no compact log.                                                     |
-| 43405 | #5838 | `8db48aa7509d` | passed | yes          | Equivalent content.                                                                     |
+| 43373 | #5688 | `73b493b3df73` | passed | yes          | Descendant of `aaafb55c`; no teardown-inner adapters.                                   |
+| 43391 | #5838 | `a2a3fe3419e2` | failed | yes          | Descendant of `aaafb55c`; no compact log.                                               |
+| 43405 | #5838 | `8db48aa7509d` | passed | yes          | Descendant of `aaafb55c`.                                                               |
 | 43407 | #5761 | `4bbab0e8da99` | passed | **excluded** | Diverges from `aaafb55c`; still contains the teardown-inner adapters.                   |
-| 43415 | #5839 | `fda6a414d95a` | passed | yes          | Equivalent content.                                                                     |
+| 43415 | #5839 | `fda6a414d95a` | passed | yes          | Descendant of `aaafb55c`.                                                               |
 
 All four eligible jobs are WorkDb/protocol edits by changed-file class. None has retry ancestry. Three jobs reference 12 compact logs. Failed build 43391 has no compact log, so its compiler observations are unknown. Replay of the eligible subset produced 2,707 compiler observations (778 hits). The first-to-last eligible-job span is under ten hours; the merge-to-freeze span is about 16h, not seven days.
 
@@ -117,32 +117,32 @@ The design's 30% build-critical and 20% worker-seconds goals are defined on a pr
 
 1. **Platform:** `linux-amd64` vs `darwin-arm64`, as recorded on the frozen job.
 2. **Compiler configuration:** the job's primary fastbuild configuration (`k8-fastbuild` or `darwin_arm64-fastbuild`). Extra ST/opt/exec variants on the same job do not move it to another platform stratum.
-3. **Edit class:** WorkDb/protocol, leaf, test-only, or docs, using the same changed-file rule as the table above.
-4. **Load:** nearest-rank tertiles of _job duration_ computed on the 77 Linux (cuts 422.189 s and 1,245.015 s) and 23 Darwin (cuts 542.719 s and 923.710 s) baseline jobs, then applied to both cohorts. Job duration is on every frozen job. Compiler-queue-seconds are the design's preferred load metric but need a complete baseline execlog; this revision uses duration so empty queue cells are not silently treated as quiet load.
+3. **Edit class:** WorkDb/protocol, leaf, test-only, or docs, using the same changed-file rule as the Edit classes table above. Applying that rule to the 100 baseline jobs yields Linux WorkDb/protocol 40, leaf 34, test-only 2, docs 1 and Darwin WorkDb/protocol 13, leaf 8, test-only 1, docs 1.
+4. **Load:** nearest-rank tertiles of _compiler queue-seconds_ (sum of overlapping per-action `queue` times from the compact log) computed on the 77 Linux and 23 Darwin baseline jobs, then applied to both cohorts. Baseline has a compact log for every job (n=100). Cuts: Linux 648.861 s and 12,457.822 s; Darwin 2,037.252 s and 11,105.932 s. Queue-seconds are independent of the two target metrics (build-critical p50 and uncached compiler worker-seconds p50). Eleven broad jobs have no queue observation (seven lack a compact log; four decoded artifacts have no compiler spawns) and are omitted from the tertile cells rather than treated as quiet load.
 5. **Scale-test compile shape:** the baseline manifest's `scale_rule` is `rust_test` on 79 jobs (separate `engine_lib_scale_test`) and `absent` on 21. After the twin migration, that separate target is gone. Zero broad jobs have the historical separate-target shape, so the 79-job `rust_test` stratum is **empty on the post side**. Broad replay observes a scale-test compile on 5 of 89 jobs with compact logs; those are the binary-reusing twin, not the historical shape, and are not matched to `scale_rule=rust_test`.
 
-Per-stratum sample sizes for platform × edit class × duration tertile (scale-test shape ignored, because matching it empties the post side of the 79-job majority):
+Per-stratum build-critical p50 and compiler worker-seconds p50 for platform × edit class × queue tertile (scale-test shape ignored, because matching it empties the post side of the 79-job majority). Cells with n<6 on either side, or with no compiler observations, are marked insufficient or empty. Worker-seconds sum uncached Rustc / RustcMetadata / RustcLink / Clippy `execution` times.
 
-| Platform | Class           | Load |                                      Baseline n | Broad n | Job duration p50/p90 baseline → broad         | Notes                                                                                           |
-| -------- | --------------- | ---- | ----------------------------------------------: | ------: | --------------------------------------------- | ----------------------------------------------------------------------------------------------- |
-| Linux    | WorkDb/protocol | low  |                                              11 |       6 | 312.189 / 401.474 → 243.394 / 355.206         | Duration −22.0% at p50; n_broad=6                                                               |
-| Linux    | WorkDb/protocol | mid  |                                              12 |      17 | 902.758 / 1,174.520 → 806.570 / 1,201.153     | Duration −10.7% at p50                                                                          |
-| Linux    | WorkDb/protocol | high |                                              16 |      17 | 1,624.345 / 1,954.371 → 1,598.057 / 2,547.914 | Duration −1.6% at p50; tail worse                                                               |
-| Linux    | Leaf            | low  |                                              14 |      19 | 219.024 / 383.177 → 80.764 / 224.375          | Largest duration drop; cache-heavy leaf jobs                                                    |
-| Linux    | Leaf            | mid  |                                              14 |       6 | 640.237 / 1,168.407 → 698.506 / 1,200.198     | Broad n=6, insufficient for the 20-miss rule                                                    |
-| Linux    | Leaf            | high |                                               9 |       9 | 1,635.497 / 1,857.565 → 1,889.028 / 2,768.667 | Duration p50 and p90 worse                                                                      |
-| Linux    | Docs            | low  |                                               1 |       5 | 226.967 → 71.709 / 270.381                    | Insufficient                                                                                    |
-| Linux    | Test-only       | any  | 0+3 split across tertiles in the original table |       2 | —                                             | Insufficient; baseline test-only jobs did not land in these tertile cells under this classifier |
-| Darwin   | WorkDb/protocol | low  |                                               3 |       2 | 466.848 / 542.719 → 173.155 / 249.797         | Insufficient                                                                                    |
-| Darwin   | WorkDb/protocol | mid  |                                               5 |       2 | 864.738 / 923.710 → 752.599 / 817.217         | Insufficient                                                                                    |
-| Darwin   | WorkDb/protocol | high |                                               5 |       7 | 1,029.711 / 1,480.256 → 1,630.062 / 3,525.255 | Duration worse                                                                                  |
-| Darwin   | Leaf            | low  |                                               4 |       4 | 184.595 / 296.530 → 224.191 / 365.305         | Insufficient                                                                                    |
-| Darwin   | Leaf            | mid  |                                               3 |       0 | 772.579 / 882.977 → empty                     | **Empty** post stratum                                                                          |
-| Darwin   | Leaf            | high |                                               2 |       2 | 1,639.394 / 1,850.136 → 1,746.356 / 1,815.618 | Insufficient                                                                                    |
-| Darwin   | Docs            | low  |                                               1 |       1 | 94.731 → 169.216                              | Insufficient                                                                                    |
-| Darwin   | Test-only       | low  |                                               0 |       1 | empty → 30.436                                | Insufficient                                                                                    |
+| Platform | Class           | Load | Baseline n | Broad n | Build-critical p50 baseline → broad      | Worker-seconds p50 baseline → broad       | Notes                                    |
+| -------- | --------------- | ---- | ---------: | ------: | ---------------------------------------- | ----------------------------------------- | ---------------------------------------- |
+| Linux    | WorkDb/protocol | low  |         11 |      10 | 207.910 → 175.295 (−15.7%), n=11 / 10    | 2,345.458 → 3,104.258 (+32.4%), n=11 / 10 | Misses 30% and 20%; worker-seconds rise  |
+| Linux    | WorkDb/protocol | mid  |         13 |      12 | 572.590 → 547.090 (−4.5%), n=13 / 12     | 3,848.153 → 4,470.174 (+16.2%), n=13 / 12 | Misses both targets; worker-seconds rise |
+| Linux    | WorkDb/protocol | high |         16 |      16 | 1,144.640 → 1,099.820 (−3.9%), n=16 / 16 | 4,144.008 → 6,315.712 (+52.4%), n=16 / 16 | Misses both targets; worker-seconds rise |
+| Linux    | Leaf            | low  |         12 |      14 | 137.150 → 19.230 (−86.0%), n=12 / 13     | 62.723 → 0.000 (−100.0%), n=12 / 14       | Cache-heavy leaf jobs                    |
+| Linux    | Leaf            | mid  |         13 |      12 | 404.020 → 584.070 (+44.6%), n=13 / 12    | 2,942.095 → 2,950.948 (+0.3%), n=13 / 12  | Build-critical worse                     |
+| Linux    | Leaf            | high |          9 |       3 | 1,005.760 → 1,339.150, n=9 / 3           | 4,374.347 → 4,862.227, n=9 / 3            | Insufficient (broad n=3)                 |
+| Linux    | Test-only       | low  |          2 |       2 | n=2 / 2                                  | n=2 / 2                                   | Insufficient                             |
+| Linux    | Docs            | low  |          1 |       4 | n=1 / 4                                  | n=1 / 4                                   | Insufficient                             |
+| Darwin   | WorkDb/protocol | low  |          2 |       4 | n=2 / 4                                  | n=2 / 4                                   | Insufficient                             |
+| Darwin   | WorkDb/protocol | mid  |          7 |       1 | 495.050 n=7 → n=1                        | 2,596.114 n=7 → n=1                       | Insufficient (broad n=1)                 |
+| Darwin   | WorkDb/protocol | high |          4 |       4 | n=4 / 4                                  | n=4 / 4                                   | Insufficient                             |
+| Darwin   | Leaf            | low  |          4 |       3 | n=4 / 3                                  | n=4 / 3                                   | Insufficient                             |
+| Darwin   | Leaf            | mid  |          1 |       2 | n=1 / 2                                  | n=1 / 2                                   | Insufficient                             |
+| Darwin   | Leaf            | high |          3 |       1 | n=3 / 1                                  | n=3 / 1                                   | Insufficient                             |
+| Darwin   | Test-only       | low  |          1 |       0 | n=1 → empty                              | n=1 → empty                               | Empty post stratum                       |
+| Darwin   | Docs            | low  |          1 |       1 | n=1 / 1                                  | n=1 / 1                                   | Insufficient                             |
 
-The Linux WorkDb/protocol tertiles are the only shared-dependency strata with n≥6 on both sides. None of them shows a 30% job-duration reduction at p50 (low −22.0%, mid −10.7%, high −1.6%). The published Linux WorkDb/protocol _build-critical_ comparison remains 644.825 → 626.260 s (−2.9%) on the unmatched full class, and worker-seconds 3,783.417 → 4,712.396 s (+24.6%). Both miss the 30%/20% targets. The four-job eligible final sample is entirely Linux WorkDb/protocol under low compiler-queue load (queue p50 1.501 s) and is not a matched tertile against the two-day baseline; it is reported separately above and is still n=4.
+The Linux WorkDb/protocol queue tertiles are the only shared-dependency strata with n≥6 on both sides. None of them meets the 30% build-critical target (low −15.7%, mid −4.5%, high −3.9%) or the 20% worker-seconds target (low +32.4%, mid +16.2%, high +52.4%). Worker-seconds rise in every shared-dependency cell. The unmatched full-class Linux WorkDb/protocol comparison remains build-critical 644.825 → 626.260 s (−2.9%) and worker-seconds 3,783.417 → 4,712.396 s (+24.6%). The four-job eligible final sample is entirely Linux WorkDb/protocol under low compiler-queue load (queue p50 1.501 s) and is not a matched tertile against the two-day baseline; it is reported separately above and is still n=4.
 
 ### Cache coverage and unknown observations
 
@@ -260,20 +260,20 @@ Baseline has 16 platform/configuration/mnemonic variants, broad has 26, eligible
 
 ### Method and platform coverage
 
-The walker starts at every engine crate root (`tools/boss/engine/*/src/lib.rs`), every suite root (`*/tests/*/main.rs`), and every standalone integration-test root (`*/tests/*.rs` not already declared as a module). Binary `src/main.rs` roots are walked and then dropped from the identity set (`:bin`) so they do not double-count with the library. Path attributes and root-relative module resolution are handled, including `#[path]` parents. The census records crate, module name, function name, source hash, basename, `cfg` gates, and `ignore` attributes. It is lexical; it is not a Rust macro expander. The recipe is in the details block at the end of this section; re-running it on the three pinned checkouts reproduces the mapping.
+The walker starts at every engine crate root (`tools/boss/engine/*/src/lib.rs`), every suite root (`*/tests/*/main.rs`), `*/tests/main.rs` (Cargo's `main` integration crate), and every standalone integration-test root (`*/tests/*.rs` not already visited as a module of `tests/main.rs`). Binary `src/main.rs` roots are walked and then dropped from the identity set (`:bin`) so they do not double-count with the library. Crate roots and `#[path]`-loaded files resolve `mod foo;` next to the file; other `foo.rs` modules resolve in `foo/`. Path attributes and root-relative module resolution are handled. The census records crate, module name, function name, source hash, basename, `cfg` gates, and `ignore` attributes. It is lexical; it is not a Rust macro expander. The recipe is in the details block at the end of this section; re-running it on the three pinned checkouts reproduces the mapping.
 
 All three censuses completed with zero unresolved module paths. Counts are source-visible test functions, not executed libtest counts; later feature work adds tests, so totals are not a conservation check by themselves.
 
 | Source tree                                                       | Total test functions | Linux-eligible | Darwin-eligible |
 | ----------------------------------------------------------------- | -------------------: | -------------: | --------------: |
-| Pre-split `3d8346a5`, all engine roots                            |               19,356 |         19,343 |          19,354 |
-| After PR #5375 `d212d36e`, all engine roots                       |               20,601 |         20,587 |          20,599 |
-| Current `0bd0329c`, all engine roots                              |               22,229 |         22,215 |          22,227 |
-| Pre-split app/runtime subset (path `engine/app` or `engine/core`) |                6,393 |          6,382 |           6,391 |
+| Pre-split `3d8346a5`, all engine roots                            |               19,374 |         19,361 |          19,372 |
+| After PR #5375 `d212d36e`, all engine roots                       |               20,624 |         20,603 |          20,622 |
+| Current `2c8f6c5f`, all engine roots                              |               22,283 |         22,261 |          22,281 |
+| Pre-split app/runtime subset (path `engine/app` or `engine/core`) |                6,392 |          6,381 |           6,390 |
 
-Platform counts apply `target_os`, `target_family`, and `unix` gates from module/test attributes. Every unmatched name below is Linux-eligible and Darwin-eligible. The ignored 1,500-root storage sweep keeps its `ignore` reason and `engine_lib_scale_test` twin; no scale-test selection was removed.
+Platform counts apply `target_os`, `target_family`, and `unix` gates from module/test attributes. Every unmatched name below is Linux-eligible and Darwin-eligible. The ignored 1,500-root storage sweep keeps its `ignore` reason and `engine_lib_scale_test` twin; no scale-test selection was removed. Each census dropped `:bin` identities (1 at the two earlier pins, 3 at `2c8f6c5f`).
 
-An earlier draft of this report counted 19,333 / 6,195 because it walked fewer roots. This revision is the whole-engine walk; the 25 app/runtime split-era unmatched _names_ are unchanged.
+An earlier draft of this report counted 19,356 / 6,393 because standalone `tests/*.rs` crate roots resolved `mod common` into a non-existent per-file directory and skipped `tests/main.rs`. This revision is the corrected whole-engine walk; the 25 app/runtime split-era unmatched _names_ are unchanged.
 
 ### Matching recipe
 
@@ -285,17 +285,17 @@ Match each pre-split test to a post-split test, consuming a post identity at mos
 4. `basename_fn`: same source basename plus function name, unique among remaining post tests.
 5. `unique_fn`: function name unique among remaining post tests. If several post tests still share the function name, the pre test stays unmatched (it is not assigned at random).
 
-Linux and Darwin eligibility travel with the pre-split row. The post crate on a match is the final owner. The full mapping is the jsonl the recipe writes (`matches-pre-split.jsonl`, `matches-pre-now.jsonl`); it is about 19k rows and is not embedded here. The inspectable remainder is the unmatched lists below.
+Linux and Darwin eligibility travel with the pre-split row. The post crate on a match is the final owner. The full mapping is committed next to this report: [matches-pre-split.jsonl.gz](engine-crate-split-acceptance-artifacts/matches-pre-split.jsonl.gz) (SHA-256 `087bdd77aece936c71e27d756d61f796fef51f9f505821a86c64bd3daf56ac73`; uncompressed jsonl SHA-256 `2dec678d37e8d684e05e2d22cea90ef942d1afd61bc4f373818a7611d055e68b`) and [matches-pre-now.jsonl.gz](engine-crate-split-acceptance-artifacts/matches-pre-now.jsonl.gz) (SHA-256 `6b98cdc90cda25b89d9c56798baf919a2ee4ac4f193ecaf8a51a781b9ba69ed8`; uncompressed jsonl SHA-256 `0a060446ff9dc5bbc3e310e65d86c2b4ebabc64e1cec7de5f5e47ff255f69c19`). Unmatched remainders: [unmatched-pre-split.jsonl](engine-crate-split-acceptance-artifacts/unmatched-pre-split.jsonl) (65 rows) and [unmatched-pre-now.jsonl](engine-crate-split-acceptance-artifacts/unmatched-pre-now.jsonl) (544 rows). Rule counts: [summary-matches-pre-split.json](engine-crate-split-acceptance-artifacts/summary-matches-pre-split.json) and [summary-matches-pre-now.json](engine-crate-split-acceptance-artifacts/summary-matches-pre-now.json).
 
-Pre-split → #5375, whole engine: `exact_crate` 16,097, `exact` 597, `hash_fn` 314, `basename_fn` 2,192, `unique_fn` 91, unmatched 65. App/runtime subset: unmatched 25 (the same 25 names as before).
+Pre-split → #5375, whole engine: `exact_crate` 16,115, `exact` 597, `hash_fn` 314, `basename_fn` 2,192, `unique_fn` 91, unmatched 65. App/runtime subset: unmatched 25 (the same 25 names as before).
 
 Pre-split → current head, whole engine: unmatched 544. App/runtime subset: unmatched 172 (the 25 split-era names plus 147 later names).
 
 ### Split-boundary identities
 
-- 6,368 of 6,393 app/runtime baseline names have a post-split identity. The 25 unmatched names are listed below rather than silently treated as preserved or deleted.
-- 19,291 of 19,356 whole-engine baseline names have a post-split identity. The other 40 unmatched names are in non-app/runtime crates and are listed after the app/runtime table.
-- At the current head, 6,221 of 6,393 app/runtime baseline names still match. The additional 147 differences are post-split feature evolution, not split-move losses; the split-boundary set is the conservation test.
+- 6,367 of 6,392 app/runtime baseline names have a post-split identity. The 25 unmatched names are listed below rather than silently treated as preserved or deleted.
+- 19,309 of 19,374 whole-engine baseline names have a post-split identity. The other 40 unmatched names are in non-app/runtime crates and are listed after the app/runtime table.
+- At the current head, 6,220 of 6,392 app/runtime baseline names still match. The additional 147 differences already matched at #5375, so they are post-split feature evolution by the conservation test; the split-boundary set is that test.
 
 The 25 split-era spelling changes are:
 
@@ -313,7 +313,7 @@ The 25 split-era spelling changes are:
 | 8 `conformance` lean-environment cases                                                                                 | Retired with `claude_lean_environment_v2` in #5407; conformance and retired-flag coverage remain.                                                          |
 | `conflict_watch::tests::deferral::deferral_off_or_the_control_arm_resolves_on_detection`                               | Renamed by #5280 to `deferral_off_resolves_on_detection`.                                                                                                  |
 | `conflict_watch::tests::deferral::the_sweep_host_assigns_arms_by_pr_number_parity`                                     | Replaced by #5280 with `the_sweep_host_defers_every_pr_when_enabled`.                                                                                      |
-| `coordinator_tmux::codex_policy::tests::launch_env_pins_read_only_and_never_auto`                                      | Renamed in #4333 (`fd6d4b8f4baf`) to `launch_env_pins_selected_policy_and_never_auto`; policy coverage remains in the module.                              |
+| `coordinator_tmux::codex_policy::tests::launch_env_pins_read_only_and_never_auto`                                      | Renamed in #5216 (`218846f75ba2`, after `3d8346a5`) to `launch_env_pins_selected_policy_and_never_auto`; policy coverage remains in the module.            |
 | `coordinator_tests::review_batch_dispatch::weekly_quota_hold_never_hands_claude_reviewers_to_the_spawn_runner`         | Replaced by `weekly_quota_hold_dispatches_only_after_resolving_a_healthy_driver`; review dispatch moved in #5345.                                          |
 | `host_capability_probe::tests::local_driver_override_satisfies_both_agy_and_agy_3p_without_path_hit`                   | Reworked with the driver-probe isolation in #5293/#5348.                                                                                                   |
 | `merge_intent::tests::a_queue_parked_request_with_nothing_resolving_it_ends_in_review`                                 | Renamed in #5080 (`f1f59b155626`) to `a_queue_parked_request_with_nothing_resolving_it_is_owed_a_fix`; adjacent live-resolution coverage remains.          |
@@ -336,20 +336,36 @@ The other 40 unmatched pre-split names (whole engine minus the 25 app/runtime ro
 
 ### Later app/runtime differences (pre-split → current head)
 
-147 app/runtime baseline names match at #5375 and do not match at `0bd0329c`. They are post-split feature evolution. Grouped by complete module / file:
+147 app/runtime baseline names match at #5375 and do not match at `2c8f6c5f`. They already matched at the split boundary. Grouped by complete module / file:
 
-| Group                                                                                                                                                                                                                        |   n | PR evidence                                                                                                               |
-| ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --: | ------------------------------------------------------------------------------------------------------------------------- |
-| `planner::tests` + `planner::tests::output_budget_tests` + `planner_e2e_fixtures` + `populator::tests` + `populator::tests::footprint_tests`                                                                                 |  93 | #5437 replace the direct API planner with submitted project plans (`89adeeefd858`); follow-ups #5470, #5393, #5674, #5765 |
-| `worker_setup` read-range / pre-tool-use / progress-ingress                                                                                                                                                                  |  17 | #5478 adopt investigation_routing and drop ranged_reads (`4d16aa08850a`); files moved into `worker-settings`              |
-| `agy` / `codex` / `grok` / `opencode` home-retention sweeps                                                                                                                                                                  |  14 | #5718 consolidate driver home retention into one table and one sweep (`0e879edbe0db`)                                     |
-| `app::tests::experiment_eligibility` + `app::tests::feature_flags`                                                                                                                                                           |   5 | policy-rpc suite #5504 / #5736 / #5801                                                                                    |
-| `merge_intent::review_fix_tests`                                                                                                                                                                                             |   3 | #4802 / #5531 / #5802 review-fix holds                                                                                    |
-| `coordinator_tmux::chat_backend::tests`                                                                                                                                                                                      |   2 | #5600 / #5678 coordinator admission and incremental import                                                                |
-| `app::tests::semantic_progress_ingress`                                                                                                                                                                                      |   2 | files removed after the hung-worker flag work; coverage is not in the current tree under the old names                    |
-| remaining singles (`dispatch`, `awaiting_input_status`, `coordinator_reset`, `proposals`, `dismissal`, `effort_escalation`, `background_children`, `unverified_local_workers`, `stale_worker_sweep`, `wrapper_distribution`) |  11 | #5843, #5749, #5702, #5734, and adjacent app-suite moves                                                                  |
+| Group                                                                                                                                        |   n | PR evidence                                                                                                                                                                                                                                                   |
+| -------------------------------------------------------------------------------------------------------------------------------------------- | --: | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `planner::tests` + `planner::tests::output_budget_tests` + `planner_e2e_fixtures` + `populator::tests` + `populator::tests::footprint_tests` |  93 | #5437 replace the direct API planner with submitted project plans (`89adeeefd858`); follow-ups #5470, #5393, #5674, #5765                                                                                                                                     |
+| `worker_setup` read-range / pre-tool-use / progress-ingress                                                                                  |  17 | #5478 adopt investigation_routing and drop ranged_reads (`4d16aa08850a`); files moved into `worker-settings`                                                                                                                                                  |
+| `agy` / `codex` / `grok` / `opencode` home-retention sweeps                                                                                  |  14 | #5718 consolidate driver home retention into one table and one sweep (`0e879edbe0db`)                                                                                                                                                                         |
+| `app::tests::experiment_eligibility` + `app::tests::feature_flags`                                                                           |   5 | policy-rpc suite #5504 / #5736 / #5801                                                                                                                                                                                                                        |
+| `merge_intent::review_fix_tests`                                                                                                             |   3 | #4802 / #5531 / #5802 review-fix holds                                                                                                                                                                                                                        |
+| `coordinator_tmux::chat_backend::tests`                                                                                                      |   2 | #5600 / #5678 coordinator admission and incremental import                                                                                                                                                                                                    |
+| `app::tests::semantic_progress_ingress::hung_workers`                                                                                        |   2 | Renamed in #5749 (`a14c05b095f8`): `agy_background_task_with_freshly_written_log_is_not_flagged` and `agy_background_task_of_a_dead_worker_is_flagged` dropped the `agy_` prefix; coverage remains in `app/tests/probe_progress/semantic_progress_ingress.rs` |
+| remaining singles (named below)                                                                                                              |  11 | listed with PRs in the next table                                                                                                                                                                                                                             |
 
-Whole-engine unmatched at the current head is 544. The largest later non-app/runtime groups are `work-db` 222, `driver` 30, `ci-log-reader` 20, `completion` 17, `execution-runner` 17, `log-rotation` 15, `day-rotated-log` 9. Those are post-split schema, driver, and CI-log work, not split-move losses. No test was deleted to obtain parity; unmatched names stay unmatched.
+The 11 remaining later app/runtime singles, each unmatched at `2c8f6c5f` after matching at #5375:
+
+| Baseline name                                                                                                                   | PR evidence                                                                                                                                                                                                 |
+| ------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `app::dispatch::ordering_tests::dispatch_has_one_sorted_arm_per_request_after_the_gatekeeper_guard`                             | #5843 (`c9a073a973d8`) boxed-future erasure in `dispatch.rs`                                                                                                                                                |
+| `app::tests::awaiting_input_status::a_stalled_spawn_with_no_hooks_ever_mirrors_onto_the_row`                                    | #5749 (`a14c05b095f8`) native background waits / Needs input                                                                                                                                                |
+| `app::tests::coordinator_reset::codex_switch::kill_switch_preserves_running_codex_and_conversation_rpc_remains_background_only` | Renamed in #5600 (`7c90471c103e`) to `saved_codex_selection_preserves_running_session_and_conversation_rpc_remains_background_only`                                                                         |
+| `app::tests::finding_decision_loop::model_failure_restores_original_and_marks_finished`                                         | Renamed in-tree to `model_failure_restores_original_and_flag_off_restores_previous_utility_model_call` (#5455 / #5533)                                                                                      |
+| `app::tests::proposals::question_summary_survives_upgrade_of_existing_projection`                                               | Present at #5375 in `proposal_questions/proposals.rs`; dropped in #5759 (`99f96b760877`)                                                                                                                    |
+| `app::tests::proposals::dismissal::dismiss_question_upgrade_keeps_history_and_open_question_projection`                         | Present at #5375; dropped in #5759. Remaining dismissal cases are `dismiss_question_*` in `proposal_questions/proposals/dismissal.rs`                                                                       |
+| `app::tests::proposals::effort_escalation::effort_escalation_max_honours_level_and_publishes_prominent_notice`                  | #5839 (`3889ef9c2a4c`) effort-escalation auto-apply change; tests renamed in `proposal_lifecycle`                                                                                                           |
+| `background_children::tests::registry_probe_always_fails_open`                                                                  | #5749 (`a14c05b095f8`) native background waits                                                                                                                                                              |
+| `coordinator_tests::unverified_local_workers::unrelated_task_launches_on_local_after_legacy_hold_migration`                     | Both names existed at #5375; #5759 (`99f96b760877`) dropped the `legacy_hold_migration` spelling. Coverage remains as `unrelated_task_launches_on_local_after_interrupted_and_protected_unverified_workers` |
+| `stale_worker_sweep::guardrail_tests::physical_cleanup_failures_report_separately_without_multiplying_stale_reap_count`         | #5702 (`820e8905b386`) preserve deliberate worker stop reasons                                                                                                                                              |
+| `wrapper_distribution::tests::run_failure_reason_constant_matches_design`                                                       | #5734 (`54a6b429ecfe`) delete or narrow unused public items                                                                                                                                                 |
+
+Whole-engine unmatched at the current head is 544. Of those, 372 are outside app/runtime (222 `work-db`, 30 `driver`, 20 `ci-log-reader`, 17 `completion`, 17 `execution-runner`, 15 `log-rotation`, 9 `day-rotated-log`, and smaller crates). Forty of the 372 are the split-window names in the table above, each with a PR in that table. The other 332 already matched at `d212d36e`, so the split-boundary conservation test does not treat them as split-move losses; this revision does not enumerate a PR for each of those 332 names. Largest later `work-db` files: `tests/t28.rs` (32), `schema_migration_registry.rs` (16), `execution_recovery_rearm.rs` (9), `schema_migration_tests.rs` (9). No test was deleted to obtain parity; unmatched names stay unmatched.
 
 ### Removed source and fixture declarations
 
@@ -357,7 +373,7 @@ The current ownership census found exactly one unreachable Rust source file: `to
 
 After that deletion, the app/core source trees have no orphan Rust files under the census. Every support module in `app-test-support` and `engine-test-support` has at least one consumer; no additional fixture re-export or hook was removed on speculation. No compilation budget, ceiling, or replacement ownership guard was added.
 
-The full engine test and Clippy gates remain the execution-level check that no suite is silently unselected. The census/matching recipe that produced the mapping is `census_engine_all.py` (same walker as this section). Pin checkouts at `3d8346a5`, `d212d36e`, and the report head, then:
+The full engine test and Clippy gates remain the execution-level check that no suite is silently unselected. The census/matching recipe that produced the mapping is `census_engine_all.py` (same walker as this section). Pin checkouts at `3d8346a5`, `d212d36e`, and `2c8f6c5f`, then:
 
 ```sh
 python3 /absolute/temp/census_engine_all.py --checkout /absolute/pre --label pre --output /absolute/temp/engine-census
@@ -365,10 +381,17 @@ python3 /absolute/temp/census_engine_all.py --checkout /absolute/split --label s
 python3 /absolute/temp/census_engine_all.py --checkout /absolute/now --label now --output /absolute/temp/engine-census
 python3 /absolute/temp/census_engine_all.py --output /absolute/temp/engine-census \
   --match-pre /absolute/temp/engine-census/pre-tests.json \
-  --match-post /absolute/temp/engine-census/split-tests.json
+  --match-post /absolute/temp/engine-census/split-tests.json \
+  --match-name matches-pre-split
+python3 /absolute/temp/census_engine_all.py --output /absolute/temp/engine-census \
+  --match-pre /absolute/temp/engine-census/pre-tests.json \
+  --match-post /absolute/temp/engine-census/now-tests.json \
+  --match-name matches-pre-now
+gzip -n -kf /absolute/temp/engine-census/matches-pre-split.jsonl \
+  /absolute/temp/engine-census/matches-pre-now.jsonl
 ```
 
-Expected match-summary at the split boundary: unmatched 65 whole-engine, 25 app/runtime, with the rule counts above. The jsonl mapping is the durable record of every pre-split name's owner. The script is the same file used to produce this report (saved next to the replay script when reproducing).
+The match step writes `matches-pre-split.jsonl` / `matches-pre-now.jsonl`, `unmatched-pre-split.jsonl` / `unmatched-pre-now.jsonl`, and `summary-matches-pre-split.json` / `summary-matches-pre-now.json`. The gzip of each full mapping is the committed artifact (the uncompressed jsonl is over the 3,000-line file-size check). Expected match-summary at the split boundary: unmatched 65 whole-engine, 25 app/runtime, with `exact_crate` 16,115 and the other rule counts above; each census prints `missing 0`. Pre-split → current: unmatched 544. The committed gzip jsonl files are the durable record of every pre-split name's owner. The script below is the same file used to produce this report.
 
 <details>
 <summary>census_engine_all.py</summary>
@@ -412,7 +435,8 @@ def tokens(text):
 
 def tree(root, crate):
     file_rows = []; test_rows = []; missing = []; visited = set()
-    def visit(path, module, inherited, owner):
+    crate_root = root.resolve()
+    def visit(path, module, inherited, owner, via_path=False):
         path = path.resolve()
         key = (str(path), module)
         if key in visited: return
@@ -421,7 +445,9 @@ def tree(root, crate):
         file_rows.append(dict(file=str(path), module=module, cfg=inherited, owner=owner,
                               lines=len(text.splitlines()),
                               sha256=hashlib.sha256(text.encode()).hexdigest(), crate=crate))
-        base = path.parent if path.stem in ("mod", "lib", "main") else path.with_suffix("")
+        # Crate roots and #[path]-loaded files resolve `mod foo;` next to the file.
+        # Non-root `foo.rs` modules resolve in `foo/`.
+        base = path.parent if (via_path or path == crate_root or path.stem in ("mod", "lib", "main")) else path.with_suffix("")
         def block(a, b, prefix, moddir, gates, prod_owner, inline=False):
             attrs=[]; i=a
             while i<b:
@@ -454,7 +480,7 @@ def tree(root, crate):
                         else:
                             first=moddir/(name+".rs");second=moddir/name/"mod.rs"
                             child=first if first.exists() else second
-                        if child.exists():visit(child,current,active,next_owner)
+                        if child.exists():visit(child,current,active,next_owner, via_path=bool(override))
                         else:missing.append((str(path),current,str(child)))
                         i+=3
                     else:
@@ -561,6 +587,11 @@ def discover_roots(checkout):
         roots.append((f"{crate}::suite::{suite_name}", suite))
         for child in suite.parent.rglob("*.rs"):
             declared_test_files.add(child.resolve())
+    # Cargo compiles tests/main.rs as an integration crate named `main`.
+    # Do not skip it: its `mod` declarations own the sibling tests/*.rs files.
+    for it_main in sorted(engine.glob("*/tests/main.rs")):
+        crate = it_main.parent.parent.name
+        roots.append((f"{crate}::it::main", it_main))
     for standalone in sorted(engine.glob("*/tests/*.rs")):
         if standalone.name == "main.rs":
             continue
@@ -573,11 +604,18 @@ def discover_roots(checkout):
 def census(checkout):
     checkout = pathlib.Path(checkout).resolve()
     all_files=[]; all_tests=[]; missing=[]; unresolved_roots=[]
+    walked=set()
     for crate, root in discover_roots(checkout):
         if not root.exists():
             unresolved_roots.append(str(root)); continue
+        if root.resolve() in walked and "::it::" in crate and not crate.endswith("::it::main"):
+            continue
         files, tests, miss = tree(root, crate)
         all_files.extend(files); all_tests.extend(tests); missing.extend(miss)
+        for f in files:
+            walked.add(pathlib.Path(f["file"]).resolve())
+    bin_n = sum(1 for t in all_tests if str(t.get("crate","")).endswith(":bin"))
+    all_tests = [t for t in all_tests if not str(t.get("crate","")).endswith(":bin")]
     for t in all_tests:
         t["linux"] = cfg_allows(t["gates"] + t["attrs"], "linux")
         t["darwin"] = cfg_allows(t["gates"] + t["attrs"], "macos")
@@ -586,7 +624,7 @@ def census(checkout):
             t["rel"] = str(pathlib.Path(t["file"]).relative_to(checkout))
         else:
             t["rel"] = t["file"]
-    return dict(files=all_files, tests=all_tests, missing=missing, unresolved_roots=unresolved_roots)
+    return dict(files=all_files, tests=all_tests, missing=missing, unresolved_roots=unresolved_roots, bin_dropped=bin_n)
 
 def match_sets(pre, post):
     """Match every pre test to a post test. Ambiguous matches are errors."""
@@ -657,6 +695,8 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=pathlib.Path, required=True)
     parser.add_argument("--match-pre", type=pathlib.Path)
     parser.add_argument("--match-post", type=pathlib.Path)
+    parser.add_argument("--match-name", default="matches",
+                        help="basename for jsonl/json match outputs, e.g. matches-pre-split")
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     if args.checkout:
@@ -670,9 +710,11 @@ if __name__ == "__main__":
             missing=report["missing"][:50],
             missing_n=len(report["missing"]),
             unresolved_roots=report["unresolved_roots"],
+            bin_dropped=report.get("bin_dropped", 0),
         ), indent=2))
         s = summarize(report["tests"])
-        print(args.label, s["total"], "linux", s["linux"], "darwin", s["darwin"], "missing", len(report["missing"]))
+        print(args.label, s["total"], "linux", s["linux"], "darwin", s["darwin"],
+              "missing", len(report["missing"]), "bin_dropped", report.get("bin_dropped", 0))
     if args.match_pre and args.match_post:
         pre = json.loads(args.match_pre.read_text())
         post = json.loads(args.match_post.read_text())
@@ -683,14 +725,17 @@ if __name__ == "__main__":
             parts = r["pre"].split("::")
             key = "::".join(parts[:2]) if len(parts)>1 else parts[0]
             by_mod[key]+=1
-        (args.output / "matches.jsonl").write_text("".join(json.dumps(r)+"\n" for r in rows))
-        (args.output / "unmatched.json").write_text(json.dumps(unmatched, indent=2))
-        (args.output / "match-summary.json").write_text(json.dumps(dict(
+        (args.output / f"{args.match_name}.jsonl").write_text("".join(json.dumps(r)+"\n" for r in rows))
+        remainder = args.match_name.removeprefix("matches-")
+        (args.output / f"unmatched-{remainder}.jsonl").write_text(
+            "".join(json.dumps(r)+"\n" for r in unmatched)
+        )
+        (args.output / f"summary-{args.match_name}.json").write_text(json.dumps(dict(
             pre=len(pre), post=len(post), counts=dict(counts),
             unmatched_n=len(unmatched),
             unmatched_by_module=by_mod.most_common(),
         ), indent=2))
-        print("match", dict(counts), "unmatched", len(unmatched))
+        print(args.match_name, dict(counts), "unmatched", len(unmatched))
         for k,n in by_mod.most_common(30):
             print(f"  {n:4d}  {k}")
 ```
@@ -700,7 +745,7 @@ if __name__ == "__main__":
 ## Observed gains, missed criteria, and design consequences
 
 - Independent suites reduce the large app/runtime test actions into parallel units, but the retained `app_test`, `app_test_support`, `engine_lib_test`, and WorkDb test variants remain the bottleneck. In the broad cohort the largest Linux Rustc median gets worse, not better. No further ownership cut is currently planned.
-- WorkDb/protocol edits do not meet the design's 30% build-critical or 20% worker-seconds reductions on the full class or on the duration-tertile matched Linux WorkDb/protocol strata (low −22.0% job duration, mid −10.7%, high −1.6%). The four-job eligible final sample improves build-critical time and reaches 18.6% lower worker-seconds, still short of the worker target, and cannot attribute that drop to the split because of #5755.
+- WorkDb/protocol edits do not meet the design's 30% build-critical or 20% worker-seconds reductions on the full class or on the queue-tertile matched Linux WorkDb/protocol strata (build-critical low −15.7%, mid −4.5%, high −3.9%; worker-seconds low +32.4%, mid +16.2%, high +52.4%). The four-job eligible final sample improves build-critical time and reaches 18.6% lower worker-seconds, still short of the worker target, and cannot attribute that drop to the split because of #5755.
 - Leaf edits show the largest cache/latency benefit, but their p90 tail also worsens. Better attribution is narrower invalidation and more cache reuse on some leaf classes, not a universal compiler-work reduction.
 - The four eligible final jobs are all WorkDb/protocol, all Linux, and all but one pass. They contain no Darwin, leaf, or test-only observation. They cannot answer those strata. Builds 43364 and 43407 are listed as excluded pre-boundary trees.
 - The 100-job broad sample satisfies the time-window and sample-size mechanics for the post-suite boundary, but later fixture changes make it a different compile graph from the final tree, and builds 40383 and 40443 do not contain #5375. The strict final sample satisfies neither the seven-day nor the 100-job requirement and has fewer than 20 large-action misses.
@@ -714,7 +759,7 @@ Observed local and replay checks:
 
 - `bazel test //tools/boss/engine/app:app_test --test_output=errors` exited 0 on 2026-12-31: 957 total actions, 146.572 s elapsed, 135.150 s critical path, one test target passed across its eight configured shards. The only compiler diagnostic was the existing macOS linker `__eh_frame` warning.
 - Replaying the embedded broad manifest produced 100 jobs, 356 artifacts, and 82,048 compiler observations. The eligible-final replay (`--exclude-builds 43364,43407`) produced 4 jobs, 12 artifacts, and 2,707 observations. The broad replay warned once for the documented truncated zstd artifact and salvaged the complete prefix.
-- The final all-engine source census completed with zero unresolved module paths. The app source tree has zero unreachable Rust files; core's only non-library roots are the intentional `facade.rs` and `main.rs` binary entry points.
+- The corrected all-engine source census at `3d8346a5` / `d212d36e` / `2c8f6c5f` completed with zero unresolved module paths (`missing 0`, `:bin` dropped). The app source tree has zero unreachable Rust files; core's only non-library roots are the intentional `facade.rs` and `main.rs` binary entry points.
 
 Observed ordinary CI on Buildkite build 43453 (PR head `81b878ea525352773b2a380e59f27584387d42ff`):
 
