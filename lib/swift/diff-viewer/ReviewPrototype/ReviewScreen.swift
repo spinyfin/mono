@@ -13,8 +13,11 @@ enum ReviewStyle {
     static let accent = Color(red: 0.08, green: 0.48, blue: 0.47)
     static let paper = Color(nsColor: .textBackgroundColor)
     static let surface = Color(nsColor: .windowBackgroundColor)
-    static let marginCardWidth: CGFloat = 440
-    static let marginCardHeight: CGFloat = 560
+    static let guideInset: CGFloat = 28
+    static let guidePaneWidth = proseWidth + guideInset * 2
+    static let minimumDetailWidth: CGFloat = 440
+    static let splitWidth = guidePaneWidth + minimumDetailWidth + 1
+    static let marginCardHeight: CGFloat = 720
 }
 
 struct ReviewScreen: View {
@@ -23,14 +26,14 @@ struct ReviewScreen: View {
     var body: some View {
         GeometryReader { geometry in
             let compact = geometry.size.width < 1_080
-            let marginWide = geometry.size.width >= 1_280
-            let followWide = geometry.size.width >= 1_080
-            let demandWide = geometry.size.width >= 1_280
+            let marginWide = geometry.size.width >= ReviewStyle.splitWidth + ReviewStyle.guideInset
+            let followWide = geometry.size.width >= ReviewStyle.splitWidth
+            let demandWide = geometry.size.width >= ReviewStyle.splitWidth
             let overlayLayout = (state.design == .margin && !marginWide)
                 || (state.design == .follow && !followWide)
                 || (state.design == .demand && !demandWide)
             let paneBesideGuide = (state.design == .follow && followWide)
-                || (state.design == .demand && demandWide)
+                || (state.design == .demand && demandWide && state.detailOpen)
             VStack(spacing: 0) {
                 controls(narrow: compact)
                 Divider()
@@ -39,14 +42,19 @@ struct ReviewScreen: View {
                 ZStack(alignment: .trailing) {
                     HStack(spacing: 0) {
                         GuideReader(state: state, margin: state.design == .margin && marginWide,
-                                    paneBesideGuide: paneBesideGuide)
+                                    paneBesideGuide: paneBesideGuide,
+                                    marginWidth: geometry.size.width - ReviewStyle.guidePaneWidth - ReviewStyle.guideInset)
+                            .frame(width: paneBesideGuide ? ReviewStyle.guidePaneWidth : nil)
+                            .background(ChromeReporter(state: state, name: "guide-pane"))
                         if state.design == .follow && followWide {
                             Divider()
-                            DetailPanel(state: state).frame(width: geometry.size.width * 0.43)
+                            DetailPanel(state: state)
+                                .background(ChromeReporter(state: state, name: "detail-pane"))
                         }
                         if state.design == .demand && demandWide && state.detailOpen {
                             Divider()
-                            DetailPanel(state: state).frame(width: geometry.size.width * 0.43)
+                            DetailPanel(state: state)
+                                .background(ChromeReporter(state: state, name: "detail-pane"))
                                 .transition(.move(edge: .trailing).combined(with: .opacity))
                         }
                     }
@@ -121,7 +129,7 @@ struct ReviewScreen: View {
             VStack(alignment: .leading, spacing: 7) {
                 Text(verbatim: "MERGED PR #\(state.sample.id)  /  REVIEW GUIDE")
                     .font(.system(size: 10, weight: .semibold)).tracking(1).foregroundStyle(.secondary)
-                Text(state.sample.fixture.title).font(.system(size: ReviewStyle.headingSize, weight: .semibold))
+                ReviewMarkdown(source: state.sample.fixture.title, size: ReviewStyle.headingSize, weight: .semibold)
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 0)
@@ -140,13 +148,15 @@ struct GuideReader: View {
     @ObservedObject var state: ReviewState
     let margin: Bool
     let paneBesideGuide: Bool
+    var marginWidth: CGFloat = ReviewStyle.minimumDetailWidth
+    @State private var viewportHeight: CGFloat = 0
 
     private let introductionID = "guide-introduction"
 
     var body: some View {
         ScrollViewReader { reader in
             ScrollView {
-                VStack(alignment: .leading, spacing: 30) {
+                VStack(alignment: .leading, spacing: 24) {
                     VStack(alignment: .leading, spacing: 14) {
                         Text("Start with the problem").font(.system(size: 12, weight: .semibold)).foregroundStyle(ReviewStyle.accent)
                         prose(state.sample.fixture.introduction)
@@ -155,7 +165,7 @@ struct GuideReader: View {
                     .id(introductionID)
                     .background(frameReporter(index: -1))
                     ForEach(Array(state.sample.fixture.passages.enumerated()), id: \.element.id) { index, passage in
-                        HStack(alignment: .top, spacing: 32) {
+                        HStack(alignment: .top, spacing: ReviewStyle.guideInset) {
                             passageView(passage, index: index)
                                 .frame(width: margin ? ReviewStyle.proseWidth : nil)
                                 .frame(maxWidth: ReviewStyle.proseWidth, alignment: .leading)
@@ -169,18 +179,19 @@ struct GuideReader: View {
                     Button { state.openInventory(onlyUncovered: true) } label: {
                         Label("Continue with \(state.sample.uncovered.count) files beyond this guide", systemImage: "arrow.right.circle")
                     }.buttonStyle(.bordered).padding(.vertical, 10)
-                    Text(state.sample.fixture.guideSource)
-                        .font(.system(size: 11)).foregroundStyle(.secondary).frame(maxWidth: ReviewStyle.proseWidth, alignment: .leading)
+                    ReviewMarkdown(source: state.sample.fixture.guideSource, size: 11, leading: 3)
+                        .foregroundStyle(.secondary).frame(maxWidth: ReviewStyle.proseWidth, alignment: .leading)
                     if margin && state.detailOpen {
                         Color.clear.frame(height: ReviewStyle.marginCardHeight)
                             .accessibilityHidden(true)
                     }
                 }
                 .frame(maxWidth: margin ? .infinity : ReviewStyle.proseWidth, alignment: .leading)
-                .padding(.horizontal, 30).padding(.vertical, 32)
+                .padding(.horizontal, ReviewStyle.guideInset).padding(.vertical, 32)
                 .frame(maxWidth: .infinity, alignment: .center)
             }
             .coordinateSpace(.named("guide"))
+            .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { viewportHeight = $0 }
             .onChange(of: state.sampleIndex) { _, _ in
                 reader.scrollTo(introductionID, anchor: .top)
             }
@@ -210,19 +221,14 @@ struct GuideReader: View {
     }
 
     private func prose(_ text: String) -> some View {
-        Text(text).font(.system(size: ReviewStyle.bodySize))
-            .lineSpacing(ReviewStyle.leading).textSelection(.enabled)
-            .fixedSize(horizontal: false, vertical: true)
+        ReviewMarkdown(source: text)
     }
 
     private func passageView(_ passage: Passage, index: Int) -> some View {
         VStack(alignment: .leading, spacing: 16) {
-            HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Text(String(format: "%02d", index + 1))
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced)).foregroundStyle(ReviewStyle.accent)
-                Text(passage.title).font(.system(size: ReviewStyle.headingSize, weight: .semibold))
-            }
+            PassageHeading(state: state, passage: passage, index: index)
             prose(passage.prose)
+                .accessibilityIdentifier("passage-body-\(index)")
             HStack(spacing: 16) {
                 Button {
                     withAnimation(.easeInOut(duration: 0.2)) { state.openFromGuide(index) }
@@ -239,7 +245,7 @@ struct GuideReader: View {
                     }
                 }
             }.font(.system(size: 12)).buttonStyle(.plain).foregroundStyle(ReviewStyle.accent)
-            Divider().padding(.top, 12)
+            Divider().padding(.top, 6)
         }
         .padding(.leading, 12)
         .background(frameReporter(index: index))
@@ -257,9 +263,8 @@ struct GuideReader: View {
             VStack(alignment: .leading, spacing: 9) {
                 Text("CHANGE \(index + 1)").font(.system(size: 10, weight: .bold)).tracking(1)
                     .foregroundStyle(ReviewStyle.accent)
-                Text(passage.summary).font(.system(size: 13, weight: .medium))
-                    .fixedSize(horizontal: false, vertical: true)
-                Text("Why → key lines → context").font(.system(size: 10)).foregroundStyle(.secondary)
+                ReviewMarkdown(source: passage.summary, size: 13, weight: .medium, leading: 3, selectable: false)
+                Text("Explanation & key lines → file diff → context").font(.system(size: 10)).foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity, alignment: .leading).padding(14)
             .background(ReviewStyle.accent.opacity(0.07), in: RoundedRectangle(cornerRadius: 10))
@@ -270,16 +275,22 @@ struct GuideReader: View {
         .allowsHitTesting(!expanded)
         .overlay(alignment: .topLeading) {
             if expanded {
-                DetailPanel(state: state, presentation: .margin)
-                    .frame(width: ReviewStyle.marginCardWidth, height: ReviewStyle.marginCardHeight, alignment: .top)
-                    .background(ReviewStyle.paper)
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
-                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(.quaternary))
-                    .shadow(color: .black.opacity(0.18), radius: 18, x: 0, y: 8)
-                    .background(ChromeReporter(state: state, name: "card"))
+                GeometryReader { proxy in
+                    let top = proxy.frame(in: .named("guide")).minY
+                    let height = min(ReviewStyle.marginCardHeight, viewportHeight)
+                    let shift = top >= 0 ? max(-top, min(0, viewportHeight - top - height - 8)) : 0
+                    DetailPanel(state: state, presentation: .margin)
+                        .frame(width: marginWidth, height: height, alignment: .top)
+                        .background(ReviewStyle.paper)
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                        .overlay(RoundedRectangle(cornerRadius: 12).stroke(.quaternary))
+                        .shadow(color: .black.opacity(0.18), radius: 18, x: 0, y: 8)
+                        .background(ChromeReporter(state: state, name: "card"))
+                        .offset(y: shift)
+                }
             }
         }
-        .frame(width: 250, alignment: .topLeading)
+        .frame(width: marginWidth, alignment: .topLeading)
         .padding(.top, 4)
     }
 }

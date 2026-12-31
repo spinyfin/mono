@@ -22,7 +22,7 @@ enum RevisionCapture {
                 let stem = "\(design.id)-\(appearance)"
                 let path = output.appendingPathComponent("\(stem).png")
                 try PrototypeCapture.write(try PrototypeCapture.sheet(entries, title: stem), to: path)
-                attachments.append("\(path.path)\t\(design.id), \(appearance): Why, Key lines, File diff, Context. Real prototype in never-presented windows; original-size panels.")
+                attachments.append("\(path.path)\t\(design.id), \(appearance): Explanation & Key lines, File diff, Context. Real prototype in never-presented windows; original-size panels.")
                 state.openInventory(onlyUncovered: false)
                 inventory[appearance, default: []].append((design.id, try await PrototypeCapture.render(
                     state, size: NSSize(width: 1440, height: 1000))))
@@ -49,6 +49,6 @@ enum RevisionCapture {
         }
         try (attachments.joined(separator: "\n") + "\n").write(
             to: output.appendingPathComponent("attachments.tsv"), atomically: true, encoding: .utf8)
-        print("Captured all four depths and inventory in every design and appearance; typography comparison fixtures written.")
+        print("Captured all three depths and inventory in every design and appearance; typography comparison fixtures written.")
     }
 }

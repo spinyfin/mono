@@ -12,11 +12,13 @@ enum ReadingPositionVerification {
     static func run(samples: [ReviewSample]) async throws {
         NSApplication.shared.setActivationPolicy(.prohibited)
         for design in ReviewDesign.allCases {
-            for width: CGFloat in [760, 1_100, 1_440] {
+            for width: CGFloat in [760, 1_100, 1_280, 1_440, 1_950] {
                 let state = ReviewState(samples: samples)
                 state.design = design
                 let log = PassageFrameLog()
                 state.passageFrameObserver = { index, frame in log.frames[index] = frame }
+                var chrome: [String: CGRect] = [:]
+                state.chromeFrameObserver = { name, frame in chrome[name] = frame }
                 let size = NSSize(width: width, height: 1_000)
                 let host = NSHostingView(rootView: ReviewScreen(state: state))
                 let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.titled], backing: .buffered, defer: false)
@@ -39,11 +41,24 @@ enum ReadingPositionVerification {
                     try await settle(host)
                     try check(scroll, expected: initial, frame: passageFrame, log: log,
                               design: design, operation: depth.title)
+                    if width >= ReviewStyle.splitWidth, design == .demand || design == .follow {
+                        guard let guide = chrome["guide-pane"], let detail = chrome["detail-pane"],
+                              abs(guide.width - ReviewStyle.guidePaneWidth) < 1,
+                              detail.width >= ReviewStyle.minimumDetailWidth else {
+                            throw PrototypeError("Guide/detail widths do not preserve the prose and usable code width")
+                        }
+                        if depth == .keyLines {
+                            print("LAYOUT: \(design.id), window=\(width), guide=\(guide.width), detail=\(detail.width)")
+                        }
+                    }
                 }
                 state.closeDetail()
                 try await settle(host)
                 try check(scroll, expected: initial, frame: passageFrame, log: log,
                           design: design, operation: "return to guide")
+                guard let closedFrame = log.frames[1], abs(closedFrame.minX - passageFrame.minX) < 1 else {
+                    throw PrototypeError("Closing detail did not restore the guide's horizontal position")
+                }
                 print("PASS: \(design.rawValue), \(Int(width))pt, reading offset and passage position preserved through every depth and return")
             }
         }
@@ -72,7 +87,7 @@ enum ReadingPositionVerification {
         defer { window.contentView = nil; window.close() }
         try await settle(host)
         try requireChrome(chrome, inside: "card", names: ["header", "composer"], context: "Margin cards 1440×1000 Key lines with a reply")
-        print("PASS: expanded Margin card keeps Close card and the composer inside the 560pt card at Key lines with a reply")
+        print("PASS: expanded Margin card keeps Close card and the composer inside the \(ReviewStyle.marginCardHeight)pt card at Key lines with a reply")
     }
 
     private static func verifyLastPassageCardReachable(samples: [ReviewSample]) async throws {
@@ -211,10 +226,13 @@ enum ReadingPositionVerification {
         guard abs(current.minY - frame.minY) < 1 else {
             throw PrototypeError("\(design.rawValue) moved the visible passage during \(operation): \(frame.minY) → \(current.minY)")
         }
+        guard abs(current.width - frame.width) < 1, abs(current.height - frame.height) < 1 else {
+            throw PrototypeError("\(design.rawValue) rewrapped the passage during \(operation): \(frame.size) → \(current.size)")
+        }
     }
 
     private static func settle(_ view: NSView) async throws {
-        for _ in 0..<3 {
+        for _ in 0..<5 {
             try await Task.sleep(for: .milliseconds(60))
             view.layoutSubtreeIfNeeded()
         }

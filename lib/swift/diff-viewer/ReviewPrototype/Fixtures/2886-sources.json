@@ -1,0 +1,176 @@
+{
+  "commit": "3509ff79dc4f51a441b13973390955491e4a76ce",
+  "files": [
+    {
+      "path": "tools/boss/app-macos/Sources/EngineProcessController.swift",
+      "start": 10,
+      "lines": [
+        "    static let `default` = EngineRestartPolicy(",
+        "        backoffSchedule: [1, 2, 4, 8, 16, 30],",
+        "        maximumAttempts: 6,",
+        "        pollInterval: 1,",
+        "        healthyResetInterval: 60,",
+        "        consecutiveFailureThreshold: 3",
+        "    )"
+      ]
+    },
+    {
+      "path": "tools/boss/app-macos/Sources/EngineProcessController.swift",
+      "start": 186,
+      "lines": [
+        "                var runningFP: String?",
+        "                var fingerprintAttempts = 0",
+        "                let maxFingerprintAttempts = 3",
+        "                while fingerprintAttempts < maxFingerprintAttempts {",
+        "                    fingerprintAttempts += 1",
+        "                    runningFP = socketControl.fingerprint(socketPath: running.socketPath, timeoutSeconds: 3.0)",
+        "                    if runningFP != nil { break }",
+        "                }",
+        "",
+        "                guard let runningFP else {",
+        "                    emit(\"[engine version-check inconclusive] running fingerprint unavailable after \\(fingerprintAttempts) attempts bundled=\\(bundledFP) — keeping reachable \\(describe(running))\")",
+        "                    return",
+        "                }",
+        "                if bundledFP == runningFP {",
+        "                    emit(\"[engine version-check ok] running=\\(runningFP) matches bundled — attaching to \\(describe(running))\")",
+        "                    return",
+        "                }",
+        "                emit(\"[engine upgrade] running=\\(runningFP) bundled=\\(bundledFP) — replacing \\(describe(running))\")",
+        "                try stopRunningEngine(running)",
+        "                emit(\"[engine upgrade] old engine stopped — launching new engine from bundle\")"
+      ]
+    },
+    {
+      "path": "tools/boss/app-macos/Sources/EngineProcessController.swift",
+      "start": 393,
+      "lines": [
+        "    private func checkEngineLiveness() {",
+        "        guard !isSupervisionStopped, pendingRestart == nil else { return }",
+        "        let liveness: (isReachable: Bool, source: String)",
+        "        if let livenessProbe {",
+        "            liveness = (livenessProbe(), \"engine client connection\")",
+        "        } else {",
+        "            liveness = (discoverRunningEngine() != nil, \"socket probe\")",
+        "        }",
+        "        let action = supervisor.tick(isAlive: liveness.isReachable, now: Date())",
+        "        switch action {"
+      ]
+    },
+    {
+      "path": "tools/boss/app-macos/Sources/EngineProcessController.swift",
+      "start": 407,
+      "lines": [
+        "        case let .unreachable(consecutiveFailures, requiredFailures):",
+        "            emit(\"[engine supervision] \\(liveness.source) reported engine unreachable; failed liveness tick \\(consecutiveFailures)/\\(requiredFailures), keeping engine running\")",
+        "            return"
+      ]
+    },
+    {
+      "path": "tools/boss/app-macos/Sources/EngineProcessController.swift",
+      "start": 414,
+      "lines": [
+        "        case let .restart(attempt, delay):",
+        "            emit(\"[engine supervision] engine remained unreachable for \\(restartPolicy.consecutiveFailureThreshold) consecutive ticks; restart attempt \\(attempt)/\\(restartPolicy.maximumAttempts) in \\(Int(delay))s\")",
+        "            emitSupervisionState(.restarting(attempt: attempt, retryAfter: delay))",
+        "            let work = DispatchWorkItem { [weak self] in",
+        "                self?.relaunchAfterUnexpectedExit(attempt: attempt)",
+        "            }",
+        "            pendingRestart = work",
+        "            supervisionQueue.asyncAfter(deadline: .now() + delay, execute: work)",
+        "        case .wait:",
+        "            return",
+        "        }",
+        "    }"
+      ]
+    },
+    {
+      "path": "tools/boss/app-macos/Sources/EngineSupervisor.swift",
+      "start": 32,
+      "lines": [
+        "    mutating func tick(isAlive: Bool, now: Date) -> Action {",
+        "        if isAlive {",
+        "            consecutiveFailures = 0"
+      ]
+    },
+    {
+      "path": "tools/boss/app-macos/Sources/EngineSupervisor.swift",
+      "start": 44,
+      "lines": [
+        "            return .running",
+        "        }",
+        "",
+        "        engineBecameHealthyAt = nil",
+        "        consecutiveFailures += 1",
+        "        guard !restartBudgetExhausted else {",
+        "            return .wait",
+        "        }",
+        "        guard consecutiveFailures >= policy.consecutiveFailureThreshold else {",
+        "            return .unreachable(",
+        "                consecutiveFailures: consecutiveFailures,",
+        "                requiredFailures: policy.consecutiveFailureThreshold",
+        "            )",
+        "        }",
+        "        consecutiveFailures = 0",
+        "        let attempt = restartAttempts + 1",
+        "        guard attempt <= policy.maximumAttempts else {",
+        "            restartBudgetExhausted = true",
+        "            return .gaveUp(attempts: restartAttempts)",
+        "        }",
+        "        restartAttempts = attempt",
+        "        return .restart(attempt: attempt, delay: policy.delay(forAttempt: attempt))",
+        "    }"
+      ]
+    },
+    {
+      "path": "tools/boss/app-macos/Tests/BossTests/BossCaptureTests.swift",
+      "start": 224,
+      "lines": [
+        "    func testUnresponsiveReachableEngineIsKeptWithoutReplacement() throws {",
+        "        let fixture = try Fixture(reachableSocket: .primary, fingerprintAvailable: false)",
+        "        let launchRecorder = LaunchRecorder()"
+      ]
+    },
+    {
+      "path": "tools/boss/app-macos/Tests/BossTests/BossCaptureTests.swift",
+      "start": 233,
+      "lines": [
+        "        try controller.start()",
+        "",
+        "        XCTAssertEqual(fixture.socketControl.fingerprintRequests, Array(repeating: fixture.paths.socketPath, count: 3))",
+        "        XCTAssertTrue(fixture.socketControl.shutdownRequests.isEmpty)",
+        "        XCTAssertTrue(launchRecorder.socketPaths.isEmpty)",
+        "    }"
+      ]
+    },
+    {
+      "path": "tools/boss/app-macos/Sources/EngineProcessController.swift",
+      "start": 10,
+      "lines": [
+        "    static let `default` = EngineRestartPolicy(",
+        "        backoffSchedule: [1, 2, 4, 8, 16, 30],",
+        "        maximumAttempts: 6,",
+        "        pollInterval: 1,",
+        "        healthyResetInterval: 60,",
+        "        consecutiveFailureThreshold: 3",
+        "    )"
+      ]
+    },
+    {
+      "path": "tools/boss/app-macos/Tests/BossTests/BossCaptureTests.swift",
+      "start": 350,
+      "lines": [
+        "        let bundledEnginePath: String",
+        "        let socketControl: FakeSocketControl",
+        "",
+        "        init(",
+        "            reachableSocket: ReachableSocket,",
+        "            runningFingerprint: String? = nil,",
+        "            fingerprintAvailable: Bool = true",
+        "        ) throws {",
+        "            let testRoot = ProcessInfo.processInfo.environment[\"TEST_TMPDIR\"]",
+        "                .map { URL(fileURLWithPath: $0, isDirectory: true) }",
+        "                ?? FileManager.default.temporaryDirectory"
+      ]
+    }
+  ]
+}

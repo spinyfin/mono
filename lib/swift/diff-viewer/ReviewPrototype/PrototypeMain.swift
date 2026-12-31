@@ -31,6 +31,11 @@ struct PrototypeMain {
             if arguments == ["--verify"] {
                 try PrototypeVerification.run(state)
                 try await ReadingPositionVerification.run(samples: samples)
+                try await HeadingVerification.run(samples: samples)
+                exit(0)
+            }
+            if arguments.count == 2, arguments[0] == "--capture-feedback" {
+                try await FeedbackCapture.run(samples: samples, output: URL(fileURLWithPath: arguments[1]))
                 exit(0)
             }
             if arguments.count == 2, arguments[0] == "--capture-revision" {

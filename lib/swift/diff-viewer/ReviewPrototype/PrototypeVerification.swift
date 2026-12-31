@@ -16,15 +16,16 @@ enum PrototypeVerification {
                 }, "Key patch lost the selected code")
                 let keyLines = key.files.flatMap(\.hunks).flatMap(\.lines)
                 try require(keyLines.count <= 40, "Key patch is not a short excerpt for \(passage.id)")
-                try require(keyLines.compactMap(\.newLineNumber).allSatisfy {
-                    passage.keyRange.start <= $0 && $0 <= passage.keyRange.end
-                }, "Key patch line numbers escaped its requested range for \(passage.id)")
-                try require(keyLines.compactMap(\.newLineNumber).first == passage.keyRange.start,
-                            "Key patch starts at the wrong original line for \(passage.id)")
+                try FixtureVerification.check(passage, sample: sample, excerpt: key)
             }
-            try require(!sample.uncovered.isEmpty, "Sample needs a real change beyond the prose")
+            for document in sample.keyLines.values {
+                try require(document.files.allSatisfy { !sample.uncovered.contains($0.id.newPath ?? "") },
+                            "A displayed source file is incorrectly labeled beyond the guide")
+            }
             print("PR #\(sample.id): \(sample.paths.count) complete file patches, \(sample.fixture.passages.count) grounded passages")
         }
+
+        try FixtureVerification.markdown(state.samples)
 
         state.chooseSample(1)
         state.design = .follow
@@ -62,7 +63,7 @@ enum PrototypeVerification {
         try require(state.currentThreads.count == 2, "Blank feedback was accepted")
 
         state.openFromGuide(2)
-        try require(state.depth == .explanation, "Opening from the guide kept the previous depth")
+        try require(state.depth == .keyLines, "Opening from the guide kept the previous depth")
         state.depth = .context
         state.stepPassage(1)
         try require(state.depth == .context, "Pane previous/next lost its depth")
@@ -162,6 +163,23 @@ enum PrototypeVerification {
         state.inventoryOpen = true
         state.closeInventory()
         try require(state.currentPath == state.passage.path, "Inventory left unrelated code under the passage explanation")
+        state.openFromGuide(1)
+        let multiFile = state.keyDocument
+        guard let secondFile = multiFile.files.first(where: { $0.id.newPath != state.passage.path }),
+              let secondPath = secondFile.id.newPath,
+              let secondLine = secondFile.hunks.flatMap(\.lines).first(where: { $0.newLineNumber != nil }),
+              let secondNumber = secondLine.newLineNumber else {
+            throw PrototypeError("Missing cross-file policy excerpt")
+        }
+        state.comment(onCode: secondPath, side: .new, line: secondNumber,
+                      text: multiFile.text(in: secondLine.byteRange) ?? "")
+        state.draft = state.passage.question
+        state.submit()
+        guard let crossFileThread = state.currentThreads.last else { throw PrototypeError("Missing cross-file thread") }
+        state.closeDetail()
+        state.openConversation(crossFileThread)
+        try require(state.feedbackLocation?.path == secondPath && state.cannedAnswer == state.passage.answer,
+                    "A companion-file comment lost its passage explanation on return")
         print("PASS: fixture grounding, short key excerpts, anchored questions, revision routing, sample isolation, return navigation, inventory filter, code-conversation return")
     }
 }

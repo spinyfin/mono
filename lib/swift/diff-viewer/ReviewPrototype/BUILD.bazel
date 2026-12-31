@@ -16,7 +16,7 @@ sh_binary(
 
 macos_command_line_application(
     name = "review_prototype_bin",
-    minimum_os_version = "14.0",
+    minimum_os_version = "15.0",
     deps = [":prototype_lib"],
 )
 
@@ -25,6 +25,7 @@ swift_library(
     package_name = "diff_viewer",
     srcs = glob(["*.swift"]),
     copts = [
+        "-DTEXTUAL_ENABLE_TEXT_SELECTION",
         "-swift-version",
         "6",
         "-strict-concurrency=complete",
@@ -34,6 +35,7 @@ swift_library(
         "//lib/swift/diff-viewer/Sources/DiffHighlighting",
         "//lib/swift/diff-viewer/Sources/DiffModel",
         "//lib/swift/diff-viewer/Sources/DiffViewer",
+        "@swiftpkg_textual//:Textual",
     ],
 )
 

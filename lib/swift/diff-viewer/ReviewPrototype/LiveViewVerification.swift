@@ -39,16 +39,9 @@ enum LiveViewVerification {
                             state.depth = depth
                             try await settle(host)
                             let label = "\(design.id) / \(appearance) / \(state.sample.id) / \(state.passage.id) / \(depth.title)"
-                            if depth == .explanation {
-                                guard LiveDiffVerification.diffs(host).isEmpty else {
-                                    throw PrototypeError("Why depth retained a stale diff: \(label)")
-                                }
-                            } else {
-                                let expected = depth == .keyLines
-                                    ? state.sample.keyLines[state.passage.id]! : state.fileDocument
-                                if try await check(host, document: expected, dark: appearance == "Dark", label: label) { coloured += 1 }
-                                checked += 1
-                            }
+                            let expected = depth == .keyLines ? state.keyDocument : state.fileDocument
+                            if try await check(host, document: expected, dark: appearance == "Dark", label: label) { coloured += 1 }
+                            checked += 1
                         }
                     }
                     state.openInventory(onlyUncovered: false)

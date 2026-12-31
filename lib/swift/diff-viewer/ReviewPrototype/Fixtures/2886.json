@@ -3,75 +3,142 @@
   "size": "Medium",
   "title": "Keep a healthy engine through an uncertain check",
   "introduction": "An engine can be busy without being dead. This change makes recovery wait for stronger evidence before interrupting running work.",
-  "guideSource": "Adapted by hand from tools/boss/docs/evaluations/automatic-pr-review-guides/cases/mono-2886/guide-production.md; checked against the merged PR diff.",
+  "guideSource": "Adapted by hand from `tools/boss/docs/evaluations/automatic-pr-review-guides/cases/mono-2886/guide-production.md`; checked against the merged PR diff.",
   "passages": [
     {
       "id": "identity",
       "title": "Unknown is different from out of date",
       "prose": "When Boss connects to an engine, it asks for a build fingerprint: a short identity used to decide whether the running engine matches the bundled one. Previously, a reachable engine that did not return that identity could be stopped and replaced. A slow reply was treated like evidence of an old build.\n\nNow, after the existing attempts yield no fingerprint, the controller keeps the reachable engine. A returned fingerprint that actually differs still triggers replacement. The distinction protects running work without disabling upgrades.",
       "summary": "Keep the engine when its identity check is inconclusive.",
-      "explanation": "The new early return is before the shutdown call. That placement is the important part: no fingerprint means insufficient evidence to replace a reachable process. Matching and mismatching fingerprints still have separate outcomes. The change trades immediate certainty about the version for continuity of running work.",
-      "context": "EngineProcessController owns startup and replacement. It discovers a reachable endpoint, then asks that endpoint for its fingerprint. Reachability and identity are different signals. This guard handles only missing identity; it does not make an unreachable engine healthy, nor accept a known mismatch. The existing retry count and replacement machinery remain in place.",
+      "explanation": "Boss used to keep an engine whose build fingerprint matched the bundled build and replace everything else. That included a reachable engine that returned no fingerprint: a busy engine could be stopped along with its work. Elsewhere in this file, `maxFingerprintAttempts` is `3`, with a `3.0`-second request timeout.\n\nNo answer now has its own outcome. The new `guard` records an inconclusive check and returns before `stopRunningEngine`. A matching answer still keeps the process; a different answer still reaches replacement. This protects work when identity is uncertain while preserving upgrades when a mismatch is known.",
+      "context": "`EngineProcessController` owns startup and replacement. Finding a reachable endpoint and learning its build identity are different checks; a missing identity does not prove the process is dead. A forced restart still deliberately stops the process, and a custom engine selected with `BOSS_ENGINE_CMD` still skips the bundled-build comparison. The new guard changes only the ordinary comparison path.",
       "path": "tools/boss/app-macos/Sources/EngineProcessController.swift",
       "key": "guard let runningFP else",
-      "keyRange": {
-        "start": 192,
-        "end": 202
-      },
       "question": "Could this keep an old engine running?",
       "answer": "Yes, while its fingerprint remains unknown. That is the deliberate tradeoff: a reachable engine keeps its work instead of being replaced on ambiguous evidence. Once a fingerprint is returned and differs from the bundled build, the existing replacement path still runs.",
-      "request": "Add a regression for a missing fingerprint followed by a confirmed mismatch."
+      "request": "Add a regression for a missing fingerprint followed by a confirmed mismatch.",
+      "keyRanges": [
+        {
+          "path": "tools/boss/app-macos/Sources/EngineProcessController.swift",
+          "start": 195,
+          "end": 204
+        }
+      ],
+      "elsewhere": [
+        {
+          "names": ["maxFingerprintAttempts", "3", "3.0"],
+          "path": "tools/boss/app-macos/Sources/EngineProcessController.swift",
+          "start": 188,
+          "end": 191
+        }
+      ]
     },
     {
       "id": "streak",
       "title": "A single missed heartbeat should not spend a restart",
       "prose": "The supervisor decides whether to schedule recovery after a failed liveness check. It now waits for three consecutive failures by default. A successful check immediately clears that streak, so two misses separated by a healthy response do not add up to a restart.\n\nThis is a count of observations, not a new three-second timer. The existing polling interval determines when checks happen. Restart backoff and the maximum number of attempts remain separate safeguards.",
       "summary": "Require a failure streak before scheduling recovery.",
-      "explanation": "The streak gate runs before calculating the next restart attempt. The first two missed checks return an intermediate unreachable action instead of consuming the restart budget. Reaching the threshold clears the streak, so a later recovery attempt needs fresh evidence as well.",
-      "context": "EngineSupervisor is a small state machine. Its tick method receives a liveness result and a time; it returns an action for the controller. consecutiveFailures tracks short-term evidence. restartAttempts tracks recovery effort, and the healthy interval replenishes that longer-term budget. Resetting one is not equivalent to resetting the other.",
+      "explanation": "A single failed liveness check could previously spend a restart attempt, even if the next check would have succeeded. The new `consecutiveFailures` count requires an uninterrupted streak; a healthy `tick` clears it immediately.\n\nThe policy defaults shown below set `consecutiveFailureThreshold` to `3`, so the first two misses return an intermediate action and the third can schedule a restart if budget remains. `pollInterval` defaults to `1` second; this counts observations, not three elapsed seconds. The streak resets at the threshold. The separate `restartAttempts` budget still limits recovery to `maximumAttempts` (default `6`); callers can supply a different policy.",
+      "context": "`EngineSupervisor.tick` decides what to do; the controller performs the action. `consecutiveFailures` measures recent evidence, while `restartAttempts` measures recovery effort. A healthy observation immediately clears the former; replenishing the latter requires the policy's `healthyResetInterval`, which defaults to `60` seconds in `EngineProcessController.swift`. The default backoff delays are `1`, `2`, `4`, `8`, `16`, and `30` seconds. The environment can override backoff and attempt count; tests can inject all policy values.",
       "path": "tools/boss/app-macos/Sources/EngineSupervisor.swift",
       "key": "guard consecutiveFailures >=",
-      "keyRange": {
-        "start": 47,
-        "end": 58
-      },
       "question": "Is this a three-second delay?",
       "answer": "No. It requires three consecutive failed ticks. With the default one-second polling interval that often looks like a short delay, but scheduling determines actual elapsed time. One reachable tick resets the streak immediately; the restart budget has a separate healthy-reset interval.",
-      "request": "Cover a healthy tick between failures, then verify that a fresh three-failure streak is required."
+      "request": "Cover a healthy tick between failures, then verify that a fresh three-failure streak is required.",
+      "keyRanges": [
+        {
+          "path": "tools/boss/app-macos/Sources/EngineSupervisor.swift",
+          "start": 32,
+          "end": 34
+        },
+        {
+          "path": "tools/boss/app-macos/Sources/EngineSupervisor.swift",
+          "start": 44,
+          "end": 66
+        },
+        {
+          "path": "tools/boss/app-macos/Sources/EngineProcessController.swift",
+          "start": 10,
+          "end": 16
+        }
+      ],
+      "elsewhere": []
     },
     {
       "id": "controller",
       "title": "Tell the truth about the signal",
       "prose": "The controller now logs which liveness source failed and how far the failure streak has progressed. An intermediate failure returns without scheduling recovery or announcing a new supervision state. At the threshold, the message says repeated unreachability rather than claiming the process exited.\n\nEven then, recovery is not a promise to replace the process. The delayed startup path discovers the engine again and applies the more careful identity decision described above.",
       "summary": "Explain repeated unreachability without claiming a crash.",
-      "explanation": "A connection failure tells us what the observer could reach, not why it failed. Naming the signal source makes the log useful when diagnosing a busy engine or a disconnected client. Returning from the intermediate action also prevents those observations from triggering restart side effects.",
-      "context": "An injected liveness probe takes precedence over socket discovery. A false result does not trigger a second socket probe. The controller skips polling while a restart is pending, and scheduled recovery reuses start(resetRestartBudget: false). These boundaries explain why a scheduled action and an actual process replacement are not the same event.",
+      "explanation": "A failed connection check used to lead to a message saying the engine had exited, even though it might only be busy. The controller now retains the signal's source: `livenessProbe` supplies the existing client connection when present; otherwise it checks the socket. A false probe result does not fall back to another probe.\n\nThe `.unreachable` case logs the failure count and returns without announcing a restart or scheduling work. Only `.restart` schedules recovery, and its message describes repeated unreachability. Elsewhere in `EngineProcessController.swift`, `consecutiveFailureThreshold` defaults to `3` and `maximumAttempts` to `6`; the first delay is `1` second, followed by `2`, `4`, `8`, `16`, and `30`. Injected policies can change these values.",
+      "context": "The controller ignores ticks while recovery is pending, preventing competing scheduled restarts. When the delay expires it calls `start(resetRestartBudget: false)`, which discovers the process again and checks its fingerprint. Scheduling recovery therefore does not itself promise to kill an engine; an unknown fingerprint can still keep the reachable process alive.",
       "path": "tools/boss/app-macos/Sources/EngineProcessController.swift",
       "key": "case let .unreachable",
-      "keyRange": {
-        "start": 400,
-        "end": 414
-      },
       "question": "Does a failed client check fall back to the socket?",
       "answer": "No. When the injected liveness probe exists, its result is the signal. Socket discovery is used when that probe is absent. The log now names which source reported unreachability so those cases can be distinguished.",
-      "request": "Assert that intermediate unreachable actions do not schedule controller recovery."
+      "request": "Assert that intermediate unreachable actions do not schedule controller recovery.",
+      "keyRanges": [
+        {
+          "path": "tools/boss/app-macos/Sources/EngineProcessController.swift",
+          "start": 393,
+          "end": 402
+        },
+        {
+          "path": "tools/boss/app-macos/Sources/EngineProcessController.swift",
+          "start": 407,
+          "end": 409
+        },
+        {
+          "path": "tools/boss/app-macos/Sources/EngineProcessController.swift",
+          "start": 414,
+          "end": 425
+        }
+      ],
+      "elsewhere": [
+        {
+          "names": ["3", "6", "1", "2", "4", "8", "16", "30"],
+          "path": "tools/boss/app-macos/Sources/EngineProcessController.swift",
+          "start": 10,
+          "end": 16
+        }
+      ]
     },
     {
       "id": "proof",
       "title": "Read the tests at the decision boundary",
       "prose": "The controller regression supplies a reachable socket with no fingerprint and checks three requests, no shutdown, and no launch. That directly protects the destructive decision this PR changes. The fake returns immediately, so it does not reproduce a slow network timeout.\n\nA separate supervisor regression expects two intermediate unreachable actions followed by a restart. Existing budget tests choose a threshold of one to keep their original focus. The complete file list remains available above, including that separate supervisor-test change.",
       "summary": "Assert no shutdown and no launch after missing identity.",
-      "explanation": "The fixture's new fingerprintAvailable option expresses a reachable-but-unidentified engine. The test observes shutdown and launch recorders, not just a returned status. This is stronger evidence for preserving work than checking the new log message, but it does not establish real timeout behavior.",
-      "context": "The fake socket controller records fingerprint requests and shutdowns. The injected launcher records new processes. Their absence is the important assertion: the early return must occur before either destructive action. The separate policy tests exercise the streak and restart budget without controller scheduling.",
+      "explanation": "The tests could not previously describe a reachable engine with no fingerprint: the fake always supplied an identity. That left the decision to stop such an engine unprotected. The new `fingerprintAvailable: false` setup deliberately creates that case; the option normally defaults to `true` elsewhere in this test file.\n\nAfter `controller.start()`, the assertions require `3` fingerprint requests, no shutdown requests, and no recorded launches. Three matches the controller's retry limit, shown in the second excerpt. Checking both destructive side effects proves the engine was kept; checking a log alone would not. The fake answers immediately, so this protects the decision after missing replies, not real timeout scheduling.",
+      "context": "The omitted setup installs a launcher that records a request instead of starting a process, and arranges cleanup. The fake socket separately records fingerprint and shutdown requests. These independent observations catch both stopping the old engine and launching another. Separate supervisor tests cover the failure streak; older budget tests explicitly use a threshold of `1` to keep testing attempt limits.",
       "path": "tools/boss/app-macos/Tests/BossTests/BossCaptureTests.swift",
       "key": "testUnresponsiveReachableEngine",
-      "keyRange": {
-        "start": 221,
-        "end": 231
-      },
       "question": "Does this reproduce a slow fingerprint RPC?",
       "answer": "No. The fake returns no fingerprint immediately. It proves what the controller decides after missing responses, including no shutdown or launch. Real timeout scheduling would need a different test with controlled response timing.",
-      "request": "Add controlled timing coverage for a reachable engine whose fingerprint reply arrives late."
+      "request": "Add controlled timing coverage for a reachable engine whose fingerprint reply arrives late.",
+      "keyRanges": [
+        {
+          "path": "tools/boss/app-macos/Tests/BossTests/BossCaptureTests.swift",
+          "start": 224,
+          "end": 226
+        },
+        {
+          "path": "tools/boss/app-macos/Tests/BossTests/BossCaptureTests.swift",
+          "start": 233,
+          "end": 238
+        },
+        {
+          "path": "tools/boss/app-macos/Sources/EngineProcessController.swift",
+          "start": 186,
+          "end": 198
+        }
+      ],
+      "elsewhere": [
+        {
+          "names": ["true"],
+          "path": "tools/boss/app-macos/Tests/BossTests/BossCaptureTests.swift",
+          "start": 350,
+          "end": 360
+        }
+      ]
     }
   ]
 }

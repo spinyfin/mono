@@ -10,34 +10,62 @@
       "title": "A saved setting is not yet a visible change",
       "prose": "The engine stores feature switches, while the Mac app draws the elapsed-time labels beside running agents. Those labels can use either a shared clock or the older timeline mechanism. Saving a new switch value is only half the job: an app that is already connected also needs to hear about it.\n\nThis change adds the clock switch to the existing notification list. Turning it off can now reach open surfaces without requiring the reviewer to close and reopen the app.",
       "summary": "Notify connected apps when the clock switch changes.",
-      "explanation": "The added match arm makes this flag take the same notification path as other app-consumed settings. It does not implement another timer. It closes the gap between changing the engine's saved value and refreshing the app's copy, which is essential for an emergency switch to work on a live screen.",
-      "context": "push_app_consumed_flag sits after a flag mutation. Its list identifies settings that affect a connected app, rather than only engine work. The surrounding entries cover other chat and review features. This patch changes membership in that list; it does not alter the event transport or the clock implementation.",
+      "explanation": "Changing the clock switch used to save its value without telling an already-connected app. The condition below decides which settings trigger a fresh app snapshot; the clock switch was missing from that list, so open conversations could keep using the old mode.\n\nAdding `COORDINATOR_CHAT_AGENT_STATUS_CLOCK_FLAG` to `matches!` makes the same notification path run for it. The flag definition in the second excerpt sets `default_enabled` to `true`: the shared clock is on unless overridden. Turning it off restores `TimelineView`; both modes update once per second. The change delivers the setting, rather than adding a timer.",
+      "context": "`push_app_consumed_flag` sends the app a fresh settings snapshot after a flag mutation. A successful save alone cannot update an open screen: the app needs that event to refresh its own copy. The existing transport and timer implementations remain responsible for receiving the snapshot and repainting the labels.",
       "path": "tools/boss/engine/app/src/app/engine_meta.rs",
       "key": "COORDINATOR_CHAT_AGENT_STATUS_CLOCK_FLAG",
-      "keyRange": {
-        "start": 1366,
-        "end": 1372
-      },
       "question": "Does this add another timer?",
       "answer": "No. The timer choices already exist. This change forwards the saved switch value through the app-notification path, so an open app can change which existing mechanism it uses. It does not change the one-second update interval.",
-      "request": "Add an assertion that an already-connected worker conversation receives the switch change."
+      "request": "Add an assertion that an already-connected worker conversation receives the switch change.",
+      "keyRanges": [
+        {
+          "path": "tools/boss/engine/app/src/app/engine_meta.rs",
+          "start": 1361,
+          "end": 1364
+        },
+        {
+          "path": "tools/boss/engine/app/src/app/engine_meta.rs",
+          "start": 1369,
+          "end": 1379
+        },
+        {
+          "path": "tools/boss/engine/feature-flags/src/flags/coordinator_chat_agent_status_clock.rs",
+          "start": 6,
+          "end": 15
+        }
+      ],
+      "elsewhere": []
     },
     {
       "id": "regression",
       "title": "Exercise the path a real switch takes",
       "prose": "The regression test uses the shared helper that changes a switch through the CLI and checks that the app receives it. That is a useful boundary: merely asserting that the flag appears in a list would miss a broken notification path.\n\nThe test names open surfaces explicitly. It does not measure rendering or timer scheduling, so its evidence should be read as delivery coverage, not a demonstration that every label has repainted.",
       "summary": "Test a CLI change reaching the connected app.",
-      "explanation": "The new test passes the clock flag through an existing end-to-end helper. Reusing the helper keeps the assertion about observable delivery rather than copying the production list into a second list. The test protects the missing link that caused the bug.",
-      "context": "Nearby tests use the same helper for other app-consumed switches. The helper owns setup and delivery assertions; this test supplies the clock flag. A separate UI test would be needed to demonstrate the label's rendered state after notification.",
+      "explanation": "Tests already checked that other switches reached an open app, but none exercised the clock switch. Its missing notification could therefore survive even while saving the value and acknowledging the CLI request worked.\n\nThe new test calls `assert_cli_switch_reaches_app` with `COORDINATOR_CHAT_AGENT_STATUS_CLOCK_FLAG`. The helper registers an app once, sets the switch to `false`, then removes the override and expects its default of `true`. After each request it checks the app's unsolicited snapshot as well as the CLI acknowledgement. This catches delivery failures without claiming that a label has repainted.",
+      "context": "The helper keeps the app connection registered while requests arrive from a separate CLI connection. That separation matters: a reply to the caller is not evidence that the app was notified. The final assertion inspects the switch value in the app's snapshot. Rendering and timer scheduling are outside this test.",
       "path": "tools/boss/engine/app/src/app/merge_reconciliation_flag_tests.rs",
       "key": "cli_agent_status_clock_switch",
-      "keyRange": {
-        "start": 21,
-        "end": 31
-      },
       "question": "What does this regression actually prove?",
       "answer": "It exercises changing the clock switch through the CLI-to-app path. It is evidence that the connected app receives the change. It does not measure repaint timing or inspect a rendered elapsed-time label.",
-      "request": "Add a UI-level check that the label uses the new clock mode after delivery."
+      "request": "Add a UI-level check that the label uses the new clock mode after delivery.",
+      "keyRanges": [
+        {
+          "path": "tools/boss/engine/app/src/app/merge_reconciliation_flag_tests.rs",
+          "start": 24,
+          "end": 27
+        },
+        {
+          "path": "tools/boss/engine/app/src/app/merge_reconciliation_flag_tests.rs",
+          "start": 34,
+          "end": 54
+        },
+        {
+          "path": "tools/boss/engine/app/src/app/merge_reconciliation_flag_tests.rs",
+          "start": 65,
+          "end": 75
+        }
+      ],
+      "elsewhere": []
     }
   ]
 }

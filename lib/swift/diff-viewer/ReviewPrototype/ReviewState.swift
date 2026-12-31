@@ -18,11 +18,10 @@ enum ReviewDesign: String, CaseIterable, Identifiable {
 }
 
 enum DetailDepth: Int, CaseIterable, Identifiable {
-    case explanation, keyLines, fullDiff, context
+    case keyLines, fullDiff, context
     var id: Int { rawValue }
     var title: String {
         switch self {
-        case .explanation: "Why"
         case .keyLines: "Key lines"
         case .fullDiff: "File diff"
         case .context: "Context"
@@ -59,7 +58,7 @@ final class ReviewState: ObservableObject {
     @Published var design = ReviewDesign.baseline
     @Published var appearance = "Light"
     @Published var selected = 0
-    @Published var depth = DetailDepth.explanation
+    @Published var depth = DetailDepth.keyLines
     @Published var detailOpen = false
     @Published var detailDismissed = false
     @Published var inventoryOpen = false
@@ -84,7 +83,11 @@ final class ReviewState: ObservableObject {
     var showsDetail: Bool { detailOpen }
     var currentPath: String { filePath ?? passage.path }
     var fileDocument: DiffDocument { sample.files[currentPath] ?? sample.document }
-    var outsideSelectedPassage: Bool { filePath != nil && currentPath != passage.path }
+    var keyDocument: DiffDocument { sample.keyLines[passage.id] ?? fileDocument }
+    var commentDocument: DiffDocument { !inventoryOpen && depth == .keyLines ? keyDocument : fileDocument }
+    var outsideSelectedPassage: Bool {
+        filePath != nil && currentPath != passage.path && !passage.keyRanges.contains { $0.path == currentPath }
+    }
     var exampleQuestion: String {
         outsideSelectedPassage ? "What is this file's role in the change?" : passage.question
     }
@@ -116,7 +119,7 @@ final class ReviewState: ObservableObject {
     }
 
     var cannedAnswer: String {
-        if filePath != nil && currentPath != passage.path {
+        if outsideSelectedPassage {
             return "This file is available in the complete patch but has no authored explanation in this demo. Your exact line anchor is retained here. This canned reply does not interpret the selected code."
         }
         return passage.answer
@@ -130,7 +133,7 @@ final class ReviewState: ObservableObject {
     func chooseSample(_ index: Int) {
         sampleIndex = index
         selected = 0
-        depth = .explanation
+        depth = .keyLines
         detailOpen = false
         detailDismissed = false
         inventoryOpen = false
@@ -147,7 +150,7 @@ final class ReviewState: ObservableObject {
 
     func openFromGuide(_ index: Int) {
         open(index)
-        depth = .explanation
+        depth = .keyLines
     }
 
     func open(_ index: Int) {
@@ -199,7 +202,7 @@ final class ReviewState: ObservableObject {
                 depth = .keyLines
             } else {
                 filePath = nil
-                depth = .explanation
+                depth = .keyLines
             }
         } else if let location = thread.location {
             inventoryOpen = true
@@ -211,8 +214,10 @@ final class ReviewState: ObservableObject {
     }
 
     func closeDetail() {
-        detailOpen = false
-        detailDismissed = true
+        withAnimation(.easeInOut(duration: 0.2)) {
+            detailOpen = false
+            detailDismissed = true
+        }
     }
 
     func openInventory(onlyUncovered: Bool) {

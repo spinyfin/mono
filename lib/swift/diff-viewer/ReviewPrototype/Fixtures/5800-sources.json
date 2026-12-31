@@ -1,0 +1,102 @@
+{
+  "commit": "fbf673f2991c59f8975f7dc26b0ee3d85c74cb14",
+  "files": [
+    {
+      "path": "tools/boss/engine/app/src/app/engine_meta.rs",
+      "start": 1361,
+      "lines": [
+        "async fn push_app_consumed_flag(server_state: &ServerState, name: &str) {",
+        "    if matches!(",
+        "        name,",
+        "        boss_feature_flags::MERGE_REQUEST_STATE_RECONCILIATION_FLAG"
+      ]
+    },
+    {
+      "path": "tools/boss/engine/app/src/app/engine_meta.rs",
+      "start": 1369,
+      "lines": [
+        "            | boss_feature_flags::COORDINATOR_CHAT_AGENT_STATUS_CLOCK_FLAG",
+        "            | boss_feature_flags::COALESCE_REJECTED_WORK_TREE_REFETCH_FLAG",
+        "    ) {",
+        "        server_state",
+        "            .push_to_app_session(FrontendEvent::FeatureFlagsList {",
+        "                flags: feature_flags_snapshot_to_wire(server_state),",
+        "                experiments: experiment_listings_to_wire(server_state),",
+        "            })",
+        "            .await;",
+        "    }",
+        "}"
+      ]
+    },
+    {
+      "path": "tools/boss/engine/feature-flags/src/flags/coordinator_chat_agent_status_clock.rs",
+      "start": 6,
+      "lines": [
+        "pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {",
+        "    name: COORDINATOR_CHAT_AGENT_STATUS_CLOCK_FLAG,",
+        "    description: \"Update running coordinator agent elapsed-time labels on a shared one-second clock \\",
+        "         independent of the transcript's SwiftUI animation schedule. DEFAULT ON. \\",
+        "         Turn off to restore TimelineView in open chat panels and worker conversation panes. \\",
+        "         Both paths update once per second.\",",
+        "    category: \"app\",",
+        "    default_enabled: true,",
+        "    capability_id: None,",
+        "};"
+      ]
+    },
+    {
+      "path": "tools/boss/engine/app/src/app/merge_reconciliation_flag_tests.rs",
+      "start": 24,
+      "lines": [
+        "#[tokio::test]",
+        "async fn cli_agent_status_clock_switch_reaches_open_surfaces_without_reconnect() {",
+        "    assert_cli_switch_reaches_app(boss_feature_flags::COORDINATOR_CHAT_AGENT_STATUS_CLOCK_FLAG).await;",
+        "}"
+      ]
+    },
+    {
+      "path": "tools/boss/engine/app/src/app/merge_reconciliation_flag_tests.rs",
+      "start": 34,
+      "lines": [
+        "async fn assert_cli_switch_reaches_app(name: &str) {",
+        "    let (state, _dir) = test_server_state();",
+        "    let app = make_session_sink();",
+        "    state.register_app_session(\"mac-app\".into(), app.clone()).await;",
+        "    for (request, expected) in [",
+        "        (",
+        "            FrontendRequest::SetFeatureFlag {",
+        "                name: name.into(),",
+        "                enabled: false,",
+        "                source: Some(\"cli\".into()),",
+        "            },",
+        "            false,",
+        "        ),",
+        "        (",
+        "            FrontendRequest::UnsetFeatureFlag {",
+        "                name: name.into(),",
+        "                source: Some(\"cli\".into()),",
+        "            },",
+        "            true,",
+        "        ),",
+        "    ] {"
+      ]
+    },
+    {
+      "path": "tools/boss/engine/app/src/app/merge_reconciliation_flag_tests.rs",
+      "start": 65,
+      "lines": [
+        "        super::super::dispatch::dispatch_request(ctx, request, false).await;",
+        "        let reply = cli.queue.lock().unwrap().pop_front().expect(\"CLI acknowledgement\");",
+        "        assert!(matches!(reply.payload, FrontendEvent::FeatureFlagSet { enabled, .. } if enabled == expected));",
+        "        let push = app.queue.lock().unwrap().pop_front().expect(\"live app flag update\");",
+        "        assert!(push.request_id.is_none());",
+        "        let FrontendEvent::FeatureFlagsList { flags, .. } = push.payload else {",
+        "            panic!(\"expected flag snapshot\");",
+        "        };",
+        "        assert_eq!(flags.iter().find(|flag| flag.name == name).unwrap().enabled, expected);",
+        "    }",
+        "}"
+      ]
+    }
+  ]
+}

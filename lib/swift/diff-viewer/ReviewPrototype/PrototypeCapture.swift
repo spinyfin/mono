@@ -48,7 +48,7 @@ enum PrototypeCapture {
                     state.design = design
                     state.appearance = appearance
                     state.open(0)
-                    state.depth = scene == "code-answer" ? .keyLines : .explanation
+                    state.depth = .keyLines
                     if scene == "code-answer" {
                         let document = state.sample.keyLines[state.passage.id]!
                         guard let line = document.files.flatMap(\.hunks).flatMap(\.lines).first(where: {

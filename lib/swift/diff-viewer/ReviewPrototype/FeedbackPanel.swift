@@ -12,19 +12,19 @@ struct FeedbackPanel: View {
                 Spacer()
                 Button { state.feedbackAnchor = nil } label: { Image(systemName: "xmark") }.buttonStyle(.plain)
             }
-            Text(state.feedbackAnchor ?? "PR chat").font(.system(size: 10, design: .monospaced))
+            ReviewMarkdown(source: state.feedbackAnchor ?? "PR chat", size: 10, leading: 2)
                 .foregroundStyle(.secondary).lineLimit(2).textSelection(.enabled)
             if !state.currentThreads.isEmpty {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
                         ForEach(state.currentThreads) { thread in
                             VStack(alignment: .leading, spacing: 6) {
-                                Text(thread.text).font(.system(size: 12, weight: .medium))
-                                Text(thread.anchor).font(.system(size: 9)).foregroundStyle(.secondary).lineLimit(2)
+                                ReviewMarkdown(source: thread.text, size: 12, weight: .medium, leading: 3)
+                                ReviewMarkdown(source: thread.anchor, size: 9, leading: 2).foregroundStyle(.secondary).lineLimit(2)
                                 Label(thread.revision ? "Revision queued · simulated" : "Example answer · canned",
                                       systemImage: thread.revision ? "arrow.triangle.branch" : "sparkle")
                                     .font(.system(size: 10, weight: .semibold)).foregroundStyle(ReviewStyle.accent)
-                                Text(thread.response).font(.system(size: 12)).lineSpacing(3).textSelection(.enabled)
+                                ReviewMarkdown(source: thread.response, size: 12, leading: 3)
                             }.padding(10).frame(maxWidth: .infinity, alignment: .leading)
                                 .background(ReviewStyle.accent.opacity(0.07), in: RoundedRectangle(cornerRadius: 8))
                         }
