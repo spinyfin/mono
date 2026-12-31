@@ -67,6 +67,13 @@ async fn run(args: &[String]) -> Result<()> {
         "prompt" => run_prompt(&args[2..]),
         "validate" => run_validate(&args[2..]),
         "refs" => run_refs(&args[2..]),
+        "instructions" => {
+            print!(
+                "{}",
+                GuideFormat::from_flag(!has_flag(&args[2..], "previous")).single_call_instructions()
+            );
+            Ok(())
+        }
         "metadata" => write_json(
             &PathBuf::from(flag(&args[2..], "out")?),
             &serde_json::json!({"prompt_version": PROMPT_VERSION, "prompt_template_sha256": PROMPT_TEMPLATE_SHA256}),
@@ -80,6 +87,7 @@ fn usage() -> String {
      \x20 corpus-tool collect --pr-url <url> --base-sha <sha> --head-sha <sha> --out <path>\n\
      \x20 corpus-tool prompt --packet <path> --git-dir <path> --out <path> [--baseline | --previous] [--single-call]\n\
      \x20 corpus-tool validate --packet <path> (--markdown <path> | --body <text>) [--workspace <path>]\n\
+     \x20 corpus-tool instructions [--previous]\n\
      \x20 corpus-tool refs --markdown <path> --out <path>"
         .to_owned()
 }

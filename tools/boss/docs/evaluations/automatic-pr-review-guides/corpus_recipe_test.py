@@ -35,9 +35,9 @@ class CorpusRecipeTests(unittest.TestCase):
                     self.assertLess(body.index("### Task context"), body.index("### Registered screenshots"))
                     if variant == "baseline":
                         self.assertIn("Check every step against the actual code.", body)
-                        self.assertNotIn("When revisions are filed against the PR", body)
+                        self.assertNotIn("With filed revisions:", body)
                     else:
-                        self.assertIn("When revisions are filed against the PR", body)
+                        self.assertIn("With filed revisions:", body)
 
     def test_external_guides_and_local_links_are_reviewable(self):
         with tempfile.TemporaryDirectory() as temporary:

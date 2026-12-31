@@ -111,7 +111,7 @@ Keep `## Orientation` first, and follow it immediately with `## Changed since th
         #[test]
         fn update_template_is_versioned_and_pinned() {
             assert_eq!(UPDATE_PROMPT_VERSION, "review-guide-update-v10");
-            assert_eq!(crate::PROMPT_VERSION, "review-guide-v25");
+            assert_eq!(crate::PROMPT_VERSION, "review-guide-v26");
             assert_eq!(
                 format!("{:x}", Sha256::digest(UPDATE_PROMPT_TEMPLATE.as_bytes())),
                 "e5e8546e1ccdb85fb712e32787508d084537af826057915c62a745e22804b879"
@@ -162,7 +162,7 @@ use boss_pr_review_sources::{SourcePacket, SourceSide};
 /// version constant and prompt id — the desired-comparison key an attempt
 /// binds to includes the prompt version, so a prompt change never silently
 /// reinterprets an already-captured comparison's existing readable version.
-pub const PROMPT_VERSION: &str = "review-guide-v25";
+pub const PROMPT_VERSION: &str = "review-guide-v26";
 
 /// The exact production prompt template, byte-identical to the fenced block
 /// in `automatic-pr-review-guides.md`'s "Prompt contract" section. Only the
@@ -197,7 +197,7 @@ Read only what explaining the change requires. Start with one diff of all of it:
 /// newline) — matches the value recorded in the design doc, computed
 /// independently from the doc's own fenced block as a second source of
 /// truth. See `prompt_template_hash_is_pinned`.
-pub const PROMPT_TEMPLATE_SHA256: &str = "65d38606f8839db9a11f2c5f9c2781a2bb7a2a5f0033de2d3f44bcd1aaf2aa68";
+pub const PROMPT_TEMPLATE_SHA256: &str = "b825916539355dd5a3e9976a376e34eb477e15980b73fca51dcf047c2e44a2ba";
 
 /// The metadata substituted into [`PROMPT_TEMPLATE`] for one comparison.
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]

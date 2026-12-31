@@ -820,7 +820,7 @@ async fn primary_guide_prompt_requires_orientation_and_carries_the_originating_t
     let attempt = f.generate("primary-orientation", false).await;
     let prompt = f.prompt(&attempt.id).await;
     assert!(prompt.contains("1. `## Orientation`"));
-    assert!(prompt.contains("the background needed to see what is broken or missing"));
+    assert!(prompt.contains("open with what the PR does"));
     assert!(prompt.contains("### Task context"));
     assert!(prompt.contains("- Title: Existing PR"));
     assert!(prompt.contains("> People saw the layout jump whenever the window was resized."));
@@ -930,7 +930,7 @@ async fn revision_guide_prompt_carries_parent_inputs_revisions_and_project() {
     assert!(prompt.contains("> The reviewer found the minimum width was ignored."));
     assert!(prompt.contains("2. CI-fix revision (status: in_review)"));
     assert!(!prompt.contains("Not started revision"));
-    assert!(prompt.contains("what the original change was, then what the revisions do to it and why"));
+    assert!(prompt.contains("what the original change was, then what they do to it and why"));
     assert!(prompt.contains("- Project: Resizable layout"));
     assert!(prompt.contains("- Goal: Windows resize without jumping"));
     assert!(prompt.contains("> Make every screen reflow smoothly when the window changes size."));
