@@ -679,6 +679,16 @@ to `openrouter` or its [traffic share](#openrouter-traffic-share) is raised abov
 zero. Before the first pin or raising the share, set the OpenRouter account to
 "ZDR only" and run the [live check](designs/openrouter-trial-deepseek-v4-1-flash-workers-on-the-opencode-driver.md#live-check-opt-in-run-by-the-repo-owner).
 
+### OpenRouter response host check
+
+The `openrouter_response_host_check` engine flag (default **on**) makes the
+worker refuse a successful response unless it names an approved serving host
+(`unapproved_provider` or `unverified_provider`).
+`bossctl flags set openrouter_response_host_check false` stops those refusals
+for runs launched afterwards; the serving host is still recorded, and Amazon
+Ergo 1.0 pins are refused while it is off. The request-side routing
+restrictions (`only`, `zdr`, `data_collection`) apply in both states.
+
 ### Weekly dollar limit
 
 OpenRouter has its own weekly dollar limit, separate from Bedrock's monthly
@@ -701,9 +711,12 @@ limit and from the [worker maximum](#openrouter-worker-maximum):
   in the week. Rows have no timestamp and are replaced whole, so a run that
   crosses Monday counts in both weeks. In-flight runs count. The figure is
   OpenRouter-reported usage and excludes its 5.5% card-purchase fee.
-- **Missing cost.** Successful responses without a reported cost, and tokens
-  with no request rows, are priced at the dearest approved endpoint and
-  marked estimated. A finished run with neither request rows nor tokens is
+- **Missing cost.** A successful response without a reported cost is priced
+  from its own tokens at the serving host's listed rates, where the model
+  records them (Ergo). Otherwise, and for tokens with no request rows, the
+  model's dearest approved rates apply. A run that records only unrecognized
+  model names is priced at the dearest model. The amount is marked estimated.
+  A finished run with neither request rows nor tokens is
   charged a fixed `$0.50` reservation unless it is known to have failed before
   reaching a provider, in which case it is `$0`. Missing cost alone does not
   hold OpenRouter. The reservation is based on only two measured trial runs,

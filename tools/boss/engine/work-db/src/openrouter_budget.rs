@@ -220,18 +220,30 @@ fn provider_row_tokens(row: &ProviderRow) -> PricedTokens {
     }
 }
 
+/// The model a run is priced at: the first recorded name the table knows. A run
+/// that records no model is DeepSeek (runs predating the second model); one that
+/// records only unknown names is priced at the dearest model, so it cannot
+/// understate spend.
 fn resolve_run_model(run: &RunRow) -> &'static OpenRouterModel {
-    let observed = run
-        .run_model
-        .as_deref()
-        .filter(|m| !m.is_empty() && *m != "<synthetic>")
-        .or_else(|| {
-            run.execution_model
-                .as_deref()
-                .filter(|m| !m.is_empty() && *m != "<synthetic>")
-        });
-    observed
-        .and_then(openrouter_models::find)
+    let mut recorded = [run.run_model.as_deref(), run.execution_model.as_deref()]
+        .into_iter()
+        .flatten()
+        .filter(|model| !model.is_empty() && *model != "<synthetic>")
+        .peekable();
+    if recorded.peek().is_none() {
+        return &openrouter_models::DEEPSEEK_FLASH;
+    }
+    recorded.find_map(openrouter_models::find).unwrap_or_else(dearest_model)
+}
+
+fn dearest_model() -> &'static OpenRouterModel {
+    openrouter_models::OpenRouterModelId::ALL
+        .iter()
+        .map(|&model| openrouter_models::definition(model))
+        .max_by_key(|model| {
+            let rates = model.fallback_estimate_rates;
+            (rates.output, rates.input)
+        })
         .unwrap_or(&openrouter_models::DEEPSEEK_FLASH)
 }
 
@@ -382,7 +394,10 @@ fn evaluate_inner(conn: &Connection, now_epoch_s: i64, tz: WeekZone) -> Result<O
                 run_uncosted = true;
                 let row_tokens = provider_row_tokens(row);
                 let row_successful = row.requests.saturating_sub(row.failed).max(1);
-                if !run_has_tokens && !row_tokens.is_zero() {
+                // The row's own tokens are used where they change the price (the
+                // host lists its own rates) or are the only ones there are.
+                let host_priced = model.host_rates(&row.serving_provider).is_some();
+                if !row_tokens.is_zero() && (host_priced || !run_has_tokens) {
                     let rates = model.estimate_rates(Some(&row.serving_provider));
                     estimated_microusd = estimated_microusd.saturating_add(i128::from(
                         row_tokens
@@ -1110,5 +1125,123 @@ mod tests {
         assert_eq!(status.uncosted_runs, 1);
         assert_eq!(status.state, OpenRouterBudgetState::LimitReached);
         assert!(status.held);
+    }
+
+    fn insert_model_run(
+        conn: &Connection,
+        id: &str,
+        run_model: &str,
+        execution_model: &str,
+        tokens: Option<(i64, i64, i64, i64)>,
+    ) {
+        let exec_id = format!("{id}-exec");
+        conn.execute(
+            "INSERT INTO work_executions(id, work_item_id, kind, status, repo_remote_url, created_at, driver, model)
+             VALUES (?1, ?2, 'chore_implementation', 'completed', 'repo', '100', ?3, ?4)",
+            params![exec_id, format!("item-{id}"), DRIVER_SLUG_OPENROUTER, execution_model],
+        )
+        .unwrap();
+        insert_run(
+            conn,
+            id,
+            &exec_id,
+            "completed",
+            (now() - 100, Some(now() - 100), Some(now())),
+            tokens,
+            false,
+        );
+        conn.execute("UPDATE work_runs SET model = ?2 WHERE id = ?1", params![id, run_model])
+            .unwrap();
+    }
+
+    fn insert_host_row(
+        conn: &Connection,
+        run_id: &str,
+        host: &str,
+        uncosted: i64,
+        tokens: (i64, i64, i64),
+        cost_nanos: i64,
+    ) {
+        conn.execute(
+            "INSERT INTO run_provider_requests(
+                 run_id, gateway, serving_provider, requests, throttled, failed, uncosted,
+                 prompt_tokens, cached_tokens, cache_write_tokens, completion_tokens,
+                 reported_cost_nanos
+             ) VALUES (?1, 'openrouter', ?2, 1, 0, 0, ?3, ?4, ?5, 0, ?6, ?7)",
+            params![run_id, host, uncosted, tokens.0, tokens.1, tokens.2, cost_nanos],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn an_uncosted_response_uses_its_host_rates_even_when_the_run_has_token_totals() {
+        let (_dir, db) = open_db();
+        let conn = db.connect().unwrap();
+        // InferenceNet: 100k net input at $0.90, 900k cached at $0.03,
+        // 100k output at $2.10 per million = $0.327.
+        insert_model_run(
+            &conn,
+            "matching",
+            openrouter_models::ERGO_MODEL,
+            openrouter_models::ERGO_MODEL,
+            Some((1_000_000, 100_000, 0, 900_000)),
+        );
+        insert_host_row(&conn, "matching", "InferenceNet", 1, (1_000_000, 900_000, 100_000), 0);
+        drop(conn);
+        let status = status_at(&db, now());
+        assert_eq!(status.estimated_microusd, Some(327_000));
+        assert_eq!(status.spent_microusd, Some(327_000));
+    }
+
+    #[test]
+    fn costed_and_uncosted_hosts_in_one_run_are_each_counted_once() {
+        let (_dir, db) = open_db();
+        let conn = db.connect().unwrap();
+        insert_model_run(
+            &conn,
+            "mixed",
+            openrouter_models::ERGO_MODEL,
+            openrouter_models::ERGO_MODEL,
+            Some((2_000_000, 200_000, 0, 1_800_000)),
+        );
+        insert_host_row(&conn, "mixed", "Reka", 0, (1_000_000, 900_000, 100_000), cost_nanos(2));
+        insert_host_row(&conn, "mixed", "InferenceNet", 1, (1_000_000, 900_000, 100_000), 0);
+        drop(conn);
+        let status = status_at(&db, now());
+        assert_eq!(status.reported_microusd, Some(2_000_000));
+        assert_eq!(status.estimated_microusd, Some(327_000));
+        assert_eq!(status.spent_microusd, Some(2_327_000));
+    }
+
+    #[test]
+    fn unrecorded_and_unrecognized_models_are_priced_without_understating() {
+        // (run model, execution model, model it must be priced as)
+        for (run_model, execution_model, priced_as) in [
+            (
+                "vendor/unknown",
+                openrouter_models::DEEPSEEK_FLASH_MODEL,
+                &openrouter_models::DEEPSEEK_FLASH,
+            ),
+            ("vendor/unknown", "vendor/other", &openrouter_models::ERGO),
+            ("", "vendor/other", &openrouter_models::ERGO),
+            ("<synthetic>", "", &openrouter_models::DEEPSEEK_FLASH),
+        ] {
+            let (_dir, db) = open_db();
+            let conn = db.connect().unwrap();
+            insert_model_run(
+                &conn,
+                "run",
+                run_model,
+                execution_model,
+                Some((1_000_000, 1_000_000, 0, 0)),
+            );
+            drop(conn);
+            let rates = priced_as.fallback_estimate_rates;
+            assert_eq!(
+                status_at(&db, now()).estimated_microusd.map(i128::from),
+                Some(rates.input + rates.output),
+                "{run_model:?} / {execution_model:?}",
+            );
+        }
     }
 }

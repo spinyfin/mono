@@ -10,8 +10,15 @@
 //! (`https://openrouter.ai/docs/guides/routing/provider-selection.md`), the
 //! `quantizations` filter recognizes `"unknown"` for hosts that state no weight
 //! precision; omitting `"unknown"` would exclude Reka and Amazon Bedrock for
-//! `amazon/ergo-1.0`. Omitting `provider.order` preserves OpenRouter's sticky
-//! routing so a run stays on one healthy host and reuses prompt caches.
+//! `amazon/ergo-1.0`.
+//!
+//! Adding a model is one row in the `driver-model-compat` table plus its
+//! definition here; [`definition`] does not compile without it.
+//!
+//! Routing is per model. DeepSeek sends no `provider.order`, which keeps
+//! OpenRouter's sticky routing and its prompt-cache reuse. A model with
+//! `ordered_hosts` sends `provider.order` instead: that disables OpenRouter's
+//! stickiness, so the plugin keeps the last successful host first itself.
 //!
 //! Prices below are in micro-USD per million tokens (`$1.00/M = 1_000_000`),
 //! matching OpenRouter's per-host listing before its 5.5% card-credit fee.
@@ -22,7 +29,7 @@ use super::profile::OpencodeModelSpec;
 
 pub use boss_driver_model_compat::openrouter::{
     ALL_MODELS, DEEPSEEK_FLASH_MODEL, DEEPSEEK_FLASH_MODEL_OPTION, ERGO_MODEL, ERGO_MODEL_OPTION, MODEL, MODEL_OPTION,
-    accepts_model, normalize_model,
+    OpenRouterModelId, accepts_model, normalize_model,
 };
 pub const API_BASE_URL: &str = "https://openrouter.ai/api/v1";
 pub const ENDPOINT_ENV: &str = "BOSS_OPENROUTER_ENDPOINT";
@@ -35,7 +42,6 @@ pub struct TokenRatesMicroUsd {
     pub input: i128,
     pub cache_read: i128,
     pub output: i128,
-    pub cache_write: Option<i128>,
 }
 
 /// One approved ZDR endpoint for an OpenRouter model.
@@ -54,6 +60,10 @@ pub struct OpenRouterEndpoint {
 
 pub struct OpenRouterModel {
     pub spec: OpencodeModelSpec,
+    /// When set, `endpoints` is a preference order: the plugin sends it as
+    /// `provider.order`, led by the run's last successful host. When unset,
+    /// OpenRouter chooses the host.
+    pub ordered_hosts: bool,
     pub endpoints: &'static [OpenRouterEndpoint],
     /// Quantization filter sent in `provider.quantizations`. Must include
     /// `"unknown"` when any approved host states no precision.
@@ -81,16 +91,17 @@ impl OpenRouterModel {
     /// Rates used to estimate an uncosted response or token total for this
     /// model, preferring the serving host's listed rates when known.
     pub fn estimate_rates(&self, serving_provider: Option<&str>) -> TokenRatesMicroUsd {
-        if let Some(name) = serving_provider.filter(|s| !s.is_empty())
-            && let Some(rates) = self
-                .endpoints
-                .iter()
-                .find(|endpoint| endpoint.provider_name == name)
-                .and_then(|endpoint| endpoint.rates)
-        {
-            return rates;
-        }
-        self.fallback_estimate_rates
+        serving_provider
+            .and_then(|name| self.host_rates(name))
+            .unwrap_or(self.fallback_estimate_rates)
+    }
+
+    /// The serving host's own listed rates, when this model records them.
+    pub fn host_rates(&self, serving_provider: &str) -> Option<TokenRatesMicroUsd> {
+        self.endpoints
+            .iter()
+            .find(|endpoint| endpoint.provider_name == serving_provider)
+            .and_then(|endpoint| endpoint.rates)
     }
 }
 
@@ -103,6 +114,7 @@ pub const DEEPSEEK_FLASH: OpenRouterModel = OpenRouterModel {
         context_limit: 1_048_576,
         output_limit: 128_000,
     },
+    ordered_hosts: false,
     // Approved fp8 ZDR hosts; fallback_estimate_rates preserves existing
     // DeepSeek budget estimation ($0.10 / $0.0025 / $0.375 per million tokens).
     endpoints: &[
@@ -142,7 +154,6 @@ pub const DEEPSEEK_FLASH: OpenRouterModel = OpenRouterModel {
         input: 100_000,
         cache_read: 2_500,
         output: 375_000,
-        cache_write: None,
     },
 };
 
@@ -155,8 +166,9 @@ pub const DEEPSEEK_FLASH: OpenRouterModel = OpenRouterModel {
 /// - `doubleword/mxfp4/eu`, `inference-net/mxfp4/us`: regional duplicates of
 ///   already-listed independent operators.
 ///
-/// Preference order (informational only; `provider.order` is intentionally
-/// omitted so OpenRouter's sticky routing stays active):
+/// Preference order (applied: a run starts on the first host, stays on the last
+/// host that answered, and moves down the list when a host is throttled or
+/// fails):
 /// 1. `reka` — precision not stated; 100% 5m/30m/1d uptime; tools + parallel_tool_calls.
 /// 2. `amazon-bedrock/global` — precision not stated; 100% 5m/30m/1d uptime; tools (no parallel_tool_calls).
 /// 3. `inference-net/mxfp4` — 4-bit (mxfp4); 100% 5m/30m/1d uptime; lowest output price ($2.10/M).
@@ -179,6 +191,7 @@ pub const ERGO: OpenRouterModel = OpenRouterModel {
         context_limit: 1_048_568,
         output_limit: 128_000,
     },
+    ordered_hosts: true,
     endpoints: &[
         OpenRouterEndpoint {
             tag: "reka",
@@ -188,7 +201,6 @@ pub const ERGO: OpenRouterModel = OpenRouterModel {
                 input: 1_000_000,
                 cache_read: 30_000,
                 output: 3_000_000,
-                cache_write: None,
             }),
         },
         OpenRouterEndpoint {
@@ -199,7 +211,6 @@ pub const ERGO: OpenRouterModel = OpenRouterModel {
                 input: 1_000_000,
                 cache_read: 30_000,
                 output: 3_000_000,
-                cache_write: None,
             }),
         },
         OpenRouterEndpoint {
@@ -210,7 +221,6 @@ pub const ERGO: OpenRouterModel = OpenRouterModel {
                 input: 900_000,
                 cache_read: 30_000,
                 output: 2_100_000,
-                cache_write: None,
             }),
         },
         OpenRouterEndpoint {
@@ -221,7 +231,6 @@ pub const ERGO: OpenRouterModel = OpenRouterModel {
                 input: 900_000,
                 cache_read: 29_700,
                 output: 2_700_000,
-                cache_write: None,
             }),
         },
         OpenRouterEndpoint {
@@ -232,7 +241,6 @@ pub const ERGO: OpenRouterModel = OpenRouterModel {
                 input: 1_000_000,
                 cache_read: 30_000,
                 output: 3_000_000,
-                cache_write: None,
             }),
         },
         OpenRouterEndpoint {
@@ -243,7 +251,6 @@ pub const ERGO: OpenRouterModel = OpenRouterModel {
                 input: 879_000,
                 cache_read: 30_000,
                 output: 2_634_000,
-                cache_write: None,
             }),
         },
     ],
@@ -255,20 +262,28 @@ pub const ERGO: OpenRouterModel = OpenRouterModel {
         input: 1_000_000,
         cache_read: 30_000,
         output: 3_000_000,
-        cache_write: None,
     },
 };
 
-pub const MODELS: &[&OpenRouterModel] = &[&DEEPSEEK_FLASH, &ERGO];
+/// The definition of a table row.
+pub fn definition(model: OpenRouterModelId) -> &'static OpenRouterModel {
+    match model {
+        OpenRouterModelId::DeepSeekFlash => &DEEPSEEK_FLASH,
+        OpenRouterModelId::Ergo => &ERGO,
+    }
+}
 
 /// Look up an OpenRouter model definition by canonical id or opencode option.
 pub fn find(model: &str) -> Option<&'static OpenRouterModel> {
-    let canonical = normalize_model(model)?;
-    MODELS.iter().copied().find(|entry| entry.spec.id == canonical)
+    OpenRouterModelId::parse(model).map(definition)
 }
 
 /// Build the `openrouter-policy.json` written into a run's opencode home.
-pub fn policy_for(model: &OpenRouterModel, endpoint_override: Option<&str>) -> Value {
+///
+/// `check_response_host` makes the plugin refuse a response that no approved
+/// host can be verified to have served. The request-side routing restrictions
+/// are sent either way.
+pub fn policy_for(model: &OpenRouterModel, endpoint_override: Option<&str>, check_response_host: bool) -> Value {
     let mut provider = serde_json::Map::new();
     provider.insert("zdr".to_owned(), json!(true));
     provider.insert("data_collection".to_owned(), json!("deny"));
@@ -277,17 +292,38 @@ pub fn policy_for(model: &OpenRouterModel, endpoint_override: Option<&str>) -> V
         provider.insert("quantizations".to_owned(), json!(model.quantizations));
     }
     provider.insert("allow_fallbacks".to_owned(), json!(true));
-    json!({
+    let mut policy = json!({
         "model": model.spec.id,
         "base_url": super::config::loopback_bedrock_endpoint(endpoint_override)
             .unwrap_or_else(|| API_BASE_URL.to_owned()),
         // Checked on responses by the plugin; never forwarded in request bodies.
         "approved_providers": model.approved_provider_names(),
-        // An explicit order disables OpenRouter's prompt-cache stickiness.
+        "check_response_host": check_response_host,
         "provider": Value::Object(provider),
-    })
+    });
+    if model.ordered_hosts {
+        // The plugin turns this into each request's `provider.order`.
+        policy["host_preference"] = model
+            .endpoints
+            .iter()
+            .map(|endpoint| json!({"tag": endpoint.tag, "provider_name": endpoint.provider_name}))
+            .collect();
+    }
+    policy
 }
 
-pub fn policy(endpoint_override: Option<&str>) -> Value {
-    policy_for(&DEEPSEEK_FLASH, endpoint_override)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_table_row_resolves_to_its_own_definition() {
+        for &model in OpenRouterModelId::ALL {
+            for name in [model.id(), model.option()] {
+                let found = find(name).expect(name);
+                assert_eq!(found.spec.id, model.id(), "{name}");
+                assert_eq!(found.spec.option, model.option(), "{name}");
+            }
+        }
+    }
 }

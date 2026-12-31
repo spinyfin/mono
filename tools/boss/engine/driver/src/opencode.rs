@@ -73,6 +73,7 @@ pub fn set_runtime_flags(flags: &boss_feature_flags::FeatureFlagsStore) {
         flags.is_enabled(boss_feature_flags::BEDROCK_OPENCODE_SKIP_LOW_REASONING_EFFORT_FLAG),
     );
     openrouter::set_enabled(flags.is_enabled(boss_feature_flags::OPENROUTER_OPENCODE_ACP_FLAG));
+    openrouter::set_host_check_enabled(flags.is_enabled(boss_feature_flags::OPENROUTER_RESPONSE_HOST_CHECK_FLAG));
 }
 
 #[derive(Clone)]

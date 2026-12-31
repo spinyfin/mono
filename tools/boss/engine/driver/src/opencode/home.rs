@@ -179,11 +179,19 @@ fn missing_credential(profile: &OpencodeProviderProfile) -> crate::DriverCredent
 }
 
 fn resolve_openrouter_model(model: Option<&str>) -> anyhow::Result<&'static super::openrouter_models::OpenRouterModel> {
-    match model {
-        None => Ok(&super::openrouter_models::DEEPSEEK_FLASH),
+    let definition = match model {
+        None => &super::openrouter_models::DEEPSEEK_FLASH,
         Some(requested) => super::openrouter_models::find(requested)
-            .ok_or_else(|| anyhow::anyhow!("unsupported OpenRouter model {requested:?}")),
-    }
+            .ok_or_else(|| anyhow::anyhow!("unsupported OpenRouter model {requested:?}"))?,
+    };
+    // Models added since the original DeepSeek trial never run unchecked.
+    ensure!(
+        definition.spec.id == super::openrouter_models::DEEPSEEK_FLASH_MODEL || super::openrouter::host_check_enabled(),
+        "OpenRouter model {:?} is refused while the {} feature flag is off: it may only run with the response host check",
+        definition.spec.id,
+        boss_feature_flags::OPENROUTER_RESPONSE_HOST_CHECK_FLAG
+    );
+    Ok(definition)
 }
 
 fn resolve_model_spec<'a>(
@@ -477,6 +485,7 @@ fn provision_in_with(
             &serde_json::to_vec_pretty(&super::openrouter_models::policy_for(
                 model,
                 context.endpoint_override.as_deref(),
+                super::openrouter::host_check_enabled(),
             ))?,
         )?;
     }

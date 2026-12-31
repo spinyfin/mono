@@ -49,6 +49,9 @@ async fn openrouter_home_keeps_policy_credentials_and_telemetry_separate() {
     );
     assert_eq!(policy["provider"]["quantizations"], serde_json::json!(["fp8"]));
     assert!(policy["provider"].get("order").is_none());
+    // DeepSeek keeps OpenRouter's own host choice and stickiness.
+    assert!(policy.get("host_preference").is_none());
+    assert_eq!(policy["check_response_host"], true);
     let secret = home.join("openrouter-key");
     assert_eq!(std::fs::read_to_string(&secret).unwrap(), "OPENROUTER_TEST_CANARY");
     assert_eq!(std::fs::metadata(&secret).unwrap().permissions().mode() & 0o777, 0o600);
@@ -105,6 +108,7 @@ fn openrouter_errors_hold_for_thirty_minutes_without_echoing_provider_text() {
         ("rate_limited", "429"),
         ("no_compliant_provider", "zero-data-retention"),
         ("unapproved_provider", "unapproved provider"),
+        ("unverified_provider", "does not show which host"),
         ("forbidden", "403"),
     ] {
         let text = format!("APIError: boss_openrouter_error={class} secret-canary");
@@ -182,7 +186,11 @@ fn openrouter_inputs_do_not_resolve_bedrock_credentials_or_endpoints() {
         Some("http://localhost:18002")
     );
     assert_eq!(
-        openrouter_models::policy(Some("https://unexpected.example/api/v1"))["base_url"],
+        openrouter_models::policy_for(
+            &openrouter_models::DEEPSEEK_FLASH,
+            Some("https://unexpected.example/api/v1"),
+            true
+        )["base_url"],
         openrouter_models::API_BASE_URL
     );
     assert!(!openrouter_models::accepts_model("deepseek/deepseek-v4.1-flash"));
@@ -263,6 +271,9 @@ async fn openrouter_ergo_provisions_model_policy_and_expected_model_option() {
         serde_json::json!(["fp4", "mxfp4", "unknown"])
     );
     assert!(policy["provider"].get("order").is_none());
+    assert_eq!(policy["check_response_host"], true);
+    assert_eq!(policy["host_preference"][0]["tag"], "reka");
+    assert_eq!(policy["host_preference"][0]["provider_name"], "Reka");
     let tags = openrouter_models::ERGO.endpoint_tags();
     assert!(tags.len() >= 3);
     assert!(!tags.contains(&"akashml/fp4"));
@@ -298,6 +309,56 @@ async fn openrouter_ergo_provisions_model_policy_and_expected_model_option() {
     );
     driver
         .teardown_workspace(Some(&workspace), "openrouter-ergo", Some(&runtime))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn host_check_off_refuses_ergo_and_launches_deepseek_with_the_same_routing_policy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = tmp.path().join("workspace");
+    let host = tmp.path().join("host");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&host).unwrap();
+    let key = tmp.path().join("key");
+    std::fs::write(&key, "OPENROUTER_TEST_CANARY\n").unwrap();
+    let options = OpencodeProvisionOptions::builder()
+        .homes_root(tmp.path().join("homes"))
+        .transcripts_root(tmp.path().join("transcripts"))
+        .host_home(host)
+        .token_file(key)
+        .bedrock_endpoint("http://127.0.0.1:18005/api/v1")
+        .build();
+    let driver = OpencodeBedrockDriver::with_profile_options(&OPENROUTER_PROFILE, options);
+    let _off = crate::test_support::openrouter::host_check(false);
+
+    for ergo in [openrouter_models::ERGO_MODEL, openrouter_models::ERGO_MODEL_OPTION] {
+        let error = driver
+            .provision_workspace_for_model(
+                &workspace,
+                "brief",
+                "ergo-off",
+                ExecutionWorkspaceKind::Cube,
+                Some(ergo),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("openrouter_response_host_check"), "{error}");
+    }
+
+    let runtime = driver
+        .provision_workspace(&workspace, "brief", "deepseek-off")
+        .await
+        .unwrap()
+        .unwrap();
+    let state = OpencodeRuntimeState::from_driver_runtime_state(&runtime).unwrap();
+    let policy: Value =
+        serde_json::from_slice(&std::fs::read(state.opencode_home.join("openrouter-policy.json")).unwrap()).unwrap();
+    assert_eq!(policy["check_response_host"], false);
+    let checked = openrouter_models::policy_for(&openrouter_models::DEEPSEEK_FLASH, None, true);
+    assert_eq!(policy["provider"], checked["provider"]);
+    driver
+        .teardown_workspace(Some(&workspace), "deepseek-off", Some(&runtime))
         .await
         .unwrap();
 }

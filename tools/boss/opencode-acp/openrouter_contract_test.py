@@ -64,6 +64,7 @@ def write_openrouter_workspace(root, plugin, shared, mock, *, guards_json):
                 "model": MODEL,
                 "base_url": mock.base_url(),
                 "approved_providers": APPROVED_PROVIDERS,
+                "check_response_host": True,
                 "provider": PROVIDER_POLICY,
             }
         )

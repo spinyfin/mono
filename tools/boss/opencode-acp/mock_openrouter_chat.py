@@ -332,7 +332,15 @@ class Handler(BaseHTTPRequestHandler):
             errors.append("unexpected preset override")
         if "plugins" in body and body["plugins"] is not None:
             errors.append("unexpected plugins override")
-        if body.get("provider") != self.server.provider_policy:
+        provider = body.get("provider")
+        if self.server.model == ERGO_MODEL and isinstance(provider, dict):
+            # Ergo also carries the preference order, which varies with host
+            # health but always ranks exactly the allowed endpoints.
+            provider = dict(provider)
+            order = provider.pop("order", None)
+            if not isinstance(order, list) or sorted(order) != sorted(self.server.provider_policy["only"]):
+                errors.append(f"unexpected provider order: {order!r}")
+        if provider != self.server.provider_policy:
             errors.append(f"unexpected provider policy: {body.get('provider')!r}")
         return errors
 
