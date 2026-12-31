@@ -349,8 +349,10 @@ pub(crate) fn live_variants() -> impl Iterator<Item = &'static str> {
         row.contains("=> live_read(")
             .then(|| row.split([' ', '{']).next().unwrap())
     });
-    let declared = crate::rpc::CONTRACT_ROWS.iter().filter_map(|row| {
-        row.contains("live_read").then(|| {
+    let declared = crate::rpc::CONTRACT_ROWS
+        .iter()
+        .filter(|row| row.contains("live_read"))
+        .map(|row| {
             row.split("::")
                 .nth(1)
                 .unwrap()
@@ -358,8 +360,7 @@ pub(crate) fn live_variants() -> impl Iterator<Item = &'static str> {
                 .split([' ', '{', '='])
                 .next()
                 .unwrap()
-        })
-    });
+        });
     legacy.chain(declared)
 }
 
