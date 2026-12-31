@@ -1,7 +1,11 @@
-//! Bounded caller-scoped merge request replay and cancellation-safe single flight.
+//! Merge admission, typed outcomes and caller-scoped request replay.
+mod eligibility;
 use boss_protocol_client::v1::MergeRefusalReason as ClientMergeRefusalReason;
 use boss_protocol_client::v1::{
     MergeWhenReadyRequest as ClientMergeWhenReadyRequest, MergeWhenReadyResponse as ClientMergeWhenReadyResponse,
+};
+pub use eligibility::{
+    AUTO_PR_MAINTENANCE_DISABLED_MESSAGE, MergeGateFacts, QueueGate, evaluate_merge_gates, has_known_merge_conflict,
 };
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -181,20 +185,30 @@ impl PhoneMergeIdempotencyStore {
 pub enum SharedMergeOutcome {
     Accepted {
         work_item_id: String,
+        pr_url: String,
+        action: String,
         detail: String,
     },
     AlreadyRequested {
         work_item_id: String,
+        pr_url: String,
+        action: String,
         detail: String,
     },
     AlreadyMerged {
         work_item_id: String,
+        pr_url: String,
+        action: String,
         detail: String,
     },
     Refused {
         work_item_id: String,
         reason: ClientMergeRefusalReason,
         detail: String,
+    },
+    ConfirmationRequired {
+        work_item_id: String,
+        revisions: Vec<boss_protocol::OpenMergeRevision>,
     },
     StorageError {
         message: String,

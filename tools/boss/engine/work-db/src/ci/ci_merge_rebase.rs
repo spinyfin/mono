@@ -221,6 +221,12 @@ impl WorkDb {
     pub fn reconcile_stale_ci_merge_rebase_progress(&self) -> Result<usize> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE merge_preparations SET attempt_json = json_set(attempt_json,
+                '$.failure', 'base_update', '$.detail', 'Boss restarted while preparing this merge; request merge again.')
+             WHERE json_extract(attempt_json, '$.failure') IS NULL",
+            [],
+        )?;
         let now = now_string();
         let cleared = tx.execute(
             "UPDATE tasks

@@ -86,6 +86,7 @@ final class SimulatorCapture {
         case workDetailReadyNoMergeCapability = "work-detail-ready-no-merge-capability"
         case workDetailOutdatedGuide = "work-detail-outdated-guide"
         case workDetailNoGuide = "work-detail-no-guide"
+        case workDetailHeadChanged = "work-detail-head-changed"
         case workDetailMergeConfirmation = "work-detail-merge-confirmation"
         case workDetailMergeSending = "work-detail-merge-sending"
         case workDetailMergeRefused = "work-detail-merge-refused"
@@ -136,7 +137,7 @@ final class SimulatorCapture {
             .workDetailScreenshotFailed, .workDetailScreenshotImageLoading,
             .workDetailScreenshotImageFailed, .workDetailScreenshotRemoved,
             .workDetailFullSizeScroll,
-            .workDetailDocument, .workDetailDocumentError, .workDetailGuideAbsent:
+            .workDetailDocument, .workDetailDocumentError, .workDetailGuideAbsent, .workDetailHeadChanged:
             tab = .ready
         default: tab = .chat
         }
@@ -151,7 +152,7 @@ final class SimulatorCapture {
             .workDetailScreenshotViewer, .workDetailScreenshotLoading,
             .workDetailScreenshotFailed, .workDetailScreenshotImageLoading,
             .workDetailScreenshotImageFailed, .workDetailScreenshotRemoved,
-            .workDetailFullSizeScroll:
+            .workDetailFullSizeScroll, .workDetailHeadChanged:
             presentedRoot = FixtureBoardTransport.readyGuideRootID
         case .workDetailOutdatedGuide: presentedRoot = FixtureBoardTransport.outdatedRootID
         case .workDetailNoGuide: presentedRoot = FixtureBoardTransport.noGuideRootID
@@ -333,7 +334,8 @@ final class SimulatorCapture {
                 mergeBehavior: mergeBehavior,
                 answerBehavior: answerBehavior,
                 screenshotMode: screenshotMode,
-                scene: scene
+                scene: scene,
+                changesHeadAfterLoad: scene == .workDetailHeadChanged
             ),
             productSelectionStore: MemoryProductSelectionStore()
         )
@@ -457,7 +459,7 @@ final class SimulatorCapture {
             .questionResolved, .questionConfirmation, .questionSending, .questionFailed,
             .questionConnectionLost, .questionAlreadyAnswered, .questionNoLongerOpen, .questionAnsweringOff,
             .questionStuckPlan, .questionStuckPlanChoices, .questionStuckPlanExpanded, .questionStuckPlanFindings,
-            .workDetailDocument, .workDetailDocumentError, .workDetailGuideAbsent:
+            .workDetailDocument, .workDetailDocumentError, .workDetailGuideAbsent, .workDetailHeadChanged:
             true
         default:
             false
@@ -489,7 +491,7 @@ final class SimulatorCapture {
             .workDetailScreenshotFailed, .workDetailScreenshotImageLoading,
             .workDetailScreenshotImageFailed, .workDetailScreenshotRemoved,
             .workDetailFullSizeScroll,
-            .workDetailDocument, .workDetailDocumentError, .workDetailGuideAbsent:
+            .workDetailDocument, .workDetailDocumentError, .workDetailGuideAbsent, .workDetailHeadChanged:
             true
         case .pairingFresh, .pairingExpired, .qrScanner:
             false
@@ -521,7 +523,7 @@ final class SimulatorCapture {
             .workDetailScreenshotFailed, .workDetailScreenshotImageLoading,
             .workDetailScreenshotImageFailed, .workDetailScreenshotRemoved,
             .workDetailFullSizeScroll,
-            .workDetailDocument, .workDetailDocumentError, .workDetailGuideAbsent:
+            .workDetailDocument, .workDetailDocumentError, .workDetailGuideAbsent, .workDetailHeadChanged:
             true
         case .pairingFresh, .pairingExpired, .pairingLoadFailed, .qrScanner:
             false
@@ -591,7 +593,7 @@ final class SimulatorCapture {
             .workDetailScreenshotFailed, .workDetailScreenshotImageLoading,
             .workDetailScreenshotImageFailed, .workDetailScreenshotRemoved,
             .workDetailFullSizeScroll,
-            .workDetailDocument, .workDetailDocumentError, .workDetailGuideAbsent:
+            .workDetailDocument, .workDetailDocumentError, .workDetailGuideAbsent, .workDetailHeadChanged:
             model.connectionStatus == .live
         default:
             true

@@ -16,6 +16,8 @@ pub mod merge_intent_decision;
 pub(crate) mod merge_intent_repair_evidence;
 pub(crate) mod merge_intent_review_runs;
 pub(crate) mod merge_popover;
+pub(crate) mod merge_preparation;
+pub use merge_preparation::{MergePreparation, MergePreparationFailure};
 pub mod merge_request_ended;
 pub(crate) mod merge_retry;
 pub(crate) mod review_hold_withdrawal;

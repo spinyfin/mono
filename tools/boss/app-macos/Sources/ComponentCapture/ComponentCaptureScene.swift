@@ -100,6 +100,7 @@ enum ComponentCaptureRegistry {
         CoordinatorStatusSummaryComponentScene.scene,
         PRDiffComponentScene.scene,
         WorkNoticeComponentScene.scene,
+        MergeRequestErrorComponentScene.scene,
         RevealComponentScene.scene,
         EngineMergeComponentScene.scene,
         ReviewGuideHeaderComponentScene.scene,

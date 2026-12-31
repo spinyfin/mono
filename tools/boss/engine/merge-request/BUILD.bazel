@@ -9,8 +9,16 @@ rust_library(
     crate_name = "boss_merge_request",
     crate_root = "src/lib.rs",
     edition = "2024",
-    visibility = ["//tools/boss/engine/app:__pkg__"],
-    deps = ["//tools/boss/protocol-client"] + all_crate_deps(
+    visibility = [
+        "//tools/boss/engine/app:__pkg__",
+        "//tools/boss/engine/client-grpc:__pkg__",
+    ],
+    deps = [
+        "//tools/boss/engine/storage-values",
+        "//tools/boss/pr-reference",
+        "//tools/boss/protocol",
+        "//tools/boss/protocol-client",
+    ] + all_crate_deps(
         cargo_only = True,
         normal = True,
     ),
@@ -21,7 +29,12 @@ rust_test(
     size = "small",
     crate = ":merge-request",
     edition = "2024",
-    deps = ["//tools/boss/protocol-client"] + all_crate_deps(
+    deps = [
+        "//tools/boss/engine/storage-values",
+        "//tools/boss/pr-reference",
+        "//tools/boss/protocol",
+        "//tools/boss/protocol-client",
+    ] + all_crate_deps(
         cargo_only = True,
         normal = True,
     ),

@@ -110,11 +110,34 @@ impl AiReviewBadge {
     }
 }
 
+/// Stable merge progress, independent of the copy displayed by clients.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MergePopoverStage {
+    #[default]
+    Unrequested,
+    Requested,
+    Merged,
+    BaseUpdate,
+    ConflictResolution,
+    CiRepair,
+    AiReview,
+    Revision,
+    GithubRetry,
+    Checks,
+    InQueue,
+    HumanReview,
+    Ended,
+}
+
 /// Complete engine-authored merge popover. Clients render these strings without
 /// appending historical queue, conflict, or review diagnostics.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, bon::Builder)]
 #[builder(on(String, into))]
 pub struct MergePopoverStatus {
+    #[serde(default)]
+    #[builder(default)]
+    pub stage: MergePopoverStage,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_request: Option<super::MergeRequestEnded>,
     /// Offer a manual merge request after the earlier blocker cleared.

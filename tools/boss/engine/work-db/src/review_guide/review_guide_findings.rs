@@ -16,29 +16,33 @@ impl WorkDb {
     /// from cached cards.
     pub fn open_merge_revisions(&self, task_id: &str) -> Result<Vec<OpenMergeRevision>> {
         let conn = self.connect()?;
-        let root = chain_root(&conn, task_id)?;
-        let mut revisions = Vec::new();
-        for id in chain_helpers::collect_chain_revision_ids_including_deleted(&conn, &root)? {
-            if let Some(task) = query_task(&conn, &id)?
-                && task.deleted_at.is_none()
-                && task.archived_at.is_none()
-                && task.archived_by.is_none()
-                && task.status.can_still_change_pr()
-            {
-                revisions.push(OpenMergeRevision {
-                    // Only the friendly id is user-facing; the row id is
-                    // still carried separately in `id`.
-                    label: boss_protocol::short_id_label(task.short_id).unwrap_or_else(|| "a revision".to_owned()),
-                    id,
-                    status: task.status.to_string(),
-                    status_label: task.status.display_label().to_owned(),
-                });
-            }
-        }
-        revisions.sort_by(|a, b| a.id.cmp(&b.id));
-        revisions.dedup_by(|a, b| a.id == b.id);
-        Ok(revisions)
+        open_merge_revisions_on(&conn, task_id)
     }
+}
+
+pub(crate) fn open_merge_revisions_on(conn: &Connection, task_id: &str) -> Result<Vec<OpenMergeRevision>> {
+    let root = chain_root(conn, task_id)?;
+    let mut revisions = Vec::new();
+    for id in chain_helpers::collect_chain_revision_ids_including_deleted(conn, &root)? {
+        if let Some(task) = query_task(conn, &id)?
+            && task.deleted_at.is_none()
+            && task.archived_at.is_none()
+            && task.archived_by.is_none()
+            && task.status.can_still_change_pr()
+        {
+            revisions.push(OpenMergeRevision {
+                // Only the friendly id is user-facing; the row id is
+                // still carried separately in `id`.
+                label: boss_protocol::short_id_label(task.short_id).unwrap_or_else(|| "a revision".to_owned()),
+                id,
+                status: task.status.to_string(),
+                status_label: task.status.display_label().to_owned(),
+            });
+        }
+    }
+    revisions.sort_by(|a, b| a.id.cmp(&b.id));
+    revisions.dedup_by(|a, b| a.id == b.id);
+    Ok(revisions)
 }
 
 /// Bind the supplement to its PR, so replacing a root's PR cannot show

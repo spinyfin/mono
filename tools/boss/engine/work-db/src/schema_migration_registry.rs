@@ -314,6 +314,10 @@ pub(super) fn all() -> Vec<Migration> {
             apply: crate::ci_continuation::migrate_no_repair_reason,
         },
         Migration {
+            id: "20261228_2240_ci_merge_preparation".into(),
+            apply: crate::merge::merge_preparation::migrate,
+        },
+        Migration {
             id: coordinator_chat_clear::MIGRATION_ID.into(),
             apply: coordinator_chat_clear::migrate,
         },

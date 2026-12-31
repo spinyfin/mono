@@ -1312,8 +1312,10 @@ pub fn navigator_card_from_task_with_facts(
         proto_navigator_section(root.section)
     };
     if section == NavigatorSection::Unspecified
-        && merge_facts.is_some()
-        && crate::merge_status::retain_in_ready_section(task)
+        && merge_facts.is_some_and(|facts| {
+            crate::merge_status::retain_in_ready_section(task)
+                || (!task.status.is_terminal() && facts.preparations.contains_key(&task.id))
+        })
     {
         section = NavigatorSection::Ready;
     }

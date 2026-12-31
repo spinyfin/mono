@@ -85,6 +85,7 @@ rust_library(
     },
     visibility = [
         "//tools/boss/bossctl:__pkg__",
+        "//tools/boss/engine/app:__pkg__",
         "//tools/boss/engine/client-grpc:__pkg__",
         "//tools/boss/engine/client-operator:__pkg__",
         "//tools/boss/engine/merge-request:__pkg__",

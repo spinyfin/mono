@@ -4,6 +4,7 @@ load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 exports_files(["Cargo.toml"])
 
 DEPS = [
+    "//tools/boss/engine/merge-request",
     "//tools/boss/engine/board-projection",
     "//tools/boss/engine/client-auth",
     "//tools/boss/engine/coordinator-chat",
