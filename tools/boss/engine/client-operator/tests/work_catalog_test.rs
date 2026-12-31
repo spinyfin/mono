@@ -11,7 +11,9 @@ use boss_client_grpc::{
     ClientServer, ClientServerStart, DISABLED_FLAG_TRAILER, EngineHealth, EngineStatus, LocalOperationAdmission,
     MethodPolicyTable, RunningServer,
 };
-use boss_client_operator::{OperatorRuntime, OperatorServices};
+use boss_client_operator::{
+    OperatorRuntime, OperatorServices, RetentionPassPolicy, RetentionPassReport, RetentionPassTarget,
+};
 use boss_feature_flags::{CLIENT_OPERATOR_API_FLAG, FeatureFlagsStore};
 use boss_protocol::{
     AppUpdatePhase, AppUpdateResult, Confidence, CoordinatorAccess, CreateProjectInput, EffortLevel,
@@ -35,6 +37,8 @@ use tonic::{Code, Request, Status};
 
 mod app_update;
 mod hosts;
+mod metrics;
+mod retention;
 
 type AdmitDenialCheck = Box<dyn Fn(&FrontendRequest) -> Option<String> + Send + Sync>;
 type SharedAdmitDenial = Arc<std::sync::Mutex<Option<AdmitDenialCheck>>>;
@@ -68,12 +72,18 @@ fn up_to_date_app_update() -> EngineToAppResponse {
     }
 }
 
+type RetentionCalls = Arc<std::sync::Mutex<Vec<(RetentionPassTarget, Option<RetentionPassPolicy>, bool)>>>;
+
+#[derive(bon::Builder)]
 struct TestRuntime {
     db: WorkDb,
     flags: Arc<FeatureFlagsStore>,
     provisioning: Arc<std::sync::Mutex<boss_protocol::WrapperPushOutcome>>,
     admit_denial: SharedAdmitDenial,
     app_update: Arc<std::sync::Mutex<AppUpdateScript>>,
+    live_metrics: Arc<std::sync::Mutex<Vec<boss_protocol::MetricLiveEntry>>>,
+    retention_calls: RetentionCalls,
+    retention_report: Arc<std::sync::Mutex<RetentionPassReport>>,
 }
 
 #[async_trait::async_trait]
@@ -117,6 +127,41 @@ impl OperatorRuntime for TestRuntime {
     fn engine_version(&self) -> String {
         "1.0.0".into()
     }
+
+    fn live_metrics(&self) -> Vec<boss_protocol::MetricLiveEntry> {
+        self.live_metrics.lock().unwrap().clone()
+    }
+
+    fn reset_live_metrics(&self, name: Option<&str>) -> (u64, u64) {
+        let mut entries = self.live_metrics.lock().unwrap();
+        let mut counters = 0;
+        let mut gauges = 0;
+        for entry in entries.iter_mut() {
+            if name.is_some_and(|name| entry.name != name) {
+                continue;
+            }
+            entry.value = 0;
+            match entry.kind.as_str() {
+                "counter" => counters += 1,
+                _ => gauges += 1,
+            }
+        }
+        (counters, gauges)
+    }
+
+    fn retention_pass_enabled(&self) -> bool {
+        self.flags.is_enabled(boss_feature_flags::OPERATOR_RETENTION_PASS_FLAG)
+    }
+
+    async fn run_retention_pass(
+        &self,
+        target: RetentionPassTarget,
+        policy: Option<RetentionPassPolicy>,
+        dry_run: bool,
+    ) -> Result<RetentionPassReport, Box<Status>> {
+        self.retention_calls.lock().unwrap().push((target, policy, dry_run));
+        Ok(*self.retention_report.lock().unwrap())
+    }
 }
 
 struct TestAdmission {
@@ -153,12 +198,16 @@ struct TestClients {
     hooks: TestHooks,
 }
 
+#[derive(bon::Builder)]
 struct Fixture {
     _dir: tempfile::TempDir,
     db: WorkDb,
     store: ClientAuthStore,
     flags: Arc<FeatureFlagsStore>,
     server: RunningServer,
+    live_metrics: Arc<std::sync::Mutex<Vec<boss_protocol::MetricLiveEntry>>>,
+    retention_calls: RetentionCalls,
+    retention_report: Arc<std::sync::Mutex<RetentionPassReport>>,
 }
 
 impl Fixture {
@@ -178,12 +227,18 @@ impl Fixture {
         }));
         let admit_denial: SharedAdmitDenial = Arc::new(std::sync::Mutex::new(None));
         let app_update = Arc::new(std::sync::Mutex::new(AppUpdateScript::default()));
+        let live_metrics = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let retention_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let retention_report = Arc::new(std::sync::Mutex::new(RetentionPassReport::default()));
         let operator = Arc::new(OperatorServices::new(Arc::new(TestRuntime {
             db: db.clone(),
             flags: flags.clone(),
             provisioning: provisioning.clone(),
             admit_denial: admit_denial.clone(),
             app_update: app_update.clone(),
+            live_metrics: live_metrics.clone(),
+            retention_calls: retention_calls.clone(),
+            retention_report: retention_report.clone(),
         })));
         let server = ClientServer::start_with_coordinator(
             ClientServerStart::builder()
@@ -228,6 +283,9 @@ impl Fixture {
                 store,
                 flags,
                 server,
+                live_metrics,
+                retention_calls,
+                retention_report,
             },
             TestClients {
                 hosts: boss_protocol_client_operator::v1::settings_service_client::SettingsServiceClient::new(

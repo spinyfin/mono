@@ -317,4 +317,65 @@ impl SettingsService for SettingsServiceImpl {
             .await
             .map_err(|error| *error)
     }
+
+    async fn list_metrics(
+        &self,
+        request: Request<proto::ListMetricsRequest>,
+    ) -> Result<Response<proto::ListMetricsResponse>, Status> {
+        if request.get_ref().live {
+            self.admit(
+                &request,
+                FrontendRequest::MetricsShowLive {
+                    name: request.get_ref().prefix.clone().unwrap_or_default(),
+                },
+            )
+            .map_err(|error| *error)?;
+        }
+        crate::settings_metrics::list_metrics(&self.runtime, request)
+            .await
+            .map_err(|error| *error)
+    }
+
+    async fn reset_metrics(
+        &self,
+        request: Request<proto::ResetMetricsRequest>,
+    ) -> Result<Response<proto::ResetMetricsResponse>, Status> {
+        self.admit(
+            &request,
+            FrontendRequest::MetricsReset {
+                name: request.get_ref().name.clone(),
+            },
+        )
+        .map_err(|error| *error)?;
+        crate::settings_metrics::reset_metrics(&self.runtime, request)
+            .await
+            .map_err(|error| *error)
+    }
+
+    async fn get_github_api_usage(
+        &self,
+        request: Request<proto::GetGithubApiUsageRequest>,
+    ) -> Result<Response<proto::GetGithubApiUsageResponse>, Status> {
+        crate::settings_metrics::get_github_api_usage(&self.runtime, request)
+            .await
+            .map_err(|error| *error)
+    }
+
+    async fn get_host_load(
+        &self,
+        request: Request<proto::GetHostLoadRequest>,
+    ) -> Result<Response<proto::GetHostLoadResponse>, Status> {
+        crate::settings_metrics::get_host_load(&self.runtime, request)
+            .await
+            .map_err(|error| *error)
+    }
+
+    async fn run_retention_pass(
+        &self,
+        request: Request<proto::RunRetentionPassRequest>,
+    ) -> Result<Response<proto::RunRetentionPassResponse>, Status> {
+        crate::settings_retention::run_retention_pass(&self.runtime, request)
+            .await
+            .map_err(|error| *error)
+    }
 }

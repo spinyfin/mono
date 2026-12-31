@@ -177,6 +177,7 @@ pub mod progression_timeout_sweep;
 pub mod project_postmortem_sweep;
 pub use boss_execution_runner::prompt_fragments;
 pub mod proposal_expiry_sweep;
+pub mod retention_pass;
 #[cfg(test)]
 pub(crate) use boss_prose_vocabulary as prose_vocabulary;
 mod adopted_prompt_confirmation;

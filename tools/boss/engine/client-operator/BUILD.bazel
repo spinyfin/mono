@@ -52,6 +52,8 @@ rust_test(
     srcs = [
         "tests/app_update.rs",
         "tests/hosts.rs",
+        "tests/metrics.rs",
+        "tests/retention.rs",
         "tests/work_catalog_test.rs",
     ],
     aliases = {
@@ -66,6 +68,7 @@ rust_test(
         ":client-operator",
         ":test_support",
         "//tools/boss/engine/client-auth",
+        "//tools/boss/engine/host-load",
         "//tools/boss/engine/work-db:work_db_test_support",
         "//tools/boss/protocol-client",
     ] + DEPS + all_crate_deps(

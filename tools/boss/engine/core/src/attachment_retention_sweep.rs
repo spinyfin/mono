@@ -88,7 +88,7 @@ pub fn spawn_loop(work_db: Arc<WorkDb>, store: AttachmentStore, interval: Durati
     crate::sweep_loop::spawn_sweep_loop(interval, move || {
         let work_db = Arc::clone(&work_db);
         let store = store.clone();
-        async move { run_one_pass(work_db.as_ref(), &store, false).await }
+        async move { crate::retention_pass::run_serialized(run_one_pass(work_db.as_ref(), &store, false)).await }
     })
 }
 

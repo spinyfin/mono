@@ -8,8 +8,8 @@ use boss_engine::work::{
     CreateExecutionInput, CreateProductInput, ExecutionKind, ExecutionStatus, SubmitWorkerProposalInput, WorkDb,
 };
 use boss_protocol::{
-    Confidence, CreateProjectInput, EffortLevel, ProjectPlan, ProjectPlanEntry, ProjectPlanProposalPayload,
-    ProposalKind, ProposalState, TaskKind,
+    Confidence, CreateChoreInput, CreateProjectInput, EffortLevel, MetricLiveEntry, ProjectPlan, ProjectPlanEntry,
+    ProjectPlanProposalPayload, ProposalKind, ProposalState, RequestExecutionInput, TaskKind,
 };
 use boss_work_db_fixtures::WorkDbFixtures;
 use bossctl_test_support::engine::{Engine, bind_dummy_frontend, bossctl, bossctl_with_home};
@@ -537,4 +537,356 @@ async fn comments_runs_is_the_same_with_the_switch_on_and_off() {
         assert_parity(&engine, dir.path(), &["comments", "runs", id], succeeds).await;
     }
     engine.stop().await;
+}
+
+fn seed_stored_metrics(db: &WorkDb) {
+    for (name, value) in [("demo.counter", 5_i64), ("demo.other", 2)] {
+        db.connect()
+            .unwrap()
+            .execute(
+                "INSERT OR REPLACE INTO metrics_counter (name, value, updated_at_ms, description) VALUES (?1, ?2, 1, 'demo counter')",
+                rusqlite::params![name, value],
+            )
+            .unwrap();
+    }
+    db.connect()
+        .unwrap()
+        .execute(
+            "INSERT OR REPLACE INTO metrics_gauge (name, value, observed_at_ms, description) VALUES ('demo.gauge', 6, 1, 'demo gauge')",
+            [],
+        )
+        .unwrap();
+}
+
+fn seed_live_metrics(engine: &Engine) {
+    *engine.live_metrics.lock().unwrap() = vec![
+        MetricLiveEntry {
+            name: "demo.counter".into(),
+            description: "demo counter".into(),
+            kind: "counter".into(),
+            value: 5,
+            timestamp_ms: 1,
+            stale: false,
+        },
+        MetricLiveEntry {
+            name: "demo.gauge".into(),
+            description: "demo gauge".into(),
+            kind: "gauge".into(),
+            value: 6,
+            timestamp_ms: 1,
+            stale: false,
+        },
+    ];
+}
+
+fn seed_usage_and_host(db: &WorkDb) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    db.insert_github_api_calls(&[
+        boss_engine::work::GithubApiCallRow {
+            started_at_ms: now - 2_000,
+            caller: "merge_poller".into(),
+            api: "graphql".into(),
+            verb: "api graphql".into(),
+            endpoint: "graphql".into(),
+            outcome: "ok".into(),
+            duration_ms: 5,
+            points_cost: Some(10),
+            points_remaining: Some(4_000),
+            points_limit: Some(5_000),
+            reset_at_ms: None,
+        },
+        boss_engine::work::GithubApiCallRow {
+            started_at_ms: now - 1_000,
+            caller: "merge_poller".into(),
+            api: "graphql".into(),
+            verb: "api graphql".into(),
+            endpoint: "graphql".into(),
+            outcome: "ok".into(),
+            duration_ms: 5,
+            points_cost: Some(15),
+            points_remaining: Some(3_990),
+            points_limit: Some(5_000),
+            reset_at_ms: None,
+        },
+    ])
+    .unwrap();
+    db.host_load_insert(&boss_engine::host_load::HostSample {
+        ts_ms: 100,
+        load_avg_1m: Some(1.0),
+        ..boss_engine::host_load::HostSample::default()
+    })
+    .unwrap();
+}
+
+fn seed_old_execution(db: &WorkDb, label: &str) {
+    let product = db
+        .create_product(
+            CreateProductInput::builder()
+                .name(format!("Retention {label}"))
+                .repo_remote_url("git@github.com:spinyfin/mono.git")
+                .build(),
+        )
+        .unwrap();
+    let task = db
+        .fixture_chore(
+            CreateChoreInput::builder()
+                .product_id(product.id)
+                .name(format!("Old execution {label}"))
+                .autostart(false)
+                .build(),
+        )
+        .unwrap();
+    let execution = db
+        .request_execution(RequestExecutionInput::builder().work_item_id(task.id).build())
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'abandoned', created_at = '1', started_at = NULL WHERE id = ?1",
+            [&execution.id],
+        )
+        .unwrap();
+}
+
+async fn run_cli(frontend: &Path, args: &[&str], json: bool) -> std::process::Output {
+    let mut all = vec!["--socket-path", frontend.to_str().unwrap()];
+    if json {
+        all.push("--json");
+    }
+    all.extend_from_slice(args);
+    bossctl(&all, &[]).await
+}
+
+fn normalized_json(output: &std::process::Output, drop: &[&str]) -> String {
+    let mut value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    if let Some(object) = value.as_object_mut() {
+        for key in drop {
+            object.remove(*key);
+        }
+    }
+    value.to_string()
+}
+
+fn normalized_host_text(output: &std::process::Output) -> String {
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| !line.starts_with("Host load — latest sample"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[tokio::test]
+async fn stored_metrics_and_usage_reads_match_with_switch_on_and_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("state.db")).unwrap();
+    seed_stored_metrics(&db);
+    seed_usage_and_host(&db);
+    let engine = Engine::start(dir.path(), db).await;
+
+    let commands: &[&[&str]] = &[
+        &["metrics", "list"],
+        &["metrics", "list", "--prefix", "demo."],
+        &["metrics", "show", "demo.counter"],
+        &["metrics", "show", "missing"],
+        &["metrics", "github"],
+        &["metrics", "host"],
+    ];
+    for command in commands {
+        for json in [false, true] {
+            let mut outputs = Vec::new();
+            for on in [true, false] {
+                engine.set_switch(on);
+                let before = engine.reads();
+                let mut args = command.to_vec();
+                args.extend(["--state-root", dir.path().to_str().unwrap()]);
+                let output = run_cli(&engine.frontend, &args, json).await;
+                assert!(
+                    output.status.success(),
+                    "{command:?} json={json} on={on}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert_eq!(engine.reads(), before + usize::from(on), "{command:?}");
+                let normalized = match *command {
+                    ["metrics", "github"] if json => normalized_json(&output, &["since_epoch_ms"]),
+                    ["metrics", "github"] => String::from_utf8_lossy(&output.stdout).into_owned(),
+                    ["metrics", "host"] if json => normalized_json(&output, &["window", "current_age_ms"]),
+                    ["metrics", "host"] => normalized_host_text(&output),
+                    _ => String::from_utf8_lossy(&output.stdout).into_owned(),
+                };
+                outputs.push(normalized);
+            }
+            assert_eq!(outputs[0], outputs[1], "{command:?} json={json}");
+        }
+    }
+    engine.stop().await;
+}
+
+#[tokio::test]
+async fn live_metrics_and_reset_match_with_switch_on_and_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("state.db")).unwrap();
+    seed_stored_metrics(&db);
+    let engine = Engine::start(dir.path(), db.clone()).await;
+
+    for command in [
+        &["metrics", "show", "--live", "demo.counter"][..],
+        &["metrics", "show", "--live", "missing"][..],
+        &["metrics", "reset", "demo.counter"][..],
+        &["metrics", "reset", "--all"][..],
+    ] {
+        for json in [false, true] {
+            let mut outputs = Vec::new();
+            for on in [true, false] {
+                seed_stored_metrics(&db);
+                seed_live_metrics(&engine);
+                engine.set_switch(on);
+                let output = run_cli(&engine.frontend, command, json).await;
+                assert!(
+                    output.status.success(),
+                    "{command:?} json={json} on={on}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                outputs.push(String::from_utf8_lossy(&output.stdout).into_owned());
+            }
+            assert_eq!(outputs[0], outputs[1], "{command:?} json={json}");
+        }
+    }
+    engine.stop().await;
+}
+
+#[tokio::test]
+async fn live_metrics_show_ignores_boss_db_path_with_switch_on_and_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let other_dir = tempfile::tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("state.db")).unwrap();
+    let other_db = other_dir.path().join("state.db");
+    let _other = WorkDb::open(other_db.clone()).unwrap();
+    let engine = Engine::start(dir.path(), db.clone()).await;
+
+    let mut outputs = Vec::new();
+    for on in [true, false] {
+        seed_live_metrics(&engine);
+        engine.set_switch(on);
+        let output = bossctl(
+            &[
+                "--socket-path",
+                engine.frontend.to_str().unwrap(),
+                "--json",
+                "metrics",
+                "show",
+                "--live",
+                "demo.counter",
+            ],
+            &[("BOSS_DB_PATH", other_db.as_path())],
+        )
+        .await;
+        assert!(
+            output.status.success(),
+            "on={on}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        outputs.push(String::from_utf8_lossy(&output.stdout).into_owned());
+    }
+    assert_eq!(outputs[0], outputs[1]);
+    engine.stop().await;
+}
+
+#[tokio::test]
+async fn prune_and_sweeps_match_with_either_switch_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("state.db")).unwrap();
+    seed_old_execution(&db, "prune");
+    let engine = Engine::start(dir.path(), db).await;
+
+    let commands: &[&[&str]] = &[
+        &["executions", "prune", "--keep-per-work-item", "0", "--dry-run"],
+        &["attachments", "sweep", "--dry-run"],
+        &["codex-homes", "sweep", "--dry-run"],
+        &["grok-homes", "sweep", "--dry-run"],
+        &["agy-homes", "sweep", "--dry-run"],
+    ];
+    for command in commands {
+        for json in [false, true] {
+            engine.set_switch(true);
+            engine.set_retention_switch(true);
+            let before = engine.retention_calls.lock().unwrap().len();
+            let mut args = command.to_vec();
+            args.extend(["--state-root", dir.path().to_str().unwrap()]);
+            let on = run_cli(&engine.frontend, &args, json).await;
+            assert!(
+                on.status.success(),
+                "{command:?} json={json}: {}",
+                String::from_utf8_lossy(&on.stderr)
+            );
+            assert_eq!(engine.retention_calls.lock().unwrap().len(), before + 1);
+            if command[0] == "executions" {
+                assert!(
+                    String::from_utf8_lossy(&on.stdout).contains("1"),
+                    "the seeded old execution must be counted"
+                );
+            }
+
+            for off_switch in ["client_operator_api", "operator_retention_pass"] {
+                engine.set_switch(true);
+                engine.set_retention_switch(true);
+                match off_switch {
+                    "client_operator_api" => engine.set_switch(false),
+                    _ => engine.set_retention_switch(false),
+                }
+                let before = engine.retention_calls.lock().unwrap().len();
+                let off = run_cli(&engine.frontend, &args, json).await;
+                assert!(
+                    off.status.success(),
+                    "{command:?} json={json} off={off_switch}: {}",
+                    String::from_utf8_lossy(&off.stderr)
+                );
+                assert_eq!(engine.retention_calls.lock().unwrap().len(), before);
+                assert_eq!(
+                    String::from_utf8_lossy(&on.stdout),
+                    String::from_utf8_lossy(&off.stdout),
+                    "{command:?} json={json} off={off_switch}"
+                );
+            }
+        }
+    }
+    engine.stop().await;
+}
+
+#[tokio::test]
+async fn metrics_and_retention_commands_never_fall_back_when_the_api_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("state.db")).unwrap();
+    seed_stored_metrics(&db);
+    seed_old_execution(&db, "missing-api");
+    let frontend = dir.path().join("engine.sock");
+    let frontend_task = bind_dummy_frontend(&frontend).await;
+
+    let commands: &[&[&str]] = &[
+        &["metrics", "list"],
+        &["metrics", "show", "demo.counter"],
+        &["metrics", "show", "--live", "demo.counter"],
+        &["metrics", "github"],
+        &["metrics", "host"],
+        &["metrics", "reset", "demo.counter"],
+        &["executions", "prune", "--dry-run"],
+        &["attachments", "sweep", "--dry-run"],
+        &["codex-homes", "sweep", "--dry-run"],
+        &["grok-homes", "sweep", "--dry-run"],
+        &["agy-homes", "sweep", "--dry-run"],
+    ];
+    for command in commands {
+        let mut args = command.to_vec();
+        if command != &["metrics", "reset", "demo.counter"] {
+            args.extend(["--state-root", dir.path().to_str().unwrap()]);
+        }
+        let output = run_cli(&frontend, &args, false).await;
+        assert!(!output.status.success(), "{command:?}");
+        assert!(output.stdout.is_empty(), "{command:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("missing or unavailable"), "{command:?}: {stderr}");
+    }
+    frontend_task.abort();
 }

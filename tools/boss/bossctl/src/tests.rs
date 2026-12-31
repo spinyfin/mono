@@ -1128,3 +1128,37 @@ fn dispatch_concurrency_help_uses_current_pool_layout() {
     assert!(!help.contains("Deck 4"), "{help}");
     assert!(!help.contains("main workers 9-32"), "{help}");
 }
+
+#[test]
+fn retention_help_prints_the_shared_default_policies() {
+    use boss_engine_storage_values::retention_defaults as defaults;
+
+    let execution_days = format!(
+        "[default: {}]",
+        defaults::execution::DEFAULT_MAX_AGE_SECS / (24 * 60 * 60)
+    );
+    let execution_keep = format!("[default: {}]", defaults::execution::DEFAULT_KEEP_PER_WORK_ITEM);
+    let attachment_days = format!("[default: {}]", defaults::attachments::DEFAULT_MAX_AGE_DAYS);
+    let attachment_bytes = format!("[default: {}]", defaults::attachments::DEFAULT_MAX_TOTAL_BYTES);
+    let home_days = format!("[default: {}]", defaults::home::DEFAULT_MAX_AGE_DAYS);
+    let home_bytes = format!("[default: {}]", defaults::home::DEFAULT_MAX_TOTAL_BYTES);
+
+    let cases: &[(&[&str], &[&str])] = &[
+        (&["executions", "prune"], &[&execution_days, &execution_keep]),
+        (&["attachments", "sweep"], &[&attachment_days, &attachment_bytes]),
+        (&["codex-homes", "sweep"], &[&home_days, &home_bytes]),
+        (&["grok-homes", "sweep"], &[&home_days, &home_bytes]),
+        (&["agy-homes", "sweep"], &[&home_days, &home_bytes]),
+    ];
+    for (command, expected) in cases {
+        let mut argv = vec!["bossctl"];
+        argv.extend_from_slice(command);
+        argv.push("--help");
+        let help = Cli::try_parse_from(argv)
+            .expect_err("--help should display help without dispatching")
+            .to_string();
+        for value in *expected {
+            assert!(help.contains(value), "{command:?} help missing {value}: {help}");
+        }
+    }
+}

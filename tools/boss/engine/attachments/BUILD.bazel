@@ -21,6 +21,7 @@ rust_library(
         cargo_only = True,
         normal = True,
     ) + [
+        "//tools/boss/engine/storage-values",
         "//tools/boss/engine/task-scope",
         "//tools/boss/engine/utils",
         "//tools/boss/protocol",
@@ -37,6 +38,7 @@ rust_test(
         normal = True,
         normal_dev = True,
     ) + [
+        "//tools/boss/engine/storage-values",
         "//tools/boss/engine/task-scope",
         "//tools/boss/engine/utils",
         "//tools/boss/protocol",

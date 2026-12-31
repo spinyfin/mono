@@ -2,9 +2,11 @@ use std::sync::Mutex;
 
 use boss_protocol_client_operator::v1::settings_service_server::{SettingsService, SettingsServiceServer};
 use boss_protocol_client_operator::v1::{
-    AddHostRequest, AddHostResponse, GetHostRequest, GetHostResponse, ListHostsRequest, ListHostsResponse,
-    ProbeHostRequest, ProbeHostResponse, RemoveHostRequest, RemoveHostResponse, SetHostEnabledRequest,
-    SetHostEnabledResponse, UpdateHostTagsRequest, UpdateHostTagsResponse,
+    AddHostRequest, AddHostResponse, GetGithubApiUsageRequest, GetGithubApiUsageResponse, GetHostLoadRequest,
+    GetHostLoadResponse, GetHostRequest, GetHostResponse, ListHostsRequest, ListHostsResponse, ListMetricsRequest,
+    ListMetricsResponse, ProbeHostRequest, ProbeHostResponse, RemoveHostRequest, RemoveHostResponse,
+    ResetMetricsRequest, ResetMetricsResponse, RunRetentionPassRequest, RunRetentionPassResponse,
+    SetHostEnabledRequest, SetHostEnabledResponse, UpdateHostTagsRequest, UpdateHostTagsResponse,
 };
 use tokio::net::UnixListener;
 use tokio::sync::Notify;
@@ -97,6 +99,32 @@ impl SettingsService for FakeSettings {
         &self,
         _: Request<UpdateHostTagsRequest>,
     ) -> Result<Response<UpdateHostTagsResponse>, Status> {
+        Err(Status::unimplemented("not used"))
+    }
+
+    async fn list_metrics(&self, _: Request<ListMetricsRequest>) -> Result<Response<ListMetricsResponse>, Status> {
+        Err(Status::unimplemented("not used"))
+    }
+
+    async fn reset_metrics(&self, _: Request<ResetMetricsRequest>) -> Result<Response<ResetMetricsResponse>, Status> {
+        Err(Status::unimplemented("not used"))
+    }
+
+    async fn get_github_api_usage(
+        &self,
+        _: Request<GetGithubApiUsageRequest>,
+    ) -> Result<Response<GetGithubApiUsageResponse>, Status> {
+        Err(Status::unimplemented("not used"))
+    }
+
+    async fn get_host_load(&self, _: Request<GetHostLoadRequest>) -> Result<Response<GetHostLoadResponse>, Status> {
+        Err(Status::unimplemented("not used"))
+    }
+
+    async fn run_retention_pass(
+        &self,
+        _: Request<RunRetentionPassRequest>,
+    ) -> Result<Response<RunRetentionPassResponse>, Status> {
         Err(Status::unimplemented("not used"))
     }
 }

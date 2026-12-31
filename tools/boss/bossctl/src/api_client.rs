@@ -229,7 +229,8 @@ impl ApiClient {
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<T, Status>>,
     {
-        self.call_outcome_with_error_text(method_path, call, false, None).await
+        self.call_outcome_with_error_text(method_path, call, false, TimeoutOverride::Default)
+            .await
     }
 
     /// Preserve an existing command's domain-error text while retaining the
@@ -239,10 +240,11 @@ impl ApiClient {
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<T, Status>>,
     {
-        self.call_outcome_with_error_text(method_path, call, true, None).await
+        self.call_outcome_with_error_text(method_path, call, true, TimeoutOverride::Default)
+            .await
     }
 
-    /// Like [`Self::call_domain_outcome`], but overrides the single-attempt
+    /// Like [`Self::call_domain_outcome`], but overrides the remaining
     /// response budget independently of `--no-retry` / `--engine-max-wait`.
     pub(crate) async fn call_domain_outcome_with_timeout<T, F, Fut>(
         &self,
@@ -254,7 +256,29 @@ impl ApiClient {
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<T, Status>>,
     {
-        self.call_outcome_with_error_text(method_path, call, true, Some(response_timeout))
+        self.call_outcome_with_error_text(
+            method_path,
+            call,
+            true,
+            TimeoutOverride::RemainingBudget(response_timeout),
+        )
+        .await
+    }
+
+    /// Like [`Self::call_domain_outcome`], but overrides the per-attempt
+    /// timeout regardless of `--no-retry`. Use for long server-side operations
+    /// that may wait on an internal lock.
+    pub(crate) async fn call_domain_outcome_with_attempt_timeout<T, F, Fut>(
+        &self,
+        method_path: &str,
+        attempt_timeout: Duration,
+        call: F,
+    ) -> Result<ApiCallOutcome<T>>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<T, Status>>,
+    {
+        self.call_outcome_with_error_text(method_path, call, true, TimeoutOverride::PerAttempt(attempt_timeout))
             .await
     }
 
@@ -263,27 +287,25 @@ impl ApiClient {
         method_path: &str,
         call: F,
         preserve_domain_text: bool,
-        response_timeout: Option<Duration>,
+        timeout: TimeoutOverride,
     ) -> Result<ApiCallOutcome<T>>
     where
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<T, Status>>,
     {
         let level = method_idempotency(method_path);
-        self.invoke_outcome(level, response_timeout, call)
-            .await
-            .map_err(|status| {
-                if preserve_domain_text
-                    && matches!(
-                        status.code(),
-                        Code::InvalidArgument | Code::NotFound | Code::AlreadyExists | Code::FailedPrecondition
-                    )
-                {
-                    anyhow!(status.message().to_owned())
-                } else {
-                    self.explain_for_method(method_path, level, *status)
-                }
-            })
+        self.invoke_outcome(level, timeout, call).await.map_err(|status| {
+            if preserve_domain_text
+                && matches!(
+                    status.code(),
+                    Code::InvalidArgument | Code::NotFound | Code::AlreadyExists | Code::FailedPrecondition
+                )
+            {
+                anyhow!(status.message().to_owned())
+            } else {
+                self.explain_for_method(method_path, level, *status)
+            }
+        })
     }
 
     /// Like [`Self::call_outcome`], but returns a non-disabled engine status
@@ -298,20 +320,20 @@ impl ApiClient {
         Fut: Future<Output = Result<T, Status>>,
     {
         let level = method_idempotency(method_path);
-        self.invoke_outcome(level, None, call).await
+        self.invoke_outcome(level, TimeoutOverride::Default, call).await
     }
 
     async fn invoke_outcome<T, F, Fut>(
         &self,
         level: IdempotencyLevel,
-        response_timeout: Option<Duration>,
+        timeout: TimeoutOverride,
         call: F,
     ) -> Result<ApiCallOutcome<T>, Box<Status>>
     where
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<T, Status>>,
     {
-        match invoke_with_policy_and_timeout(&self.retry, &self.socket, level, response_timeout, call).await {
+        match invoke_with_policy_and_timeout(&self.retry, &self.socket, level, timeout, call).await {
             Ok(value) => Ok(ApiCallOutcome::Ok(value)),
             Err(status) => match disabled_flag_from_status(&status) {
                 Some(flag) => Ok(ApiCallOutcome::DisabledByFlag {
@@ -497,21 +519,33 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T, Status>>,
 {
-    invoke_with_policy_and_timeout(retry, socket, level, None, call).await
+    invoke_with_policy_and_timeout(retry, socket, level, TimeoutOverride::Default, call).await
+}
+
+/// How a caller overrides the default per-call wait.
+#[derive(Clone, Copy)]
+enum TimeoutOverride {
+    /// Use `--no-retry` / `--engine-max-wait` as usual.
+    Default,
+    /// One remaining budget shared across attempts (host provisioning).
+    RemainingBudget(Duration),
+    /// Fixed timeout for every attempt (long on-demand retention).
+    PerAttempt(Duration),
 }
 
 /// Run `call`, retrying transient statuses with exponential backoff and jitter
-/// only when the method's protobuf `idempotency_level` allows resending. All
-/// attempts share one budget: `response_timeout` when set (replacing both
-/// `retry.max_wait` and the no-retry attempt timeout), otherwise
-/// `retry.max_wait` when retry is enabled or the no-retry attempt timeout.
-/// An attempt that outlives the budget ends the call with `DeadlineExceeded`
-/// and is never resent.
+/// only when the method's protobuf `idempotency_level` allows resending.
+/// `TimeoutOverride::RemainingBudget` replaces both `retry.max_wait` and the
+/// no-retry attempt timeout with one shrinking budget. `PerAttempt` uses a
+/// fixed timeout on every attempt. Otherwise `retry.max_wait` applies when
+/// retry is enabled, or the no-retry attempt timeout. An attempt that
+/// outlives the budget ends the call with `DeadlineExceeded` and is never
+/// resent.
 async fn invoke_with_policy_and_timeout<T, F, Fut>(
     retry: &RetryPolicy,
     socket: &Path,
     level: IdempotencyLevel,
-    response_timeout: Option<Duration>,
+    timeout: TimeoutOverride,
     mut call: F,
 ) -> Result<T, Box<Status>>
 where
@@ -523,15 +557,16 @@ where
     let mut attempt: u32 = 0;
     let mut last_notice: Option<Instant> = None;
     loop {
-        let budget = if let Some(timeout) = response_timeout {
-            timeout.saturating_sub(started.elapsed()).max(MIN_ATTEMPT_TIMEOUT)
-        } else if retry.is_enabled() {
-            retry
+        let budget = match timeout {
+            TimeoutOverride::RemainingBudget(timeout) => {
+                timeout.saturating_sub(started.elapsed()).max(MIN_ATTEMPT_TIMEOUT)
+            }
+            TimeoutOverride::PerAttempt(timeout) => timeout,
+            TimeoutOverride::Default if retry.is_enabled() => retry
                 .max_wait
                 .saturating_sub(started.elapsed())
-                .max(MIN_ATTEMPT_TIMEOUT)
-        } else {
-            NO_RETRY_ATTEMPT_TIMEOUT
+                .max(MIN_ATTEMPT_TIMEOUT),
+            TimeoutOverride::Default => NO_RETRY_ATTEMPT_TIMEOUT,
         };
         let pending = call();
         let outcome = tokio::time::timeout(budget, async {

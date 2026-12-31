@@ -144,11 +144,11 @@ fn resolve_feature_flags_path_with(
         let trimmed = raw_db.trim();
         if !trimmed.is_empty() {
             let db_path = PathBuf::from(trimmed);
-            let is_prod_default = boss_log_files::default_state_db_path()
-                .as_deref()
-                .is_some_and(|prod| prod == db_path.as_path());
-            if !is_prod_default
-                && !boss_log_files::is_production_shaped(&db_path, boss_log_files::STATE_DB_FILENAME)
+            if !boss_log_files::is_production_shaped(&db_path, boss_log_files::STATE_DB_FILENAME)
+                && (is_test_process
+                    || boss_log_files::default_state_db_path()
+                        .as_deref()
+                        .is_none_or(|prod| prod != db_path.as_path()))
                 && let Some(parent) = db_path.parent().filter(|p| !p.as_os_str().is_empty())
             {
                 return parent.join(FEATURE_FLAGS_FILENAME);

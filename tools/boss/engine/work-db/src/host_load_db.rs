@@ -103,6 +103,18 @@ impl WorkDb {
         Ok(rows)
     }
 
+    /// Samples within `[since_ms, until_ms]` (inclusive on both ends), oldest first.
+    pub fn host_load_samples_between(&self, since_ms: i64, until_ms: i64) -> Result<Vec<HostSample>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {COLUMNS} FROM host_load_samples WHERE ts_ms >= ?1 AND ts_ms <= ?2 ORDER BY ts_ms ASC"
+        ))?;
+        let rows = stmt
+            .query_map([since_ms, until_ms], map_sample)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     /// The most recent sample, if any have been recorded.
     pub fn host_load_latest(&self) -> Result<Option<HostSample>> {
         let conn = self.connect()?;

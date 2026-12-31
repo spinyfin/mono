@@ -10,6 +10,8 @@ mod hosts;
 mod plan_review;
 pub use hosts::*;
 use plan_review::{round_from_proto, round_to_proto};
+mod metrics;
+pub use metrics::*;
 
 use boss_protocol::{
     Confidence, EffortLevel, ProjectPlan, ProjectPlanEditorialReview, ProjectPlanEntry, ProjectPlanGeneratedDeletions,
