@@ -88,32 +88,210 @@ fn auto_apply_effort_escalation_flag_on_updates_effort_provenance_and_audit() {
     );
 }
 
+fn auto_apply_flags() -> ProposalApplyFlags {
+    ProposalApplyFlags {
+        auto_apply_effort_escalation: true,
+        ..ProposalApplyFlags::default()
+    }
+}
+
+fn submit_effort(
+    db: &WorkDb,
+    execution_id: &str,
+    work_item_id: &str,
+    level: &str,
+    reason: &str,
+    key: &str,
+    flags: ProposalApplyFlags,
+) -> SubmitWorkerProposalOutcome {
+    db.submit_worker_proposal_with_apply_flags(
+        SubmitWorkerProposalInput {
+            execution_id,
+            work_item_id,
+            kind: ProposalKind::EffortEscalation,
+            payload_json: &serde_json::json!({
+                "requested_level": level,
+                "reason": reason,
+            })
+            .to_string(),
+            idempotency_key: key,
+        },
+        flags,
+    )
+    .unwrap()
+    .unwrap()
+}
+
+fn set_effort(db: &WorkDb, work_item_id: &str, level: &str) {
+    db.update_work_item(
+        work_item_id,
+        WorkItemPatch {
+            effort_level: Some(level.to_owned()),
+            effort_matched_rule: Some("rule 7 (short desc fallback)".to_owned()),
+            effort_reasons: Some("initial estimate".to_owned()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+}
+
+fn assert_human_only_max(
+    db: &WorkDb,
+    outcome: &SubmitWorkerProposalOutcome,
+    chore_id: &str,
+    execution_id: &str,
+    expected_level: boss_protocol::EffortLevel,
+    reason: &str,
+) {
+    assert_eq!(outcome.proposal.state, ProposalState::Applied);
+    let decision = outcome
+        .proposal
+        .decision_reason
+        .as_deref()
+        .expect("worker must be told max is human-only");
+    assert!(decision.contains("`max` can only be set by a human"), "got: {decision}");
+    assert!(
+        decision.contains("Continue the work at the current level"),
+        "got: {decision}"
+    );
+    assert!(
+        outcome
+            .proposal
+            .applied_ref
+            .as_deref()
+            .is_some_and(|r| r.starts_with("attn_")),
+        "max request must not write an effort_escalations applied_ref; got {:?}",
+        outcome.proposal.applied_ref,
+    );
+    assert!(
+        outcome.effort_escalation_applied.is_none(),
+        "max request must not report an applied effort change"
+    );
+
+    let WorkItem::Chore(task) = db.get_work_item(chore_id).unwrap() else {
+        panic!("expected chore");
+    };
+    assert_eq!(task.effort_level, Some(expected_level));
+    assert_eq!(
+        task.effort_matched_rule.as_deref(),
+        Some("rule 7 (short desc fallback)")
+    );
+    assert_eq!(task.effort_reasons.as_deref(), Some("initial estimate"));
+    assert!(
+        db.list_effort_escalations_for_product(&task.product_id, None)
+            .unwrap()
+            .is_empty(),
+        "unapplied max must not write an effort_escalations promotion row"
+    );
+
+    let items = db.list_attention_items(execution_id).unwrap();
+    let notice = items
+        .iter()
+        .find(|i| i.kind == boss_engine_storage_values::attention_kinds::EFFORT_ESCALATION_MAX_NOTICE_ATTENTION_KIND)
+        .expect("max request must remain visible as a prominent notice");
+    assert!(notice.title.contains("max"), "got: {}", notice.title);
+    assert!(notice.body_markdown.contains(reason));
+    assert!(notice.body_markdown.contains("not applied"));
+    assert!(
+        items
+            .iter()
+            .all(|i| i.kind != boss_engine_storage_values::attention_kinds::WORKER_ESCALATION_ATTENTION_KIND),
+        "human-only max must not pause the run with worker_escalation: {items:?}"
+    );
+
+    let exec = db.get_execution(execution_id).unwrap();
+    assert_eq!(
+        exec.status,
+        ExecutionStatus::Running,
+        "running execution must stay live when max is not applied"
+    );
+}
+
 #[test]
-fn auto_apply_effort_escalation_max_honours_level_and_surfaces_prominent_notice() {
+fn auto_apply_effort_escalation_max_from_small_leaves_effort_and_run_unchanged() {
     let (_dir, db) = open_db();
     let (execution_id, chore_id) = execution_for_new_chore(&db, "Cross-subsystem recovery");
+    set_effort(&db, &chore_id, "small");
+    start_run(&db, &execution_id, "run-max-small");
+    db.record_execution_launch_config(
+        &execution_id,
+        "claude",
+        "sonnet",
+        Some(boss_protocol::EffortLevel::Small),
+    )
+    .unwrap();
     let reason = "needs full planning-grade effort across engine and CLI";
-    let payload_json = serde_json::json!({
-        "requested_level": "max",
-        "reason": reason,
-    })
-    .to_string();
-    let outcome = db
-        .submit_worker_proposal_with_apply_flags(
-            SubmitWorkerProposalInput {
-                execution_id: &execution_id,
-                work_item_id: &chore_id,
-                kind: ProposalKind::EffortEscalation,
-                payload_json: &payload_json,
-                idempotency_key: "esc-max-1",
-            },
-            ProposalApplyFlags {
-                auto_apply_effort_escalation: true,
-                ..ProposalApplyFlags::default()
-            },
-        )
-        .unwrap()
+    let outcome = submit_effort(
+        &db,
+        &execution_id,
+        &chore_id,
+        "max",
+        reason,
+        "esc-max-from-small",
+        auto_apply_flags(),
+    );
+    assert_human_only_max(
+        &db,
+        &outcome,
+        &chore_id,
+        &execution_id,
+        boss_protocol::EffortLevel::Small,
+        reason,
+    );
+    let proposals = db
+        .list_worker_proposals_for_work_item(&chore_id, Some(ProposalKind::EffortEscalation), None)
         .unwrap();
+    assert_eq!(proposals.len(), 1);
+    assert!(proposals[0].payload_json.contains("\"requested_level\":\"max\""));
+}
+
+#[test]
+fn auto_apply_effort_escalation_max_from_large_leaves_effort_and_run_unchanged() {
+    let (_dir, db) = open_db();
+    let (execution_id, chore_id) = execution_for_new_chore(&db, "Rebase with conflicts");
+    set_effort(&db, &chore_id, "large");
+    start_run(&db, &execution_id, "run-max-large");
+    db.record_execution_launch_config(&execution_id, "claude", "opus", Some(boss_protocol::EffortLevel::Large))
+        .unwrap();
+    let reason = "same conflict still needs planning-grade effort";
+    let outcome = submit_effort(
+        &db,
+        &execution_id,
+        &chore_id,
+        "max",
+        reason,
+        "esc-max-from-large",
+        auto_apply_flags(),
+    );
+    assert_human_only_max(
+        &db,
+        &outcome,
+        &chore_id,
+        &execution_id,
+        boss_protocol::EffortLevel::Large,
+        reason,
+    );
+}
+
+#[test]
+fn auto_apply_effort_escalation_max_cap_off_honours_level_and_surfaces_notice() {
+    let (_dir, db) = open_db();
+    let (execution_id, chore_id) = execution_for_new_chore(&db, "Frontier work");
+    set_effort(&db, &chore_id, "small");
+    let reason = "needs full planning-grade effort across engine and CLI";
+    let outcome = submit_effort(
+        &db,
+        &execution_id,
+        &chore_id,
+        "max",
+        reason,
+        "esc-max-cap-off",
+        ProposalApplyFlags {
+            auto_apply_effort_escalation: true,
+            worker_effort_escalation_caps_at_large: false,
+            ..ProposalApplyFlags::default()
+        },
+    );
 
     let WorkItem::Chore(task) = db.get_work_item(&chore_id).unwrap() else {
         panic!("expected chore");
@@ -124,10 +302,10 @@ fn auto_apply_effort_escalation_max_honours_level_and_surfaces_prominent_notice(
 
     let applied = outcome
         .effort_escalation_applied
-        .expect("must report applied escalation");
+        .expect("kill-switch off must report applied escalation");
     let notice_id = applied
         .max_notice_id
-        .expect("max escalation must file a prominent notice");
+        .expect("honoured max must file a prominent notice");
     let notice = db.get_attention_item(&notice_id).unwrap();
     assert_eq!(
         notice.kind,
@@ -135,6 +313,60 @@ fn auto_apply_effort_escalation_max_honours_level_and_surfaces_prominent_notice(
     );
     assert!(notice.title.contains("max"), "got: {}", notice.title);
     assert!(notice.body_markdown.contains(reason));
+    assert!(
+        outcome
+            .proposal
+            .applied_ref
+            .as_deref()
+            .is_some_and(|r| r.starts_with("esc_")),
+        "honoured max must write an effort_escalations applied_ref; got {:?}",
+        outcome.proposal.applied_ref,
+    );
+}
+
+#[test]
+fn human_can_still_set_max_after_worker_max_request() {
+    let (_dir, db) = open_db();
+    let (execution_id, chore_id) = execution_for_new_chore(&db, "Human override");
+    set_effort(&db, &chore_id, "small");
+    start_run(&db, &execution_id, "run-human-max");
+    db.record_execution_launch_config(
+        &execution_id,
+        "claude",
+        "sonnet",
+        Some(boss_protocol::EffortLevel::Small),
+    )
+    .unwrap();
+    submit_effort(
+        &db,
+        &execution_id,
+        &chore_id,
+        "max",
+        "worker asked for max",
+        "esc-then-human-max",
+        auto_apply_flags(),
+    );
+
+    let updated = db
+        .update_work_item(
+            &chore_id,
+            WorkItemPatch {
+                effort_level: Some("max".to_owned()),
+                effort_matched_rule: Some(String::new()),
+                effort_reasons: Some(String::new()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let WorkItem::Chore(task) = updated else {
+        panic!("expected chore");
+    };
+    assert_eq!(task.effort_level, Some(boss_protocol::EffortLevel::Max));
+    assert_eq!(
+        db.get_execution(&execution_id).unwrap().status,
+        ExecutionStatus::Running,
+        "human setting max must not cancel the live run"
+    );
 }
 
 #[test]
@@ -498,30 +730,284 @@ fn auto_apply_effort_escalation_non_implementation_kinds_file_attention_only() {
 }
 
 #[test]
-fn auto_apply_effort_escalation_ingresses_gatekeeper_including_max() {
+fn auto_apply_effort_escalation_max_from_non_implementation_kind_is_human_only_without_pause() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let chore = create_test_chore_manual(&db, product.id, "Remediation target");
+    set_effort(&db, &chore.id, "medium");
+    for (kind, stamp) in [
+        (ExecutionKind::ConflictResolution, "conflict-max"),
+        (ExecutionKind::CiRemediation, "ci-max"),
+        (ExecutionKind::PrReview, "review-max"),
+    ] {
+        let execution = db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(chore.id.clone())
+                    .kind(kind.clone())
+                    .status(ExecutionStatus::Ready)
+                    .build(),
+            )
+            .unwrap();
+        start_run(&db, &execution.id, stamp);
+        db.record_execution_launch_config(
+            &execution.id,
+            "claude",
+            "sonnet",
+            Some(boss_protocol::EffortLevel::Small),
+        )
+        .unwrap();
+        let reason = "needs planning-grade effort";
+        let outcome = submit_effort(&db, &execution.id, &chore.id, "max", reason, stamp, auto_apply_flags());
+        assert_eq!(outcome.proposal.state, ProposalState::Applied);
+        let decision = outcome
+            .proposal
+            .decision_reason
+            .as_deref()
+            .expect("max request must return the human-only continuation reply");
+        assert!(decision.contains("`max` can only be set by a human"), "got: {decision}");
+        assert!(
+            decision.contains("Continue the work at the current level"),
+            "got: {decision}"
+        );
+        assert!(
+            outcome.effort_escalation_applied.is_none(),
+            "{kind:?} max request must not report an applied effort change"
+        );
+
+        let WorkItem::Chore(task) = db.get_work_item(&chore.id).unwrap() else {
+            panic!("expected chore");
+        };
+        assert_eq!(
+            task.effort_level,
+            Some(boss_protocol::EffortLevel::Medium),
+            "{kind:?} max request must not rewrite task effort"
+        );
+        assert_eq!(
+            task.effort_matched_rule.as_deref(),
+            Some("rule 7 (short desc fallback)")
+        );
+        assert_eq!(task.effort_reasons.as_deref(), Some("initial estimate"));
+
+        let items = db.list_attention_items(&execution.id).unwrap();
+        let notice = items
+            .iter()
+            .find(|i| {
+                i.kind == boss_engine_storage_values::attention_kinds::EFFORT_ESCALATION_MAX_NOTICE_ATTENTION_KIND
+            })
+            .unwrap_or_else(|| panic!("{kind:?} max request must leave a human-only notice: {items:?}"));
+        assert!(notice.body_markdown.contains("stored effort remains: `medium`"));
+        assert!(
+            notice.body_markdown.contains("current run continues at `small`"),
+            "{kind:?} notice must report the execution's own level: {}",
+            notice.body_markdown
+        );
+        assert!(
+            items
+                .iter()
+                .all(|i| { i.kind != boss_engine_storage_values::attention_kinds::WORKER_ESCALATION_ATTENTION_KIND }),
+            "{kind:?} max request must not pause the run with worker_escalation: {items:?}"
+        );
+        let still_live = db.list_executions(Some(&chore.id)).unwrap();
+        assert!(
+            still_live.iter().any(|e| e.id == execution.id && e.status.is_live()),
+            "{kind:?} run must stay live"
+        );
+    }
+    let escalations = db.list_effort_escalations_for_product(&chore.product_id, None).unwrap();
+    assert!(escalations.is_empty(), "no effort_escalations audit rows expected");
+}
+
+#[test]
+fn auto_apply_effort_escalation_max_on_product_design_records_notice_without_task() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let execution = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(product.id.clone())
+                .kind(ExecutionKind::ProductDesign)
+                .repo_remote_url("https://github.com/test/repo")
+                .status(ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap();
+    let outcome = submit_effort(
+        &db,
+        &execution.id,
+        &product.id,
+        "max",
+        "design work needs planning-grade effort",
+        "esc-product-design-max",
+        auto_apply_flags(),
+    );
+    assert_eq!(outcome.proposal.state, ProposalState::Applied);
+    let decision = outcome
+        .proposal
+        .decision_reason
+        .as_deref()
+        .expect("max request must return the human-only continuation reply");
+    assert!(decision.contains("`max` can only be set by a human"), "got: {decision}");
+    assert!(
+        outcome
+            .proposal
+            .applied_ref
+            .as_deref()
+            .is_some_and(|r| r.starts_with("attn_")),
+        "non-task max request must leave a notice, not an effort_escalations row; applied_ref={:?}",
+        outcome.proposal.applied_ref,
+    );
+    let items = db.list_attention_items(&execution.id).unwrap();
+    assert!(
+        items.iter().any(|i| {
+            i.kind == boss_engine_storage_values::attention_kinds::EFFORT_ESCALATION_MAX_NOTICE_ATTENTION_KIND
+        }),
+        "non-task max request must leave a human-only notice: {items:?}"
+    );
+    assert!(
+        items
+            .iter()
+            .all(|i| { i.kind != boss_engine_storage_values::attention_kinds::WORKER_ESCALATION_ATTENTION_KIND }),
+        "non-task max request must not pause the run with worker_escalation: {items:?}"
+    );
+    assert!(
+        db.list_effort_escalations_for_product(&product.id, None)
+            .unwrap()
+            .is_empty(),
+        "product design has no tasks.effort_level to update",
+    );
+}
+
+#[test]
+fn auto_apply_effort_escalation_max_notice_reports_run_level_not_stored_level() {
+    let (_dir, db) = open_db();
+    let (execution_id, chore_id) = execution_for_new_chore(&db, "Human raised effort");
+    set_effort(&db, &chore_id, "max");
+    start_run(&db, &execution_id, "run-max-notice-levels");
+    db.record_execution_launch_config(
+        &execution_id,
+        "claude",
+        "sonnet",
+        Some(boss_protocol::EffortLevel::Small),
+    )
+    .unwrap();
+
+    let outcome = submit_effort(
+        &db,
+        &execution_id,
+        &chore_id,
+        "max",
+        "needs planning-grade effort",
+        "esc-max-notice-levels",
+        auto_apply_flags(),
+    );
+    assert_eq!(outcome.proposal.state, ProposalState::Applied);
+    let items = db.list_attention_items(&execution_id).unwrap();
+    let notice = items
+        .iter()
+        .find(|i| i.kind == boss_engine_storage_values::attention_kinds::EFFORT_ESCALATION_MAX_NOTICE_ATTENTION_KIND)
+        .expect("max request must leave a human-only notice");
+    assert!(
+        notice.body_markdown.contains("stored effort remains: `max`"),
+        "stored effort must remain the task level: {}",
+        notice.body_markdown
+    );
+    assert!(
+        notice.body_markdown.contains("current run continues at `small`"),
+        "run level must be the execution's own level, not the task level: {}",
+        notice.body_markdown
+    );
+}
+
+#[test]
+fn auto_apply_effort_escalation_large_does_not_lower_human_set_max() {
+    let (_dir, db) = open_db();
+    let (execution_id, chore_id) = execution_for_new_chore(&db, "Human override then escalation");
+    set_effort(&db, &chore_id, "small");
+    start_run(&db, &execution_id, "run-human-max-then-large");
+    db.record_execution_launch_config(
+        &execution_id,
+        "claude",
+        "sonnet",
+        Some(boss_protocol::EffortLevel::Small),
+    )
+    .unwrap();
+    submit_effort(
+        &db,
+        &execution_id,
+        &chore_id,
+        "max",
+        "worker asked for max",
+        "esc-large-after-max-first",
+        auto_apply_flags(),
+    );
+    db.update_work_item(
+        &chore_id,
+        WorkItemPatch {
+            effort_level: Some("max".to_owned()),
+            effort_matched_rule: Some("human override".to_owned()),
+            effort_reasons: Some("owner approved max".to_owned()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let outcome = submit_effort(
+        &db,
+        &execution_id,
+        &chore_id,
+        "large",
+        "worker now asks for large",
+        "esc-large-after-max-second",
+        auto_apply_flags(),
+    );
+    assert_eq!(outcome.proposal.state, ProposalState::Applied);
+    let decision = outcome
+        .proposal
+        .decision_reason
+        .as_deref()
+        .expect("stored-effort guard must return a decision reason");
+    assert!(decision.contains("max"), "got: {decision}");
+    assert!(
+        outcome.effort_escalation_applied.is_none(),
+        "refusing to lower stored max must not release the run"
+    );
+    let WorkItem::Chore(task) = db.get_work_item(&chore_id).unwrap() else {
+        panic!("expected chore");
+    };
+    assert_eq!(task.effort_level, Some(boss_protocol::EffortLevel::Max));
+    assert_eq!(task.effort_matched_rule.as_deref(), Some("human override"));
+    assert_eq!(task.effort_reasons.as_deref(), Some("owner approved max"));
+    assert!(
+        db.list_effort_escalations_for_product(&task.product_id, None)
+            .unwrap()
+            .is_empty(),
+        "refusing to lower stored effort must not write an effort_escalations row"
+    );
+    assert_eq!(
+        db.get_execution(&execution_id).unwrap().status,
+        ExecutionStatus::Running,
+        "refusing to lower stored effort must leave the run live"
+    );
+}
+
+#[test]
+fn auto_apply_effort_escalation_ingresses_gatekeeper_for_applied_levels() {
     let (_dir, db) = open_db();
     let (execution_id, chore_id) = execution_for_new_chore(&db, "Coordinator visibility");
-    let outcome = db
-        .submit_worker_proposal_with_apply_flags(
-            SubmitWorkerProposalInput {
-                execution_id: &execution_id,
-                work_item_id: &chore_id,
-                kind: ProposalKind::EffortEscalation,
-                payload_json: &serde_json::json!({
-                    "requested_level": "max",
-                    "reason": "needs planning-grade effort",
-                })
-                .to_string(),
-                idempotency_key: "esc-gatekeeper-max",
-            },
-            ProposalApplyFlags {
-                auto_apply_effort_escalation: true,
-                background_coordinator: true,
-                ..ProposalApplyFlags::default()
-            },
-        )
-        .unwrap()
-        .unwrap();
+    let outcome = submit_effort(
+        &db,
+        &execution_id,
+        &chore_id,
+        "large",
+        "needs more headroom",
+        "esc-gatekeeper-large",
+        ProposalApplyFlags {
+            auto_apply_effort_escalation: true,
+            background_coordinator: true,
+            ..ProposalApplyFlags::default()
+        },
+    );
     assert_eq!(outcome.proposal.state, ProposalState::Applied);
     let events = db.list_gatekeeper_events_for_item(&chore_id).unwrap();
     assert_eq!(
@@ -532,6 +1018,31 @@ fn auto_apply_effort_escalation_ingresses_gatekeeper_including_max() {
     assert_eq!(
         events[0].trigger_kind,
         boss_protocol::GatekeeperTriggerKind::EffortEscalation
+    );
+}
+
+#[test]
+fn auto_apply_effort_escalation_max_does_not_ingress_gatekeeper() {
+    let (_dir, db) = open_db();
+    let (execution_id, chore_id) = execution_for_new_chore(&db, "Coordinator visibility");
+    set_effort(&db, &chore_id, "small");
+    let outcome = submit_effort(
+        &db,
+        &execution_id,
+        &chore_id,
+        "max",
+        "needs planning-grade effort",
+        "esc-gatekeeper-max",
+        ProposalApplyFlags {
+            auto_apply_effort_escalation: true,
+            background_coordinator: true,
+            ..ProposalApplyFlags::default()
+        },
+    );
+    assert_eq!(outcome.proposal.state, ProposalState::Applied);
+    assert!(
+        db.list_gatekeeper_events_for_item(&chore_id).unwrap().is_empty(),
+        "unapplied max must not raise a gatekeeper event"
     );
 }
 
@@ -712,28 +1223,27 @@ fn effort_escalation_refuses_level_not_strictly_above_execution_level() {
         "refused escalation must not persist a worker_proposals row",
     );
 
-    // Escalating strictly above `large` (to `max`) is still accepted.
-    let max_payload = serde_json::json!({
-        "requested_level": "max",
-        "reason": "genuinely needs max",
-    })
-    .to_string();
-    let accepted = db
-        .submit_worker_proposal_with_apply_flags(
-            SubmitWorkerProposalInput {
-                execution_id: &execution_id,
-                work_item_id: &chore_id,
-                kind: ProposalKind::EffortEscalation,
-                payload_json: &max_payload,
-                idempotency_key: "esc-accept-max",
-            },
-            ProposalApplyFlags {
-                auto_apply_effort_escalation: true,
-                background_coordinator: true,
-                ..ProposalApplyFlags::default()
-            },
-        )
-        .unwrap()
-        .unwrap();
+    // A request for `max` is recorded without changing effort.
+    let accepted = submit_effort(
+        &db,
+        &execution_id,
+        &chore_id,
+        "max",
+        "genuinely needs max",
+        "esc-accept-max",
+        ProposalApplyFlags {
+            auto_apply_effort_escalation: true,
+            background_coordinator: true,
+            ..ProposalApplyFlags::default()
+        },
+    );
     assert_eq!(accepted.proposal.state, ProposalState::Applied);
+    let WorkItem::Chore(after) = db.get_work_item(&chore_id).unwrap() else {
+        panic!("expected chore");
+    };
+    assert_eq!(after.effort_level, Some(boss_protocol::EffortLevel::Large));
+    assert!(
+        db.list_gatekeeper_events_for_item(&chore_id).unwrap().is_empty(),
+        "unapplied max must not raise a gatekeeper event"
+    );
 }

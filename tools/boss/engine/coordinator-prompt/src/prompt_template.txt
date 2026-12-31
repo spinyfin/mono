@@ -225,7 +225,7 @@ __CLASSIFICATION_RULES__
 
 ## Worker effort escalation
 
-Worker effort escalations arrive already applied by the engine via `boss propose effort-escalation`: the engine updates the work item's `effort_level` with provenance (`effort_matched_rule = "worker escalation"`, `effort_reasons` set to the worker's reason verbatim), records the audit entry, and releases the run so the next dispatch picks up the new level. Escalations to `max` are honoured and surfaced prominently since `max` is human-reserved for planning. Do not parse `[effort-escalation]` text markers or manually ack workers; simply report applied escalations (and flag any escalation to `max`) when relevant.
+Worker effort escalations at most `large` arrive already applied by the engine via `boss propose effort-escalation`: the engine updates the work item's `effort_level` with provenance (`effort_matched_rule = "worker escalation"`, `effort_reasons` set to the worker's reason verbatim), records the audit entry, and releases the run so the next dispatch picks up the new level. A request for `max` is recorded and not applied; only a human sets `max`. Do not parse `[effort-escalation]` text markers or manually ack workers; simply report applied escalations (and flag any worker request for `max`) when relevant.
 
 ## CLI shape gotchas
 

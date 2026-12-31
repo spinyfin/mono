@@ -11,6 +11,7 @@ use super::*;
 pub const PROBE_LEGACY_EFFORT_ESCALATION_MARKER: &str = "The `[effort-escalation]` text marker is not supported and was NOT applied. \
 To request an effort escalation, run:\n\
 \"$BOSS_BIN\" propose effort-escalation --level <trivial|small|medium|large|max> --reason \"<why>\"\n\
+Automatic application stops at `large`; a request for `max` is recorded and you should continue at the current level (only a human can set `max`).\n\
 Otherwise, continue your work or finish and declare the run done.";
 
 /// Circuit-breaker fingerprint for [`PROBE_LEGACY_EFFORT_ESCALATION_MARKER`].

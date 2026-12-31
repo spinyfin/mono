@@ -295,14 +295,18 @@ declare_attention_kinds! {
          resolution is the operator's re-enable gesture, not an observation.";
 
     /// Engine-owned `work_attention_items.kind` for a prominent coordinator/app notice
-    /// when an auto-applied effort escalation honours `requested_level = max`
-    /// (human-reserved for planning). Distinct from [`WORKER_ESCALATION_ATTENTION_KIND`]
-    /// so it surfaces prominently without pausing auto-nudge or holding a worker slot.
+    /// when a worker proposes `requested_level = max` (human-reserved for planning).
+    /// Distinct from [`WORKER_ESCALATION_ATTENTION_KIND`] so it surfaces without
+    /// pausing auto-nudge or holding a worker slot. With
+    /// `worker_effort_escalation_caps_at_large` on (default), the notice records a
+    /// request that was not applied; with that kill switch off, it records that
+    /// auto-apply honoured `max`.
     EFFORT_ESCALATION_MAX_NOTICE_ATTENTION_KIND = "effort_escalation_max_notice",
         ClearedBy::HumanDecision,
-        "Records that an auto-applied escalation to the human-reserved `max` level was already honoured; \
-         no later run undoes that level change, and the notice exists so a human sees it. It pauses \
-         nothing, so leaving it open until a human dismisses it blocks no work.";
+        "Records a worker request for the human-reserved `max` effort level. With the \
+         default cap, effort is unchanged and the run continues; the notice exists so a \
+         human can set `max`. It pauses nothing, so leaving it open until a human \
+         dismisses it blocks no work.";
 
     /// Product-scoped engine-health notice: coordinator recovery hit repeated
     /// restart failures. Filed as at most one operational alert per active product

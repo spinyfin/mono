@@ -2651,6 +2651,8 @@ fn source_mention_does_not_replace_effort_instructions() {
     assert!(prompt.contains(
         "Submission is synchronous and validated immediately: the response states whether effort was applied or attention was filed."
     ));
+    assert!(prompt.contains("Automatic application stops at `large`"));
+    assert!(prompt.contains("only a human can set `max`"));
     assert!(prompt.contains("`auto_apply_effort_escalation` enabled (the default)"));
     assert!(prompt.contains(
         "Legacy effort markers receive corrective guidance only; they neither apply effort nor file attention."

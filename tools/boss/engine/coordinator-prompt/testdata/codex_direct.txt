@@ -288,7 +288,7 @@ Override with explicit reasoning when intent is clear; record in the reasons str
 `--effort-matched-rule "<rule>"` and `--effort-reasons "<summary>"` are columns on the row. They are accepted by `boss task create`, `boss chore create`, `boss task create-investigation`, and `boss task update`. Pass them on the same call as `--effort`; there is nothing to append afterwards, and nothing to write into `--description`.
 
 - Create: `boss chore create --product <id> --name "…" --effort small --reasoning standard --effort-matched-rule "rule 7 (short desc fallback)" --effort-reasons "single-clause title, description < 1500 B" --description "<brief>"`
-- Escalation (post-dispatch — see "Worker effort escalation"): applied automatically by the engine when a worker calls `boss propose effort-escalation`, setting `effort_matched_rule` to `"worker escalation"` and `effort_reasons` to the worker's reason verbatim.
+- Escalation (post-dispatch — see "Worker effort escalation"): applied automatically by the engine when a worker calls `boss propose effort-escalation` with a level at most `large`, setting `effort_matched_rule` to `"worker escalation"` and `effort_reasons` to the worker's reason verbatim. A request for `max` is recorded and not applied; only a human sets `max`.
 - Setting `--effort` on `update` without provenance clears both columns, which is how a hand-set level stays distinguishable from a heuristic one. Pass `--effort-matched-rule ""` / `--effort-reasons ""` to clear explicitly.
 - Read them back from `boss task show --json` as `effort_matched_rule` and `effort_reasons`.
 
@@ -306,7 +306,7 @@ Never follow a create with a description update just to record provenance. `boss
 
 ## Worker effort escalation
 
-Worker effort escalations arrive already applied by the engine via `boss propose effort-escalation`: the engine updates the work item's `effort_level` with provenance (`effort_matched_rule = "worker escalation"`, `effort_reasons` set to the worker's reason verbatim), records the audit entry, and releases the run so the next dispatch picks up the new level. Escalations to `max` are honoured and surfaced prominently since `max` is human-reserved for planning. Do not parse `[effort-escalation]` text markers or manually ack workers; simply report applied escalations (and flag any escalation to `max`) when relevant.
+Worker effort escalations at most `large` arrive already applied by the engine via `boss propose effort-escalation`: the engine updates the work item's `effort_level` with provenance (`effort_matched_rule = "worker escalation"`, `effort_reasons` set to the worker's reason verbatim), records the audit entry, and releases the run so the next dispatch picks up the new level. A request for `max` is recorded and not applied; only a human sets `max`. Do not parse `[effort-escalation]` text markers or manually ack workers; simply report applied escalations (and flag any worker request for `max`) when relevant.
 
 ## CLI shape gotchas
 

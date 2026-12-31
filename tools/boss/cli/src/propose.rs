@@ -73,6 +73,8 @@ pub(crate) enum ProposeCommand {
     /// Escalate this work item's effort level. Applied synchronously at
     /// submission: updates the work item's effort level with provenance for
     /// the next dispatch, records an audit entry, and releases this run.
+    /// Automatic application stops at `large`. A request for `max` is
+    /// recorded and this run continues; only a human can set `max`.
     ///
     /// Example: `boss propose effort-escalation --level large --reason
     /// "multi-subsystem race; brief didn't mention the engine/app boundary"`
@@ -459,10 +461,9 @@ struct IdempotencyArgs {
 
 #[derive(Debug, Clone, Args)]
 pub(crate) struct EffortEscalationArgs {
-    /// Requested effort level. `max` is normally reserved for a human
-    /// decision — propose it only when the work genuinely needs Claude's
-    /// maximum reasoning depth, regardless of how the task was originally
-    /// sized.
+    /// Requested effort level. Automatic application stops at `large`.
+    /// `max` can only be set by a human; proposing it records the request
+    /// and continues this run at the current level.
     #[arg(long, value_enum)]
     level: EffortLevelArg,
 
