@@ -2,14 +2,11 @@
 use super::*;
 use boss_engine_runtime::startup_pane_reconcile::{PanePresence, PanePresenceOracle};
 
-pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
-    let FrontendRequest::ClearPredecessor {
+pub(super) async fn handle(ctx: Dispatch, req: rpc::ClearPredecessor) {
+    let rpc::ClearPredecessor {
         work_item_id,
         discard_predecessor_work,
-    } = request
-    else {
-        unreachable!()
-    };
+    } = req;
     let result = async {
         anyhow::ensure!(
             ctx.server_state.authorize_rpc(RpcTier::AppOrBoss, ctx.peer_pid)

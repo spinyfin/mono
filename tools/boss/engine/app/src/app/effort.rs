@@ -7,20 +7,17 @@
 
 use super::*;
 
-pub(super) async fn handle_audit_product_effort(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_audit_product_effort(ctx: Dispatch, req: rpc::AuditProductEffort) {
     let Dispatch {
         work_db,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::AuditProductEffort {
+    let rpc::AuditProductEffort {
         product_id,
         window_days,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     {
         // Read-only diagnostic surface for `boss product
         // audit-effort`. No auth gate — the rows are the
@@ -35,7 +32,7 @@ pub(super) async fn handle_audit_product_effort(ctx: Dispatch, req: FrontendRequ
     }
 }
 
-pub(super) async fn handle_record_effort_escalation(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_record_effort_escalation(ctx: Dispatch, req: rpc::RecordEffortEscalation) {
     let Dispatch {
         server_state,
         work_db,
@@ -43,16 +40,13 @@ pub(super) async fn handle_record_effort_escalation(ctx: Dispatch, req: Frontend
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::RecordEffortEscalation {
+    let rpc::RecordEffortEscalation {
         work_item_id,
         original_level,
         new_level,
         markers,
         rule_id,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     // A bare short id must resolve to a canonical id before it is
     // recorded, or the escalation event is filed against a raw `T<n>`
     // string that no later reader's exact-match lookup will ever find.

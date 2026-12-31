@@ -15,7 +15,7 @@ use boss_protocol::{
 
 use boss_engine_utility_model::{UtilityAttribution, UtilityTask};
 
-pub(super) async fn handle_comments_create(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_comments_create(ctx: Dispatch, req: rpc::CommentsCreate) {
     let Dispatch {
         server_state,
         work_db,
@@ -24,13 +24,10 @@ pub(super) async fn handle_comments_create(ctx: Dispatch, req: FrontendRequest) 
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::CommentsCreate {
+    let rpc::CommentsCreate {
         mut input,
         guide_version_id,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     // Mirror `handle_comments_list`: `pr_doc` keys are stored with the full
     // git remote URL as the repo component, but callers (CLI `--artifact`,
     // chat, PR links) routinely spell `owner/repo`. Resolve to an existing
@@ -705,7 +702,7 @@ async fn finish_answer_agent_spawn(
 /// `answered → awaiting_followup`, and — off the request's critical path,
 /// mirroring `CommentsCreate`'s classifier dispatch — reclassifies the
 /// follow-up with the accumulated thread as context.
-pub(super) async fn handle_comments_post_followup(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_comments_post_followup(ctx: Dispatch, req: rpc::CommentsPostFollowup) {
     let Dispatch {
         server_state,
         work_db,
@@ -714,14 +711,11 @@ pub(super) async fn handle_comments_post_followup(ctx: Dispatch, req: FrontendRe
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::CommentsPostFollowup {
+    let rpc::CommentsPostFollowup {
         comment_id,
         body,
         author,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     if body.trim().is_empty() {
         send_response(
             &sink,
@@ -899,7 +893,7 @@ fn spawn_followup_classifier(
     });
 }
 
-pub(super) async fn handle_comments_list(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_comments_list(ctx: Dispatch, req: rpc::CommentsList) {
     let Dispatch {
         server_state,
         work_db,
@@ -907,14 +901,11 @@ pub(super) async fn handle_comments_list(ctx: Dispatch, req: FrontendRequest) {
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::CommentsList {
+    let rpc::CommentsList {
         artifact_kind,
         artifact_id,
         include_resolved,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     // Fold the bossctl `comments list` pr_doc slug resolution into the
     // engine so CLI and app callers can pass `owner/repo` in the
     // composite key the same way humans write it.
@@ -947,16 +938,14 @@ pub(super) async fn handle_comments_list(ctx: Dispatch, req: FrontendRequest) {
 /// Read-only: one comment + thread + answer-agent-run history. Backs
 /// `boss comment show` (folds the bossctl direct-DB path onto the engine
 /// RPC surface so the coordinator never needs raw sqlite3).
-pub(super) async fn handle_comments_get(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_comments_get(ctx: Dispatch, req: rpc::CommentsGet) {
     let Dispatch {
         work_db,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::CommentsGet { comment_id } = req else {
-        unreachable!()
-    };
+    let rpc::CommentsGet { comment_id } = req;
     match load_comment_detail(&work_db, &comment_id) {
         Ok(Some((comment, thread_entries, answer_agent_runs))) => {
             send_response(
@@ -976,16 +965,14 @@ pub(super) async fn handle_comments_get(ctx: Dispatch, req: FrontendRequest) {
 
 /// Read-only: every `answer_agent_runs` row for a comment. Backs
 /// `boss comment runs`.
-pub(super) async fn handle_list_answer_agent_runs(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_list_answer_agent_runs(ctx: Dispatch, req: rpc::ListAnswerAgentRuns) {
     let Dispatch {
         work_db,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::ListAnswerAgentRuns { comment_id } = req else {
-        unreachable!()
-    };
+    let rpc::ListAnswerAgentRuns { comment_id } = req;
     match work_db.get_comment(&comment_id) {
         Ok(None) => {
             send_work_error(&sink, &request_id, anyhow::anyhow!("unknown comment: {comment_id}"));
@@ -1026,7 +1013,7 @@ fn load_comment_detail(work_db: &WorkDb, comment_id: &str) -> Result<Option<Comm
 
 /// Reply to `comments_banner_state` — a read-only `[Revise]`-banner summary,
 /// so a client can render the banner without loading every comment.
-pub(super) async fn handle_comments_banner_state(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_comments_banner_state(ctx: Dispatch, req: rpc::CommentsBannerState) {
     let Dispatch {
         server_state,
         work_db,
@@ -1034,13 +1021,10 @@ pub(super) async fn handle_comments_banner_state(ctx: Dispatch, req: FrontendReq
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::CommentsBannerState {
+    let rpc::CommentsBannerState {
         artifact_kind,
         artifact_id,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     match work_db.comments_banner_state(&artifact_kind, &artifact_id) {
         Ok(state) => send_response_with_revision(
             &sink,
@@ -1056,7 +1040,7 @@ pub(super) async fn handle_comments_banner_state(ctx: Dispatch, req: FrontendReq
     }
 }
 
-pub(super) async fn handle_comments_resolve(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_comments_resolve(ctx: Dispatch, req: rpc::CommentsResolve) {
     let Dispatch {
         server_state,
         work_db,
@@ -1064,16 +1048,13 @@ pub(super) async fn handle_comments_resolve(ctx: Dispatch, req: FrontendRequest)
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::CommentsResolve {
+    let rpc::CommentsResolve {
         guide_version_id,
         artifact_kind,
         artifact_id,
         plain_text,
         plain_text_projection_version,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     {
         let config = boss_comment_anchor::CommentFuzzyConfig::from_env();
         let result = if artifact_kind == "pr_review_guide" {
@@ -1111,7 +1092,7 @@ pub(super) async fn handle_comments_resolve(ctx: Dispatch, req: FrontendRequest)
 /// Design: `tools/boss/docs/designs/comment-triggered-document-revisions.md`
 /// §"Buckets 1 & 3" and `automatic-pr-review-guides.md`
 /// §"Comments target the implementation".
-pub(super) async fn handle_comments_revise_doc(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_comments_revise_doc(ctx: Dispatch, req: rpc::CommentsReviseDoc) {
     let Dispatch {
         server_state,
         work_db,
@@ -1121,9 +1102,7 @@ pub(super) async fn handle_comments_revise_doc(ctx: Dispatch, req: FrontendReque
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::CommentsReviseDoc { input } = req else {
-        unreachable!()
-    };
+    let rpc::CommentsReviseDoc { input } = req;
     {
         if !server_state.authorize_rpc(RpcTier::AppOrBoss, peer_pid) {
             tracing::warn!(
@@ -1220,7 +1199,7 @@ async fn respond_comment_invalidation(
     }
 }
 
-pub(super) async fn handle_comments_dismiss(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_comments_dismiss(ctx: Dispatch, req: rpc::CommentsDismiss) {
     let Dispatch {
         server_state,
         work_db,
@@ -1229,9 +1208,7 @@ pub(super) async fn handle_comments_dismiss(ctx: Dispatch, req: FrontendRequest)
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::CommentsDismiss { comment_id, actor } = req else {
-        unreachable!()
-    };
+    let rpc::CommentsDismiss { comment_id, actor } = req;
     let result = work_db.dismiss_comment(&comment_id, actor.as_deref());
     end_answer_agent_on_thread_terminal(&server_state, &work_db, &result).await;
     respond_comment_invalidation(
@@ -1245,7 +1222,7 @@ pub(super) async fn handle_comments_dismiss(ctx: Dispatch, req: FrontendRequest)
     .await;
 }
 
-pub(super) async fn handle_comments_set_status(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_comments_set_status(ctx: Dispatch, req: rpc::CommentsSetStatus) {
     let Dispatch {
         server_state,
         work_db,
@@ -1254,14 +1231,11 @@ pub(super) async fn handle_comments_set_status(ctx: Dispatch, req: FrontendReque
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::CommentsSetStatus {
+    let rpc::CommentsSetStatus {
         comment_id,
         status,
         actor,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     let result = work_db.set_comment_status(&comment_id, &status, actor.as_deref());
     end_answer_agent_on_thread_terminal(&server_state, &work_db, &result).await;
     respond_comment_invalidation(
@@ -1306,7 +1280,7 @@ pub(super) async fn handle_comments_set_status(ctx: Dispatch, req: FrontendReque
 /// logged and the response still goes out. The answer-agent spawn is awaited
 /// rather than detached because `spawn_answer_agent` is itself only
 /// bookkeeping plus a coordinator kick — the agent runs out-of-process.
-pub(super) async fn handle_comments_set_intent(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_comments_set_intent(ctx: Dispatch, req: rpc::CommentsSetIntent) {
     let Dispatch {
         server_state,
         work_db,
@@ -1315,9 +1289,7 @@ pub(super) async fn handle_comments_set_intent(ctx: Dispatch, req: FrontendReque
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::CommentsSetIntent { comment_id, intent } = req else {
-        unreachable!()
-    };
+    let rpc::CommentsSetIntent { comment_id, intent } = req;
 
     // The pre-override row decides both admission and routing; read it
     // before the write (which may itself move `status` to `active`).
@@ -1585,7 +1557,7 @@ async fn end_answer_agent_on_thread_terminal(
 /// No `authorize_rpc` gate — worker-callable RPCs (like
 /// `CreateAutomationTask`) run without a special tier, matching that
 /// precedent.
-pub(super) async fn handle_comments_record_guide_outcome(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_comments_record_guide_outcome(ctx: Dispatch, req: rpc::CommentsRecordGuideOutcome) {
     let Dispatch {
         server_state,
         sink,
@@ -1593,16 +1565,13 @@ pub(super) async fn handle_comments_record_guide_outcome(ctx: Dispatch, req: Fro
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::CommentsRecordGuideOutcome {
+    let rpc::CommentsRecordGuideOutcome {
         run_id,
         comment_id,
         disposition,
         body,
         request_regeneration,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     let outcome = boss_protocol::GuideCommentOutcome::builder()
         .comment_id(comment_id)
         .disposition(disposition)
@@ -1633,7 +1602,7 @@ pub(super) async fn handle_comments_record_guide_outcome(ctx: Dispatch, req: Fro
 /// `answering → answered`. No `authorize_rpc` gate — worker-callable RPCs
 /// (like `CreateAutomationTask`) run without a special tier, matching that
 /// precedent.
-pub(super) async fn handle_comments_post_answer(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_comments_post_answer(ctx: Dispatch, req: rpc::CommentsPostAnswer) {
     let Dispatch {
         server_state,
         sink,
@@ -1641,14 +1610,11 @@ pub(super) async fn handle_comments_post_answer(ctx: Dispatch, req: FrontendRequ
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::CommentsPostAnswer {
+    let rpc::CommentsPostAnswer {
         run_id,
         body,
         proposed_edit,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     let origin = run_writes::WriteOrigin {
         session_id: &session_id,
         request_id: &request_id,
@@ -1665,9 +1631,9 @@ mod proposed_edit;
 
 #[cfg(test)]
 mod proposed_edit_tests;
-pub(super) use proposed_edit::handle_comments_proposed_edit;
+pub(super) use proposed_edit::{handle_comments_approve_edit, handle_comments_dismiss_edit};
 
-pub(super) async fn handle_comments_update_anchor(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_comments_update_anchor(ctx: Dispatch, req: rpc::CommentsUpdateAnchor) {
     let Dispatch {
         server_state,
         work_db,
@@ -1676,15 +1642,12 @@ pub(super) async fn handle_comments_update_anchor(ctx: Dispatch, req: FrontendRe
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::CommentsUpdateAnchor {
+    let rpc::CommentsUpdateAnchor {
         comment_id,
         anchor,
         new_doc_version,
         plain_text_projection_version,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     match work_db.update_comment_anchor(&comment_id, &anchor, &new_doc_version, plain_text_projection_version) {
         Ok(comment) => {
             let revision = publish_comment_invalidation(
@@ -1825,7 +1788,7 @@ mod tests {
         let ctx = dispatch_ctx(&server_state, &work_db, &sink);
         handle_comments_post_answer(
             ctx,
-            FrontendRequest::CommentsPostAnswer {
+            rpc::CommentsPostAnswer {
                 proposed_edit: None,
                 run_id: execution_id.clone(),
                 body: "Here's the answer.".to_owned(),
@@ -1879,7 +1842,7 @@ mod tests {
         // First reply succeeds and completes the run.
         handle_comments_post_answer(
             dispatch_ctx(&server_state, &work_db, &sink),
-            FrontendRequest::CommentsPostAnswer {
+            rpc::CommentsPostAnswer {
                 proposed_edit: None,
                 run_id: execution_id.clone(),
                 body: "First answer.".to_owned(),
@@ -1892,7 +1855,7 @@ mod tests {
         // rejected rather than silently double-transitioning the comment.
         handle_comments_post_answer(
             dispatch_ctx(&server_state, &work_db, &sink),
-            FrontendRequest::CommentsPostAnswer {
+            rpc::CommentsPostAnswer {
                 proposed_edit: None,
                 run_id: execution_id,
                 body: "Second answer.".to_owned(),
@@ -1955,7 +1918,7 @@ mod tests {
 
         handle_comments_post_answer(
             dispatch_ctx(&server_state, &work_db, &sink),
-            FrontendRequest::CommentsPostAnswer {
+            rpc::CommentsPostAnswer {
                 proposed_edit: None,
                 run_id: other_execution.id,
                 body: "irrelevant".to_owned(),
@@ -2007,7 +1970,7 @@ mod tests {
 
         handle_comments_record_guide_outcome(
             dispatch_ctx(&server_state, &work_db, &sink),
-            FrontendRequest::CommentsRecordGuideOutcome {
+            rpc::CommentsRecordGuideOutcome {
                 run_id: execution.id,
                 comment_id: "cmt_x".to_owned(),
                 disposition: boss_protocol::GuideCommentDisposition::Answered,
@@ -2067,7 +2030,7 @@ mod tests {
 
         handle_comments_post_followup(
             dispatch_ctx(&server_state, &work_db, &sink),
-            FrontendRequest::CommentsPostFollowup {
+            rpc::CommentsPostFollowup {
                 comment_id: comment_id.clone(),
                 body: "ok, please make that change".to_owned(),
                 author: "user:test@example.com".to_owned(),
@@ -2107,7 +2070,7 @@ mod tests {
 
         handle_comments_post_followup(
             dispatch_ctx(&server_state, &work_db, &sink),
-            FrontendRequest::CommentsPostFollowup {
+            rpc::CommentsPostFollowup {
                 comment_id: comment_id.clone(),
                 body: "   ".to_owned(),
                 author: "user:test@example.com".to_owned(),
@@ -2152,7 +2115,7 @@ mod tests {
 
         handle_comments_post_followup(
             dispatch_ctx(&server_state, &work_db, &sink),
-            FrontendRequest::CommentsPostFollowup {
+            rpc::CommentsPostFollowup {
                 comment_id: comment.id.clone(),
                 body: "a reply".to_owned(),
                 author: "user:test@example.com".to_owned(),
@@ -2285,7 +2248,7 @@ mod tests {
     ) {
         handle_comments_set_intent(
             dispatch_ctx(server_state, work_db, sink),
-            FrontendRequest::CommentsSetIntent {
+            rpc::CommentsSetIntent {
                 comment_id: id.to_owned(),
                 intent: intent.to_owned(),
             },
@@ -2302,7 +2265,7 @@ mod tests {
     ) {
         handle_comments_set_status(
             dispatch_ctx(server_state, work_db, sink),
-            FrontendRequest::CommentsSetStatus {
+            rpc::CommentsSetStatus {
                 comment_id: id.to_owned(),
                 status: status.to_owned(),
                 actor: Some("user:me".to_owned()),
@@ -2349,7 +2312,7 @@ mod tests {
 
         handle_comments_dismiss(
             dispatch_ctx(&server_state, &work_db, &sink),
-            FrontendRequest::CommentsDismiss {
+            rpc::CommentsDismiss {
                 comment_id: comment_id.clone(),
                 actor: Some("user:me".to_owned()),
             },
@@ -2609,7 +2572,7 @@ mod tests {
         // The stood-down agent's process was still alive and posts anyway.
         handle_comments_post_answer(
             dispatch_ctx(&server_state, &work_db, &sink),
-            FrontendRequest::CommentsPostAnswer {
+            rpc::CommentsPostAnswer {
                 proposed_edit: None,
                 run_id: execution_id,
                 body: "Here's the answer to the question you retracted.".to_owned(),
@@ -2901,7 +2864,7 @@ mod tests {
         let ctx = dispatch_ctx(&server_state, &work_db, &sink);
         handle_comments_record_guide_outcome(
             ctx,
-            FrontendRequest::CommentsRecordGuideOutcome {
+            rpc::CommentsRecordGuideOutcome {
                 run_id: execution_id,
                 comment_id: comment_id.clone(),
                 disposition: boss_protocol::GuideCommentDisposition::NoChange,
@@ -2942,7 +2905,7 @@ mod tests {
         let ctx = dispatch_ctx(&server_state, &work_db, &sink);
         handle_comments_record_guide_outcome(
             ctx,
-            FrontendRequest::CommentsRecordGuideOutcome {
+            rpc::CommentsRecordGuideOutcome {
                 run_id: other.id,
                 comment_id: comment_id.clone(),
                 disposition: boss_protocol::GuideCommentDisposition::NoChange,
@@ -2976,7 +2939,7 @@ mod tests {
         let ctx = dispatch_ctx(&server_state, &work_db, &sink);
         handle_comments_record_guide_outcome(
             ctx,
-            FrontendRequest::CommentsRecordGuideOutcome {
+            rpc::CommentsRecordGuideOutcome {
                 run_id: other_execution_id,
                 comment_id: comment_id.clone(),
                 disposition: boss_protocol::GuideCommentDisposition::NoChange,

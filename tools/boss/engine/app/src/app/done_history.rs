@@ -1,36 +1,51 @@
 //! Read-only history resources never enter the live board's projection/delta caches.
 use super::*;
 
-pub(super) async fn handle(ctx: Dispatch, req: FrontendRequest) {
+fn history_enabled(ctx: &Dispatch) -> bool {
+    ctx.server_state
+        .feature_flags
+        .is_enabled(boss_feature_flags::PAGED_DONE_HISTORY_FLAG)
+}
+
+pub(super) async fn handle_get_done_history(ctx: Dispatch, req: rpc::GetDoneHistory) {
     let Dispatch {
-        server_state,
         work_db,
         sink,
         request_id,
         ..
-    } = ctx;
-    if !server_state
-        .feature_flags
-        .is_enabled(boss_feature_flags::PAGED_DONE_HISTORY_FLAG)
-    {
+    } = &ctx;
+    if !history_enabled(&ctx) {
         return send_work_error(
-            &sink,
-            &request_id,
+            sink,
+            request_id,
             "Paged history is disabled (paged_done_history is off).",
         );
     }
-    let result = match req {
-        FrontendRequest::GetDoneHistory { query } => work_db
-            .done_history_page(&query)
-            .map(|page| FrontendEvent::DoneHistoryPage { page }),
-        FrontendRequest::GetWorkRepositoryUrls { product_id } => work_db
-            .work_repository_urls(&product_id)
-            .map(|urls| FrontendEvent::WorkRepositoryUrls { product_id, urls }),
-        _ => unreachable!(),
-    };
-    match result {
-        Ok(event) => send_response(&sink, &request_id, event),
-        Err(err) => send_work_error(&sink, &request_id, err.to_string()),
+    let rpc::GetDoneHistory { query } = req;
+    match work_db.done_history_page(&query) {
+        Ok(page) => send_response(sink, request_id, FrontendEvent::DoneHistoryPage { page }),
+        Err(err) => send_work_error(sink, request_id, err.to_string()),
+    }
+}
+
+pub(super) async fn handle_get_work_repository_urls(ctx: Dispatch, req: rpc::GetWorkRepositoryUrls) {
+    let Dispatch {
+        work_db,
+        sink,
+        request_id,
+        ..
+    } = &ctx;
+    if !history_enabled(&ctx) {
+        return send_work_error(
+            sink,
+            request_id,
+            "Paged history is disabled (paged_done_history is off).",
+        );
+    }
+    let rpc::GetWorkRepositoryUrls { product_id } = req;
+    match work_db.work_repository_urls(&product_id) {
+        Ok(urls) => send_response(sink, request_id, FrontendEvent::WorkRepositoryUrls { product_id, urls }),
+        Err(err) => send_work_error(sink, request_id, err.to_string()),
     }
 }
 

@@ -26,17 +26,6 @@ remaining_requests! {
         reason: String,
     },
 
-    /// Create a Backlog task from a candidate. Repeated acceptance returns the same task.
-    AcceptCandidate {
-        id: String,
-        /// Leave any project and create a standalone chore.
-        #[serde(default)]
-        no_project: bool,
-        /// Place the task in this project instead of the origin's.
-        #[serde(default)]
-        project_id: Option<String>,
-    },
-
     /// Accept an open `deferred_scope` item with no followup task.
     AcceptDeferredScopeAttention {
         id: String,
@@ -62,20 +51,6 @@ remaining_requests! {
         /// can name a member the caller skipped in the same call.
         #[serde(default)]
         member_overrides: HashMap<String, FollowupMemberOverride>,
-    },
-
-    /// Background coordinator only: add a human-driven gate (a new work
-    /// item only a person completes, named `name` with brief `brief`) as a
-    /// `blocks` prerequisite of `work_item_id`, in the same project, while
-    /// handling evaluating event `event_id`. The gate counts as the event's
-    /// one created item; resolving the event with an answer-less `answer`
-    /// outcome then parks the item behind it. Replies with
-    /// [`FrontendEvent::WorkItemCreated`] for the gate.
-    AddGatekeeperHumanGate {
-        event_id: String,
-        work_item_id: String,
-        name: String,
-        brief: String,
     },
 
     /// Register a new remote SSH host. The engine stores the row, then
@@ -131,20 +106,6 @@ remaining_requests! {
         /// pause and admission rules (`boss task answer --no-autostart`).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         suppress_start: bool,
-    },
-
-    /// Heuristic feedback-loop audit.
-    /// Aggregates recorded escalation events for `product_id`
-    /// against the §Q4 marker corpus and returns a snapshot report
-    /// of under-classification rates per marker. Read-only; backs
-    /// the `boss product audit-effort` CLI verb. `window_days`
-    /// trims the event set to a rolling window (events older than
-    /// `now - window` are excluded); `None` means "all recorded
-    /// events." Replies with [`FrontendEvent::EffortAuditReport`].
-    AuditProductEffort {
-        product_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        window_days: Option<u32>,
     },
 
     /// Worker → engine: cancel a capture job this execution owns.
@@ -258,139 +219,6 @@ remaining_requests! {
         queue_ci_evidence: Option<crate::QueueCiEvidence>,
     },
 
-    /// Operator-only recovery of a ready execution held on predecessor preservation.
-    ClearPredecessor {
-        work_item_id: String,
-        #[serde(default)]
-        discard_predecessor_work: bool,
-    },
-
-    /// App/Boss only: approve once, returning the same revision on retries.
-    CommentsApproveEdit {
-        entry_id: String,
-        #[serde(default)]
-        instruction: Option<String>,
-    },
-
-    /// Create an `active` comment on an artifact. Returns the row.
-    CommentsCreate {
-        /// Required for pr_review_guide artifacts; absent for existing documents.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        guide_version_id: Option<String>,
-        #[serde(flatten)]
-        input: CreateCommentInput,
-    },
-
-    /// Soft-dismiss: transition a comment to `resolved`.
-    CommentsDismiss {
-        comment_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        actor: Option<String>,
-    },
-
-    /// App/Boss only: retain the proposal history without actionable controls.
-    CommentsDismissEdit {
-        entry_id: String,
-    },
-
-    /// Post the read-only answer agent's reply and optional structured edit.
-    /// The engine binds `run_id` to the caller's execution and comment, then
-    /// atomically completes the run and appends the answer. Only an `answering`
-    /// comment transitions to `answered`; late answers retain their thread entry.
-    /// Invalid proposals and duplicate local replies return `WorkError`.
-    CommentsPostAnswer {
-        run_id: String,
-        body: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        proposed_edit: Option<crate::ProposedEditInput>,
-    },
-
-    /// Human-authored follow-up on an answered question. Other statuses return
-    /// `WorkError`; replies while answering are not queued. Appends an operator
-    /// thread entry, transitions `answered → awaiting_followup`, then classifies
-    /// the accumulated conversation off the request's critical path. Questions
-    /// re-enter `answering`; revisions become `active` and carry the thread into
-    /// the next revision directive.
-    CommentsPostFollowup {
-        comment_id: String,
-        body: String,
-        author: String,
-    },
-
-    /// Worker-callable: record a grounded per-comment outcome for a
-    /// guide-feedback revision. The target revision is the caller's own
-    /// `BOSS_RUN_ID` (`work_executions.id`); the comment must be claimed
-    /// by that revision. Replies with [`FrontendEvent::CommentResult`].
-    CommentsRecordGuideOutcome {
-        run_id: String,
-        comment_id: String,
-        disposition: GuideCommentDisposition,
-        body: String,
-        #[serde(default)]
-        request_regeneration: bool,
-    },
-
-    /// Resolve every active comment on an artifact against the renderer's
-    /// current plain-text projection. The engine runs the
-    /// `TextQuoteSelector` resolver, persists fuzzy re-anchors (setting
-    /// `last_resolved_with = 'fuzzy'`) and flips unresolvable comments to
-    /// `orphaned`, then returns each comment with its [`CommentResolution`].
-    CommentsResolve {
-        #[serde(default)]
-        guide_version_id: Option<String>,
-        artifact_kind: String,
-        artifact_id: String,
-        /// The doc's current rendered plain-text projection.
-        plain_text: String,
-        #[serde(default)]
-        plain_text_projection_version: i64,
-    },
-
-    /// Batch-address every unaddressed `revision` comment
-    /// on a design/investigation-owned `pr_doc` artifact or a
-    /// `pr_review_guide` series: creates a revision (open PR) or, for
-    /// documents only, a chore (merged/closed/no-PR) — the `[Revise]` /
-    /// **Revise PR** banner action. App-or-Boss tier. Replies with
-    /// [`FrontendEvent::CommentsReviseDocResult`]. Design:
-    /// `tools/boss/docs/designs/comment-triggered-document-revisions.md`
-    /// §"Buckets 1 & 3" and `automatic-pr-review-guides.md`
-    /// §"Comments target the implementation".
-    CommentsReviseDoc {
-        #[serde(flatten)]
-        input: ReviseDocInput,
-    },
-
-    /// Manually reclassify a comment's intent (sidebar intent badge).
-    /// Sets `intent_overridden_by = 'user'` and re-runs routing from the new
-    /// intent's entry point — the override doubles as the classification,
-    /// so no re-classification LLM call is triggered. Comment-intent-
-    /// classification design § "Misclassification / override".
-    CommentsSetIntent {
-        comment_id: String,
-        /// `revision` | `question`.
-        intent: String,
-    },
-
-    /// General status transition (`active` / `resolved` / `orphaned`).
-    /// Re-activation is accepted; hard delete is not exposed.
-    CommentsSetStatus {
-        comment_id: String,
-        status: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        actor: Option<String>,
-    },
-
-    /// Renderer callback after a fuzzy re-resolve: persists the new anchor
-    /// coordinates so subsequent loads exact-match. Records the fuzzy
-    /// outcome on the row.
-    CommentsUpdateAnchor {
-        comment_id: String,
-        anchor: CommentAnchor,
-        new_doc_version: String,
-        #[serde(default)]
-        plain_text_projection_version: i64,
-    },
-
     /// App-only coordinator chat: send a message, cancel the in-flight turn,
     /// answer a permission request, or fetch items after a sequence number.
     /// The operation sits flat beside `type` under `op`; see
@@ -399,16 +227,6 @@ remaining_requests! {
     CoordinatorChat {
         #[serde(flatten)]
         operation: CoordinatorChatOperation,
-    },
-
-    /// Interactive coordinator and human-terminal thread operations (`boss
-    /// coordinator thread`). The operation sits flat beside `type` under `op`;
-    /// see [`CoordinatorThreadsOperation`]. Refused to `Worker`, `Progression`,
-    /// and `BackgroundCoordinator`. Replies with
-    /// [`FrontendEvent::CoordinatorThreadsResult`].
-    CoordinatorThreads {
-        #[serde(flatten)]
-        operation: CoordinatorThreadsOperation,
     },
 
     /// Create a new attention (question or followup member). The engine
@@ -427,54 +245,9 @@ remaining_requests! {
         input: CreateAttentionItemInput,
     },
 
-    /// Create a new automation for a product. Replies with
-    /// [`FrontendEvent::AutomationCreated`] on success.
-    CreateAutomation {
-        #[serde(flatten)]
-        input: CreateAutomationInput,
-    },
-
-    /// Create a single maintenance task produced by an automation's triage
-    /// phase. Called by the triage agent via
-    /// `boss task create --automation <A-id>`. The engine resolves the
-    /// automation, transactionally re-checks its open-task cap (the
-    /// backstop against a misbehaving agent fanning out multiple tasks),
-    /// stamps `tasks.source_automation_id`, inherits the automation's repo,
-    /// and — because the produced task is `autostart` — requests its
-    /// execution (which the dispatcher routes to the automations pool).
-    /// Replies with [`FrontendEvent::WorkItemCreated`] on success, or
-    /// [`FrontendEvent::WorkError`] when the automation is unknown, the
-    /// open-task cap is already reached, or the pre-file dedup gate
-    /// (investigation `automation-duplicate-work-2026-07-14.md` §4 Layer 1)
-    /// suppresses the create as a likely duplicate of an already-open
-    /// automation-sourced task.
-    ///
-    /// `target_files` / `target_symbols` are the files/symbols the triage
-    /// agent declares this task will touch (`--target-file`/
-    /// `--target-symbol`, repeatable). Stored in `task_targets` and used by
-    /// the dedup gate; empty is allowed (an undeclared candidate is never
-    /// gated) but weakens the gate for every automation on this product.
-    CreateAutomationTask {
-        automation_id: String,
-        name: String,
-        description: Option<String>,
-        #[serde(default)]
-        target_files: Vec<String>,
-        #[serde(default)]
-        target_symbols: Vec<String>,
-    },
-
     CreateChore {
         #[serde(flatten)]
         input: CreateChoreInput,
-    },
-
-    /// Record a product-scoped decision (`wontfix` / `decided`).
-    /// Replies with [`FrontendEvent::DecisionCreated`].
-    /// Design: retire-the-coordinator-s-memory T-B2-decision.
-    CreateDecision {
-        #[serde(flatten)]
-        input: CreateDecisionInput,
     },
 
     CreateExecution {
@@ -533,19 +306,7 @@ remaining_requests! {
         attention_id: String,
     },
 
-    /// Permanently delete an automation and its run history.
-    /// Replies with [`FrontendEvent::AutomationDeleted`].
-    DeleteAutomation {
-        id: String,
-    },
-
     DeleteWorkItem {
-        id: String,
-    },
-
-    /// Set `enabled = false` on an automation. Idempotent.
-    /// Replies with [`FrontendEvent::AutomationUpdated`].
-    DisableAutomation {
         id: String,
     },
 
@@ -568,12 +329,6 @@ remaining_requests! {
         question_id: Option<String>,
         #[serde(default)]
         note: Option<String>,
-    },
-
-    /// Set `enabled = true` on an automation. Idempotent.
-    /// Replies with [`FrontendEvent::AutomationUpdated`].
-    EnableAutomation {
-        id: String,
     },
 
     /// App's reply to a previous `FrontendEvent::EngineRequest`.
@@ -610,20 +365,6 @@ remaining_requests! {
         app_local_enabled: Option<bool>,
     },
 
-    /// Owner-facing RPC: route all or selected non-blocking automated PR review
-    /// findings into a revision on the open PR. Omitting `finding_ids` routes
-    /// all unassigned eligible findings; an explicit empty list is rejected.
-    /// Replies with [`FrontendEvent::NonBlockingReviewFindingsRouted`] or
-    /// [`FrontendEvent::NonBlockingReviewFindingsRoutingRejected`].
-    FixNonBlockingReviewFindings {
-        work_item_id: String,
-        verdict_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        head_sha: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        finding_ids: Option<Vec<String>>,
-    },
-
     /// Boss-tier RPC: bring the worker pane hosting `run_id` to the
     /// front in the macOS app. Resolves `run_id → slot_id` via the
     /// engine's worker registry and forwards a `FocusWorkerPane`
@@ -631,27 +372,6 @@ remaining_requests! {
     /// `WorkError` if the run is unknown or has no allocated pane.
     FocusWorkerPane {
         run_id: String,
-    },
-
-    /// Owner-facing RPC: route all or selected non-blocking automated PR review
-    /// findings into dependent follow-up work gated on the PR owner / chain root
-    /// completing. Omitting `finding_ids` routes all unassigned eligible
-    /// findings; an explicit empty list is rejected. Replies with
-    /// [`FrontendEvent::NonBlockingReviewFindingsRouted`] or
-    /// [`FrontendEvent::NonBlockingReviewFindingsRoutingRejected`].
-    FollowUpNonBlockingReviewFindings {
-        work_item_id: String,
-        verdict_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        head_sha: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        finding_ids: Option<Vec<String>>,
-    },
-
-    /// Developer-mode Boss defect search, reference, or filing. Replies with GatekeeperEvent.
-    GatekeeperBossBug {
-        event_id: String,
-        action: crate::GatekeeperBugAction,
     },
 
     /// Generate a guide for an existing PR, capturing sources if needed.
@@ -737,30 +457,6 @@ remaining_requests! {
         pushed_head: Option<String>,
     },
 
-    /// Read-only cached fetch of a pull request's unified diff from GitHub
-    /// (no persistent Boss-side mirror).
-    ///
-    /// Takes a canonical GitHub PR URL
-    /// (`https://github.com/{owner}/{repo}/pull/{number}`) and an explicit
-    /// `refresh` flag to bypass the bounded in-memory cache.
-    ///
-    /// Replies with [`FrontendEvent::PrDiffResult`] on success, or
-    /// [`FrontendEvent::WorkError`] on failure (never an empty successful
-    /// diff).
-    GetPrDiff {
-        pr_url: String,
-        #[serde(default)]
-        refresh: bool,
-    },
-
-    /// Read requested sides of one file at a previously returned PR snapshot.
-    /// An evicted snapshot must be reloaded with GetPrDiff. Replies with
-    /// PrFileContentsResult, or a correlated WorkError on transport failure.
-    GetPrFileContents {
-        #[serde(flatten)]
-        query: crate::PrFileContentsQuery,
-    },
-
     /// Worker → engine, read-only: the caller's own PR's mergeability as
     /// Boss last observed it — `mergeable`, `merge_state_status`,
     /// `head_sha`, and `observed_at`, sourced from the merge poller's
@@ -783,21 +479,6 @@ remaining_requests! {
         #[serde(default)]
         refresh: bool,
     },
-
-    /// Abort an in-progress device-flow authorization. The engine
-    /// stops the poll loop and transitions to `Disconnected`. No-op
-    /// if no flow is in progress.
-    GitHubAuthCancel,
-
-    /// Delete the stored OAuth token and return to `Disconnected`.
-    /// The deletion is local only (no server-side revocation).
-    GitHubAuthDisconnect,
-
-    /// Begin the GitHub OAuth device-flow authorization for github.com.
-    /// The engine starts the flow, requests a device code, and pushes
-    /// [`FrontendEvent::GitHubAuthState`] events as the flow advances.
-    /// If a flow is already in progress this is a no-op.
-    GitHubAuthStart,
 
     /// Grant one extra CI-fix attempt after automatic repair is exhausted.
     GrantCiFixAttempt(crate::GrantCiFixAttempt),
@@ -837,20 +518,6 @@ remaining_requests! {
     /// repeated GitHub API calls on rapid focus-toggle events.
     /// Replies with [`FrontendEvent::PrReconcilersKicked`].
     KickPrReconcilers,
-
-    /// Manually link a work item to a specific upstream tracker issue.
-    /// The engine stores `kind`/`canonical_id` on the row; `raw` and
-    /// `web_url` are populated on the next reconcile tick via
-    /// `fetch_item`. Replies with [`FrontendEvent::WorkItemUpdated`]
-    /// carrying the updated row, or [`FrontendEvent::WorkError`] if the
-    /// work item or tracker kind is not found.
-    LinkWorkItemExternalRef {
-        #[serde(flatten)]
-        input: LinkExternalRefInput,
-    },
-
-    /// Pending critical-priority confirmations, visible only to the app.
-    ListCriticalPriorityRequests,
 
     /// Read-only query: every slot the app currently hosts a session in,
     /// classified against the engine's live registry AND its durable

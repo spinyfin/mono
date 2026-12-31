@@ -60,7 +60,7 @@ pub(super) fn automation_updated_event(work_db: &WorkDb, automation: boss_protoc
     }
 }
 
-pub(super) async fn handle_create_automation(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_create_automation(ctx: Dispatch, req: rpc::CreateAutomation) {
     let Dispatch {
         server_state,
         work_db,
@@ -68,9 +68,7 @@ pub(super) async fn handle_create_automation(ctx: Dispatch, req: FrontendRequest
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::CreateAutomation { input } = req else {
-        unreachable!()
-    };
+    let rpc::CreateAutomation { input } = req;
     {
         match work_db.create_automation(input) {
             Ok(automation) => {
@@ -84,16 +82,14 @@ pub(super) async fn handle_create_automation(ctx: Dispatch, req: FrontendRequest
     }
 }
 
-pub(super) async fn handle_list_automations(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_list_automations(ctx: Dispatch, req: rpc::ListAutomations) {
     let Dispatch {
         work_db,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::ListAutomations { product_id } = req else {
-        unreachable!()
-    };
+    let rpc::ListAutomations { product_id } = req;
     {
         match work_db.list_automations_with_open_task_counts(&product_id) {
             Ok(rows) => {
@@ -121,16 +117,14 @@ pub(super) async fn handle_list_automations(ctx: Dispatch, req: FrontendRequest)
     }
 }
 
-pub(super) async fn handle_get_automation(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_get_automation(ctx: Dispatch, req: rpc::GetAutomation) {
     let Dispatch {
         work_db,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::GetAutomation { id } = req else {
-        unreachable!()
-    };
+    let rpc::GetAutomation { id } = req;
     {
         match work_db.get_automation(&id) {
             Ok(Some(automation)) => send_response(&sink, &request_id, automation_result_event(&work_db, automation)),
@@ -146,7 +140,7 @@ pub(super) async fn handle_get_automation(ctx: Dispatch, req: FrontendRequest) {
     }
 }
 
-pub(super) async fn handle_update_automation(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_update_automation(ctx: Dispatch, req: rpc::UpdateAutomation) {
     let Dispatch {
         server_state,
         work_db,
@@ -154,9 +148,7 @@ pub(super) async fn handle_update_automation(ctx: Dispatch, req: FrontendRequest
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::UpdateAutomation { id, patch } = req else {
-        unreachable!()
-    };
+    let rpc::UpdateAutomation { id, patch } = req;
     {
         match work_db.update_automation(&id, patch) {
             Ok(automation) => {
@@ -176,7 +168,7 @@ pub(super) async fn handle_update_automation(ctx: Dispatch, req: FrontendRequest
     }
 }
 
-pub(super) async fn handle_enable_automation(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_enable_automation(ctx: Dispatch, req: rpc::EnableAutomation) {
     let Dispatch {
         server_state,
         work_db,
@@ -184,9 +176,7 @@ pub(super) async fn handle_enable_automation(ctx: Dispatch, req: FrontendRequest
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::EnableAutomation { id } = req else {
-        unreachable!()
-    };
+    let rpc::EnableAutomation { id } = req;
     {
         match work_db.enable_automation(&id) {
             Ok(automation) => {
@@ -206,7 +196,7 @@ pub(super) async fn handle_enable_automation(ctx: Dispatch, req: FrontendRequest
     }
 }
 
-pub(super) async fn handle_disable_automation(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_disable_automation(ctx: Dispatch, req: rpc::DisableAutomation) {
     let Dispatch {
         server_state,
         work_db,
@@ -214,9 +204,7 @@ pub(super) async fn handle_disable_automation(ctx: Dispatch, req: FrontendReques
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::DisableAutomation { id } = req else {
-        unreachable!()
-    };
+    let rpc::DisableAutomation { id } = req;
     {
         match work_db.disable_automation(&id) {
             Ok(automation) => {
@@ -236,7 +224,7 @@ pub(super) async fn handle_disable_automation(ctx: Dispatch, req: FrontendReques
     }
 }
 
-pub(super) async fn handle_delete_automation(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_delete_automation(ctx: Dispatch, req: rpc::DeleteAutomation) {
     let Dispatch {
         server_state,
         work_db,
@@ -244,9 +232,7 @@ pub(super) async fn handle_delete_automation(ctx: Dispatch, req: FrontendRequest
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::DeleteAutomation { id } = req else {
-        unreachable!()
-    };
+    let rpc::DeleteAutomation { id } = req;
     {
         // Capture the product before deletion removes the routing information.
         let product_id = match work_db.get_automation(&id) {
@@ -275,16 +261,14 @@ pub(super) async fn handle_delete_automation(ctx: Dispatch, req: FrontendRequest
     }
 }
 
-pub(super) async fn handle_get_automation_open_task_count(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_get_automation_open_task_count(ctx: Dispatch, req: rpc::GetAutomationOpenTaskCount) {
     let Dispatch {
         work_db,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::GetAutomationOpenTaskCount { automation_id } = req else {
-        unreachable!()
-    };
+    let rpc::GetAutomationOpenTaskCount { automation_id } = req;
     {
         match work_db.count_open_tasks_for_automation(&automation_id) {
             Ok(count) => send_response(
@@ -297,16 +281,14 @@ pub(super) async fn handle_get_automation_open_task_count(ctx: Dispatch, req: Fr
     }
 }
 
-pub(super) async fn handle_list_editorial_actions(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_list_editorial_actions(ctx: Dispatch, req: rpc::ListEditorialActions) {
     let Dispatch {
         work_db,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::ListEditorialActions { product_id, limit } = req else {
-        unreachable!()
-    };
+    let rpc::ListEditorialActions { product_id, limit } = req;
     {
         match work_db.list_editorial_actions(&product_id, limit, None) {
             Ok(actions) => send_response(
@@ -319,16 +301,14 @@ pub(super) async fn handle_list_editorial_actions(ctx: Dispatch, req: FrontendRe
     }
 }
 
-pub(super) async fn handle_list_automation_runs(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_list_automation_runs(ctx: Dispatch, req: rpc::ListAutomationRuns) {
     let Dispatch {
         work_db,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::ListAutomationRuns { automation_id } = req else {
-        unreachable!()
-    };
+    let rpc::ListAutomationRuns { automation_id } = req;
     {
         match work_db.list_automation_runs(&automation_id) {
             Ok(runs) => send_response(
@@ -341,16 +321,17 @@ pub(super) async fn handle_list_automation_runs(ctx: Dispatch, req: FrontendRequ
     }
 }
 
-pub(super) async fn handle_list_automation_dedup_suppressions(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_list_automation_dedup_suppressions(
+    ctx: Dispatch,
+    req: rpc::ListAutomationDedupSuppressions,
+) {
     let Dispatch {
         work_db,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::ListAutomationDedupSuppressions { automation_id } = req else {
-        unreachable!()
-    };
+    let rpc::ListAutomationDedupSuppressions { automation_id } = req;
     {
         match work_db.list_automation_dedup_suppressions(&automation_id) {
             Ok(suppressions) => send_response(
@@ -366,16 +347,14 @@ pub(super) async fn handle_list_automation_dedup_suppressions(ctx: Dispatch, req
     }
 }
 
-pub(super) async fn handle_list_automation_tasks(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_list_automation_tasks(ctx: Dispatch, req: rpc::ListAutomationTasks) {
     let Dispatch {
         work_db,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::ListAutomationTasks { automation_id } = req else {
-        unreachable!()
-    };
+    let rpc::ListAutomationTasks { automation_id } = req;
     {
         match work_db.list_tasks_for_automation(&automation_id) {
             Ok(tasks) => send_response(
@@ -388,7 +367,7 @@ pub(super) async fn handle_list_automation_tasks(ctx: Dispatch, req: FrontendReq
     }
 }
 
-pub(super) async fn handle_run_automation(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_run_automation(ctx: Dispatch, req: rpc::RunAutomation) {
     let Dispatch {
         server_state,
         work_db,
@@ -396,9 +375,7 @@ pub(super) async fn handle_run_automation(ctx: Dispatch, req: FrontendRequest) {
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::RunAutomation { automation_id, force } = req else {
-        unreachable!()
-    };
+    let rpc::RunAutomation { automation_id, force } = req;
     {
         // Manual out-of-schedule triage fire (`boss automation run`).
         // Respects the open-task cap unless `force`. Mirrors the
@@ -504,7 +481,7 @@ pub(super) async fn handle_run_automation(ctx: Dispatch, req: FrontendRequest) {
     }
 }
 
-pub(super) async fn handle_create_automation_task(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_create_automation_task(ctx: Dispatch, req: rpc::CreateAutomationTask) {
     let Dispatch {
         server_state,
         work_db,
@@ -513,16 +490,13 @@ pub(super) async fn handle_create_automation_task(ctx: Dispatch, req: FrontendRe
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::CreateAutomationTask {
+    let rpc::CreateAutomationTask {
         automation_id,
         name,
         description,
         target_files,
         target_symbols,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     {
         // The triage agent's `boss task create --automation`. Creates
         // the single produced task (with a transactional open-task-cap

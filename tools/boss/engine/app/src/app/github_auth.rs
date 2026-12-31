@@ -20,16 +20,13 @@ pub(super) fn github_oauth_http_client() -> reqwest::Client {
         .expect("reqwest::Client build should not fail with default config")
 }
 
-pub(super) async fn handle_git_hub_auth_start(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_git_hub_auth_start(ctx: Dispatch, _req: rpc::GitHubAuthStart) {
     let Dispatch {
         server_state,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::GitHubAuthStart = req else {
-        unreachable!()
-    };
     {
         // Begin (or restart) the device flow. The controller transitions
         // to `RequestingCode` synchronously and drives the rest in a
@@ -47,16 +44,13 @@ pub(super) async fn handle_git_hub_auth_start(ctx: Dispatch, req: FrontendReques
     }
 }
 
-pub(super) async fn handle_git_hub_auth_cancel(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_git_hub_auth_cancel(ctx: Dispatch, _req: rpc::GitHubAuthCancel) {
     let Dispatch {
         server_state,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::GitHubAuthCancel = req else {
-        unreachable!()
-    };
     {
         server_state.github_auth.cancel().await;
         send_response(
@@ -69,16 +63,13 @@ pub(super) async fn handle_git_hub_auth_cancel(ctx: Dispatch, req: FrontendReque
     }
 }
 
-pub(super) async fn handle_git_hub_auth_disconnect(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_git_hub_auth_disconnect(ctx: Dispatch, _req: rpc::GitHubAuthDisconnect) {
     let Dispatch {
         server_state,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::GitHubAuthDisconnect = req else {
-        unreachable!()
-    };
     {
         // Deletes the keychain token and drops to `Disconnected`.
         server_state.github_auth.disconnect().await;
@@ -92,16 +83,13 @@ pub(super) async fn handle_git_hub_auth_disconnect(ctx: Dispatch, req: FrontendR
     }
 }
 
-pub(super) async fn handle_git_hub_auth_status(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_git_hub_auth_status(ctx: Dispatch, _req: rpc::GitHubAuthStatus) {
     let Dispatch {
         server_state,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::GitHubAuthStatus = req else {
-        unreachable!()
-    };
     {
         let current = server_state.github_auth.current_state();
         send_response(

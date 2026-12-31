@@ -30,19 +30,6 @@ macro_rules! remaining_requests {
                 run_id: String,
             },
 
-            /// Append an effort-level escalation event. The engine assigns `id`
-            /// and `created_at`; the caller passes the original and new levels
-            /// and the markers recorded against the row at creation.
-            /// Replies with [`FrontendEvent::EffortEscalationRecorded`].
-            RecordEffortEscalation {
-                work_item_id: String,
-                original_level: crate::EffortLevel,
-                new_level: crate::EffortLevel,
-                markers: Vec<String>,
-                #[serde(default, skip_serializing_if = "Option::is_none")]
-                rule_id: Option<String>,
-            },
-
             /// Worker-facing telemetry closes the producer-side blind spot in
             /// `conflict_resolutions`: a normal (non-conflict-resolution) worker's
             /// `cube workspace rebase` reported `REBASED_WITH_CONFLICTS` mid-task,
@@ -98,12 +85,6 @@ macro_rules! remaining_requests {
                 capability_ids: Vec<String>,
             },
 
-            /// Close a candidate without creating work.
-            RejectCandidate {
-                id: String,
-                reason: Option<crate::CandidateRejectReason>,
-            },
-
             /// Boss-tier RPC: release a previously-placed [`Self::HoldRun`] hold
             /// on `run_id`, restoring the idle-park/auto-reap sweeps' normal
             /// behavior for it. Idempotent — releasing a run with no hold in
@@ -147,22 +128,6 @@ macro_rules! remaining_requests {
                 tag: String,
             },
 
-            /// Background coordinator only: replace an item filed in the wrong product with one in the product that owns
-            /// the named repository (or the named product), in one transaction. The replacement carries the brief,
-            /// effort, reasoning and autostart setting; dependency edges move to it (new edge first, then the old one is
-            /// removed); open worker questions on the old item close and it is archived with a reason naming the
-            /// replacement. Refused when the old item has a live run or a pull request. Replies with
-            /// [`FrontendEvent::WorkItemCreated`] for the replacement.
-            RepairMisfiledItem {
-                event_id: String,
-                item_id: String,
-                #[serde(default)]
-                product_id: Option<String>,
-                #[serde(default)]
-                target_repo: Option<String>,
-                reason: String,
-            },
-
             /// App-only: report whether the coordinator chat composer currently has an
             /// unsent draft (`true`) or is empty (`false`). The engine holds this in
             /// memory for the lifetime of the registered app session and clears it to
@@ -171,34 +136,6 @@ macro_rules! remaining_requests {
             /// reported. Fire-and-forget.
             ReportCoordinatorDraftState {
                 has_draft: bool,
-            },
-
-            /// App reports which product its chooser is now set to, so the
-            /// engine — not the app, and not a coordinator-side cache — is the
-            /// system of record for the current selection. `product_id` is
-            /// `None` when nothing is selected (the app cleared its chooser,
-            /// e.g. after the selected product was archived).
-            ///
-            /// Sent on every selection change and once on (re)connect, so a
-            /// restarted engine relearns the selection from the app rather than
-            /// persisting it. The engine holds it in memory for the lifetime of
-            /// the reporting app session and drops it when that session goes
-            /// away — a stale selection from a dead app would be exactly the
-            /// confident-but-wrong answer [`Self::GetSelectedProduct`] exists to
-            /// prevent.
-            ///
-            /// Only the registered app session may call this: it is a report of
-            /// UI state, not a way to set it. A report from any other session is
-            /// rejected, so no CLI can steer the chooser through this path.
-            ReportSelectedProduct {
-                #[serde(default, skip_serializing_if = "Option::is_none")]
-                product_id: Option<String>,
-            },
-
-            /// Coordinator proposal only; confirmation requires the pinned app process.
-            RequestCriticalPriority {
-                ids: Vec<String>,
-                ask: String,
             },
 
             RequestExecution {
@@ -219,23 +156,6 @@ macro_rules! remaining_requests {
                 run_id: String,
             },
 
-            /// Interactive coordinator and user research workspace lease/release
-            /// (`bossctl workspace lease` / `bossctl workspace release`). The
-            /// operation sits flat beside `type` under `op`; see
-            /// [`crate::ResearchWorkspaceOperation`]. Refused to `Worker`,
-            /// `Progression`, and `BackgroundCoordinator`. Replies with
-            /// [`FrontendEvent::ResearchWorkspaceResult`].
-            ResearchWorkspace {
-                #[serde(flatten)]
-                operation: crate::ResearchWorkspaceOperation,
-            },
-
-            /// Consume an unexpired request after an app confirmation or denial.
-            ResolveCriticalPriorityRequest {
-                id: String,
-                confirm: bool,
-            },
-
             /// App → engine, read-only: resolve the human label (work item short id
             /// and title, PR, and what the run was for) of each listed execution
             /// from the durable execution → work item → PR binding. The Agents view
@@ -247,15 +167,6 @@ macro_rules! remaining_requests {
             ResolveExecutionLabels {
                 execution_ids: Vec<String>,
             },
-
-            ResolveGatekeeperEvent {
-                event_id: String,
-                outcome: crate::GatekeeperOutcome,
-                resolution: crate::GatekeeperResolution,
-            },
-
-            /// Reopen a rejected or lapsed candidate for review.
-            RestoreCandidate { id: String },
 
             /// Inverse of [`Self::DeleteWorkItem`]: clear the `deleted_at`
             /// tombstone on a soft-deleted task, making it visible again. The
@@ -351,23 +262,6 @@ macro_rules! remaining_requests {
             /// app, or an unknown id format.
             RevealWorkItem {
                 id: String,
-            },
-
-            /// Mark an active decision as `revoked` (no longer in force, no
-            /// successor). Idempotent when already revoked. Replies with
-            /// [`FrontendEvent::DecisionUpdated`].
-            RevokeDecision {
-                id: String,
-            },
-
-            /// Enqueue an out-of-schedule triage fire for an automation.
-            /// `force = true` bypasses the open-task cap. Replies with
-            /// [`FrontendEvent::AutomationRunEnqueued`] when the fire was accepted,
-            /// or [`FrontendEvent::WorkError`] if the cap gate blocks it (and
-            /// `force` was not set).
-            RunAutomation {
-                automation_id: String,
-                force: bool,
             },
 
             /// Boss-tier RPC: write `text` into the worker pane hosting
@@ -624,17 +518,6 @@ macro_rules! remaining_requests {
                 enabled: bool,
             },
 
-            /// Per-slot toggle for the live-status summarizer. When
-            /// `enabled = false`, the engine stops calling the summarizer for
-            /// `slot_id` and clears any existing `live_status`; the UI falls
-            /// back to the static pane_summary. Persisted in the engine
-            /// metadata table so the choice survives engine restarts.
-            /// Idempotent — toggling to the current state is a benign no-op.
-            SetLiveStatusEnabled {
-                slot_id: u8,
-                enabled: bool,
-            },
-
             /// Replace the `[backup.offsite]` off-machine backup configuration.
             /// The engine validates (an enabled config needs an absolute
             /// `destination`; retention cannot be 0/0), persists to
@@ -659,19 +542,6 @@ macro_rules! remaining_requests {
 
             SetOpenRouterWeeklyBudget {
                 limit_usd: u32,
-            },
-
-
-            /// Bind (or unbind) an external tracker on a product. When `unset`
-            /// is `true`, both `external_tracker_kind` and
-            /// `external_tracker_config` are cleared. Otherwise both `kind` and
-            /// `config` must be present; the engine passes `config` through the
-            /// tracker impl's `validate_config` before persisting. Replies with
-            /// [`FrontendEvent::WorkItemUpdated`] carrying the updated product
-            /// row, or [`FrontendEvent::WorkError`] on validation failure.
-            SetProductExternalTracker {
-                #[serde(flatten)]
-                input: SetProductExternalTrackerInput,
             },
 
             /// Persist two distinct registered review-capable drivers for newly dispatched pre-merge batches. Batches
@@ -732,12 +602,6 @@ macro_rules! remaining_requests {
             /// any work stranded by the sleep is redispatched as soon as the app
             /// can host it again. Fire-and-forget; no response expected.
             SpawnCapabilityRestored,
-
-            /// Start a complete project's postmortem, or return the existing one.
-            /// Refuses while open tasks or planning remain.
-            StartProjectPostmortem {
-                project_id: String,
-            },
 
             /// Boss-tier RPC: tear down (token-verified) the tmux session hosting
             /// `run_id`, detach the app viewer, and release the cube workspace
@@ -839,60 +703,6 @@ macro_rules! remaining_requests {
                 topics: Vec<String>,
             },
 
-            /// Mark an active decision as `superseded` by a successor decision.
-            /// Both ids must be on the same product; the successor must be
-            /// `active`. Replies with [`FrontendEvent::DecisionUpdated`] carrying
-            /// the superseded (predecessor) row.
-            SupersedeDecision {
-                id: String,
-                successor_id: String,
-            },
-
-            /// Trigger an immediate reconcile pass for a single product's external
-            /// tracker binding. Runs the same per-product logic as the periodic
-            /// loop but synchronously in response to an explicit request. Useful
-            /// for `boss product sync-external-tracker <selector>`. Replies with
-            /// [`FrontendEvent::ExternalTrackerSyncStarted`] when the pass starts,
-            /// or [`FrontendEvent::WorkError`] if the product has no binding.
-            SyncProductExternalTracker {
-                product_id: String,
-            },
-
-            /// Background coordinator only: accept (optionally with edits), reject with a recorded reason, or forward as a
-            /// human card one pending member (`atn_…` or `prp_…`) of an evaluating `followup_proposals` gatekeeper event.
-            /// Replies with [`FrontendEvent::GatekeeperEvent`].
-            TriageFollowupProposal {
-                event_id: String,
-                member_id: String,
-                action: crate::GatekeeperFollowupAction,
-            },
-
-            /// Re-fire the automated review pipeline for a PR on demand (`bossctl review start --pr <n>`). Enqueues a fresh
-            /// `pr_review` execution against the work item bound to `pr_number` (the same path `pr_review_recovery` uses),
-            /// useful for post-hoc review after a dead reviewer or deliberate re-review after new commits. `repo`
-            /// disambiguates when the same PR number exists in multiple repos (mirrors `FindWorkItemsByPr`). Replies with
-            /// [`FrontendEvent::PrReviewTriggered`], or `WorkError` if unbound/ambiguous, no open PR, terminal, or live.
-            TriggerPrReview {
-                pr_number: i64,
-                #[serde(default)]
-                repo: Option<String>,
-            },
-
-            /// Store the Trunk org API token provisioned by `boss engine trunk set-token` (read from stdin/prompt, never
-            /// argv). Persisted to the OS keychain; never logged or written to the DB/repo. Replies with
-            /// [`FrontendEvent::TrunkStatus`].
-            TrunkSetToken {
-                token: String,
-            },
-
-            /// Remove the external-tracker binding from a work item. Clears the
-            /// `external_ref_*` columns without touching other fields. Replies with
-            /// [`FrontendEvent::WorkItemUpdated`] carrying the updated row, or
-            /// [`FrontendEvent::WorkError`] if the work item is not found.
-            UnlinkWorkItemExternalRef {
-                work_item_id: String,
-            },
-
             /// Undo an auto-populate batch (design §"Undo / rollback"):
             /// soft-deletes every task tagged with `run_id`'s `planner_runs.id`
             /// that has no execution yet (i.e. was never released and
@@ -924,23 +734,6 @@ macro_rules! remaining_requests {
                 topics: Vec<String>,
             },
 
-            /// Apply an `AutomationPatch` to an automation. `None` fields are left unchanged. Replies with [`FrontendEvent::AutomationUpdated`].
-            UpdateAutomation {
-                id: String,
-                patch: AutomationPatch,
-            },
-
-            /// Persist the dispatch focus set and immediately reschedule eligible work.
-            /// Non-empty sets enable focus mode; `Clear` takes no targets.
-            /// Targets accept project/product ids, short ids, or product slugs; any
-            /// unresolved target rejects the entire request without changes.
-            /// Replies with [`FrontendEvent::DispatchFocusResult`] or [`FrontendEvent::WorkError`].
-            UpdateDispatchFocus {
-                action: DispatchFocusAction,
-                #[serde(default)]
-                targets: Vec<String>,
-            },
-
             UpdateWorkItem {
                 id: String,
                 /// Boxed so `FrontendRequest` stays within clippy's
@@ -953,11 +746,7 @@ macro_rules! remaining_requests {
 
             /// Read-only cube workspace-pool snapshot. See [`FrontendEvent::WorkspacePoolSummaryResult`].
             WorkspacePoolSummary,
-            WriteGatekeeperNotes {
-                #[serde(flatten)]
-                input: crate::WriteGatekeeperNotesInput,
-            },
-        }
+}
     };
 }
 

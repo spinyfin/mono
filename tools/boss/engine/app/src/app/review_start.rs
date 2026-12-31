@@ -4,7 +4,7 @@ use super::*;
 
 /// `bossctl review start --pr <n>`: re-enqueue the automated review
 /// pipeline on demand, using the same batch admission as automatic review.
-pub(super) async fn handle_trigger_pr_review(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_trigger_pr_review(ctx: Dispatch, req: rpc::TriggerPrReview) {
     handle_trigger_pr_review_with(
         ctx,
         req,
@@ -13,7 +13,7 @@ pub(super) async fn handle_trigger_pr_review(ctx: Dispatch, req: FrontendRequest
     .await;
 }
 
-async fn handle_trigger_pr_review_with<F, Fut>(ctx: Dispatch, req: FrontendRequest, fetch_metadata: F)
+async fn handle_trigger_pr_review_with<F, Fut>(ctx: Dispatch, req: rpc::TriggerPrReview, fetch_metadata: F)
 where
     F: FnOnce(String) -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<serde_json::Value>>,
@@ -25,9 +25,7 @@ where
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::TriggerPrReview { pr_number, repo } = req else {
-        unreachable!()
-    };
+    let rpc::TriggerPrReview { pr_number, repo } = req;
     {
         let matches = match work_db.find_work_items_by_pr(pr_number) {
             Ok(matches) => matches,

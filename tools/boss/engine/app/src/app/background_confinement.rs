@@ -256,9 +256,7 @@ fn background_read(request: &FrontendRequest) -> bool {
             wait: false,
             timeout_secs: None,
             ..
-        } | R::GetPrDiff { .. }
-            | R::GetPrFileContents { .. }
-            | R::GetEngineVersion
+        } | R::GetEngineVersion
             | R::GetEngineHealth
             | R::GetEnginePoolConfig
             | R::ListHostedPaneStatuses
