@@ -339,7 +339,7 @@ async fn exercise(provider: Provider, socket: &Path, db_path: &Path, root: &Path
     );
     match provider {
         Provider::Bedrock => assert_model_request(mock_state)?,
-        Provider::OpenRouter | Provider::OpenRouterErgo => assert_openrouter_request(mock_state)?,
+        Provider::OpenRouter | Provider::OpenRouterErgo => assert_openrouter_request(mock_state, &home)?,
     }
     let transcript = db
         .transcript_path_for_execution(&execution.id)?

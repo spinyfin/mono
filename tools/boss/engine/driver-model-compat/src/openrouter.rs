@@ -55,9 +55,7 @@ openrouter_model_table! {
     Ergo => ERGO_MODEL, ERGO_MODEL_OPTION, "amazon/ergo-1.0";
 }
 
-/// Default model used when no model override is pinned (DeepSeek V4.1 Flash).
-/// Automatic routing continues to use this model until a separate change adds
-/// a share for Ergo.
+/// Default when no model is pinned, including for automatic routing.
 pub const MODEL: &str = DEEPSEEK_FLASH_MODEL;
 pub const MODEL_OPTION: &str = DEEPSEEK_FLASH_MODEL_OPTION;
 

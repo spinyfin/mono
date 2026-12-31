@@ -1357,6 +1357,7 @@ async fn apply_driver_flags(server_state: &Arc<ServerState>, name: &str, enabled
     }
     if name == boss_feature_flags::BEDROCK_TRAFFIC_ALLOCATION_FLAG
         || name == boss_feature_flags::OPENROUTER_TRAFFIC_ALLOCATION_FLAG
+        || name == boss_feature_flags::OPENROUTER_MODEL_SCOPED_HOLDS_FLAG
         || name == boss_feature_flags::BEDROCK_OPENCODE_TRIAL_5PCT_FLAG
         || name == boss_feature_flags::UNPIN_AUTOMATION_TRIAGE_FLAG
         || name == boss_feature_flags::REVIEW_CURRENT_PAIR_FALLBACK_FLAG

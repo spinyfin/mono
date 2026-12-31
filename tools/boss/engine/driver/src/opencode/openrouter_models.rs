@@ -115,8 +115,9 @@ pub const DEEPSEEK_FLASH: OpenRouterModel = OpenRouterModel {
         output_limit: 128_000,
     },
     ordered_hosts: false,
-    // Approved fp8 ZDR hosts; fallback_estimate_rates preserves existing
-    // DeepSeek budget estimation ($0.10 / $0.0025 / $0.375 per million tokens).
+    // Approved fp8 ZDR hosts. DeepSeek hosts carry no per-host rates; uncosted
+    // usage is estimated at fallback_estimate_rates ($0.10 / $0.0025 / $0.375
+    // per million tokens).
     endpoints: &[
         OpenRouterEndpoint {
             tag: "morph/fp8",
@@ -166,11 +167,14 @@ pub const DEEPSEEK_FLASH: OpenRouterModel = OpenRouterModel {
 /// - `doubleword/mxfp4/eu`, `inference-net/mxfp4/us`: regional duplicates of
 ///   already-listed independent operators.
 ///
-/// Preference order (applied: a run starts on the first host, stays on the last
+/// Ranking: unstated-precision hosts before 4-bit hosts (the listing does not
+/// show they run a reduced-precision checkpoint). Within unstated precision,
+/// `parallel_tool_calls` first. Within 4-bit, mxfp4 before fp4, then listed
+/// output price ascending. A run starts on the first host, stays on the last
 /// host that answered, and moves down the list when a host is throttled or
-/// fails):
-/// 1. `reka` — precision not stated; 100% 5m/30m/1d uptime; tools + parallel_tool_calls.
-/// 2. `amazon-bedrock/global` — precision not stated; 100% 5m/30m/1d uptime; tools (no parallel_tool_calls).
+/// fails:
+/// 1. `reka` — unstated precision; 100% 5m/30m/1d uptime; tools + parallel_tool_calls.
+/// 2. `amazon-bedrock/global` — unstated precision; 100% 5m/30m/1d uptime; tools (no parallel_tool_calls).
 /// 3. `inference-net/mxfp4` — 4-bit (mxfp4); 100% 5m/30m/1d uptime; lowest output price ($2.10/M).
 /// 4. `doubleword/mxfp4` — 4-bit (mxfp4); 99.87% 1d / 100% 30m uptime; lowest cache-read price ($0.0297/M).
 /// 5. `wafer/mxfp4` — 4-bit (mxfp4); 100% 5m/30m/1d uptime; tools + parallel_tool_calls.

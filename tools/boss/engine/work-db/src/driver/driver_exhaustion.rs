@@ -65,6 +65,19 @@ pub struct DriverExhaustion {
     pub first_seen_epoch_s: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_seen_epoch_s: Option<i64>,
+    /// OpenRouter throttling and host-policy refusals keyed by canonical model
+    /// id. A model hold does not by itself exclude the driver from routing.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[builder(default)]
+    pub model_holds: BTreeMap<String, OpenRouterModelHold>,
+}
+
+/// One OpenRouter model's 30-minute hold for throttling or a host-policy refusal.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct OpenRouterModelHold {
+    pub provider_message: String,
+    pub until_epoch_s: i64,
+    pub reset_reported: bool,
 }
 
 impl DriverExhaustion {
@@ -390,6 +403,13 @@ pub(crate) fn record_exhaustion(
         return clear_own_probe(conn, driver, execution_id);
     }
     let mut entries = load_exhaustion(conn)?;
+    if driver == boss_protocol::DRIVER_SLUG_OPENROUTER
+        && crate::driver_allocation::openrouter_model_scoped_holds_enabled(conn)?
+        && boss_engine_driver::opencode::openrouter::hold_scope_for_message(&signal.provider_message)
+            == boss_engine_driver::opencode::openrouter::OpenRouterHoldScope::Model
+    {
+        return record_openrouter_model_hold(&mut entries, conn, driver, execution_id, signal, now);
+    }
     // A new real refusal is current evidence even if its reset hint is stale.
     // Treat that hint as unknown rather than making fresh exhaustion inert.
     let reset = signal.reset_epoch_s.filter(|reset| *reset > now);
@@ -401,6 +421,10 @@ pub(crate) fn record_exhaustion(
     let window_label = longer.and_then(|old| old.window_label.clone());
     let until = longer.map_or(refusal_until, |old| old.until_epoch_s);
     let provider_message = preserved_non_credit_rate_hold(driver, active_old, &signal.provider_message);
+    let model_holds = entries
+        .get(driver)
+        .map(|old| old.model_holds.clone())
+        .unwrap_or_default();
     entries.insert(
         driver.to_owned(),
         DriverExhaustion::builder()
@@ -417,9 +441,102 @@ pub(crate) fn record_exhaustion(
             .refusal_message(signal.provider_message.clone())
             .first_seen_epoch_s(first_seen)
             .last_seen_epoch_s(now)
+            .model_holds(model_holds)
             .build(),
     );
     store(conn, &entries)
+}
+
+/// Canonical OpenRouter model a run is held against. Unpinned work is DeepSeek.
+fn canonical_openrouter_model(candidate: Option<&str>) -> &'static str {
+    candidate
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .and_then(boss_engine_driver::opencode::openrouter_models::normalize_model)
+        .unwrap_or(boss_engine_driver::opencode::openrouter_models::MODEL)
+}
+
+fn execution_openrouter_model(conn: &Connection, execution_id: &str) -> Result<String> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT COALESCE(we.model, edd.model, (SELECT t.model_override FROM tasks t WHERE t.id = we.work_item_id))
+               FROM work_executions we
+               LEFT JOIN execution_driver_decisions edd ON edd.execution_id = we.id
+              WHERE we.id = ?1",
+            [execution_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(canonical_openrouter_model(raw.as_deref()).to_owned())
+}
+
+fn record_openrouter_model_hold(
+    entries: &mut BTreeMap<String, DriverExhaustion>,
+    conn: &Connection,
+    driver: &str,
+    execution_id: &str,
+    signal: &boss_engine_driver::ProviderLimitSignal,
+    now: i64,
+) -> Result<()> {
+    let reset = signal.reset_epoch_s.filter(|reset| *reset > now);
+    let until = reset.unwrap_or_else(|| now.saturating_add(DRIVER_REPROBE_SECS));
+    let model = execution_openrouter_model(conn, execution_id)?;
+    let hold = OpenRouterModelHold {
+        provider_message: signal.provider_message.clone(),
+        until_epoch_s: until,
+        reset_reported: reset.is_some(),
+    };
+    match entries.get_mut(driver) {
+        Some(entry) => {
+            entry.model_holds.insert(model, hold);
+            entry.last_seen_epoch_s = Some(now);
+        }
+        None => {
+            let mut model_holds = BTreeMap::new();
+            model_holds.insert(model, hold);
+            entries.insert(
+                driver.to_owned(),
+                DriverExhaustion::builder()
+                    .provider_message(signal.provider_message.clone())
+                    .until_epoch_s(now)
+                    .source(DriverExhaustionSource::FailedRun {
+                        execution_id: execution_id.to_owned(),
+                    })
+                    .reset_reported(false)
+                    .first_seen_epoch_s(now)
+                    .last_seen_epoch_s(now)
+                    .model_holds(model_holds)
+                    .build(),
+            );
+        }
+    }
+    store(conn, entries)
+}
+
+/// When the kill switch is off, an active per-model hold also withholds the
+/// whole OpenRouter driver, restoring the previous driver-wide 30-minute hold.
+fn project_openrouter_model_holds_driver_wide(entries: &mut BTreeMap<String, DriverExhaustion>, now: i64) {
+    let Some(entry) = entries.get_mut(boss_protocol::DRIVER_SLUG_OPENROUTER) else {
+        return;
+    };
+    let Some(until) = entry
+        .model_holds
+        .values()
+        .filter(|hold| hold.until_epoch_s > now)
+        .map(|hold| hold.until_epoch_s)
+        .min()
+    else {
+        return;
+    };
+    if entry.until_epoch_s > now {
+        return;
+    }
+    if let Some(hold) = entry.model_holds.values().find(|hold| hold.until_epoch_s == until) {
+        entry.provider_message = hold.provider_message.clone();
+        entry.reset_reported = hold.reset_reported;
+    }
+    entry.until_epoch_s = until;
 }
 
 /// Keep an active balance/quota `provider_message` so a later credit-rate
@@ -458,6 +575,10 @@ pub(crate) fn record_hard_driver_refusal_in(
     let window_label = longer.and_then(|old| old.window_label.clone());
     let until = longer.map_or(refusal_until, |old| old.until_epoch_s);
     let provider_message = preserved_non_credit_rate_hold(driver, active_old, &refusal.reason);
+    let model_holds = entries
+        .get(driver)
+        .map(|old| old.model_holds.clone())
+        .unwrap_or_default();
     entries.insert(
         driver.to_owned(),
         DriverExhaustion::builder()
@@ -474,6 +595,7 @@ pub(crate) fn record_hard_driver_refusal_in(
             .refusal_message(refusal.reason.clone())
             .first_seen_epoch_s(first_seen)
             .last_seen_epoch_s(now)
+            .model_holds(model_holds)
             .build(),
     );
     store(conn, &entries)?;
@@ -646,6 +768,9 @@ pub(crate) fn available_drivers<'a>(
     credits::project(conn, &mut entries)?;
     let refusals = crate::driver_cli_admission::refusals(conn)?;
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    if !crate::driver_allocation::openrouter_model_scoped_holds_enabled(conn)? {
+        project_openrouter_model_holds_driver_wide(&mut entries, now);
+    }
     let credentials = crate::driver_credentials::active(conn)?;
     let bedrock_budget_wait = drivers
         .contains(&boss_protocol::DRIVER_SLUG_BEDROCK)
@@ -713,11 +838,24 @@ pub(crate) fn available_drivers_with_model<'a>(
     probe: Option<&str>,
     candidate_model: Option<&str>,
 ) -> Result<AvailableDrivers<'a>> {
-    let AvailableDrivers { available, exhausted } = available_drivers(conn, drivers, probe)?;
+    let AvailableDrivers {
+        mut available,
+        mut exhausted,
+    } = available_drivers(conn, drivers, probe)?;
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    if let Some(until) = apply_openrouter_model_hold(conn, &mut available, &mut exhausted, candidate_model, now)?
+        && available.is_empty()
+        && !drivers.is_empty()
+    {
+        return Err(DriverAllocationWait::builder()
+            .drivers(drivers.iter().map(|s| (*s).to_owned()).collect())
+            .until_epoch_s(until)
+            .build()
+            .into());
+    }
     if available.is_empty() {
         return Ok(AvailableDrivers { available, exhausted });
     }
-    let now = boss_engine_utils::epoch_time::now_epoch_secs();
     let mut entries = load_and_reconcile_exhaustion(conn)?;
     credits::project(conn, &mut entries)?;
     let exhaustion_untils: std::collections::BTreeMap<String, i64> = drivers
@@ -762,6 +900,9 @@ pub(crate) fn available_drivers_for_review_pool<'a>(
     credits::project(conn, &mut entries)?;
     let refusals = crate::driver_cli_admission::refusals(conn)?;
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    if !crate::driver_allocation::openrouter_model_scoped_holds_enabled(conn)? {
+        project_openrouter_model_holds_driver_wide(&mut entries, now);
+    }
     let credentials = crate::driver_credentials::active(conn)?;
     let bedrock_budget_wait = drivers
         .contains(&boss_protocol::DRIVER_SLUG_BEDROCK)
@@ -884,18 +1025,60 @@ fn clear_entry_refusal(entries: &mut BTreeMap<String, DriverExhaustion>, driver:
     let Some(entry) = entries.get_mut(driver) else {
         return false;
     };
-    if entry.active_refusal_until().is_none() {
+    let had_model_holds = !entry.model_holds.is_empty();
+    let had_refusal = entry.active_refusal_until().is_some();
+    if !had_refusal && !had_model_holds {
         return false;
     }
-    entry.refusal_until_epoch_s = None;
-    entry.refusal_message = None;
-    entry.refusal_probe_execution_id = None;
+    entry.model_holds.clear();
+    if had_refusal {
+        entry.refusal_until_epoch_s = None;
+        entry.refusal_message = None;
+        entry.refusal_probe_execution_id = None;
+    }
     if entry.until_epoch_s > now && entry.window_label.is_some() {
         entry.source = DriverExhaustionSource::QuotaRead;
-    } else {
+    } else if had_refusal || entry.until_epoch_s <= now {
         entries.remove(driver);
     }
     true
+}
+
+/// Hold OpenRouter for `candidate_model` when that model has an unexpired
+/// throttle or host-policy refusal. Returns the hold deadline when it moved
+/// OpenRouter out of `available`.
+fn apply_openrouter_model_hold<'a>(
+    conn: &Connection,
+    available: &mut Vec<&'a str>,
+    exhausted: &mut Vec<String>,
+    candidate_model: Option<&str>,
+    now: i64,
+) -> Result<Option<i64>> {
+    if !crate::driver_allocation::openrouter_model_scoped_holds_enabled(conn)? {
+        return Ok(None);
+    }
+    if !available
+        .iter()
+        .any(|driver| *driver == boss_protocol::DRIVER_SLUG_OPENROUTER)
+    {
+        return Ok(None);
+    }
+    let entries = load_exhaustion(conn)?;
+    let Some(entry) = entries.get(boss_protocol::DRIVER_SLUG_OPENROUTER) else {
+        return Ok(None);
+    };
+    let model = canonical_openrouter_model(candidate_model);
+    let Some(hold) = entry.model_holds.get(model).filter(|hold| hold.until_epoch_s > now) else {
+        return Ok(None);
+    };
+    available.retain(|driver| *driver != boss_protocol::DRIVER_SLUG_OPENROUTER);
+    if !exhausted
+        .iter()
+        .any(|driver| driver == boss_protocol::DRIVER_SLUG_OPENROUTER)
+    {
+        exhausted.push(boss_protocol::DRIVER_SLUG_OPENROUTER.to_owned());
+    }
+    Ok(Some(hold.until_epoch_s))
 }
 
 /// Returns whether the stored availability changed (a probe was reserved or
@@ -1040,6 +1223,9 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
     let (mut entries, _) = reconcile_view(conn)?;
     credits::project(conn, &mut entries)?;
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    if !crate::driver_allocation::openrouter_model_scoped_holds_enabled(conn)? {
+        project_openrouter_model_holds_driver_wide(&mut entries, now);
+    }
     let refusals = crate::driver_cli_admission::refusals(conn)?;
     let mut blocked = Vec::new();
     let mut exclusions = configured.zero_share_exclusions();
@@ -1484,8 +1670,10 @@ impl WorkDb {
             .is_some_and(|e| matches!(e.kind, ExecutionKind::PrReview | ExecutionKind::PrReviewGuide));
         let candidate_model: Option<String> = tx
             .query_row(
-                "SELECT COALESCE(we.model, (SELECT t.model_override FROM tasks t WHERE t.id = we.work_item_id))
-                   FROM work_executions we WHERE we.id = ?1",
+                "SELECT COALESCE(we.model, edd.model, (SELECT t.model_override FROM tasks t WHERE t.id = we.work_item_id))
+                   FROM work_executions we
+                   LEFT JOIN execution_driver_decisions edd ON edd.execution_id = we.id
+                  WHERE we.id = ?1",
                 [execution_id],
                 |r| r.get(0),
             )

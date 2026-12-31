@@ -55,19 +55,47 @@ pub fn assert_successful_prompt(journal: &Path) -> Result<()> {
     anyhow::bail!("no successful reply to the initial prompt in {}", journal.display())
 }
 
-pub fn assert_openrouter_request(state: &Path) -> Result<()> {
+pub fn assert_openrouter_request(state: &Path, home: &Path) -> Result<()> {
     let peer: Value = serde_json::from_slice(&fs::read(state)?)?;
-    // The peer records an error for a wrong path, key, model or provider policy.
+    // The peer records an error for a wrong path, key, model or provider invariant.
     ensure!(peer["errors"] == serde_json::json!([]), "{peer}");
+    let policy: Value =
+        serde_json::from_slice(&fs::read(home.join("openrouter-policy.json")).context("openrouter-policy.json")?)?;
+    let expected = policy
+        .get("provider")
+        .context("driver-written provider policy")?
+        .as_object()
+        .context("provider object")?;
+    let requests = peer["requests"].as_array().context("request bodies")?;
     ensure!(
-        peer["requests"]
+        requests.iter().any(|request| {
+            let Some(provider) = request.get("provider").and_then(Value::as_object) else {
+                return false;
+            };
+            provider.get("zdr") == expected.get("zdr")
+                && provider.get("data_collection") == expected.get("data_collection")
+                && provider.get("only") == expected.get("only")
+                && provider.get("allow_fallbacks") == expected.get("allow_fallbacks")
+                && provider.get("quantizations") == expected.get("quantizations")
+                && provider.get("order").is_none_or(|order| {
+                    let mut ranked = order.as_array().cloned().unwrap_or_default();
+                    let mut only = provider
+                        .get("only")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    ranked.sort_by_key(|tag| tag.to_string());
+                    only.sort_by_key(|tag| tag.to_string());
+                    ranked == only
+                })
+        }),
+        "no request matched the driver-written policy {policy}: {peer}"
+    );
+    ensure!(
+        requests.iter().any(|request| request["messages"]
             .as_array()
-            .context("request bodies")?
-            .iter()
-            .any(|request| request["messages"]
-                .as_array()
-                .is_some_and(|messages| messages.iter().any(|message| message["role"] == "user"
-                    && message["content"].to_string().contains("Reply with contract complete")))),
+            .is_some_and(|messages| messages.iter().any(|message| message["role"] == "user"
+                && message["content"].to_string().contains("Reply with contract complete")))),
         "dispatched brief did not reach the model: {peer}"
     );
     Ok(())

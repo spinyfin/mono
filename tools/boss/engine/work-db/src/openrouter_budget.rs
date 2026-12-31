@@ -221,9 +221,8 @@ fn provider_row_tokens(row: &ProviderRow) -> PricedTokens {
 }
 
 /// The model a run is priced at: the first recorded name the table knows. A run
-/// that records no model is DeepSeek (runs predating the second model); one that
-/// records only unknown names is priced at the dearest model, so it cannot
-/// understate spend.
+/// that records no model is priced as DeepSeek. One that records only unknown
+/// names is priced at the dearest model, so it cannot understate spend.
 fn resolve_run_model(run: &RunRow) -> &'static OpenRouterModel {
     let mut recorded = [run.run_model.as_deref(), run.execution_model.as_deref()]
         .into_iter()

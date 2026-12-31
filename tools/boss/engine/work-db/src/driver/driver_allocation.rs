@@ -134,6 +134,11 @@ pub(crate) fn openrouter_traffic_allocation_enabled(conn: &Connection) -> Result
     metadata_flag_enabled(conn, boss_feature_flags::OPENROUTER_TRAFFIC_ALLOCATION_FLAG)
 }
 
+/// Mirror of the `openrouter_model_scoped_holds` kill switch. Absent is on.
+pub(crate) fn openrouter_model_scoped_holds_enabled(conn: &Connection) -> Result<bool> {
+    metadata_flag_enabled(conn, boss_feature_flags::OPENROUTER_MODEL_SCOPED_HOLDS_FLAG)
+}
+
 /// Default-off 5% Bedrock OpenCode route trial. Absent is off: only an
 /// explicit `"true"` metadata mirror enrolls families. Key, share, candidate
 /// and eligibility live on the collected [`boss_feature_flags::RouteTrialSpec`].

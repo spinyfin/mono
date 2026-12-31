@@ -184,7 +184,7 @@ fn resolve_openrouter_model(model: Option<&str>) -> anyhow::Result<&'static supe
         Some(requested) => super::openrouter_models::find(requested)
             .ok_or_else(|| anyhow::anyhow!("unsupported OpenRouter model {requested:?}"))?,
     };
-    // Models added since the original DeepSeek trial never run unchecked.
+    // Only DeepSeek may run with the response host check off.
     ensure!(
         definition.spec.id == super::openrouter_models::DEEPSEEK_FLASH_MODEL || super::openrouter::host_check_enabled(),
         "OpenRouter model {:?} is refused while the {} feature flag is off: it may only run with the response host check",
@@ -245,27 +245,22 @@ fn provision_home(
         profile.transcript_namespace,
         run_id,
     )?;
+    let provisioned = match openrouter_model {
+        Some(model) => ProvisionedModel::OpenRouter(model),
+        None => ProvisionedModel::Profile(model_spec),
+    };
     let state = runtime_state_for_in(
         context.scoped_socket_homes_root.as_deref(),
         &home,
         workspace,
         sessions.join("acp-journal.jsonl"),
-        model_spec.option,
+        provisioned.spec().option,
     );
     crate::initial_prompt::write_private(
         &home.join(RUNTIME_STATE_FILE),
         &serde_json::to_vec(&state).context("serializing opencode runtime state")?,
     )?;
-    let result = provision_in_with(
-        profile,
-        &home,
-        workspace,
-        run_id,
-        token,
-        context,
-        openrouter_model,
-        model_spec,
-    );
+    let result = provision_in_with(profile, &home, workspace, run_id, token, context, provisioned);
     if result.is_err() {
         let _ = reclaim_in(root, &home);
     }
@@ -429,6 +424,31 @@ impl ProvisionContext {
     }
 }
 
+/// The model written into a provisioned home: an OpenRouter definition, or
+/// the profile's own spec (Bedrock, and OpenRouter callers that already
+/// resolved through [`resolve_model_spec`]).
+#[derive(Clone, Copy)]
+enum ProvisionedModel<'a> {
+    OpenRouter(&'static super::openrouter_models::OpenRouterModel),
+    Profile(&'a OpencodeModelSpec),
+}
+
+impl<'a> ProvisionedModel<'a> {
+    fn spec(self) -> &'a OpencodeModelSpec {
+        match self {
+            Self::OpenRouter(model) => &model.spec,
+            Self::Profile(spec) => spec,
+        }
+    }
+
+    fn openrouter(self) -> Option<&'static super::openrouter_models::OpenRouterModel> {
+        match self {
+            Self::OpenRouter(model) => Some(model),
+            Self::Profile(_) => None,
+        }
+    }
+}
+
 #[cfg(test)]
 pub(super) fn provision_in(
     home: &Path,
@@ -443,12 +463,10 @@ pub(super) fn provision_in(
         run_id,
         token,
         &ProvisionContext::resolve(&BEDROCK_PROFILE)?,
-        None,
-        &BEDROCK_PROFILE.model,
+        ProvisionedModel::Profile(&BEDROCK_PROFILE.model),
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn provision_in_with(
     profile: &OpencodeProviderProfile,
     home: &Path,
@@ -456,8 +474,7 @@ fn provision_in_with(
     run_id: &str,
     token: &str,
     context: &ProvisionContext,
-    openrouter_model: Option<&'static super::openrouter_models::OpenRouterModel>,
-    model_spec: &OpencodeModelSpec,
+    model: ProvisionedModel<'_>,
 ) -> anyhow::Result<OpencodeRuntimeState> {
     let host_tools = &context.host_tools;
     for leaf in ["home", "xdg/config/opencode", "xdg/data", "xdg/cache", "xdg/state"] {
@@ -479,16 +496,17 @@ fn provision_in_with(
     crate::initial_prompt::write_private(&home.join(profile.credential_filename), token.as_bytes())?;
     crate::initial_prompt::write_private(&home.join(profile.shared_plugin_filename), profile.shared_plugin_bytes)?;
     crate::initial_prompt::write_private(&home.join(profile.plugin_filename), profile.plugin_bytes)?;
-    if let Some(model) = openrouter_model {
+    if let Some(openrouter) = model.openrouter() {
         crate::initial_prompt::write_private(
             &home.join("openrouter-policy.json"),
             &serde_json::to_vec_pretty(&super::openrouter_models::policy_for(
-                model,
+                openrouter,
                 context.endpoint_override.as_deref(),
                 super::openrouter::host_check_enabled(),
             ))?,
         )?;
     }
+    let model_spec = model.spec();
     let config = home.join("xdg/config/opencode");
     crate::initial_prompt::write_private(
         &config.join("opencode.json"),
