@@ -65,6 +65,20 @@ public final class DiffNSView: NSView {
     /// when `showsMoves` is false.
     public var moves: DiffMoves { model?.moves ?? .empty }
 
+    /// Names to mark, on lines of `document`. They are not checked against the
+    /// text, so replace them along with the document. Empty by default, when the
+    /// view tracks no pointer movement and does no work for them.
+    public var annotations: [DiffAnnotation] = [] {
+        didSet {
+            if annotations != oldValue { canvas.setAnnotations(annotations) }
+        }
+    }
+
+    /// What the user does with `annotations`, and when to close what a host
+    /// opened for it. Called on the main actor as it happens, possibly while the
+    /// view is laying out: do not change the view from `dismissed`.
+    public var onAnnotationEvent: ((DiffAnnotationEvent) -> Void)?
+
     /// The file at the top of the view, or the last one `scroll(to:)` asked for
     /// until the view scrolls again.
     public private(set) var visibleFile: DiffFileID?
@@ -77,6 +91,7 @@ public final class DiffNSView: NSView {
         didSet {
             canvas.layoutModel = model
             stickyHeader.layoutModel = model
+            canvas.dismissAnnotations(.geometryChanged)
         }
     }
     /// Kept while the offset stays put, so a file too near the end to reach the
@@ -93,6 +108,8 @@ public final class DiffNSView: NSView {
     /// The widest text seen, which sizes horizontal scrolling.
     private var textWidth: CGFloat = 0
     private var lastOriginX: CGFloat = 0
+    /// Tells a scroll from a resize.
+    private var lastClipBounds = CGRect.zero
     private var measuring = false
     /// Set while the content has changed but the offset is not yet where it
     /// belongs, so no file is reported for it.
@@ -165,6 +182,8 @@ public final class DiffNSView: NSView {
             guard let self else { return }
             window?.makeFirstResponder(self)
         }
+        canvas.onAnnotationEvent = { [weak self] in self?.onAnnotationEvent?($0) }
+        canvas.onPerformAnnotation = { [weak self] in self?.performAnnotation($0, by: .accessibility) ?? false }
         stickyHeader.onClick = { [weak self] in self?.toggle(file: $0) }
         stickyHeader.onClickSourceFile = { [weak self] in self?.scroll(to: $0) }
         canvas.onWiderContent = { [weak self] width in
@@ -305,7 +324,14 @@ public final class DiffNSView: NSView {
         flushDeferredWrapping()
     }
 
+    public override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil { canvas.dismissAnnotations(.geometryChanged) }
+    }
+
     private func reload() {
+        canvas.dismissAnnotations(.documentChanged)
+        canvas.annotations.focused = nil
         let previous = model
         let top = scrollView.contentView.bounds.minY
         let anchor = previous.flatMap { old in
@@ -545,6 +571,13 @@ public final class DiffNSView: NSView {
     }
 
     @objc private func clipDidChange() {
+        let bounds = scrollView.contentView.bounds
+        if bounds.size != lastClipBounds.size {
+            canvas.dismissAnnotations(.geometryChanged)
+        } else if bounds.origin != lastClipBounds.origin {
+            canvas.dismissAnnotations(.scrolled)
+        }
+        lastClipBounds = bounds
         // Scroll bars that take space resize the clip view as they come and go.
         if canvas.frame.size != canvasSize { updateGeometry() }
         if let model, !model.staleWrappingFiles.isEmpty {

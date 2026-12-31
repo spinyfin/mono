@@ -54,12 +54,44 @@ Clicking the text gives the view the keyboard; a host can also make it first res
 | `n`, `p`                                                               | Next or previous hunk (`showNextHunk`, `showPreviousHunk`)          |
 | Shift with arrows, Home, End or Page keys; also with Option or Command | Extend the selection by character, line, word, line end or document |
 | Command-A, Command-C                                                   | Select all, copy                                                    |
+| `a`, Shift-A, Return, Escape                                           | With [annotations](#name-annotations): move, open, dismiss          |
 
 The file and hunk commands and `copy` are Objective-C actions, so host menu items can send them up the responder chain. Without a selection, extending starts at the first line fully in view. Side by side, that is in the new column unless only the old one has a line there, and Command-A takes the selection's column, or else the new one.
 
 VoiceOver gets an element for each row in view. A source line reads its line number, whether it was added, removed, moved or unchanged, and its text; a deleted line uses its old number. A moved line also reads the partner file and line. Side by side, a row holding a deletion and an addition reads both. A file header reads the path, status, counts and state, and pressing it collapses or expands the file. Pressing a move label jumps to the other end.
 
 Only rows in the area being redrawn are laid out and drawn, and only lines near the viewport stay cached. Changed words and the widest line are computed off the main thread. A line is cut at 4,096 UTF-16 units.
+
+### Name annotations
+
+A host can mark names in the source text and hear what the user does with them, for example to show a card explaining a name. It is opt-in: with no annotations the view draws, scrolls and selects as before, tracks no pointer movement and does no work for them.
+
+```swift
+view.annotations = [DiffAnnotation(id: "parse", address: address, range: 4..<9)]
+view.onAnnotationEvent = { event in
+    switch event {
+    case let .hoverEntered(target): // start a delay, then show a card by target.rect
+    case let .hoverExited(target): // cancel the delay
+    case let .activated(target, _): // show the card now, and keep it
+    case .dismissed: // close whatever is open
+    }
+}
+```
+
+`DiffView` takes the same two as `annotations:` and `onAnnotationEvent:`, and delivers events a turn of the main actor after they happen.
+
+An annotation has a `DiffLineAddress` (file, old or new side, line number), a text range and an identifier, which the viewer returns and never interprets. The range counts UTF-16 code units from the start of the line's text, decoded from UTF-8 and without the patch's `+`, `-` or space prefix or the line terminator, so `"a😀b"` has `b` at `3..<4`. A range that splits a surrogate pair, combining sequence or joined emoji is widened to whole characters. It is clipped to the part of the line that is drawn (lines are cut at 4,096 units); an empty result, or a line that is not shown (collapsed, or outside the diff), marks nothing. A context line has an address on each side: unified diffs show both, and side by side each shows in its own column.
+
+A marked name gets a dotted line beneath it; syntax colours and changed-word backgrounds stay. `target.rect` is the visible part of the name in the coordinates of the `DiffNSView` or `DiffView`, with the origin at the top left and y growing downwards: what lies under a gutter, the other column or the sticky header is cut off. A wrapped name has one rectangle per visual line, and the event reports the one under the pointer, or else the first in view. A plain single click activates; dragging from a name selects text as usual, and double and triple clicks still select.
+
+The host owns:
+
+- What an identifier means, and everything it shows for it.
+- Any hover delay, and whether a card stays after `hoverExited` (a pointer moving onto the host's own card ends the hover).
+- Closing what it opened on `dismissed`. Its rectangle is stale: the view scrolled, or the document, mode, annotations or geometry changed, or the user pressed Escape. It is sent once, only after a target was reported, and may arrive while the view is laying out, so do not change the view in response. A hover that a dismissal ends gets no `hoverExited`.
+- Replacing `annotations` along with `document`. They are matched by address alone and are not checked against the text.
+
+With annotations set, `a` and Shift-A move to the next or previous marked name (`showNextAnnotation`, `showPreviousAnnotation`), scrolling to it and outlining it, Return activates it (`activateAnnotation`), and Escape dismisses. The actions are Objective-C, so hosts can also offer them in menus, which makes them discoverable. VoiceOver gets an "Open _name_" action on each row for each marked name in it.
 
 ### Syntax highlighting and file contents
 

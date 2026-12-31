@@ -16,6 +16,7 @@ extension DiffNSView {
     /// files. A selection belongs to the old layout's columns and is dropped.
     func changeMode() {
         guard let old = model else { return }
+        canvas.dismissAnnotations(.modeChanged)
         let clip = scrollView.contentView.bounds
         var kept = modeAnchor
         // Until the view scrolls, switching back returns to exactly the same

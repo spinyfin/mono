@@ -138,6 +138,8 @@ extension DiffCanvasView {
             element.setAccessibilityValue(description)
         }
         element.setAccessibilityParent(self)
+        let actions = annotationActions(for: row)
+        if !actions.isEmpty { element.setAccessibilityCustomActions(actions) }
         return element
     }
 

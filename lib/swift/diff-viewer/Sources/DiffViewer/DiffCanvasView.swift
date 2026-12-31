@@ -22,6 +22,11 @@ package final class DiffCanvasView: NSView {
     /// How much of the top of the view the sticky header hides.
     var coveredHeight: CGFloat = 0
     var accessibilityElements: [DiffRowPosition: NSAccessibilityElement] = [:]
+    var annotations = DiffAnnotationState()
+    var annotationTracking: NSTrackingArea?
+    var onAnnotationEvent: ((DiffAnnotationEvent) -> Void)?
+    /// Scrolls to a mark and activates it, for VoiceOver.
+    var onPerformAnnotation: ((DiffMark) -> Bool)?
     var onMouseDown: (() -> Void)?
     var onClickHeader: ((Int) -> Void)?
     var onClickMoveLabel: ((DiffLineAddress) -> Void)?
@@ -146,8 +151,10 @@ package final class DiffCanvasView: NSView {
             let length = laidOut.text.isTruncated ? Int.max : laidOut.text.string.utf16.count
             selected = selection.span(at: position, length: length)
         }
+        let marks = annotations.indices(of: line, in: layout.diffFile(at: position.file).id, column: column.side)
+            .map { (range: annotations.items[$0].range, focused: annotations.focused == $0) }
         return painter.drawCode(line, laidOut, words: words, selected: selected, moved: moved, moveLabel: moveLabel,
-                                in: column, of: row)
+                                marks: marks, in: column, of: row)
     }
 
     /// The line as drawn and hit-tested, in whatever colour is known for it.
@@ -186,6 +193,7 @@ package final class DiffCanvasView: NSView {
         } else if layoutModel?.headerFile(atOffset: point.y) != nil {
             click(at: point)
         } else {
+            pressAnnotation(at: point, event: event)
             beginSelection(at: point, clickCount: event.clickCount,
                            extending: event.modifierFlags.contains(.shift), event: event)
         }
