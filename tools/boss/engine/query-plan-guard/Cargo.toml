@@ -1,0 +1,9 @@
+[package]
+name = "boss-query-plan-guard"
+version.workspace = true
+edition.workspace = true
+workspace = "../../../.."
+
+[dependencies]
+boss-work-db = { path = "../work-db" }
+rusqlite = { workspace = true }

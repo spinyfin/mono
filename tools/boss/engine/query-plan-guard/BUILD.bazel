@@ -1,0 +1,29 @@
+load("@mono_crates_rs//boss-query-plan-guard:data.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+rust_library(
+    name = "query-plan-guard",
+    testonly = True,
+    srcs = ["src/lib.rs"],
+    crate_name = "boss_query_plan_guard",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//tools/boss/engine/core:__pkg__"],
+    deps = [
+        "//tools/boss/engine/work-db",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)
+
+rust_test(
+    name = "query_plan_guard_test",
+    size = "small",
+    crate = ":query-plan-guard",
+    edition = "2024",
+    deps = all_crate_deps(
+        cargo_only = True,
+        normal_dev = True,
+    ),
+)

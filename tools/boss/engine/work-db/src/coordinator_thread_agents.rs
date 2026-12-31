@@ -9,6 +9,18 @@ pub struct CoordinatorThreadAgentEvidence {
     pub agents: BTreeMap<String, CoordinatorChatItem>,
 }
 
+pub(crate) const SUBAGENT_THREAD_IDS_BY_GENERATION_SQL: &str = "SELECT DISTINCT t.id FROM coordinator_threads t
+                     JOIN coordinator_thread_links l ON l.thread_id=t.id
+                     WHERE t.status='active' AND l.target_kind='subagent'
+                       AND l.target_id>=?1 AND l.target_id<?2
+                     ORDER BY t.id";
+
+pub(crate) const AGENT_ITEMS_BY_SESSION_SQL: &str = "SELECT i.item_seq,i.item_json FROM coordinator_history_items i
+             INDEXED BY coordinator_history_items_agent_session_idx
+             WHERE i.session_id=?1 AND i.item_kind='agent'
+               AND json_extract(i.item_json,'$.kind.session_id')=?2
+             ORDER BY i.item_seq";
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Open threads linked to native children, optionally restricted to one chat
@@ -25,15 +37,9 @@ impl WorkDb {
                 // prefix under BINARY collation.
                 let start = format!("{generation_id}:");
                 let end = format!("{generation_id};");
-                conn.prepare(
-                    "SELECT DISTINCT t.id FROM coordinator_threads t
-                     JOIN coordinator_thread_links l ON l.thread_id=t.id
-                     WHERE t.status='active' AND l.target_kind='subagent'
-                       AND l.target_id>=?1 AND l.target_id<?2
-                     ORDER BY t.id",
-                )?
-                .query_map(params![start, end], |r| r.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?
+                conn.prepare(SUBAGENT_THREAD_IDS_BY_GENERATION_SQL)?
+                    .query_map(params![start, end], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
             }
             None => conn
                 .prepare(
@@ -47,13 +53,7 @@ impl WorkDb {
         };
         let mut session_stmt =
             conn.prepare("SELECT session_id FROM coordinator_history_sessions WHERE generation_id=?1")?;
-        let mut item_stmt = conn.prepare(
-            "SELECT i.item_seq,i.item_json FROM coordinator_history_items i
-             INDEXED BY coordinator_history_items_agent_session_idx
-             WHERE i.session_id=?1 AND i.item_kind='agent'
-               AND json_extract(i.item_json,'$.kind.session_id')=?2
-             ORDER BY i.item_seq",
-        )?;
+        let mut item_stmt = conn.prepare(AGENT_ITEMS_BY_SESSION_SQL)?;
         let mut sessions: HashMap<String, Option<String>> = HashMap::new();
         let mut evidence = Vec::new();
         for id in ids {

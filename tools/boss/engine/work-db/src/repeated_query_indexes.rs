@@ -11,80 +11,89 @@ use super::{Connection, Result};
 
 pub(super) const MIGRATION_ID: &str = "20261231_2152_repeated_query_indexes";
 
-pub(super) const INDEXES_SQL: &str = "
-    CREATE INDEX IF NOT EXISTS gatekeeper_followup_proposals_by_item_idx
-        ON gatekeeper_events(work_item_id)
-        WHERE trigger_kind = 'followup_proposals';
-    CREATE INDEX IF NOT EXISTS gatekeeper_followup_proposals_resolved_at_idx
-        ON gatekeeper_events(CAST(resolved_at AS INTEGER))
-        WHERE trigger_kind = 'followup_proposals' AND state = 'resolved';
-    CREATE INDEX IF NOT EXISTS attention_groups_open_followup_idx
-        ON attention_groups(CAST(created_at AS INTEGER), id)
-        WHERE kind = 'followup' AND state IN ('open', 'partially_answered');
-    CREATE INDEX IF NOT EXISTS host_clock_samples_execution_session_trigger_idx
-        ON host_clock_samples(execution_id, session_id, trigger)
-        WHERE execution_id IS NOT NULL;
-    CREATE INDEX IF NOT EXISTS coordinator_history_items_agent_session_idx
-        ON coordinator_history_items(session_id, json_extract(item_json, '$.kind.session_id'))
-        WHERE item_kind = 'agent';
-    CREATE INDEX IF NOT EXISTS idx_coord_thread_links_target_id
-        ON coordinator_thread_links(target_id);";
+/// Single source of truth for every index created, analyzed, and verified by
+/// this migration: `(index_name, create_index_columns_and_predicate)`.
+const INDEX_DEFS: &[(&str, &str)] = &[
+    (
+        "gatekeeper_followup_proposals_by_item_idx",
+        "ON gatekeeper_events(work_item_id) WHERE trigger_kind = 'followup_proposals'",
+    ),
+    (
+        "gatekeeper_followup_proposals_resolved_at_idx",
+        "ON gatekeeper_events(CAST(resolved_at AS INTEGER)) WHERE trigger_kind = 'followup_proposals' AND state = 'resolved'",
+    ),
+    (
+        "attention_groups_open_followup_idx",
+        "ON attention_groups(CAST(created_at AS INTEGER), id) WHERE kind = 'followup' AND state IN ('open', 'partially_answered')",
+    ),
+    (
+        "host_clock_samples_execution_session_trigger_idx",
+        "ON host_clock_samples(execution_id, session_id, trigger) WHERE execution_id IS NOT NULL",
+    ),
+    (
+        "coordinator_history_items_agent_session_idx",
+        "ON coordinator_history_items(session_id, json_extract(item_json, '$.kind.session_id')) WHERE item_kind = 'agent'",
+    ),
+    (
+        "idx_coord_thread_links_target_id",
+        "ON coordinator_thread_links(target_id)",
+    ),
+];
 
-const ANALYZE_SQL: &str = "
-    ANALYZE gatekeeper_followup_proposals_by_item_idx;
-    ANALYZE gatekeeper_followup_proposals_resolved_at_idx;
-    ANALYZE attention_groups_open_followup_idx;
-    ANALYZE host_clock_samples_execution_session_trigger_idx;
-    ANALYZE coordinator_history_items_agent_session_idx;
-    ANALYZE idx_coord_thread_links_target_id;";
+fn build_indexes_sql() -> String {
+    INDEX_DEFS
+        .iter()
+        .map(|(name, spec)| format!("CREATE INDEX IF NOT EXISTS {name} {spec};"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn build_analyze_sql() -> String {
+    INDEX_DEFS
+        .iter()
+        .map(|(name, _)| format!("ANALYZE {name};"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
 
 pub(super) fn migrate(conn: &Connection) -> Result<()> {
-    crate::recurring_read_indexes::apply_with_stat1_guard(conn, INDEXES_SQL, ANALYZE_SQL)
+    let indexes_sql = build_indexes_sql();
+    let analyze_sql = build_analyze_sql();
+    crate::recurring_read_indexes::apply_with_stat1_guard(conn, &indexes_sql, &analyze_sql)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const EXPECTED_INDEXES: &[&str] = &[
-        "gatekeeper_followup_proposals_by_item_idx",
-        "gatekeeper_followup_proposals_resolved_at_idx",
-        "attention_groups_open_followup_idx",
-        "host_clock_samples_execution_session_trigger_idx",
-        "coordinator_history_items_agent_session_idx",
-        "idx_coord_thread_links_target_id",
-    ];
+    fn expected_index_names() -> Vec<String> {
+        let mut names: Vec<String> = INDEX_DEFS.iter().map(|(name, _)| (*name).to_owned()).collect();
+        names.sort();
+        names
+    }
 
     fn existing_indexes(conn: &Connection) -> Vec<String> {
-        conn.prepare(
-            "SELECT name FROM sqlite_master
-             WHERE type = 'index' AND name IN (
-                 'gatekeeper_followup_proposals_by_item_idx',
-                 'gatekeeper_followup_proposals_resolved_at_idx',
-                 'attention_groups_open_followup_idx',
-                 'host_clock_samples_execution_session_trigger_idx',
-                 'coordinator_history_items_agent_session_idx',
-                 'idx_coord_thread_links_target_id'
-             )
-             ORDER BY name",
-        )
-        .unwrap()
-        .query_map([], |row| row.get::<_, String>(0))
-        .unwrap()
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .unwrap()
+        let names = expected_index_names();
+        let placeholders = std::iter::repeat_n("?", names.len()).collect::<Vec<_>>().join(", ");
+        let sql =
+            format!("SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ({placeholders}) ORDER BY name");
+        conn.prepare(&sql)
+            .unwrap()
+            .query_map(rusqlite::params_from_iter(names.iter()), |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
     }
 
     #[test]
     fn upgrade_recreates_repeated_query_indexes_and_records_migration() {
         let (dir, db) = crate::test_support::open_db();
         let path = db.path().to_path_buf();
+        let expected = expected_index_names();
         {
             let conn = db.connect().unwrap();
-            let mut expected = EXPECTED_INDEXES.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
-            expected.sort();
             assert_eq!(existing_indexes(&conn), expected);
-            for index in EXPECTED_INDEXES {
+            for (index, _) in INDEX_DEFS {
                 conn.execute_batch(&format!("DROP INDEX {index}")).unwrap();
             }
             conn.execute("DELETE FROM schema_migrations WHERE id = ?1", [MIGRATION_ID])
@@ -95,8 +104,6 @@ mod tests {
 
         let upgraded = crate::test_support::open_with_cached_schema(path).unwrap();
         let conn = upgraded.connect().unwrap();
-        let mut expected = EXPECTED_INDEXES.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
-        expected.sort();
         assert_eq!(existing_indexes(&conn), expected);
         let applied: i64 = conn
             .query_row(
@@ -113,27 +120,17 @@ mod tests {
     fn repeated_query_plans_use_new_indexes_and_avoid_unbounded_scans() {
         let (dir, db) = crate::test_support::open_db();
         let conn = db.connect().unwrap();
-        let plan_of = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> Vec<String> {
-            conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
-                .unwrap()
-                .query_map(params, |row| row.get::<_, String>(3))
-                .unwrap()
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .unwrap()
+        let plan_of = |sql: &str| -> Vec<String> {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let mut rows = stmt.raw_query();
+            let mut steps = Vec::new();
+            while let Some(row) = rows.next().unwrap() {
+                steps.push(row.get::<_, String>(3).unwrap());
+            }
+            steps
         };
 
-        let followup_groups_plan = plan_of(
-            "SELECT g.id, COALESCE(g.association_task_id, g.source_task_id)
-             FROM attention_groups g
-             WHERE g.kind = 'followup'
-               AND g.state IN ('open', 'partially_answered')
-               AND EXISTS (
-                   SELECT 1 FROM attentions a
-                   WHERE a.group_id = g.id AND a.answer_state = 'open'
-               )
-             ORDER BY CAST(g.created_at AS INTEGER) ASC, g.id ASC",
-            &[],
-        );
+        let followup_groups_plan = plan_of(crate::gatekeeper::FOLLOWUP_CANDIDATE_GROUPS_SQL);
         assert!(
             followup_groups_plan
                 .iter()
@@ -141,13 +138,7 @@ mod tests {
             "{followup_groups_plan:#?}"
         );
 
-        let followup_prior_plan = plan_of(
-            "SELECT original_payload_json FROM gatekeeper_events INDEXED BY gatekeeper_followup_proposals_by_item_idx
-             WHERE work_item_id = ?1
-               AND trigger_kind = 'followup_proposals'
-               AND COALESCE(disposition, '') != 'superseded_by_newer_event'",
-            &[&"task_1"],
-        );
+        let followup_prior_plan = plan_of(crate::gatekeeper::FOLLOWUP_PRIOR_PAYLOADS_SQL);
         assert!(
             followup_prior_plan
                 .iter()
@@ -156,13 +147,7 @@ mod tests {
             "{followup_prior_plan:#?}"
         );
 
-        let followup_resolved_plan = plan_of(
-            "SELECT COUNT(*) FROM gatekeeper_events
-             WHERE trigger_kind = 'followup_proposals'
-               AND state = 'resolved'
-               AND CAST(resolved_at AS INTEGER) >= ?1",
-            &[&0i64],
-        );
+        let followup_resolved_plan = plan_of(crate::gatekeeper::FOLLOWUP_RESOLVED_SINCE_SQL);
         assert!(
             followup_resolved_plan
                 .iter()
@@ -170,20 +155,7 @@ mod tests {
             "{followup_resolved_plan:#?}"
         );
 
-        let host_timing_plan = plan_of(
-            "SELECT we.id FROM work_executions we INDEXED BY work_executions_ready_idx
-             WHERE COALESCE(we.host_id, 'local') = ?1
-               AND we.status IN ('running', 'waiting_human')
-               AND NOT EXISTS (
-                   SELECT 1 FROM host_clock_samples s INDEXED BY host_clock_samples_execution_session_trigger_idx
-                    WHERE s.execution_id IS NOT NULL
-                      AND s.execution_id = we.id
-                      AND s.session_id = ?2
-                      AND s.trigger IN ('execution_start', 'execution_recovery', 'execution_uncertain')
-               )
-             ORDER BY we.started_at ASC, we.id ASC",
-            &[&"local", &"sess_1"],
-        );
+        let host_timing_plan = plan_of(crate::host_timing::LIVE_EXECUTIONS_MISSING_START_SAMPLES_SQL);
         assert!(
             host_timing_plan
                 .iter()
@@ -197,28 +169,14 @@ mod tests {
             "{host_timing_plan:#?}"
         );
 
-        let coord_agent_ids_plan = plan_of(
-            "SELECT DISTINCT t.id FROM coordinator_threads t
-             JOIN coordinator_thread_links l ON l.thread_id = t.id
-             WHERE t.status = 'active' AND l.target_kind = 'subagent'
-               AND l.target_id >= ?1 AND l.target_id < ?2
-             ORDER BY t.id",
-            &[&"gen1:", &"gen1;"],
-        );
+        let coord_agent_ids_plan = plan_of(crate::coordinator_thread_agents::SUBAGENT_THREAD_IDS_BY_GENERATION_SQL);
         assert!(
             coord_agent_ids_plan.iter().any(|step| step
                 .contains("idx_coord_thread_links_by_target (target_kind=? AND target_id>? AND target_id<?)")),
             "{coord_agent_ids_plan:#?}"
         );
 
-        let coord_agent_items_plan = plan_of(
-            "SELECT i.item_json FROM coordinator_history_items i INDEXED BY coordinator_history_items_agent_session_idx
-             WHERE i.session_id = ?1
-               AND i.item_kind = 'agent'
-               AND json_extract(i.item_json, '$.kind.session_id') = ?2
-             ORDER BY i.item_seq",
-            &[&"sess_1", &"child_1"],
-        );
+        let coord_agent_items_plan = plan_of(crate::coordinator_thread_agents::AGENT_ITEMS_BY_SESSION_SQL);
         assert!(
             coord_agent_items_plan
                 .iter()
@@ -226,10 +184,8 @@ mod tests {
             "{coord_agent_items_plan:#?}"
         );
 
-        let coord_work_needed_plan = plan_of(
-            "SELECT EXISTS(SELECT 1 FROM coordinator_thread_links WHERE target_id IN (SELECT value FROM json_each(?1)))",
-            &[&"[\"task_1\"]"],
-        );
+        let coord_work_needed_plan =
+            plan_of(crate::coordinator_thread_reconciliation::WORK_RECONCILIATION_LINK_EXISTS_SQL);
         assert!(
             coord_work_needed_plan.iter().any(|step| step
                 .contains("SEARCH coordinator_thread_links USING COVERING INDEX idx_coord_thread_links_target_id")),

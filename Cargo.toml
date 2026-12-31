@@ -118,6 +118,7 @@ members = [
   "tools/boss/engine/execution-runner",
   "tools/boss/engine/worker-settings",
   "tools/boss/engine/pane-summary",
+  "tools/boss/engine/query-plan-guard",
   "tools/boss/engine/execution-contracts",
   "tools/boss/engine/execution-fixture-recipes",
   "tools/boss/engine/driver-home-retention",

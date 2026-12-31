@@ -1,14 +1,25 @@
-//! Automatic guard against unindexed queries on the engine's timers and events.
+//! Query-plan regression guard for engine startup sweeps and recurring queries.
 //!
 //! Starts the real engine (`boss_engine::app::serve`) under
-//! [`StatementRecorder`], seeded with representative rows so timer and event
-//! branches actually execute, lets every startup-fired sweep and event path
-//! run, then checks `EXPLAIN QUERY PLAN` for every distinct SQL statement the
-//! engine executed on any connection. Any new timer, sweep, or event-driven
-//! query is captured and checked automatically without being added to a list.
+//! [`StatementRecorder`] on a database seeded with 250 historical rows per core
+//! table, lets startup-fired background sweeps run, and directly exercises the
+//! recurring follow-up, host-timing, and coordinator-thread query paths whose
+//! timers are delayed or conditional on specific row states.
 //!
-//! Only small bounded configuration tables and explicitly reasoned exceptions
-//! may scan or Bloom-filter.
+//! Checks `EXPLAIN QUERY PLAN` (including parameterized statements via
+//! `raw_query`) for every distinct SQL statement recorded using
+//! `boss_query_plan_guard::check_query_plans`. Fails on:
+//! - full table scans, non-exempt index scans, Bloom filters, or `USING AUTOMATIC`
+//!   indexes over tables not listed in [`BOUNDED_TABLES`] or [`ALLOWED_SCANS`],
+//! - partial indexes not explicitly listed in [`LIVE_SUBSET_INDEXES`],
+//! - unresolved scan targets, and
+//! - prepare/explain failures.
+//!
+//! Note on coverage scope: this test deterministically exercises the startup
+//! sweep pass and the named recurring/conditional query paths listed in
+//! [`REQUIRED_PATHS`], asserting that each contributed at least one recorded
+//! statement. Delayed timers and RPC/hook/worker-event handlers that do not
+//! fire during startup are not automatically triggered by `serve` alone.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,7 +28,7 @@ use anyhow::Result;
 use boss_client::wait_for_socket;
 use boss_engine::app::serve;
 use boss_engine::config::WorkConfig;
-use boss_engine::work::db_diagnostics::statement_recorder::{PlanException, StatementRecorder, check_query_plans};
+use boss_engine::work::db_diagnostics::statement_recorder::StatementRecorder;
 use boss_engine::work::{
     CoordinatorHistoryItemInput, CoordinatorHistorySessionInput, CoordinatorHistoryTurnInput, CreateProductInput,
     WorkDb,
@@ -26,6 +37,7 @@ use boss_protocol::{
     CoordinatorChatAgentItem, CoordinatorChatAgentStatus, CoordinatorChatItem, CoordinatorChatItemKind,
     CoordinatorThreadCreationTrigger, CoordinatorThreadLink, CoordinatorThreadLinkKind, CoordinatorThreadSummary,
 };
+use boss_query_plan_guard::{LiveSubsetIndex, PlanCheckConfig, PlanException, check_query_plans};
 
 mod common;
 use common::STARTUP_TIMEOUT;
@@ -33,233 +45,302 @@ use common::STARTUP_TIMEOUT;
 /// Tables whose row count is bounded by configuration, live workspace slots,
 /// or process-level singletons rather than growing with execution history.
 const BOUNDED_TABLES: &[&str] = &[
-    "auto_merge_control_epoch",
-    "automations",
-    "coordinator_history_import_sources",
-    "coordinator_history_sessions",
-    "coordinator_thread_agent_activity",
-    "coordinator_thread_conversion",
-    "coordinator_thread_requests",
-    "execution_owed_nudges",
-    "external_trackers",
-    "hosts",
-    "idea_short_id_sequences",
-    "merge_freshness_updates",
-    "merge_intent_audit_cursor",
-    "metadata",
-    "metrics_counter",
-    "metrics_gauge",
-    "paired_client_invites",
-    "paired_clients",
-    "parking_audit_sink",
-    "personas",
-    "product_short_id_sequences",
-    "products",
-    "progression_ladder",
-    "progression_network_items",
-    "projects",
-    "question_promotion_notifications",
-    "schema_migrations",
-    "spoke_custody",
-    "spoke_journals",
-    "work_item_file_count_allowances",
+    "auto_merge_control_epoch",           // singleton row (id = 1)
+    "automations",                        // operator-configured automations (tens of rows)
+    "coordinator_history_import_sources", // one row per configured import source
+    "coordinator_thread_agent_activity",  // live active-thread agent status rows only
+    "coordinator_thread_conversion",      // singleton migration marker (id = 1)
+    "execution_owed_nudges",              // active in-flight executions owed a nudge
+    "external_trackers",                  // configured tracker integrations
+    "hosts",                              // registered worker hosts (small fleet)
+    "idea_short_id_sequences",            // one counter row per product
+    "merge_freshness_updates",            // bounded in-flight PR freshness queue
+    "merge_intent_audit_cursor",          // singleton cursor row
+    "metadata",                           // small engine key-value config table
+    "metrics_counter",                    // fixed set of registered metric names
+    "metrics_gauge",                      // fixed set of registered metric names
+    "paired_client_invites",              // pending short-lived invite codes
+    "paired_clients",                     // paired owner devices
+    "parking_audit_sink",                 // singleton/small audit cursor table
+    "personas",                           // configured worker personas
+    "product_short_id_sequences",         // one counter row per product
+    "products",                           // configured products (tens of rows)
+    "progression_ladder",                 // configured progression stages
+    "progression_network_items",          // active progression network entries
+    "projects",                           // active/configured projects
+    "question_promotion_notifications",   // pending promotion notifications
+    "schema_migrations",                  // fixed count of schema migrations
+    "spoke_custody",                      // configured spoke leases
+    "spoke_journals",                     // one row per registered spoke
+    "work_item_file_count_allowances",    // live per-item allowance overrides
+];
+
+/// Partial indexes whose `WHERE` predicate restricts them to a bounded live
+/// subset rather than growing with historical rows.
+const LIVE_SUBSET_INDEXES: &[LiveSubsetIndex] = &[
+    LiveSubsetIndex {
+        name: "attention_groups_open_followup_idx",
+        reason: "Contains only open/partially_answered followup groups.",
+    },
+    LiveSubsetIndex {
+        name: "work_executions_ready_idx",
+        reason: "Contains only non-terminal executions.",
+    },
 ];
 
 /// Explicit, reasoned exceptions for statements that intentionally scan a
-/// table that grows with history. Add entries sparingly and only with a clear
-/// justification (for example, an hourly full-stock retention sweep).
+/// table that grows with history. Each entry states the query's cadence and
+/// what bounds the cost.
 const ALLOWED_SCANS: &[PlanException] = &[
     // Hourly driver-home retention classifies every execution's stored
     // `driver_runtime_state` in a single pass; see `work-db-read-volume.md`.
     PlanException {
-        sql_contains: "driver_runtime_state",
+        sql_contains: "driver_runtime_state IS NOT NULL AND driver_runtime_state != ''",
         table: "work_executions",
-        reason: "Hourly driver-home retention sweep intentionally classifies full execution stock.",
+        reason: "Hourly driver-home retention sweep intentionally classifies all executions with non-empty driver_runtime_state.",
     },
-    // Whole-file backup snapshot or hourly retention/expiry scans that inspect
-    // every row once per hour by design.
+    // Hourly retention/expiry sweeps that inspect every row once per hour by design.
     PlanException {
         sql_contains: "DELETE FROM github_api_calls",
         table: "github_api_calls",
-        reason: "Hourly retention prune over github_api_calls.",
+        reason: "Hourly retention prune deletes expired rows from github_api_calls.",
     },
     PlanException {
         sql_contains: "DELETE FROM board_changes",
         table: "board_changes",
-        reason: "Hourly retention prune over board_changes.",
+        reason: "Hourly retention prune deletes expired rows from board_changes.",
     },
     PlanException {
         sql_contains: "DELETE FROM spoke_ingress",
         table: "spoke_ingress",
-        reason: "Hourly retention prune over spoke_ingress.",
+        reason: "Hourly retention prune deletes expired rows from spoke_ingress.",
     },
     PlanException {
         sql_contains: "DELETE FROM host_commands",
         table: "host_commands",
-        reason: "Hourly retention prune over host_commands.",
+        reason: "Hourly retention prune deletes expired rows from host_commands.",
     },
     PlanException {
-        sql_contains: "pr_review_guide_source_series",
+        sql_contains: "DELETE FROM pr_review_guide_versions WHERE id IN (",
         table: "pr_review_guide_source_series",
-        reason: "Hourly review-guide source retention checks every series.",
+        reason: "Hourly review-guide retention joins terminal series to prune expired versions.",
     },
     PlanException {
-        sql_contains: "FROM pr_review_guide_source_comparisons",
+        sql_contains: "UPDATE pr_review_guide_source_series SET readable_version_id = NULL",
+        table: "pr_review_guide_source_series",
+        reason: "Hourly review-guide retention clears dangling readable_version_id pointers.",
+    },
+    PlanException {
+        sql_contains: "DELETE FROM pr_review_guide_attempts WHERE id IN (",
+        table: "pr_review_guide_source_series",
+        reason: "Hourly review-guide retention joins terminal series to prune expired attempts.",
+    },
+    PlanException {
+        sql_contains: "DELETE FROM pr_review_guide_attempts WHERE status IN (",
+        table: "pr_review_guide_source_series",
+        reason: "Hourly review-guide retention ranks comparisons per series to prune surplus attempts.",
+    },
+    PlanException {
+        sql_contains: "DELETE FROM pr_review_guide_attempts WHERE status IN (",
         table: "pr_review_guide_source_comparisons",
-        reason: "Hourly review-guide source retention checks every comparison.",
+        reason: "Hourly review-guide retention ranks comparisons per series to prune surplus attempts.",
     },
     PlanException {
-        sql_contains: "FROM pr_review_guide_attempts",
+        sql_contains: "DELETE FROM pr_review_guide_attempts WHERE status IN (",
         table: "pr_review_guide_attempts",
-        reason: "Hourly review-guide source retention checks every attempt.",
+        reason: "Hourly review-guide retention deletes unreferenced terminal attempts beyond recent_comparisons.",
     },
     PlanException {
-        sql_contains: "FROM pr_review_guide_versions",
-        table: "pr_review_guide_versions",
-        reason: "Hourly review-guide source retention checks every version.",
+        sql_contains: "DELETE FROM pr_review_guide_source_comparisons WHERE id IN (",
+        table: "pr_review_guide_source_comparisons",
+        reason: "Hourly review-guide retention deletes expired or surplus unreferenced comparisons.",
     },
-    // Pre-existing startup/hourly scans captured by this guard test; outside
-    // the three target queries fixed here.
+    PlanException {
+        sql_contains: "DELETE FROM pr_review_guide_source_comparisons WHERE id IN (",
+        table: "pr_review_guide_source_series",
+        reason: "Hourly review-guide retention joins series to evaluate comparison expiry and recency rank.",
+    },
+    PlanException {
+        sql_contains: "UPDATE pr_review_guide_source_series SET selected_comparison_id = NULL",
+        table: "pr_review_guide_source_series",
+        reason: "Hourly review-guide retention clears dangling selected_comparison_id pointers.",
+    },
+    PlanException {
+        sql_contains: "DELETE FROM pr_review_guide_source_series WHERE NOT EXISTS",
+        table: "pr_review_guide_source_series",
+        reason: "Hourly review-guide retention deletes empty series for terminal roots.",
+    },
     PlanException {
         sql_contains: "SELECT id, kind, parent_task_id FROM tasks",
         table: "tasks",
-        reason: "One-time startup rebuild of dependency cycle members.",
+        reason: "Runs once at engine startup to rebuild dependency cycle members.",
     },
     PlanException {
         sql_contains: "DISTINCT content_digest FROM work_attachments",
         table: "work_attachments",
-        reason: "Hourly attachment retention sweep collects live digests.",
+        reason: "Runs once per hour in attachment retention to collect live content digests.",
     },
     PlanException {
         sql_contains: "FROM work_attachments a LEFT JOIN work_executions e",
         table: "work_attachments",
-        reason: "Hourly attachment retention sweep checks age and byte limits.",
+        reason: "Runs once per hour in attachment retention to enforce age and byte caps.",
     },
     PlanException {
         sql_contains: "INSERT OR IGNORE INTO coordinator_thread_requests",
         table: "coordinator_threads",
-        reason: "One-time conversion inside settle_coordinator_threads.",
+        reason: "Runs once per database inside settle_coordinator_threads conversion guard.",
     },
     PlanException {
         sql_contains: "INSERT OR IGNORE INTO coordinator_thread_requests",
         table: "coordinator_thread_links",
-        reason: "One-time conversion inside settle_coordinator_threads.",
+        reason: "Runs once per database inside settle_coordinator_threads conversion guard.",
     },
     PlanException {
         sql_contains: "FROM coordinator_thread_items i JOIN coordinator_threads t",
         table: "coordinator_threads",
-        reason: "Pre-existing coordinator thread conversion/merge scan.",
+        reason: "Runs during coordinator thread reconciliation; bounded by coordinator threads linked to work items.",
     },
     PlanException {
         sql_contains: "SELECT c.id, COALESCE(c.filed,-1)",
         table: "coordinator_threads",
-        reason: "Pre-existing settle_coordinator_threads scan over non-manual threads.",
+        reason: "Runs on coordinator thread settle passes; evaluates non-manual threads for newly filed work.",
     },
     PlanException {
         sql_contains: "SELECT id FROM coordinator_threads WHERE status IN ('active','reported')",
         table: "coordinator_threads",
-        reason: "Pre-existing coordinator_thread_merge scan over active/reported threads.",
+        reason: "Runs during coordinator thread merge; bounded to open active/reported threads.",
     },
     PlanException {
         sql_contains: "SELECT id FROM coordinator_threads WHERE title_source='seed'",
         table: "coordinator_threads",
-        reason: "Pre-existing coordinator_thread_followup lookup over seed threads.",
+        reason: "Runs during coordinator thread title follow-up; bounded to threads still carrying a seed title.",
     },
     PlanException {
         sql_contains: "WITH open AS ( SELECT t.id, t.status, t.reported_at",
         table: "coordinator_threads",
-        reason: "Pre-existing coordinator_thread_lifecycle sweep over open threads.",
+        reason: "Runs every 60s in thread lifecycle sweep; filters to open non-manual threads.",
     },
     PlanException {
         sql_contains: "WITH open AS ( SELECT t.id, t.status, t.reported_at",
         table: "coordinator_history_turns",
-        reason: "Pre-existing coordinator_thread_lifecycle sweep counts unrelated owner turns.",
+        reason: "Runs every 60s in thread lifecycle sweep; counts unrelated owner turns since open thread activity.",
     },
     PlanException {
         sql_contains: "WITH open AS ( SELECT t.id, t.status, t.reported_at",
         table: "coordinator_history_items",
-        reason: "Pre-existing coordinator_thread_lifecycle sweep checks operator messages.",
+        reason: "Runs every 60s in thread lifecycle sweep; checks operator role inside candidate turns.",
     },
     PlanException {
         sql_contains: "SELECT DISTINCT t.id FROM coordinator_threads t JOIN coordinator_thread_links l ON l.thread_id=t.id WHERE t.status='active' AND l.target_kind='subagent' ORDER BY t.id",
         table: "coordinator_threads",
-        reason: "Startup-only generation=None call in coordinator_thread_agent_evidence.",
+        reason: "Runs at startup only (generation=None) in coordinator_thread_agent_evidence.",
     },
     PlanException {
         sql_contains: "SELECT DISTINCT t.id FROM coordinator_threads t JOIN coordinator_thread_links l ON l.thread_id=t.id WHERE t.status='active' AND l.target_kind='subagent' ORDER BY t.id",
         table: "coordinator_thread_links",
-        reason: "Startup-only generation=None call in coordinator_thread_agent_evidence.",
+        reason: "Runs at startup only (generation=None) in coordinator_thread_agent_evidence.",
     },
     PlanException {
         sql_contains: "work_item_dependencies d JOIN tasks dep ON dep.id = d.dependent_id",
         table: "tasks",
-        reason: "Pre-existing startup/sweep scan in workitems.rs.",
+        reason: "Runs during startup/sweep dependency check in workitems.rs; bounded by active dependency edges.",
     },
     PlanException {
         sql_contains: "SELECT e.id FROM tasks t JOIN work_executions e",
         table: "operator_questions",
-        reason: "Pre-existing scan in declared_incomplete.rs.",
+        reason: "Runs during declared-incomplete sweep; bounded by active incomplete tasks.",
     },
     PlanException {
         sql_contains: "SELECT g.id FROM attention_groups g WHERE g.kind = 'question'",
         table: "attention_groups",
-        reason: "Pre-existing scan in attentions.rs question group cleanup.",
+        reason: "Runs during question attention-group cleanup sweep; scans question groups.",
     },
     PlanException {
         sql_contains: "SELECT i.driver, i.worker_kind, i.failures",
         table: "post_start_pairs",
-        reason: "Pre-existing post_start_streak scan over failure pairs.",
+        reason: "Runs during post-start failure streak sweep; bounded by distinct (driver, worker_kind) failure pairs.",
     },
     PlanException {
         sql_contains: "SELECT i.id, i.approved_head_sha, i.decided_head_sha",
         table: "tasks",
-        reason: "Pre-existing scan in merge_request_ended.rs.",
+        reason: "Runs during merge_request_ended reconciliation; bounded by open approved merge requests.",
     },
     PlanException {
         sql_contains: "SELECT id, cycle_root_id, base_sha",
         table: "pr_review_batches",
-        reason: "Pre-existing scan in light_review_fallback.rs.",
+        reason: "Runs during light_review_fallback sweep; bounded by open review batches.",
     },
     PlanException {
         sql_contains: "SELECT o.work_item_id, root.pr_url, o.first_head FROM pr_family_outcomes",
         table: "tasks",
-        reason: "Pre-existing scan in family_outcomes.rs.",
+        reason: "Runs during family_outcomes sweep; bounded by unsettled PR family outcomes.",
     },
     PlanException {
         sql_contains: "SELECT p.pr_url, p.work_item_id, t.pr_head_observation_generation",
         table: "pr_draft_publications",
-        reason: "Pre-existing scan in draft_publication_watch.rs.",
+        reason: "Runs during draft_publication_watch sweep; bounded by pending draft publications.",
     },
     PlanException {
         sql_contains: "SELECT r.id, COALESCE(NULLIF(e.driver, ''), 'unknown')",
         table: "work_runs",
-        reason: "Pre-existing startup/sweep scan in terminal_run_closure.rs.",
+        reason: "Runs during terminal_run_closure sweep; bounded by unclosed terminal runs.",
     },
     PlanException {
         sql_contains: "FROM tasks t WHERE t.kind IN ('chore', 'project_task'",
         table: "pr_ci_continuations",
-        reason: "Pre-existing scan in output_types.rs.",
+        reason: "Runs during output_types task listing sweep; joins active CI continuations.",
     },
     PlanException {
         sql_contains: "FROM pr_review_batch_members member JOIN pr_review_batches batch",
         table: "work_executions",
-        reason: "Pre-existing scan in review_batches.rs.",
+        reason: "Runs during review_batches sweep; joins active review batch members to executions.",
     },
     PlanException {
         sql_contains: "FROM progression_candidate_clauses",
         table: "dependency_cycle_members",
-        reason: "Pre-existing progression_candidate_clauses view reads cycle member table.",
+        reason: "View reads dependency_cycle_members, which holds only nodes currently participating in a cycle.",
     },
     PlanException {
         sql_contains: "WITH RECURSIVE walk(task_id, current_id, kind, parent_task_id, depth)",
         table: "tasks",
-        reason: "Pre-existing recursive walk in pre_start_failure.rs.",
+        reason: "Runs during pre_start_failure sweep; walks parent links for failing executions.",
     },
     PlanException {
         sql_contains: "UPDATE merge_preparations SET attempt_json =",
         table: "merge_preparations",
-        reason: "One-time startup recovery marking interrupted merge preparations after restart.",
+        reason: "Runs once at engine startup to mark interrupted merge preparations after restart.",
     },
+];
+
+/// Paths that must contribute at least one recorded SQL statement during the
+/// guard run so an unexecuted branch cannot pass silently.
+const REQUIRED_PATHS: &[(&str, &str)] = &[
+    (
+        "followup_candidate_groups",
+        "FROM attention_groups g WHERE g.kind = 'followup'",
+    ),
+    ("followup_prior_payloads", "gatekeeper_followup_proposals_by_item_idx"),
+    ("followup_resolved_since", "CAST(resolved_at AS INTEGER) >= ?1"),
+    (
+        "host_timing_missing_start_samples",
+        "host_clock_samples_execution_session_trigger_idx",
+    ),
+    (
+        "coordinator_agent_ids_by_generation",
+        "l.target_id>=?1 AND l.target_id<?2",
+    ),
+    (
+        "coordinator_agent_items_by_session",
+        "coordinator_history_items_agent_session_idx",
+    ),
+    (
+        "coordinator_work_reconciliation",
+        "FROM coordinator_thread_links WHERE target_id IN",
+    ),
+    (
+        "coordinator_thread_lifecycle_sweep",
+        "WITH open AS ( SELECT t.id, t.status, t.reported_at",
+    ),
 ];
 
 fn seed_representative_db(db_path: std::path::PathBuf) -> Result<()> {
@@ -416,8 +497,8 @@ async fn repeated_engine_queries_do_not_scan_unbounded_tables() -> Result<()> {
     // Give startup-fired sweeps a moment to finish their first pass.
     tokio::time::sleep(Duration::from_secs(2)).await;
 
-    // Also exercise the three recurring/event-driven paths directly on the
-    // running engine's database so conditional branches are guaranteed to run.
+    // Exercise the recurring/conditional paths directly on the running engine's
+    // database so delayed-timer and row-state-gated branches are guaranteed to run.
     let db = WorkDb::open_existing(db_path.clone())?;
     let _ = db.enqueue_pending_followup_batches(4)?;
     let _ = db.count_followup_events_resolved_since(0)?;
@@ -428,6 +509,7 @@ async fn repeated_engine_queries_do_not_scan_unbounded_tables() -> Result<()> {
     let _ = db.coordinator_thread_agent_evidence(None)?;
     let _ = db.coordinator_work_reconciliation_needed(&["task_guard_001".to_owned()])?;
     let _ = db.clear_coordinator_thread_agent_activity_for_generation("guard1", 1_760_000_002_000)?;
+    let _ = db.finish_coordinator_threads(1_760_000_002_000, &|_| None)?;
     drop(db);
 
     join.abort();
@@ -436,18 +518,28 @@ async fn repeated_engine_queries_do_not_scan_unbounded_tables() -> Result<()> {
     let recorded = recorder.snapshot();
     drop(recorder);
 
+    let missing_paths: Vec<&str> = REQUIRED_PATHS
+        .iter()
+        .filter(|(_, needle)| !recorded.iter().any(|rec| rec.sql.contains(needle)))
+        .map(|(name, _)| *name)
+        .collect();
     assert!(
-        recorded.len() > 20,
-        "expected the engine to execute many statements, captured only {}",
+        missing_paths.is_empty(),
+        "expected required query paths to execute and record SQL (captured {} statements), missing: {missing_paths:?}",
         recorded.len()
     );
 
     let inspect = WorkDb::open_read_only(db_path)?;
     let conn = inspect.connect()?;
-    let violations = check_query_plans(&conn, &recorded, BOUNDED_TABLES, ALLOWED_SCANS);
+    let config = PlanCheckConfig {
+        bounded_tables: BOUNDED_TABLES,
+        live_subset_indexes: LIVE_SUBSET_INDEXES,
+        allowlist: ALLOWED_SCANS,
+    };
+    let violations = check_query_plans(&conn, &recorded, &config);
     if !violations.is_empty() {
         let mut msg = format!(
-            "Captured {} statements; found {} unindexed scan/bloom violation(s):\n",
+            "Captured {} statements; found {} unindexed scan/bloom/automatic-index/explain violation(s):\n",
             recorded.len(),
             violations.len()
         );

@@ -2905,6 +2905,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "boss-query-plan-guard"
+version = "0.1.0"
+dependencies = [
+ "boss-work-db",
+ "rusqlite",
+]
+
+[[package]]
 name = "boss-review-fix-brief"
 version = "0.1.0"
 dependencies = [

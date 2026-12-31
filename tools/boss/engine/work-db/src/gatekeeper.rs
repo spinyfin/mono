@@ -1741,6 +1741,27 @@ pub(crate) fn record_gatekeeper_action_in_tx(
 }
 
 #[work_db_boundary::instrument]
+pub(crate) const FOLLOWUP_CANDIDATE_GROUPS_SQL: &str = "SELECT g.id, COALESCE(g.association_task_id, g.source_task_id)
+                 FROM attention_groups g
+                 WHERE g.kind = 'followup'
+                   AND g.state IN ('open', 'partially_answered')
+                   AND EXISTS (
+                       SELECT 1 FROM attentions a
+                       WHERE a.group_id = g.id AND a.answer_state = 'open'
+                   )
+                 ORDER BY CAST(g.created_at AS INTEGER) ASC, g.id ASC";
+
+pub(crate) const FOLLOWUP_PRIOR_PAYLOADS_SQL: &str =
+    "SELECT original_payload_json FROM gatekeeper_events INDEXED BY gatekeeper_followup_proposals_by_item_idx
+                     WHERE work_item_id = ?1
+                       AND trigger_kind = 'followup_proposals'
+                       AND COALESCE(disposition, '') != 'superseded_by_newer_event'";
+
+pub(crate) const FOLLOWUP_RESOLVED_SINCE_SQL: &str = "SELECT COUNT(*) FROM gatekeeper_events
+             WHERE trigger_kind = 'followup_proposals'
+               AND state = 'resolved'
+               AND CAST(resolved_at AS INTEGER) >= ?1";
+
 impl WorkDb {
     /// Fetch a single `gatekeeper_events` row by id.
     pub fn get_gatekeeper_event(&self, event_id: &str) -> Result<Option<GatekeeperEvent>> {
@@ -2222,17 +2243,7 @@ impl WorkDb {
         };
         let mut budget = max_active.saturating_sub(active_event_ids.len());
         let candidate_groups: Vec<(String, Option<String>)> = {
-            let mut stmt = tx.prepare(
-                "SELECT g.id, COALESCE(g.association_task_id, g.source_task_id)
-                 FROM attention_groups g
-                 WHERE g.kind = 'followup'
-                   AND g.state IN ('open', 'partially_answered')
-                   AND EXISTS (
-                       SELECT 1 FROM attentions a
-                       WHERE a.group_id = g.id AND a.answer_state = 'open'
-                   )
-                 ORDER BY CAST(g.created_at AS INTEGER) ASC, g.id ASC",
-            )?;
+            let mut stmt = tx.prepare(FOLLOWUP_CANDIDATE_GROUPS_SQL)?;
             collect_rows(stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?)?
         };
         let mut enqueued = Vec::new();
@@ -2255,12 +2266,7 @@ impl WorkDb {
             // was superseded by a newer event, in which case it never got to
             // triage the follow-ups).
             let prior_payloads: Vec<String> = {
-                let mut stmt = tx.prepare(
-                    "SELECT original_payload_json FROM gatekeeper_events INDEXED BY gatekeeper_followup_proposals_by_item_idx
-                     WHERE work_item_id = ?1
-                       AND trigger_kind = 'followup_proposals'
-                       AND COALESCE(disposition, '') != 'superseded_by_newer_event'",
-                )?;
+                let mut stmt = tx.prepare(FOLLOWUP_PRIOR_PAYLOADS_SQL)?;
                 collect_rows(stmt.query_map([&origin_id], |row| row.get(0))?)?
             };
             let all_covered = open_ids.iter().all(|atn_id| {
@@ -2310,14 +2316,9 @@ impl WorkDb {
     /// Count `followup_proposals` events the background coordinator resolved
     /// (rather than failed open) at or after `since_epoch`.
     pub fn count_followup_events_resolved_since(&self, since_epoch: i64) -> Result<usize> {
-        let count: i64 = self.connect()?.query_row(
-            "SELECT COUNT(*) FROM gatekeeper_events
-             WHERE trigger_kind = 'followup_proposals'
-               AND state = 'resolved'
-               AND CAST(resolved_at AS INTEGER) >= ?1",
-            [since_epoch],
-            |row| row.get(0),
-        )?;
+        let count: i64 = self
+            .connect()?
+            .query_row(FOLLOWUP_RESOLVED_SINCE_SQL, [since_epoch], |row| row.get(0))?;
         Ok(usize::try_from(count).unwrap_or(0))
     }
 
