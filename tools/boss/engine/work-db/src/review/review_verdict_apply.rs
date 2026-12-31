@@ -1018,19 +1018,17 @@ impl WorkDb {
         batch: &boss_protocol::ReviewBatch,
         pr_checker: &dyn PrStateChecker,
     ) -> Result<PreMergeTargetFreshness> {
-        let newer_target: Option<String> = {
-            self.query_opt(
-                "SELECT target_sha FROM pr_review_batches
-                 WHERE cycle_root_id = ?1
-                   AND phase = 'pre_merge'
-                   AND target_sha != ?2
-                   AND (created_at > ?3 OR (created_at = ?3 AND id > ?4))
-                 ORDER BY created_at DESC, id DESC
-                 LIMIT 1",
-                params![batch.cycle_root_id, batch.target_sha, batch.created_at, batch.id],
-                |row| row.get(0),
-            )?
-        };
+        let newer_target: Option<String> = self.query_opt(
+            "SELECT target_sha FROM pr_review_batches
+             WHERE cycle_root_id = ?1
+               AND phase = 'pre_merge'
+               AND target_sha != ?2
+               AND (created_at > ?3 OR (created_at = ?3 AND id > ?4))
+             ORDER BY created_at DESC, id DESC
+             LIMIT 1",
+            params![batch.cycle_root_id, batch.target_sha, batch.created_at, batch.id],
+            |row| row.get(0),
+        )?;
         if let Some(newer) = newer_target {
             return Ok(PreMergeTargetFreshness::SupersededBy(newer));
         }
