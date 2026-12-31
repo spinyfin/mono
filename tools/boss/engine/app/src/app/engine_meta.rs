@@ -420,6 +420,9 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
             if name == boss_feature_flags::CODEX_BATCHED_COMMAND_RESULTS_FLAG {
                 boss_engine_driver::codex::set_batched_command_results_enabled(enabled);
             }
+            if name == boss_feature_flags::OPENROUTER_RESPONSE_HOST_CHECK_FLAG {
+                boss_engine_driver::opencode::openrouter::set_host_check_enabled(enabled);
+            }
             if name == boss_feature_flags::OPENROUTER_OPENCODE_ACP_FLAG {
                 boss_engine_driver::opencode::openrouter::set_enabled(enabled);
                 if let Err(err) = server_state
@@ -904,6 +907,9 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
             }
             if name == boss_feature_flags::CODEX_BATCHED_COMMAND_RESULTS_FLAG {
                 boss_engine_driver::codex::set_batched_command_results_enabled(enabled);
+            }
+            if name == boss_feature_flags::OPENROUTER_RESPONSE_HOST_CHECK_FLAG {
+                boss_engine_driver::opencode::openrouter::set_host_check_enabled(enabled);
             }
             if name == boss_feature_flags::OPENROUTER_OPENCODE_ACP_FLAG {
                 boss_engine_driver::opencode::openrouter::set_enabled(enabled);

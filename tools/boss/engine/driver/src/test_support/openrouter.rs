@@ -64,3 +64,29 @@ impl Drop for EnabledOverride {
         ENABLED.with(|value| value.set(self.prior));
     }
 }
+
+thread_local! {
+    static HOST_CHECK: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn host_check_override() -> Option<bool> {
+    HOST_CHECK.with(|value| value.get())
+}
+
+pub struct HostCheckOverride {
+    prior: Option<bool>,
+    _thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+pub fn host_check(enabled: bool) -> HostCheckOverride {
+    HostCheckOverride {
+        prior: HOST_CHECK.with(|value| value.replace(Some(enabled))),
+        _thread: std::marker::PhantomData,
+    }
+}
+
+impl Drop for HostCheckOverride {
+    fn drop(&mut self) {
+        HOST_CHECK.with(|value| value.set(self.prior));
+    }
+}

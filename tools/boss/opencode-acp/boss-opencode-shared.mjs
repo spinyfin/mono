@@ -208,6 +208,9 @@ export function createOpencodeFetchWrapper({
   prepareRequest,
   shouldRetry,
   onResponse,
+  // Optional per-attempt rewrite of the prepared request, for a provider whose
+  // routing depends on how earlier attempts went. `sent` reaches onResponse.
+  prepareAttempt = (init) => ({ init }),
   maxRetries = MAX_RETRY_ATTEMPTS,
 }) {
   return async (url, init) => {
@@ -218,10 +221,11 @@ export function createOpencodeFetchWrapper({
     // Shared by all attempts, so concurrent requests' retries stay distinct.
     const callId = randomUUID();
     for (let attempt = 0; ; attempt++) {
-      const response = await fetch(targetUrl, requestInit);
+      const { init: attemptInit, sent } = prepareAttempt(requestInit);
+      const response = await fetch(targetUrl, attemptInit);
       const retrying = attempt < maxRetries && shouldRetry(response, attempt);
       const backoff = retrying ? retryDelay(response, attempt) : 0;
-      const handled = await onResponse({ response, callId, attempt, backoff, retrying });
+      const handled = await onResponse({ response, callId, attempt, backoff, retrying, sent });
       if (!retrying) return handled;
       await response.body?.cancel();
       await sleep(backoff, undefined, { signal: retrySignal });

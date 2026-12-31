@@ -73,6 +73,7 @@ pub fn set_runtime_flags(flags: &boss_feature_flags::FeatureFlagsStore) {
         flags.is_enabled(boss_feature_flags::BEDROCK_OPENCODE_SKIP_LOW_REASONING_EFFORT_FLAG),
     );
     openrouter::set_enabled(flags.is_enabled(boss_feature_flags::OPENROUTER_OPENCODE_ACP_FLAG));
+    openrouter::set_host_check_enabled(flags.is_enabled(boss_feature_flags::OPENROUTER_RESPONSE_HOST_CHECK_FLAG));
 }
 
 #[derive(Clone)]
@@ -320,13 +321,24 @@ impl AgentDriver for OpencodeBedrockDriver {
     async fn provision_workspace(
         &self,
         workspace: &Path,
+        prompt_text: &str,
+        run_id: &str,
+    ) -> anyhow::Result<Option<DriverRuntimeState>> {
+        self.provision_workspace_for_model(workspace, prompt_text, run_id, ExecutionWorkspaceKind::Cube, None)
+            .await
+    }
+    async fn provision_workspace_for_model(
+        &self,
+        workspace: &Path,
         _: &str,
         run_id: &str,
+        _: ExecutionWorkspaceKind,
+        model: Option<&str>,
     ) -> anyhow::Result<Option<DriverRuntimeState>> {
         self.check_enabled()?;
         let state = match &self.options {
-            Some(opts) => home::provision_with_for(self.profile, workspace, run_id, opts)?,
-            None => home::provision_for(self.profile, workspace, run_id)?,
+            Some(opts) => home::provision_with_for_model(self.profile, workspace, run_id, opts, model)?,
+            None => home::provision_for_model(self.profile, workspace, run_id, model)?,
         };
         Ok(Some(state.to_driver_runtime_state()))
     }
@@ -522,7 +534,7 @@ impl AgentDriver for OpencodeBedrockDriver {
                 .cwd(workspace.to_owned())
                 .session_title(format!("boss-{run}"))
                 .expected_agent_version(config::VERSION)
-                .expected_model_option(self.profile.model.option)
+                .expected_model_option(state.model_option.as_deref().unwrap_or(self.profile.model.option))
                 .build(),
         })
     }

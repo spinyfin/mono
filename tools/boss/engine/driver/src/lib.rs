@@ -2125,6 +2125,19 @@ pub trait AgentDriver: Send + Sync {
         self.provision_workspace(workspace, prompt_text, run_id).await
     }
 
+    /// Provision with the workspace contract and resolved model selected by dispatch.
+    async fn provision_workspace_for_model(
+        &self,
+        workspace: &Path,
+        prompt_text: &str,
+        run_id: &str,
+        kind: ExecutionWorkspaceKind,
+        _model: Option<&str>,
+    ) -> anyhow::Result<Option<DriverRuntimeState>> {
+        self.provision_workspace_with_kind(workspace, prompt_text, run_id, kind)
+            .await
+    }
+
     /// Tear down whatever per-run state the driver created *outside* the cube
     /// workspace — a per-worker config/cache dir, a socket, a temp credential
     /// file. Paired with [`AgentDriver::provision_workspace`], but not its

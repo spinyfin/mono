@@ -10,7 +10,7 @@ use crate::{EnvDirective, PermissionArtifacts, PermissionInput, ToolUseIntercept
 use super::launch_scope;
 #[cfg(test)]
 use super::profile::BEDROCK_PROFILE;
-use super::profile::OpencodeProviderProfile;
+use super::profile::{OpencodeModelSpec, OpencodeProviderProfile};
 
 pub const VERSION: &str = "1.19.6";
 pub use boss_driver_model_compat::opencode::{MODEL, MODEL_OPTION};
@@ -54,8 +54,18 @@ pub fn render_with_endpoint(home: &Path, endpoint_override: Option<&str>) -> Val
     render_with_endpoint_for(&BEDROCK_PROFILE, home, endpoint_override)
 }
 
+#[cfg(test)]
 pub fn render_with_endpoint_for(
     profile: &OpencodeProviderProfile,
+    home: &Path,
+    endpoint_override: Option<&str>,
+) -> Value {
+    render_with_endpoint_and_model(profile, &profile.model, home, endpoint_override)
+}
+
+pub fn render_with_endpoint_and_model(
+    profile: &OpencodeProviderProfile,
+    model: &OpencodeModelSpec,
     home: &Path,
     endpoint_override: Option<&str>,
 ) -> Value {
@@ -79,15 +89,15 @@ pub fn render_with_endpoint_for(
     provider_entry.insert(
         "models".to_owned(),
         json!({
-            profile.model.id: {
-                "name": profile.model.display_name,
+            model.id: {
+                "name": model.display_name,
                 "tool_call": true,
-                "reasoning": profile.model.reasoning
+                "reasoning": model.reasoning
                     && !(profile.slug == boss_protocol::DRIVER_SLUG_BEDROCK
                         && super::bedrock_opencode_skip_low_reasoning_effort_enabled()),
                 "limit": {
-                    "context": profile.model.context_limit,
-                    "output": profile.model.output_limit,
+                    "context": model.context_limit,
+                    "output": model.output_limit,
                 }
             }
         }),
@@ -95,7 +105,7 @@ pub fn render_with_endpoint_for(
     let mut providers = serde_json::Map::new();
     providers.insert(profile.opencode_provider_id.to_owned(), Value::Object(provider_entry));
     json!({
-        "model": profile.model.option, "small_model": profile.model.option,
+        "model": model.option, "small_model": model.option,
         "enabled_providers": [profile.opencode_provider_id],
         "plugin": [url::Url::from_file_path(home.join(profile.plugin_filename)).expect("absolute opencode home").as_str()],
         "instructions": [home.join("AGENTS.md")],

@@ -20,11 +20,43 @@ const SECRET = "sk-or-v1-fake-openrouter-secret";
 const BASE_POLICY = {
   model: MODEL,
   base_url: "http://127.0.0.1:43210/api/v1",
+  approved_providers: ["Morph", "Doubleword", "Parasail", "DeepInfra", "Cohere"],
+  check_response_host: true,
   provider: {
     zdr: true,
     data_collection: "deny",
     only: ["morph/fp8", "doubleword/fp8", "parasail/fp8", "deepinfra/fp8", "cohere/fp8"],
     quantizations: ["fp8"],
+    allow_fallbacks: true,
+  },
+};
+const ERGO_MODEL = "amazon/ergo-1.0";
+const ERGO_HOSTS = [
+  { tag: "reka", provider_name: "Reka" },
+  { tag: "amazon-bedrock/global", provider_name: "Amazon Bedrock" },
+  { tag: "inference-net/mxfp4", provider_name: "InferenceNet" },
+  { tag: "doubleword/mxfp4", provider_name: "Doubleword" },
+  { tag: "wafer/mxfp4", provider_name: "Wafer" },
+  { tag: "morph/fp4", provider_name: "Morph" },
+];
+const ERGO_POLICY = {
+  model: ERGO_MODEL,
+  base_url: "http://127.0.0.1:43210/api/v1",
+  approved_providers: ["Reka", "Amazon Bedrock", "InferenceNet", "Doubleword", "Wafer", "Morph"],
+  check_response_host: true,
+  host_preference: ERGO_HOSTS,
+  provider: {
+    zdr: true,
+    data_collection: "deny",
+    only: [
+      "reka",
+      "amazon-bedrock/global",
+      "inference-net/mxfp4",
+      "doubleword/mxfp4",
+      "wafer/mxfp4",
+      "morph/fp4",
+    ],
+    quantizations: ["fp4", "mxfp4", "unknown"],
     allow_fallbacks: true,
   },
 };
@@ -149,8 +181,20 @@ const badPolicies = [
     policy: { ...BASE_POLICY, provider: { ...BASE_POLICY.provider, only: [] } },
   },
   {
-    name: "non-endpoint-slug",
-    policy: { ...BASE_POLICY, provider: { ...BASE_POLICY.provider, only: ["morph"] } },
+    name: "invalid-endpoint-slug",
+    policy: { ...BASE_POLICY, provider: { ...BASE_POLICY.provider, only: ["morph/"] } },
+  },
+  {
+    name: "missing-approved-providers",
+    policy: { model: MODEL, base_url: BASE_POLICY.base_url, provider: BASE_POLICY.provider },
+  },
+  {
+    name: "empty-approved-providers",
+    policy: { ...BASE_POLICY, approved_providers: [] },
+  },
+  {
+    name: "duplicate-approved-providers",
+    policy: { ...BASE_POLICY, approved_providers: ["Morph", "Morph"] },
   },
   {
     name: "duplicate-only",
@@ -166,6 +210,14 @@ const badPolicies = [
   {
     name: "unexpected-order",
     policy: { ...BASE_POLICY, provider: { ...BASE_POLICY.provider, order: ["morph/fp8"] } },
+  },
+  {
+    name: "missing-check-response-host",
+    policy: { ...BASE_POLICY, check_response_host: undefined },
+  },
+  {
+    name: "preference-outside-only",
+    policy: { ...BASE_POLICY, host_preference: [{ tag: "bad/fp4", provider_name: "Morph" }] },
   },
   {
     name: "non-bool-fallbacks",
@@ -239,7 +291,12 @@ try {
   const prodDir = makeHome("prod-");
   process.env.OPENCODE_BOSS_HOME = prodDir.home;
   process.env.OPENCODE_BOSS_GUARDS = prodDir.guards;
-  const prodPolicy = { model: MODEL, provider: BASE_POLICY.provider };
+  const prodPolicy = {
+    model: MODEL,
+    approved_providers: BASE_POLICY.approved_providers,
+    check_response_host: true,
+    provider: BASE_POLICY.provider,
+  };
   const prodMod = await loadPluginFromDir(prodDir.home, { policy: prodPolicy });
   const prodHooks = await prodMod.default({ client: makeClient().client, directory: prodDir.home });
   const prodFetch = (await prodHooks.auth.loader()).fetch;
@@ -788,7 +845,7 @@ try {
     const errs = [];
     console.error = (line) => errs.push(line);
     globalThis.fetch = async () =>
-      new Response(JSON.stringify({ id: "gen-keep" }), {
+      new Response(JSON.stringify({ id: "gen-keep", provider: "Morph" }), {
         status: 200,
         headers: { "content-type": "application/json" },
       });
@@ -798,7 +855,7 @@ try {
         body: JSON.stringify({ model: MODEL, messages: [] }),
       });
       assert.equal(resp.status, 200);
-      assert.deepEqual(await resp.json(), { id: "gen-keep" });
+      assert.deepEqual(await resp.json(), { id: "gen-keep", provider: "Morph" });
       assert.deepEqual(errs, ["Boss OpenRouter request telemetry append failed"]);
     } finally {
       console.error = realError;
@@ -821,6 +878,337 @@ try {
       }),
     /abort/i,
   );
+
+  // 7h. Ergo policy: slash-free/multi-slash tags, "unknown" quantization,
+  //     approved_providers omitted from wire body, throttle failover across hosts,
+  //     and rejection of unapproved serving providers in JSON and SSE responses.
+  const ergoDir = makeHome("ergo-");
+  process.env.OPENCODE_BOSS_HOME = ergoDir.home;
+  process.env.OPENCODE_BOSS_GUARDS = ergoDir.guards;
+  const ergoMod = await loadPluginFromDir(ergoDir.home, {
+    policy: {
+      ...ERGO_POLICY,
+      provider: {
+        ...ERGO_POLICY.provider,
+        only: [...ERGO_POLICY.provider.only, "inference-net/mxfp4/us"],
+      },
+    },
+  });
+  const ergoHooks = await ergoMod.default({ client: makeClient().client, directory: ergoDir.home });
+  const ergoFetch = (await ergoHooks.auth.loader()).fetch;
+  const ergoReqPath = join(ergoDir.home, "openrouter-requests.jsonl");
+  const expectedErgoWireProvider = {
+    ...ERGO_POLICY.provider,
+    only: [...ERGO_POLICY.provider.only, "inference-net/mxfp4/us"],
+  };
+
+  // 7h-i. A run starts on the first preferred host, moves on a failure, stays on
+  //       the host that answered, and tries every approved host before giving up.
+  //       The fake OpenRouter serves from whichever host the order puts first.
+  {
+    const nameByTag = new Map(ERGO_HOSTS.map((host) => [host.tag, host.provider_name]));
+    const ranked = ERGO_HOSTS.map((host) => host.tag);
+    const down = new Set();
+    let orders = [];
+    globalThis.fetch = async (_url, init) => {
+      const parsed = JSON.parse(init.body);
+      assert.equal(Object.hasOwn(parsed, "approved_providers"), false);
+      assert.equal(Object.hasOwn(parsed, "host_preference"), false);
+      const { order, ...restrictions } = parsed.provider;
+      assert.deepEqual(restrictions, expectedErgoWireProvider);
+      assert.deepEqual([...order].sort(), [...ranked].sort());
+      orders.push(order);
+      if (down.has(order[0])) {
+        return new Response(
+          JSON.stringify({
+            error: {
+              code: 429,
+              message: "host throttled",
+              metadata: {
+                provider_name: nameByTag.get(order[0]),
+                error_type: "rate_limit_exceeded",
+              },
+            },
+          }),
+          {
+            status: 429,
+            headers: { "content-type": "application/json", "retry-after-ms": "1" },
+          },
+        );
+      }
+      return new Response(
+        JSON.stringify({ id: `gen-${order[0]}`, provider: nameByTag.get(order[0]) }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+    const send = async () => {
+      orders = [];
+      return ergoFetch(CHAT_URL, {
+        method: "POST",
+        body: JSON.stringify({ model: ERGO_MODEL, messages: [] }),
+      });
+    };
+    const firstHosts = () => orders.map((order) => order[0]);
+
+    assert.equal((await send()).status, 200);
+    assert.deepEqual(orders, [ranked]);
+
+    down.add("reka");
+    assert.equal((await send()).status, 200);
+    assert.deepEqual(firstHosts(), ["reka", "amazon-bedrock/global"]);
+
+    // Reka has recovered, but the run stays on the host that is answering.
+    down.clear();
+    assert.equal((await send()).status, 200);
+    assert.deepEqual(firstHosts(), ["amazon-bedrock/global"]);
+
+    down.add("amazon-bedrock/global");
+    assert.equal((await send()).status, 200);
+    assert.deepEqual(firstHosts(), ["amazon-bedrock/global", "inference-net/mxfp4"]);
+    down.clear();
+    assert.equal((await send()).status, 200);
+    assert.deepEqual(firstHosts(), ["inference-net/mxfp4"]);
+
+    // An in-stream error from the serving host moves the next request too.
+    const recording = globalThis.fetch;
+    globalThis.fetch = async () =>
+      chunkedSseResponse(
+        `data: ${JSON.stringify({ id: "gen-midstream", provider: "InferenceNet", error: { code: 502, message: "upstream broke" } })}\n\n`,
+        1024,
+      );
+    await (await send()).text();
+    globalThis.fetch = recording;
+    assert.equal((await send()).status, 200);
+    assert.notEqual(firstHosts()[0], "inference-net/mxfp4");
+
+    for (const tag of ranked) down.add(tag);
+    const beforeLen = readJsonl(ergoReqPath).length;
+    const resp = await send();
+    assert.equal(resp.status, 429);
+    assert.match((await resp.json()).error.message, /^boss_openrouter_error=rate_limited /);
+    assert.equal(orders.length, 7);
+    assert.equal(new Set(firstHosts().slice(0, ranked.length)).size, ranked.length);
+    const rows = readJsonl(ergoReqPath).slice(beforeLen);
+    assert.equal(rows.length, 7);
+    assert.equal(new Set(rows.map((r) => r.call_id)).size, 1);
+    assert.ok(rows.every((r) => r.status === 429 && r.error_class === "rate_limited"));
+  }
+
+  // 7h-ii. Slash-free host "Reka" and unstated-precision "Amazon Bedrock" are accepted.
+  for (const host of ["Reka", "Amazon Bedrock"]) {
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ id: `gen-${host}`, provider: host }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    const resp = await ergoFetch(CHAT_URL, {
+      method: "POST",
+      body: JSON.stringify({ model: ERGO_MODEL, messages: [] }),
+    });
+    assert.equal(resp.status, 200, host);
+  }
+
+  // 7h-iii. Unapproved host (e.g. non-ZDR AkashML) is rejected in both JSON and SSE responses.
+  {
+    const beforeLen = readJsonl(ergoReqPath).length;
+    globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({
+          id: "gen-bad-json",
+          provider: "AkashML",
+          choices: [{ message: { content: "LEAK_UNAPPROVED_JSON" } }],
+          usage: { prompt_tokens: 40, completion_tokens: 9, cost: 0.0007 },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    const resp = await ergoFetch(CHAT_URL, {
+      method: "POST",
+      body: JSON.stringify({ model: ERGO_MODEL, messages: [] }),
+    });
+    assert.equal(resp.status, 400);
+    assert.equal(resp.headers.get("x-should-retry"), "false");
+    const body = await resp.json();
+    assert.equal(body.error.message, "boss_openrouter_error=unapproved_provider request refused");
+    assert.doesNotMatch(JSON.stringify(body), /LEAK_UNAPPROVED_JSON/);
+    const row = readJsonl(ergoReqPath).slice(beforeLen)[0];
+    assert.equal(row.serving_provider, "AkashML");
+    assert.equal(row.error_class, "unapproved_provider");
+    assert.equal(row.in_stream_error, true);
+    assert.equal(row.generation_id, "gen-bad-json");
+    assert.equal(row.reported_cost_nanos, 700000);
+    assert.equal(row.prompt_tokens, 40);
+    assert.equal(row.completion_tokens, 9);
+  }
+  {
+    const beforeLen = readJsonl(ergoReqPath).length;
+    const sse = `data: ${JSON.stringify({
+      id: "gen-bad-sse",
+      provider: "Chutes",
+      choices: [{ delta: { content: "LEAK_UNAPPROVED_SSE" } }],
+    })}\n\ndata: [DONE]\n\n`;
+    globalThis.fetch = async () => chunkedSseResponse(sse, 1024);
+    const resp = await ergoFetch(CHAT_URL, {
+      method: "POST",
+      body: JSON.stringify({ model: ERGO_MODEL, messages: [], stream: true }),
+    });
+    await assert.rejects(
+      () => resp.text(),
+      /boss_openrouter_error=unapproved_provider request refused/,
+    );
+    const row = readJsonl(ergoReqPath).slice(beforeLen)[0];
+    assert.equal(row.serving_provider, "Chutes");
+    assert.equal(row.error_class, "unapproved_provider");
+    assert.equal(row.in_stream_error, true);
+  }
+
+  // 7h-v. Omitted quantizations stays omitted on the wire.
+  {
+    const noQuantDir = makeHome("noquant-");
+    process.env.OPENCODE_BOSS_HOME = noQuantDir.home;
+    process.env.OPENCODE_BOSS_GUARDS = noQuantDir.guards;
+    const { quantizations: _ignored, ...providerWithoutQuant } = ERGO_POLICY.provider;
+    const noQuantMod = await loadPluginFromDir(noQuantDir.home, {
+      policy: { ...ERGO_POLICY, provider: providerWithoutQuant },
+    });
+    const noQuantHooks = await noQuantMod.default({
+      client: makeClient().client,
+      directory: noQuantDir.home,
+    });
+    const noQuantFetch = (await noQuantHooks.auth.loader()).fetch;
+    let seenProvider = null;
+    globalThis.fetch = async (_url, init) => {
+      seenProvider = JSON.parse(init.body).provider;
+      return new Response(JSON.stringify({ id: "gen-noquant", provider: "Reka" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+    const resp = await noQuantFetch(CHAT_URL, {
+      method: "POST",
+      body: JSON.stringify({ model: ERGO_MODEL, messages: [] }),
+    });
+    assert.equal(resp.status, 200);
+    assert.equal(Object.hasOwn(seenProvider, "quantizations"), false);
+  }
+
+  // 7i. A successful response that names no usable host is refused, and none of
+  //     its content reaches the consumer.
+  process.env.OPENCODE_BOSS_HOME = home;
+  process.env.OPENCODE_BOSS_GUARDS = guards;
+  const badProviders = [
+    ["absent", {}],
+    ["null", { provider: null }],
+    ["number", { provider: 7 }],
+    ["blank", { provider: "  " }],
+  ];
+  const completion = (extra) => ({
+    id: "gen-unverified",
+    ...extra,
+    choices: [{ delta: { content: "LEAK_UNVERIFIED" } }],
+  });
+  const unverifiedBodies = [
+    ...badProviders.map(([name, extra]) => [
+      name,
+      JSON.stringify(completion(extra)),
+      "application/json",
+    ]),
+    ["unparsable", "{LEAK_UNVERIFIED", "application/json"],
+    ["unsupported-type", "LEAK_UNVERIFIED", "text/plain"],
+  ];
+  for (const [name, body, contentType] of unverifiedBodies) {
+    const beforeLen = readJsonl(reqPath).length;
+    globalThis.fetch = async () =>
+      new Response(body, { status: 200, headers: { "content-type": contentType } });
+    const resp = await fetcher(CHAT_URL, {
+      method: "POST",
+      body: JSON.stringify({ model: MODEL, messages: [] }),
+    });
+    assert.equal(resp.status, 400, name);
+    assert.equal(
+      (await resp.json()).error.message,
+      "boss_openrouter_error=unverified_provider request refused",
+      name,
+    );
+    assert.equal(readJsonl(reqPath).slice(beforeLen)[0].error_class, "unverified_provider", name);
+  }
+  const collect = async (resp) => {
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let text = "";
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) return { text, error: null };
+        text += decoder.decode(value, { stream: true });
+      }
+    } catch (error) {
+      return { text, error };
+    }
+  };
+  const sendStream = async (events) => {
+    const sse = events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("");
+    globalThis.fetch = async () => chunkedSseResponse(`${sse}data: [DONE]\n\n`, 5);
+    const beforeLen = readJsonl(reqPath).length;
+    const resp = await fetcher(CHAT_URL, {
+      method: "POST",
+      body: JSON.stringify({ model: MODEL, messages: [], stream: true }),
+    });
+    const result = await collect(resp);
+    return { ...result, row: readJsonl(reqPath).slice(beforeLen)[0] };
+  };
+  for (const [name, extra] of badProviders) {
+    const out = await sendStream([completion(extra), completion(extra)]);
+    assert.equal(out.text, "", name);
+    assert.match(out.error.message, /boss_openrouter_error=unverified_provider/, name);
+    assert.equal(out.row.error_class, "unverified_provider", name);
+  }
+  // An upstream error that names no host keeps its own class; only the error
+  // object is forwarded, not the content that preceded it.
+  {
+    const out = await sendStream([completion({}), { error: { code: 429, message: "slow down" } }]);
+    assert.equal(out.error, null);
+    assert.match(out.text, /slow down/);
+    assert.doesNotMatch(out.text, /LEAK_UNVERIFIED/);
+    assert.equal(out.row.error_class, "rate_limited");
+  }
+
+  // 7j. With the response check off, any or no host is accepted unchanged and the
+  //     serving host is still recorded; request restrictions are unaffected.
+  {
+    const offDir = makeHome("check-off-");
+    process.env.OPENCODE_BOSS_HOME = offDir.home;
+    process.env.OPENCODE_BOSS_GUARDS = offDir.guards;
+    const offMod = await loadPluginFromDir(offDir.home, {
+      policy: { ...BASE_POLICY, check_response_host: false },
+    });
+    const offHooks = await offMod.default({ client: makeClient().client, directory: offDir.home });
+    const offFetch = (await offHooks.auth.loader()).fetch;
+    const offReqPath = join(offDir.home, "openrouter-requests.jsonl");
+    const request = { method: "POST", body: JSON.stringify({ model: MODEL, messages: [] }) };
+    for (const extra of [{ provider: "Renamed Host" }, {}]) {
+      const body = JSON.stringify(completion(extra));
+      for (const [payload, contentType] of [
+        [body, "application/json"],
+        [`data: ${body}\n\ndata: [DONE]\n\n`, "text/event-stream"],
+      ]) {
+        let seenProvider = null;
+        globalThis.fetch = async (_url, init) => {
+          seenProvider = JSON.parse(init.body).provider;
+          return new Response(payload, { status: 200, headers: { "content-type": contentType } });
+        };
+        const resp = await offFetch(CHAT_URL, request);
+        assert.equal(resp.status, 200);
+        assert.equal(await resp.text(), payload);
+        assert.deepEqual(seenProvider, BASE_POLICY.provider);
+        const row = readJsonl(offReqPath).at(-1);
+        assert.equal(row.error_class, null);
+        assert.equal(row.serving_provider, extra.provider ?? null);
+      }
+    }
+  }
+
+  process.env.OPENCODE_BOSS_HOME = home;
+  process.env.OPENCODE_BOSS_GUARDS = guards;
 } finally {
   globalThis.fetch = realFetch;
   Math.random = realRandom;

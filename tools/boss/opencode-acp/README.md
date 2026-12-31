@@ -208,6 +208,8 @@ shared module in `opencode.json`). It writes `openrouter-requests.jsonl` and
   {
     "model": "deepseek/deepseek-v4.1-flash-1214",
     "base_url": "https://openrouter.ai/api/v1",
+    "approved_providers": ["Morph", "Doubleword", "Parasail", "DeepInfra", "Cohere"],
+    "check_response_host": true,
     "provider": {
       "zdr": true,
       "data_collection": "deny",
@@ -222,9 +224,32 @@ shared module in `opencode.json`). It writes `openrouter-requests.jsonl` and
   `https://openrouter.ai/api/v1` or a loopback `http://` URL (no userinfo,
   query, or hash) is accepted. `provider.zdr` must be `true`,
   `provider.data_collection` must be `"deny"`, `provider.only` must be a
-  non-empty unique list of exact `provider/variant` endpoint slugs,
-  `provider.quantizations` must be a non-empty unique list, and unknown keys
-  (including `order`) are rejected.
+  non-empty unique list of exact endpoint tags (`provider/variant`, or a bare
+  slug such as `reka`), `provider.quantizations` is optional and, when present,
+  a non-empty unique list, and unknown keys (including `order`) are rejected.
+  `approved_providers` is a non-empty unique list of the `provider` names
+  OpenRouter reports for those endpoints, and `check_response_host` is a
+  required boolean. Neither is sent to OpenRouter.
+
+- `host_preference` is optional: a ranking of `{ "tag", "provider_name" }`
+  entries, each naming a tag in `provider.only` and an approved provider. When
+  present, the plugin adds `provider.order` to every request: the last host
+  that answered, then the other hosts in ranked order, then hosts that have
+  been throttled or failed since (oldest failure first). An explicit order
+  turns off OpenRouter's sticky routing, so the plugin keeps the host itself,
+  for the life of the process. Without `host_preference` no order is sent.
+
+### Response host check
+
+With `check_response_host` true, a successful response is forwarded only once it
+names an approved provider. A response naming another provider is refused as
+`unapproved_provider`. A JSON response that names none, cannot be parsed, or has
+another content type is refused as `unverified_provider`. For SSE, content is
+held until a chunk names an approved provider, and a stream that ends without
+one is refused; later chunks may omit the field. An upstream error event keeps
+its own class. Reported usage and cost are recorded even when the body is
+refused. With `check_response_host` false nothing is refused on these grounds,
+and the serving provider is still recorded.
 
 ### Wire enforcement
 
@@ -238,7 +263,7 @@ The `auth.loader` `fetch` wrapper is the only path a request can take. It:
 - Sets `redirect: "error"`, injects `Authorization: Bearer <key>`, drops any
   stale `Content-Length`, and unconditionally overwrites `body.provider` with a
   fresh clone of the loaded policy (covering callers such as structured output
-  that omit model options).
+  that omit model options), plus `order` when the policy ranks hosts.
 
 ### Error markers and retry policy
 

@@ -107,14 +107,17 @@ flowchart LR
 
 ### Model and provider table
 
-A small table in the driver crate holds one row for the trial. Adding another model later is one new row plus a driver registration.
+Each model is listed once in the `openrouter_model_table!` table in `driver-model-compat`, which generates its ids and the list of accepted models. The driver crate holds one definition per table row (hosts, rates and limits) and does not compile with one missing. Adding a model is one table row, its definition and its tests.
 
-| Field                    | Value                                                                               |
-| ------------------------ | ----------------------------------------------------------------------------------- |
-| Model id                 | `deepseek/deepseek-v4.1-flash-1214` (undated aliases rejected)                      |
-| opencode model reference | `openrouter/deepseek/deepseek-v4.1-flash-1214` (for both `model` and `small_model`) |
-| Context / output limit   | 1,048,576 / 128,000 (matches Bedrock; well below the smallest approved 393,216)     |
-| Approved endpoints       | `morph/fp8`, `doubleword/fp8`, `parasail/fp8`, `deepinfra/fp8`, `cohere/fp8`        |
+| Field                    | DeepSeek V4.1 Flash                                                          | Amazon Ergo 1.0                                                                                                              |
+| ------------------------ | ---------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| Model id                 | `deepseek/deepseek-v4.1-flash-1214` (undated aliases rejected)               | `amazon/ergo-1.0`                                                                                                            |
+| opencode model reference | `openrouter/deepseek/deepseek-v4.1-flash-1214`                               | `openrouter/amazon/ergo-1.0`                                                                                                 |
+| Context / output limit   | 1,048,576 / 128,000                                                          | 1,048,568 / 128,000                                                                                                          |
+| Approved endpoints       | `morph/fp8`, `doubleword/fp8`, `parasail/fp8`, `deepinfra/fp8`, `cohere/fp8` | `reka`, `amazon-bedrock/global`, `inference-net/mxfp4`, `doubleword/mxfp4`, `wafer/mxfp4`, `morph/fp4` (in preference order) |
+| Host order               | chosen by OpenRouter (sticky routing)                                        | `provider.order`: last successful host first, then the preference order                                                      |
+
+The rest of this document describes the DeepSeek entry unless it says otherwise. The response host check, its `openrouter_response_host_check` flag and the policy file are described in the [ACP README](../../opencode-acp/README.md#configuration-and-policy-file).
 
 ### Provider preferences and the approved list
 

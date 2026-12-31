@@ -14,6 +14,7 @@ from acp_bridge import bridge, emit_failure_diagnostics, pythonpath_for_subproce
 
 FAKE_SECRET = "FAKE_OPENROUTER_SECRET"
 MODEL = "deepseek/deepseek-v4.1-flash-1214"
+APPROVED_PROVIDERS = ["Morph", "Doubleword", "Parasail", "DeepInfra", "Cohere"]
 PROVIDER_POLICY = {
     "zdr": True,
     "data_collection": "deny",
@@ -58,7 +59,15 @@ def write_openrouter_workspace(root, plugin, shared, mock, *, guards_json):
     key_file.write_text(FAKE_SECRET)
     key_file.chmod(0o600)
     (root / "openrouter-policy.json").write_text(
-        json.dumps({"model": MODEL, "base_url": mock.base_url(), "provider": PROVIDER_POLICY})
+        json.dumps(
+            {
+                "model": MODEL,
+                "base_url": mock.base_url(),
+                "approved_providers": APPROVED_PROVIDERS,
+                "check_response_host": True,
+                "provider": PROVIDER_POLICY,
+            }
+        )
     )
     guards = root / "guards.json"
     guards.write_text(json.dumps(guards_json))

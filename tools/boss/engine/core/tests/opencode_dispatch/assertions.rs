@@ -75,7 +75,13 @@ pub fn assert_openrouter_request(state: &Path) -> Result<()> {
 
 /// The recorded telemetry and token columns must agree with what the peer served:
 /// one rate limit, then successes that each report the mock's default usage.
-pub fn assert_recorded_openrouter_run(db: &WorkDb, execution_id: &str, state: &Path) -> Result<()> {
+pub fn assert_recorded_openrouter_run(
+    db: &WorkDb,
+    execution_id: &str,
+    state: &Path,
+    expected_provider: &str,
+    cost_nanos_per_request: i64,
+) -> Result<()> {
     let peer: Value = serde_json::from_slice(&fs::read(state)?)?;
     let served = i64::try_from(peer["requests"].as_array().context("request bodies")?.len())?;
     let succeeded = served - 1;
@@ -101,10 +107,10 @@ pub fn assert_recorded_openrouter_run(db: &WorkDb, execution_id: &str, state: &P
     let expected = vec![
         ("", [1, 1, 1, 0], [0, 0, 0, 0], 0),
         (
-            "Morph",
+            expected_provider,
             [succeeded, 0, 0, 0],
             [100 * succeeded, 60 * succeeded, 0, 20 * succeeded],
-            123_450 * succeeded,
+            cost_nanos_per_request * succeeded,
         ),
     ];
     ensure!(recorded == expected, "provider requests {recorded:?} != {expected:?}");

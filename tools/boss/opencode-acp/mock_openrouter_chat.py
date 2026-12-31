@@ -19,6 +19,21 @@ DEFAULT_PROVIDER_POLICY = {
     "quantizations": ["fp8"],
     "allow_fallbacks": True,
 }
+ERGO_MODEL = "amazon/ergo-1.0"
+ERGO_PROVIDER_POLICY = {
+    "zdr": True,
+    "data_collection": "deny",
+    "only": [
+        "reka",
+        "amazon-bedrock/global",
+        "inference-net/mxfp4",
+        "doubleword/mxfp4",
+        "wafer/mxfp4",
+        "morph/fp4",
+    ],
+    "quantizations": ["fp4", "mxfp4", "unknown"],
+    "allow_fallbacks": True,
+}
 DEFAULT_SECRET = "FAKE_OPENROUTER_SECRET"
 
 
@@ -28,6 +43,7 @@ def sse_event(payload):
 
 def sse_stream(
     *,
+    model=DEFAULT_MODEL,
     text="contract complete",
     tool=None,
     reasoning=None,
@@ -45,7 +61,7 @@ def sse_stream(
             {
                 "id": generation_id,
                 "object": "chat.completion.chunk",
-                "model": DEFAULT_MODEL,
+                "model": model,
                 "provider": provider,
                 "choices": [
                     {
@@ -74,7 +90,7 @@ def sse_stream(
             {
                 "id": generation_id,
                 "object": "chat.completion.chunk",
-                "model": DEFAULT_MODEL,
+                "model": model,
                 "provider": provider,
                 "choices": [
                     {
@@ -99,7 +115,7 @@ def sse_stream(
             {
                 "id": generation_id,
                 "object": "chat.completion.chunk",
-                "model": DEFAULT_MODEL,
+                "model": model,
                 "provider": provider,
                 "choices": [
                     {
@@ -123,7 +139,7 @@ def sse_stream(
             {
                 "id": generation_id,
                 "object": "chat.completion.chunk",
-                "model": DEFAULT_MODEL,
+                "model": model,
                 "provider": provider,
                 "choices": [
                     {
@@ -143,7 +159,7 @@ def sse_stream(
             {
                 "id": generation_id,
                 "object": "chat.completion.chunk",
-                "model": DEFAULT_MODEL,
+                "model": model,
                 "provider": provider,
                 "error": in_stream_error,
                 "choices": [
@@ -159,7 +175,7 @@ def sse_stream(
         final_chunk = {
             "id": generation_id,
             "object": "chat.completion.chunk",
-            "model": DEFAULT_MODEL,
+            "model": model,
             "choices": [
                 {
                     "index": 0,
@@ -316,7 +332,15 @@ class Handler(BaseHTTPRequestHandler):
             errors.append("unexpected preset override")
         if "plugins" in body and body["plugins"] is not None:
             errors.append("unexpected plugins override")
-        if body.get("provider") != self.server.provider_policy:
+        provider = body.get("provider")
+        if self.server.model == ERGO_MODEL and isinstance(provider, dict):
+            # Ergo also carries the preference order, which varies with host
+            # health but always ranks exactly the allowed endpoints.
+            provider = dict(provider)
+            order = provider.pop("order", None)
+            if not isinstance(order, list) or sorted(order) != sorted(self.server.provider_policy["only"]):
+                errors.append(f"unexpected provider order: {order!r}")
+        if provider != self.server.provider_policy:
             errors.append(f"unexpected provider policy: {body.get('provider')!r}")
         return errors
 
@@ -372,12 +396,14 @@ class Handler(BaseHTTPRequestHandler):
                     extra_headers={"retry-after-ms": "1"},
                 )
                 return
+            is_ergo = self.server.model == ERGO_MODEL
             self._sse_ok(
                 sse_stream(
+                    model=self.server.model,
                     text="contract complete",
-                    provider="Morph",
+                    provider="InferenceNet" if is_ergo else "Morph",
                     generation_id=f"gen-ok-{number}",
-                    usage=default_usage(),
+                    usage=default_usage(cost=0.000225 if is_ergo else 0.00012345),
                 )
             )
             return
@@ -606,7 +632,21 @@ if __name__ == "__main__":
         ],
         default="contract",
     )
+    parser.add_argument(
+        "--model",
+        choices=["deepseek", "ergo"],
+        default="deepseek",
+    )
     parser.add_argument("--state-file", required=True)
     options = parser.parse_args()
-    with MockOpenRouter(scenario=options.scenario, state_file=options.state_file) as server:
+    if options.model == "ergo":
+        model, policy = ERGO_MODEL, ERGO_PROVIDER_POLICY
+    else:
+        model, policy = DEFAULT_MODEL, DEFAULT_PROVIDER_POLICY
+    with MockOpenRouter(
+        model=model,
+        provider_policy=policy,
+        scenario=options.scenario,
+        state_file=options.state_file,
+    ) as server:
         server.serve_forever()

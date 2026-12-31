@@ -1305,7 +1305,7 @@ impl ExecutionRunner for PaneSpawnRunner {
         // engine restart / orphan recovery / workspace release without
         // inferring a home from the engine environment.
         let provision_began = std::time::Instant::now();
-        let runtime_state = boss_host_execution::input::provision(
+        let runtime_state = boss_host_execution::input::provision_for_model(
             driver.as_ref(),
             workspace_path,
             prompt_text.as_bytes(),
@@ -1315,6 +1315,7 @@ impl ExecutionRunner for PaneSpawnRunner {
             } else {
                 crate::driver::ExecutionWorkspaceKind::Scratch
             },
+            Some(&spawn_config.model),
         )
         .await
         .with_context(|| {

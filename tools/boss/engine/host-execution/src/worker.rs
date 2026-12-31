@@ -420,12 +420,13 @@ impl<T: CubeJsonTransport, S: ExecutionStore> Supervisor<T, S> {
             self.persist(&record)?;
             return Ok(outcome(command, ResultCode::Rejected, reason, None));
         }
-        let runtime = match input::provision(
+        let runtime = match input::provision_for_model(
             driver.as_ref(),
             &workspace,
             &spawn.prompt_utf8,
             &run.run_id,
             boss_engine_driver::ExecutionWorkspaceKind::Cube,
+            Some(spawn.model.as_str()),
         )
         .await
         {
