@@ -511,7 +511,12 @@ struct TokenUsageWindowVisibility: NSViewRepresentable {
 
         @objc private func report() {
             guard let window else { return }
-            onChange?(window.occlusionState.contains(.visible) && !window.isMiniaturized)
+            onChange?(
+                !NSApp.isHidden
+                    && window.isVisible
+                    && !window.isMiniaturized
+                    && (window.occlusionState.contains(.visible) || window.alphaValue == 0)
+            )
         }
     }
 }

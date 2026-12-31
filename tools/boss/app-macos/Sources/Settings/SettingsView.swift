@@ -10,6 +10,7 @@ import UpdateCore
 struct SettingsView: View {
     @EnvironmentObject private var chatModel: ChatViewModel
     @EnvironmentObject private var updateModel: UpdateModel
+    @EnvironmentObject private var flagStore: FeatureFlagsStore
 
     var tab: SettingsTab = .workers
 
@@ -46,7 +47,14 @@ struct SettingsView: View {
         case .engine: EngineConfigPane()
         case .backups: BackupSettingsPane()
         case .hosts: HostRegistryPane()
-        case .flags: FeatureFlagsViewer()
+        case .flags:
+            FeatureFlagsPageBoundary(
+                store: flagStore,
+                initialQuery: FeatureFlagFilter.Query(),
+                refreshOnAppear: true,
+                referenceDate: nil
+            )
+            .equatable()
         case .trunk: TrunkSettingsPane()
         case .updates: UpdateSettingsView(model: updateModel)
         }

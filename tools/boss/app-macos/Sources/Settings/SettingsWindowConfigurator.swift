@@ -31,9 +31,11 @@ enum SettingsTab: String, CaseIterable {
 final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     let tabs = NSTabViewController()
     private let defaults: UserDefaults
+    private let flagStore: FeatureFlagsStore
 
     init(chatModel: ChatViewModel, updateModel: UpdateModel, defaults: UserDefaults = BossDefaults.store) {
         self.defaults = defaults
+        self.flagStore = FeatureFlagsStore(model: chatModel)
         let minimum = SettingsWindowConfigurator.minContentSize
         let saved = defaults.string(forKey: SettingsWindowConfigurator.sizeKey).map(NSSizeFromString)
         let size = saved.map { NSSize(width: max(minimum.width, $0.width), height: max(minimum.height, $0.height)) }
@@ -47,12 +49,15 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         window.title = "Settings"
         window.isReleasedWhenClosed = false
         SecondaryWindowConfiguration.apply(to: window)
+        WindowContentSuspension.install(on: window)
         tabs.tabStyle = .toolbar
         // AppKit must preserve the user's size when selecting a different tab.
         tabs.tabView.translatesAutoresizingMaskIntoConstraints = true
         for tab in SettingsTab.allCases {
             let host = NSHostingController(rootView: SettingsView(tab: tab)
-                .environmentObject(chatModel).environmentObject(updateModel))
+                .environmentObject(chatModel)
+                .environmentObject(updateModel)
+                .environmentObject(flagStore))
             host.sizingOptions = []
             let item = NSTabViewItem(viewController: host)
             item.label = tab.rawValue
@@ -69,10 +74,15 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     required init?(coder: NSCoder) { nil }
 
     override func showWindow(_ sender: Any?) {
-        if let window {
-            SecondaryWindowConfiguration.apply(to: window)
+        guard let window else {
+            super.showWindow(sender)
+            return
         }
-        super.showWindow(sender)
+        SecondaryWindowConfiguration.apply(to: window)
+        WindowContentSuspension.resume(on: window)
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(sender)
     }
 
     func windowDidResize(_ notification: Notification) {

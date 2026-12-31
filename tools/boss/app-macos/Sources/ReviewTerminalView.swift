@@ -40,8 +40,41 @@ struct ReviewTerminalContent: Codable, Hashable, Identifiable {
 /// ready, or no-ops if still loading (ChatViewModel's reviewTerminalReady
 /// handler releases the lease in that case).
 struct ReviewTerminalView: View {
-    @EnvironmentObject private var vm: ReviewTerminalViewModel
     @EnvironmentObject private var chatModel: ChatViewModel
+
+    var body: some View {
+        ReviewTerminalWindowHost(model: chatModel).equatable()
+    }
+}
+
+private struct ReviewTerminalWindowHost: View, @MainActor Equatable {
+    let model: ChatViewModel
+    @StateObject private var scope: WindowScopedModel
+
+    init(model: ChatViewModel) {
+        self.model = model
+        _scope = StateObject(wrappedValue: WindowScopedModel(model: model))
+    }
+
+    var body: some View {
+        ReviewTerminalWindowContent()
+            .environmentObject(scope)
+            .background(
+                WindowVisibilityProbe { visible in scope.setWindowVisible(visible) }
+                    .frame(width: 0, height: 0)
+                    .allowsHitTesting(false)
+            )
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.model === rhs.model
+    }
+}
+
+private struct ReviewTerminalWindowContent: View {
+    @EnvironmentObject private var vm: ReviewTerminalViewModel
+    @EnvironmentObject private var windowModel: WindowScopedModel
+    private var chatModel: ChatViewModel { windowModel.model }
 
     var body: some View {
         ZStack {

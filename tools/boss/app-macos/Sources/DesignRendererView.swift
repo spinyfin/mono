@@ -153,8 +153,44 @@ struct DesignRendererContent: Codable, Hashable {
 /// questions panel) lives in the chrome.
 struct DesignRendererView: View {
     let content: DesignRendererContent
+    @EnvironmentObject private var chatModel: ChatViewModel
 
-    @EnvironmentObject private var model: ChatViewModel
+    var body: some View {
+        DesignRendererWindowHost(model: chatModel, content: content).equatable()
+    }
+}
+
+private struct DesignRendererWindowHost: View, @MainActor Equatable {
+    let model: ChatViewModel
+    let content: DesignRendererContent
+    @StateObject private var scope: WindowScopedModel
+
+    init(model: ChatViewModel, content: DesignRendererContent) {
+        self.model = model
+        self.content = content
+        _scope = StateObject(wrappedValue: WindowScopedModel(model: model))
+    }
+
+    var body: some View {
+        DesignRendererWindowContent(content: content)
+            .environmentObject(scope)
+            .background(
+                WindowVisibilityProbe { visible in scope.setWindowVisible(visible) }
+                    .frame(width: 0, height: 0)
+                    .allowsHitTesting(false)
+            )
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.model === rhs.model && lhs.content == rhs.content
+    }
+}
+
+private struct DesignRendererWindowContent: View {
+    let content: DesignRendererContent
+
+    @EnvironmentObject private var windowModel: WindowScopedModel
+    private var model: ChatViewModel { windowModel.model }
     @State private var source: String = ""
     @State private var loadError: String?
 

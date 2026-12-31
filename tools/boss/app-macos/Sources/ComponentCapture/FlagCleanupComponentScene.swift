@@ -46,6 +46,7 @@ enum FlagCleanupComponentScene {
             ))
         }
         .environmentObject(model)
+        .environmentObject(FeatureFlagsStore(model: model))
         .frame(width: size.width, height: size.height, alignment: .top)
         .background(Color(nsColor: .windowBackgroundColor))
     }

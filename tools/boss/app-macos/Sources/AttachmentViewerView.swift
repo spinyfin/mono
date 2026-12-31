@@ -344,8 +344,44 @@ struct AttachmentDetailView: View {
 /// and the selected screenshot on the right.
 struct AttachmentViewerView: View {
     let ref: AttachmentViewerRef
-
     @EnvironmentObject private var chatModel: ChatViewModel
+
+    var body: some View {
+        AttachmentViewerWindowHost(model: chatModel, ref: ref).equatable()
+    }
+}
+
+private struct AttachmentViewerWindowHost: View, @MainActor Equatable {
+    let model: ChatViewModel
+    let ref: AttachmentViewerRef
+    @StateObject private var scope: WindowScopedModel
+
+    init(model: ChatViewModel, ref: AttachmentViewerRef) {
+        self.model = model
+        self.ref = ref
+        _scope = StateObject(wrappedValue: WindowScopedModel(model: model))
+    }
+
+    var body: some View {
+        AttachmentViewerWindowContent(ref: ref)
+            .environmentObject(scope)
+            .background(
+                WindowVisibilityProbe { visible in scope.setWindowVisible(visible) }
+                    .frame(width: 0, height: 0)
+                    .allowsHitTesting(false)
+            )
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.model === rhs.model && lhs.ref == rhs.ref
+    }
+}
+
+private struct AttachmentViewerWindowContent: View {
+    let ref: AttachmentViewerRef
+
+    @EnvironmentObject private var windowModel: WindowScopedModel
+    private var chatModel: ChatViewModel { windowModel.model }
     private var selectedAttachmentId: Binding<String?> {
         Binding(
             get: { chatModel.selectedAttachmentIDByTaskID[ref.taskId] },

@@ -1,3 +1,5 @@
+import AppKit
+import SwiftUI
 import XCTest
 @testable import Boss
 
@@ -543,4 +545,132 @@ final class FeatureFlagFilterTests: XCTestCase {
         XCTAssertNil(legacy?.stateSinceEpochS)
         XCTAssertEqual(legacy?.stateSinceExact, false)
     }
+
+    @MainActor
+    func testUnrelatedModelUpdatesDoNotEvaluateFeatureFlagRows() throws {
+        let model = ChatViewModel(socketPath: "/tmp/boss-flag-rows-\(UUID().uuidString).sock")
+        model.featureFlags = Array(BossFeatureFlagsCapture.fixtureFlags.prefix(4))
+        let host = NSHostingView(rootView: FeatureFlagsViewer(
+            initialQuery: FeatureFlagFilter.Query(),
+            refreshOnAppear: false,
+            referenceDate: BossFeatureFlagsCapture.fixtureReferenceDate
+        )
+        .environmentObject(model)
+        .frame(width: 640, height: 720))
+        let window = NSWindow(
+            contentRect: NSRect(x: -10000, y: -10000, width: 640, height: 720),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.layoutIfNeeded()
+        defer { window.close() }
+        pumpRunLoop()
+        XCTAssertGreaterThan(FeatureFlagsPageDiagnostics.rowEvaluations, 0)
+
+        FeatureFlagsPageDiagnostics.reset()
+        model.workErrorMessage = "unrelated app update"
+        model.navigationMode = .work
+        pumpRunLoop()
+        XCTAssertEqual(FeatureFlagsPageDiagnostics.rowEvaluations, 0,
+                       "unrelated model publishes must not re-evaluate flag rows")
+
+        FeatureFlagsPageDiagnostics.reset()
+        var flags = model.featureFlags
+        flags[0] = FeatureFlag(
+            name: flags[0].name,
+            description: flags[0].description,
+            category: flags[0].category,
+            defaultEnabled: flags[0].defaultEnabled,
+            enabled: !flags[0].enabled,
+            capabilityPresent: flags[0].capabilityPresent,
+            stateSinceEpochS: flags[0].stateSinceEpochS,
+            stateSinceExact: flags[0].stateSinceExact
+        )
+        model.featureFlags = flags
+        pumpRunLoop()
+        XCTAssertGreaterThan(FeatureFlagsPageDiagnostics.rowEvaluations, 0,
+                             "a flag-state change still re-evaluates the rows")
+    }
+
+    @MainActor
+    func testFeatureFlagRowsDoNotEvaluateWhileWindowIsHidden() throws {
+        let model = ChatViewModel(socketPath: "/tmp/boss-flag-hidden-\(UUID().uuidString).sock")
+        model.featureFlags = Array(BossFeatureFlagsCapture.fixtureFlags.prefix(4))
+        let store = FeatureFlagsStore(model: model)
+        let host = NSHostingView(rootView: FeatureFlagsPage(
+            store: store,
+            initialQuery: FeatureFlagFilter.Query(),
+            refreshOnAppear: false,
+            referenceDate: BossFeatureFlagsCapture.fixtureReferenceDate
+        )
+        .frame(width: 640, height: 720))
+        let window = NSWindow(
+            contentRect: NSRect(x: -10000, y: -10000, width: 640, height: 720),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.layoutIfNeeded()
+        defer { window.close() }
+        pumpRunLoop()
+        XCTAssertGreaterThan(FeatureFlagsPageDiagnostics.rowEvaluations, 0)
+
+        FeatureFlagsPageDiagnostics.reset()
+        store.setWindowVisible(false)
+        var flags = model.featureFlags
+        flags[0] = FeatureFlag(
+            name: flags[0].name,
+            description: flags[0].description,
+            category: flags[0].category,
+            defaultEnabled: flags[0].defaultEnabled,
+            enabled: !flags[0].enabled,
+            capabilityPresent: flags[0].capabilityPresent,
+            stateSinceEpochS: flags[0].stateSinceEpochS,
+            stateSinceExact: flags[0].stateSinceExact
+        )
+        model.featureFlags = flags
+        model.workErrorMessage = "hidden update"
+        pumpRunLoop()
+        XCTAssertEqual(FeatureFlagsPageDiagnostics.rowEvaluations, 0,
+                       "a hidden window must not draw or evaluate its rows")
+
+        FeatureFlagsPageDiagnostics.reset()
+        store.setWindowVisible(true)
+        pumpRunLoop()
+        XCTAssertGreaterThan(FeatureFlagsPageDiagnostics.rowEvaluations, 0,
+                             "returning to view delivers the pending flag update")
+    }
+
+    @MainActor
+    func testFriendlyDateReusesCachedFormatters() throws {
+        let chicago = try XCTUnwrap(TimeZone(identifier: "America/Chicago"))
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = chicago
+        let now = Date(timeIntervalSince1970: 1_797_271_200)
+        // Warm every format used below once, then verify repeated formatting
+        // creates no additional DateFormatters.
+        _ = FriendlyDate.dateOnly(now, now: now, calendar: calendar)
+        _ = FriendlyDate.format(now, now: now, calendar: calendar)
+        _ = FriendlyDate.absolute(now, calendar: calendar)
+        let before = FriendlyDate.formatterCreationCount
+        for offset in 0..<200 {
+            let date = now.addingTimeInterval(TimeInterval(offset))
+            _ = FriendlyDate.dateOnly(date, now: now, calendar: calendar)
+            _ = FriendlyDate.format(date, now: now, calendar: calendar)
+            _ = FriendlyDate.absolute(date, calendar: calendar)
+        }
+        XCTAssertEqual(FriendlyDate.formatterCreationCount, before,
+                       "repeated formatting must reuse its DateFormatter instances")
+    }
+
+    @MainActor
+    private func pumpRunLoop(_ seconds: TimeInterval = 0.05) {
+        RunLoop.current.run(until: Date().addingTimeInterval(seconds))
+    }
 }
+

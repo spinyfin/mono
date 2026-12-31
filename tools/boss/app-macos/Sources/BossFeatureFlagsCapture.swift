@@ -77,7 +77,10 @@ enum BossFeatureFlagsCapture {
             }
         }
         captureWindow.contentView = NSHostingView(
-            rootView: content.environmentObject(model).frame(width: 640, height: 720)
+            rootView: content
+                .environmentObject(model)
+                .environmentObject(FeatureFlagsStore(model: model))
+                .frame(width: 640, height: 720)
         )
         window = captureWindow
         captureWindow.contentView?.layoutSubtreeIfNeeded()

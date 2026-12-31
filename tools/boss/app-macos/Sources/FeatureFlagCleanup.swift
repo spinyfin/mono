@@ -36,30 +36,30 @@ struct FlagCleanupPreview: Equatable {
 }
 
 struct FlagCleanupButton: View {
-    @EnvironmentObject private var chatModel: ChatViewModel
+    @EnvironmentObject private var store: FeatureFlagsStore
     let name: String
     var appLocalEnabled: Bool?
     @State private var showingDialog = false
 
     var body: some View {
         if FlagCleanupPreview.showsButton(
-            name: name, developmentMode: chatModel.isFlagCleanupEnabled,
-            experiments: chatModel.featureFlagExperiments
+            name: name, developmentMode: store.isFlagCleanupEnabled,
+            experiments: store.featureFlagExperiments
         ) {
-            Button(chatModel.flagCleanupResponses[name]?.taskID == nil ? "Clean up" : "Cleanup filed") {
+            Button(store.flagCleanupResponses[name]?.taskID == nil ? "Clean up" : "Cleanup filed") {
                 showingDialog = true
             }
             .controlSize(.small)
             .sheet(isPresented: $showingDialog) {
                 FlagCleanupDialog(name: name, appLocalEnabled: appLocalEnabled)
-                    .environmentObject(chatModel)
+                    .environmentObject(store)
             }
         }
     }
 }
 
 struct FlagCleanupDialog: View {
-    @EnvironmentObject private var chatModel: ChatViewModel
+    @EnvironmentObject private var store: FeatureFlagsStore
     @Environment(\.dismiss) private var dismiss
     let name: String
     var appLocalEnabled: Bool?
@@ -85,7 +85,7 @@ struct FlagCleanupDialog: View {
         _error = State(initialValue: initialError)
     }
 
-    private var preview: FlagCleanupPreview? { submitted ?? chatModel.flagCleanupResponses[name] }
+    private var preview: FlagCleanupPreview? { submitted ?? store.flagCleanupResponses[name] }
     private var selectedValue: Bool? { preview?.suggestedEnabled ?? choice }
     private var filing: Bool { submitted != nil }
 
@@ -117,28 +117,28 @@ struct FlagCleanupDialog: View {
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 if let preview, let taskID = preview.taskID {
                     Button("Open cleanup task") {
-                        _ = chatModel.revealWorkCard(taskID, productID: preview.productID)
+                        _ = store.revealWorkCard(taskID, productID: preview.productID)
                         dismiss()
                     }
                     .keyboardShortcut(.defaultAction)
                 } else {
                     Button(filing ? "Filing…" : "File cleanup task") { file() }
                         .keyboardShortcut(.defaultAction)
-                        .disabled(selectedValue == nil || filing || !chatModel.isFlagCleanupEnabled)
+                        .disabled(selectedValue == nil || filing || !store.isFlagCleanupEnabled)
                 }
             }
         }
         .padding(24)
         .frame(width: 480)
         .onAppear {
-            if refreshOnAppear && chatModel.requestFlagCleanup(name: name, appLocalEnabled: appLocalEnabled) == nil {
+            if refreshOnAppear && store.requestFlagCleanup(name: name, appLocalEnabled: appLocalEnabled) == nil {
                 error = "Could not reach the engine. Close this dialog and try again."
             }
         }
-        .onChange(of: chatModel.flagCleanupFiledNotice) { _, notice in
+        .onChange(of: store.flagCleanupFiledNotice) { _, notice in
             if filing && notice?.name == name { dismiss() }
         }
-        .onChange(of: chatModel.flagCleanupErrors[name]) { _, message in
+        .onChange(of: store.flagCleanupErrors[name]) { _, message in
             if let message { error = message; submitted = nil }
         }
     }
@@ -147,7 +147,7 @@ struct FlagCleanupDialog: View {
         guard let selectedValue else { return }
         submitted = preview
         error = nil
-        if chatModel.requestFlagCleanup(name: name, keepEnabled: selectedValue, appLocalEnabled: appLocalEnabled) == nil {
+        if store.requestFlagCleanup(name: name, keepEnabled: selectedValue, appLocalEnabled: appLocalEnabled) == nil {
             error = "Could not reach the engine. Try again."
             submitted = nil
         }
@@ -157,10 +157,10 @@ struct FlagCleanupDialog: View {
 /// Confirms a just-filed cleanup task in the Feature Flags pane, where the
 /// dialog that filed it has already dismissed itself.
 struct FlagCleanupFiledNoticeBar: View {
-    @EnvironmentObject private var chatModel: ChatViewModel
+    @EnvironmentObject private var store: FeatureFlagsStore
 
     var body: some View {
-        if let notice = chatModel.flagCleanupFiledNotice {
+        if let notice = store.flagCleanupFiledNotice {
             HStack(spacing: 8) {
                 Image(systemName: "checkmark.circle.fill")
                     .foregroundStyle(.green)
@@ -168,10 +168,10 @@ struct FlagCleanupFiledNoticeBar: View {
                     .font(.callout)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
-                Button("Open cleanup task") { chatModel.openFiledFlagCleanupTask() }
+                Button("Open cleanup task") { store.openFiledFlagCleanupTask() }
                     .controlSize(.small)
                 Button {
-                    chatModel.flagCleanupFiledNotice = nil
+                    store.clearFiledFlagCleanupNotice()
                 } label: {
                     Image(systemName: "xmark")
                 }

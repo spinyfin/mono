@@ -150,8 +150,44 @@ struct ExecutionRow: View {
 /// delivers the window skeleton, EngineClient wiring, and execution list.
 struct TranscriptViewerView: View {
     let ref: TranscriptViewerRef
-
     @EnvironmentObject private var chatModel: ChatViewModel
+
+    var body: some View {
+        TranscriptViewerWindowHost(model: chatModel, ref: ref).equatable()
+    }
+}
+
+private struct TranscriptViewerWindowHost: View, @MainActor Equatable {
+    let model: ChatViewModel
+    let ref: TranscriptViewerRef
+    @StateObject private var scope: WindowScopedModel
+
+    init(model: ChatViewModel, ref: TranscriptViewerRef) {
+        self.model = model
+        self.ref = ref
+        _scope = StateObject(wrappedValue: WindowScopedModel(model: model))
+    }
+
+    var body: some View {
+        TranscriptViewerWindowContent(ref: ref)
+            .environmentObject(scope)
+            .background(
+                WindowVisibilityProbe { visible in scope.setWindowVisible(visible) }
+                    .frame(width: 0, height: 0)
+                    .allowsHitTesting(false)
+            )
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.model === rhs.model && lhs.ref == rhs.ref
+    }
+}
+
+private struct TranscriptViewerWindowContent: View {
+    let ref: TranscriptViewerRef
+
+    @EnvironmentObject private var windowModel: WindowScopedModel
+    private var chatModel: ChatViewModel { windowModel.model }
     @State private var selectedExecutionId: String?
     @State private var selectedRunId: String?
     @State private var selectedRunExecutionId: String?

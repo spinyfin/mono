@@ -10,6 +10,70 @@ import SwiftUI
 /// `work_error` channel.
 struct FeatureFlagsViewer: View {
     @EnvironmentObject private var chatModel: ChatViewModel
+    private let initialQuery: FeatureFlagFilter.Query
+    private let refreshOnAppear: Bool
+    private let referenceDate: Date?
+    @State private var store: FeatureFlagsStore?
+
+    init(
+        initialQuery: FeatureFlagFilter.Query = FeatureFlagFilter.Query(),
+        refreshOnAppear: Bool = true,
+        referenceDate: Date? = nil
+    ) {
+        self.initialQuery = initialQuery
+        self.refreshOnAppear = refreshOnAppear
+        self.referenceDate = referenceDate
+    }
+
+    var body: some View {
+        Group {
+            if let store {
+                FeatureFlagsPageBoundary(
+                    store: store,
+                    initialQuery: initialQuery,
+                    refreshOnAppear: refreshOnAppear,
+                    referenceDate: referenceDate
+                )
+                .equatable()
+            } else {
+                Color.clear.onAppear {
+                    store = FeatureFlagsStore(model: chatModel)
+                }
+            }
+        }
+    }
+}
+
+/// Equatable boundary so a parent that observes the broader settings model
+/// does not re-evaluate the Feature Flags page on unrelated publishes. Flag
+/// state updates still reach the page through its own store observation.
+struct FeatureFlagsPageBoundary: View, @MainActor Equatable {
+    let store: FeatureFlagsStore
+    let initialQuery: FeatureFlagFilter.Query
+    let refreshOnAppear: Bool
+    let referenceDate: Date?
+
+    var body: some View {
+        FeatureFlagsPage(
+            store: store,
+            initialQuery: initialQuery,
+            refreshOnAppear: refreshOnAppear,
+            referenceDate: referenceDate
+        )
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.store === rhs.store
+            && lhs.initialQuery == rhs.initialQuery
+            && lhs.refreshOnAppear == rhs.refreshOnAppear
+            && lhs.referenceDate == rhs.referenceDate
+    }
+}
+
+/// The Feature Flags settings page. It observes only [[FeatureFlagsStore]],
+/// not the whole `ChatViewModel`.
+struct FeatureFlagsPage: View {
+    @ObservedObject var store: FeatureFlagsStore
     @AppStorage(MainThreadStallMonitor.enabledKey, store: BossDefaults.store)
     private var stallMonitoring: Bool = false
     @AppStorage(EngineProcessController.lockRecoveryEnabledKey, store: BossDefaults.store)
@@ -20,10 +84,12 @@ struct FeatureFlagsViewer: View {
     private let referenceDate: Date?
 
     init(
+        store: FeatureFlagsStore,
         initialQuery: FeatureFlagFilter.Query = FeatureFlagFilter.Query(),
         refreshOnAppear: Bool = true,
         referenceDate: Date? = nil
     ) {
+        self.store = store
         self.refreshOnAppear = refreshOnAppear
         self.referenceDate = referenceDate
         _query = State(initialValue: initialQuery)
@@ -43,12 +109,20 @@ struct FeatureFlagsViewer: View {
                 .hidden()
                 .accessibilityHidden(true)
         }
+        .background {
+            WindowVisibilityProbe { visible in
+                store.setWindowVisible(visible)
+            }
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+        }
+        .environmentObject(store)
         .onAppear {
             if refreshOnAppear {
-                chatModel.refreshFeatureFlags()
+                store.refreshFeatureFlags()
             }
         }
-        .onDisappear { chatModel.flagCleanupFiledNotice = nil }
+        .onDisappear { store.clearFiledFlagCleanupNotice() }
     }
 
     private var header: some View {
@@ -59,7 +133,7 @@ struct FeatureFlagsViewer: View {
             Text(countLabel)
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            Button(action: { chatModel.refreshFeatureFlags() }) {
+            Button(action: { store.refreshFeatureFlags() }) {
                 Image(systemName: "arrow.clockwise")
             }
             .buttonStyle(.borderless)
@@ -106,7 +180,7 @@ struct FeatureFlagsViewer: View {
                 if showAppLocalSection {
                     AppFeatureFlagsSection(visibleKeys: visibleAppLocalKeys)
                 }
-                if chatModel.featureFlags.isEmpty && !query.isActive {
+                if store.featureFlags.isEmpty && !query.isActive {
                     emptyEngineState
                 } else if groupedFlags.isEmpty && !showAppLocalSection {
                     emptyFilterState
@@ -115,10 +189,10 @@ struct FeatureFlagsViewer: View {
                         FeatureFlagSection(
                             category: category,
                             flags: flagsInCategory,
-                            experiments: chatModel.featureFlagExperiments,
+                            experiments: store.featureFlagExperiments,
                             referenceDate: referenceDate
                         ) { name, enabled in
-                            chatModel.setFeatureFlag(name: name, enabled: enabled)
+                            store.setFeatureFlag(name: name, enabled: enabled)
                         }
                     }
                 }
@@ -135,7 +209,7 @@ struct FeatureFlagsViewer: View {
     }
 
     private var visibleItems: [FeatureFlag] {
-        FeatureFlagFilter.items(chatModel.featureFlags, experiments: chatModel.featureFlagExperiments, query: query)
+        FeatureFlagFilter.items(store.featureFlags, experiments: store.featureFlagExperiments, query: query)
     }
 
     private var matchedEngineCount: Int {
@@ -145,7 +219,7 @@ struct FeatureFlagsViewer: View {
     private var countLabel: String {
         FeatureFlagFilter.countLabel(
             matched: matchedEngineCount,
-            total: FeatureFlagFilter.items(chatModel.featureFlags, experiments: chatModel.featureFlagExperiments,
+            total: FeatureFlagFilter.items(store.featureFlags, experiments: store.featureFlagExperiments,
                                            query: FeatureFlagFilter.Query()).count,
             filterActive: query.isActive
         )
@@ -391,11 +465,11 @@ private struct FeatureFlagSection: View {
 }
 
 private struct FeatureFlagRow: View {
-    @EnvironmentObject private var chatModel: ChatViewModel
+    @EnvironmentObject private var store: FeatureFlagsStore
 
     private var experiment: ExperimentListEntry? { experiments.first { $0.key == flag.name } }
     private var isOverridden: Bool {
-        flag.enabled != flag.defaultEnabled || (experiment?.splits == true && chatModel.featureFlags.contains {
+        flag.enabled != flag.defaultEnabled || (experiment?.splits == true && store.featureFlags.contains {
             $0.name == "\(flag.name)_ab_split" && $0.enabled != $0.defaultEnabled
         })
     }
@@ -405,6 +479,7 @@ private struct FeatureFlagRow: View {
     let onToggle: (Bool) -> Void
 
     var body: some View {
+        let _ = FeatureFlagsPageDiagnostics.recordRowEvaluation()
         HStack(alignment: .top, spacing: 14) {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
@@ -440,7 +515,7 @@ private struct FeatureFlagRow: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 if let experiment {
-                    Text("Lane: \(experiment.lane ?? "independent") · \(FeatureFlagExperimentState.status(experiment, flags: chatModel.featureFlags))")
+                    Text("Lane: \(experiment.lane ?? "independent") · \(FeatureFlagExperimentState.status(experiment, flags: store.featureFlags))")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Text("Closed experiments require a new version before restarting with a changed basis.")
@@ -469,8 +544,8 @@ private struct FeatureFlagRow: View {
             FlagCleanupButton(name: flag.name)
             if let experiment {
                 Picker("Experiment state", selection: Binding(
-                    get: { FeatureFlagExperimentState.Mode(rawValue: FeatureFlagExperimentState.selection(flag: flag, flags: chatModel.featureFlags)) ?? .off },
-                    set: { chatModel.setExperimentState(name: flag.name, state: $0.requestState) }
+                    get: { FeatureFlagExperimentState.Mode(rawValue: FeatureFlagExperimentState.selection(flag: flag, flags: store.featureFlags)) ?? .off },
+                    set: { store.setExperimentState(name: flag.name, state: $0.requestState) }
                 )) {
                     ForEach(FeatureFlagExperimentState.options(splits: experiment.splits), id: \.self) { mode in
                         Text(mode.label).tag(mode)

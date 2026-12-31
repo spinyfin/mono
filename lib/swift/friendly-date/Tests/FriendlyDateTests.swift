@@ -243,4 +243,21 @@ final class FriendlyDateTests: XCTestCase {
         XCTAssertNil(FriendlyDate.parse("abc"))
         XCTAssertEqual(FriendlyDate.display("not-a-date", now: now, calendar: calendar), "not-a-date")
     }
+
+    func testDateFormattersAreCachedAcrossRepeatedFormatting() {
+        let calendar = chicagoCalendar()
+        let now = dateFrom("2026-12-14T09:00:00-06:00")
+        _ = FriendlyDate.dateOnly(now, now: now, calendar: calendar)
+        _ = FriendlyDate.format(now, now: now, calendar: calendar)
+        _ = FriendlyDate.absolute(now, calendar: calendar)
+        let before = FriendlyDate.formatterCreationCount
+        for offset in 0..<100 {
+            let date = now.addingTimeInterval(TimeInterval(offset))
+            _ = FriendlyDate.dateOnly(date, now: now, calendar: calendar)
+            _ = FriendlyDate.format(date, now: now, calendar: calendar)
+            _ = FriendlyDate.absolute(date, calendar: calendar)
+        }
+        XCTAssertEqual(FriendlyDate.formatterCreationCount, before)
+    }
 }
+

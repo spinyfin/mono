@@ -5,7 +5,55 @@ import SwiftUI
 /// The engine decides what appears, how it is grouped and worded; this view
 /// passes the filters through and displays the answer.
 struct ActivityFeedWindow: View {
-    @EnvironmentObject private var model: ChatViewModel
+    @EnvironmentObject private var chatModel: ChatViewModel
+    /// Off for static captures, which preset the state and must not read.
+    var loadsOnAppear = true
+    /// Reports each row's top edge in the list's visible area, for hosted tests.
+    var rowPositionProbe: ((String, CGFloat) -> Void)?
+
+    var body: some View {
+        ActivityFeedWindowHost(
+            model: chatModel,
+            loadsOnAppear: loadsOnAppear,
+            rowPositionProbe: rowPositionProbe
+        )
+        .equatable()
+    }
+}
+
+private struct ActivityFeedWindowHost: View, @MainActor Equatable {
+    let model: ChatViewModel
+    let loadsOnAppear: Bool
+    let rowPositionProbe: ((String, CGFloat) -> Void)?
+    @StateObject private var scope: WindowScopedModel
+
+    init(model: ChatViewModel, loadsOnAppear: Bool, rowPositionProbe: ((String, CGFloat) -> Void)?) {
+        self.model = model
+        self.loadsOnAppear = loadsOnAppear
+        self.rowPositionProbe = rowPositionProbe
+        _scope = StateObject(wrappedValue: WindowScopedModel(model: model))
+    }
+
+    var body: some View {
+        ActivityFeedWindowContent(loadsOnAppear: loadsOnAppear, rowPositionProbe: rowPositionProbe)
+            .environmentObject(scope)
+            .background(
+                WindowVisibilityProbe { visible in scope.setWindowVisible(visible) }
+                    .frame(width: 0, height: 0)
+                    .allowsHitTesting(false)
+            )
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.model === rhs.model
+            && lhs.loadsOnAppear == rhs.loadsOnAppear
+            && (lhs.rowPositionProbe == nil) == (rhs.rowPositionProbe == nil)
+    }
+}
+
+private struct ActivityFeedWindowContent: View {
+    @EnvironmentObject private var windowModel: WindowScopedModel
+    private var model: ChatViewModel { windowModel.model }
     @Environment(\.openURL) private var openURL
     @Environment(\.openWindow) private var openWindow
     /// Off for static captures, which preset the state and must not read.
@@ -54,16 +102,16 @@ struct ActivityFeedWindow: View {
             model.activityFeedDisappeared()
         }
         .onChange(of: model.selectedWorkProductID) { _, _ in
-            if loadsOnAppear { model.activityFeedSelectionChanged() }
+            if loadsOnAppear, windowModel.windowIsVisible { model.activityFeedSelectionChanged() }
         }
         .onChange(of: model.isConnected) { _, connected in
-            if loadsOnAppear, connected { model.activityFeedAppeared() }
+            if loadsOnAppear, connected, windowModel.windowIsVisible { model.activityFeedAppeared() }
         }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in
-            if loadsOnAppear { model.catchUpActivityFeedFromWake() }
+            if loadsOnAppear, windowModel.windowIsVisible { model.catchUpActivityFeedFromWake() }
         }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.screensDidWakeNotification)) { _ in
-            if loadsOnAppear { model.catchUpActivityFeedFromWake() }
+            if loadsOnAppear, windowModel.windowIsVisible { model.catchUpActivityFeedFromWake() }
         }
     }
 

@@ -493,6 +493,7 @@ struct TokenUsageWindow: View {
         }
         .background(TokenUsageWindowVisibility { visible in
             windowVisible = visible
+            store.setWindowVisible(visible)
             chatModel.setTokenUsageWindowVisible(visible)
             scheduleInvalidationRefresh()
         })

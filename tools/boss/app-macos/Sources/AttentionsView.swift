@@ -21,6 +21,7 @@ struct AttentionsView: View {
         }
         .frame(minWidth: 380, minHeight: 320)
         .background(Color(nsColor: .windowBackgroundColor))
+        .background(WindowContentSuspensionProbe().frame(width: 0, height: 0).allowsHitTesting(false))
     }
 
     private var header: some View {

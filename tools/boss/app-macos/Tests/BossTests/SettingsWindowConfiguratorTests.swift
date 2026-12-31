@@ -76,4 +76,33 @@ final class SettingsWindowConfiguratorTests: XCTestCase {
             + [(view as? NSScrollView)?.contentSize ?? .zero]
         return sizes.max { $0.width * $0.height < $1.width * $1.height } ?? .zero
     }
+
+    func testShowWindowBringsExistingWindowToFrontAfterCloseOrOrderOut() throws {
+        let oldPolicy = NSApp.activationPolicy()
+        _ = NSApp.setActivationPolicy(.regular)
+        defer { _ = NSApp.setActivationPolicy(oldPolicy) }
+        let suite = "SettingsShowWindowTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = ChatViewModel(socketPath: "/tmp/boss-settings-show-\(UUID().uuidString).sock")
+        let updates = UpdateModel.makeForApp(defaults: defaults)
+        let controller = SettingsWindowController(chatModel: model, updateModel: updates, defaults: defaults)
+        let window = try XCTUnwrap(controller.window)
+        window.alphaValue = 0
+        defer { window.close() }
+
+        let openSettings = NSSelectorFromString("showWindow:")
+        _ = controller.perform(openSettings, with: nil)
+        XCTAssertTrue(window.isVisible)
+        window.orderOut(nil)
+        XCTAssertFalse(window.isVisible)
+        _ = controller.perform(openSettings, with: nil)
+        XCTAssertTrue(window.isVisible, "Settings must reorder an existing window to the front")
+
+        window.close()
+        XCTAssertFalse(window.isVisible)
+        _ = controller.perform(openSettings, with: nil)
+        XCTAssertTrue(window.isVisible, "Settings must reopen an existing closed window")
+    }
 }
+
