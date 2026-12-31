@@ -459,12 +459,10 @@ struct ActivityFeedState {
     /// Prepend `incoming` (newest first). When pinned, spare the anchored
     /// row rather than trimming it off the tail of a full window.
     private mutating func prependKeepingPin(_ incoming: [ActivityFeedEvent], cursor: ActivityFeedCursor?) {
-        let previousFirst = events.first?.id
+        let previousIDs = Set(events.map(\.id))
         setEvents(incoming, cursor: cursor)
         if pinVisibleRow {
-            if let previousFirst, let idx = events.firstIndex(where: { $0.id == previousFirst }) {
-                newAboveCount += idx
-            }
+            newAboveCount += events.count { !previousIDs.contains($0.id) }
         } else {
             newAboveCount = 0
             followHeadGeneration += 1
@@ -491,6 +489,7 @@ struct ActivityFeedState {
     private mutating func setEvents(_ incoming: [ActivityFeedEvent], cursor: ActivityFeedCursor?) {
         var seen = Set<String>()
         var kept = incoming.filter { seen.insert($0.id).inserted }
+        seenIDs.formUnion(kept.prefix(Self.pageSize).map(\.id))
         var next = cursor
         if kept.count > Self.displayLimit {
             let overflow = kept.count - Self.displayLimit
@@ -515,7 +514,6 @@ struct ActivityFeedState {
                 }
             }
         }
-        seenIDs.formUnion(kept.prefix(Self.pageSize).map(\.id))
         events = kept
         viewport.visibleRowIDs.formIntersection(kept.map(\.id))
         sections = Self.sections(kept)
