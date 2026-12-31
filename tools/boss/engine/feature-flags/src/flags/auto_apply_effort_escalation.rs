@@ -16,7 +16,8 @@ pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
          requests stops at `large` when `worker_effort_escalation_caps_at_large` is on (the \
          default); a request for `max` is recorded without changing effort or releasing the run. \
          Non-task work items (product/project design, triage) still file a `worker_escalation` \
-         attention instead of changing effort. DEFAULT ON. Kill switch: set false to restore the \
+         attention instead of changing effort, except for a `max` request under that cap, which \
+         records a non-pausing notice. DEFAULT ON. Kill switch: set false to restore the \
          previous behaviour (file an open `worker_escalation` attention item and pause the \
          auto-nudge loop until manually acknowledged).",
     category: "completion",

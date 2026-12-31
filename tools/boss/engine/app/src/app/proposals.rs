@@ -1391,9 +1391,9 @@ fn guide_accepted(kind: ProposalKind, state: boss_protocol::ProposalState) -> bo
     kind == ProposalKind::ReviewGuide && state == boss_protocol::ProposalState::Applied
 }
 
-/// Whether this accepted proposal actually applied an effort change and
-/// therefore still owes a run release. Discriminated by the durable
-/// `applied_ref` prefix (`esc_` from the `effort_escalations` row), not
+/// Whether this accepted effort escalation still owes a run release: it
+/// applied an effort change, or stored effort already covered the request.
+/// Discriminated by the durable `applied_ref` prefix, not
 /// the live `auto_apply_effort_escalation` flag: a flag-off attention-only
 /// submit stores `attn_…`, and replaying that key after the flag is turned
 /// on must not cancel the worker.
@@ -1404,7 +1404,7 @@ fn effort_escalation_run_release_owed(
 ) -> bool {
     kind == ProposalKind::EffortEscalation
         && state == boss_protocol::ProposalState::Applied
-        && applied_ref.is_some_and(|applied_ref| applied_ref.starts_with("esc_"))
+        && applied_ref.is_some_and(boss_work_db::effort_escalation_ref_releases_run)
 }
 
 impl Accepted {
@@ -1630,11 +1630,11 @@ impl Accepted {
             let detail = serde_json::from_str::<boss_protocol::EffortEscalationProposalPayload>(canonical_json)
                 .map(|payload| {
                     format!(
-                        "Effort escalated to `{}` by worker proposal: {}",
+                        "Effort escalation to `{}` accepted from worker proposal: {}",
                         payload.requested_level, payload.reason
                     )
                 })
-                .unwrap_or_else(|_| "Effort escalated by worker proposal".to_owned());
+                .unwrap_or_else(|_| "Effort escalation accepted from worker proposal".to_owned());
             let outcome = Box::pin(
                 server_state
                     .completion_handler
@@ -1756,6 +1756,15 @@ mod effort_escalation_release_owed_tests {
             ProposalKind::EffortEscalation,
             boss_protocol::ProposalState::Applied,
             Some("esc_abc"),
+        ));
+    }
+
+    #[test]
+    fn release_at_stored_level_ref_owes_release() {
+        assert!(effort_escalation_run_release_owed(
+            ProposalKind::EffortEscalation,
+            boss_protocol::ProposalState::Applied,
+            Some("escrel_abc"),
         ));
     }
 

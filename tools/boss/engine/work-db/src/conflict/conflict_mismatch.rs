@@ -70,7 +70,7 @@ impl WorkDb {
                  owner has decided how to proceed. Resolve the conflicts against the refactored code, porting the \
                  change's intent onto the new layout, and push. If the work is bigger than this attempt's sizing, \
                  keep going and call `\"$BOSS_BIN\" propose effort-escalation --level <trivial|small|medium|large|max> --reason \"<why>\"`. \
-                 Only a human can set `max`; a worker request for it is recorded without changing the run`"
+                 Only a human can set `max`; a worker request for it is recorded without changing the run"
             );
         }
         let evidence = evidence.ok_or_else(|| {
