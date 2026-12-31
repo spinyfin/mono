@@ -730,6 +730,268 @@ fn auto_apply_effort_escalation_non_implementation_kinds_file_attention_only() {
 }
 
 #[test]
+fn auto_apply_effort_escalation_max_from_non_implementation_kind_is_human_only_without_pause() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let chore = create_test_chore_manual(&db, product.id, "Remediation target");
+    set_effort(&db, &chore.id, "medium");
+    for (kind, stamp) in [
+        (ExecutionKind::ConflictResolution, "conflict-max"),
+        (ExecutionKind::CiRemediation, "ci-max"),
+        (ExecutionKind::PrReview, "review-max"),
+    ] {
+        let execution = db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(chore.id.clone())
+                    .kind(kind.clone())
+                    .status(ExecutionStatus::Ready)
+                    .build(),
+            )
+            .unwrap();
+        start_run(&db, &execution.id, stamp);
+        db.record_execution_launch_config(
+            &execution.id,
+            "claude",
+            "sonnet",
+            Some(boss_protocol::EffortLevel::Small),
+        )
+        .unwrap();
+        let reason = "needs planning-grade effort";
+        let outcome = submit_effort(&db, &execution.id, &chore.id, "max", reason, stamp, auto_apply_flags());
+        assert_eq!(outcome.proposal.state, ProposalState::Applied);
+        let decision = outcome
+            .proposal
+            .decision_reason
+            .as_deref()
+            .expect("max request must return the human-only continuation reply");
+        assert!(decision.contains("`max` can only be set by a human"), "got: {decision}");
+        assert!(
+            decision.contains("Continue the work at the current level"),
+            "got: {decision}"
+        );
+        assert!(
+            outcome.effort_escalation_applied.is_none(),
+            "{kind:?} max request must not report an applied effort change"
+        );
+
+        let WorkItem::Chore(task) = db.get_work_item(&chore.id).unwrap() else {
+            panic!("expected chore");
+        };
+        assert_eq!(
+            task.effort_level,
+            Some(boss_protocol::EffortLevel::Medium),
+            "{kind:?} max request must not rewrite task effort"
+        );
+        assert_eq!(
+            task.effort_matched_rule.as_deref(),
+            Some("rule 7 (short desc fallback)")
+        );
+        assert_eq!(task.effort_reasons.as_deref(), Some("initial estimate"));
+
+        let items = db.list_attention_items(&execution.id).unwrap();
+        let notice = items
+            .iter()
+            .find(|i| {
+                i.kind == boss_engine_storage_values::attention_kinds::EFFORT_ESCALATION_MAX_NOTICE_ATTENTION_KIND
+            })
+            .unwrap_or_else(|| panic!("{kind:?} max request must leave a human-only notice: {items:?}"));
+        assert!(notice.body_markdown.contains("stored effort remains: `medium`"));
+        assert!(
+            notice.body_markdown.contains("current run continues at `small`"),
+            "{kind:?} notice must report the execution's own level: {}",
+            notice.body_markdown
+        );
+        assert!(
+            items
+                .iter()
+                .all(|i| { i.kind != boss_engine_storage_values::attention_kinds::WORKER_ESCALATION_ATTENTION_KIND }),
+            "{kind:?} max request must not pause the run with worker_escalation: {items:?}"
+        );
+        let still_live = db.list_executions(Some(&chore.id)).unwrap();
+        assert!(
+            still_live.iter().any(|e| e.id == execution.id && e.status.is_live()),
+            "{kind:?} run must stay live"
+        );
+    }
+    let escalations = db.list_effort_escalations_for_product(&chore.product_id, None).unwrap();
+    assert!(escalations.is_empty(), "no effort_escalations audit rows expected");
+}
+
+#[test]
+fn auto_apply_effort_escalation_max_on_product_design_records_notice_without_task() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let execution = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(product.id.clone())
+                .kind(ExecutionKind::ProductDesign)
+                .repo_remote_url("https://github.com/test/repo")
+                .status(ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap();
+    let outcome = submit_effort(
+        &db,
+        &execution.id,
+        &product.id,
+        "max",
+        "design work needs planning-grade effort",
+        "esc-product-design-max",
+        auto_apply_flags(),
+    );
+    assert_eq!(outcome.proposal.state, ProposalState::Applied);
+    let decision = outcome
+        .proposal
+        .decision_reason
+        .as_deref()
+        .expect("max request must return the human-only continuation reply");
+    assert!(decision.contains("`max` can only be set by a human"), "got: {decision}");
+    assert!(
+        outcome
+            .proposal
+            .applied_ref
+            .as_deref()
+            .is_some_and(|r| r.starts_with("attn_")),
+        "non-task max request must leave a notice, not an effort_escalations row; applied_ref={:?}",
+        outcome.proposal.applied_ref,
+    );
+    let items = db.list_attention_items(&execution.id).unwrap();
+    assert!(
+        items.iter().any(|i| {
+            i.kind == boss_engine_storage_values::attention_kinds::EFFORT_ESCALATION_MAX_NOTICE_ATTENTION_KIND
+        }),
+        "non-task max request must leave a human-only notice: {items:?}"
+    );
+    assert!(
+        items
+            .iter()
+            .all(|i| { i.kind != boss_engine_storage_values::attention_kinds::WORKER_ESCALATION_ATTENTION_KIND }),
+        "non-task max request must not pause the run with worker_escalation: {items:?}"
+    );
+    assert!(
+        db.list_effort_escalations_for_product(&product.id, None)
+            .unwrap()
+            .is_empty(),
+        "product design has no tasks.effort_level to update",
+    );
+}
+
+#[test]
+fn auto_apply_effort_escalation_max_notice_reports_run_level_not_stored_level() {
+    let (_dir, db) = open_db();
+    let (execution_id, chore_id) = execution_for_new_chore(&db, "Human raised effort");
+    set_effort(&db, &chore_id, "max");
+    start_run(&db, &execution_id, "run-max-notice-levels");
+    db.record_execution_launch_config(
+        &execution_id,
+        "claude",
+        "sonnet",
+        Some(boss_protocol::EffortLevel::Small),
+    )
+    .unwrap();
+
+    let outcome = submit_effort(
+        &db,
+        &execution_id,
+        &chore_id,
+        "max",
+        "needs planning-grade effort",
+        "esc-max-notice-levels",
+        auto_apply_flags(),
+    );
+    assert_eq!(outcome.proposal.state, ProposalState::Applied);
+    let items = db.list_attention_items(&execution_id).unwrap();
+    let notice = items
+        .iter()
+        .find(|i| i.kind == boss_engine_storage_values::attention_kinds::EFFORT_ESCALATION_MAX_NOTICE_ATTENTION_KIND)
+        .expect("max request must leave a human-only notice");
+    assert!(
+        notice.body_markdown.contains("stored effort remains: `max`"),
+        "stored effort must remain the task level: {}",
+        notice.body_markdown
+    );
+    assert!(
+        notice.body_markdown.contains("current run continues at `small`"),
+        "run level must be the execution's own level, not the task level: {}",
+        notice.body_markdown
+    );
+}
+
+#[test]
+fn auto_apply_effort_escalation_large_does_not_lower_human_set_max() {
+    let (_dir, db) = open_db();
+    let (execution_id, chore_id) = execution_for_new_chore(&db, "Human override then escalation");
+    set_effort(&db, &chore_id, "small");
+    start_run(&db, &execution_id, "run-human-max-then-large");
+    db.record_execution_launch_config(
+        &execution_id,
+        "claude",
+        "sonnet",
+        Some(boss_protocol::EffortLevel::Small),
+    )
+    .unwrap();
+    submit_effort(
+        &db,
+        &execution_id,
+        &chore_id,
+        "max",
+        "worker asked for max",
+        "esc-large-after-max-first",
+        auto_apply_flags(),
+    );
+    db.update_work_item(
+        &chore_id,
+        WorkItemPatch {
+            effort_level: Some("max".to_owned()),
+            effort_matched_rule: Some("human override".to_owned()),
+            effort_reasons: Some("owner approved max".to_owned()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let outcome = submit_effort(
+        &db,
+        &execution_id,
+        &chore_id,
+        "large",
+        "worker now asks for large",
+        "esc-large-after-max-second",
+        auto_apply_flags(),
+    );
+    assert_eq!(outcome.proposal.state, ProposalState::Applied);
+    let decision = outcome
+        .proposal
+        .decision_reason
+        .as_deref()
+        .expect("stored-effort guard must return a decision reason");
+    assert!(decision.contains("max"), "got: {decision}");
+    assert!(
+        outcome.effort_escalation_applied.is_none(),
+        "refusing to lower stored max must not release the run"
+    );
+    let WorkItem::Chore(task) = db.get_work_item(&chore_id).unwrap() else {
+        panic!("expected chore");
+    };
+    assert_eq!(task.effort_level, Some(boss_protocol::EffortLevel::Max));
+    assert_eq!(task.effort_matched_rule.as_deref(), Some("human override"));
+    assert_eq!(task.effort_reasons.as_deref(), Some("owner approved max"));
+    assert!(
+        db.list_effort_escalations_for_product(&task.product_id, None)
+            .unwrap()
+            .is_empty(),
+        "refusing to lower stored effort must not write an effort_escalations row"
+    );
+    assert_eq!(
+        db.get_execution(&execution_id).unwrap().status,
+        ExecutionStatus::Running,
+        "refusing to lower stored effort must leave the run live"
+    );
+}
+
+#[test]
 fn auto_apply_effort_escalation_ingresses_gatekeeper_for_applied_levels() {
     let (_dir, db) = open_db();
     let (execution_id, chore_id) = execution_for_new_chore(&db, "Coordinator visibility");
