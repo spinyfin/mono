@@ -6,15 +6,13 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Mutex, PoisonError};
 
 use boss_engine_router::{AllowanceId, DriverState, FleetSnapshot, Hold};
-use boss_protocol::{
-    DRIVER_SLUG_AGY_3P, DRIVER_SLUG_BEDROCK, DRIVER_SLUG_KIRO, DRIVER_SLUG_OPENROUTER, DriverQuotaEntry,
-    DriverTrafficSplit,
-};
-use boss_work_db::{CLI_ADMISSION_RETRY_SECS, RouterFleetFinished, RouterFleetInputs};
+use boss_protocol::{DRIVER_SLUG_AGY_3P, DRIVER_SLUG_BEDROCK, DRIVER_SLUG_KIRO, DriverQuotaEntry, DriverTrafficSplit};
+use boss_work_db::{RouterFleetFinished, RouterFleetInputs};
 
 use crate::snapshot::{
-    allowance_for, apply_credential_holds, apply_quota_holds, apply_running_and_demand, build_burn_intervals,
-    concurrency_cap, credit_coverage, driver_enabled, group_samples_by_driver, overlap, populate_driver_windows,
+    CapReadings, allowance_for, apply_credential_holds, apply_quota_holds, apply_running_and_demand,
+    build_burn_intervals, cli_hold, credit_coverage, driver_enabled, group_samples_by_driver, overlap,
+    populate_driver_windows,
 };
 
 pub(crate) const DRIVER_COUNT: usize = DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER.len();
@@ -160,9 +158,7 @@ struct HistoryIndex {
 }
 
 struct ConcurrencyInputs {
-    kiro: Option<(u32, u32, Option<String>)>,
-    bedrock: Option<(u32, u32, Option<String>)>,
-    openrouter_max_workers: u32,
+    caps: CapReadings,
     slots: HashMap<String, ConcurrencySlot>,
 }
 
@@ -247,14 +243,6 @@ impl PreparedFleetSnapshot {
             inputs.cli_refusals.get(slug).cloned()
         });
 
-        let kiro_concurrency = inputs
-            .kiro_concurrency
-            .as_ref()
-            .map(|kiro| (kiro.limit, kiro.occupancy, Some(kiro.last_signal.clone())));
-        let bedrock_concurrency = inputs
-            .bedrock_concurrency
-            .as_ref()
-            .map(|bedrock| (bedrock.limit, bedrock.occupancy, bedrock.last_signal.clone()));
         let concurrency_slots = inputs
             .concurrency_slots()
             .iter()
@@ -353,9 +341,7 @@ impl PreparedFleetSnapshot {
                 cli_refusals,
             },
             concurrency: ConcurrencyInputs {
-                kiro: kiro_concurrency,
-                bedrock: bedrock_concurrency,
-                openrouter_max_workers: inputs.openrouter_max_workers,
+                caps: CapReadings::from_inputs(inputs),
                 slots: concurrency_slots,
             },
             burn: BurnIndex {
@@ -452,10 +438,7 @@ impl PreparedFleetSnapshot {
             state.holds.clear();
             state.holds.extend_from_slice(&self.holds.base[di]);
             if let Some(reason) = &self.holds.cli_refusals[di] {
-                state.holds.push(Hold {
-                    reason: reason.clone(),
-                    next_eligible_at: Some(now_epoch_s.saturating_add(CLI_ADMISSION_RETRY_SECS)),
-                });
+                state.holds.push(cli_hold(reason, now_epoch_s));
             }
 
             populate_driver_windows(
@@ -466,38 +449,11 @@ impl PreparedFleetSnapshot {
                 |driver, start, end| self.worker_seconds(driver, start, end, excluding_execution),
             );
 
-            match *slug {
-                DRIVER_SLUG_KIRO => {
-                    state.concurrency = self.concurrency.kiro.as_ref().map(|(limit, occupancy, signal)| {
-                        let occ = if matches!(excluded_slot, Some(ConcurrencySlot::Kiro)) {
-                            occupancy.saturating_sub(1)
-                        } else {
-                            *occupancy
-                        };
-                        concurrency_cap("Kiro", *limit, occ, signal.clone(), now_epoch_s)
-                    });
-                }
-                DRIVER_SLUG_BEDROCK => {
-                    state.concurrency = self.concurrency.bedrock.as_ref().map(|(limit, occupancy, signal)| {
-                        let occ = if matches!(excluded_slot, Some(ConcurrencySlot::Bedrock)) {
-                            occupancy.saturating_sub(1)
-                        } else {
-                            *occupancy
-                        };
-                        concurrency_cap("Bedrock", *limit, occ, signal.clone(), now_epoch_s)
-                    });
-                }
-                DRIVER_SLUG_OPENROUTER => {
-                    state.concurrency = Some(concurrency_cap(
-                        "OpenRouter",
-                        self.concurrency.openrouter_max_workers,
-                        state.running,
-                        None,
-                        now_epoch_s,
-                    ));
-                }
-                _ => {}
-            }
+            let excluded_slug = excluded_slot.map(|slot| match slot {
+                ConcurrencySlot::Kiro => DRIVER_SLUG_KIRO,
+                ConcurrencySlot::Bedrock => DRIVER_SLUG_BEDROCK,
+            });
+            self.concurrency.caps.apply(slug, state, excluded_slug, now_epoch_s);
         }
 
         f(snapshot)

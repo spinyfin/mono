@@ -1,5 +1,6 @@
 load("@mono_crates_rs//boss-engine-router-fleet:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load(":opt_test.bzl", "opt_test")
 
 exports_files(["Cargo.toml"])
 
@@ -104,4 +105,11 @@ rust_test(
         normal = True,
         normal_dev = True,
     ),
+)
+
+# The same tests built optimized, which is what enforces the 20 ms budgets.
+opt_test(
+    name = "perf_opt_test",
+    size = "medium",
+    test = ":perf_test",
 )

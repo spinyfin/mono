@@ -393,10 +393,15 @@ fn apply_cli_holds(drivers: &mut BTreeMap<String, DriverState>, inputs: &RouterF
         let Some(state) = drivers.get_mut(driver) else {
             continue;
         };
-        state.holds.push(Hold {
-            reason: reason.clone(),
-            next_eligible_at: Some(now.saturating_add(CLI_ADMISSION_RETRY_SECS)),
-        });
+        state.holds.push(cli_hold(reason, now));
+    }
+}
+
+/// The hold a CLI admission refusal puts on its driver.
+pub(crate) fn cli_hold(reason: &str, now: i64) -> Hold {
+    Hold {
+        reason: reason.to_owned(),
+        next_eligible_at: Some(now.saturating_add(CLI_ADMISSION_RETRY_SECS)),
     }
 }
 
@@ -445,36 +450,65 @@ fn queued_band(queued: &RouterFleetQueued) -> Band {
 }
 
 fn apply_concurrency(drivers: &mut BTreeMap<String, DriverState>, inputs: &RouterFleetInputs, now: i64) {
-    if let Some(state) = drivers.get_mut(DRIVER_SLUG_KIRO)
-        && let Some(kiro) = &inputs.kiro_concurrency
-    {
-        state.concurrency = Some(concurrency_cap(
-            "Kiro",
-            kiro.limit,
-            kiro.occupancy,
-            Some(kiro.last_signal.clone()),
-            now,
-        ));
+    let caps = CapReadings::from_inputs(inputs);
+    for (slug, state) in drivers.iter_mut() {
+        caps.apply(slug, state, None, now);
     }
-    if let Some(state) = drivers.get_mut(DRIVER_SLUG_BEDROCK) {
-        state.concurrency = inputs.bedrock_concurrency.as_ref().map(|bedrock| {
-            concurrency_cap(
-                "Bedrock",
-                bedrock.limit,
-                bedrock.occupancy,
-                bedrock.last_signal.clone(),
-                now,
-            )
+}
+
+/// One stored concurrency cap: `(limit, occupancy, last signal)`.
+type CapReading = (u32, u32, Option<String>);
+
+/// The concurrency caps of the drivers that have one.
+#[derive(Debug, Clone)]
+pub(crate) struct CapReadings {
+    kiro: Option<CapReading>,
+    bedrock: Option<CapReading>,
+    openrouter_max_workers: u32,
+}
+
+impl CapReadings {
+    pub(crate) fn from_inputs(inputs: &RouterFleetInputs) -> Self {
+        Self {
+            kiro: inputs
+                .kiro_concurrency
+                .as_ref()
+                .map(|kiro| (kiro.limit, kiro.occupancy, Some(kiro.last_signal.clone()))),
+            bedrock: inputs
+                .bedrock_concurrency
+                .as_ref()
+                .map(|bedrock| (bedrock.limit, bedrock.occupancy, bedrock.last_signal.clone())),
+            openrouter_max_workers: inputs.openrouter_max_workers,
+        }
+    }
+
+    /// Set the cap of driver `slug`, if it has one. `excluded_slot` is the
+    /// driver whose stored occupancy still counts the execution being routed.
+    /// `state.running` must already be set.
+    pub(crate) fn apply(&self, slug: &str, state: &mut DriverState, excluded_slot: Option<&str>, now: i64) {
+        let (label, reading) = match slug {
+            DRIVER_SLUG_KIRO => ("Kiro", self.kiro.as_ref()),
+            DRIVER_SLUG_BEDROCK => ("Bedrock", self.bedrock.as_ref()),
+            DRIVER_SLUG_OPENROUTER => {
+                state.concurrency = Some(concurrency_cap(
+                    "OpenRouter",
+                    self.openrouter_max_workers,
+                    state.running,
+                    None,
+                    now,
+                ));
+                return;
+            }
+            _ => return,
+        };
+        state.concurrency = reading.map(|(limit, occupancy, signal)| {
+            let occupancy = if excluded_slot == Some(slug) {
+                occupancy.saturating_sub(1)
+            } else {
+                *occupancy
+            };
+            concurrency_cap(label, *limit, occupancy, signal.clone(), now)
         });
-    }
-    if let Some(state) = drivers.get_mut(DRIVER_SLUG_OPENROUTER) {
-        state.concurrency = Some(concurrency_cap(
-            "OpenRouter",
-            inputs.openrouter_max_workers,
-            state.running,
-            None,
-            now,
-        ));
     }
 }
 

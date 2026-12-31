@@ -107,14 +107,58 @@ impl WorkDb {
 
 pub(crate) fn load_router_fleet_inputs_conn(conn: &Connection, now_epoch_s: i64) -> Result<RouterFleetInputs> {
     let since = now_epoch_s.saturating_sub(DRIVER_QUOTA_RETENTION_DAYS.saturating_mul(86_400));
+    let mut inputs = load_router_fleet_state_conn(conn, now_epoch_s)?;
+    inputs.quota_samples = super::driver_quota_history::load_quota_samples(conn, since, now_epoch_s)?
+        .into_iter()
+        .map(|row| row.entry)
+        .collect();
+    inputs.queued = load_queued(conn)?;
+    inputs.finished = load_finished(conn, since, now_epoch_s)?;
+    Ok(inputs)
+}
+
+/// Canonical rendering of the fleet state routing reads, for change detection.
+/// It renders what [`load_router_fleet_state_conn`] loads, so a new state input
+/// is covered without listing it here. Holds are taken as active at
+/// `now_epoch_s`, so an expiry changes the result. `excluding_execution_id`
+/// keeps a row's own `ready <-> claimed` transitions out of it.
+pub(crate) fn router_fleet_signature_conn(
+    conn: &Connection,
+    now_epoch_s: i64,
+    excluding_execution_id: Option<&str>,
+) -> Result<String> {
+    let mut state = load_router_fleet_state_conn(conn, now_epoch_s)?;
+    if let Some(execution_id) = excluding_execution_id {
+        state = state.excluding_execution(execution_id);
+    }
+    state.live.sort_by(|a, b| a.execution_id.cmp(&b.execution_id));
+    // A hold waiting on a preparing probe is renewed from `now` on every read.
+    let rolling = now_epoch_s.saturating_add(super::driver_exhaustion::DRIVER_PROBE_HOLD_SECS);
+    for entry in state.exhaustion.values_mut() {
+        if entry.until_epoch_s == rolling {
+            entry.until_epoch_s = 0;
+        }
+        if entry.refusal_until_epoch_s == Some(rolling) {
+            entry.refusal_until_epoch_s = Some(0);
+        }
+    }
+    // Probe window counters accumulate without changing what may be admitted.
+    if let Some(bedrock) = state.bedrock_concurrency.as_mut() {
+        bedrock.probe_active_secs = None;
+        bedrock.probe_admitted_requests = None;
+        bedrock.probe_throttled_attempts = None;
+    }
+    // Quota samples are append-only history: a marker stands for them.
+    let quota_marker = super::driver_quota_history::quota_sample_marker(conn)?;
+    Ok(format!("{state:?} {quota_marker:?}"))
+}
+
+/// Every input except the histories (quota samples, queued and finished runs).
+fn load_router_fleet_state_conn(conn: &Connection, now_epoch_s: i64) -> Result<RouterFleetInputs> {
     let traffic_split = super::driver_allocation::load_driver_traffic_split_conn(conn)?;
     let bedrock_traffic_allocation = super::driver_allocation::bedrock_traffic_allocation_enabled(conn)?;
     let openrouter_traffic_allocation = super::driver_allocation::openrouter_traffic_allocation_enabled(conn)?;
     let openrouter_max_workers = crate::openrouter_concurrency::max_workers_setting(conn)?.max_workers;
-    let quota_samples = super::driver_quota_history::load_quota_samples(conn, since, now_epoch_s)?
-        .into_iter()
-        .map(|row| row.entry)
-        .collect();
     let (mut exhaustion, _) = super::driver_exhaustion::reconcile_view_at(conn, now_epoch_s)?;
     super::driver_exhaustion::credits::project_at(conn, &mut exhaustion, now_epoch_s)?;
     exhaustion.retain(|driver, entry| {
@@ -138,8 +182,6 @@ pub(crate) fn load_router_fleet_inputs_conn(conn: &Connection, now_epoch_s: i64)
         );
     }
     let live = load_live(conn)?;
-    let queued = load_queued(conn)?;
-    let finished = load_finished(conn, since, now_epoch_s)?;
     let kiro_concurrency = crate::kiro_concurrency::projected_status(conn, now_epoch_s)?;
     let bedrock_concurrency = crate::kiro_concurrency::bedrock_limit_status(conn)?;
     Ok(RouterFleetInputs {
@@ -147,14 +189,14 @@ pub(crate) fn load_router_fleet_inputs_conn(conn: &Connection, now_epoch_s: i64)
         bedrock_traffic_allocation,
         openrouter_traffic_allocation,
         openrouter_max_workers,
-        quota_samples,
+        quota_samples: Vec::new(),
         funded_credit_coverage,
         exhaustion,
         credential_failures,
         cli_refusals,
         live,
-        queued,
-        finished,
+        queued: Vec::new(),
+        finished: Vec::new(),
         kiro_concurrency,
         bedrock_concurrency,
         concurrency_slots: crate::kiro_concurrency::slot_holders(conn)?,

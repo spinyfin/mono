@@ -19,7 +19,9 @@
 //!
 //! Policy lives above storage: the engine installs a [`ShadowRouter`].
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Condvar, LazyLock, PoisonError};
@@ -30,6 +32,7 @@ use boss_feature_flags::ROUTER_SHADOW_FLAG;
 use boss_protocol::{EffortLevel, ReasoningMode, ReviewClassification, ReviewProfile};
 
 use super::*;
+use crate::driver::fleet_inputs::router_fleet_signature_conn;
 
 /// How long one read of the fleet history serves later decisions when the
 /// lightweight fleet signature (holds, concurrency caps, live counts, quota
@@ -48,6 +51,7 @@ pub(crate) const MAX_PENDING_OUTCOMES: usize = 256;
 
 /// Upper bound on remembered execution ids whose decision mark was dropped.
 const MAX_DROPPED_DECISION_IDS: usize = 512;
+const MAX_LAST_SIGNATURES: usize = 4096;
 
 boss_metrics::register_counter!(
     ROUTER_SHADOW_MARKS_DROPPED,
@@ -171,14 +175,39 @@ struct MarkQueueState {
     /// on an older decision row.
     dropped_decision_ids: HashSet<String>,
     dropped_decision_order: VecDeque<String>,
-    /// Last observed router-input signature per execution id for suppressing
-    /// unchanged refresh marks.
+    /// Last accepted router-input signature per execution id for suppressing
+    /// unchanged refresh marks. Bounded: forgetting one costs a repeat mark.
     last_signatures: HashMap<String, u64>,
+    signature_order: VecDeque<String>,
     closed: bool,
 }
 
 impl MarkQueueState {
+    fn store_signature(&mut self, execution_id: &str, signature: u64) {
+        if self
+            .last_signatures
+            .insert(execution_id.to_owned(), signature)
+            .is_some()
+        {
+            return;
+        }
+        self.signature_order.push_back(execution_id.to_owned());
+        if self.signature_order.len() > MAX_LAST_SIGNATURES
+            && let Some(oldest) = self.signature_order.pop_front()
+        {
+            self.last_signatures.remove(&oldest);
+        }
+    }
+
+    fn forget_signature(&mut self, execution_id: &str) {
+        if self.last_signatures.remove(execution_id).is_some() {
+            self.signature_order.retain(|id| id != execution_id);
+        }
+    }
+
     fn remember_dropped_decision(&mut self, execution_id: &str) {
+        // The decision never ran, so an unchanged retry must mark it again.
+        self.forget_signature(execution_id);
         if self.dropped_decision_ids.contains(execution_id) {
             return;
         }
@@ -214,10 +243,12 @@ impl MarkQueue {
         }
     }
 
-    fn push(&self, mark: Mark) {
+    /// Returns whether the mark was accepted: queued, or merged into a pending
+    /// one.
+    fn push(&self, mark: Mark) -> bool {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.closed {
-            return;
+            return false;
         }
         match mark {
             Mark::Decide(execution_id) => {
@@ -228,7 +259,7 @@ impl MarkQueue {
                     match item {
                         Mark::Decide(id) if id == &execution_id => {
                             state.clear_dropped_decision(&execution_id);
-                            return;
+                            return true;
                         }
                         Mark::Outcome { execution_id: id, .. } if id == &execution_id => break,
                         _ => {}
@@ -238,7 +269,7 @@ impl MarkQueue {
                     state.dropped_decisions = state.dropped_decisions.saturating_add(1);
                     state.remember_dropped_decision(&execution_id);
                     self.ready.notify_one();
-                    return;
+                    return false;
                 }
                 state.clear_dropped_decision(&execution_id);
                 state.pending_decisions += 1;
@@ -249,7 +280,7 @@ impl MarkQueue {
                     state.clear_dropped_decision(&execution_id);
                     state.discarded_outcomes = state.discarded_outcomes.saturating_add(1);
                     self.ready.notify_one();
-                    return;
+                    return false;
                 }
                 for item in state.items.iter_mut().rev() {
                     match item {
@@ -262,7 +293,7 @@ impl MarkQueue {
                             {
                                 *pending = outcome;
                             }
-                            return;
+                            return true;
                         }
                         Mark::Decide(id) if id == &execution_id => break,
                         _ => {}
@@ -271,7 +302,7 @@ impl MarkQueue {
                 if state.pending_outcomes >= MAX_PENDING_OUTCOMES {
                     state.dropped_outcomes = state.dropped_outcomes.saturating_add(1);
                     self.ready.notify_one();
-                    return;
+                    return false;
                 }
                 state.pending_outcomes += 1;
                 state.items.push_back(Mark::Outcome { execution_id, outcome });
@@ -281,28 +312,31 @@ impl MarkQueue {
             }
         }
         self.ready.notify_one();
+        true
     }
 
     fn record_signature(&self, execution_id: &str, signature: u64) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.closed {
-            return;
+        if !state.closed {
+            state.store_signature(execution_id, signature);
         }
-        state.last_signatures.insert(execution_id.to_owned(), signature);
     }
 
-    fn push_decide_if_changed(&self, execution_id: &str, signature: u64) -> bool {
+    fn forget_signature(&self, execution_id: &str) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.closed {
-            return false;
+        state.forget_signature(execution_id);
+    }
+
+    fn push_decide_if_changed(&self, execution_id: &str, signature: u64) {
+        {
+            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.last_signatures.get(execution_id).copied() == Some(signature) {
+                return;
+            }
         }
-        if state.last_signatures.get(execution_id).copied() == Some(signature) {
-            return false;
+        if self.push(Mark::Decide(execution_id.to_owned())) {
+            self.record_signature(execution_id, signature);
         }
-        state.last_signatures.insert(execution_id.to_owned(), signature);
-        drop(state);
-        self.push(Mark::Decide(execution_id.to_owned()));
-        true
     }
 
     fn pop(&self) -> Option<(Option<Mark>, u64, u64, u64)> {
@@ -357,44 +391,45 @@ fn mark(conn: &Connection, mark: Mark) {
     }
 }
 
-/// Ask for a shadow decision beside the legacy one for `execution_id`.
-pub(crate) fn mark_decision(conn: &Connection, execution_id: &str) {
-    let Some(sink) = sink_for(conn) else {
-        return;
-    };
-    match shadow_input_signature_conn(conn, execution_id) {
-        Ok(Some(sig)) => sink.record_signature(execution_id, sig),
-        Ok(None) => {}
-        Err(err) => {
-            tracing::warn!(execution_id, error = %format!("{err:#}"), "router shadow signature failed");
-        }
-    }
-    sink.push(Mark::Decide(execution_id.to_owned()));
-}
-
-/// Ask for a shadow decision when any router-relevant request fact or fleet
-/// state (holds, concurrency caps, quota snapshot marker, live counts excluding
-/// `execution_id`) differs from the last marked signature. Unchanged retries
-/// are skipped without enqueueing or waking the shadow worker.
-pub(crate) fn mark_decision_if_inputs_changed(conn: &Connection, execution_id: &str) {
-    let Some(sink) = sink_for(conn) else {
-        return;
-    };
-    if crate::route_flags::router_flag_conn(conn, ROUTER_SHADOW_FLAG)
+fn shadow_switched_off(conn: &Connection) -> bool {
+    crate::route_flags::router_flag_conn(conn, ROUTER_SHADOW_FLAG)
         .ok()
         .flatten()
         == Some(false)
-    {
-        return;
+}
+
+/// The sink to mark and the current signature of `execution_id`; no sink when
+/// there is nothing to mark.
+fn sink_and_signature(conn: &Connection, execution_id: &str) -> Option<(Arc<MarkQueue>, Option<u64>)> {
+    let sink = sink_for(conn)?;
+    if shadow_switched_off(conn) {
+        return None;
     }
-    match shadow_input_signature_conn(conn, execution_id) {
-        Ok(Some(sig)) => {
-            sink.push_decide_if_changed(execution_id, sig);
-        }
-        Ok(None) => {}
-        Err(err) => {
-            tracing::warn!(execution_id, error = %format!("{err:#}"), "router shadow signature failed");
-        }
+    let signature = shadow_input_signature_conn(conn, execution_id).unwrap_or_else(|err| {
+        tracing::warn!(execution_id, error = %format!("{err:#}"), "router shadow signature failed");
+        None
+    });
+    Some((sink, signature))
+}
+
+/// Ask for a shadow decision beside the legacy one for `execution_id`.
+pub(crate) fn mark_decision(conn: &Connection, execution_id: &str) {
+    let Some((sink, signature)) = sink_and_signature(conn, execution_id) else {
+        return;
+    };
+    if sink.push(Mark::Decide(execution_id.to_owned()))
+        && let Some(signature) = signature
+    {
+        sink.record_signature(execution_id, signature);
+    }
+}
+
+/// Ask for a shadow decision when the request facts, legacy decision or fleet
+/// state (see [`shadow_input_signature_conn`]) differ from the last accepted
+/// mark. Unchanged retries neither enqueue nor wake the shadow worker.
+pub(crate) fn mark_decision_if_inputs_changed(conn: &Connection, execution_id: &str) {
+    if let Some((sink, Some(signature))) = sink_and_signature(conn, execution_id) {
+        sink.push_decide_if_changed(execution_id, signature);
     }
 }
 
@@ -510,7 +545,7 @@ impl Worker {
             };
             let (execution_id, result) = match mark {
                 Mark::Decide(execution_id) => {
-                    let result = self.decide(&execution_id);
+                    let result = self.decide(&execution_id, &marks);
                     (execution_id, result)
                 }
                 Mark::Outcome { execution_id, outcome } => {
@@ -540,7 +575,7 @@ impl Worker {
         guarded(|| read_or_write(&mut conn))
     }
 
-    fn decide(&mut self, execution_id: &str) -> Result<()> {
+    fn decide(&mut self, execution_id: &str, marks: &MarkQueue) -> Result<()> {
         let now = now_epoch_secs();
         let cached = self
             .fleet
@@ -549,13 +584,15 @@ impl Worker {
         let mut fleet_cache = cached;
         let facts = self.with_connection(|conn| {
             if crate::route_flags::router_flag_conn(conn, ROUTER_SHADOW_FLAG)? == Some(false) {
+                // Switched off after the mark: let it be marked again later.
+                marks.forget_signature(execution_id);
                 return Ok(None);
             }
             let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
             let Some((request, legacy)) = load_facts(&tx, execution_id)? else {
                 return Ok(None);
             };
-            let fleet_sig = fleet_signature_conn(&tx, None)?;
+            let fleet_sig = signature_of(&router_fleet_signature_conn(&tx, now, None)?);
             let fleet = match fleet_cache.take() {
                 Some(cached) if cached.1 == fleet_sig => cached,
                 _ => (
@@ -860,246 +897,21 @@ fn load_legacy_decision(
     })
 }
 
-/// Lightweight deterministic hash (FNV-1a 64-bit) for detecting changes to
-/// router inputs without loading 30-day quota or run histories.
-struct SigHasher(u64);
-
-impl SigHasher {
-    fn new() -> Self {
-        Self(0xcbf2_9ce4_8422_2325)
-    }
-
-    fn write_bytes(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 ^= u64::from(b);
-            self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
-        }
-        self.0 ^= 0xff;
-        self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
-    }
-
-    fn write_opt_str(&mut self, s: Option<&str>) {
-        match s {
-            Some(v) => {
-                self.write_bytes(b"1");
-                self.write_bytes(v.as_bytes());
-            }
-            None => self.write_bytes(b"0"),
-        }
-    }
-
-    fn write_i64(&mut self, n: i64) {
-        self.write_bytes(&n.to_le_bytes());
-    }
-
-    fn finish(self) -> u64 {
-        self.0
-    }
+fn signature_of(rendered: &impl Hash) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    rendered.hash(&mut hasher);
+    hasher.finish()
 }
 
-/// Cheap signature of the mutable fleet state that routing reads (traffic
-/// split, holds, concurrency caps, quota snapshot marker, and live counts).
-/// Passing `excluding_execution_id` keeps a row's own `ready <-> claimed`
-/// transitions from looking like a fleet change during retry loops.
-fn fleet_signature_conn(conn: &Connection, excluding_execution_id: Option<&str>) -> Result<u64> {
-    let mut h = SigHasher::new();
-    let mut meta_stmt = conn.prepare_cached(
-        "SELECT key, value FROM metadata
-          WHERE key IN (
-              'driver_traffic_split',
-              'bedrock_traffic_allocation',
-              'openrouter_traffic_allocation',
-              'openrouter_max_workers',
-              'driver_exhaustion',
-              'driver_credential_failures',
-              'driver_cli_admission',
-              'driver_cli_admission_enabled',
-              'kiro_concurrency',
-              'kiro_concurrency_config',
-              'bedrock_concurrency',
-              'bedrock_concurrency_config'
-          )
-          OR key LIKE '%credit%'
-          ORDER BY key",
-    )?;
-    let meta_rows = meta_stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
-    for row in meta_rows {
-        let (k, v) = row?;
-        h.write_bytes(k.as_bytes());
-        h.write_bytes(v.as_bytes());
-    }
-    let (q_count, q_max_id, q_max_obs): (i64, i64, i64) = conn.query_row(
-        "SELECT COUNT(*), COALESCE(MAX(id), 0), COALESCE(MAX(observed_at_epoch_s), 0)
-           FROM driver_quota_snapshots",
-        [],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    )?;
-    h.write_i64(q_count);
-    h.write_i64(q_max_id);
-    h.write_i64(q_max_obs);
-
-    let exclude = excluding_execution_id.unwrap_or("");
-    let mut live_stmt = conn.prepare_cached(
-        "SELECT status, COALESCE(driver, ''), COUNT(*)
-           FROM work_executions
-          WHERE status IN ('claimed', 'running', 'waiting_human')
-            AND id != ?1
-          GROUP BY status, COALESCE(driver, '')
-          ORDER BY status, COALESCE(driver, '')",
-    )?;
-    let live_rows = live_stmt.query_map([exclude], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, i64>(2)?,
-        ))
-    })?;
-    for row in live_rows {
-        let (status, driver, count) = row?;
-        h.write_bytes(status.as_bytes());
-        h.write_bytes(driver.as_bytes());
-        h.write_i64(count);
-    }
-    Ok(h.finish())
-}
-
-/// Combined signature of an execution's request facts, legacy decision, and
-/// mutable fleet state (excluding itself from live counts).
+/// Signature of everything a shadow decision for `execution_id` reads: the
+/// request and legacy decision from [`load_facts`], and the fleet state without
+/// the execution itself.
 fn shadow_input_signature_conn(conn: &Connection, execution_id: &str) -> Result<Option<u64>> {
-    let Some((kind, work_item_id, exec_driver, exec_model, exec_created_via)) = conn
-        .query_row(
-            "SELECT kind, work_item_id, driver, model, created_via
-               FROM work_executions WHERE id = ?1",
-            [execution_id],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, Option<String>>(3)?,
-                    row.get::<_, Option<String>>(4)?,
-                ))
-            },
-        )
-        .optional()?
-    else {
+    let Some((request, legacy)) = load_facts(conn, execution_id)? else {
         return Ok(None);
     };
-    let mut h = SigHasher::new();
-    h.write_bytes(kind.as_bytes());
-    h.write_bytes(work_item_id.as_bytes());
-    h.write_opt_str(exec_driver.as_deref());
-    h.write_opt_str(exec_model.as_deref());
-    h.write_opt_str(exec_created_via.as_deref());
-
-    if let Some((
-        task_kind,
-        created_via,
-        priority,
-        effort,
-        reasoning,
-        design_xhigh,
-        driver,
-        model_override,
-        product_slug,
-        default_driver,
-        default_model,
-    )) = conn
-        .query_row(
-            "SELECT t.kind, t.created_via, t.priority, t.effort_level, t.reasoning,
-                    t.design_reasoning_effort_xhigh, t.driver, t.model_override,
-                    p.slug, p.default_driver, p.default_model
-               FROM tasks t
-               LEFT JOIN products p ON p.id = t.product_id
-              WHERE t.id = ?1",
-            [&work_item_id],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, Option<String>>(3)?,
-                    row.get::<_, Option<String>>(4)?,
-                    row.get::<_, i64>(5)?,
-                    row.get::<_, Option<String>>(6)?,
-                    row.get::<_, Option<String>>(7)?,
-                    row.get::<_, Option<String>>(8)?,
-                    row.get::<_, Option<String>>(9)?,
-                    row.get::<_, Option<String>>(10)?,
-                ))
-            },
-        )
-        .optional()?
-    {
-        h.write_bytes(task_kind.as_bytes());
-        h.write_opt_str(created_via.as_deref());
-        h.write_opt_str(priority.as_deref());
-        h.write_opt_str(effort.as_deref());
-        h.write_opt_str(reasoning.as_deref());
-        h.write_i64(design_xhigh);
-        h.write_opt_str(driver.as_deref());
-        h.write_opt_str(model_override.as_deref());
-        h.write_opt_str(product_slug.as_deref());
-        h.write_opt_str(default_driver.as_deref());
-        h.write_opt_str(default_model.as_deref());
-    }
-
-    if let Some((leg_driver, leg_reason, leg_split)) = conn
-        .query_row(
-            "SELECT driver, reason, split_at_decision
-               FROM execution_driver_decisions WHERE execution_id = ?1",
-            [execution_id],
-            |row| {
-                Ok((
-                    row.get::<_, Option<String>>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                ))
-            },
-        )
-        .optional()?
-    {
-        h.write_opt_str(leg_driver.as_deref());
-        h.write_bytes(leg_reason.as_bytes());
-        h.write_opt_str(leg_split.as_deref());
-    }
-
-    if let Some((role, effort, class_json)) = conn
-        .query_row(
-            "SELECT m.role, m.provider_effort, b.classification_json
-               FROM pr_review_batch_members m
-               JOIN pr_review_batches b ON b.id = m.batch_id
-              WHERE m.execution_id = ?1",
-            [execution_id],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            },
-        )
-        .optional()?
-    {
-        h.write_bytes(role.as_bytes());
-        h.write_bytes(effort.as_bytes());
-        h.write_bytes(class_json.as_bytes());
-    }
-
-    if let Some(first_driver) = conn
-        .query_row(
-            "SELECT first_driver FROM pr_family_outcomes WHERE work_item_id = ?1",
-            [&work_item_id],
-            |row| row.get::<_, Option<String>>(0),
-        )
-        .optional()?
-        .flatten()
-    {
-        h.write_opt_str(Some(first_driver.as_str()));
-    }
-
-    h.write_i64(fleet_signature_conn(conn, Some(execution_id))? as i64);
-    Ok(Some(h.finish()))
+    let fleet = router_fleet_signature_conn(conn, now_epoch_secs(), Some(execution_id))?;
+    Ok(Some(signature_of(&(format!("{request:?} {legacy:?}"), fleet))))
 }
 
 #[cfg(test)]

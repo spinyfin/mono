@@ -61,6 +61,23 @@ fn install_recording(db: &WorkDb) -> Arc<Mutex<Vec<ShadowRouteRequest>>> {
     seen
 }
 
+/// [`chosen`] with another driver: identical outcomes are not recorded twice.
+fn chosen_as(driver: &str) -> ShadowRoute {
+    let mut route = chosen();
+    route.chosen_driver = Some(driver.to_owned());
+    route
+}
+
+/// Routes away from codex once the fleet shows a Kiro CLI refusal.
+struct RefusalRouter;
+
+impl ShadowRouter for RefusalRouter {
+    fn route(&self, fleet: &RouterFleetInputs, _: &ShadowRouteRequest, _: i64) -> Result<ShadowRoute> {
+        let held = fleet.cli_refusals.contains_key("kiro");
+        Ok(chosen_as(if held { "claude" } else { "codex" }))
+    }
+}
+
 /// A chore in a product of its own.
 fn chore(db: &WorkDb, name: &str) -> Task {
     let product = create_test_product_named(db, &format!("product-{name}"));
@@ -540,6 +557,8 @@ fn repeated_claim_retries_and_unchanged_refresh_do_not_rerun_shadow_router() {
 #[test]
 fn pending_marks_coalesce_duplicates_and_record_drops_when_full() {
     let db = WorkDb::open_in_memory().unwrap();
+    // Created before the router is installed, so nothing has marked it yet.
+    let victim_id = create(&db, &chore(&db, "victim").id, ExecutionKind::ChoreImplementation);
     let (started_tx, started_rx) = channel::<()>();
     let (release_tx, release_rx) = channel::<()>();
     let started_tx = Mutex::new(Some(started_tx));
@@ -571,6 +590,7 @@ fn pending_marks_coalesce_duplicates_and_record_drops_when_full() {
     for i in 0..(remaining_slots + overflow) {
         mark_decision(&conn, &format!("exec_overflow_{i}"));
     }
+    mark_decision_if_inputs_changed(&conn, &victim_id);
     drop(conn);
 
     // Release the worker and flush so all queued marks and drop accounting settle.
@@ -579,11 +599,19 @@ fn pending_marks_coalesce_duplicates_and_record_drops_when_full() {
 
     assert_eq!(
         db.persona_metrics.counter_value("router_shadow_marks_dropped"),
-        Some(overflow as u64),
+        Some(overflow as u64 + 1),
         "dropped decision marks must be recorded in the counter"
     );
     // Only the initial blocker call plus its coalesced repeat actually exist in DB.
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert!(shadow_rows(&db, &victim_id).is_empty());
+
+    mark_decision_if_inputs_changed(&db.connect().unwrap(), &victim_id);
+    assert_eq!(
+        shadow_rows(&db, &victim_id).len(),
+        1,
+        "an unchanged retry must mark a dropped decision again"
+    );
 }
 
 #[test]
@@ -790,4 +818,98 @@ fn fleet_capacity_change_triggers_shadow_decision() {
         &(id, 1),
         "re-evaluated shadow decision must observe the new live run"
     );
+}
+
+#[test]
+fn a_launch_only_cli_refusal_triggers_shadow_decision() {
+    let db = WorkDb::open_in_memory().unwrap();
+    db.install_shadow_router(Arc::new(RefusalRouter)).unwrap();
+    let task = chore(&db, "launch-refusal");
+    let id = create_ready_chore_execution(&db, task.id).id;
+    assert_eq!(shadow_rows(&db, &id).len(), 1);
+    let initial_legacy = legacy_row(&db, &id);
+
+    assert!(db.record_launch_only_cli_refusal("kiro", &launch_refusal()).unwrap());
+    assert_eq!(db.claim_execution_for_dispatch(&id).unwrap(), DispatchClaimOutcome::Won);
+
+    assert_eq!(shadow_rows(&db, &id).len(), 2);
+    assert_eq!(legacy_row(&db, &id), initial_legacy, "legacy driver unchanged");
+    assert_eq!(shadow_rows(&db, &id)[1].chosen_driver.as_deref(), Some("claude"));
+}
+
+#[test]
+fn an_expired_hold_changes_the_fleet_signature() {
+    let db = WorkDb::open_in_memory().unwrap();
+    db.record_launch_only_cli_refusal("kiro", &launch_refusal()).unwrap();
+    let conn = db.connect().unwrap();
+    let now = now_epoch_secs();
+    let held = router_fleet_signature_conn(&conn, now, None).unwrap();
+    assert_eq!(held, router_fleet_signature_conn(&conn, now + 1, None).unwrap());
+    let thirty_days_on = now + 30 * 86_400;
+    assert_ne!(held, router_fleet_signature_conn(&conn, thirty_days_on, None).unwrap());
+}
+
+#[test]
+fn a_family_input_change_triggers_shadow_decision_for_a_revision() {
+    let db = WorkDb::open_in_memory().unwrap();
+    install(&db, |request| {
+        Ok(chosen_as(request.family_first_driver.as_deref().unwrap_or("claude")))
+    });
+    let root = chore(&db, "family-root");
+    let revision = chore(&db, "family-revision");
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET kind = 'revision', parent_task_id = ?2 WHERE id = ?1",
+            [&revision.id, &root.id],
+        )
+        .unwrap();
+    let id = create(&db, &revision.id, ExecutionKind::RevisionImplementation);
+    assert_eq!(shadow_rows(&db, &id).len(), 1);
+
+    db.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO pr_family_outcomes (work_item_id, opened_at, first_driver)
+             VALUES (?1, '1', 'codex')",
+            [&root.id],
+        )
+        .unwrap();
+    mark_decision_if_inputs_changed(&db.connect().unwrap(), &id);
+
+    assert_eq!(shadow_rows(&db, &id).len(), 2);
+}
+
+#[test]
+fn a_mark_made_while_switched_off_does_not_suppress_the_next_one() {
+    let db = WorkDb::open_in_memory().unwrap();
+    install(&db, |request| {
+        Ok(chosen_as(if request.effort_level.is_some() {
+            "claude"
+        } else {
+            "codex"
+        }))
+    });
+    let task = chore(&db, "switched-off");
+    let id = create_ready_chore_execution(&db, task.id.clone()).id;
+    assert_eq!(shadow_rows(&db, &id).len(), 1);
+
+    db.set_router_flags([(ROUTER_SHADOW_FLAG, false)]).unwrap();
+    let conn = db.connect().unwrap();
+    conn.execute("UPDATE tasks SET effort_level = 'large' WHERE id = ?1", [&task.id])
+        .unwrap();
+    mark_decision(&conn, &id);
+    drop(conn);
+    db.flush_route_shadow();
+    db.set_router_flags([(ROUTER_SHADOW_FLAG, true)]).unwrap();
+    mark_decision_if_inputs_changed(&db.connect().unwrap(), &id);
+
+    assert_eq!(shadow_rows(&db, &id).len(), 2);
+}
+
+fn launch_refusal() -> anyhow::Error {
+    anyhow::anyhow!(
+        "PromptNotDelivered: configuration integrity check failed before brief delivery: unsupported Kiro/KAS version\n\
+         BOSS_KIRO_LAUNCH_REFUSAL={{\"kind\": \"unsupported_agent_server_version\", \"observed\": \"KiroCLI/3.8.1 KAS/0.1.0\"}}"
+    )
 }
