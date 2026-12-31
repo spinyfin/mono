@@ -280,7 +280,7 @@ pub fn prompt_cache_ci_wait_secs(requested: u64, retention: Option<Duration>) ->
 /// a driver whose base spawn command bakes in a default flag never ends up
 /// with that default duplicated alongside the worker policy's own value.
 /// Codex's spawn command emits no baked-in `--sandbox` (see
-/// `codex::build_codex_command`), so today this strip-and-reinsert only
+/// `codex::build_codex_command_with_options`), so today this strip-and-reinsert only
 /// matters for a future driver or flag that does bake one in; it is a no-op
 /// otherwise.
 ///
@@ -836,7 +836,8 @@ pub struct DispatchPlan {
 
 impl DispatchPlan {
     /// `true` when the driver provides every capability at full fidelity.
-    pub fn is_full_fidelity(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn is_full_fidelity(&self) -> bool {
         self.synthesized.is_empty() && self.degraded.is_empty()
     }
 }

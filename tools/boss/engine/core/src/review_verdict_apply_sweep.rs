@@ -86,6 +86,7 @@ impl ReviewVerdictExperiments {
     }
 
     /// Observe the remediation diff through `observer` instead of live GitHub compare calls.
+    #[cfg(test)]
     #[must_use]
     pub fn with_remediation_diff_observer(mut self, observer: Arc<RemediationDiffObserver>) -> Self {
         self.remediation_diff_observer = Some(observer);

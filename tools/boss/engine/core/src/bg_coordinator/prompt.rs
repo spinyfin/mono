@@ -17,7 +17,8 @@ pub const WITHDRAWAL_HEADER: &str = "Boss gatekeeper withdrawal: ";
 
 /// Card-writing instructions embedded in the background coordinator system
 /// prompt. Every card the coordinator writes or rewrites must follow these.
-pub const CARD_WRITING_INSTRUCTIONS: &str = include_str!("card_writing.md");
+#[cfg(test)]
+const CARD_WRITING_INSTRUCTIONS: &str = include_str!("card_writing.md");
 
 pub fn prompt_event_id(text: &str) -> Option<&str> {
     text.lines().next()?.strip_prefix(HEADER)

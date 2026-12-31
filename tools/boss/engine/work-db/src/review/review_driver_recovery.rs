@@ -313,9 +313,9 @@ pub(super) fn explicit_cancel(conn: &Connection, execution_id: &str) -> Result<b
         |r| r.get(0),
     )?;
     Ok(source.as_deref().is_some_and(|source| {
-        [CancelSource::App, CancelSource::BossCli, CancelSource::Bossctl]
-            .iter()
-            .any(|surface| surface.as_str() == source)
+        source
+            .parse::<CancelSource>()
+            .is_ok_and(CancelSource::is_client_surface)
     }))
 }
 

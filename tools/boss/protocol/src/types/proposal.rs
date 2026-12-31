@@ -2753,16 +2753,6 @@ impl OperatorAnswerType {
         }
     }
 
-    /// A file-count report in the small-overage band
-    /// (`limit < files <= ceil(limit * 1.1)`), regardless of whether the
-    /// worker named a first PR, called the split clunky, or reported no
-    /// coherent split. The engine uses this to grant the allowance before
-    /// the split and question paths; the kill switch decides whether that
-    /// path is active.
-    pub fn small_overage_allowance(&self) -> Option<&FileCountBypassSpec> {
-        self.file_count_bypass().filter(|spec| spec.is_within_small_overage())
-    }
-
     /// A concrete over-limit split the engine auto-applies: named first PR,
     /// and not the near-limit + clunky bypass question.
     pub fn over_limit_split(&self) -> Option<(&str, &str, &FileCountBypassSpec)> {

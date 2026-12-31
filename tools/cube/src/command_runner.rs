@@ -229,7 +229,8 @@ impl JjGate {
     /// Take a reader reservation before claiming a workspace or waiting on
     /// the lease registry lock. Maintenance contention must not leave a
     /// partially prepared lease or a convoy behind the registry lock.
-    pub fn shared_for_database(database_path: Option<&Path>) -> Result<Self, CubeError> {
+    #[cfg(test)]
+    pub(crate) fn shared_for_database(database_path: Option<&Path>) -> Result<Self, CubeError> {
         Self::shared_for_database_with_runner(database_path, &RealCommandRunner)
     }
 

@@ -1136,7 +1136,7 @@ mod tests {
         // Schema init must not perform host I/O, network calls, or
         // subprocess execution. The local host row is data the schema
         // needs; its capability rows come from the startup probe (see
-        // `crate::host_registry::refresh_local_host_auto_capabilities`), never from
+        // `discover_local_capabilities` and the app crate's startup path), never from
         // `init()`. This is the regression guard for the probe having
         // lived inside the migration chain, where it spawned three login
         // shells and a `gh auth status` on every boot.

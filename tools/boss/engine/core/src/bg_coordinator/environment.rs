@@ -6,7 +6,8 @@ use serde_json::json;
 /// Canonical effort and reasoning classification rules shared with the
 /// interactive coordinator prompt. Edit `classification_rules.md`; the macOS
 /// app generates `CoordinatorClassificationRules` from the same file.
-pub const CLASSIFICATION_RULES: &str = include_str!("classification_rules.md");
+#[cfg(test)]
+pub(crate) const CLASSIFICATION_RULES: &str = include_str!("classification_rules.md");
 
 pub const SYSTEM_PROMPT: &str = concat!(
     r#"You are Boss's unattended background coordinator.

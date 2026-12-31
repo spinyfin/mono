@@ -85,7 +85,3 @@ pub fn workspace_logs_dir_in(data_dir: &std::path::Path) -> PathBuf {
 pub fn workspace_logs_path(workspace_id: &str) -> Result<PathBuf, CubeError> {
     Ok(workspace_logs_dir()?.join(workspace_id))
 }
-
-pub fn workspace_logs_path_in(data_dir: &std::path::Path, workspace_id: &str) -> PathBuf {
-    workspace_logs_dir_in(data_dir).join(workspace_id)
-}

@@ -207,12 +207,6 @@ pub fn remote_worker_log_path(workspace_path: &str) -> String {
     format!("{}/.boss/worker.log", workspace_path.trim_end_matches('/'))
 }
 
-/// Absolute path of the remote worker PID file the wrapper publishes before
-/// the stderr handshake (`<workspace>/.boss/worker.pid`).
-pub fn remote_worker_pid_path(workspace_path: &str) -> String {
-    format!("{}/.boss/worker.pid", workspace_path.trim_end_matches('/'))
-}
-
 // ── LocalHostAdapter ──────────────────────────────────────────────────────────
 
 /// Local-host adapter: delegates workspace lifecycle to `CubeClient`

@@ -4,25 +4,6 @@
 use super::common::EffortLevel;
 use serde::{Deserialize, Serialize};
 
-/// Suggested action a human reviewer might take, encoded so JSON
-/// consumers can branch on it without parsing free text. Mirrors
-/// the annotation strings in [`EffortAuditMarkerRow::annotation`].
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum EffortAuditAnnotation {
-    /// Rate exceeds the configured under-classification threshold:
-    /// the marker maps the row to a level workers commonly judge
-    /// too low. Surface as "consider promoting to <higher level>."
-    ConsiderPromoting,
-    /// Rate is below the well-classified ceiling AND match volume
-    /// is above the well-classified floor: the marker is doing its
-    /// job. Surface as "marker holds; level correct."
-    MarkerHolds,
-    /// Either threshold-eligible but on the over-class side, or
-    /// volume too low to call. No callout.
-    None,
-}
-
 /// Per-marker analysis row in the effort-audit report. One entry
 /// per marker in the §Q4 corpus that matched at least one chore in
 /// the product (markers with zero matches are filtered out so the
@@ -131,16 +112,11 @@ pub const PLANNER_OUTCOME_REJECTED_INVALID_BREAKDOWN: &str = "rejected_invalid_b
 pub const PLANNER_OUTCOME_REJECTED_STALE_PLAN: &str = "rejected_stale_plan";
 /// Design doc fetch failed after bounded retries.
 pub const PLANNER_OUTCOME_FETCH_FAILED: &str = "fetch_failed";
-/// Design doc returned 404 (moved or deleted since merge).
-pub const PLANNER_OUTCOME_DOC_MISSING: &str = "doc_missing";
 /// LLM call failed or returned invalid output after retries.
 pub const PLANNER_OUTCOME_PLANNER_FAILED: &str = "planner_failed";
 /// Project already has implementation tasks; populate skipped to avoid
 /// merging with pre-seeded work.
 pub const PLANNER_OUTCOME_SKIPPED_PRE_SEEDED: &str = "skipped_pre_seeded";
-/// A prior `running`/`staged`/`applied` row already exists for this
-/// project; this invocation is a duplicate and was skipped.
-pub const PLANNER_OUTCOME_SKIPPED_ALREADY_POPULATED: &str = "skipped_already_populated";
 
 /// One row in the `planner_runs` audit ledger.
 ///

@@ -201,6 +201,7 @@ impl Runner {
         )
     }
 
+    #[cfg(test)]
     pub fn with_external_package_provider(
         registry: Arc<CheckRegistry>,
         resolver: Arc<ConfigResolver>,

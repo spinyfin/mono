@@ -5,65 +5,14 @@
 //! observes the machine. Auto-discovers capabilities for the `local` host on
 //! every engine startup via `uname` + `gh auth status` + a per-driver
 //! `command -v` — from engine startup, never from schema init (see
-//! [`refresh_local_host_auto_capabilities`]).
+//! [`discover_local_capabilities`] and the app crate's startup path in
+//! `engine/app/src/app/server.rs`).
 use std::process::Stdio;
 use std::time::Instant;
 
-use anyhow::Result;
-
+#[cfg(test)]
 use crate::work::WorkDb;
 pub use crate::work::{HOST_HEALTH_FAILURE_THRESHOLD, Host, HostCapability, HostHealthOutcome};
-
-/// What one [`refresh_local_host_auto_capabilities`] run found.
-#[derive(Debug, Clone)]
-pub struct LocalCapabilityRefresh {
-    /// Every `auto` capability now stored for the `local` host.
-    pub capabilities: Vec<String>,
-    /// How long the probes themselves took (no database time included).
-    pub probe_elapsed: std::time::Duration,
-}
-
-impl LocalCapabilityRefresh {
-    /// Number of `driver=` tags discovered.
-    pub fn driver_count(&self) -> usize {
-        self.capabilities
-            .iter()
-            .filter(|cap| cap.starts_with("driver="))
-            .count()
-    }
-}
-
-/// Probe the local host and replace all its `auto`-sourced capabilities
-/// with the result. User-tagged rows (`source = 'user'`) are left
-/// untouched. Called once per engine startup so auth drift and OS/arch
-/// changes surface immediately.
-///
-/// The probe spawns processes (`uname`, `gh auth status`, one login
-/// shell per registered driver) and takes seconds, so it runs *before*
-/// the shared connection is borrowed — never hold `WorkDb::conn` across
-/// a subprocess. This is also why it is not part of schema init any
-/// more: see the capability-probe note in `work/schema_init.rs`.
-pub fn refresh_local_host_auto_capabilities(db: &WorkDb) -> Result<LocalCapabilityRefresh> {
-    let started = Instant::now();
-    let capabilities = discover_local_capabilities();
-    let probe_elapsed = started.elapsed();
-    db.replace_auto_host_capabilities("local", &capabilities)?;
-    let refresh = LocalCapabilityRefresh {
-        capabilities,
-        probe_elapsed,
-    };
-    if refresh.driver_count() == 0 {
-        tracing::warn!(
-            "host_registry: local host refresh found no installed drivers; driver-constrained dispatch will hold",
-        );
-    }
-    tracing::debug!(
-        count = refresh.capabilities.len(),
-        driver_count = refresh.driver_count(),
-        "host_registry: refreshed local host auto capabilities",
-    );
-    Ok(refresh)
-}
 
 // ── Local capability discovery ────────────────────────────────────────────────
 
@@ -173,10 +122,12 @@ mod tests {
         db.add_user_host_capability("local", "team=infra").unwrap();
         insert_host_capability(&db, "local", "stale=auto", "auto");
 
-        // Runs the real probe (uname, gh, one login shell per driver); it
-        // must not hold the shared connection while it does — a guard held
-        // here would deadlock the write inside.
-        let refresh = refresh_local_host_auto_capabilities(&db).unwrap();
+        // Same two production calls startup uses (`discover_local_capabilities`
+        // then `replace_auto_host_capabilities`). The probe must not hold the
+        // shared connection while it runs — a guard held here would deadlock
+        // the write inside.
+        let capabilities = discover_local_capabilities();
+        db.replace_auto_host_capabilities("local", &capabilities).unwrap();
 
         let caps = db.list_host_capabilities("local").unwrap();
         // The user-sourced row survives the refresh.
@@ -185,13 +136,13 @@ mod tests {
         assert!(!caps.iter().any(|c| c.capability == "stale=auto"));
         // Whatever the host has installed, discovery always records that it
         // ran, and the stored rows are exactly what the probe returned.
-        assert!(refresh.capabilities.iter().any(|c| c == "drivers-probed=true"));
+        assert!(capabilities.iter().any(|c| c == "drivers-probed=true"));
         let stored: Vec<&str> = caps
             .iter()
             .filter(|c| c.source == "auto")
             .map(|c| c.capability.as_str())
             .collect();
-        let mut probed: Vec<&str> = refresh.capabilities.iter().map(String::as_str).collect();
+        let mut probed: Vec<&str> = capabilities.iter().map(String::as_str).collect();
         probed.sort_unstable();
         assert_eq!(stored, probed);
     }

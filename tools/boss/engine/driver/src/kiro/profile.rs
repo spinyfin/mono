@@ -438,7 +438,8 @@ pub fn render_mediated_agent_profile_json(
 /// Parse and validate `<KIRO_HOME>/agents/boss-worker.json`, refusing any
 /// widened capability, MCP/Powers enablement, missing hook timeout, or
 /// hook able to allow early (`PreToolUse`).
-pub fn parse_and_validate_agent_profile(
+#[cfg(test)]
+pub(crate) fn parse_and_validate_agent_profile(
     raw: &str,
     expected_hook_script: Option<&Path>,
 ) -> anyhow::Result<KiroAgentProfile> {
@@ -483,10 +484,6 @@ pub fn parse_and_validate_agent_profile_with_permission(
         serde_json::from_value(raw_value).context("validating Kiro agent profile schema")?;
     validate_agent_profile_with_permission(&profile, expected_hook_script, expected_permission_command)?;
     Ok(profile)
-}
-
-pub fn validate_agent_profile(profile: &KiroAgentProfile, expected_hook_script: Option<&Path>) -> anyhow::Result<()> {
-    validate_agent_profile_with_permission(profile, expected_hook_script, None)
 }
 
 pub fn validate_agent_profile_with_permission(

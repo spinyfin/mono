@@ -114,13 +114,6 @@ impl SetupReport {
             .count()
     }
 
-    pub fn failed_count(&self) -> usize {
-        self.steps
-            .iter()
-            .filter(|step| matches!(step.status, StepStatus::Failed { .. }))
-            .count()
-    }
-
     /// Hard (non-tolerated) failures only. A step that declared
     /// `allow_failure: true` stays in the report as [`StepStatus::Failed`]
     /// but is not a lease-aborting failure.

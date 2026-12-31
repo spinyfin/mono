@@ -799,7 +799,7 @@ async fn ensure_engine_running_with(
     // reused by any unrelated live process must not veto autostart forever
     // — gate on `is_likely_engine_process` too, and fall through to
     // starting a fresh engine when that check fails. The events-socket
-    // guard in `serve_with_merge_probe` still fails closed if a real engine
+    // guard in `serve_with_overrides` still fails closed if a real engine
     // turns out to be alive after all.
     if let Some((pid, _)) = discovery
         .endpoint_candidates()

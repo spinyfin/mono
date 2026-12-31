@@ -37,8 +37,3 @@ pub fn strip_visibility(line: &str) -> &str {
         _ => line,
     }
 }
-
-/// Returns true if `pattern` is a literal file path (no glob metacharacters).
-pub fn is_literal_path(pattern: &str) -> bool {
-    !pattern.contains('*') && !pattern.contains('?') && !pattern.contains('[') && !pattern.contains('{')
-}
