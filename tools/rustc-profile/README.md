@@ -73,7 +73,15 @@ summarize_self_profile.py out/app.mm_profdata --modules 2
 ## Limits worth knowing
 
 - **Compare counts before seconds.** The remote workers are shared, and the same compile has run 2.5 to 5 times slower in every phase when a worker was busy. The number of times a query ran is the same on every run of the same source. Use counts to tell whether work was removed, and several runs to tell how much time that saved.
-- **Recording query keys is expensive.** For the `app` library it adds about a minute to the compile (`self_profile_alloc_query_strings` in the summary; ignore that row) and writes a file of about 7.5 GB. Profile one library at a time this way. `app_test` with query keys writes more than the remote store accepts for one output (512 MB compressed) and the build fails; profile it with the default events.
+- **Recording query keys is expensive.** For the `app` library it adds about a minute to the compile (`self_profile_alloc_query_strings` in the summary; ignore that row) and writes a file of about 7.5 GB. Profile one library at a time this way. `app_test` with query keys writes about 9.4 GB, more than the remote store accepts for one output (512 MB compressed), so pass `--filter` to run `slim_self_profile` inside the build action before upload:
+
+  ```sh
+  tools/rustc-profile/profile.sh --events default,args --filter //tools/boss/engine/app:app_test
+  ```
+
+  `slim_self_profile` (`--@rules_rust//rust/settings:zself_profile_filter=//tools/rustc-profile:slim_self_profile`) drops `QueryCacheHitCount` events, preserves every interval event (so counts, self times, total times, and caller chains match the unfiltered profile), and keeps query keys only for `evaluate_obligation` (or the comma-separated labels in `RUSTC_SELF_PROFILE_KEEP_ARGS`) and the enclosing query frames on the stack when a target query runs. Output strings are flattened and capped at 200 MB (`RUSTC_SELF_PROFILE_MAX_STRING_BYTES`), keeping the uploaded profile well under the remote limit while remaining readable by `summarize_self_profile.py`. Filter stats are written beside the profile as `*.filter_stats.txt`.
+  Because `slim_self_profile` is a `cc_binary`, passing it through the `zself_profile_filter` flag cannot create a dependency cycle with Rust rules.
+
 - **Only the full compile is profiled.** A library is compiled twice when pipelining is on: once for metadata and once in full. The profile is of the full action. The metadata action does the same front-end work and none of the code generation.
 - **A profile build is its own action.** It does not reuse the ordinary build's result, and the ordinary build does not reuse it. Profiling the same source a second time is a cache hit and returns the first profile again; change the source to take a new one.
 - `-Ztime-passes` cannot be used here: it prints to the compiler's standard error, which the build reads as JSON for pipelined actions.

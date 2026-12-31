@@ -207,3 +207,83 @@ Ranked by what the profiles of the changed tree show. Savings are estimates from
 
 - **Why `app_test` rose from 97 s to 109-132 s in December while its test source shrank.** The cost found here grows with the number of `#[async_trait]` methods that reach the server state times the number of fields it has, and does not depend on test source size, so it fits the direction. It was not traced commit by commit.
 - **Whether a different compiler back end still matters.** [mono#3878](https://github.com/spinyfin/mono/pull/3878) found about 35 of 44 s was front-end work. With the trait solving gone, code generation is the larger share of `app_test`, so that trial would give a different answer now.
+
+## Follow-up: the trait proofs left in `app_test` (2026-12-30)
+
+After [mono#5755](https://github.com/spinyfin/mono/pull/5755) landed, a fresh default profile of `//tools/boss/engine/app:app_test` on a quiet worker (`78.7 s` remote execution, `LLVM_module_codegen_emit_obj` `37.98 s` vs `35.28 s` before, `LLVM_passes` `13.81 s` vs `14.81 s`, `codegen_module` `11.65 s` vs `14.45 s`) showed:
+
+- `evaluate_obligation`: `14.79 s` self time (`11.2%`), `497,780` calls.
+- Under `optimized_mir`: **`6.897 s`** (`23,273` calls; `6.855 s` / `18,344` calls under `optimized_mir < items_of_instance < monomorphization_collector_graph_walk`).
+- Under `check_coroutine_obligations`: **`6.598 s`** (`42,231` calls; `6.549 s` / `21,701` calls under `check_coroutine_obligations < mir_borrowck`).
+
+That was well above 3 s, so we added an opt-in in-action filter (`tools/rustc-profile/slim_self_profile.cc`, enabled via `profile.sh --events default,args --filter` and `--@rules_rust//rust/settings:zself_profile_filter=//tools/rustc-profile:slim_self_profile`) to capture `app_test` query keys within the remote store's 512 MB compressed upload limit. The filter shrank the raw `9.43 GB` profile to `572 MB` uncompressed (`209.7 MB` string data, `11.3M` events, `465,819` ancestor keys, `153,014` target keys) in `36.96 s` inside the remote action.
+
+### Named causes
+
+The filtered `default,args` profile (`5.99 s` `evaluate_obligation`, `497,780` calls; `3.076 s` `check_coroutine_obligations`, `2.434 s` `optimized_mir`; faster worker with `LLVM_module_codegen_emit_obj` `16.13 s`) showed that the remaining time was **not** a single un-annotated struct. It was the same large coroutine `Send` tree being re-proved under every `#[async_trait]` caller's own where-clauses, in both `check_coroutine_obligations` and `optimized_mir`.
+
+Top callers from `summarize_self_profile.py --callers evaluate_obligation` (`args` profile seconds):
+
+| Self s | Calls | Caller                                                                                                                |
+| -----: | ----: | --------------------------------------------------------------------------------------------------------------------- |
+|  0.386 | 1,413 | `check_coroutine_obligations(boss_engine_app::app::worker_events::{{impl}}[2]::dispatch_worker_event)`                |
+|  0.381 | 1,432 | `check_coroutine_obligations(boss_engine_app::app::spoke_projection::{{impl}}[3]::event)`                             |
+|  0.376 | 1,429 | `optimized_mir(boss_engine_app::app::spoke_projection::{{impl}}[3]::event)`                                           |
+|  0.375 | 1,410 | `optimized_mir(boss_engine_app::app::worker_events::{{impl}}[2]::dispatch_worker_event)`                              |
+|  0.330 |   839 | `check_coroutine_obligations(boss_engine_app::app::test_api::worker_traits::{{impl}}[9]::dispatch_live_worker_state)` |
+|  0.188 |   303 | `mir_borrowck(boss_engine_app::app::{{impl}}[11]::nudge_worker)`                                                      |
+|  0.186 | 1,042 | `check_coroutine_obligations(boss_engine_app::app::readoption::{{impl}}[1]::converge_live_worker)`                    |
+|  0.185 |   299 | `optimized_mir(boss_engine_app::app::{{impl}}[11]::nudge_worker)`                                                     |
+|  0.166 |   943 | `optimized_mir(boss_engine_app::app::readoption::{{impl}}[1]::converge_live_worker)`                                  |
+|  0.162 |   905 | `check_coroutine_obligations(boss_engine_app::app::server::{{impl}}[3]::list_husk_candidates)`                        |
+|  0.125 |   513 | `check_coroutine_obligations(boss_engine_app::app::spoke_projection::{{impl}}[3]::decision_settled)`                  |
+|  0.105 | 1,259 | `optimized_mir(boss_engine_app::app::test_api::proposal_adapter::{{impl}}::dispatch_fixture_request)`                 |
+|  0.098 |   793 | `optimized_mir(boss_engine_app::app::pane_ops::{{impl}}[31]::send_interrupt_key)`                                     |
+|  0.098 |   798 | `mir_borrowck(boss_engine_app::app::pane_ops::{{impl}}[31]::send_interrupt_key)`                                      |
+|  0.096 |   294 | `optimized_mir(boss_engine_app::app::worker_spawner::{{impl}}::reestablish_progress_ingress)`                         |
+|  0.095 |   798 | `check_coroutine_obligations(boss_engine_app::app::blocking_dialog::{{impl}}[1]::resubmit_prompt)`                    |
+|  0.085 | 1,246 | `optimized_mir(boss_engine_app::app::test_api::worker_traits::{{impl}}[8]::deliver_app_response)`                     |
+|  0.075 | 1,231 | `check_coroutine_obligations(boss_engine_app::app::test_api::worker_traits::{{impl}}::send_to_app_request)`           |
+|  0.074 | 1,230 | `check_coroutine_obligations(boss_engine_app::app::test_api::worker_traits::{{impl}}[6]::converge_live_worker)`       |
+|  0.073 | 1,236 | `mir_borrowck(boss_engine_app::app::test_api::worker_traits::{{impl}}::abort_worker_spawn)`                           |
+
+`summarize_self_profile.py --items evaluate_obligation --within` showed the identical witness list under both `spoke_projection::{{impl}}[3]::event` (`where [app::spoke_projection::ServerApplier: ...]`) and `worker_events::{{impl}}[2]::dispatch_worker_event` (`where [app::worker_events::ServerEventSink: ...]`):
+
+- `{coroutine witness@tools/boss/engine/app/src/app/worker_events.rs:202:3: 205:2} as Send` (`0.017`–`0.019 s`)
+- `{coroutine witness@tools/boss/engine/app/src/app/worker_events.rs:232:3: 413:2} as Send` (`0.014`–`0.015 s`)
+- `{coroutine witness@tools/boss/engine/app/src/app/worker_events.rs:684:11: 1331:2} as Send` (`0.013 s`)
+- followed by `parked_delivery.rs` (`384`, `434`, `444`), `readoption.rs` (`73`, `87`, `274`, `646`), `acp_workers.rs:567`, `wait_resume.rs:107`, `worker_events.rs` (`1463`, `1954`, `2050`, `2103`, `2198`, `2262`, `2392`, `2700`), `pane_delivery.rs` (`718`, `728`, `955`), and `probe_dispatch.rs` (`36`, `318`).
+
+### Fix and profile comparison
+
+`dispatch_staged_worker_event_fanout`, `dispatch_live_worker_state_outcome`, and `dispatch_request` already boxed their futures on the heap with `boss_engine_utils::heap_future::on_heap`, returning concrete `Pin<Box<Fut>>` types that let the entire nested coroutine tree leak into every caller's `Send` proof. Erasing those three boundaries — plus `converge_terminal_execution` in `readoption.rs` — to `Pin<Box<dyn Future<Output = ...> + Send + '_>>` makes each caller's `Send` proof a single step without changing runtime behaviour or adding extra allocations on the three existing `on_heap` paths.
+
+Comparing the default `app_test` profiles (counts are exact; seconds are normalized by untouched `LLVM_module_codegen_emit_obj`, which was `37.98 s` before and `18.72 s` after on a faster worker):
+
+| Metric                                                                                 |  Before |   After |          Change |
+| -------------------------------------------------------------------------------------- | ------: | ------: | --------------: |
+| `evaluate_obligation` total calls                                                      | 497,780 | 488,223 |  -9,557 (-1.9%) |
+| `evaluate_obligation` under `optimized_mir` calls                                      |  23,273 |  19,823 | -3,450 (-14.8%) |
+| `evaluate_obligation` under `check_coroutine_obligations` calls                        |  42,231 |  35,629 | -6,602 (-15.6%) |
+| `evaluate_obligation` / `LLVM_module_codegen_emit_obj`                                 |   0.389 |   0.215 |          -44.8% |
+| `optimized_mir` → `evaluate_obligation` / `LLVM_module_codegen_emit_obj`               |   0.182 |   0.087 |          -52.1% |
+| `check_coroutine_obligations` → `evaluate_obligation` / `LLVM_module_codegen_emit_obj` |   0.174 |   0.099 |          -43.2% |
+| `typeck_root` / `LLVM_module_codegen_emit_obj` (untouched sanity check)                |   0.141 |   0.143 |           +1.4% |
+
+### Paired ordinary builds (10 rounds)
+
+Ten alternating rounds built `//tools/boss/engine/app:app`, `:app_test_support`, and `:app_test` with a fresh edit to `tools/boss/engine/app/src/metrics_init.rs` per round (odd rounds before-first, even rounds after-first; caches left on; queueing was `0.0`–`0.1 s` across all 20 builds).
+
+| Per build, 10 rounds        | Median before | Median after |        Change |   Mean before → after | Lower after in |
+| --------------------------- | ------------: | -----------: | ------------: | --------------------: | -------------: |
+| Elapsed s                   |          45.1 |         46.1 |  +1.0 (+2.2%) |  55.8 → 45.8 (-17.9%) |        8 of 10 |
+| Critical path s             |          44.7 |         45.8 |  +1.1 (+2.6%) |  55.2 → 45.4 (-17.7%) |        8 of 10 |
+| Worker s (all 8 actions)    |         138.3 |        127.7 | -10.6 (-7.7%) | 142.5 → 130.4 (-8.5%) |        7 of 10 |
+| Queue s (all 8 actions)     |           0.0 |          0.0 |           0.0 |                     — |        5 of 10 |
+| `Rustc :app` s              |          28.4 |         27.6 |  -0.8 (-2.9%) |   31.0 → 29.8 (-4.0%) |        5 of 10 |
+| `RustcMetadata :app` s      |          22.6 |         18.5 | -4.1 (-18.0%) |  25.6 → 20.9 (-18.3%) |        8 of 10 |
+| `Rustc :app_test_support` s |          33.2 |         27.4 | -5.8 (-17.4%) |  33.6 → 28.2 (-16.0%) |        8 of 10 |
+| `Rustc :app_test` s         |          37.8 |         40.9 |  +3.1 (+8.3%) |   41.3 → 41.5 (+0.6%) |        5 of 10 |
+
+- Total worker seconds, `RustcMetadata :app`, and `Rustc :app_test_support` all dropped cleanly.
+- On `app_test` alone (`30.5`–`57.1 s` range) and in median elapsed time (`+1.0 s`, even though 8 of 10 pairs were lower after), the ~2–3 s front-end saving does not rise clearly above code-generation variance. The PR is therefore left as a draft.

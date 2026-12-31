@@ -70,18 +70,27 @@ impl ServerState {
     /// another resolution already holds the latch.
     ///
     /// Returns the verdict's stable string for the caller's trace line.
-    pub(super) async fn converge_terminal_execution(&self, execution: &WorkExecution, trigger: &str) -> &'static str {
-        if !self.begin_terminal_convergence(&execution.id) {
-            tracing::debug!(
-                run_id = %execution.id,
-                trigger,
-                "terminal-execution convergence already in flight; skipping",
-            );
-            return "in_flight";
-        }
-        let verdict = self.converge_terminal_execution_inner(execution, trigger).await;
-        self.end_terminal_convergence(&execution.id);
-        verdict
+    /// Erase the concrete future type to `Pin<Box<dyn Future + Send>>` so
+    /// `#[async_trait]` callers do not re-prove `Send` across the convergence
+    /// call tree under their own lifetime bounds.
+    pub(super) fn converge_terminal_execution<'a>(
+        &'a self,
+        execution: &'a WorkExecution,
+        trigger: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = &'static str> + Send + 'a>> {
+        boss_engine_utils::heap_future::on_heap(move || async move {
+            if !self.begin_terminal_convergence(&execution.id) {
+                tracing::debug!(
+                    run_id = %execution.id,
+                    trigger,
+                    "terminal-execution convergence already in flight; skipping",
+                );
+                return "in_flight";
+            }
+            let verdict = self.converge_terminal_execution_inner(execution, trigger).await;
+            self.end_terminal_convergence(&execution.id);
+            verdict
+        })
     }
 
     async fn converge_terminal_execution_inner(&self, execution: &WorkExecution, trigger: &str) -> &'static str {

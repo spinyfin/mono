@@ -6,8 +6,12 @@ import json
 import os
 from pathlib import Path
 import struct
+import subprocess
+import sys
 import tempfile
 import unittest
+
+SLIM_BIN = None
 
 TOOLS = Path(os.environ["TEST_SRCDIR"]) / os.environ["TEST_WORKSPACE"] / "tools/rustc-profile"
 
@@ -176,6 +180,49 @@ class SummarizerTest(unittest.TestCase):
             summarizer.summarize(self.path)
 
 
+class SlimSelfProfileTest(unittest.TestCase):
+    def test_slim_preserves_target_and_caller_keys_and_drops_unrelated_keys(self):
+        temp = tempfile.TemporaryDirectory(dir=os.environ["TEST_TMPDIR"])
+        self.addCleanup(temp.cleanup)
+        raw_dir = Path(temp.name) / "raw"
+        out_dir = Path(temp.name) / "out"
+        raw_dir.mkdir()
+        writer = ProfileWriter(page_size=19, use_refs=True)
+        writer.interval("unrelated_query", "fixture::noise::big_key", 1, 5)
+        writer.interval("evaluate_obligation", OBLIGATION % "Hub", 10, 40)
+        writer.interval("check_coroutine_obligations", "fixture::a::slow", 0, 100)
+        writer.interval("QueryCacheHitCount_dummy", "ignored", 100, 101)
+        # Real QueryCacheHitCount event with kind=QueryCacheHitCount
+        eid = writer.string("layout_of")
+        writer.events += summarizer.EVENT.pack(
+            writer.string("QueryCacheHitCount"), eid, 1, 1, 0, 0xFFFF
+        )
+        writer.write(raw_dir / "fixture.mm_profdata")
+
+        proc = subprocess.run([SLIM_BIN, str(raw_dir), str(out_dir)], check=True, capture_output=True, text=True)
+        slim = out_dir / "fixture.mm_profdata"
+        self.assertTrue(slim.exists())
+        self.assertIn("dropped_cache_hits: 1", (out_dir / "fixture.filter_stats.txt").read_text())
+        self.assertIn("dropped_cache_hits: 1", proc.stderr)
+
+        summary = summarizer.summarize(
+            slim,
+            items_for=["evaluate_obligation", "unrelated_query"],
+            callers_of=["evaluate_obligation"],
+            within="a::slow",
+        )
+        self.assertEqual(
+            summary["items"]["evaluate_obligation"],
+            [{"item": "<Hub as std::marker::Send> where ['a: 'b]", "self_seconds": 30, "count": 1}],
+        )
+        self.assertEqual(summary["items"]["unrelated_query"], [])
+        self.assertEqual(
+            summary["callers"]["evaluate_obligation"]["items"],
+            {"check_coroutine_obligations(fixture::a::slow)": {"self_seconds": 30, "count": 1}},
+        )
+        self.assertEqual(summary["labels"]["unrelated_query"]["self_seconds"], 4)
+
+
 class ActionTimesTest(unittest.TestCase):
     def test_totals_count_executed_actions_only(self):
         temp = tempfile.TemporaryDirectory(dir=os.environ["TEST_TMPDIR"])
@@ -198,4 +245,5 @@ class ActionTimesTest(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    SLIM_BIN = sys.argv.pop(1)
     unittest.main()
