@@ -585,3 +585,209 @@ fn pending_marks_coalesce_duplicates_and_record_drops_when_full() {
     // Only the initial blocker call plus its coalesced repeat actually exist in DB.
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
+
+#[test]
+fn dropped_decision_discards_next_outcome_until_new_decision_is_accepted() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let (started_tx, started_rx) = channel::<()>();
+    let (release_tx, release_rx) = channel::<()>();
+    let started_tx = Mutex::new(Some(started_tx));
+    let release_rx = Mutex::new(release_rx);
+    install(&db, move |_| {
+        if let Some(tx) = started_tx.lock().unwrap().take() {
+            let _ = tx.send(());
+            let _ = release_rx.lock().unwrap().recv();
+        }
+        Ok(chosen())
+    });
+
+    let blocker = chore(&db, "drop-blocker");
+    let blocker_id = create(&db, &blocker.id, ExecutionKind::ChoreImplementation);
+    started_rx.recv().unwrap();
+
+    let victim = chore(&db, "drop-victim");
+    let victim_id = create(&db, &victim.id, ExecutionKind::ChoreImplementation);
+    // Wait for victim? No, worker is blocked on blocker, so let's push directly to queue.
+    let conn = db.connect().unwrap();
+    // Fill decision slots up to MAX_PENDING_DECISIONS with distinct ids.
+    // victim_id already occupies 1 pending decision slot from create().
+    for i in 0..(MAX_PENDING_DECISIONS - 1) {
+        mark_decision(&conn, &format!("exec_fill_{i}"));
+    }
+    // Insert a separate tracked id that will be dropped because queue is full.
+    let dropped_id = "exec_dropped_with_outcome";
+    mark_decision(&conn, dropped_id);
+    // Its next outcome must be discarded and counted.
+    mark_launch_outcome(&conn, dropped_id, ROUTE_LAUNCH_OUTCOME_STARTED);
+    drop(conn);
+
+    release_tx.send(()).unwrap();
+    db.flush_route_shadow();
+
+    // 1 dropped decision + 1 discarded outcome = 2.
+    assert_eq!(
+        db.persona_metrics.counter_value("router_shadow_marks_dropped"),
+        Some(2),
+        "dropped decision and its discarded outcome must both be counted"
+    );
+
+    // Ensure victim's legitimate decision and outcome were unaffected.
+    assert_eq!(shadow_rows(&db, &victim_id).len(), 1);
+    db.note_route_launch_outcome(&victim_id, ROUTE_LAUNCH_OUTCOME_STARTED);
+    assert_eq!(
+        shadow_rows(&db, &victim_id)[0].launch_outcome.as_deref(),
+        Some(ROUTE_LAUNCH_OUTCOME_STARTED)
+    );
+    let _ = blocker_id;
+}
+
+#[test]
+fn retry_after_failed_start_gets_a_fresh_shadow_decision() {
+    let db = WorkDb::open_in_memory().unwrap();
+    install(&db, |_| Ok(chosen()));
+    let task = chore(&db, "retry-after-fail");
+    let id = create_ready_chore_execution(&db, task.id).id;
+    assert_eq!(shadow_rows(&db, &id).len(), 1);
+
+    let outcome = db
+        .record_pre_start_failure(
+            &id,
+            "agent-1",
+            None,
+            "transient spawn failed",
+            &[Duration::from_secs(1)],
+        )
+        .unwrap();
+    assert!(matches!(outcome.2, PreStartFailureOutcome::Retry { .. }));
+
+    // Clear the backoff deadline so the execution can be claimed again.
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET dispatch_not_before = '0' WHERE id = ?1",
+            [&id],
+        )
+        .unwrap();
+    let claim = db.claim_execution_for_dispatch(&id).unwrap();
+    assert_eq!(claim, DispatchClaimOutcome::Won);
+    db.note_route_launch_outcome(&id, ROUTE_LAUNCH_OUTCOME_STARTED);
+
+    let rows = shadow_rows(&db, &id);
+    assert_eq!(rows.len(), 2, "retried attempt must get its own shadow decision row");
+    assert_eq!(
+        rows[0].launch_outcome.as_deref(),
+        Some(ROUTE_LAUNCH_OUTCOME_FAILED_BEFORE_BRIEF),
+        "first attempt remains recorded as failed_before_brief"
+    );
+    assert_eq!(
+        rows[1].launch_outcome.as_deref(),
+        Some(ROUTE_LAUNCH_OUTCOME_STARTED),
+        "second attempt is recorded as started"
+    );
+}
+
+#[test]
+fn same_driver_model_or_effort_change_triggers_shadow_decision() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    install(&db, move |request| {
+        sink.lock().unwrap().push(request.clone());
+        Ok(ShadowRoute::builder()
+            .policy_digest("v1:test")
+            .work_class("implementation")
+            .band("start")
+            .tier("standard")
+            .chosen_driver("codex")
+            .maybe_chosen_model(request.pinned_model.clone())
+            .maybe_chosen_effort(request.effort_level.map(|e| e.to_string()))
+            .basis("weighted")
+            .decision_json(serde_json::json!({}))
+            .build())
+    });
+    let task = chore(&db, "model-effort-change");
+    let id = create_ready_chore_execution(&db, task.id.clone()).id;
+    db.flush_route_shadow();
+    let initial_legacy = legacy_row(&db, &id);
+    assert_eq!(shadow_rows(&db, &id).len(), 1);
+
+    // Change effort and model override without changing the legacy driver.
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET effort_level = 'large', model_override = 'opus' WHERE id = ?1",
+            [&task.id],
+        )
+        .unwrap();
+    let _ = db.refresh_execution_driver_decision(&id).unwrap();
+    db.flush_route_shadow();
+
+    assert_eq!(legacy_row(&db, &id), initial_legacy, "legacy driver unchanged");
+    let rows = shadow_rows(&db, &id);
+    assert_eq!(rows.len(), 2, "changed model/effort must trigger a new shadow decision");
+    assert_eq!(rows[1].chosen_model.as_deref(), Some("opus"));
+    assert_eq!(rows[1].chosen_effort.as_deref(), Some("large"));
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen[1].effort_level, Some(EffortLevel::Large));
+    assert_eq!(seen[1].pinned_model.as_deref(), Some("opus"));
+}
+
+#[test]
+fn fleet_capacity_change_triggers_shadow_decision() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    struct CapacityRouter(Arc<Mutex<Vec<(String, usize)>>>);
+    impl ShadowRouter for CapacityRouter {
+        fn route(&self, fleet: &RouterFleetInputs, request: &ShadowRouteRequest, _: i64) -> Result<ShadowRoute> {
+            let live = fleet.live.len();
+            self.0.lock().unwrap().push((request.execution_id.clone(), live));
+            Ok(ShadowRoute::builder()
+                .policy_digest("v1:test")
+                .work_class("implementation")
+                .band("start")
+                .tier("standard")
+                .chosen_driver(if live > 0 { "claude" } else { "codex" })
+                .basis("weighted")
+                .decision_json(serde_json::json!({}))
+                .build())
+        }
+    }
+    db.install_shadow_router(Arc::new(CapacityRouter(sink))).unwrap();
+
+    let task = chore(&db, "capacity-change");
+    let id = create_ready_chore_execution(&db, task.id).id;
+    db.flush_route_shadow();
+    let initial_legacy = legacy_row(&db, &id);
+    assert_eq!(shadow_rows(&db, &id).len(), 1);
+    assert_eq!(seen.lock().unwrap()[0], (id.clone(), 0));
+
+    // Another execution starts running, changing fleet capacity while the
+    // waiting execution's legacy driver decision stays identical.
+    let holder = create(&db, &chore(&db, "cap-holder").id, ExecutionKind::ChoreImplementation);
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'running', driver = 'codex' WHERE id = ?1",
+            [&holder],
+        )
+        .unwrap();
+    let _ = db.refresh_execution_driver_decision(&id).unwrap();
+    db.flush_route_shadow();
+
+    assert_eq!(legacy_row(&db, &id), initial_legacy, "legacy driver unchanged");
+    let rows = shadow_rows(&db, &id);
+    assert_eq!(
+        rows.len(),
+        2,
+        "fleet capacity change must trigger a new shadow decision"
+    );
+    assert_eq!(rows[0].chosen_driver.as_deref(), Some("codex"));
+    assert_eq!(rows[1].chosen_driver.as_deref(), Some("claude"));
+    let seen = seen.lock().unwrap();
+    assert_eq!(
+        seen.last().unwrap(),
+        &(id, 1),
+        "re-evaluated shadow decision must observe the new live run"
+    );
+}

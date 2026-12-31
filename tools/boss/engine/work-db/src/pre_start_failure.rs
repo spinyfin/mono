@@ -368,6 +368,12 @@ impl WorkDb {
         // Only after the commit: a rolled-back failure record must not leave an
         // outcome that a later start cannot overwrite.
         crate::route_shadow::mark_launch_outcome(&conn, execution_id, crate::ROUTE_LAUNCH_OUTCOME_FAILED_BEFORE_BRIEF);
+        // On a retryable failure, queue a fresh shadow decision after the
+        // failure outcome so the next attempt records its own decision and
+        // launch outcome instead of colliding with the failed attempt's row.
+        if matches!(outcome, PreStartFailureOutcome::Retry { .. }) {
+            crate::route_shadow::mark_decision(&conn, execution_id);
+        }
         drop(conn);
         if matches!(outcome, PreStartFailureOutcome::PermanentFail)
             && execution.kind == ExecutionKind::PrReviewGuide

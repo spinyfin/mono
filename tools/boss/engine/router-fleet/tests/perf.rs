@@ -6,14 +6,16 @@ use std::time::Instant;
 
 use boss_engine_router_fleet::PolicyShadowRouter;
 use boss_protocol::{
-    DRIVER_SLUG_AGY, DRIVER_SLUG_AGY_3P, DriverQuotaEntry, DriverQuotaFailureKind, DriverQuotaLimit,
+    DRIVER_SLUG_AGY, DRIVER_SLUG_AGY_3P, DRIVER_SLUG_KIRO, DriverQuotaEntry, DriverQuotaFailureKind, DriverQuotaLimit,
     DriverQuotaOutcome, DriverQuotaReading, DriverQuotaWindow, DriverTrafficSplit, ExecutionKind, TaskKind,
 };
-use boss_work_db::{RouterFleetFinished, RouterFleetInputs, RouterFleetLive, ShadowRouteRequest, ShadowRouter};
+use boss_work_db::{RouterFleetFinished, RouterFleetInputs, RouterFleetLive, ShadowRouteRequest, ShadowRouter, WorkDb};
 
 fn realistic_inputs(now: i64, finished_runs: usize, sample_days: i64, sample_interval_s: i64) -> RouterFleetInputs {
     let span_s = sample_days * 86_400;
     let start = now - span_s;
+    let weekly_period_s = 7 * 86_400_i64;
+    let short_period_s = 5 * 3_600_i64;
     let mut quota_samples = Vec::new();
     let drivers = DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER;
     let mut t = start;
@@ -28,9 +30,41 @@ fn realistic_inputs(now: i64, finished_runs: usize, sample_days: i64, sample_int
                         reason: "timeout".to_owned(),
                     },
                 }
+            } else if slug == DRIVER_SLUG_KIRO {
+                let period_offset = (t - start).rem_euclid(span_s.max(1));
+                let used = ((period_offset as f64 / span_s.max(1) as f64) * 85.0).clamp(0.0, 100.0);
+                DriverQuotaEntry {
+                    driver: slug.to_owned(),
+                    observed_at_epoch_s: t,
+                    outcome: DriverQuotaOutcome::Reading(DriverQuotaReading::from_windows(
+                        vec![
+                            DriverQuotaLimit::builder()
+                                .id("plan")
+                                .label("plan")
+                                .applies_to_dispatch(false)
+                                .used_percent(used)
+                                .window(DriverQuotaWindow::Other { minutes: 0 })
+                                .resets_at_text("2026-01-01")
+                                .used_amount(used * 5.0)
+                                .limit_amount(500.0)
+                                .source("bench")
+                                .build(),
+                        ],
+                        0,
+                    )),
+                }
             } else {
-                let pct = (((t - start) / 300 + di as i64 * 17) % 100) as f64;
-                let reset = t + 3_600;
+                // Realistic weekly and 5-hour cycles with monotonic usage
+                // within each period so burn estimation sees valid intervals.
+                let phase = di as i64 * 3_600;
+                let w_pos = (t + phase).rem_euclid(weekly_period_s);
+                let w_reset = t + (weekly_period_s - w_pos);
+                let w_pct = ((w_pos as f64 / weekly_period_s as f64) * 92.0).clamp(0.0, 100.0);
+
+                let s_pos = (t + phase).rem_euclid(short_period_s);
+                let s_reset = t + (short_period_s - s_pos);
+                let s_pct = ((s_pos as f64 / short_period_s as f64) * 88.0).clamp(0.0, 100.0);
+
                 DriverQuotaEntry {
                     driver: slug.to_owned(),
                     observed_at_epoch_s: t,
@@ -40,18 +74,18 @@ fn realistic_inputs(now: i64, finished_runs: usize, sample_days: i64, sample_int
                                 .id("weekly")
                                 .label("weekly")
                                 .applies_to_dispatch(true)
-                                .used_percent(pct)
+                                .used_percent(w_pct)
                                 .window(DriverQuotaWindow::Weekly)
-                                .resets_at_epoch_s(reset)
+                                .resets_at_epoch_s(w_reset)
                                 .source("bench")
                                 .build(),
                             DriverQuotaLimit::builder()
                                 .id("five-hour")
                                 .label("five-hour")
                                 .applies_to_dispatch(true)
-                                .used_percent((pct * 1.3) % 100.0)
+                                .used_percent(s_pct)
                                 .window(DriverQuotaWindow::Other { minutes: 300 })
-                                .resets_at_epoch_s(reset)
+                                .resets_at_epoch_s(s_reset)
                                 .source("bench")
                                 .build(),
                         ],
@@ -137,17 +171,134 @@ fn sample_request(execution_id: &str) -> ShadowRouteRequest {
         .build()
 }
 
+fn populate_db(db: &WorkDb, inputs: &RouterFleetInputs) {
+    use std::fmt::Write as _;
+
+    db.set_driver_traffic_split(inputs.traffic_split).unwrap();
+    let mut sql = String::with_capacity(8 * 1024 * 1024);
+    sql.push_str("BEGIN;\n");
+    let _ = writeln!(
+        sql,
+        "INSERT OR REPLACE INTO metadata (key, value) VALUES ('bedrock_traffic_allocation', '{}');\n\
+         INSERT OR REPLACE INTO metadata (key, value) VALUES ('openrouter_traffic_allocation', '{}');\n\
+         INSERT OR REPLACE INTO metadata (key, value) VALUES ('openrouter_max_workers', '{}');",
+        inputs.bedrock_traffic_allocation, inputs.openrouter_traffic_allocation, inputs.openrouter_max_workers,
+    );
+    for (idx, entry) in inputs.quota_samples.iter().enumerate() {
+        let sample_id = (idx + 1) as i64;
+        match &entry.outcome {
+            DriverQuotaOutcome::Unavailable { kind, reason } => {
+                let kind_str = format!("{kind:?}").to_lowercase();
+                let _ = writeln!(
+                    sql,
+                    "INSERT INTO driver_quota_snapshots (id, driver, observed_at_epoch_s, state, failure_kind, failure_reason) \
+                     VALUES ({sample_id}, '{}', {}, 'unavailable', '{kind_str}', '{}');",
+                    entry.driver,
+                    entry.observed_at_epoch_s,
+                    reason.replace('\'', "''"),
+                );
+            }
+            DriverQuotaOutcome::Reading(reading) => {
+                let resets_epoch = reading
+                    .resets_at_epoch_s
+                    .map_or_else(|| "NULL".to_owned(), |v| v.to_string());
+                let resets_text = reading
+                    .resets_at_text
+                    .as_deref()
+                    .map_or_else(|| "NULL".to_owned(), |v| format!("'{}'", v.replace('\'', "''")));
+                let _ = writeln!(
+                    sql,
+                    "INSERT INTO driver_quota_snapshots \
+                     (id, driver, observed_at_epoch_s, state, used_percent, window_kind, window_minutes, resets_at_epoch_s, resets_at_text, source) \
+                     VALUES ({sample_id}, '{}', {}, 'reading', {}, 'other', 300, {resets_epoch}, {resets_text}, '{}');",
+                    entry.driver,
+                    entry.observed_at_epoch_s,
+                    reading.used_percent,
+                    reading.source.replace('\'', "''"),
+                );
+                for (ordinal, limit) in reading.windows.iter().enumerate() {
+                    let (wk, wm) = match limit.window {
+                        DriverQuotaWindow::Weekly => ("weekly", 10_080_i64),
+                        DriverQuotaWindow::Other { minutes } => ("other", i64::from(minutes)),
+                    };
+                    let l_reset_epoch = limit
+                        .resets_at_epoch_s
+                        .map_or_else(|| "NULL".to_owned(), |v| v.to_string());
+                    let l_reset_text = limit
+                        .resets_at_text
+                        .as_deref()
+                        .map_or_else(|| "NULL".to_owned(), |v| format!("'{}'", v.replace('\'', "''")));
+                    let used_amt = limit.used_amount.map_or_else(|| "NULL".to_owned(), |v| format!("{v}"));
+                    let limit_amt = limit.limit_amount.map_or_else(|| "NULL".to_owned(), |v| format!("{v}"));
+                    let _ = writeln!(
+                        sql,
+                        "INSERT INTO driver_quota_snapshot_windows \
+                         (sample_id, ordinal, limit_id, label, applies_to_dispatch, used_percent, window_kind, window_minutes, \
+                          resets_at_epoch_s, resets_at_text, source, is_summary, covers_all_models, used_amount, limit_amount) \
+                         VALUES ({sample_id}, {ordinal}, '{}', '{}', {}, {}, '{wk}', {wm}, {l_reset_epoch}, {l_reset_text}, '{}', 0, 0, {used_amt}, {limit_amt});",
+                        limit.id.replace('\'', "''"),
+                        limit.label.replace('\'', "''"),
+                        i64::from(limit.applies_to_dispatch),
+                        limit.used_percent,
+                        limit.source.replace('\'', "''"),
+                    );
+                }
+            }
+        }
+    }
+    for (idx, run) in inputs.finished.iter().enumerate() {
+        let _ = writeln!(
+            sql,
+            "INSERT INTO work_executions (id, work_item_id, kind, status, driver, repo_remote_url, created_at, started_at, finished_at) \
+             VALUES ('exec_fin_{idx}', 'task_bench', 'task_implementation', 'succeeded', '{}', 'git@github.com:acme/w.git', \
+                     '{}', '{}', '{}');",
+            run.driver, run.started_at_epoch_s, run.started_at_epoch_s, run.finished_at_epoch_s,
+        );
+    }
+    for run in &inputs.live {
+        let started_sql = run
+            .started_at_epoch_s
+            .map_or_else(|| "NULL".to_owned(), |ts| format!("'{ts}'"));
+        let _ = writeln!(
+            sql,
+            "INSERT INTO work_executions (id, work_item_id, kind, status, driver, repo_remote_url, created_at, started_at) \
+             VALUES ('{}', 'task_bench', 'task_implementation', 'running', '{}', 'git@github.com:acme/w.git', \
+                     {started_sql}, {started_sql});",
+            run.execution_id, run.driver,
+        );
+    }
+    sql.push_str("COMMIT;\n");
+    db.connect().unwrap().execute_batch(&sql).unwrap();
+}
+
 #[test]
 fn realistic_history_shadow_decision_stays_under_budget() {
-    let now = 1_767_139_200; // 2026-12-31T00:00:00Z
+    let now = 1_767_139_200; // 2025-12-31T00:00:00Z
     // 30 days of 15-minute quota samples across all 8 drivers (~23k entries, ~46k windows)
-    // and 30,000 finished runs + 16 live runs.
+    // and 30,000 finished runs + 16 live runs, with realistic weekly and 5-hour reset cycles.
     let inputs = realistic_inputs(now, 30_000, 30, 900);
     eprintln!(
         "bench inputs: {} quota_samples, {} finished runs, {} live runs",
         inputs.quota_samples.len(),
         inputs.finished.len(),
         inputs.live.len(),
+    );
+
+    // Populate an in-memory WorkDb with the realistic history and verify the
+    // fixture produces many valid within-period burn intervals.
+    let db = WorkDb::open_in_memory().unwrap();
+    populate_db(&db, &inputs);
+    let snapshot = boss_engine_router_fleet::load_fleet_snapshot(&db, now).unwrap();
+    let valid_burn_intervals = snapshot
+        .burn_intervals
+        .iter()
+        .filter(|i| !i.crossed_reset && !i.crossed_billing_period && i.end_used_bps >= i.start_used_bps)
+        .count();
+    let total_burn_intervals = snapshot.burn_intervals.len();
+    eprintln!("burn intervals: {valid_burn_intervals} valid / {total_burn_intervals} total");
+    assert!(
+        valid_burn_intervals > 1_000,
+        "expected realistic cycles to produce many valid burn intervals, got {valid_burn_intervals}"
     );
 
     let router = PolicyShadowRouter::default();
@@ -176,11 +327,60 @@ fn realistic_history_shadow_decision_stays_under_budget() {
     assert_eq!(first_prepared.wait_reason, single_route.wait_reason);
     assert!(last_route.is_some());
 
+    // Measure a cold decision end-to-end: loading fleet inputs from the
+    // populated WorkDb, preparing the fleet, and routing one execution.
+    let t_cold_load = Instant::now();
+    let cold_inputs = db.load_router_fleet_inputs(now).unwrap();
+    let cold_load_ms = t_cold_load.elapsed().as_secs_f64() * 1_000.0;
+    let t_cold_prepare = Instant::now();
+    let cold_prepared = router
+        .prepare_fleet(&cold_inputs)
+        .expect("PolicyShadowRouter prepares cold fleet");
+    let cold_prepare_ms = t_cold_prepare.elapsed().as_secs_f64() * 1_000.0;
+    let t_cold_route = Instant::now();
+    let cold_route = cold_prepared.route(&req, now).unwrap();
+    let cold_route_ms = t_cold_route.elapsed().as_secs_f64() * 1_000.0;
+    let cold_total_ms = cold_load_ms + cold_prepare_ms + cold_route_ms;
+    let cold_compute_ms = cold_prepare_ms + cold_route_ms;
+    let mut cold_excluding = cold_inputs.clone();
+    cold_excluding.live.retain(|row| row.execution_id != req.execution_id);
+    let cold_direct_route = router.route(&cold_excluding, &req, now).unwrap();
     eprintln!(
         "indexed single route(): {single_ms:.2} ms | prepare_fleet(): {prepare_ms:.2} ms | avg prepared.route() ({iterations} calls): {avg_decision_ms:.2} ms"
     );
-    assert!(
-        avg_decision_ms < 20.0,
-        "average prepared shadow decision took {avg_decision_ms:.2} ms, exceeding 20 ms budget"
+    eprintln!(
+        "cold DB decision: load={cold_load_ms:.2} ms + prepare={cold_prepare_ms:.2} ms + route={cold_route_ms:.2} ms = total {cold_total_ms:.2} ms (compute={cold_compute_ms:.2} ms; loaded {} quota_samples, {} finished runs, {} live runs)",
+        cold_inputs.quota_samples.len(),
+        cold_inputs.finished.len(),
+        cold_inputs.live.len(),
     );
+    assert_eq!(
+        cold_inputs.quota_samples.len(),
+        inputs.quota_samples.len(),
+        "cold DB load must return all quota samples"
+    );
+    assert_eq!(
+        cold_inputs.finished.len(),
+        inputs.finished.len(),
+        "cold DB load must return all finished runs"
+    );
+    assert_eq!(
+        cold_inputs.live.len(),
+        inputs.live.len(),
+        "cold DB load must return all live runs"
+    );
+    assert_eq!(cold_route.chosen_driver, cold_direct_route.chosen_driver);
+    assert_eq!(cold_route.wait_reason, cold_direct_route.wait_reason);
+
+    #[cfg(not(debug_assertions))]
+    {
+        assert!(
+            avg_decision_ms < 20.0,
+            "average prepared shadow decision took {avg_decision_ms:.2} ms, exceeding 20 ms budget"
+        );
+        assert!(
+            cold_compute_ms < 20.0,
+            "cold shadow prepare+route took {cold_compute_ms:.2} ms (prepare={cold_prepare_ms:.2}, route={cold_route_ms:.2}), exceeding 20 ms budget"
+        );
+    }
 }

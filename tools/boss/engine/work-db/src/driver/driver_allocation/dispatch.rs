@@ -154,6 +154,8 @@ pub(crate) fn refresh_execution_driver_decision_conn(
         stamp_allocated_driver(conn, execution_id, &routing.decision)?;
         if cleared_wait > 0 {
             crate::route_shadow::mark_decision(conn, execution_id);
+        } else {
+            crate::route_shadow::mark_decision_if_inputs_changed(conn, execution_id);
         }
         return Ok(Some(routing.decision));
     }
@@ -166,6 +168,8 @@ pub(crate) fn refresh_execution_driver_decision_conn(
     )?;
     if changed || cleared_wait > 0 {
         crate::route_shadow::mark_decision(conn, execution_id);
+    } else {
+        crate::route_shadow::mark_decision_if_inputs_changed(conn, execution_id);
     }
     tracing::info!(
         execution_id,

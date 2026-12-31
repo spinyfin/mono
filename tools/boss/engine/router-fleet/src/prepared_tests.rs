@@ -450,7 +450,7 @@ fn generate_inputs(seed: u64, base_now: i64) -> RouterFleetInputs {
             }
         } else if driver == DRIVER_SLUG_KIRO {
             let used = rng.range_i64(0, 120) as f64;
-            let reset = if rng.chance(1, 2) { "2026-12-31" } else { "2027-02-01" };
+            let reset = if rng.chance(1, 2) { "2025-12-30" } else { "2026-02-01" };
             DriverQuotaEntry {
                 driver: driver.to_owned(),
                 observed_at_epoch_s: at,
@@ -589,7 +589,7 @@ fn generate_inputs(seed: u64, base_now: i64) -> RouterFleetInputs {
 
 #[test]
 fn indexed_and_prepared_snapshots_match_reference_across_generated_histories() {
-    let base_now = 1_767_139_200; // 2026-12-31T00:00:00Z
+    let base_now = 1_767_139_200; // 2025-12-31T00:00:00Z
     for seed in 1..=30_u64 {
         let inputs = generate_inputs(seed, base_now);
         let prepared = PreparedFleetSnapshot::new(&inputs);
