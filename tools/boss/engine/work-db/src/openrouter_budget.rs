@@ -163,6 +163,14 @@ struct ProviderRow {
     reported_cost_nanos: i64,
 }
 
+sql_table_mapper! {
+    const PROVIDER_ROW_COLUMNS columns "p.";
+    fn map_provider_row -> ProviderRow {
+        serving_provider, requests, failed, uncosted, prompt_tokens, cached_tokens, cache_write_tokens,
+        completion_tokens, reported_cost_nanos,
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct PricedTokens {
     net_input: i64,
@@ -347,48 +355,32 @@ fn query_runs(conn: &Connection, window: &WeekWindow, week_scoped: bool) -> Resu
     rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
 }
 
-/// Every OpenRouter request row, for the read used while the week-scoped one is
-/// switched off.
-const ALL_PROVIDER_ROWS_SQL: &str = "SELECT run_id, serving_provider, requests, failed, uncosted,
-                prompt_tokens, cached_tokens, cache_write_tokens, completion_tokens,
-                reported_cost_nanos
-           FROM run_provider_requests
-          WHERE gateway = ?1";
+/// The request-row read, by run. The week-scoped one takes only the rows of the
+/// runs [`query_runs`] selects; the other, used while it is switched off, takes
+/// every OpenRouter row. `?1` is the gateway and `?2` the week's start.
+pub(crate) fn provider_rows_sql(week_scoped: bool) -> String {
+    let from = if week_scoped {
+        crate::openrouter_run_index::WEEK_PROVIDER_ROWS_FROM
+    } else {
+        " FROM run_provider_requests p WHERE p.gateway = ?1"
+    };
+    format!("SELECT {PROVIDER_ROW_COLUMNS}, p.run_id{from}")
+}
 
-/// The OpenRouter request rows, by run. The week-scoped read takes only those of
-/// the runs [`query_runs`] selects for `window`.
+/// The OpenRouter request rows, by run.
 fn query_provider_rows(
     conn: &Connection,
     window: &WeekWindow,
     week_scoped: bool,
 ) -> Result<HashMap<String, Vec<ProviderRow>>> {
-    let mut stmt = conn.prepare_cached(if week_scoped {
-        crate::openrouter_run_index::WEEK_PROVIDER_ROWS_SQL
-    } else {
-        ALL_PROVIDER_ROWS_SQL
-    })?;
+    let mut stmt = conn.prepare_cached(&provider_rows_sql(week_scoped))?;
     let bindings: &[&dyn rusqlite::ToSql] = if week_scoped {
         &[&OPENROUTER_GATEWAY, &window.start_epoch_s]
     } else {
         &[&OPENROUTER_GATEWAY]
     };
     let mut by_run: HashMap<String, Vec<ProviderRow>> = HashMap::new();
-    let rows = stmt.query_map(bindings, |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            ProviderRow {
-                serving_provider: row.get(1)?,
-                requests: row.get(2)?,
-                failed: row.get(3)?,
-                uncosted: row.get(4)?,
-                prompt_tokens: row.get(5)?,
-                cached_tokens: row.get(6)?,
-                cache_write_tokens: row.get(7)?,
-                completion_tokens: row.get(8)?,
-                reported_cost_nanos: row.get(9)?,
-            },
-        ))
-    })?;
+    let rows = stmt.query_map(bindings, |row| Ok((row.get::<_, String>(9)?, map_provider_row(row)?)))?;
     for row in rows {
         let (run_id, provider) = row?;
         by_run.entry(run_id).or_default().push(provider);

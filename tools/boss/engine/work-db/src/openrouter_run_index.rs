@@ -174,13 +174,10 @@ pub(super) const WEEK_RUNS_SQL: &str = concat!(
     " ORDER BY wr.id"
 );
 
-/// The request rows of those runs. `?1` is the gateway.
-pub(super) const WEEK_PROVIDER_ROWS_SQL: &str = concat!(
-    "SELECT p.run_id, p.serving_provider, p.requests, p.failed, p.uncosted,
-            p.prompt_tokens, p.cached_tokens, p.cache_write_tokens, p.completion_tokens,
-            p.reported_cost_nanos",
-    week_runs!("run_provider_requests p ON p.run_id = wr.id AND p.gateway = ?1")
-);
+/// The `FROM` and `WHERE` clause for the request rows of those runs, aliased
+/// `p`. `?1` is the gateway.
+pub(super) const WEEK_PROVIDER_ROWS_FROM: &str =
+    week_runs!("run_provider_requests p ON p.run_id = wr.id AND p.gateway = ?1");
 
 pub(super) fn migrate(conn: &Connection) -> Result<()> {
     if !table_has_column(conn, "work_runs", "openrouter_run")? {

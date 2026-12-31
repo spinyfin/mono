@@ -4,7 +4,7 @@ use rusqlite::{Connection, params};
 
 use super::*;
 use crate::db_diagnostics::read_volume::measure;
-use crate::openrouter_budget::{WeekZone, evaluate};
+use crate::openrouter_budget::{WeekZone, evaluate, provider_rows_sql};
 use crate::test_support::open_db;
 
 /// Wednesday 2026-12-30 12:00 UTC; its week starts Monday 2026-12-28.
@@ -78,7 +78,7 @@ fn flagged(conn: &Connection) -> Vec<String> {
 fn the_weekly_read_searches_the_index_instead_of_scanning_runs() {
     let (_dir, db) = open_db();
     let conn = db.connect().unwrap();
-    for sql in [WEEK_RUNS_SQL, WEEK_PROVIDER_ROWS_SQL] {
+    for sql in [WEEK_RUNS_SQL.to_owned(), provider_rows_sql(true)] {
         let plan: Vec<String> = conn
             .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
             .unwrap()

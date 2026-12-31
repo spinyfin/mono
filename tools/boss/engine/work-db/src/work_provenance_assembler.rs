@@ -156,34 +156,13 @@ fn load_prefetch(conn: &Connection, tasks: &[Task], chores: &[Task]) -> Result<P
 
     // 1. Creation-time provenance rows (1 indexed query).
     if table_exists(conn, "work_item_creation_provenance")? {
-        let mut stmt = conn.prepare_cached(
-            "SELECT work_item_id, creator_actor, source_kind, source_work_item_id,
-                    source_execution_id, source_pr_url, source_pr_number, gatekeeper_event_id,
-                    handled_work_item_id, coordinator_session_id, coordinator_generation_id,
-                    coordinator_message_id, coordinator_sent_at, coordinator_transport, reason
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {STORED_CREATION_COLUMNS}, work_item_id
              FROM work_item_creation_provenance
-             WHERE work_item_id IN (SELECT value FROM json_each(?1))",
-        )?;
+             WHERE work_item_id IN (SELECT value FROM json_each(?1))"
+        ))?;
         let rows = stmt.query_map([&ids_json], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                StoredCreationRow {
-                    creator_actor: row.get(1)?,
-                    source_kind: row.get(2)?,
-                    source_work_item_id: row.get(3)?,
-                    source_execution_id: row.get(4)?,
-                    source_pr_url: row.get(5)?,
-                    source_pr_number: row.get(6)?,
-                    gatekeeper_event_id: row.get(7)?,
-                    handled_work_item_id: row.get(8)?,
-                    coordinator_session_id: row.get(9)?,
-                    coordinator_generation_id: row.get(10)?,
-                    coordinator_message_id: row.get(11)?,
-                    coordinator_sent_at: row.get(12)?,
-                    coordinator_transport: row.get(13)?,
-                    reason: row.get(14)?,
-                },
-            ))
+            Ok((row.get::<_, String>(14)?, map_stored_creation_row(row)?))
         })?;
         for row in rows {
             let (id, rec) = row?;
@@ -616,20 +595,13 @@ fn load_ci_and_conflicts(
 ) -> Result<()> {
     if !ci_ids.is_empty() && table_exists(conn, "ci_remediations")? {
         let vec: Vec<&str> = ci_ids.iter().map(String::as_str).collect();
-        let mut stmt = conn.prepare_cached(
-            "SELECT id, work_item_id, pr_url, pr_number
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {PR_ATTEMPT_COLUMNS}, id
              FROM ci_remediations
-             WHERE id IN (SELECT value FROM json_each(?1))",
-        )?;
+             WHERE id IN (SELECT value FROM json_each(?1))"
+        ))?;
         for row in stmt.query_map([id_array(&vec)], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                PrAttemptRow {
-                    work_item_id: r.get(1)?,
-                    pr_url: r.get(2)?,
-                    pr_number: r.get(3)?,
-                },
-            ))
+            Ok((r.get::<_, String>(3)?, map_pr_attempt_row(r)?))
         })? {
             let (id, rec) = row?;
             ref_item_ids.insert(rec.work_item_id.clone());
@@ -638,20 +610,13 @@ fn load_ci_and_conflicts(
     }
     if !conflict_ids.is_empty() && table_exists(conn, "conflict_resolutions")? {
         let vec: Vec<&str> = conflict_ids.iter().map(String::as_str).collect();
-        let mut stmt = conn.prepare_cached(
-            "SELECT id, work_item_id, pr_url, pr_number
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {PR_ATTEMPT_COLUMNS}, id
              FROM conflict_resolutions
-             WHERE id IN (SELECT value FROM json_each(?1))",
-        )?;
+             WHERE id IN (SELECT value FROM json_each(?1))"
+        ))?;
         for row in stmt.query_map([id_array(&vec)], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                PrAttemptRow {
-                    work_item_id: r.get(1)?,
-                    pr_url: r.get(2)?,
-                    pr_number: r.get(3)?,
-                },
-            ))
+            Ok((r.get::<_, String>(3)?, map_pr_attempt_row(r)?))
         })? {
             let (id, rec) = row?;
             ref_item_ids.insert(rec.work_item_id.clone());
@@ -783,6 +748,22 @@ fn load_referenced_work_items(
         }
     }
     Ok(())
+}
+
+sql_table_mapper! {
+    const STORED_CREATION_COLUMNS columns;
+    fn map_stored_creation_row -> StoredCreationRow {
+        creator_actor, source_kind, source_work_item_id, source_execution_id, source_pr_url, source_pr_number,
+        gatekeeper_event_id, handled_work_item_id, coordinator_session_id, coordinator_generation_id,
+        coordinator_message_id, coordinator_sent_at, coordinator_transport, reason,
+    }
+}
+
+sql_table_mapper! {
+    const PR_ATTEMPT_COLUMNS columns;
+    fn map_pr_attempt_row -> PrAttemptRow {
+        work_item_id, pr_url, pr_number,
+    }
 }
 
 sql_table_mapper! {
