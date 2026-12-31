@@ -84,7 +84,8 @@ impl WorkDb {
 
     /// Fetch a single idea by canonical id.
     pub fn get_idea(&self, id: &str) -> Result<Option<Idea>> {
-        self.query_opt(&format!("{SELECT_IDEA} WHERE id = ?1"), [id], map_idea)
+        let conn = self.connect()?;
+        query_idea(&conn, id)
     }
 
     /// Fetch an idea by per-product `I<n>` short id.

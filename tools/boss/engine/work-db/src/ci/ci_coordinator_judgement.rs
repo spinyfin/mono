@@ -11,8 +11,8 @@ use boss_protocol::{
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::gatekeeper::{
-    GATEKEEPER_EVENT_SELECT, GatekeeperIngressOutcome, insert_gatekeeper_event_row, map_gatekeeper_action,
-    map_gatekeeper_event, task_description_sha256,
+    GATEKEEPER_ACTION_SELECT, GATEKEEPER_EVENT_SELECT, GatekeeperIngressOutcome, insert_gatekeeper_event_row,
+    map_gatekeeper_action, map_gatekeeper_event, task_description_sha256,
 };
 use crate::gatekeeper_guard::refuse;
 use crate::*;
@@ -59,6 +59,7 @@ pub struct ResolvedAmbiguousClassification {
 
 sql_table_mapper! {
     const SELECT_EXTRA_ATTEMPT from "ci_coordinator_extra_attempts";
+    const EXTRA_ATTEMPT_G_COLUMNS columns "g.";
     fn map_extra_attempt -> CiCoordinatorExtraAttempt {
         id, product_id, work_item_id, pr_url, head_sha, gatekeeper_event_id, granted: flag, focus, reason,
         consumed_attempt_id, created_at,
@@ -168,11 +169,12 @@ fn lookup_ci_judgement_in_conn(
     if event.state == GatekeeperEventState::Resolved && event.disposition == Some(GatekeeperDisposition::Judged) {
         let action = conn
             .query_row(
-                "SELECT id, gatekeeper_event_id, action_kind, target_id, detail_json, created_at
-                   FROM gatekeeper_actions
-                  WHERE gatekeeper_event_id = ?1
-                  ORDER BY CAST(created_at AS INTEGER) DESC, id DESC
-                  LIMIT 1",
+                &format!(
+                    "{GATEKEEPER_ACTION_SELECT}
+                      WHERE gatekeeper_event_id = ?1
+                      ORDER BY CAST(created_at AS INTEGER) DESC, id DESC
+                      LIMIT 1"
+                ),
                 [&event.id],
                 map_gatekeeper_action,
             )
@@ -420,16 +422,16 @@ impl WorkDb {
         pr_url: &str,
     ) -> Result<Option<CiCoordinatorExtraAttempt>> {
         self.query_opt(
-            "SELECT id, product_id, work_item_id, pr_url, head_sha, gatekeeper_event_id,
-                        granted, focus, reason, consumed_attempt_id, created_at
-                   FROM ci_coordinator_extra_attempts
+            &format!(
+                "{SELECT_EXTRA_ATTEMPT}
                   WHERE work_item_id = ?1
                     AND pr_url = ?2
                     AND granted = 1
                     AND (consumed_attempt_id IS NULL OR EXISTS (
                         SELECT 1 FROM ci_remediations c WHERE c.id = consumed_attempt_id
                           AND c.revision_task_id IS NULL AND c.status IN ('pending', 'running')
-                    ))",
+                    ))"
+            ),
             params![work_item_id, pr_url],
             map_extra_attempt,
         )
@@ -439,13 +441,14 @@ impl WorkDb {
     /// dispatch was interrupted between the two.
     pub fn list_reserved_coordinator_extra_attempts(&self) -> Result<Vec<CiCoordinatorExtraAttempt>> {
         self.query_vec(
-            "SELECT g.id, g.product_id, g.work_item_id, g.pr_url, g.head_sha, g.gatekeeper_event_id,
-                    g.granted, g.focus, g.reason, g.consumed_attempt_id, g.created_at
+            &format!(
+                "SELECT {EXTRA_ATTEMPT_G_COLUMNS}
                FROM ci_coordinator_extra_attempts g
                JOIN ci_remediations c ON c.id = g.consumed_attempt_id
               WHERE g.granted = 1
                 AND c.revision_task_id IS NULL
-                AND c.status IN ('pending', 'running')",
+                AND c.status IN ('pending', 'running')"
+            ),
             [],
             map_extra_attempt,
         )

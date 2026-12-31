@@ -91,7 +91,8 @@ impl WorkDb {
 
     /// Fetch a single decision by canonical id.
     pub fn get_decision(&self, id: &str) -> Result<Option<Decision>> {
-        self.query_opt(&format!("{SELECT_DECISION} WHERE id = ?1"), [id], map_decision)
+        let conn = self.connect()?;
+        query_decision(&conn, id)
     }
 
     /// Fetch a decision by per-product `D<n>` short id.

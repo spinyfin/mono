@@ -129,7 +129,8 @@ impl WorkDb {
         Ok(())
     }
     pub fn get_fleet_episode(&self, id: &str) -> Result<Option<FleetEpisode>> {
-        self.query_opt(&format!("{SELECT} WHERE id = ?1"), [id], map_episode)
+        let conn = self.connect()?;
+        load(&conn, id)
     }
 
     pub fn list_fleet_episodes(&self, open_only: bool) -> Result<Vec<FleetEpisode>> {
