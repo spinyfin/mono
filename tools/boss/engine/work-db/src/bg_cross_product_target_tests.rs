@@ -774,6 +774,20 @@ fn repair_replaces_the_item_in_the_owning_product_and_carries_every_edge() {
 }
 
 #[test]
+fn repaired_item_response_converts_to_the_declared_rpc_reply() {
+    use boss_protocol::rpc::{RepairMisfiledItem, RpcRequest};
+
+    let w = world();
+    let (misfiled, _) = misfiled_with_edges(&w);
+    let (_, binding) = setup_gatekeeper_event(&w.db, &w.mono.id, &w.origin);
+    let response = apply(&w, &binding, repair_request(&misfiled.id, None, Some(NATIVELINK_SLUG))).unwrap();
+    let replacement = created_task(response.clone());
+    let reply = <RepairMisfiledItem as RpcRequest>::Reply::try_from(response).unwrap();
+    assert_eq!(reply.item.primary_id(), replacement.id);
+    assert_eq!(read(&w.db, &misfiled.id).status, TaskStatus::Archived);
+}
+
+#[test]
 fn repair_that_fails_part_way_changes_nothing() {
     let w = world();
     let (misfiled, _blocker) = misfiled_with_edges(&w);

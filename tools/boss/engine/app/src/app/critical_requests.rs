@@ -98,3 +98,22 @@ async fn handle_inner(ctx: Dispatch, op: CriticalOp) {
         Err(err) => send_work_error(&ctx.sink, &ctx.request_id, &err),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::allowed;
+
+    #[test]
+    fn only_coordinator_can_request_and_only_exact_app_can_confirm() {
+        assert!(allowed(false, true, Some(10), Some(20), true));
+        assert!(allowed(false, false, Some(10), Some(10), false));
+        assert!(!allowed(false, true, Some(10), Some(20), false));
+        assert!(!allowed(false, true, Some(10), Some(10), false));
+        assert!(!allowed(false, false, Some(10), Some(30), true));
+        assert!(!allowed(false, false, None, None, false));
+        assert!(!allowed(false, false, Some(10), None, false));
+        for request in [true, false] {
+            assert!(!allowed(true, true, Some(10), Some(10), request));
+        }
+    }
+}

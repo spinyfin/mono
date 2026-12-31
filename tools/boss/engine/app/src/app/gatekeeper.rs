@@ -59,7 +59,7 @@ fn rejection(event_id: Option<String>, reason: GatekeeperRefusal, message: &str)
     }
 }
 
-pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
+fn authenticated_peer(ctx: &Dispatch) -> Option<PeerClass> {
     let peer = ctx.server_state.classify_peer(ctx.peer_pid);
     if peer.is_agent() || ctx.peer_pid.is_none() {
         send_response(
@@ -71,32 +71,17 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
                 "Gatekeeper access requires an authenticated coordinator or human.",
             ),
         );
-        return;
+        return None;
     }
-    let read = match &request {
-        FrontendRequest::GetGatekeeperDigest {
-            product_id,
-            work_item_id,
-            limit,
-        } => Some(
-            ctx.work_db
-                .gatekeeper_digest_filtered(product_id.as_deref(), work_item_id.as_deref(), limit.unwrap_or(20))
-                .map(|digest| FrontendEvent::GatekeeperDigest { digest }),
-        ),
-        FrontendRequest::GetGatekeeperEvent { event_id } => Some(
-            ctx.work_db
-                .gatekeeper_event_detail(event_id)
-                .map(|detail| FrontendEvent::GatekeeperEvent { detail }),
-        ),
-        _ => None,
-    };
-    if let Some(result) = read {
-        match result {
-            Ok(event) => send_response(&ctx.sink, &ctx.request_id, event),
-            Err(error) => send_work_error(&ctx.sink, &ctx.request_id, &error),
-        }
-        return;
-    }
+    Some(peer)
+}
+
+fn event_binding(
+    ctx: &Dispatch,
+    requested_event: Option<&str>,
+    resolving: bool,
+) -> Option<boss_work_db::gatekeeper_guard::GatekeeperBinding> {
+    let peer = authenticated_peer(ctx)?;
     if peer != PeerClass::BackgroundCoordinator {
         send_response(
             &ctx.sink,
@@ -107,11 +92,12 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
                 "Only the engine's background coordinator may resolve events, read their pull requests or write background notes.",
             ),
         );
-        return;
+        return None;
     }
     // A retired turn no longer has a binding. Preserve its terminal diagnostic
     // instead of suggesting that retrying another resolution could succeed.
-    if let FrontendRequest::ResolveGatekeeperEvent { event_id, .. } = &request
+    if resolving
+        && let Some(event_id) = requested_event
         && let Ok(Some(event)) = ctx.work_db.get_gatekeeper_event(event_id)
         && event.disposition == Some(boss_protocol::GatekeeperDisposition::QuestionWithdrawn)
     {
@@ -127,7 +113,7 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
                     .unwrap_or("question withdrawn: unknown reason"),
             ),
         );
-        return;
+        return None;
     }
     let binding = ctx
         .server_state
@@ -142,7 +128,7 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
             &ctx.request_id,
             rejection(None, GatekeeperRefusal::EventRequired, "No evaluating turn is bound."),
         );
-        return;
+        return None;
     };
     if boss_work_db::fleet_episodes::is_fleet_event(&binding.event_id)
         && (!ctx
@@ -169,19 +155,9 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
                 "Fleet episode review is disabled.",
             ),
         );
-        return;
+        return None;
     }
-    let requested_event = match &request {
-        FrontendRequest::ResolveGatekeeperEvent { event_id, .. }
-        | FrontendRequest::GatekeeperBossBug { event_id, .. }
-        | FrontendRequest::GetGatekeeperPrFile { event_id, .. }
-        | FrontendRequest::TriageFollowupProposal { event_id, .. }
-        | FrontendRequest::RepairMisfiledItem { event_id, .. }
-        | FrontendRequest::AddGatekeeperHumanGate { event_id, .. } => Some(event_id),
-        FrontendRequest::WriteGatekeeperNotes { input } => Some(&input.event_id),
-        _ => None,
-    };
-    if requested_event.is_some_and(|id| id != &binding.event_id) {
+    if requested_event.is_some_and(|id| id != binding.event_id) {
         send_response(
             &ctx.sink,
             &ctx.request_id,
@@ -191,8 +167,87 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
                 "The request names a different event from the engine's active turn.",
             ),
         );
+        return None;
+    }
+    Some(binding)
+}
+
+pub(super) async fn handle_get_gatekeeper_digest(ctx: Dispatch, request: rpc::GetGatekeeperDigest) {
+    if authenticated_peer(&ctx).is_none() {
         return;
     }
+    match ctx.work_db.gatekeeper_digest_filtered(
+        request.product_id.as_deref(),
+        request.work_item_id.as_deref(),
+        request.limit.unwrap_or(20),
+    ) {
+        Ok(digest) => send_response(&ctx.sink, &ctx.request_id, FrontendEvent::GatekeeperDigest { digest }),
+        Err(error) => send_work_error(&ctx.sink, &ctx.request_id, &error),
+    }
+}
+
+pub(super) async fn handle_get_gatekeeper_event(ctx: Dispatch, request: rpc::GetGatekeeperEvent) {
+    if authenticated_peer(&ctx).is_none() {
+        return;
+    }
+    match ctx.work_db.gatekeeper_event_detail(&request.event_id) {
+        Ok(detail) => send_response(&ctx.sink, &ctx.request_id, FrontendEvent::GatekeeperEvent { detail }),
+        Err(error) => send_work_error(&ctx.sink, &ctx.request_id, &error),
+    }
+}
+
+pub(super) async fn handle_get_gatekeeper_pr_file(ctx: Dispatch, request: rpc::GetGatekeeperPrFile) {
+    let Some(binding) = event_binding(&ctx, Some(&request.event_id), false) else {
+        return;
+    };
+    boss_engine_utils::heap_future::on_heap(|| {
+        gatekeeper_pr_files::handle_read(ctx, binding, request.path, request.page)
+    })
+    .await;
+}
+
+pub(super) async fn handle_add_gatekeeper_human_gate(ctx: Dispatch, request: rpc::AddGatekeeperHumanGate) {
+    handle(ctx, request.into()).await;
+}
+
+pub(super) async fn handle_gatekeeper_boss_bug(ctx: Dispatch, request: rpc::GatekeeperBossBug) {
+    handle(ctx, request.into()).await;
+}
+
+pub(super) async fn handle_repair_misfiled_item(ctx: Dispatch, request: rpc::RepairMisfiledItem) {
+    handle(ctx, request.into()).await;
+}
+
+pub(super) async fn handle_resolve_gatekeeper_event(ctx: Dispatch, request: rpc::ResolveGatekeeperEvent) {
+    handle(ctx, request.into()).await;
+}
+
+pub(super) async fn handle_triage_followup_proposal(ctx: Dispatch, request: rpc::TriageFollowupProposal) {
+    handle(ctx, request.into()).await;
+}
+
+pub(super) async fn handle_write_gatekeeper_notes(ctx: Dispatch, request: rpc::WriteGatekeeperNotes) {
+    handle(ctx, request.into()).await;
+}
+
+pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
+    let requested_event = match &request {
+        FrontendRequest::ResolveGatekeeperEvent { event_id, .. }
+        | FrontendRequest::GatekeeperBossBug { event_id, .. }
+        | FrontendRequest::GetGatekeeperPrFile { event_id, .. }
+        | FrontendRequest::TriageFollowupProposal { event_id, .. }
+        | FrontendRequest::RepairMisfiledItem { event_id, .. }
+        | FrontendRequest::AddGatekeeperHumanGate { event_id, .. } => Some(event_id.as_str()),
+        FrontendRequest::WriteGatekeeperNotes { input } => Some(input.event_id.as_str()),
+        _ => None,
+    };
+    let Some(binding) = event_binding(
+        &ctx,
+        requested_event,
+        matches!(request, FrontendRequest::ResolveGatekeeperEvent { .. }),
+    ) else {
+        return;
+    };
     let result = match request {
         FrontendRequest::UpdateWorkItem { id, patch } if patch.pr_url.is_some() => {
             bind_published_pr(&ctx, &binding, &id, *patch).await
@@ -244,11 +299,6 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
                     "Background human gates are disabled (`bg_coordinator_human_gates` is off); forward the question to the owner instead.",
                 ),
             );
-            return;
-        }
-        FrontendRequest::GetGatekeeperPrFile { page, path, .. } => {
-            boss_engine_utils::heap_future::on_heap(|| gatekeeper_pr_files::handle_read(ctx, binding, path, page))
-                .await;
             return;
         }
         FrontendRequest::RetryCiJob { pr, job, reason } => {

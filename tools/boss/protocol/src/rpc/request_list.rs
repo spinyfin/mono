@@ -828,6 +828,9 @@ GetPrBody { run_id: String },
 /// Replies with [`FrontendEvent::PrDiffResult`] on success, or
 /// [`FrontendEvent::WorkError`] on failure (never an empty successful
 /// diff).
+/// Read-only cached GitHub PR diff for the app / coordinator viewer.
+/// Takes an arbitrary PR URL (not peer-attributed to a worker's own
+/// execution), so workers and progression sessions stay denied.
 GetPrDiff {
     pr_url: String,
     #[serde(default)]
@@ -838,6 +841,9 @@ GetPrDiff {
 /// Read requested sides of one file at a previously returned PR snapshot.
 /// An evicted snapshot must be reloaded with GetPrDiff. Replies with
 /// PrFileContentsResult, or a correlated WorkError on transport failure.
+/// Read-only cached GitHub PR diff for the app / coordinator viewer.
+/// Takes an arbitrary PR URL (not peer-attributed to a worker's own
+/// execution), so workers and progression sessions stay denied.
 GetPrFileContents {
     #[serde(flatten)]
     query: crate::PrFileContentsQuery,
@@ -1669,7 +1675,7 @@ ReorderProjectTasks {
     moved_task_id: Option<String>,
 },
 
-#[rpc(reply = WorkItemUpdated, contract = ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny), background = false)]
+#[rpc(reply = WorkItemCreated, contract = ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny), background = false)]
 /// Background coordinator only: replace an item filed in the wrong product with one in the product that owns
 /// the named repository (or the named product), in one transaction. The replacement carries the brief,
 /// effort, reasoning and autostart setting; dependency edges move to it (new edge first, then the old one is
