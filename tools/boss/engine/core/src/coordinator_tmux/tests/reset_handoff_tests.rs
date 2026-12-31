@@ -318,7 +318,7 @@ async fn force_skips_request_and_labels_even_current_session_handoff_stale() {
     for (reason, expected) in [
         (
             CoordinatorRecreateReason::OperatorReset,
-            "reset the coordinator without waiting",
+            "reset the coordinator without receiving",
         ),
         (
             CoordinatorRecreateReason::ModelMismatch,

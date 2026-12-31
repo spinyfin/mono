@@ -1360,3 +1360,52 @@ async fn a_later_handoff_is_not_shadowed_by_an_old_idle_reap_note() {
     assert!(brief.contains("- newer fact"), "{brief}");
     assert!(!brief.contains("- idle note"), "{brief}");
 }
+
+const ORPHANED_PHONE_NOTE: &str = "- phone note for main";
+
+/// Hand revoked-phone notes to `main`, then start a real main session.
+async fn start_main_after_revoked_phone_notes(structured: bool) -> (WorkDb, String) {
+    let (db, tmux, _server, dir) = fixture(FakeTmux::new(vec![], None, "0"));
+    std::fs::write(dir.path().join(RENDERED_PROMPT_FILENAME), "prompt v1").unwrap();
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    db.set_coordinator_reset_notes(ORPHANED_PHONE_NOTE, "tok-phone", "device:lost", now)
+        .unwrap();
+    db.hand_over_revoked_device_notes("device:lost", None, true, now)
+        .unwrap();
+    assert_eq!(db.pending_orphaned_working_notes().unwrap().len(), 1);
+
+    let mut spawn = spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe);
+    spawn.structured_handoff_enabled = structured;
+    ensure_for_attach(&spawn).await.unwrap();
+    (db, start_brief(dir.path()))
+}
+
+#[tokio::test]
+async fn main_session_start_includes_orphaned_working_notes_once_and_deletes_them() {
+    let (db, brief) = start_main_after_revoked_phone_notes(true).await;
+    assert!(brief.contains("## Notes from revoked phones"), "{brief}");
+    assert_eq!(
+        brief.matches(ORPHANED_PHONE_NOTE).count(),
+        1,
+        "revoked-phone notes must appear once in main's start brief: {brief}"
+    );
+    assert!(
+        db.pending_orphaned_working_notes().unwrap().is_empty(),
+        "session start must retire delivered revoked-phone notes"
+    );
+}
+
+#[tokio::test]
+async fn main_session_start_omits_orphaned_working_notes_when_structured_handoff_is_off() {
+    let (db, brief) = start_main_after_revoked_phone_notes(false).await;
+    assert!(!brief.contains("## Notes from revoked phones"), "{brief}");
+    assert!(
+        !brief.contains(ORPHANED_PHONE_NOTE),
+        "flag-off start brief must omit revoked-phone notes: {brief}"
+    );
+    assert_eq!(
+        db.pending_orphaned_working_notes().unwrap().len(),
+        1,
+        "flag-off start must leave the revoked-phone row pending"
+    );
+}

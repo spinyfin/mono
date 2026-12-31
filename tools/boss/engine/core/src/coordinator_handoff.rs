@@ -240,7 +240,7 @@ impl CoordinatorStartReason {
                 "the operator replaced the previous coordinator to change its model without waiting for a fresh handoff"
             }
             Self::RecreateWithoutHandoff(CoordinatorRecreateReason::OperatorReset) => {
-                "the operator reset the coordinator without waiting for a fresh handoff"
+                "the operator reset the coordinator without receiving a fresh handoff"
             }
             Self::RecreateWithoutHandoff(CoordinatorRecreateReason::AutoUpgrade) => {
                 "the engine automatically upgraded the previous coordinator without waiting for a fresh handoff"
@@ -831,7 +831,7 @@ pub fn render_structured_handoff_section(
             )
         } else if forced_without_handoff {
             format!(
-                "HANDOFF STALE: the operator reset without waiting for a fresh handoff. \
+                "HANDOFF STALE: the operator reset without receiving a fresh handoff. \
                  This legacy carry-over was written {written}."
             )
         } else if by_previous {
@@ -872,7 +872,7 @@ pub fn render_structured_handoff_section(
                     )
                 } else if forced_without_handoff {
                     format!(
-                        "HANDOFF STALE: session notes from an earlier write (reset without waiting for fresh write; written {written})."
+                        "HANDOFF STALE: session notes from an earlier write (reset without receiving a fresh write; written {written})."
                     )
                 } else if by_previous {
                     format!("HANDOFF PRESENT: session notes written by the session that just ended, {written}.")
@@ -1161,7 +1161,7 @@ pub(crate) fn compose_start_brief(inputs: StartBriefInputs<'_>) -> String {
                     ));
                 } else if matches!(reason, CoordinatorStartReason::RecreateWithoutHandoff(_)) {
                     out.push_str(&format!(
-                        "HANDOFF STALE: the operator reset without waiting for a fresh handoff. The saved handoff was written {written}; confirm what changed with the operator before relying on it.\n"
+                        "HANDOFF STALE: the operator reset without receiving a fresh handoff. The saved handoff was written {written}; confirm what changed with the operator before relying on it.\n"
                     ));
                 } else if by_previous {
                     out.push_str(&format!(
@@ -1681,6 +1681,26 @@ mod tests {
         );
         assert!(!text.contains("tmux server restart"), "{text}");
         assert!(text.contains("HANDOFF PRESENT:"), "{text}");
+    }
+
+    #[test]
+    fn brief_describes_operator_reset_without_handoff_as_not_receiving_one() {
+        let state = present(NOW - 30, "token-a");
+        let prev = previous("token-a", Some(NOW - 3600));
+        let text = brief(
+            &state,
+            Some(&prev),
+            CoordinatorStartReason::RecreateWithoutHandoff(CoordinatorRecreateReason::OperatorReset),
+        );
+        assert!(
+            text.contains("the operator reset the coordinator without receiving a fresh handoff"),
+            "{text}"
+        );
+        assert!(
+            text.contains("HANDOFF STALE: the operator reset without receiving a fresh handoff"),
+            "{text}"
+        );
+        assert!(!text.contains("without waiting"), "{text}");
     }
 
     #[test]

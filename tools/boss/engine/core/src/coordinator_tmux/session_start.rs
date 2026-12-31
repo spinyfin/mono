@@ -138,6 +138,15 @@ pub(super) async fn start_new(
         instance_id,
         spawn.structured_handoff_enabled,
     );
+    if !orphaned_notes.is_empty()
+        && let Err(error) = coordinator_handoff::write_start_brief(working_directory, &initial_prompt)
+    {
+        tracing::warn!(
+            instance_id,
+            error = %format!("{error:#}"),
+            "coordinator handoff: could not archive revoked-phone notes onto the session-start brief"
+        );
+    }
 
     let mut environment = BTreeMap::from([
         (SPAWN_TOKEN_ENV.to_owned(), spawn_token.clone()),
