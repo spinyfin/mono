@@ -71,10 +71,11 @@ impl WorkDb {
     }
 
     pub fn pending_coordinator_thread_notices(&self) -> Result<Vec<CoordinatorThreadNotice>> {
-        let conn = self.connect()?;
-        let rows = conn.prepare("SELECT id,text,thread_ids FROM coordinator_thread_notices WHERE item_uid IS NULL ORDER BY created_at,id")?
-            .query_map([], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let rows = self.query_vec(
+            "SELECT id,text,thread_ids FROM coordinator_thread_notices WHERE item_uid IS NULL ORDER BY created_at,id",
+            [],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+        )?;
         rows.into_iter()
             .map(|(id, text, threads)| {
                 Ok(CoordinatorThreadNotice {
@@ -281,15 +282,10 @@ impl WorkDb {
         generation: &str,
         now: i64,
     ) -> Result<Vec<CoordinatorThreadSummary>> {
-        let conn = self.connect()?;
-        let ids = conn
-            .prepare(select_sql)?
-            .query_map([generation], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let ids = self.query_vec(select_sql, [generation], |r| r.get::<_, String>(0))?;
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        drop(conn);
         // Each refresh retires the running caption and recomputes the line.
         ids.iter()
             .map(|id| self.refresh_coordinator_thread_activity(id, Some(""), false, now))

@@ -81,20 +81,17 @@ impl WorkDb {
         if batch_owed || self.dispatch_failed_review_guide_is_owed(id)? || self.legacy_review_is_owed(id)? {
             return Ok(true);
         }
-        let conn = self.connect()?;
         let ids = crate::review_recovery_eligibility::item_and_guide_execution_ids_sql("?1");
-        let kind: Option<String> = conn
-            .query_row(
-                &format!(
-                    "SELECT kind FROM work_executions
+        let kind: Option<String> = self.query_opt(
+            &format!(
+                "SELECT kind FROM work_executions
                 WHERE id IN ({ids}) AND kind <> 'progression'
                   AND status = 'failed' AND started_at IS NULL
                 ORDER BY created_at DESC, id DESC LIMIT 1"
-                ),
-                [id],
-                |row| row.get(0),
-            )
-            .optional()?;
+            ),
+            [id],
+            |row| row.get(0),
+        )?;
         Ok(kind.is_none_or(|kind| matches!(kind.as_str(), "pr_review" | "pr_review_guide")))
     }
 

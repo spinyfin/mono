@@ -32,21 +32,20 @@ struct TaskFacts {
     ci_fix_intent: bool,
 }
 
+sql_table_mapper! {
+    const SELECT_TASK_FACTS from "tasks";
+    fn map_task_facts -> TaskFacts {
+        kind, reasoning, effort_level, created_via, ci_fix_intent,
+    }
+}
+
 impl TaskFacts {
     fn load(conn: &Connection, task_id: &str) -> Result<Option<Self>> {
         Ok(conn
             .query_row(
-                "SELECT kind, reasoning, effort_level, created_via, ci_fix_intent FROM tasks WHERE id = ?1",
+                &format!("{SELECT_TASK_FACTS} WHERE id = ?1"),
                 params![task_id],
-                |row| {
-                    Ok(Self {
-                        kind: row.get(0)?,
-                        reasoning: row.get(1)?,
-                        effort_level: row.get(2)?,
-                        created_via: row.get(3)?,
-                        ci_fix_intent: row.get(4)?,
-                    })
-                },
+                map_task_facts,
             )
             .optional()?)
     }

@@ -1049,13 +1049,13 @@ impl WorkDb {
     /// Cube workspace IDs excluded for `execution_id` (for example after a
     /// workspace-state `pane_spawn_failed` triage).
     pub fn excluded_workspaces_for_execution(&self, execution_id: &str) -> Result<Vec<String>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
+        self.query_vec(
             "SELECT workspace_id FROM execution_excluded_workspaces
               WHERE execution_id = ?1
               ORDER BY created_at ASC, workspace_id ASC",
-        )?;
-        collect_rows(stmt.query_map([execution_id], |row| row.get::<_, String>(0))?)
+            [execution_id],
+            |row| row.get::<_, String>(0),
+        )
     }
 
     /// Mirror `gatekeeper_over_limit_split_guard` into the transactional read
@@ -1152,22 +1152,19 @@ impl WorkDb {
             .context("gatekeeper event not found")?;
         // Session credentials are never part of the read surface.
         event.coordinator_spawn_token = None;
-        event.subject = self
-            .connect()?
-            .query_row(
-                "SELECT p.slug, t.short_id, t.name FROM tasks t
+        event.subject = self.query_opt(
+            "SELECT p.slug, t.short_id, t.name FROM tasks t
                  JOIN products p ON p.id = t.product_id
                  WHERE t.id = ?1 AND t.short_id IS NOT NULL",
-                [&event.work_item_id],
-                |row| {
-                    Ok(boss_protocol::GatekeeperSubject {
-                        product_slug: row.get(0)?,
-                        short_id: row.get(1)?,
-                        name: row.get(2)?,
-                    })
-                },
-            )
-            .optional()?;
+            [&event.work_item_id],
+            |row| {
+                Ok(boss_protocol::GatekeeperSubject {
+                    product_slug: row.get(0)?,
+                    short_id: row.get(1)?,
+                    name: row.get(2)?,
+                })
+            },
+        )?;
         // Filing outcomes live in durable actions; terminal paths may have
         // replaced the coordinator summary, so compose the read view here.
         {

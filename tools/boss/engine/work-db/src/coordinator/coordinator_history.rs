@@ -6,6 +6,7 @@
 //! bounded 14-day / 256 MiB flight recorder; these tables survive resets,
 //! rotations, driver switches, and `GenerationStore` pruning indefinitely.
 
+use crate::sql_table_mapper;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use anyhow::{Context, Result};
@@ -203,15 +204,19 @@ fn load_valid_product_ids(conn: &Connection) -> Result<HashSet<String>> {
     Ok(ids)
 }
 
+sql_table_mapper! {
+    const SELECT_EXISTING_TURN from "coordinator_history_turns";
+    fn map_existing_turn -> ExistingTurnRow {
+        primary_product_id, product_source, compaction_before, latent_work_items_json,
+        referenced_entities_json, owner_excerpt, reply_excerpt, started_at, ended_at,
+    }
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Provider identities remain available even after generation retention removes journals.
     pub fn coordinator_history_provider_session_ids(&self) -> Result<Vec<String>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare("SELECT provider_session_id FROM coordinator_history_sessions WHERE source_kind = 'chat_generation' AND provider_session_id IS NOT NULL")?;
-        Ok(stmt
-            .query_map([], |row| row.get(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?)
+        self.query_vec("SELECT provider_session_id FROM coordinator_history_sessions WHERE source_kind = 'chat_generation' AND provider_session_id IS NOT NULL", [], |row| row.get(0))
     }
 
     /// Returns true if a session with `source_key` has already been recorded.
@@ -349,25 +354,9 @@ impl WorkDb {
 
             let existing_turn: Option<ExistingTurnRow> = tx
                 .query_row(
-                    "SELECT primary_product_id, product_source, compaction_before,
-                            latent_work_items_json, referenced_entities_json,
-                            owner_excerpt, reply_excerpt, started_at, ended_at
-                       FROM coordinator_history_turns
-                      WHERE turn_uid = ?1",
+                    &format!("{SELECT_EXISTING_TURN} WHERE turn_uid = ?1"),
                     [turn_uid.as_str()],
-                    |row| {
-                        Ok(ExistingTurnRow {
-                            primary_product_id: row.get(0)?,
-                            product_source: row.get(1)?,
-                            compaction_before: row.get(2)?,
-                            latent_work_items_json: row.get(3)?,
-                            referenced_entities_json: row.get(4)?,
-                            owner_excerpt: row.get(5)?,
-                            reply_excerpt: row.get(6)?,
-                            started_at: row.get(7)?,
-                            ended_at: row.get(8)?,
-                        })
-                    },
+                    map_existing_turn,
                 )
                 .optional()?;
 

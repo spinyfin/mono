@@ -260,6 +260,13 @@ pub(crate) fn ci_attempts_used_in(conn: &Connection, work_item_id: &str) -> Resu
     Ok(used.unwrap_or(0))
 }
 
+sql_table_mapper! {
+    const SELECT_BLOCKED_SIGNAL from "task_blocked_signals";
+    fn map_blocked_signal -> BlockedSignal {
+        work_item_id, reason, attempt_id, created_at, cleared_at,
+    }
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Chores and project_tasks the engine previously flagged with
@@ -298,12 +305,13 @@ impl WorkDb {
     /// fix-vehicle; only legacy / `retrigger` / `merge_queue_rebounce` pending
     /// rows (all `revision_task_id IS NULL`) are recovered.
     pub fn list_stranded_ci_remediation_attempts(&self) -> Result<Vec<StrandedCiRemediationAttempt>> {
-        let conn = self.connect()?;
         // Re-emitting an execution for a stranded attempt is upkeep, so a
         // parked parent's attempt stays stranded until the row is un-parked.
         let upkeep = super::parking::upkeep_eligible_task_sql("t");
-        let mut stmt = conn.prepare(&format!(
-            "SELECT cr.id, cr.work_item_id, cr.product_id, cr.pr_url
+
+        self.query_vec(
+            &format!(
+                "SELECT cr.id, cr.work_item_id, cr.product_id, cr.pr_url
              FROM ci_remediations cr
              WHERE cr.status = 'pending'
                AND cr.revision_task_id IS NULL
@@ -322,16 +330,17 @@ impl WorkDb {
                      AND we.status IN ('ready', 'claimed', 'running', 'waiting_human')
                )
              ORDER BY cr.created_at ASC",
-        ))?;
-        let rows = stmt.query_map([], |row| {
-            Ok(StrandedCiRemediationAttempt {
-                attempt_id: row.get(0)?,
-                work_item_id: row.get(1)?,
-                product_id: row.get(2)?,
-                pr_url: row.get(3)?,
-            })
-        })?;
-        collect_rows(rows)
+            ),
+            [],
+            |row| {
+                Ok(StrandedCiRemediationAttempt {
+                    attempt_id: row.get(0)?,
+                    work_item_id: row.get(1)?,
+                    product_id: row.get(2)?,
+                    pr_url: row.get(3)?,
+                })
+            },
+        )
     }
 
     /// Chores and project_tasks the engine has flagged with either
@@ -1107,24 +1116,16 @@ impl WorkDb {
     /// condition, but the deterministic ordering keeps the log /
     /// activity-feed trail predictable).
     pub fn active_blocked_signals(&self, work_item_id: &str) -> Result<Vec<BlockedSignal>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
-            "SELECT work_item_id, reason, attempt_id, created_at, cleared_at
-             FROM task_blocked_signals
+        self.query_vec(
+            &format!(
+                "{SELECT_BLOCKED_SIGNAL}
              WHERE work_item_id = ?1
                AND cleared_at IS NULL
-             ORDER BY created_at ASC, reason ASC",
-        )?;
-        let rows = stmt.query_map([work_item_id], |row| {
-            Ok(BlockedSignal {
-                work_item_id: row.get(0)?,
-                reason: row.get(1)?,
-                attempt_id: row.get(2)?,
-                created_at: row.get(3)?,
-                cleared_at: row.get(4)?,
-            })
-        })?;
-        collect_rows(rows)
+             ORDER BY created_at ASC, reason ASC"
+            ),
+            [work_item_id],
+            map_blocked_signal,
+        )
     }
 
     /// Re-upsert the `task_blocked_signals` row for `merge_conflict` when the

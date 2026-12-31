@@ -244,15 +244,13 @@ pub(super) fn apply_finding_disposition(
 impl WorkDb {
     /// List all stored finding dispositions for a work item, oldest first.
     pub fn list_finding_dispositions_for_work_item(&self, work_item_id: &str) -> Result<Vec<FindingDispositionRecord>> {
-        let conn = self.connect()?;
         let sql = format!(
             "{SELECT_FINDING_DISPOSITION}
              WHERE work_item_id = ?1
              ORDER BY created_at ASC, id ASC"
         );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![work_item_id], map_finding_disposition)?;
-        rows.map(|r| r.map_err(Into::into)).collect()
+
+        self.query_vec(&sql, params![work_item_id], map_finding_disposition)
     }
 
     /// List all stored finding dispositions for a PR, optionally filtered to a
@@ -262,16 +260,14 @@ impl WorkDb {
         pr_url: &str,
         review_round: Option<i64>,
     ) -> Result<Vec<FindingDispositionRecord>> {
-        let conn = self.connect()?;
         let sql = format!(
             "{SELECT_FINDING_DISPOSITION}
              WHERE pr_url = ?1
                AND (?2 IS NULL OR review_round = ?2)
              ORDER BY created_at ASC, id ASC"
         );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![pr_url, review_round], map_finding_disposition)?;
-        rows.map(|r| r.map_err(Into::into)).collect()
+
+        self.query_vec(&sql, params![pr_url, review_round], map_finding_disposition)
     }
 }
 

@@ -892,7 +892,6 @@ impl WorkDb {
     /// Mirrors [`Self::list_orphan_active_candidates`]'s shape for the
     /// pre-spawn side of the reconciliation story.
     pub fn list_dispatch_failed_recovery_candidates(&self, min_age_secs: i64) -> Result<Vec<String>> {
-        let conn = self.connect()?;
         let now_secs: i64 = boss_engine_utils::epoch_time::now_epoch_secs();
         let cutoff = now_secs - min_age_secs;
         // A parked row's stale failure stamp says nothing about now: the sweep
@@ -903,8 +902,10 @@ impl WorkDb {
             "t.id",
             "AND CAST(a.finished_at AS INTEGER) < ?1",
         );
-        let mut stmt = conn.prepare(&format!(
-            "SELECT t.id FROM tasks t
+
+        self.query_vec(
+            &format!(
+                "SELECT t.id FROM tasks t
              WHERE (
                  (t.status IN ('todo', 'active') AND t.autostart = 0)
                  OR (t.status IN ('in_review', 'active') AND t.kind != 'revision'
@@ -927,15 +928,10 @@ impl WorkDb {
                     WHERE cr.revision_task_id = t.id AND cr.status = 'failed'
                       AND cr.failure_reason LIKE ?2 || '%')
              ORDER BY CAST(t.dispatch_failed_at AS INTEGER) ASC, t.id ASC",
-        ))?;
-        let rows = stmt.query_map(params![cutoff, crate::CONFLICT_WORKSPACE_FAILURE], |row| {
-            row.get::<_, String>(0)
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+            ),
+            params![cutoff, crate::CONFLICT_WORKSPACE_FAILURE],
+            |row| row.get::<_, String>(0),
+        )
     }
 
     /// True when `work_item_id` is a non-revision task/chore with a bound PR.

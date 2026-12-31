@@ -35,21 +35,17 @@ impl WorkDb {
         if roots.is_empty() {
             return Ok(());
         }
-        let conn = self.connect()?;
-        let executions = conn
-            .prepare(CHAIN_EXECUTIONS_SQL)?
-            .query_map([query_ensure::id_array(&roots)], |row| {
-                Ok(ChainExecutionRecord {
-                    execution_id: row.get(0)?,
-                    chain_root_id: row.get(1)?,
-                    task_id: row.get(2)?,
-                    is_revision: row.get(3)?,
-                    execution_kind: row.get(4)?,
-                    created_via: row.get(5)?,
-                    created_at_epoch_s: row.get(6)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let executions = self.query_vec(CHAIN_EXECUTIONS_SQL, [query_ensure::id_array(&roots)], |row| {
+            Ok(ChainExecutionRecord {
+                execution_id: row.get(0)?,
+                chain_root_id: row.get(1)?,
+                task_id: row.get(2)?,
+                is_revision: row.get(3)?,
+                execution_kind: row.get(4)?,
+                created_via: row.get(5)?,
+                created_at_epoch_s: row.get(6)?,
+            })
+        })?;
         records.chain_executions = executions;
         Ok(())
     }

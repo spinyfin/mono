@@ -336,41 +336,37 @@ impl WorkDb {
     /// unrecorded, as `(work_item_id, pr_url, first_head)`. What the engine
     /// re-arms its first-CI watch from after a restart.
     pub fn family_first_ci_unresolved(&self) -> Result<Vec<(String, String, String)>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
+        self.query_vec(
             "SELECT o.work_item_id, root.pr_url, o.first_head
              FROM pr_family_outcomes o JOIN tasks root ON root.id = o.work_item_id
              WHERE o.first_head IS NOT NULL AND o.first_ci IS NULL AND o.merged_at IS NULL
                AND NULLIF(root.pr_url, '') IS NOT NULL",
-        )?;
-        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
     }
 
     /// Creation time of the first run ever launched with a treatment or control
     /// arm for `experiment`. `None` when no such launch was recorded. An arm
     /// later rewritten to `stopped` still counts: only those two become it.
     pub fn experiment_first_launch_epoch_s(&self, experiment: &str) -> Result<Option<i64>> {
-        let conn = self.connect()?;
         // Walks runs oldest first and stops at the first match, so the cost does
         // not grow with everything launched since. It does grow with history
         // before the launch: every older run is scanned and its execution read,
         // and a key with no launch scans them all, on every call. A join would
         // let SQLite build a filter from every execution first; the scalar
         // subquery does not.
-        Ok(conn
-            .query_row(
-                "SELECT CAST(wr.created_at AS INTEGER)
+        self.query_opt(
+            "SELECT CAST(wr.created_at AS INTEGER)
                  FROM work_runs wr INDEXED BY work_runs_created_at_idx
                  WHERE (SELECT CASE WHEN json_valid(we.experiment_arms)
                                     THEN json_extract(we.experiment_arms, '$.' || ?1) END
                         FROM work_executions we WHERE we.id = wr.execution_id) IN ('treatment', 'control', 'stopped')
                  ORDER BY CAST(wr.created_at AS INTEGER), wr.id
                  LIMIT 1",
-                [experiment],
-                |row| row.get(0),
-            )
-            .optional()?)
+            [experiment],
+            |row| row.get(0),
+        )
     }
 
     /// Runs in the requested window with recorded launch arms and eligibility,

@@ -496,6 +496,13 @@ fn observation_facts(conn: &Connection, work_item_id: &str) -> Result<(Option<St
     .map_err(Into::into)
 }
 
+sql_table_mapper! {
+    const SELECT_AUTO_MERGE_LIFECYCLE from "auto_merge_decision_lifecycle";
+    fn map_auto_merge_lifecycle -> AutoMergeLifecycleEvent {
+        event, at, reason, intent_id, detail,
+    }
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Append an immutable assessment. A second insert of the same PR head,
@@ -533,21 +540,11 @@ impl WorkDb {
     }
 
     pub fn auto_merge_lifecycle(&self, decision_id: &str) -> Result<Vec<AutoMergeLifecycleEvent>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
-            "SELECT event, at, reason, intent_id, detail
-             FROM auto_merge_decision_lifecycle WHERE decision_id = ?1 ORDER BY id",
-        )?;
-        let rows = stmt.query_map([decision_id], |row| {
-            Ok(AutoMergeLifecycleEvent {
-                event: row.get(0)?,
-                at: row.get(1)?,
-                reason: row.get(2)?,
-                intent_id: row.get(3)?,
-                detail: row.get(4)?,
-            })
-        })?;
-        collect_rows(rows)
+        self.query_vec(
+            &format!("{SELECT_AUTO_MERGE_LIFECYCLE} WHERE decision_id = ?1 ORDER BY id"),
+            [decision_id],
+            map_auto_merge_lifecycle,
+        )
     }
 
     pub fn auto_merge_controls_for_pr(&self, pr_url: &str) -> Result<AutoMergeControlSnapshot> {

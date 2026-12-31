@@ -8,12 +8,20 @@
 //! the journal's affected ids and adjusts per-bucket counts in place.
 
 use super::*;
+
 use boss_engine_utils::iso8601::parse_stored_timestamp;
 use boss_protocol::{
     DONE_BUCKET_MERGING, DoneQueueNotice, DoneSectionSelection, DoneSectionSummary, TaskKind, TaskStatus,
     WorkItemDependency, WorkItemReference,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+
+sql_table_mapper! {
+    const SELECT_HIDDEN_DEPENDENCY_REF from "tasks";
+    fn map_hidden_dependency_ref -> WorkItemReference {
+        id, short_id, name, status: parsed, kind: parsed, project_id, parent_task_id,
+    }
+}
 
 #[derive(Debug, Clone)]
 pub(super) enum RowPlacement {
@@ -608,26 +616,13 @@ pub(super) fn collect_hidden_dependency_refs(
     }
 
     let ids_json = serde_json::to_string(&hidden_ids)?;
-    let mut stmt = conn.prepare(
-        "SELECT id, short_id, name, status, kind, project_id, parent_task_id
-         FROM tasks
+    let mut stmt = conn.prepare(&format!(
+        "{SELECT_HIDDEN_DEPENDENCY_REF}
          WHERE product_id = ?1 AND deleted_at IS NULL AND status != 'archived'
            AND id IN (SELECT value FROM json_each(?2))
          ORDER BY id ASC",
-    )?;
-    let refs = collect_rows(stmt.query_map(params![product_id, ids_json], |row| {
-        let status_raw: String = row.get(3)?;
-        let kind_raw: String = row.get(4)?;
-        Ok(WorkItemReference {
-            id: row.get(0)?,
-            short_id: row.get(1)?,
-            name: row.get(2)?,
-            status: parse_text_column::<TaskStatus>(3, &status_raw)?,
-            kind: parse_text_column::<TaskKind>(4, &kind_raw)?,
-            project_id: row.get(5)?,
-            parent_task_id: row.get(6)?,
-        })
-    })?)?;
+    ))?;
+    let refs = collect_rows(stmt.query_map(params![product_id, ids_json], map_hidden_dependency_ref)?)?;
     Ok(refs)
 }
 

@@ -79,6 +79,21 @@ pub(crate) fn finalize_triage_run_in(
     Ok(true)
 }
 
+sql_table_mapper! {
+    const SELECT_AUTOMATION_SIBLING from "tasks";
+    fn map_automation_sibling -> AutomationSiblingTask {
+        short_id: (|row: &Row<'_>, index| Ok::<_, rusqlite::Error>(row.get::<_, Option<i64>>(index)?.unwrap_or(0))),
+        name, status, pr_url,
+    }
+}
+
+sql_table_mapper! {
+    const SELECT_AUTOMATION_SUPPRESSION from "automation_dedup_suppressions";
+    fn map_automation_suppression -> AutomationDedupSuppression {
+        automation_id, surviving_task_id, attempted_name, matched_on, match_key, created_at,
+    }
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Create a new automation and return the inserted row.
@@ -346,8 +361,7 @@ impl WorkDb {
         // `Self::create_automation_task` only ever refuses against open
         // rows, so those are exactly the ones truncation must not drop.
         let sql = format!(
-            "SELECT short_id, name, status, pr_url
-               FROM tasks
+            "{SELECT_AUTOMATION_SIBLING}
               WHERE source_automation_id = ?1
                 AND deleted_at IS NULL
                 AND (
@@ -357,14 +371,11 @@ impl WorkDb {
               ORDER BY (status IN ({OPEN_SIBLING_STATUSES})) DESC, CAST(created_at AS INTEGER) DESC, id DESC
               LIMIT ?3"
         );
-        self.query_vec(&sql, params![automation_id, cutoff, SIBLING_LIST_LIMIT], |row| {
-            Ok(AutomationSiblingTask {
-                short_id: row.get::<_, Option<i64>>(0)?.unwrap_or(0),
-                name: row.get(1)?,
-                status: row.get(2)?,
-                pr_url: row.get(3)?,
-            })
-        })
+        self.query_vec(
+            &sql,
+            params![automation_id, cutoff, SIBLING_LIST_LIMIT],
+            map_automation_sibling,
+        )
     }
 
     /// Every task the dedup gate turned away for this automation, newest
@@ -372,21 +383,13 @@ impl WorkDb {
     /// whole effect is an absence needs a reader.
     pub fn list_automation_dedup_suppressions(&self, automation_id: &str) -> Result<Vec<AutomationDedupSuppression>> {
         self.query_vec(
-            "SELECT automation_id, surviving_task_id, attempted_name, matched_on, match_key, created_at
-               FROM automation_dedup_suppressions
+            &format!(
+                "{SELECT_AUTOMATION_SUPPRESSION}
               WHERE automation_id = ?1
-              ORDER BY CAST(created_at AS INTEGER) DESC, id DESC",
+              ORDER BY CAST(created_at AS INTEGER) DESC, id DESC"
+            ),
             [automation_id],
-            |row| {
-                Ok(AutomationDedupSuppression {
-                    automation_id: row.get(0)?,
-                    surviving_task_id: row.get(1)?,
-                    attempted_name: row.get(2)?,
-                    matched_on: row.get(3)?,
-                    match_key: row.get(4)?,
-                    created_at: row.get(5)?,
-                })
-            },
+            map_automation_suppression,
         )
     }
 

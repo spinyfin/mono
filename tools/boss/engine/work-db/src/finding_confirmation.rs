@@ -25,6 +25,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use super::*;
+
 use boss_pr_review::{ParsedRevisionFinding, ReviewFindingSeverity, parse_revision_findings};
 use boss_protocol::{
     CREATED_VIA_DEFERRED_SCOPE_PREFIX, ExecutionKind, FindingDisposition, OperatorAnswer, OperatorAnswerType,
@@ -160,20 +161,11 @@ fn owed_rejections(
     HashMap<String, boss_pr_review::ParsedRevisionFinding>,
 )> {
     let mut stmt = conn.prepare(&format!(
-        "SELECT finding_id, severity, disposition, evidence, review_round
-         FROM pr_review_finding_dispositions
+        "{SELECT_OWED_REJECTION}
          WHERE work_item_id = ?1 AND {OWED} ORDER BY created_at, id"
     ))?;
     let rows: Vec<OwedRejection> = stmt
-        .query_map([work_item_id], |row| {
-            Ok(OwedRejection {
-                finding_id: row.get(0)?,
-                severity: row.get(1)?,
-                disposition: row.get(2)?,
-                evidence: row.get(3)?,
-                review_round: row.get(4)?,
-            })
-        })?
+        .query_map([work_item_id], map_owed_rejection)?
         .collect::<rusqlite::Result<_>>()?;
     let titles = query_task(conn, work_item_id)?
         .map(|task| {
@@ -2389,6 +2381,13 @@ fn build_gives_up_summary(
 }
 
 use crate::deferred_scope_tracking::{build_confirm_and_reject_effects, short_label};
+
+sql_table_mapper! {
+    const SELECT_OWED_REJECTION from "pr_review_finding_dispositions";
+    fn map_owed_rejection -> OwedRejection {
+        finding_id, severity, disposition, evidence, review_round,
+    }
+}
 
 /// The `(accept, fix)` labels actually offered on a single-choice card.
 fn offered_labels(answer_type: &OperatorAnswerType) -> (String, String) {
