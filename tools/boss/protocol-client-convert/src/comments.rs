@@ -52,6 +52,9 @@ pub fn comment_to_proto(value: &WorkComment) -> proto::Comment {
         intent_classification_failed_at: value.intent_classification_failed_at.clone(),
         intent_classification_error: value.intent_classification_error.clone(),
         reopened_at: value.reopened_at.clone(),
+        revise_failed_at: value.revise_failed_at.clone(),
+        revise_error: value.revise_error.clone(),
+        revise_needs_attention: value.revise_needs_attention,
     }
 }
 
@@ -92,6 +95,9 @@ pub fn comment_from_proto(value: proto::Comment) -> Result<WorkComment, ConvertE
         intent_classification_failed_at: value.intent_classification_failed_at,
         intent_classification_error: value.intent_classification_error,
         reopened_at: value.reopened_at,
+        revise_failed_at: value.revise_failed_at,
+        revise_error: value.revise_error,
+        revise_needs_attention: value.revise_needs_attention,
     })
 }
 
@@ -279,6 +285,9 @@ mod tests {
                 intent_classification_failed_at: Some("5".into()),
                 intent_classification_error: Some("error".into()),
                 reopened_at: Some("6".into()),
+                revise_failed_at: Some("7".into()),
+                revise_error: Some("revise failed".into()),
+                revise_needs_attention: true,
             },
             thread_entries: vec![CommentThreadEntry {
                 id: "cte_1".into(),

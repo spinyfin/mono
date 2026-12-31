@@ -69,6 +69,9 @@ message Comment {
   optional string intent_classification_failed_at = 21;
   optional string intent_classification_error = 22;
   optional string reopened_at = 23;
+  optional string revise_failed_at = 24;
+  optional string revise_error = 25;
+  bool revise_needs_attention = 26;
 }
 
 message ProposedTextReplacement {
