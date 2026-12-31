@@ -113,7 +113,7 @@ fn last_event_resolved_at(tx: &Connection, event_id: Option<&str>) -> Result<Opt
         .optional()?)
 }
 
-fn file_stalled_for_candidate(tx: &rusqlite::Transaction<'_>, candidate_id: &str, attempts: i64) -> Result<()> {
+fn file_stalled_for_candidate(tx: &Connection, candidate_id: &str, attempts: i64) -> Result<()> {
     let Some(origin) = live_origin(tx, candidate_id)? else {
         return Ok(());
     };
@@ -186,7 +186,7 @@ pub fn event_reviews_deferral_origin_candidate(event: &GatekeeperEvent) -> bool 
 /// Enqueue authenticated review for an unreviewed candidate. Creates no task.
 /// Callers that later classify deferred scope into candidates reuse this path.
 pub fn enqueue_candidate_review_in_transaction(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &Connection,
     candidate_id: &str,
     execution_id: Option<&str>,
 ) -> Result<Option<String>> {
@@ -812,6 +812,7 @@ pub(crate) fn resolve_in_tx(
         ],
     )?;
     crate::deferred_scope_tracking::refresh_candidate_notices(tx, &candidate.id)?;
+    crate::deferred_scope_owner_gate::refresh_candidate_question(tx, pending, &candidate.id)?;
     stage_task_board_change(pending, tx, &event.work_item_id)?;
     Ok((
         if question_id.is_some() {

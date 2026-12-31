@@ -4,26 +4,25 @@
 //! holds the proposed outcome stored on a saved suggestion (`candidate_tasks`),
 //! the card that asks the owner to decide, and what each answer does. It adds no
 //! second store: filing goes through the candidate acceptance path and the
-//! ordinary dependency edges, and dropping goes through the existing retirement
-//! paths.
+//! ordinary dependency edges, and dropping records a final owner rejection.
 //!
 //! With `left_out_work_outcomes` on, each left-out item offers three choices and
 //! every one of them decides it: leave it out and file a follow-up, leave it out
 //! and drop it, or fix it in this PR. Saved `later` work that no review finding
-//! covers gets the same card on the originating item before its PR is shown as
-//! ready to merge. Cards stored with the two older labels are not changed.
+//! covers gets the same card on the originating item before its PR can merge.
+//! Cards stored with the two older labels are not changed.
 
 use std::collections::HashSet;
 
 use boss_protocol::{
-    CREATED_VIA_CANDIDATE_PREFIX, CREATED_VIA_DEFERRED_SCOPE_PREFIX, CandidateRejectReason, CandidateReviewVerdict,
-    CreateRevisionInput, CreationTrigger, DeferredScopeProposalPayload, FollowupPart, GatekeeperRefusal, LEFT_OUT_DROP,
-    LEFT_OUT_FILE, OperatorAnswer, OperatorAnswerType, OperatorChoiceItem, OperatorQuestion, OperatorQuestionRecord,
-    ProposedOutcome, ScopeDeferralStatus,
+    CREATED_VIA_DEFERRED_SCOPE_PREFIX, CandidateRejectReason, CandidateReviewVerdict, CreateRevisionInput,
+    CreationTrigger, DeferredScopeProposalPayload, FollowupPart, GatekeeperRefusal, LEFT_OUT_DROP, LEFT_OUT_FILE,
+    OperatorAnswer, OperatorAnswerType, OperatorChoiceItem, OperatorQuestion, OperatorQuestionRecord, ProposedOutcome,
+    ScopeDeferralStatus,
 };
 
 use super::*;
-use crate::candidate_decisions::{create_task_from_candidate_in_transaction, open_task_duplicate};
+use crate::candidate_decisions::open_task_duplicate;
 use crate::candidate_tasks::{
     CandidateIntake, CandidateIntakeOutcome, CandidateTask, candidate_origins_in_tx, get_candidate_in_tx,
     intake_candidate_in_transaction,
@@ -32,6 +31,7 @@ use crate::finding_confirmation::{
     SCOPE_BULK_FIX_ALL, SCOPE_FIX, display_worker_evidence, is_per_item_scope_decision, resolve_question_subject,
 };
 use crate::gatekeeper_guard::refuse;
+use crate::left_out_filing::{close_as_duplicate_in_tx, file_candidate_in_tx};
 use crate::origin_gaps::QUESTION_KIND_ORIGIN_GAP;
 use crate::question_dedup::{ItemAnswerContext, ItemAnswerEffect};
 use crate::schema_init::table_has_column;
@@ -129,7 +129,20 @@ pub(crate) fn store_proposed_outcome(
         return Ok(());
     }
     match &payload.proposed_outcome {
-        Some(outcome) => store_outcome(conn, candidate_id, outcome),
+        Some(outcome) => {
+            let unreviewed: bool = conn.query_row(
+                "SELECT state = 'unreviewed' AND NOT EXISTS
+                 (SELECT 1 FROM candidate_reviews WHERE candidate_id = ?1 AND verdict IS NOT NULL)
+                 FROM candidate_tasks WHERE id = ?1",
+                [candidate_id],
+                |row| row.get(0),
+            )?;
+            if unreviewed {
+                store_outcome(conn, candidate_id, outcome)
+            } else {
+                store_outcome_if_absent(conn, candidate_id, outcome)
+            }
+        }
         None => store_outcome_if_absent(conn, candidate_id, &default_outcome(&payload.summary, &payload.reason)),
     }
 }
@@ -526,7 +539,7 @@ fn file_unsaved_in_tx(
 /// question was asked. Does nothing when live work already covers it.
 pub(crate) fn file_saved_in_tx(
     pending: &mut PendingEvents,
-    tx: &rusqlite::Transaction<'_>,
+    tx: &Connection,
     candidate_id: &str,
     actor: &str,
 ) -> Result<()> {
@@ -563,134 +576,6 @@ fn add_origin_in_tx(conn: &Connection, candidate_id: &str, source_key: &str, wor
             now_string()
         ],
     )?;
-    Ok(())
-}
-
-/// File a saved suggestion as work that starts on its own once the originating
-/// PR merges. Repeating the call leaves the task already filed.
-pub(crate) fn file_candidate_in_tx(
-    pending: &mut PendingEvents,
-    tx: &rusqlite::Transaction<'_>,
-    candidate_id: &str,
-    actor: &str,
-) -> Result<()> {
-    let candidate = get_candidate_in_tx(tx, candidate_id)?.context("candidate not found")?;
-    if candidate.accepted_task_id.is_some() {
-        return Ok(());
-    }
-    let parts = candidate_parts(tx, &candidate)?;
-    let Some((first, rest)) = parts.split_first() else {
-        return Ok(());
-    };
-    let mut own_chain = HashSet::new();
-    for origin in candidate_origins_in_tx(tx, candidate_id)? {
-        own_chain.extend(crate::chain_helpers::collect_chain_revision_ids_including_deleted(
-            tx,
-            &origin.chain_root_id,
-        )?);
-        own_chain.insert(origin.work_item_id);
-        own_chain.insert(origin.chain_root_id);
-    }
-    let description = part_description(&first.brief, &candidate.description);
-    if let Some(duplicate) = open_task_duplicate(tx, &candidate.product_id, &first.title, &description, &own_chain)? {
-        return close_as_duplicate_in_tx(pending, tx, candidate_id, &duplicate);
-    }
-    tx.execute(
-        "UPDATE candidate_tasks SET name = ?2, description = ?3, updated_at = ?4 WHERE id = ?1",
-        params![candidate_id, first.title, description, now_string()],
-    )?;
-    // Acceptance adds the `blocks` edge onto the unfinished originating item.
-    let filed =
-        create_task_from_candidate_in_transaction(tx, pending, candidate_id, actor, true, true, Default::default())?;
-    let effort = candidate
-        .effort
-        .as_deref()
-        .and_then(|effort| effort.parse::<boss_protocol::EffortLevel>().ok());
-    let created_via = format!("{CREATED_VIA_CANDIDATE_PREFIX}{candidate_id}");
-    let mut previous = filed.id;
-    for part in rest {
-        let trigger = CreationTrigger::CoordinatorCandidate {
-            candidate_id: candidate_id.to_owned(),
-        };
-        let description = part_description(&part.brief, &candidate.description);
-        let task = match &filed.project_id {
-            Some(project_id) => insert_task_in_tx_as_actor(
-                tx,
-                CreateTaskInput::builder()
-                    .product_id(&candidate.product_id)
-                    .project_id(project_id)
-                    .name(&part.title)
-                    .description(description)
-                    .maybe_effort_level(effort)
-                    .autostart(true)
-                    .force_duplicate(true)
-                    .created_via(&created_via)
-                    .build(),
-                actor,
-                trigger,
-            )?,
-            None => insert_chore_in_tx_as_actor(
-                tx,
-                CreateChoreInput::builder()
-                    .product_id(&candidate.product_id)
-                    .name(&part.title)
-                    .description(description)
-                    .maybe_effort_level(effort)
-                    .autostart(true)
-                    .force_duplicate(true)
-                    .created_via(&created_via)
-                    .build(),
-                actor,
-                trigger,
-            )?,
-        };
-        crate::dep_helpers::add_dependency_edge_in_tx_as_actor(
-            pending,
-            tx,
-            &task.id,
-            &previous,
-            RELATION_BLOCKS,
-            &now_string(),
-            actor,
-        )?;
-        stage_task_board_change(pending, tx, &task.id)?;
-        previous = task.id;
-    }
-    Ok(())
-}
-
-fn part_description(brief: &str, source: &str) -> String {
-    let (brief, source) = (brief.trim(), source.trim());
-    if source.is_empty() || brief.contains(source) {
-        brief.to_owned()
-    } else {
-        format!("{brief}\n\n## Source\n\n{source}")
-    }
-}
-
-/// Close a saved suggestion that existing work already covers.
-fn close_as_duplicate_in_tx(
-    pending: &mut PendingEvents,
-    tx: &rusqlite::Transaction<'_>,
-    candidate_id: &str,
-    task_id: &str,
-) -> Result<()> {
-    let updated = tx.execute(
-        "UPDATE candidate_tasks
-         SET closure_reason = 'duplicate_task', duplicate_task_id = ?2, owner_final = 1, updated_at = ?3
-         WHERE id = ?1 AND state IN ('unreviewed', 'kept') AND closure_reason IS NULL",
-        params![candidate_id, task_id, now_string()],
-    )?;
-    if updated > 0 {
-        crate::candidate_review::finish_candidate_review_in_transaction(
-            pending,
-            tx,
-            candidate_id,
-            "Covered by an existing task",
-            "candidate_closed",
-        )?;
-        crate::deferred_scope_tracking::refresh_candidate_notices(tx, candidate_id)?;
-    }
     Ok(())
 }
 
@@ -754,6 +639,10 @@ pub(crate) fn apply_drop_in_tx(
     attribution: WriteAttribution<'_>,
 ) -> Result<()> {
     for id in backing.record_ids().filter(|id| !keep.contains(id)) {
+        if get_candidate_in_tx(tx, &id)?.is_some() {
+            drop_candidate_in_tx(pending, tx, &id, attribution.actor)?;
+            continue;
+        }
         crate::finding_confirmation::retire_rejected_deferral_record_in_tx(
             db,
             pending,
@@ -771,6 +660,26 @@ pub(crate) fn apply_drop_in_tx(
         )?;
     }
     crate::deferred_scope_tracking::refresh_notice(tx, work_item_id)?;
+    Ok(())
+}
+
+pub(crate) fn drop_candidate_in_tx(
+    pending: &mut PendingEvents,
+    conn: &Connection,
+    id: &str,
+    actor: &str,
+) -> Result<()> {
+    crate::candidate_review::reject_candidate_in_transaction(
+        pending,
+        conn,
+        id,
+        drop_reason(actor),
+        "left_out_work_dropped",
+    )?;
+    conn.execute(
+        "UPDATE candidate_tasks SET owner_final = 1 WHERE id = ?1 AND state = 'rejected'",
+        [id],
+    )?;
     Ok(())
 }
 
@@ -1087,6 +996,23 @@ fn file_effect(
         return Ok("Already covered by another task; nothing new is filed.".to_owned());
     }
     let mut parts = backing.planned_parts(conn)?;
+    let mut covered = Vec::new();
+    for candidate in backing.open.iter().chain(&backing.closed) {
+        for part in candidate_parts(conn, candidate)? {
+            if let Some(id) = crate::left_out_filing::part_duplicate(conn, candidate, &part)? {
+                if let Some(task) = query_task(conn, &id)? {
+                    covered.push(format!("\"{}\"", shown(&task.name)));
+                }
+                parts.retain(|planned| planned != &part);
+            }
+        }
+    }
+    if parts.is_empty() && !covered.is_empty() {
+        return Ok(format!(
+            "Already covered by {}; nothing new is filed.",
+            covered.join(", ")
+        ));
+    }
     if parts.is_empty() {
         parts.push(FollowupPart {
             title: follow_up_title(&item.label),
@@ -1119,7 +1045,20 @@ fn file_effect(
         }
     };
     if parts.iter().any(|part| !part.fits_one_pr) {
-        effect.push_str(" It may need more than one PR.");
+        let mut pending_split = false;
+        for candidate in &backing.open {
+            pending_split |= crate::left_out_filing::awaiting_split(conn, &candidate.id)?;
+        }
+        if pending_split {
+            return Ok("Approves filing after the pending review splits this work into parts that each fit one PR; no implementation task is filed while the split is pending.".to_owned());
+        }
+        effect.push_str(" Oversized parts are filed as project design seeds that must split the work into single-PR tasks before implementation.");
+    }
+    if !covered.is_empty() {
+        effect.push_str(&format!(
+            " Already covered by {}; the next part waits for its covering task.",
+            covered.join(", ")
+        ));
     }
     if !backing.gaps.is_empty() {
         effect.push_str(" The recorded blocker stays open.");
@@ -1202,6 +1141,7 @@ pub(crate) fn raise_leftover_in_tx(
     if !enabled(conn)? {
         return Ok(());
     }
+    crate::left_out_filing::file_ready_in_tx(conn, pending)?;
     let root = crate::chain_helpers::chain_root(conn, work_item_id)?;
     let Some(task) = query_task(conn, &root)? else {
         return Ok(());
@@ -1212,7 +1152,17 @@ pub(crate) fn raise_leftover_in_tx(
     if task.deleted_at.is_some() || task.status == TaskStatus::Archived || has_open_question(conn, &root)? {
         return Ok(());
     }
-    let leftovers = uncovered_leftovers(conn, &root)?;
+    let mut leftovers = Vec::new();
+    for candidate in uncovered_leftovers(conn, &root)? {
+        let approved: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM metadata WHERE key = ?1)",
+            [format!("file-after-split:{}", candidate.id)],
+            |row| row.get(0),
+        )?;
+        if !approved {
+            leftovers.push(candidate);
+        }
+    }
     if leftovers.is_empty() {
         return Ok(());
     }
@@ -1340,17 +1290,7 @@ pub(crate) fn answer_in_tx(
         match choice.as_str() {
             LEFT_OUT_FILE => file_saved_in_tx(pending, tx, &item.id, ctx.actor)?,
             LEFT_OUT_DROP => {
-                crate::candidate_review::retire_candidate_review_in_transaction(
-                    pending,
-                    tx,
-                    &item.id,
-                    &task.id,
-                    drop_reason(ctx.actor),
-                )?;
-                tx.execute(
-                    "UPDATE candidate_tasks SET owner_final = 1 WHERE id = ?1 AND state = 'rejected'",
-                    [&item.id],
-                )?;
+                drop_candidate_in_tx(pending, tx, &item.id, ctx.actor)?;
             }
             SCOPE_FIX => {
                 let brief = get_candidate_in_tx(tx, &item.id)?

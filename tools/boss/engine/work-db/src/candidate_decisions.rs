@@ -65,11 +65,7 @@ fn check_duplicate(conn: &Connection, candidate: &CandidateTask) -> Result<()> {
 
 /// Reopen a rejected or lapsed candidate on the owner's say-so. The caller
 /// checks that the candidate is closed.
-pub(crate) fn reopen_candidate_in_transaction(
-    pending: &mut PendingEvents,
-    tx: &rusqlite::Transaction<'_>,
-    id: &str,
-) -> Result<()> {
+pub(crate) fn reopen_candidate_in_transaction(pending: &mut PendingEvents, tx: &Connection, id: &str) -> Result<()> {
     let candidate = get_candidate_in_tx(tx, id)?.context("candidate not found")?;
     if candidate.state == "kept" {
         // A lapsed candidate that was already kept preserves its Keep verdict
@@ -107,11 +103,53 @@ pub struct CandidatePlacementChoice<'a> {
     pub project_id: Option<&'a str>,
 }
 
+/// Shared placement for every part, before an oversized part creates its own project.
+pub(crate) fn placement_for_candidate_in_tx(
+    tx: &Connection,
+    candidate: &CandidateTask,
+    choice: CandidatePlacementChoice<'_>,
+) -> Result<crate::followup_placement::ResolvedFollowupPlacement> {
+    let origins = candidate_origins_in_tx(tx, &candidate.id)?;
+    let mut postmortem_project_id: Option<Option<String>> = None;
+    let mut first_origin_project_id: Option<String> = None;
+    for origin in &origins {
+        if let Some(task) = query_task(tx, &origin.work_item_id)? {
+            let resolved = crate::followup_placement::resolve_origin_project_in_tx(tx, &task)?;
+            if task.kind == TaskKind::DesignPostmortem {
+                postmortem_project_id = Some(resolved);
+                break;
+            }
+            if first_origin_project_id.is_none() {
+                first_origin_project_id = resolved;
+            }
+        }
+    }
+    // With the kill switch off, only the candidate's own project is inherited.
+    if !crate::followup_placement::keep_origin_project_enabled(tx)? {
+        first_origin_project_id = None;
+    }
+    let postmortem_own_project_id = postmortem_project_id.clone().flatten();
+    let origin_project_id =
+        postmortem_project_id.unwrap_or_else(|| candidate.project_id.clone().or(first_origin_project_id));
+    crate::followup_placement::resolve_candidate_placement_in_tx(
+        tx,
+        crate::followup_placement::FollowupPlacementRequest::builder()
+            .origin_product_id(&candidate.product_id)
+            .maybe_origin_project_id(origin_project_id.as_deref())
+            .target_product_id(&candidate.product_id)
+            .maybe_proposed_work_kind(candidate.work_kind.as_deref())
+            .no_project(choice.no_project)
+            .maybe_explicit_project_id(choice.project_id)
+            .build(),
+        postmortem_own_project_id.as_deref(),
+    )
+}
+
 /// Create and link an ordinary task inside the caller's transaction. Reusable by
 /// reviewer Start after that caller has checked its additional eligibility rules.
 /// Owner acceptance passes autostart=false, leaving work in Backlog.
 pub fn create_task_from_candidate_in_transaction(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &Connection,
     pending: &mut PendingEvents,
     id: &str,
     actor: &str,
@@ -139,28 +177,6 @@ pub fn create_task_from_candidate_in_transaction(
         "candidate is closed; restore it before accepting"
     );
     check_duplicate(tx, &candidate)?;
-    let origins = candidate_origins_in_tx(tx, id)?;
-    let mut postmortem_project_id: Option<Option<String>> = None;
-    let mut first_origin_project_id: Option<String> = None;
-    for origin in &origins {
-        if let Some(task) = query_task(tx, &origin.work_item_id)? {
-            let resolved = crate::followup_placement::resolve_origin_project_in_tx(tx, &task)?;
-            if task.kind == TaskKind::DesignPostmortem {
-                postmortem_project_id = Some(resolved);
-                break;
-            }
-            if first_origin_project_id.is_none() {
-                first_origin_project_id = resolved;
-            }
-        }
-    }
-    // With the kill switch off, only the candidate's own project is inherited.
-    if !crate::followup_placement::keep_origin_project_enabled(tx)? {
-        first_origin_project_id = None;
-    }
-    let postmortem_own_project_id = postmortem_project_id.clone().flatten();
-    let origin_project_id =
-        postmortem_project_id.unwrap_or_else(|| candidate.project_id.clone().or(first_origin_project_id));
     let effort = candidate
         .effort
         .as_deref()
@@ -171,18 +187,7 @@ pub fn create_task_from_candidate_in_transaction(
     let trigger = boss_protocol::CreationTrigger::CoordinatorCandidate {
         candidate_id: id.to_owned(),
     };
-    let resolved_placement = crate::followup_placement::resolve_candidate_placement_in_tx(
-        tx,
-        crate::followup_placement::FollowupPlacementRequest::builder()
-            .origin_product_id(&candidate.product_id)
-            .maybe_origin_project_id(origin_project_id.as_deref())
-            .target_product_id(&candidate.product_id)
-            .maybe_proposed_work_kind(candidate.work_kind.as_deref())
-            .no_project(choice.no_project)
-            .maybe_explicit_project_id(choice.project_id)
-            .build(),
-        postmortem_own_project_id.as_deref(),
-    )?;
+    let resolved_placement = placement_for_candidate_in_tx(tx, &candidate, choice)?;
     // An explicit project is recorded just as `no_project` is by the placement rule.
     let placement_note = match (&resolved_placement.placement, choice.project_id) {
         (crate::followup_placement::FollowupPlacement::ProjectTask { project_id }, Some(_)) => {

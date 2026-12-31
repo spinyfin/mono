@@ -68,10 +68,7 @@ fn map_origin(row: &rusqlite::Row<'_>) -> rusqlite::Result<CandidateOrigin> {
 
 /// Call within an immediate transaction so concurrent producers cannot both
 /// pass dedup. Does not create tasks, dependencies, attention groups or executions.
-pub fn intake_candidate_in_transaction(
-    tx: &rusqlite::Transaction<'_>,
-    input: &CandidateIntake,
-) -> Result<CandidateIntakeOutcome> {
+pub fn intake_candidate_in_transaction(tx: &Connection, input: &CandidateIntake) -> Result<CandidateIntakeOutcome> {
     anyhow::ensure!(!input.rationale.trim().is_empty(), "candidate rationale is required");
     anyhow::ensure!(!input.name.trim().is_empty(), "candidate name is required");
     anyhow::ensure!(!input.source_key.trim().is_empty(), "candidate source key is required");
@@ -239,7 +236,7 @@ pub fn accept_candidate_in_transaction_with_classified_routing(
 /// of unreviewed `deferred-scope:` candidates while preserving origin-chain edges
 /// when `classified_routing` is enabled, and records `owner_final = 1`.
 pub(crate) fn accept_candidate_for_owner_in_transaction(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &Connection,
     candidate_id: &str,
     task_id: &str,
     classified_routing: bool,
@@ -248,7 +245,7 @@ pub(crate) fn accept_candidate_for_owner_in_transaction(
 }
 
 fn accept_candidate_in_transaction_inner(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &Connection,
     candidate_id: &str,
     task_id: &str,
     classified_routing: bool,

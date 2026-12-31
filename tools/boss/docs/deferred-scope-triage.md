@@ -57,22 +57,36 @@ work that needs more than one PR: every part must fit one PR. A plain `keep` is
 refused, as is `raise`. `reject` is allowed only for `duplicate` or
 `already_done`, because only the owner drops left-out work.
 
-**Asking.** The card has one row per item and three choices. Each choice states
+**Asking.** The routine leftover card has one row per item and three choices. Each choice states
 what it does, and the recommended one follows the proposed outcome.
 
-| Choice                         | Effect                                                                                                                                                                                                           |
-| ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `Leave out and file follow-up` | Creates the task, or one task per part, in the same transaction as the answer. It is in the originating item's project, waits for that PR to merge, then starts on its own. Later parts wait for the one before. |
-| `Leave out and drop it`        | Closes the saved item with the decision recorded, so later reviews do not raise it again.                                                                                                                        |
-| `Fix in this PR`               | Resumes or revises the originating PR to do the work.                                                                                                                                                            |
+| Choice                         | Effect                                                                                                                                                                                                              |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Leave out and file follow-up` | Files each uncovered single-PR part in the answer transaction, in the originating project. Parts wait for that PR to merge, then start on their own in order. Oversized proposals use the review/design flow below. |
+| `Leave out and drop it`        | Records a final rejection and reason, including for saved work shared by several PR chains, so later reviews do not raise it again.                                                                                 |
+| `Fix in this PR`               | Resumes or revises the originating PR to do the work.                                                                                                                                                               |
 
-An item that already has a task keeps it, and one already covered by another
-task files nothing. Answering again, or repeating the answer after a restart,
-creates no second task.
+Duplicate checks run per part. A covered part uses its existing task as the
+predecessor for later work; uncovered parts are still filed. The whole item is
+closed as a duplicate only when every part is covered. Answering again, or
+repeating the answer after a restart, creates no second task.
+
+For an oversized proposal with a pending review, File records approval and
+waits for a split into single-PR parts. Review commits its verdict without
+creating tasks; the engine then consumes the stored approval in a separate
+transaction. The merge hold remains while that split is pending. If review is
+unavailable or stalled, File creates a project design seed that must split the
+work before implementation. Later single-PR parts retain the origin's placement
+rather than moving into that design seed's project.
+
+The major-deferral gate retains its saved answer labels and now shows the
+proposed file/drop outcome. Approved follow-ups use the same candidate filing
+path, project placement, and merge dependencies. Accepting the reduced scope
+permanently records a final drop.
 
 **Work with no card.** Saved `later` work that no review finding covers gets the
 same card on the originating item once it has a PR. While that card is owed,
-the PR is not shown as ready to merge and the engine refuses to merge it.
+the engine refuses to merge the PR, although the Merge controls may still be shown.
 Suggestions saved without a proposed outcome, from before this behaviour, are
 left alone.
 

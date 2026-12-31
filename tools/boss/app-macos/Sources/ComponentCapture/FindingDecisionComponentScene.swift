@@ -9,9 +9,17 @@ enum FindingDecisionComponentScene {
         defaultSize: CGSize(width: 1200, height: 1600),
         states: [
             "before-inline", "after-inline", "before-expanded", "after-expanded",
-            "left-out-one", "left-out-several", "left-out-drop", "left-out-old-labels",
+            "wire-fixture", "left-out-one", "left-out-several", "left-out-drop", "left-out-old-labels",
         ],
         makeView: { context in
+            if context.state == "wire-fixture", let path = context.fixtureFile {
+                let data = try Data(contentsOf: URL(fileURLWithPath: path))
+                let wire = try JSONSerialization.jsonObject(with: data)
+                guard let question = OperatorQuestion.parse(wire) else {
+                    throw NSError(domain: "FindingDecisionCapture", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid question fixture"])
+                }
+                return questionView(OperatorQuestionPresentation(question: question, answerInFlight: false, errorMessage: nil), size: context.size)
+            }
             if let state = context.state, state.hasPrefix("left-out-") {
                 return leftOutView(state: state, size: context.size)
             }
@@ -62,7 +70,10 @@ enum FindingDecisionComponentScene {
 
     /// One left-out-work card on both surfaces: the board card and the full question.
     static func leftOutView(state: String, size: CGSize) -> AnyView {
-        let question = leftOutQuestion(state: state)
+        questionView(leftOutQuestion(state: state), size: size)
+    }
+
+    static func questionView(_ question: OperatorQuestionPresentation, size: CGSize) -> AnyView {
         return AnyView(HStack(alignment: .top, spacing: 24) {
             WorkBoardCardOperatorQuestion(slice: .init(presentation: question)).frame(width: 420)
             OperatorQuestionFullView(question: question, detailsExpanded: false, originalExpanded: false)

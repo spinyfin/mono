@@ -1501,3 +1501,251 @@ fn with_the_flag_off_nothing_new_is_asked_and_two_choice_cards_answer_as_before(
     );
     assert!(created_via(&db, "candidate:%").is_empty());
 }
+
+#[test]
+fn split_parts_skip_only_covered_work_and_keep_the_covering_predecessor() {
+    let fixture = leftovers();
+    let product = query_task(&fixture.db.connect().unwrap(), &fixture.origin)
+        .unwrap()
+        .unwrap()
+        .product_id;
+    let covering = fixture
+        .db
+        .create_chore(
+            CreateChoreInput::builder()
+                .product_id(product)
+                .name("Move the report readers")
+                .description("Move the report readers as described.")
+                .build(),
+        )
+        .unwrap();
+    deliver(&fixture);
+    let question = fixture
+        .db
+        .list_operator_questions(&fixture.origin)
+        .unwrap()
+        .remove(0)
+        .question;
+    let mut before_wire = serde_json::to_value(&question).unwrap();
+    let before_item = before_wire["answer_type"]["items"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|item| item["id"] == fixture.split)
+        .unwrap();
+    before_item["scope_deferral"]["choice_effects"][0] = "Files 2 follow-ups now: \"Move the report readers\", then \"Move the export readers\". The first waits for this PR to merge; each later one waits for the one before it.".into();
+    println!("CAPTURE covered-part-before {}", before_wire);
+    println!(
+        "CAPTURE covered-part-after {}",
+        serde_json::to_string(&question).unwrap()
+    );
+    let OperatorAnswerType::PerItemChoice { items, .. } = &question.answer_type else {
+        panic!("expected choices");
+    };
+    let effect = &items
+        .iter()
+        .find(|item| item.id == fixture.split)
+        .unwrap()
+        .scope_deferral
+        .as_ref()
+        .unwrap()
+        .choice_effects[0];
+    assert!(
+        effect.contains("Already covered by \"Move the report readers\""),
+        "{effect}"
+    );
+    assert!(effect.contains("Files \"Move the export readers\""), "{effect}");
+    let answer = per_item(&[
+        (&fixture.split, LEFT_OUT_FILE),
+        (&fixture.dropped, LEFT_OUT_DROP),
+        (&fixture.plain, LEFT_OUT_DROP),
+    ]);
+    let open = crate::pr_state::StaticPrStateChecker(crate::pr_state::PrOpenState::Open);
+    fixture
+        .db
+        .answer_operator_question_with(&question.id, answer.clone(), &open)
+        .unwrap();
+    let _ = fixture.db.answer_operator_question_with(&question.id, answer, &open);
+    let filed = created_via(&fixture.db, "candidate:%");
+    assert_eq!(filed.len(), 1);
+    assert_eq!(filed[0].name, "Move the export readers");
+    assert!(blockers(&fixture.db, &filed[0].id).contains(&covering.id));
+    assert!(blockers(&fixture.db, &filed[0].id).contains(&fixture.origin));
+    assert_eq!(filed[0].status, TaskStatus::Blocked);
+}
+
+#[test]
+fn dropping_shared_work_records_a_final_decision_for_every_origin() {
+    let fixture = leftovers();
+    let product = query_task(&fixture.db.connect().unwrap(), &fixture.origin)
+        .unwrap()
+        .unwrap()
+        .product_id;
+    let other = crate::test_support::create_active_chore(&fixture.db, &product, "Another PR");
+    let mut conn = fixture.db.connect().unwrap();
+    conn.execute(
+        "INSERT INTO candidate_origins(candidate_id, source_key, work_item_id, chain_root_id, rationale, created_at)
+        VALUES (?1, 'deferred-scope:other', ?2, ?2, 'Shared work', ?3)",
+        params![fixture.split, other, now_string()],
+    )
+    .unwrap();
+    let tx = conn.transaction().unwrap();
+    crate::left_out_work::drop_candidate_in_tx(&mut PendingEvents::new(), &tx, &fixture.split, "human").unwrap();
+    tx.commit().unwrap();
+    let candidate = crate::candidate_tasks::get_candidate_in_tx(&conn, &fixture.split)
+        .unwrap()
+        .unwrap();
+    assert_eq!(candidate.state, "rejected");
+    assert!(candidate.owner_final);
+    assert_eq!(
+        candidate.rejection_reason.as_deref(),
+        Some(crate::left_out_work::drop_reason("human"))
+    );
+    assert_eq!(
+        crate::candidate_tasks::candidate_origins_in_tx(&conn, &fixture.split)
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(
+        crate::candidate_review::enqueue_candidate_review_in_transaction(&conn, &fixture.split, None)
+            .unwrap()
+            .is_none()
+    );
+    let intake = crate::candidate_tasks::CandidateIntake::builder()
+        .source_key("deferred-scope:again")
+        .work_item_id(other)
+        .name(candidate.name)
+        .description(candidate.description)
+        .rationale("Still relevant")
+        .build();
+    drop(conn);
+    assert!(matches!(
+        fixture.db.intake_candidate(&intake).unwrap(),
+        crate::candidate_tasks::CandidateIntakeOutcome::PreviouslyRejected(_)
+    ));
+}
+
+#[test]
+fn oversized_work_waits_for_review_or_becomes_a_design_seed() {
+    for review_available in [true, false] {
+        let fixture = leftovers();
+        // Delivery retires the run's queued reviews. Raise this review after
+        // delivery, as the background sweep does, before asking for a decision.
+        fixture.db.set_left_out_work_outcomes(false).unwrap();
+        deliver(&fixture);
+        fixture.db.set_left_out_work_outcomes(true).unwrap();
+        let conn = fixture.db.connect().unwrap();
+        crate::left_out_work::store_outcome(
+            &conn,
+            &fixture.split,
+            &ProposedOutcome::File {
+                parts: vec![FollowupPart {
+                    title: "Move all remaining readers".into(),
+                    brief: "Move the remaining readers in several independently reviewable PRs.".into(),
+                    fits_one_pr: false,
+                }],
+            },
+        )
+        .unwrap();
+        if review_available {
+            crate::candidate_review::enqueue_candidate_review_in_transaction(
+                &conn,
+                &fixture.split,
+                Some(&fixture.execution),
+            )
+            .unwrap();
+        }
+        drop(conn);
+        assert!(fixture.db.check_left_out_work_before_merge(&fixture.origin).unwrap());
+        let question = fixture
+            .db
+            .list_operator_questions(&fixture.origin)
+            .unwrap()
+            .remove(0)
+            .question;
+        let mut before_wire = serde_json::to_value(&question).unwrap();
+        let item = before_wire["answer_type"]["items"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|item| item["id"] == fixture.split)
+            .unwrap();
+        item["scope_deferral"]["choice_effects"][0] = "Files \"Move all remaining readers\" now. It waits for this PR to merge, then starts on its own. It may need more than one PR.".into();
+        println!(
+            "CAPTURE oversized-{}-before {}",
+            if review_available { "queued" } else { "unavailable" },
+            before_wire
+        );
+        println!(
+            "CAPTURE oversized-{}-after {}",
+            if review_available { "queued" } else { "unavailable" },
+            serde_json::to_string(&question).unwrap()
+        );
+        let answer = per_item(&[
+            (&fixture.split, LEFT_OUT_FILE),
+            (&fixture.dropped, LEFT_OUT_DROP),
+            (&fixture.plain, LEFT_OUT_DROP),
+        ]);
+        let open = crate::pr_state::StaticPrStateChecker(crate::pr_state::PrOpenState::Open);
+        fixture
+            .db
+            .answer_operator_question_with(&question.id, answer, &open)
+            .unwrap();
+        let tasks = created_via(&fixture.db, "candidate:%");
+        if review_available {
+            assert!(tasks.is_empty(), "filing must wait for the queued split");
+            assert!(fixture.db.check_left_out_work_before_merge(&fixture.origin).unwrap());
+            assert_eq!(
+                fixture.db.list_operator_questions(&fixture.origin).unwrap().len(),
+                1,
+                "do not ask again while the approved split is pending"
+            );
+            assert!(crate::left_out_filing::awaiting_split(&fixture.db.connect().unwrap(), &fixture.split).unwrap());
+        } else {
+            assert_eq!(tasks.len(), 1);
+            assert_eq!(tasks[0].kind, TaskKind::Design);
+            assert_eq!(tasks[0].status, TaskStatus::Blocked);
+            assert!(tasks[0].autostart);
+            assert!(blockers(&fixture.db, &tasks[0].id).contains(&fixture.origin));
+        }
+    }
+}
+
+#[test]
+fn a_design_seed_does_not_move_later_single_pr_parts_into_its_project() {
+    let fixture = leftovers();
+    let mut conn = fixture.db.connect().unwrap();
+    crate::left_out_work::store_outcome(
+        &conn,
+        &fixture.split,
+        &ProposedOutcome::File {
+            parts: vec![
+                FollowupPart {
+                    title: "Design the reader migration".into(),
+                    brief: "Split the reader migration into independently reviewable changes.".into(),
+                    fits_one_pr: false,
+                },
+                FollowupPart {
+                    title: "Add the reader metric".into(),
+                    brief: "Add a regression test and the reader metric.".into(),
+                    fits_one_pr: true,
+                },
+            ],
+        },
+    )
+    .unwrap();
+    let tx = conn.transaction().unwrap();
+    let mut pending = PendingEvents::new();
+    crate::left_out_filing::file_candidate_in_tx(&mut pending, &tx, &fixture.split, "human").unwrap();
+    crate::left_out_filing::file_candidate_in_tx(&mut pending, &tx, &fixture.split, "human").unwrap();
+    tx.commit().unwrap();
+    drop(conn);
+    let tasks = created_via(&fixture.db, "candidate:%");
+    assert_eq!(tasks.len(), 2);
+    assert_eq!(tasks[0].kind, TaskKind::Design);
+    assert!(tasks[0].project_id.is_some());
+    assert_eq!(tasks[1].kind, TaskKind::Chore);
+    assert!(tasks[1].project_id.is_none(), "the origin has no project");
+    assert!(blockers(&fixture.db, &tasks[1].id).contains(&tasks[0].id));
+}

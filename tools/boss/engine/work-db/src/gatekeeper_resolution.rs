@@ -2038,6 +2038,9 @@ impl WorkDb {
             }
             Ok(((release_ids, kick), kind, target, detail_obj))
         })?;
+        // This is the owner's previously recorded filing choice, applied after
+        // the coordinator transaction and its no-creation guard have committed.
+        crate::left_out_filing::file_ready(self)?;
         Ok(GatekeeperResolveEffects {
             detail: self.gatekeeper_event_detail(&binding.event_id)?,
             release_execution_ids,
