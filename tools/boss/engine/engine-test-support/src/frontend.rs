@@ -124,6 +124,30 @@ pub fn forbidden(product: &str, project: &str, item: &str) -> Vec<Value> {
         json!({"type": "answer_operator_question", "id": "oq_human", "answer": {"kind": "yes_no", "value": true}}),
         json!({"type": "answer_operator_question", "id": "oq_bypass", "answer": {"kind": "yes_no", "value": true}}),
         json!({"type": "answer_operator_question", "id": "oq_disposition", "answer": {"kind": "multiple_choice", "value": "Archive"}}),
+        // Converted non-gatekeeper mutating requests whose background access is
+        // now declared via `background = false` on define_rpcs!.
+        json!({"type": "accept_candidate", "id": "cand_1"}),
+        json!({"type": "comments_create", "input": {
+            "artifact_id": "art_1",
+            "anchor": {"exact": "text"},
+            "artifact_kind": "doc",
+            "author": "human",
+            "body": "Injected",
+            "doc_version": "v1"
+        }}),
+        json!({"type": "run_automation", "automation_id": "auto_1", "force": true}),
+        json!({"type": "create_decision", "input": {
+            "product_id": product,
+            "body": "Injected",
+            "created_by": "human",
+            "kind": "decided",
+            "title": "Injected"
+        }}),
+        json!({"type": "trunk_set_token", "token": "forged"}),
+        json!({"type": "git_hub_auth_disconnect"}),
+        json!({"type": "sync_product_external_tracker", "product_id": product}),
+        json!({"type": "trigger_pr_review", "pr_number": 1}),
+        json!({"type": "clear_predecessor", "work_item_id": item}),
     ].into_iter().map(|mut request| {
         if let Some(Value::Object(input)) = request.as_object_mut().unwrap().remove("input") {
             request.as_object_mut().unwrap().extend(input);
