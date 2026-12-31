@@ -200,9 +200,8 @@ impl WorkDb {
         max_age_secs: i64,
         now_epoch_secs: i64,
     ) -> Result<Vec<TerminalExecutionRef>> {
-        let conn = self.connect()?;
         let cutoff = now_epoch_secs - max_age_secs;
-        let mut stmt = conn.prepare(
+        self.query_vec(
             // Driven from the runs that ended inside the window, which the
             // partial expression index `work_runs_local_shell_ended_idx`
             // finds directly. Starting from every terminal execution and
@@ -223,18 +222,18 @@ impl WorkDb {
                    LIMIT 1
                )
              ORDER BY e.created_at ASC, e.id ASC",
-        )?;
-        let rows = stmt.query_map(params![cutoff], |row| {
-            let status: String = row.get(2)?;
-            Ok(TerminalExecutionRef {
-                id: row.get(0)?,
-                work_item_id: row.get(1)?,
-                status: status.parse().map_err(|e: String| {
-                    rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, e.into())
-                })?,
-            })
-        })?;
-        collect_rows(rows)
+            params![cutoff],
+            |row| {
+                let status: String = row.get(2)?;
+                Ok(TerminalExecutionRef {
+                    id: row.get(0)?,
+                    work_item_id: row.get(1)?,
+                    status: status.parse().map_err(|e: String| {
+                        rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, e.into())
+                    })?,
+                })
+            },
+        )
     }
 }
 

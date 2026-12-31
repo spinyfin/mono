@@ -1307,7 +1307,6 @@ impl WorkDb {
 
     /// Latest valid project plan for the project's design task.
     pub fn project_plan_for_project(&self, project_id: &str) -> Result<Option<ProjectPlanRecord>> {
-        let conn = self.connect()?;
         let sql = format!(
             "{SELECT_PROJECT_PLAN}
              WHERE design_task_id IN (
@@ -1317,9 +1316,7 @@ impl WorkDb {
              ORDER BY updated_at DESC, design_task_id DESC
              LIMIT 1"
         );
-        conn.query_row(&sql, [project_id], map_project_plan_record)
-            .optional()
-            .map_err(Into::into)
+        self.query_opt(&sql, [project_id], map_project_plan_record)
     }
 
     /// Engine-derived context used when validating a new project plan.

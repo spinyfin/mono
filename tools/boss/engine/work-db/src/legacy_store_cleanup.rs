@@ -43,24 +43,21 @@ impl WorkDb {
     /// Stores still to clean whose last attempt, if any, was at least
     /// `retry_after_secs` ago.
     pub fn pending_legacy_store_cleanups(&self, retry_after_secs: i64) -> Result<Vec<LegacyStoreCleanup>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
+        self.query_vec(
             "SELECT host_id, repo_path, cube_repo_id, attempts FROM legacy_store_cleanups
              WHERE completed_at IS NULL
                AND (last_attempt_at IS NULL OR CAST(last_attempt_at AS INTEGER) <= unixepoch('now') - ?1)
              ORDER BY host_id, repo_path",
-        )?;
-        let rows = stmt
-            .query_map([retry_after_secs], |row| {
+            [retry_after_secs],
+            |row| {
                 Ok(LegacyStoreCleanup {
                     host_id: row.get(0)?,
                     repo_path: PathBuf::from(row.get::<_, String>(1)?),
                     cube_repo_id: row.get(2)?,
                     attempts: row.get(3)?,
                 })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
+            },
+        )
     }
 
     /// Every commit id the engine recorded as pushed to a PR branch: the heads
@@ -69,8 +66,7 @@ impl WorkDb {
     /// from one of them is on the remote, whatever has happened to the branch
     /// since, so none of it is unpublished work.
     pub fn pushed_pr_heads(&self) -> Result<Vec<String>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
+        let heads: Vec<String> = self.query_vec(
             "SELECT DISTINCT head FROM (
                 SELECT pr_head_before AS head FROM work_executions
                 UNION SELECT pr_head_after FROM work_executions
@@ -78,12 +74,9 @@ impl WorkDb {
                 UNION SELECT head_sha_before FROM conflict_resolutions
                 UNION SELECT head_sha_after FROM conflict_resolutions
              ) WHERE head IS NOT NULL AND length(head) = 40",
+            [],
+            |row| row.get(0),
         )?;
-        let heads = stmt
-            .query_map([], |row| row.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        drop(stmt);
-        drop(conn);
         let mut heads: Vec<String> = heads
             .into_iter()
             .map(|head| head.to_ascii_lowercase())
@@ -243,26 +236,23 @@ impl WorkDb {
         host_id: &str,
         repo_path: &Path,
     ) -> Result<Option<LegacyStoreCleanupStatus>> {
-        Ok(self
-            .connect()?
-            .query_row(
-                "SELECT completed_at IS NOT NULL, attempts, last_error, archived_count, forgotten_count, kept_count,
-                        gc_error
-                 FROM legacy_store_cleanups WHERE host_id = ?1 AND repo_path = ?2",
-                params![host_id, path_text(repo_path)?],
-                |row| {
-                    Ok(LegacyStoreCleanupStatus {
-                        completed: row.get(0)?,
-                        attempts: row.get(1)?,
-                        last_error: row.get(2)?,
-                        archived: row.get(3)?,
-                        forgotten: row.get(4)?,
-                        kept: row.get(5)?,
-                        gc_error: row.get(6)?,
-                    })
-                },
-            )
-            .optional()?)
+        self.query_opt(
+            "SELECT completed_at IS NOT NULL, attempts, last_error, archived_count, forgotten_count, kept_count,
+                    gc_error
+             FROM legacy_store_cleanups WHERE host_id = ?1 AND repo_path = ?2",
+            params![host_id, path_text(repo_path)?],
+            |row| {
+                Ok(LegacyStoreCleanupStatus {
+                    completed: row.get(0)?,
+                    attempts: row.get(1)?,
+                    last_error: row.get(2)?,
+                    archived: row.get(3)?,
+                    forgotten: row.get(4)?,
+                    kept: row.get(5)?,
+                    gc_error: row.get(6)?,
+                })
+            },
+        )
     }
 }
 

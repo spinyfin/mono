@@ -157,75 +157,58 @@ impl WorkDb {
 
     /// Every stored turn-timing row for `run_id`, ordered by scope and turn id.
     pub fn run_turn_timings(&self, run_id: &str) -> Result<Vec<StoredRunTurnTiming>> {
-        let conn = self.connect()?;
-        stored_turns_for_run(&conn, run_id)
+        self.query_vec(
+            &format!("{SELECT_TURN_TIMING} WHERE run_id = ?1 ORDER BY transcript_scope, turn_id"),
+            [run_id],
+            map_stored_turn_row,
+        )
     }
 
     /// Capture metadata row for `run_id`, or `None` if turn-timing capture never ran.
     pub fn run_turn_timing_capture(&self, run_id: &str) -> Result<Option<RunTurnTimingCapture>> {
-        let conn = self.connect()?;
-        conn.query_row(
-            "SELECT run_id, subagents_incomplete, recorded_at
-             FROM run_turn_timing_captures
-             WHERE run_id = ?1",
+        self.query_opt(
+            &format!("{SELECT_TURN_TIMING_CAPTURE} WHERE run_id = ?1"),
             [run_id],
-            |row| {
-                Ok(RunTurnTimingCapture {
-                    run_id: row.get(0)?,
-                    subagents_incomplete: row.get::<_, i64>(1)? != 0,
-                    recorded_at: row.get(2)?,
-                })
-            },
+            map_turn_timing_capture,
         )
-        .optional()
-        .map_err(Into::into)
     }
 }
 
-fn stored_turns_for_run(conn: &Connection, run_id: &str) -> Result<Vec<StoredRunTurnTiming>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT run_id, transcript_scope, turn_id, provider, parent_turn_id, is_nested,
-                status, duration_ms, duration_source, start_wall_unix_ms, end_wall_unix_ms,
-                recorded_at
-         FROM run_turn_timings
-         WHERE run_id = ?1
-         ORDER BY transcript_scope, turn_id",
-    )?;
-    let rows = stmt.query_map([run_id], map_stored_turn_row)?;
-    let mut out = Vec::new();
-    for row in rows {
-        out.push(row?);
-    }
-    Ok(out)
-}
-
-fn map_stored_turn_row(row: &Row<'_>) -> rusqlite::Result<StoredRunTurnTiming> {
-    let provider_raw: String = row.get(3)?;
-    let status_raw: String = row.get(6)?;
-    let source_raw: String = row.get(8)?;
-    let provider = TurnTimingProvider::parse(&provider_raw).map_err(|err| {
-        rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, err.into_boxed_dyn_error())
-    })?;
-    let status = TurnTimingStatus::parse(&status_raw).map_err(|err| {
-        rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, err.into_boxed_dyn_error())
-    })?;
-    let duration_source = TurnDurationSource::parse(&source_raw).map_err(|err| {
-        rusqlite::Error::FromSqlConversionFailure(8, rusqlite::types::Type::Text, err.into_boxed_dyn_error())
-    })?;
-    Ok(StoredRunTurnTiming {
-        run_id: row.get(0)?,
-        transcript_scope: row.get(1)?,
-        turn_id: row.get(2)?,
-        provider,
-        parent_turn_id: row.get(4)?,
-        is_nested: row.get::<_, i64>(5)? != 0,
-        status,
-        duration_ms: row.get(7)?,
-        duration_source,
-        start_wall_unix_ms: row.get(9)?,
-        end_wall_unix_ms: row.get(10)?,
-        recorded_at: row.get(11)?,
+fn parse_turn_provider(row: &Row<'_>, index: usize) -> rusqlite::Result<TurnTimingProvider> {
+    let raw: String = row.get(index)?;
+    TurnTimingProvider::parse(&raw).map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, err.into_boxed_dyn_error())
     })
+}
+
+fn parse_turn_status(row: &Row<'_>, index: usize) -> rusqlite::Result<TurnTimingStatus> {
+    let raw: String = row.get(index)?;
+    TurnTimingStatus::parse(&raw).map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, err.into_boxed_dyn_error())
+    })
+}
+
+fn parse_turn_duration_source(row: &Row<'_>, index: usize) -> rusqlite::Result<TurnDurationSource> {
+    let raw: String = row.get(index)?;
+    TurnDurationSource::parse(&raw).map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, err.into_boxed_dyn_error())
+    })
+}
+
+sql_table_mapper! {
+    const SELECT_TURN_TIMING from "run_turn_timings";
+    fn map_stored_turn_row -> StoredRunTurnTiming {
+        run_id, transcript_scope, turn_id, provider: (parse_turn_provider), parent_turn_id, is_nested: flag,
+        status: (parse_turn_status), duration_ms, duration_source: (parse_turn_duration_source), start_wall_unix_ms,
+        end_wall_unix_ms, recorded_at,
+    }
+}
+
+sql_table_mapper! {
+    const SELECT_TURN_TIMING_CAPTURE from "run_turn_timing_captures";
+    fn map_turn_timing_capture -> RunTurnTimingCapture {
+        run_id, subagents_incomplete: flag, recorded_at,
+    }
 }
 
 pub(crate) struct RunActiveTimingTarget<'a> {
@@ -282,14 +265,10 @@ pub(crate) fn project_run_active_timings(
     let captured_ids: Vec<&str> = captures.keys().map(String::as_str).collect();
     let mut turns_by_run: HashMap<String, Vec<StoredRunTurnTiming>> = HashMap::new();
     {
-        let mut stmt = conn.prepare_cached(
-            "SELECT run_id, transcript_scope, turn_id, provider, parent_turn_id, is_nested,
-                    status, duration_ms, duration_source, start_wall_unix_ms, end_wall_unix_ms,
-                    recorded_at
-             FROM run_turn_timings
-             WHERE run_id IN (SELECT value FROM json_each(?1))
-             ORDER BY run_id, transcript_scope, turn_id",
-        )?;
+        let mut stmt = conn.prepare_cached(&format!(
+            "{SELECT_TURN_TIMING} WHERE run_id IN (SELECT value FROM json_each(?1))
+             ORDER BY run_id, transcript_scope, turn_id"
+        ))?;
         let rows = stmt.query_map([query_ensure::id_array(&captured_ids)], map_stored_turn_row)?;
         for row in rows {
             let turn = row?;

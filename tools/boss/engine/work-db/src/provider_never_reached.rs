@@ -7,16 +7,13 @@ impl WorkDb {
     /// is still unfinished. Older runs never qualify, even while unfinished:
     /// a NULL `finished_at` does not show that their worker never launched.
     pub fn current_attempt_run_id(&self, execution_id: &str) -> Result<Option<String>> {
-        let conn = self.connect()?;
-        let newest = conn
-            .query_row(
-                "SELECT id, finished_at IS NULL FROM work_runs
-                 WHERE execution_id = ?1
-                 ORDER BY created_at DESC, rowid DESC LIMIT 1",
-                params![execution_id],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
-            )
-            .optional()?;
+        let newest = self.query_opt(
+            "SELECT id, finished_at IS NULL FROM work_runs
+             WHERE execution_id = ?1
+             ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            params![execution_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
+        )?;
         Ok(newest.and_then(|(run_id, unfinished)| unfinished.then_some(run_id)))
     }
 

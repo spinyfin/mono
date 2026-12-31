@@ -368,8 +368,7 @@ impl WorkDb {
     /// `merge_intent` lifecycle events, and the status moves that happened in
     /// the same operation as a flag change or abandonment.
     pub fn list_task_field_audit(&self, work_item_id: &str) -> Result<Vec<boss_protocol::TaskFieldAuditRow>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
+        self.query_vec(
             "SELECT property, old_value, new_value, actor, basis, changed_at, age_is_lower_bound,
                     reason_code, detail, operation_id, execution_id, failure_stamp, failure_error,
                     execution_ever_ran, item_ever_ran
@@ -380,38 +379,33 @@ impl WorkDb {
                         SELECT operation_id FROM task_status_audit
                         WHERE work_item_id = ?1 AND property IN (?2, ?3, ?4))))
              ORDER BY id",
-        )?;
-        let rows = stmt
-            .query_map(
-                params![
-                    work_item_id,
-                    FLAG_PROPERTIES[0],
-                    FLAG_PROPERTIES[1],
-                    EXECUTION_ABANDONED_PROPERTY,
-                    RECONCILIATION_PROPERTY
-                ],
-                |row| {
-                    Ok(boss_protocol::TaskFieldAuditRow {
-                        property: row.get(0)?,
-                        old_value: row.get(1)?,
-                        new_value: row.get(2)?,
-                        actor: row.get(3)?,
-                        basis: row.get(4)?,
-                        changed_at: row.get(5)?,
-                        age_is_lower_bound: row.get(6)?,
-                        reason_code: row.get(7)?,
-                        detail: row.get(8)?,
-                        operation_id: row.get(9)?,
-                        execution_id: row.get(10)?,
-                        failure_stamp: row.get(11)?,
-                        failure_error: row.get(12)?,
-                        execution_ever_ran: row.get(13)?,
-                        item_ever_ran: row.get(14)?,
-                    })
-                },
-            )?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
+            params![
+                work_item_id,
+                FLAG_PROPERTIES[0],
+                FLAG_PROPERTIES[1],
+                EXECUTION_ABANDONED_PROPERTY,
+                RECONCILIATION_PROPERTY
+            ],
+            |row| {
+                Ok(boss_protocol::TaskFieldAuditRow {
+                    property: row.get(0)?,
+                    old_value: row.get(1)?,
+                    new_value: row.get(2)?,
+                    actor: row.get(3)?,
+                    basis: row.get(4)?,
+                    changed_at: row.get(5)?,
+                    age_is_lower_bound: row.get(6)?,
+                    reason_code: row.get(7)?,
+                    detail: row.get(8)?,
+                    operation_id: row.get(9)?,
+                    execution_id: row.get(10)?,
+                    failure_stamp: row.get(11)?,
+                    failure_error: row.get(12)?,
+                    execution_ever_ran: row.get(13)?,
+                    item_ever_ran: row.get(14)?,
+                })
+            },
+        )
     }
 
     /// Record a durable review-guide view observation in `task_status_audit`.

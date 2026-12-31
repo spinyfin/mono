@@ -61,20 +61,18 @@ impl WorkDb {
     }
 
     pub fn pending_remote_input_cleanups(&self) -> Result<Vec<PendingRemoteInputCleanup>> {
-        let conn = self.connect()?;
-        let mut statement = conn.prepare("SELECT value FROM metadata WHERE substr(key, 1, ?1) = ?2")?;
-        let rows = statement.query_map(params![KEY_PREFIX.len(), KEY_PREFIX], |row| row.get::<_, String>(0))?;
-        let mut pending = Vec::new();
-        for row in rows {
-            let raw = row?;
-            // Rows that do not decode as a PendingRemoteInputCleanup are skipped
-            // and left in place: without an attempt id there is no directory
-            // this pass can safely remove.
-            if let Ok(item) = serde_json::from_str(&raw) {
-                pending.push(item);
-            }
-        }
-        Ok(pending)
+        let rows: Vec<String> = self.query_vec(
+            "SELECT value FROM metadata WHERE substr(key, 1, ?1) = ?2",
+            params![KEY_PREFIX.len(), KEY_PREFIX],
+            |row| row.get(0),
+        )?;
+        // Rows that do not decode as a PendingRemoteInputCleanup are skipped
+        // and left in place: without an attempt id there is no directory
+        // this pass can safely remove.
+        Ok(rows
+            .into_iter()
+            .filter_map(|raw| serde_json::from_str(&raw).ok())
+            .collect())
     }
 
     pub fn pending_remote_input_cleanups_for_execution(

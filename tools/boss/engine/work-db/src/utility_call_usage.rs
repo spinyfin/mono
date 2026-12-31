@@ -32,7 +32,7 @@
 use anyhow::{Result, bail};
 use boss_engine_storage_values::CostRunRecord;
 use boss_usage_report::{RecordedDriver, UTILITY_CALL_ID_PREFIX, UTILITY_CALL_KIND_PREFIX, UsageRunRecord};
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, Row, params};
 
 use super::WorkDb;
 
@@ -120,14 +120,11 @@ impl WorkDb {
     /// recorded against that PR, which is the chain's root. `None` for a PR no
     /// task owns.
     pub fn task_owning_pr(&self, pr_url: &str) -> Result<Option<String>> {
-        self.connect()?
-            .query_row(
-                "SELECT id FROM tasks WHERE pr_url = ?1 ORDER BY created_at ASC, id ASC LIMIT 1",
-                [pr_url],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(Into::into)
+        self.query_opt(
+            "SELECT id FROM tasks WHERE pr_url = ?1 ORDER BY created_at ASC, id ASC LIMIT 1",
+            [pr_url],
+            |row| row.get(0),
+        )
     }
 
     /// Record one utility-model response. Repeating a `call_id` is a no-op that

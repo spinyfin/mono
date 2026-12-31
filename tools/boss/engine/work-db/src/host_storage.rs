@@ -162,10 +162,7 @@ fn replace_auto_capabilities(conn: &Connection, host_id: &str, caps: &[String]) 
 #[work_db_boundary::instrument]
 impl WorkDb {
     pub fn list_hosts(&self) -> Result<Vec<Host>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(&format!("{SELECT_HOST} ORDER BY created_at ASC, id ASC"))?;
-        let rows = stmt.query_map([], map_host)?;
-        collect_rows(rows)
+        self.query_vec(&format!("{SELECT_HOST} ORDER BY created_at ASC, id ASC"), [], map_host)
     }
 
     pub fn get_host(&self, id: &str) -> Result<Option<Host>> {
@@ -337,21 +334,11 @@ impl WorkDb {
     }
 
     pub fn list_host_capabilities(&self, host_id: &str) -> Result<Vec<HostCapability>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
-            "SELECT host_id, capability, source
-             FROM host_capabilities
-             WHERE host_id = ?1
-             ORDER BY source ASC, capability ASC",
-        )?;
-        let rows = stmt.query_map(params![host_id], |row| {
-            Ok(HostCapability {
-                host_id: row.get(0)?,
-                capability: row.get(1)?,
-                source: row.get(2)?,
-            })
-        })?;
-        collect_rows(rows)
+        self.query_vec(
+            &format!("{SELECT_HOST_CAPABILITY} WHERE host_id = ?1 ORDER BY source ASC, capability ASC"),
+            params![host_id],
+            map_host_capability,
+        )
     }
 
     /// Replace every `auto`-sourced capability on `host_id` with `caps`,
@@ -463,16 +450,14 @@ impl WorkDb {
     /// host is *not* gated by this count (the worker pool bounds local
     /// concurrency), so the coordinator overrides its slot to free.
     pub fn active_runs_per_host(&self) -> Result<HashMap<String, i64>> {
-        let conn = self.connect()?;
-        let mut stmt =
-            conn.prepare("SELECT host_id, COUNT(*) FROM work_runs WHERE status = 'active' GROUP BY host_id")?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
-        let mut out = HashMap::new();
-        for row in rows {
-            let (host_id, count) = row?;
-            out.insert(host_id, count);
-        }
-        Ok(out)
+        Ok(self
+            .query_vec(
+                "SELECT host_id, COUNT(*) FROM work_runs WHERE status = 'active' GROUP BY host_id",
+                [],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+            )?
+            .into_iter()
+            .collect())
     }
 
     /// Union of required capabilities recorded against any of the given
@@ -509,9 +494,11 @@ sql_table_mapper! {
     }
 }
 
-fn collect_rows<T>(rows: impl Iterator<Item = rusqlite::Result<T>>) -> Result<Vec<T>> {
-    rows.collect::<rusqlite::Result<Vec<T>>>()
-        .context("host_registry row collection")
+sql_table_mapper! {
+    const SELECT_HOST_CAPABILITY from "host_capabilities";
+    fn map_host_capability -> HostCapability {
+        host_id, capability, source,
+    }
 }
 
 // ── Utilities ─────────────────────────────────────────────────────────────────

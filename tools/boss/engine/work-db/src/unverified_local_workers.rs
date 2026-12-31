@@ -10,7 +10,6 @@
 //! No state of one execution gates dispatch of any other.
 
 use anyhow::Result;
-use rusqlite::OptionalExtension;
 
 use super::WorkDb;
 
@@ -30,8 +29,7 @@ impl WorkDb {
     /// their worker has already exited by design or has not started yet, matching
     /// [`boss_protocol::ExecutionStatus::is_live`].
     pub fn local_workers_without_tmux_identity(&self) -> Result<Vec<(String, String)>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
+        self.query_vec(
             "SELECT e.id, e.work_item_id FROM work_executions e
              JOIN work_runs r ON r.id = (
                  SELECT latest.id FROM work_runs latest WHERE latest.execution_id = e.id
@@ -41,10 +39,9 @@ impl WorkDb {
                     OR (e.status = 'orphaned' AND e.last_error = ?1 AND e.cube_lease_id IS NOT NULL))
                AND r.host_id = 'local'
                AND (r.tmux_session_name IS NULL OR r.tmux_spawn_token IS NULL OR r.tmux_server_label IS NULL)",
-        )?;
-        stmt.query_map([INTERRUPTED_SPAWN_REASON], |row| Ok((row.get(0)?, row.get(1)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(Into::into)
+            [INTERRUPTED_SPAWN_REASON],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
     }
 
     /// Epoch seconds of the newest durable write (`created_at`, `started_at`,
@@ -52,9 +49,9 @@ impl WorkDb {
     /// no local run exists. Used at startup to prove a pre-reboot run dead
     /// even if its recorded pid has since been recycled by the OS.
     pub fn latest_local_run_last_write_epoch(&self, execution_id: &str) -> Result<Option<i64>> {
-        let conn = self.connect()?;
-        conn.query_row(
-            "SELECT MAX(
+        Ok(self
+            .query_opt(
+                "SELECT MAX(
                  CAST(created_at AS INTEGER),
                  CAST(COALESCE(started_at, '0') AS INTEGER),
                  CAST(COALESCE(finished_at, '0') AS INTEGER)
@@ -62,12 +59,10 @@ impl WorkDb {
              WHERE execution_id = ?1 AND host_id = 'local'
              ORDER BY created_at DESC, id DESC
              LIMIT 1",
-            [execution_id],
-            |row| row.get::<_, Option<i64>>(0),
-        )
-        .optional()
-        .map(Option::flatten)
-        .map_err(Into::into)
+                [execution_id],
+                |row| row.get::<_, Option<i64>>(0),
+            )?
+            .flatten())
     }
 
     /// Terminalize one execution whose spawn was interrupted by an engine

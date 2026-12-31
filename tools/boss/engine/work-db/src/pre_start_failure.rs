@@ -153,7 +153,6 @@ impl WorkDb {
     /// an attention-only hold whose status is `blocked`) from aborting the
     /// whole listing as a NULL bool.
     pub fn list_positioning_holds(&self) -> Result<Vec<PositioningHold>> {
-        let conn = self.connect()?;
         let refused = WORKSPACE_POSITIONING_REFUSED;
         let sql = format!(
             "{walk}
@@ -181,16 +180,14 @@ impl WorkDb {
                  )"
             )),
         );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map([], |row| {
+        self.query_vec(&sql, [], |row| {
             Ok(PositioningHold {
                 work_item_id: row.get(0)?,
                 restarts: row.get(1)?,
                 pr_url: row.get(2)?,
                 terminal: row.get(3)?,
             })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
     }
 
     /// Lower the positioning hold on `work_item_id` (attention and, for a row the

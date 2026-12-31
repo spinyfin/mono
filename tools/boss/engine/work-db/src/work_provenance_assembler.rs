@@ -24,6 +24,7 @@ use rusqlite::{Connection, params};
 use crate::Result;
 use crate::query_ensure::id_array;
 use crate::schema_init::table_exists;
+use crate::sql_table_mapper;
 
 #[derive(Clone, bon::Builder)]
 #[builder(on(String, into))]
@@ -736,12 +737,15 @@ fn load_referenced_work_items(
 ) -> Result<()> {
     if !ref_item_ids.is_empty() {
         let vec: Vec<&str> = ref_item_ids.iter().map(String::as_str).collect();
-        let mut stmt = conn.prepare_cached(
-            "SELECT t.id, t.short_id, t.product_id, p.slug, t.name, t.pr_url, t.deleted_at
-             FROM tasks t
-             LEFT JOIN products p ON p.id = t.product_id
-             WHERE t.id IN (SELECT value FROM json_each(?1))",
-        )?;
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {WORK_ITEM_REF_COLUMNS} FROM (
+                 SELECT t.id, t.short_id, t.product_id, p.slug AS product_slug, t.name, t.pr_url,
+                        (t.deleted_at IS NOT NULL) AS deleted
+                 FROM tasks t
+                 LEFT JOIN products p ON p.id = t.product_id
+                 WHERE t.id IN (SELECT value FROM json_each(?1))
+             )"
+        ))?;
         for row in stmt.query_map([id_array(&vec)], map_ref_row)? {
             let item = row?;
             if let Some(short) = item.short_id {
@@ -757,13 +761,16 @@ fn load_referenced_work_items(
                 by_product.entry(prod.as_str()).or_default().push(*short);
             }
         }
-        let mut stmt = conn.prepare_cached(
-            "SELECT t.id, t.short_id, t.product_id, p.slug, t.name, t.pr_url, t.deleted_at
-             FROM tasks t
-             LEFT JOIN products p ON p.id = t.product_id
-             WHERE t.product_id = ?1
-               AND t.short_id IN (SELECT value FROM json_each(?2))",
-        )?;
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {WORK_ITEM_REF_COLUMNS} FROM (
+                 SELECT t.id, t.short_id, t.product_id, p.slug AS product_slug, t.name, t.pr_url,
+                        (t.deleted_at IS NOT NULL) AS deleted
+                 FROM tasks t
+                 LEFT JOIN products p ON p.id = t.product_id
+                 WHERE t.product_id = ?1
+                   AND t.short_id IN (SELECT value FROM json_each(?2))
+             )"
+        ))?;
         for (product_id, shorts) in by_product {
             let shorts_json = serde_json::to_string(&shorts)?;
             for row in stmt.query_map(params![product_id, shorts_json], map_ref_row)? {
@@ -778,16 +785,11 @@ fn load_referenced_work_items(
     Ok(())
 }
 
-fn map_ref_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<WorkItemRefRow> {
-    Ok(WorkItemRefRow {
-        id: r.get(0)?,
-        short_id: r.get(1)?,
-        product_id: r.get(2)?,
-        product_slug: r.get(3)?,
-        name: r.get(4)?,
-        pr_url: r.get::<_, Option<String>>(5)?.filter(|s| !s.is_empty()),
-        deleted: r.get::<_, Option<String>>(6)?.is_some(),
-    })
+sql_table_mapper! {
+    const WORK_ITEM_REF_COLUMNS columns;
+    fn map_ref_row -> WorkItemRefRow {
+        id, short_id, product_id, product_slug, name, pr_url: nonempty, deleted: flag,
+    }
 }
 
 fn work_item_source(id: &str, pf: &Prefetch) -> (WorkProvenanceSource, String) {
