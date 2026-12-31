@@ -46,7 +46,7 @@ pub fn evaluate_merge_gates(
     let Some(pr_url) = task.pr_url.as_deref().map(str::trim).filter(|url| !url.is_empty()) else {
         return Err((
             MergeRefusalReason::NoPullRequest,
-            "This item has no pull request to merge; wait for a pull request to be created.".to_owned(),
+            "This card has no PR to merge; wait for a PR to be created.".to_owned(),
         ));
     };
     if task.review_required_state.as_deref() == Some("changes_requested")
@@ -91,7 +91,7 @@ pub fn evaluate_merge_gates(
             ),
             _ => (
                 MergeRefusalReason::NotInReview,
-                "This pull request is not ready for review; wait until it returns to Review before merging.",
+                "This PR is not ready for review; wait until it returns to Review before merging.",
             ),
         };
         return Err((reason, message.to_owned()));
@@ -142,27 +142,26 @@ pub fn evaluate_merge_gates(
     let mechanism = MergeMechanism::parse(facts.merge_mechanism).map_err(|_| {
         (
             MergeRefusalReason::MergeMechanismUnavailable,
-            "This pull request could not be prepared for merging; check the product’s merge settings.".to_owned(),
+            "This PR could not be prepared for merging; check the product’s merge settings.".to_owned(),
         )
     })?;
     if matches!(mechanism, MergeMechanism::TrunkQueue { .. }) && boss_pr_reference::parse_pr_url_parts(pr_url).is_none()
     {
         return Err((
             MergeRefusalReason::NoPullRequest,
-            "This item has an invalid pull request link; correct it before merging.".to_owned(),
+            "This card has an invalid PR link; correct it before merging.".to_owned(),
         ));
     }
     if matches!(facts.queue, QueueGate::OtherPullRequest) {
         return Err((
             MergeRefusalReason::QueueWithdrawalPending,
-            "Another pull request still has a merge request on this item; wait for it to clear before merging."
-                .to_owned(),
+            "Another PR still has a merge request on this card; cancel that request before merging this PR.".to_owned(),
         ));
     }
     if matches!(facts.queue, QueueGate::Withdrawing) {
         return Err((
             MergeRefusalReason::QueueWithdrawalPending,
-            "This pull request is still leaving the merge queue; try again shortly.".to_owned(),
+            "This PR is still leaving the merge queue; try again shortly.".to_owned(),
         ));
     }
     if has_conflict && !facts.auto_pr_maintenance_enabled {
