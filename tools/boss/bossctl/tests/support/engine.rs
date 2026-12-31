@@ -32,7 +32,6 @@ struct TestRuntime {
     state_root: PathBuf,
     live_metrics: Arc<std::sync::Mutex<Vec<MetricLiveEntry>>>,
     retention_calls: RetentionCalls,
-    retention_report: Arc<std::sync::Mutex<RetentionPassReport>>,
 }
 
 fn reset_live_entries(entries: &mut [MetricLiveEntry], name: Option<&str>) -> (u64, u64) {
@@ -120,101 +119,10 @@ impl OperatorRuntime for TestRuntime {
         dry_run: bool,
     ) -> Result<RetentionPassReport, Box<Status>> {
         self.retention_calls.lock().unwrap().push((target, policy, dry_run));
-        let duration = |secs: i64| std::time::Duration::from_secs(u64::try_from(secs).unwrap_or(0));
-        let report = match target {
-            RetentionPassTarget::Executions => {
-                let policy = policy.unwrap_or(RetentionPassPolicy {
-                    max_age_secs: boss_engine::work::DEFAULT_RETENTION_MAX_AGE_SECS,
-                    max_total_bytes: 0,
-                    keep_per_work_item: boss_engine::work::DEFAULT_RETENTION_KEEP_PER_WORK_ITEM,
-                });
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|duration| duration.as_secs() as i64)
-                    .unwrap_or(0);
-                let outcome = self
-                    .db
-                    .prune_terminal_executions(
-                        boss_engine::work::ExecutionRetentionPolicy {
-                            max_age_secs: policy.max_age_secs,
-                            keep_per_work_item: policy.keep_per_work_item,
-                        },
-                        now,
-                        dry_run,
-                    )
-                    .map_err(|error| Box::new(Status::internal(format!("{error:#}"))))?;
-                RetentionPassReport {
-                    deleted: outcome.deleted,
-                    driver_homes_reclaimed: outcome.driver_homes_reclaimed,
-                    ..RetentionPassReport::default()
-                }
-            }
-            RetentionPassTarget::Attachments => {
-                let policy = match policy {
-                    Some(policy) => boss_engine::attachments::AttachmentRetentionPolicy::new(
-                        duration(policy.max_age_secs),
-                        policy.max_total_bytes,
-                    ),
-                    None => boss_engine::attachments::AttachmentRetentionPolicy::default(),
-                };
-                let store = boss_engine::attachments::AttachmentStore::under_state_root(&self.state_root);
-                let outcome = boss_engine::attachment_retention_sweep::run_one_pass_with_policy(
-                    &self.db, &store, &policy, dry_run,
-                )
-                .await;
-                RetentionPassReport {
-                    scanned: outcome.scanned,
-                    reclaimed_rows: outcome.reclaimed_rows,
-                    deleted_blobs: outcome.deleted_blobs,
-                    reclaimed_bytes: outcome.reclaimed_bytes,
-                    skipped_live: outcome.skipped_live,
-                    kept_in_policy: outcome.kept_in_policy,
-                    orphans_deleted: outcome.orphans_deleted,
-                    errors: outcome.errors,
-                    ..RetentionPassReport::default()
-                }
-            }
-            RetentionPassTarget::CodexHomes => {
-                run_test_harness_retention(&self.db, boss_engine::driver::HARNESS_CODEX, policy, dry_run).await
-            }
-            RetentionPassTarget::GrokHomes => {
-                run_test_harness_retention(&self.db, boss_engine::driver::HARNESS_GROK, policy, dry_run).await
-            }
-            RetentionPassTarget::AgyHomes => {
-                run_test_harness_retention(&self.db, boss_engine::driver::HARNESS_AGY, policy, dry_run).await
-            }
-        };
-        *self.retention_report.lock().unwrap() = report;
-        Ok(report)
-    }
-}
-
-async fn run_test_harness_retention(
-    db: &WorkDb,
-    harness: &str,
-    policy: Option<RetentionPassPolicy>,
-    dry_run: bool,
-) -> RetentionPassReport {
-    let spec = boss_engine::home_retention_sweep::spec_for_harness(harness).unwrap();
-    let policy = match policy {
-        Some(policy) => boss_engine::driver_home_retention::RetentionPolicy::new(
-            std::time::Duration::from_secs(u64::try_from(policy.max_age_secs).unwrap_or(0)),
-            policy.max_total_bytes,
-        ),
-        None => spec.policy_from_env(),
-    };
-    let outcome = boss_engine::home_retention_sweep::run_harness_pass_with_policy(db, spec, &policy, dry_run).await;
-    RetentionPassReport {
-        scanned: outcome.scanned,
-        deleted: outcome.deleted,
-        already_absent: outcome.already_absent,
-        deleted_bytes: outcome.deleted_bytes,
-        skipped_live: outcome.skipped_live,
-        kept_in_policy: outcome.kept_in_policy,
-        errors: outcome.errors,
-        kept_for_transcripts: outcome.kept_for_transcripts,
-        kept_for_transcripts_bytes: outcome.kept_for_transcripts_bytes,
-        ..RetentionPassReport::default()
+        let store = boss_engine::attachments::AttachmentStore::under_state_root(&self.state_root);
+        boss_engine::retention_pass::dispatch(&self.db, &store, target, policy, dry_run)
+            .await
+            .map_err(|error| Box::new(Status::internal(format!("{error:#}"))))
     }
 }
 
@@ -254,7 +162,6 @@ impl Engine {
         let flags = Arc::new(FeatureFlagsStore::new(dir.join("flags.toml")));
         let reads = Arc::new(AtomicUsize::new(0));
         let retention_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let retention_report = Arc::new(std::sync::Mutex::new(RetentionPassReport::default()));
         let (_status_tx, status_rx) = watch::channel(EngineStatus {
             health: EngineHealth::Healthy as i32,
             engine_version: "test-engine".into(),
@@ -267,7 +174,6 @@ impl Engine {
             state_root: dir.to_path_buf(),
             live_metrics: live_metrics.clone(),
             retention_calls: retention_calls.clone(),
-            retention_report: retention_report.clone(),
         }));
         let server = ClientServer::start_with_coordinator(
             ClientServerStart::builder()

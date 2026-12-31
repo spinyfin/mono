@@ -9,6 +9,7 @@ anyhow = { workspace = true }
 async-trait = { workspace = true }
 bon = { workspace = true }
 boss-client-grpc = { path = "../client-grpc" }
+boss-engine-storage-values = { path = "../storage-values" }
 boss-feature-flags = { path = "../feature-flags" }
 boss-protocol = { path = "../../protocol" }
 boss-protocol-client = { path = "../../protocol-client" }

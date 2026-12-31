@@ -6,6 +6,7 @@ exports_files(["Cargo.toml"])
 DEPS = [
     "//tools/boss/engine/client-grpc",
     "//tools/boss/engine/feature-flags",
+    "//tools/boss/engine/storage-values",
     "//tools/boss/engine/work-db",
     "//tools/boss/protocol",
     "//tools/boss/protocol-client:protocol-client-operator",

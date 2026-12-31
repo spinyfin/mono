@@ -349,9 +349,8 @@ enum Command {
     },
     /// Inspect and reclaim stored screenshot evidence (`boss attach`).
     ///
-    /// `list` reads `state.db` directly (same resolution as
-    /// `comments`/`hosts`), so it works even when the engine is wedged and is
-    /// the way to find what is stored when the evidence HTTP surface is not
+    /// `list` reads `state.db` directly, so it works even when the engine is
+    /// wedged and is the way to find what is stored when the evidence HTTP surface is not
     /// running. `sweep` is on-demand retention: age window plus a
     /// total-bytes backstop, mirroring `codex-homes`/`grok-homes`. A running
     /// engine already sweeps on its own schedule; this verb runs it on
@@ -1031,8 +1030,8 @@ enum WorkAction {
     Cancel { execution_id: String },
     /// Full execution history for a work item — every `work_executions`
     /// row regardless of status, oldest first, with the host each one
-    /// ran on. Reads `state.db` directly (same resolution as
-    /// `metrics`/`hosts`), so it works even when the engine is wedged.
+    /// ran on. Reads `state.db` directly, so it works even when the engine is
+    /// wedged.
     /// Exec ids are ready to paste into `bossctl dispatch diagnose`.
     /// Includes the item's durable reconciliation history, even for attempts
     /// whose execution rows have been removed by retention.
@@ -1065,8 +1064,7 @@ enum ProposalsAction {
     /// Shows the full ledger — including `rejected`/`expired` history —
     /// per the design's §"UI visibility and provenance": the ledger is
     /// CLI-inspectable even though it gets no app-side UI surface. Reads
-    /// `state.db` directly (same resolution as `metrics`/`hosts`), so it
-    /// works even when the engine is wedged.
+    /// `state.db` directly, so it works even when the engine is wedged.
     List {
         /// Restrict to proposals filed against this execution.
         #[arg(long)]

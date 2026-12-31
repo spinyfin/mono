@@ -27,6 +27,7 @@ pub mod progression;
 pub mod provider_credits;
 pub mod provider_requests;
 pub mod retention_defaults;
+pub mod retention_pass;
 pub mod turn_timing;
 pub mod work_item_history;
 pub mod worker_kind;
