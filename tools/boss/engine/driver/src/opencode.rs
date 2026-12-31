@@ -26,12 +26,16 @@ mod openrouter_tests;
 pub mod profile;
 mod progress;
 #[cfg(test)]
+mod progress_batching_tests;
+#[cfg(test)]
 mod tests;
 mod transcript;
 
 pub use home::{OpencodeProvisionOptions, OpencodeRuntimeState};
 pub use launch_scope::check_launch_scope;
 pub use profile::{BEDROCK_PROFILE, OPENROUTER_PROFILE, OpencodeModelSpec, OpencodeProviderProfile};
+
+static TEXT_PROGRESS_BATCHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 static DURABLE_PROGRESS_ROOT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 static SKIP_LOW_REASONING_EFFORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -68,6 +72,10 @@ pub fn set_bedrock_opencode_skip_low_reasoning_effort_enabled(enabled: bool) {
 
 /// Mirror the OpenCode runtime kill switches from the engine flag store.
 pub fn set_runtime_flags(flags: &boss_feature_flags::FeatureFlagsStore) {
+    TEXT_PROGRESS_BATCHING.store(
+        flags.is_enabled(boss_feature_flags::OPENCODE_TEXT_PROGRESS_BATCHING_FLAG),
+        std::sync::atomic::Ordering::Release,
+    );
     set_durable_progress_root_enabled(flags.is_enabled(boss_feature_flags::OPENCODE_DURABLE_PROGRESS_ROOT_FLAG));
     set_bedrock_opencode_skip_low_reasoning_effort_enabled(
         flags.is_enabled(boss_feature_flags::BEDROCK_OPENCODE_SKIP_LOW_REASONING_EFFORT_FLAG),

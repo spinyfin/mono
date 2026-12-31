@@ -134,16 +134,14 @@ impl SessionSink {
     }
 }
 
-/// Log before awaiting the write: shutdown may cancel it in the middle of a
-/// frame. Samples are bounded raw bytes, not UTF-8 slices, so a multibyte
-/// character at either boundary is harmless.
+/// Log routing metadata before awaiting a potentially cancelled write.
 pub fn log_write_started(session_id: &str, line: &str) {
-    let bytes = line.as_bytes();
+    let summary = EnvelopeSummary::from_line(line);
     tracing::info!(
         session_id,
-        length_bytes = bytes.len(),
-        prefix_bytes = ?&bytes[..bytes.len().min(128)],
-        suffix_bytes = ?&bytes[bytes.len().saturating_sub(128)..],
+        length_bytes = summary.size_bytes,
+        kind = %summary.kind,
+        topic = ?summary.topic,
         "frontend frame write started"
     );
 }
