@@ -1177,6 +1177,7 @@ dependencies = [
  "boss-frame-lanes",
  "boss-gh-telemetry",
  "boss-github",
+ "boss-http-retry",
  "boss-log-files",
  "boss-merge-request",
  "boss-metrics",

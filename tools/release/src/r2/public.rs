@@ -82,7 +82,7 @@ async fn fetch_bytes_with_backoff(url: &str, base_backoff: Duration) -> Result<O
             }
         },
         |err| matches!(err, FetchError::Retryable(_)),
-        |_err, attempt| http_retry::exponential_delay(base_backoff, Duration::MAX, attempt.saturating_sub(1)),
+        |_err, attempt| base_backoff.saturating_mul(attempt),
         |attempt, max_attempts, err, delay| {
             if let FetchError::Retryable(last_error) = err {
                 eprintln!(
@@ -143,7 +143,7 @@ async fn download_file_with_config(
             }
         },
         |error| error.downcast_ref::<NonRetryableDownload>().is_none(),
-        |_error, attempt| http_retry::exponential_delay(base_backoff, Duration::MAX, attempt.saturating_sub(1)),
+        |_error, attempt| base_backoff.saturating_mul(attempt),
         |attempt, max_attempts, error, delay| {
             eprintln!(
                 "R2 download attempt {attempt}/{max_attempts} failed: {error:#}; retrying in {}s",

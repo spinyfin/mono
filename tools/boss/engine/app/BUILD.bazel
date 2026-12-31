@@ -94,6 +94,7 @@ APP_DEPS = [
     "//tools/boss/gh_telemetry",
     "//tools/boss/engine/capture",
     "//tools/boss/github",
+    "//tools/boss/http_retry",
     "//tools/boss/credential-store",
     "//tools/boss/log-files",
     "//tools/boss/protocol",
