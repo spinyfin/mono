@@ -13,6 +13,12 @@ final class CoordinatorChatNativeRowGeometry {
     private var rows: [String: Row] = [:]
     private(set) var hasBeenUsed = false
 
+    /// Number of currently live mounted transcript rows (weak references
+    /// still alive). Zero-allocation count for responsiveness diagnostics.
+    var mountedCount: Int {
+        rows.values.reduce(0) { $0 + ($1.view != nil ? 1 : 0) }
+    }
+
     func view(_ id: String) -> NSView? { rows[id]?.view }
 
     func note(_ id: String, view: NSView, mounted: Bool) {

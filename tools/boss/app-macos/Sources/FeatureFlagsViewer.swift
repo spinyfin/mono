@@ -15,8 +15,6 @@ import SwiftUI
 /// `work_error` channel.
 struct FeatureFlagsViewer: View {
     @EnvironmentObject private var chatModel: ChatViewModel
-    @AppStorage(MainThreadStallMonitor.enabledKey, store: BossDefaults.store)
-    private var stallMonitoring: Bool = false
     @AppStorage(EngineProcessController.lockRecoveryEnabledKey, store: BossDefaults.store)
     private var lockRecoveryEnabled: Bool = true
     @FocusState private var searchFocused: Bool
@@ -167,13 +165,6 @@ struct FeatureFlagsViewer: View {
     private var appLocalCandidates: [FeatureFlagFilter.Candidate] {
         [
             FeatureFlagFilter.Candidate(
-                name: MainThreadStallMonitor.enabledKey,
-                description: AppFeatureFlagsSection.flagDescription,
-                category: "app (local)",
-                defaultEnabled: false,
-                enabled: stallMonitoring
-            ),
-            FeatureFlagFilter.Candidate(
                 name: EngineProcessController.lockRecoveryEnabledKey,
                 description: AppFeatureFlagsSection.lockRecoveryDescription,
                 category: "app (local)",
@@ -214,21 +205,10 @@ struct FeatureFlagsViewer: View {
 /// not engine state). These take effect immediately without a restart.
 private struct AppFeatureFlagsSection: View {
     let visibleKeys: Set<String>
-    /// Master switch for [[MainThreadStallMonitor]]. Default off = zero cost
-    /// (no timers, no watchdog queue). Live start/stop is applied by
-    /// AppDelegate's UserDefaults observer — no relaunch required.
-    @AppStorage(MainThreadStallMonitor.enabledKey, store: BossDefaults.store) private var stallMonitoring: Bool = false
     @AppStorage(EngineProcessController.lockRecoveryEnabledKey, store: BossDefaults.store) private var lockRecoveryEnabled: Bool = true
-
-    static let flagDescription =
-        "Main-thread hang watchdog. When ON, samples heartbeats and records stalls with backtraces (UI Stalls window, Cmd-Shift-U). Default OFF: no timers and no watchdog queue."
 
     static let lockRecoveryDescription =
         "When engine launch fails because the instance lock is held, adopt a healthy compatible lock holder or retry with backoff. Default ON."
-
-    private var showStallMonitoring: Bool {
-        visibleKeys.contains(MainThreadStallMonitor.enabledKey)
-    }
 
     private var showLockRecovery: Bool {
         visibleKeys.contains(EngineProcessController.lockRecoveryEnabledKey)
@@ -241,18 +221,6 @@ private struct AppFeatureFlagsSection: View {
                 .foregroundStyle(.secondary)
                 .tracking(0.5)
             VStack(spacing: 0) {
-                if showStallMonitoring {
-                    appFlagRow(
-                        name: MainThreadStallMonitor.enabledKey,
-                        description: Self.flagDescription,
-                        defaultEnabled: false,
-                        isOn: $stallMonitoring
-                    )
-                }
-                if showStallMonitoring && showLockRecovery {
-                    Divider()
-                        .padding(.leading, 12)
-                }
                 if showLockRecovery {
                     appFlagRow(
                         name: EngineProcessController.lockRecoveryEnabledKey,

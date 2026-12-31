@@ -17,6 +17,7 @@ mod logs;
 mod pause_history;
 mod progression;
 mod stream_integrity;
+mod ui_stalls_summary;
 
 pub fn run() -> ExitCode {
     let cli = OfflineCli::parse();
@@ -84,6 +85,7 @@ async fn dispatch(cli: OfflineCli) -> Result<()> {
             fields,
             execution_id,
             state_root,
+            summary,
         }) => {
             let query = logs::LogsQuery {
                 tail,
@@ -95,7 +97,9 @@ async fn dispatch(cli: OfflineCli) -> Result<()> {
                 fields,
                 execution_id,
             };
-            if follow {
+            if summary {
+                logs::logs_summary(json, source, state_root, query)
+            } else if follow {
                 logs::logs_follow(source, state_root, query).await
             } else {
                 logs::logs_tail(json, source, state_root, query)

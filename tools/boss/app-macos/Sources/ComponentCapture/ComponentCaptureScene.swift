@@ -109,6 +109,7 @@ enum ComponentCaptureRegistry {
         WorkHistoryComponentScene.scene,
         ActivityFeedComponentScene.scene,
         DiagnosticsComponentScene.scene,
+        UIStallsComponentScene.scene,
         WindowMenuComponentScene.scene,
         DoneHistoryComponentScene.scene,
         CIContinuationComponentScene.scene,

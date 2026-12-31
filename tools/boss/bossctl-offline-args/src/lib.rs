@@ -81,6 +81,11 @@ pub struct LogsArgs {
     /// `$HOME/Library/Application Support/Boss`).
     #[arg(long)]
     pub state_root: Option<PathBuf>,
+    /// Aggregate records by app version for side-by-side release comparison
+    /// (supported for `ui-stalls`). Scans all matching records rather than
+    /// capping at `--tail 50`.
+    #[arg(long)]
+    pub summary: bool,
 }
 
 #[derive(Args, Debug)]
@@ -227,6 +232,10 @@ pub enum LogSource {
     /// App + engine population-timing day files under `diagnostics/`.
     #[value(name = "population-timing")]
     PopulationTiming,
+    /// `diagnostics/ui-stalls-YYYY-MM-DD.jsonl` — macOS app responsiveness
+    /// summaries and main-thread freeze episodes.
+    #[value(name = "ui-stalls")]
+    UiStalls,
 }
 
 impl std::fmt::Display for LogSource {
@@ -237,6 +246,7 @@ impl std::fmt::Display for LogSource {
             Self::Dispatch => write!(f, "dispatch"),
             Self::Spawn => write!(f, "spawn"),
             Self::PopulationTiming => write!(f, "population-timing"),
+            Self::UiStalls => write!(f, "ui-stalls"),
         }
     }
 }
@@ -285,6 +295,8 @@ pub enum OfflineCommand {
     /// - `spawn` — `diagnostics/spawn-YYYY-MM-DD.jsonl`
     /// - `population-timing` — `diagnostics/population-timing-*.jsonl` (app)
     ///   and `diagnostics/engine-population-timing-*.jsonl` (engine)
+    /// - `ui-stalls` — `diagnostics/ui-stalls-YYYY-MM-DD.jsonl` (supports
+    ///   `--summary` to compare responsiveness by app version)
     Logs(LogsArgs),
 }
 
