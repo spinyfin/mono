@@ -96,7 +96,7 @@ fn assert_host_row_after(db: &WorkDb, command: &[&str]) {
             let host = db.get_host("new").unwrap().expect("add must persist the host");
             assert_eq!(host.ssh_target.as_deref(), Some("user@new"));
             assert!(host.enabled, "added host starts enabled");
-            if command.iter().any(|arg| *arg == "rack=north") {
+            if command.contains(&"rack=north") {
                 assert!(
                     cap_names(db, "new").iter().any(|cap| cap == "rack=north"),
                     "add --tag must persist the tag: {:?}",

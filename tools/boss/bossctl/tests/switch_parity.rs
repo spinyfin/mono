@@ -205,7 +205,7 @@ fn seed_fixture(dir: &Path) -> SeededFixture {
              UPDATE project_plan_proposals SET created_at = '1700000100', updated_at = '1700000100';",
         )
         .unwrap();
-    names.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    names.sort_by_key(|(id, _)| std::cmp::Reverse(id.len()));
     SeededFixture {
         db,
         ids: SeededIds {
