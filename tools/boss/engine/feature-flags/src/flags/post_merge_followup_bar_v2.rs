@@ -45,48 +45,59 @@ pub const EXPERIMENT: ExperimentSpec = ExperimentSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ExperimentArm, ExperimentState, FeatureFlagsStore, POST_MERGE_SIZE_ELIGIBILITY_EXPERIMENT};
+    use crate::{ExperimentArm, ExperimentState, FeatureFlagsStore};
 
     #[test]
-    fn post_merge_experiments_ship_inert_split_stop_and_share_one_lane() {
+    fn post_merge_followup_bar_ships_inert_splits_and_stops() {
         let dir = tempfile::tempdir().unwrap();
         let flags = FeatureFlagsStore::new(dir.path().join("flags.toml"));
         flags.load().unwrap();
-        for key in [
-            POST_MERGE_SIZE_ELIGIBILITY_EXPERIMENT,
-            POST_MERGE_FOLLOWUP_BAR_EXPERIMENT,
-        ] {
-            assert_eq!(flags.experiment_state(key), ExperimentState::Off);
-            assert_eq!(flags.resolve_experiment_arms(|_| 0).get(key), None);
-            flags.set(key, true).unwrap();
+        let key = POST_MERGE_FOLLOWUP_BAR_EXPERIMENT;
+        assert_eq!(flags.experiment_state(key), ExperimentState::Off);
+        assert_eq!(flags.resolve_experiment_arms(|_| 0).get(key), None);
+        flags.set(key, true).unwrap();
+        assert_eq!(
+            flags.resolve_experiment_arms(|_| 0).get(key),
+            Some(ExperimentArm::Treatment)
+        );
+        assert_eq!(
+            flags.resolve_experiment_arms(|_| 99).get(key),
+            Some(ExperimentArm::Control)
+        );
+        flags.set(&crate::ab_split_flag_name(key), false).unwrap();
+        assert!(flags.resolve_experiment_arms(|_| 99).is_treated(key));
+        flags.set("token_experiments", false).unwrap();
+        assert_eq!(flags.experiment_state(key), ExperimentState::Off);
+        flags.set("token_experiments", true).unwrap();
+        flags.set(key, false).unwrap();
+        flags.set(&crate::ab_split_flag_name(key), true).unwrap();
+    }
+
+    #[test]
+    fn post_merge_lane_holder_blocks_followup_bar_only_while_splitting() {
+        let holder = ExperimentSpec {
+            key: "post_merge_lane_fixture",
+            ..EXPERIMENT
+        };
+        let specs = [holder, EXPERIMENT];
+        for splitting in [true, false] {
+            let flag = |name: &str| name != "post_merge_lane_fixture_ab_split" || splitting;
             assert_eq!(
-                flags.resolve_experiment_arms(|_| 0).get(key),
-                Some(ExperimentArm::Treatment)
+                crate::experiment_state(&specs, POST_MERGE_FOLLOWUP_BAR_EXPERIMENT, &flag),
+                if splitting {
+                    ExperimentState::Held { holder: holder.key }
+                } else {
+                    ExperimentState::Split
+                }
             );
             assert_eq!(
-                flags.resolve_experiment_arms(|_| 99).get(key),
-                Some(ExperimentArm::Control)
+                crate::resolve_arms(&specs, &flag, &|_| 0).get(POST_MERGE_FOLLOWUP_BAR_EXPERIMENT),
+                if splitting {
+                    None
+                } else {
+                    Some(ExperimentArm::Treatment)
+                }
             );
-            flags.set(&crate::ab_split_flag_name(key), false).unwrap();
-            assert!(flags.resolve_experiment_arms(|_| 99).is_treated(key));
-            flags.set("token_experiments", false).unwrap();
-            assert_eq!(flags.experiment_state(key), ExperimentState::Off);
-            flags.set("token_experiments", true).unwrap();
-            flags.set(key, false).unwrap();
-            flags.set(&crate::ab_split_flag_name(key), true).unwrap();
         }
-        flags.set(POST_MERGE_SIZE_ELIGIBILITY_EXPERIMENT, true).unwrap();
-        flags.set(POST_MERGE_FOLLOWUP_BAR_EXPERIMENT, true).unwrap();
-        assert_eq!(
-            flags.experiment_state(POST_MERGE_FOLLOWUP_BAR_EXPERIMENT),
-            ExperimentState::Held {
-                holder: POST_MERGE_SIZE_ELIGIBILITY_EXPERIMENT,
-            }
-        );
-        flags.set("post_merge_size_eligibility_ab_split", false).unwrap();
-        assert_eq!(
-            flags.experiment_state(POST_MERGE_FOLLOWUP_BAR_EXPERIMENT),
-            ExperimentState::Split
-        );
     }
 }
