@@ -50,6 +50,7 @@ rust_library(
         "BOSS_ENGINE_BAZEL_RUN_COMMAND": ENGINE_BINARY_BAZEL_RUN_COMMAND,
     },
     visibility = [
+        "//tools/boss/bossctl:__pkg__",
         "//tools/boss/engine/app:__pkg__",
         "//tools/boss/engine/app-fixtures:__pkg__",
         "//tools/boss/engine/client-operator:__pkg__",

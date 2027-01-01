@@ -28,6 +28,7 @@ rust_library(
     edition = "2024",
     proc_macro_deps = ["//tools/boss/engine/work-db-boundary:work_db_boundary"],
     visibility = [
+        "//tools/boss/bossctl:__pkg__",
         "//tools/boss/bossctl-offline:__pkg__",
         "//tools/boss/engine/app:__pkg__",
         "//tools/boss/engine/client-auth:__pkg__",

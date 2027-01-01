@@ -8,8 +8,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::Subcommand;
-
-use boss_engine::home_retention_sweep::{self, HomeRetentionSweepOutcome};
+use serde::Serialize;
 
 use crate::retention_api;
 
@@ -38,10 +37,49 @@ pub enum HomesAction {
 
 fn api_target(harness: &str) -> Option<retention_api::RetentionTarget> {
     match harness {
-        boss_engine::driver::HARNESS_CODEX => Some(retention_api::RetentionTarget::CodexHomes),
-        boss_engine::driver::HARNESS_GROK => Some(retention_api::RetentionTarget::GrokHomes),
-        boss_engine::driver::HARNESS_AGY => Some(retention_api::RetentionTarget::AgyHomes),
+        boss_protocol::DRIVER_SLUG_CODEX => Some(retention_api::RetentionTarget::CodexHomes),
+        boss_protocol::DRIVER_SLUG_GROK => Some(retention_api::RetentionTarget::GrokHomes),
+        boss_protocol::DRIVER_SLUG_AGY => Some(retention_api::RetentionTarget::AgyHomes),
         _ => None,
+    }
+}
+
+fn display_label(harness: &str) -> Option<&'static str> {
+    match harness {
+        boss_protocol::DRIVER_SLUG_CODEX => Some("Codex"),
+        boss_protocol::DRIVER_SLUG_GROK => Some("Grok"),
+        boss_protocol::DRIVER_SLUG_AGY => Some(boss_protocol::DRIVER_SLUG_AGY),
+        _ => None,
+    }
+}
+
+/// The subset of the engine's retention report printed by the home sweeps.
+#[derive(Debug, Default, PartialEq, Eq, Serialize, bon::Builder)]
+struct HomeSweepOutcome {
+    scanned: u64,
+    deleted: u64,
+    deleted_bytes: u64,
+    skipped_live: u64,
+    kept_in_policy: u64,
+    errors: u64,
+    already_absent: u64,
+    kept_for_transcripts: u64,
+    kept_for_transcripts_bytes: u64,
+}
+
+impl From<boss_protocol_client_operator::v1::RetentionReport> for HomeSweepOutcome {
+    fn from(report: boss_protocol_client_operator::v1::RetentionReport) -> Self {
+        Self {
+            scanned: report.scanned,
+            deleted: report.deleted,
+            deleted_bytes: report.deleted_bytes,
+            skipped_live: report.skipped_live,
+            kept_in_policy: report.kept_in_policy,
+            errors: report.errors,
+            already_absent: report.already_absent,
+            kept_for_transcripts: report.kept_for_transcripts,
+            kept_for_transcripts_bytes: report.kept_for_transcripts_bytes,
+        }
     }
 }
 
@@ -55,8 +93,7 @@ pub async fn homes_sweep(
     max_total_bytes: u64,
     dry_run: bool,
 ) -> Result<()> {
-    let spec = home_retention_sweep::spec_for_harness(harness)
-        .ok_or_else(|| anyhow::anyhow!("unknown home retention harness: {harness}"))?;
+    let label = display_label(harness).ok_or_else(|| anyhow::anyhow!("unknown home retention harness: {harness}"))?;
     let target =
         api_target(harness).ok_or_else(|| anyhow::anyhow!("no typed retention operation for harness: {harness}"))?;
     let policy = retention_api::RetentionPolicy {
@@ -65,25 +102,8 @@ pub async fn homes_sweep(
         keep_per_work_item: 0,
     };
     let report = retention_api::run_retention_pass(socket_path, state_root.as_deref(), target, policy, dry_run).await?;
-    let outcome = HomeRetentionSweepOutcome {
-        scanned: report.scanned,
-        deleted: report.deleted,
-        deleted_bytes: report.deleted_bytes,
-        skipped_live: report.skipped_live,
-        kept_in_policy: report.kept_in_policy,
-        errors: report.errors,
-        already_absent: report.already_absent,
-        kept_for_transcripts: report.kept_for_transcripts,
-        kept_for_transcripts_bytes: report.kept_for_transcripts_bytes,
-    };
-    print_home_sweep(
-        spec.display_label,
-        json,
-        dry_run,
-        older_than_days,
-        max_total_bytes,
-        &outcome,
-    );
+    let outcome = HomeSweepOutcome::from(report);
+    print_home_sweep(label, json, dry_run, older_than_days, max_total_bytes, &outcome);
     Ok(())
 }
 
@@ -93,7 +113,7 @@ fn print_home_sweep(
     dry_run: bool,
     older_than_days: u64,
     max_total_bytes: u64,
-    outcome: &HomeRetentionSweepOutcome,
+    outcome: &HomeSweepOutcome,
 ) {
     if json {
         let mut output = serde_json::to_value(outcome).expect("sweep counts serialize");

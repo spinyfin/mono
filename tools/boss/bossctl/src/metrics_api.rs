@@ -2,7 +2,7 @@
 
 use crate::api_client::{ApiClient, PermissionHint, request};
 use anyhow::Result;
-use boss_engine::host_load::HostSample;
+use boss_engine_host_load::HostSample;
 use boss_protocol::MetricLiveEntry;
 use boss_protocol_client_convert::{host_sample_from_proto, metric_entry_from_proto};
 use boss_protocol_client_operator::v1::{self as proto, settings_service_client::SettingsServiceClient};

@@ -23,7 +23,7 @@ use boss_ci_log_reader::{
 use boss_github::{CiProvider, RequiredCheckFailure, pr_url};
 use boss_protocol::{
     CiFailureClassification, CiJobFailureClassification, CiJobLogExcerpt, CiJobRetryReceipt, CiJobTargetDetail,
-    FrontendEvent, GatekeeperActionKind, GatekeeperRefusal, GatekeeperResolution,
+    CiRetryTarget, FrontendEvent, GatekeeperActionKind, GatekeeperRefusal, GatekeeperResolution,
 };
 use boss_work_db::gatekeeper_guard::{GatekeeperBinding, GatekeeperError};
 use tokio::sync::Mutex;
@@ -1039,6 +1039,11 @@ pub(super) async fn handle_retry_ci_job(ctx: Dispatch, req: rpc::RetryCiJob) {
         .maybe_signal_label(classification.signal_label)
         .evidence(evidence)
         .reason(reason)
+        .retry_target(if resolved.incomplete_build.is_some() {
+            CiRetryTarget::Build
+        } else {
+            CiRetryTarget::Job
+        })
         .build();
 
     send_response(&sink, &request_id, FrontendEvent::CiJobRetried { receipt });
@@ -2264,6 +2269,11 @@ pub(super) async fn handle_bg_retry_ci_job(
                     .evidence(evidence)
                     .reason(reason.clone())
                     .gatekeeper_action_id(action_id.clone())
+                    .retry_target(if resolved.incomplete_build.is_some() {
+                        CiRetryTarget::Build
+                    } else {
+                        CiRetryTarget::Job
+                    })
                     .build(),
             );
         }

@@ -59,7 +59,6 @@ rust_library(
     crate_root = "src/facade.rs",
     edition = "2024",
     visibility = [
-        "//tools/boss/bossctl:__pkg__",
         "//tools/boss/cli:__pkg__",
         "//tools/boss/client:__pkg__",
         "//tools/boss/engine/spawn-setup-probe:__pkg__",
@@ -1640,17 +1639,16 @@ sh_test(
 # PR that reintroduces the edge rather than showing up later as CI slowness.
 # Roots are `engine_lib` / `engine_lib_test` (build-info and provenance)
 # plus `app_test` (provenance only: `app_test` data-deps `bossctl`, which
-# legitimately links build-info).
+# legitimately links build-info). `bossctl` itself is no longer in the
+# engine's dependency cone, so it is not part of this guard.
 genquery(
     name = "engine_lib_test_stamped_deps",
-    expression = 'filter("//tools/boss/(build-provenance:|build-info:|installer:build_provenance_rs|installer:build_info_rs)", deps(set(//tools/boss/engine/core:engine_lib_test //tools/boss/engine/core:engine_lib //tools/boss/cli:boss_lib //tools/boss/cli:boss_test //tools/boss/bossctl:bossctl_lib //tools/boss/bossctl:bossctl_test))) + filter("//tools/boss/(build-provenance:|installer:build_provenance_rs)", deps(//tools/boss/engine/app:app_test))',
+    expression = 'filter("//tools/boss/(build-provenance:|build-info:|installer:build_provenance_rs|installer:build_info_rs)", deps(set(//tools/boss/engine/core:engine_lib_test //tools/boss/engine/core:engine_lib //tools/boss/cli:boss_lib //tools/boss/cli:boss_test))) + filter("//tools/boss/(build-provenance:|installer:build_provenance_rs)", deps(//tools/boss/engine/app:app_test))',
     scope = [
         ":engine_lib_test",
         ":engine_lib",
         "//tools/boss/cli:boss_lib",
         "//tools/boss/cli:boss_test",
-        "//tools/boss/bossctl:bossctl_lib",
-        "//tools/boss/bossctl:bossctl_test",
         "//tools/boss/engine/app:app_test",
     ],
 )
@@ -1718,6 +1716,31 @@ sh_test(
         "tests/attention_kinds_test.py",
         ":attention_kind_sources",
     ],
+)
+
+# `bossctl dispatch stuck` end-to-end coverage. Lives with the engine tests
+# because it drives a real in-process engine; the bossctl package no longer
+# links engine_lib.
+rust_test(
+    name = "dispatch_stuck_test",
+    size = "small",
+    timeout = "moderate",
+    srcs = ["tests/dispatch_stuck.rs"],
+    data = ["//tools/boss/bossctl"],
+    edition = "2024",
+    env = {"BOSSCTL_TEST_BINARY": "$(rootpath //tools/boss/bossctl)"},
+    deps = [
+        ":engine_lib",
+        ":test_cube_isolation",
+        "//tools/boss/client",
+        "//tools/boss/engine/utils",
+        "//tools/boss/engine/work-db-fixtures",
+        "//tools/boss/protocol",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
 )
 
 # Shared cube isolation for live in-process engine fixtures.

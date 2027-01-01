@@ -1723,7 +1723,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 },
         } => {
             homes::homes_sweep(
-                boss_engine::driver::HARNESS_CODEX,
+                boss_protocol::DRIVER_SLUG_CODEX,
                 &cli.socket_path,
                 cli.json,
                 state_root,
@@ -1743,7 +1743,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 },
         } => {
             homes::homes_sweep(
-                boss_engine::driver::HARNESS_GROK,
+                boss_protocol::DRIVER_SLUG_GROK,
                 &cli.socket_path,
                 cli.json,
                 state_root,
@@ -1763,7 +1763,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 },
         } => {
             homes::homes_sweep(
-                boss_engine::driver::HARNESS_AGY,
+                boss_protocol::DRIVER_SLUG_AGY,
                 &cli.socket_path,
                 cli.json,
                 state_root,

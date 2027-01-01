@@ -16,12 +16,13 @@ bon = { workspace = true }
 boss-backoff = { path = "../backoff" }
 boss-build-info = { path = "../build-info" }
 boss-client = { path = "../client" }
-boss-execution-contracts = { path = "../engine/execution-contracts" }
-boss-engine = { path = "../engine/core" }
+boss-cost-report = { path = "../engine/cost-report" }
+boss-engine-host-load = { path = "../engine/host-load" }
 boss-engine-storage-values = { path = "../engine/storage-values" }
 boss-engine-utils = { path = "../engine/utils" }
+boss-feature-flags = { path = "../engine/feature-flags" }
 boss-github = { path = "../github" }
-boss-log-files = { path = "../log-files" }
+boss-pr-review = { path = "../engine/pr-review" }
 boss-protocol = { path = "../protocol" }
 boss-protocol-client = { path = "../protocol-client" }
 boss-protocol-client-convert = { path = "../protocol-client-convert" }
@@ -40,8 +41,9 @@ tower = { workspace = true, features = ["util"] }
 boss-client-auth = { path = "../engine/client-auth" }
 boss-client-grpc = { path = "../engine/client-grpc" }
 boss-client-operator = { path = "../engine/client-operator" }
-boss-feature-flags = { path = "../engine/feature-flags" }
-boss-work-db-fixtures = { path = "../engine/work-db-fixtures" }
+boss-engine-attachments = { path = "../engine/attachments" }
+boss-engine-driver = { path = "../engine/driver" }
+boss-work-db = { path = "../engine/work-db" }
 rusqlite = { workspace = true }
 tempfile = { workspace = true }
 tokio-stream = { workspace = true, features = ["net"] }

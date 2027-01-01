@@ -1762,6 +1762,24 @@ impl Task {
     pub fn is_parked(&self) -> bool {
         self.parked_at.is_some() && !self.status.is_terminal()
     }
+
+    /// One-line CLI headline for this row's dispatch failure, or `None`
+    /// when `dispatch_failed_reason` is unset.
+    ///
+    /// A deliberate park is a wait, not a failure, so it must not share the
+    /// "Dispatch failed" prefix every other reason uses. `boss task show`
+    /// and `bossctl agents status` both print this, so a third reason added
+    /// later cannot regress the same "failed" mislabel. Mirrors
+    /// `WorkDispatchFailureBanner.headline` on the kanban card (colon here,
+    /// em dash there).
+    pub fn dispatch_halt_headline(&self) -> Option<String> {
+        let reason = self.dispatch_failed_reason.as_deref()?;
+        Some(if reason == crate::DELIBERATE_PARK_DISPATCH_FAILED_REASON {
+            "Waiting on you: deliberate park".to_owned()
+        } else {
+            format!("Dispatch failed: {reason}")
+        })
+    }
 }
 
 /// `parked_via` for a row the owner parked directly.
@@ -2164,6 +2182,30 @@ mod tests {
             .created_at("")
             .updated_at("")
             .build()
+    }
+
+    #[test]
+    fn dispatch_halt_headline_does_not_label_a_park_as_failed() {
+        let mut task = bare_task();
+        assert_eq!(task.dispatch_halt_headline(), None);
+
+        task.dispatch_failed_reason = Some(crate::DELIBERATE_PARK_DISPATCH_FAILED_REASON.to_owned());
+        assert_eq!(
+            task.dispatch_halt_headline().as_deref(),
+            Some("Waiting on you: deliberate park")
+        );
+
+        task.dispatch_failed_reason = Some(crate::CHURN_GUARD_DISPATCH_FAILED_REASON.to_owned());
+        assert_eq!(
+            task.dispatch_halt_headline().as_deref(),
+            Some("Dispatch failed: churn_guard")
+        );
+
+        task.dispatch_failed_reason = Some("spawn_timeout".to_owned());
+        assert_eq!(
+            task.dispatch_halt_headline().as_deref(),
+            Some("Dispatch failed: spawn_timeout")
+        );
     }
 
     /// The macOS client tells an engine that predates `review_section` (key

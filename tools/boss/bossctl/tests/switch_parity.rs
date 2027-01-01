@@ -6,17 +6,18 @@
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
-use boss_engine::attachments::{AttachmentStore, IngestedImage};
-use boss_engine::driver::codex::{CodexRuntimeState, codex_homes_root};
-use boss_engine::work::{
-    CreateExecutionInput, CreateProductInput, CreateRunInput, ExecutionKind, ExecutionStatus, SubmitAttachmentInput,
-    SubmitWorkerProposalInput, WorkDb,
-};
+use boss_engine_attachments::{AttachmentStore, IngestedImage};
+use boss_engine_driver::codex::{CodexRuntimeState, codex_homes_root};
+use boss_engine_host_load::HostSample;
 use boss_protocol::{
-    AttachmentMediaType, Confidence, CreateChoreInput, CreateProjectInput, EffortLevel, MetricLiveEntry, ProjectPlan,
-    ProjectPlanEntry, ProjectPlanProposalPayload, ProposalKind, ProposalState, RequestExecutionInput, TaskKind,
+    AttachmentMediaType, Confidence, CreateChoreInput, CreateProjectInput, EffortLevel, ExecutionKind, ExecutionStatus,
+    MetricLiveEntry, ProjectPlan, ProjectPlanEntry, ProjectPlanProposalPayload, ProposalKind, ProposalState,
+    RequestExecutionInput, TaskKind,
 };
-use boss_work_db_fixtures::WorkDbFixtures;
+use boss_work_db::{
+    CreateExecutionInput, CreateProductInput, CreateRunInput, SubmitAttachmentInput, SubmitWorkerProposalInput, WorkDb,
+    WorkDbTestCreators,
+};
 use bossctl_test_support::engine::{Engine, bind_dummy_frontend, bossctl, bossctl_with_home};
 use bossctl_test_support::review_fixture::{self, DOC_ARTIFACT_OTHER_HOST, DOC_ARTIFACT_SLUG, ReviewFixture};
 use tokio_stream::wrappers::UnixListenerStream;
@@ -61,7 +62,7 @@ fn seed_fixture(dir: &Path) -> SeededFixture {
         .unwrap();
     let product_id = named(product.id.clone(), "product");
     let project_with_plan = db
-        .fixture_project(CreateProjectInput {
+        .create_project(CreateProjectInput {
             product_id: product.id.clone(),
             name: "Project with plan".into(),
             description: None,
@@ -80,7 +81,7 @@ fn seed_fixture(dir: &Path) -> SeededFixture {
         .unwrap();
     let with_plan_id = named(with_plan.id.clone(), "with-plan");
     let project_without_plan = db
-        .fixture_project(CreateProjectInput {
+        .create_project(CreateProjectInput {
             product_id: product.id.clone(),
             name: "Project without plan".into(),
             description: None,
@@ -995,7 +996,7 @@ fn seed_usage_and_host(db: &WorkDb) {
         .unwrap()
         .as_millis() as i64;
     db.insert_github_api_calls(&[
-        boss_engine::work::GithubApiCallRow {
+        boss_work_db::GithubApiCallRow {
             started_at_ms: now - 2_000,
             caller: "merge_poller".into(),
             api: "graphql".into(),
@@ -1008,7 +1009,7 @@ fn seed_usage_and_host(db: &WorkDb) {
             points_limit: Some(5_000),
             reset_at_ms: None,
         },
-        boss_engine::work::GithubApiCallRow {
+        boss_work_db::GithubApiCallRow {
             started_at_ms: now - 1_000,
             caller: "merge_poller".into(),
             api: "graphql".into(),
@@ -1023,10 +1024,10 @@ fn seed_usage_and_host(db: &WorkDb) {
         },
     ])
     .unwrap();
-    db.host_load_insert(&boss_engine::host_load::HostSample {
+    db.host_load_insert(&HostSample {
         ts_ms: 100,
         load_avg_1m: Some(1.0),
-        ..boss_engine::host_load::HostSample::default()
+        ..HostSample::default()
     })
     .unwrap();
 }
@@ -1041,7 +1042,7 @@ fn seed_old_execution(db: &WorkDb, label: &str) {
         )
         .unwrap();
     let task = db
-        .fixture_chore(
+        .create_chore(
             CreateChoreInput::builder()
                 .product_id(product.id)
                 .name(format!("Old execution {label}"))
@@ -1073,7 +1074,7 @@ fn seed_sweepable_data(db: &WorkDb, state_root: &Path) -> tempfile::TempDir {
         )
         .unwrap();
     let task = db
-        .fixture_chore(
+        .create_chore(
             CreateChoreInput::builder()
                 .product_id(product.id)
                 .name("Old sweepable data")

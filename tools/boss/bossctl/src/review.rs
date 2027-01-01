@@ -3,7 +3,7 @@
 //!
 //! `review start --pr <n>` re-enqueues a `pr_review` execution for an
 //! open PR on demand: the same dispatch path the engine's dead-review
-//! auto-recovery sweep (`boss_engine::pr_review_recovery`) uses when a
+//! auto-recovery sweep (`pr_review_recovery`) uses when a
 //! reviewer dies mid-run. Useful for post-hoc review after an incident, or
 //! a deliberate re-review after significant new commits.
 //!
@@ -20,7 +20,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use boss_engine::pr_review::{ReviewFindingConfidence, ReviewerReport, SupervisorVerdict};
+use boss_pr_review::{ReviewFindingConfidence, ReviewerReport, SupervisorVerdict};
 use boss_protocol::{FrontendEvent, ReviewBatch, ReviewBatchMember, ReviewDrivers, ReviewScopeStatsReport, rpc};
 use boss_protocol_client_operator::v1 as proto;
 use clap::Subcommand;
@@ -1067,10 +1067,10 @@ pub(crate) async fn review_drivers(
 
 #[cfg(test)]
 mod tests {
-    use boss_engine::work::REVIEW_GATE_OUTCOME_COMPLETED_CLEAN;
-    use boss_engine::work::REVIEW_GATE_OUTCOME_GAVE_UP;
-    use boss_engine::work::is_informative_gate_outcome;
     use boss_protocol::FrontendRequest;
+    use boss_work_db::REVIEW_GATE_OUTCOME_COMPLETED_CLEAN;
+    use boss_work_db::REVIEW_GATE_OUTCOME_GAVE_UP;
+    use boss_work_db::is_informative_gate_outcome;
 
     use super::*;
     use crate::review_views::{LoadedMemberReport, finding_outcome_json};

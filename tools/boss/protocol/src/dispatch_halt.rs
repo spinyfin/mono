@@ -34,38 +34,17 @@ pub const CHURN_GUARD_DISPATCH_FAILED_REASON: &str = "churn_guard";
 /// is folded into the body text instead so the card names both.
 pub const DELIBERATE_PARK_DISPATCH_FAILED_REASON: &str = "deliberate_park";
 
-/// One-line CLI headline for a `tasks.dispatch_failed_reason` value.
-/// A deliberate park is a wait, not a failure, so it must not share the
-/// "Dispatch failed" prefix every other reason uses. `boss task show`
-/// and `bossctl agents status` both print this, so a third reason added later
-/// cannot regress the same "failed" mislabel. Mirrors
-/// `WorkDispatchFailureBanner.headline` on the kanban card (colon here, em
-/// dash there).
-pub fn dispatch_halt_headline(reason: &str) -> String {
-    if reason == DELIBERATE_PARK_DISPATCH_FAILED_REASON {
-        "Waiting on you: deliberate park".to_owned()
-    } else {
-        format!("Dispatch failed: {reason}")
-    }
-}
-
+/// The one-line CLI headline lives on [`crate::Task`] beside the
+/// `dispatch_failed_reason` field it renders.
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn does_not_label_a_park_as_failed() {
-        assert_eq!(
-            dispatch_halt_headline(DELIBERATE_PARK_DISPATCH_FAILED_REASON),
-            "Waiting on you: deliberate park",
-        );
-        assert_eq!(
-            dispatch_halt_headline(CHURN_GUARD_DISPATCH_FAILED_REASON),
-            "Dispatch failed: churn_guard",
-        );
-        assert_eq!(
-            dispatch_halt_headline("spawn_timeout"),
-            "Dispatch failed: spawn_timeout"
+    fn reason_constants_stay_distinct() {
+        assert_ne!(
+            CHURN_GUARD_DISPATCH_FAILED_REASON,
+            DELIBERATE_PARK_DISPATCH_FAILED_REASON
         );
     }
 }

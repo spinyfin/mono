@@ -1,4 +1,5 @@
 load("@mono_crates_rs//bossctl:data.bzl", "all_crate_deps")
+load("@rules_python//python:defs.bzl", "py_test")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 
 rust_library(
@@ -55,12 +56,13 @@ rust_library(
         "//tools/boss/bossctl-offline-args",
         "//tools/boss/bossctl-render",
         "//tools/boss/client",
-        "//tools/boss/engine/core:engine_lib",
-        "//tools/boss/engine/execution-contracts",
+        "//tools/boss/engine/cost-report",
+        "//tools/boss/engine/feature-flags",
+        "//tools/boss/engine/host-load",
+        "//tools/boss/engine/pr-review",
         "//tools/boss/engine/storage-values",
         "//tools/boss/engine/utils",
         "//tools/boss/github",
-        "//tools/boss/log-files",
         "//tools/boss/protocol",
         "//tools/boss/protocol-client",
         "//tools/boss/protocol-client:protocol-client-operator",
@@ -103,12 +105,14 @@ rust_test(
         "//tools/boss/bossctl-offline-args",
         "//tools/boss/bossctl-render",
         "//tools/boss/client",
-        "//tools/boss/engine/core:engine_lib",
-        "//tools/boss/engine/execution-contracts",
+        "//tools/boss/engine/cost-report",
+        "//tools/boss/engine/feature-flags",
+        "//tools/boss/engine/host-load",
+        "//tools/boss/engine/pr-review",
         "//tools/boss/engine/storage-values",
         "//tools/boss/engine/utils",
+        "//tools/boss/engine/work-db",
         "//tools/boss/github",
-        "//tools/boss/log-files",
         "//tools/boss/protocol",
         "//tools/boss/protocol-client",
         "//tools/boss/protocol-client:protocol-client-operator",
@@ -132,9 +136,8 @@ rust_library(
         "//tools/boss/engine/client-grpc",
         "//tools/boss/engine/client-operator",
         "//tools/boss/engine/client-operator:test_support",
-        "//tools/boss/engine/core:engine_lib",
         "//tools/boss/engine/feature-flags",
-        "//tools/boss/engine/work-db-fixtures",
+        "//tools/boss/engine/work-db",
         "//tools/boss/protocol",
         "//tools/boss/protocol-client",
     ] + all_crate_deps(
@@ -158,12 +161,14 @@ rust_test(
     env = {"BOSSCTL_TEST_BINARY": "$(rootpath :bossctl)"},
     deps = [
         ":test_support",
+        "//tools/boss/engine/attachments",
         "//tools/boss/engine/client-auth",
         "//tools/boss/engine/client-grpc",
         "//tools/boss/engine/client-operator",
-        "//tools/boss/engine/core:engine_lib",
+        "//tools/boss/engine/driver",
         "//tools/boss/engine/feature-flags",
-        "//tools/boss/engine/work-db-fixtures",
+        "//tools/boss/engine/host-load",
+        "//tools/boss/engine/work-db",
         "//tools/boss/protocol",
         "//tools/boss/protocol-client",
         "//tools/boss/protocol-client:protocol-client-operator",
@@ -184,7 +189,7 @@ rust_test(
     env = {"BOSSCTL_TEST_BINARY": "$(rootpath :bossctl)"},
     deps = [
         ":test_support",
-        "//tools/boss/engine/core:engine_lib",
+        "//tools/boss/engine/work-db",
         "//tools/boss/protocol",
     ] + all_crate_deps(
         cargo_only = True,
@@ -202,8 +207,7 @@ rust_test(
     env = {"BOSSCTL_TEST_BINARY": "$(rootpath :bossctl)"},
     deps = [
         ":test_support",
-        "//tools/boss/engine/core:engine_lib",
-        "//tools/boss/engine/work-db-fixtures",
+        "//tools/boss/engine/work-db",
         "//tools/boss/protocol",
     ] + all_crate_deps(
         cargo_only = True,
@@ -226,28 +230,6 @@ rust_test(
     ),
 )
 
-rust_test(
-    name = "dispatch_stuck_test",
-    size = "small",
-    timeout = "moderate",
-    srcs = ["tests/dispatch_stuck.rs"],
-    data = [":bossctl"],
-    edition = "2024",
-    env = {"BOSSCTL_TEST_BINARY": "$(rootpath :bossctl)"},
-    deps = [
-        "//tools/boss/client",
-        "//tools/boss/engine/core:engine_lib",
-        "//tools/boss/engine/core:test_cube_isolation",
-        "//tools/boss/engine/utils",
-        "//tools/boss/engine/work-db-fixtures",
-        "//tools/boss/protocol",
-    ] + all_crate_deps(
-        cargo_only = True,
-        normal = True,
-        normal_dev = True,
-    ),
-)
-
 # Production sources scanned by `//tools/boss/engine/core:tmux_only_surface_test`
 # and `//tools/boss/engine/service-fixture-adapters:fixture_control_boundary_test`.
 filegroup(
@@ -257,6 +239,44 @@ filegroup(
         "//tools/boss/engine/core:__pkg__",
         "//tools/boss/engine/service-fixture-adapters:__pkg__",
     ],
+)
+
+# ── Engine-link guard ────────────────────────────────────────────────────────
+#
+# bossctl talks to the engine through the typed client API. Keep engine_lib,
+# the engine runtime, engine/app, and the work database out of its production
+# closure so an engine change no longer rebuilds it and a command cannot grow
+# a direct engine/database path again.
+genquery(
+    name = "bossctl_engine_deps",
+    expression = 'filter("^//tools/boss/engine/core:(engine_lib|engine_lib_test|runtime|runtime_test_support)$|^//tools/boss/engine/app:app$|^//tools/boss/engine/work-db:work-db$", deps(//tools/boss/bossctl:bossctl_lib) + deps(//tools/boss/bossctl:bossctl, 1))',
+    scope = [
+        "//tools/boss/bossctl",
+        "//tools/boss/bossctl:bossctl_lib",
+    ],
+)
+
+# Positive control: the same filter over the engine binary must find the
+# engine library, so an empty bossctl result cannot mean the query rotted.
+genquery(
+    name = "bossctl_engine_deps_positive_control",
+    expression = 'filter("^//tools/boss/engine/core:(engine_lib|runtime)$", deps(//tools/boss/engine/core:engine, 1))',
+    scope = ["//tools/boss/engine/core:engine"],
+)
+
+py_test(
+    name = "dependency_boundary_test",
+    size = "small",
+    srcs = ["tests/dependency_boundary_test.py"],
+    args = [
+        "$(location :bossctl_engine_deps)",
+        "$(location :bossctl_engine_deps_positive_control)",
+    ],
+    data = [
+        ":bossctl_engine_deps",
+        ":bossctl_engine_deps_positive_control",
+    ],
+    main = "tests/dependency_boundary_test.py",
 )
 
 rust_test(

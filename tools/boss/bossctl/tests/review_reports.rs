@@ -4,15 +4,14 @@
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
-use boss_engine::work::{
-    CreateChoreInput, CreateExecutionInput, CreateProductInput, ExecutionKind, ExecutionStatus, ReviewBatchCreateInput,
-    ReviewBatchMemberCreateInput, SubmitWorkerProposalInput, WorkDb,
-};
 use boss_protocol::{
-    ProposalKind, ProposalState, ReviewBatchMemberRole, ReviewBatchMemberStatus, ReviewBatchPhase,
-    ReviewClassification, ReviewLanguageBucket, ReviewProfile,
+    ExecutionKind, ExecutionStatus, ProposalKind, ProposalState, ReviewBatchMemberRole, ReviewBatchMemberStatus,
+    ReviewBatchPhase, ReviewClassification, ReviewLanguageBucket, ReviewProfile,
 };
-use boss_work_db_fixtures::WorkDbFixtures;
+use boss_work_db::{
+    CreateChoreInput, CreateExecutionInput, CreateProductInput, ReviewBatchCreateInput, ReviewBatchMemberCreateInput,
+    SubmitWorkerProposalInput, WorkDb, WorkDbTestCreators,
+};
 use bossctl_test_support::engine::{Engine, bossctl};
 
 async fn run_bossctl(args: &[&str]) -> Output {
@@ -66,7 +65,7 @@ fn seed_partial_batch() -> PartialBatchFixture {
         )
         .unwrap();
     let chore = db
-        .fixture_chore(
+        .create_chore(
             CreateChoreInput::builder()
                 .product_id(product.id)
                 .name("Test chore")
@@ -411,7 +410,7 @@ async fn review_report_and_batches_handle_completed_batch_with_empty_findings() 
         )
         .unwrap();
     let chore = db
-        .fixture_chore(
+        .create_chore(
             CreateChoreInput::builder()
                 .product_id(product.id)
                 .name("Clean chore")

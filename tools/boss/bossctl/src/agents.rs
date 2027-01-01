@@ -10,7 +10,6 @@
 use super::*;
 
 use boss_client::RpcCallError;
-use boss_engine::work::dispatch_halt_headline;
 
 /// `println!` into a `String`, so a report can be built and asserted on.
 macro_rules! outln {
@@ -586,9 +585,9 @@ async fn parked_work_item_status(client: &mut BossClient, json: bool, work_item:
     outln!(out, "{primary_id} \"{name}\" — no live worker");
     outln!(out, "  status: {status}");
     if let WorkItem::Task(t) | WorkItem::Chore(t) = work_item
-        && let Some(reason) = t.dispatch_failed_reason.as_deref()
+        && let Some(headline) = t.dispatch_halt_headline()
     {
-        outln!(out, "  {}", dispatch_halt_headline(reason));
+        outln!(out, "  {headline}");
         if let Some(error) = t.dispatch_failed_error.as_deref() {
             outln!(out, "    {error}");
         }

@@ -101,9 +101,7 @@ pub enum ChurnTrip {
 // The dispatch-halt reason codes and their CLI headline live in `boss-protocol`
 // so the `boss` command line can print them without linking the engine; the
 // work database stamps the same values.
-pub use boss_protocol::{
-    CHURN_GUARD_DISPATCH_FAILED_REASON, DELIBERATE_PARK_DISPATCH_FAILED_REASON, dispatch_halt_headline,
-};
+pub use boss_protocol::{CHURN_GUARD_DISPATCH_FAILED_REASON, DELIBERATE_PARK_DISPATCH_FAILED_REASON};
 
 /// Verbatim substring [`crate::WorkDb::deliberate_park_text`] writes into the
 /// `dispatch_failed_error` body when a deliberately parked row has ALSO
