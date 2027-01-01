@@ -18,6 +18,7 @@ fn parse_inner(source: &str) -> Result<Runbook, Diagnostic> {
         is_runbook: front_matter.kind.as_deref() == Some("runbook"),
         front_matter,
         steps: Vec::new(),
+        commands_outside_steps: Vec::new(),
         diagnostics: Vec::new(),
     };
     let lines: Vec<_> = source[start..].split_inclusive('\n').collect();
@@ -81,6 +82,12 @@ fn parse_inner(source: &str) -> Result<Runbook, Diagnostic> {
             ));
         }
     }
+    runbook.commands_outside_steps = code
+        .iter()
+        .filter(|fence| !step_ranges.iter().any(|range| range.contains(&fence.range.start)))
+        .filter(|fence| is_command(&fence.language))
+        .map(|fence| command_block(&fence.language, &fence.text))
+        .collect();
     if runbook.front_matter.title.is_none() {
         runbook.front_matter.title = lines.iter().enumerate().find_map(|(i, line)| {
             let offset: usize = lines[..i].iter().map(|s| s.len()).sum();
@@ -218,11 +225,7 @@ fn parse_body(step: &mut Step, body: &str) -> Result<(), Diagnostic> {
                     "Executable probes and shell actions are not supported in runbook v1",
                 ));
             }
-            "sh" | "bash" | "zsh" | "console" => step.commands.push(CommandBlock {
-                placeholders: markdown::placeholders(&fence.text),
-                language: fence.language,
-                text: fence.text,
-            }),
+            language if is_command(language) => step.commands.push(command_block(language, &fence.text)),
             _ => {}
         }
     }
@@ -233,6 +236,18 @@ fn parse_body(step: &mut Step, body: &str) -> Result<(), Diagnostic> {
     step.check_fingerprint_sha256 = step.check.as_ref().map(markdown::fingerprint);
     step.act_fingerprint_sha256 = step.act.as_ref().map(markdown::fingerprint);
     Ok(())
+}
+
+fn is_command(language: &str) -> bool {
+    matches!(language, "sh" | "bash" | "zsh" | "console")
+}
+
+fn command_block(language: &str, text: &str) -> CommandBlock {
+    CommandBlock {
+        language: language.to_owned(),
+        text: text.to_owned(),
+        placeholders: markdown::placeholders(text),
+    }
 }
 
 fn resolve_after(step: &mut Step, explicit: Option<Vec<String>>, runbook: &Runbook) {

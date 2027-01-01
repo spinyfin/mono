@@ -26,15 +26,15 @@ import unittest
 from unittest import mock
 
 from fake_commands import write_fake_command
-from runbook_snippets import extract_python_heredocs, step_code_texts
+from runbook_snippets import Step, extract_python_heredocs, load_runbook, step_code_texts
 import serve
 
 GIB = 1024 ** 3
-RUNBOOK_DIR = Path(serve.__file__).resolve().parent
+RUNBOOK_DIR = Path(__file__).resolve().parent
 NATIVELINK_DIR = RUNBOOK_DIR.parent / "nativelink"
 
 
-def _extract_installed_script(step: serve.Step, path: str) -> str:
+def _extract_installed_script(step: Step, path: str) -> str:
     """Return the body the step writes to ``path``.
 
     The scripts are extracted, not installed by bash: macOS bash writes heredocs to
@@ -74,7 +74,7 @@ class RunbookAuditAndInteractiveWalkthroughTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.runbook_path = RUNBOOK_DIR / "ci-worker-runbook.md"
-        cls.rb = serve.load_runbook(cls.runbook_path)
+        cls.rb = load_runbook(cls.runbook_path)
 
     def test_spot_prerequisites_precede_consumers(self) -> None:
         for host in self.rb.hosts.values():
@@ -179,7 +179,7 @@ class RunbookAuditAndInteractiveWalkthroughTest(unittest.TestCase):
             self.assertEqual(status, 200)
             spot_only = [
                 s.id for s in self.rb.steps_for(first)
-                if not serve.applies_to_host(s.hosts, local_linux)
+                if local_linux.name not in s.hosts
             ]
             self.assertTrue(spot_only)
             for sid in spot_only:
@@ -188,7 +188,7 @@ class RunbookAuditAndInteractiveWalkthroughTest(unittest.TestCase):
             # Local-only Buildkite agent steps return 404 on Azure Spot hosts.
             local_only = next(
                 s.id for s in self.rb.steps_for(local_linux)
-                if not serve.applies_to_host(s.hosts, first)
+                if first.name not in s.hosts
             )
             status, err_raw = req("POST", f"/api/tick/{first.name}/{local_only}", {"by": "agent"})
             self.assertEqual(status, 404)
@@ -211,14 +211,14 @@ class AzureSpotScriptFixturesTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.rb = serve.load_runbook(RUNBOOK_DIR / "ci-worker-runbook.md")
+        cls.rb = load_runbook(RUNBOOK_DIR / "ci-worker-runbook.md")
 
     def setUp(self) -> None:
         self.tmp_obj = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp_obj.cleanup)
         self.tmp = Path(self.tmp_obj.name)
 
-    def _step_by_marker(self, marker: str) -> serve.Step:
+    def _step_by_marker(self, marker: str) -> Step:
         matches = [
             step for step in self.rb.steps
             if any(marker in code for code in step_code_texts(step))
