@@ -84,7 +84,15 @@ fn todo_and_active_human_tasks_appear_in_needs_attention_without_editing_status(
 
 #[test]
 fn human_task_waits_for_all_dependencies_then_enters_and_leaves_automatically() {
+    for scoped in [true, false] {
+        human_task_dependency_refresh(scoped);
+    }
+}
+
+fn human_task_dependency_refresh(scoped: bool) {
     let db = crate::test_support::open_with_cached_schema(temp_db_path("navigator-human-deps")).unwrap();
+    db.set_metadata(crate::flags::SCOPED_BOARD_REFRESH.name, &scoped.to_string())
+        .unwrap();
     let product = make_revision_product(&db, "navigator-human-deps");
 
     let dep_a = make_dep_task(&db, &product, "Implement API");

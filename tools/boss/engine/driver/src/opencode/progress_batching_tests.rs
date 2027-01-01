@@ -132,7 +132,6 @@ fn tools_errors_and_turn_end_bypass_text_throttling_in_order() {
     assert_eq!(progress.normalize_at(&text, now, false).unwrap().len(), 1);
 }
 
-
 #[test]
 fn scoped_batching_switches_are_isolated_and_restore_nested_values() {
     let _outer = crate::test_support::opencode_text_progress_batching_override(true);
@@ -175,4 +174,3 @@ fn live_batching_override_is_isolated_and_restored() {
     }
     assert!(super::text_progress_batching_enabled());
 }
-
