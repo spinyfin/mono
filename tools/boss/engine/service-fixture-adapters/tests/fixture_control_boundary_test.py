@@ -432,6 +432,14 @@ class BoundaryRegressionTests(unittest.TestCase):
         for provider, name in [
             ("live-status-runtime/src/live_status_loop.rs", "__fixture_has_slot"),
             ("merge-poller/src/lib.rs", "__fixture_sweep_deferred_review_admission"),
+            ("core/src/board_invalidation_metrics.rs", "__fixture_pushes"),
+            ("core/src/board_invalidation_metrics.rs", "__fixture_pushes_of_class"),
+            ("core/src/board_invalidation_metrics.rs", "__fixture_full_assemblies"),
+            ("core/src/board_invalidation_metrics.rs", "__fixture_runtime_patches"),
+            ("rpc-session-queue/src/frontend_metrics.rs", "__fixture_test_registry"),
+            ("rpc-session-queue/src/session_queue.rs", "__fixture_next"),
+            ("rpc-session-queue/src/session_queue.rs", "__fixture_backdate_oldest_bulk_entry"),
+            ("execution-contracts/src/lib.rs", "__fixture_claim_working"),
         ]:
             source = ('#[doc(hidden)]\n#[doc(alias = "fixture_control")]\n'
                       f'pub fn {name}() {{}}\n'
