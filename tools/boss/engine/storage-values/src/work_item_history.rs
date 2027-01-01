@@ -16,6 +16,20 @@ pub const QUESTION_CARD_SCOPE_GATE_PREFIX: &str = "pr_review:scope:";
 
 pub const QUESTION_CARD_MERGE_DECISION_PREFIX: &str = "merge_intent:decision:";
 
+/// The work item a question-only card was raised about, as recorded in the
+/// card's `created_via`. `None` for any other provenance.
+pub fn question_card_owner_id(created_via: &str) -> Option<&str> {
+    let owner = if let Some(rest) = created_via.strip_prefix(QUESTION_CARD_SCOPE_GATE_PREFIX) {
+        rest.rsplit_once(':')?.0
+    } else {
+        created_via
+            .strip_prefix(QUESTION_CARD_MERGE_DECISION_PREFIX)?
+            .split(':')
+            .next()?
+    };
+    (!owner.is_empty()).then_some(owner)
+}
+
 pub const QUESTION_CARD_ARCHIVE_ANSWERED_CAUSE: &str = "operator_question_archive";
 
 pub const QUESTION_CARD_ARCHIVE_WITHDRAWN_CAUSE: &str = "operator_question_dismissed";

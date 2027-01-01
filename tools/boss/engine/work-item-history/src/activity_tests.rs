@@ -1560,7 +1560,8 @@ fn archive_titles_name_audit_actors_and_legacy_archive_provenance() {
     for (actor, title) in [
         ("human", "You archived this work item"),
         ("engine", "Boss archived this work item"),
-        ("boss", "A worker archived this work item"),
+        ("boss", "The Boss coordinator archived this work item"),
+        ("bg_coordinator", "The background coordinator archived this work item"),
         ("", "Work item archived"),
         ("unknown", "Work item archived"),
     ] {
@@ -1577,7 +1578,14 @@ fn archive_titles_name_audit_actors_and_legacy_archive_provenance() {
     for (actor, title) in [
         (Some("manual_status_change"), "You archived this work item"),
         (Some("engine_status_change"), "Boss archived this work item"),
-        (Some("boss_status_change"), "A worker archived this work item"),
+        (
+            Some("boss_status_change"),
+            "The Boss coordinator archived this work item",
+        ),
+        (
+            Some("bg_coordinator_status_change"),
+            "The background coordinator archived this work item",
+        ),
         (Some("unrecognised_mechanism"), "Work item archived"),
         (None, "Work item archived"),
     ] {
