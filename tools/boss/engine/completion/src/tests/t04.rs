@@ -160,6 +160,7 @@ async fn noop_skip_gate_first_review_never_skipped() {
     // The first-review guard must prevent that.
     verifier.set_diff_line_count(Ok(0)).await;
 
+    declare_delivered(&db, &execution_id);
     let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
         .handler
         .with_staged_pr_urls(staged)
@@ -184,6 +185,7 @@ async fn noop_skip_gate_skips_when_sha_unchanged() {
     // Current head == last_reviewed_sha → skip.
     verifier.set_head_oid(Ok(SAME_SHA.to_owned())).await;
 
+    declare_delivered(&db, &execution_id);
     let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
         .handler
         .with_staged_pr_urls(staged)
@@ -209,6 +211,7 @@ async fn noop_skip_gate_skips_on_empty_diff() {
     verifier.set_head_oid(Ok("sha_new".to_owned())).await;
     verifier.set_diff_line_count(Ok(0)).await;
 
+    declare_delivered(&db, &execution_id);
     let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
         .handler
         .with_staged_pr_urls(staged)
@@ -239,6 +242,7 @@ async fn noop_skip_gate_skips_trivial_diff_when_threshold_set() {
         .with_branch_verifier(verifier)
         .with_min_review_changed_lines(10);
 
+    declare_delivered(&db, &execution_id);
     let outcome = handler.on_stop(&execution_id).await;
     assert!(
         matches!(outcome, StopOutcome::PrDetected { .. }),
@@ -264,6 +268,7 @@ async fn noop_skip_gate_does_not_skip_when_diff_meets_threshold() {
         .with_branch_verifier(verifier)
         .with_min_review_changed_lines(10);
 
+    declare_delivered(&db, &execution_id);
     let outcome = handler.on_stop(&execution_id).await;
     assert!(
         matches!(outcome, StopOutcome::ReviewerEnqueued { .. }),
@@ -290,6 +295,7 @@ async fn noop_skip_gate_default_does_not_skip_nonzero_diff() {
         .with_branch_verifier(verifier);
     // min_review_changed_lines uses the default (0 = disabled)
 
+    declare_delivered(&db, &execution_id);
     let outcome = handler.on_stop(&execution_id).await;
     assert!(
         matches!(outcome, StopOutcome::ReviewerEnqueued { .. }),
@@ -313,6 +319,7 @@ async fn noop_skip_gate_fails_open_on_head_oid_error() {
         .with_staged_pr_urls(staged)
         .with_branch_verifier(verifier);
 
+    declare_delivered(&db, &execution_id);
     let outcome = handler.on_stop(&execution_id).await;
     assert!(
         matches!(outcome, StopOutcome::ReviewerEnqueued { .. }),
@@ -1278,6 +1285,7 @@ async fn pr_review_cycle_bound_skips_reviewer_and_creates_attention_item() {
         .with_branch_verifier(verifier)
         .with_max_review_cycles(max_cycles);
 
+    declare_delivered(&db, &execution_id);
     let outcome = handler.on_stop(&execution_id).await;
     // Cycle bound: no reviewer enqueued → task goes straight to in_review.
     assert!(
@@ -1340,6 +1348,7 @@ async fn full_produce_review_revise_re_review_loop_converges() {
         .with_branch_verifier(verifier.clone())
         .with_pr_state_checker(open_pr_checker());
 
+    declare_delivered(&db, &chore_exec_id);
     let outcome = handler.on_stop(&chore_exec_id).await;
     assert!(
         matches!(outcome, StopOutcome::ReviewerEnqueued { .. }),
@@ -2354,6 +2363,7 @@ async fn on_stop_finalizes_satisfied_chore_when_pr_clean_and_sha_unchanged() {
     } = TestHarness::new(db.clone(), detector);
     let handler = handler.with_branch_verifier(verifier).with_merge_probe(probe);
 
+    declare_delivered(&db, &execution.id);
     let outcome = handler.on_stop(&execution.id).await;
     assert!(
         matches!(outcome, StopOutcome::DeliverableSatisfied { ref pr_url } if pr_url == expected_pr_url),

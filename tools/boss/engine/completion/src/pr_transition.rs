@@ -1779,8 +1779,7 @@ impl WorkerCompletionHandler {
         // find nothing (or, if reusing the same artifact path, fail to
         // parse it as `FollowupEntry` and log spurious noise).
         if !is_design_postmortem {
-            let followup_proposals_first = self.feature_flags.is_enabled("worker_proposals")
-                && self.feature_flags.is_enabled("followup_proposals_seam");
+            let followup_proposals_first = self.feature_flags.is_enabled("followup_proposals_seam");
             // Same generalisation as the postmortem branch above: collect a
             // remote worker's Followups artifact before reading it. Best
             // effort — followups are optional by design (module doc on
@@ -2712,7 +2711,6 @@ mod observation_seam_tests {
         flags.load().unwrap();
         flags.set("background_coordinator", true).unwrap();
         flags.set("worker_terminal_protocol", false).unwrap();
-        flags.set("run_done_proposals_seam", false).unwrap();
 
         let handler = super::super::tests::integration_handler(db.clone(), PR).with_feature_flags(flags);
 

@@ -68,7 +68,7 @@ impl SpawnComposer for Composer {
                         } else {
                             boss_execution_runner::worker_setup::WorkerTerminalProtocol::Legacy
                         })
-                        .run_done_proposals_seam_enabled(terminal_policy.run_done)
+                        .run_done_proposals_seam_enabled(terminal_policy.normal_instructions)
                         .review_signal_checks(boss_engine_runtime::merge_poller::review_signal_checks_for_owner)
                         .bazel_workspace(paths.bazel_workspace)
                         .build(),
@@ -552,13 +552,6 @@ mod tests {
                 bazel_workspace: true,
             },
         );
-        for flag in [
-            "worker_proposals",
-            "pr_created_proposals_seam",
-            "run_done_proposals_seam",
-        ] {
-            feature_flags.set(flag, false).unwrap();
-        }
         for setting in [None, Some(false), Some(true)] {
             // Leave the protocol switch unset initially to exercise its default.
             if let Some(enabled) = setting {

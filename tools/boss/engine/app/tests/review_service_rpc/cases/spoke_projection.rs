@@ -81,8 +81,6 @@ impl Fixture {
             Some(Arc::new(EmptyProposalWorkspace)),
             Some(verifier.clone()),
         );
-        state.feature_flags.set("worker_proposals", true).unwrap();
-        state.feature_flags.set("run_done_proposals_seam", true).unwrap();
         let (execution_id, work_item_id) =
             new_execution_with_repo(&state, "Spoke run-done target", "https://github.com/example/repo");
         verifier.set_head_ref(&format!("boss/{execution_id}"));

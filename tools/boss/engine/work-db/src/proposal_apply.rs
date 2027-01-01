@@ -1605,15 +1605,9 @@ fn supersede_prior_automation_outcomes(tx: &Transaction<'_>, execution_id: &str,
 /// finalization, which reads this proposal row instead of the in-memory
 /// `StagedPrUrlCache`.
 ///
-/// With `pr_created_proposals_seam_enabled` true: a declaration that names a
-/// different PR than the task's existing binding is rejected; non-revision
-/// tasks are stamped with the declared URL; revision tasks are never stamped
-/// because their chain root owns the binding. With it false, this applier
-/// reproduces the pre-migration behaviour exactly, so the flag is a genuine
-/// kill switch: a conflicting declaration only warns and still applies
-/// (never rejects), and every task kind — including revisions — is stamped.
-/// `worker_proposals` (the master flag gating whether `pr_created` can be
-/// submitted at all) is independent of this per-seam flag.
+/// A declaration that names a different PR than the task's existing binding
+/// is rejected. Non-revision tasks are stamped with the declared URL; revision
+/// tasks are never stamped because their chain root owns the binding.
 ///
 /// This remains narrower than [`WorkDb::record_worker_pr_completion`]'s
 /// full completion cascade (status transition, execution finalization, and
@@ -1633,7 +1627,6 @@ fn apply_pr_created(
     payload_json: &str,
     flags: ProposalApplyFlags,
 ) -> Result<ApplyDecision> {
-    let pr_created_proposals_seam_enabled = flags.pr_created_proposals_seam;
     let payload: PrCreatedProposalPayload =
         serde_json::from_str(payload_json).context("pr_created proposal payload_json did not deserialize")?;
 
@@ -1718,31 +1711,15 @@ fn apply_pr_created(
     if let Some(existing) = task.pr_url.as_deref().filter(|s| !s.is_empty())
         && existing != payload.pr_url
     {
-        if pr_created_proposals_seam_enabled {
-            return Ok(ApplyDecision::Rejected(format!(
-                "task {} is already bound to {existing}; refusing to replace it with declared PR {}",
-                task.id, payload.pr_url
-            )));
-        }
-        // Pre-migration behaviour: `pr_created_proposals_seam` is off, so
-        // this is a legacy caller reaching a hardened applier ahead of the
-        // seam's own rollout. Warn and keep the existing binding instead of
-        // rejecting — see this function's doc.
-        tracing::warn!(
-            execution_id,
-            task_id = %task.id,
-            existing_pr_url = existing,
-            declared_pr_url = %payload.pr_url,
-            "pr_created proposal declared a different PR than the task already has bound; \
-             keeping the existing binding",
-        );
+        return Ok(ApplyDecision::Rejected(format!(
+            "task {} is already bound to {existing}; refusing to replace it with declared PR {}",
+            task.id, payload.pr_url
+        )));
     }
 
     // Revision tasks do not own a PR: the chain root's `pr_url` is the source
-    // of truth, so this task row must remain NULL (see `pr_flow.rs`) — but
-    // only once the seam is actually on; see this function's doc for why the
-    // pre-migration behaviour (stamp unconditionally) still runs when it's off.
-    let skip_stamp_for_revision = pr_created_proposals_seam_enabled && task.kind == TaskKind::Revision;
+    // of truth, so this task row must remain NULL (see `pr_flow.rs`).
+    let skip_stamp_for_revision = task.kind == TaskKind::Revision;
     if !skip_stamp_for_revision {
         tx.execute(
             "UPDATE tasks SET pr_url = ?2, updated_at = ?3 \
@@ -2470,48 +2447,10 @@ mod tests {
         assert_eq!(own.proposal.state, ProposalState::Applied);
     }
 
+    /// A revision declaration applies, but the revision row is never stamped:
+    /// the chain root owns the PR binding.
     #[test]
-    fn revision_pr_created_accepts_its_chain_roots_pr() {
-        let (_dir, db) = crate::test_support::open_db();
-        let product = crate::test_support::create_test_product(&db);
-        let root = crate::test_support::create_test_chore(&db, product.id, "Root");
-        let url = "https://github.com/spinyfin/mono/pull/77";
-        db.connect()
-            .unwrap()
-            .execute(
-                "UPDATE tasks SET pr_url = ?2, status = 'in_review' WHERE id = ?1",
-                params![root.id, url],
-            )
-            .unwrap();
-        let revision = db
-            .create_revision(
-                boss_protocol::CreateRevisionInput::builder()
-                    .parent_task_id(root.id)
-                    .description("Address review findings")
-                    .build(),
-                &crate::FakePrStateChecker::always(crate::PrOpenState::Open),
-            )
-            .unwrap();
-        let execution = db.list_executions(Some(&revision.id)).unwrap().pop().unwrap();
-        let outcome = db
-            .submit_worker_proposal(SubmitWorkerProposalInput {
-                execution_id: &execution.id,
-                work_item_id: &revision.id,
-                kind: ProposalKind::PrCreated,
-                payload_json: r#"{"pr_url":"https://github.com/spinyfin/mono/pull/77"}"#,
-                idempotency_key: "revision-pr",
-            })
-            .unwrap()
-            .unwrap();
-        assert_eq!(outcome.proposal.state, ProposalState::Applied);
-        let after = query_task(&db.connect().unwrap(), &revision.id).unwrap().unwrap();
-        assert_eq!(after.pr_url.as_deref(), Some(url));
-    }
-
-    /// With the seam on, a revision declaration still applies, but the
-    /// revision row is never stamped: the chain root owns the PR binding.
-    #[test]
-    fn revision_pr_created_does_not_stamp_when_seam_enabled() {
+    fn revision_pr_created_does_not_stamp_the_revision_row() {
         let (_dir, db) = crate::test_support::open_db();
         let product = crate::test_support::create_test_product(&db);
         let root = crate::test_support::create_test_chore(&db, product.id, "Root");
@@ -2535,23 +2474,20 @@ mod tests {
             .unwrap();
         let execution = db.list_executions(Some(&revision.id)).unwrap().pop().unwrap();
         let outcome = db
-            .submit_worker_proposal_with_flags(
-                SubmitWorkerProposalInput {
-                    execution_id: &execution.id,
-                    work_item_id: &revision.id,
-                    kind: ProposalKind::PrCreated,
-                    payload_json: r#"{"pr_url":"https://github.com/spinyfin/mono/pull/77"}"#,
-                    idempotency_key: "revision-pr-seam-on",
-                },
-                true,
-            )
+            .submit_worker_proposal(SubmitWorkerProposalInput {
+                execution_id: &execution.id,
+                work_item_id: &revision.id,
+                kind: ProposalKind::PrCreated,
+                payload_json: r#"{"pr_url":"https://github.com/spinyfin/mono/pull/77"}"#,
+                idempotency_key: "revision-pr",
+            })
             .unwrap()
             .unwrap();
         assert_eq!(outcome.proposal.state, ProposalState::Applied);
         let after = query_task(&db.connect().unwrap(), &revision.id).unwrap().unwrap();
         assert!(
             after.pr_url.is_none(),
-            "revision tasks never own a PR URL when the seam is on"
+            "revision tasks never own a PR URL; the chain root does"
         );
         let root_after = query_task(&db.connect().unwrap(), &root_id).unwrap().unwrap();
         assert_eq!(root_after.pr_url.as_deref(), Some(url));
@@ -2624,16 +2560,8 @@ mod tests {
         assert_eq!(root_after.pr_url.as_deref(), Some(url));
     }
 
-    /// With the seam off — `submit_worker_proposal`'s default, matching how
-    /// every other kind's tests submit — a `pr_created` declaration that
-    /// conflicts with the task's existing binding must reproduce the exact
-    /// pre-migration behaviour: warn and keep the existing binding,
-    /// `Applied`, never `Rejected`. See `apply_pr_created`'s doc for why
-    /// this specific inertness matters: `worker_proposals` (the flag
-    /// gating whether `pr_created` can be submitted) is independent of
-    /// this per-seam flag.
     #[test]
-    fn pr_created_conflicting_binding_warns_and_applies_when_seam_disabled() {
+    fn pr_created_conflicting_binding_is_rejected() {
         let (_dir, db) = crate::test_support::open_db();
         let product = crate::test_support::create_test_product(&db);
         let chore = crate::test_support::create_test_chore(&db, product.id, "Ship it");
@@ -2659,57 +2587,6 @@ mod tests {
                 payload_json: r#"{"pr_url":"https://github.com/spinyfin/mono/pull/2"}"#,
                 idempotency_key: "pr-2",
             })
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            second.proposal.state,
-            ProposalState::Applied,
-            "seam off must reproduce the pre-migration behaviour: warn, not reject"
-        );
-
-        let after = query_task(&db.connect().unwrap(), &chore.id).unwrap().unwrap();
-        assert_eq!(
-            after.pr_url.as_deref(),
-            Some("https://github.com/spinyfin/mono/pull/1"),
-            "the original binding must survive; the conflicting URL is never written"
-        );
-    }
-
-    /// With the seam on, the same conflicting declaration must be a typed
-    /// `Rejected` disposition. Uses `submit_worker_proposal_with_flags`
-    /// directly (see its doc) rather than injecting a `FeatureFlagsStore`:
-    /// `WorkDb` has no store of its own to query, so the flag's live value
-    /// is always passed in by the caller that resolved it.
-    #[test]
-    fn pr_created_conflicting_binding_rejected_when_seam_enabled() {
-        let (_dir, db) = crate::test_support::open_db();
-        let product = crate::test_support::create_test_product(&db);
-        let chore = crate::test_support::create_test_chore(&db, product.id, "Ship it");
-        let execution = crate::test_support::create_ready_chore_execution(&db, chore.id.clone());
-
-        let first = db
-            .submit_worker_proposal(SubmitWorkerProposalInput {
-                execution_id: &execution.id,
-                work_item_id: &chore.id,
-                kind: ProposalKind::PrCreated,
-                payload_json: r#"{"pr_url":"https://github.com/spinyfin/mono/pull/1"}"#,
-                idempotency_key: "pr-1",
-            })
-            .unwrap()
-            .unwrap();
-        assert_eq!(first.proposal.state, ProposalState::Applied);
-
-        let second = db
-            .submit_worker_proposal_with_flags(
-                SubmitWorkerProposalInput {
-                    execution_id: &execution.id,
-                    work_item_id: &chore.id,
-                    kind: ProposalKind::PrCreated,
-                    payload_json: r#"{"pr_url":"https://github.com/spinyfin/mono/pull/2"}"#,
-                    idempotency_key: "pr-2",
-                },
-                true,
-            )
             .unwrap()
             .unwrap();
         assert_eq!(second.proposal.state, ProposalState::Rejected);

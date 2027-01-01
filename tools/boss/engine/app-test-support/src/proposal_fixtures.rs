@@ -259,11 +259,7 @@ fn seed_live_chore(
     report_url: Option<String>,
 ) -> (String, String) {
     // Every test using this fixture exercises the `run_done` synchronous
-    // finalize path, which `handle_submit_proposal` only takes with both
-    // halves of the seam's kill switch on — see
-    // `finalize_run_done_declaration`'s gate in `app::proposals`.
-    state.set_fixture_flag("worker_proposals", true).unwrap();
-    state.set_fixture_flag("run_done_proposals_seam", true).unwrap();
+    // finalize path in `handle_submit_proposal`.
     let (execution_id, work_item_id) =
         new_execution_with_repo(state.work_db(), "Run-done target", "https://github.com/example/repo");
     verifier.set_head_ref(&format!("boss/{execution_id}"));

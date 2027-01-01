@@ -91,6 +91,7 @@ async fn stop_binds_the_pr_on_the_execution_branch_when_publish_output_named_the
         .with_staged_pr_urls(staged_pr_urls.clone())
         .with_branch_verifier(verifier.clone());
 
+    declare_delivered(&db, &execution_id);
     let outcome = handler.on_stop(&execution_id).await;
     assert!(
         matches!(outcome, StopOutcome::ReviewerEnqueued { ref pr_url } if pr_url == OWN_PR),
@@ -215,6 +216,7 @@ async fn followup_citing_a_merged_origin_pr_binds_its_own_pr_and_enters_review_o
         .with_staged_pr_urls(staged_pr_urls.clone())
         .with_branch_verifier(two_pr_verifier(&execution_id));
 
+    declare_delivered(&db, &execution_id);
     let outcome = handler.on_stop(&execution_id).await;
     assert!(
         matches!(outcome, StopOutcome::ReviewerEnqueued { ref pr_url } if pr_url == OWN_PR),
@@ -431,19 +433,16 @@ async fn transient_run_done_that_later_resolves_to_no_pr_fails_visibly_on_rechec
 }
 
 mod stop_boundary {
-    //! Flags-on (`worker_proposals` + `run_done_proposals_seam`) Stop-boundary
-    //! behaviour of a no-changes-needed declaration: revisions keep the conflict
-    //! refusal and SHA-delta protections, and concurrent Stops are serialized.
+    //! Stop-boundary behaviour of a no-changes-needed declaration: revisions
+    //! keep the conflict refusal and SHA-delta protections, and concurrent
+    //! Stops are serialized.
 
     use super::*;
 
     fn flags_on(workspace: &Path) -> Arc<crate::feature_flags::FeatureFlagsStore> {
-        let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
+        Arc::new(crate::feature_flags::FeatureFlagsStore::new(
             workspace.join("feature-flags.toml"),
-        ));
-        flags.set("worker_proposals", true).unwrap();
-        flags.set("run_done_proposals_seam", true).unwrap();
-        flags
+        ))
     }
 
     /// A merge-conflict revision that declares no-changes-needed while GitHub
@@ -1863,12 +1862,9 @@ impl crate::work::PrStateChecker for RecordingBaseChecker {
 }
 
 fn flags_on_run_done(workspace: &Path) -> Arc<crate::feature_flags::FeatureFlagsStore> {
-    let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
+    Arc::new(crate::feature_flags::FeatureFlagsStore::new(
         workspace.join("feature-flags.toml"),
-    ));
-    flags.set("worker_proposals", true).unwrap();
-    flags.set("run_done_proposals_seam", true).unwrap();
-    flags
+    ))
 }
 
 fn stamp_delivered(db: &WorkDb, execution_id: &str) {

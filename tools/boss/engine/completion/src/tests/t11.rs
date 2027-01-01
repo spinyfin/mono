@@ -434,7 +434,6 @@ async fn automation_outcome_proposals_first_uses_produced_task_proposal_ignoring
         flags_dir.path().join("feature-flags.toml"),
     ));
     flags.load().unwrap();
-    flags.set("worker_proposals", true).unwrap();
     flags.set("automation_outcome_proposals_seam", true).unwrap();
     let metrics = Arc::new(Registry::new());
     register_metrics(&metrics);
@@ -500,7 +499,6 @@ async fn automation_outcome_proposals_first_resolves_the_friendly_task_id_the_pr
         flags_dir.path().join("feature-flags.toml"),
     ));
     flags.load().unwrap();
-    flags.set("worker_proposals", true).unwrap();
     flags.set("automation_outcome_proposals_seam", true).unwrap();
     let metrics = Arc::new(Registry::new());
     register_metrics(&metrics);
@@ -557,7 +555,6 @@ async fn automation_outcome_proposals_first_uses_skip_proposal_over_a_conflictin
         flags_dir.path().join("feature-flags.toml"),
     ));
     flags.load().unwrap();
-    flags.set("worker_proposals", true).unwrap();
     flags.set("automation_outcome_proposals_seam", true).unwrap();
     let metrics = Arc::new(Registry::new());
     register_metrics(&metrics);
@@ -652,7 +649,6 @@ async fn automation_outcome_proposals_first_rejected_produced_task_finalizes_fai
         flags_dir.path().join("feature-flags.toml"),
     ));
     flags.load().unwrap();
-    flags.set("worker_proposals", true).unwrap();
     flags.set("automation_outcome_proposals_seam", true).unwrap();
     let metrics = Arc::new(Registry::new());
     register_metrics(&metrics);
@@ -708,7 +704,6 @@ async fn automation_outcome_proposals_first_falls_back_to_legacy_marker_and_coun
         flags_dir.path().join("feature-flags.toml"),
     ));
     flags.load().unwrap();
-    flags.set("worker_proposals", true).unwrap();
     flags.set("automation_outcome_proposals_seam", true).unwrap();
     let metrics = Arc::new(Registry::new());
     register_metrics(&metrics);

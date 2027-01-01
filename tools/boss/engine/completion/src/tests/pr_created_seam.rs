@@ -1,13 +1,13 @@
-//! Tests for the `pr_created_proposals_seam` proposal-first completion path.
+//! Tests for the proposal-first PR-created completion path.
 //! Test functions only; shared fixtures, stubs, and helpers live
 //! in the parent [`super`] module (`completion/tests.rs`).
 //!
-//! Theme: PR-created-declaration worker-proposal seam
-//! (`pr_created_proposals_seam`). Mirrors the `automation_outcome_proposals_seam`
-//! tests in `t11.rs`, adapted to the PR-detection ladder's shape: instead of
-//! one `finalize_*` entry point, `pr_created_from_proposal` is consulted from
-//! both `on_stop_inner` and `recheck_for_pr`, and every OTHER source that
-//! reaches the shared `finalize_pr_transition` funnel counts as a fallback.
+//! Theme: PR-created-declaration worker-proposal consumption. Mirrors the
+//! `automation_outcome_proposals_seam` tests in `t11.rs`, adapted to the
+//! PR-detection ladder's shape: instead of one `finalize_*` entry point,
+//! `pr_created_from_proposal` is consulted from both `on_stop_inner` and
+//! `recheck_for_pr`, and every OTHER source that reaches the shared
+//! `finalize_pr_transition` funnel counts as a fallback.
 
 use super::*;
 
@@ -18,18 +18,12 @@ fn enable_pr_created_seam() -> (Arc<crate::feature_flags::FeatureFlagsStore>, Te
     ));
     flags.load().unwrap();
     flags.set("worker_terminal_protocol", false).unwrap();
-    flags.set("run_done_proposals_seam", false).unwrap();
-    flags.set("worker_proposals", true).unwrap();
-    flags.set("pr_created_proposals_seam", true).unwrap();
     (flags, flags_dir)
 }
 
 fn enable_pr_created_and_run_done_seams() -> (Arc<crate::feature_flags::FeatureFlagsStore>, TempDir) {
     let (flags, flags_dir) = enable_pr_created_seam();
-    // Normal mode overrides stale persisted settings at both consumer sites.
     flags.set("worker_terminal_protocol", true).unwrap();
-    flags.set("worker_proposals", false).unwrap();
-    flags.set("pr_created_proposals_seam", false).unwrap();
     (flags, flags_dir)
 }
 
@@ -90,6 +84,7 @@ async fn pr_created_proposals_first_uses_proposal_url_surviving_an_empty_staging
             None,
         )));
 
+    declare_delivered(&db, &execution_id);
     let outcome = handler.on_stop(&execution_id).await;
     assert!(
         matches!(&outcome, StopOutcome::ReviewerEnqueued { pr_url } if pr_url == "https://github.com/spinyfin/mono/pull/500"),
@@ -156,45 +151,6 @@ async fn pr_created_proposals_first_falls_back_to_the_ladder_and_counts_the_hit(
     );
 }
 
-/// Even with an existing `pr_created` proposal present, explicit rollback
-/// must reproduce the exact pre-seam behavior: the legacy ladder always
-/// decides, the proposal is never consulted, and nothing is counted.
-#[tokio::test]
-async fn pr_created_proposals_first_flag_off_matches_pre_migration_behavior_exactly() {
-    let workspace = tempdir().unwrap();
-    let (_dir, db, _product_id, chore_id, execution_id) = fixture(workspace.path());
-
-    db.submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
-        execution_id: &execution_id,
-        work_item_id: &chore_id,
-        kind: ProposalKind::PrCreated,
-        payload_json: r#"{"pr_url":"https://github.com/spinyfin/mono/pull/500"}"#,
-        idempotency_key: "key-1",
-    })
-    .unwrap()
-    .unwrap();
-    // Distinct from the proposal's URL, so a wrongly-proposal-first path
-    // would produce a detectably different (wrong) answer.
-    let detector = StubPrDetector::ok(Some("https://github.com/spinyfin/mono/pull/12"));
-
-    let metrics = Arc::new(Registry::new());
-    register_metrics(&metrics);
-    let TestHarness { handler, .. } = TestHarness::new(db.clone(), detector.clone());
-    let handler = handler.with_metrics(metrics.clone());
-
-    let outcome = handler.on_stop(&execution_id).await;
-    assert!(
-        matches!(&outcome, StopOutcome::ReviewerEnqueued { pr_url } if pr_url == "https://github.com/spinyfin/mono/pull/12"),
-        "flag off: must decide via the legacy ladder, not the proposal, got {outcome:?}",
-    );
-    assert_eq!(detector.call_count(), 1);
-    assert_eq!(
-        metrics.counter_value("worker_proposals.fallback_hit.pr_created"),
-        Some(0),
-        "with the flag off nothing is counted",
-    );
-}
-
 /// Merge-poller mirror: `recheck_for_pr` also reads the `pr_created`
 /// proposal before its own staging-cache / SHA-delta / cold-reconstruction
 /// chain, and skips the detector entirely when a proposal covers it.
@@ -227,6 +183,7 @@ async fn pr_created_proposals_first_via_recheck_for_pr_uses_proposal_and_skips_d
             None,
         )));
 
+    declare_delivered(&db, &execution_id);
     let outcome = handler.recheck_for_pr(&execution_id).await;
     assert!(
         matches!(&outcome, StopOutcome::ReviewerEnqueued { pr_url } if pr_url == "https://github.com/spinyfin/mono/pull/500"),
@@ -449,10 +406,9 @@ async fn pr_created_proposal_for_revision_rejects_a_url_other_than_the_bound_cha
     assert!(revision.pr_url.is_none(), "revision tasks never own a PR URL");
 }
 
-/// With `run_done_proposals_seam` on, an Applied `pr_created` row is not
-/// enough to finalize a primary execution: a `delivered` declaration is
-/// still required, matching the staged-URL arm this proposal arm
-/// short-circuits.
+/// An Applied `pr_created` row is not enough to finalize a primary
+/// execution: a `delivered` declaration is still required, matching the
+/// staged-URL arm this proposal arm short-circuits.
 #[tokio::test]
 async fn pr_created_proposal_without_run_done_leaves_primary_execution_live_on_stop() {
     let workspace = tempdir().unwrap();
@@ -625,6 +581,7 @@ async fn pr_created_proposal_accepts_a_resumed_execution_on_the_predecessor_bran
             None,
         )));
 
+    declare_delivered(&db, &execution_id);
     let outcome = handler.on_stop(&execution_id).await;
     assert!(
         matches!(&outcome, StopOutcome::ReviewerEnqueued { pr_url } if pr_url == "https://github.com/spinyfin/mono/pull/500"),
@@ -689,6 +646,7 @@ async fn pr_created_proposal_uses_an_earlier_applied_row_after_a_rejected_redecl
             None,
         )));
 
+    declare_delivered(&db, &execution_id);
     let outcome = handler.on_stop(&execution_id).await;
     assert!(
         matches!(&outcome, StopOutcome::ReviewerEnqueued { pr_url } if pr_url == "https://github.com/spinyfin/mono/pull/500"),

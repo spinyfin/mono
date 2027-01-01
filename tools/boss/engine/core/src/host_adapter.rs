@@ -745,7 +745,7 @@ fn remote_spawn_opts(
         } else {
             crate::worker_setup::WorkerTerminalProtocol::Legacy
         })
-        .run_done_proposals_seam_enabled(terminal_policy.run_done)
+        .run_done_proposals_seam_enabled(terminal_policy.normal_instructions)
         .remote_workspace(true)
         .review_signal_checks(crate::merge_poller::review_signal_checks_for_owner)
         .max_embed_diff_lines(max_embed_diff_lines)
@@ -2016,8 +2016,6 @@ mod tests {
         use crate::worker_setup::WorkerTerminalProtocol;
         let dir = tempfile::tempdir().unwrap();
         let flags = boss_feature_flags::FeatureFlagsStore::new(dir.path().join("flags.toml"));
-        flags.set("worker_proposals", false).unwrap();
-        flags.set("run_done_proposals_seam", false).unwrap();
         for normal in [true, false, true] {
             flags.set("worker_terminal_protocol", normal).unwrap();
             let opts = remote_spawn_opts(&flags, 0, None, None);

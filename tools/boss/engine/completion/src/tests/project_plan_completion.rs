@@ -53,8 +53,6 @@ async fn staged_design_requires_plan(revision: bool) {
         workspace.path().join("flags.toml"),
     ));
     flags.set("worker_terminal_protocol", false).unwrap();
-    flags.set("worker_proposals", revision).unwrap();
-    flags.set("run_done_proposals_seam", revision).unwrap();
     let branch = expected_branch_name(&execution, &BranchNaming::BossExecPrefix, None);
     let handler = handler
         .with_enable_revision_triggered_reviews(true)
@@ -81,6 +79,15 @@ async fn staged_design_requires_plan(revision: bool) {
             0
         );
     }
+    // Stamp delivered without going through apply_run_done, whose design-plan
+    // gate would reject the same completion this helper is asserting on Stop.
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET run_done_outcome = 'delivered', run_done_declared_at = '1' WHERE id = ?1",
+            rusqlite::params![execution],
+        )
+        .unwrap();
     let outcome = handler.on_stop(&execution).await;
     assert_eq!(
         db.connect()
@@ -154,7 +161,7 @@ async fn staged_design_revision_requires_project_plan() {
 }
 
 #[tokio::test]
-async fn staged_primary_design_requires_project_plan_with_seam_off() {
+async fn staged_primary_design_requires_project_plan() {
     staged_design_requires_plan(false).await;
 }
 

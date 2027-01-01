@@ -12,12 +12,9 @@ fn own_branch(execution_id: &str) -> String {
 }
 
 fn flags_on(workspace: &Path) -> Arc<crate::feature_flags::FeatureFlagsStore> {
-    let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
+    Arc::new(crate::feature_flags::FeatureFlagsStore::new(
         workspace.join("feature-flags.toml"),
-    ));
-    flags.set("worker_proposals", true).unwrap();
-    flags.set("run_done_proposals_seam", true).unwrap();
-    flags
+    ))
 }
 
 fn task_row(db: &WorkDb, id: &str) -> boss_protocol::Task {

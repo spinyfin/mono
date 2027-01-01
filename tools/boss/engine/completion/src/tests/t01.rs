@@ -582,6 +582,7 @@ async fn on_stop_uses_pr_url_artifact_when_the_hook_stream_captured_nothing() {
             None,
         )));
 
+    declare_delivered(&db, &execution_id);
     let outcome = handler.on_stop(&execution_id).await;
     assert!(
         matches!(outcome, StopOutcome::ReviewerEnqueued { ref pr_url }
@@ -771,6 +772,7 @@ async fn on_stop_uses_staged_pr_url_and_skips_detector() {
             None,
         )));
 
+    declare_delivered(&db, &execution_id);
     let outcome = handler.on_stop(&execution_id).await;
     // chore_implementation holds the task and enqueues reviewer.
     assert!(
@@ -884,6 +886,7 @@ async fn recheck_for_pr_uses_staged_pr_url_and_skips_detector() {
     // recheck would surface `DetectorFailed`. With the staged
     // shortcut, recheck must succeed without ever touching the
     // detector.
+    declare_delivered(&db, &execution_id);
     let outcome = handler.recheck_for_pr(&execution_id).await;
     // chore_implementation advances to in_review and
     // enqueues an async reviewer.
@@ -1076,6 +1079,7 @@ async fn recheck_for_pr_staged_url_still_finalizes_non_revision() {
             None,
         )));
 
+    declare_delivered(&db, &execution_id);
     let outcome = handler.recheck_for_pr(&execution_id).await;
     assert!(
         matches!(outcome, StopOutcome::ReviewerEnqueued { pr_url: ref got } if got == pr_url),
@@ -1537,6 +1541,7 @@ async fn on_stop_staged_url_associates_prefix_divergent_branch() {
         .with_staged_pr_urls(staged_pr_urls.clone())
         .with_branch_verifier(StubBranchVerifier::ok(&divergent_branch));
 
+    declare_delivered(&db, &execution_id);
     let outcome = handler.on_stop(&execution_id).await;
     // chore_implementation advances to in_review and
     // enqueues an async reviewer.

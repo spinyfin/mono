@@ -1156,17 +1156,9 @@ pub(super) async fn submit_for_caller(
             // replay — including one landing after a crash between apply and
             // the finalize call below — must still reach it rather than
             // silently leaving the slot held.
-            // Gated on the same `worker_proposals` master flag +
-            // `run_done_proposals_seam` pair every other read site for this
-            // seam checks (`metadata_gate.rs`, `worker_signals.rs`,
-            // `pane_spawn.rs`): with the seam off, a `run_done` proposal
-            // still applies (the durable stamp `apply_run_done` writes is
-            // unconditional — see its doc comment) but must not tear the
-            // worker down or advance task state synchronously here. It
-            // falls back to the pre-existing health-alone read of the stamp
-            // inside the Stop-boundary satisfied-deliverable gate instead,
-            // exactly as it did before this seam's synchronous finalize
-            // existed.
+            // Delivered and blocked declarations finalize synchronously
+            // here. A `no-changes-needed` declaration still waits for the
+            // driver's Stop boundary (`run_done_declaration_accepted`).
             let finalize_run_done_declaration =
                 run_done_declaration_accepted(server_state, kind, proposal.state, &proposal.payload_json);
             // Mirror completion.rs's legacy marker-detector paths

@@ -1160,16 +1160,16 @@ impl ExecutionRunner for PaneSpawnRunner {
         // collaborator lookups (parent project, conflict / CI attempt,
         // crash-recovery branch, automation-triage preamble).
         let editorial_enabled = self.feature_flags.is_enabled("editorial_controls");
-        // Automation outcomes and completion declarations retain their migration gates.
-        let automation_outcome_proposals_seam_enabled = self.feature_flags.is_enabled("worker_proposals")
-            && self.feature_flags.is_enabled("automation_outcome_proposals_seam");
+        // Automation outcomes retain their migration gate.
+        let automation_outcome_proposals_seam_enabled =
+            self.feature_flags.is_enabled("automation_outcome_proposals_seam");
         let terminal_policy = self.feature_flags.worker_terminal_policy();
         let worker_terminal_protocol = if terminal_policy.normal_instructions {
             crate::worker_setup::WorkerTerminalProtocol::Normal
         } else {
             crate::worker_setup::WorkerTerminalProtocol::Legacy
         };
-        let run_done_proposals_seam_enabled = terminal_policy.run_done;
+        let run_done_proposals_seam_enabled = terminal_policy.normal_instructions;
         // Experiment arms are resolved inside `compose_worker_spawn` once the
         // launch driver is known, so driver-scoped experiments record
         // `not_applicable` for inapplicable launches and the brief, launch

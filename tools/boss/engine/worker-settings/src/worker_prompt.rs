@@ -65,8 +65,8 @@ pub struct WorkerSetupInput {
     /// [`WorkerKind::Reviewer`] to enforce the read-only mandate (§9).
     #[builder(default = WorkerKind::Standard)]
     pub worker_kind: WorkerKind,
-    /// Mirrors the `automation_outcome_proposals_seam` feature flag
-    /// (composed with the `worker_proposals` master flag) — gates the
+    /// Mirrors the `automation_outcome_proposals_seam` feature flag —
+    /// gates the
     /// `boss propose automation-outcome` teaching in
     /// [`crate::automation_triage::render_triage_claude_md`] for
     /// [`WorkerKind::Triage`] workers.

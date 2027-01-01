@@ -114,13 +114,7 @@ fn harness_flags(path: &Path) -> Arc<crate::feature_flags::FeatureFlagsStore> {
             .iter()
             .cloned()
             .map(|mut spec| {
-                if matches!(
-                    spec.name,
-                    "worker_terminal_protocol"
-                        | "worker_proposals"
-                        | "run_done_proposals_seam"
-                        | "pr_created_proposals_seam"
-                ) {
+                if spec.name == "worker_terminal_protocol" {
                     spec.default_enabled = false;
                 }
                 spec

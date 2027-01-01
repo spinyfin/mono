@@ -129,8 +129,6 @@ async fn recovery_handler(db: Arc<WorkDb>, workspace: &Path) -> TestHarness {
     let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
         workspace.join("flags.toml"),
     ));
-    flags.set("worker_proposals", true).unwrap();
-    flags.set("run_done_proposals_seam", true).unwrap();
     let mut harness = TestHarness::new(db, StubPrDetector::ok(None));
     let verifier = StubBranchVerifier::ok("boss/parent");
     verifier.set_head_oid(Ok("unchanged".into())).await;

@@ -59,10 +59,9 @@ pub(crate) fn validate_at_workspace(
 /// the submission, storing nothing, if the attempt is not running or the
 /// comparison changed while validation ran.
 ///
-/// `pr_created_proposals_seam_enabled` is the caller's composed
-/// `worker_proposals && pr_created_proposals_seam` value; only
-/// `apply_pr_created` reads it. Production callers pass the live composed
-/// flag; tests that want the pre-migration apply behaviour pass `false`.
+/// `pr_created_proposals_seam_enabled` is kept on the apply-flags struct
+/// so existing callers compile; `apply_pr_created` always takes the
+/// conflict-reject path.
 pub fn submit_worker_proposal_with_flags(
     db: &WorkDb,
     input: SubmitWorkerProposalInput<'_>,
