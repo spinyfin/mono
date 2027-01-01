@@ -1713,7 +1713,7 @@ impl ServerState {
         work_db.set_owner_question_placement(
             feature_flags.is_enabled(boss_feature_flags::OWNER_QUESTION_PLACEMENT_FLAG),
         )?;
-        work_db.set_human_task_placement(feature_flags.is_enabled(boss_feature_flags::HUMAN_TASK_PLACEMENT_FLAG))?;
+        work_db.set_human_task_placement(feature_flags.is_enabled(&crate::flags::HUMAN_TASK_PLACEMENT))?;
         work_db.set_forwarded_question_rewrites(
             feature_flags.is_enabled(boss_feature_flags::FORWARDED_QUESTION_REWRITES_FLAG),
         )?;
