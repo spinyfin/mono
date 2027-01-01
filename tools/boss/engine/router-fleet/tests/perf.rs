@@ -2,6 +2,7 @@
 //! prepared shadow routing.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Instant;
 
 use boss_engine_router_fleet::PolicyShadowRouter;
@@ -9,7 +10,10 @@ use boss_protocol::{
     DRIVER_SLUG_AGY, DRIVER_SLUG_AGY_3P, DRIVER_SLUG_KIRO, DriverQuotaEntry, DriverQuotaFailureKind, DriverQuotaLimit,
     DriverQuotaOutcome, DriverQuotaReading, DriverQuotaWindow, DriverTrafficSplit, ExecutionKind, TaskKind,
 };
-use boss_work_db::{RouterFleetFinished, RouterFleetInputs, RouterFleetLive, ShadowRouteRequest, ShadowRouter, WorkDb};
+use boss_work_db::{
+    DispatchClaimOutcome, RouterFleetFinished, RouterFleetInputs, RouterFleetLive, ShadowRouteRequest, ShadowRouter,
+    WorkDb,
+};
 
 fn realistic_inputs(now: i64, finished_runs: usize, sample_days: i64, sample_interval_s: i64) -> RouterFleetInputs {
     let span_s = sample_days * 86_400;
@@ -372,6 +376,14 @@ fn realistic_history_shadow_decision_stays_under_budget() {
     assert_eq!(cold_route.chosen_driver, cold_direct_route.chosen_driver);
     assert_eq!(cold_route.wait_reason, cold_direct_route.wait_reason);
 
+    // Fastbuild/CI bound: loose enough not to flake under debug assertions,
+    // while still failing if a decision starts doing work proportional to the
+    // retained quota history again. Opt builds keep the strict 20 ms budget.
+    assert!(
+        avg_decision_ms < 200.0,
+        "average prepared shadow decision took {avg_decision_ms:.2} ms, exceeding the 200 ms fastbuild budget"
+    );
+
     #[cfg(not(debug_assertions))]
     {
         assert!(
@@ -381,6 +393,70 @@ fn realistic_history_shadow_decision_stays_under_budget() {
         assert!(
             cold_compute_ms < 20.0,
             "cold shadow prepare+route took {cold_compute_ms:.2} ms (prepare={cold_prepare_ms:.2}, route={cold_route_ms:.2}), exceeding 20 ms budget"
+        );
+    }
+
+    measure_unchanged_claim_retry_budget(&db);
+}
+
+fn seed_claimable_execution(db: &WorkDb) {
+    db.connect()
+        .unwrap()
+        .execute_batch(
+            "INSERT OR IGNORE INTO hosts (id, ssh_target, pool_size, enabled, created_at)
+             VALUES ('local', NULL, 1, 1, '1');
+             INSERT OR REPLACE INTO host_capabilities (host_id, capability, source) VALUES
+               ('local', 'driver=claude', 'auto'),
+               ('local', 'driver=codex', 'auto'),
+               ('local', 'driver=grok', 'auto'),
+               ('local', 'driver=agy', 'auto'),
+               ('local', 'driver=agy-3p', 'auto'),
+               ('local', 'driver=kiro', 'auto'),
+               ('local', 'driver=bedrock', 'auto'),
+               ('local', 'driver=openrouter', 'auto');
+             INSERT INTO products (id, name, slug, description, status, created_at, updated_at)
+             VALUES ('prod_claim', 'claim', 'claim', '', 'active', '1', '1');
+             INSERT INTO tasks (id, product_id, kind, name, status, created_at, updated_at)
+             VALUES ('task_claim', 'prod_claim', 'chore', 'claim', 'todo', '1', '1');
+             INSERT INTO work_executions (id, work_item_id, kind, status, repo_remote_url, created_at)
+             VALUES ('exec_claim', 'task_claim', 'chore_implementation', 'ready', 'git@github.com:acme/w.git', '1');",
+        )
+        .unwrap();
+}
+
+fn measure_unchanged_claim_retry_budget(db: &WorkDb) {
+    seed_claimable_execution(db);
+    db.install_shadow_router(Arc::new(PolicyShadowRouter::default()))
+        .unwrap();
+
+    let cycle = || {
+        assert_eq!(
+            db.claim_execution_for_dispatch("exec_claim").unwrap(),
+            DispatchClaimOutcome::Won
+        );
+        let _ = db.refresh_execution_driver_decision("exec_claim");
+        assert!(db.release_dispatch_claim("exec_claim").unwrap());
+    };
+    cycle();
+    db.flush_route_shadow();
+
+    let iterations = 10_u32;
+    let t_retries = Instant::now();
+    for _ in 0..iterations {
+        cycle();
+    }
+    let avg_retry_ms = t_retries.elapsed().as_secs_f64() * 1_000.0 / f64::from(iterations);
+    eprintln!("unchanged claim/refresh/release ({iterations} retries): {avg_retry_ms:.2} ms/retry");
+
+    assert!(
+        avg_retry_ms < 200.0,
+        "unchanged claim/refresh/release took {avg_retry_ms:.2} ms per retry, exceeding 200 ms fastbuild signature budget"
+    );
+    #[cfg(not(debug_assertions))]
+    {
+        assert!(
+            avg_retry_ms < 20.0,
+            "unchanged claim/refresh/release took {avg_retry_ms:.2} ms per retry, exceeding 20 ms signature budget"
         );
     }
 }

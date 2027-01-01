@@ -1,4 +1,4 @@
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{Sender, channel};
 
 use super::*;
 use crate::test_support::{
@@ -493,6 +493,166 @@ fn the_legacy_reason_and_split_are_kept_for_comparison() {
 }
 
 #[test]
+fn failed_shadow_evaluation_is_retried_while_inputs_are_unchanged() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let fail_once = std::sync::atomic::AtomicBool::new(true);
+    install(&db, move |_| {
+        if fail_once.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            anyhow::bail!("injected router failure");
+        }
+        Ok(chosen())
+    });
+    let id = create(&db, &chore(&db, "fail-once").id, ExecutionKind::ChoreImplementation);
+    db.flush_route_shadow();
+    assert!(
+        shadow_rows(&db, &id).is_empty(),
+        "a failed evaluation must not leave a decision row"
+    );
+
+    mark_decision_if_inputs_changed(&db.connect().unwrap(), &id);
+    assert_eq!(
+        shadow_rows(&db, &id).len(),
+        1,
+        "an unchanged retry after a failed evaluation must record a decision"
+    );
+}
+
+#[test]
+fn failed_decide_keeps_launch_outcome_off_older_decision() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (started_tx, started_rx) = channel::<()>();
+    let (release_tx, release_rx) = channel::<()>();
+    let started_tx = Mutex::new(Some(started_tx));
+    let release_rx = Mutex::new(release_rx);
+    let router_fail = Arc::clone(&fail);
+    install(&db, move |_| {
+        if router_fail.load(std::sync::atomic::Ordering::SeqCst) {
+            if let Some(tx) = started_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+                let _ = release_rx.lock().unwrap().recv();
+            }
+            anyhow::bail!("injected router failure");
+        }
+        Ok(chosen())
+    });
+    let task = chore(&db, "outcome-attribution");
+    let id = create_ready_chore_execution(&db, task.id).id;
+    db.flush_route_shadow();
+    let rows = shadow_rows(&db, &id);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].launch_outcome, None);
+
+    // Queue a failing evaluation with the launch outcome behind it.
+    fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    let conn = db.connect().unwrap();
+    mark_decision(&conn, &id);
+    mark_launch_outcome(&conn, &id, ROUTE_LAUNCH_OUTCOME_STARTED);
+    drop(conn);
+    started_rx.recv().unwrap();
+    release_tx.send(()).unwrap();
+    db.flush_route_shadow();
+
+    let rows = shadow_rows(&db, &id);
+    assert_eq!(rows.len(), 1, "failed evaluation must not add a decision");
+    assert_eq!(
+        rows[0].launch_outcome, None,
+        "an outcome queued behind the failed evaluation must not land on the old decision"
+    );
+
+    // Outcomes submitted after the failure are likewise unattributed, not
+    // just the first one.
+    db.note_route_launch_outcome(&id, ROUTE_LAUNCH_OUTCOME_STARTED);
+    db.note_route_launch_outcome(&id, ROUTE_LAUNCH_OUTCOME_FAILED_BEFORE_BRIEF);
+    assert_eq!(shadow_rows(&db, &id)[0].launch_outcome, None);
+
+    // The unchanged retry still runs, and its outcome reaches the new row.
+    fail.store(false, std::sync::atomic::Ordering::SeqCst);
+    mark_decision_if_inputs_changed(&db.connect().unwrap(), &id);
+    assert_eq!(shadow_rows(&db, &id).len(), 2);
+    db.note_route_launch_outcome(&id, ROUTE_LAUNCH_OUTCOME_STARTED);
+    let rows = shadow_rows(&db, &id);
+    assert_eq!(rows[0].launch_outcome, None);
+    assert_eq!(
+        rows[1].launch_outcome.as_deref(),
+        Some(ROUTE_LAUNCH_OUTCOME_STARTED),
+        "an outcome after a successful retry must reach the new decision"
+    );
+}
+
+#[test]
+fn allocation_wait_retries_redecide_when_router_inputs_change() {
+    let db = WorkDb::open_in_memory().unwrap();
+    db.set_driver_traffic_split(boss_protocol::DriverTrafficSplit::new(0, 100, 0, 0))
+        .unwrap();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = Arc::clone(&calls);
+    install(&db, move |_| {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(chosen())
+    });
+    let task = chore(&db, "wait-redecide");
+    let id = create_ready_chore_execution(&db, task.id.clone()).id;
+    db.flush_route_shadow();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let reset = boss_engine_utils::epoch_time::now_epoch_secs() + 3_600;
+    db.record_driver_exhaustion(
+        "claude",
+        "another_execution",
+        &boss_engine_driver::ProviderLimitSignal {
+            kind: boss_engine_driver::ProviderLimitKind::QuotaExhausted,
+            provider_message: "429: quota exhausted".into(),
+            reset_epoch_s: Some(reset),
+            retry_after_secs: None,
+        },
+        boss_engine_utils::epoch_time::now_epoch_secs(),
+    )
+    .unwrap();
+    assert_eq!(
+        db.claim_execution_for_dispatch(&id).unwrap(),
+        DispatchClaimOutcome::Rejected
+    );
+    db.flush_route_shadow();
+    let after_wait = calls.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        after_wait >= 1,
+        "parking in an allocation wait must have a shadow decision"
+    );
+
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET effort_level = 'large' WHERE id = ?1", [&task.id])
+        .unwrap();
+    // A parked quota wait keeps `dispatch_not_before` in the future, so a later
+    // claim does not enter refresh. Launch composition and the exhaustion sweep
+    // re-evaluate through refresh while the wait holds.
+    assert!(
+        db.refresh_execution_driver_decision(&id)
+            .unwrap_err()
+            .is::<crate::DriverAllocationWait>()
+    );
+    db.flush_route_shadow();
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        after_wait + 1,
+        "an input change while waiting must record a new shadow decision"
+    );
+
+    assert!(
+        db.refresh_execution_driver_decision(&id)
+            .unwrap_err()
+            .is::<crate::DriverAllocationWait>()
+    );
+    db.flush_route_shadow();
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        after_wait + 1,
+        "an unchanged wait retry must not invoke the shadow router"
+    );
+}
+
+#[test]
 fn repeated_claim_retries_and_unchanged_refresh_do_not_rerun_shadow_router() {
     let db = WorkDb::open_in_memory().unwrap();
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -635,7 +795,7 @@ fn dropped_decision_discards_next_outcome_until_new_decision_is_accepted() {
 
     let victim = chore(&db, "drop-victim");
     let victim_id = create(&db, &victim.id, ExecutionKind::ChoreImplementation);
-    // Wait for victim? No, worker is blocked on blocker, so let's push directly to queue.
+    // The worker is blocked on the blocker, so the victim decision stays pending; fill the queue directly.
     let conn = db.connect().unwrap();
     // Fill decision slots up to MAX_PENDING_DECISIONS with distinct ids.
     // victim_id already occupies 1 pending decision slot from create().
@@ -847,6 +1007,83 @@ fn an_expired_hold_changes_the_fleet_signature() {
     assert_eq!(held, router_fleet_signature_conn(&conn, now + 1, None).unwrap());
     let thirty_days_on = now + 30 * 86_400;
     assert_ne!(held, router_fleet_signature_conn(&conn, thirty_days_on, None).unwrap());
+}
+
+#[test]
+fn preparing_probe_hold_keeps_fleet_signature_stable_across_renewal() {
+    let db = WorkDb::open_in_memory().unwrap();
+    db.set_driver_traffic_split(boss_protocol::DriverTrafficSplit::new(0, 0, 0, 100))
+        .unwrap();
+    let product = create_test_product_named(&db, "product-probe-signature");
+    let task = create_test_chore_manual(&db, product.id.clone(), "probe signature");
+    let execution = create_ready_chore_execution(&db, task.id);
+    let other_task = create_test_chore_manual(&db, product.id, "other probe");
+    let other = create_ready_chore_execution(&db, other_task.id);
+    let now = now_epoch_secs();
+    {
+        let conn = db.connect().unwrap();
+        crate::driver_exhaustion::record_exhaustion(
+            &conn,
+            "agy",
+            "failed",
+            &boss_engine_driver::ProviderLimitSignal {
+                kind: boss_engine_driver::ProviderLimitKind::QuotaExhausted,
+                provider_message: "429: quota exhausted".into(),
+                reset_epoch_s: None,
+                retry_after_secs: None,
+            },
+            now,
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE metadata SET value = json_set(
+                value,
+                '$.agy.until_epoch_s', ?1,
+                '$.agy.probe_execution_id', ?2
+             ) WHERE key = 'driver_exhaustion'",
+            rusqlite::params![now + DRIVER_PROBE_HOLD_SECS, execution.id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE work_executions SET status = 'claimed' WHERE id IN (?1, ?2)",
+            rusqlite::params![execution.id, other.id],
+        )
+        .unwrap();
+    }
+    let conn = db.connect().unwrap();
+    let signature = |at| router_fleet_signature_conn(&conn, at, None).unwrap();
+    let held = signature(now);
+    assert_eq!(signature(now + 1), held, "consecutive seconds must share a signature");
+    assert_eq!(
+        signature(now + DRIVER_PROBE_HOLD_SECS),
+        held,
+        "the renewal boundary must not change the signature"
+    );
+    assert_eq!(signature(now + DRIVER_PROBE_HOLD_SECS + 1), held);
+    assert_eq!(signature(now + 2 * DRIVER_PROBE_HOLD_SECS), held);
+
+    // A real reported reset and a change of probe owner remain visible.
+    conn.execute(
+        "UPDATE metadata SET value = json_set(
+            value,
+            '$.agy.reset_reported', json('true'),
+            '$.agy.until_epoch_s', ?1
+         ) WHERE key = 'driver_exhaustion'",
+        rusqlite::params![now + 3_600],
+    )
+    .unwrap();
+    assert_ne!(signature(now), held);
+    conn.execute(
+        "UPDATE metadata SET value = json_set(
+            value,
+            '$.agy.reset_reported', json('false'),
+            '$.agy.until_epoch_s', ?1,
+            '$.agy.probe_execution_id', ?2
+         ) WHERE key = 'driver_exhaustion'",
+        rusqlite::params![now + DRIVER_PROBE_HOLD_SECS, other.id],
+    )
+    .unwrap();
+    assert_ne!(signature(now), held);
 }
 
 #[test]

@@ -1895,6 +1895,7 @@ pub(crate) fn record_execution_driver_decision_with_overflow(
     routing: &ProbeDriverRouting,
 ) -> Result<bool> {
     let decision = &routing.decision;
+    let now_epoch_s = boss_engine_utils::epoch_time::now_epoch_secs();
     let split_json = {
         let mut snapshot = match decision.split_at_decision {
             Some(split) => serde_json::to_value(split)?,
@@ -1906,7 +1907,7 @@ pub(crate) fn record_execution_driver_decision_with_overflow(
         if !snapshot.is_null() {
             if let Some(split) = decision.split_at_decision {
                 let mut exclusions = split.zero_share_exclusions();
-                let now = boss_engine_utils::epoch_time::now_epoch_secs();
+                let now = now_epoch_s;
                 let entries = crate::driver_exhaustion::effective_exhaustion(conn)?;
                 let refusals = crate::driver_cli_admission::refusals(conn)?;
                 if traffic_split_host_capability_enabled(conn)?
@@ -1932,10 +1933,12 @@ pub(crate) fn record_execution_driver_decision_with_overflow(
                         }
                     }
                     if let Some(until) = crate::driver_exhaustion::driver_blocking_until(&entries, driver, None, now) {
-                        exclusions.push(format!(
-                            "{driver}: quota exhausted until {}",
+                        let until = if entries.get(driver).is_some_and(|entry| entry.is_rolling_probe_hold()) {
+                            "<probe-hold>".to_owned()
+                        } else {
                             boss_engine_utils::iso8601::format_epoch_iso8601(until)
-                        ));
+                        };
+                        exclusions.push(format!("{driver}: quota exhausted until {until}"));
                     }
                 }
                 snapshot["exclusions"] = serde_json::to_value(exclusions)?;
@@ -1978,7 +1981,13 @@ pub(crate) fn record_execution_driver_decision_with_overflow(
     let changed = match previous {
         None => true,
         Some((prev_driver, prev_reason, prev_split)) => {
-            prev_driver != decision.driver || prev_reason != decision.reason || prev_split != split_json
+            prev_driver != decision.driver
+                || prev_reason != decision.reason
+                || !crate::driver_exhaustion::split_json_equal_ignoring_rolling_probe_hold(
+                    prev_split.as_deref(),
+                    split_json.as_deref(),
+                    now_epoch_s,
+                )
         }
     };
     conn.execute(

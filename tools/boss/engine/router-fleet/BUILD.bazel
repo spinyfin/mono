@@ -93,8 +93,11 @@ rust_test(
     ),
 )
 
-# The 20 ms timing assertions compile only in an optimized build, so CI does not
-# check them. Run with `--compilation_mode=opt` to check the budgets.
+# Strict 20 ms timing assertions compile only in an optimized build. CI
+# (fastbuild) still checks a generous 200 ms bound on the warm prepared
+# decision, which fails if a decision starts doing work proportional to the
+# retained quota history again. Run with `--compilation_mode=opt` to check the
+# 20 ms budgets.
 rust_test(
     name = "perf_test",
     size = "medium",
