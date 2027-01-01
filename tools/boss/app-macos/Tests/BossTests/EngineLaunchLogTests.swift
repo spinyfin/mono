@@ -88,11 +88,23 @@ final class EngineLaunchLogTests: XCTestCase {
             launchHandler: { _, _, _ in 4242 }
         )
         let lines = LineCollector()
-        controller.onOutputLine = { lines.append($0) }
+        let rotationReported = expectation(description: "log rotation failure delivered")
+        let launchReported = expectation(description: "detached engine launch delivered")
+        controller.onOutputLine = { line in
+            lines.append(line)
+            if line.contains("could not preserve previous") && line.contains("launching anyway") {
+                rotationReported.fulfill()
+            }
+            if line.contains("[engine launch] detached pid=4242") {
+                launchReported.fulfill()
+            }
+        }
 
         try controller.start()
         controller.stop()
-        try await Task.sleep(nanoseconds: 300_000_000)
+        // Output is delivered by main-actor tasks. Elapsed time does not
+        // establish that either callback has run, especially in a full shard.
+        await fulfillment(of: [rotationReported, launchReported], timeout: 2)
 
         let all = lines.all
         XCTAssertTrue(all.contains { $0.contains("could not preserve previous") && $0.contains("launching anyway") }, "\(all)")

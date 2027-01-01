@@ -2,33 +2,37 @@ import AppKit
 import Combine
 import SwiftUI
 
-/// In-app surface for the main-thread stall log (the shake's "reviewing
-/// stalls shouldn't require attaching Instruments"). Lists recent stalls
-/// recorded by [[MainThreadStallMonitor]] with a since-window filter, an
-/// expandable backtrace per row, and a "Copy UI stall log" button that
-/// drops the plain-text report onto the pasteboard.
-///
-/// The log is a plain `@unchecked Sendable` class rather than an
-/// `ObservableObject`, so this view polls a snapshot on a timer (the
-/// same approach [[MetricsViewer]] uses for engine counters).
-///
-/// Backtraces are stored as raw addresses on each [[StallRecord]] and
-/// symbolicated lazily here (and on export) — never on the capture path.
+/// In-app surface for the default-on main-thread responsiveness and stall log.
+/// Lists recent stalls recorded by [[MainThreadStallMonitor]] with a
+/// since-window filter, responsible screen/panel, ongoing status, metadata
+/// (version, CPU, load, chat items/mounted rows), an expandable backtrace per
+/// row, and a "Copy UI stall log" button.
 struct UIStallsViewer: View {
+    let log: StallLog
     @AppStorage("boss.uiStalls.visible", store: BossDefaults.store) private var isOpen = false
-    /// Same `UserDefaults` key [[FeatureFlagsViewer]]'s Settings → Feature
-    /// Flags row binds — the single source of truth for the master switch.
-    /// AppDelegate observes this key and calls
-    /// `MainThreadStallMonitor.applyEnabledFromDefaults` live, so toggling
-    /// it here starts/stops the watchdog immediately, and toggling it in
-    /// Settings while this pane is open updates this control too.
-    @AppStorage(MainThreadStallMonitor.enabledKey, store: BossDefaults.store) private var monitoringEnabled = false
+    @AppStorage(MainThreadStallMonitor.enabledKey, store: BossDefaults.store)
+    private var storedMonitoringEnabled = true
+    private let monitoringEnabledOverride: Bool?
     @State private var records: [StallRecord] = []
     @State private var window: SinceWindow = .fiveMinutes
-    @State private var expanded: Set<UUID> = []
+    @State private var expanded: Set<UUID>
     /// Memo of symbolicated frames per record id so expand/collapse and
     /// the 1 Hz poll do not re-enter `dladdr` for the same stall.
     @State private var symbolicatedCache: [UUID: [String]] = [:]
+
+    private var monitoringEnabled: Bool {
+        monitoringEnabledOverride ?? storedMonitoringEnabled
+    }
+
+    init(
+        log: StallLog = MainThreadStallMonitor.shared.log,
+        initialExpanded: Set<UUID> = [],
+        monitoringEnabledOverride: Bool? = nil
+    ) {
+        self.log = log
+        self.monitoringEnabledOverride = monitoringEnabledOverride
+        _expanded = State(initialValue: initialExpanded)
+    }
 
     private let pollTimer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
@@ -70,8 +74,14 @@ struct UIStallsViewer: View {
             }
             .pickerStyle(.segmented)
             .fixedSize()
-            Toggle("Enable stall monitoring", isOn: $monitoringEnabled)
-                .toggleStyle(.switch)
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(monitoringEnabled ? Color.green : Color.secondary.opacity(0.6))
+                    .frame(width: 7, height: 7)
+                Text(monitoringEnabled ? "Recording" : "Off")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
             Spacer()
             Text("\(records.count) stall\(records.count == 1 ? "" : "s")")
                 .font(.caption)
@@ -92,90 +102,83 @@ struct UIStallsViewer: View {
         if records.isEmpty {
             emptyState
         } else {
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    // Newest first.
-                    ForEach(records.reversed()) { rec in
-                        StallRow(
-                            record: rec,
-                            isExpanded: expanded.contains(rec.id),
-                            // Body only reads the cache — never symbolicating or
-                            // writing @State during view evaluation.
-                            frames: expanded.contains(rec.id) ? symbolicatedCache[rec.id] : nil
-                        ) { toggle(rec) }
-                        Divider().padding(.leading, 14)
+            VStack(spacing: 0) {
+                if !monitoringEnabled {
+                    HStack(spacing: 8) {
+                        Image(systemName: "pause.circle.fill")
+                            .foregroundStyle(.secondary)
+                        Text("Recording is off. Turn on \(MainThreadStallMonitor.enabledKey) in Settings → Feature Flags (App, local) to resume.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
                     }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(Color.secondary.opacity(0.08))
+                    Divider()
                 }
-                .padding(.vertical, 4)
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        // Newest first.
+                        ForEach(records.reversed()) { rec in
+                            StallRow(
+                                record: rec,
+                                isExpanded: expanded.contains(rec.id),
+                                // Body only reads the cache — never symbolicating or
+                                // writing @State during view evaluation.
+                                frames: expanded.contains(rec.id) ? symbolicatedCache[rec.id] : nil
+                            ) { toggle(rec) }
+                            Divider().padding(.leading, 14)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
             }
         }
     }
 
-    @ViewBuilder
     private var emptyState: some View {
-        if monitoringEnabled {
-            monitoringOnEmptyState
-        } else {
-            monitoringOffEmptyState
-        }
-    }
-
-    private var monitoringOnEmptyState: some View {
         VStack(spacing: 10) {
-            Image(systemName: "checkmark.seal")
-                .font(.largeTitle)
-                .foregroundStyle(.green)
-            Text("Watching — no stalls in the last \(window.rawValue)")
-                .font(.headline)
-            Text("The main-thread watchdog is running and records here whenever a heartbeat lands more than \(Int(MainThreadStallMonitor.shared.thresholdMs)) ms late. An empty list for this window means the UI stayed responsive.")
-                .multilineTextAlignment(.center)
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: 420)
-        }
-        .padding()
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    private var monitoringOffEmptyState: some View {
-        VStack(spacing: 10) {
-            Image(systemName: "pause.circle")
-                .font(.largeTitle)
-                .foregroundStyle(.secondary)
-            Text("Stall monitoring is off")
-                .font(.headline)
-            Text("Off is the default — zero cost, no timers. Turn it on to start the main-thread watchdog and see stalls here as they occur.")
-                .multilineTextAlignment(.center)
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: 420)
+            if monitoringEnabled {
+                Image(systemName: "checkmark.seal")
+                    .font(.largeTitle)
+                    .foregroundStyle(.green)
+                Text("Watching — no stalls in the last \(window.rawValue)")
+                    .font(.headline)
+                Text("Responsiveness monitoring is on and records a minute summary plus any freeze over \(Int(MainThreadStallMonitor.shared.thresholdMs)) ms. Turn it off in Settings → Feature Flags (App, local) with \(MainThreadStallMonitor.enabledKey).")
+                    .multilineTextAlignment(.center)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: 460)
+            } else {
+                Image(systemName: "pause.circle")
+                    .font(.largeTitle)
+                    .foregroundStyle(.secondary)
+                Text("Recording is off")
+                    .font(.headline)
+                Text("Turn on \(MainThreadStallMonitor.enabledKey) in Settings → Feature Flags (App, local) to resume recording minute summaries and freezes. While off, no heartbeat or watchdog timers run and no watchdog queue is created.")
+                    .multilineTextAlignment(.center)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: 460)
+            }
         }
         .padding()
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func refresh() {
-        let log = MainThreadStallMonitor.shared.log
         if let seconds = window.seconds {
             records = log.recent(since: Date().addingTimeInterval(-seconds))
         } else {
             records = log.snapshot()
         }
-        // Drop cache/expansion for stalls that left the window (age-out or
-        // since-filter tighten). Leaving `expanded` set while clearing the
-        // cache produces a false "No backtrace captured" for still-expanded
-        // rows after a widen, because body only *reads* the cache.
         let live = Set(records.map(\.id))
         symbolicatedCache = symbolicatedCache.filter { live.contains($0.key) }
         expanded = expanded.intersection(live)
-        // Defensive re-seed: any still-expanded live row missing a cache
-        // entry is filled on the refresh/action path (never in `body`).
         for rec in records where expanded.contains(rec.id) && symbolicatedCache[rec.id] == nil {
             symbolicatedCache[rec.id] = rec.symbolicatedBacktrace()
         }
     }
 
-    /// Expand/collapse handler. Symbolication runs here (action path),
-    /// never during `body` evaluation — mutating `@State` mid-body is
-    /// undefined in SwiftUI and can re-enter layout.
     private func toggle(_ rec: StallRecord) {
         let id = rec.id
         if expanded.contains(id) {
@@ -208,10 +211,18 @@ struct StallRow: View {
         VStack(alignment: .leading, spacing: 6) {
             FullRowDisclosureHeader(isExpanded: Binding(get: { isExpanded }, set: { _ in onToggle() })) {
                 HStack(alignment: .firstTextBaseline, spacing: 10) {
-                    Text(String(format: "≥%.0f ms", record.durationMs))
+                    Text(durationLabel)
                         .font(.system(.body, design: .monospaced).weight(.semibold))
                         .foregroundStyle(durationColor)
-                    Text(record.context)
+                    if record.ongoing {
+                        Text("ongoing")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.red, in: Capsule())
+                    }
+                    Text(record.displayLocation)
                         .font(.callout)
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -226,9 +237,21 @@ struct StallRow: View {
             .buttonStyle(.plain)
 
             if isExpanded {
+                if let meta = metadataLine {
+                    Text(meta)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                        .padding(.leading, 24)
+                }
                 let shown = frames ?? []
                 if shown.isEmpty {
-                    Text("No backtrace captured (the frame walk failed — see MainThreadBacktrace).")
+                    let message: String = if let reason = record.stackOmittedReason {
+                        "No backtrace captured (\(reason))."
+                    } else {
+                        "No backtrace captured (the frame walk failed — see MainThreadBacktrace)."
+                    }
+                    Text(message)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .padding(.leading, 24)
@@ -247,6 +270,36 @@ struct StallRow: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
         .contentShape(Rectangle())
+    }
+
+    private var durationLabel: String {
+        record.ongoing
+            ? String(format: "≥%.0f ms", record.durationMs)
+            : String(format: "%.0f ms", record.durationMs)
+    }
+
+    private var metadataLine: String? {
+        var parts: [String] = []
+        if let v = record.appVersion, !v.isEmpty { parts.append("v\(v)") }
+        if let cpuPct = record.mainCpuPct { parts.append(String(format: "main CPU %.0f%%", cpuPct)) }
+        if let load = record.loadAvg1m {
+            if let procs = record.processors {
+                parts.append(String(format: "load %.2f (%d cores)", load, procs))
+            } else {
+                parts.append(String(format: "load %.2f", load))
+            }
+        }
+        if let items = record.chatItems, items > 0 {
+            if let mounted = record.mountedChatRows {
+                parts.append("chat \(items) items / \(mounted) mounted")
+            } else {
+                parts.append("chat \(items) items")
+            }
+        }
+        if let agents = record.agents, let tasks = record.tasks {
+            parts.append("\(agents) agents · \(tasks) tasks")
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: "  ·  ")
     }
 
     private var durationColor: Color {

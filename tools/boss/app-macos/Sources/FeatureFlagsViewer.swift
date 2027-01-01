@@ -16,21 +16,28 @@ import SwiftUI
 struct FeatureFlagsViewer: View {
     @EnvironmentObject private var chatModel: ChatViewModel
     @AppStorage(MainThreadStallMonitor.enabledKey, store: BossDefaults.store)
-    private var stallMonitoring: Bool = false
+    private var storedStallMonitoring: Bool = true
     @AppStorage(EngineProcessController.lockRecoveryEnabledKey, store: BossDefaults.store)
     private var lockRecoveryEnabled: Bool = true
     @FocusState private var searchFocused: Bool
     @State private var query: FeatureFlagFilter.Query
     private let refreshOnAppear: Bool
     private let referenceDate: Date?
+    private let stallMonitoringOverride: Bool?
+
+    private var stallMonitoring: Bool {
+        stallMonitoringOverride ?? storedStallMonitoring
+    }
 
     init(
         initialQuery: FeatureFlagFilter.Query = FeatureFlagFilter.Query(),
         refreshOnAppear: Bool = true,
-        referenceDate: Date? = nil
+        referenceDate: Date? = nil,
+        stallMonitoringOverride: Bool? = nil
     ) {
         self.refreshOnAppear = refreshOnAppear
         self.referenceDate = referenceDate
+        self.stallMonitoringOverride = stallMonitoringOverride
         _query = State(initialValue: initialQuery)
     }
 
@@ -109,7 +116,10 @@ struct FeatureFlagsViewer: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 if showAppLocalSection {
-                    AppFeatureFlagsSection(visibleKeys: visibleAppLocalKeys)
+                    AppFeatureFlagsSection(
+                        visibleKeys: visibleAppLocalKeys,
+                        stallMonitoringOverride: stallMonitoringOverride
+                    )
                 }
                 if chatModel.featureFlags.isEmpty && !query.isActive {
                     emptyEngineState
@@ -170,7 +180,7 @@ struct FeatureFlagsViewer: View {
                 name: MainThreadStallMonitor.enabledKey,
                 description: AppFeatureFlagsSection.flagDescription,
                 category: "app (local)",
-                defaultEnabled: false,
+                defaultEnabled: true,
                 enabled: stallMonitoring
             ),
             FeatureFlagFilter.Candidate(
@@ -214,14 +224,22 @@ struct FeatureFlagsViewer: View {
 /// not engine state). These take effect immediately without a restart.
 private struct AppFeatureFlagsSection: View {
     let visibleKeys: Set<String>
-    /// Master switch for [[MainThreadStallMonitor]]. Default off = zero cost
-    /// (no timers, no watchdog queue). Live start/stop is applied by
-    /// AppDelegate's UserDefaults observer — no relaunch required.
-    @AppStorage(MainThreadStallMonitor.enabledKey, store: BossDefaults.store) private var stallMonitoring: Bool = false
+    let stallMonitoringOverride: Bool?
+    /// Master switch for [[MainThreadStallMonitor]]. Default ON; when OFF,
+    /// no timers, no watchdog queue, and no minute records. Live start/stop is
+    /// applied by AppDelegate's UserDefaults observer — no relaunch required.
+    @AppStorage(MainThreadStallMonitor.enabledKey, store: BossDefaults.store) private var stallMonitoring: Bool = true
     @AppStorage(EngineProcessController.lockRecoveryEnabledKey, store: BossDefaults.store) private var lockRecoveryEnabled: Bool = true
 
+    private var stallMonitoringBinding: Binding<Bool> {
+        if let stallMonitoringOverride {
+            return .constant(stallMonitoringOverride)
+        }
+        return $stallMonitoring
+    }
+
     static let flagDescription =
-        "Main-thread hang watchdog. When ON, samples heartbeats and records stalls with backtraces (UI Stalls window, Cmd-Shift-U). Default OFF: no timers and no watchdog queue."
+        "Main-thread responsiveness monitor and hang watchdog. When ON, records one summary line per minute and stalls with capped bad-minute backtraces (UI Stalls window, Cmd-Shift-U). Default ON; when OFF, no timers, no watchdog queue, and no minute records."
 
     static let lockRecoveryDescription =
         "When engine launch fails because the instance lock is held, adopt a healthy compatible lock holder or retry with backoff. Default ON."
@@ -245,8 +263,8 @@ private struct AppFeatureFlagsSection: View {
                     appFlagRow(
                         name: MainThreadStallMonitor.enabledKey,
                         description: Self.flagDescription,
-                        defaultEnabled: false,
-                        isOn: $stallMonitoring
+                        defaultEnabled: true,
+                        isOn: stallMonitoringBinding
                     )
                 }
                 if showStallMonitoring && showLockRecovery {

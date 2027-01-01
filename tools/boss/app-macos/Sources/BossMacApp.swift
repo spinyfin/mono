@@ -385,6 +385,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// stall watchdog live (no relaunch).
     private var stallMonitorDefaultsObserver: NSObjectProtocol?
 
+    /// Observes live chat/work model state for [[MainThreadStallMonitor]].
+    @MainActor
+    private func makeResponsivenessContext(includeCounts: Bool) -> ResponsivenessContext {
+        let window = NSApp.keyWindow
+            ?? NSApp.mainWindow
+            ?? NSApp.windows.first(where: { $0.isVisible })
+        let title = (window?.title).flatMap { $0.isEmpty ? nil : $0 } ?? "no-frontmost-window"
+        let windowID = window?.identifier?.rawValue
+        let isMain = window?.identifier == MainWindowQuit.mainWindowIdentifier
+        let firstResponder = window?.firstResponder.map { String(describing: type(of: $0)) }
+
+        let model = chatModel
+        let resolved = MainThreadStallMonitor.resolveScreenAndPanel(
+            windowID: windowID,
+            windowTitle: title,
+            isMainWindow: isMain,
+            navigationMode: model?.navigationMode.rawValue,
+            workViewMode: model?.navigator.mode.rawValue,
+            navigatorTab: model?.navigator.tab.rawValue,
+            isBossPanelCollapsed: model?.isBossPanelCollapsed ?? true,
+            isCoordinatorChatMounted: model?.coordinatorChat.isPanelMounted ?? false,
+            isCoordinatorChatVisible: model?.coordinatorChat.isPanelSurfaceVisible ?? false,
+            firstResponderClass: firstResponder
+        )
+
+        let counts: ResponsivenessCounts?
+        if includeCounts {
+            var taskCount = 0
+            if let m = model {
+                for bucket in m.tasksByProjectID.values { taskCount += bucket.count }
+                for bucket in m.choresByProductID.values { taskCount += bucket.count }
+                for bucket in m.productLevelTasksByProductID.values { taskCount += bucket.count }
+                for bucket in m.productLevelRevisionsByProductID.values { taskCount += bucket.count }
+            }
+            counts = ResponsivenessCounts(
+                openWindows: NSApp.windows.filter(\.isVisible).count,
+                chatItems: model?.coordinatorChat.cachedTranscriptItemCount ?? 0,
+                mountedChatRows: model?.coordinatorChat.followState.nativeRows.mountedCount ?? 0,
+                agents: (model?.liveWorkerStates ?? liveWorkerStates)?.activeAgentCount ?? 0,
+                tasks: taskCount
+            )
+        } else {
+            counts = nil
+        }
+
+        return ResponsivenessContext(
+            appVersion: MainThreadStallMonitor.bundleAppVersion,
+            windowTitle: title,
+            screen: resolved.screen,
+            panel: resolved.panel,
+            counts: counts
+        )
+    }
+
     /// Quiet-launch policy for isolated / agent-capture instances.
     ///
     /// Must run in `applicationWillFinishLaunching` (not `didFinishLaunching`)
@@ -453,19 +507,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             updateModel.refreshRollbackNotice()
         }
 
-        // Main-thread hang watchdog — gated on Settings (default off).
-        // When off: no timers, no watchdog queue (zero cost). Apply once
-        // at launch, then re-apply on any UserDefaults change so the
-        // Feature Flags toggle takes effect without a relaunch. Surfaced
-        // via the "UI Stalls" window (Cmd-Shift-U). See
-        // [[MainThreadStallMonitor]].
-        MainThreadStallMonitor.shared.applyEnabledFromDefaults(BossDefaults.store)
-        stallMonitorDefaultsObserver = NotificationCenter.default.addObserver(
-            forName: UserDefaults.didChangeNotification,
-            object: BossDefaults.store,
-            queue: .main
-        ) { _ in
+        // Main-thread responsiveness monitor and hang watchdog (default ON).
+        // Respects a saved `false` in `boss.uiStalls.monitoring` without
+        // overwriting it; flipping the Settings → Feature Flags (App, local)
+        // toggle starts/stops live with no relaunch. When off: no timers, no
+        // watchdog queue, and no minute records. Surfaced via the "UI Stalls"
+        // window (Cmd-Shift-U) and `bossctl logs ui-stalls --summary`.
+        // See [[MainThreadStallMonitor]].
+        if !BossEnginePaths.isIsolatedInstance {
+            MainThreadStallMonitor.shared.contextProvider = { [weak self] includeCounts in
+                guard let self else {
+                    return ResponsivenessContext(
+                        appVersion: MainThreadStallMonitor.bundleAppVersion,
+                        windowTitle: "no-frontmost-window",
+                        screen: "unknown",
+                        panel: nil,
+                        counts: nil
+                    )
+                }
+                return self.makeResponsivenessContext(includeCounts: includeCounts)
+            }
             MainThreadStallMonitor.shared.applyEnabledFromDefaults(BossDefaults.store)
+            stallMonitorDefaultsObserver = NotificationCenter.default.addObserver(
+                forName: UserDefaults.didChangeNotification,
+                object: BossDefaults.store,
+                queue: .main
+            ) { _ in
+                MainThreadStallMonitor.shared.applyEnabledFromDefaults(BossDefaults.store)
+            }
         }
 
         // Start the terminal event-loop diagnostics sampler (1 Hz). Counts

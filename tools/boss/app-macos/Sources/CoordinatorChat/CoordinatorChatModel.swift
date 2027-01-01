@@ -151,6 +151,15 @@ final class CoordinatorChatModel: ObservableObject {
         return transcript
     }
 
+    /// Cheap, non-allocating item count for responsiveness diagnostics.
+    /// Never warms a cold cache; prefers the cached timeline/transcript
+    /// count when already built.
+    var cachedTranscriptItemCount: Int {
+        if let cachedTimelineEntries { return cachedTimelineEntries.count }
+        let live = cachedTranscriptItems?.count ?? items.count
+        return live + unfilteredHistory.items.count
+    }
+
     /// Unified cross-session timeline rendered by `CoordinatorChatPanel`,
     /// combining older archived sessions, session-boundary and compaction
     /// dividers, and the live generation's items without duplicate IDs.

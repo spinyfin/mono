@@ -458,6 +458,8 @@ enum Command {
     /// - `spawn` — `diagnostics/spawn-YYYY-MM-DD.jsonl`
     /// - `population-timing` — `diagnostics/population-timing-*.jsonl` (app)
     ///   and `diagnostics/engine-population-timing-*.jsonl` (engine)
+    /// - `ui-stalls` — `diagnostics/ui-stalls-YYYY-MM-DD.jsonl` (supports
+    ///   `--summary` to compare responsiveness by app version)
     Logs(LogsArgs),
 }
 

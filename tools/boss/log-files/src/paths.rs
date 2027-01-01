@@ -62,6 +62,10 @@ pub const POPULATION_TIMING_PREFIX: &str = "engine-population-timing-";
 /// `population-timing` log source.
 pub const APP_POPULATION_TIMING_PREFIX: &str = "population-timing-";
 
+/// Day-rotated filename prefix for macOS UI stall / responsiveness diagnostics
+/// (`ui-stalls-YYYY-MM-DD.jsonl` under `diagnostics/`).
+pub const UI_STALLS_PREFIX: &str = "ui-stalls-";
+
 /// Which engine log / diagnostic stream a reader is targeting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogSource {
@@ -77,6 +81,9 @@ pub enum LogSource {
     /// `population-timing-YYYY-MM-DD.jsonl` and
     /// `engine-population-timing-YYYY-MM-DD.jsonl`.
     PopulationTiming,
+    /// `diagnostics/ui-stalls-YYYY-MM-DD.jsonl` — macOS app responsiveness
+    /// summaries and main-thread freeze episodes.
+    UiStalls,
 }
 
 impl LogSource {
@@ -88,6 +95,7 @@ impl LogSource {
             LogSource::Dispatch => "dispatch",
             LogSource::Spawn => "spawn",
             LogSource::PopulationTiming => "population-timing",
+            LogSource::UiStalls => "ui-stalls",
         }
     }
 
@@ -106,7 +114,7 @@ impl LogSource {
             LogSource::EngineTrace => Some(ENGINE_TRACE_FILENAME),
             LogSource::Audit => Some(ENGINE_AUDIT_FILENAME),
             LogSource::Dispatch => Some(DISPATCH_EVENTS_LIVE_FILENAME),
-            LogSource::Spawn | LogSource::PopulationTiming => None,
+            LogSource::Spawn | LogSource::PopulationTiming | LogSource::UiStalls => None,
         }
     }
 }
@@ -410,7 +418,7 @@ pub fn resolve_log_source_path(source: LogSource, state_root: &Path) -> PathBuf 
         },
         LogSource::EngineTrace => state_root.join(ENGINE_TRACE_FILENAME),
         LogSource::Dispatch => state_root.join(DISPATCH_EVENTS_DIR).join(DISPATCH_EVENTS_LIVE_FILENAME),
-        LogSource::Spawn | LogSource::PopulationTiming => state_root.join(DIAGNOSTICS_DIR),
+        LogSource::Spawn | LogSource::PopulationTiming | LogSource::UiStalls => state_root.join(DIAGNOSTICS_DIR),
     }
 }
 
@@ -423,6 +431,7 @@ pub fn resolve_log_source_path(source: LogSource, state_root: &Path) -> PathBuf 
 /// - Spawn: day-dated files under `diagnostics/`, sorted by date in the name.
 /// - Population-timing: both engine (`engine-population-timing-*`) and app
 ///   (`population-timing-*`) day files, merged and sorted by date.
+/// - UiStalls: day-dated `ui-stalls-YYYY-MM-DD.jsonl` files under `diagnostics/`.
 pub fn resolve_log_source_files(source: LogSource, state_root: &Path) -> Vec<PathBuf> {
     match source {
         LogSource::EngineTrace | LogSource::Audit | LogSource::Dispatch => {
@@ -434,6 +443,7 @@ pub fn resolve_log_source_files(source: LogSource, state_root: &Path) -> Vec<Pat
             &state_root.join(DIAGNOSTICS_DIR),
             &[POPULATION_TIMING_PREFIX, APP_POPULATION_TIMING_PREFIX],
         ),
+        LogSource::UiStalls => day_rotated_files(&state_root.join(DIAGNOSTICS_DIR), UI_STALLS_PREFIX),
     }
 }
 
@@ -549,6 +559,21 @@ mod tests {
         assert_eq!(LogSource::Dispatch.filename(), Some("current.jsonl"));
         assert_eq!(LogSource::Spawn.filename(), None);
         assert_eq!(LogSource::PopulationTiming.filename(), None);
+        assert_eq!(LogSource::UiStalls.filename(), None);
+    }
+
+    #[test]
+    fn resolve_log_source_files_ui_stalls_lists_day_files() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let diag = dir.path().join(DIAGNOSTICS_DIR);
+        std::fs::create_dir_all(&diag).unwrap();
+        std::fs::write(diag.join("ui-stalls-2026-12-30.jsonl"), b"{}\n").unwrap();
+        std::fs::write(diag.join("ui-stalls-2026-12-31.jsonl"), b"{}\n").unwrap();
+        std::fs::write(diag.join("spawn-2026-12-31.jsonl"), b"{}\n").unwrap();
+        let files = resolve_log_source_files(LogSource::UiStalls, dir.path());
+        assert_eq!(files.len(), 2);
+        assert!(files[0].to_string_lossy().ends_with("ui-stalls-2026-12-30.jsonl"));
+        assert!(files[1].to_string_lossy().ends_with("ui-stalls-2026-12-31.jsonl"));
     }
 
     #[test]

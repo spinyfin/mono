@@ -18,6 +18,7 @@ use boss_log_files::{
 };
 
 use super::{LogSource, resolve_state_root};
+use crate::ui_stalls_summary;
 
 /// Map the CLI's [`LogSource`] onto the shared crate's enum.
 fn shared_source(source: &LogSource) -> boss_log_files::LogSource {
@@ -27,6 +28,7 @@ fn shared_source(source: &LogSource) -> boss_log_files::LogSource {
         LogSource::Dispatch => boss_log_files::LogSource::Dispatch,
         LogSource::Spawn => boss_log_files::LogSource::Spawn,
         LogSource::PopulationTiming => boss_log_files::LogSource::PopulationTiming,
+        LogSource::UiStalls => boss_log_files::LogSource::UiStalls,
     }
 }
 
@@ -119,12 +121,35 @@ fn display_label(source: boss_log_files::LogSource, root: &Path, scanned: &[Path
 /// newest day file (or the diagnostics directory placeholder if none exist).
 fn follow_live_path(source: boss_log_files::LogSource, root: &Path, paths: &[PathBuf]) -> PathBuf {
     match source {
-        boss_log_files::LogSource::Spawn | boss_log_files::LogSource::PopulationTiming => paths
+        boss_log_files::LogSource::Spawn
+        | boss_log_files::LogSource::PopulationTiming
+        | boss_log_files::LogSource::UiStalls => paths
             .last()
             .cloned()
             .unwrap_or_else(|| resolve_log_source_path(source, root)),
         _ => resolve_log_source_path(source, root),
     }
+}
+
+pub(crate) fn logs_summary(json: bool, source: LogSource, state_root: Option<PathBuf>, query: LogsQuery) -> Result<()> {
+    if source != LogSource::UiStalls {
+        bail!("--summary is supported for `bossctl logs ui-stalls` (got `{source}`)");
+    }
+    let root = resolve_state_root(state_root)?;
+    let shared = shared_source(&source);
+    let paths = resolve_log_source_files(shared, &root);
+    let filter = query.to_filter()?;
+    // Summaries always scan all matching records rather than truncating at --tail 50.
+    let result = query_log_files(&paths, &filter, 0)?;
+    let summary = ui_stalls_summary::summarize_lines(&result.lines);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&summary)?);
+    } else {
+        let label = display_label(shared, &root, &result.paths_scanned);
+        eprintln!("==> {label} <==");
+        print!("{}", ui_stalls_summary::render_text(&summary));
+    }
+    Ok(())
 }
 
 pub(crate) fn logs_tail(json: bool, source: LogSource, state_root: Option<PathBuf>, query: LogsQuery) -> Result<()> {
@@ -194,7 +219,9 @@ pub(crate) async fn logs_follow(source: LogSource, state_root: Option<PathBuf>, 
         // Day-rotated sources: pick up a new day file after midnight.
         if matches!(
             shared,
-            boss_log_files::LogSource::Spawn | boss_log_files::LogSource::PopulationTiming
+            boss_log_files::LogSource::Spawn
+                | boss_log_files::LogSource::PopulationTiming
+                | boss_log_files::LogSource::UiStalls
         ) {
             let refreshed = resolve_log_source_files(shared, &root);
             if let Some(newest) = refreshed.last()
