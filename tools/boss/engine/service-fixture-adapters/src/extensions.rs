@@ -14,7 +14,7 @@ pub trait SessionSinkFixtureExt {
 }
 impl SessionSinkFixtureExt for SessionSink {
     async fn next(&self) -> Option<FrontendEventEnvelope> {
-        self.next_laned().await.map(|(_, envelope)| envelope)
+        self.__fixture_next().await
     }
 }
 
@@ -23,9 +23,7 @@ pub trait SessionQueueFixtureExt {
 }
 impl SessionQueueFixtureExt for SessionQueue {
     fn backdate_oldest_bulk_entry(&mut self, age_ms: u64) {
-        if let Some((at, _)) = self.items.front_mut() {
-            *at = std::time::Instant::now() - std::time::Duration::from_millis(age_ms);
-        }
+        self.__fixture_backdate_oldest_bulk_entry(age_ms);
     }
 }
 

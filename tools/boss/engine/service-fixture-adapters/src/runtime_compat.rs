@@ -31,21 +31,19 @@ pub mod board_invalidation_metrics {
     use boss_metrics::Registry;
     use boss_protocol::InvalidationClass;
     pub fn pushes(registry: &Registry, source: &str, class: InvalidationClass) -> u64 {
-        registry.counter_value(&push_counter(source, class)).unwrap_or(0)
+        boss_engine_runtime::board_invalidation_metrics::__fixture_pushes(registry, source, class)
     }
     pub fn full_assemblies(registry: &Registry) -> u64 {
-        registry.counter_value(FULL_ASSEMBLIES).unwrap_or(0)
+        boss_engine_runtime::board_invalidation_metrics::__fixture_full_assemblies(registry)
     }
     pub fn runtime_patches(registry: &Registry) -> u64 {
-        registry.counter_value(RUNTIME_PATCHES).unwrap_or(0)
+        boss_engine_runtime::board_invalidation_metrics::__fixture_runtime_patches(registry)
     }
 }
 
 pub mod frontend_metrics {
     pub use boss_rpc_session_queue::frontend_metrics::*;
     pub fn test_registry() -> std::sync::Arc<boss_metrics::Registry> {
-        let registry = std::sync::Arc::new(boss_metrics::Registry::new());
-        register_metrics(&registry);
-        registry
+        boss_rpc_session_queue::frontend_metrics::__fixture_test_registry()
     }
 }
