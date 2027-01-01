@@ -146,3 +146,89 @@ fn upgrade_replay_and_runtime_toggle_reclassify_existing_history() {
     drop(conn);
     assert!(fx.db.active_post_start_failure_streaks().unwrap().is_empty());
 }
+
+fn owner_question() -> boss_protocol::OperatorQuestion {
+    boss_protocol::OperatorQuestion {
+        text: "Merge despite the red check?".into(),
+        explanation: "CI is green except for an unrelated check.".into(),
+        answer_type: boss_protocol::OperatorAnswerType::YesNo,
+    }
+}
+
+fn fail_runs(fx: &Fx, items: &[String; 2], count: usize) {
+    for i in 0..count {
+        fx.post_start_run(
+            &items[i % 2],
+            ExecutionKind::TaskImplementation,
+            "codex",
+            "failed",
+            Some("driver crashed"),
+            now(),
+        );
+    }
+}
+
+#[test]
+fn run_ending_with_owner_question_is_neutral_and_reads_as_waiting() {
+    let fx = fx();
+    let items = [fx.stuck_chore("First item"), fx.stuck_chore("Second item")];
+    fail_runs(&fx, &items, 4);
+    let asking = fx.post_start_run(
+        &items[0],
+        ExecutionKind::TaskImplementation,
+        "codex",
+        "running",
+        None,
+        now(),
+    );
+    fx.db
+        .record_worker_awaiting_operator_answer(&asking, "worker declared it could not complete", &owner_question())
+        .unwrap();
+    assert!(fx.db.active_post_start_failure_streaks().unwrap().is_empty());
+
+    let conn = fx.db.connect().unwrap();
+    let (cause, error): (Option<String>, String) = conn
+        .query_row(
+            "SELECT terminal_cause, last_error FROM work_executions WHERE id = ?1",
+            [&asking],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        cause.as_deref(),
+        Some(boss_protocol::TERMINAL_CAUSE_AWAITING_OWNER_ANSWER)
+    );
+    assert!(error.starts_with("Waiting for an answer"), "{error}");
+    drop(conn);
+
+    // The question run neither counted nor cleared: one more real failure alerts.
+    fail_runs(&fx, &items, 1);
+    let alerts = fx.db.active_post_start_failure_streaks().unwrap();
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].consecutive_failures, 5);
+}
+
+#[test]
+fn blocked_run_without_owner_question_still_counts() {
+    let fx = fx();
+    let items = [fx.stuck_chore("First item"), fx.stuck_chore("Second item")];
+    fail_runs(&fx, &items, 4);
+    let blocked = fx.post_start_run(
+        &items[0],
+        ExecutionKind::TaskImplementation,
+        "codex",
+        "running",
+        None,
+        now(),
+    );
+    fx.db
+        .record_worker_failure_with_basis(
+            &blocked,
+            "worker declared it could not complete",
+            crate::WorkerFailureBasis::DeclaredBlocked,
+        )
+        .unwrap();
+    let alerts = fx.db.active_post_start_failure_streaks().unwrap();
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].consecutive_failures, 5);
+}

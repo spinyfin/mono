@@ -365,6 +365,11 @@ pub const BLOCKED_REASON_CI_FLAKY_RETRIGGERED: &str = "ci_flaky_retriggered";
 /// `main` build to pass the failing check before resuming.
 pub const BLOCKED_REASON_WAITING_MAIN_CI: &str = "waiting_main_ci";
 
+/// `work_executions.terminal_cause` for a run that ended because its worker
+/// submitted a question for the owner. The run is an intentional outcome, not
+/// a crash.
+pub const TERMINAL_CAUSE_AWAITING_OWNER_ANSWER: &str = "awaiting_owner_answer";
+
 #[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
 pub struct CreateExecutionInput {

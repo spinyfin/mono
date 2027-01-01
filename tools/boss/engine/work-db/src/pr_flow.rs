@@ -1111,6 +1111,23 @@ impl WorkDb {
             [execution_id],
             crate::mappers::map_question,
         ).optional()?;
+        // A run that ends because its worker asked the owner a question did not
+        // crash: record a structured cause so failure streaks, restart limits
+        // and progression strikes treat it as an intentional outcome, and show
+        // that it is waiting rather than failed.
+        // Auto-applied over-limit splits keep their own churn exemption, which
+        // re-counts the run when the prerequisite is dropped unfinished.
+        let awaiting_answer_text = (edge_answer.is_none() && auto_split.is_none())
+            .then_some(question)
+            .flatten()
+            .map(|question| format!("Waiting for an answer: {}", question.text.trim()));
+        if let Some(text) = &awaiting_answer_text {
+            tx.execute(
+                "UPDATE work_executions SET terminal_cause = ?2, last_error = ?3 WHERE id = ?1",
+                params![execution_id, boss_protocol::TERMINAL_CAUSE_AWAITING_OWNER_ANSWER, text],
+            )?;
+        }
+        let failure_error = awaiting_answer_text.unwrap_or(failure_error);
         if let Some(record) = &edge_answer {
             tx.execute(
                 "UPDATE work_executions
