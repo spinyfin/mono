@@ -4,6 +4,7 @@ use std::path::Path;
 
 const PROMPT_TEMPLATE: &str = include_str!("prompt_template.txt");
 const CLASSIFICATION_RULES_RAW: &str = include_str!(env!("COORDINATOR_CLASSIFICATION_RULES"));
+const VISUAL_PROTOTYPE_RULE_RAW: &str = include_str!(env!("VISUAL_PROTOTYPE_RULE"));
 
 const FILING_GUIDANCE_STANDARD: &str = "\
 ## Filing bugs and feature requests against Boss
@@ -93,6 +94,12 @@ fn classification_rules() -> &'static str {
     CLASSIFICATION_RULES_RAW
         .strip_suffix('\n')
         .unwrap_or(CLASSIFICATION_RULES_RAW)
+}
+
+fn visual_prototype_rule() -> &'static str {
+    VISUAL_PROTOTYPE_RULE_RAW
+        .strip_suffix('\n')
+        .unwrap_or(VISUAL_PROTOTYPE_RULE_RAW)
 }
 
 fn prompt_template() -> &'static str {
@@ -186,6 +193,7 @@ pub fn render_instructions(
         .replace("__COMPOUND_COMMAND_POLICY__", copy.compound_command_policy)
         .replace("__CONCURRENT_SCRATCHPAD_SECTION__", copy.concurrent_scratchpad_section)
         .replace("__CLASSIFICATION_RULES__", classification_rules())
+        .replace("__VISUAL_PROTOTYPE_RULE__", visual_prototype_rule())
         .replace("__FILING_GUIDANCE__", filing)
 }
 
@@ -265,6 +273,16 @@ mod tests {
         assert!(!standard.contains("Direct Boss developer mode is active"));
         assert!(direct.contains("Direct Boss developer mode is active"));
         assert!(direct.contains("file it as a chore against the Boss product"));
+    }
+
+    #[test]
+    fn prototype_first_guidance_is_present_for_all_drivers() {
+        for driver in [InstructionDriver::Claude, InstructionDriver::Codex] {
+            let prompt = render_instructions(driver, false, None);
+            assert!(prompt.contains("### Prototype first for very visual projects"));
+            assert!(prompt.contains("Settled by the owner's feedback"));
+            assert!(prompt.contains("Very visual projects start with a prototype."));
+        }
     }
 
     #[test]
