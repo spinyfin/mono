@@ -37,11 +37,17 @@ struct WorkHistoryEventRow: View {
                         .fixedSize()
                         .accessibilityIdentifier("history-link-pull_request-" + named.link.link.target)
                         .help(named.link.link.label + "\n" + named.link.link.target)
-                        .layoutValue(key: WorkHistoryRowItemRole.self, value: .fixed)
+                        .layoutValue(key: WorkHistoryRowItemRole.self, value: .pullRequest)
                 }
+                // The empty part of the row still toggles the disclosure.
+                Color.clear
+                    .frame(height: 28)
+                    .contentShape(Rectangle())
+                    .onTapGesture { expanded.toggle() }
+                    .accessibilityHidden(true)
+                    .layoutValue(key: WorkHistoryRowItemRole.self, value: .filler)
                 ForEach(row.inlineLinks(ownPR: ownPR, itemName: itemName)) { item in
-                    linkButton(item, compact: true)
-                        .layoutValue(key: WorkHistoryRowItemRole.self, value: .label)
+                    chip(item)
                 }
                 ActivityActorPortraits(actors: actors, openRun: openRun)
                 Text(WorkItemHistoryPresentation.time(row.event))
@@ -61,11 +67,31 @@ struct WorkHistoryEventRow: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    /// The disclosure header takes the row's free width so the title is cut
-    /// only after the time, PR link and labels have taken what they need.
+    /// A pull request number stays whole like the named link. Any other chip
+    /// truncates, then disappears, as the row narrows. An unplaced layout
+    /// subview is still drawn, so the chip removes itself when offered no width.
+    @ViewBuilder private func chip(_ item: WorkHistoryRowPresentation.Link) -> some View {
+        if item.shortLabel != nil {
+            linkButton(item, compact: true)
+                .fixedSize()
+                .layoutValue(key: WorkHistoryRowItemRole.self, value: .fixed)
+        } else {
+            ViewThatFits(in: .horizontal) {
+                linkButton(item, compact: true).fixedSize()
+                linkButton(item, compact: true)
+                    .frame(idealWidth: WorkHistoryRowLineLayout.minimumLabelWidth,
+                           maxWidth: .infinity, alignment: .leading)
+                Color.clear.frame(width: 0, height: 0)
+            }
+            .layoutValue(key: WorkHistoryRowItemRole.self, value: .label)
+        }
+    }
+
+    /// The disclosure header hugs its title so a named PR link reads as the end
+    /// of the sentence.
     private var header: some View {
         let named = row.namedPR
-        return FullRowDisclosureHeader(isExpanded: $expanded) {
+        return FullRowDisclosureHeader(isExpanded: $expanded, fillsWidth: false) {
             Image(systemName: WorkItemHistoryPresentation.icon(row.event.kind))
                 .foregroundStyle(.tint)
                 .frame(width: 18)
@@ -193,7 +219,7 @@ struct WorkHistoryEventRow: View {
     }
 
     private func linkButton(_ item: WorkHistoryRowPresentation.Link, compact: Bool) -> some View {
-        let label = compact ? chipLabel(item.link) : item.link.label
+        let label = compact ? item.shortLabel ?? chipLabel(item.link) : item.link.label
         return Button { openLink(item.link, item.event) } label: {
             Text(label).font(.caption).lineLimit(1)
                 .padding(.horizontal, compact ? 6 : 0)
@@ -216,87 +242,85 @@ struct WorkHistoryEventRow: View {
 
 
 private enum WorkHistoryRowRole {
-    case title, fixed, label
+    case title, pullRequest, filler, fixed, label
 }
 
 private struct WorkHistoryRowItemRole: LayoutValueKey {
     static var defaultValue: WorkHistoryRowRole { .fixed }
 }
 
-/// The row's single line: the title takes the width left after the time and PR
-/// number, labels give way before the title is cut, and any spare width grows
-/// the title region so the trailing controls stay at the right edge.
+/// The row's single line: title and named PR link, then empty space, then
+/// labels and time at the trailing edge. Labels give way before the title is cut.
 private struct WorkHistoryRowLineLayout: Layout {
-    static let spacing: CGFloat = 8
-    private static let minimumLabelWidth: CGFloat = 28
+    static let minimumLabelWidth: CGFloat = 28
+    private static let spacing: CGFloat = 8
+    /// The PR link continues the title's sentence.
+    private static let pullRequestSpacing: CGFloat = 4
+
+    private static func spacing(before role: WorkHistoryRowRole) -> CGFloat {
+        role == .pullRequest ? pullRequestSpacing : spacing
+    }
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         let ideals = subviews.map { $0.sizeThatFits(.unspecified) }
         let height = ideals.map(\.height).max() ?? 0
-        guard let width = proposal.width else {
-            let natural = ideals.map(\.width).reduce(0, +)
-                + Self.spacing * CGFloat(max(0, subviews.count - 1))
-            return CGSize(width: natural, height: height)
+        if let width = proposal.width { return CGSize(width: width, height: height) }
+        var natural: CGFloat = 0
+        for (index, subview) in subviews.enumerated() {
+            let role = subview[WorkHistoryRowItemRole.self]
+            guard role != .filler else { continue }
+            natural += ideals[index].width + (index == 0 ? 0 : Self.spacing(before: role))
         }
-        return CGSize(width: width, height: height)
+        return CGSize(width: natural, height: height)
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
         let ideals = subviews.map { $0.sizeThatFits(.unspecified) }
-        let widths = allocate(
-            width: bounds.width,
-            roles: subviews.map { $0[WorkHistoryRowItemRole.self] },
-            ideals: ideals.map(\.width))
+        let roles = subviews.map { $0[WorkHistoryRowItemRole.self] }
+        let widths = allocate(width: bounds.width, roles: roles, ideals: ideals.map(\.width))
         var x = bounds.minX
-        var placed = false
         for (index, subview) in subviews.enumerated() {
-            guard let width = widths[index] else { continue }
-            if placed { x += Self.spacing }
+            let width = widths[index]
+            // The filler is the gap itself, so it adds no spacing of its own.
+            if roles[index] != .filler, width != nil, index > 0 { x += Self.spacing(before: roles[index]) }
             subview.place(
                 at: CGPoint(x: x, y: bounds.midY),
                 anchor: .leading,
-                proposal: ProposedViewSize(width: width, height: ideals[index].height))
-            x += width
-            placed = true
+                proposal: ProposedViewSize(width: width ?? 0, height: ideals[index].height))
+            x += width ?? 0
         }
     }
 
+    /// A width per subview; nil drops a label.
     private func allocate(width: CGFloat, roles: [WorkHistoryRowRole], ideals: [CGFloat]) -> [CGFloat?] {
-        let titleIndex = roles.firstIndex(of: .title)
-        let titleIdeal = titleIndex.map { ideals[$0] } ?? 0
-        let fixedIndices = roles.indices.filter { roles[$0] == .fixed }
-        let fixedWidth = fixedIndices.reduce(CGFloat(0)) { $0 + ideals[$1] }
-        let fixedCount = fixedIndices.count + (titleIndex == nil ? 0 : 1)
-        let baseSpacing = Self.spacing * CGFloat(max(0, fixedCount - 1))
-        let baseWidth = fixedWidth + titleIdeal + baseSpacing
-
         var result = [CGFloat?](repeating: nil, count: ideals.count)
-        for index in fixedIndices { result[index] = ideals[index] }
-
-        if width <= baseWidth {
-            if let titleIndex { result[titleIndex] = max(0, width - fixedWidth - baseSpacing) }
-            return result
-        }
-
-        if let titleIndex { result[titleIndex] = titleIdeal }
-        var remaining = width - baseWidth
-        for index in roles.indices where roles[index] == .label {
-            let available = remaining - Self.spacing
-            guard available > 0 else { break }
-            if available >= ideals[index] {
+        var titleIndex: Int?
+        var fillerIndex: Int?
+        var reserved: CGFloat = 0
+        for (index, role) in roles.enumerated() {
+            switch role {
+            case .title: titleIndex = index
+            case .filler: fillerIndex = index
+            case .pullRequest, .fixed:
                 result[index] = ideals[index]
-                remaining = available - ideals[index]
-            } else if available >= Self.minimumLabelWidth {
-                result[index] = available
-                remaining = 0
-                break
-            } else {
-                break
+                reserved += ideals[index] + Self.spacing(before: role)
+            case .label: break
             }
         }
+        var remaining = width - reserved
         if let titleIndex {
-            result[titleIndex] = (result[titleIndex] ?? 0) + remaining
+            let title = min(ideals[titleIndex], max(0, remaining))
+            result[titleIndex] = title
+            remaining -= title
         }
+        for index in roles.indices where roles[index] == .label {
+            let available = remaining - Self.spacing
+            guard available >= min(ideals[index], Self.minimumLabelWidth) else { break }
+            let label = min(ideals[index], available)
+            result[index] = label
+            remaining = available - label
+        }
+        if let fillerIndex { result[fillerIndex] = max(0, remaining) }
         return result
     }
 }

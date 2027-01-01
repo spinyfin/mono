@@ -1261,8 +1261,11 @@ final class ActivityFeedTests: XCTestCase {
             event: history, ledgerId: event.ledgerId, importance: event.importance, product: event.product))
 
         let inline = row.presentation.inlineLinks(ownPR: nil, itemName: row.event.itemName)
-        XCTAssertEqual(inline.map(\.link.target), ["task_review_rev_2"],
-                       "the PR link carrying the task's own name adds nothing on the item line")
+        XCTAssertEqual(inline.map(\.link.target),
+                       [ActivityFeedFixtures.pullRequestBase + "5689", "task_review_rev_2"],
+                       "the row can still open the PR; the item's own link is not repeated")
+        XCTAssertEqual(inline.map(\.shortLabel), ["PR #5689", nil],
+                       "a PR link carrying the task's own name is labelled by number")
 
         var revisionNamedLikeTask = history
         revisionNamedLikeTask.links = [
@@ -1281,9 +1284,9 @@ final class ActivityFeedTests: XCTestCase {
             WorkItemHistoryLink(kind: "pull_request", label: "Refresh theme contrast ratios",
                                 target: "https://github.com/spinyfin/mono/pull/5689"),
         ]
-        XCTAssertEqual(
-            WorkHistoryRowPresentation(event: titledPR).inlineLinks(ownPR: nil, itemName: item.name).map(\.link.kind),
-            ["pull_request"], "a PR title that adds information stays visible")
+        let titled = WorkHistoryRowPresentation(event: titledPR).inlineLinks(ownPR: nil, itemName: item.name)
+        XCTAssertEqual(titled.map(\.link.kind), ["pull_request"], "a PR title that adds information stays visible")
+        XCTAssertEqual(titled.map(\.shortLabel), [nil])
     }
 
     func testActivityTitleUsesFreeWidthAcrossWindowSizes() throws {
@@ -1323,18 +1326,23 @@ final class ActivityFeedTests: XCTestCase {
                     XCTAssertLessThanOrEqual(
                         abs(frames.time.maxX - (frames.header.minX + width)), 2,
                         "\(name): the row fills its width")
-                    let trailingFrames = frames.ordered
-                    for (previous, next) in zip(trailingFrames, trailingFrames.dropFirst()) {
-                        XCTAssertLessThanOrEqual(
-                            next.minX - previous.maxX, 10,
-                            "\(name): \(row.id) leaves no empty gap before the next item")
+                    for (previous, next) in zip(frames.ordered, frames.ordered.dropFirst()) {
                         XCTAssertGreaterThanOrEqual(next.minX - previous.maxX, -1,
                                                     "\(name): \(row.id) items do not overlap")
                     }
+                    let trailing = frames.links.values.sorted { $0.minX < $1.minX } + [frames.time]
+                    for (previous, next) in zip(trailing, trailing.dropFirst()) {
+                        XCTAssertLessThanOrEqual(next.minX - previous.maxX, 10,
+                                                 "\(name): \(row.id) labels and time stay together")
+                    }
+                    if let pullRequest = frames.pullRequest {
+                        XCTAssertLessThanOrEqual(pullRequest.minX - frames.header.maxX, 6,
+                                                 "\(name): the PR link follows the title")
+                    }
                     let natural = naturalTitleRowWidth(row)
-                    let trailingWidth = trailingFrames.dropFirst().reduce(CGFloat(0)) { $0 + $1.width }
-                    let spacing = CGFloat(trailingFrames.count - 1) * 8
-                    if natural + trailingWidth + spacing <= width - 1 {
+                    let items = frames.ordered.dropFirst()
+                    let itemsWidth = items.reduce(CGFloat(0)) { $0 + $1.width }
+                    if natural + itemsWidth + CGFloat(items.count) * 8 <= width - 1 {
                         XCTAssertGreaterThanOrEqual(
                             frames.header.width, natural - 3,
                             "\(name): \(row.id) shows the whole title when it fits")
@@ -1356,12 +1364,12 @@ final class ActivityFeedTests: XCTestCase {
                 title: "A deliberately long activity title that needs every free point of the row to fit without cutting",
                 item: item, at: 100)
             let withoutLabel = ActivityFeedRow(base)
-            let withLabel = makeActivityRow(
+            let withLabel = ActivityFeedRow(makeActivityRow(
                 ActivityFeedFixtures.event(
                     ledger: 2, kind: "review_completed",
                     title: "A deliberately long activity title that needs every free point of the row to fit without cutting",
                     item: item, at: 99),
-                extraLinks: [WorkItemHistoryLink(kind: "work_item", label: "Revision", target: "task_labels_rev_2")])
+                extraLinks: [WorkItemHistoryLink(kind: "work_item", label: "Revision", target: "task_labels_rev_2")]))
             let width: CGFloat = 620 - 32
             let noLabelFrames = try renderedRowFrames(withoutLabel, width: width)
             let labelFrames = try renderedRowFrames(withLabel, width: width)
@@ -1369,10 +1377,8 @@ final class ActivityFeedTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(
                 labelFrames.header.width, noLabelFrames.header.width - 2,
                 "the title keeps its width; the lower-priority label gives way first")
-            if let revision = labelFrames.links["history-link-work_item-task_labels_rev_2"] {
-                XCTAssertLessThan(revision.width, naturalLabelWidth("Revision"),
-                                  "the revision label shrinks rather than cutting the title")
-            }
+            XCTAssertNil(labelFrames.links["history-link-work_item-task_labels_rev_2"],
+                         "a title wider than the row leaves no room for the label")
 
             let short = ActivityFeedRow(makeActivityRow(
                 ActivityFeedFixtures.event(
@@ -1398,14 +1404,80 @@ final class ActivityFeedTests: XCTestCase {
         }
     }
 
+    func testShortPullRequestTitleReadsAsOneSentenceInAWideRow() throws {
+        try AccessibilityTestHelpers.withAccessibilityTree {
+            let item = ActivityFeedFixtures.Item(id: "task_short", shortID: 5612,
+                                                 name: "Cache the file list between checks")
+            let row = ActivityFeedRow(ActivityFeedFixtures.event(
+                ledger: 1, kind: "pr_merged", title: "Pull request merged: PR #5612",
+                item: item, at: 100, pullRequest: 5612))
+            let frames = try renderedRowFrames(row, width: 900 - 32)
+            let pullRequest = try XCTUnwrap(frames.pullRequest)
+            XCTAssertLessThanOrEqual(frames.header.width, naturalTitleRowWidth(row) + 3,
+                                     "the title button ends where its text ends")
+            XCTAssertLessThanOrEqual(pullRequest.minX - frames.header.maxX, 6)
+            XCTAssertGreaterThan(frames.time.minX - pullRequest.maxX, 100,
+                                 "spare width sits after the link")
+        }
+    }
+
+    func testLabelsWithNoRoomAreRemovedFromTheRow() throws {
+        try AccessibilityTestHelpers.withAccessibilityTree {
+            let item = ActivityFeedFixtures.Item(id: "task_narrow", shortID: 5691,
+                                                 name: "Cache the file list between checks")
+            let row = ActivityFeedRow(makeActivityRow(
+                ActivityFeedFixtures.event(
+                    ledger: 1, kind: "review_completed",
+                    title: "A deliberately long activity title that cannot fit in a narrow row with any labels",
+                    item: item, at: 100),
+                extraLinks: [
+                    WorkItemHistoryLink(kind: "work_item", label: "Revision", target: "task_narrow_rev_2"),
+                    WorkItemHistoryLink(kind: "transcript", label: "Transcript", target: "/recorded-run"),
+                    WorkItemHistoryLink(kind: "review_guide", label: "Review guide", target: "guide_1"),
+                ]))
+            XCTAssertEqual(row.presentation.inlineLinks(ownPR: nil, itemName: item.name).count, 3)
+
+            let host = NSHostingView(rootView: WorkHistoryEventRow(
+                row: row.presentation, ownPR: nil, openLink: { _, _ in }, origin: nil,
+                initiallyExpanded: false, itemName: item.name)
+                .frame(width: 300, height: 56, alignment: .topLeading))
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 300, height: 56),
+                styleMask: [.borderless], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = host
+            host.frame = NSRect(x: 0, y: 0, width: 300, height: 56)
+            defer { window.close() }
+            for _ in 0..<3 {
+                host.layoutSubtreeIfNeeded()
+                RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+            }
+
+            for identifier in [
+                "history-link-work_item-task_narrow_rev_2", "history-link-transcript-/recorded-run",
+                "history-link-review_guide-guide_1",
+            ] {
+                XCTAssertNil(AccessibilityTestHelpers.findIdentifier(identifier, in: host), identifier)
+            }
+            let header = try XCTUnwrap(
+                AccessibilityTestHelpers.findIdentifier("history-disclosure-\(row.id)", in: host))
+            let frame = try accessibilityScreenFrame(of: header)
+            let hit = try XCTUnwrap(
+                host.accessibilityHitTest(NSPoint(x: frame.midX, y: frame.midY)) as? NSObject)
+            XCTAssertEqual(AccessibilityTestHelpers.identifier(of: hit), "history-disclosure-\(row.id)",
+                           "nothing sits over the title")
+        }
+    }
+
     private func makeActivityRow(
         _ event: ActivityFeedEvent, prLabel: String? = nil,
         extraLinks: [WorkItemHistoryLink] = []
     ) -> ActivityFeedEvent {
         var history = event.event
         if let prLabel {
-            for index in history.links.indices where history.links[index].kind == "pull_request" {
-                history.links[index].label = prLabel
+            history.links = history.links.map { link in
+                link.kind == "pull_request"
+                    ? WorkItemHistoryLink(kind: link.kind, label: prLabel, target: link.target) : link
             }
         }
         history.links.append(contentsOf: extraLinks)

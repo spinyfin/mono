@@ -163,9 +163,9 @@ enum ActivityFeedFixtures {
         ]
     }
 
-    /// The two owner-reported rows at a typical window width: a long merge
-    /// cancellation whose reason must stay readable, and a review row whose
-    /// link label repeats the task name shown underneath.
+    /// Two rows that stress the title line: a long merge cancellation whose
+    /// reason must stay readable, and a review row whose link label repeats the
+    /// task name shown underneath.
     static func reportedTitles(calendar: Calendar = .current) -> [ActivityFeedEvent] {
         let mergeItem = Item(id: "task_merge_cancelled", shortID: 5688, name: "Cache the file list between checks")
         let reviewItem = Item(id: "task_review_findings", shortID: 5689, name: "Refresh the landing page theme")
@@ -177,11 +177,11 @@ enum ActivityFeedFixtures {
             ledger: 142, kind: "review_completed",
             title: "Review completed: 4 findings, revision created",
             item: reviewItem, at: today(15 * 3600 + 44 * 60, calendar: calendar), importance: "key", pullRequest: 5689)
-        var authHistory = review.event
-        authHistory.links.append(WorkItemHistoryLink(
+        var revisionHistory = review.event
+        revisionHistory.links.append(WorkItemHistoryLink(
             kind: "work_item", label: "Revision", target: "task_review_findings_rev_2"))
         let reviewWithRevision = ActivityFeedEvent(
-            event: authHistory, ledgerId: review.ledgerId, importance: review.importance, product: review.product)
+            event: revisionHistory, ledgerId: review.ledgerId, importance: review.importance, product: review.product)
         return [merge, reviewWithRevision]
     }
 
