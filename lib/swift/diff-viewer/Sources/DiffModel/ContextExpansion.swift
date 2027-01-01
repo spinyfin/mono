@@ -264,3 +264,13 @@ extension DiffFile {
                                                     unavailable: unavailable, hunks: hunks)
     }
 }
+
+extension DiffFile {
+    package func completeLineCount(for side: DiffSide, in document: DiffDocument) -> Int? {
+        guard hasFullContent(for: side), let data = document.fullContent(for: self, side: side) else {
+            return nil
+        }
+        let bytes = Array(data)
+        return splitFileLines(bytes, in: 0..<bytes.count).count
+    }
+}

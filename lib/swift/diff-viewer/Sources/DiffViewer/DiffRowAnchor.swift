@@ -11,6 +11,9 @@ package enum DiffRowAnchor: Equatable {
     case contextGap(file: Int, oldStart: Int, fromAbove: Int)
     /// A file header or notice, which sits at the same row in both modes.
     case fixed(DiffRowPosition)
+    /// Host content, with the line to use if its own row is gone. The content
+    /// itself is never moved to that fallback line.
+    case inlineContent(file: Int, id: String, side: DiffSide, number: Int)
 }
 
 extension DiffLayout {
@@ -38,6 +41,11 @@ extension DiffLayout {
             let fromAbove = expansion(ofFile: position.file)?.revealed[gap].fromAbove ?? 0
             return .contextGap(file: position.file, oldStart: contextGap(gap, inFile: position.file)?.oldStart ?? 1,
                                fromAbove: fromAbove)
+        case let .inlineContent(row):
+            guard let first = row.items.first else { return .fixed(position) }
+            return .inlineContent(
+                file: position.file, id: first.id,
+                side: first.address.side, number: first.address.lineNumber)
         case .fileHeader, .notice:
             return .fixed(position)
         }
@@ -79,6 +87,10 @@ extension DiffLayout {
         case let .fixed(position):
             guard position.file < fileCount else { return nil }
             return position.row < rowCount(inFile: position.file) ? position : nil
+        case let .inlineContent(file, id, side, number):
+            guard file < fileCount else { return nil }
+            if let position = inlinePosition(of: id) { return position }
+            return position(of: .line(file: file, side: side, number: number))
         }
     }
 

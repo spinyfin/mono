@@ -8,6 +8,10 @@ extension DiffNSView: NSUserInterfaceValidations {
     public override var acceptsFirstResponder: Bool { true }
 
     public override func keyDown(with event: NSEvent) {
+        if inlineContentHasFocus {
+            super.keyDown(with: event)
+            return
+        }
         let characters = event.charactersIgnoringModifiers ?? ""
         if event.modifierFlags.isDisjoint(with: [.command, .control, .option]) {
             switch characters {

@@ -145,6 +145,47 @@ The current line cursor is outlined in its side's line-number gutter and announc
 
 VoiceOver reads a row's marks after its line, and a source row offers pick and extend custom actions. A row with marks also offers an action per mark.
 
+### Inline content
+
+A host can put its own content between lines, for example a conversation or a reply field. The viewer places and sizes the content; it never interprets it.
+
+```swift
+let address = DiffLineAddress(file: file, side: .new, lineNumber: 42)
+let content = DiffInlineContent(id: "thread-1", address: address) {
+    ConversationView(thread: thread)
+}
+DiffView(document: document, inlineContent: [content])
+```
+
+`DiffInlineContent` takes a stable `id`, a `DiffLineAddress`, and a SwiftUI view. It also takes a `DiffLineRange`, in which case the content goes below the range's last line. AppKit hosts can pass an `NSView` with `init(id:address:appKitView:)` or the range equivalent. `DiffView` takes `inlineContent:`; `DiffNSView` exposes the same as `inlineContent`.
+
+- Content appears directly below its line, in host order when several items share a line. A range uses its last line. No row index is exposed.
+- The viewer measures the content at the width of its column. Height follows the content as it changes, including typing and streaming answers. Only that file's heights are rebuilt, and the line at the top of the view stays at the same position. When the content itself is at the top, its own top stays put.
+- Content hosted by id is kept, so scrolling, unified/side-by-side switches, expansion and replacement documents preserve its focus, text, cursor and selection. Content that has not been reached yet is created lazily; once created it stays available even far off screen.
+- Side by side, content sits under its side and the row takes the taller side. Content is measured at its column width, not by its unconstrained ideal width: AppKit content that still needs more than that column makes the whole row span both columns, so it never overlaps the other side, while wrapping text stays under its side.
+- While hosted content has focus, keys go to it. Escape returns focus to the diff. VoiceOver reads the content immediately after its line. Selecting and copying code skips it.
+- Collapsing a file hides its content; the file header shows a small bubble when it has any. `DiffLayout.hasInlineContent(file:)` and the spoken header expose the same state.
+- A new document keeps content whose line still exists. `onInlineContentMissing` reports the identifiers whose line is known to be gone; their content is hidden, never moved to a guessed line. Remove those identifiers from `inlineContent` to release their views. A line outside the patch's hunks is unknown until its file's contents have arrived: while the viewer has no contents for that file, the item stays unknown and is not reported missing. Once contents arrive, the item is reported only if they show the line is absent.
+
+With no inline content, no rows are inserted and layout, drawing and memory are unchanged.
+
+The demo can show an example conversation:
+
+```sh
+bazel run //lib/swift/diff-viewer/Demo:diff_viewer_demo -- \
+    capture changes.patch --inline-content a.swift:new:42 --output inline.png
+# Unified and side by side, light and dark.
+for mode in unified side-by-side; do
+  for appearance in light dark; do
+    bazel run //lib/swift/diff-viewer/Demo:diff_viewer_demo -- \
+        capture changes.patch --inline-content a.swift:new:42 \
+        --mode "$mode" --appearance "$appearance" --output "inline-$mode-$appearance.png"
+  done
+done
+```
+
+`bench` takes `--inline-count <n>` to insert that many example conversations spread over the patch, and records the count in its JSON report.
+
 ### Initial code context
 
 Hosts can opt into `DiffView(contextPolicy: .syntax())` or set
@@ -233,7 +274,7 @@ bazel run //lib/swift/diff-viewer/Demo:diff_viewer_demo -- \
     capture old.swift new.swift --output diff.png
 ```
 
-Relative paths are resolved against the directory `bazel run` was called from. `--size 1200x800` and `--scale 2` set the image size, `--mode side-by-side` picks the layout, `--collapse <path>` collapses a file, `--scroll-to <path>` brings a file to the top, and `--scroll-by <x>,<y>` then scrolls by that many points. `--select <x>,<y>,<x>,<y>` selects between two points of the view, measured from its top left. `--pick <path>:<side>:<line>[-<last>]` picks a line or range, `--hover <path>:<side>:<line>` shows the add button, and `--mark <path>:<side>:<line>:<symbol>[:<count>]` adds a gutter mark (repeatable); `side` is `old` or `new`. `--moves off` keeps ordinary added and removed colours. `--expand step` or `--expand all` opens hidden context after the view settles (`closed` is the default). Scroll bars are left out, so the result does not depend on the machine's scroll bar setting.
+Relative paths are resolved against the directory `bazel run` was called from. `--size 1200x800` and `--scale 2` set the image size, `--mode side-by-side` picks the layout, `--collapse <path>` collapses a file, `--scroll-to <path>` brings a file to the top, and `--scroll-by <x>,<y>` then scrolls by that many points. `--select <x>,<y>,<x>,<y>` selects between two points of the view, measured from its top left. `--pick <path>:<side>:<line>[-<last>]` picks a line or range, `--hover <path>:<side>:<line>` shows the add button, and `--mark <path>:<side>:<line>:<symbol>[:<count>]` adds a gutter mark (repeatable); `--inline-content <path>:<side>:<line>[-<last>]` inserts the example conversation below a line or range (repeatable); `side` is `old` or `new`. `--moves off` keeps ordinary added and removed colours. `--expand step` or `--expand all` opens hidden context after the view settles (`closed` is the default). Scroll bars are left out, so the result does not depend on the machine's scroll bar setting.
 
 `time` prints how long the diff of two files takes to compute. The target is 25 ms off the main thread for two 3,000-line files with one line in ten changed; measure an optimised build.
 

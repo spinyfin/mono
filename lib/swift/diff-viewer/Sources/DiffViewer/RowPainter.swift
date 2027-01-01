@@ -238,6 +238,22 @@ struct RowPainter {
         context.setLineWidth(1)
     }
 
+    /// A small speech bubble: this file has content between its lines.
+    private func drawInlineBubble(in frame: CGRect) {
+        let body = frame.insetBy(dx: 1, dy: 1)
+        let path = CGMutablePath()
+        path.addRoundedRect(in: CGRect(x: body.minX, y: body.minY,
+                                       width: body.width, height: body.height - 3),
+                            cornerWidth: 3, cornerHeight: 3)
+        path.move(to: CGPoint(x: body.minX + 3, y: body.maxY - 3))
+        path.addLine(to: CGPoint(x: body.minX + 3, y: body.maxY))
+        path.addLine(to: CGPoint(x: body.minX + 7, y: body.maxY - 3))
+        context.setStrokeColor(theme.secondaryText.cgColor)
+        context.setLineWidth(1)
+        context.addPath(path)
+        context.strokePath()
+    }
+
     private func drawMark(_ mark: DiffLineMark, in frame: CGRect, baseline: CGFloat) {
         let path = CGPath(roundedRect: frame, cornerWidth: 3, cornerHeight: 3, transform: nil)
         context.setFillColor(theme.hunkBackground.cgColor)
@@ -321,6 +337,12 @@ struct RowPainter {
         let baseline = baseline(in: band)
         var right = visible.maxX - 12
         let counts = layout.counts[index]
+        if layout.hasInlineContent(file: index) {
+            let side: CGFloat = 14
+            right -= side
+            drawInlineBubble(in: CGRect(x: right, y: band.midY - side / 2, width: side, height: side))
+            right -= metrics.advance
+        }
         if counts.moved > 0 {
             let line = LineText.layOut(", \(counts.moved) moved", font: metrics.boldFont)
             right -= width(of: line)

@@ -2,6 +2,7 @@ import AppKit
 import DiffHighlighting
 import DiffModel
 import DiffViewer
+import SwiftUI
 
 /// Opens a patch in a window that is never presented, then scrolls and jumps
 /// through it on a fixed script.
@@ -73,6 +74,9 @@ struct Benchmark {
         guard !document.files.isEmpty else { throw DemoError(message: "no files in \(patch.path)") }
         let contents = try DemoContents.provider(options, for: document).map(ArrivalContents.init)
         view.contents = contents
+        if options.inlineCount > 0 {
+            view.inlineContent = Self.inlineContent(count: options.inlineCount, document: document)
+        }
         let laidOut = view.canvas.laidOutLines
         var rows = 0
         let openTurn = time {
@@ -101,7 +105,7 @@ struct Benchmark {
                                optimised: !_isDebugAssertConfiguration(), loadAverage: rounded(load[0])),
             viewport: .init(width: Int(options.size.width), height: Int(options.size.height), scale: options.scale,
                             mode: options.mode == .unified ? "unified" : "side-by-side",
-                            highlight: options.highlight),
+                            highlight: options.highlight, inlineContent: options.inlineCount),
             patch: .init(name: patch.lastPathComponent, bytes: bytes, files: document.files.count),
             open: .init(parseMS: rounded(parse), firstFrameMS: rounded(firstFrame),
                         longestMainThreadBlockMS: rounded(longestBlock), rowsDrawn: rows, linesLaidOut: linesAtOpen,
@@ -127,6 +131,34 @@ struct Benchmark {
     }
 
     // MARK: The script
+
+    /// `count` example conversations spread over the document's lines.
+    private static func inlineContent(count: Int, document: DiffDocument) -> [DiffInlineContent] {
+        var addresses: [DiffLineAddress] = []
+        for file in document.files {
+            for hunk in file.hunks {
+                for line in hunk.lines {
+                    if let address = line.address(in: file.id, side: .new) { addresses.append(address) }
+                }
+            }
+        }
+        guard !addresses.isEmpty else { return [] }
+        return (0..<count).map { index in
+            let address = addresses[min(addresses.count - 1, index * addresses.count / count)]
+            return DiffInlineContent(id: "bench-inline-\(index)", address: address) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Comment \(index + 1)")
+                        .font(.system(size: 11, weight: .semibold))
+                    Text("Benchmark inline content")
+                        .font(.system(size: 11))
+                }
+                .padding(6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 4)
+                    .fill(Color(nsColor: .controlBackgroundColor)))
+            }
+        }
+    }
 
     /// Parses on another thread, as a host does, and takes the bytes so that
     /// only the document holds them afterwards.

@@ -2,6 +2,40 @@ import AppKit
 import DiffHighlighting
 import DiffModel
 import DiffViewer
+import SwiftUI
+
+/// A small conversation card, the example the demo can insert below a line.
+struct DemoInlineCard: View {
+    let index: Int
+    @State private var reply = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "bubble.left")
+                    .foregroundStyle(.secondary)
+                Text(index == 0 ? "Reviewer" : "Reviewer \(index + 1)")
+                    .font(.caption)
+                    .bold()
+            }
+            Text(index == 0
+                 ? "Could this be called with an empty collection?"
+                 : "A second thought on this line.")
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 6) {
+                TextField("Reply", text: $reply)
+                    .textFieldStyle(.roundedBorder)
+                Button("Send") {}
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 8)
+            .fill(Color(nsColor: .controlBackgroundColor)))
+        .overlay(RoundedRectangle(cornerRadius: 8)
+            .stroke(Color(nsColor: .separatorColor)))
+    }
+}
 
 @main
 struct DiffViewerDemo {
@@ -56,6 +90,22 @@ struct DiffViewerDemo {
                          address: DiffLineAddress(file: try file(mark.path), side: mark.side,
                                                   lineNumber: mark.line),
                          symbol: mark.symbol, accessibilityLabel: "Mark \(index + 1)", count: mark.count)
+        }
+        view.inlineContent = try options.inlineContent.enumerated().map { index, spec in
+            let file = try file(spec.path)
+            if spec.first == spec.last {
+                return DiffInlineContent(
+                    id: "demo-inline-\(index)",
+                    address: DiffLineAddress(file: file, side: spec.side, lineNumber: spec.first)) {
+                    DemoInlineCard(index: index)
+                }
+            }
+            let range = try inlineRange(
+                first: DiffLineAddress(file: file, side: spec.side, lineNumber: spec.first),
+                last: DiffLineAddress(file: file, side: spec.side, lineNumber: spec.last))
+            return DiffInlineContent(id: "demo-inline-\(index)", range: range) {
+                DemoInlineCard(index: index)
+            }
         }
         if let pick = options.pick {
             let file = try file(pick.path)
@@ -118,6 +168,13 @@ struct DiffViewerDemo {
         guard let output = options.output else { throw DemoError.usage("capture needs --output") }
         try png.write(to: output)
         print(output.path)
+    }
+
+    private static func inlineRange(first: DiffLineAddress, last: DiffLineAddress) throws -> DiffLineRange {
+        guard let range = DiffLineRange(first: first, last: last) else {
+            throw DemoError(message: "inline content range must stay on one side of one file")
+        }
+        return range
     }
 
     /// Prints how long computing the diff of two files takes.

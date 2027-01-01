@@ -144,5 +144,6 @@ extension DiffNSView {
             widen(to: CGFloat(columns) * model.metrics.advance)
         }
         startMoveDetection()
+        scheduleInlineMissingReport()
     }
 }

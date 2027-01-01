@@ -343,11 +343,7 @@ final class SyntaxStore {
         switch parse {
         case let .ready(contents):
             records[file]?.publishedContext = true
-            if contents.gaps.contains(where: { $0.count > 0 }) {
-                onUpdate?(.context(file: file, contents: contents, windows: windows))
-            } else {
-                onUpdate?(.contextUnavailable(file: file))
-            }
+            onUpdate?(.context(file: file, contents: contents, windows: windows))
         case .unusable:
             records[file]?.publishedContext = true
             onUpdate?(.contextUnavailable(file: file))

@@ -31,7 +31,7 @@ package final class DiffCanvasView: NSView {
     var goalX: CGFloat?
     var drag: DiffDrag?
     /// How much of the top of the view the sticky header hides.
-    var coveredHeight: CGFloat = 0
+    package var coveredHeight: CGFloat = 0
     var accessibilityElements: [DiffRowPosition: NSAccessibilityElement] = [:]
     var annotations = DiffAnnotationState()
     var annotationTracking: NSTrackingArea?
@@ -119,6 +119,15 @@ package final class DiffCanvasView: NSView {
     package override var isOpaque: Bool { true }
 
     package var displayedFiles: Set<Int> = []
+    /// Host content descriptions by stable identifier.
+    var inlineDescriptors: [String: DiffInlineContent] = [:]
+    /// Hosted views, kept after they leave the screen so editing state is not
+    /// thrown away. `layout()` positions them and hides only what has no row.
+    var inlineViews: [String: DiffInlineContentHostView] = [:]
+    var inlineMeasured: [String: (height: CGFloat, natural: CGFloat)] = [:]
+    var onInlineMeasurements: (([DiffInlineMeasurement]) -> Void)?
+    /// A hosted view changed size and asked for a layout pass.
+    package var inlineLayoutPending = false
 
     package override func draw(_ dirtyRect: NSRect) {
         paintedRows = 0
@@ -181,6 +190,10 @@ package final class DiffCanvasView: NSView {
             contextHits.append(contentsOf: painter.drawContextGap(file: position.file, gap: gap, in: row))
         case let .expandedContext(gap, offset):
             return paintExpanded(gap: gap, offset: offset, at: position, row: row, with: painter, in: layout)
+        case .inlineContent:
+            // Host views are subviews, placed in `layout()`. The canvas only
+            // keeps the area behind them clean.
+            return 0
         case let .lines(hunk, old, new):
             let lines = layout.diffFile(at: position.file).hunks[hunk].lines
             let columns = layout.columns(inWidth: painter.visible.width, file: position.file)
