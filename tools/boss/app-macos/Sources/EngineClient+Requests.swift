@@ -468,6 +468,28 @@ extension EngineClient {
         return sendLine(payload, queueIfDisconnected: false, reportIfDisconnected: false)
     }
 
+    /// Stored routing decisions for the Token Usage Routing tab. Never queued
+    /// while disconnected; the tab re-requests on reconnect.
+    @discardableResult
+    func sendListRouteDecisions(_ filter: RouteDecisionFilter) -> String? {
+        var payload: [String: Any] = ["type": "list_route_decisions"]
+        for (key, value) in filter.wireValue {
+            payload[key] = value
+        }
+        return sendLine(payload, queueIfDisconnected: false, reportIfDisconnected: false)
+    }
+
+    /// Stored routing decisions for one execution. Never queued while
+    /// disconnected; the work-item section re-requests on reconnect.
+    @discardableResult
+    func sendGetExecutionRouteDecisions(executionId: String) -> String? {
+        sendLine(
+            ["type": "get_execution_route_decisions", "execution_id": executionId],
+            queueIfDisconnected: false,
+            reportIfDisconnected: false
+        )
+    }
+
     /// One work item's lifetime cost with its revisions rolled up. Never queued
     /// while disconnected; the section re-requests on reconnect.
     @discardableResult

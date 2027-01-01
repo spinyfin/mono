@@ -43,6 +43,7 @@ struct WorkNavigatorHistory: View {
                         .foregroundStyle(.orange)
                         .help(FriendlyDateProse.engine(error).text)
                 }
+                WorkItemRouteSection(model: model, workItemId: context.root.id)
                 if let history = value.state.report {
                     WorkHistoryTimeline(history: history, initiallyExpandedEventID: initiallyExpandedEventID,
                         creationOrigin: { event in

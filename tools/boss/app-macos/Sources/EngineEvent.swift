@@ -366,6 +366,10 @@ indirect enum EngineEvent {
     case topCostConsumers(report: TopCostReport, requestId: String?)
     /// Reply to `get_work_item_cost_report`; same request-id rule as the rows reply.
     case workItemCostReport(report: TaskCostReport, requestId: String?)
+    /// Reply to `list_route_decisions`.
+    case routeDecisions(decisions: [RouteDecision], requestId: String?)
+    /// Reply to `get_execution_route_decisions`.
+    case executionRouteDecisions(executionId: String, decisions: [RouteDecision], requestId: String?)
     case workItemHistory(history: WorkItemHistory, requestId: String?)
     /// Reply to `get_activity_feed`: one newest-first page.
     case activityFeed(page: ActivityFeedPage, requestId: String?)
