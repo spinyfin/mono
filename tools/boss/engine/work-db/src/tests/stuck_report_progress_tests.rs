@@ -1,4 +1,5 @@
 use super::*;
+use crate::task_status_audit::WriteAttribution;
 use boss_engine_storage_values::dispatch_wait::WAITING_FOR_WORKSPACE_REASON;
 use boss_protocol::StuckBucket;
 
@@ -169,13 +170,16 @@ fn workspace_capacity_and_coordinator_manual_start_are_expected_waits() {
     let product = create_test_product_named(&db, "Capacity");
     for actor in ["human", "boss", "bg_coordinator", "progression"] {
         let task = db
-            .create_chore_as_actor(
+            .create_chore_with_attribution(
                 CreateChoreInput::builder()
                     .product_id(&product.id)
                     .name(actor)
                     .autostart(false)
                     .build(),
-                actor,
+                WriteAttribution {
+                    actor,
+                    provenance: None,
+                },
             )
             .unwrap();
         assert_eq!(bucket(&db, &task.id), Some(StuckBucket::WaitingOnHuman));

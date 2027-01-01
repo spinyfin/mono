@@ -13,6 +13,7 @@ use boss_protocol::{
     CreateChoreInput, CreateInvestigationInput, CreateProjectInput, CreateRevisionInput, CreateTaskInput, Project, Task,
 };
 use boss_work_db::WorkDbTestCreators;
+use boss_work_db::WriteAttribution;
 use boss_work_db::{PrStateChecker, WorkDb};
 
 /// Fixture creators on [`WorkDb`].
@@ -20,13 +21,13 @@ pub trait WorkDbFixtures {
     /// Forwards to [`WorkDb::create_task`].
     fn fixture_task(&self, input: CreateTaskInput) -> Result<Task>;
 
-    /// Forwards to [`WorkDb::create_task_as_actor`].
+    /// Forwards to [`WorkDb::create_task_with_attribution`].
     fn fixture_task_as_actor(&self, input: CreateTaskInput, actor: &str) -> Result<Task>;
 
     /// Forwards to [`WorkDb::create_chore`].
     fn fixture_chore(&self, input: CreateChoreInput) -> Result<Task>;
 
-    /// Forwards to [`WorkDb::create_chore_as_actor`].
+    /// Forwards to [`WorkDb::create_chore_with_attribution`].
     fn fixture_chore_as_actor(&self, input: CreateChoreInput, actor: &str) -> Result<Task>;
 
     /// Forwards to [`WorkDb::create_investigation`].
@@ -38,7 +39,7 @@ pub trait WorkDbFixtures {
     /// Forwards to [`WorkDb::create_revision`].
     fn fixture_revision(&self, input: CreateRevisionInput, pr_checker: &dyn PrStateChecker) -> Result<Task>;
 
-    /// Forwards to [`WorkDb::create_revision_as_actor`].
+    /// Forwards to [`WorkDb::create_revision_with_attribution`].
     fn fixture_revision_as_actor(
         &self,
         input: CreateRevisionInput,
@@ -53,7 +54,13 @@ impl WorkDbFixtures for WorkDb {
     }
 
     fn fixture_task_as_actor(&self, input: CreateTaskInput, actor: &str) -> Result<Task> {
-        self.create_task_as_actor(input, actor)
+        self.create_task_with_attribution(
+            input,
+            WriteAttribution {
+                actor,
+                provenance: None,
+            },
+        )
     }
 
     fn fixture_chore(&self, input: CreateChoreInput) -> Result<Task> {
@@ -61,7 +68,13 @@ impl WorkDbFixtures for WorkDb {
     }
 
     fn fixture_chore_as_actor(&self, input: CreateChoreInput, actor: &str) -> Result<Task> {
-        self.create_chore_as_actor(input, actor)
+        self.create_chore_with_attribution(
+            input,
+            WriteAttribution {
+                actor,
+                provenance: None,
+            },
+        )
     }
 
     fn fixture_investigation(&self, input: CreateInvestigationInput) -> Result<Task> {
@@ -82,6 +95,13 @@ impl WorkDbFixtures for WorkDb {
         pr_checker: &dyn PrStateChecker,
         actor: &str,
     ) -> Result<Task> {
-        self.create_revision_as_actor(input, pr_checker, actor)
+        self.create_revision_with_attribution(
+            input,
+            pr_checker,
+            WriteAttribution {
+                actor,
+                provenance: None,
+            },
+        )
     }
 }

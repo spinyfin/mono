@@ -21,6 +21,7 @@
 use super::dispatch_admission::primary_pr_awaits_review;
 use super::pr_flow::question_restart::RestartAfterAnswer;
 use super::*;
+use crate::task_status_audit::WriteAttribution;
 use anyhow::Context;
 use boss_protocol::{
     CREATED_VIA_ENGINE_AUTO, CreateRevisionInput, ExecutionKind, LAST_STATUS_ACTOR_ENGINE, OperatorQuestion,
@@ -139,7 +140,7 @@ pub(super) fn approve_in_tx(
     conn: &Connection,
     task: &Task,
     approval: Approval<'_>,
-    attribution: crate::task_status_audit::WriteAttribution<'_>,
+    attribution: WriteAttribution<'_>,
 ) -> Result<LinkedPrerequisite> {
     let Approval {
         question,
@@ -251,7 +252,7 @@ pub(super) fn approve_existing_in_tx(
     conn: &Connection,
     task: &Task,
     approval: ExistingApproval<'_>,
-    attribution: crate::task_status_audit::WriteAttribution<'_>,
+    attribution: WriteAttribution<'_>,
 ) -> Result<LinkedPrerequisite> {
     approve_existing_in_tx_with_mode(pending, conn, task, approval, false, attribution)
 }
@@ -262,7 +263,7 @@ pub(super) fn approve_existing_in_tx_with_mode(
     task: &Task,
     approval: ExistingApproval<'_>,
     link_only_existing: bool,
-    attribution: crate::task_status_audit::WriteAttribution<'_>,
+    attribution: WriteAttribution<'_>,
 ) -> Result<LinkedPrerequisite> {
     let ExistingApproval {
         question,
@@ -344,7 +345,7 @@ pub(crate) fn insert_prerequisite_in_tx(
         &crate::work_provenance::CreationProvenance,
         boss_protocol::CreationTrigger,
     ),
-    attribution: crate::task_status_audit::WriteAttribution<'_>,
+    attribution: WriteAttribution<'_>,
 ) -> Result<Task> {
     if let Some(project_id) = &task.project_id {
         insert_task_in_tx_with_creation_provenance(
@@ -397,7 +398,7 @@ fn park_behind(
     task: &Task,
     park: ParkBehind<'_>,
     from_link: bool,
-    attribution: crate::task_status_audit::WriteAttribution<'_>,
+    attribution: WriteAttribution<'_>,
 ) -> Result<LinkedPrerequisite> {
     let ParkBehind {
         question,
@@ -762,7 +763,7 @@ pub(super) fn continue_after_answer(
     task: &Task,
     question: &OperatorQuestionView,
     options: RestartOptions<'_>,
-    attribution: crate::task_status_audit::WriteAttribution<'_>,
+    attribution: WriteAttribution<'_>,
 ) -> Result<RestartAfterAnswer> {
     let actor = attribution.actor;
     let suppress_start = options.suppress_start || options.background_admission;
@@ -1456,7 +1457,7 @@ pub(super) fn auto_apply_over_limit_split_in_tx(
         .unwrap_or(ExecutionKind::TaskImplementation);
     let park = super::pr_flow::question_parkable(task, execution_kind);
     let retired_question_ids = retire_questions_and_triage_for_auto_split(conn, &task.id, now)?;
-    let attribution = crate::task_status_audit::WriteAttribution {
+    let attribution = WriteAttribution {
         actor: LAST_STATUS_ACTOR_ENGINE,
         provenance: Some("over_limit_split"),
     };
@@ -1774,7 +1775,7 @@ pub(crate) fn enact_coordinator_over_limit_split_in_tx(
         .asked_at(now)
         .execution_id(execution_id_for_note)
         .build();
-    let attribution = crate::task_status_audit::WriteAttribution {
+    let attribution = WriteAttribution {
         actor: ACTOR,
         provenance: Some(&event.id),
     };
@@ -1816,7 +1817,7 @@ pub(crate) fn enact_coordinator_over_limit_split_in_tx(
             }
             None => {
                 let inserted = if let Some(project_id) = &task.project_id {
-                    insert_task_in_tx_as_actor_with_provenance(
+                    insert_task_in_tx_with_attribution(
                         tx,
                         CreateTaskInput::builder()
                             .product_id(&task.product_id)
@@ -1828,12 +1829,11 @@ pub(crate) fn enact_coordinator_over_limit_split_in_tx(
                             .created_via(CREATED_VIA_ENGINE_AUTO)
                             .force_duplicate(true)
                             .build(),
-                        attribution.actor,
-                        attribution.provenance,
+                        attribution,
                         split_trigger(TriggerSplitStep::FileLimitSplit, &task.id),
                     )?
                 } else {
-                    insert_chore_in_tx_as_actor_with_provenance(
+                    insert_chore_in_tx_with_attribution(
                         tx,
                         CreateChoreInput::builder()
                             .product_id(task.product_id.clone())
@@ -1844,8 +1844,7 @@ pub(crate) fn enact_coordinator_over_limit_split_in_tx(
                             .created_via(CREATED_VIA_ENGINE_AUTO)
                             .force_duplicate(true)
                             .build(),
-                        attribution.actor,
-                        attribution.provenance,
+                        attribution,
                         split_trigger(TriggerSplitStep::FileLimitSplit, &task.id),
                     )?
                 };

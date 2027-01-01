@@ -1,4 +1,5 @@
 use super::*;
+use crate::task_status_audit::WriteAttribution;
 
 /// Consistent work-item label for reveal diagnostics, including deleted rows.
 pub fn format_reveal_task_label(short_id: Option<i64>, slug: &str, id: &str, name: &str) -> String {
@@ -678,16 +679,26 @@ pub fn maybe_engine_block_dependent(
     dependent_id: &str,
     now_epoch: &str,
 ) -> Result<Option<WorkExecution>> {
-    maybe_engine_block_dependent_as_actor(pending, conn, dependent_id, now_epoch, "engine")
+    maybe_engine_block_dependent_with_attribution(
+        pending,
+        conn,
+        dependent_id,
+        now_epoch,
+        WriteAttribution {
+            actor: "engine",
+            provenance: None,
+        },
+    )
 }
 
-pub(crate) fn maybe_engine_block_dependent_as_actor(
+pub(crate) fn maybe_engine_block_dependent_with_attribution(
     pending: &mut PendingEvents,
     conn: &Connection,
     dependent_id: &str,
     now_epoch: &str,
-    actor: &str,
+    attribution: WriteAttribution<'_>,
 ) -> Result<Option<WorkExecution>> {
+    let actor = attribution.actor;
     let gating = deps::gating_prereqs_for(conn, dependent_id)?;
     if gating.is_empty() {
         return Ok(None);
@@ -710,13 +721,13 @@ pub(crate) fn maybe_engine_block_dependent_as_actor(
     if dependent_id.starts_with("proj_") {
         write_engine_project_status(conn, dependent_id, ProjectStatus::Blocked, now_epoch)?;
     } else if dependent_id.starts_with("task_") {
-        write_task_status_as_actor(
+        write_task_status_with_attribution(
             conn,
             dependent_id,
             TaskStatus::Blocked,
             now_epoch,
             "maybe_engine_block_dependent",
-            actor,
+            attribution,
         )?;
     }
     // Stamp blocked_reason so the user-override path in
@@ -844,14 +855,17 @@ pub fn add_dependency_edge_in_tx(
     relation: &str,
     now_epoch: &str,
 ) -> Result<(WorkItemDependency, Option<WorkExecution>)> {
-    add_dependency_edge_in_tx_as_actor(
+    add_dependency_edge_in_tx_with_attribution(
         pending,
         conn,
         dependent_id,
         prerequisite_id,
         relation,
         now_epoch,
-        "engine",
+        WriteAttribution {
+            actor: "engine",
+            provenance: None,
+        },
     )
 }
 
@@ -959,7 +973,16 @@ pub(crate) fn apply_new_edge_effects(
     };
     // Auto-block (Q4): if the new edge introduces a gating prereq, flip
     // the dependent to `blocked` and (defect #2) reap any live worker.
-    let reaped = maybe_engine_block_dependent_as_actor(pending, conn, dependent_id, now_epoch, actors.block)?;
+    let reaped = maybe_engine_block_dependent_with_attribution(
+        pending,
+        conn,
+        dependent_id,
+        now_epoch,
+        WriteAttribution {
+            actor: actors.block,
+            provenance: None,
+        },
+    )?;
     if let Some(question) = resolved_link_question {
         crate::prerequisite_edge_resolution::queue_after_edge(conn, dependent_id, &question)?;
         crate::prerequisite_question::stamp_answered_waiting(conn, dependent_id)?;
@@ -989,14 +1012,14 @@ pub(crate) fn unfinished_origin_dependency(conn: &Connection, origin_id: &str) -
         .unwrap_or_default())
 }
 
-pub(crate) fn add_dependency_edge_in_tx_as_actor(
+pub(crate) fn add_dependency_edge_in_tx_with_attribution(
     pending: &mut PendingEvents,
     conn: &Connection,
     dependent_id: &str,
     prerequisite_id: &str,
     relation: &str,
     now_epoch: &str,
-    actor: &str,
+    attribution: WriteAttribution<'_>,
 ) -> Result<(WorkItemDependency, Option<WorkExecution>)> {
     let edge = insert_validated_dependency_edge(conn, dependent_id, prerequisite_id, relation, now_epoch)?;
     let reaped = apply_new_edge_effects(
@@ -1007,8 +1030,8 @@ pub(crate) fn add_dependency_edge_in_tx_as_actor(
         relation,
         now_epoch,
         EdgeEffectActors {
-            resolve: actor,
-            block: actor,
+            resolve: attribution.actor,
+            block: attribution.actor,
         },
     )?;
     Ok((edge, reaped))
@@ -1064,16 +1087,26 @@ pub fn maybe_engine_unblock_dependent(
     dependent_id: &str,
     now_epoch: &str,
 ) -> Result<DependencyUnblockOutcome> {
-    maybe_engine_unblock_dependent_as_actor(pending, conn, dependent_id, now_epoch, "engine")
+    maybe_engine_unblock_dependent_with_attribution(
+        pending,
+        conn,
+        dependent_id,
+        now_epoch,
+        WriteAttribution {
+            actor: "engine",
+            provenance: None,
+        },
+    )
 }
 
-pub(crate) fn maybe_engine_unblock_dependent_as_actor(
+pub(crate) fn maybe_engine_unblock_dependent_with_attribution(
     pending: &mut PendingEvents,
     conn: &Connection,
     dependent_id: &str,
     now_epoch: &str,
-    actor: &str,
+    attribution: WriteAttribution<'_>,
 ) -> Result<DependencyUnblockOutcome> {
+    let actor = attribution.actor;
     let reconcile_outcome = crate::prerequisite_decisions::reconcile(pending, conn, dependent_id, now_epoch)?;
     if dependent_id.starts_with("task_")
         && deps::clear_satisfied_same_chain_revision_edges_for_dependent(conn, dependent_id)? > 0
@@ -1122,7 +1155,7 @@ pub(crate) fn maybe_engine_unblock_dependent_as_actor(
     if dependent_id.starts_with("proj_") {
         write_engine_project_status(conn, dependent_id, ProjectStatus::Planned, now_epoch)?;
     } else if dependent_id.starts_with("task_") {
-        write_task_status_as_actor(
+        write_task_status_with_attribution(
             conn,
             dependent_id,
             if crate::dispatch_admission::delivered_or_completed(conn, dependent_id)? {
@@ -1132,7 +1165,7 @@ pub(crate) fn maybe_engine_unblock_dependent_as_actor(
             },
             now_epoch,
             "maybe_engine_unblock_dependent",
-            actor,
+            attribution,
         )?;
     }
     // Clear blocked_reason so it doesn't linger on a todo row.
@@ -1456,22 +1489,22 @@ pub(crate) fn write_engine_project_status(
 /// Task-table counterpart of [`write_engine_project_status`]. See that
 /// function's doc comment for why this is split by table and typed by
 /// [`TaskStatus`] rather than a bare `&str`.
-pub(crate) fn write_task_status_as_actor(
+pub(crate) fn write_task_status_with_attribution(
     conn: &Connection,
     task_id: &str,
     new_status: TaskStatus,
     now_epoch: &str,
     basis: &str,
-    actor: &str,
+    attribution: WriteAttribution<'_>,
 ) -> Result<()> {
     crate::task_status_audit::execute(
         conn,
         basis,
-        actor,
+        attribution.actor,
         "UPDATE tasks
          SET status = ?2, last_status_actor = ?4, updated_at = ?3
          WHERE id = ?1 AND deleted_at IS NULL",
-        params![task_id, new_status.as_str(), now_epoch, actor],
+        params![task_id, new_status.as_str(), now_epoch, attribution.actor],
     )?;
     Ok(())
 }

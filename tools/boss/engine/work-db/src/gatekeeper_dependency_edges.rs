@@ -7,6 +7,7 @@
 //! event's `gatekeeper_actions` row.
 use super::*;
 use crate::gatekeeper_guard::{ACTOR, refuse};
+use crate::task_status_audit::WriteAttribution;
 use boss_protocol::{
     ChoiceDisposition, FrontendEvent, GatekeeperEvent, GatekeeperRefusal as Refusal, OperatorAnswerType,
     OperatorQuestion, RemoveDependencyInput,
@@ -206,7 +207,16 @@ pub(crate) fn remove_edge_in_gatekeeper_tx(
     refuse_owner_offered_removal(tx, &dependent.id, &prerequisite.id)?;
     let before = edge_state(tx, &dependent.id, &prerequisite.id)?;
     deps::delete_edge(tx, &dependent.id, &prerequisite.id, RELATION_BLOCKS)?;
-    crate::dep_helpers::maybe_engine_unblock_dependent_as_actor(pending, tx, &dependent.id, &now_string(), ACTOR)?;
+    crate::dep_helpers::maybe_engine_unblock_dependent_with_attribution(
+        pending,
+        tx,
+        &dependent.id,
+        &now_string(),
+        WriteAttribution {
+            actor: ACTOR,
+            provenance: None,
+        },
+    )?;
     let after = edge_state(tx, &dependent.id, &prerequisite.id)?;
     let mut detail = json!({
         "type": "remove_dependency",

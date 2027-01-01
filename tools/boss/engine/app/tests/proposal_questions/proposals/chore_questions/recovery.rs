@@ -1,6 +1,7 @@
 use super::*;
 use boss_protocol::{CreateChoreInput, CreateRevisionInput, ExecutionStatus, TaskKind, TaskStatus};
 use boss_work_db::WorkDbTestCreators;
+use boss_work_db::WriteAttribution;
 use rusqlite::params;
 
 #[tokio::test]
@@ -71,12 +72,15 @@ async fn conflict_answer_recovery_preserves_writer_exclusion() {
             .answer_attention(&attention, Some("yes".into()), false, false)
             .unwrap();
         let result = db
-            .action_attention_group_as_actor(
+            .action_attention_group_with_attribution(
                 &group.id,
                 false,
                 &Default::default(),
                 &checker,
-                boss_protocol::LAST_STATUS_ACTOR_HUMAN,
+                WriteAttribution {
+                    actor: boss_protocol::LAST_STATUS_ACTOR_HUMAN,
+                    provenance: None,
+                },
             )
             .unwrap();
         let recovery = &result.produced_work_item_ids[0];

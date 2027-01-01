@@ -126,6 +126,7 @@ mod tests {
     use super::*;
     use crate::WorkDb;
     use crate::WorkDbTestCreators;
+    use crate::task_status_audit::WriteAttribution;
     use crate::test_support::create_test_product;
     use boss_protocol::{
         CreateChoreInput, CreateInvestigationInput, LAST_STATUS_ACTOR_BOSS, LAST_STATUS_ACTOR_ENGINE,
@@ -247,19 +248,37 @@ mod tests {
             .to_string();
         assert!(err.contains("`engine`"), "{err}");
         let err = db
-            .create_chore_as_actor(critical_chore(), LAST_STATUS_ACTOR_BOSS)
+            .create_chore_with_attribution(
+                critical_chore(),
+                WriteAttribution {
+                    actor: LAST_STATUS_ACTOR_BOSS,
+                    provenance: None,
+                },
+            )
             .unwrap_err()
             .to_string();
         assert!(err.contains("`boss`"), "{err}");
 
         let chore = db
-            .create_chore_as_actor(critical_chore(), LAST_STATUS_ACTOR_HUMAN)
+            .create_chore_with_attribution(
+                critical_chore(),
+                WriteAttribution {
+                    actor: LAST_STATUS_ACTOR_HUMAN,
+                    provenance: None,
+                },
+            )
             .unwrap();
         assert_eq!(chore.priority, "critical");
         assert_eq!(chore.critical_set_by.as_deref(), Some("human"));
         assert!(chore.critical_set_at.is_some());
         let investigation = db
-            .create_investigation_as_actor(critical_investigation(), LAST_STATUS_ACTOR_HUMAN)
+            .create_investigation_with_attribution(
+                critical_investigation(),
+                WriteAttribution {
+                    actor: LAST_STATUS_ACTOR_HUMAN,
+                    provenance: None,
+                },
+            )
             .unwrap();
         assert_eq!(investigation.priority, "critical");
         assert_eq!(investigation.critical_set_by.as_deref(), Some("human"));

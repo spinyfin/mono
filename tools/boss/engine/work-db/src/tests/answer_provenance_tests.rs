@@ -4,6 +4,7 @@
 use super::gatekeeper_routing_tests::{load_task, sample_question, start_chore_execution, submit_run_done_question};
 use super::*;
 use crate::gatekeeper_guard::GatekeeperBinding;
+use crate::task_status_audit::WriteAttribution;
 use boss_protocol::{
     FileCountBypassSpec, GatekeeperResolution, LAST_STATUS_ACTOR_BOSS, OperatorAnswer, OperatorAnswerType,
     OperatorChoiceOption, OperatorQuestion,
@@ -492,18 +493,45 @@ fn attention_successor_keeps_author_through_recovery_and_different_submitter() {
             )
             .unwrap()
         };
-        db.answer_attention_as_actor(&member.id, Some("yes".into()), false, false, author)
-            .unwrap();
+        db.answer_attention_with_attribution(
+            &member.id,
+            Some("yes".into()),
+            false,
+            false,
+            WriteAttribution {
+                actor: author,
+                provenance: None,
+            },
+        )
+        .unwrap();
         let checker = FakePrStateChecker::always(PrOpenState::Open);
         let result = if recovery {
             let err = db
-                .action_attention_group_as_actor(&group.id, false, &Default::default(), &Unavailable, "human")
+                .action_attention_group_with_attribution(
+                    &group.id,
+                    false,
+                    &Default::default(),
+                    &Unavailable,
+                    WriteAttribution {
+                        actor: "human",
+                        provenance: None,
+                    },
+                )
                 .unwrap_err();
             assert!(err.to_string().contains("temporary PR lookup failure"), "{err:#}");
             db.submit_resolved_question_groups(&checker).unwrap().remove(0).unwrap()
         } else {
-            db.action_attention_group_as_actor(&group.id, false, &Default::default(), &checker, "engine")
-                .unwrap()
+            db.action_attention_group_with_attribution(
+                &group.id,
+                false,
+                &Default::default(),
+                &checker,
+                WriteAttribution {
+                    actor: "engine",
+                    provenance: None,
+                },
+            )
+            .unwrap()
         };
         let successor = load_task(&db, &result.produced_work_item_ids[0]);
         let label = crate::answer_blocks::AnswerAuthor::from_actor(author).display_actor();
@@ -647,8 +675,17 @@ fn attention_file_count_guard_and_context_preserve_author() {
             )
             .unwrap()
         };
-        db.answer_attention_as_actor(&member.id, Some("yes".into()), false, false, "boss")
-            .unwrap();
+        db.answer_attention_with_attribution(
+            &member.id,
+            Some("yes".into()),
+            false,
+            false,
+            WriteAttribution {
+                actor: "boss",
+                provenance: None,
+            },
+        )
+        .unwrap();
         let checker = FakePrStateChecker::always(pr_state.clone());
         if pr_state == PrOpenState::Open {
             let err = db

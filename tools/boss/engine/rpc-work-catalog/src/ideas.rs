@@ -9,6 +9,7 @@
 //! topic every other product-scoped entity uses.
 
 use super::*;
+use boss_work_db::WriteAttribution;
 
 pub async fn handle_create_idea(ctx: Dispatch, req: rpc::CreateIdea) {
     let Dispatch {
@@ -150,13 +151,16 @@ pub async fn handle_graduate_idea(ctx: Dispatch, req: rpc::GraduateIdea) {
         .resolve_write_basis(peer_pid, &session_id, &request_id, "rpc:graduate_idea")
         .await;
     let actor = services.resolve_status_actor(peer_pid);
-    match work_db.graduate_idea_as_actor_with_provenance(
+    match work_db.graduate_idea_with_attribution(
         &id,
         target,
         name,
         effort_level,
         reasoning,
-        (actor, Some(&provenance)),
+        WriteAttribution {
+            actor,
+            provenance: Some(&provenance),
+        },
     ) {
         Ok((idea, chore, project)) => {
             let product_id = idea.product_id.clone();

@@ -29,6 +29,7 @@
 use super::*;
 use crate::progression_scope::check_progression_scope_on;
 use crate::progression_verbs::resolve_target;
+use crate::task_status_audit::WriteAttribution;
 use crate::task_status_audit::abandon_cause;
 use boss_protocol::{
     AnswerAction, ChoiceDisposition, LAST_STATUS_ACTOR_HUMAN, OperatorAnswer, OperatorAnswerType, OperatorQuestion,
@@ -144,7 +145,16 @@ pub(crate) fn drop_dependency_by_owner_decision(
 ) -> Result<DroppedDependency> {
     deps::delete_edge(conn, dependent, prerequisite, RELATION_BLOCKS)?;
     let after = step_ahead_of(pending, conn, dependent, prerequisite, now, actor)?;
-    crate::dep_helpers::maybe_engine_unblock_dependent_as_actor(pending, conn, dependent, now, actor)?;
+    crate::dep_helpers::maybe_engine_unblock_dependent_with_attribution(
+        pending,
+        conn,
+        dependent,
+        now,
+        WriteAttribution {
+            actor,
+            provenance: None,
+        },
+    )?;
     stage_task_board_change(pending, conn, dependent)?;
     let mut made = format!("`{dependent}` no longer waits on `{prerequisite}`");
     let requeued = matches!(after, Some(SteppedAhead::Requeued(_)));
@@ -216,7 +226,16 @@ fn step_ahead_of(
             abandon_cause::OWNER_ANSWER_DROPPED_DEPENDENCY.by(actor),
         )?;
         // The dependency block mints a fresh run when the dependent settles.
-        crate::dep_helpers::maybe_engine_block_dependent_as_actor(pending, conn, prerequisite, now, actor)?;
+        crate::dep_helpers::maybe_engine_block_dependent_with_attribution(
+            pending,
+            conn,
+            prerequisite,
+            now,
+            WriteAttribution {
+                actor,
+                provenance: None,
+            },
+        )?;
     } else {
         // A restarted `in_review` revision keeps its status while it waits, so
         // its run is parked rather than withdrawn; the waiting-writer sweep
@@ -724,7 +743,7 @@ pub(crate) fn apply_bound_in_tx(
         Plan::Start(target) => {
             or_refusal(
                 action,
-                crate::dispatch_helpers::request_execution_in_tx_as_actor(
+                crate::dispatch_helpers::request_execution_in_tx_with_attribution(
                     pending,
                     conn,
                     RequestExecutionInput::builder()
@@ -732,7 +751,10 @@ pub(crate) fn apply_bound_in_tx(
                         .explicit_start(true)
                         .build(),
                     |_| true,
-                    actor,
+                    WriteAttribution {
+                        actor,
+                        provenance: None,
+                    },
                 ),
             )?;
             stage_task_board_change(pending, conn, &target.id)?;
@@ -759,7 +781,7 @@ pub(crate) fn apply_bound_in_tx(
                     pending,
                     &target.id,
                     WorkItemPatch::builder().priority(priority.clone()).build(),
-                    crate::task_status_audit::WriteAttribution {
+                    WriteAttribution {
                         actor,
                         provenance: Some("operator_answer_set_priority"),
                     },

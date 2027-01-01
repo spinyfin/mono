@@ -1,4 +1,5 @@
 use super::*;
+use crate::task_status_audit::WriteAttribution;
 use boss_protocol::StuckBucket;
 
 fn now() -> i64 {
@@ -136,25 +137,31 @@ fn report_fixtures_cover_human_capacity_dependency_and_engine_stuck() {
     db.record_worker_failure_with_basis(&execution, "failed", WorkerFailureBasis::DeclaredBlocked)
         .unwrap();
     let manual = db
-        .create_chore_as_actor(
+        .create_chore_with_attribution(
             CreateChoreInput::builder()
                 .product_id(&product)
                 .name("Manual")
                 .autostart(false)
                 .build(),
-            "human",
+            WriteAttribution {
+                actor: "human",
+                provenance: None,
+            },
         )
         .unwrap();
     assert_eq!(row(&db, &manual.id).bucket, StuckBucket::WaitingOnHuman);
     assert_eq!(row(&db, &manual.id).classification, "S21_manual_start");
     let capacity = db
-        .create_chore_as_actor(
+        .create_chore_with_attribution(
             CreateChoreInput::builder()
                 .product_id(&product)
                 .name("Capacity")
                 .autostart(false)
                 .build(),
-            "human",
+            WriteAttribution {
+                actor: "human",
+                provenance: None,
+            },
         )
         .unwrap();
     let queued = db

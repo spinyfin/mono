@@ -1,6 +1,7 @@
 use crate::dispatch_admission::{
     primary_pr_awaits_review, revision_implementation_completed, work_item_is_deliberately_parked,
 };
+use crate::task_status_audit::WriteAttribution;
 use crate::*;
 
 sql_table_mapper! {
@@ -1709,17 +1710,26 @@ pub fn request_execution_in_tx_with_live_check<F: FnOnce(&str) -> bool>(
         .audit_actor
         .clone()
         .unwrap_or_else(|| boss_protocol::LAST_STATUS_ACTOR_ENGINE.to_owned());
-    request_execution_in_tx_as_actor(pending, conn, input, is_live, &actor)
+    request_execution_in_tx_with_attribution(
+        pending,
+        conn,
+        input,
+        is_live,
+        WriteAttribution {
+            actor: &actor,
+            provenance: None,
+        },
+    )
 }
 
-pub(crate) fn request_execution_in_tx_as_actor<F: FnOnce(&str) -> bool>(
+pub(crate) fn request_execution_in_tx_with_attribution<F: FnOnce(&str) -> bool>(
     pending: &mut PendingEvents,
     conn: &Connection,
     input: RequestExecutionInput,
     is_live: F,
-    actor: &str,
+    attribution: WriteAttribution<'_>,
 ) -> Result<WorkExecution> {
-    request_execution_in_tx_with_pr_checker(pending, conn, input, is_live, actor, &GhPrStateChecker)
+    request_execution_in_tx_with_pr_checker(pending, conn, input, is_live, attribution.actor, &GhPrStateChecker)
 }
 
 /// Record that an owner or board launch started this execution. A reused

@@ -12,6 +12,7 @@
 
 use super::*;
 use crate::gatekeeper_guard::{ACTOR, refuse, scoped_task};
+use crate::task_status_audit::WriteAttribution;
 use boss_protocol::{FrontendEvent, GatekeeperEvent, GatekeeperRefusal as Refusal};
 
 pub(crate) fn question_guard_enabled(conn: &Connection) -> Result<bool> {
@@ -67,7 +68,7 @@ pub(crate) fn add_human_gate_in_tx(
                 gatekeeper_event_id: event.id.clone(),
             },
         ),
-        crate::task_status_audit::WriteAttribution {
+        WriteAttribution {
             actor: ACTOR,
             provenance: Some(&event.id),
         },
@@ -97,14 +98,17 @@ pub(crate) fn add_human_gate_in_tx(
     )?;
     crate::prerequisite_question::order_project_prerequisites(tx, &dependent, &gate, &now)?;
     let before = crate::gatekeeper_dependency_edges::edge_state(tx, &dependent.id, &gate.id)?;
-    let (_, reaped) = crate::dep_helpers::add_dependency_edge_in_tx_as_actor(
+    let (_, reaped) = crate::dep_helpers::add_dependency_edge_in_tx_with_attribution(
         pending,
         tx,
         &dependent.id,
         &gate.id,
         RELATION_BLOCKS,
         &now,
-        ACTOR,
+        WriteAttribution {
+            actor: ACTOR,
+            provenance: None,
+        },
     )?;
     detail["dependent"] = serde_json::json!(dependent.id);
     detail["prerequisite"] = serde_json::json!(gate.id);

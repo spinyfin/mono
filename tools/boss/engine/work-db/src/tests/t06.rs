@@ -1,4 +1,5 @@
 use super::*;
+use crate::task_status_audit::WriteAttribution;
 
 #[test]
 fn list_engine_attempts_zero_limit_does_not_query_attempt_tables() {
@@ -2563,10 +2564,13 @@ fn create_revision_inherits_priority_from_chain_root_including_critical() {
     assert!(engine_rev.critical_set_at.is_some());
 
     let boss_rev = db
-        .create_revision_as_actor(
+        .create_revision_with_attribution(
             revision_input(&engine_rev.id),
             &checker,
-            boss_protocol::LAST_STATUS_ACTOR_BOSS,
+            WriteAttribution {
+                actor: boss_protocol::LAST_STATUS_ACTOR_BOSS,
+                provenance: None,
+            },
         )
         .unwrap();
     assert_eq!(boss_rev.priority, "critical");
@@ -2596,14 +2600,17 @@ fn create_revision_explicit_priority_overrides_inherited_and_gates_critical() {
 
     // Explicit non-critical overrides inherited `critical`.
     let overridden = db
-        .create_revision_as_actor(
+        .create_revision_with_attribution(
             CreateRevisionInput::builder()
                 .parent_task_id(&crit_parent)
                 .description("Lower-priority polish")
                 .priority("low")
                 .build(),
             &checker,
-            boss_protocol::LAST_STATUS_ACTOR_BOSS,
+            WriteAttribution {
+                actor: boss_protocol::LAST_STATUS_ACTOR_BOSS,
+                provenance: None,
+            },
         )
         .unwrap();
     assert_eq!(overridden.priority, "low");
@@ -2617,14 +2624,17 @@ fn create_revision_explicit_priority_overrides_inherited_and_gates_critical() {
         boss_protocol::LAST_STATUS_ACTOR_PROGRESSION,
     ] {
         let err = db
-            .create_revision_as_actor(
+            .create_revision_with_attribution(
                 CreateRevisionInput::builder()
                     .parent_task_id(&crit_parent)
                     .description("Should be refused")
                     .priority("critical")
                     .build(),
                 &checker,
-                actor,
+                WriteAttribution {
+                    actor,
+                    provenance: None,
+                },
             )
             .unwrap_err()
             .to_string();
@@ -2634,14 +2644,17 @@ fn create_revision_explicit_priority_overrides_inherited_and_gates_critical() {
 
     // Explicit `critical` from a human succeeds with human provenance.
     let human_rev = db
-        .create_revision_as_actor(
+        .create_revision_with_attribution(
             CreateRevisionInput::builder()
                 .parent_task_id(&crit_parent)
                 .description("Human explicit critical")
                 .priority("critical")
                 .build(),
             &checker,
-            boss_protocol::LAST_STATUS_ACTOR_HUMAN,
+            WriteAttribution {
+                actor: boss_protocol::LAST_STATUS_ACTOR_HUMAN,
+                provenance: None,
+            },
         )
         .unwrap();
     assert_eq!(human_rev.priority, "critical");

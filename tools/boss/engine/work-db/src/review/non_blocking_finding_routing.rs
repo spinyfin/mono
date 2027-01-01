@@ -1,6 +1,7 @@
 //! Persisted routing of non-blocking automated PR review findings into either
 //! a revision on the open PR or a dependent follow-up after merge.
 
+use crate::task_status_audit::WriteAttribution;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::*;
@@ -982,7 +983,7 @@ impl WorkDb {
                     let title = boss_pr_review::render_revision_title(origin, unassigned_ids.len());
                     let trigger =
                         crate::review_findings_followup::review_findings_trigger(&tx, &created_via, &root_id)?;
-                    match crate::revision_helpers::assert_parent_revisable_and_insert_as_actor_with_provenance(
+                    match crate::revision_helpers::assert_parent_revisable_and_insert_with_attribution(
                         &mut pending,
                         &tx,
                         CreateRevisionInput::builder()
@@ -993,8 +994,10 @@ impl WorkDb {
                             .reasoning(ReasoningMode::Standard)
                             .build(),
                         pr_checker,
-                        &input.actor,
-                        input.provenance.as_deref(),
+                        WriteAttribution {
+                            actor: &input.actor,
+                            provenance: input.provenance.as_deref(),
+                        },
                         trigger,
                     ) {
                         Ok(task) => task,

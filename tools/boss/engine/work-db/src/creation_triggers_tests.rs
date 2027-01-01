@@ -502,7 +502,14 @@ fn a_new_project_design_task_names_the_project_that_seeded_it() {
         .name("Search")
         .build();
     let project = db
-        .create_project_as_actor_with_provenance(input, "engine", None, RowTrigger::fixture())
+        .create_project_with_attribution(
+            input,
+            WriteAttribution {
+                actor: "engine",
+                provenance: None,
+            },
+            RowTrigger::fixture(),
+        )
         .unwrap();
 
     let seeded = db.list_tasks(&product.id, Some(&project.id), None, false).unwrap();

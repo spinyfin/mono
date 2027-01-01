@@ -2,6 +2,7 @@
 use super::*;
 use crate::chain_helpers::{ARCHIVE_MECHANISM_MANUAL_STATUS_CHANGE, ArchiveProvenance, archive_revision_task_as_actor};
 use crate::prerequisite_question::RestartOptions;
+use crate::task_status_audit::WriteAttribution;
 use boss_protocol::{
     ChoiceDisposition, OperatorAnswerType, OperatorChoiceOption, OperatorQuestion, OperatorQuestionView,
 };
@@ -303,7 +304,7 @@ pub(crate) fn park_answer_in_tx(
     question: &OperatorQuestionView,
     block: &str,
     now: &str,
-    attribution: crate::task_status_audit::WriteAttribution<'_>,
+    attribution: WriteAttribution<'_>,
 ) -> Result<Vec<String>> {
     anyhow::ensure!(
         attribution.actor == LAST_STATUS_ACTOR_HUMAN,
@@ -316,7 +317,7 @@ pub(crate) fn park_answer_in_tx(
         question,
         block,
         RestartOptions::new(now, true).with_resume_by_disposition(true),
-        crate::task_status_audit::WriteAttribution {
+        WriteAttribution {
             actor: attribution.actor,
             provenance: Some(attribution.provenance.unwrap_or("operator_question_park")),
         },
@@ -370,7 +371,7 @@ pub(crate) struct ExecutableChoice<'a> {
     /// ordinary dispatch admission and do not inherit force-launch lineage.
     #[builder(default)]
     pub background_admission: bool,
-    pub attribution: crate::task_status_audit::WriteAttribution<'a>,
+    pub attribution: WriteAttribution<'a>,
 }
 
 impl<'a> ExecutableChoice<'a> {
@@ -482,7 +483,13 @@ pub(crate) fn apply_executable_choice_in_tx(
                 "{} does not wait on {target}, so there is no dependency to remove",
                 task.id
             );
-            crate::dep_helpers::maybe_engine_unblock_dependent_as_actor(pending, tx, &task.id, now, attribution.actor)?;
+            crate::dep_helpers::maybe_engine_unblock_dependent_with_attribution(
+                pending,
+                tx,
+                &task.id,
+                now,
+                attribution,
+            )?;
         }
         ChoiceDisposition::Restart => {
             tx.execute(

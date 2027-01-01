@@ -1,6 +1,7 @@
 //! Owner decisions and the shared atomic candidate-to-task path.
 use super::*;
 use crate::candidate_tasks::{accept_candidate_for_owner_in_transaction, candidate_origins_in_tx, get_candidate_in_tx};
+use crate::task_status_audit::WriteAttribution;
 use boss_engine_automation_dedup::fingerprint;
 use boss_protocol::{CREATED_VIA_CANDIDATE_PREFIX, CandidateDetails, CandidateRejectReason};
 
@@ -222,7 +223,7 @@ pub fn create_task_from_candidate_in_transaction(
             None,
             trigger,
         )?,
-        crate::followup_placement::FollowupPlacement::ProjectTask { project_id } => insert_task_in_tx_as_actor(
+        crate::followup_placement::FollowupPlacement::ProjectTask { project_id } => insert_task_in_tx_with_attribution(
             tx,
             CreateTaskInput::builder()
                 .product_id(&candidate.product_id)
@@ -234,23 +235,31 @@ pub fn create_task_from_candidate_in_transaction(
                 .force_duplicate(true)
                 .created_via(&created_via)
                 .build(),
-            actor,
+            WriteAttribution {
+                actor,
+                provenance: None,
+            },
             trigger,
         )?,
-        crate::followup_placement::FollowupPlacement::Chore => crate::insert_helpers::insert_chore_in_tx_as_actor(
-            tx,
-            CreateChoreInput::builder()
-                .product_id(&candidate.product_id)
-                .name(&candidate.name)
-                .description(&description)
-                .maybe_effort_level(effort)
-                .autostart(autostart)
-                .force_duplicate(true)
-                .created_via(&created_via)
-                .build(),
-            actor,
-            trigger,
-        )?,
+        crate::followup_placement::FollowupPlacement::Chore => {
+            crate::insert_helpers::insert_chore_in_tx_with_attribution(
+                tx,
+                CreateChoreInput::builder()
+                    .product_id(&candidate.product_id)
+                    .name(&candidate.name)
+                    .description(&description)
+                    .maybe_effort_level(effort)
+                    .autostart(autostart)
+                    .force_duplicate(true)
+                    .created_via(&created_via)
+                    .build(),
+                WriteAttribution {
+                    actor,
+                    provenance: None,
+                },
+                trigger,
+            )?
+        }
     };
     anyhow::ensure!(
         accept_candidate_for_owner_in_transaction(tx, id, &task.id, classified_routing)?,
