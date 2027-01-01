@@ -1392,7 +1392,7 @@ fn left_out_work_on_an_open_item_is_kept_only_with_a_follow_up_that_fits() {
 }
 
 #[test]
-fn owner_approved_oversized_work_files_only_after_the_review_splits_it() {
+fn legacy_owner_approval_files_the_reviewed_split_after_commit() {
     let (_dir, db) = open_db();
     let product = create_product(&db);
     let origin = create_active_chore(&db, &product, "Move the readers");
@@ -1428,9 +1428,13 @@ fn owner_approved_oversized_work_files_only_after_the_review_splits_it() {
         .unwrap();
     let binding = claim(&db, &origin);
     let conn = db.connect().unwrap();
-    conn.execute_batch("BEGIN IMMEDIATE").unwrap();
-    crate::left_out_filing::file_candidate_in_tx(&mut PendingEvents::new(), &conn, &id, "human").unwrap();
-    conn.execute_batch("COMMIT").unwrap();
+    // Older versions saved approval without creating work. Recover that
+    // persisted decision when its pending review commits a split.
+    conn.execute(
+        "INSERT INTO metadata(key, value) VALUES (?1, 'human')",
+        [crate::left_out_filing::approval_key(&id)],
+    )
+    .unwrap();
     drop(conn);
     assert_eq!(task_count(&db, &product), 1);
     db.resolve_gatekeeper_event(
@@ -1490,7 +1494,7 @@ fn major_deferral_card_and_filing_use_the_reviewed_split() {
         .unwrap();
     let before = db.list_operator_questions(&origin).unwrap().remove(0).question;
     assert!(
-        before.explanation.contains("pending review splits"),
+        before.explanation.contains("project design seeds") && before.explanation.contains("now"),
         "{}",
         before.explanation
     );
