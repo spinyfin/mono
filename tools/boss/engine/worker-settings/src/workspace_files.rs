@@ -1379,7 +1379,7 @@ pub fn write_workspace_files_with_options(
         ),
         descriptor.name,
     );
-    let rules = crate::turn_end_wording::apply(&rules, options);
+    let rules = crate::turn_end_wording::apply(&rules);
     std::fs::write(&agent_rules_path, rules)?;
     driver.attest_worker_rules(&input.run_id)?;
     std::fs::write(&gitignore_path, driver.config_dir_gitignore())?;

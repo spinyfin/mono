@@ -326,19 +326,14 @@ fn the_default_is_the_ci_build_prompt_and_the_worker_is_not_told_about_the_exper
 }
 
 #[test]
-fn the_end_turn_kill_switch_restores_the_in_turn_ci_watch() {
+fn the_ci_build_prompt_follows_ci_with_the_shared_wait() {
     let dir = workspace(true);
     let mut task = base_execution();
     task.kind = ExecutionKind::TaskImplementation;
     let treated = compose(&task, &chore_without_pr(), dir.path(), Some(true));
-    let restored = crate::turn_end_wording::restore_in_turn_polling(&treated);
-    assert!(
-        restored.contains("\"$BOSS_BIN\" pr checks --wait --timeout 2h"),
-        "{restored}"
-    );
-    assert!(
-        restored.contains("do not end your turn while the checks are still running"),
-        "{restored}"
-    );
-    assert!(!restored.contains("Never keep a turn open to poll"), "{restored}");
+    let native = crate::turn_end_wording::apply(&treated);
+    assert!(native.contains("\"$BOSS_BIN\" pr checks --wait"), "{native}");
+    assert!(!native.contains("--timeout 2h"), "{native}");
+    assert!(!native.contains("end your turn"), "{native}");
+    assert!(!native.contains("keep polling a still-running command"), "{native}");
 }

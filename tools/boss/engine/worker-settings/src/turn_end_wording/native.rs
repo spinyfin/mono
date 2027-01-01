@@ -11,6 +11,8 @@
 //! callback, so it is kept as written.
 
 use super::*;
+use crate::prompt_fragments::background_wait_declaration;
+use boss_engine_worker_bin::WORKER_BOSS_INVOCATION;
 
 /// Every text that asks for CI to be followed says this. A wait that returns
 /// while checks are still running loses nothing: the observations live in the

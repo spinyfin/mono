@@ -536,12 +536,9 @@ impl SshHostAdapter {
         self
     }
 
-    /// Prepare a launch under this adapter's live kill switches.
+    /// Prepare a launch on this adapter.
     fn prepare_launch(&self, input: crate::hub_spawn::RemoteLaunchInput<'_>) -> Result<crate::hub_spawn::RemoteLaunch> {
-        crate::hub_spawn::prepare_remote_launch(crate::hub_spawn::RemoteLaunchInput {
-            kill_switches: Some(&self.feature_flags),
-            ..input
-        })
+        crate::hub_spawn::prepare_remote_launch(input)
     }
 
     /// Supply the `BOSS.md` source used when composing remote worker prompts.
@@ -732,9 +729,9 @@ pub(crate) fn map_remote_bazel_probe_output(result: Result<SshOutput>, host_id: 
 }
 
 /// Options for composing a worker prompt on the remote spawn path. Kept as one
-/// function so the merge-review policy wiring is covered by a test.
-/// Waiting kill switches ride explicit opts fields: remote spawns leave
-/// [`WorkerSpawnOpts::feature_flags`] unset so they do not enrol in experiments.
+/// function so the merge-review policy wiring is covered by a test. Remote
+/// spawns leave [`WorkerSpawnOpts::feature_flags`] unset so they do not enrol
+/// in experiments.
 fn remote_spawn_opts(
     flags: &boss_feature_flags::FeatureFlagsStore,
     max_embed_diff_lines: u64,
@@ -754,8 +751,6 @@ fn remote_spawn_opts(
         .max_embed_diff_lines(max_embed_diff_lines)
         .maybe_bazel_workspace(bazel_workspace)
         .maybe_repo_guidance(repo_guidance)
-        .restore_in_turn_polling(!flags.is_enabled(boss_feature_flags::END_TURN_WHILE_WAITING_FLAG))
-        .disable_native_command_waiting(!flags.is_enabled(boss_feature_flags::NATIVE_COMMAND_WAITING_FLAG))
         .build()
 }
 
@@ -1255,18 +1250,7 @@ impl HostAdapter for SshHostAdapter {
                 .build(),
         )?;
         let stage = async {
-            stage_remote_agent_rules(
-                &self.transport,
-                &settings_input,
-                driver.as_ref(),
-                !self
-                    .feature_flags
-                    .is_enabled(boss_feature_flags::END_TURN_WHILE_WAITING_FLAG),
-                !self
-                    .feature_flags
-                    .is_enabled(boss_feature_flags::NATIVE_COMMAND_WAITING_FLAG),
-            )
-            .await?;
+            stage_remote_agent_rules(&self.transport, &settings_input, driver.as_ref()).await?;
             let command = stage_remote_initial_input(
                 &self.transport,
                 &run_id,
@@ -1942,8 +1926,6 @@ pub(crate) async fn stage_remote_agent_rules(
     transport: &dyn crate::ssh_spawn::SshExec,
     input: &WorkerSetupInput,
     driver: &dyn crate::driver::AgentDriver,
-    restore_in_turn_polling: bool,
-    disable_native_command_waiting: bool,
 ) -> Result<()> {
     let path = driver.agent_rules_destination(&input.workspace_path, &input.run_id);
     let parent = path.parent().context("remote agent rules have no parent directory")?;
@@ -1951,21 +1933,16 @@ pub(crate) async fn stage_remote_agent_rules(
     // no CHECKLEFT_BIN there, so a remote worker keeps the repo-neutral
     // checkleft instruction.
     let descriptor = driver.descriptor();
-    let launch_options = crate::driver::LaunchOptions {
-        restore_in_turn_polling,
-        disable_native_command_waiting,
-        ..crate::driver::LaunchOptions::default()
-    };
     let rules = crate::worker_setup::with_compact_instructions_for_driver(
         crate::worker_setup::render_claude_md_with_invocation(
             input,
-            &driver.agent_rules_preamble_with_options(false, &launch_options),
+            &driver.agent_rules_preamble_with_options(false, &crate::driver::LaunchOptions::default()),
             descriptor.config_dir,
             crate::worker_setup::worker_boss_invocation(descriptor.name, &input.worker_kind),
         ),
         descriptor.name,
     );
-    let rules = boss_execution_runner::turn_end_wording::apply(&rules, &launch_options);
+    let rules = boss_execution_runner::turn_end_wording::apply(&rules);
     ship_file(
         transport,
         &input.run_id,
@@ -2028,7 +2005,6 @@ fn render_remote_driver_env(plan_env: &[crate::driver::EnvDirective]) -> String 
 #[cfg(test)]
 mod tests {
     mod pause;
-    mod waiting_spawn_opts;
     use super::*;
     use crate::driver::AgentDriver;
     use crate::ssh_spawn::SshExec;
@@ -2676,7 +2652,6 @@ mod tests {
             )
             .unwrap();
 
-        assert!(!launch.launch_options.disable_native_command_waiting);
         let settings: serde_json::Value = serde_json::from_str(&launch.settings_json).unwrap();
         assert_eq!(
             settings["enabledPlugins"]["cc-plugin-plan@builtin"].as_bool(),

@@ -42,9 +42,8 @@ pub(crate) fn is_unresolved_worker_signal(item: &boss_protocol::WorkAttentionIte
 
 impl WorkerCompletionHandler {
     /// Stage a tool call that had no completion at its turn boundary, or
-    /// return `None` for an agy call that cannot change files and under the
-    /// legacy end-turn waiting policy. Native waiting never treats a
-    /// declaration as evidence of command completion.
+    /// return `None` for an agy call that cannot change files. A declared wait
+    /// is liveness protection, never evidence of command completion.
     ///
     /// Still staged regardless of a wait: a tool the harness refused, a
     /// `boss propose` submission (its result must be observed), and anything
@@ -67,24 +66,6 @@ impl WorkerCompletionHandler {
                 execution_id,
                 command,
                 "unobserved_command: call cannot change files; not staged",
-            );
-            return None;
-        }
-        let excused = self
-            .feature_flags
-            .is_enabled(feature_flags::END_TURN_WHILE_WAITING_FLAG)
-            && !self
-                .feature_flags
-                .is_enabled(feature_flags::NATIVE_COMMAND_WAITING_FLAG)
-            && !command.starts_with(driver::agy::REFUSED_TOOL_PREFIX)
-            && !crate::proposal_channel_error::is_boss_propose_submit_command(&serde_json::json!({"command": command}))
-            && !self.worker_signalled_no_op(execution_id)
-            && matches!(self.active_completion_wait(execution_id), Ok(Some(_)));
-        if excused {
-            tracing::info!(
-                execution_id,
-                command,
-                "unobserved_command: command left running under a declared wait; not staged",
             );
             return None;
         }

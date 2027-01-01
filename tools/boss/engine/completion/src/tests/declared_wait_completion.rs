@@ -490,7 +490,7 @@ async fn a_declared_wait_does_not_hide_a_pending_command() {
 }
 
 #[tokio::test]
-async fn an_unobserved_command_is_staged_unless_a_wait_excuses_it() {
+async fn an_unobserved_command_is_staged_even_during_a_declared_wait() {
     use crate::codex_unobserved_command::RecordOutcome;
     const COMMAND: &str = "bazel test //tools/boss/...";
     let workspace = tempdir().unwrap();
@@ -527,22 +527,14 @@ async fn an_unobserved_command_is_staged_unless_a_wait_excuses_it() {
         );
     }
 
-    // The new kill switch restores the legacy declared-wait exception.
-    harness
-        .handler
-        .feature_flags
-        .set(crate::feature_flags::NATIVE_COMMAND_WAITING_FLAG, false)
-        .unwrap();
-
-    // Kill switch off: a declared wait excuses nothing.
-    let flag = crate::feature_flags::END_TURN_WHILE_WAITING_FLAG;
-    harness.handler.feature_flags.set(flag, false).unwrap();
-    assert_eq!(
-        stage(&harness.handler, "bazel build //..."),
-        Some(RecordOutcome::Staged)
-    );
-    harness.handler.feature_flags.set(flag, true).unwrap();
-    assert_eq!(stage(&harness.handler, "bazel query //..."), None);
+    // A declared wait never excuses ordinary command observation.
+    for command in ["bazel build //...", "bazel query //..."] {
+        assert_eq!(
+            stage(&harness.handler, command),
+            Some(RecordOutcome::Staged),
+            "{command}"
+        );
+    }
 
     // A run claiming there was nothing to do still has to observe its commands.
     db.connect()

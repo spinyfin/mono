@@ -125,10 +125,6 @@ pub fn long_running_commands_rules(preamble: &str) -> String {
 /// still-compiling-is-progress rule.
 const STILL_COMPILING_RULE_MARKER: &str = "still compiling is making progress";
 
-/// Phrase by which text restored by the `end_turn_while_waiting` kill switch is
-/// recognised as already carrying the two-hour hard-cap rule.
-pub const HARD_CAP_RULE_MARKER: &str = "at least two hours";
-
 /// One-line pointer for treated pre-push build gates when
 /// [`long_running_commands_rules`] lives in the worker rules.
 pub fn long_running_commands_pointer() -> &'static str {
@@ -219,8 +215,8 @@ pub fn execution_kind_has_bound_pr(execution_kind: &str, existing_pr_url: bool) 
         )
 }
 
-/// Legacy long-command wording, retained for rollback. The final waiting-policy
-/// render replaces it with native runtime guidance when enabled.
+/// Long-command wording emitted into prompt and rules fragments. The final
+/// native waiting render removes it, leaving command waiting to the runtime.
 ///
 /// This is the single copy of that wording, shared by the long-running command
 /// rules and by the prompts that carry their own gate (triage excepted: a
