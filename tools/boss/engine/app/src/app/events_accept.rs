@@ -83,7 +83,8 @@ pub(super) async fn run_events_accept_loop(listener: UnixListener, server_state:
                                 peer_pid = ?incoming.connection.peer_pid,
                                 run_id = ?incoming.run_id,
                                 ingress_seq,
-                                event = ?incoming.event,
+                                kind = super::worker_events::worker_event_kind(&incoming.event),
+                                size_bytes = serde_json::to_vec(&incoming.event).map_or(0, |bytes| bytes.len()),
                                 "events socket: hook event received",
                             );
                             dispatch_hook_events(&server_state, incoming, decode_turn).await;

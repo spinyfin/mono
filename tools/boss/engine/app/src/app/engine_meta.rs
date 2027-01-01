@@ -398,6 +398,9 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: rpc::SetFeatureF
             if name == boss_feature_flags::OPENCODE_DURABLE_PROGRESS_ROOT_FLAG {
                 boss_engine_driver::opencode::set_durable_progress_root_enabled(enabled);
             }
+            if name == boss_feature_flags::OPENCODE_TEXT_PROGRESS_BATCHING_FLAG {
+                boss_engine_driver::opencode::set_text_progress_batching_enabled(enabled);
+            }
             if name == boss_feature_flags::BEDROCK_OPENCODE_SKIP_LOW_REASONING_EFFORT_FLAG {
                 boss_engine_driver::opencode::set_bedrock_opencode_skip_low_reasoning_effort_enabled(enabled);
             }
@@ -886,6 +889,9 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: rpc::UnsetFeat
             }
             if name == boss_feature_flags::OPENCODE_DURABLE_PROGRESS_ROOT_FLAG {
                 boss_engine_driver::opencode::set_durable_progress_root_enabled(enabled);
+            }
+            if name == boss_feature_flags::OPENCODE_TEXT_PROGRESS_BATCHING_FLAG {
+                boss_engine_driver::opencode::set_text_progress_batching_enabled(enabled);
             }
             if name == boss_feature_flags::CODEX_BATCHED_COMMAND_RESULTS_FLAG {
                 boss_engine_driver::codex::set_batched_command_results_enabled(enabled);
