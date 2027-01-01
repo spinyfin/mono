@@ -1109,8 +1109,9 @@ final class CommentLayer: NSObject, ObservableObject {
     }
 
     /// Caption for an unclaimed revision comment that is not failed, reopened,
-    /// or queued on a review guide. `"Starting revision…"` is reserved for
-    /// `pendingIntent` / retry in flight — never inferred from the global
+    /// or queued on a review guide. `IntentBadge` renders `"Starting revision…"`
+    /// only for a `pendingIntent == .revision`, and `"Retrying revision…"`
+    /// while a retry is in flight — never inferred from the global
     /// `auto_comment_revision` flag, which can be on while nothing is
     /// dispatching this comment.
     var unclaimedRevisionWaitingCaption: String {
@@ -1543,6 +1544,12 @@ final class CommentLayer: NSObject, ObservableObject {
             if scopeView == nil || firstResponderIsInRegion(targetWindow) {
                 return responder
             }
+        }
+        // A focused text input (field editor, TextEditor, or a selectable
+        // NSTextView) owns typing and its own selection. Never override it with
+        // a document Textual host that retained a selection after focus moved.
+        if targetWindow?.firstResponder is NSText {
+            return nil
         }
         // Search the window content view, not `scopeView`: the binder view
         // has no descendants. Restrict hosts to this layer's region so a

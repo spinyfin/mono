@@ -110,10 +110,8 @@ enum CommentPanelComponentScene {
             return CommentsBannerState(revisable: false, unresolvedCount: 0, inRevisionCount: 1)
         case "stuck-attention":
             return CommentsBannerState(revisable: true, unresolvedCount: 1, inRevisionCount: 0)
-        case "waiting-for-revise":
-            return CommentsBannerState(revisable: true, unresolvedCount: 1, inRevisionCount: 0, autoReviseEnabled: false)
-        case "unclaimed-auto-revise":
-            return CommentsBannerState(revisable: true, unresolvedCount: 1, inRevisionCount: 0, autoReviseEnabled: true)
+        case "waiting-for-revise", "unclaimed-auto-revise":
+            return CommentsBannerState(revisable: true, unresolvedCount: 1, inRevisionCount: 0)
         default:
             return CommentsBannerState(revisable: false, unresolvedCount: 0, inRevisionCount: 0)
         }

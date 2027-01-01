@@ -795,7 +795,7 @@ final class CommentLayerTests: XCTestCase {
 
     // MARK: - `[Revise]` banner + chips (artifact-less fallback, unchanged behaviour)
 
-    func testUnclaimedRevisionCaptionDoesNotInferDispatchFromAutoReviseFlag() {
+    func testUnclaimedRevisionCaptionDoesNotInferPendingDispatch() {
         XCTAssertEqual(CommentLayer().unclaimedRevisionWaitingCaption, "Revision pending")
 
         let layer = CommentLayer()
@@ -810,16 +810,11 @@ final class CommentLayerTests: XCTestCase {
             Self.wireComment(id: "cmt_1", exact: "widget", body: "split this", status: "active", intent: "revision"),
         ])
         layer.applyBannerState(
-            CommentsBannerState(revisable: true, unresolvedCount: 1, inRevisionCount: 0, autoReviseEnabled: true)
+            CommentsBannerState(revisable: true, unresolvedCount: 1, inRevisionCount: 0)
         )
         XCTAssertTrue(layer.isEngineBacked)
         XCTAssertNil(layer.pendingIntent(for: layer.comments[0]))
         XCTAssertFalse(layer.isRetryingRevision(for: layer.comments[0]))
-        XCTAssertEqual(layer.unclaimedRevisionWaitingCaption, "Waiting for Revise")
-
-        layer.applyBannerState(
-            CommentsBannerState(revisable: true, unresolvedCount: 1, inRevisionCount: 0, autoReviseEnabled: false)
-        )
         XCTAssertEqual(layer.unclaimedRevisionWaitingCaption, "Waiting for Revise")
     }
 
@@ -1984,6 +1979,68 @@ final class CommentLayerTests: XCTestCase {
         )
         XCTAssertTrue(commentLayer.hasCurrentSelection())
         XCTAssertEqual(commentLayer.captureCurrentSelection(), "unique phrase")
+    }
+
+    func testCaptureIgnoresSelectedHostOutsideBoundScopeView() throws {
+        let harness = try HostedCommentViewerHarness(markdown: "Select this unique phrase in the document.")
+        defer { harness.tearDown() }
+        let commentLayer = try harness.layer
+        let scopeView = try XCTUnwrap(commentLayer.scopeView)
+
+        let host = try harness.selectWithMouse(selecting: "unique phrase")
+        XCTAssertTrue(host.selectedProjectionText?.contains("unique phrase") == true)
+
+        // Move focus to an inert view so the selection must come from the
+        // unfocused-host fallback rather than the focused responder's own copy
+        // validation.
+        let decoy = NSView(frame: NSRect(x: 0, y: 0, width: 10, height: 10))
+        harness.window.contentView?.addSubview(decoy)
+        XCTAssertTrue(harness.window.makeFirstResponder(decoy))
+        XCTAssertFalse(harness.window.firstResponder is any TextualSelectionHost)
+        XCTAssertTrue(
+            commentLayer.hasCurrentSelection(),
+            "the selected host inside the bound scope must still supply the selection"
+        )
+
+        // A sibling view in the same window that does not intersect the viewer.
+        let outsideScope = NSView(frame: NSRect(x: scopeView.bounds.width + 1000, y: 1000, width: 20, height: 20))
+        scopeView.superview?.addSubview(outsideScope)
+        commentLayer.setScopeView(outsideScope)
+        XCTAssertTrue(outsideScope.window === harness.window)
+        XCTAssertTrue(commentLayer.scopeView === outsideScope)
+        let hostVisible = host.convert(host.visibleRect, to: nil)
+        let scopeRect = outsideScope.convert(outsideScope.bounds, to: nil)
+        XCTAssertFalse(hostVisible.intersects(scopeRect), "fixture must place the scope outside the host")
+
+        XCTAssertFalse(
+            commentLayer.hasCurrentSelection(),
+            "a selected host outside this layer's bound region must not supply the selection"
+        )
+    }
+
+    func testFocusedTextFieldInsideScopeIsNotOverriddenByStaleTextualSelection() throws {
+        let harness = try HostedCommentViewerHarness(markdown: "Select this unique phrase in the document.")
+        defer { harness.tearDown() }
+        let commentLayer = try harness.layer
+        let scopeView = try XCTUnwrap(commentLayer.scopeView)
+
+        let host = try harness.selectWithMouse(selecting: "unique phrase")
+        XCTAssertTrue(host.selectedProjectionText?.contains("unique phrase") == true)
+
+        let field = NSTextField(frame: NSRect(x: 20, y: 20, width: 160, height: 24))
+        field.stringValue = ""
+        scopeView.addSubview(field)
+        XCTAssertTrue(harness.window.makeFirstResponder(field))
+        let editor = try XCTUnwrap(field.currentEditor() as? NSTextView)
+        editor.setSelectedRange(NSRange(location: 0, length: 0))
+        XCTAssertTrue(harness.window.firstResponder is NSText)
+
+        XCTAssertFalse(
+            commentLayer.shouldConsumeKeyEvent(chars: "a", mods: [], window: harness.window),
+            "typing in a focused text field inside the scope must not be swallowed by a stale document selection"
+        )
+        XCTAssertFalse(commentLayer.isShowingPopover, "no comment composer may open for the focused text field")
+        XCTAssertEqual(commentLayer.pendingTypeahead, "")
     }
 
     func testCommentWhoseTextWasRemovedKeepsInRevisionWhenOrphanedResolutionArrives() {

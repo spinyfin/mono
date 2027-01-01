@@ -161,25 +161,18 @@ fn spawn_comment_classifier(
         {
             Ok(result) => match work_db.set_comment_intent(&comment_id, &result.intent, result.confidence) {
                 Ok(classified) => {
-                    publish_comment_invalidation(
-                        &server_state,
-                        &session_id,
-                        &request_id,
-                        &artifact_kind,
-                        &artifact_id,
-                        "comment_intent_classified",
-                    )
-                    .await;
-
                     // Bucket 2 (P3b): a `question`-classified comment spawns the
                     // read-only answer agent. Buckets 1&3 (`revision`) on a
                     // document immediately create its revision (or record why
                     // it could not be created on the comment row).
                     match classified.intent.as_deref() {
-                        Some(INTENT_QUESTION) => {
-                            spawn_answer_agent(&server_state, &work_db, &session_id, &request_id, &classified).await;
-                        }
                         Some(INTENT_REVISION) => {
+                            // Publish the classification only after dispatch
+                            // settles so the card moves from "classifying…"
+                            // straight to the dispatch result instead of
+                            // inviting a click on Revise while auto-dispatch is
+                            // still running. Still publish when dispatch skips
+                            // or returns without publishing.
                             revision_dispatch::dispatch_auto_comment_revision(
                                 &server_state,
                                 &work_db,
@@ -189,8 +182,31 @@ fn spawn_comment_classifier(
                                 boss_protocol::LAST_STATUS_ACTOR_ENGINE,
                             )
                             .await;
+                            publish_comment_invalidation(
+                                &server_state,
+                                &session_id,
+                                &request_id,
+                                &artifact_kind,
+                                &artifact_id,
+                                "comment_intent_classified",
+                            )
+                            .await;
                         }
-                        _ => {}
+                        intent => {
+                            publish_comment_invalidation(
+                                &server_state,
+                                &session_id,
+                                &request_id,
+                                &artifact_kind,
+                                &artifact_id,
+                                "comment_intent_classified",
+                            )
+                            .await;
+                            if intent == Some(INTENT_QUESTION) {
+                                spawn_answer_agent(&server_state, &work_db, &session_id, &request_id, &classified)
+                                    .await;
+                            }
+                        }
                     }
                 }
                 Err(err) => {
@@ -1055,21 +1071,16 @@ pub(super) async fn handle_comments_banner_state(ctx: Dispatch, req: rpc::Commen
         artifact_id,
     } = req;
     match work_db.comments_banner_state(&artifact_kind, &artifact_id) {
-        Ok(mut state) => {
-            state.auto_revise_enabled = server_state
-                .feature_flags
-                .is_enabled(&crate::flags::AUTO_COMMENT_REVISION);
-            send_response_with_revision(
-                &sink,
-                &request_id,
-                server_state.current_work_revision(),
-                FrontendEvent::CommentsBannerState {
-                    artifact_kind,
-                    artifact_id,
-                    state,
-                },
-            );
-        }
+        Ok(state) => send_response_with_revision(
+            &sink,
+            &request_id,
+            server_state.current_work_revision(),
+            FrontendEvent::CommentsBannerState {
+                artifact_kind,
+                artifact_id,
+                state,
+            },
+        ),
         Err(err) => send_work_error(&sink, &request_id, &err),
     }
 }

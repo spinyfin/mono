@@ -383,8 +383,9 @@ private struct FollowupClassifyingIndicator: View {
 /// exists: comments on the revision track show `"In revision"` / `"Resolved"`
 /// once claimed, `"Needs attention"` / `"Revision failed"` / `"Revision reopened"`
 /// when no revision exists, `"Queued for Revise PR"` on review guides,
-/// `"Waiting for Revise"` when nothing is dispatching, or `"Starting revision…"`
-/// only while a set-intent or retry is actually in flight.
+/// `"Waiting for Revise"` when nothing is dispatching, `"Starting revision…"`
+/// only for a `pendingIntent == .revision`, or `"Retrying revision…"` while a
+/// retry is in flight.
 private struct IntentBadge: View {
     @Environment(\.commentsReadOnly) private var readOnly
     let comment: Comment

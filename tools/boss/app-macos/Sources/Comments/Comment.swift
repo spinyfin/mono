@@ -330,28 +330,19 @@ struct CommentsBannerState: Codable, Equatable {
     let unresolvedCount: Int
     let inRevisionCount: Int
     let prClosed: Bool
-    let autoReviseEnabled: Bool
 
     enum CodingKeys: String, CodingKey {
         case revisable
         case unresolvedCount = "unresolved_count"
         case inRevisionCount = "in_revision_count"
         case prClosed = "pr_closed"
-        case autoReviseEnabled = "auto_revise_enabled"
     }
 
-    init(
-        revisable: Bool,
-        unresolvedCount: Int,
-        inRevisionCount: Int,
-        prClosed: Bool = false,
-        autoReviseEnabled: Bool = true
-    ) {
+    init(revisable: Bool, unresolvedCount: Int, inRevisionCount: Int, prClosed: Bool = false) {
         self.revisable = revisable
         self.unresolvedCount = unresolvedCount
         self.inRevisionCount = inRevisionCount
         self.prClosed = prClosed
-        self.autoReviseEnabled = autoReviseEnabled
     }
 
     init(from decoder: Decoder) throws {
@@ -360,6 +351,5 @@ struct CommentsBannerState: Codable, Equatable {
         unresolvedCount = try c.decode(Int.self, forKey: .unresolvedCount)
         inRevisionCount = try c.decode(Int.self, forKey: .inRevisionCount)
         prClosed = try c.decodeIfPresent(Bool.self, forKey: .prClosed) ?? false
-        autoReviseEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoReviseEnabled) ?? true
     }
 }
