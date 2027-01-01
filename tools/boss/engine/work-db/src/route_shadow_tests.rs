@@ -493,6 +493,103 @@ fn the_legacy_reason_and_split_are_kept_for_comparison() {
 }
 
 #[test]
+fn failed_shadow_evaluation_is_retried_while_inputs_are_unchanged() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let fail_once = std::sync::atomic::AtomicBool::new(true);
+    install(&db, move |_| {
+        if fail_once.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            anyhow::bail!("injected router failure");
+        }
+        Ok(chosen())
+    });
+    let id = create(&db, &chore(&db, "fail-once").id, ExecutionKind::ChoreImplementation);
+    db.flush_route_shadow();
+    assert!(
+        shadow_rows(&db, &id).is_empty(),
+        "a failed evaluation must not leave a decision row"
+    );
+
+    mark_decision_if_inputs_changed(&db.connect().unwrap(), &id);
+    assert_eq!(
+        shadow_rows(&db, &id).len(),
+        1,
+        "an unchanged retry after a failed evaluation must record a decision"
+    );
+}
+
+#[test]
+fn allocation_wait_retries_redecide_when_router_inputs_change() {
+    let db = WorkDb::open_in_memory().unwrap();
+    db.set_driver_traffic_split(boss_protocol::DriverTrafficSplit::new(0, 100, 0, 0))
+        .unwrap();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = Arc::clone(&calls);
+    install(&db, move |_| {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(chosen())
+    });
+    let task = chore(&db, "wait-redecide");
+    let id = create_ready_chore_execution(&db, task.id.clone()).id;
+    db.flush_route_shadow();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let reset = boss_engine_utils::epoch_time::now_epoch_secs() + 3_600;
+    db.record_driver_exhaustion(
+        "claude",
+        "another_execution",
+        &boss_engine_driver::ProviderLimitSignal {
+            kind: boss_engine_driver::ProviderLimitKind::QuotaExhausted,
+            provider_message: "429: quota exhausted".into(),
+            reset_epoch_s: Some(reset),
+            retry_after_secs: None,
+        },
+        boss_engine_utils::epoch_time::now_epoch_secs(),
+    )
+    .unwrap();
+    assert_eq!(
+        db.claim_execution_for_dispatch(&id).unwrap(),
+        DispatchClaimOutcome::Rejected
+    );
+    db.flush_route_shadow();
+    let after_wait = calls.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        after_wait >= 1,
+        "parking in an allocation wait must have a shadow decision"
+    );
+
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET effort_level = 'large' WHERE id = ?1", [&task.id])
+        .unwrap();
+    // A parked quota wait keeps `dispatch_not_before` in the future, so a later
+    // claim does not enter refresh. Launch composition and the exhaustion sweep
+    // re-evaluate through refresh while the wait holds.
+    assert!(
+        db.refresh_execution_driver_decision(&id)
+            .unwrap_err()
+            .is::<crate::DriverAllocationWait>()
+    );
+    db.flush_route_shadow();
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        after_wait + 1,
+        "an input change while waiting must record a new shadow decision"
+    );
+
+    assert!(
+        db.refresh_execution_driver_decision(&id)
+            .unwrap_err()
+            .is::<crate::DriverAllocationWait>()
+    );
+    db.flush_route_shadow();
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        after_wait + 1,
+        "an unchanged wait retry must not invoke the shadow router"
+    );
+}
+
+#[test]
 fn repeated_claim_retries_and_unchanged_refresh_do_not_rerun_shadow_router() {
     let db = WorkDb::open_in_memory().unwrap();
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -635,7 +732,7 @@ fn dropped_decision_discards_next_outcome_until_new_decision_is_accepted() {
 
     let victim = chore(&db, "drop-victim");
     let victim_id = create(&db, &victim.id, ExecutionKind::ChoreImplementation);
-    // Wait for victim? No, worker is blocked on blocker, so let's push directly to queue.
+    // The worker is blocked on the blocker, so the victim decision stays pending; fill the queue directly.
     let conn = db.connect().unwrap();
     // Fill decision slots up to MAX_PENDING_DECISIONS with distinct ids.
     // victim_id already occupies 1 pending decision slot from create().

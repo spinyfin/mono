@@ -121,10 +121,11 @@ fn map_sample_row(row: &Row<'_>) -> rusqlite::Result<QuotaSampleRow> {
 }
 
 /// Cheap marker that moves whenever a quota sample is added or pruned:
-/// `(count, newest id, newest observation)`.
+/// `(oldest id, newest id, newest observation)`. Indexed MIN/MAX lookups
+/// stand in for a table-wide `COUNT(*)`.
 pub(crate) fn quota_sample_marker(conn: &Connection) -> Result<(i64, i64, i64)> {
     conn.query_row(
-        "SELECT COUNT(*), COALESCE(MAX(id), 0), COALESCE(MAX(observed_at_epoch_s), 0)
+        "SELECT COALESCE(MIN(id), 0), COALESCE(MAX(id), 0), COALESCE(MAX(observed_at_epoch_s), 0)
            FROM driver_quota_snapshots",
         [],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),

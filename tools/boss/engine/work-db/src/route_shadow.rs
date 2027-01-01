@@ -543,14 +543,14 @@ impl Worker {
             let Some(mark) = mark else {
                 continue;
             };
-            let (execution_id, result) = match mark {
+            let (execution_id, result, forget_signature_on_err) = match mark {
                 Mark::Decide(execution_id) => {
                     let result = self.decide(&execution_id, &marks);
-                    (execution_id, result)
+                    (execution_id, result, true)
                 }
                 Mark::Outcome { execution_id, outcome } => {
                     let result = self.record_outcome(&execution_id, outcome);
-                    (execution_id, result)
+                    (execution_id, result, false)
                 }
                 Mark::Flush(ack) => {
                     let _ = ack.send(());
@@ -558,6 +558,11 @@ impl Worker {
                 }
             };
             if let Err(err) = result {
+                if forget_signature_on_err {
+                    // The signature was recorded when the mark was accepted, before
+                    // this evaluation. Forget it so an unchanged retry can mark again.
+                    marks.forget_signature(&execution_id);
+                }
                 tracing::warn!(
                     execution_id = %execution_id,
                     error = %format!("{err:#}"),
@@ -907,10 +912,14 @@ fn signature_of(rendered: &impl Hash) -> u64 {
 /// request and legacy decision from [`load_facts`], and the fleet state without
 /// the execution itself.
 fn shadow_input_signature_conn(conn: &Connection, execution_id: &str) -> Result<Option<u64>> {
-    let Some((request, legacy)) = load_facts(conn, execution_id)? else {
+    let Some((request, mut legacy)) = load_facts(conn, execution_id)? else {
         return Ok(None);
     };
-    let fleet = router_fleet_signature_conn(conn, now_epoch_secs(), Some(execution_id))?;
+    let now = now_epoch_secs();
+    if let Some(split) = legacy.split_at_decision.as_mut() {
+        crate::driver_exhaustion::normalize_rolling_probe_hold_in_split_value(split, now);
+    }
+    let fleet = router_fleet_signature_conn(conn, now, Some(execution_id))?;
     Ok(Some(signature_of(&(format!("{request:?} {legacy:?}"), fleet))))
 }
 

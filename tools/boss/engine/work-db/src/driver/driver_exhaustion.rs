@@ -20,6 +20,66 @@ pub const CLAUDE_CREDIT_FRESH_SECS: i64 = 2 * crate::DRIVER_QUOTA_SAMPLE_INTERVA
 pub const DRIVER_PROBE_HOLD_SECS: i64 = 120;
 const KEY: &str = "driver_exhaustion";
 
+/// `now + `[`DRIVER_PROBE_HOLD_SECS`], the instant a preparing probe hold
+/// is renewed to on every dispatch reconcile.
+pub(crate) fn rolling_probe_hold_epoch(now_epoch_s: i64) -> i64 {
+    now_epoch_s.saturating_add(DRIVER_PROBE_HOLD_SECS)
+}
+
+/// True when two `split_at_decision` JSON blobs name the same decision after
+/// stripping a renewed now+120 probe-hold timestamp from `exclusions`.
+pub(crate) fn split_json_equal_ignoring_rolling_probe_hold(
+    left: Option<&str>,
+    right: Option<&str>,
+    now_epoch_s: i64,
+) -> bool {
+    match (left, right) {
+        (None, None) => true,
+        (Some(left), Some(right)) if left == right => true,
+        (Some(left), Some(right)) => {
+            let Ok(mut left_value) = serde_json::from_str::<serde_json::Value>(left) else {
+                return false;
+            };
+            let Ok(mut right_value) = serde_json::from_str::<serde_json::Value>(right) else {
+                return false;
+            };
+            normalize_rolling_probe_hold_in_split_value(&mut left_value, now_epoch_s);
+            normalize_rolling_probe_hold_in_split_value(&mut right_value, now_epoch_s);
+            left_value == right_value
+        }
+        _ => false,
+    }
+}
+
+/// In-place rewrite of `split_at_decision.exclusions` so a renewed now+120
+/// probe hold does not look like a new legacy decision. Any `until <iso>`
+/// timestamp in `(now, now+PROBE_HOLD]` is the rolling hold from this or a
+/// recent retry, not a distinct reset.
+pub(crate) fn normalize_rolling_probe_hold_in_split_value(split: &mut serde_json::Value, now_epoch_s: i64) {
+    let Some(exclusions) = split.get_mut("exclusions").and_then(|value| value.as_array_mut()) else {
+        return;
+    };
+    for item in exclusions {
+        let Some(text) = item.as_str() else {
+            continue;
+        };
+        if let Some(normalized) = replace_rolling_probe_hold_until(text, now_epoch_s) {
+            *item = serde_json::Value::String(normalized);
+        }
+    }
+}
+
+fn replace_rolling_probe_hold_until(text: &str, now_epoch_s: i64) -> Option<String> {
+    const MARKER: &str = " until ";
+    let stamp_at = text.rfind(MARKER)? + MARKER.len();
+    let epoch = boss_engine_utils::iso8601::parse_iso8601_to_epoch(text[stamp_at..].trim())?;
+    if epoch > now_epoch_s && epoch <= rolling_probe_hold_epoch(now_epoch_s) {
+        Some(format!("{}<probe-hold>", &text[..stamp_at]))
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub enum DriverExhaustionSource {
     FailedRun { execution_id: String },
@@ -1755,3 +1815,32 @@ pub(crate) fn refresh_quota_waiters(conn: &Connection, pending: &mut PendingEven
 #[cfg(test)]
 #[path = "quota_recovery_tests.rs"]
 mod quota_recovery_tests;
+
+#[cfg(test)]
+mod rolling_probe_hold_split_tests {
+    use super::*;
+
+    #[test]
+    fn renewed_probe_hold_iso_is_stripped_from_exclusions() {
+        let now = 1_700_000_000_i64;
+        let later = now + 5;
+        let at = |epoch| boss_engine_utils::iso8601::format_epoch_iso8601(epoch);
+        let split = |until: i64| format!(r#"{{"exclusions":["agy: quota exhausted until {}"]}}"#, at(until));
+        assert!(
+            split_json_equal_ignoring_rolling_probe_hold(
+                Some(&split(rolling_probe_hold_epoch(now))),
+                Some(&split(rolling_probe_hold_epoch(later))),
+                later,
+            ),
+            "a later retry must treat the previous now+120 exclusion as the current probe hold"
+        );
+        assert!(
+            !split_json_equal_ignoring_rolling_probe_hold(
+                Some(&split(rolling_probe_hold_epoch(now))),
+                Some(&split(now + 3_600)),
+                now,
+            ),
+            "a real later reset must still compare as a change"
+        );
+    }
+}

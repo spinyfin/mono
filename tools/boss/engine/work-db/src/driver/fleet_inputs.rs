@@ -74,7 +74,7 @@ impl RouterFleetInputs {
     /// The fleet as `execution_id` sees it when it is admitted: without itself,
     /// so a claimed row can fill the slot it already holds. A read made before
     /// the row was live holds nothing to remove.
-    pub(crate) fn excluding_execution(&self, execution_id: &str) -> Self {
+    pub fn excluding_execution(&self, execution_id: &str) -> Self {
         let mut fleet = self.clone();
         fleet.live.retain(|row| row.execution_id != execution_id);
         let occupancy = match fleet.concurrency_slots.remove(execution_id).as_deref() {
@@ -133,7 +133,7 @@ pub(crate) fn router_fleet_signature_conn(
     }
     state.live.sort_by(|a, b| a.execution_id.cmp(&b.execution_id));
     // A hold waiting on a preparing probe is renewed from `now` on every read.
-    let rolling = now_epoch_s.saturating_add(super::driver_exhaustion::DRIVER_PROBE_HOLD_SECS);
+    let rolling = super::driver_exhaustion::rolling_probe_hold_epoch(now_epoch_s);
     for entry in state.exhaustion.values_mut() {
         if entry.until_epoch_s == rolling {
             entry.until_epoch_s = 0;
