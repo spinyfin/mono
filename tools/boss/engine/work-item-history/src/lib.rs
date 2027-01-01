@@ -1028,7 +1028,8 @@ pub(crate) fn lifecycle_reason(row: &HistoryAuditRow) -> Option<String> {
         .as_deref()
         .filter(|s| !s.is_empty())
         .or_else(|| (!row.basis.is_empty()).then_some(row.basis.as_str()))?;
-    let text = match code {
+    let head = code.split_whitespace().next().unwrap_or(code);
+    let text = match head {
         "task_deleted" | "delete_task" | "soft_delete" | "delete_work_item" => {
             return Some(format!("Deleted by {}", actor_phrase(&row.actor, Some(&row.basis))));
         }

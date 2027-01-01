@@ -1831,15 +1831,18 @@ fn try_assemble_human_and_cli(ctx: &AssemblyContext<'_>) -> Option<WorkProvenanc
 
     // Human CLI / bossctl. Require positive evidence that a person ran the
     // command (`source_kind = "human_rpc"` written at RPC create time, or a
-    // legacy audit `basis` naming `peer=socket_client` with a known pid or
-    // `peer=mac_app`) so unidentified processes are never labelled "You".
+    // legacy audit `basis` naming `peer=mac_app` or a `human_evidence=` token)
+    // so unidentified socket processes are never labelled "You".
     let has_human_cli_evidence = match created.and_then(|r| r.source_kind.as_deref()) {
         Some("human_rpc") => true,
         Some(_) => false,
-        None => matches!(
-            ctx.legacy.map(|row| parse_legacy_peer(&row.basis)),
-            Some(LegacyPeer::SocketClient | LegacyPeer::MacApp)
-        ),
+        None => ctx.legacy.is_some_and(|row| {
+            matches!(parse_legacy_peer(&row.basis), Some(LegacyPeer::MacApp))
+                || row
+                    .basis
+                    .split_whitespace()
+                    .any(|token| token.strip_prefix("human_evidence=").is_some_and(|v| !v.is_empty()))
+        }),
     };
     if (via == CREATED_VIA_CLI || via == CREATED_VIA_BOSSCTL)
         && ctx.creator_actor.as_deref() == Some(boss_protocol::LAST_STATUS_ACTOR_HUMAN)

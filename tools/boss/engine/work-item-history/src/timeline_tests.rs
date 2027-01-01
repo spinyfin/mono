@@ -35,7 +35,11 @@ fn ledger(rows: &[(i64, &str, &str)]) -> Vec<HistoryAuditRow> {
                 .new_value(json!({"event": event, "pr_url": PR}).to_string())
                 .actor(if event == "requested" { "human" } else { "engine" })
                 .changed_at((T0 + at).to_string())
-                .basis("test")
+                .basis(if event == "requested" {
+                    "rpc:merge peer=mac_app"
+                } else {
+                    "test"
+                })
                 .reason_code(reason)
                 .build()
         })
@@ -152,7 +156,7 @@ fn a_cancelled_and_repeated_request_stays_two_requests() {
         titles(&rows),
         [
             "You asked to merge when ready: PR #5428",
-            "Merge request cancelled (changes were requested): PR #5428",
+            "Boss engine cancelled merging PR #5428 — changes were requested",
             "You asked to merge when ready: PR #5428",
             "Added to the merge queue: PR #5428",
             "Pull request merged: PR #5428",

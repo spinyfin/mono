@@ -75,6 +75,8 @@ pub struct ProcBsdInfo {
     pub start_micros: u64,
     /// Short process name (`pbi_name`, falling back to `pbi_comm`).
     pub command: String,
+    /// True when the kernel reports a controlling terminal (`e_tdev != NODEV`).
+    pub has_controlling_terminal: bool,
 }
 
 const PROC_PIDVNODEPATHINFO: libc::c_int = 9;
@@ -205,6 +207,7 @@ pub fn proc_bsd_info(pid: libc::pid_t) -> std::io::Result<ProcBsdInfo> {
             .filter(|name| !name.is_empty())
             .or_else(|| c_name(&info.names.command))
             .unwrap_or_default(),
+        has_controlling_terminal: info.job_control.terminal_device != u32::MAX && info.job_control.terminal_device != 0,
     })
 }
 

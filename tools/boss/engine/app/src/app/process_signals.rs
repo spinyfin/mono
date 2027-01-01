@@ -93,6 +93,45 @@ pub(super) fn resolve_status_actor(server_state: &ServerState, peer_pid: Option<
     }
 }
 
+/// True when `pid` has a controlling terminal and none of its ancestors
+/// (bounded depth) is a known coding-agent CLI. A bare PID alone is never
+/// evidence that a person ran the command.
+pub(super) fn has_positive_human_cli_evidence(peer_pid: Option<libc::pid_t>) -> bool {
+    let Some(pid) = peer_pid else {
+        return false;
+    };
+    if !boss_engine_runtime::worker_registry::has_controlling_terminal(pid) {
+        return false;
+    }
+    const WALK_DEPTH: usize = 16;
+    let mut current = pid;
+    for _ in 0..WALK_DEPTH {
+        let Ok(snapshot) = boss_engine_runtime::worker_registry::inspect_process(current) else {
+            return false;
+        };
+        let command = snapshot.command.to_ascii_lowercase();
+        if matches!(
+            command.as_str(),
+            "claude" | "codex" | "gemini" | "agy" | "cursor" | "opencode" | "aider"
+        ) {
+            return false;
+        }
+        match snapshot.ppid {
+            Some(parent) => current = parent,
+            None => return true,
+        }
+    }
+    true
+}
+
+/// True when a write basis records positive evidence of a person
+/// (`peer=mac_app` or a non-empty `human_evidence=` token).
+pub(super) fn basis_has_human_evidence(basis: &str) -> bool {
+    basis
+        .split_whitespace()
+        .any(|token| token == "peer=mac_app" || token.strip_prefix("human_evidence=").is_some_and(|v| !v.is_empty()))
+}
+
 /// The ledger basis for a work-item write that arrived over the socket: the
 /// handler that applied it (`source`) and the caller, so a `deferred` or
 /// `autostart` change can be traced to a process and joined to the engine log
@@ -114,11 +153,16 @@ pub(super) async fn resolve_write_basis(
             "mac_app".to_owned()
         }
         // The CLI, `bossctl` and any other socket client: the engine cannot
-        // tell them apart beyond the pid below.
+        // tell them apart beyond the pid and terminal/ancestry check below.
         None => "socket_client".to_owned(),
     };
+    let evidence = if peer == "socket_client" && has_positive_human_cli_evidence(peer_pid) {
+        " human_evidence=tty"
+    } else {
+        ""
+    };
     let pid = peer_pid.map_or_else(|| "unknown".to_owned(), |pid| pid.to_string());
-    format!("{source} peer={peer} pid={pid} session={session_id} request={request_id}")
+    format!("{source} peer={peer} pid={pid}{evidence} session={session_id} request={request_id}")
 }
 
 pub fn current_parent_pid() -> Option<libc::pid_t> {

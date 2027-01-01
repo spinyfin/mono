@@ -51,5 +51,32 @@ pub fn process_snapshot(_pid: libc::pid_t) -> io::Result<ProcessSnapshot> {
     ))
 }
 
+/// True when `pid` currently has a controlling terminal attached.
+#[cfg(target_os = "macos")]
+pub fn has_controlling_terminal(pid: libc::pid_t) -> bool {
+    darwin::proc_bsd_info(pid).is_ok_and(|info| info.has_controlling_terminal)
+}
+
+/// True when `pid` currently has a controlling terminal attached (`tty_nr != 0`
+/// in `/proc/<pid>/stat`, field 4 after the closing `)` of `comm`).
+#[cfg(target_os = "linux")]
+pub fn has_controlling_terminal(pid: libc::pid_t) -> bool {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    let Some((_, rest)) = stat.rsplit_once(')') else {
+        return false;
+    };
+    rest.split_whitespace()
+        .nth(4)
+        .and_then(|tty_nr| tty_nr.parse::<i64>().ok())
+        .is_some_and(|tty_nr| tty_nr != 0)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn has_controlling_terminal(_pid: libc::pid_t) -> bool {
+    false
+}
+
 #[cfg(target_os = "macos")]
 pub use workspace_procs::darwin;

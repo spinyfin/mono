@@ -1511,11 +1511,11 @@ fn legacy_cli_worker_basis_is_classified_as_worker_and_ambiguous_basis_never_cla
         assert_eq!(prov.availability, WorkProvenanceAvailability::Unavailable);
     }
 
-    // 5. peer=socket_client with known pid rules out a worker -> HumanCli (Recovered).
-    let human_prov = task_from_item(db.get_work_item(&ids[4]).unwrap()).provenance.unwrap();
-    assert_eq!(human_prov.creator_kind, WorkProvenanceCreatorKind::HumanCli);
-    assert_eq!(human_prov.availability, WorkProvenanceAvailability::Recovered);
-    assert_eq!(human_prov.creator_actor.as_deref(), Some(LAST_STATUS_ACTOR_HUMAN));
+    // 5. peer=socket_client with a pid but no positive human evidence must NOT claim HumanCli.
+    let socket_prov = task_from_item(db.get_work_item(&ids[4]).unwrap()).provenance.unwrap();
+    assert_eq!(socket_prov.creator_kind, WorkProvenanceCreatorKind::LegacyUnknown);
+    assert_eq!(socket_prov.availability, WorkProvenanceAvailability::Unavailable);
+    assert!(!socket_prov.summary.to_lowercase().contains("you"));
 }
 
 #[test]

@@ -23,6 +23,7 @@ use boss_engine_utils::iso8601::{format_epoch_iso8601, parse_iso8601_lenient};
 use boss_protocol::{LAST_STATUS_ACTOR_ENGINE, PARKED_VIA_DIRECT, ParkWake, parked_via_project};
 
 pub(crate) const MIGRATION_ID: &str = "20261223_1800_park_until_wake";
+pub(crate) const BASIS_MIGRATION_ID: &str = "20270101_0032_park_schedule_events_basis";
 
 /// `park_schedule_events.event` values, rendered by the work item history.
 const EVENT_SCHEDULED: &str = "scheduled";
@@ -91,11 +92,18 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn migrate_basis(conn: &Connection) -> Result<()> {
+    if !crate::schema_init::table_has_column(conn, "park_schedule_events", "basis")? {
+        conn.execute_batch("ALTER TABLE park_schedule_events ADD COLUMN basis TEXT")?;
+    }
+    Ok(())
+}
+
 /// The wake events of `ids` as history audit rows, oldest first.
 pub(crate) fn history_rows(conn: &Connection, ids: &[String]) -> Result<Vec<HistoryAuditRow>> {
     let rows = conn
         .prepare(
-            "SELECT id, work_item_id, event, wake_at, reason, actor, changed_at FROM park_schedule_events
+            "SELECT id, work_item_id, event, wake_at, reason, actor, changed_at, basis FROM park_schedule_events
              WHERE work_item_id IN (SELECT value FROM json_each(?1))
              ORDER BY id",
         )?
@@ -105,6 +113,10 @@ pub(crate) fn history_rows(conn: &Connection, ids: &[String]) -> Result<Vec<Hist
                 "wake_at": row.get::<_, Option<i64>>(3)?,
                 "reason": row.get::<_, Option<String>>(4)?,
             });
+            let basis = row
+                .get::<_, Option<String>>(7)?
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| HISTORY_PROPERTY.to_owned());
             Ok(HistoryAuditRow::builder()
                 .id(row.get::<_, i64>(0)?)
                 .work_item_id(row.get::<_, String>(1)?)
@@ -112,7 +124,7 @@ pub(crate) fn history_rows(conn: &Connection, ids: &[String]) -> Result<Vec<Hist
                 .new_value(payload.to_string())
                 .actor(row.get::<_, String>(5)?)
                 .changed_at(row.get::<_, String>(6)?)
-                .basis(HISTORY_PROPERTY)
+                .basis(basis)
                 .build())
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -148,6 +160,7 @@ pub(crate) fn apply_to_task(
     wake: Option<&ParkWake>,
     actor: &str,
     now: &str,
+    basis: Option<&str>,
 ) -> Result<(UnparkReport, Vec<String>)> {
     match (parked, wake) {
         (false, Some(_)) => bail!("a wake time only applies to a park"),
@@ -156,12 +169,15 @@ pub(crate) fn apply_to_task(
             let report = if was_dated(tx, &task)? {
                 resume(tx, pending, &task, actor, Resume::Early, now)?
             } else {
-                set_task_parked(tx, pending, id, false, reason, actor, now)?
+                set_task_parked_with_basis(tx, pending, id, false, reason, actor, now, basis)?
             };
             Ok((report, Vec::new()))
         }
-        (true, None) => Ok((set_task_parked(tx, pending, id, true, reason, actor, now)?, Vec::new())),
-        (true, Some(ParkWake::At(at))) => schedule(tx, pending, id, reason, at, actor, now),
+        (true, None) => Ok((
+            set_task_parked_with_basis(tx, pending, id, true, reason, actor, now, basis)?,
+            Vec::new(),
+        )),
+        (true, Some(ParkWake::At(at))) => schedule(tx, pending, id, reason, at, actor, now, basis),
         (true, Some(ParkWake::Clear)) => {
             let task = query_task(tx, id).require("task", id)?;
             anyhow::ensure!(
@@ -170,7 +186,7 @@ pub(crate) fn apply_to_task(
             );
             if let Some(wake_at) = wake_at(&task) {
                 set_wake(tx, id, None, now)?;
-                record(tx, &task, EVENT_REMOVED, Some(wake_at), actor, now)?;
+                record_with_basis(tx, &task, EVENT_REMOVED, Some(wake_at), actor, now, basis)?;
                 stage_task_board_change(pending, tx, id)?;
             }
             Ok((UnparkReport::default(), Vec::new()))
@@ -206,6 +222,7 @@ fn schedule(
     at: &str,
     actor: &str,
     now: &str,
+    basis: Option<&str>,
 ) -> Result<(UnparkReport, Vec<String>)> {
     let wake = parse_iso8601_lenient(at).with_context(|| format!("`{at}` is not an RFC 3339 date and time"))?;
     anyhow::ensure!(
@@ -218,7 +235,7 @@ fn schedule(
     // reason its restart is found by. A refused park rolls this back.
     let mut released = interrupt_reviews(tx, pending, id, now)?;
     // Refuses deleted, finished and revision rows.
-    let report = set_task_parked(tx, pending, id, true, reason, actor, now)?;
+    let report = set_task_parked_with_basis(tx, pending, id, true, reason, actor, now, basis)?;
     if previous != Some(wake) {
         set_wake(tx, id, Some(wake), now)?;
         let task = query_task(tx, id).require("task", id)?;
@@ -227,7 +244,7 @@ fn schedule(
         } else {
             EVENT_SCHEDULED
         };
-        record(tx, &task, event, Some(wake), actor, now)?;
+        record_with_basis(tx, &task, event, Some(wake), actor, now, basis)?;
         stage_task_board_change(pending, tx, id)?;
     }
     released.extend(release_workers(tx, pending, id)?);
@@ -243,10 +260,22 @@ fn set_wake(tx: &Connection, id: &str, wake: Option<i64>, now: &str) -> Result<(
 }
 
 fn record(tx: &Connection, task: &Task, event: &str, wake: Option<i64>, actor: &str, now: &str) -> Result<()> {
+    record_with_basis(tx, task, event, wake, actor, now, None)
+}
+
+fn record_with_basis(
+    tx: &Connection,
+    task: &Task,
+    event: &str,
+    wake: Option<i64>,
+    actor: &str,
+    now: &str,
+    basis: Option<&str>,
+) -> Result<()> {
     tx.execute(
-        "INSERT INTO park_schedule_events (work_item_id, event, wake_at, reason, actor, changed_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![task.id, event, wake, task.parked_reason, actor, now],
+        "INSERT INTO park_schedule_events (work_item_id, event, wake_at, reason, actor, changed_at, basis)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![task.id, event, wake, task.parked_reason, actor, now, basis],
     )?;
     Ok(())
 }

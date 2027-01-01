@@ -451,6 +451,10 @@ pub(super) fn all() -> Vec<Migration> {
             apply: crate::park_wake::migrate,
         },
         Migration {
+            id: crate::park_wake::BASIS_MIGRATION_ID.into(),
+            apply: crate::park_wake::migrate_basis,
+        },
+        Migration {
             id: crate::ci_continuation::MIGRATION_ID.into(),
             apply: crate::ci_continuation::migrate,
         },

@@ -328,13 +328,13 @@ pub fn actor_subject(actor: &str) -> String {
 /// never misattributed to "You".
 pub fn actor_subject_with_basis(actor: &str, basis: Option<&str>) -> String {
     let mut peer_token = None;
-    let mut pid_token = None;
+    let mut human_evidence = None;
     if let Some(basis) = basis {
         for token in basis.split_whitespace() {
             if let Some(peer) = token.strip_prefix("peer=") {
                 peer_token = Some(peer);
-            } else if let Some(pid) = token.strip_prefix("pid=") {
-                pid_token = Some(pid);
+            } else if let Some(evidence) = token.strip_prefix("human_evidence=") {
+                human_evidence = Some(evidence);
             }
         }
     }
@@ -347,11 +347,9 @@ pub fn actor_subject_with_basis(actor: &str, basis: Option<&str>) -> String {
         }
     }
     if actor.trim() == "human" {
-        return match peer_token {
-            Some("mac_app") => "You".to_owned(),
-            Some("socket_client") if pid_token.is_some_and(|pid| !pid.is_empty() && pid != "unknown") => {
-                "You".to_owned()
-            }
+        return match (peer_token, human_evidence) {
+            (Some("mac_app"), _) => "You".to_owned(),
+            (Some("socket_client"), Some(evidence)) if !evidence.is_empty() => "You".to_owned(),
             _ => "Someone".to_owned(),
         };
     }
@@ -543,5 +541,28 @@ mod tests {
         assert!(decoded_minimal.parts.is_empty());
         assert_eq!(decoded_minimal.creator_actor, None);
         assert_eq!(decoded_minimal.reason, None);
+    }
+
+    #[test]
+    fn actor_subject_with_basis_requires_positive_human_evidence() {
+        assert_eq!(
+            actor_subject_with_basis("human", Some("rpc:update_task peer=socket_client pid=1234")),
+            "Someone"
+        );
+        assert_eq!(
+            actor_subject_with_basis(
+                "human",
+                Some("rpc:update_task peer=socket_client pid=1234 human_evidence=tty")
+            ),
+            "You"
+        );
+        assert_eq!(
+            actor_subject_with_basis("human", Some("rpc:update_task peer=mac_app pid=1234")),
+            "You"
+        );
+        assert_eq!(
+            actor_subject_with_basis("human", Some("rpc:update_task peer=worker:exec_1 pid=1234")),
+            "Agent"
+        );
     }
 }

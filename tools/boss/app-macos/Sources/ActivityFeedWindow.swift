@@ -410,6 +410,7 @@ private struct ActivityFeedWindowContent: View {
                     artifact: nil,
                     projectShortID: shortID
                 )
+                openWindow(id: "async-markdown-viewer")
             } else if let task = model.task(withID: workItemId) {
                 model.openWorkItemDoc(task)
             } else {

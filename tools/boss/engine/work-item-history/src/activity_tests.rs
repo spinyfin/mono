@@ -1108,7 +1108,9 @@ fn merge_endings_use_plain_reasons_in_both_surfaces() {
                 1_790_001_000,
             );
             let feed = build(&snapshot(rows, vec![root]));
-            let expected = if phrase.is_empty() {
+            let expected = if ending == "cleared" {
+                crate::merge_intent_title("cleared", Some("PR #7"), reason, Some("engine"), Some("test"))
+            } else if phrase.is_empty() {
                 format!("{title}: PR #7")
             } else {
                 format!("{title} ({phrase}): PR #7")
@@ -1755,6 +1757,61 @@ fn merge_accepted_and_cancelled_name_actor_and_basis() {
         cleared_event.event.title,
         "You cancelled merging PR #7 — you withdrew the request"
     );
+}
+
+#[test]
+fn delete_restore_and_wake_schedule_use_recorded_peer_basis() {
+    for (basis, expected_subject, expected_phrase) in [
+        ("peer=mac_app pid=20", "You", "you"),
+        ("peer=worker:exec_1 pid=21", "Agent", "an agent"),
+    ] {
+        let root = task("root", "task", None);
+        let mut deleted = row(2, "root", "deleted_at", None, Some("1790000100"));
+        deleted.actor = "human".into();
+        deleted.basis = format!("task_deleted {basis}");
+        let mut restored = row(3, "root", "deleted_at", Some("1790000100"), None);
+        restored.actor = "human".into();
+        restored.basis = format!("restore_task {basis}");
+        let mut scheduled = row(
+            4,
+            "root",
+            "park_schedule",
+            None,
+            Some(&json!({"event":"scheduled","wake_at":1_790_086_400}).to_string()),
+        );
+        scheduled.actor = "human".into();
+        scheduled.basis = format!("rpc:park_work_item {basis}");
+        let feed = build(&snapshot(vec![deleted, restored, scheduled], vec![root]));
+
+        let del_event = feed
+            .events
+            .iter()
+            .find(|event| event.event.kind == Kind::WorkItemDeleted)
+            .unwrap();
+        assert_eq!(del_event.event.title, format!("{expected_subject} deleted a task"));
+        assert_eq!(
+            del_event.event.detail.as_deref(),
+            Some(format!("Deleted by {expected_phrase}").as_str())
+        );
+
+        let res_event = feed
+            .events
+            .iter()
+            .find(|event| event.event.kind == Kind::WorkItemRestored)
+            .unwrap();
+        assert_eq!(res_event.event.title, format!("{expected_subject} restored a task"));
+        assert_eq!(
+            res_event.event.detail.as_deref(),
+            Some(format!("Restored by {expected_phrase}").as_str())
+        );
+
+        let wake_event = feed.events.iter().find(|event| event.ledger_id == 4).unwrap();
+        assert!(
+            wake_event.event.title.starts_with(expected_subject),
+            "expected {expected_subject} prefix, got: {}",
+            wake_event.event.title
+        );
+    }
 }
 
 #[test]
