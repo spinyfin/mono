@@ -143,7 +143,6 @@ async fn over_limit_escalation_triage_before_auto_split_defers_and_never_raises_
                 idempotency_key: "run1-over-limit-escalation",
             },
             ProposalApplyFlags {
-                auto_apply_effort_escalation: true,
                 background_coordinator: true,
                 ..Default::default()
             },
@@ -311,7 +310,6 @@ async fn over_limit_auto_split_before_or_during_escalation_triage_retires_triage
                     idempotency_key: "run1-race-escalation",
                 },
                 ProposalApplyFlags {
-                    auto_apply_effort_escalation: true,
                     background_coordinator: true,
                     ..Default::default()
                 },
@@ -659,7 +657,6 @@ async fn escalation_for_size_without_worker_split_enacts_two_way_and_three_way_s
                     idempotency_key: "coord-2way-esc",
                 },
                 ProposalApplyFlags {
-                    auto_apply_effort_escalation: true,
                     background_coordinator: true,
                     ..Default::default()
                 },
@@ -869,7 +866,6 @@ async fn escalation_for_size_without_worker_split_enacts_two_way_and_three_way_s
                     idempotency_key: "coord-3way-esc",
                 },
                 ProposalApplyFlags {
-                    auto_apply_effort_escalation: false,
                     background_coordinator: true,
                     ..Default::default()
                 },
@@ -1168,7 +1164,6 @@ async fn over_limit_split_retires_only_split_question_and_leaves_unrelated_and_o
                     idempotency_key: &format!("c1-esc-{case}"),
                 },
                 ProposalApplyFlags {
-                    auto_apply_effort_escalation: false,
                     background_coordinator: true,
                     ..Default::default()
                 },
@@ -1387,7 +1382,6 @@ async fn enact_split_is_exempt_from_consecutive_autonomous_resolution_cap() {
                 idempotency_key: "c2-cap-esc",
             },
             ProposalApplyFlags {
-                auto_apply_effort_escalation: false,
                 background_coordinator: true,
                 ..Default::default()
             },
@@ -1520,7 +1514,6 @@ async fn enact_split_reusing_active_second_prerequisite_releases_its_reaped_exec
                     idempotency_key: "c3-superseded-esc",
                 },
                 ProposalApplyFlags {
-                    auto_apply_effort_escalation: false,
                     background_coordinator: true,
                     ..Default::default()
                 },
@@ -1591,7 +1584,6 @@ async fn enact_split_reusing_active_second_prerequisite_releases_its_reaped_exec
                     idempotency_key: "c3-reuse-esc",
                 },
                 ProposalApplyFlags {
-                    auto_apply_effort_escalation: false,
                     background_coordinator: true,
                     ..Default::default()
                 },

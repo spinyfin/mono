@@ -172,8 +172,7 @@ pub struct ApplyOutcome {
     /// cascade. The submission transaction publishes them with its commit.
     #[builder(default)]
     pub pending_events: PendingEvents,
-    /// Present only when `effort_escalation` auto-applied synchronously
-    /// (`auto_apply_effort_escalation` enabled).
+    /// Present only when `effort_escalation` auto-applied synchronously.
     pub effort_escalation_applied: Option<super::proposals::AppliedEffortEscalation>,
 }
 
@@ -744,37 +743,8 @@ fn apply_attention(tx: &Transaction<'_>, execution_id: &str, payload_json: &str)
     create_attention_item_row(tx, execution_id, &kind, &payload.title, payload.body_markdown)
 }
 
-/// `effort_escalation` proposal applier.
-///
-/// When `auto_apply_effort_escalation` is `true` (default ON), the engine
-/// applies the escalation synchronously in this transaction:
-/// 1. Updates the work item's `effort_level` with provenance
-///    (`effort_matched_rule = "worker escalation"`, `effort_reasons` set to
-///    the worker's reason verbatim).
-/// 2. Appends an `effort_escalations` audit row (recording original level,
-///    new level, matched heuristic markers, and prior matched rule) and
-///    stages an `effort_escalation_applied` engine-audit record.
-/// 3. Automatic application stops at `large` when
-///    `worker_effort_escalation_caps_at_large` is on (default). A request
-///    for `max` is recorded on the proposal, files a prominent
-///    `effort_escalation_max_notice` (distinct from `worker_escalation`, so
-///    it surfaces without pausing auto-nudge or holding a worker slot),
-///    leaves stored effort and the running execution unchanged, and tells
-///    the worker only a human can set `max`. Turning that flag off restores
-///    honouring worker `max` (update effort, notice, coordinator ingress,
-///    and run release).
-///    If stored effort is already at or above the request (and so above
-///    the run's level), the cap flag also keeps stored effort and its
-///    provenance untouched and still releases the run, so the successor
-///    dispatches at the stored level. Flag off overwrites stored effort with
-///    the requested level.
-/// 4. Populates `decision_reason` telling the worker that an applied new
-///    effort level takes effect on next dispatch and that this run is being
-///    released, or that a `max` request was recorded without changing effort.
-///
-/// When `auto_apply_effort_escalation` is `false` (runtime kill switch),
-/// preserves the prior behaviour: files an open `worker_escalation`
-/// attention item that pauses the auto-nudge loop until acknowledged.
+/// File the `worker_escalation` attention item for an effort escalation that
+/// cannot be applied to stored effort.
 fn file_effort_escalation_attention(
     tx: &Transaction<'_>,
     execution_id: &str,
@@ -936,6 +906,37 @@ fn release_at_stored_effort(
     }))
 }
 
+/// `effort_escalation` proposal applier.
+///
+/// For implementation runs on a task or chore, the engine applies the
+/// escalation synchronously in this transaction:
+/// 1. Updates the work item's `effort_level` with provenance
+///    (`effort_matched_rule = "worker escalation"`, `effort_reasons` set to
+///    the worker's reason verbatim).
+/// 2. Appends an `effort_escalations` audit row (recording original level,
+///    new level, matched heuristic markers, and prior matched rule) and
+///    stages an `effort_escalation_applied` engine-audit record.
+/// 3. Automatic application stops at `large` when
+///    `worker_effort_escalation_caps_at_large` is on (default). A request
+///    for `max` is recorded on the proposal, files a prominent
+///    `effort_escalation_max_notice` (distinct from `worker_escalation`, so
+///    it surfaces without pausing auto-nudge or holding a worker slot),
+///    leaves stored effort and the running execution unchanged, and tells
+///    the worker only a human can set `max`. Turning that flag off restores
+///    honouring worker `max` (update effort, notice, coordinator ingress,
+///    and run release).
+///    If stored effort is already at or above the request (and so above
+///    the run's level), the cap flag also keeps stored effort and its
+///    provenance untouched and still releases the run, so the successor
+///    dispatches at the stored level. Flag off overwrites stored effort with
+///    the requested level.
+/// 4. Populates `decision_reason` telling the worker that an applied new
+///    effort level takes effect on next dispatch and that this run is being
+///    released, or that a `max` request was recorded without changing effort.
+///
+/// Other run kinds, and work items with no stored effort, file an open
+/// `worker_escalation` attention item that pauses the auto-nudge loop until
+/// acknowledged (a human-only `max` request records the notice instead).
 fn apply_effort_escalation(
     tx: &Transaction<'_>,
     execution_id: &str,
@@ -946,7 +947,6 @@ fn apply_effort_escalation(
     let payload: EffortEscalationProposalPayload =
         serde_json::from_str(payload_json).context("effort_escalation proposal payload_json did not deserialize")?;
     let background_coordinator_enabled = flags.background_coordinator;
-    let auto_apply_effort_escalation_enabled = flags.auto_apply_effort_escalation;
 
     let execution = query_execution(tx, execution_id).require("execution", execution_id)?;
     let task = query_task(tx, &execution.work_item_id)?;
@@ -969,17 +969,6 @@ fn apply_effort_escalation(
         )));
     }
 
-    if !auto_apply_effort_escalation_enabled {
-        return Ok(ApplyDecision::Applied(file_effort_escalation_attention(
-            tx,
-            execution_id,
-            &payload,
-            proposal_id,
-            payload_json,
-            background_coordinator_enabled,
-        )?));
-    }
-
     // Only implementation-style kinds read `tasks.effort_level` on their next
     // dispatch. Reviewers, guides, conflict-resolution and CI-remediation runs
     // are retried at their own persisted level, so rewriting the parent task's
@@ -987,9 +976,8 @@ fn apply_effort_escalation(
     // those to the coordinator-visible attention path instead. `max` is the
     // exception: it is human-only for every kind, so record the request
     // without pausing the run instead of filing a worker_escalation.
-    let max_is_human_only = auto_apply_effort_escalation_enabled
-        && flags.worker_effort_escalation_caps_at_large
-        && payload.requested_level == boss_protocol::EffortLevel::Max;
+    let max_is_human_only =
+        flags.worker_effort_escalation_caps_at_large && payload.requested_level == boss_protocol::EffortLevel::Max;
     if !is_generic_successor_kind {
         if max_is_human_only {
             return record_human_only_max_request(tx, &execution, &payload, proposal_id, task.as_ref(), current_level);
@@ -1006,7 +994,7 @@ fn apply_effort_escalation(
     let Some(task) = task else {
         // Product/project design, automation triage, and similar non-task
         // work items have no `tasks.effort_level` to update. File the same
-        // coordinator-visible attention the flag-off path files rather than
+        // coordinator-visible attention as above rather than
         // silently rejecting the worker's request. A `max` request still gets
         // the non-pausing human-only notice; it reports the execution's level.
         if max_is_human_only {

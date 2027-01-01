@@ -252,6 +252,7 @@ async fn wait_preserves_escalation_precedence_and_unpublished_revision_push_inte
         .intent(&execution_id)
         .unwrap();
     assert_eq!(intent.fingerprint, format!("push_existing:{PR}"));
+    as_ci_remediation_run(&db, &execution_id, PR);
     db.submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
         execution_id: &execution_id,
         work_item_id: &revision,

@@ -65,8 +65,6 @@ pub(super) struct ExecutionPromptParams<'a> {
     #[builder(default = true)]
     project_plan_unrequested_scope_review: bool,
     #[builder(default)]
-    append_fix_commits: bool,
-    #[builder(default)]
     main_red_resume: bool,
     execution: &'a WorkExecution,
     work_item: &'a WorkItem,
@@ -257,7 +255,6 @@ fn compose_execution_prompt_body(
 ) -> String {
     let ExecutionPromptParams {
         review_signal_checks,
-        append_fix_commits,
         main_red_resume,
         revision_parent_is_design,
         project_plan_unrequested_scope_review,
@@ -477,7 +474,6 @@ fn compose_execution_prompt_body(
                 (conflict_attempt, ci_attempt),
                 merge_order_preservation,
                 RevisionDirectiveOpts::builder()
-                    .append_fix_commits(append_fix_commits)
                     .main_red_resume(main_red_resume)
                     .revision_parent_is_design(revision_parent_is_design)
                     .project_plan_unrequested_scope_review(project_plan_unrequested_scope_review)
@@ -1373,8 +1369,6 @@ fn compose_investigation_directive() -> String {
 #[derive(bon::Builder)]
 struct RevisionDirectiveOpts<'a> {
     #[builder(default)]
-    append_fix_commits: bool,
-    #[builder(default)]
     main_red_resume: bool,
     #[builder(default)]
     revision_parent_is_design: bool,
@@ -1406,7 +1400,6 @@ fn compose_revision_directive(
 ) -> String {
     let (conflict_attempt, ci_attempt) = attempts;
     let RevisionDirectiveOpts {
-        append_fix_commits,
         main_red_resume,
         revision_parent_is_design,
         project_plan_unrequested_scope_review,
@@ -1440,7 +1433,7 @@ fn compose_revision_directive(
         main_red_resume,
     )
     .is_some();
-    let append_fix = append_fix_commits && !rebase_required;
+    let append_fix = !rebase_required;
     let mut out = String::new();
     if ci_as_checkleft {
         out.push_str("For revisions under CI checkleft, this supersedes the worker rules instruction to re-run checkleft before every push: before every push, compare the cumulative non-deleted file count from `jj diff --stat` against the PR base with the approved bound. Follow the file-count protocol if it is over.\n\n");
@@ -1544,9 +1537,7 @@ fn compose_revision_directive(
         out.push_str(revision_rebase::APPEND_FIX);
     } else {
         out.push_str(revision_rebase::REBASE_FIRST);
-        if append_fix_commits {
-            out.push_str(revision_rebase::RECORD_REWRITE);
-        }
+        out.push_str(revision_rebase::RECORD_REWRITE);
     }
     out.push_str(if append_fix {
         "1. Make the requested change in a NEW commit above the published PR head.\n"

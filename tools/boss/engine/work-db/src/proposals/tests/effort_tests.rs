@@ -2,7 +2,7 @@ use super::*;
 use boss_protocol::{ReviewBatchMemberRole, ReviewBatchMemberStatus, ReviewBatchPhase, ReviewClassification};
 
 #[test]
-fn auto_apply_effort_escalation_flag_on_updates_effort_provenance_and_audit() {
+fn effort_escalation_updates_effort_provenance_and_audit() {
     let (_dir, db) = open_db();
     let (execution_id, chore_id) = execution_for_new_chore(&db, "Recover quotas across subsystems");
     db.update_work_item(
@@ -32,7 +32,6 @@ fn auto_apply_effort_escalation_flag_on_updates_effort_provenance_and_audit() {
                 idempotency_key: "esc-auto-1",
             },
             ProposalApplyFlags {
-                auto_apply_effort_escalation: true,
                 ..ProposalApplyFlags::default()
             },
         )
@@ -86,13 +85,6 @@ fn auto_apply_effort_escalation_flag_on_updates_effort_provenance_and_audit() {
             .is_some_and(|a| a.max_notice_id.is_none()),
         "non-max escalation should not file a max notice",
     );
-}
-
-fn auto_apply_flags() -> ProposalApplyFlags {
-    ProposalApplyFlags {
-        auto_apply_effort_escalation: true,
-        ..ProposalApplyFlags::default()
-    }
 }
 
 fn submit_effort(
@@ -208,7 +200,7 @@ fn assert_human_only_max(
 }
 
 #[test]
-fn auto_apply_effort_escalation_max_from_small_leaves_effort_and_run_unchanged() {
+fn effort_escalation_max_from_small_leaves_effort_and_run_unchanged() {
     let (_dir, db) = open_db();
     let (execution_id, chore_id) = execution_for_new_chore(&db, "Cross-subsystem recovery");
     set_effort(&db, &chore_id, "small");
@@ -228,7 +220,7 @@ fn auto_apply_effort_escalation_max_from_small_leaves_effort_and_run_unchanged()
         "max",
         reason,
         "esc-max-from-small",
-        auto_apply_flags(),
+        ProposalApplyFlags::default(),
     );
     assert_human_only_max(
         &db,
@@ -246,7 +238,7 @@ fn auto_apply_effort_escalation_max_from_small_leaves_effort_and_run_unchanged()
 }
 
 #[test]
-fn auto_apply_effort_escalation_max_from_large_leaves_effort_and_run_unchanged() {
+fn effort_escalation_max_from_large_leaves_effort_and_run_unchanged() {
     let (_dir, db) = open_db();
     let (execution_id, chore_id) = execution_for_new_chore(&db, "Rebase with conflicts");
     set_effort(&db, &chore_id, "large");
@@ -261,7 +253,7 @@ fn auto_apply_effort_escalation_max_from_large_leaves_effort_and_run_unchanged()
         "max",
         reason,
         "esc-max-from-large",
-        auto_apply_flags(),
+        ProposalApplyFlags::default(),
     );
     assert_human_only_max(
         &db,
@@ -274,7 +266,7 @@ fn auto_apply_effort_escalation_max_from_large_leaves_effort_and_run_unchanged()
 }
 
 #[test]
-fn auto_apply_effort_escalation_max_cap_off_honours_level_and_surfaces_notice() {
+fn effort_escalation_max_cap_off_honours_level_and_surfaces_notice() {
     let (_dir, db) = open_db();
     let (execution_id, chore_id) = execution_for_new_chore(&db, "Frontier work");
     set_effort(&db, &chore_id, "small");
@@ -287,7 +279,6 @@ fn auto_apply_effort_escalation_max_cap_off_honours_level_and_surfaces_notice() 
         reason,
         "esc-max-cap-off",
         ProposalApplyFlags {
-            auto_apply_effort_escalation: true,
             worker_effort_escalation_caps_at_large: false,
             ..ProposalApplyFlags::default()
         },
@@ -344,7 +335,7 @@ fn human_can_still_set_max_after_worker_max_request() {
         "max",
         "worker asked for max",
         "esc-then-human-max",
-        auto_apply_flags(),
+        ProposalApplyFlags::default(),
     );
 
     let updated = db
@@ -656,7 +647,7 @@ fn release_effort_escalation_conflict_and_ci_do_not_mint_unlinked_successors() {
 }
 
 #[test]
-fn auto_apply_effort_escalation_non_implementation_kinds_file_attention_only() {
+fn effort_escalation_non_implementation_kinds_file_attention_only() {
     let (_dir, db) = open_db();
     let product = create_test_product(&db);
     let chore = create_test_chore_manual(&db, product.id, "Remediation target");
@@ -693,10 +684,7 @@ fn auto_apply_effort_escalation_non_implementation_kinds_file_attention_only() {
                     payload_json: &payload_json,
                     idempotency_key: stamp,
                 },
-                ProposalApplyFlags {
-                    auto_apply_effort_escalation: true,
-                    ..ProposalApplyFlags::default()
-                },
+                ProposalApplyFlags::default(),
             )
             .unwrap()
             .unwrap();
@@ -730,7 +718,7 @@ fn auto_apply_effort_escalation_non_implementation_kinds_file_attention_only() {
 }
 
 #[test]
-fn auto_apply_effort_escalation_max_from_non_implementation_kind_is_human_only_without_pause() {
+fn effort_escalation_max_from_non_implementation_kind_is_human_only_without_pause() {
     let (_dir, db) = open_db();
     let product = create_test_product(&db);
     let chore = create_test_chore_manual(&db, product.id, "Remediation target");
@@ -758,7 +746,15 @@ fn auto_apply_effort_escalation_max_from_non_implementation_kind_is_human_only_w
         )
         .unwrap();
         let reason = "needs planning-grade effort";
-        let outcome = submit_effort(&db, &execution.id, &chore.id, "max", reason, stamp, auto_apply_flags());
+        let outcome = submit_effort(
+            &db,
+            &execution.id,
+            &chore.id,
+            "max",
+            reason,
+            stamp,
+            ProposalApplyFlags::default(),
+        );
         assert_eq!(outcome.proposal.state, ProposalState::Applied);
         let decision = outcome
             .proposal
@@ -819,7 +815,7 @@ fn auto_apply_effort_escalation_max_from_non_implementation_kind_is_human_only_w
 }
 
 #[test]
-fn auto_apply_effort_escalation_max_on_product_design_records_notice_without_task() {
+fn effort_escalation_max_on_product_design_records_notice_without_task() {
     let (_dir, db) = open_db();
     let product = create_test_product(&db);
     let execution = db
@@ -839,7 +835,7 @@ fn auto_apply_effort_escalation_max_on_product_design_records_notice_without_tas
         "max",
         "design work needs planning-grade effort",
         "esc-product-design-max",
-        auto_apply_flags(),
+        ProposalApplyFlags::default(),
     );
     assert_eq!(outcome.proposal.state, ProposalState::Applied);
     let decision = outcome
@@ -879,7 +875,7 @@ fn auto_apply_effort_escalation_max_on_product_design_records_notice_without_tas
 }
 
 #[test]
-fn auto_apply_effort_escalation_max_notice_reports_run_level_not_stored_level() {
+fn effort_escalation_max_notice_reports_run_level_not_stored_level() {
     let (_dir, db) = open_db();
     let (execution_id, chore_id) = execution_for_new_chore(&db, "Human raised effort");
     set_effort(&db, &chore_id, "max");
@@ -899,7 +895,7 @@ fn auto_apply_effort_escalation_max_notice_reports_run_level_not_stored_level() 
         "max",
         "needs planning-grade effort",
         "esc-max-notice-levels",
-        auto_apply_flags(),
+        ProposalApplyFlags::default(),
     );
     assert_eq!(outcome.proposal.state, ProposalState::Applied);
     let items = db.list_attention_items(&execution_id).unwrap();
@@ -920,7 +916,7 @@ fn auto_apply_effort_escalation_max_notice_reports_run_level_not_stored_level() 
 }
 
 #[test]
-fn auto_apply_effort_escalation_large_does_not_lower_human_set_max() {
+fn effort_escalation_large_does_not_lower_human_set_max() {
     let (_dir, db) = open_db();
     let (execution_id, chore_id) = execution_for_new_chore(&db, "Human override then escalation");
     set_effort(&db, &chore_id, "small");
@@ -939,7 +935,7 @@ fn auto_apply_effort_escalation_large_does_not_lower_human_set_max() {
         "max",
         "worker asked for max",
         "esc-large-after-max-first",
-        auto_apply_flags(),
+        ProposalApplyFlags::default(),
     );
     db.update_work_item(
         &chore_id,
@@ -959,7 +955,7 @@ fn auto_apply_effort_escalation_large_does_not_lower_human_set_max() {
         "large",
         "worker now asks for large",
         "esc-large-after-max-second",
-        auto_apply_flags(),
+        ProposalApplyFlags::default(),
     );
     assert_eq!(outcome.proposal.state, ProposalState::Applied);
     let decision = outcome
@@ -996,7 +992,7 @@ fn auto_apply_effort_escalation_large_does_not_lower_human_set_max() {
 }
 
 #[test]
-fn auto_apply_effort_escalation_cap_off_overwrites_higher_stored_effort() {
+fn effort_escalation_cap_off_overwrites_higher_stored_effort() {
     let (_dir, db) = open_db();
     let (execution_id, chore_id) = execution_for_new_chore(&db, "Kill switch with raised effort");
     set_effort(&db, &chore_id, "max");
@@ -1018,7 +1014,7 @@ fn auto_apply_effort_escalation_cap_off_overwrites_higher_stored_effort() {
         "esc-cap-off-stored-max",
         ProposalApplyFlags {
             worker_effort_escalation_caps_at_large: false,
-            ..auto_apply_flags()
+            ..ProposalApplyFlags::default()
         },
     );
 
@@ -1030,7 +1026,7 @@ fn auto_apply_effort_escalation_cap_off_overwrites_higher_stored_effort() {
 }
 
 #[test]
-fn auto_apply_effort_escalation_ingresses_gatekeeper_for_applied_levels() {
+fn effort_escalation_ingresses_gatekeeper_for_applied_levels() {
     let (_dir, db) = open_db();
     let (execution_id, chore_id) = execution_for_new_chore(&db, "Coordinator visibility");
     let outcome = submit_effort(
@@ -1041,7 +1037,6 @@ fn auto_apply_effort_escalation_ingresses_gatekeeper_for_applied_levels() {
         "needs more headroom",
         "esc-gatekeeper-large",
         ProposalApplyFlags {
-            auto_apply_effort_escalation: true,
             background_coordinator: true,
             ..ProposalApplyFlags::default()
         },
@@ -1060,7 +1055,7 @@ fn auto_apply_effort_escalation_ingresses_gatekeeper_for_applied_levels() {
 }
 
 #[test]
-fn auto_apply_effort_escalation_max_does_not_ingress_gatekeeper() {
+fn effort_escalation_max_does_not_ingress_gatekeeper() {
     let (_dir, db) = open_db();
     let (execution_id, chore_id) = execution_for_new_chore(&db, "Coordinator visibility");
     set_effort(&db, &chore_id, "small");
@@ -1072,7 +1067,6 @@ fn auto_apply_effort_escalation_max_does_not_ingress_gatekeeper() {
         "needs planning-grade effort",
         "esc-gatekeeper-max",
         ProposalApplyFlags {
-            auto_apply_effort_escalation: true,
             background_coordinator: true,
             ..ProposalApplyFlags::default()
         },
@@ -1085,7 +1079,7 @@ fn auto_apply_effort_escalation_max_does_not_ingress_gatekeeper() {
 }
 
 #[test]
-fn auto_apply_effort_escalation_on_product_design_files_attention() {
+fn effort_escalation_on_product_design_files_attention() {
     let (_dir, db) = open_db();
     let product = create_test_product(&db);
     let execution = db
@@ -1112,7 +1106,6 @@ fn auto_apply_effort_escalation_on_product_design_files_attention() {
                 idempotency_key: "esc-product-design",
             },
             ProposalApplyFlags {
-                auto_apply_effort_escalation: true,
                 ..ProposalApplyFlags::default()
             },
         )
@@ -1148,45 +1141,6 @@ fn auto_apply_effort_escalation_on_product_design_files_attention() {
     );
 }
 
-/// Flag-off `effort_escalation` files a `worker_escalation`-kind
-/// attention item (the prior behaviour). That row, while unresolved, is
-/// the entire auto-nudge-pause mechanism
-/// (`unresolved_worker_signal_reason` in completion re-derives it
-/// reactively), so asserting the row exists open with the right kind is
-/// asserting the pause takes effect.
-#[test]
-fn auto_apply_effort_escalation_files_a_worker_escalation_attention() {
-    let (_dir, db) = open_db();
-    let (execution_id, chore_id) = execution_for_new_chore(&db, "Cleanup");
-
-    let outcome = submit(
-        &db,
-        &execution_id,
-        &chore_id,
-        ProposalKind::EffortEscalation,
-        r#"{"requested_level":"large","reason":"multi-subsystem race"}"#,
-        "key-1",
-    )
-    .unwrap();
-
-    assert_eq!(outcome.proposal.state, ProposalState::Applied);
-    assert_eq!(
-        outcome.proposal.decided_by,
-        Some(boss_protocol::ProposalDecider::Policy)
-    );
-    let applied_ref = outcome.proposal.applied_ref.unwrap();
-
-    let items = db.list_attention_items(&execution_id).unwrap();
-    let item = items.iter().find(|i| i.id == applied_ref).unwrap();
-    assert_eq!(
-        item.kind,
-        boss_engine_storage_values::attention_kinds::WORKER_ESCALATION_ATTENTION_KIND
-    );
-    assert_eq!(item.status, "open");
-    assert!(item.body_markdown.contains("multi-subsystem race"));
-    assert!(item.body_markdown.contains("large"));
-}
-
 #[test]
 fn effort_escalation_refuses_level_not_strictly_above_execution_level() {
     let (_dir, db) = open_db();
@@ -1220,7 +1174,6 @@ fn effort_escalation_refuses_level_not_strictly_above_execution_level() {
                     idempotency_key: &format!("esc-refuse-{requested}"),
                 },
                 ProposalApplyFlags {
-                    auto_apply_effort_escalation: true,
                     background_coordinator: true,
                     ..ProposalApplyFlags::default()
                 },
@@ -1270,7 +1223,6 @@ fn effort_escalation_refuses_level_not_strictly_above_execution_level() {
         "genuinely needs max",
         "esc-accept-max",
         ProposalApplyFlags {
-            auto_apply_effort_escalation: true,
             background_coordinator: true,
             ..ProposalApplyFlags::default()
         },

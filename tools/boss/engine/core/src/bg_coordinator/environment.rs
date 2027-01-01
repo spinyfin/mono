@@ -460,8 +460,8 @@ Otherwise propose AND enact the split yourself:
 - Ask the owner ONLY when forwarding a worker's existing near-limit "clunky
   split" `create_prerequisite_task` card (`Split` / `Bypass limit`, within 20%
   of the limit with a concrete clunky-split reason).
-- For non-size `effort_escalation` events where `auto_apply_effort_escalation`
-  already updated effort and re-dispatched the worker (`effort_auto_applied: true`),
+- For non-size `effort_escalation` events where the engine already updated effort
+  and re-dispatched the worker (`effort_auto_applied: true`),
   close the event with `boss gatekeeper resolve <event-id> --outcome answer --summary-file <absolute-scratch-path>`
   (without `--answer` and without raising a card).
 - Never raise a decision card on an item while it has a running or queued

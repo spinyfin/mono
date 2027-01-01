@@ -91,7 +91,7 @@ pub struct SubmitWorkerProposalOutcome {
     #[builder(default)]
     pub preserved_attentions: Vec<(Attention, AttentionGroup)>,
     /// Present only for a fresh `effort_escalation` proposal that was
-    /// synchronously auto-applied (`auto_apply_effort_escalation` enabled).
+    /// synchronously auto-applied.
     /// The `engine-audit.log` record is already staged inside work-db when the
     /// escalation applies, so callers must not write a second one. Threaded
     /// out so `app::proposals::handle_submit_proposal` can publish
@@ -1775,9 +1775,13 @@ mod tests {
         let (_dir, db) = open_db();
         let (execution_id, chore_id) = execution_for_new_chore(&db, "Cleanup");
 
-        // Spread across kinds so the per-kind cap never fires first.
+        // Spread across kinds so the per-kind cap never fires first. An effort
+        // escalation applies once; repeating the same level is refused.
         let mut submitted = 0usize;
-        for &kind in ProposalKind::ALL.iter().filter(|kind| !kind.is_progression_verb()) {
+        for &kind in ProposalKind::ALL
+            .iter()
+            .filter(|kind| !kind.is_progression_verb() && **kind != ProposalKind::EffortEscalation)
+        {
             let room = PROPOSAL_CAP_TOTAL_PER_EXECUTION - submitted;
             let take = room.min(PROPOSAL_CAP_PER_KIND_PER_EXECUTION);
             fill(&db, &execution_id, &chore_id, kind, take);

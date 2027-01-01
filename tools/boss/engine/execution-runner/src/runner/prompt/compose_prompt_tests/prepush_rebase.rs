@@ -105,7 +105,7 @@ fn read_only_briefs_do_not_receive_pr_push_instructions() {
 }
 
 #[test]
-fn revision_ci_and_conflict_workers_keep_the_existing_rebase_flow_only() {
+fn revision_ci_and_conflict_workers_get_the_revision_flow_only() {
     let pr = "https://github.com/org/repo/pull/77";
     let conflict = sample_conflict_attempt();
     let ci = sample_ci_attempt();
@@ -132,7 +132,19 @@ fn revision_ci_and_conflict_workers_keep_the_existing_rebase_flow_only() {
         assert!(!prompt.contains("### Before every PR branch push"));
         assert!(!prompt.contains("local-rebase --base"));
         if kind == ExecutionKind::RevisionImplementation {
-            assert_eq!(prompt.matches(super::super::revision_rebase::REBASE_FIRST).count(), 1);
+            let (expected, absent) = if conflict_attempt.is_some() {
+                (
+                    super::super::revision_rebase::REBASE_FIRST,
+                    super::super::revision_rebase::APPEND_FIX,
+                )
+            } else {
+                (
+                    super::super::revision_rebase::APPEND_FIX,
+                    super::super::revision_rebase::REBASE_FIRST,
+                )
+            };
+            assert_eq!(prompt.matches(expected).count(), 1);
+            assert!(!prompt.contains(absent));
             assert_eq!(
                 prompt.matches(super::super::revision_rebase::VERIFY_MERGEABLE).count(),
                 1

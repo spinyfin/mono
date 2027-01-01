@@ -10,8 +10,6 @@ pub struct ProposalApplyFlags {
     pub background_coordinator: bool,
     #[builder(default)]
     pub bg_coordinator_followup_triage: bool,
-    #[builder(default)]
-    pub auto_apply_effort_escalation: bool,
     /// Automatic worker effort application stops at `large`. A request for
     /// `max` is recorded and the run continues. Defaults on to match the
     /// registry; off restores honouring worker `max`.

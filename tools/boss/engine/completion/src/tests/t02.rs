@@ -774,6 +774,7 @@ async fn no_op_without_declaration_still_nudges_to_produce_pr() {
 async fn effort_escalation_proposal_files_attention_and_suppresses_nudge() {
     let workspace = tempdir().unwrap();
     let (_dir, db, _product_id, chore_id, execution_id) = fixture(workspace.path());
+    as_ci_remediation_run(&db, &execution_id, "https://github.com/spinyfin/mono/pull/88");
     db.submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
         execution_id: &execution_id,
         work_item_id: &chore_id,
@@ -1198,6 +1199,7 @@ async fn blocked_proposal_on_first_stop_clears_any_stale_queued_probe() {
 async fn leftover_transcript_marker_does_not_duplicate_a_proposal_attention() {
     let workspace = tempdir().unwrap();
     let (_dir, db, _product_id, chore_id, execution_id) = fixture(workspace.path());
+    as_ci_remediation_run(&db, &execution_id, "https://github.com/spinyfin/mono/pull/88");
     db.submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
         execution_id: &execution_id,
         work_item_id: &chore_id,
@@ -1425,6 +1427,7 @@ async fn repeated_stops_do_not_duplicate_the_deferred_scope_record() {
 async fn escalated_worker_is_held_across_repeated_stops() {
     let workspace = tempdir().unwrap();
     let (_dir, db, _product_id, chore_id, execution_id) = fixture(workspace.path());
+    as_ci_remediation_run(&db, &execution_id, "https://github.com/spinyfin/mono/pull/88");
     db.submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
         execution_id: &execution_id,
         work_item_id: &chore_id,
@@ -1487,6 +1490,7 @@ async fn escalated_worker_is_held_across_repeated_stops() {
 async fn coordinator_resolution_resumes_normal_nudging() {
     let workspace = tempdir().unwrap();
     let (_dir, db, _product_id, chore_id, execution_id) = fixture(workspace.path());
+    as_ci_remediation_run(&db, &execution_id, "https://github.com/spinyfin/mono/pull/88");
     db.submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
         execution_id: &execution_id,
         work_item_id: &chore_id,
@@ -1517,15 +1521,14 @@ async fn coordinator_resolution_resumes_normal_nudging() {
     let outcome2 = handler.on_stop(&execution_id).await;
     assert!(
         matches!(outcome2, StopOutcome::AwaitingInput),
-        "resolution must resume the normal produce-a-PR nudge; got {outcome2:?}",
+        "resolution must resume the normal nudge; got {outcome2:?}",
     );
     let queued = probes.snapshot();
+    assert_eq!(queued.len(), 1, "the nudge must fire exactly once after resolution");
     assert_eq!(
-        queued.len(),
-        1,
-        "the produce-a-PR nudge must fire exactly once after resolution"
+        queued[0].1,
+        probe_push_to_existing_pr("https://github.com/spinyfin/mono/pull/88")
     );
-    assert_eq!(queued[0].1, PROBE_NO_PR);
 
     let items = db.list_attention_items(&execution_id).unwrap();
     assert_eq!(
