@@ -79,31 +79,39 @@ fn failure_message(text: &str) -> Option<&'static str> {
     failure_message_for_class(plugin_error_class(text)?)
 }
 
+const MODEL_SCOPED_CLASSES: &[&str] = &[
+    "rate_limited",
+    "no_compliant_provider",
+    "unapproved_provider",
+    "unverified_provider",
+];
+
 fn hold_scope_for_class(class: &str) -> OpenRouterHoldScope {
-    match class {
-        "authentication" | "credits_exhausted" | "forbidden" => OpenRouterHoldScope::Driver,
-        _ => OpenRouterHoldScope::Model,
+    if MODEL_SCOPED_CLASSES.contains(&class) {
+        OpenRouterHoldScope::Model
+    } else {
+        OpenRouterHoldScope::Driver
     }
 }
 
 /// Scope implied by a [`ProviderLimitSignal::provider_message`] for OpenRouter.
 ///
 /// Recording sees the operator-facing message, not the plugin marker.
+/// Unknown messages default to [`OpenRouterHoldScope::Driver`] so an
+/// unrecognized quota or account failure cannot leave other models unheld.
 pub fn hold_scope_for_message(message: &str) -> OpenRouterHoldScope {
     if let Some(class) = plugin_error_class(message) {
         return hold_scope_for_class(class);
     }
-    if [
-        "rejected the API key (401)",
-        "credits are exhausted (402)",
-        "refused access (403)",
-    ]
-    .iter()
-    .any(|marker| message.contains(marker))
+    if MODEL_SCOPED_CLASSES
+        .iter()
+        .copied()
+        .filter_map(failure_message_for_class)
+        .any(|model_message| message.contains(model_message))
     {
-        OpenRouterHoldScope::Driver
-    } else {
         OpenRouterHoldScope::Model
+    } else {
+        OpenRouterHoldScope::Driver
     }
 }
 
@@ -155,5 +163,14 @@ mod hold_scope_tests {
                 "{class}"
             );
         }
+    }
+
+    #[test]
+    fn unknown_messages_hold_the_driver() {
+        assert_eq!(
+            hold_scope_for_message("429: quota exhausted"),
+            OpenRouterHoldScope::Driver
+        );
+        assert_eq!(hold_scope_for_class("unknown"), OpenRouterHoldScope::Driver);
     }
 }
