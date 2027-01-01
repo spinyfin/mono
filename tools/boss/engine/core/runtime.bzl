@@ -202,7 +202,14 @@ APP_FIXTURE_ALIASES = {
 }
 
 def app_fixture_aliases(deps):
-    """Keep whole-library fixture variants out of the shared app graph."""
+    """Keep whole-library fixture variants out of the shared app graph.
+
+    Args:
+        deps: Direct dependency labels for an app fixture or behavior suite.
+
+    Returns:
+        Crate aliases for the small fixture facades present in deps.
+    """
     for dep in deps:
         if _normalize_core_label(dep) in APP_TEST_DEPS and dep not in APP_FIXTURE_ALIASES:
             fail("App fixtures must use production service identities, not '{}'".format(dep))
