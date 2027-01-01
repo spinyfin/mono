@@ -39,18 +39,7 @@ extension SyntaxColor {
 extension HighlightLanguage {
     /// Common file/fence language names. Unknown names have no grammar fallback.
     public init?(name: String) {
-        switch name.lowercased().trimmingCharacters(in: .whitespacesAndNewlines) {
-        case "rust", "rs": self = .rust
-        case "swift": self = .swift
-        case "typescript", "ts": self = .typeScript
-        case "tsx", "javascript", "js", "jsx": self = .tsx
-        case "python", "py": self = .python
-        case "yaml", "yml": self = .yaml
-        case "markdown", "md": self = .markdown
-        case "markdown_inline": self = .markdownInline
-        case "starlark", "bzl", "bazel": self = .starlark
-        case "proto": self = .proto
-        default: return nil
-        }
+        guard let language = DiffSourceLanguage(name: name) else { return nil }
+        self.init(rawValue: language.rawValue)
     }
 }

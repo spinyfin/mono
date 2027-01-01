@@ -37,7 +37,21 @@ extension DiffNSView {
     private func apply(_ update: SyntaxStore.Update) {
         switch update {
         case let .colored(file):
-            repaint(file: file)
+            let highlights = canvas.syntax?.fileHighlights(of: file)
+            let nextWrap: DiffLayout.FileWrapInfo? = if let highlights,
+                highlights.old != nil || highlights.new != nil {
+                DiffLayout.FileWrapInfo(old: highlights.old?.wrapOffsets ?? [],
+                                        new: highlights.new?.wrapOffsets ?? [])
+            } else {
+                nil
+            }
+            let normalized = nextWrap?.hasWrappableLine == true ? nextWrap : nil
+            if let model, highlights?.old != nil || highlights?.new != nil,
+               model.wrapInfo(ofFile: file) != normalized {
+                applyWrapInfo(normalized, forFile: file)
+            } else {
+                repaint(file: file)
+            }
         case let .computed(file, document, columns):
             show(computed: document, inFile: file, columns: columns)
         case let .rejected(file):
@@ -49,6 +63,19 @@ extension DiffNSView {
             mutateLayoutKeepingPlace(file: file, isBackgroundContextUpdate: true) { $0.setContextContents(contents, ofFile: file) }
         case let .contextUnavailable(file):
             mutateLayoutKeepingPlace(file: file, isBackgroundContextUpdate: true) { $0.clearContext(ofFile: file) }
+        }
+    }
+
+    /// Applies prose wrap offsets for `file` while keeping the line under the
+    /// sticky header pinned in place (and leaves off-screen files wrapped
+    /// before they are shown).
+    private func applyWrapInfo(_ info: DiffLayout.FileWrapInfo?, forFile file: Int) {
+        var changed = false
+        mutateLayoutKeepingPlace { changed = $0.setWrapInfo(info, ofFile: file) }
+        if changed, let model {
+            measure(model, shrink: true)
+        } else {
+            repaint(file: file)
         }
     }
 

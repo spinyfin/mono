@@ -69,7 +69,8 @@ extension LaidOutLine {
             guard lower < upper else { return nil }
             let start = CTLineGetOffsetForStringIndex(fragment.line, lower, nil)
             let end = CTLineGetOffsetForStringIndex(fragment.line, upper, nil)
-            return CGRect(x: x + min(start, end), y: top + CGFloat(index) * lineHeight,
+            let fx = fragmentX(index, codeX: x)
+            return CGRect(x: fx + min(start, end), y: top + CGFloat(index) * lineHeight,
                           width: max(abs(end - start), 2), height: lineHeight)
         }
     }

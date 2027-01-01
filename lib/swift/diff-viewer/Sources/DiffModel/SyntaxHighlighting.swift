@@ -25,12 +25,19 @@ public struct FileSyntaxHighlights: Sendable, Equatable {
     public let spans: [SyntaxSpan]
     /// One start per line, followed by an end sentinel.
     public let lineOffsets: [Int]
+    /// Per-line UTF-8 byte offset where wrapped continuation lines align, or
+    /// `-1` when the line must stay on one visual line. Empty when prose wrap
+    /// analysis was not performed (for example hunk-only highlights or Markdown
+    /// files, which wrap whole lines by extension).
+    public let wrapOffsets: [Int32]
 
-    public init(spans: [SyntaxSpan], lineOffsets: [Int]) {
+    public init(spans: [SyntaxSpan], lineOffsets: [Int], wrapOffsets: [Int32] = []) {
         precondition(lineOffsets.first == 0 && lineOffsets.last == spans.count)
         precondition(zip(lineOffsets, lineOffsets.dropFirst()).allSatisfy { $0 <= $1 })
+        precondition(wrapOffsets.isEmpty || wrapOffsets.count == lineOffsets.count - 1)
         self.spans = spans
         self.lineOffsets = lineOffsets
+        self.wrapOffsets = wrapOffsets
     }
 
     public var lineCount: Int { lineOffsets.count - 1 }
@@ -40,11 +47,25 @@ public struct FileSyntaxHighlights: Sendable, Equatable {
         return spans[lineOffsets[lineNumber - 1]..<lineOffsets[lineNumber]]
     }
 
+    /// UTF-8 byte offset on `lineNumber` (1-based) where wrapped continuation
+    /// lines align, or nil when the line must stay on one visual line.
+    public func wrapOffset(at lineNumber: Int) -> Int? {
+        guard !wrapOffsets.isEmpty, lineNumber > 0, lineNumber <= wrapOffsets.count else { return nil }
+        let value = wrapOffsets[lineNumber - 1]
+        return value >= 0 ? Int(value) : nil
+    }
+
+    /// True when at least one line in the file is eligible for prose wrapping.
+    public var hasWrappableLine: Bool {
+        wrapOffsets.contains { $0 >= 0 }
+    }
+
     /// Allocated array storage plus a conservative allowance for an entry's
     /// key, dictionary/LRU bookkeeping and allocation headers.
     public var cacheByteCost: Int {
         spans.capacity * MemoryLayout<SyntaxSpan>.stride
-            + lineOffsets.capacity * MemoryLayout<Int>.stride + 256
+            + lineOffsets.capacity * MemoryLayout<Int>.stride
+            + wrapOffsets.capacity * MemoryLayout<Int32>.stride + 256
     }
 }
 

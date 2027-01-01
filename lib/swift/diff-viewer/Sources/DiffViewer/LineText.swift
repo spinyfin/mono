@@ -144,10 +144,34 @@ package struct LineText {
         package let width: CGFloat
     }
 
-    /// Soft-wraps `string` into visual lines that fit `width`. A word that does
-    /// not fit is broken at a grapheme cluster so the line stays in column.
+    /// Measures the visual indent width (in points) for continuation lines
+    /// aligned to `utf8Offset` inside `string`. Returns `0` when the offset is
+    /// empty/invalid or leaves fewer than 12 character cells to wrap into.
+    package static func continuationIndent(for string: String, utf8Offset: Int,
+                                           metrics: DiffMetrics, availableWidth: CGFloat) -> CGFloat {
+        guard utf8Offset > 0, availableWidth.isFinite, availableWidth > 0 else { return 0 }
+        let utf8 = string.utf8
+        guard utf8Offset < utf8.count else { return 0 }
+        let end = utf8.index(utf8.startIndex, offsetBy: utf8Offset)
+        let prefix = string[..<end]
+        let indent: CGFloat
+        if prefix.utf8.allSatisfy({ $0 >= 0x20 && $0 <= 0x7E }) {
+            indent = CGFloat(utf8Offset) * metrics.advance
+        } else {
+            let line = layOut(String(prefix), font: metrics.font, tabInterval: metrics.tabInterval)
+            indent = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+        }
+        guard indent > 0, availableWidth - indent >= 12 * metrics.advance else { return 0 }
+        return indent
+    }
+
+    /// Soft-wraps `string` into visual lines that fit `width`. Continuation
+    /// lines are measured against `width - continuationIndent` so they align
+    /// after leading indentation and any comment marker. A word that does not
+    /// fit is broken at a grapheme cluster so the line stays in column.
     package static func wrap(_ string: String, font: NSFont, tabInterval: CGFloat, width: CGFloat,
-                     colors: [(range: Range<Int>, color: SyntaxColor)] = []) -> [Fragment] {
+                     colors: [(range: Range<Int>, color: SyntaxColor)] = [],
+                     continuationIndent: CGFloat = 0) -> [Fragment] {
         let attributed = attributed(string, font: font, tabInterval: tabInterval, colors: colors)
         let length = attributed.length
         guard length > 0, width.isFinite, width > 0 else {
@@ -156,7 +180,8 @@ package struct LineText {
                              width: CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil)))]
         }
         let typesetter = CTTypesetterCreateWithAttributedString(attributed)
-        return breakRanges(typesetter, length: length, width: width).map { range in
+        return breakRanges(typesetter, length: length, width: width,
+                           continuationIndent: continuationIndent).map { range in
             let line = CTTypesetterCreateLine(typesetter, CFRange(location: range.lowerBound, length: range.count))
             return Fragment(line: line, range: range,
                             width: CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil)))
@@ -166,19 +191,22 @@ package struct LineText {
     /// The one line-break loop behind both `wrap` and `wrapCount`, so the height
     /// of a row always matches what is drawn. A word that does not fit is broken
     /// at a grapheme cluster.
-    private static func breakRanges(_ typesetter: CTTypesetter, length: Int, width: CGFloat) -> [Range<Int>] {
+    private static func breakRanges(_ typesetter: CTTypesetter, length: Int, width: CGFloat,
+                                    continuationIndent: CGFloat = 0) -> [Range<Int>] {
         var start = 0
         var ranges: [Range<Int>] = []
         ranges.reserveCapacity(8)
+        let contWidth = max(1, width - max(0, continuationIndent))
         while start < length {
-            var count = CTTypesetterSuggestLineBreak(typesetter, start, Double(width))
+            let lineMaxWidth = start == 0 ? width : contWidth
+            var count = CTTypesetterSuggestLineBreak(typesetter, start, Double(lineMaxWidth))
             if count <= 0 { count = 1 }
             if count > 1 {
-                let cluster = max(1, CTTypesetterSuggestClusterBreak(typesetter, start, Double(width)))
+                let cluster = max(1, CTTypesetterSuggestClusterBreak(typesetter, start, Double(lineMaxWidth)))
                 if cluster < count {
                     let line = CTTypesetterCreateLine(typesetter, CFRange(location: start, length: count))
                     let lineWidth = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
-                    if lineWidth - CGFloat(CTLineGetTrailingWhitespaceWidth(line)) > width + 0.5 {
+                    if lineWidth - CGFloat(CTLineGetTrailingWhitespaceWidth(line)) > lineMaxWidth + 0.5 {
                         count = cluster
                     }
                 }
@@ -189,13 +217,15 @@ package struct LineText {
         return ranges
     }
 
-    package static func wrapCount(_ string: String, font: NSFont, tabInterval: CGFloat, width: CGFloat) -> Int {
+    package static func wrapCount(_ string: String, font: NSFont, tabInterval: CGFloat, width: CGFloat,
+                                  continuationIndent: CGFloat = 0) -> Int {
         guard !string.isEmpty, width.isFinite, width > 0 else { return 1 }
         let attributed = attributed(string, font: font, tabInterval: tabInterval)
         let length = attributed.length
         guard length > 0 else { return 1 }
         let typesetter = CTTypesetterCreateWithAttributedString(attributed)
-        return max(1, breakRanges(typesetter, length: length, width: width).count)
+        return max(1, breakRanges(typesetter, length: length, width: width,
+                                  continuationIndent: continuationIndent).count)
     }
 
     static func badgeWidth(_ text: String, font: NSFont) -> CGFloat {
@@ -259,6 +289,13 @@ package struct LineText {
         let ext = name[name.index(after: dot)...].lowercased()
         return ext == "md" || ext == "markdown"
     }
+
+    /// True for Markdown files and source files whose extension is parsed for
+    /// prose wrapping in comments and multi-line strings.
+    package static func supportsWrapping(path: String?) -> Bool {
+        guard let path, let language = DiffSourceLanguage(path: path) else { return false }
+        return language != .markdownInline
+    }
 }
 
 struct LaidOutLine {
@@ -271,6 +308,12 @@ struct LaidOutLine {
     let isColored: Bool
     /// Soft-wrapped inside the column, so it does not scroll sideways.
     let wraps: Bool
+    /// Visual x-indent applied to continuation fragments (index >= 1).
+    let continuationIndent: CGFloat
+
+    func fragmentX(_ index: Int, codeX: CGFloat) -> CGFloat {
+        index == 0 ? codeX : codeX + continuationIndent
+    }
 }
 
 /// Laid-out lines near the viewport.
@@ -289,26 +332,37 @@ final class LineCache {
     private(set) var misses = 0
 
     func line(at position: DiffRowPosition, side: DiffSide?, top: CGFloat, metrics: DiffMetrics,
-              wrapWidth: CGFloat?, bytes: () -> ArraySlice<UInt8>, spans: () -> [SyntaxSpan]) -> LaidOutLine {
+              wrapWidth: CGFloat?, wrapOffset: Int? = nil,
+              bytes: () -> ArraySlice<UInt8>, spans: () -> [SyntaxSpan]) -> LaidOutLine {
         let key = Key(row: position, side: side)
         if let cached = lines[key] { return cached }
         misses += 1
         let text = LineText(bytes())
         let colors = SyntaxProfile.measure("attributes.ranges") { text.colored(spans()) }
         let wraps = wrapWidth != nil
+        let continuationIndent: CGFloat
+        if let wrapWidth, let wrapOffset, wrapOffset > 0 {
+            continuationIndent = LineText.continuationIndent(for: text.string, utf8Offset: wrapOffset,
+                                                             metrics: metrics, availableWidth: wrapWidth)
+        } else {
+            continuationIndent = 0
+        }
         let fragments = SyntaxProfile.measure("attributes.layout") {
             if let wrapWidth {
                 return LineText.wrap(text.string, font: metrics.font, tabInterval: metrics.tabInterval,
-                                     width: wrapWidth, colors: colors)
+                                     width: wrapWidth, colors: colors, continuationIndent: continuationIndent)
             }
             let line = LineText.layOut(text.string, font: metrics.font, tabInterval: metrics.tabInterval,
                                        colors: colors)
             let width = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
             return [LineText.Fragment(line: line, range: 0..<text.string.utf16.count, width: width)]
         }
-        let width = fragments.map(\.width).max() ?? 0
+        let width = fragments.enumerated().map { index, fragment in
+            (index == 0 ? 0 : continuationIndent) + fragment.width
+        }.max() ?? 0
         let laidOut = LaidOutLine(text: text, fragments: fragments, width: width, top: top,
-                                  isColored: !colors.isEmpty, wraps: wraps)
+                                  isColored: !colors.isEmpty, wraps: wraps,
+                                  continuationIndent: continuationIndent)
         lines[key] = laidOut
         return laidOut
     }

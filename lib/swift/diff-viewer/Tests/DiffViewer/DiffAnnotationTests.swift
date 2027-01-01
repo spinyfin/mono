@@ -95,6 +95,26 @@ final class DiffAnnotationTests: XCTestCase {
     private let greeting = diffDocument(addedFile("a", lines: ["alpha beta", "gamma"]))
     private var beta: DiffAnnotation { DiffAnnotation(id: "beta", address: address("a", 1), range: 6..<10) }
 
+    func testKeyboardRevealsUnwrappedCodeInFileContainingWrappedProse() async throws {
+        let code = "let value = " + String(repeating: "component + ", count: 80) + "target"
+        for mode in [DiffMode.unified, .sideBySide] {
+            events = []
+            let view = try await makeView(diffDocument(addedFile("Doc.swift", lines: [
+                "/// " + String(repeating: "Explain the recovery procedure carefully. ", count: 20), code,
+            ])), mode: mode)
+            var layout = try XCTUnwrap(view.model)
+            layout.setWrapInfo(.init(old: [], new: [4, -1]), ofFile: 0)
+            view.model = layout
+            view.annotations = [DiffAnnotation(id: "target", address: address("Doc.swift", 2),
+                                               range: (code.utf16.count - 6)..<code.utf16.count)]
+            XCTAssertEqual(view.scrollView.contentView.bounds.minX, 0)
+            try press(view, "a")
+            XCTAssertGreaterThan(view.scrollView.contentView.bounds.minX, 0)
+            try press(view, "\r")
+            XCTAssertEqual(activated, ["target"])
+        }
+    }
+
     // MARK: Pointer
 
     func testHoverReportsEnterAndLeaveWithTheNameRectangle() async throws {

@@ -231,9 +231,12 @@ final class SyntaxStore {
         switch outcome {
         case let .colors(highlights, parse):
             let hadColor = colors[file]?.isEmpty == false
+            let previous = colors.fileHighlights(of: file)
+            let hadWrap = previous.old?.hasWrappableLine == true || previous.new?.hasWrappableLine == true
             colors.insert(highlights.lines, oldFile: highlights.oldFile, newFile: highlights.newFile, for: file)
             records[file]?.colored = true
-            if !highlights.lines.isEmpty || hadColor { onUpdate?(.colored(file: file)) }
+            let hasWrap = highlights.oldFile?.hasWrappableLine == true || highlights.newFile?.hasWrappableLine == true
+            if !highlights.lines.isEmpty || hadColor || hasWrap || hadWrap { onUpdate?(.colored(file: file)) }
             if case .hunks = job {
                 if (Self.canUseBase(highlights) && wantsBase(forFile: file)) || wantsContext(forFile: file) {
                     requestContext(forFile: file)
@@ -348,10 +351,8 @@ final class SyntaxStore {
         }
     }
 
-    /// The path's extension, which is how a highlighter knows most languages.
+    /// The language name the highlighter is asked for, taken from the path.
     nonisolated static func language(of file: DiffFileID) -> String {
-        let path = (file.newPath ?? file.oldPath ?? "") as NSString
-        let name = path.lastPathComponent
-        return name == "BUILD" || name == "WORKSPACE" ? "starlark" : path.pathExtension.lowercased()
+        DiffSourceLanguage.languageName(forPath: file.newPath ?? file.oldPath ?? "")
     }
 }
