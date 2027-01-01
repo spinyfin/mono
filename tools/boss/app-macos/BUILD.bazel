@@ -1405,6 +1405,8 @@ sh_test(
     srcs = ["coordinator_chat_component_capture_test.sh"],
     args = ["$(rootpath :component_capture)"],
     data = [":component_capture"],
+    exec_properties = {"cpu_count": "8"},
+    tags = ["cpu:8"],
     target_compatible_with = ["@platforms//os:macos"],
     visibility = ["//visibility:private"],
 )
