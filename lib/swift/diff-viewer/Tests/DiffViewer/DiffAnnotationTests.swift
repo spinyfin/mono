@@ -346,7 +346,7 @@ final class DiffAnnotationTests: XCTestCase {
         let offscreenData = Data((offscreenLines.joined(separator: "\n") + "\n").utf8)
         let document = diffDocument(addedFile("a.swift", lines: visibleLines),
                                     addedFile("b.swift", lines: offscreenLines))
-        let contents = MapContents(files: ["a.swift": visibleData, "b.swift": offscreenData])
+        let contents = StaticContents(files: ["a.swift": visibleData, "b.swift": offscreenData])
 
         func activateValue(on view: DiffNSView) throws {
             view.annotations = [DiffAnnotation(id: "value", address: address("a.swift", 1), range: 0..<5)]
@@ -356,8 +356,8 @@ final class DiffAnnotationTests: XCTestCase {
         }
 
         // Off-screen wrap info for a prefetched file below the viewport.
-        let offscreenGate = AnnotationAsyncGate()
-        let offscreenHighlighter = GatedFileWrapHighlighter(
+        let offscreenGate = AsyncGate()
+        let offscreenHighlighter = WrapHighlighter(
             wrapOffsetsByPath: [
                 "a.swift": [Int32](repeating: -1, count: visibleLines.count),
                 "b.swift": [4, -1],
@@ -388,8 +388,8 @@ final class DiffAnnotationTests: XCTestCase {
 
         // Wrap info with wrapping off, including for the visible file.
         events = []
-        let wrappingOffGate = AnnotationAsyncGate()
-        let wrappingOffHighlighter = GatedFileWrapHighlighter(
+        let wrappingOffGate = AsyncGate()
+        let wrappingOffHighlighter = WrapHighlighter(
             wrapOffsetsByPath: ["a.swift": [4] + [Int32](repeating: -1, count: visibleLines.count - 1)],
             gatedPath: "a.swift",
             gate: wrappingOffGate)
@@ -397,7 +397,7 @@ final class DiffAnnotationTests: XCTestCase {
             diffDocument(addedFile("a.swift", lines: visibleLines)),
             wrapsLines: false,
             highlighter: wrappingOffHighlighter,
-            contents: MapContents(files: ["a.swift": visibleData]),
+            contents: StaticContents(files: ["a.swift": visibleData]),
             waitForSettled: false)
         let wrappingOffStarted = ContinuousClock.now + .seconds(2)
         while !(await wrappingOffGate.hasWaiter), ContinuousClock.now < wrappingOffStarted {
@@ -507,59 +507,5 @@ final class DiffAnnotationTests: XCTestCase {
         XCTAssertEqual(actions(view).first?.handler?(), true)
         while received.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
         XCTAssertEqual(received.count, 1)
-    }
-}
-
-private actor AnnotationAsyncGate {
-    private var isOpen = false
-    private var waiters: [CheckedContinuation<Void, Never>] = []
-
-    var hasWaiter: Bool { !waiters.isEmpty }
-
-    func wait() async {
-        guard !isOpen else { return }
-        await withCheckedContinuation { waiters.append($0) }
-    }
-
-    func open() {
-        isOpen = true
-        let pending = waiters
-        waiters.removeAll()
-        for waiter in pending { waiter.resume() }
-    }
-}
-
-private struct GatedFileWrapHighlighter: SyntaxHighlighting {
-    let wrapOffsetsByPath: [String: [Int32]]
-    let gatedPath: String
-    let gate: AnnotationAsyncGate
-
-    func highlights(document _: DiffDocument, file: DiffFileID, oldContents _: Data?,
-                    newContents _: Data?, language _: String) async throws -> DiffSyntaxHighlights {
-        let path = file.newPath ?? file.oldPath ?? ""
-        if path == gatedPath {
-            await gate.wait()
-        }
-        let offsets = wrapOffsetsByPath[path] ?? []
-        let highlights: FileSyntaxHighlights?
-        if offsets.isEmpty {
-            highlights = nil
-        } else {
-            highlights = FileSyntaxHighlights(spans: [],
-                                              lineOffsets: [Int](repeating: 0, count: offsets.count + 1),
-                                              wrapOffsets: offsets)
-        }
-        return DiffSyntaxHighlights(lines: [:], oldStatus: .missing, newStatus: .highlighted,
-                                    oldFile: nil, newFile: highlights)
-    }
-}
-
-private struct MapContents: DiffContentProvider {
-    let files: [String: Data]
-
-    func contents(for file: DiffFileID, needing _: DiffSides) async throws -> DiffFileContents {
-        let path = file.newPath ?? file.oldPath ?? ""
-        guard let data = files[path] else { throw CocoaError(.fileNoSuchFile) }
-        return DiffFileContents(old: nil, new: data)
     }
 }

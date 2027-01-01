@@ -80,7 +80,7 @@ final class DiffProseWrapTests: XCTestCase {
     func testContinuationIndentCopyAndModeSwitchingInView() async throws {
         let source = longProse + "\n" + longCode + "\n"
         let document = diffDocument(addedFile("Doc.swift", lines: [longProse, longCode]))
-        let highlighter = FixedWrapHighlighter(wrapOffsets: [8, -1], contents: Data(source.utf8))
+        let highlighter = WrapHighlighter(wrapOffsets: [8, -1])
         let view = DiffNSView(frame: NSRect(x: 0, y: 0, width: 460, height: 320), theme: .light,
                               mode: .unified, highlighter: highlighter,
                               contents: StaticContents(data: Data(source.utf8)))
@@ -144,7 +144,7 @@ final class DiffProseWrapTests: XCTestCase {
         let document = diffDocument(addedFile("Pinned.swift", lines: lines))
         let gate = AsyncGate()
         let offsets: [Int32] = lines.indices.map { $0 < 10 ? 8 : -1 }
-        let highlighter = GatedWrapHighlighter(wrapOffsets: offsets, gate: gate)
+        let highlighter = WrapHighlighter(wrapOffsets: offsets, gate: gate)
         let view = DiffNSView(frame: NSRect(x: 0, y: 0, width: 420, height: 240), theme: .light,
                               mode: .unified, highlighter: highlighter,
                               contents: StaticContents(data: data))
@@ -178,55 +178,5 @@ final class DiffProseWrapTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(10))
         }
         XCTAssertTrue(condition(), "View did not settle in time")
-    }
-}
-
-private struct StaticContents: DiffContentProvider {
-    let data: Data
-    func contents(for _: DiffFileID, needing _: DiffSides) async throws -> DiffFileContents {
-        DiffFileContents(old: nil, new: data)
-    }
-}
-
-private struct FixedWrapHighlighter: SyntaxHighlighting {
-    let wrapOffsets: [Int32]
-    let contents: Data
-    func highlights(document _: DiffDocument, file _: DiffFileID, oldContents _: Data?,
-                    newContents _: Data?, language _: String) async throws -> DiffSyntaxHighlights {
-        let file = FileSyntaxHighlights(spans: [], lineOffsets: [Int](repeating: 0, count: wrapOffsets.count + 1),
-                                        wrapOffsets: wrapOffsets)
-        return DiffSyntaxHighlights(lines: [:], oldStatus: .missing, newStatus: .highlighted,
-                                    oldFile: nil, newFile: file)
-    }
-}
-
-private actor AsyncGate {
-    private var isOpen = false
-    private var waiters: [CheckedContinuation<Void, Never>] = []
-
-    func wait() async {
-        if isOpen { return }
-        await withCheckedContinuation { waiters.append($0) }
-    }
-
-    func open() {
-        isOpen = true
-        let pending = waiters
-        waiters.removeAll()
-        for waiter in pending { waiter.resume() }
-    }
-}
-
-private struct GatedWrapHighlighter: SyntaxHighlighting {
-    let wrapOffsets: [Int32]
-    let gate: AsyncGate
-
-    func highlights(document _: DiffDocument, file _: DiffFileID, oldContents _: Data?,
-                    newContents _: Data?, language _: String) async throws -> DiffSyntaxHighlights {
-        await gate.wait()
-        let file = FileSyntaxHighlights(spans: [], lineOffsets: [Int](repeating: 0, count: wrapOffsets.count + 1),
-                                        wrapOffsets: wrapOffsets)
-        return DiffSyntaxHighlights(lines: [:], oldStatus: .missing, newStatus: .highlighted,
-                                    oldFile: nil, newFile: file)
     }
 }

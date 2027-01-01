@@ -115,7 +115,7 @@ public enum ProseWrapping {
         // inside each block comment or multi-line string.
         processComments(comments, rules: rules, bytes: bytes, lines: lines,
                         lineHasError: lineHasError, result: &result)
-        processStrings(strings, bytes: bytes, lines: lines,
+        processStrings(strings, rules: rules, bytes: bytes, lines: lines,
                        lineHasError: lineHasError, interpolationLines: interpolationLines,
                        result: &result)
 
@@ -128,6 +128,7 @@ public enum ProseWrapping {
         let startRow: Int
         let endRow: Int
         let isBlock: Bool
+        let hasClosingDelimiter: Bool
     }
 
     private static func collect(node: Node, rules: LanguageRules, lines: [Range<Int>], offsets: [Int],
@@ -152,7 +153,7 @@ public enum ProseWrapping {
                     || (rules.commentStyle == .cStyle && type != "line_comment")
                 comments.append(CandidateSpan(startByte: span.startByte, endByte: span.endByte,
                                               startRow: span.startRow, endRow: span.endRow,
-                                              isBlock: isBlock))
+                                              isBlock: isBlock, hasClosingDelimiter: false))
             }
             return
         }
@@ -161,7 +162,10 @@ public enum ProseWrapping {
             if let span = makeSpan(node, offsets: offsets, lines: lines) {
                 // Single-line strings never wrap.
                 if span.endRow > span.startRow {
-                    strings.append(span)
+                    strings.append(CandidateSpan(startByte: span.startByte, endByte: span.endByte,
+                                                 startRow: span.startRow, endRow: span.endRow,
+                                                 isBlock: span.isBlock,
+                                                 hasClosingDelimiter: type != "block_scalar"))
                     if !rules.interpolationNodes.isEmpty {
                         try collectInterpolations(node: node, rules: rules,
                                                   interpolationLines: &interpolationLines)
@@ -218,7 +222,7 @@ public enum ProseWrapping {
         }
         return CandidateSpan(startByte: startByte, endByte: endByte,
                              startRow: startRow, endRow: endRow,
-                             isBlock: endRow > startRow)
+                             isBlock: endRow > startRow, hasClosingDelimiter: false)
     }
 
     private static func makeLineMask(ranges: [ClosedRange<Int>], lineCount: Int) -> [Bool] {
@@ -323,40 +327,49 @@ public enum ProseWrapping {
 
     // MARK: Multi-line strings
 
-    private static func processStrings(_ strings: [CandidateSpan], bytes: [UInt8], lines: [Range<Int>],
+    private static func processStrings(_ strings: [CandidateSpan], rules: LanguageRules,
+                                       bytes: [UInt8], lines: [Range<Int>],
                                        lineHasError: [Bool], interpolationLines: Set<Int>,
                                        result: inout [Int32]) {
+        let hasTemplateSubstitution = rules.interpolationNodes.contains("template_substitution")
         for string in strings {
-            // Only inspect lines strictly inside the string literal's opening
-            // and closing delimiter lines (opening/closing lines hold delimiters
-            // or surrounding code). For YAML block scalars, content lines also
-            // follow the indicator line, and closing line may be content.
-            let firstContentRow = string.startRow + 1
+            // Inspect every row of the string for whole-string detection: the
+            // opening row's payload after the delimiter and the last row's
+            // payload before any real closing delimiter both count. A YAML
+            // block scalar has no closing delimiter, so its final content line
+            // is ordinary content. Prose is marked on inner content rows, and
+            // separately on opening/closing delimiter rows when only
+            // indentation and the delimiter surround it.
             let lastRow = string.endRow
-            guard firstContentRow <= lastRow else { continue }
-
-            // Check whether the last row is strictly inside the string (e.g. a
-            // YAML block scalar whose final line has no closing quote) or holds
-            // a closing delimiter (`"""`, `'''`, `` ` ``, `"#`, `"`).
-            let closesOnLast = hasClosingDelimiter(bytes, lines[lastRow], nodeEnd: string.endByte)
+            let lastLineRange = lines[lastRow]
+            let lastLineEnd = trimmedLineEnd(bytes, lastLineRange)
+            let closingStart: Int? = string.hasClosingDelimiter
+                ? closingDelimiterStart(bytes, lineStart: lastLineRange.lowerBound,
+                                        nodeEnd: string.endByte, lineEnd: lastLineEnd)
+                : nil
+            let closesOnLast = closingStart != nil
             let lastContentRow = closesOnLast ? lastRow - 1 : lastRow
-            let inspectEnd = max(lastContentRow, string.startRow)
-            let inspectRows = string.startRow...inspectEnd
+            let inspectRows = string.startRow...lastRow
 
             // Reject whole string if it looks like a code/data payload (JSON, SQL)
             // or a shell script, so prose-looking lines inside it also stay put.
-            if looksLikeStructuredDataBlock(bytes: bytes, lines: lines,
-                                            rows: inspectRows, openingByte: string.startByte) {
+            if looksLikeStructuredDataBlock(bytes: bytes, lines: lines, rows: inspectRows,
+                                            openingByte: string.startByte,
+                                            lastRowPayloadEnd: closingStart) {
                 continue
             }
-            if looksLikeScriptBlock(bytes: bytes, lines: lines,
-                                    rows: inspectRows, openingByte: string.startByte) {
+            if looksLikeScriptBlock(bytes: bytes, lines: lines, rows: inspectRows,
+                                    openingByte: string.startByte,
+                                    lastRowPayloadEnd: closingStart,
+                                    templateSubstitutionRows: hasTemplateSubstitution
+                                        ? interpolationLines : []) {
                 continue
             }
 
             var activeFence: UInt8?
             var fenceLength = 0
 
+            let firstContentRow = string.startRow + 1
             if firstContentRow <= lastContentRow {
                 for row in firstContentRow...lastContentRow {
                     guard !lineHasError[row], !interpolationLines.contains(row) else { continue }
@@ -495,31 +508,12 @@ public enum ProseWrapping {
         return idx
     }
 
-    private static func hasClosingDelimiter(_ bytes: [UInt8], _ lineRange: Range<Int>, nodeEnd: Int) -> Bool {
-        let end = min(trimmedLineEnd(bytes, lineRange), nodeEnd)
-        let start = lineRange.lowerBound + leadingWhitespaceCount(bytes, from: lineRange.lowerBound, to: end)
-        guard start < end else { return false }
-        let slice = bytes[start..<end]
-        if startsWithASCII(slice, "\"\"\"") || startsWithASCII(slice, "'''") { return true }
-        if endsWithASCII(slice, "\"\"\"") || endsWithASCII(slice, "'''") { return true }
-        let last = slice[slice.endIndex - 1]
-        if last == UInt8(ascii: "`") || last == UInt8(ascii: "\"") || last == UInt8(ascii: "'") {
-            return true
-        }
-        // Rust raw string closer `"#`, `"##`, etc.
-        if last == UInt8(ascii: "#") {
-            var idx = slice.endIndex - 1
-            while idx > slice.startIndex, slice[idx - 1] == UInt8(ascii: "#") { idx -= 1 }
-            if idx > slice.startIndex, slice[idx - 1] == UInt8(ascii: "\"") { return true }
-        }
-        return false
-    }
-
     /// Detects whole multi-line strings holding structured data/code such as
     /// JSON objects/arrays or SQL queries so individual description strings or
     /// long clauses inside them do not wrap.
     private static func looksLikeStructuredDataBlock(bytes: [UInt8], lines: [Range<Int>],
-                                                     rows: ClosedRange<Int>, openingByte: Int) -> Bool {
+                                                     rows: ClosedRange<Int>, openingByte: Int,
+                                                     lastRowPayloadEnd: Int?) -> Bool {
         var firstNonEmpty: ArraySlice<UInt8>?
         var lastNonEmpty: ArraySlice<UInt8>?
         var sqlKeywordLines = 0
@@ -530,7 +524,11 @@ public enum ProseWrapping {
 
         for row in rows {
             let lineRange = lines[row]
-            let end = trimTrailingWhitespace(bytes, from: lineRange.lowerBound, to: trimmedLineEnd(bytes, lineRange))
+            var end = trimmedLineEnd(bytes, lineRange)
+            if row == rows.upperBound, let payloadEnd = lastRowPayloadEnd {
+                end = min(end, payloadEnd)
+            }
+            end = trimTrailingWhitespace(bytes, from: lineRange.lowerBound, to: end)
             var start = lineRange.lowerBound + leadingWhitespaceCount(bytes, from: lineRange.lowerBound, to: end)
             if row == rows.lowerBound {
                 // Include payload after the opening delimiter, without surrounding code.
@@ -579,13 +577,21 @@ public enum ProseWrapping {
 
     /// Whole multi-line strings that hold a shell script stay unwrapped, including
     /// prose-looking `echo "…"` lines, because strings of code should not wrap.
+    /// Rows holding a native template substitution do not count `${…}` as shell
+    /// evidence, though commands on those rows still do.
     private static func looksLikeScriptBlock(bytes: [UInt8], lines: [Range<Int>],
-                                             rows: ClosedRange<Int>, openingByte: Int) -> Bool {
+                                             rows: ClosedRange<Int>, openingByte: Int,
+                                             lastRowPayloadEnd: Int?,
+                                             templateSubstitutionRows: Set<Int>) -> Bool {
         var activeFence: UInt8?
         var fenceLength = 0
         for row in rows {
             let lineRange = lines[row]
-            let end = trimTrailingWhitespace(bytes, from: lineRange.lowerBound, to: trimmedLineEnd(bytes, lineRange))
+            var end = trimmedLineEnd(bytes, lineRange)
+            if row == rows.upperBound, let payloadEnd = lastRowPayloadEnd {
+                end = min(end, payloadEnd)
+            }
+            end = trimTrailingWhitespace(bytes, from: lineRange.lowerBound, to: end)
             var start = lineRange.lowerBound + leadingWhitespaceCount(bytes, from: lineRange.lowerBound, to: end)
             if row == rows.lowerBound {
                 start = openingByte
@@ -609,15 +615,18 @@ public enum ProseWrapping {
                 continue
             }
             guard activeFence == nil else { continue }
-            if looksLikeScriptLine(slice) { return true }
+            if looksLikeScriptLine(slice, ignoresTemplateSubstitution: templateSubstitutionRows.contains(row)) {
+                return true
+            }
         }
         return false
     }
 
-    private static func looksLikeScriptLine(_ slice: ArraySlice<UInt8>) -> Bool {
+    private static func looksLikeScriptLine(_ slice: ArraySlice<UInt8>,
+                                             ignoresTemplateSubstitution: Bool) -> Bool {
         if startsWithASCII(slice, "#!") { return true }
         if isShellSetOption(slice) { return true }
-        if hasShellExpansion(slice) { return true }
+        if hasShellExpansion(slice, ignoresTemplateSubstitution: ignoresTemplateSubstitution) { return true }
         if startsWithASCII(slice, "if [") || startsWithASCII(slice, "if [[") { return true }
         return startsWithShellCommand(slice)
     }
@@ -633,20 +642,24 @@ public enum ProseWrapping {
         return b == UInt8(ascii: "-") || b == UInt8(ascii: "+")
     }
 
-    private static func hasShellExpansion(_ slice: ArraySlice<UInt8>) -> Bool {
+    private static func hasShellExpansion(_ slice: ArraySlice<UInt8>,
+                                           ignoresTemplateSubstitution: Bool) -> Bool {
         var idx = slice.startIndex
         while idx < slice.endIndex {
             if slice[idx] == UInt8(ascii: "$"), idx + 1 < slice.endIndex {
                 let next = slice[idx + 1]
-                if next == UInt8(ascii: "{") || next == UInt8(ascii: "(")
+                if next == UInt8(ascii: "{") {
+                    // A native template substitution is not shell evidence.
+                    if !ignoresTemplateSubstitution { return true }
+                } else if next == UInt8(ascii: "(")
                     || next == UInt8(ascii: "@") || next == UInt8(ascii: "*")
                     || next == UInt8(ascii: "#") || next == UInt8(ascii: "?")
                     || next == UInt8(ascii: "$") || next == UInt8(ascii: "!")
-                    || (next >= 0x30 && next <= 0x39)
                     || (next >= 0x41 && next <= 0x5A) || (next >= 0x61 && next <= 0x7A)
                     || next == UInt8(ascii: "_") {
                     return true
                 }
+                // A bare digit after `$` (such as `$5`) is a prose amount.
             }
             idx += 1
         }
@@ -654,27 +667,70 @@ public enum ProseWrapping {
     }
 
     private static let shellCommands: [StaticString] = [
-        "echo", "printf", "export", "unset", "readonly", "declare", "local",
-        "cd", "mkdir", "rmdir", "rm", "cp", "mv", "ln", "chmod", "chown", "touch",
-        "cat", "tee", "head", "tail", "grep", "awk", "sed", "cut", "tr", "sort",
-        "uniq", "wc", "xargs", "curl", "wget", "git", "bazel", "npm", "yarn",
-        "pnpm", "pip", "python3", "python", "ruby", "node", "docker", "kubectl",
-        "exit", "source", "eval", "exec", "trap", "wait", "umask", "ulimit",
-        "bash", "zsh", "make", "cmake", "ninja", "cargo",
+        "echo", "printf", "readonly", "cd", "mkdir", "rmdir", "rm", "cp", "mv",
+        "ln", "chmod", "chown", "grep", "awk", "sed", "uniq", "wc", "xargs",
+        "wget", "git", "bazel", "npm", "yarn", "pnpm", "pip", "python3", "python",
+        "ruby", "docker", "kubectl", "exec", "umask", "ulimit", "bash", "zsh",
+        "cmake", "ninja", "cargo",
+    ]
+
+    /// Ordinary English words that can also start a shell command; they need
+    /// additional shell shape (flag, quote, path, variable or assignment)
+    /// before the whole string is rejected.
+    private static let ambiguousShellCommands: [StaticString] = [
+        "export", "unset", "declare", "local", "touch", "cat", "tee", "head",
+        "tail", "cut", "tr", "sort", "curl", "node", "exit", "source", "eval",
+        "trap", "wait", "make",
     ]
 
     private static func startsWithShellCommand(_ slice: ArraySlice<UInt8>) -> Bool {
-        for command in shellCommands {
+        if matchesCommand(slice, commands: shellCommands, requiringShellShape: false) {
+            return true
+        }
+        return matchesCommand(slice, commands: ambiguousShellCommands, requiringShellShape: true)
+    }
+
+    private static func matchesCommand(_ slice: ArraySlice<UInt8>, commands: [StaticString],
+                                       requiringShellShape: Bool) -> Bool {
+        for command in commands {
             let count = command.utf8CodeUnitCount
             guard slice.count >= count, startsWithASCII(slice, command) else { continue }
-            if slice.count == count { return true }
-            let next = slice[slice.startIndex + count]
-            if next == UInt8(ascii: " ") || next == UInt8(ascii: "\t")
-                || next == UInt8(ascii: "=") || next == UInt8(ascii: ";") {
+            if slice.count == count {
+                if !requiringShellShape { return true }
+                continue
+            }
+            let after = slice.startIndex + count
+            let next = slice[after]
+            let hasBoundary = next == UInt8(ascii: " ") || next == UInt8(ascii: "\t")
+                || next == UInt8(ascii: "=") || next == UInt8(ascii: ";")
+            guard hasBoundary else { continue }
+            if requiringShellShape {
+                if hasShellShape(after: after, in: slice) { return true }
+            } else {
                 return true
             }
         }
         return false
+    }
+
+    private static func hasShellShape(after commandEnd: Int, in slice: ArraySlice<UInt8>) -> Bool {
+        var idx = commandEnd
+        while idx < slice.endIndex, slice[idx] == 0x20 || slice[idx] == 0x09 { idx += 1 }
+        guard idx < slice.endIndex else { return false }
+        let first = slice[idx]
+        if first == UInt8(ascii: "-") || first == UInt8(ascii: "/") || first == UInt8(ascii: "~")
+            || first == UInt8(ascii: ".") || first == UInt8(ascii: "$")
+            || first == UInt8(ascii: "\"") || first == UInt8(ascii: "'") || first == UInt8(ascii: "`")
+            || first == UInt8(ascii: "(") || first == UInt8(ascii: ">") || first == UInt8(ascii: "<")
+            || first == UInt8(ascii: "|") || first == UInt8(ascii: "&") || first == UInt8(ascii: ";")
+            || first == UInt8(ascii: "=") {
+            return true
+        }
+        var end = idx
+        while end < slice.endIndex, slice[end] != 0x20, slice[end] != 0x09 { end += 1 }
+        let token = slice[idx..<end]
+        return containsASCII(token, "/") || containsASCII(token, "=") || containsASCII(token, "$")
+            || containsASCII(token, "\"") || containsASCII(token, "'") || containsASCII(token, "`")
     }
 
     /// Case-insensitive matching is confined to strings and requires SQL syntax,
@@ -996,18 +1052,6 @@ public enum ProseWrapping {
         guard slice.count >= count else { return false }
         return prefix.withUTF8Buffer { buf in
             for offset in 0..<count where slice[slice.startIndex + offset] != buf[offset] {
-                return false
-            }
-            return true
-        }
-    }
-
-    private static func endsWithASCII(_ slice: ArraySlice<UInt8>, _ suffix: StaticString) -> Bool {
-        let count = suffix.utf8CodeUnitCount
-        guard slice.count >= count else { return false }
-        return suffix.withUTF8Buffer { buf in
-            let base = slice.endIndex - count
-            for offset in 0..<count where slice[base + offset] != buf[offset] {
                 return false
             }
             return true

@@ -262,6 +262,80 @@ final class ProseWrappingTests: XCTestCase {
         }
     }
 
+    func testYAMLBlockScalarFinalQuotedLineIsStillInspectedAsScript() async throws {
+        let single = """
+        run: |
+          echo "Building the release bundle for all supported targets now"
+        """
+        let singleResult = try await highlight(single, .yaml)
+        for lineNumber in 1...single.components(separatedBy: "\n").count {
+            XCTAssertNil(singleResult.wrapOffset(at: lineNumber),
+                         "YAML block scalar line \(lineNumber) must not wrap")
+        }
+
+        let multiple = """
+        run: |
+          ./build.sh
+          echo "Building the release bundle for all supported targets now"
+        """
+        let multipleResult = try await highlight(multiple, .yaml)
+        for lineNumber in 1...multiple.components(separatedBy: "\n").count {
+            XCTAssertNil(multipleResult.wrapOffset(at: lineNumber),
+                         "YAML script line \(lineNumber) must not wrap")
+        }
+    }
+
+    func testStarlarkCommandSharingClosingDelimiterRowDoesNotWrap() async throws {
+        let starlark = """
+        native.genrule(
+            name = "bundle",
+            cmd = \"\"\"
+        true
+        echo Building the release bundle for all supported targets now\"\"\",
+        )
+        """
+        let result = try await highlight(starlark, .starlark)
+        for lineNumber in 1...starlark.components(separatedBy: "\n").count {
+            XCTAssertNil(result.wrapOffset(at: lineNumber),
+                         "Starlark script line \(lineNumber) must not wrap")
+        }
+    }
+
+    func testTypeScriptTemplateProseWrapsAlongsideSubstitution() async throws {
+        let source = """
+        const instructions = `
+          Please review the generated release notes carefully before publishing them to the main channel.
+          The value ${user.displayName} appears inside a template substitution and must not wrap.
+        `;
+        """
+        for language in [HighlightLanguage.typeScript, .tsx] {
+            let result = try await highlight(source, language)
+            XCTAssertEqual(result.wrapOffset(at: 2), 2, language.rawValue)
+            XCTAssertNil(result.wrapOffset(at: 3), language.rawValue)
+        }
+    }
+
+    func testDocstringDollarAmountAndAmbiguousCommandsStillWrap() async throws {
+        let python = """
+        def cost():
+            \"\"\"
+            The migration costs $5 per worker and the total scales with the candidate pool size.
+            \"\"\"
+        def _check_spot_spillover_workers():
+            \"\"\"
+            Verifies that spot workers never spill over onto capacity reserved for other pools.
+            declare its tier, reject previous claims before scheduling the next task
+            make sure the scheduler retires idle workers before capacity shrinks
+            source of truth for the worker inventory remains the coordinator table
+            \"\"\"
+        """
+        let result = try await highlight(python, .python)
+        XCTAssertEqual(result.wrapOffset(at: 3), 4)
+        XCTAssertEqual(result.wrapOffset(at: 7), 4)
+        XCTAssertEqual(result.wrapOffset(at: 8), 4)
+        XCTAssertEqual(result.wrapOffset(at: 9), 4)
+    }
+
     func testPythonAndStarlarkDocstringDelimiterProseWraps() async throws {
         let python = """
         def build_report(name):
