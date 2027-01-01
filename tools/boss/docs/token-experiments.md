@@ -104,6 +104,10 @@ Run at most four experiments at once. The fall-back read for a surprising result
 
 ## Experiments
 
+### `worker_rpc_tier` and `codex_sandbox_enforced`
+
+Neither is a token-cost trial. Each is registered with no lane, no `_ab_split` flag and nothing required, so it applies to everything while on, and both default **off**. They are read through the same experiment state as the others, so turning `token_experiments` off also stops them. `worker_rpc_tier` confines ordinary worker connections to the worker RPC tier; progression connections are confined regardless. `codex_sandbox_enforced` runs Codex Standard, Triage and AnswerAgent workers under `--sandbox workspace-write`.
+
 ### `compact_build_output_v1`
 
 **Ships inert.** The experiment flag defaults **off**, its `_ab_split` companion defaults **on**, and no live flags are changed by deployment. The repo owner can activate it through Debug → Feature Flags or `bossctl flags set compact_build_output_v1 on`. Turning it off restores subsequent launches; an already running worker retains its explicit command and full logs. The key is fresh and uses the existing stable PR-family assignment, sticky retries, stopped-arm handling, and `worker_prompt` lane (after the earlier prompt experiments, including `containing_project_slim_v2`).

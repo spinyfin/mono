@@ -15,6 +15,7 @@
 
 use super::session_end::SessionEndReason;
 use super::session_write::{EnvelopeSummary, log_write_started};
+use super::trust::worker_rpc_tier_running;
 use super::*;
 use boss_feature_flags::FeatureFlagsStore;
 use boss_frame_lanes::{Fragments, MAX_FRAGMENT_BYTES, encode_overtaking};
@@ -71,11 +72,11 @@ impl<W: AsyncWrite + Unpin> SessionWriter<W> {
     /// a verb added later cannot leak a `transcript_path` by forgetting to.
     /// The app pays nothing but a bool test per frame.
     ///
-    /// The flag is read per event rather than snapshotted at connect, so
+    /// The experiment state is read per event rather than snapshotted at connect, so
     /// flipping `worker_rpc_tier` takes effect on connections that are already
     /// open, the same evaluation point the verb gate uses.
     fn sanitize(&self, mut event: FrontendEventEnvelope) -> FrontendEventEnvelope {
-        if self.peer_is_progression || (self.peer_is_worker && self.feature_flags.is_enabled("worker_rpc_tier")) {
+        if self.peer_is_progression || (self.peer_is_worker && worker_rpc_tier_running(&self.feature_flags)) {
             event.payload = sanitize_event_for_worker(event.payload);
         }
         event

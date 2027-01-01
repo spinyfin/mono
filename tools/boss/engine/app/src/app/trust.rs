@@ -13,6 +13,14 @@ use super::*;
 
 pub use boss_engine_worker_policy::RpcTier;
 
+/// Whether the `worker_rpc_tier` experiment is running: its own flag and the
+/// `token_experiments` master switch are both on.
+pub(super) fn worker_rpc_tier_running(flags: &boss_feature_flags::FeatureFlagsStore) -> bool {
+    flags
+        .experiment_state(boss_feature_flags::ExperimentKey::WORKER_RPC_TIER.as_str())
+        .is_running()
+}
+
 /// How a frontend connection's socket peer was classified.
 ///
 /// Resolved once per connection rather than per request: the `boss` CLI
@@ -316,9 +324,10 @@ impl ServerState {
     ///
     /// Two gates, in order:
     ///
-    /// 1. **The flag.** While `worker_rpc_tier` is off, ordinary workers
-    ///    keep the historical unconditional `RpcTier::User` behaviour, so a
-    ///    rollback is a flag flip rather than a redeploy.
+    /// 1. **The experiment.** While `worker_rpc_tier` is not running (off, or
+    ///    stopped by `token_experiments`), ordinary workers keep the historical
+    ///    unconditional `RpcTier::User` behaviour, so a rollback is a flag flip
+    ///    rather than a redeploy.
     /// 2. **The classification.** Progression and coordinator (`RpcTier::Coordinator`)
     ///    always enforce [`boss_protocol::request_contract`]; the macOS app and
     ///    plain human terminals (`PeerClass::Other`) are untouched until the
@@ -330,7 +339,7 @@ impl ServerState {
     ) -> Option<WorkerTierDenial> {
         let tier = match peer_class {
             PeerClass::Progression { .. } => RpcTier::Progression,
-            PeerClass::Worker { .. } if self.feature_flags.is_enabled("worker_rpc_tier") => RpcTier::Worker,
+            PeerClass::Worker { .. } if worker_rpc_tier_running(&self.feature_flags) => RpcTier::Worker,
             PeerClass::Coordinator | PeerClass::BackgroundCoordinator => RpcTier::Coordinator,
             PeerClass::Worker { .. } | PeerClass::Other => return None,
         };
@@ -441,7 +450,7 @@ impl ServerState {
             }
             return None;
         }
-        if !peer_class.is_progression() && !self.feature_flags.is_enabled("worker_rpc_tier") {
+        if !peer_class.is_progression() && !worker_rpc_tier_running(&self.feature_flags) {
             return None;
         }
         let owning_execution_id = match request {

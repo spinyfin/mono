@@ -172,8 +172,8 @@ pub struct PermissionInput {
     /// (see [`git_store_guard`]), when the shared-source-store write gate
     /// applies. `None` for remote workers: the script is never shipped.
     pub git_store_guard_script: Option<PathBuf>,
-    /// Codex-only: mirrors the `codex_sandbox_enforced` feature flag. When
-    /// `false` (the flag's default), Codex's Standard/Triage/AnswerAgent
+    /// Codex-only: whether the `codex_sandbox_enforced` experiment is running.
+    /// When `false` (off by default, or stopped by `token_experiments`), Codex's Standard/Triage/AnswerAgent
     /// workers get `--sandbox danger-full-access` instead of the OS-enforced
     /// `workspace-write` seatbelt, matching the Claude driver's no-OS-sandbox
     /// posture (see `codex::codex_sandbox_for_worker_kind`). Codex reviewers

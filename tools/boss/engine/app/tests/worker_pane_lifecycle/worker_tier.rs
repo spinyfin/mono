@@ -549,6 +549,12 @@ fn flag_off_leaves_workers_at_the_historical_user_tier() {
         server_state.worker_tier_denial(&class, &denied_request()).is_some(),
         "flipping the flag on must start enforcing without anything else changing",
     );
+
+    server_state.feature_flags.set("token_experiments", false).unwrap();
+    assert!(
+        server_state.worker_tier_denial(&class, &denied_request()).is_none(),
+        "turning token_experiments off must stop worker_rpc_tier enforcement",
+    );
 }
 
 // ── End to end over a real connection ────────────────────────────────────────
