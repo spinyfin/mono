@@ -217,7 +217,7 @@ impl PreparedFleetSnapshot {
         }
 
         let mut base_drivers = BTreeMap::new();
-        for slug in &DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
+        for slug in crate::snapshot::fleet_drivers() {
             base_drivers.insert(
                 (*slug).to_owned(),
                 DriverState {

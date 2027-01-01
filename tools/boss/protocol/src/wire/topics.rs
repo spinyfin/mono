@@ -18,7 +18,7 @@ pub const TOPIC_ENGINE_HEALTH: &str = "engine.health";
 
 /// Configured driver traffic split plus effective routing, pushed whenever the
 /// split or quota availability changes (a successful `SetDriverTrafficSplit`,
-/// `SetBedrockMaxWorkers` or `SetOpenRouterMaxWorkers`, recorded exhaustion, a
+/// `SetBedrockMaxWorkers`, `SetOpenRouterMaxWorkers` or `SetOpenRouterErgoMaxWorkers`, recorded exhaustion, a
 /// probe hold, or a reset).
 pub const TOPIC_DRIVER_TRAFFIC_SPLIT: &str = "driver.traffic_split";
 

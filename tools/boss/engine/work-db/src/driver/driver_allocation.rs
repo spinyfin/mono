@@ -97,15 +97,15 @@
 
 use boss_feature_flags::{ExperimentArm, TrialCandidate};
 use boss_protocol::{
-    DRIVER_SLUG_BEDROCK, DRIVER_SLUG_KIRO, DRIVER_SLUG_OPENROUTER, DriverTrafficLevel, DriverTrafficLevels,
-    DriverTrafficLevelsStatus, DriverTrafficSplit,
+    DRIVER_SLUG_BEDROCK, DRIVER_SLUG_KIRO, DRIVER_SLUG_OPENROUTER, DRIVER_SLUG_OPENROUTER_ERGO, DriverTrafficLevel,
+    DriverTrafficLevels, DriverTrafficLevelsStatus, DriverTrafficSplit,
 };
 use sha2::{Digest, Sha256};
 
 use crate::*;
 
 pub(crate) mod dispatch;
-mod openrouter_eligibility;
+pub(crate) mod openrouter_eligibility;
 pub(crate) mod traffic_split_migration;
 
 /// Metadata KV key for the persisted split, stored as the JSON encoding of
@@ -130,7 +130,7 @@ pub(crate) fn bedrock_traffic_allocation_enabled(conn: &Connection) -> Result<bo
 }
 
 /// Mirror of the `openrouter_traffic_allocation` kill switch. Off removes
-/// OpenRouter from automatic routing only; pins still launch.
+/// both OpenRouter shares from automatic routing only; pins still launch.
 pub(crate) fn openrouter_traffic_allocation_enabled(conn: &Connection) -> Result<bool> {
     metadata_flag_enabled(conn, boss_feature_flags::OPENROUTER_TRAFFIC_ALLOCATION_FLAG)
 }
@@ -138,6 +138,54 @@ pub(crate) fn openrouter_traffic_allocation_enabled(conn: &Connection) -> Result
 /// Mirror of the `openrouter_model_scoped_holds` kill switch. Absent is on.
 pub(crate) fn openrouter_model_scoped_holds_enabled(conn: &Connection) -> Result<bool> {
     metadata_flag_enabled(conn, boss_feature_flags::OPENROUTER_MODEL_SCOPED_HOLDS_FLAG)
+}
+
+/// Mirror of `openrouter_response_host_check`. Off refuses Ergo pins and
+/// removes Ergo from automatic routing so it never runs unchecked.
+pub(crate) fn openrouter_response_host_check_enabled(conn: &Connection) -> Result<bool> {
+    metadata_flag_enabled(conn, boss_feature_flags::OPENROUTER_RESPONSE_HOST_CHECK_FLAG)
+}
+
+/// Whether automatic allocation may offer work to `openrouter-ergo`.
+/// The work-kind/capability gate is derived directly from `bedrock`'s own
+/// eligibility rather than copied; this adds only OpenRouter's own switches.
+pub(crate) fn openrouter_ergo_traffic_allowed(conn: &Connection) -> Result<bool> {
+    Ok(openrouter_traffic_allocation_enabled(conn)? && openrouter_response_host_check_enabled(conn)?)
+}
+
+/// Add `DRIVER_SLUG_OPENROUTER_ERGO` to `drivers` when it derives eligibility
+/// from `DRIVER_SLUG_BEDROCK` being present (and `openrouter` being registered
+/// and launch-implemented). This keeps Ergo's allowed work identical to
+/// Bedrock's from the single definition.
+fn include_ergo_if_bedrock_eligible(
+    registry: &boss_engine_driver::DriverRegistry,
+    candidates: &[&'static str],
+    drivers: &mut Vec<&'static str>,
+) {
+    if candidates.contains(&DRIVER_SLUG_OPENROUTER_ERGO)
+        && drivers.contains(&DRIVER_SLUG_BEDROCK)
+        && !drivers.contains(&DRIVER_SLUG_OPENROUTER_ERGO)
+        && registry
+            .get(DRIVER_SLUG_OPENROUTER)
+            .is_some_and(|driver| driver.launch_implemented())
+    {
+        drivers.push(DRIVER_SLUG_OPENROUTER_ERGO);
+    }
+}
+
+/// Resolved execution driver and model for a chosen traffic-split share.
+fn execution_target_for_share(share: &'static str) -> (&'static str, Option<String>) {
+    match share {
+        DRIVER_SLUG_OPENROUTER_ERGO => (
+            DRIVER_SLUG_OPENROUTER,
+            Some(boss_engine_driver::opencode::openrouter_models::ERGO_MODEL.to_owned()),
+        ),
+        DRIVER_SLUG_OPENROUTER => (
+            DRIVER_SLUG_OPENROUTER,
+            Some(boss_engine_driver::opencode::openrouter_models::DEEPSEEK_FLASH_MODEL.to_owned()),
+        ),
+        other => (other, None),
+    }
 }
 
 /// Default-off 5% Bedrock OpenCode route trial. Absent is off: only an
@@ -472,7 +520,7 @@ fn eligible_drivers_for_in(
     model_override: Option<&str>,
     design_or_investigation_tier: bool,
 ) -> Vec<&'static str> {
-    registry
+    let mut drivers: Vec<&'static str> = registry
         .eligible_drivers_for_kind(kind, Some(execution_kind), candidates)
         .into_iter()
         .filter(|slug| registry.get(slug).is_some_and(|driver| driver.launch_implemented()))
@@ -484,7 +532,9 @@ fn eligible_drivers_for_in(
                     .is_some_and(|driver| driver.natively_owns_model(model))
             })
         })
-        .collect()
+        .collect();
+    include_ergo_if_bedrock_eligible(registry, candidates, &mut drivers);
+    drivers
 }
 
 /// Deterministic hash of `work_item_id` into `[0, 100)`. SHA-256 rather
@@ -893,12 +943,16 @@ fn filter_by_enabled_hosts(conn: &Connection, drivers: &mut Vec<&'static str>) -
     if traffic_split_host_capability_enabled(conn)?
         && let Some(hosted) = crate::host_storage::hosted_drivers_on_enabled_hosts(conn)?
     {
-        dropped = drivers
-            .iter()
-            .copied()
-            .filter(|driver| !hosted.contains(*driver))
-            .collect();
-        drivers.retain(|driver| hosted.contains(*driver));
+        let is_hosted = |driver: &str| {
+            let lookup = if driver == DRIVER_SLUG_OPENROUTER_ERGO {
+                DRIVER_SLUG_OPENROUTER
+            } else {
+                driver
+            };
+            hosted.contains(lookup)
+        };
+        dropped = drivers.iter().copied().filter(|driver| !is_hosted(driver)).collect();
+        drivers.retain(|driver| is_hosted(driver));
     }
     Ok(dropped)
 }
@@ -971,12 +1025,19 @@ fn capability_fallback_still_targets_driver_conn(
     };
     let mut eligible = eligible_drivers_for(&task_kind, &exec_kind, None, false);
     filter_by_enabled_hosts(conn, &mut eligible)?;
-    let mut capable = boss_engine_driver::DriverRegistry::shared().eligible_drivers_for_kind(
+    let registry = boss_engine_driver::DriverRegistry::shared();
+    let mut capable = registry.eligible_drivers_for_kind(
         &task_kind,
         Some(&exec_kind),
         &DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER,
     );
+    include_ergo_if_bedrock_eligible(registry, &DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER, &mut capable);
     let mut launchable_capable = eligible_drivers_for(&task_kind, &exec_kind, None, false);
+    if !openrouter_ergo_traffic_allowed(conn)? {
+        eligible.retain(|slug| *slug != DRIVER_SLUG_OPENROUTER_ERGO);
+        launchable_capable.retain(|slug| *slug != DRIVER_SLUG_OPENROUTER_ERGO);
+        capable.retain(|slug| *slug != DRIVER_SLUG_OPENROUTER_ERGO);
+    }
     if !bedrock_traffic_allocation_enabled(conn)? {
         eligible.retain(|slug| *slug != DRIVER_SLUG_BEDROCK);
         launchable_capable.retain(|slug| *slug != DRIVER_SLUG_BEDROCK);
@@ -1370,13 +1431,17 @@ pub(crate) fn decide_execution_driver_for_probe(
         // for a product default on a tier row, has a dedicated tier model.
         let exhausted =
             crate::driver_exhaustion::available_drivers_with_model(conn, &[driver], probe, model_override)?.exhausted;
+        let mut decision = DriverDecision::explicit(driver.to_owned());
+        if driver == DRIVER_SLUG_OPENROUTER {
+            decision.model = model_override.map(str::to_owned);
+        }
         return enforce_concurrency_limit(
             conn,
             work_item_id,
             task_kind.as_ref().ok(),
             &[],
             probe,
-            ProbeDriverRouting::new(DriverDecision::explicit(driver.to_owned()), exhausted),
+            ProbeDriverRouting::new(decision, exhausted),
         );
     }
     if task_pin.is_some() || product_pin.is_some() {
@@ -1571,6 +1636,10 @@ fn allocate_from_task_kind(
     if !openrouter_allowed {
         eligible.retain(|driver| *driver != DRIVER_SLUG_OPENROUTER);
     }
+    let openrouter_ergo_allowed = openrouter_ergo_traffic_allowed(conn)?;
+    if !openrouter_ergo_allowed {
+        eligible.retain(|driver| *driver != DRIVER_SLUG_OPENROUTER_ERGO);
+    }
     let trial = trial_assignment(conn, work_item_id, &kind, &task_kind, &eligible)?;
     if let Some(assignment) = trial
         .as_ref()
@@ -1600,14 +1669,17 @@ fn allocate_from_task_kind(
     // Inspect the capability gate alone: a model override, tier restriction,
     // disabled launch, or quota exhaustion must not turn ordinary work into
     // a pin to a zero-share driver. Never substitute an incapable driver.
-    let mut capable = boss_engine_driver::DriverRegistry::shared().eligible_drivers_for_kind(
-        &task_kind,
-        Some(&kind),
-        &DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER,
-    );
+    let registry = boss_engine_driver::DriverRegistry::shared();
+    let mut capable =
+        registry.eligible_drivers_for_kind(&task_kind, Some(&kind), &DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER);
+    include_ergo_if_bedrock_eligible(registry, &DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER, &mut capable);
     if !openrouter_allowed {
         launchable_capable.retain(|driver| *driver != DRIVER_SLUG_OPENROUTER);
         capable.retain(|driver| *driver != DRIVER_SLUG_OPENROUTER);
+    }
+    if !openrouter_ergo_allowed {
+        launchable_capable.retain(|driver| *driver != DRIVER_SLUG_OPENROUTER_ERGO);
+        capable.retain(|driver| *driver != DRIVER_SLUG_OPENROUTER_ERGO);
     }
     if let Some(driver) = sole_capable_driver(&capable, &launchable_capable, &eligible, zero_share_capability_fallback)
     {
@@ -1679,7 +1751,7 @@ fn allocate_from_task_kind(
         (filtered.available, filtered.exhausted)
     };
     let exclusions = split.zero_share_exclusions_among(&eligible);
-    let driver = allocate_among(split, work_item_id, &task_kind, &eligible).map_err(|err| {
+    let share = allocate_among(split, work_item_id, &task_kind, &eligible).map_err(|err| {
         let mut parts = vec![err.to_string()];
         if !exclusions.is_empty() {
             parts.push(exclusions.join("; "));
@@ -1689,22 +1761,26 @@ fn allocate_from_task_kind(
         }
         allocation_refused_with_split(parts.join("; "), split)
     })?;
+    let (driver, model) = execution_target_for_share(share);
+    let mut decision = DriverDecision::allocated(driver, split);
+    decision.model = model;
     enforce_concurrency_limit(
         conn,
         work_item_id,
         Some(&task_kind),
         &eligible,
         probe,
-        ProbeDriverRouting::new(DriverDecision::allocated(driver, split), exhausted_drivers),
+        ProbeDriverRouting::new(decision, exhausted_drivers),
     )
     .map(|routing| stamp_trial(routing, trial))
 }
 
 /// When allocation (or a pin) chose a concurrency-capped driver (Kiro,
-/// Bedrock or OpenRouter) and its cap is full, overflow unpinned Kiro and
-/// Bedrock launches onto remaining eligible uncapped drivers, else hold.
-/// Explicit pins and sole-capability choices cannot overflow. OpenRouter work
-/// over its maximum always waits, so its configured share is what runs there.
+/// Bedrock, OpenRouter DeepSeek or OpenRouter Ergo) and its cap is full,
+/// overflow unpinned Kiro, Bedrock and OpenRouter Ergo launches onto remaining
+/// eligible uncapped drivers, else hold. Explicit pins and sole-capability
+/// choices cannot overflow. OpenRouter DeepSeek work over its maximum still
+/// waits, so its configured share is what runs there.
 fn enforce_concurrency_limit(
     conn: &Connection,
     work_item_id: &str,
@@ -1716,7 +1792,15 @@ fn enforce_concurrency_limit(
     let Some(driver) = routing.decision.driver.as_deref() else {
         return Ok(routing);
     };
+    let is_ergo = driver == DRIVER_SLUG_OPENROUTER
+        && routing
+            .decision
+            .model
+            .as_deref()
+            .and_then(boss_engine_driver::opencode::openrouter_models::find)
+            .is_some_and(|def| def.spec.id == boss_engine_driver::opencode::openrouter_models::ERGO_MODEL);
     let capped_driver = match driver {
+        DRIVER_SLUG_OPENROUTER if is_ergo => DRIVER_SLUG_OPENROUTER_ERGO,
         DRIVER_SLUG_OPENROUTER => DRIVER_SLUG_OPENROUTER,
         DRIVER_SLUG_KIRO => DRIVER_SLUG_KIRO,
         DRIVER_SLUG_BEDROCK => DRIVER_SLUG_BEDROCK,
@@ -1739,7 +1823,7 @@ fn enforce_concurrency_limit(
             }
         }
         if let Some(kind) = task_kind
-            && let Ok(overflow) = allocate_among(
+            && let Ok(overflow_share) = allocate_among(
                 routing.decision.split_at_decision.unwrap_or_default(),
                 work_item_id,
                 kind,
@@ -1747,8 +1831,11 @@ fn enforce_concurrency_limit(
             )
         {
             let split = routing.decision.split_at_decision.unwrap_or_default();
+            let (overflow_driver, overflow_model) = execution_target_for_share(overflow_share);
+            let mut decision = DriverDecision::allocation_overflow(overflow_driver, split);
+            decision.model = overflow_model;
             return Ok(ProbeDriverRouting::with_overflow(
-                DriverDecision::allocation_overflow(overflow, split),
+                decision,
                 routing.exhausted_drivers,
                 capped_driver,
             ));
@@ -1931,6 +2018,16 @@ pub(crate) fn record_execution_driver_decision_with_overflow(
                             ));
                         }
                     }
+                    if driver == DRIVER_SLUG_OPENROUTER || driver == DRIVER_SLUG_OPENROUTER_ERGO {
+                        let budget =
+                            crate::openrouter_budget::evaluate(conn, now, crate::openrouter_budget::WeekZone::Local);
+                        if budget.held {
+                            exclusions.push(format!(
+                                "{driver}: {}",
+                                budget.reason.as_deref().unwrap_or("weekly dollar limit reached")
+                            ));
+                        }
+                    }
                     if let Some(until) = crate::driver_exhaustion::driver_blocking_until(&entries, driver, None, now) {
                         exclusions.push(format!(
                             "{driver}: quota exhausted until {}",
@@ -1983,14 +2080,21 @@ pub(crate) fn record_execution_driver_decision_with_overflow(
     };
     conn.execute(
         "INSERT INTO execution_driver_decisions
-            (execution_id, work_item_id, driver, reason, split_at_decision, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            (execution_id, work_item_id, driver, reason, split_at_decision, created_at, model)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT(execution_id) DO UPDATE SET
             work_item_id = excluded.work_item_id,
             driver = excluded.driver,
             reason = excluded.reason,
             split_at_decision = excluded.split_at_decision,
-            created_at = excluded.created_at",
+            created_at = excluded.created_at,
+            model = COALESCE(
+                excluded.model,
+                CASE WHEN (SELECT model FROM work_executions WHERE id = excluded.execution_id) IS NOT NULL
+                     THEN execution_driver_decisions.model
+                     ELSE NULL
+                END
+            )",
         params![
             execution_id,
             work_item_id,
@@ -1998,6 +2102,7 @@ pub(crate) fn record_execution_driver_decision_with_overflow(
             decision.reason,
             split_json,
             now,
+            decision.model,
         ],
     )?;
     stamp_allocated_driver(conn, execution_id, decision)?;
@@ -2478,6 +2583,8 @@ mod levels_tests;
 #[cfg(test)]
 mod launch_tests;
 
+#[cfg(test)]
+mod openrouter_ergo_tests;
 #[cfg(test)]
 mod openrouter_limit_tests;
 #[cfg(test)]

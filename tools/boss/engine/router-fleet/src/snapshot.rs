@@ -10,8 +10,8 @@ use boss_engine_router::{
 };
 use boss_protocol::{
     CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX, DRIVER_SLUG_AGY, DRIVER_SLUG_AGY_3P, DRIVER_SLUG_BEDROCK,
-    DRIVER_SLUG_KIRO, DRIVER_SLUG_OPENROUTER, DriverQuotaEntry, DriverQuotaLimit, DriverQuotaOutcome,
-    DriverQuotaWindow, DriverTrafficSplit, ExecutionKind, MINUTES_PER_WEEK, TaskKind,
+    DRIVER_SLUG_KIRO, DRIVER_SLUG_OPENROUTER, DRIVER_SLUG_OPENROUTER_ERGO, DriverQuotaEntry, DriverQuotaLimit,
+    DriverQuotaOutcome, DriverQuotaWindow, DriverTrafficSplit, ExecutionKind, MINUTES_PER_WEEK, TaskKind,
 };
 use boss_work_db::{
     CLI_ADMISSION_RETRY_SECS, CONCURRENCY_RECHECK_SECS, RouterFleetInputs, RouterFleetLive, RouterFleetQueued, WorkDb,
@@ -31,13 +31,21 @@ pub fn load_fleet_snapshot(db: &WorkDb, now_epoch_s: i64) -> Result<FleetSnapsho
     ))
 }
 
+/// The traffic shares that are drivers of their own. `openrouter-ergo` is a
+/// share of the `openrouter` driver, so it gets no entry.
+pub(crate) fn fleet_drivers() -> impl Iterator<Item = &'static &'static str> {
+    DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER
+        .iter()
+        .filter(|slug| **slug != DRIVER_SLUG_OPENROUTER_ERGO)
+}
+
 pub(crate) fn map_fleet_snapshot(inputs: RouterFleetInputs, now_epoch_s: i64) -> FleetSnapshot {
     let finished_indices = build_finished_indices(&inputs.finished);
     let live_by_driver = group_live_by_driver(&inputs.live);
     let samples_by_driver = group_samples_by_driver(&inputs.quota_samples);
 
     let mut drivers = BTreeMap::new();
-    for slug in &DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
+    for slug in fleet_drivers() {
         drivers.insert(
             (*slug).to_owned(),
             DriverState {
@@ -85,7 +93,7 @@ pub(crate) fn driver_enabled(inputs: &RouterFleetInputs, driver: &str) -> bool {
     }
     match driver {
         DRIVER_SLUG_BEDROCK => inputs.bedrock_traffic_allocation,
-        DRIVER_SLUG_OPENROUTER => inputs.openrouter_traffic_allocation,
+        DRIVER_SLUG_OPENROUTER | DRIVER_SLUG_OPENROUTER_ERGO => inputs.openrouter_traffic_allocation,
         _ => true,
     }
 }

@@ -124,7 +124,7 @@ fn ref_map_fleet_snapshot(inputs: &RouterFleetInputs, excluding: Option<&str>, n
     let live_owned: Vec<RouterFleetLive> = live.into_iter().cloned().collect();
 
     let mut drivers = BTreeMap::new();
-    for slug in &DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
+    for slug in crate::snapshot::fleet_drivers() {
         let share = inputs.traffic_split.share_for(slug).unwrap_or(0);
         let enabled = if share == 0 {
             false
@@ -564,6 +564,7 @@ fn generate_inputs(seed: u64, base_now: i64) -> RouterFleetInputs {
             kiro: 10,
             bedrock: 5,
             openrouter: 5,
+            openrouter_ergo: 0,
         })
         .bedrock_traffic_allocation(rng.chance(1, 2))
         .openrouter_traffic_allocation(rng.chance(1, 2))
@@ -643,6 +644,7 @@ fn prepared_snapshot_excludes_agy_3p_and_concurrency_slots_identically() {
             kiro: 10,
             bedrock: 5,
             openrouter: 5,
+            openrouter_ergo: 0,
         })
         .bedrock_traffic_allocation(true)
         .openrouter_traffic_allocation(true)

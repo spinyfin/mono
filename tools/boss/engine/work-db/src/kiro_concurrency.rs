@@ -1025,6 +1025,7 @@ pub(crate) fn at_limit_for_driver(
 ) -> Result<bool> {
     match driver {
         boss_protocol::DRIVER_SLUG_OPENROUTER => crate::openrouter_concurrency::at_limit(conn, execution_id),
+        boss_protocol::DRIVER_SLUG_OPENROUTER_ERGO => crate::openrouter_concurrency::ergo_at_limit(conn, execution_id),
         DRIVER_SLUG_KIRO => Ok(at_limit(conn, execution_id, now)?.is_some()),
         DRIVER_SLUG_BEDROCK => {
             if !bedrock_concurrency_cap_enabled(conn)? {
@@ -1155,6 +1156,7 @@ pub(crate) fn wait_for_headroom(split: Option<DriverTrafficSplit>, now: i64) -> 
 pub(crate) fn wait_for_headroom_for(driver: &str, split: Option<DriverTrafficSplit>, now: i64) -> DriverAllocationWait {
     match driver {
         boss_protocol::DRIVER_SLUG_OPENROUTER => DriverAllocationWait::openrouter_concurrency(split, now),
+        boss_protocol::DRIVER_SLUG_OPENROUTER_ERGO => DriverAllocationWait::openrouter_ergo_concurrency(split, now),
         DRIVER_SLUG_BEDROCK => DriverAllocationWait::bedrock_concurrency(split, now),
         _ => wait_for_headroom(split, now),
     }

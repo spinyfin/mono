@@ -469,14 +469,16 @@ enum LiveStatusAction {
 
 #[derive(Subcommand, Debug)]
 enum DispatchAction {
-    /// Show or set the eight-way driver traffic split. 0% is off for allocated work.
-    /// The OpenRouter share applies among small coding tasks and small
-    /// revisions of implementation tasks only (standard reasoning, trivial or
-    /// small effort, excluding CI fixes and conflict repairs), so 5% means
-    /// about 5% of those, not of all work.
+    /// Show or set the nine-way driver traffic split. 0% is off for allocated work.
+    /// The `openrouter` (DeepSeek V4.1 Flash) share applies among small coding
+    /// tasks and small revisions of implementation tasks only (standard
+    /// reasoning, trivial or small effort, excluding CI fixes and conflict
+    /// repairs).
+    /// The `openrouter-ergo` (Amazon Ergo 1.0) share takes the same work Bedrock
+    /// is allowed.
     TrafficSplit {
-        /// Set the eight-way split, e.g. `--set grok=10,claude=60,codex=30,agy=0,agy-3p=0`.
-        #[arg(long, value_name = "DRIVER=PCT,...", conflicts_with_all = ["grok", "claude", "codex", "agy", "agy_3p", "kiro", "bedrock", "openrouter"])]
+        /// Set the nine-way split, e.g. `--set grok=10,claude=60,codex=30,agy=0,agy-3p=0`.
+        #[arg(long, value_name = "DRIVER=PCT,...", conflicts_with_all = ["grok", "claude", "codex", "agy", "agy_3p", "kiro", "bedrock", "openrouter", "openrouter_ergo"])]
         set: Option<String>,
         /// Set the Grok share percentage (omitted drivers default to 0).
         #[arg(long)]
@@ -498,11 +500,14 @@ enum DispatchAction {
         /// Set the Bedrock share percentage (omitted drivers default to 0).
         #[arg(long)]
         bedrock: Option<u8>,
-        /// Set the OpenRouter share percentage, of small coding tasks and small revisions only (omitted drivers default to 0).
+        /// Set the OpenRouter DeepSeek V4.1 Flash share percentage, of small coding tasks and small revisions only (omitted drivers default to 0).
         #[arg(long)]
         openrouter: Option<u8>,
+        /// Set the OpenRouter Amazon Ergo 1.0 share percentage, taking the same work Bedrock is allowed (omitted drivers default to 0).
+        #[arg(long = "openrouter-ergo")]
+        openrouter_ergo: Option<u8>,
         /// Set one driver's level (`off`, `a_little`, `normal`, `a_lot`), e.g. `--level grok=a_lot`.
-        #[arg(long, value_name = "DRIVER=LEVEL", conflicts_with_all = ["set", "grok", "claude", "codex", "agy", "agy_3p", "kiro", "bedrock", "openrouter"])]
+        #[arg(long, value_name = "DRIVER=LEVEL", conflicts_with_all = ["set", "grok", "claude", "codex", "agy", "agy_3p", "kiro", "bedrock", "openrouter", "openrouter_ergo"])]
         level: Option<String>,
     },
     /// Show or override per-driver short-window concurrency pacing caps.
@@ -654,10 +659,19 @@ enum DispatchAction {
         #[arg(long)]
         set: Option<u32>,
     },
-    /// Get or set the largest number of concurrent OpenRouter workers (1-8,
-    /// default 1). Work over the maximum waits. Lowering it stops no running
-    /// worker. With no `--set`, prints the maximum.
+    /// Get or set the largest number of concurrent OpenRouter DeepSeek workers
+    /// (1-8, default 1). Work over the maximum waits. Lowering it stops no
+    /// running worker. With no `--set`, prints the maximum and active workers.
     OpenrouterConcurrency {
+        /// Set the maximum; the engine refuses values outside its bounds.
+        #[arg(long)]
+        set: Option<u32>,
+    },
+    /// Get or set the largest number of concurrent OpenRouter Ergo workers
+    /// (1-8, default 2). Unpinned work over the maximum overflows to other
+    /// eligible drivers. Lowering it stops no running worker. With no `--set`,
+    /// prints the maximum and active workers.
+    OpenrouterErgoConcurrency {
         /// Set the maximum; the engine refuses values outside its bounds.
         #[arg(long)]
         set: Option<u32>,
@@ -1570,6 +1584,9 @@ async fn dispatch(cli: Cli) -> Result<()> {
             action: DispatchAction::OpenrouterConcurrency { set },
         } => openrouter_concurrency::run(&cli.socket_path, cli.json, set).await,
         Command::Dispatch {
+            action: DispatchAction::OpenrouterErgoConcurrency { set },
+        } => openrouter_concurrency::run_ergo(&cli.socket_path, cli.json, set).await,
+        Command::Dispatch {
             action:
                 DispatchAction::TrafficSplit {
                     set,
@@ -1581,6 +1598,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     kiro,
                     bedrock,
                     openrouter,
+                    openrouter_ergo,
                     level,
                 },
         } => {
@@ -1597,6 +1615,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     .maybe_kiro(kiro)
                     .maybe_bedrock(bedrock)
                     .maybe_openrouter(openrouter)
+                    .maybe_openrouter_ergo(openrouter_ergo)
                     .maybe_level(level)
                     .build(),
             )

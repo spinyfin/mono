@@ -6,9 +6,9 @@ use boss_engine_router_fleet::load_fleet_snapshot;
 use boss_protocol::{
     CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX, ClaudeUsageCredits, CreateChoreInput, CreateExecutionInput,
     CreateProductInput, DRIVER_SLUG_AGY, DRIVER_SLUG_AGY_3P, DRIVER_SLUG_BEDROCK, DRIVER_SLUG_CLAUDE,
-    DRIVER_SLUG_CODEX, DRIVER_SLUG_GROK, DRIVER_SLUG_KIRO, DriverCreditState, DriverQuotaEntry, DriverQuotaFailureKind,
-    DriverQuotaLimit, DriverQuotaOutcome, DriverQuotaReading, DriverQuotaSnapshot, DriverQuotaWindow,
-    DriverTrafficSplit, ExecutionKind, ExecutionStatus,
+    DRIVER_SLUG_CODEX, DRIVER_SLUG_GROK, DRIVER_SLUG_KIRO, DRIVER_SLUG_OPENROUTER_ERGO, DriverCreditState,
+    DriverQuotaEntry, DriverQuotaFailureKind, DriverQuotaLimit, DriverQuotaOutcome, DriverQuotaReading,
+    DriverQuotaSnapshot, DriverQuotaWindow, DriverTrafficSplit, ExecutionKind, ExecutionStatus,
 };
 use boss_work_db::{CLI_ADMISSION_RETRY_SECS, WorkDb};
 use boss_work_db_fixtures::WorkDbFixtures;
@@ -30,6 +30,7 @@ fn all_on_split() -> DriverTrafficSplit {
         kiro: 10,
         bedrock: 10,
         openrouter: 5,
+        openrouter_ergo: 0,
     }
 }
 
@@ -177,7 +178,11 @@ fn empty_store_lists_every_fleet_driver_without_windows_or_holds() {
     let db = open_db();
     let now = now();
     let fleet = load_fleet_snapshot(&db, now).unwrap();
-    for slug in &DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
+    // `openrouter-ergo` is a share of the `openrouter` driver, not a driver.
+    for slug in DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER
+        .iter()
+        .filter(|slug| **slug != DRIVER_SLUG_OPENROUTER_ERGO)
+    {
         let state = &fleet.drivers[*slug];
         assert!(state.enabled, "{slug}");
         assert!(state.windows.is_empty(), "{slug}");

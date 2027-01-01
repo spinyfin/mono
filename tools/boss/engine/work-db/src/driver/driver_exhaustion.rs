@@ -168,6 +168,10 @@ pub struct DriverAvailability {
     pub bedrock_budget: Option<boss_protocol::BedrockMonthlyBudgetStatus>,
     pub openrouter_budget: Option<boss_protocol::OpenRouterWeeklyBudgetStatus>,
     pub openrouter_max_workers: Option<boss_protocol::OpenRouterMaxWorkersSetting>,
+    pub openrouter_ergo_max_workers: Option<boss_protocol::OpenRouterMaxWorkersSetting>,
+    pub openrouter_deepseek_qualification: Option<boss_protocol::OpenRouterDeepSeekQualificationWindow>,
+    #[builder(default)]
+    pub openrouter_host_throttling: Vec<boss_protocol::OpenRouterHostThrottleStats>,
     #[builder(default)]
     pub pacing: Vec<boss_protocol::DriverPacingStatus>,
 }
@@ -184,8 +188,26 @@ impl DriverAvailability {
             bedrock_budget: self.bedrock_budget.clone(),
             openrouter_budget: self.openrouter_budget.clone(),
             openrouter_max_workers: self.openrouter_max_workers,
+            openrouter_ergo_max_workers: self.openrouter_ergo_max_workers,
+            openrouter_deepseek_qualification: self.openrouter_deepseek_qualification,
+            openrouter_host_throttling: self.openrouter_host_throttling.clone(),
             pacing: self.pacing.clone(),
         }
+    }
+}
+
+fn is_openrouter_share(driver: &str) -> bool {
+    matches!(
+        driver,
+        boss_protocol::DRIVER_SLUG_OPENROUTER | boss_protocol::DRIVER_SLUG_OPENROUTER_ERGO
+    )
+}
+
+fn execution_driver_owner(driver: &str) -> &str {
+    if driver == boss_protocol::DRIVER_SLUG_OPENROUTER_ERGO {
+        boss_protocol::DRIVER_SLUG_OPENROUTER
+    } else {
+        driver
     }
 }
 
@@ -797,15 +819,17 @@ pub(crate) fn available_drivers<'a>(
         .then(|| crate::bedrock_budget::active_wait(conn, now, None, probe))
         .flatten();
     let openrouter_budget_wait = drivers
-        .contains(&boss_protocol::DRIVER_SLUG_OPENROUTER)
+        .iter()
+        .any(|d| is_openrouter_share(d))
         .then(|| crate::openrouter_budget::active_wait(conn, now, None))
         .flatten();
     let (available, exhausted): (Vec<_>, Vec<_>) = drivers.iter().copied().partition(|driver| {
+        let owner = execution_driver_owner(driver);
         !(*driver == boss_protocol::DRIVER_SLUG_BEDROCK && bedrock_budget_wait.is_some())
-            && !(*driver == boss_protocol::DRIVER_SLUG_OPENROUTER && openrouter_budget_wait.is_some())
-            && !credentials.contains_key(crate::driver_credentials::credential_owner(driver))
-            && !refusals.contains_key(*driver)
-            && driver_blocking_until(&entries, driver, probe, now).is_none()
+            && !(is_openrouter_share(driver) && openrouter_budget_wait.is_some())
+            && !credentials.contains_key(crate::driver_credentials::credential_owner(owner))
+            && !refusals.contains_key(owner)
+            && driver_blocking_until(&entries, owner, probe, now).is_none()
     });
     let exhausted = exhausted.into_iter().map(str::to_owned).collect();
     if available.is_empty() && !drivers.is_empty() {
@@ -817,11 +841,11 @@ pub(crate) fn available_drivers<'a>(
         let openrouter_budget_until = openrouter_budget_wait.as_ref().map(|w| w.until_epoch_s);
         return Err(DriverAllocationWait::builder()
             .drivers(drivers.iter().map(|s| (*s).to_owned()).collect())
-            .credentials(
-                drivers
-                    .iter()
-                    .any(|driver| credentials.contains_key(crate::driver_credentials::credential_owner(driver))),
-            )
+            .credentials(drivers.iter().any(|driver| {
+                credentials.contains_key(crate::driver_credentials::credential_owner(execution_driver_owner(
+                    driver,
+                )))
+            }))
             .maybe_admission(admission_hold(drivers, &refusals))
             .maybe_bedrock_budget(budget_reason)
             .maybe_openrouter_budget(openrouter_budget_reason)
@@ -829,7 +853,8 @@ pub(crate) fn available_drivers<'a>(
                 drivers
                     .iter()
                     .filter_map(|d| {
-                        if *d == boss_protocol::DRIVER_SLUG_OPENROUTER
+                        let owner = execution_driver_owner(d);
+                        if is_openrouter_share(d)
                             && let Some(until) = openrouter_budget_until
                         {
                             Some(until)
@@ -837,10 +862,10 @@ pub(crate) fn available_drivers<'a>(
                             && let Some(until) = budget_until
                         {
                             Some(until)
-                        } else if credentials.contains_key(crate::driver_credentials::credential_owner(d)) {
+                        } else if credentials.contains_key(crate::driver_credentials::credential_owner(owner)) {
                             Some(now.saturating_add(CLI_ADMISSION_RETRY_SECS))
                         } else {
-                            driver_blocking_until(&entries, d, probe, now)
+                            driver_blocking_until(&entries, owner, probe, now)
                         }
                     })
                     .min()
@@ -929,15 +954,17 @@ pub(crate) fn available_drivers_for_review_pool<'a>(
         .then(|| crate::bedrock_budget::active_wait(conn, now, None, probe))
         .flatten();
     let openrouter_budget_wait = drivers
-        .contains(&boss_protocol::DRIVER_SLUG_OPENROUTER)
+        .iter()
+        .any(|d| is_openrouter_share(d))
         .then(|| crate::openrouter_budget::active_wait(conn, now, None))
         .flatten();
     let (available, exhausted): (Vec<_>, Vec<_>) = drivers.iter().copied().partition(|driver| {
+        let owner = execution_driver_owner(driver);
         !(*driver == boss_protocol::DRIVER_SLUG_BEDROCK && bedrock_budget_wait.is_some())
-            && !(*driver == boss_protocol::DRIVER_SLUG_OPENROUTER && openrouter_budget_wait.is_some())
-            && !credentials.contains_key(crate::driver_credentials::credential_owner(driver))
-            && !refusals.contains_key(*driver)
-            && driver_refusal_blocking_until(&entries, driver, probe, now).is_none()
+            && !(is_openrouter_share(driver) && openrouter_budget_wait.is_some())
+            && !credentials.contains_key(crate::driver_credentials::credential_owner(owner))
+            && !refusals.contains_key(owner)
+            && driver_refusal_blocking_until(&entries, owner, probe, now).is_none()
     });
     let exhausted = exhausted.into_iter().map(str::to_owned).collect();
     if available.is_empty() && !drivers.is_empty() {
@@ -961,7 +988,8 @@ pub(crate) fn available_drivers_for_review_pool<'a>(
                 drivers
                     .iter()
                     .filter_map(|d| {
-                        if *d == boss_protocol::DRIVER_SLUG_OPENROUTER
+                        let owner = execution_driver_owner(d);
+                        if is_openrouter_share(d)
                             && let Some(until) = openrouter_budget_until
                         {
                             Some(until)
@@ -969,10 +997,10 @@ pub(crate) fn available_drivers_for_review_pool<'a>(
                             && let Some(until) = budget_until
                         {
                             Some(until)
-                        } else if credentials.contains_key(crate::driver_credentials::credential_owner(d)) {
+                        } else if credentials.contains_key(crate::driver_credentials::credential_owner(owner)) {
                             Some(now.saturating_add(CLI_ADMISSION_RETRY_SECS))
                         } else {
-                            driver_refusal_blocking_until(&entries, d, probe, now)
+                            driver_refusal_blocking_until(&entries, owner, probe, now)
                         }
                     })
                     .min()
@@ -1120,25 +1148,29 @@ fn apply_openrouter_model_hold(
     if !crate::driver_allocation::openrouter_model_scoped_holds_enabled(conn)? {
         return Ok(None);
     }
-    if !available.contains(&boss_protocol::DRIVER_SLUG_OPENROUTER) {
-        return Ok(None);
-    }
     let entries = load_exhaustion(conn)?;
     let Some(entry) = entries.get(boss_protocol::DRIVER_SLUG_OPENROUTER) else {
         return Ok(None);
     };
-    let model = canonical_openrouter_model(candidate_model);
-    let Some(hold) = entry.model_holds.get(model).filter(|hold| hold.until_epoch_s > now) else {
-        return Ok(None);
-    };
-    available.retain(|driver| *driver != boss_protocol::DRIVER_SLUG_OPENROUTER);
-    if !exhausted
-        .iter()
-        .any(|driver| driver == boss_protocol::DRIVER_SLUG_OPENROUTER)
-    {
-        exhausted.push(boss_protocol::DRIVER_SLUG_OPENROUTER.to_owned());
-    }
-    Ok(Some(hold.until_epoch_s))
+    // Each OpenRouter share runs its own model, so a hold removes only the
+    // share whose model it names.
+    let mut earliest = None;
+    available.retain(|driver| {
+        let model = match *driver {
+            boss_protocol::DRIVER_SLUG_OPENROUTER => canonical_openrouter_model(candidate_model),
+            boss_protocol::DRIVER_SLUG_OPENROUTER_ERGO => boss_engine_driver::opencode::openrouter_models::ERGO_MODEL,
+            _ => return true,
+        };
+        let Some(hold) = entry.model_holds.get(model).filter(|hold| hold.until_epoch_s > now) else {
+            return true;
+        };
+        if !exhausted.iter().any(|held| held == driver) {
+            exhausted.push((*driver).to_owned());
+        }
+        earliest = Some(earliest.map_or(hold.until_epoch_s, |until: i64| until.min(hold.until_epoch_s)));
+        false
+    });
+    Ok(earliest)
 }
 
 /// Returns whether the stored availability changed (a probe was reserved or
@@ -1313,6 +1345,17 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
                 }
             }
         }
+        if driver == boss_protocol::DRIVER_SLUG_OPENROUTER_ERGO {
+            let owner = execution_driver_owner(driver);
+            if refusals.contains_key(owner)
+                || active_hold(&entries, owner, None, now)
+                    .is_some_and(|entry| !crate::kiro_concurrency::is_kiro_credit_rate_entry(owner, entry))
+            {
+                continue;
+            }
+            available.push(driver);
+            continue;
+        }
         if let Some(entry) = active_hold(&entries, driver, None, now)
             && !crate::kiro_concurrency::is_kiro_credit_rate_entry(driver, entry)
         {
@@ -1356,7 +1399,11 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
         let Some(failure) = credentials.get(crate::driver_credentials::credential_owner(driver)) else {
             continue;
         };
-        available.retain(|candidate| *candidate != driver);
+        if driver == boss_protocol::DRIVER_SLUG_OPENROUTER {
+            available.retain(|candidate| !is_openrouter_share(candidate));
+        } else {
+            available.retain(|candidate| *candidate != driver);
+        }
         blocked.retain(|block| block.driver != driver);
         exclusions.push(if driver == boss_protocol::DRIVER_SLUG_OPENROUTER {
             "OpenRouter excluded: API key missing; add it in Settings".to_owned()
@@ -1380,8 +1427,12 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
         exclusions.push("bedrock excluded: traffic allocation disabled".to_owned());
     }
     if !crate::driver_allocation::openrouter_traffic_allocation_enabled(conn)? {
-        available.retain(|driver| *driver != boss_protocol::DRIVER_SLUG_OPENROUTER);
+        available.retain(|driver| !is_openrouter_share(driver));
         exclusions.push("openrouter excluded: traffic allocation disabled".to_owned());
+    }
+    if !crate::driver_allocation::openrouter_response_host_check_enabled(conn)? {
+        available.retain(|driver| *driver != boss_protocol::DRIVER_SLUG_OPENROUTER_ERGO);
+        exclusions.push("openrouter-ergo excluded: response host check disabled".to_owned());
     }
     let bedrock_budget = crate::bedrock_budget::evaluate(conn, now);
     if bedrock_budget.held {
@@ -1396,7 +1447,7 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
     }
     let openrouter_budget = crate::openrouter_budget::evaluate(conn, now, crate::openrouter_budget::WeekZone::Local);
     if openrouter_budget.held {
-        available.retain(|driver| *driver != boss_protocol::DRIVER_SLUG_OPENROUTER);
+        available.retain(|driver| !is_openrouter_share(driver));
         exclusions.push(format!(
             "openrouter excluded: {}",
             openrouter_budget
@@ -1409,7 +1460,8 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
         && let Some(hosted) = crate::host_storage::hosted_drivers_on_enabled_hosts(conn)?
     {
         for driver in boss_protocol::DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
-            if configured.share_for(driver).is_some_and(|share| share > 0) && !hosted.contains(driver) {
+            let lookup = execution_driver_owner(driver);
+            if configured.share_for(driver).is_some_and(|share| share > 0) && !hosted.contains(lookup) {
                 available.retain(|candidate| *candidate != driver);
                 exclusions.push(crate::driver_allocation::host_capability_exclusion(driver));
             }
@@ -1450,6 +1502,10 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
     let bedrock_concurrency = crate::kiro_concurrency::bedrock_limit_status(conn)?;
     let bedrock_max_workers = crate::kiro_concurrency::bedrock_max_workers_setting(conn)?;
     let openrouter_max_workers = crate::openrouter_concurrency::max_workers_setting(conn)?;
+    let openrouter_ergo_max_workers = crate::openrouter_concurrency::ergo_max_workers_setting(conn)?;
+    let openrouter_deepseek_qualification =
+        crate::driver_allocation::openrouter_eligibility::recent_deepseek_qualification(conn, now)?;
+    let openrouter_host_throttling = crate::openrouter_budget::recent_host_throttling(conn, now)?;
     Ok(DriverAvailability::builder()
         .configured(configured)
         .maybe_effective(effective)
@@ -1462,6 +1518,9 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
         .bedrock_budget(bedrock_budget)
         .openrouter_budget(openrouter_budget)
         .openrouter_max_workers(openrouter_max_workers)
+        .openrouter_ergo_max_workers(openrouter_ergo_max_workers)
+        .openrouter_deepseek_qualification(openrouter_deepseek_qualification)
+        .openrouter_host_throttling(openrouter_host_throttling)
         .pacing(pacing)
         .build())
 }

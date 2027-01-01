@@ -536,6 +536,7 @@ fn repeated_claim_retries_and_unchanged_refresh_do_not_rerun_shadow_router() {
         kiro: 0,
         bedrock: 0,
         openrouter: 0,
+        openrouter_ergo: 0,
     };
     if current_driver == "claude" {
         split.claude = 0;

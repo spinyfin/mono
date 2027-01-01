@@ -409,6 +409,12 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: rpc::SetFeatureF
             }
             if name == boss_feature_flags::OPENROUTER_RESPONSE_HOST_CHECK_FLAG {
                 boss_engine_driver::opencode::openrouter::set_host_check_enabled(enabled);
+                if let Err(err) = server_state.work_db.set_metadata(&name, &enabled.to_string()) {
+                    send_work_error(&sink, &request_id, err);
+                    return;
+                }
+                server_state.execution_coordinator.kick();
+                server_state.publish_driver_availability_if_changed().await;
             }
             if name == boss_feature_flags::OPENROUTER_OPENCODE_ACP_FLAG {
                 boss_engine_driver::opencode::openrouter::set_enabled(enabled);
@@ -911,6 +917,12 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: rpc::UnsetFeat
             }
             if name == boss_feature_flags::OPENROUTER_RESPONSE_HOST_CHECK_FLAG {
                 boss_engine_driver::opencode::openrouter::set_host_check_enabled(enabled);
+                if let Err(err) = server_state.work_db.set_metadata(&name, &enabled.to_string()) {
+                    send_work_error(&sink, &request_id, err);
+                    return;
+                }
+                server_state.execution_coordinator.kick();
+                server_state.publish_driver_availability_if_changed().await;
             }
             if name == boss_feature_flags::OPENROUTER_OPENCODE_ACP_FLAG {
                 boss_engine_driver::opencode::openrouter::set_enabled(enabled);
@@ -2055,6 +2067,12 @@ pub(super) async fn handle_set_openrouter_max_workers(ctx: Dispatch, req: rpc::S
     let rpc::SetOpenRouterMaxWorkers { max_workers } = req;
     let stored = ctx.work_db.set_openrouter_max_workers(max_workers);
     finish_max_workers_change(ctx, "openrouter_max_workers", max_workers, stored).await;
+}
+
+pub(super) async fn handle_set_openrouter_ergo_max_workers(ctx: Dispatch, req: rpc::SetOpenRouterErgoMaxWorkers) {
+    let rpc::SetOpenRouterErgoMaxWorkers { max_workers } = req;
+    let stored = ctx.work_db.set_openrouter_ergo_max_workers(max_workers);
+    finish_max_workers_change(ctx, "openrouter_ergo_max_workers", max_workers, stored).await;
 }
 
 /// Audit and publish a stored worker-maximum change, or report its refusal.

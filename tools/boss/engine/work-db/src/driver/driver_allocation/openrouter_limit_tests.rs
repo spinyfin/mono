@@ -226,6 +226,14 @@ fn openrouter_throttle_and_host_refusals_hold_only_the_model_that_failed() {
         assert_eq!(model_hold.until_epoch_s, now + 1800);
         assert_eq!(model_hold.provider_message, signal.provider_message);
         assert!(!held.model_holds.contains_key(DEEPSEEK_FLASH_MODEL));
+        let shares = [
+            boss_protocol::DRIVER_SLUG_OPENROUTER,
+            boss_protocol::DRIVER_SLUG_OPENROUTER_ERGO,
+        ];
+        let filtered =
+            crate::driver_exhaustion::available_drivers_with_model(&db.connect().unwrap(), &shares, None, None)
+                .unwrap();
+        assert_eq!(filtered.available, [boss_protocol::DRIVER_SLUG_OPENROUTER], "{class}");
 
         let deepseek = pinned(&db, &product.id, "deepseek after ergo hold");
         assert!(

@@ -164,12 +164,25 @@ fn eligibility_requires_the_capability_gate_and_launch_implemented() {
         for driver in DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
             // A split may precede a driver's registration. That driver must
             // fail closed until the registry can apply its capability gate.
+            // `openrouter-ergo` is a share, not a registered driver: it takes
+            // Bedrock's work and runs on the `openrouter` driver.
+            let (gate_driver, launch_driver) = if driver == boss_protocol::DRIVER_SLUG_OPENROUTER_ERGO {
+                (
+                    boss_protocol::DRIVER_SLUG_BEDROCK,
+                    boss_protocol::DRIVER_SLUG_OPENROUTER,
+                )
+            } else {
+                (driver, driver)
+            };
             let gate_ok = registry
-                .resolver(driver)
+                .resolver(gate_driver)
                 .is_some_and(|resolver| resolver.check_dispatch(kind, Some(&execution_kind)).is_ok());
             assert_eq!(
                 eligible.contains(&driver),
-                gate_ok && registry.get(driver).is_some_and(|driver| driver.launch_implemented()),
+                gate_ok
+                    && registry
+                        .get(launch_driver)
+                        .is_some_and(|driver| driver.launch_implemented()),
                 "{driver} eligibility for {kind} must require the capability gate and launch_implemented()",
             );
         }

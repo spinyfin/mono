@@ -1231,7 +1231,7 @@ pub async fn compose_worker_spawn(
     } else {
         None
     };
-    let allocated_driver = if is_task_or_chore {
+    let (allocated_driver, allocated_model) = if is_task_or_chore {
         work_db
             .refresh_execution_driver_decision(&execution.id)?
             .filter(|decision| {
@@ -1244,9 +1244,9 @@ pub async fn compose_worker_spawn(
                         | REASON_LEGACY_PERCENTAGE
                 )
             })
-            .and_then(|decision| decision.driver)
+            .map_or((None, None), |decision| (decision.driver, decision.model))
     } else {
-        None
+        (None, None)
     };
     let product_dispatch_preamble = product
         .as_ref()
@@ -1302,13 +1302,18 @@ pub async fn compose_worker_spawn(
             );
         }
     }
+    let effective_row_model_override = row_model_override.clone().or_else(|| {
+        (allocated_driver.as_deref() == Some(boss_protocol::DRIVER_SLUG_OPENROUTER))
+            .then_some(allocated_model.clone())
+            .flatten()
+    });
     let main_pool_params = MainPoolSpawnParams::builder()
         .execution(execution)
         .work_item(work_item)
         .maybe_work_item_kind(work_item_kind)
         .maybe_pool_policy(pool_policy)
         .maybe_row_effort(row_effort)
-        .maybe_row_model_override(row_model_override.as_deref())
+        .maybe_row_model_override(effective_row_model_override.as_deref())
         .maybe_row_driver(row_driver.as_deref())
         .maybe_row_reasoning(row_reasoning)
         .row_design_reasoning_effort_xhigh(row_design_reasoning_effort_xhigh)

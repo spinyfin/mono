@@ -1255,7 +1255,17 @@ SetOffsiteBackup {
 
 #[rpc(reply = DriverTrafficSplitResult, contract = ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny)
             .with_coordinator(CoordinatorAccess::InteractiveConditional), background = false)]
-/// Set the largest number of concurrent OpenRouter workers
+/// Set the largest number of concurrent OpenRouter Ergo workers
+/// (default 2). Unpinned work over the maximum overflows to other
+/// eligible drivers; lowering it stops no running worker. The
+/// engine refuses values outside `1..=upper_bound` of
+/// [`crate::OpenRouterMaxWorkersSetting`] and replies with
+/// [`crate::FrontendEvent::DriverTrafficSplitResult`].
+SetOpenRouterErgoMaxWorkers { max_workers: u32 },
+
+#[rpc(reply = DriverTrafficSplitResult, contract = ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny)
+            .with_coordinator(CoordinatorAccess::InteractiveConditional), background = false)]
+/// Set the largest number of concurrent OpenRouter DeepSeek workers
 /// (default 1). Work over the maximum waits; lowering it stops no
 /// running worker. The engine refuses values outside
 /// `1..=upper_bound` of [`crate::OpenRouterMaxWorkersSetting`] and

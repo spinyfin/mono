@@ -295,6 +295,7 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         SetFeatureFlag => |r| on_heap(|| engine_meta::handle_set_feature_flag(ctx, r)),
         SetLiveStatusEnabled => |r| on_heap(|| live_status::handle_set_live_status_enabled(ctx, r)),
         SetOffsiteBackup => |r| on_heap(|| engine_meta::handle_set_offsite_backup(ctx, r)),
+        SetOpenRouterErgoMaxWorkers => |r| on_heap(|| engine_meta::handle_set_openrouter_ergo_max_workers(ctx, r)),
         SetOpenRouterMaxWorkers => |r| on_heap(|| engine_meta::handle_set_openrouter_max_workers(ctx, r)),
         SetOpenRouterWeeklyBudget => |r| on_heap(|| engine_meta::handle_set_openrouter_weekly_budget(ctx, r)),
         SetProductDefaultDriver => |r| on_heap(|| products::handle_set_product_default_driver(ctx.into_catalog(), r)),

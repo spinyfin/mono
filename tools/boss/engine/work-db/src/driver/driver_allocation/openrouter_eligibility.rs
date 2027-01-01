@@ -95,6 +95,18 @@ pub(super) fn allows(
     if !openrouter_traffic_allocation_enabled(conn)? {
         return Ok(false);
     }
+    qualifies_for_small_coding(conn, work_item_id, kind, task_kind)
+}
+
+/// Pure task-eligibility rule for DeepSeek's small-coding share, independent
+/// of the `openrouter_traffic_allocation` kill switch. Reused by both live
+/// allocation and the 7-day qualification report so the two never drift.
+pub(super) fn qualifies_for_small_coding(
+    conn: &Connection,
+    work_item_id: &str,
+    kind: &ExecutionKind,
+    task_kind: &TaskKind,
+) -> Result<bool> {
     let Some(class) = trial_launch_class(task_kind, kind) else {
         return Ok(false);
     };
@@ -126,4 +138,60 @@ pub(super) fn allows(
         Ok(TaskKind::Task | TaskKind::Chore | TaskKind::Followup | TaskKind::ProjectTask)
     );
     Ok(root_implements)
+}
+
+/// Count how many task/chore/revision launches created in the last 7 days
+/// qualified for DeepSeek's small-coding rule. Uses [`qualifies_for_small_coding`]
+/// directly so the report always matches live dispatch.
+pub(crate) fn recent_deepseek_qualification(
+    conn: &Connection,
+    now_epoch_s: i64,
+) -> Result<boss_protocol::OpenRouterDeepSeekQualificationWindow> {
+    const WINDOW_DAYS: u32 = 7;
+    let cutoff = now_epoch_s.saturating_sub(i64::from(WINDOW_DAYS) * 86_400);
+    let mut stmt = conn.prepare_cached(
+        "SELECT we.work_item_id, we.kind, t.kind, we.created_at
+           FROM work_executions we
+           JOIN tasks t ON t.id = we.work_item_id",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+        ))
+    })?;
+    let mut total_launches = 0u32;
+    let mut qualified_launches = 0u32;
+    for row in rows {
+        let (work_item_id, exec_kind_raw, task_kind_raw, created_at) = row?;
+        let Some(epoch) = boss_engine_utils::iso8601::parse_stored_timestamp(&created_at) else {
+            continue;
+        };
+        if epoch < cutoff {
+            continue;
+        }
+        let (Ok(exec_kind), Ok(task_kind)) = (
+            exec_kind_raw.parse::<ExecutionKind>(),
+            task_kind_raw.parse::<TaskKind>(),
+        ) else {
+            continue;
+        };
+        if trial_launch_class(&task_kind, &exec_kind).is_none() {
+            continue;
+        }
+        if matches!(exec_kind, ExecutionKind::PrReview | ExecutionKind::PrReviewGuide) {
+            continue;
+        }
+        total_launches = total_launches.saturating_add(1);
+        if qualifies_for_small_coding(conn, &work_item_id, &exec_kind, &task_kind)? {
+            qualified_launches = qualified_launches.saturating_add(1);
+        }
+    }
+    Ok(boss_protocol::OpenRouterDeepSeekQualificationWindow {
+        window_days: WINDOW_DAYS,
+        qualified_launches,
+        total_launches,
+    })
 }
