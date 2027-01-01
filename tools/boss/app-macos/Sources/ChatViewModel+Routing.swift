@@ -28,6 +28,26 @@ extension ChatViewModel {
         _ = routeDecisions.receive(decisions, requestId: requestId)
     }
 
+    // MARK: - Capacity tab
+
+    /// One router-state round trip for the Token Usage Capacity tab. The
+    /// report is a point-in-time projection, so a newer request supersedes any
+    /// reply still in flight.
+    func requestRouterState() {
+        guard isConnected else { return }
+        let requestId = engine.sendGetRouterState()
+        guard let generation = routerState.beginRequest(requestId: requestId) else { return }
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 45_000_000_000)
+            guard let self else { return }
+            _ = self.routerState.failOnTimeout(generation: generation)
+        }
+    }
+
+    func receiveRouterState(_ report: RouterStateReport, requestId: String?) {
+        _ = routerState.receive(report, requestId: requestId)
+    }
+
     // MARK: - Work item route section
 
     /// A route section for `workItemId` is on screen. It holds a live
@@ -127,6 +147,7 @@ extension ChatViewModel {
 
     func receiveRouteDecisionError(message: String, requestId: String?) -> Bool {
         if routeDecisions.receiveError(message: message, requestId: requestId) { return true }
+        if routerState.receiveError(message: message, requestId: requestId) { return true }
         guard let requestId,
               let key = executionRoutes.first(where: { $0.value.pendingRequestId == requestId })?.key,
               var state = executionRoutes[key]
@@ -138,6 +159,7 @@ extension ChatViewModel {
 
     func failRouteDecisionsOnDisconnect() {
         routeDecisions.failOnDisconnect()
+        routerState.failOnDisconnect()
         for key in Array(executionRoutes.keys) {
             if var state = executionRoutes[key], state.failOnDisconnect() {
                 executionRoutes[key] = state

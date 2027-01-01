@@ -124,6 +124,7 @@ enum ComponentCaptureRegistry {
         DriverQuotaComponentScene.scene,
         TokenUsageWasteComponentScene.scene,
         TokenUsageRoutingComponentScene.scene,
+        TokenUsageCapacityComponentScene.scene,
         TokenUsageByStageComponentScene.scene,
         TokenUsageOverTimeComponentScene.scene,
         TokenUsageTopRunsComponentScene.scene,

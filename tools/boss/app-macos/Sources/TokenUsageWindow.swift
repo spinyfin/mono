@@ -38,6 +38,7 @@ enum TokenUsageTab: String, CaseIterable, Identifiable {
     case experiments
     case reviewYield
     case routing
+    case capacity
 
     var id: String { rawValue }
     var title: String {
@@ -50,6 +51,7 @@ enum TokenUsageTab: String, CaseIterable, Identifiable {
         case .experiments: return "Experiments"
         case .reviewYield: return "Review yield"
         case .routing: return "Routing"
+        case .capacity: return "Capacity"
         }
     }
 
@@ -157,6 +159,12 @@ enum TokenUsageCaptureScene: String, Equatable, Sendable {
     case routingError = "routing-error"
     /// Routing tab with the first row expanded.
     case routingExpanded = "routing-expanded"
+    /// Capacity tab with a populated router-state report.
+    case capacity
+    /// Capacity tab before the first router-state reply.
+    case capacityEmpty = "capacity-empty"
+    /// Capacity tab after the router-state request failed.
+    case capacityError = "capacity-error"
 
     var isOverTime: Bool {
         switch self {
@@ -211,6 +219,13 @@ enum TokenUsageCaptureScene: String, Equatable, Sendable {
         }
     }
 
+    var isCapacity: Bool {
+        switch self {
+        case .capacity, .capacityEmpty, .capacityError: return true
+        default: return false
+        }
+    }
+
     var initialTab: TokenUsageTab {
         if isOverTime { return .overTime }
         if isExperiments { return .experiments }
@@ -218,6 +233,7 @@ enum TokenUsageCaptureScene: String, Equatable, Sendable {
         if isByStage { return .byStage }
         if isWaste { return .waste }
         if isRouting { return .routing }
+        if isCapacity { return .capacity }
         return .breakdown
     }
 }
@@ -419,6 +435,8 @@ struct TokenUsageWindow: View {
                 reviewYieldContent
             case .routing:
                 routingContent
+            case .capacity:
+                capacityContent
             }
         }
         .frame(minWidth: 900, minHeight: 520)
@@ -451,6 +469,8 @@ struct TokenUsageWindow: View {
                 requestReviews()
             } else if tab == .routing {
                 requestRouteDecisions()
+            } else if tab == .capacity {
+                requestRouterState()
             }
         }
         .onChange(of: chatModel.tokenUsage.invalidations) { _, _ in
@@ -498,6 +518,7 @@ struct TokenUsageWindow: View {
                 requestExperimentComparison()
             }
             if newTab == .routing { requestRouteDecisions() }
+            if newTab == .capacity { requestRouterState() }
         }
         .onChange(of: routingFingerprint) { _, _ in
             guard hasAppeared, tab == .routing else { return }
@@ -751,6 +772,15 @@ struct TokenUsageWindow: View {
         )
     }
 
+    private var capacityContent: some View {
+        TokenUsageCapacityView(
+            report: chatModel.routerState.report,
+            loading: chatModel.routerState.loading,
+            error: chatModel.routerState.error,
+            connected: chatModel.isConnected || chatModel.routerState.report != nil
+        )
+    }
+
     private var reviewProducts: [(id: String, name: String)] {
         var names = Dictionary(chatModel.products.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
         for product in chatModel.reviewYield.report?.scopeDecisions?.products ?? [] {
@@ -786,28 +816,30 @@ struct TokenUsageWindow: View {
                     options: TokenUsageTab.allCases,
                     title: \.title
                 )
-                .frame(width: 640)
-                NativeSegmentedPicker(
-                    "Range",
-                    selection: $range,
-                    options: TokenUsageRangePreset.allCases,
-                    title: \.title
-                )
-                .frame(width: 320)
-                if range == .custom {
-                    DatePicker("From", selection: $customSince, displayedComponents: [.date, .hourAndMinute])
-                        .labelsHidden()
-                    Text("–")
-                        .foregroundStyle(.secondary)
-                    DatePicker("To", selection: $customUntil, displayedComponents: [.date, .hourAndMinute])
-                        .labelsHidden()
+                .frame(width: 720)
+                if tab != .capacity {
+                    NativeSegmentedPicker(
+                        "Range",
+                        selection: $range,
+                        options: TokenUsageRangePreset.allCases,
+                        title: \.title
+                    )
+                    .frame(width: 320)
+                    if range == .custom {
+                        DatePicker("From", selection: $customSince, displayedComponents: [.date, .hourAndMinute])
+                            .labelsHidden()
+                        Text("–")
+                            .foregroundStyle(.secondary)
+                        DatePicker("To", selection: $customUntil, displayedComponents: [.date, .hourAndMinute])
+                            .labelsHidden()
+                    }
                 }
                 Spacer()
                 if tab == .breakdown {
                     Toggle("Roll up revisions", isOn: $rollUpRevisions)
                         .toggleStyle(.checkbox)
                 }
-                if tab != .reviewYield && tab != .routing {
+                if tab != .reviewYield && tab != .routing && tab != .capacity {
                     Toggle("Estimated USD", isOn: estimateUsdBinding)
                         .toggleStyle(.checkbox)
                 }
@@ -873,6 +905,17 @@ struct TokenUsageWindow: View {
                         .foregroundStyle(.secondary)
                     Spacer()
                     if chatModel.routeDecisions.loading {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                }
+            } else if tab == .capacity {
+                HStack {
+                    Text("Live router capacity from engine observations; no provider probes. Grouping and range apply to the other tabs.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if chatModel.routerState.loading {
                         ProgressView()
                             .controlSize(.small)
                     }
@@ -1099,6 +1142,7 @@ struct TokenUsageWindow: View {
                 case .topRuns: return chatModel.topRuns.receivedAt
                 case .reviewYield: return chatModel.reviewYield.receivedAt
                 case .routing: return chatModel.routeDecisions.receivedAt
+                case .capacity: return chatModel.routerState.receivedAt
                 case .experiments:
                     if effectiveComparisonTarget == .sol {
                         return chatModel.solComparison.receivedAt
@@ -1113,7 +1157,7 @@ struct TokenUsageWindow: View {
                     let age = Date().timeIntervalSince(received)
                     // Where the engine pushes changes, data is current until
                     // it says otherwise, however old the last read is.
-                    let pushed = tab != .reviewYield && tab != .routing && chatModel.isConnected
+                    let pushed = tab != .reviewYield && tab != .routing && tab != .capacity && chatModel.isConnected
                         && chatModel.tokenUsage.report?.listing != nil
                     let stale = pushed
                         ? refreshGate.dirty || chatModel.tokenUsage.lastReadFailed
@@ -1772,6 +1816,7 @@ struct TokenUsageWindow: View {
         if tab == .experiments { requestExperimentComparison() }
         if tab == .reviewYield { requestReviews() }
         if tab == .routing { requestRouteDecisions() }
+        if tab == .capacity { requestRouterState() }
     }
 
     /// Re-read after the engine reported a change, once the gate allows it.
@@ -1806,6 +1851,10 @@ struct TokenUsageWindow: View {
             untilEpochS: range == .all ? nil : rows.untilEpochS,
             limit: RouteFormatter.listLimit
         ), selection: routingFingerprint)
+    }
+
+    private func requestRouterState() {
+        chatModel.requestRouterState()
     }
 
     private func issueRowsQuery() {

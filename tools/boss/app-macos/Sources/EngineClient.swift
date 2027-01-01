@@ -2043,6 +2043,12 @@ final class EngineClient: @unchecked Sendable {
             } else {
                 emit(.error(message: "received invalid route_decisions payload", requestId: envelopeRequestId))
             }
+        case "router_state":
+            if let raw = payload["report"], let report = RouterStateReport.parse(raw) {
+                emit(.routerState(report: report, requestId: envelopeRequestId))
+            } else {
+                emit(.error(message: "received invalid router_state payload", requestId: envelopeRequestId))
+            }
         case "execution_route_decisions":
             let executionId = payload["execution_id"] as? String ?? ""
             if let raw = payload["decisions"], let decisions = RouteDecision.parseList(raw) {

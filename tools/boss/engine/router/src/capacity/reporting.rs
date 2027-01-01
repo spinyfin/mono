@@ -3,8 +3,8 @@
 use std::collections::BTreeSet;
 
 use boss_protocol::{
-    ExecutionKind, RouteAllowanceState, RouteConcurrencyCap, RouteDriverState, RouteHold, RouteSingleDriverClass,
-    RouteWindowState, RouterStateReport, TaskKind,
+    ExecutionKind, RouteAllowanceState, RouteConcurrencyCap, RouteCreditCoverage, RouteDriverState, RouteHold,
+    RouteSingleDriverClass, RouteWindowState, RouterStateReport, TaskKind,
 };
 use serde::Serialize;
 
@@ -76,6 +76,10 @@ pub fn router_state(fleet: &FleetSnapshot, policy: &Policy) -> RouterStateReport
                     occupancy: cap.occupancy,
                     next_eligible_at: cap.next_eligible_at,
                     reason: cap.reason.clone(),
+                }),
+                credit_coverage: state.credit_coverage.as_ref().map(|coverage| RouteCreditCoverage {
+                    enabled: coverage.enabled,
+                    available: coverage.available,
                 }),
                 running_workers: state.running,
                 band: name(band),

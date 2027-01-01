@@ -479,6 +479,18 @@ extension EngineClient {
         return sendLine(payload, queueIfDisconnected: false, reportIfDisconnected: false)
     }
 
+    /// Read-only router state for the Token Usage Capacity tab: switch,
+    /// health, allowances, windows and single-driver classes. Never queued
+    /// while disconnected; the tab re-requests on reconnect.
+    @discardableResult
+    func sendGetRouterState() -> String? {
+        sendLine(
+            ["type": "get_router_state"],
+            queueIfDisconnected: false,
+            reportIfDisconnected: false
+        )
+    }
+
     /// Stored routing decisions for one execution. Never queued while
     /// disconnected; the work-item section re-requests on reconnect.
     @discardableResult

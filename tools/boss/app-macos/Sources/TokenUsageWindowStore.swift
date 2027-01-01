@@ -27,6 +27,7 @@ final class TokenUsageWindowStore: ObservableObject {
         observe(model.$topRuns)
         observe(model.$tokenUsageFocus)
         observe(model.$routeDecisions)
+        observe(model.$routerState)
     }
 
     private func observe<Value: Equatable>(_ publisher: Published<Value>.Publisher) {

@@ -21,6 +21,11 @@ pub struct RouteDriverState {
     pub health: String,
     pub holds: Vec<RouteHold>,
     pub concurrency: Option<RouteConcurrencyCap>,
+    /// Funded usage-credit coverage for drivers whose plan windows can be
+    /// covered past exhaustion. `None` when the driver has no credit-aware
+    /// projection or no observation has been recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credit_coverage: Option<RouteCreditCoverage>,
     pub running_workers: u32,
     /// Effective capacity band for ordinary start work, not a launch verdict.
     pub band: String,
@@ -41,6 +46,16 @@ pub struct RouteConcurrencyCap {
     pub occupancy: u32,
     pub next_eligible_at: Option<i64>,
     pub reason: Option<String>,
+}
+
+/// Fresh credit-coverage state projected from `work-db` for drivers whose
+/// plan windows can be covered by funded usage credits. Mirrors the router's
+/// `DriverCreditCoverage`: `enabled` is the credit-aware switch, `available`
+/// is a fresh usable observation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteCreditCoverage {
+    pub enabled: bool,
+    pub available: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
