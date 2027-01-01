@@ -8,6 +8,7 @@ load(
     "APP_TEST_SWAPS",
     "app_fixture_aliases",
 )
+load("//tools/boss/engine/core:tests/attention_sources.bzl", "attention_sources")
 load("//tools/rustc-profile:defs.bzl", "RUSTC_PROFILE_ENV", "RUSTC_SELF_PROFILE_EVENTS")
 
 exports_files(["Cargo.toml"])
@@ -60,6 +61,7 @@ APP_DEPS = [
     "//tools/boss/engine/effort",
     "//tools/boss/engine/event-bus",
     "//tools/boss/engine-handoff",
+    "//tools/boss/engine/experiments",
     "//tools/boss/engine/feature-flags",
     "//tools/boss/engine/frame-lanes",
     "//tools/boss/engine/gh-invocation",
@@ -721,4 +723,28 @@ rust_test(
         normal = True,
         normal_dev = True,
     ),
+)
+
+attention_sources(
+    name = "flag_wiring_sources",
+    deps = [":app"],
+)
+
+rust_test(
+    name = "flag_wiring_test",
+    size = "small",
+    srcs = [
+        "tests/flag_wiring_scan/mod.rs",
+        "tests/flag_wiring_test.rs",
+    ],
+    crate_root = "tests/flag_wiring_test.rs",
+    data = [":flag_wiring_sources"],
+    edition = "2024",
+    deps = [
+        ":app",
+        "//tools/boss/engine/feature-flags",
+        "@mono_crates_rs//syn",
+        "@mono_crates_rs//tempfile",
+        "@mono_crates_rs//toml",
+    ],
 )

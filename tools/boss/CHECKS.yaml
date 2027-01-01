@@ -1,4 +1,15 @@
 checks:
+  - id: boss/no-new-central-flags
+    check: file/forbidden-path
+    config:
+      rules:
+        # Rule patterns match repository-relative changeset paths.
+        - patterns: ["tools/boss/engine/feature-flags/src/flags/**"]
+          when: [added, renamed]
+          remediation: "Declare typed flags with declare_flags! in the owning crate and join its FLAG_DECLARATION in app/src/flags.rs."
+    policy:
+      severity: error
+
   - id: rust/giant-structs
     config:
       builder: bon
