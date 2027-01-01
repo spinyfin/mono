@@ -22,6 +22,14 @@ pub const QUESTION_CARD_ARCHIVE_WITHDRAWN_CAUSE: &str = "operator_question_dismi
 
 pub const QUESTION_CARD_ARCHIVE_RETIRED_CAUSE: &str = "merge_intent_decision_retired";
 
+pub const QUESTION_CARD_ARCHIVE_SUPERSEDED_CAUSE: &str = "merge_intent_decision_superseded";
+
+pub const SCOPE_GATE_CHOICE_IN_SCOPE: &str = "In scope: add to a revision";
+
+pub const SCOPE_GATE_CHOICE_OUT_OF_SCOPE: &str = "Out of scope: drop";
+
+pub const SCOPE_GATE_CHOICE_FOLLOW_UP: &str = "Separate work: propose a follow-up";
+
 /// Complete raw database snapshot for one work item's revision family and
 /// bound PR. All timestamp fields remain in their stored string form so the
 /// pure assembly crate can normalize them uniformly and treat missing or

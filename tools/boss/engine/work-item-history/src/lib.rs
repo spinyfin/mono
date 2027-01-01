@@ -286,7 +286,7 @@ pub fn build_work_item_history_with(
                 .maybe_work_item_short_id(snapshot.root.short_id)
                 .kind(WorkItemHistoryEventKind::WorkItemArchived)
                 .maybe_actor(snapshot.root.archived_by.clone())
-                .title("Work item archived")
+                .title(archive_provenance_title(snapshot.root.archived_by.as_deref()))
                 .maybe_detail(snapshot.root.archived_reason.clone())
                 .metadata(metadata)
                 .maybe_occurred_at_epoch_s(ts.as_ref().map(|t| t.epoch_s))
@@ -922,6 +922,34 @@ pub(crate) fn merge_intent_title(event_name: &str, pr_label: Option<&str>, reaso
     }
 }
 
+fn archive_provenance_title(mechanism: Option<&str>) -> String {
+    let actor = match mechanism {
+        Some("manual_status_change" | "human") => Some("human"),
+        Some("boss_status_change" | "boss") => Some("boss"),
+        Some(
+            "engine_status_change"
+            | "engine"
+            | "progression_archive_revision"
+            | "ci_watch_supersession"
+            | "conflict_watch_supersession"
+            | "revision_parent_close_dispatch_reconciliation"
+            | "revision_parent_close_sweep",
+        ) => Some("engine"),
+        _ => None,
+    };
+    archive_title(actor)
+}
+
+fn archive_title(actor: Option<&str>) -> String {
+    match actor.map(str::trim).filter(|actor| !actor.is_empty()) {
+        Some("human") => "You archived this work item".to_owned(),
+        Some("engine" | "progression") => "Boss archived this work item".to_owned(),
+        Some("boss") => "A worker archived this work item".to_owned(),
+        Some("unknown") | None => "Work item archived".to_owned(),
+        Some(actor) => format!("{actor} archived this work item"),
+    }
+}
+
 fn actor_phrase(actor: &str) -> &str {
     match actor {
         "human" => "a person",
@@ -1314,7 +1342,7 @@ fn build_audit_event(
             if new == Some("archived") && old != Some("archived") {
                 (
                     WorkItemHistoryEventKind::WorkItemArchived,
-                    "Work item archived".to_owned(),
+                    archive_title(Some(&row.actor)),
                     row.detail.clone().or_else(|| lifecycle_reason(row)),
                     Some("archived".to_owned()),
                     Vec::new(),

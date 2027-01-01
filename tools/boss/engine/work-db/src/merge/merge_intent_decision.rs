@@ -13,6 +13,9 @@
 use crate::board_notifications::stage_task_board_change;
 use crate::merge_intent::{MergeIntentEnd, record_merge_intent_in_tx_keeping_decision};
 use crate::*;
+use boss_engine_storage_values::work_item_history::{
+    QUESTION_CARD_ARCHIVE_RETIRED_CAUSE, QUESTION_CARD_ARCHIVE_SUPERSEDED_CAUSE,
+};
 use boss_protocol::{
     ChoiceDisposition, CreateChoreInput, CreateExecutionInput, ExecutionKind, ExecutionStatus, MERGE_INTENT_ACTIVE,
     MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW, MERGE_INTENT_REASON_AWAITING_OWNER_DECISION,
@@ -310,7 +313,7 @@ pub(crate) fn retire_decisions_for_item_in_tx(
             pending.as_deref_mut(),
             &chore_id,
             &now,
-            "merge_intent_decision_retired",
+            QUESTION_CARD_ARCHIVE_RETIRED_CAUSE,
             reason,
         )?;
         retired.push(chore_id);
@@ -462,7 +465,7 @@ pub(crate) fn reconcile_head_move_in_tx(
                 pending.as_deref_mut(),
                 &chore_id,
                 &now,
-                "merge_intent_decision_superseded",
+                QUESTION_CARD_ARCHIVE_SUPERSEDED_CAUSE,
                 why,
             )?;
             progressed = true;

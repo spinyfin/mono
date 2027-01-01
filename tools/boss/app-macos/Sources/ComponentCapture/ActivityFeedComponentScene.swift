@@ -120,10 +120,11 @@ enum ActivityFeedFixtures {
             return ActivityFeedEvent(event: history, ledgerId: ledger, importance: "normal", product: boss)
         }
         var archivedHistory = WorkItemHistoryEvent(
-            id: "audit:224", workItemId: archivedTask.id, kind: "work_item_archived", title: "Work item archived")
+            id: "audit:224", workItemId: archivedTask.id, kind: "work_item_archived", title: "You archived this work item")
         archivedHistory.links = [
             WorkItemHistoryLink(kind: "work_item", label: archivedTask.name, target: archivedTask.id)
         ]
+        archivedHistory.actor = "human"
         archivedHistory.detail = "duplicate of the shipped change"
         archivedHistory.occurredAtEpochS = at(17, 5)
         archivedHistory.workItemShortId = archivedTask.shortID

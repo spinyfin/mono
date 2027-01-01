@@ -23,9 +23,10 @@ pub const CREATED_VIA_ACCEPTED_PREFIX: &str = "pr_review:scope-accepted:";
 /// Follow-up minted when the human asks for separate work.
 pub const CREATED_VIA_FOLLOWUP_PREFIX: &str = "pr_review:scope-followup:";
 
-pub const CHOICE_IN_SCOPE: &str = "In scope: add to a revision";
-pub const CHOICE_OUT_OF_SCOPE: &str = "Out of scope: drop";
-pub const CHOICE_FOLLOW_UP: &str = "Separate work: propose a follow-up";
+pub use boss_engine_storage_values::work_item_history::{
+    SCOPE_GATE_CHOICE_FOLLOW_UP as CHOICE_FOLLOW_UP, SCOPE_GATE_CHOICE_IN_SCOPE as CHOICE_IN_SCOPE,
+    SCOPE_GATE_CHOICE_OUT_OF_SCOPE as CHOICE_OUT_OF_SCOPE,
+};
 
 const ANSWER_UNANSWERED: &str = "unanswered";
 const ANSWER_IN_SCOPE: &str = "in_scope";

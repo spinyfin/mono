@@ -11,8 +11,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use boss_engine_storage_values::work_item_history::{
     ActivityFeedSnapshot, GUIDE_DISPATCH_FAILED_BASIS, HistoryAuditRow, HistoryOperatorQuestionRecord,
     HistoryTaskRecord, PR_REVIEW_DISPATCH_FAILED_BASIS, QUESTION_CARD_ARCHIVE_ANSWERED_CAUSE,
-    QUESTION_CARD_ARCHIVE_RETIRED_CAUSE, QUESTION_CARD_ARCHIVE_WITHDRAWN_CAUSE, QUESTION_CARD_MERGE_DECISION_PREFIX,
-    QUESTION_CARD_SCOPE_GATE_PREFIX,
+    QUESTION_CARD_ARCHIVE_RETIRED_CAUSE, QUESTION_CARD_ARCHIVE_SUPERSEDED_CAUSE, QUESTION_CARD_ARCHIVE_WITHDRAWN_CAUSE,
+    QUESTION_CARD_MERGE_DECISION_PREFIX, QUESTION_CARD_SCOPE_GATE_PREFIX, SCOPE_GATE_CHOICE_FOLLOW_UP,
+    SCOPE_GATE_CHOICE_IN_SCOPE, SCOPE_GATE_CHOICE_OUT_OF_SCOPE,
 };
 use boss_protocol::{
     ActivityCursor, ActivityEvent, ActivityFeed, ActivityFeedQuery, ActivityImportance, ActivityProduct,
@@ -841,14 +842,13 @@ fn question_card_activity(
             activity.resolution_events.push((row.id, event));
         }
     }
-    for row in archive_rows {
+    for row in &archive_rows {
         if activity.suppress_archive_row_ids.contains(&row.id) {
             continue;
         }
         let cause_says_question = archive_cause_is_question_resolution(row);
         let time_matches_question = questions.iter().any(|question| {
-            matches!(question.status.as_str(), "answered" | "withdrawn")
-                && question_resolved_at(question).is_some_and(|at| timestamps_equal(at, &row.changed_at))
+            legacy_question_archive(question, rows, &archive_rows).is_some_and(|archive| archive.id == row.id)
         });
         if cause_says_question || time_matches_question {
             activity.suppress_archive_row_ids.insert(row.id);
@@ -874,6 +874,7 @@ fn archive_cause_is_question_resolution(row: &HistoryAuditRow) -> bool {
         QUESTION_CARD_ARCHIVE_ANSWERED_CAUSE,
         QUESTION_CARD_ARCHIVE_WITHDRAWN_CAUSE,
         QUESTION_CARD_ARCHIVE_RETIRED_CAUSE,
+        QUESTION_CARD_ARCHIVE_SUPERSEDED_CAUSE,
     ]
     .iter()
     .any(|base| cause == *base || cause.strip_prefix(base).is_some_and(|rest| rest.starts_with(' ')))
@@ -946,10 +947,37 @@ fn find_question_resolution_row<'a>(
         .filter(|row| !used_row_ids.contains(&row.id))
         .filter(|row| {
             archive_cause_is_question_resolution(row)
-                || resolved_at.is_some_and(|at| timestamps_equal(at, &row.changed_at))
+                || legacy_question_archive(question, rows, archive_rows).is_some_and(|archive| archive.id == row.id)
         })
         .collect();
     pick_question_row(&mut archives, resolved_at)
+}
+
+/// Old answer paths recorded caller provenance rather than a resolution cause.
+/// Allow five minutes for processing (including a GitHub check), but only use
+/// the first archive and never cross a restore into a later archive lifecycle.
+fn legacy_question_archive<'a>(
+    question: &HistoryOperatorQuestionRecord,
+    rows: &[&HistoryAuditRow],
+    archives: &[&'a HistoryAuditRow],
+) -> Option<&'a HistoryAuditRow> {
+    let resolved = crate::parse_timestamp(question_resolved_at(question)?)?.epoch_s;
+    let archive = archives
+        .iter()
+        .copied()
+        .filter(|row| {
+            crate::parse_timestamp(&row.changed_at).is_some_and(|at| (0..=300).contains(&(at.epoch_s - resolved)))
+        })
+        .min_by_key(|row| row.id)?;
+    let restored = rows.iter().any(|row| {
+        row.work_item_id == question.work_item_id
+            && row.id < archive.id
+            && row.property == "status"
+            && row.old_value.as_deref() == Some("archived")
+            && row.new_value.as_deref() != Some("archived")
+            && crate::parse_timestamp(&row.changed_at).is_some_and(|at| at.epoch_s >= resolved)
+    });
+    (!restored).then_some(archive)
 }
 
 fn pick_question_row<'a>(
@@ -1186,9 +1214,9 @@ fn describe_question_answer(question: &OperatorQuestion, answer: &OperatorAnswer
 
 fn question_choice_summary(choice: &str) -> &str {
     match choice {
-        "In scope: add to a revision" => "added to a revision",
-        "Out of scope: drop" => "dropped",
-        "Separate work: propose a follow-up" => "proposed as a follow-up",
+        SCOPE_GATE_CHOICE_IN_SCOPE => "added to a revision",
+        SCOPE_GATE_CHOICE_OUT_OF_SCOPE => "dropped",
+        SCOPE_GATE_CHOICE_FOLLOW_UP => "proposed as a follow-up",
         other => other,
     }
 }
