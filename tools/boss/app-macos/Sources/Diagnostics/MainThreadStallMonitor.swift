@@ -121,9 +121,14 @@ struct StallStackBudget: Sendable {
     }
 }
 
-/// Always-on main-thread responsiveness monitor and hang watchdog.
+/// Default-on main-thread responsiveness monitor and hang watchdog.
 ///
-/// Two timers cooperate:
+/// Controlled by `boss.uiStalls.monitoring` in `UserDefaults` (`BossDefaults.store`).
+/// Absent key defaults to **on**; an explicitly saved `false` is respected and
+/// never overwritten. When off, there are no heartbeat or watchdog timers, no
+/// watchdog queue, and no minute records.
+///
+/// Two timers cooperate when enabled:
 ///   * a **heartbeat** on the main queue stamps a monotonic timestamp,
 ///     the responsible screen/panel, and (at 1 Hz) lightweight counts;
 ///   * a **watchdog** on a background queue polls every `pollIntervalMs`,
@@ -142,6 +147,29 @@ struct StallStackBudget: Sendable {
 /// stack.
 final class MainThreadStallMonitor: @unchecked Sendable {
     static let shared = MainThreadStallMonitor()
+
+    /// `UserDefaults` key for the App (local) off switch in Settings → Feature Flags.
+    /// Absent key defaults to `true` (on); a saved `false` is respected.
+    static let enabledKey = "boss.uiStalls.monitoring"
+
+    static func isEnabled(in defaults: UserDefaults = BossDefaults.store) -> Bool {
+        defaults.object(forKey: enabledKey) as? Bool ?? true
+    }
+
+    func applyEnabledFromDefaults(_ defaults: UserDefaults = BossDefaults.store) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        if Self.isEnabled(in: defaults) {
+            start()
+        } else {
+            stop()
+        }
+    }
+
+    /// Monotonic thread CPU time in nanoseconds for the calling thread.
+    @inline(__always)
+    static func currentThreadCpuNanos() -> UInt64 {
+        clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+    }
 
     /// Shallow depth used for the idle-wait check before committing a
     /// full-depth backtrace walk.
@@ -217,6 +245,8 @@ final class MainThreadStallMonitor: @unchecked Sendable {
 
     var thresholdMs: Double { config.thresholdMs }
     var isRunning: Bool { running }
+    var hasHeartbeatTimer: Bool { heartbeatTimer != nil }
+    var hasWatchdogTimer: Bool { watchdogTimer != nil }
     var hasWatchdogQueue: Bool { watchdogQueue != nil }
 
     private struct RecoveryEvent: Sendable {
@@ -245,6 +275,13 @@ final class MainThreadStallMonitor: @unchecked Sendable {
         var pendingRecovery: RecoveryEvent? = nil
     }
     private let state = OSAllocatedUnfairLock(initialState: State())
+
+    private struct MonitorCostState: Sendable {
+        var heartbeatCpuNanos: UInt64 = 0
+        var heartbeatMaxCpuNanos: UInt64 = 0
+        var watchdogCpuNanos: UInt64 = 0
+    }
+    private let monitorCost = OSAllocatedUnfairLock(initialState: MonitorCostState())
 
     private struct OngoingEpisode {
         let id: UUID
@@ -342,6 +379,8 @@ final class MainThreadStallMonitor: @unchecked Sendable {
         lastRecordNanos = 0
         lastIdleCheckBeat = .max
         lastIdleCheckNanos = 0
+        monitorCost.withLock { $0 = MonitorCostState() }
+        _ = log.drainWriterCpuNanos()
         stackBudget = StallStackBudget(
             severeStallMs: config.severeStallMs,
             badMinuteStallThreshold: config.badMinuteStallThreshold,
@@ -398,8 +437,8 @@ final class MainThreadStallMonitor: @unchecked Sendable {
                     log.updateEpisode(
                         id: ep.id,
                         durationMs: dur,
-                        phase: StallRecord.phaseOngoing,
-                        ongoing: true,
+                        phase: StallRecord.phaseResolved,
+                        ongoing: false,
                         mainCpuMs: cpuDeltaMs,
                         mainCpuPct: cpuPct,
                         loadAvg1m: load.0,
@@ -418,6 +457,17 @@ final class MainThreadStallMonitor: @unchecked Sendable {
     /// Heartbeat — runs on the main queue. Keeps work minimal: stamps the
     /// monotonic clock and CPU time, captures screen/panel, and refreshes counts at 1 Hz.
     func beat() {
+        let cpuStart = Self.currentThreadCpuNanos()
+        defer {
+            let cpuEnd = Self.currentThreadCpuNanos()
+            let delta = cpuEnd >= cpuStart ? cpuEnd - cpuStart : 0
+            monitorCost.withLock { cost in
+                cost.heartbeatCpuNanos &+= delta
+                if delta > cost.heartbeatMaxCpuNanos {
+                    cost.heartbeatMaxCpuNanos = delta
+                }
+            }
+        }
         let now = DispatchTime.now().uptimeNanoseconds
         let currentCpu = mainThreadPort?.basicInfo()?.cpuSeconds
         let needsCounts = state.withLock { s in
@@ -457,6 +507,12 @@ final class MainThreadStallMonitor: @unchecked Sendable {
     }
 
     func tick() {
+        let wdCpuStart = Self.currentThreadCpuNanos()
+        defer {
+            let wdCpuEnd = Self.currentThreadCpuNanos()
+            let delta = wdCpuEnd >= wdCpuStart ? wdCpuEnd - wdCpuStart : 0
+            monitorCost.withLock { $0.watchdogCpuNanos &+= delta }
+        }
         let now = DispatchTime.now().uptimeNanoseconds
         drainPendingRecovery(nowNanos: now)
         maybeEmitMinuteSummary(nowNanos: now)
@@ -731,6 +787,15 @@ final class MainThreadStallMonitor: @unchecked Sendable {
         let cpuMs = Self.cpuDeltaMs(start: minuteWindow.startCpuSeconds, end: currentCpu) ?? 0
         let cpuPct = elapsedSeconds > 0 ? (cpuMs / 1000.0) / elapsedSeconds * 100.0 : 0
         let load = Self.systemLoadAverage()
+        let cost = monitorCost.withLock { c -> MonitorCostState in
+            let snap = c
+            c = MonitorCostState()
+            return snap
+        }
+        let writerCpuNanos = log.drainWriterCpuNanos()
+        let heartbeatCpuMs = Double(cost.heartbeatCpuNanos) / 1_000_000.0
+        let heartbeatMaxMs = Double(cost.heartbeatMaxCpuNanos) / 1_000_000.0
+        let watchdogCpuMs = Double(cost.watchdogCpuNanos &+ writerCpuNanos) / 1_000_000.0
 
         let summary = ResponsivenessMinuteRecord(
             tsEpochMs: Int64(Date().timeIntervalSince1970 * 1000),
@@ -753,7 +818,10 @@ final class MainThreadStallMonitor: @unchecked Sendable {
             freezeTotalMs: minuteWindow.freezeTotalMs,
             freezeMaxMs: minuteWindow.freezeMaxMs,
             stacksCaptured: minuteWindow.stacksCaptured,
-            windowSeconds: elapsedSeconds
+            windowSeconds: elapsedSeconds,
+            monitorHeartbeatCpuMs: heartbeatCpuMs,
+            monitorWatchdogCpuMs: watchdogCpuMs,
+            monitorHeartbeatMaxMs: heartbeatMaxMs
         )
         log.recordMinuteSummary(summary)
         minuteWindow = MinuteWindow(startNanos: nowNanos, startCpuSeconds: currentCpu)

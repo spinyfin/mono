@@ -1004,12 +1004,34 @@ async fn flag_cleanup_duplicate_guard_is_atomic_and_survives_renames() {
 }
 
 #[tokio::test]
-async fn flag_cleanup_app_local_value_is_required_for_lock_recovery() {
+async fn flag_cleanup_app_local_value_is_required_and_used_only_for_the_watchdog() {
     let (state, _dir) = test_server_state();
     cleanup_product(&state);
+    assert!(matches!(
+        flag_cleanup(&state, "boss.uiStalls.monitoring", None).await,
+        FrontendEvent::WorkError { .. }
+    ));
     let sink = make_session_sink();
+    engine_meta::flag_cleanup::handle(
+        dispatch(&state, &sink, "cleanup"),
+        FrontendRequest::FeatureFlagCleanup {
+            name: "boss.uiStalls.monitoring".into(),
+            keep_enabled: None,
+            app_local_enabled: Some(true),
+        },
+    )
+    .await;
+    assert!(matches!(
+        next_event(&sink, "cleanup").await,
+        FrontendEvent::FeatureFlagCleanup {
+            suggested_enabled: Some(true),
+            task_id: None,
+            ..
+        }
+    ));
 
-    // App-local engine lock recovery flag requires the app-reported local setting.
+    // App-local engine lock recovery flag is also recognized and requires the
+    // app-reported local setting.
     assert!(matches!(
         flag_cleanup(&state, "boss.engine.lockRecovery", None).await,
         FrontendEvent::WorkError { .. }

@@ -380,6 +380,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         super.init()
     }
 
+    /// Observes `UserDefaults.didChangeNotification` so flipping
+    /// [[MainThreadStallMonitor.enabledKey]] in Settings starts/stops the
+    /// stall watchdog live (no relaunch).
+    private var stallMonitorDefaultsObserver: NSObjectProtocol?
+
     /// Observes live chat/work model state for [[MainThreadStallMonitor]].
     @MainActor
     private func makeResponsivenessContext(includeCounts: Bool) -> ResponsivenessContext {
@@ -502,11 +507,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             updateModel.refreshRollbackNotice()
         }
 
-        // Always-on main-thread responsiveness monitor and hang watchdog:
-        // records one summary line per minute plus real freeze durations
-        // (including ongoing freezes) and capped bad-minute stacks.
-        // Surfaced via the "UI Stalls" window (Cmd-Shift-U) and
-        // `bossctl logs ui-stalls --summary`. See [[MainThreadStallMonitor]].
+        // Main-thread responsiveness monitor and hang watchdog (default ON).
+        // Respects a saved `false` in `boss.uiStalls.monitoring` without
+        // overwriting it; flipping the Settings → Feature Flags (App, local)
+        // toggle starts/stops live with no relaunch. When off: no timers, no
+        // watchdog queue, and no minute records. Surfaced via the "UI Stalls"
+        // window (Cmd-Shift-U) and `bossctl logs ui-stalls --summary`.
+        // See [[MainThreadStallMonitor]].
         if !BossEnginePaths.isIsolatedInstance {
             MainThreadStallMonitor.shared.contextProvider = { [weak self] includeCounts in
                 guard let self else {
@@ -520,7 +527,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 return self.makeResponsivenessContext(includeCounts: includeCounts)
             }
-            MainThreadStallMonitor.shared.start()
+            MainThreadStallMonitor.shared.applyEnabledFromDefaults(BossDefaults.store)
+            stallMonitorDefaultsObserver = NotificationCenter.default.addObserver(
+                forName: UserDefaults.didChangeNotification,
+                object: BossDefaults.store,
+                queue: .main
+            ) { _ in
+                MainThreadStallMonitor.shared.applyEnabledFromDefaults(BossDefaults.store)
+            }
         }
 
         // Start the terminal event-loop diagnostics sampler (1 Hz). Counts

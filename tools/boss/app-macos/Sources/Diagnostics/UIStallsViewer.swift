@@ -2,7 +2,7 @@ import AppKit
 import Combine
 import SwiftUI
 
-/// In-app surface for the always-on main-thread responsiveness and stall log.
+/// In-app surface for the default-on main-thread responsiveness and stall log.
 /// Lists recent stalls recorded by [[MainThreadStallMonitor]] with a
 /// since-window filter, responsible screen/panel, ongoing status, metadata
 /// (version, CPU, load, chat items/mounted rows), an expandable backtrace per
@@ -10,6 +10,9 @@ import SwiftUI
 struct UIStallsViewer: View {
     let log: StallLog
     @AppStorage("boss.uiStalls.visible", store: BossDefaults.store) private var isOpen = false
+    @AppStorage(MainThreadStallMonitor.enabledKey, store: BossDefaults.store)
+    private var storedMonitoringEnabled = true
+    private let monitoringEnabledOverride: Bool?
     @State private var records: [StallRecord] = []
     @State private var window: SinceWindow = .fiveMinutes
     @State private var expanded: Set<UUID>
@@ -17,8 +20,17 @@ struct UIStallsViewer: View {
     /// the 1 Hz poll do not re-enter `dladdr` for the same stall.
     @State private var symbolicatedCache: [UUID: [String]] = [:]
 
-    init(log: StallLog = MainThreadStallMonitor.shared.log, initialExpanded: Set<UUID> = []) {
+    private var monitoringEnabled: Bool {
+        monitoringEnabledOverride ?? storedMonitoringEnabled
+    }
+
+    init(
+        log: StallLog = MainThreadStallMonitor.shared.log,
+        initialExpanded: Set<UUID> = [],
+        monitoringEnabledOverride: Bool? = nil
+    ) {
         self.log = log
+        self.monitoringEnabledOverride = monitoringEnabledOverride
         _expanded = State(initialValue: initialExpanded)
     }
 
@@ -64,9 +76,9 @@ struct UIStallsViewer: View {
             .fixedSize()
             HStack(spacing: 5) {
                 Circle()
-                    .fill(Color.green)
+                    .fill(monitoringEnabled ? Color.green : Color.secondary.opacity(0.6))
                     .frame(width: 7, height: 7)
-                Text("Always on")
+                Text(monitoringEnabled ? "Recording" : "Off")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -90,36 +102,64 @@ struct UIStallsViewer: View {
         if records.isEmpty {
             emptyState
         } else {
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    // Newest first.
-                    ForEach(records.reversed()) { rec in
-                        StallRow(
-                            record: rec,
-                            isExpanded: expanded.contains(rec.id),
-                            // Body only reads the cache — never symbolicating or
-                            // writing @State during view evaluation.
-                            frames: expanded.contains(rec.id) ? symbolicatedCache[rec.id] : nil
-                        ) { toggle(rec) }
-                        Divider().padding(.leading, 14)
+            VStack(spacing: 0) {
+                if !monitoringEnabled {
+                    HStack(spacing: 8) {
+                        Image(systemName: "pause.circle.fill")
+                            .foregroundStyle(.secondary)
+                        Text("Recording is off. Turn on \(MainThreadStallMonitor.enabledKey) in Settings → Feature Flags (App, local) to resume.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
                     }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(Color.secondary.opacity(0.08))
+                    Divider()
                 }
-                .padding(.vertical, 4)
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        // Newest first.
+                        ForEach(records.reversed()) { rec in
+                            StallRow(
+                                record: rec,
+                                isExpanded: expanded.contains(rec.id),
+                                // Body only reads the cache — never symbolicating or
+                                // writing @State during view evaluation.
+                                frames: expanded.contains(rec.id) ? symbolicatedCache[rec.id] : nil
+                            ) { toggle(rec) }
+                            Divider().padding(.leading, 14)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
             }
         }
     }
 
     private var emptyState: some View {
         VStack(spacing: 10) {
-            Image(systemName: "checkmark.seal")
-                .font(.largeTitle)
-                .foregroundStyle(.green)
-            Text("Watching — no stalls in the last \(window.rawValue)")
-                .font(.headline)
-            Text("Responsiveness monitoring is always on and records a minute summary plus any freeze over \(Int(MainThreadStallMonitor.shared.thresholdMs)) ms. An empty list for this window means the UI stayed responsive.")
-                .multilineTextAlignment(.center)
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: 440)
+            if monitoringEnabled {
+                Image(systemName: "checkmark.seal")
+                    .font(.largeTitle)
+                    .foregroundStyle(.green)
+                Text("Watching — no stalls in the last \(window.rawValue)")
+                    .font(.headline)
+                Text("Responsiveness monitoring is on and records a minute summary plus any freeze over \(Int(MainThreadStallMonitor.shared.thresholdMs)) ms. Turn it off in Settings → Feature Flags (App, local) with \(MainThreadStallMonitor.enabledKey).")
+                    .multilineTextAlignment(.center)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: 460)
+            } else {
+                Image(systemName: "pause.circle")
+                    .font(.largeTitle)
+                    .foregroundStyle(.secondary)
+                Text("Recording is off")
+                    .font(.headline)
+                Text("Turn on \(MainThreadStallMonitor.enabledKey) in Settings → Feature Flags (App, local) to resume recording minute summaries and freezes. While off, no heartbeat or watchdog timers run and no watchdog queue is created.")
+                    .multilineTextAlignment(.center)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: 460)
+            }
         }
         .padding()
         .frame(maxWidth: .infinity, maxHeight: .infinity)

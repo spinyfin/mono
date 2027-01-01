@@ -6,9 +6,9 @@ import SwiftUI
 enum UIStallsComponentScene {
     static let scene = ComponentCaptureScene(
         name: "ui-stalls",
-        summary: "UI Stalls viewer (empty and populated) and Feature Flags app-local section",
+        summary: "UI Stalls viewer (empty/populated, on/off) and Feature Flags app-local section (on/off)",
         defaultSize: CGSize(width: 780, height: 520),
-        states: ["empty", "populated", "feature-flags"],
+        states: ["empty", "empty-off", "populated", "populated-off", "feature-flags", "feature-flags-off"],
         makeView: { context in
             AnyView(makeView(state: context.state ?? "populated", size: context.size))
         }
@@ -82,16 +82,43 @@ enum UIStallsComponentScene {
         return Group {
             switch state {
             case "empty":
-                UIStallsViewer(log: StallLog(directory: nil, capacity: 8))
+                UIStallsViewer(
+                    log: StallLog(directory: nil, capacity: 8),
+                    monitoringEnabledOverride: true
+                )
+            case "empty-off":
+                UIStallsViewer(
+                    log: StallLog(directory: nil, capacity: 8),
+                    monitoringEnabledOverride: false
+                )
+            case "populated-off":
+                UIStallsViewer(
+                    log: makePopulatedLog(nowMs: nowMs),
+                    initialExpanded: [resolvedID],
+                    monitoringEnabledOverride: false
+                )
             case "feature-flags":
                 let model = ComponentCaptureContext.makeDisconnectedModel()
                 FeatureFlagsViewer(
                     initialQuery: FeatureFlagFilter.Query(text: "boss."),
-                    refreshOnAppear: false
+                    refreshOnAppear: false,
+                    stallMonitoringOverride: true
+                )
+                .environmentObject(model)
+            case "feature-flags-off":
+                let model = ComponentCaptureContext.makeDisconnectedModel()
+                FeatureFlagsViewer(
+                    initialQuery: FeatureFlagFilter.Query(text: "boss."),
+                    refreshOnAppear: false,
+                    stallMonitoringOverride: false
                 )
                 .environmentObject(model)
             default:
-                UIStallsViewer(log: makePopulatedLog(nowMs: nowMs), initialExpanded: [resolvedID])
+                UIStallsViewer(
+                    log: makePopulatedLog(nowMs: nowMs),
+                    initialExpanded: [resolvedID],
+                    monitoringEnabledOverride: true
+                )
             }
         }
         .frame(width: size.width, height: size.height)

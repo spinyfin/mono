@@ -391,6 +391,13 @@ struct ResponsivenessMinuteRecord: Codable, Identifiable, Sendable, Equatable {
     let freezeMaxMs: Double
     let stacksCaptured: Int
     let windowSeconds: Double
+    /// Thread CPU milliseconds spent in `MainThreadStallMonitor.beat()` on the main thread.
+    let monitorHeartbeatCpuMs: Double?
+    /// Thread CPU milliseconds spent on the watchdog queue and `StallLog` writer queue
+    /// (including stack capture and symbol lookup).
+    let monitorWatchdogCpuMs: Double?
+    /// Thread CPU milliseconds of the longest single heartbeat in this window.
+    let monitorHeartbeatMaxMs: Double?
 
     enum CodingKeys: String, CodingKey {
         case kind
@@ -416,6 +423,9 @@ struct ResponsivenessMinuteRecord: Codable, Identifiable, Sendable, Equatable {
         case freezeMaxMs = "freeze_max_ms"
         case stacksCaptured = "stacks_captured"
         case windowSeconds = "window_seconds"
+        case monitorHeartbeatCpuMs = "monitor_heartbeat_cpu_ms"
+        case monitorWatchdogCpuMs = "monitor_watchdog_cpu_ms"
+        case monitorHeartbeatMaxMs = "monitor_heartbeat_max_ms"
     }
 
     init(
@@ -440,7 +450,10 @@ struct ResponsivenessMinuteRecord: Codable, Identifiable, Sendable, Equatable {
         freezeTotalMs: Double,
         freezeMaxMs: Double,
         stacksCaptured: Int,
-        windowSeconds: Double
+        windowSeconds: Double,
+        monitorHeartbeatCpuMs: Double? = nil,
+        monitorWatchdogCpuMs: Double? = nil,
+        monitorHeartbeatMaxMs: Double? = nil
     ) {
         self.kind = Self.recordKind
         self.id = id
@@ -465,6 +478,9 @@ struct ResponsivenessMinuteRecord: Codable, Identifiable, Sendable, Equatable {
         self.freezeMaxMs = freezeMaxMs
         self.stacksCaptured = stacksCaptured
         self.windowSeconds = windowSeconds
+        self.monitorHeartbeatCpuMs = monitorHeartbeatCpuMs
+        self.monitorWatchdogCpuMs = monitorWatchdogCpuMs
+        self.monitorHeartbeatMaxMs = monitorHeartbeatMaxMs
     }
 }
 
@@ -509,6 +525,9 @@ final class StallLog: @unchecked Sendable {
 
     private let ring = OSAllocatedUnfairLock(initialState: [StallRecord]())
     private let minuteRing = OSAllocatedUnfairLock(initialState: [ResponsivenessMinuteRecord]())
+    /// Accumulated thread CPU nanoseconds spent on `queue` (JSON encoding,
+    /// symbol lookup via `dladdr`, file rotation/pruning, and writes).
+    private let writerCpuNanos = OSAllocatedUnfairLock(initialState: UInt64(0))
     private let capacity: Int
     private let minuteCapacity: Int
     private let retainDays: Int
@@ -648,6 +667,15 @@ final class StallLog: @unchecked Sendable {
         return minuteRing.withLock { $0.filter { $0.tsEpochMs >= cutoffMs } }
     }
 
+    /// Atomically return and reset accumulated writer-queue CPU nanoseconds.
+    func drainWriterCpuNanos() -> UInt64 {
+        writerCpuNanos.withLock { total in
+            let snap = total
+            total = 0
+            return snap
+        }
+    }
+
     /// Block until queued file writes have drained. Test-only helper.
     func flushForTesting() {
         queue.sync {}
@@ -715,6 +743,13 @@ final class StallLog: @unchecked Sendable {
     ) {
         guard directory != nil else { return }
         queue.async { [self] in
+            let cpuStart = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+            defer {
+                let cpuEnd = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+                if cpuEnd >= cpuStart {
+                    writerCpuNanos.withLock { $0 &+= cpuEnd - cpuStart }
+                }
+            }
             let when = Date(timeIntervalSince1970: Double(tsEpochMs) / 1000.0)
             let dateStr = dateFormatter.string(from: when)
             if dateStr != currentDate || fileHandle == nil {

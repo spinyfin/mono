@@ -117,7 +117,7 @@ final class FeatureFlagFilterTests: XCTestCase {
 
     func testCleanupVisibilityUsesDeveloperModeAndExperimentRegistration() {
         let experiments = [ExperimentListEntry(key: "ci_as_build", state: "split")]
-        for name in ["editorial_controls", "ci_as_build", "boss.engine.lockRecovery"] {
+        for name in ["editorial_controls", "ci_as_build", "boss.uiStalls.monitoring", "boss.engine.lockRecovery"] {
             XCTAssertFalse(FlagCleanupPreview.showsButton(name: name, developmentMode: false, experiments: experiments))
             XCTAssertTrue(FlagCleanupPreview.showsButton(name: name, developmentMode: true, experiments: experiments))
         }

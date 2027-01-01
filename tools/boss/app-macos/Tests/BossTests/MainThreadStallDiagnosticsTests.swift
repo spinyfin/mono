@@ -833,6 +833,211 @@ final class MainThreadStallDiagnosticsTests: XCTestCase {
         XCTAssertNil(InteractionFrameCounter.tally(elapsed: 1.0, frameInterval: 0, actualFrames: 0))
     }
 
+    // MARK: - Off switch & monitor cost
+
+    func testDefaultEnabledWithNoSavedValue() {
+        let suiteName = "boss-stall-default-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        XCTAssertNil(defaults.object(forKey: MainThreadStallMonitor.enabledKey))
+        XCTAssertTrue(MainThreadStallMonitor.isEnabled(in: defaults))
+        // Reading must never write or overwrite the absent preference.
+        XCTAssertNil(defaults.object(forKey: MainThreadStallMonitor.enabledKey))
+    }
+
+    func testSavedOffKeepsTimersAndQueueFromStarting() {
+        let suiteName = "boss-stall-off-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        defaults.set(false, forKey: MainThreadStallMonitor.enabledKey)
+        let log = StallLog(directory: nil)
+        let monitor = MainThreadStallMonitor(config: .init(minuteIntervalSeconds: 0.05), log: log)
+        monitor.applyEnabledFromDefaults(defaults)
+
+        XCTAssertFalse(MainThreadStallMonitor.isEnabled(in: defaults))
+        XCTAssertEqual(defaults.object(forKey: MainThreadStallMonitor.enabledKey) as? Bool, false)
+        XCTAssertFalse(monitor.isRunning)
+        XCTAssertFalse(monitor.hasHeartbeatTimer)
+        XCTAssertFalse(monitor.hasWatchdogTimer)
+        XCTAssertFalse(monitor.hasWatchdogQueue)
+        XCTAssertTrue(log.minuteSnapshot().isEmpty)
+    }
+
+    func testToggleOffAndOnLiveAndClosesFreezeInProgress() throws {
+        let suiteName = "boss-stall-live-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let dir = try makeTestTempDirectory(prefix: "boss-stall-close")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let log = StallLog(directory: dir.path)
+        let monitor = MainThreadStallMonitor(
+            config: .init(
+                heartbeatIntervalMs: 1000,
+                thresholdMs: 50,
+                pollIntervalMs: 1000,
+                minRecordIntervalMs: 0,
+                minuteIntervalSeconds: 0
+            ),
+            log: log
+        )
+        monitor.backtraceCapture = { _, _ in [0x1000, 0x2000] }
+
+        // Default ON starts timers and queue.
+        monitor.applyEnabledFromDefaults(defaults)
+        XCTAssertTrue(monitor.isRunning)
+        XCTAssertTrue(monitor.hasHeartbeatTimer)
+        XCTAssertTrue(monitor.hasWatchdogTimer)
+        XCTAssertTrue(monitor.hasWatchdogQueue)
+
+        // Create an ongoing freeze episode.
+        Thread.sleep(forTimeInterval: 0.08)
+        monitor.tick()
+        log.flushForTesting()
+        let beforeStop = log.snapshot()
+        XCTAssertEqual(beforeStop.count, 1)
+        XCTAssertTrue(beforeStop[0].ongoing)
+        XCTAssertEqual(beforeStop[0].phase, StallRecord.phaseOngoing)
+
+        // Toggle OFF live: stops timers/queue and closes the freeze in the file.
+        defaults.set(false, forKey: MainThreadStallMonitor.enabledKey)
+        monitor.applyEnabledFromDefaults(defaults)
+        log.flushForTesting()
+
+        XCTAssertFalse(monitor.isRunning)
+        XCTAssertFalse(monitor.hasHeartbeatTimer)
+        XCTAssertFalse(monitor.hasWatchdogTimer)
+        XCTAssertFalse(monitor.hasWatchdogQueue)
+
+        let afterStop = log.snapshot()
+        XCTAssertEqual(afterStop.count, 1)
+        XCTAssertFalse(afterStop[0].ongoing)
+        XCTAssertEqual(afterStop[0].phase, StallRecord.phaseResolved)
+
+        // Verify the JSONL file on disk actually received the resolved closing line.
+        let files = try FileManager.default.contentsOfDirectory(atPath: dir.path)
+        let jsonl = try XCTUnwrap(files.first(where: { $0.hasSuffix(".jsonl") }))
+        let text = try String(contentsOf: dir.appendingPathComponent(jsonl), encoding: .utf8)
+        let decoder = JSONDecoder()
+        let diskRecords = try text
+            .split(separator: "\n")
+            .map { try decoder.decode(StallRecord.self, from: Data($0.utf8)) }
+        XCTAssertGreaterThanOrEqual(diskRecords.count, 2)
+        XCTAssertTrue(diskRecords.contains(where: { $0.id == beforeStop[0].id && $0.ongoing }))
+        XCTAssertTrue(diskRecords.contains(where: {
+            $0.id == beforeStop[0].id && !$0.ongoing && $0.phase == StallRecord.phaseResolved
+        }))
+
+        // Toggle ON live again: restarts cleanly.
+        defaults.set(true, forKey: MainThreadStallMonitor.enabledKey)
+        monitor.applyEnabledFromDefaults(defaults)
+        XCTAssertTrue(monitor.isRunning)
+        XCTAssertTrue(monitor.hasHeartbeatTimer)
+        XCTAssertTrue(monitor.hasWatchdogTimer)
+        XCTAssertTrue(monitor.hasWatchdogQueue)
+        monitor.stop()
+    }
+
+    func testMinuteRecordIncludesMonitorCostAndRisesWithExpensiveWork() throws {
+        let dir = try makeTestTempDirectory(prefix: "boss-stall-cost")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let log = StallLog(directory: dir.path)
+        let monitor = MainThreadStallMonitor(
+            config: .init(
+                heartbeatIntervalMs: 10_000,
+                thresholdMs: 50,
+                pollIntervalMs: 10_000,
+                minRecordIntervalMs: 0,
+                minuteIntervalSeconds: 0.01,
+                severeStallMs: 50,
+                cpuBusyThresholdMs: 0
+            ),
+            log: log
+        )
+        let spinWork = { (ms: Double) in
+            let start = MainThreadStallMonitor.currentThreadCpuNanos()
+            let target = UInt64(ms * 1_000_000.0)
+            var acc: UInt64 = 1
+            while MainThreadStallMonitor.currentThreadCpuNanos() &- start < target {
+                acc = acc &* 6364136223846793005 &+ 1
+            }
+            _ = acc
+        }
+
+        // First minute: cheap baseline.
+        monitor.contextProvider = { _ in
+            ResponsivenessContext(
+                appVersion: "test", windowTitle: "Boss", screen: "work/kanban", panel: nil, counts: nil
+            )
+        }
+        monitor.backtraceCapture = { _, _ in [0x1111, 0x2222] }
+        monitor.start()
+        monitor.beat()
+        Thread.sleep(forTimeInterval: 0.02)
+        monitor.tick()
+        log.flushForTesting()
+
+        let baseline = try XCTUnwrap(log.minuteSnapshot().last)
+        let baseHb = try XCTUnwrap(baseline.monitorHeartbeatCpuMs)
+        let baseWd = try XCTUnwrap(baseline.monitorWatchdogCpuMs)
+        let baseMax = try XCTUnwrap(baseline.monitorHeartbeatMaxMs)
+        XCTAssertGreaterThanOrEqual(baseHb, 0)
+        XCTAssertGreaterThanOrEqual(baseWd, 0)
+        XCTAssertGreaterThanOrEqual(baseMax, 0)
+
+        // Second minute: deliberately expensive heartbeat + watchdog work.
+        monitor.contextProvider = { _ in
+            spinWork(25)
+            return ResponsivenessContext(
+                appVersion: "test", windowTitle: "Boss", screen: "work/kanban", panel: nil, counts: nil
+            )
+        }
+        monitor.backtraceCapture = { _, _ in
+            spinWork(25)
+            return [0x3333, 0x4444]
+        }
+        monitor.beat()
+        // Wait past threshold so watchdog invokes the expensive capture hook.
+        Thread.sleep(forTimeInterval: 0.07)
+        // First tick records the expensive capture AND emits a minute summary.
+        // Wait briefly and call tick() again so the watchdog CPU from the
+        // capture tick is flushed into the following minute summary.
+        monitor.tick()
+        log.flushForTesting()
+        Thread.sleep(forTimeInterval: 0.02)
+        monitor.tick()
+        monitor.stop()
+
+        let minutes = log.minuteSnapshot()
+        XCTAssertGreaterThanOrEqual(minutes.count, 3)
+        let expensiveHb = minutes.compactMap(\.monitorHeartbeatCpuMs).max() ?? 0
+        let expensiveHbMax = minutes.compactMap(\.monitorHeartbeatMaxMs).max() ?? 0
+        let expensiveWd = minutes.compactMap(\.monitorWatchdogCpuMs).max() ?? 0
+
+        XCTAssertGreaterThan(expensiveHb, baseHb + 10.0)
+        XCTAssertGreaterThan(expensiveHbMax, baseMax + 10.0)
+        XCTAssertGreaterThan(expensiveWd, baseWd + 10.0)
+    }
+
+    func testLegacyMinuteRecordWithoutCostFieldsStillDecodesAsNil() throws {
+        let legacy = """
+        {"agents":2,"app_version":"1.2.3","chat_items":100,"freeze_max_ms":0,"freeze_total_ms":0,\
+        "freezes":0,"id":"00000000-0000-0000-0000-000000000099","kind":"minute","load_avg_15m":1.0,\
+        "load_avg_1m":1.2,"load_avg_5m":1.1,"main_cpu_ms":50,"main_cpu_pct":0.08,"mounted_chat_rows":12,\
+        "open_windows":1,"panel":"kanban","processors":10,"screen":"work/kanban","stacks_captured":0,\
+        "tasks":10,"ts_epoch_ms":1700000000000,"uptime_secs":60,"window_seconds":60}
+        """
+        let decoded = try JSONDecoder().decode(ResponsivenessMinuteRecord.self, from: Data(legacy.utf8))
+        XCTAssertEqual(decoded.appVersion, "1.2.3")
+        XCTAssertNil(decoded.monitorHeartbeatCpuMs)
+        XCTAssertNil(decoded.monitorWatchdogCpuMs)
+        XCTAssertNil(decoded.monitorHeartbeatMaxMs)
+    }
+
     // MARK: - Helpers
 
     private func makeRecord(

@@ -39,6 +39,11 @@ struct VersionBucket {
     max_tasks: u64,
     max_open_windows: u64,
     stacks_captured: u64,
+    monitor_heartbeat_cpu_ms_sum: f64,
+    monitor_heartbeat_window_ms_sum: f64,
+    monitor_watchdog_cpu_ms_sum: f64,
+    monitor_watchdog_window_ms_sum: f64,
+    monitor_heartbeat_max_ms: Option<f64>,
     episodes: Vec<EpisodeAgg>,
     screen_totals: BTreeMap<String, (usize, f64)>,
 }
@@ -74,6 +79,10 @@ pub(crate) struct VersionSummary {
     pub max_main_cpu_pct: Option<f64>,
     pub avg_load_1m: Option<f64>,
     pub max_load_1m: Option<f64>,
+    pub avg_monitor_heartbeat_cpu_pct: Option<f64>,
+    pub avg_monitor_watchdog_cpu_pct: Option<f64>,
+    pub avg_monitor_total_cpu_pct: Option<f64>,
+    pub max_monitor_heartbeat_ms: Option<f64>,
     pub max_chat_items: u64,
     pub max_mounted_chat_rows: u64,
     pub max_agents: u64,
@@ -155,6 +164,25 @@ where
                 && ws > 0.0
             {
                 bucket.window_seconds_total += ws;
+                let window_ms = ws * 1000.0;
+                if let Some(hb_ms) = v.get("monitor_heartbeat_cpu_ms").and_then(Value::as_f64)
+                    && hb_ms >= 0.0
+                {
+                    bucket.monitor_heartbeat_cpu_ms_sum += hb_ms;
+                    bucket.monitor_heartbeat_window_ms_sum += window_ms;
+                }
+                if let Some(wd_ms) = v.get("monitor_watchdog_cpu_ms").and_then(Value::as_f64)
+                    && wd_ms >= 0.0
+                {
+                    bucket.monitor_watchdog_cpu_ms_sum += wd_ms;
+                    bucket.monitor_watchdog_window_ms_sum += window_ms;
+                }
+            }
+            if let Some(hb_max) = v.get("monitor_heartbeat_max_ms").and_then(Value::as_f64)
+                && hb_max >= 0.0
+            {
+                bucket.monitor_heartbeat_max_ms =
+                    Some(bucket.monitor_heartbeat_max_ms.map_or(hb_max, |prev| prev.max(hb_max)));
             }
             if let Some(cpu) = v.get("main_cpu_pct").and_then(Value::as_f64)
                 && cpu >= 0.0
@@ -327,6 +355,18 @@ where
                 max_main_cpu_pct: (b.cpu_pct_count > 0).then_some(b.cpu_pct_max),
                 avg_load_1m: (b.load_count > 0).then(|| b.load_sum / b.load_count as f64),
                 max_load_1m: (b.load_count > 0).then_some(b.load_max),
+                avg_monitor_heartbeat_cpu_pct: (b.monitor_heartbeat_window_ms_sum > 0.0)
+                    .then(|| (b.monitor_heartbeat_cpu_ms_sum / b.monitor_heartbeat_window_ms_sum) * 100.0),
+                avg_monitor_watchdog_cpu_pct: (b.monitor_watchdog_window_ms_sum > 0.0)
+                    .then(|| (b.monitor_watchdog_cpu_ms_sum / b.monitor_watchdog_window_ms_sum) * 100.0),
+                avg_monitor_total_cpu_pct: (b.monitor_heartbeat_window_ms_sum > 0.0
+                    && b.monitor_watchdog_window_ms_sum > 0.0)
+                    .then(|| {
+                        let hb = (b.monitor_heartbeat_cpu_ms_sum / b.monitor_heartbeat_window_ms_sum) * 100.0;
+                        let wd = (b.monitor_watchdog_cpu_ms_sum / b.monitor_watchdog_window_ms_sum) * 100.0;
+                        hb + wd
+                    }),
+                max_monitor_heartbeat_ms: b.monitor_heartbeat_max_ms,
                 max_chat_items: b.max_chat_items,
                 max_mounted_chat_rows: b.max_mounted_chat_rows,
                 max_agents: b.max_agents,
@@ -399,6 +439,27 @@ pub(crate) fn render_text(summary: &UiStallsSummary) -> String {
                 .map(|s| format!("{} ({}, {:.0} ms)", s.screen, s.freezes, s.total_ms))
                 .collect();
             out.push_str(&format!("  top screens: {}\n", screens.join("; ")));
+        }
+        if v.minutes > 0 {
+            let hb = v
+                .avg_monitor_heartbeat_cpu_pct
+                .map(|p| format!("{p:.3}%"))
+                .unwrap_or_else(|| "unknown".to_owned());
+            let wd = v
+                .avg_monitor_watchdog_cpu_pct
+                .map(|p| format!("{p:.3}%"))
+                .unwrap_or_else(|| "unknown".to_owned());
+            let total = v
+                .avg_monitor_total_cpu_pct
+                .map(|p| format!("{p:.3}%"))
+                .unwrap_or_else(|| "unknown".to_owned());
+            let hb_max = v
+                .max_monitor_heartbeat_ms
+                .map(|ms| format!("{ms:.2} ms"))
+                .unwrap_or_else(|| "unknown".to_owned());
+            out.push_str(&format!(
+                "  monitor: hb={hb} wd+log={wd} total={total} hb_max={hb_max}\n"
+            ));
         }
         if v.max_chat_items > 0 || v.max_agents > 0 || v.max_tasks > 0 || v.stacks_captured > 0 {
             out.push_str(&format!(
@@ -494,6 +555,49 @@ mod tests {
         assert_eq!(v.freezes, 1);
         assert_eq!(v.ongoing_freezes, 0);
         assert_eq!(v.max_ms, 346.0);
+        assert_eq!(v.avg_monitor_heartbeat_cpu_pct, None);
+        assert_eq!(v.avg_monitor_watchdog_cpu_pct, None);
+        assert_eq!(v.avg_monitor_total_cpu_pct, None);
+        assert_eq!(v.max_monitor_heartbeat_ms, None);
         assert_eq!(v.top_screens[0].screen, "Boss");
+    }
+
+    #[test]
+    fn monitor_cost_aggregates_per_version_and_legacy_minutes_show_unknown() {
+        let lines = vec![
+            // New version with monitor cost fields across two 60s windows.
+            r#"{"kind":"minute","ts_epoch_ms":1000,"app_version":"2.0.0","window_seconds":60,"monitor_heartbeat_cpu_ms":30,"monitor_watchdog_cpu_ms":60,"monitor_heartbeat_max_ms":0.42}"#,
+            r#"{"kind":"minute","ts_epoch_ms":61000,"app_version":"2.0.0","window_seconds":60,"monitor_heartbeat_cpu_ms":90,"monitor_watchdog_cpu_ms":180,"monitor_heartbeat_max_ms":1.25}"#,
+            // Older version whose minute records omit monitor cost fields.
+            r#"{"kind":"minute","ts_epoch_ms":121000,"app_version":"1.9.0","window_seconds":60,"main_cpu_pct":8.0}"#,
+        ];
+        let summary = summarize_lines(lines);
+        assert_eq!(summary.versions.len(), 2);
+
+        let v2 = &summary.versions[0];
+        assert_eq!(v2.app_version, "2.0.0");
+        // (30 + 90) / 120_000 * 100 = 0.1%
+        assert!((v2.avg_monitor_heartbeat_cpu_pct.unwrap() - 0.1).abs() < 1e-9);
+        // (60 + 180) / 120_000 * 100 = 0.2%
+        assert!((v2.avg_monitor_watchdog_cpu_pct.unwrap() - 0.2).abs() < 1e-9);
+        assert!((v2.avg_monitor_total_cpu_pct.unwrap() - 0.3).abs() < 1e-9);
+        assert!((v2.max_monitor_heartbeat_ms.unwrap() - 1.25).abs() < 1e-9);
+
+        let v1 = &summary.versions[1];
+        assert_eq!(v1.app_version, "1.9.0");
+        assert_eq!(v1.avg_monitor_heartbeat_cpu_pct, None);
+        assert_eq!(v1.avg_monitor_watchdog_cpu_pct, None);
+        assert_eq!(v1.avg_monitor_total_cpu_pct, None);
+        assert_eq!(v1.max_monitor_heartbeat_ms, None);
+
+        let text = render_text(&summary);
+        assert!(
+            text.contains("monitor: hb=0.100% wd+log=0.200% total=0.300% hb_max=1.25 ms"),
+            "{text}"
+        );
+        assert!(
+            text.contains("monitor: hb=unknown wd+log=unknown total=unknown hb_max=unknown"),
+            "{text}"
+        );
     }
 }
