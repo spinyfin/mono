@@ -97,6 +97,12 @@ Same fixture, same isolated engine, idle, no app, no workers. Pages are 4 KiB.
 
 The budget-test rows cover only the 25 reads measured before the fix, before and after. The budget test now covers more reads than that (the periodic-sweep reads added later, one of them 7,836 pages), so its total is higher than 6,506 and is not re-measured here. The first ten seconds after the upgrade include the one-time index build, 82,809 pages; without it the figure is 45,092. The engine rows are single runs of about six minutes each on 2026-11-21. Re-measure with the recipe below before quoting them for a later build.
 
+### OpenRouter weekly limit check
+
+`openrouter_budget::query_runs` runs about ten times a minute. It scanned every run and then kept the week's OpenRouter runs in Rust. Whether a run counts depends on its execution, the routing decision and its provider request rows, so migration `20261231_1600_openrouter_run_week_index` copies that answer into `work_runs.openrouter_run`, keeps it current with triggers, and adds a partial index over the flagged rows keyed by end time. A run with a timestamp that is not plain epoch seconds gets the largest key, so it is always read and an unreadable value still fails the check closed. Provider request rows are read through the same index, so only those of the selected runs are read. The `openrouter_week_scoped_spend_read` flag (default on) restores the old query.
+
+On a fixture of 101,677 pages (60,000 runs, 1,500 of them OpenRouter, 100 this week), one evaluation on a new connection went from 158,780 pages to 306.
+
 ## Rules for a recurring read
 
 1. A read that runs on a timer must cost what is live, not what is stored. If it filters on a column, that column needs an index, and if only a small class of rows is ever wanted the index should be partial.
