@@ -618,11 +618,12 @@ async fn confirmed_revision_survives_unknown_acceptance_and_conflict_resolution(
 
     #[async_trait::async_trait]
     impl boss_engine_runtime::merge_intent_review::RepairReview for EquivalentReview {
-        async fn assess(
+        async fn assess_for_ready(
             &self,
             _: &str,
             _: &str,
             _: &str,
+            _: &boss_engine_merge_intent_review::RepairReviewContext,
         ) -> Result<
             boss_engine_runtime::merge_intent_review::Decision,
             boss_engine_runtime::merge_intent_review::TransientFailure,

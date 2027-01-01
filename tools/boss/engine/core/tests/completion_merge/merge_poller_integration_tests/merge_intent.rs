@@ -49,11 +49,12 @@ struct RepairReview {
 }
 #[async_trait]
 impl boss_engine_merge_intent_review::RepairReview for RepairReview {
-    async fn assess(
+    async fn assess_for_ready(
         &self,
         _: &str,
         approved: &str,
         repaired: &str,
+        _: &boss_engine_merge_intent_review::RepairReviewContext,
     ) -> Result<boss_engine_merge_intent_review::Decision, boss_engine_merge_intent_review::TransientFailure> {
         self.heads.lock().unwrap().push((approved.into(), repaired.into()));
         Ok(boss_engine_merge_intent_review::Decision::Equivalent(

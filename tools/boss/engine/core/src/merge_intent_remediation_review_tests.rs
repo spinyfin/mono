@@ -84,17 +84,7 @@ impl FixedDecisionReview {
 
 #[async_trait::async_trait]
 impl RepairReview for FixedDecisionReview {
-    async fn assess(
-        &self,
-        _pr_url: &str,
-        _approved: &str,
-        _repaired: &str,
-    ) -> Result<Decision, boss_engine_merge_intent_review::TransientFailure> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        Ok(self.decision.clone())
-    }
-
-    async fn assess_for_merge_intent(
+    async fn assess_for_ready(
         &self,
         _pr_url: &str,
         _approved: &str,

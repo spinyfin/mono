@@ -30,11 +30,12 @@ struct EquivalentRepairReview;
 
 #[async_trait]
 impl boss_engine_merge_intent_review::RepairReview for EquivalentRepairReview {
-    async fn assess(
+    async fn assess_for_ready(
         &self,
         _: &str,
         _: &str,
         _: &str,
+        _: &boss_engine_merge_intent_review::RepairReviewContext,
     ) -> Result<boss_engine_merge_intent_review::Decision, boss_engine_merge_intent_review::TransientFailure> {
         Ok(boss_engine_merge_intent_review::Decision::Equivalent(
             "rebased cleanly without behavioural change".into(),

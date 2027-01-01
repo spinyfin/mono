@@ -14,12 +14,11 @@ impl ReviewFinished for IgnoreFinished {
     async fn review_finished(&self, _: &str) {}
 }
 
-/// Answers `assess_for_merge_intent` from a script, then "equivalent". A
+/// Answers `assess_for_ready` from a script, then "equivalent". A
 /// `None` entry never answers.
 #[derive(Default)]
 struct ScriptedReview {
     calls: AtomicUsize,
-    plain_calls: AtomicUsize,
     script: Mutex<VecDeque<Option<Result<Decision, TransientFailure>>>>,
 }
 
@@ -36,12 +35,7 @@ fn equivalent() -> Decision {
 
 #[async_trait]
 impl RepairReview for ScriptedReview {
-    async fn assess(&self, _: &str, _: &str, _: &str) -> Result<Decision, TransientFailure> {
-        self.plain_calls.fetch_add(1, Ordering::SeqCst);
-        Ok(equivalent())
-    }
-
-    async fn assess_for_merge_intent(
+    async fn assess_for_ready(
         &self,
         _: &str,
         _: &str,
@@ -65,12 +59,12 @@ fn background(inner: Arc<ScriptedReview>) -> BackgroundRepairReview {
 
 async fn request(review: &BackgroundRepairReview) -> Result<Decision, TransientFailure> {
     review
-        .assess_for_merge_intent(PR, "approved", "repaired", &RepairReviewContext::default())
+        .assess_for_ready(PR, "approved", "repaired", &RepairReviewContext::default())
         .await
 }
 
 fn state(review: &BackgroundRepairReview) -> ReviewRunState {
-    review.review_state(PR, "approved", "repaired", AssessmentKind::Repair)
+    review.review_state(PR, "approved", "repaired", AssessmentKind::Ready)
 }
 
 async fn finished(review: &BackgroundRepairReview) {
@@ -156,20 +150,4 @@ async fn switching_background_execution_off_and_on_takes_effect_on_the_next_call
 
     enabled.store(true, Ordering::SeqCst);
     assert_eq!(state(&review), ReviewRunState::Pending);
-}
-
-#[tokio::test]
-async fn a_plain_assessment_stays_plain_in_the_background() {
-    let inner = scripted([]);
-    let review = background(inner.clone());
-
-    assert_eq!(
-        review.assess(PR, "approved", "repaired").await.unwrap(),
-        Decision::ReviewPending
-    );
-    finished(&review).await;
-    assert_eq!(review.assess(PR, "approved", "repaired").await.unwrap(), equivalent());
-
-    assert_eq!(inner.plain_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(inner.calls.load(Ordering::SeqCst), 0);
 }

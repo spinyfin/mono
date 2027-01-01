@@ -151,9 +151,7 @@ pub enum ReviewRunState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AssessmentKind {
-    /// Ordinary merge-intent repair review.
-    Repair,
-    /// Stricter repair review while returning unsafe repairs to Ready.
+    /// Review of an automatic merge repair.
     Ready,
     /// Significance review of an automatic review-finding fix.
     ReviewFix,
@@ -162,7 +160,6 @@ pub enum AssessmentKind {
 impl AssessmentKind {
     pub fn as_str(self) -> &'static str {
         match self {
-            AssessmentKind::Repair => "repair",
             AssessmentKind::Ready => "ready",
             AssessmentKind::ReviewFix => "review_fix",
         }
@@ -205,16 +202,19 @@ pub trait RepairReview: Send + Sync {
         ReviewRunState::Idle
     }
 
-    /// Stricter repair policy while returning unsafe repairs to Ready is enabled.
+    /// Review an automatic merge repair against the approved head, with
+    /// recorded item-level context so changes that genuinely need owner
+    /// judgement (reversing a recorded owner decision, or touching files outside
+    /// the PR's original scope beyond what conflict resolution requires) are
+    /// returned as [`Decision::NeedsOwnerJudgement`].
     async fn assess_for_ready(
         &self,
         pr_url: &str,
         approved: &str,
         repaired: &str,
         context: &RepairReviewContext,
-    ) -> Result<Decision, TransientFailure> {
-        self.assess_for_merge_intent(pr_url, approved, repaired, context).await
-    }
+    ) -> Result<Decision, TransientFailure>;
+
     /// Recover pinned evidence for an older decision without rerunning the model.
     async fn ending_comparison(
         &self,
@@ -225,23 +225,6 @@ pub trait RepairReview: Send + Sync {
         let _ = (pr_url, approved, repaired);
         Ok(None)
     }
-    async fn assess(&self, pr_url: &str, approved: &str, repaired: &str) -> Result<Decision, TransientFailure>;
-
-    /// Like [`Self::assess`], with recorded item-level context so changes that
-    /// genuinely need owner judgement (reversing a recorded owner decision, or
-    /// touching files outside the PR's original scope beyond what conflict
-    /// resolution requires) are returned as [`Decision::NeedsOwnerJudgement`].
-    async fn assess_for_merge_intent(
-        &self,
-        pr_url: &str,
-        approved: &str,
-        repaired: &str,
-        context: &RepairReviewContext,
-    ) -> Result<Decision, TransientFailure> {
-        let _ = context;
-        self.assess(pr_url, approved, repaired).await
-    }
-
     async fn assess_review_fix(
         &self,
         pr_url: &str,
@@ -260,7 +243,6 @@ pub trait RepairReview: Send + Sync {
 struct ComparisonOptions {
     rename_comparison: bool,
     main_aware: bool,
-    fail_closed_on_main_fetch: bool,
 }
 
 /// Uses the shared GitHub transport, optional positive lockfile regeneration
@@ -322,7 +304,7 @@ impl LiveRepairReview {
         self
     }
 
-    /// Supply a dynamic flag check evaluated on every [`RepairReview::assess`]
+    /// Supply a dynamic flag check evaluated on every [`RepairReview::assess_for_ready`]
     /// call so runtime flag toggles take effect immediately with no restart.
     pub fn with_lockfile_verification_enabled(mut self, enabled: impl Fn() -> bool + Send + Sync + 'static) -> Self {
         self.lockfile.enabled = Arc::new(enabled);
@@ -376,81 +358,6 @@ impl LiveRepairReview {
         }
     }
 
-    /// Same dispatch as [`RepairReview::assess`] with an injected comparison
-    /// fetcher so tests can exercise the production flag closure.
-    pub async fn assess_with(
-        &self,
-        fetcher: &dyn SourceFetcher,
-        pr_url: &str,
-        approved: &str,
-        repaired: &str,
-    ) -> Result<Decision, TransientFailure> {
-        let rename_comparison_enabled = (self.rename_comparison_enabled)();
-        let main_aware_enabled = (self.main_aware_enabled)();
-        match self
-            .repair_comparison_with_options(
-                fetcher,
-                pr_url,
-                approved,
-                repaired,
-                ComparisonOptions {
-                    rename_comparison: rename_comparison_enabled,
-                    main_aware: main_aware_enabled,
-                    fail_closed_on_main_fetch: false,
-                },
-            )
-            .await
-        {
-            Ok(comparison) => {
-                assess_comparison_with_options(&comparison, self.reviewer(pr_url).as_ref(), rename_comparison_enabled)
-                    .await
-            }
-            Err(err) => self.repair_source_error(err),
-        }
-    }
-
-    /// Same dispatch as [`RepairReview::assess_for_merge_intent`] with an
-    /// injected comparison fetcher so tests can exercise owner-judgement
-    /// escalation detection.
-    pub async fn assess_for_merge_intent_with(
-        &self,
-        fetcher: &dyn SourceFetcher,
-        pr_url: &str,
-        approved: &str,
-        repaired: &str,
-        context: &RepairReviewContext,
-    ) -> Result<Decision, TransientFailure> {
-        let rename_comparison_enabled = (self.rename_comparison_enabled)();
-        let main_aware_enabled = (self.main_aware_enabled)();
-        match self
-            .repair_comparison_with_options(
-                fetcher,
-                pr_url,
-                approved,
-                repaired,
-                ComparisonOptions {
-                    rename_comparison: rename_comparison_enabled,
-                    main_aware: main_aware_enabled,
-                    fail_closed_on_main_fetch: false,
-                },
-            )
-            .await
-        {
-            Ok(comparison) => {
-                assess_comparison_with_context_and_main_aware(
-                    &comparison,
-                    self.reviewer(pr_url).as_ref(),
-                    context,
-                    rename_comparison_enabled,
-                    main_aware_enabled,
-                    false,
-                )
-                .await
-            }
-            Err(err) => self.repair_source_error(err),
-        }
-    }
-
     /// Same dispatch as [`RepairReview::assess_for_ready`] with an injected
     /// comparison fetcher so tests can exercise Ready-return ordering and
     /// main-snapshot failure handling.
@@ -493,7 +400,6 @@ impl LiveRepairReview {
                 ComparisonOptions {
                     rename_comparison: renames,
                     main_aware,
-                    fail_closed_on_main_fetch: true,
                 },
             )
             .await
@@ -507,7 +413,7 @@ impl LiveRepairReview {
         if let Some(ending) = ending::outside_scope(&comparison) {
             return Ok(ending);
         }
-        assess_comparison_with_context_and_main_aware(&comparison, reviewer, context, renames, main_aware, true).await
+        assess_comparison_with_context_and_main_aware(&comparison, reviewer, context, renames, main_aware).await
     }
 
     #[cfg(test)]
@@ -526,7 +432,6 @@ impl LiveRepairReview {
             ComparisonOptions {
                 rename_comparison: (self.rename_comparison_enabled)(),
                 main_aware: (self.main_aware_enabled)(),
-                fail_closed_on_main_fetch: false,
             },
         )
         .await
@@ -603,10 +508,7 @@ impl LiveRepairReview {
                 Err(error @ SourceError::MainSnapshotUnavailable(_)) => return Err(error),
                 Err(error @ SourceError::MainSnapshotInvalid(_)) => return Err(error),
                 Err(SourceError::Incomplete(_)) => comparison.current_main = None,
-                Err(SourceError::Fetch(_))
-                    if options.fail_closed_on_main_fetch
-                        && comparison.before.merge_base != comparison.after.merge_base =>
-                {
+                Err(SourceError::Fetch(_)) if comparison.before.merge_base != comparison.after.merge_base => {
                     comparison.current_main = None;
                 }
                 Err(error @ SourceError::Fetch(_)) => return Err(error),
@@ -740,22 +642,6 @@ impl RepairReview for LiveRepairReview {
         )
         .comparison)
     }
-    async fn assess(&self, pr_url: &str, approved: &str, repaired: &str) -> Result<Decision, TransientFailure> {
-        self.assess_with(&source::GithubFetcher, pr_url, approved, repaired)
-            .await
-    }
-
-    async fn assess_for_merge_intent(
-        &self,
-        pr_url: &str,
-        approved: &str,
-        repaired: &str,
-        context: &RepairReviewContext,
-    ) -> Result<Decision, TransientFailure> {
-        self.assess_for_merge_intent_with(&source::GithubFetcher, pr_url, approved, repaired, context)
-            .await
-    }
-
     async fn assess_review_fix(
         &self,
         pr_url: &str,
@@ -887,17 +773,7 @@ async fn assess_comparison(
     comparison: &RangeDiff,
     reviewer: &dyn SemanticReviewer,
 ) -> Result<Decision, TransientFailure> {
-    assess_comparison_with_options(comparison, reviewer, true).await
-}
-
-async fn assess_comparison_with_options(
-    comparison: &RangeDiff,
-    reviewer: &dyn SemanticReviewer,
-    rename_comparison_enabled: bool,
-) -> Result<Decision, TransientFailure> {
-    let decision = assess_comparison_inner(comparison, reviewer, &[], rename_comparison_enabled).await?;
-
-    Ok(binary::record_changes(decision, comparison))
+    assess_comparison_with_context(comparison, reviewer, &RepairReviewContext::default(), true).await
 }
 
 #[cfg(test)]
@@ -907,8 +783,7 @@ async fn assess_comparison_with_context(
     context: &RepairReviewContext,
     rename_comparison_enabled: bool,
 ) -> Result<Decision, TransientFailure> {
-    assess_comparison_with_context_and_main_aware(comparison, reviewer, context, rename_comparison_enabled, true, true)
-        .await
+    assess_comparison_with_context_and_main_aware(comparison, reviewer, context, rename_comparison_enabled, true).await
 }
 
 async fn assess_comparison_with_context_and_main_aware(
@@ -917,7 +792,6 @@ async fn assess_comparison_with_context_and_main_aware(
     context: &RepairReviewContext,
     rename_comparison_enabled: bool,
     main_aware_enabled: bool,
-    strict_scope: bool,
 ) -> Result<Decision, TransientFailure> {
     let decision = assess_comparison_inner(
         comparison,
@@ -927,12 +801,7 @@ async fn assess_comparison_with_context_and_main_aware(
     )
     .await?;
     let decision = binary::record_changes(decision, comparison);
-    Ok(maybe_escalate_out_of_scope(
-        decision,
-        comparison,
-        main_aware_enabled,
-        strict_scope,
-    ))
+    Ok(maybe_escalate_out_of_scope(decision, comparison, main_aware_enabled))
 }
 
 fn hunk_line_range(start: u64, count: u64) -> (u64, u64) {
@@ -964,12 +833,7 @@ fn patch_hunk_ranges(patch: &str, use_new: bool) -> Option<Vec<(u64, u64)>> {
 /// in `file` overlaps a hunk that `main` touched in the same base coordinates.
 /// When base coordinates differ or positioned patches are unavailable, falls
 /// back to path-level matching so semantic review can inspect the file.
-fn repair_hunks_explained_by_main(
-    comparison: &RangeDiff,
-    main: &source::PrDiff,
-    file: &source::FilePatch,
-    strict_scope: bool,
-) -> bool {
+fn repair_hunks_explained_by_main(comparison: &RangeDiff, main: &source::PrDiff, file: &source::FilePatch) -> bool {
     let Some(main_file) = main.files.iter().find(|entry| {
         entry.path == file.path
             || entry.previous_path.as_deref() == Some(file.path.as_str())
@@ -980,7 +844,7 @@ fn repair_hunks_explained_by_main(
     }) else {
         return false;
     };
-    if !strict_scope || main.merge_base != comparison.before.merge_base || main.head != comparison.after.merge_base {
+    if main.merge_base != comparison.before.merge_base || main.head != comparison.after.merge_base {
         return true;
     }
     let (Some(main_patch), Some(after_patch)) = (
@@ -1003,7 +867,7 @@ fn repair_hunks_explained_by_main(
 }
 
 /// Include incorporated main renames so an approved edit follows its file.
-fn original_scope_paths(comparison: &RangeDiff, map_renames: bool) -> HashSet<String> {
+fn original_scope_paths(comparison: &RangeDiff) -> HashSet<String> {
     let mut paths: HashSet<String> = comparison
         .before
         .files
@@ -1011,10 +875,8 @@ fn original_scope_paths(comparison: &RangeDiff, map_renames: bool) -> HashSet<St
         .flat_map(|file| std::iter::once(file.path.clone()).chain(file.previous_path.clone()))
         .chain(comparison.verified_lockfiles.iter().cloned())
         .collect();
-    if map_renames {
-        let renames = rename::applicable_main_renames(comparison);
-        paths.extend(paths.clone().iter().map(|path| rename::apply_map(path, &renames)));
-    }
+    let renames = rename::applicable_main_renames(comparison);
+    paths.extend(paths.clone().iter().map(|path| rename::apply_map(path, &renames)));
     paths
 }
 
@@ -1025,7 +887,7 @@ fn main_touched_outside_original_paths(comparison: &RangeDiff) -> HashSet<&str> 
     let Some(main) = &comparison.current_main else {
         return HashSet::new();
     };
-    let original_paths = original_scope_paths(comparison, true);
+    let original_paths = original_scope_paths(comparison);
     let main_paths: HashSet<&str> = main
         .files
         .iter()
@@ -1059,17 +921,13 @@ fn main_touched_outside_original_paths(comparison: &RangeDiff) -> HashSet<&str> 
 /// hunks on a rebase. When the repair rebased and `current_main` is unavailable,
 /// files outside the original PR are treated as out of scope rather than skipped.
 pub(crate) fn out_of_scope_repair_files(comparison: &RangeDiff) -> Vec<String> {
-    out_of_scope_repair_files_with_policy(comparison, true)
-}
-
-fn out_of_scope_repair_files_with_policy(comparison: &RangeDiff, strict_scope: bool) -> Vec<String> {
     let rebased = comparison.before.merge_base != comparison.after.merge_base;
     if rebased && comparison.current_main.is_none() {
         tracing::info!(
             "merge-intent-review: current_main unavailable for rebased repair; treating files outside the original PR as out of scope"
         );
     }
-    let original_paths = original_scope_paths(comparison, strict_scope);
+    let original_paths = original_scope_paths(comparison);
     let mut out_of_scope = BTreeSet::new();
     for file in &comparison.after.files {
         if patch::is_generated_lockfile(&file.path) {
@@ -1087,7 +945,7 @@ fn out_of_scope_repair_files_with_policy(comparison: &RangeDiff, strict_scope: b
             && comparison
                 .current_main
                 .as_ref()
-                .is_some_and(|main| repair_hunks_explained_by_main(comparison, main, file, strict_scope));
+                .is_some_and(|main| repair_hunks_explained_by_main(comparison, main, file));
         if !explained_by_main {
             out_of_scope.insert(file.path.clone());
         }
@@ -1095,19 +953,12 @@ fn out_of_scope_repair_files_with_policy(comparison: &RangeDiff, strict_scope: b
     out_of_scope.into_iter().collect()
 }
 
-fn maybe_escalate_out_of_scope(
-    decision: Decision,
-    comparison: &RangeDiff,
-    main_aware: bool,
-    strict_scope: bool,
-) -> Decision {
+fn maybe_escalate_out_of_scope(decision: Decision, comparison: &RangeDiff, main_aware: bool) -> Decision {
     if matches!(decision, Decision::Equivalent(_) | Decision::NeedsOwnerJudgement(_)) {
         return decision;
     }
-    let mut out_of_scope: BTreeSet<String> = out_of_scope_repair_files_with_policy(comparison, strict_scope)
-        .into_iter()
-        .collect();
-    if strict_scope && let Decision::StructuredNeedsReview(review) = &decision {
+    let mut out_of_scope: BTreeSet<String> = out_of_scope_repair_files(comparison).into_iter().collect();
+    if let Decision::StructuredNeedsReview(review) = &decision {
         let main_touched = main_touched_outside_original_paths(comparison);
         for item in &review.items {
             if main_touched.contains(item.file.as_str()) {

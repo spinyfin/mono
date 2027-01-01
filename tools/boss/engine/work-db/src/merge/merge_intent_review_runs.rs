@@ -34,7 +34,7 @@ pub(crate) fn migrate(conn: &rusqlite::Connection) -> Result<()> {
 }
 
 /// The exact review a background run answers. `kind` is the
-/// `merge-intent-review` crate's assessment kind (`repair`, `ready`, or
+/// `merge-intent-review` crate's assessment kind (`ready` or
 /// `review_fix`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MergeIntentReviewRunKey {

@@ -234,7 +234,6 @@ async fn settle(f: &DeltaReviewScene, review: &FetcherBackedRepairReview, dispat
         Some(dispatcher),
         SettleOptions {
             auto_review_bounce: true,
-            repair_return_to_ready: true,
             delta_ai_review: true,
             keep_minor_review_fix: false,
             review_wakeup: false,
@@ -359,7 +358,6 @@ async fn prerequisite_failures_keep_the_main_check_outstanding() {
             let dispatcher = StubDeltaReviewDispatcher::new("base-new");
             let options = SettleOptions {
                 auto_review_bounce: true,
-                repair_return_to_ready: true,
                 delta_ai_review,
                 keep_minor_review_fix: false,
                 review_wakeup: false,
@@ -408,11 +406,12 @@ impl RepairReview for ModelDownAfterSnapshot {
     fn main_snapshot_recovery_enabled(&self) -> bool {
         true
     }
-    async fn assess(
+    async fn assess_for_ready(
         &self,
         _: &str,
         _: &str,
         _: &str,
+        _: &boss_engine_merge_intent_review::RepairReviewContext,
     ) -> Result<Decision, boss_engine_merge_intent_review::TransientFailure> {
         if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
             return Ok(Decision::AwaitingMainSnapshot("503 Service Unavailable".into()));
@@ -429,7 +428,6 @@ async fn model_failures_after_the_snapshot_loads_get_the_ordinary_allowance() {
     let review = ModelDownAfterSnapshot(AtomicUsize::new(0));
     let options = SettleOptions {
         auto_review_bounce: true,
-        repair_return_to_ready: false,
         delta_ai_review: false,
         keep_minor_review_fix: false,
         review_wakeup: false,

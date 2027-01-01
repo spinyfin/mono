@@ -265,12 +265,14 @@ async fn missing_or_unrelated_main_evidence_cannot_authorize_merge_with_recovery
         upstream: Err(SourceError::Fetch("upstream unavailable".into())),
         requests: Mutex::new(vec![]),
     };
-    assert!(matches!(
-        review()
-            .repair_comparison_with(&fetcher, "url", "approved", "repaired")
-            .await,
-        Err(SourceError::Fetch(_))
-    ));
+    let comparison = review()
+        .repair_comparison_with(&fetcher, "url", "approved", "repaired")
+        .await
+        .unwrap();
+    assert!(
+        comparison.current_main.is_none(),
+        "a rebased repair must not guess main"
+    );
     let mut capped = diff("old-main", None);
     capped["files"] = json!(vec![json!({}); 300]);
     let mut patchless = diff("old-main", Some(DELETED));

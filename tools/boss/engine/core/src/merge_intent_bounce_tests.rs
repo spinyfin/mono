@@ -23,11 +23,12 @@ impl RepairReview for AncestryReview {
         Ok(self.0)
     }
 
-    async fn assess(
+    async fn assess_for_ready(
         &self,
         _: &str,
         _: &str,
         _: &str,
+        _: &boss_engine_merge_intent_review::RepairReviewContext,
     ) -> Result<Decision, boss_engine_merge_intent_review::TransientFailure> {
         Ok(Decision::Equivalent(
             "The automatic repair preserves the approved behavior.".into(),
@@ -496,7 +497,13 @@ impl RepairReview for FailingClassify {
         Err(TransientFailure("compare 404: approved commit is gone".into()))
     }
 
-    async fn assess(&self, _: &str, _: &str, _: &str) -> Result<Decision, TransientFailure> {
+    async fn assess_for_ready(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: &boss_engine_merge_intent_review::RepairReviewContext,
+    ) -> Result<Decision, TransientFailure> {
         Ok(Decision::Equivalent(
             "The automatic repair preserves the approved behavior.".into(),
         ))
@@ -1028,20 +1035,6 @@ impl RepairReview for BounceDecisionReview {
         Ok(self.reason)
     }
 
-    async fn assess(&self, _: &str, _: &str, _: &str) -> Result<Decision, TransientFailure> {
-        Ok(self.repair_decision.clone())
-    }
-
-    async fn assess_for_merge_intent(
-        &self,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: &RepairReviewContext,
-    ) -> Result<Decision, TransientFailure> {
-        Ok(self.repair_decision.clone())
-    }
-
     async fn assess_for_ready(
         &self,
         _: &str,
@@ -1141,7 +1134,6 @@ async fn merge_intent_bounce_respects_keep_minor_review_fix_off_for_waiting_hold
                 auto_review_bounce: true,
                 delta_ai_review: true,
                 keep_minor_review_fix: false,
-                repair_return_to_ready: false,
                 review_wakeup: false,
             },
         )
@@ -1196,7 +1188,6 @@ async fn merge_intent_bounce_runs_significance_gate_for_waiting_review_fix_when_
             auto_review_bounce: true,
             delta_ai_review: true,
             keep_minor_review_fix: true,
-            repair_return_to_ready: false,
             review_wakeup: false,
         },
     )
@@ -1247,7 +1238,6 @@ async fn merge_intent_bounce_runs_significance_gate_for_waiting_review_fix_when_
             auto_review_bounce: true,
             delta_ai_review: true,
             keep_minor_review_fix: true,
-            repair_return_to_ready: false,
             review_wakeup: false,
         },
     )
@@ -1263,51 +1253,6 @@ async fn merge_intent_bounce_runs_significance_gate_for_waiting_review_fix_when_
     );
     assert_eq!(significant.open_decision_chores().len(), 1);
     assert!(significant.github.merges().is_empty());
-}
-
-#[tokio::test]
-async fn merge_intent_bounce_owner_judgement_escalation_with_durable_chain() {
-    let f = DeltaReviewScene::new(APPROVED, FIXED);
-    publish(&f, APPROVED, FIXED);
-    let review = BounceDecisionReview::repair(
-        MergeHeadBounceReason::ReviewedCommitsRewritten,
-        Decision::NeedsOwnerJudgement(OwnerJudgementEscalation {
-            summary: "The repair touches a file outside the approved change.".into(),
-            reason: "Changed an unrelated authentication check.".into(),
-            detail: "src/auth.rs was modified outside the approved patch.".into(),
-            review: None,
-            ending: None,
-        }),
-    );
-    let dispatcher = StubDeltaReviewDispatcher::new("base111");
-    settle_with_delta_options(
-        &f.db,
-        &f.candidate,
-        &f.github,
-        &review,
-        Some(&dispatcher),
-        SettleOptions {
-            auto_review_bounce: true,
-            delta_ai_review: true,
-            repair_return_to_ready: false,
-            keep_minor_review_fix: false,
-            review_wakeup: false,
-        },
-    )
-    .await
-    .unwrap();
-    let held = f.standing().unwrap();
-    assert_eq!(
-        held.head_bounce.as_ref().unwrap().reason,
-        MergeHeadBounceReason::ReviewedCommitsRewritten
-    );
-    assert_eq!(
-        held.reason.as_deref(),
-        Some(MERGE_INTENT_REASON_AWAITING_OWNER_DECISION)
-    );
-    assert_eq!(f.open_decision_chores().len(), 1);
-    assert!(dispatcher.dispatched().is_empty());
-    assert!(f.github.merges().is_empty());
 }
 
 #[tokio::test]
@@ -1335,7 +1280,6 @@ async fn merge_intent_bounce_repair_return_to_ready_with_durable_chain() {
         SettleOptions {
             auto_review_bounce: true,
             delta_ai_review: true,
-            repair_return_to_ready: true,
             keep_minor_review_fix: false,
             review_wakeup: false,
         },
