@@ -255,8 +255,8 @@ extension CoordinatorChatModel {
                 guard case let .item(item) = entry, item.item.id == messageId else { return false }
                 guard let generationId else { return true }
                 return item.generationId == generationId
-                    || entry.sessionId == "gen:\(generationId)"
-                    || sessionDividersById[entry.sessionId]?.generationId == generationId
+                    || item.sessionId == "gen:\(generationId)"
+                    || sessionDividersById[item.sessionId]?.generationId == generationId
             }) {
                 showInFullChat(itemUid: entry.id)
                 return

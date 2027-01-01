@@ -97,7 +97,7 @@ struct WorkProvenance: Decodable, Hashable, Sendable {
                 return Self.coordinatorTarget(sessionId: sessionId, generationId: generationId,
                                               messageId: messageId, sentAt: sentAt, transport: transport)
             case "thread":
-                return Self.coordinatorTarget(threadId: threadId, messageId: messageId)
+                return Self.coordinatorTarget(messageId: messageId, threadId: threadId)
             default: return nil
             }
         }
