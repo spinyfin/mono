@@ -29,7 +29,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use boss_engine_callback_loops::{Callback, FixedTimer, LoopRunner, spawn_adaptive, spawn_fixed};
+use boss_engine_callback_loops::{Callback, FixedTimer, LoopRunner, RegisteredLoop, spawn_adaptive, spawn_fixed};
 use boss_engine_callback_registry::CallbackOutcome;
 use boss_protocol::WorkExecution;
 
@@ -206,12 +206,12 @@ fn report<O: SweepOutcome>(outcome: &O, next_interval: Option<Duration>) -> Call
 struct DbAttributed;
 
 impl LoopRunner for DbAttributed {
-    fn run<F, Fut>(self, mut make_loop: F) -> tokio::task::JoinHandle<()>
+    fn run<F, Fut>(self, mut registered: RegisteredLoop<F>) -> tokio::task::JoinHandle<()>
     where
         F: FnMut() -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        crate::work::db_diagnostics::spawn(make_loop())
+        crate::work::db_diagnostics::spawn(registered.start())
     }
 }
 

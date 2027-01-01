@@ -7,7 +7,7 @@ use boss_engine_callback_registry::register_event_subscriber;
 use boss_event_bus::{Event, EventBus, TopicFilter};
 use tokio::task::JoinHandle;
 
-use crate::{LoopRunner, fixture_scheduling, parked};
+use crate::{LoopRunner, RegisteredLoop, fixture_scheduling, parked};
 
 /// What an event subscriber registers itself as and listens to.
 pub struct Subscriber<E> {
@@ -59,7 +59,7 @@ where
     let mut first = Some(bus.subscribe(filter.clone()));
     let boot = Arc::new(tokio::sync::Mutex::new(boot));
     let decode = Arc::new(decode);
-    runner.run(move || {
+    runner.run(RegisteredLoop::new(move || {
         let mut subscription = first.take().unwrap_or_else(|| bus.subscribe(filter.clone()));
         let adapter = adapter.clone();
         let boot = Arc::clone(&boot);
@@ -75,5 +75,5 @@ where
                 }
             }
         }
-    })
+    }))
 }

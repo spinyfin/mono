@@ -10,9 +10,9 @@ use boss_engine_callback_registry::{
     Schedule,
 };
 use tokio::task::JoinHandle;
-use tokio::time::Instant;
+use tokio::time::{Instant, MissedTickBehavior};
 
-use crate::{LoopRunner, fixture_scheduling, parked};
+use crate::{LoopRunner, RegisteredLoop, fixture_scheduling, parked};
 
 /// How often an adaptive timer re-reads its cadence while waiting.
 const CADENCE_POLL_INTERVAL: Duration = Duration::from_secs(60);
@@ -70,8 +70,9 @@ impl Callback {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cadence {
     /// [`tokio::time::interval`] ticks: passes aim for a fixed grid, so a slow
-    /// pass does not push later ones back.
-    Ticks,
+    /// pass does not push later ones back. The value says what happens to
+    /// ticks a slow pass misses; see [`FixedTimer::missed_tick_behavior`].
+    Ticks(MissedTickBehavior),
     /// Sleep for the interval after each pass returns.
     AfterPass,
 }
@@ -100,12 +101,23 @@ impl FixedTimer {
 
     /// Passes on [`Cadence::Ticks`]. The interval must not be zero.
     pub fn ticks(interval: Duration) -> Self {
-        Self::new(interval, Cadence::Ticks)
+        Self::new(interval, Cadence::Ticks(MissedTickBehavior::Burst))
     }
 
     /// Passes on [`Cadence::AfterPass`].
     pub fn after_pass(interval: Duration) -> Self {
         Self::new(interval, Cadence::AfterPass)
+    }
+
+    /// How [`Cadence::Ticks`] recovers after a pass overruns its interval. The
+    /// default is tokio's, [`MissedTickBehavior::Burst`]: missed passes run
+    /// back to back until the timer catches up. [`Cadence::AfterPass`] has no
+    /// ticks to miss and ignores this.
+    pub fn missed_tick_behavior(mut self, behavior: MissedTickBehavior) -> Self {
+        if let Cadence::Ticks(current) = &mut self.cadence {
+            *current = behavior;
+        }
+        self
     }
 
     /// Wait this long before the first pass.
@@ -153,14 +165,15 @@ where
     if keep_parked || fixture_scheduling() {
         return parked();
     }
-    runner.run(move || {
+    runner.run(RegisteredLoop::new(move || {
         let control = control.clone();
         let stop_when = stop_when.clone();
         async move {
             let stopped = || stop_when.as_ref().is_some_and(|stop| stop());
             match cadence {
-                Cadence::Ticks => {
+                Cadence::Ticks(missed_tick_behavior) => {
                     let mut ticker = tokio::time::interval_at(Instant::now() + initial_delay, interval);
+                    ticker.set_missed_tick_behavior(missed_tick_behavior);
                     loop {
                         ticker.tick().await;
                         if stopped() {
@@ -178,7 +191,7 @@ where
                 }
             }
         }
-    })
+    }))
 }
 
 /// Register `pass` and start a timer whose next interval each pass chooses, in
@@ -211,7 +224,7 @@ where
         return parked();
     }
     let cadence = Arc::new(tokio::sync::Mutex::new(cadence));
-    runner.run(move || {
+    runner.run(RegisteredLoop::new(move || {
         let control = control.clone();
         let cadence = Arc::clone(&cadence);
         async move {
@@ -223,7 +236,7 @@ where
                 wait_for_cadence(interval, &mut *cadence).await;
             }
         }
-    })
+    }))
 }
 
 /// Type-erase a pass. The lock is held for the whole pass.

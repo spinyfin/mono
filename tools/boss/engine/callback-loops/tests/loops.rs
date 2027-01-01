@@ -14,7 +14,7 @@ use boss_engine_callback_registry::{
 };
 use boss_event_bus::{Event, EventBus, EventKind, TopicFilter};
 use tokio::sync::{Semaphore, mpsc};
-use tokio::time::Instant;
+use tokio::time::{Instant, MissedTickBehavior};
 
 /// Seconds since the test started, one entry per pass.
 #[derive(Clone)]
@@ -120,6 +120,34 @@ async fn ticks_cadence_holds_the_interval_grid() {
     run_until(&passes, 31).await;
     assert_eq!(passes.times(), [0, 10, 20, 30]);
     handle.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn missed_tick_behavior_decides_how_ticks_recover_from_a_slow_pass() {
+    let default = FixedTimer::ticks(secs(10));
+    let skip = default.clone().missed_tick_behavior(MissedTickBehavior::Skip);
+    // The first pass overruns the ticks at 10, 20 and 30.
+    for (timer, expected) in [(default, &[0, 35, 35, 35, 40, 50][..]), (skip, &[0, 35, 40, 50][..])] {
+        let passes = Passes::new();
+        let mut record = passes.pass(Duration::ZERO);
+        let mut first = true;
+        let handle = spawn_fixed(TaskScope, Callback::named("overrun"), timer, move || {
+            let recorded = record();
+            let takes = if std::mem::take(&mut first) {
+                secs(35)
+            } else {
+                Duration::ZERO
+            };
+            async move {
+                let outcome = recorded.await;
+                tokio::time::sleep(takes).await;
+                outcome
+            }
+        });
+        run_until(&passes, 51).await;
+        assert_eq!(passes.times(), expected);
+        handle.abort();
+    }
 }
 
 #[tokio::test(start_paused = true)]

@@ -11,6 +11,9 @@
 //! - When the registry uses fixture scheduling, the registration stays
 //!   invokable and the timer, boot pass and receive loop stay parked.
 //!
+//! A runner is handed a [`RegisteredLoop`], which only those three functions
+//! construct, so a runner cannot be used to start an unregistered loop.
+//!
 //! A [`LoopRunner`] chooses where the loop runs: once on the engine's task
 //! scope ([`TaskScope`]), restarted after a panic ([`Supervised`]), or on a
 //! consumer's own spawner.
@@ -26,15 +29,34 @@ use tokio::task::JoinHandle;
 pub use subscriber::{Subscriber, spawn_subscriber};
 pub use timer::{Cadence, Callback, FixedTimer, spawn_adaptive, spawn_fixed};
 
+/// A loop whose callback is already registered. Only this crate's spawn
+/// functions construct one.
+pub struct RegisteredLoop<F> {
+    make_loop: F,
+}
+
+impl<F> RegisteredLoop<F> {
+    pub(crate) fn new(make_loop: F) -> Self {
+        Self { make_loop }
+    }
+
+    /// Build one run of the loop. A runner that never restarts calls this once.
+    pub fn start<Fut>(&mut self) -> Fut
+    where
+        F: FnMut() -> Fut,
+    {
+        (self.make_loop)()
+    }
+}
+
 /// Where a production loop runs.
 pub trait LoopRunner {
-    /// Start the loop. `make_loop` builds one run of it: a runner that never
-    /// restarts calls it once.
+    /// Spawn the loop, building each run with [`RegisteredLoop::start`].
     ///
-    /// Implementations spawn from this call itself, so the task is attributed
-    /// to the code that started the loop.
+    /// A runner that spawns from this call itself, with a `#[track_caller]`
+    /// spawn function, attributes the task to the code that started the loop.
     #[track_caller]
-    fn run<F, Fut>(self, make_loop: F) -> JoinHandle<()>
+    fn run<F, Fut>(self, registered: RegisteredLoop<F>) -> JoinHandle<()>
     where
         F: FnMut() -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static;
@@ -45,12 +67,12 @@ pub trait LoopRunner {
 pub struct TaskScope;
 
 impl LoopRunner for TaskScope {
-    fn run<F, Fut>(self, mut make_loop: F) -> JoinHandle<()>
+    fn run<F, Fut>(self, mut registered: RegisteredLoop<F>) -> JoinHandle<()>
     where
         F: FnMut() -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        boss_task_scope::spawn(make_loop())
+        boss_task_scope::spawn(registered.start())
     }
 }
 
@@ -63,12 +85,12 @@ impl LoopRunner for TaskScope {
 pub struct Supervised(pub &'static str);
 
 impl LoopRunner for Supervised {
-    fn run<F, Fut>(self, make_loop: F) -> JoinHandle<()>
+    fn run<F, Fut>(self, mut registered: RegisteredLoop<F>) -> JoinHandle<()>
     where
         F: FnMut() -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        boss_event_bus::spawn_supervised(self.0, make_loop)
+        boss_event_bus::spawn_supervised(self.0, move || registered.start())
     }
 }
 
