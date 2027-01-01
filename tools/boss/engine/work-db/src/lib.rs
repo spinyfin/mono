@@ -1,4 +1,3 @@
-pub mod flag_cleanup_gate;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -867,6 +866,7 @@ mod finding_decision_reconcile;
 mod finding_disposition_report;
 mod finding_dispositions;
 mod finding_identity;
+pub mod flag_cleanup_gate;
 pub mod fleet_episodes;
 mod followup_placement;
 mod followup_shape;

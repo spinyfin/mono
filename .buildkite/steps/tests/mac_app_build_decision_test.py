@@ -1390,11 +1390,19 @@ class AssemblySelectionTest(unittest.TestCase):
     def test_integrity_pipeline_dry_run_keeps_full_assembly(self):
         commands = self.commands(script_name='integrity-bazel.sh',
                                  BUILDKITE_BRANCH='feature', BUILDKITE_PULL_REQUEST='4082')
-        self.assertEqual([command[0] for command in commands], ['build', 'test'])
-        for command in commands:
+        self.assertEqual([command[0] for command in commands], ['build', 'test', 'test'])
+        for command in commands[:2]:
             self.assertIn('//...', command)
             self.assertFalse(any(word.startswith('-//') for word in command))
             self.assertNotIn('--build_tests_only', command)
+            self.assertFalse(any(word.startswith('--test_env=FLAG_CLEANUP_EVALUATION_EPOCH=')
+                                 for word in command))
+        dated = commands[2]
+        self.assertEqual([word for word in dated if word.startswith('//')],
+                         ['//tools/boss/engine/app:overdue_kill_switches_integrity_test'])
+        evaluation = next(word.split('=', 2)[2] for word in dated
+                          if word.startswith('--test_env=FLAG_CLEANUP_EVALUATION_EPOCH='))
+        self.assertGreater(int(evaluation), 0)
 
     def test_pr_and_queue_skip(self):
         for metadata in [
