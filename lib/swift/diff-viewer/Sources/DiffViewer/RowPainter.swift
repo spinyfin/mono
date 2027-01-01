@@ -208,7 +208,7 @@ struct RowPainter {
 
     struct FileHeaderHits {
         var source: (source: DiffFileID, frame: CGRect)?
-        var resetContext: CGRect?
+        var contextToggle: CGRect?
     }
 
     /// `row` includes the space above the header, if the file has one.
@@ -266,12 +266,12 @@ struct RowPainter {
         }
         var notes: [String] = []
         if let old = file.oldMode, let new = file.newMode, old != new { notes.append("\(old) → \(new)") }
-        var resetContext: CGRect?
+        var contextToggle: CGRect?
         if let note = layout.headerNote(ofFile: index) {
-            if note == .hideExtraContext {
+            if note.isContextToggle {
                 let badgeWidth = width(of: LineText.layOut(note.text, font: metrics.font)) + 8
                 right -= badgeWidth
-                resetContext = drawBadge(note.text, x: right, in: band).frame
+                contextToggle = drawBadge(note.text, x: right, in: band).frame
                 right -= metrics.advance
             } else {
                 notes.append(note.text)
@@ -289,7 +289,7 @@ struct RowPainter {
                                                   LineText.layOut("…", font: metrics.boldFont)) {
             draw(fitted, theme.text, x: x, baseline: baseline)
         }
-        return FileHeaderHits(source: sourceHit, resetContext: resetContext)
+        return FileHeaderHits(source: sourceHit, contextToggle: contextToggle)
     }
 
     private static func badge(for status: DiffFileStatus) -> String {

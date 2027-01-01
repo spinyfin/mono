@@ -123,6 +123,10 @@ public final class DiffNSView: NSView {
     private var lastClipBounds = CGRect.zero
     private var measuring = false
     private var measurementGeneration: UInt64 = 0
+    /// The longest the first draw of a file is held for its syntax context:
+    /// two frames.
+    package var contextWait = Duration.milliseconds(32)
+    var isAwaitingContext = false
     /// Set while the content has changed but the offset is not yet where it
     /// belongs, so no file is reported for it.
     private(set) var isRepositioning = false
@@ -193,7 +197,7 @@ public final class DiffNSView: NSView {
         canvas.onClickContext = { [weak self] in
             self?.expandContextFromControl($0.amount, file: $0.file, gap: $0.gap)
         }
-        canvas.onResetContext = { [weak self] in self?.resetContext(file: $0) }
+        canvas.onToggleContext = { [weak self] in self?.toggleExtraContext(file: $0) }
         canvas.onMouseDown = { [weak self] in
             guard let self else { return }
             window?.makeFirstResponder(self)
@@ -202,7 +206,7 @@ public final class DiffNSView: NSView {
         canvas.onPerformAnnotation = { [weak self] in self?.performAnnotation($0, by: .accessibility) ?? false }
         stickyHeader.onClick = { [weak self] in self?.toggle(file: $0) }
         stickyHeader.onClickSourceFile = { [weak self] in self?.scroll(to: $0) }
-        stickyHeader.onResetContext = { [weak self] in self?.resetContext(file: $0) }
+        stickyHeader.onToggleContext = { [weak self] in self?.toggleExtraContext(file: $0) }
         canvas.onWiderContent = { [weak self] width in
             // Resizing during a draw is not allowed.
             Task { self?.widen(to: width) }
@@ -882,6 +886,19 @@ public final class DiffNSView: NSView {
         guard model?.expansion(ofFile: file) != nil else { return false }
         mutateLayoutKeepingPlace(file: file) { $0.expandContext(amount, file: file, gap: gap) }
         return true
+    }
+
+    /// Opens the syntax windows a file's header offers.
+    @discardableResult
+    package func showCodeContext(file: Int) -> Bool {
+        guard model?.headerNote(ofFile: file) == .showCodeContext else { return false }
+        mutateLayoutKeepingPlace(file: file) { $0.showCodeContext(file: file) }
+        return true
+    }
+
+    /// What the header's context control does.
+    package func toggleExtraContext(file: Int) {
+        if !showCodeContext(file: file) { resetContext(file: file) }
     }
 
     @discardableResult

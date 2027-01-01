@@ -43,6 +43,35 @@ final class DiffSyntaxContextTests: XCTestCase {
         XCTAssertEqual(view.scrollView.contentView.bounds.minY, oldOffset)
         XCTAssertNil(view.model?.row(side: .old, lineNumber: 1, inFile: 0))
         XCTAssertNotNil(view.model?.row(side: .old, lineNumber: 1, inFile: 1))
+
+        // The drawn file offers its context instead, and opens it when asked.
+        XCTAssertEqual(view.model?.headerNote(ofFile: 0), .showCodeContext)
+        view.toggleExtraContext(file: 0)
+        XCTAssertNotNil(view.model?.row(side: .old, lineNumber: 1, inFile: 0))
+        XCTAssertEqual(view.model?.headerNote(ofFile: 0), .hideExtraContext)
+        view.toggleExtraContext(file: 0)
+        XCTAssertNil(view.model?.row(side: .old, lineNumber: 1, inFile: 0))
+        XCTAssertEqual(view.model?.headerNote(ofFile: 0), .showCodeContext)
+    }
+
+    func testFirstDrawWaitsForContextOfLocalContents() async throws {
+        let oldLines = (1...80).map { "line \($0)\n" }
+        var newLines = oldLines
+        newLines[39] = "changed\n"
+        let document = DiffDocument(files: [
+            DiffFileInput(oldPath: "f.rs", newPath: "f.rs", status: .modified,
+                          source: .contents(old: Data(oldLines.joined().utf8), new: Data(newLines.joined().utf8))),
+        ])
+        let highlighter = HeldContextHighlighter()
+        await highlighter.release()
+        let view = DiffNSView(frame: NSRect(x: 0, y: 0, width: 700, height: 180), highlighter: highlighter)
+        view.contextPolicy = .syntax()
+        view.contextWait = .seconds(30)
+        view.document = document
+        view.layoutSubtreeIfNeeded()
+        // Nothing here has yielded the main thread since the document was set.
+        XCTAssertEqual(view.model?.expansion(ofFile: 0)?.isExpanded, true)
+        view.cancelContents()
     }
 
     /// A window inside the gap above the second hunk splits it into a hidden

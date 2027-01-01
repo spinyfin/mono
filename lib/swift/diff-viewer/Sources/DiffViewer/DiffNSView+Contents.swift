@@ -32,6 +32,22 @@ extension DiffNSView {
         }
         store.need(files)
         contents?.prefer(files.map { model.document.files[$0].id })
+        awaitFirstContext(from: store, in: model, clip: clip)
+    }
+
+    /// Holds the first draw of the files about to appear, for at most
+    /// `contextWait`, so that context which needs no fetch is part of it.
+    private func awaitFirstContext(from store: SyntaxStore, in model: DiffLayout, clip: CGRect) {
+        guard !isAwaitingContext, contextPolicy != .patch,
+              let first = model.file(atOffset: clip.minY),
+              let last = model.file(atOffset: clip.maxY - 1) else { return }
+        let unseen = (first...max(first, last)).filter {
+            !model.collapsed.contains($0) && !canvas.displayedFiles.contains($0)
+        }
+        guard !unseen.isEmpty else { return }
+        isAwaitingContext = true
+        defer { isAwaitingContext = false }
+        store.waitForContext(unseen, atMost: contextWait)
     }
 
     private func apply(_ update: SyntaxStore.Update) {
@@ -60,10 +76,11 @@ extension DiffNSView {
         case let .contextLoading(file):
             mutateLayoutKeepingPlace(file: file, isBackgroundContextUpdate: true) { $0.setContextLoading(file: file) }
         case let .context(file, contents, windows):
-            let initial = canvas.displayedFiles.contains(file) ? nil : windows
+            let opening = !canvas.displayedFiles.contains(file)
             mutateLayoutKeepingPlace(file: file, isBackgroundContextUpdate: true) {
-                $0.setContextContents(contents, ofFile: file, windows: initial)
+                $0.setContextContents(contents, ofFile: file, windows: windows, opening: opening)
             }
+            stickyHeader.needsDisplay = true
         case let .contextUnavailable(file):
             mutateLayoutKeepingPlace(file: file, isBackgroundContextUpdate: true) { $0.clearContext(ofFile: file) }
         }

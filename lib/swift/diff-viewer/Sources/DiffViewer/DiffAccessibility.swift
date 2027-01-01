@@ -154,11 +154,11 @@ extension DiffCanvasView {
             header.press = { [weak self] in self?.onClickHeader?(row.file) }
             header.setAccessibilityRole(.button)
             header.setAccessibilityLabel(description)
-            if layout.headerNote(ofFile: row.file) == .hideExtraContext {
+            if let note = layout.headerNote(ofFile: row.file), note.isContextToggle {
                 let file = row.file
                 header.actions = [
-                    NSAccessibilityCustomAction(name: DiffLayout.HeaderNote.hideExtraContext.text) { [weak self] in
-                        MainActor.assumeIsolated { self?.onResetContext?(file) }
+                    NSAccessibilityCustomAction(name: note.text) { [weak self] in
+                        MainActor.assumeIsolated { self?.onToggleContext?(file) }
                         return true
                     },
                 ]
@@ -253,11 +253,11 @@ extension StickyHeaderView {
 
     package override func accessibilityCustomActions() -> [NSAccessibilityCustomAction]? {
         guard let layoutModel, let file, file < layoutModel.fileCount,
-              layoutModel.headerNote(ofFile: file) == .hideExtraContext else { return nil }
+              let note = layoutModel.headerNote(ofFile: file), note.isContextToggle else { return nil }
         let target = file
         return [
-            NSAccessibilityCustomAction(name: DiffLayout.HeaderNote.hideExtraContext.text) { [weak self] in
-                MainActor.assumeIsolated { self?.onResetContext?(target) }
+            NSAccessibilityCustomAction(name: note.text) { [weak self] in
+                MainActor.assumeIsolated { self?.onToggleContext?(target) }
                 return true
             },
         ]

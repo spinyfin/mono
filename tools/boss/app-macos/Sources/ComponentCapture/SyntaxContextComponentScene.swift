@@ -19,9 +19,10 @@ enum SyntaxContextComponentScene {
 
     static let scene = ComponentCaptureScene(
         name: "syntax-context",
-        summary: "Initial code context after preparing a neighbouring file off screen",
+        summary: "Initial code context, off screen first or as the first file of the diff",
         defaultSize: CGSize(width: 1060, height: 850),
-        states: ["engine-meta", "long-function", "test", "fallback"],
+        states: ["engine-meta", "long-function", "test", "fallback",
+                 "engine-meta-first", "engine-meta-first-shown"],
         prepareCapture: { host, context in
             #if canImport(DiffViewer)
             let fixture = try load(context)
@@ -38,9 +39,21 @@ enum SyntaxContextComponentScene {
             }
             // This is the same prefetch path as scrolling to the next file in
             // a review. The target has not appeared on screen before this point.
-            view.scroll(to: DiffFileID(oldPath: fixture.path, newPath: fixture.path))
+            // The "first" states stay at the top: the target is drawn before
+            // its contents arrive.
+            if context.state?.hasPrefix("engine-meta-first") != true {
+                view.scroll(to: DiffFileID(oldPath: fixture.path, newPath: fixture.path))
+            }
             view.layoutSubtreeIfNeeded()
             RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+            if context.state == "engine-meta-first-shown" {
+                guard showCodeContext(in: view) else {
+                    throw NSError(domain: "SyntaxContextCapture", code: 3,
+                                  userInfo: [NSLocalizedDescriptionKey: "No \"Show code context\" control"])
+                }
+                view.layoutSubtreeIfNeeded()
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+            }
             #endif
         },
         makeView: { context in
@@ -59,7 +72,9 @@ enum SyntaxContextComponentScene {
             let snapshot = PRDiffSnapshot(prUrl: "https://github.com/spinyfin/mono/pull/5846",
                                           baseSha: "1234567", headSha: "abcdef0",
                                           fetchedAt: "2026-12-31T18:00:00Z",
-                                          files: [neighbour("introduction.txt"), changed, neighbour("next.txt")])
+                                          files: context.state?.hasPrefix("engine-meta-first") == true
+                                              ? [changed, neighbour("next.txt")]
+                                              : [neighbour("introduction.txt"), changed, neighbour("next.txt")])
             return AnyView(PRDiffContent(
                 url: snapshot.prUrl, state: .loaded(snapshot), nativeViewerEnabled: true,
                 contentsOverride: FixtureContents(path: fixture.path,
@@ -83,6 +98,15 @@ enum SyntaxContextComponentScene {
     private static func native(_ view: NSView) -> DiffNSView? {
         if let diff = view as? DiffNSView { return diff }
         return view.subviews.lazy.compactMap(native).first
+    }
+
+    /// Presses the header control the way an assistive client does.
+    private static func showCodeContext(in element: Any) -> Bool {
+        guard let element = element as? NSAccessibilityProtocol else { return false }
+        if let action = element.accessibilityCustomActions()?.first(where: { $0.name == "Show code context" }) {
+            return action.handler?() ?? false
+        }
+        return element.accessibilityChildren()?.contains(where: showCodeContext(in:)) ?? false
     }
 
     private struct FixtureContents: DiffContentProvider {
