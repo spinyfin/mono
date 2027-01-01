@@ -83,7 +83,7 @@ struct ExecutionRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 6) {
-                Text(kindLabel)
+                Text(exec.kindLabel)
                     .font(.headline)
                     .lineLimit(1)
                 Spacer()
@@ -99,17 +99,6 @@ struct ExecutionRow: View {
             }
         }
         .padding(.vertical, 2)
-    }
-
-    private var kindLabel: String {
-        switch exec.kind {
-        case "project_design": "Project Design"
-        case "revision_implementation": "Revision"
-        case "ci_remediation": "CI Remediation"
-        case "investigation": "Investigation"
-        case "pr_review_guide": "Review Guide"
-        default: exec.kind.replacingOccurrences(of: "_", with: " ").capitalized
-        }
     }
 
     private var runtimeLabel: String {

@@ -18,6 +18,8 @@ enum WorkItemRouteComponentScene {
             "error",
             "popover",
             "history",
+            "history-single",
+            "history-empty",
         ],
         makeView: { context in
             AnyView(makeView(state: context.state ?? "compact", size: context.size))
@@ -28,11 +30,7 @@ enum WorkItemRouteComponentScene {
         let seed = seededModel(state: state)
         let model = seed.model
         let task = seed.task
-        BossDefaults.store.set(
-            state == "expanded-single" || state == "expanded-multiple"
-                || state == "popover" || state == "history" || state == "error" || state == "empty",
-            forKey: WorkItemRouteDetailsPreference.key
-        )
+        BossDefaults.store.set(state != "compact", forKey: WorkItemRouteDetailsPreference.key)
         let content: AnyView
         switch state {
         case "popover":
@@ -41,7 +39,7 @@ enum WorkItemRouteComponentScene {
                     .frame(width: size.width, height: size.height, alignment: .topLeading)
                     .background(Color(nsColor: .windowBackgroundColor))
             )
-        case "history":
+        case "history", "history-single", "history-empty":
             let context = NavigatorDetailContext(model: model, root: task, ask: nil, isReadOnly: false)
             content = AnyView(
                 VStack(alignment: .leading, spacing: 16) {
@@ -94,10 +92,12 @@ enum WorkItemRouteComponentScene {
 
         let executions: [ExecutionVM]
         switch state {
-        case "empty":
+        case "empty", "history-empty":
             executions = []
-        case "expanded-single", "compact", "error":
+        case "expanded-single", "compact", "error", "history-single":
             executions = [execution(index: 0, kind: "ci_remediation")]
+        case "popover", "history":
+            executions = (0..<24).map { execution(index: $0, kind: "ci_remediation") }
         default:
             executions = [
                 execution(index: 0, kind: "ci_remediation"),
@@ -142,13 +142,13 @@ enum WorkItemRouteComponentScene {
         model.workItemHistories[task.id] = WorkItemHistoryState(report: history)
         model.workItemCosts[task.id] = WorkItemCostSessionState(report: history.summary.cost)
 
-        if state == "empty" {
+        if state == "empty" || state == "history-empty" {
             // No executions, so a connect does not fire route requests. Mark
             // connected so the empty copy is "No decisions", not "Offline".
             model.isConnected = true
             model.engine.simulateConnectedForTesting = true
         }
-        if state == "history" || state == "popover" {
+        if state.hasPrefix("history") || state == "popover" {
             let seededRoutes = model.executionRoutes
             model.isConnected = true
             model.engine.simulateConnectedForTesting = true

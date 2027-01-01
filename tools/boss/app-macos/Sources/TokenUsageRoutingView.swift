@@ -44,7 +44,7 @@ struct TokenUsageRoutingView: View {
             filters
             Divider()
             if let error {
-                Label(error, systemImage: "exclamationmark.triangle.fill")
+                Label { EngineText(error) } icon: { Image(systemName: "exclamationmark.triangle.fill") }
                     .font(.callout)
                     .foregroundStyle(.orange)
                     .padding(12)
@@ -84,7 +84,7 @@ struct TokenUsageRoutingView: View {
                     .foregroundStyle(.secondary)
                     .accessibilityIdentifier("token-usage-routing-disagreement")
                 if let note = RouteFormatter.disagreementTruncationNote(decisions) {
-                    Text(note)
+                    EngineText(note)
                         .font(.caption)
                         .foregroundStyle(.orange)
                         .accessibilityIdentifier("token-usage-routing-truncated")
@@ -144,11 +144,12 @@ struct TokenUsageRoutingView: View {
             FullRowDisclosureHeader(isExpanded: expansionBinding(decision.id)) {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text(RouteFormatter.summaryLine(decision))
+                        EngineText(RouteFormatter.summaryLine(decision), timestamp: decision.nextEligibleAt)
                             .font(.callout.weight(.medium))
                             .lineLimit(1)
                         Spacer(minLength: 8)
                         Text(RouteFormatter.timeLabel(decision.decidedAt))
+                            .help(FriendlyDate.absolute(epochSeconds: decision.decidedAt) ?? "")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .monospacedDigit()
@@ -157,7 +158,7 @@ struct TokenUsageRoutingView: View {
                         Text(RouteFormatter.workClassLabel(decision.workClass))
                         Text(RouteFormatter.modeLabel(decision.mode))
                         if let note = RouteFormatter.disagreementNote(decision) {
-                            Text(note)
+                            EngineText(note)
                                 .foregroundStyle(.orange)
                         }
                     }
@@ -186,7 +187,7 @@ struct TokenUsageRoutingView: View {
 
     private func explanation(_ decision: RouteDecision) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(RouteFormatter.verdictParagraph(decision))
+            EngineText(RouteFormatter.verdictParagraph(decision), timestamp: decision.nextEligibleAt)
                 .font(.callout)
             if let missing = RouteFormatter.snapshotMissingNote(decision) {
                 Text(missing)
@@ -199,7 +200,7 @@ struct TokenUsageRoutingView: View {
                         Text(line.label)
                             .foregroundStyle(.secondary)
                             .frame(width: 150, alignment: .leading)
-                        Text(line.value)
+                        EngineText(line.value, timestamp: line.timestamp)
                             .textSelection(.enabled)
                         Spacer(minLength: 0)
                     }
@@ -209,7 +210,7 @@ struct TokenUsageRoutingView: View {
             if let candidates = decision.snapshot?.decision?.candidates, !candidates.isEmpty {
                 labeledGroup("Candidates") {
                     ForEach(candidates) { candidate in
-                        Text(RouteFormatter.candidateLine(candidate))
+                        EngineText(RouteFormatter.candidateLine(candidate), timestamp: candidate.nextEligibleAt)
                             .font(.callout)
                     }
                 }
