@@ -54,9 +54,7 @@ fn github_merge_state_ready(status: &str) -> bool {
 /// mergeability must not keep showing a time in the past.
 fn resume_after_stale_retry(db: &WorkDb, intent_id: &str) -> Result<ResumeOutcome> {
     Ok(
-        if super::merge_transient_retry_enabled()
-            && db.clear_due_merge_retry_detail(intent_id, boss_engine_utils::epoch_time::now_epoch_secs())?
-        {
+        if db.clear_due_merge_retry_detail(intent_id, boss_engine_utils::epoch_time::now_epoch_secs())? {
             ResumeOutcome::Progressed
         } else {
             ResumeOutcome::Unchanged
@@ -290,9 +288,7 @@ async fn resume_for_signoff(
     {
         return Ok(ResumeOutcome::Unchanged);
     }
-    if super::merge_transient_retry_enabled()
-        && !db.merge_retry_due(&intent.id, boss_engine_utils::epoch_time::now_epoch_secs())?
-    {
+    if !db.merge_retry_due(&intent.id, boss_engine_utils::epoch_time::now_epoch_secs())? {
         return Ok(ResumeOutcome::Unchanged);
     }
     // An old base is brought up to date first; the request keeps waiting.
@@ -336,7 +332,7 @@ async fn resume_for_signoff(
                 Ok(ResumeOutcome::Progressed)
             }
         }
-        Err(err) if err.is::<super::MergeNotAnswered>() && super::merge_transient_retry_enabled() => {
+        Err(err) if err.is::<super::MergeNotAnswered>() => {
             let error = err.downcast_ref::<super::MergeNotAnswered>().expect("typed temporary error");
             if super::schedule_merge_retry(db, &intent.id, error, boss_engine_utils::epoch_time::now_epoch_secs())? {
                 Ok(ResumeOutcome::Progressed)

@@ -1613,8 +1613,6 @@ fn already_live_batches_stalled_on_quota_notice_unblock_on_next_sweep() {
 #[test]
 fn hard_driver_refusal_parks_batch_releases_reservation_and_readmits_on_recovery() {
     let (_dir, db) = open_db();
-    // Preserve coverage of assigned-driver parking with recovery disabled.
-    db.set_review_driver_recovery(false).unwrap();
     // Exercise refusal-only behavior with the runtime quota hold disabled.
     db.set_review_quota_hold(false).unwrap();
     let db = db.with_review_pool_size(4);
@@ -1697,6 +1695,11 @@ fn hard_driver_refusal_parks_batch_releases_reservation_and_readmits_on_recovery
         )
         .unwrap();
     }
+    // Zero shares on the other eligible reviewers so recovery cannot reassign
+    // the last pending member. Weekly QuotaRead on claude is restored below
+    // before the general-allocation assertion.
+    db.set_driver_traffic_split(boss_protocol::DriverTrafficSplit::new(0, 100, 0, 0))
+        .unwrap();
 
     // Ordinary non-refusal error must not park the batch.
     assert_eq!(
@@ -1742,8 +1745,8 @@ fn hard_driver_refusal_parks_batch_releases_reservation_and_readmits_on_recovery
         "unexpected park reason: {park_reason}"
     );
     assert!(
-        park_reason.to_ascii_lowercase().contains("credit balance"),
-        "park reason must preserve driver refusal detail: {park_reason}"
+        park_reason.contains("quota exhausted"),
+        "park reason must use the stable hold label: {park_reason}"
     );
     let parked_until = parked_batch1.quota_parked_until.expect("parked_until must be set");
     assert!(
@@ -1829,6 +1832,8 @@ fn hard_driver_refusal_parks_batch_releases_reservation_and_readmits_on_recovery
         DispatchClaimOutcome::Won
     );
 
+    db.set_driver_traffic_split(boss_protocol::DriverTrafficSplit::new(0, 34, 33, 33))
+        .unwrap();
     // Weekly QuotaRead must still steer general unpinned allocation away from claude.
     let general_task = create_test_chore(&db, &product.id, "general chore after refusal recovery");
     let general_exec = create_ready_chore_execution(&db, &general_task.id);

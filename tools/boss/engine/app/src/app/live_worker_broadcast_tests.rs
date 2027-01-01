@@ -549,10 +549,6 @@ fn ai_review_batch_write_is_reflected_in_the_next_snapshot() {
         )
         .unwrap();
     assert!(!snapshot_doing(&state).contains_key(&revision.id));
-    db.set_review_skip_settlement(false).unwrap();
-    assert_eq!(snapshot_doing(&state)[&revision.id], DoingSection::Reviewing);
-    db.set_review_skip_settlement(true).unwrap();
-    assert!(!snapshot_doing(&state).contains_key(&revision.id));
 }
 
 #[test]

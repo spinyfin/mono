@@ -1977,7 +1977,7 @@ impl WorkDb {
         // outstanding. Checked inside this transaction so it sees the same
         // snapshot the ExistingBatch/LegacyExecution reads above did.
         // A requested review keeps its origin through automatic retries.
-        let suppress_skip = !explicit_origin && crate::review_skip_policy::enabled(&tx)?;
+        let suppress_skip = !explicit_origin;
         let merge_request_authorizes = !explicit
             && !delta
             && crate::merge_request_review_policy::authorizes_head_review_in_tx(

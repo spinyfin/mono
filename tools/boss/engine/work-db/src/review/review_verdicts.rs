@@ -449,25 +449,6 @@ impl WorkDb {
         )
     }
 
-    /// Record the size gate's evidence even when skip settlement is disabled.
-    pub fn record_skip_review_verdict_with_reason(
-        &self,
-        execution_id: &str,
-        cycle_root_id: &str,
-        head_sha: Option<&str>,
-        gate_outcome: &'static str,
-        skip_reason: &str,
-    ) -> Result<()> {
-        self.record_review_skip(
-            execution_id,
-            cycle_root_id,
-            head_sha,
-            gate_outcome,
-            SkipRecording::Legacy,
-            Some(skip_reason),
-        )
-    }
-
     /// Settle a completion's skip and its superseded admission request in one
     /// transaction. Callers may supply a baseline only after verifying that
     /// the authored diff is unchanged; its clean verdict is checked here.

@@ -4,22 +4,14 @@ use anyhow::Result;
 use boss_protocol::{
     CancelSource, ExecutionStatus, ReviewBatch, ReviewBatchMember, ReviewBatchMemberStatus, ReviewBatchPhase,
 };
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, Transaction, params};
 
 use crate::driver_exhaustion::{DriverAllocationWait, available_drivers_for_review_pool, effective_exhaustion};
-use crate::{PendingEvents, WorkDb, now_string, query_execution};
+use crate::{PendingEvents, now_string, query_execution};
 
-const KEY: &str = "review_driver_recovery";
 /// Above the measured five-hour hold maximum (2h48m22s) and slot-wait p95
 /// (31m). Unknown provider resets are not confused with retry deadlines.
 pub(crate) const HOLD_THRESHOLD_SECS: i64 = 4 * 60 * 60;
-
-pub(crate) fn enabled(conn: &Connection) -> Result<bool> {
-    let value: Option<String> = conn
-        .query_row("SELECT value FROM metadata WHERE key=?1", [KEY], |r| r.get(0))
-        .optional()?;
-    Ok(value.as_deref() != Some("false"))
-}
 
 pub(crate) fn record(
     conn: &Connection,
@@ -222,13 +214,14 @@ pub(crate) fn resolve(conn: &Connection, member: &ReviewBatchMember, execution_i
         Ok(_) => return Ok(member.requested_driver.clone()),
         Err(error) => error,
     };
+
     let Some(wait) = error.downcast_ref::<DriverAllocationWait>() else {
         return Err(error);
     };
     let mutable = member.status == ReviewBatchMemberStatus::Pending
         && query_execution(conn, execution_id)?
             .is_some_and(|e| e.status == ExecutionStatus::Ready && e.started_at.is_none());
-    if !mutable || (!current_pair && (!enabled(conn)? || !long_hold(conn, &member.requested_driver, wait)?)) {
+    if !mutable || (!current_pair && !long_hold(conn, &member.requested_driver, wait)?) {
         return Err(error);
     }
     let mut combined_wait = wait.clone();
@@ -286,9 +279,6 @@ pub(super) fn explicit_cancel(conn: &Connection, execution_id: &str) -> Result<b
 /// Repair dangling cancelled executions before quota evaluation. Retain the
 /// cancelled execution and its event; only its pending member gets a fresh run.
 pub(crate) fn reconcile(tx: &Transaction<'_>, batch: &ReviewBatch, pending: &mut PendingEvents) -> Result<bool> {
-    if !enabled(tx)? {
-        return Ok(false);
-    }
     for member in crate::review_batches::review_batch_members_in(tx, &batch.id)? {
         if member.status != ReviewBatchMemberStatus::Pending {
             continue;
@@ -336,18 +326,6 @@ pub(crate) fn reconcile(tx: &Transaction<'_>, batch: &ReviewBatch, pending: &mut
         crate::stage_execution_status_changed(pending, &replacement);
     }
     super::review_driver_completion::finish_if_all_held(tx, batch, pending)
-}
-
-#[work_db_boundary::instrument]
-impl WorkDb {
-    /// Mirror the live kill switch before the scheduler next evaluates batches.
-    pub fn set_review_driver_recovery(&self, value: bool) -> Result<()> {
-        self.connect()?.execute(
-            "INSERT INTO metadata(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            params![KEY, value.to_string()],
-        )?;
-        Ok(())
-    }
 }
 
 #[cfg(test)]

@@ -1880,12 +1880,9 @@ async fn dropped_delta_findings_reapprove_without_a_new_head() {
     assert_eq!(standing.approved_head_sha.as_deref(), Some(FIXED));
     assert_eq!(standing.reason, None);
     f.observe(FIXED, "success");
-    crate::merge_when_ready::with_merge_transient_retry_enabled(false, async {
-        settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
-            .await
-            .unwrap();
-    })
-    .await;
+    settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
+        .await
+        .unwrap();
     assert_eq!(f.github.merges(), vec![FIXED.to_owned()]);
 }
 

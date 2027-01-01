@@ -118,11 +118,11 @@ pub(crate) fn item_and_guide_roots_for_execution_sql(execution_expr: &str) -> St
 ///   head with no batch or verdict, including a merge-flow push after an older
 ///   review completed successfully. This standing-request disjunct is gated by
 ///   the `merge_review_standing_request_readmission` kill switch; or
-/// - an active merge request authorises a current-head review under
-///   `merge_request_current_head_review` for an observed head that previously
-///   recorded `skipped_cycle_cap` (this authorised-and-capped arm admits even
-///   when `merge_review_standing_request_readmission` is off; turning both
-///   flags off leaves only the two batch-state arms below); or
+/// - an active merge request authorises a current-head review for an observed
+///   head that previously recorded `skipped_cycle_cap` (this authorised-and-capped
+///   arm admits even when `merge_review_standing_request_readmission` is off;
+///   turning that flag off leaves only this arm and the two batch-state arms
+///   below); or
 /// - it `failed` without a consolidated verdict and is under
 ///   [`MAX_AUTOMATIC_PRE_MERGE_BATCH_GENERATIONS`] and its root carries no dispatch-failure stamp (the Rust twin is
 ///   [`failed_batch_is_remintable_in`]), so `enqueue` will
@@ -136,9 +136,9 @@ pub(crate) fn item_and_guide_roots_for_execution_sql(execution_expr: &str) -> St
 /// batch exists in any status, and never re-fires once the cap is reached —
 /// the condition is self-limiting, so a candidate query may splice it with
 /// no inertia cutoff and no attention marker. A skip recorded for the
-/// current PR head suppresses automatic readmission while skip settlement
-/// is enabled, except when retrying an explicitly requested batch or when an
-/// active merge request authorises the head over a `skipped_cycle_cap` skip.
+/// current PR head suppresses automatic readmission, except when retrying an
+/// explicitly requested batch or when an active merge request authorises the
+/// head over a `skipped_cycle_cap` skip.
 pub(crate) fn pre_merge_review_needs_readmission_sql(cycle_root_expr: &str) -> String {
     // First review admission remains owned by the normal completion/request
     // paths. Readmission continues an existing cycle, including legacy verdicts.
@@ -159,7 +159,7 @@ pub(crate) fn pre_merge_review_needs_readmission_sql(cycle_root_expr: &str) -> S
                 ORDER BY latest.created_at DESC, latest.generation DESC, latest.id DESC
                 LIMIT 1
             )
-            AND (NOT ({skip_enabled}) OR NOT EXISTS (
+            AND NOT EXISTS (
                 SELECT 1 FROM pr_review_verdicts skip
                 JOIN tasks skip_head ON skip_head.id = {cycle_root_expr}
                 WHERE skip.work_item_id = {cycle_root_expr}
@@ -167,7 +167,7 @@ pub(crate) fn pre_merge_review_needs_readmission_sql(cycle_root_expr: &str) -> S
                   AND skip.gate_outcome IN ({skips})
                   AND NOT (newest.explicit = 1 AND newest.target_sha = skip.head_sha)
                   AND NOT ({authorizes_skip_head} AND skip.gate_outcome = '{skipped_cycle_cap}')
-            ))
+            )
             AND (
                 (
                     newest.status = 'failed'
@@ -189,8 +189,7 @@ pub(crate) fn pre_merge_review_needs_readmission_sql(cycle_root_expr: &str) -> S
                     )
                 )
             )
-        ) OR (CASE WHEN ({standing_request_readmission} OR {merge_request_review_enabled})
-              AND EXISTS (SELECT 1 FROM merge_intents WHERE status = 'active')
+        ) OR (CASE WHEN EXISTS (SELECT 1 FROM merge_intents WHERE status = 'active')
           THEN {cycle_root_expr} IN (
             SELECT intent.work_item_id FROM merge_intents intent
             CROSS JOIN tasks requested ON requested.id = intent.work_item_id
@@ -225,8 +224,6 @@ pub(crate) fn pre_merge_review_needs_readmission_sql(cycle_root_expr: &str) -> S
         stale_head = crate::review_verdicts::REVIEW_GATE_OUTCOME_STALE_HEAD,
         skipped_cycle_cap = crate::review_verdicts::REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP,
         skips = crate::review_verdicts::skipped_gate_outcomes_sql(),
-        skip_enabled = crate::review_skip_policy::ENABLED_SQL,
         standing_request_readmission = super::merge_review_admission_policy::ENABLED_SQL,
-        merge_request_review_enabled = super::merge_request_review_policy::ENABLED_SQL,
     )
 }

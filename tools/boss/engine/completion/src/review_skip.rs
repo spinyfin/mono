@@ -36,7 +36,6 @@ pub(super) async fn clean_skip_baseline(
 /// The DB checks the baseline's verdict atomically with recording the skip.
 pub(super) fn record_skip(
     db: &WorkDb,
-    enabled: bool,
     execution: &str,
     root: &str,
     head: Option<&str>,
@@ -44,11 +43,7 @@ pub(super) fn record_skip(
     clean_baseline: Option<&str>,
 ) -> anyhow::Result<()> {
     let outcome = reason.parse::<boss_work_db::ReviewSkipReason>()?.gate_outcome();
-    if enabled {
-        db.record_settled_review_skip(execution, root, head, outcome, clean_baseline, Some(reason))
-    } else {
-        db.record_skip_review_verdict_with_reason(execution, root, head, outcome, reason)
-    }
+    db.record_settled_review_skip(execution, root, head, outcome, clean_baseline, Some(reason))
 }
 
 #[cfg(test)]
