@@ -31,9 +31,9 @@ swift_library(
     module_name = "RunbookPrototype",
     target_compatible_with = ["@platforms//os:macos"],
     deps = [
+        "//lib/swift/friendly-date",
         "//tools/boss/app-macos/Sources/CrashWatchdog",
         "//tools/boss/app-macos/Sources/ProcessExitGuard",
-        "//lib/swift/friendly-date",
         "@ghostty_kit//:GhosttyKit",
     ],
 )
