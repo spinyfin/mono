@@ -439,16 +439,17 @@ pub(super) async fn execute_merge_when_ready(input: MergeExecutionInput) {
             }
         };
         match work_db.check_left_out_work_before_merge(&work_item_id) {
-            Ok(false) => {}
-            Ok(true) => {
-                refuse_merge_when_ready_typed(
-                    &sink,
-                    &request_id,
-                    &work_item_id,
-                    ClientMergeRefusalReason::OpenQuestion,
-                    "Decide what happens to the work left out of this PR before merging.".to_owned(),
-                );
-                return;
+            Ok(state) => {
+                if let Some(message) = state.refusal_message() {
+                    refuse_merge_when_ready_typed(
+                        &sink,
+                        &request_id,
+                        &work_item_id,
+                        ClientMergeRefusalReason::OpenQuestion,
+                        message.to_owned(),
+                    );
+                    return;
+                }
             }
             Err(err) => {
                 merge_storage_error(

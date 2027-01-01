@@ -54,10 +54,7 @@ pub(crate) fn candidate_for_proposal(conn: &Connection, proposal_id: &str) -> Re
         .optional()?)
 }
 
-pub(crate) fn prepare_major(conn: &Connection, execution_id: &str, proposal_id: &str) -> Result<()> {
-    if !crate::left_out_work::enabled(conn)? {
-        return Ok(());
-    }
+fn major_later_payload(conn: &Connection, proposal_id: &str) -> Result<Option<DeferredScopeProposalPayload>> {
     let raw: Option<String> = conn
         .query_row(
             "SELECT payload_json FROM worker_proposals WHERE id = ?1",
@@ -65,11 +62,23 @@ pub(crate) fn prepare_major(conn: &Connection, execution_id: &str, proposal_id: 
             |row| row.get(0),
         )
         .optional()?;
-    if let Some(raw) = raw {
-        let payload: DeferredScopeProposalPayload = serde_json::from_str(&raw)?;
-        if payload.category == Some(boss_protocol::DeferredScopeCategory::Later) {
-            intake(conn, execution_id, proposal_id, &payload)?;
-        }
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let payload: DeferredScopeProposalPayload = serde_json::from_str(&raw)?;
+    Ok((payload.category == Some(boss_protocol::DeferredScopeCategory::Later)).then_some(payload))
+}
+
+pub(crate) fn prepare_major(conn: &Connection, execution_id: &str, proposal_id: &str) -> Result<()> {
+    if !crate::left_out_work::enabled(conn)? {
+        return Ok(());
+    }
+    if let Some(payload) = major_later_payload(conn, proposal_id)?
+        && let CandidateIntakeOutcome::PreviouslyRejected(id) = intake(conn, execution_id, proposal_id, &payload)?
+    {
+        let execution = crate::query_execution(conn, execution_id)?.context("unknown execution")?;
+        let source_key = crate::deferred_scope::deferral_candidate_source_key(proposal_id, None);
+        crate::left_out_work::add_origin_in_tx(conn, &id, &source_key, &execution.work_item_id)?;
     }
     Ok(())
 }
@@ -130,22 +139,11 @@ pub(crate) fn file_major(
                 .and_then(|candidate| candidate.accepted_task_id));
         }
     }
-    if crate::left_out_work::enabled(conn)? {
-        let raw: Option<String> = conn
-            .query_row(
-                "SELECT payload_json FROM worker_proposals WHERE id = ?1",
-                [proposal],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(raw) = raw {
-            let payload: DeferredScopeProposalPayload = serde_json::from_str(&raw)?;
-            if payload.category == Some(boss_protocol::DeferredScopeCategory::Later)
-                && let CandidateIntakeOutcome::DuplicateTask(id) = intake(conn, execution, proposal, &payload)?
-            {
-                return Ok(Some(id));
-            }
-        }
+    if crate::left_out_work::enabled(conn)?
+        && let Some(payload) = major_later_payload(conn, proposal)?
+        && let CandidateIntakeOutcome::DuplicateTask(id) = intake(conn, execution, proposal, &payload)?
+    {
+        return Ok(Some(id));
     }
     Ok(Some(
         crate::deferred_scope::create_followup_in_tx(conn, Some(pending), execution, proposal, marker)?.id,

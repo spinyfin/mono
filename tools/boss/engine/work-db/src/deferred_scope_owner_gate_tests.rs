@@ -1579,3 +1579,123 @@ fn major_later_proposals_preserve_drop_and_split_and_release_after_merge() {
         }
     }
 }
+
+#[test]
+fn major_later_matching_rejected_suggestion_reopens_and_files_with_project_and_split() {
+    use boss_protocol::{DeferredScopeCategory, DeferredScopeProposalPayload, FollowupPart, ProposedOutcome};
+    let (_dir, db) = crate::test_support::open_db();
+    let product = crate::test_support::create_product(&db);
+    let project = db
+        .create_project(
+            boss_protocol::CreateProjectInput::builder()
+                .product_id(&product)
+                .name("Comparison coverage")
+                .autostart(false)
+                .build(),
+        )
+        .unwrap();
+    let origin = db
+        .create_task(
+            boss_protocol::CreateTaskInput::builder()
+                .product_id(&product)
+                .project_id(&project.id)
+                .name("Publish comparisons")
+                .description("Publish 102 verified comparison items.")
+                .build(),
+        )
+        .unwrap()
+        .id;
+    db.update_work_item(
+        &origin,
+        boss_protocol::WorkItemPatch::builder().status("active").build(),
+    )
+    .unwrap();
+    let execution = crate::test_support::create_execution_started_now(&db, &origin);
+    let part = |title: &str| FollowupPart {
+        title: title.into(),
+        brief: format!("Implement {title} with regression coverage."),
+        fits_one_pr: true,
+    };
+    let split = ProposedOutcome::File {
+        parts: vec![part("Report comparisons"), part("Export comparisons")],
+    };
+    let prior_payload = DeferredScopeProposalPayload::builder()
+        .category(DeferredScopeCategory::Later)
+        .summary("97 of 102 comparisons remain")
+        .reason("Keep the first five changes independently reviewable")
+        .proposed_outcome(split.clone())
+        .build();
+    let prior_id = {
+        let conn = db.connect().unwrap();
+        let outcome = crate::left_out_proposals::intake(&conn, &execution, "prior-proposal", &prior_payload).unwrap();
+        let crate::candidate_tasks::CandidateIntakeOutcome::Created(id) = outcome else {
+            panic!("expected created candidate, got {outcome:?}");
+        };
+        crate::left_out_work::store_outcome(&conn, &id, &split).unwrap();
+        let mut conn = conn;
+        let tx = conn.transaction().unwrap();
+        crate::left_out_work::drop_candidate_in_tx(&mut PendingEvents::new(), &tx, &id, "human").unwrap();
+        tx.commit().unwrap();
+        id
+    };
+    let payload = DeferredScopeProposalPayload::builder()
+        .category(DeferredScopeCategory::Later)
+        .summary("97 of 102 comparisons remain")
+        .reason("Keep the first five changes independently reviewable")
+        .build();
+    let submitted = db
+        .submit_worker_proposal_with_apply_flags(
+            SubmitWorkerProposalInput {
+                execution_id: &execution,
+                work_item_id: &origin,
+                kind: ProposalKind::DeferredScope,
+                payload_json: &serde_json::to_string(&payload).unwrap(),
+                idempotency_key: "major-reopen-rejected",
+            },
+            ProposalApplyFlags::default(),
+        )
+        .unwrap()
+        .unwrap();
+    let question = db.list_operator_questions(&origin).unwrap().remove(0).question;
+    assert_eq!(submitted.proposal.applied_ref.as_deref(), Some(question.id.as_str()));
+    assert!(
+        question.explanation.contains("it was declined earlier")
+            && question.explanation.contains("Report comparisons")
+            && question.explanation.contains("Export comparisons"),
+        "{}",
+        question.explanation
+    );
+    let mapped =
+        crate::left_out_proposals::candidate_for_proposal(&db.connect().unwrap(), &submitted.proposal.id).unwrap();
+    assert_eq!(mapped.as_deref(), Some(prior_id.as_str()));
+    db.answer_operator_question_with(
+        &question.id,
+        OperatorAnswer::MultipleChoice {
+            value: CHOICE_SHIP_AND_FOLLOWUP.to_owned(),
+        },
+        &StubOpenPrChecker,
+    )
+    .unwrap();
+    let conn = db.connect().unwrap();
+    let ids = conn
+        .prepare("SELECT id FROM tasks WHERE created_via = ?1 ORDER BY rowid")
+        .unwrap()
+        .query_map([format!("candidate:{prior_id}")], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(ids.len(), 2, "must file the reviewed split instead of a held chore");
+    for task_id in &ids {
+        let task = query_task(&conn, task_id).unwrap().unwrap();
+        assert_eq!(task.project_id.as_deref(), Some(project.id.as_str()));
+        assert!(task.autostart);
+    }
+    let held_chores: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM tasks WHERE created_via LIKE 'deferred-scope:%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(held_chores, 0);
+}

@@ -14,6 +14,14 @@ pub(crate) fn approval_key(candidate_id: &str) -> String {
     format!("{APPROVAL_PREFIX}{candidate_id}")
 }
 
+pub(crate) fn has_approval(conn: &Connection, candidate_id: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM metadata WHERE key = ?1)",
+        [approval_key(candidate_id)],
+        |row| row.get(0),
+    )?)
+}
+
 pub(crate) fn cancel_approval(conn: &Connection, candidate_id: &str) -> Result<()> {
     conn.execute("DELETE FROM metadata WHERE key = ?1", [approval_key(candidate_id)])?;
     Ok(())

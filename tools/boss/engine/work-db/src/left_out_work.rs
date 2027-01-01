@@ -175,13 +175,29 @@ pub(crate) fn reviewed_outcome(
 ) -> Result<Option<ProposedOutcome>> {
     let invalid = |message: &str| refuse(GatekeeperRefusal::InvalidResolution, message);
     let required = review_needs_outcome(conn, candidate_id)?;
+    let approved_to_file = crate::left_out_filing::has_approval(conn, candidate_id)?;
     if verdict != CandidateReviewVerdict::Keep {
         if follow_up.is_some() {
             return Err(invalid("Only KEEP takes a follow-up outcome."));
         }
+        if approved_to_file && verdict == CandidateReviewVerdict::Raise {
+            return Err(invalid(
+                "The repo owner already approved filing this work; KEEP it and split it with --follow-up file --parts-file.",
+            ));
+        }
         if required && verdict == CandidateReviewVerdict::Raise {
             return Err(invalid(
                 "The owner already decides this on the origin; KEEP it with --follow-up.",
+            ));
+        }
+        if approved_to_file
+            && !matches!(
+                reason,
+                Some(CandidateRejectReason::Duplicate | CandidateRejectReason::AlreadyDone)
+            )
+        {
+            return Err(invalid(
+                "The repo owner already approved filing this work; KEEP it and split it with --follow-up file --parts-file.",
             ));
         }
         if required
@@ -213,9 +229,14 @@ pub(crate) fn reviewed_outcome(
             Some(corrected.clone())
         }
     };
-    if required {
+    if approved_to_file && matches!(&outcome, Some(ProposedOutcome::Drop { .. })) {
+        return Err(invalid(
+            "The repo owner already approved filing this work; split it with --follow-up file --parts-file so every follow-up fits one PR.",
+        ));
+    }
+    if required || approved_to_file {
         match &outcome {
-            None => {
+            None if required => {
                 return Err(invalid(
                     "KEEP needs --follow-up file or --follow-up drop for work left out of an open PR.",
                 ));
@@ -561,7 +582,12 @@ pub(crate) fn file_saved_in_tx(
     file_candidate_in_tx(pending, tx, candidate_id, actor)
 }
 
-fn add_origin_in_tx(conn: &Connection, candidate_id: &str, source_key: &str, work_item_id: &str) -> Result<()> {
+pub(crate) fn add_origin_in_tx(
+    conn: &Connection,
+    candidate_id: &str,
+    source_key: &str,
+    work_item_id: &str,
+) -> Result<()> {
     let root = crate::chain_helpers::chain_root(conn, work_item_id)?;
     conn.execute(
         "INSERT OR IGNORE INTO candidate_origins
@@ -1154,12 +1180,7 @@ pub(crate) fn raise_leftover_in_tx(
     }
     let mut leftovers = Vec::new();
     for candidate in uncovered_leftovers(conn, &root)? {
-        let approved: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM metadata WHERE key = ?1)",
-            [format!("file-after-split:{}", candidate.id)],
-            |row| row.get(0),
-        )?;
-        if !approved {
+        if !crate::left_out_filing::has_approval(conn, &candidate.id)? {
             leftovers.push(candidate);
         }
     }
@@ -1224,10 +1245,33 @@ pub(crate) fn is_leftover_question(conn: &Connection, question_id: &str) -> Resu
     }))
 }
 
-/// Whether this item's PR still has left-out work nobody has decided.
-pub(crate) fn holds_merge(conn: &Connection, work_item_id: &str) -> Result<bool> {
+/// Whether left-out work blocks a requested merge, and why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeftOutMergeState {
+    /// No left-out work is holding the merge.
+    Clear,
+    /// At least one left-out item still needs an owner decision.
+    NeedsDecision,
+    /// Every remaining left-out item has an approved filing waiting on a split review.
+    AwaitingSplit,
+}
+
+impl LeftOutMergeState {
+    pub fn refusal_message(self) -> Option<&'static str> {
+        match self {
+            Self::Clear => None,
+            Self::NeedsDecision => Some("Decide what happens to the work left out of this PR before merging."),
+            Self::AwaitingSplit => {
+                Some("An approved follow-up for the work left out of this PR is waiting to be split before merging.")
+            }
+        }
+    }
+}
+
+/// Whether this item's PR still has left-out work holding the merge, and why.
+pub(crate) fn merge_hold_state(conn: &Connection, work_item_id: &str) -> Result<LeftOutMergeState> {
     if !enabled(conn)? {
-        return Ok(false);
+        return Ok(LeftOutMergeState::Clear);
     }
     let root = crate::chain_helpers::chain_root(conn, work_item_id)?;
     let open = conn
@@ -1238,24 +1282,38 @@ pub(crate) fn holds_merge(conn: &Connection, work_item_id: &str) -> Result<bool>
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for id in open {
         if is_leftover_question(conn, &id)? {
-            return Ok(true);
+            return Ok(LeftOutMergeState::NeedsDecision);
         }
     }
-    Ok(!uncovered_leftovers(conn, &root)?.is_empty())
+    let leftovers = uncovered_leftovers(conn, &root)?;
+    if leftovers.is_empty() {
+        return Ok(LeftOutMergeState::Clear);
+    }
+    for candidate in &leftovers {
+        if !crate::left_out_filing::has_approval(conn, &candidate.id)? {
+            return Ok(LeftOutMergeState::NeedsDecision);
+        }
+    }
+    Ok(LeftOutMergeState::AwaitingSplit)
+}
+
+/// Whether this item's PR still has left-out work nobody has decided.
+pub(crate) fn holds_merge(conn: &Connection, work_item_id: &str) -> Result<bool> {
+    Ok(merge_hold_state(conn, work_item_id)? != LeftOutMergeState::Clear)
 }
 
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Called before a requested merge: raise the card if it is missing, then
-    /// say whether left-out work still holds the merge.
-    pub fn check_left_out_work_before_merge(&self, work_item_id: &str) -> Result<bool> {
+    /// say whether left-out work still holds the merge and why.
+    pub fn check_left_out_work_before_merge(&self, work_item_id: &str) -> Result<LeftOutMergeState> {
         let mut pending = PendingEvents::new();
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         raise_leftover_in_tx(&mut pending, &tx, work_item_id, &now_string())?;
-        let held = holds_merge(&tx, work_item_id)?;
+        let state = merge_hold_state(&tx, work_item_id)?;
         commit_and_publish(tx, pending, self.event_bus())?;
-        Ok(held)
+        Ok(state)
     }
 }
 

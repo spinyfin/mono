@@ -1363,7 +1363,10 @@ fn saved_later_work_with_no_card_gets_one_whose_three_choices_each_decide_it() {
 
     deliver(&fixture);
 
-    assert!(db.check_left_out_work_before_merge(&fixture.origin).unwrap());
+    assert_eq!(
+        db.check_left_out_work_before_merge(&fixture.origin).unwrap(),
+        LeftOutMergeState::NeedsDecision
+    );
     let mut questions = db.list_operator_questions(&fixture.origin).unwrap();
     assert_eq!(questions.len(), 1, "checking again must not raise a second card");
     let question = questions.remove(0).question;
@@ -1414,7 +1417,10 @@ fn saved_later_work_with_no_card_gets_one_whose_three_choices_each_decide_it() {
     let _ = db.answer_operator_question_with(&question.id, answer, &open_pr);
     assert_eq!(created_via(db, "candidate:%").len(), 2);
     assert_eq!(created_via(db, "left-out-fix:%").len(), 1);
-    assert!(!db.check_left_out_work_before_merge(&fixture.origin).unwrap());
+    assert_eq!(
+        db.check_left_out_work_before_merge(&fixture.origin).unwrap(),
+        LeftOutMergeState::Clear
+    );
     assert_eq!(db.list_operator_questions(&fixture.origin).unwrap().len(), 1);
 
     // The first follow-up is released by the merge; the next one still waits.
@@ -1465,7 +1471,10 @@ fn with_the_flag_off_nothing_new_is_asked_and_two_choice_cards_answer_as_before(
     let fixture = leftovers();
     fixture.db.set_left_out_work_outcomes(false).unwrap();
     deliver(&fixture);
-    assert!(!fixture.db.check_left_out_work_before_merge(&fixture.origin).unwrap());
+    assert_eq!(
+        fixture.db.check_left_out_work_before_merge(&fixture.origin).unwrap(),
+        LeftOutMergeState::Clear
+    );
     assert!(fixture.db.list_operator_questions(&fixture.origin).unwrap().is_empty());
 
     let mut review = medium_findings(2);
@@ -1684,7 +1693,10 @@ fn oversized_work_waits_for_review_or_becomes_a_design_seed() {
             .unwrap();
         }
         drop(conn);
-        assert!(fixture.db.check_left_out_work_before_merge(&fixture.origin).unwrap());
+        assert_eq!(
+            fixture.db.check_left_out_work_before_merge(&fixture.origin).unwrap(),
+            LeftOutMergeState::NeedsDecision
+        );
         let question = fixture
             .db
             .list_operator_questions(&fixture.origin)
@@ -1722,7 +1734,13 @@ fn oversized_work_waits_for_review_or_becomes_a_design_seed() {
         let tasks = created_via(&fixture.db, "candidate:%");
         if review_available {
             assert!(tasks.is_empty(), "filing must wait for the queued split");
-            assert!(fixture.db.check_left_out_work_before_merge(&fixture.origin).unwrap());
+            let state = fixture.db.check_left_out_work_before_merge(&fixture.origin).unwrap();
+            assert_eq!(state, LeftOutMergeState::AwaitingSplit);
+            let message = state.refusal_message().unwrap();
+            assert!(
+                message.contains("waiting to be split"),
+                "expected waiting-to-split message, got: {message}"
+            );
             assert_eq!(
                 fixture.db.list_operator_questions(&fixture.origin).unwrap().len(),
                 1,
@@ -1825,4 +1843,126 @@ fn a_covered_oversized_part_does_not_delay_its_uncovered_successor() {
     assert_eq!(filed[0].status, TaskStatus::Blocked);
     assert!(blockers(&fixture.db, &filed[0].id).contains(&covering.id));
     assert!(blockers(&fixture.db, &filed[0].id).contains(&fixture.origin));
+}
+
+#[test]
+fn coordinator_cannot_drop_or_raise_work_after_owner_approved_filing() {
+    let fixture = leftovers();
+    fixture.db.set_left_out_work_outcomes(false).unwrap();
+    deliver(&fixture);
+    fixture.db.set_left_out_work_outcomes(true).unwrap();
+    let conn = fixture.db.connect().unwrap();
+    crate::left_out_work::store_outcome(
+        &conn,
+        &fixture.split,
+        &ProposedOutcome::File {
+            parts: vec![FollowupPart {
+                title: "Move all remaining readers".into(),
+                brief: "Move the remaining readers in several independently reviewable PRs.".into(),
+                fits_one_pr: false,
+            }],
+        },
+    )
+    .unwrap();
+    assert!(
+        crate::candidate_review::enqueue_candidate_review_in_transaction(
+            &conn,
+            &fixture.split,
+            Some(&fixture.execution),
+        )
+        .unwrap()
+        .is_some()
+    );
+    drop(conn);
+    assert_eq!(
+        fixture.db.check_left_out_work_before_merge(&fixture.origin).unwrap(),
+        LeftOutMergeState::NeedsDecision
+    );
+    let question = fixture
+        .db
+        .list_operator_questions(&fixture.origin)
+        .unwrap()
+        .remove(0)
+        .question;
+    let answer = per_item(&[
+        (&fixture.split, LEFT_OUT_FILE),
+        (&fixture.dropped, LEFT_OUT_DROP),
+        (&fixture.plain, LEFT_OUT_DROP),
+    ]);
+    let open = crate::pr_state::StaticPrStateChecker(crate::pr_state::PrOpenState::Open);
+    fixture
+        .db
+        .answer_operator_question_with(&question.id, answer, &open)
+        .unwrap();
+    let conn = fixture.db.connect().unwrap();
+    assert!(crate::left_out_filing::has_approval(&conn, &fixture.split).unwrap());
+
+    let drop_err = crate::left_out_work::reviewed_outcome(
+        &conn,
+        &fixture.split,
+        boss_protocol::CandidateReviewVerdict::Keep,
+        None,
+        Some(&ProposedOutcome::Drop {
+            reason: "Coordinator wants to drop it".into(),
+        }),
+    )
+    .unwrap_err();
+    assert!(
+        drop_err.to_string().contains("approved filing"),
+        "expected approved-filing refusal, got: {drop_err}"
+    );
+
+    let raise_err = crate::left_out_work::reviewed_outcome(
+        &conn,
+        &fixture.split,
+        boss_protocol::CandidateReviewVerdict::Raise,
+        None,
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        raise_err.to_string().contains("approved filing"),
+        "expected approved-filing refusal, got: {raise_err}"
+    );
+
+    let reject_err = crate::left_out_work::reviewed_outcome(
+        &conn,
+        &fixture.split,
+        boss_protocol::CandidateReviewVerdict::Reject,
+        Some(boss_protocol::CandidateRejectReason::TooSmall),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        reject_err.to_string().contains("approved filing"),
+        "expected approved-filing refusal, got: {reject_err}"
+    );
+
+    // Splitting into single-PR parts is accepted and files after commit.
+    let split_parts = ProposedOutcome::File {
+        parts: vec![
+            FollowupPart {
+                title: "Move report readers".into(),
+                brief: "Move the report readers.".into(),
+                fits_one_pr: true,
+            },
+            FollowupPart {
+                title: "Move export readers".into(),
+                brief: "Move the export readers.".into(),
+                fits_one_pr: true,
+            },
+        ],
+    };
+    assert_eq!(
+        crate::left_out_work::reviewed_outcome(
+            &conn,
+            &fixture.split,
+            boss_protocol::CandidateReviewVerdict::Keep,
+            None,
+            Some(&split_parts),
+        )
+        .unwrap(),
+        Some(split_parts)
+    );
+    assert!(crate::left_out_filing::has_approval(&conn, &fixture.split).unwrap());
 }

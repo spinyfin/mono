@@ -898,6 +898,7 @@ mod launch_evidence;
 mod left_out_filing;
 mod left_out_proposals;
 mod left_out_work;
+pub use left_out_work::LeftOutMergeState;
 mod legacy_store_cleanup;
 mod list_filter;
 pub mod lock_stats;
