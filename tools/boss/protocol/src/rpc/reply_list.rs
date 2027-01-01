@@ -465,7 +465,7 @@ macro_rules! rpc_reply_list {
         CommentsReviseDocResult { outcome: ReviseDocOutcome },
 
         /// Response to [`FrontendRequest::GetConditions`]: live engine-known
-        /// operational conditions and whether `current_conditions_feed` is enabled.
+        /// operational conditions. `enabled` says whether the engine serves the feed.
         #[worker(passthrough)]
         ConditionsResult { enabled: bool, conditions: Vec<crate::health_wire::EngineCondition> },
 

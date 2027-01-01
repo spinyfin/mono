@@ -842,16 +842,12 @@ final class ChatViewModel: ObservableObject {
                 coordinatorChat.reconcilesBottomVisibility = enabled
             }
             // Read on every board lookup and every card refresh; scan the
-            // array once per change, not once per read. Both default on until
+            // array once per change, not once per read. Defaults on until
             // the engine's snapshot arrives.
-            let paged = featureFlags.first { $0.name == "paged_done_history" }?.enabled ?? true
-            if pagedDoneHistoryEnabled != paged { pagedDoneHistoryEnabled = paged }
             let keyed = featureFlags.first { $0.name == "keyed_card_refresh" }?.enabled ?? true
             if keyedCardRefreshEnabled != keyed { keyedCardRefreshEnabled = keyed }
         }
     }
-    /// `paged_done_history`, as of the last `featureFlags` change.
-    private(set) var pagedDoneHistoryEnabled = true
     /// `keyed_card_refresh`, as of the last `featureFlags` change. Off makes
     /// every engine update refresh every mounted card.
     private(set) var keyedCardRefreshEnabled = true

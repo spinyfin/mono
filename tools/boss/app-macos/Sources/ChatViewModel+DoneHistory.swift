@@ -75,7 +75,7 @@ extension EngineClient {
 }
 
 extension ChatViewModel {
-    var usesPagedDoneHistory: Bool { pagedDoneHistoryEnabled && navigator.mode == .navigator }
+    var usesPagedDoneHistory: Bool { navigator.mode == .navigator }
     var doneHistoryScope: String { navigatorScopeKey + "|" + (activeWorkSearchQuery ?? "") }
 
     func doneHistorySearchChanged(previouslyEmpty: Bool) {

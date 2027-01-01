@@ -220,12 +220,6 @@ final class PopulationTimingDiagnosticsTests: XCTestCase {
         })
     }
 
-    func testRepositoryHistoryReplyDoesNotShiftTheNextBoard() throws {
-        try assertNextBoardIsTimedFromItsOwnSend(repositoryHistory: true, afterReply: { id in
-            ["request_id": id, "payload": self.boardPayload()]
-        })
-    }
-
     func testFailedRequestDoesNotShiftTheNextBoard() throws {
         try assertNextBoardIsTimedFromItsOwnSend(afterReply: { id in
             ["request_id": id, "payload": ["type": "work_error", "message": "board unavailable"]]
@@ -279,7 +273,6 @@ final class PopulationTimingDiagnosticsTests: XCTestCase {
     /// Sends a fetch dated 5 s in the past, answers it with `afterReply`,
     /// then checks the next full board is timed from its own send.
     private func assertNextBoardIsTimedFromItsOwnSend(
-        repositoryHistory: Bool = false,
         afterReply: (String) -> [String: Any]
     ) throws {
         let age = Clock()
@@ -303,7 +296,7 @@ final class PopulationTimingDiagnosticsTests: XCTestCase {
 
         age.nanos = 5_000_000_000
         let stale = client.sendGetWorkTree(
-            productId: "boss", flow: .itemRefetch, repositoryHistory: repositoryHistory)
+            productId: "boss", flow: .itemRefetch)
         try consume(afterReply(stale))
 
         age.nanos = 0

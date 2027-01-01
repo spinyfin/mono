@@ -577,20 +577,20 @@ extension EngineClient {
     /// (which surfaces duplicate fetches).
     /// Returns the envelope id of the request.
     @discardableResult
-    func sendGetWorkTree(productId: String, flow: PopulationFlow, delta: Bool = true, repositoryHistory: Bool = false) -> String {
+    func sendGetWorkTree(productId: String, flow: PopulationFlow, delta: Bool = true) -> String {
         // Propagate the app-side `fetch_seq` on the wire so the engine can
         // stamp it on its `engine-population-timing-*.jsonl` segments and the
         // two sides join on `(product_id, fetch_seq)`.
         let requestId = UUID().uuidString
         let fetchSeq = populationTiming.fetchIssued(productId: productId, flow: flow, requestId: requestId)
-        if !repositoryHistory { onWorkTreeRequested?(productId, requestId) }
+        onWorkTreeRequested?(productId, requestId)
         sendLine([
             "type": "get_work_tree",
             "delta": delta,
             "product_id": productId,
             "fetch_seq": fetchSeq,
-            "done_sections": doneRequests.selection(productID: productId, requestID: requestId, repositoryHistory: repositoryHistory).wire,
-        ], queueIfDisconnected: !repositoryHistory, envelopeRequestId: requestId)
+            "done_sections": doneRequests.selection(productID: productId, requestID: requestId).wire,
+        ], queueIfDisconnected: true, envelopeRequestId: requestId)
         return requestId
     }
 

@@ -23,10 +23,6 @@ final class NavigatorDoneHistoryTests: XCTestCase {
         model.updateDoneHistoryRequirement()
         let searched = model.engine.doneRequests.selection(productID: "product", requestID: "search")
         XCTAssertEqual(selection, searched)
-        model.featureFlags = [FeatureFlag(name: "paged_done_history", description: "", category: "performance",
-                                         defaultEnabled: true, enabled: false, capabilityPresent: nil)]
-        model.updateDoneHistoryRequirement()
-        XCTAssertTrue(model.engine.doneRequests.selection(productID: "product", requestID: "legacy").expanded.contains("earlier"))
         model.applyEventForTest(.disconnected)
     }
 
@@ -281,24 +277,16 @@ final class NavigatorDoneHistoryTests: XCTestCase {
     }
 
     func testLeavingPagedModeForgetsLoadedHistory() {
-        for leaveByFlag in [false, true] {
-            let model = model()
-            let root = NavigatorTestFixture.task("root", section: "landed")
-            model.doneHistory = WorkDoneHistoryState(scope: model.doneHistoryScope,
-                tasks: [root], rootIDs: [root.id], loaded: true)
-            model.selectNavigatorRoot(root.id)
-            if leaveByFlag {
-                model.featureFlags = [FeatureFlag(name: "paged_done_history", description: "", category: "performance",
-                                                 defaultEnabled: true, enabled: false, capabilityPresent: nil)]
-                model.applyEventForTest(.featureFlagSet(name: "paged_done_history", enabled: false))
-            } else {
-                model.setWorkViewMode(.kanban)
-            }
-            XCTAssertTrue(model.doneHistory.tasks.isEmpty)
-            XCTAssertTrue(model.retainedDoneHistoryFamily.isEmpty)
-            XCTAssertNil(model.task(withID: root.id))
-            model.applyEventForTest(.disconnected)
-        }
+        let model = model()
+        let root = NavigatorTestFixture.task("root", section: "landed")
+        model.doneHistory = WorkDoneHistoryState(scope: model.doneHistoryScope,
+            tasks: [root], rootIDs: [root.id], loaded: true)
+        model.selectNavigatorRoot(root.id)
+        model.setWorkViewMode(.kanban)
+        XCTAssertTrue(model.doneHistory.tasks.isEmpty)
+        XCTAssertTrue(model.retainedDoneHistoryFamily.isEmpty)
+        XCTAssertNil(model.task(withID: root.id))
+        model.applyEventForTest(.disconnected)
     }
 
     func testSelectedFamilyRemainsReadableAfterPagingAway() {

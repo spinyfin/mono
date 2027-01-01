@@ -1445,7 +1445,6 @@ async fn push_app_consumed_flag(server_state: &ServerState, name: &str) {
     if matches!(
         name,
         boss_feature_flags::MERGE_REQUEST_STATE_RECONCILIATION_FLAG
-            | boss_feature_flags::PAGED_DONE_HISTORY_FLAG
             | boss_feature_flags::NATIVE_DIFF_VIEWER_FLAG
             | boss_feature_flags::MERGE_CLICK_HISTORY_FLAG
             | boss_feature_flags::COORDINATOR_CHAT_BOTTOM_VISIBILITY_FLAG

@@ -361,15 +361,9 @@ extension ChatViewModel {
     func loadRepositoryHistoryIfNeeded(productID: String) {
         guard repositoryHistoryByProductID[productID] == nil else { return }
         guard isConnected else { return }
-        if !pagedDoneHistoryEnabled,
-           doneMetadataByProductID[productID]?.summaries.contains(where: { !$0.expanded && $0.total > 0 }) != true { return }
         guard repositoryHistoryRequestedAt[productID].map({ Date().timeIntervalSince($0) < 30 }) != true else { return }
         repositoryHistoryRequestedAt[productID] = Date()
-        if pagedDoneHistoryEnabled {
-            engine.sendLine(["type": "get_work_repository_urls", "product_id": productID])
-        } else {
-            engine.sendGetWorkTree(productId: productID, flow: .itemRefetch, delta: false, repositoryHistory: true)
-        }
+        engine.sendLine(["type": "get_work_repository_urls", "product_id": productID])
     }
 
     func refreshDoneBoundariesIfNeeded(now: Date = Date(), calendar: Calendar = .current) {

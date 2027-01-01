@@ -6,7 +6,7 @@ enum DoneHistoryComponentScene {
         name: "done-history",
         summary: "Navigator completed tasks and history paging",
         defaultSize: CGSize(width: 1000, height: 700),
-        states: ["populated", "single", "empty", "loading", "error", "collapsed", "collapsed-legacy", "revealed", "revealed-legacy", "typed-search", "newly-landed"],
+        states: ["populated", "single", "empty", "loading", "error", "collapsed", "revealed", "typed-search", "newly-landed"],
         makeView: { context in
             let model = ComponentCaptureContext.makeDisconnectedModel()
             let product = WorkProduct(
@@ -14,10 +14,9 @@ enum DoneHistoryComponentScene {
                 repoRemoteURL: "https://github.com/spinyfin/mono", status: "active",
                 createdAt: "1", updatedAt: "1")
             let state = context.state ?? "populated"
-            let legacy = state.hasSuffix("-legacy")
             let collapsed = state.hasPrefix("collapsed")
             let revealed = state.hasPrefix("revealed")
-            let count = context.state == "empty" || (collapsed && !legacy) ? 0
+            let count = context.state == "empty" || collapsed ? 0
                 : context.state == "single" || revealed ? 1 : 3
             let names = ["Keep keyboard navigation consistent", "Show revision review progress", "Restore the selected work item"]
             let tasks = (0..<count).map { index -> WorkTask in
@@ -40,10 +39,6 @@ enum DoneHistoryComponentScene {
             model.choresByProductID[product.id] = tasks
             model.navigator.mode = .navigator
             model.navigator.collapsedByScope[model.navigatorScopeKey] = collapsed ? [.landed] : []
-            if legacy {
-                model.featureFlags = [FeatureFlag(name: "paged_done_history", description: "", category: "board",
-                    defaultEnabled: true, enabled: false, capabilityPresent: nil)]
-            }
             let paged = context.state == "populated"
             model.doneHistory = WorkDoneHistoryState(
                 scope: model.doneHistoryScope, tasks: tasks, rootIDs: tasks.map(\.id),
