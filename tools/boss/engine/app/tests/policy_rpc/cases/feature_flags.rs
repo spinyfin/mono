@@ -1813,8 +1813,6 @@ async fn opencode_text_progress_batching_switch_reaches_an_existing_session() {
     use boss_engine_driver::{AgentDriver, ProgressSessionConfig};
 
     let (state, _dir) = test_server_state();
-    let _runtime_flags = boss_engine_app_fixtures::lock_runtime_flags_for_test();
-    boss_engine_driver::opencode::set_text_progress_batching_enabled(true);
     let sink = make_session_sink();
     let flag = boss_feature_flags::OPENCODE_TEXT_PROGRESS_BATCHING_FLAG;
     let driver = boss_engine_driver::OpencodeBedrockDriver::new();
@@ -1872,12 +1870,20 @@ async fn opencode_text_progress_batching_switch_reaches_an_existing_session() {
     };
 
     // Default on: an immediate follow-up heartbeat is coalesced.
-    assert_batching(session.as_mut());
+    {
+        let _runtime_flags = boss_engine_app_fixtures::lock_runtime_flags_for_test();
+        boss_engine_driver::opencode::set_text_progress_batching_enabled(true);
+        assert_batching(session.as_mut());
+    }
 
     // Explicitly disabling the flag reaches the already-created session now.
     set(&state, &sink, "batching-off", flag, false, Some("bossctl")).await;
-    assert_eq!(session.normalize_progress_events(&chunk()).unwrap().len(), 1);
-    assert_eq!(session.normalize_progress_events(&chunk()).unwrap().len(), 1);
+    {
+        let _runtime_flags = boss_engine_app_fixtures::lock_runtime_flags_for_test();
+        boss_engine_driver::opencode::set_text_progress_batching_enabled(false);
+        assert_eq!(session.normalize_progress_events(&chunk()).unwrap().len(), 1);
+        assert_eq!(session.normalize_progress_events(&chunk()).unwrap().len(), 1);
+    }
 
     // Unsetting restores the default-on behaviour on that same session.
     engine_meta::handle_unset_feature_flag(
@@ -1892,5 +1898,9 @@ async fn opencode_text_progress_batching_switch_reaches_an_existing_session() {
         next_event(&sink, "batching-default").await,
         FrontendEvent::FeatureFlagSet { enabled: true, .. }
     ));
-    assert_batching(session.as_mut());
+    {
+        let _runtime_flags = boss_engine_app_fixtures::lock_runtime_flags_for_test();
+        boss_engine_driver::opencode::set_text_progress_batching_enabled(true);
+        assert_batching(session.as_mut());
+    }
 }
