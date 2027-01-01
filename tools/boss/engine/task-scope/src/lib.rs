@@ -150,6 +150,10 @@ where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
+    // Detached work inherits the callback registry so it can register its own
+    // callbacks, but not an active invocation: its statements must not leak
+    // into a completion recorded when the spawning callback returned.
+    let future = boss_engine_callback_registry::CallbackContext::capture_registration().scope(future);
     let Ok(shared) = CURRENT.try_with(Arc::clone) else {
         return tokio::spawn(future);
     };
@@ -170,6 +174,7 @@ where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
+    let future = boss_engine_callback_registry::CallbackContext::capture_registration().scope(future);
     let Ok(shared) = CURRENT.try_with(Arc::clone) else {
         return set.spawn(future);
     };
@@ -193,17 +198,18 @@ where
     F::Output: Send + 'static,
 {
     let runtime = tokio::runtime::Handle::current();
+    let callback_context = boss_engine_callback_registry::CallbackContext::capture();
     let Ok(shared) = CURRENT.try_with(Arc::clone) else {
-        return tokio::task::spawn_blocking(move || Some(runtime.block_on(future)));
+        return tokio::task::spawn_blocking(move || Some(runtime.block_on(callback_context.scope(future))));
     };
     let cancellation = shared.clone();
-    let future = async move {
+    let future = callback_context.scope(async move {
         tokio::select! {
             biased;
             _ = cancellation.cancelled() => None,
             output = future => Some(output),
         }
-    };
+    });
     register(
         shared.clone(),
         future,

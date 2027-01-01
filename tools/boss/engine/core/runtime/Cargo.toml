@@ -28,6 +28,7 @@ boss-worker-settings = { path = "../../worker-settings" }
 bazel-support = { path = "../../../../../lib/rust/bazel_support" }
 tempfile = { workspace = true, optional = true }
 boss-execution-runner = { path = "../../execution-runner" }
+boss-engine-callback-registry = { path = "../../callback-registry" }
 boss-execution-contracts = { path = "../../execution-contracts" }
 boss-observation-contracts = { path = "../../observation-contracts" }
 boss-engine-storage-values = { path = "../../storage-values" }

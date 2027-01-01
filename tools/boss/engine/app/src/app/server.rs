@@ -390,6 +390,9 @@ pub struct ServeOverrides {
     /// tests so host CLI installations cannot race in-process `WorkDb` assertions.
     #[builder(default)]
     pub skip_cli_admission_probes: bool,
+    /// Catalog receiving the engine's production callback registrations.
+    /// `None` creates a private catalog for this engine lifetime.
+    pub callback_registry: Option<boss_engine_callback_registry::CallbackRegistry>,
 }
 
 /// Bound on the whole local-capability probe (`gh auth status` plus per-driver
@@ -468,16 +471,18 @@ pub async fn serve_with_overrides(
     watched_parent_pid: Option<libc::pid_t>,
     dependencies: ServeDependencies,
 ) -> Result<()> {
-    let result = boss_task_scope::run(Box::pin(serve_scoped(
-        cfg,
-        socket_path,
-        pid_file_path,
-        events_socket_path,
-        control_token_path,
-        watched_parent_pid,
-        dependencies,
-    )))
-    .await;
+    let callback_registry = dependencies.overrides.callback_registry.clone().unwrap_or_default();
+    let result = callback_registry
+        .scope(boss_task_scope::run(Box::pin(serve_scoped(
+            cfg,
+            socket_path,
+            pid_file_path,
+            events_socket_path,
+            control_token_path,
+            watched_parent_pid,
+            dependencies,
+        ))))
+        .await;
     if result.is_ok() {
         tracing::info!("engine shutdown complete");
     }
@@ -2286,8 +2291,10 @@ async fn serve_scoped(
     // Periodic PR-recovery sweeps (abandoned pushed branches with no PR;
     // rows bound to a PR their own branch did not open). Both fire on boot;
     // see `pr_recovery_sweeps` and the two sweep modules.
+    let callback_registry = boss_engine_callback_registry::current_registry()
+        .expect("serve installs the callback registry before starting sweeps");
     let (_abandoned_branch_pr_sweep_handle, _pr_binding_repair_sweep_handle) =
-        pr_recovery_sweeps::spawn_pr_recovery_sweeps(&server_state);
+        pr_recovery_sweeps::spawn_pr_recovery_sweeps(&server_state, &callback_registry);
 
     // Re-arm first-CI watchers a restart interrupted, so a family's first head
     // is still resolved after the engine comes back.

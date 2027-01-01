@@ -25,10 +25,15 @@
 use std::collections::HashSet;
 use std::future::Future;
 use std::hash::Hash;
+use std::panic::Location;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use boss_engine_callback_registry::{
+    CallbackFn, CallbackFuture, CallbackKind, CallbackOutcome, FixtureControl, InvocationRequest, RegistrationSpec,
+    Schedule,
+};
 use boss_protocol::WorkExecution;
 
 use crate::coordinator::ExecutionCoordinator;
@@ -137,41 +142,123 @@ pub(crate) trait SweepOutcome {
 /// initial sleep) so state left behind by a previous engine run is
 /// reconciled at boot without waiting for the first interval — the
 /// behaviour every sweep relies on.
+///
+/// The pass is registered in the engine's callback catalog before the timer
+/// starts. The timer and the deterministic fixture driver invoke the same
+/// [`FixtureControl`], so coverage sees the real callback without a second
+/// source-derived inventory.
 #[track_caller]
-pub(crate) fn spawn_sweep_loop<O, Fut, F>(interval: Duration, mut pass_fn: F) -> tokio::task::JoinHandle<()>
+pub(crate) fn spawn_sweep_loop<O, Fut, F>(interval: Duration, pass_fn: F) -> tokio::task::JoinHandle<()>
 where
-    O: SweepOutcome + Send,
-    Fut: Future<Output = O> + Send,
+    O: SweepOutcome + Send + 'static,
+    Fut: Future<Output = O> + Send + 'static,
     F: FnMut() -> Fut + Send + 'static,
 {
-    spawn_adaptive_sweep_loop(
-        move || {
-            let pass = pass_fn();
-            async move { (pass.await, interval) }
-        },
-        || async { None },
-    )
+    spawn_sweep_loop_at(Location::caller(), interval, pass_fn)
+}
+
+fn spawn_sweep_loop_at<O, Fut, F>(
+    caller: &'static Location<'static>,
+    interval: Duration,
+    pass_fn: F,
+) -> tokio::task::JoinHandle<()>
+where
+    O: SweepOutcome + Send + 'static,
+    Fut: Future<Output = O> + Send + 'static,
+    F: FnMut() -> Fut + Send + 'static,
+{
+    let callback = sweep_callback(pass_fn, |outcome: O| {
+        let activity = outcome.has_activity();
+        if activity {
+            outcome.log();
+        }
+        CallbackOutcome {
+            activity,
+            next_interval: None,
+            error: None,
+        }
+    });
+    let control = register_sweep_control(caller, Schedule::fixed(interval), callback);
+    crate::work::db_diagnostics::spawn(async move {
+        loop {
+            control.invoke_with(InvocationRequest::scheduled(), None).await;
+            tokio::time::sleep(interval).await;
+        }
+    })
 }
 
 /// Same sweep contract, with the next interval supplied by each pass.
+///
+/// The registered callback returns the pass's chosen interval as
+/// [`CallbackOutcome::next_interval`], so a fixture driver can invoke one real
+/// pass while the production timer keeps its adaptive cadence.
 #[track_caller]
-pub(crate) fn spawn_adaptive_sweep_loop<O, Fut, F, C, CFut>(
-    mut pass_fn: F,
-    mut cadence: C,
-) -> tokio::task::JoinHandle<()>
+pub(crate) fn spawn_adaptive_sweep_loop<O, Fut, F, C, CFut>(pass_fn: F, cadence: C) -> tokio::task::JoinHandle<()>
 where
-    O: SweepOutcome + Send,
-    Fut: Future<Output = (O, Duration)> + Send,
+    O: SweepOutcome + Send + 'static,
+    Fut: Future<Output = (O, Duration)> + Send + 'static,
     F: FnMut() -> Fut + Send + 'static,
+    C: FnMut() -> CFut + Send + 'static,
+    CFut: Future<Output = Option<Duration>> + Send,
+{
+    let caller = Location::caller();
+    let callback = sweep_callback(pass_fn, |(outcome, interval): (O, Duration)| {
+        let activity = outcome.has_activity();
+        if activity {
+            outcome.log();
+        }
+        CallbackOutcome {
+            activity,
+            next_interval: Some(interval),
+            error: None,
+        }
+    });
+    let control = register_sweep_control(caller, Schedule::adaptive(), callback);
+    spawn_adaptive_loop(control, cadence)
+}
+
+fn sweep_callback<T, F, Fut, P>(pass_fn: F, project: P) -> Arc<CallbackFn>
+where
+    T: Send + 'static,
+    F: FnMut() -> Fut + Send + 'static,
+    Fut: Future<Output = T> + Send + 'static,
+    P: Fn(T) -> CallbackOutcome + Send + Sync + 'static,
+{
+    let pass_fn = Arc::new(tokio::sync::Mutex::new(pass_fn));
+    let project = Arc::new(project);
+    Arc::new(move |_request: InvocationRequest| {
+        let pass_fn = Arc::clone(&pass_fn);
+        let project = Arc::clone(&project);
+        Box::pin(async move {
+            let mut pass_fn = pass_fn.lock().await;
+            let output = pass_fn().await;
+            project(output)
+        }) as CallbackFuture
+    })
+}
+
+fn register_sweep_control(
+    caller: &'static Location<'static>,
+    schedule: Schedule,
+    callback: Arc<CallbackFn>,
+) -> FixtureControl {
+    let spec = RegistrationSpec::for_caller(caller, CallbackKind::Sweep, schedule);
+    if let Some(registry) = boss_engine_callback_registry::current_registry() {
+        registry.register_callback(spec, callback).fixture_control()
+    } else {
+        FixtureControl::standalone(spec, callback)
+    }
+}
+
+fn spawn_adaptive_loop<C, CFut>(control: FixtureControl, mut cadence: C) -> tokio::task::JoinHandle<()>
+where
     C: FnMut() -> CFut + Send + 'static,
     CFut: Future<Output = Option<Duration>> + Send,
 {
     crate::work::db_diagnostics::spawn(async move {
         loop {
-            let (outcome, interval) = pass_fn().await;
-            if outcome.has_activity() {
-                outcome.log();
-            }
+            let completion = control.invoke_with(InvocationRequest::scheduled(), None).await;
+            let interval = completion.outcome.next_interval.unwrap_or(Duration::from_secs(1));
             wait_for_cadence(interval, &mut cadence).await;
         }
     })
@@ -231,14 +318,15 @@ pub(crate) fn spawn_work_sweep_loop<O, F>(
     pass_fn: F,
 ) -> tokio::task::JoinHandle<()>
 where
-    O: SweepOutcome + Send,
+    O: SweepOutcome + Send + 'static,
     F: for<'a> Fn(&'a WorkDb, Arc<ExecutionCoordinator>, &'a dyn DispatchEventSink) -> SweepPassFuture<'a, O>
         + Send
         + Sync
         + 'static,
 {
+    let caller = Location::caller();
     let pass_fn = Arc::new(pass_fn);
-    spawn_sweep_loop(interval, move || {
+    spawn_sweep_loop_at(caller, interval, move || {
         let work_db = Arc::clone(&work_db);
         let coordinator = Arc::clone(&coordinator);
         let dispatch_events = Arc::clone(&dispatch_events);
@@ -461,6 +549,42 @@ mod tests {
             "log() count must not advance on an inactive pass",
         );
 
+        handle.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sweep_loop_registration_is_enumerated_and_invokable() {
+        use boss_engine_callback_registry::{CallbackRegistry, FixtureDriver, StatementCoverage};
+
+        let registry = CallbackRegistry::new();
+        let passes = Arc::new(AtomicUsize::new(0));
+        let passes_c = Arc::clone(&passes);
+        let handle = registry.sync_scope(|| {
+            spawn_sweep_loop(Duration::from_secs(60), move || {
+                passes_c.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    FakeOutcome {
+                        has_activity: false,
+                        log_calls: Arc::new(AtomicUsize::new(0)),
+                    }
+                }
+            })
+        });
+        settle().await;
+        assert_eq!(passes.load(Ordering::SeqCst), 1, "boot pass through the timer");
+
+        let registrations = registry.registrations();
+        assert_eq!(registrations.len(), 1, "the scaffold registered the real callback");
+        let registration = Arc::clone(&registrations[0]);
+        assert_eq!(registration.metadata().name, "sweep_loop");
+
+        let coverage = Arc::new(StatementCoverage::new());
+        let driver = FixtureDriver::new(registry.clone(), coverage.clone());
+        let completion = driver.invoke(registration.id()).await.unwrap();
+
+        assert_eq!(passes.load(Ordering::SeqCst), 2, "fixture invoked the same callback");
+        assert_eq!(completion.registration_id, *registration.id());
+        assert!(coverage.completion(registration.id()).is_some());
         handle.abort();
     }
 }

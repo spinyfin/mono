@@ -195,6 +195,7 @@ mod review_conflict_merge;
 mod review_guide;
 mod review_start;
 mod rpc_handlers;
+pub use rpc_handlers::register_rpc_handler_adapter;
 mod run_writes;
 mod selected_product;
 mod server;

@@ -21,6 +21,7 @@ boss-engine-propose-agent = { path = "../propose-agent" }
 boss-spoke-adapter = { path = "../spoke-adapter" }
 boss-command-runner = { path = "../../command-runner" }
 boss-engine-runtime = { path = "../core/runtime" }
+boss-engine-callback-registry = { path = "../callback-registry" }
 boss-execution-runner = { path = "../execution-runner" }
 boss-execution-contracts = { path = "../execution-contracts" }
 boss-engine-research-workspace = { path = "../research-workspace" }

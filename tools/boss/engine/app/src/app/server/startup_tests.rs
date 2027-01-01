@@ -598,3 +598,89 @@ mod unverified_local_worker_adoption_tests {
         );
     }
 }
+
+mod callback_registration_tests {
+    use super::super::{ServeDependencies, ServeOverrides, serve_with_overrides};
+    use boss_engine_callback_registry::{CallbackKind, CallbackRegistry, FixtureDriver, StatementCoverage};
+    use boss_engine_runtime::config::{RuntimeConfig, WorkConfig};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    #[tokio::test]
+    async fn production_sweeps_register_invokable_callbacks_at_the_serve_boundary() {
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("engine.sock");
+        let work = WorkConfig::builder()
+            .cwd(temp.path().to_path_buf())
+            .db_path(temp.path().join("state.db"))
+            .tmux_socket_path(temp.path().join("tmux.sock"))
+            .build();
+        let cfg = Arc::new(RuntimeConfig::from_parts(work, None));
+        let registry = CallbackRegistry::new();
+        let server_registry = registry.clone();
+        let join = tokio::spawn(async move {
+            serve_with_overrides(
+                cfg,
+                socket,
+                None,
+                None,
+                None,
+                None,
+                ServeDependencies {
+                    overrides: ServeOverrides {
+                        callback_registry: Some(server_registry),
+                        local_capabilities: Some(Vec::new()),
+                        skip_cli_admission_probes: true,
+                        ..Default::default()
+                    },
+                    credentials: crate::app::tests::test_credentials(),
+                },
+            )
+            .await
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let ready = !registry.find_by_name("abandoned_branch_pr_sweep").is_empty()
+                && !registry.find_by_name("pr_binding_repair_sweep").is_empty()
+                && !registry.find_by_name("orphan_sweep_event").is_empty();
+            if ready {
+                break;
+            }
+            assert!(Instant::now() < deadline, "production callbacks were not registered");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let registration = registry
+            .find_by_name("pr_binding_repair_sweep")
+            .into_iter()
+            .next()
+            .expect("pr-binding repair registration");
+        assert_eq!(registration.metadata().kind, CallbackKind::Sweep);
+        assert_eq!(
+            registration.metadata().schedule.interval(),
+            Some(boss_engine_runtime::pr_binding_repair_sweep::DEFAULT_INTERVAL),
+        );
+
+        let event_registration = registry
+            .find_by_name("orphan_sweep_event")
+            .into_iter()
+            .next()
+            .expect("orphan event subscriber registration");
+        assert_eq!(event_registration.metadata().kind, CallbackKind::EventSubscriber);
+
+        let coverage = Arc::new(StatementCoverage::new());
+        let driver = FixtureDriver::new(registry.clone(), coverage.clone());
+        for registration in [&registration, &event_registration] {
+            let completion = driver.invoke(registration.id()).await.unwrap();
+            assert_eq!(completion.registration_id, *registration.id());
+            assert!(
+                coverage.statement_count(registration.id()) > 0,
+                "the real production callback must execute its work-db query",
+            );
+        }
+
+        join.abort();
+        let _ = join.await;
+    }
+}

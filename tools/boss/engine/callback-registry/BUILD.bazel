@@ -1,0 +1,49 @@
+load("@mono_crates_rs//boss-engine-callback-registry:data.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "callback-registry",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "boss_engine_callback_registry",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = [
+        "//tools/boss/engine/app:__pkg__",
+        "//tools/boss/engine/core:__pkg__",
+        "//tools/boss/engine/task-scope:__pkg__",
+        "//tools/boss/engine/work-db:__pkg__",
+    ],
+    deps = all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)
+
+rust_test(
+    name = "callback-registry_test",
+    size = "small",
+    crate = ":callback-registry",
+    edition = "2024",
+    deps = all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+rust_test(
+    name = "registration_test",
+    size = "small",
+    srcs = ["tests/registration.rs"],
+    crate_root = "tests/registration.rs",
+    edition = "2024",
+    deps = [
+        ":callback-registry",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)

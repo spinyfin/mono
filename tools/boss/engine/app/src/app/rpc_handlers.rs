@@ -3,6 +3,27 @@
 use super::*;
 use boss_rpc_handler_context::{RequestContext, WorkInvalidation, WorkItemResolver, WorkPublisher};
 
+/// Register an RPC handler with the engine's callback catalog.
+///
+/// The same adapter is used by production dispatch and by the deterministic
+/// fixture driver: production calls [`RpcHandlerAdapter::dispatch`] with the
+/// real request, while a fixture invokes the registered callback with
+/// `fixture_request`. Keeping both paths on one registration means query
+/// coverage cannot drift from the handlers the engine actually exposes.
+pub fn register_rpc_handler_adapter<Req, F, Fut>(
+    registry: &boss_engine_callback_registry::CallbackRegistry,
+    name: impl Into<String>,
+    fixture_request: Option<Req>,
+    handler: F,
+) -> boss_engine_callback_registry::RpcHandlerAdapter<Req>
+where
+    Req: Clone + Send + Sync + 'static,
+    F: Fn(Req) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    boss_engine_callback_registry::register_rpc_handler(registry, name, fixture_request, handler)
+}
+
 impl Dispatch {
     pub(super) fn into_reporting(self) -> boss_rpc_reporting::Dispatch {
         RequestContext {
