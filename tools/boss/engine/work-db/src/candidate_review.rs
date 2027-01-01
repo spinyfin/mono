@@ -32,11 +32,21 @@ outcome (situation, decision, reason and evidence, actions).
 REJECT requires --reason <duplicate|already_done|too_small|not_actionable|outside_the_product>.
 RAISE additionally requires --question and --explanation-file scratch/....
 Do not mutate the origin separately or use another resolution to decide it.
+When the evidence says outcome_required, this is work left out of an open PR and
+the owner chooses whether to file or drop it, so you must propose which:
+- KEEP with --follow-up file to confirm the proposed follow-up, adding
+  --parts-file <json> to correct it. The file is a list of
+  {"title", "brief", "fits_one_pr"}; each brief must be executable without other
+  context. Split work that will not fit one PR into several parts, in order.
+- KEEP with --follow-up drop --drop-reason "<why>" to propose dropping it (bare
+  --follow-up drop confirms a proposed drop). Use this instead of REJECT for
+  work that is too small, not actionable or outside the product.
+REJECT only duplicate or already_done, and do not RAISE.
 "#;
 
 fn payload_json(tx: &Connection, candidate: &CandidateTask) -> Result<String> {
     let origins = crate::candidate_tasks::candidate_origins_in_tx(tx, &candidate.id)?;
-    Ok(serde_json::json!({
+    let mut payload = serde_json::json!({
         "candidate_id": candidate.id,
         "name": candidate.name,
         "description": candidate.description,
@@ -50,8 +60,12 @@ fn payload_json(tx: &Connection, candidate: &CandidateTask) -> Result<String> {
             "pr_url": origin.pr_url,
             "rationale": origin.rationale,
         })).collect::<Vec<_>>(),
-    })
-    .to_string())
+    });
+    if crate::left_out_work::review_needs_outcome(tx, &candidate.id)? {
+        payload["outcome_required"] = true.into();
+        payload["proposed_outcome"] = serde_json::to_value(crate::left_out_work::stored_outcome(tx, &candidate.id)?)?;
+    }
+    Ok(payload.to_string())
 }
 
 pub(crate) fn live_origin(tx: &Connection, candidate_id: &str) -> Result<Option<Task>> {
@@ -99,7 +113,7 @@ fn last_event_resolved_at(tx: &Connection, event_id: Option<&str>) -> Result<Opt
         .optional()?)
 }
 
-fn file_stalled_for_candidate(tx: &rusqlite::Transaction<'_>, candidate_id: &str, attempts: i64) -> Result<()> {
+fn file_stalled_for_candidate(tx: &Connection, candidate_id: &str, attempts: i64) -> Result<()> {
     let Some(origin) = live_origin(tx, candidate_id)? else {
         return Ok(());
     };
@@ -172,7 +186,7 @@ pub fn event_reviews_deferral_origin_candidate(event: &GatekeeperEvent) -> bool 
 /// Enqueue authenticated review for an unreviewed candidate. Creates no task.
 /// Callers that later classify deferred scope into candidates reuse this path.
 pub fn enqueue_candidate_review_in_transaction(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &Connection,
     candidate_id: &str,
     execution_id: Option<&str>,
 ) -> Result<Option<String>> {
@@ -476,6 +490,15 @@ pub(crate) fn finish_candidate_review_in_transaction(
     reason: &str,
     withdrawn_reason: &str,
 ) -> Result<()> {
+    let closed: bool = tx.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM candidate_tasks WHERE id = ?1
+         AND state IN ('unreviewed', 'kept') AND closure_reason IS NULL AND accepted_task_id IS NULL)",
+        [candidate_id],
+        |row| row.get(0),
+    )?;
+    if closed {
+        crate::left_out_filing::cancel_approval(tx, candidate_id)?;
+    }
     let review: Option<(Option<String>, Option<String>, Option<String>)> = tx
         .query_row(
             "SELECT r.event_id, r.verdict, q.id
@@ -663,16 +686,19 @@ pub(crate) fn resolve_in_tx(
     resolution: &boss_protocol::GatekeeperResolution,
 ) -> Result<(boss_protocol::GatekeeperActionKind, String, serde_json::Value)> {
     use boss_protocol::{GatekeeperActionKind as Action, GatekeeperResolution};
-    let GatekeeperResolution::CandidateReview {
-        verdict,
-        reason,
-        question,
-    } = resolution
-    else {
-        return Err(refuse(
-            Refusal::InvalidResolution,
-            "Candidate review requires --outcome candidate-review with keep, reject, or raise.",
-        ));
+    let (verdict, reason, question, follow_up) = match resolution {
+        GatekeeperResolution::CandidateReview {
+            verdict,
+            reason,
+            question,
+        } => (verdict, reason, question, None),
+        GatekeeperResolution::CandidateKeep { follow_up } => (&Verdict::Keep, &None, &None, Some(follow_up.as_ref())),
+        _ => {
+            return Err(refuse(
+                Refusal::InvalidResolution,
+                "Candidate review requires --outcome candidate-review with keep, reject, or raise.",
+            ));
+        }
     };
     anyhow::ensure!(
         (*verdict == Verdict::Raise) == question.is_some(),
@@ -712,6 +738,7 @@ pub(crate) fn resolve_in_tx(
                 "This candidate is no longer awaiting review.",
             )
         })?;
+    let follow_up = crate::left_out_work::reviewed_outcome(tx, &candidate.id, *verdict, *reason, follow_up)?;
     let now = now_string();
     let reject_reason = reason.map(|reason| reason.as_str().to_owned());
     tx.execute(
@@ -731,6 +758,9 @@ pub(crate) fn resolve_in_tx(
                  WHERE id = ?1 AND state = 'unreviewed' AND closure_reason IS NULL",
                 params![candidate.id, now],
             )?;
+            if let Some(outcome) = &follow_up {
+                crate::left_out_work::store_outcome(tx, &candidate.id, outcome)?;
+            }
         }
         Verdict::Reject => {
             tx.execute(
@@ -738,6 +768,7 @@ pub(crate) fn resolve_in_tx(
                  WHERE id = ?1 AND state = 'unreviewed' AND closure_reason IS NULL",
                 params![candidate.id, reject_reason.as_deref(), now],
             )?;
+            crate::left_out_filing::cancel_approval(tx, &candidate.id)?;
         }
         Verdict::Raise => {
             let question = question.as_ref().expect("RAISE requires a question");
@@ -791,6 +822,7 @@ pub(crate) fn resolve_in_tx(
         ],
     )?;
     crate::deferred_scope_tracking::refresh_candidate_notices(tx, &candidate.id)?;
+    crate::deferred_scope_owner_gate::refresh_candidate_question(tx, pending, &candidate.id)?;
     stage_task_board_change(pending, tx, &event.work_item_id)?;
     Ok((
         if question_id.is_some() {
@@ -804,6 +836,7 @@ pub(crate) fn resolve_in_tx(
             "reason": reject_reason,
             "summary": summary.trim(),
             "outcome": outcome,
+            "follow_up": follow_up,
             "question_id": question_id,
             "candidate_id": candidate.id,
         }),

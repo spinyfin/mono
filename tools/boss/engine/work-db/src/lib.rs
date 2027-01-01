@@ -895,6 +895,9 @@ mod ingress_writer;
 mod insert_helpers;
 mod kiro_concurrency;
 mod launch_evidence;
+mod left_out_filing;
+mod left_out_proposals;
+mod left_out_work;
 mod legacy_store_cleanup;
 mod list_filter;
 pub mod lock_stats;
@@ -1107,6 +1110,7 @@ pub use launch_evidence::{
     LAUNCH_PROMPT_RETENTION_SECS, LaunchEvidenceInput, LaunchEvidenceSummary, LaunchPrompt, StoredLaunchEvidence,
     TreatmentApplication, TreatmentApplications,
 };
+pub use left_out_work::LeftOutMergeState;
 pub use legacy_store_cleanup::{LegacyStoreCleanup, LegacyStoreCleanupStatus};
 pub use mappers::CiInFlightObservation;
 pub use mappers::CiRemediationInsertInput;

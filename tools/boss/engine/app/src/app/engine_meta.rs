@@ -481,6 +481,12 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: rpc::SetFeatureF
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
+            if name == boss_feature_flags::LEFT_OUT_WORK_OUTCOMES_FLAG
+                && let Err(err) = server_state.work_db.set_left_out_work_outcomes(enabled)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
             if name == boss_feature_flags::REVIEW_QUOTA_HOLD_FLAG
                 && let Err(err) = server_state.work_db.set_review_quota_hold(enabled)
             {
@@ -979,6 +985,12 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: rpc::UnsetFeat
             }
             if name == boss_feature_flags::DEFERRED_SCOPE_CLASSIFIED_ROUTING_FLAG
                 && let Err(err) = server_state.work_db.set_deferred_scope_classified_routing(enabled)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
+            if name == boss_feature_flags::LEFT_OUT_WORK_OUTCOMES_FLAG
+                && let Err(err) = server_state.work_db.set_left_out_work_outcomes(enabled)
             {
                 send_work_error(&sink, &request_id, &err);
                 return;

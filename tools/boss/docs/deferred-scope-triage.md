@@ -5,15 +5,13 @@ explicit `--category`:
 
 - `--category later`: coherent, worker-executable work that can run in a later
   PR. The engine records a candidate in `candidate_tasks` (never a work item
-  directly) and enqueues `candidate_review` (`Keep`, `Reject` with a closed-set
-  reason, or `Raise` as a compact decision on the origin). When a `kept`
-  deferral candidate is later accepted into a task, it still receives a
+  directly) with a proposed outcome (see below) and enqueues
+  `candidate_review`. When a deferral candidate becomes a task, it receives a
   `blocks` dependency on any unfinished origin PR chain root.
-  Until candidate acceptance is available, an origin notice lists the
-  remainders and explicitly says no task is scheduled. This notice appears
-  even when background review is off, stays after KEEP, and clears when
-  nothing remains pending. Choosing to fix a shared candidate in one PR
-  removes only that PR chain's origins.
+  Until then an origin notice lists the remainders and says no task is
+  scheduled. This notice appears even when background review is off, stays
+  after KEEP, and clears when nothing remains pending. Choosing to fix a
+  shared candidate in one PR removes only that PR chain's origins.
 - `--category blocked`: work prevented by missing access, credentials,
   hardware/environment, an owner decision, or another external constraint.
   Requires `--blocker-kind` and `--unblock`. The engine records an
@@ -33,6 +31,69 @@ dispositions presented to or accepted by the owner. The separate major-scope
 owner gate still applies. Accepted scope always appends the deferred-scope
 audit marker read by later revision and post-merge reviews, without creating
 a task while classified routing is on.
+
+## What becomes of left-out work
+
+The `left_out_work_outcomes` flag (on by default) requires that each item left
+out of a PR ends up filed as follow-up work or dropped. Nothing is filed or
+dropped until the question is answered.
+
+**Proposing.** The worker states what it proposes when it declares `later` work:
+
+```
+boss propose deferred-scope --category later … --outcome file \
+  --follow-up-title "<title>" --follow-up-description "<brief>" --fits-one-pr yes|no
+boss propose deferred-scope --category later … --outcome drop --drop-reason "<why>"
+```
+
+Without `--outcome`, the engine proposes one follow-up built from the summary
+and reason.
+
+**Reviewing.** For work left out of an item that has not finished, the
+coordinator's `candidate_review` must be `--verdict keep` with
+`--follow-up file` or `--follow-up drop`. Omit `--parts-file` or
+`--drop-reason` to confirm the proposal. `--parts-file` corrects it, and splits
+work that needs more than one PR: every part must fit one PR. A plain `keep` is
+refused, as is `raise`. `reject` is allowed only for `duplicate` or
+`already_done`, because only the owner drops left-out work.
+
+**Asking.** The routine leftover card has one row per item and three choices. Each choice states
+what it does, and the recommended one follows the proposed outcome.
+
+| Choice                         | Effect                                                                                                                                                                                                              |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Leave out and file follow-up` | Files each uncovered single-PR part in the answer transaction, in the originating project. Parts wait for that PR to merge, then start on their own in order. Oversized proposals use the review/design flow below. |
+| `Leave out and drop it`        | Records a final rejection and reason, including for saved work shared by several PR chains, so later reviews do not raise it again.                                                                                 |
+| `Fix in this PR`               | Resumes or revises the originating PR to do the work.                                                                                                                                                               |
+
+Duplicate checks run per part. A covered part uses its existing task as the
+predecessor for later work; uncovered parts are still filed. The whole item is
+closed as a duplicate only when every part is covered. Answering again, or
+repeating the answer after a restart, creates no second task.
+
+For an oversized proposal with a pending review, File records approval and
+waits for a split into single-PR parts. Review commits its verdict without
+creating tasks; the engine then consumes the stored approval in a separate
+transaction. The merge hold remains while that split is pending. If review is
+unavailable or stalled, File creates a project design seed that must split the
+work before implementation. Later single-PR parts retain the origin's placement
+rather than moving into that design seed's project.
+
+The major-deferral gate retains its saved answer labels and now shows the
+proposed file/drop outcome. Approved follow-ups use the same candidate filing
+path, project placement, and merge dependencies. Accepting the reduced scope
+permanently records a final drop.
+
+**Work with no card.** Saved `later` work that no review finding covers gets the
+same card on the originating item once it has a PR. While that card is owed,
+the engine refuses to merge the PR, although the Merge controls may still be shown.
+Suggestions saved without a proposed outcome, from before this behaviour, are
+left alone.
+
+Turning the flag off restores the two-choice card
+(`Accept: leave out of this PR` / `Fix in this PR`), stops storing proposed
+outcomes, drops the review requirement and releases the merge hold. Cards
+already stored keep the choices they were raised with.
 
 ## What review needs
 
@@ -73,6 +134,6 @@ review or a RAISE question.
 
 - To have the coordinator triage held remainders, turn `background_coordinator`
   on and make sure the origin has a pull request.
-- To schedule a KEEP item later, turn autostart on after the verdict.
-- To drop an item that should not run, archive it after a REJECT verdict, or
-  answer No on a RAISE question.
+- To schedule or drop a saved `later` item, answer its card.
+- For a held historical follow-up: turn autostart on after a KEEP verdict,
+  archive it after a REJECT verdict, or answer No on a RAISE question.

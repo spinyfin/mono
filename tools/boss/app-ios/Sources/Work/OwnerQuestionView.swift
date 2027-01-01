@@ -895,7 +895,11 @@ private struct OwnerQuestionItemRowView: View {
                         )
                     }
                     if item.hasScopeDeferral {
-                        let effect = index == 0 ? item.scopeDeferral.confirmEffect : item.scopeDeferral.rejectEffect
+                        let perChoice = item.scopeDeferral.choiceEffects
+                        let effect =
+                            perChoice.count == choices.count
+                            ? perChoice[index]
+                            : index == 0 ? item.scopeDeferral.confirmEffect : item.scopeDeferral.rejectEffect
                         if !effect.isEmpty {
                             Text(effect)
                                 .font(.caption)

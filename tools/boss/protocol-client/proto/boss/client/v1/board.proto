@@ -459,6 +459,9 @@ message OwnerQuestionScopeDeferral {
   optional string reject_effect = 5;
   repeated string archived_task_ids = 6;
   repeated OwnerQuestionScopeDeferralRecord records = 7;
+  // What each card choice does, in choice order. Empty on cards whose
+  // effects are only confirm_effect and reject_effect.
+  repeated string choice_effects = 8;
 }
 message OwnerQuestionChoiceItem {
   string id = 1;

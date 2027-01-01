@@ -2325,6 +2325,7 @@ fn deferred_scope_marker_line_sanitizes_whitespace_and_quotes_and_preserves_find
         blocker_kind: None,
         question: None,
         unblock_condition: None,
+        proposed_outcome: None,
         finding: None,
         summary: "  wire\t\"third\"\n\ndata   source ".into(),
         reason: "needs \"new\"\ningestion\tpipeline".into(),

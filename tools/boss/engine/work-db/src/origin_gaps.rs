@@ -297,6 +297,12 @@ pub(crate) fn retire_origin_gap_in_transaction(
     Ok(true)
 }
 
+/// Call after closing any other question that held the origin's question slot.
+pub(crate) fn fill_free_question_slot(tx: &Connection, origin_task_id: &str, now: &str) -> Result<()> {
+    promote_next_pending(tx, origin_task_id, now)?;
+    Ok(())
+}
+
 /// Insert an open question for a pending owner-decision gap when the origin's
 /// origin-gap slot is free. Returns the new question id.
 fn promote_next_pending(tx: &Connection, origin_task_id: &str, now: &str) -> Result<Option<String>> {

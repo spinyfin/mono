@@ -380,12 +380,14 @@ fn drops_untracked_work(answer_type: &OperatorAnswerType, answer: &OperatorAnswe
     };
     match (answer_type, answer) {
         (OperatorAnswerType::PerItemChoice { items, .. }, OperatorAnswer::PerItemChoice { choices }) => {
-            items.iter().any(|item| {
-                choices
-                    .get(&item.id)
-                    .is_some_and(|c| crate::finding_confirmation::is_scope_confirm_answer(c))
-                    && item.scope_deferral.as_deref().is_none_or(untracked)
-            })
+            // Choosing to drop left-out work is always the owner's call.
+            choices.values().any(|c| c == boss_protocol::LEFT_OUT_DROP)
+                || items.iter().any(|item| {
+                    choices
+                        .get(&item.id)
+                        .is_some_and(|c| crate::finding_confirmation::is_scope_confirm_answer(c))
+                        && item.scope_deferral.as_deref().is_none_or(untracked)
+                })
         }
         (_, OperatorAnswer::MultipleChoice { value }) => {
             crate::finding_confirmation::is_scope_confirm_answer(value)
@@ -2005,6 +2007,7 @@ impl WorkDb {
                 }
                 GatekeeperResolution::DeferredScope { .. }
                 | GatekeeperResolution::CandidateReview { .. }
+                | GatekeeperResolution::CandidateKeep { .. }
                 | GatekeeperResolution::ProjectPlanReview { .. }
                 | GatekeeperResolution::ProjectPlanConvergenceEscalation { .. }
                 | GatekeeperResolution::ProjectPlanMergeSignoff { .. }
@@ -2032,6 +2035,9 @@ impl WorkDb {
             }
             Ok(((release_ids, kick), kind, target, detail_obj))
         })?;
+        // This is the owner's previously recorded filing choice, applied after
+        // the coordinator transaction and its no-creation guard have committed.
+        crate::left_out_filing::file_ready(self)?;
         Ok(GatekeeperResolveEffects {
             detail: self.gatekeeper_event_detail(&binding.event_id)?,
             release_execution_ids,

@@ -1420,3 +1420,282 @@ fn merging_a_card_with_queued_pending_major_deferral_files_a_followup() {
         "queued declaration must leave pending-major-deferral after the origin becomes terminal"
     );
 }
+
+#[test]
+fn major_later_proposals_preserve_drop_and_split_and_release_after_merge() {
+    use boss_protocol::{DeferredScopeCategory, DeferredScopeProposalPayload, FollowupPart, ProposedOutcome};
+    for drop_work in [false, true] {
+        let (_dir, db) = crate::test_support::open_db();
+        let product = crate::test_support::create_product(&db);
+        let project = db
+            .create_project(
+                boss_protocol::CreateProjectInput::builder()
+                    .product_id(&product)
+                    .name("Comparison coverage")
+                    .autostart(false)
+                    .build(),
+            )
+            .unwrap();
+        let origin = db
+            .create_task(
+                boss_protocol::CreateTaskInput::builder()
+                    .product_id(&product)
+                    .project_id(&project.id)
+                    .name("Publish comparisons")
+                    .description("Publish 102 verified comparison items.")
+                    .build(),
+            )
+            .unwrap()
+            .id;
+        db.update_work_item(
+            &origin,
+            boss_protocol::WorkItemPatch::builder().status("active").build(),
+        )
+        .unwrap();
+        let execution = crate::test_support::create_execution_started_now(&db, &origin);
+        let part = |title: &str| FollowupPart {
+            title: title.into(),
+            brief: format!("Implement {title} with regression coverage."),
+            fits_one_pr: true,
+        };
+        let outcome = if drop_work {
+            ProposedOutcome::Drop {
+                reason: "The remaining comparisons have no consumers".into(),
+            }
+        } else {
+            ProposedOutcome::File {
+                parts: vec![part("Report comparisons"), part("Export comparisons")],
+            }
+        };
+        let payload = DeferredScopeProposalPayload::builder()
+            .category(DeferredScopeCategory::Later)
+            .summary("97 of 102 comparisons remain")
+            .reason("Keep the first five changes independently reviewable")
+            .proposed_outcome(outcome.clone())
+            .build();
+        let submitted = db
+            .submit_worker_proposal_with_apply_flags(
+                SubmitWorkerProposalInput {
+                    execution_id: &execution,
+                    work_item_id: &origin,
+                    kind: ProposalKind::DeferredScope,
+                    payload_json: &serde_json::to_string(&payload).unwrap(),
+                    idempotency_key: "major-proposed-outcome",
+                },
+                ProposalApplyFlags::default(),
+            )
+            .unwrap()
+            .unwrap();
+        let question = db.list_operator_questions(&origin).unwrap().remove(0).question;
+        assert_eq!(submitted.proposal.applied_ref.as_deref(), Some(question.id.as_str()));
+        let before = build_owner_question(
+            &payload.summary,
+            &payload.reason,
+            &detect_major_deferral(&payload.summary, &payload.reason).unwrap(),
+        );
+        let mut before_wire = serde_json::to_value(&question).unwrap();
+        before_wire["explanation"] = before.explanation.into();
+        before_wire["answer_type"] = serde_json::to_value(before.answer_type).unwrap();
+        println!(
+            "CAPTURE major-{}-before {}",
+            if drop_work { "drop" } else { "file" },
+            before_wire
+        );
+        println!(
+            "CAPTURE major-{}-after {}",
+            if drop_work { "drop" } else { "file" },
+            serde_json::to_string(&question).unwrap()
+        );
+        let id = crate::left_out_proposals::candidate_for_proposal(&db.connect().unwrap(), &submitted.proposal.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            crate::left_out_work::stored_outcome(&db.connect().unwrap(), &id).unwrap(),
+            Some(outcome)
+        );
+        if drop_work {
+            assert!(
+                question.explanation.contains("Proposed: drop it"),
+                "{}",
+                question.explanation
+            );
+        } else {
+            assert!(
+                question.explanation.contains("Report comparisons")
+                    && question.explanation.contains("Export comparisons"),
+                "{}",
+                question.explanation
+            );
+        }
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET pr_url = ?2 WHERE id = ?1",
+                params![origin, "https://github.com/org/repo/pull/42"],
+            )
+            .unwrap();
+        let choice = if drop_work {
+            CHOICE_ACCEPT_PERMANENTLY
+        } else {
+            CHOICE_SHIP_AND_FOLLOWUP
+        };
+        let answer = OperatorAnswer::MultipleChoice {
+            value: choice.to_owned(),
+        };
+        db.answer_operator_question_with(&question.id, answer.clone(), &StubOpenPrChecker)
+            .unwrap();
+        let _ = db.answer_operator_question_with(&question.id, answer, &StubOpenPrChecker);
+        let conn = db.connect().unwrap();
+        let ids = conn
+            .prepare("SELECT id FROM tasks WHERE created_via = ?1 ORDER BY rowid")
+            .unwrap()
+            .query_map([format!("candidate:{id}")], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        if drop_work {
+            assert!(ids.is_empty());
+            let candidate = crate::candidate_tasks::get_candidate_in_tx(&conn, &id)
+                .unwrap()
+                .unwrap();
+            assert!(candidate.owner_final);
+            assert_eq!(candidate.state, "rejected");
+        } else {
+            assert_eq!(ids.len(), 2);
+            for task in &ids {
+                let task = query_task(&conn, task).unwrap().unwrap();
+                assert_eq!(task.project_id.as_deref(), Some(project.id.as_str()));
+                assert!(task.autostart);
+                assert_eq!(task.status, TaskStatus::Blocked);
+            }
+            let edge: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM work_item_dependencies WHERE dependent_id = ?1 AND prerequisite_id = ?2 AND relation = 'blocks')", params![ids[1], ids[0]], |row| row.get(0)).unwrap();
+            assert!(edge);
+            drop(conn);
+            db.mark_chore_pr_merged(&origin, "https://github.com/org/repo/pull/42")
+                .unwrap();
+            let conn = db.connect().unwrap();
+            assert_ne!(query_task(&conn, &ids[0]).unwrap().unwrap().status, TaskStatus::Blocked);
+            assert_eq!(query_task(&conn, &ids[1]).unwrap().unwrap().status, TaskStatus::Blocked);
+        }
+    }
+}
+
+#[test]
+fn major_later_matching_rejected_suggestion_reopens_and_files_with_project_and_split() {
+    use boss_protocol::{DeferredScopeCategory, DeferredScopeProposalPayload, FollowupPart, ProposedOutcome};
+    let (_dir, db) = crate::test_support::open_db();
+    let product = crate::test_support::create_product(&db);
+    let project = db
+        .create_project(
+            boss_protocol::CreateProjectInput::builder()
+                .product_id(&product)
+                .name("Comparison coverage")
+                .autostart(false)
+                .build(),
+        )
+        .unwrap();
+    let origin = db
+        .create_task(
+            boss_protocol::CreateTaskInput::builder()
+                .product_id(&product)
+                .project_id(&project.id)
+                .name("Publish comparisons")
+                .description("Publish 102 verified comparison items.")
+                .build(),
+        )
+        .unwrap()
+        .id;
+    db.update_work_item(
+        &origin,
+        boss_protocol::WorkItemPatch::builder().status("active").build(),
+    )
+    .unwrap();
+    let execution = crate::test_support::create_execution_started_now(&db, &origin);
+    let part = |title: &str| FollowupPart {
+        title: title.into(),
+        brief: format!("Implement {title} with regression coverage."),
+        fits_one_pr: true,
+    };
+    let split = ProposedOutcome::File {
+        parts: vec![part("Report comparisons"), part("Export comparisons")],
+    };
+    let prior_payload = DeferredScopeProposalPayload::builder()
+        .category(DeferredScopeCategory::Later)
+        .summary("97 of 102 comparisons remain")
+        .reason("Keep the first five changes independently reviewable")
+        .proposed_outcome(split.clone())
+        .build();
+    let prior_id = {
+        let conn = db.connect().unwrap();
+        let outcome = crate::left_out_proposals::intake(&conn, &execution, "prior-proposal", &prior_payload).unwrap();
+        let crate::candidate_tasks::CandidateIntakeOutcome::Created(id) = outcome else {
+            panic!("expected created candidate, got {outcome:?}");
+        };
+        crate::left_out_work::store_outcome(&conn, &id, &split).unwrap();
+        let mut conn = conn;
+        let tx = conn.transaction().unwrap();
+        crate::left_out_work::drop_candidate_in_tx(&mut PendingEvents::new(), &tx, &id, "human").unwrap();
+        tx.commit().unwrap();
+        id
+    };
+    let payload = DeferredScopeProposalPayload::builder()
+        .category(DeferredScopeCategory::Later)
+        .summary("97 of 102 comparisons remain")
+        .reason("Keep the first five changes independently reviewable")
+        .build();
+    let submitted = db
+        .submit_worker_proposal_with_apply_flags(
+            SubmitWorkerProposalInput {
+                execution_id: &execution,
+                work_item_id: &origin,
+                kind: ProposalKind::DeferredScope,
+                payload_json: &serde_json::to_string(&payload).unwrap(),
+                idempotency_key: "major-reopen-rejected",
+            },
+            ProposalApplyFlags::default(),
+        )
+        .unwrap()
+        .unwrap();
+    let question = db.list_operator_questions(&origin).unwrap().remove(0).question;
+    assert_eq!(submitted.proposal.applied_ref.as_deref(), Some(question.id.as_str()));
+    assert!(
+        question.explanation.contains("it was declined earlier")
+            && question.explanation.contains("Report comparisons")
+            && question.explanation.contains("Export comparisons"),
+        "{}",
+        question.explanation
+    );
+    let mapped =
+        crate::left_out_proposals::candidate_for_proposal(&db.connect().unwrap(), &submitted.proposal.id).unwrap();
+    assert_eq!(mapped.as_deref(), Some(prior_id.as_str()));
+    db.answer_operator_question_with(
+        &question.id,
+        OperatorAnswer::MultipleChoice {
+            value: CHOICE_SHIP_AND_FOLLOWUP.to_owned(),
+        },
+        &StubOpenPrChecker,
+    )
+    .unwrap();
+    let conn = db.connect().unwrap();
+    let ids = conn
+        .prepare("SELECT id FROM tasks WHERE created_via = ?1 ORDER BY rowid")
+        .unwrap()
+        .query_map([format!("candidate:{prior_id}")], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(ids.len(), 2, "must file the reviewed split instead of a held chore");
+    for task_id in &ids {
+        let task = query_task(&conn, task_id).unwrap().unwrap();
+        assert_eq!(task.project_id.as_deref(), Some(project.id.as_str()));
+        assert!(task.autostart);
+    }
+    let held_chores: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM tasks WHERE created_via LIKE 'deferred-scope:%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(held_chores, 0);
+}

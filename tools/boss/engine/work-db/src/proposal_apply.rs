@@ -1279,7 +1279,15 @@ fn apply_deferred_scope(
         && let Some(detection) =
             crate::deferred_scope_owner_gate::detect_major_deferral(&payload.summary, &payload.reason)
     {
-        match crate::deferred_scope_owner_gate::route_major_deferral_to_owner_in_tx(
+        // Apply runs before the proposal row is inserted; preserve its payload
+        // directly before the major-scope route builds the owner's question.
+        if flags.deferred_scope_classified_routing
+            && payload.category == Some(DeferredScopeCategory::Later)
+            && crate::left_out_work::enabled(tx)?
+        {
+            crate::left_out_proposals::prepare_major_payload(tx, execution_id, proposal_id, &payload)?;
+        }
+        let route = crate::deferred_scope_owner_gate::route_major_deferral_to_owner_in_tx(
             tx,
             &mut pending_events,
             preserved_attentions,
@@ -1291,7 +1299,15 @@ fn apply_deferred_scope(
                 reason: &payload.reason,
                 detection: &detection,
             },
-        )? {
+        )?;
+        if flags.background_coordinator
+            && crate::left_out_work::enabled(tx)?
+            && let Some(id) = crate::left_out_proposals::candidate_for_proposal(tx, proposal_id)?
+        {
+            crate::candidate_review::enqueue_candidate_review_in_transaction(tx, &id, Some(execution_id))?;
+            crate::deferred_scope_owner_gate::refresh_candidate_question(tx, &mut pending_events, &id)?;
+        }
+        match route {
             crate::deferred_scope_owner_gate::MajorDeferralRoute::Gated { question_id } => {
                 return Ok(ApplyDecision::Applied(
                     ApplyOutcome::builder()
@@ -1347,50 +1363,7 @@ fn apply_deferred_scope(
     let (applied_ref, decision_reason) = match payload.category {
         None => anyhow::bail!("classified deferred_scope routing requires category"),
         Some(DeferredScopeCategory::Later) => {
-            let trimmed_summary = payload.summary.trim();
-            let name = if trimmed_summary.starts_with("Deferred: ") {
-                crate::workitems::truncate_chars(trimmed_summary, 110)
-            } else {
-                format!("Deferred: {}", crate::workitems::truncate_chars(trimmed_summary, 100))
-            };
-            let finding_line = payload
-                .finding
-                .as_deref()
-                .map(|id| {
-                    format!(
-                        "**Review finding:** `{id}`
-
-"
-                    )
-                })
-                .unwrap_or_default();
-            let description = format!(
-                "{finding_line}**Deferred:** {}
-
-**Reason:** {}
-
----
-Recorded by execution `{execution_id}` (`{proposal_id}`).
-
-Marker (verbatim):
-
-```
-{marker_line}
-```",
-                payload.summary.trim(),
-                payload.reason.trim(),
-            );
-            let intake = crate::candidate_tasks::CandidateIntake::builder()
-                .source_key(crate::deferred_scope::deferral_candidate_source_key(
-                    proposal_id,
-                    payload.finding.as_deref(),
-                ))
-                .work_item_id(&execution.work_item_id)
-                .name(name)
-                .description(description)
-                .rationale(payload.reason.trim())
-                .build();
-            match crate::candidate_tasks::intake_candidate_in_transaction(tx, &intake)? {
+            match crate::left_out_proposals::intake(tx, execution_id, proposal_id, &payload)? {
                 crate::candidate_tasks::CandidateIntakeOutcome::Created(id)
                 | crate::candidate_tasks::CandidateIntakeOutcome::Merged(id) => {
                     if flags.background_coordinator {

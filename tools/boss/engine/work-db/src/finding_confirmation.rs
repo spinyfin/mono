@@ -28,9 +28,9 @@ use super::*;
 
 use boss_pr_review::{ParsedRevisionFinding, ReviewFindingSeverity, parse_revision_findings};
 use boss_protocol::{
-    CREATED_VIA_DEFERRED_SCOPE_PREFIX, ExecutionKind, FindingDisposition, OperatorAnswer, OperatorAnswerType,
-    OperatorChoiceItem, OperatorChoiceOption, OperatorQuestion, OperatorQuestionSubject, OperatorQuestionView,
-    RunDoneOutcome, ScopeDeferralRecord, ScopeDeferralStatus,
+    CREATED_VIA_DEFERRED_SCOPE_PREFIX, ExecutionKind, FindingDisposition, LEFT_OUT_DROP, LEFT_OUT_FILE, OperatorAnswer,
+    OperatorAnswerType, OperatorChoiceItem, OperatorChoiceOption, OperatorQuestion, OperatorQuestionSubject,
+    OperatorQuestionView, RunDoneOutcome, ScopeDeferralRecord, ScopeDeferralStatus,
 };
 
 /// The rejection choices, in the order the card shows them. Running revisions
@@ -201,9 +201,10 @@ pub fn is_per_item_scope_decision(answer_type: &OperatorAnswerType) -> bool {
     let OperatorAnswerType::PerItemChoice { choices, .. } = answer_type else {
         return false;
     };
-    choices.len() == 2
-        && choices.iter().any(|c| c == SCOPE_ACCEPT || c == MIXED_ACCEPT)
-        && choices.iter().any(|c| c == SCOPE_FIX)
+    crate::left_out_work::is_left_out_choices(choices)
+        || (choices.len() == 2
+            && choices.iter().any(|c| c == SCOPE_ACCEPT || c == MIXED_ACCEPT)
+            && choices.iter().any(|c| c == SCOPE_FIX))
 }
 
 /// Whether `question` is the recognised confirm/overturn decision (either
@@ -229,8 +230,13 @@ pub(crate) fn is_confirmation_decision(question: &OperatorQuestion) -> bool {
 /// background coordinator may take it before the owner does.
 pub(crate) fn is_pure_scope_confirmation_decision(question: &OperatorQuestion) -> bool {
     match &question.answer_type {
-        answer_type @ OperatorAnswerType::PerItemChoice { choices, .. } => {
-            is_per_item_scope_decision(answer_type) && choices.iter().any(|c| c == SCOPE_ACCEPT)
+        answer_type @ OperatorAnswerType::PerItemChoice { items, choices, .. } => {
+            is_per_item_scope_decision(answer_type)
+                && (choices.iter().any(|c| c == SCOPE_ACCEPT)
+                    || (crate::left_out_work::is_left_out_choices(choices)
+                        && items
+                            .iter()
+                            .all(|item| item.detail.as_deref() == Some(crate::left_out_work::SCOPE_ITEM_DETAIL))))
         }
         answer_type => {
             matches_answer_choices(answer_type, (LEGACY_CONFIRM_SCOPE, LEGACY_REJECT_SCOPE))
@@ -365,10 +371,8 @@ fn is_scope_disposition(disposition: &str) -> bool {
 }
 
 fn matches_scope_confirmation(question: &OperatorQuestion, owed: &[OwedRejection]) -> bool {
-    if let OperatorAnswerType::PerItemChoice { items, choices, .. } = &question.answer_type {
-        return choices.len() == 2
-            && choices.iter().any(|c| c == SCOPE_ACCEPT || c == MIXED_ACCEPT)
-            && choices.iter().any(|c| c == SCOPE_FIX)
+    if let OperatorAnswerType::PerItemChoice { items, .. } = &question.answer_type {
+        return is_per_item_scope_decision(&question.answer_type)
             && owed.iter().all(|r| items.iter().any(|item| item.id == r.finding_id));
     }
     matches_choices(question, (SCOPE_ACCEPT, SCOPE_FIX))
@@ -703,7 +707,10 @@ fn scope_finding_recommendation(
     ("No recommendation.".into(), None)
 }
 
-fn resolve_question_subject(conn: &Connection, work_item_id: &str) -> Result<Option<OperatorQuestionSubject>> {
+pub(crate) fn resolve_question_subject(
+    conn: &Connection,
+    work_item_id: &str,
+) -> Result<Option<OperatorQuestionSubject>> {
     let task = query_task(conn, work_item_id)?;
     let root_id = chain_helpers::chain_root(conn, work_item_id)?;
     let root_task = if root_id == work_item_id {
@@ -801,7 +808,7 @@ fn build_scope_decision_question(
             };
             let (source_url, source_label) = source_link_for_finding(&[detail, rationale], pr_url, pr_number);
             let kind_detail = if is_scope {
-                "Proposed as deferred scope.".to_owned()
+                crate::left_out_work::SCOPE_ITEM_DETAIL.to_owned()
             } else {
                 format!("Rejected as {}.", disposition_words(&r.disposition))
             };
@@ -862,7 +869,7 @@ fn build_scope_decision_question(
 }
 
 /// Preserve useful source citations, but keep internal tracking references in stored evidence only.
-fn display_worker_evidence(evidence: &str) -> Option<String> {
+pub(crate) fn display_worker_evidence(evidence: &str) -> Option<String> {
     let evidence = evidence.trim();
     if evidence.is_empty() {
         return None;
@@ -1033,7 +1040,7 @@ pub(crate) fn resolve_stored_question(
     let (owed, titles) = owed_rejections(conn, &execution.work_item_id)?;
     if has_scope(&owed) && matches_scope_confirmation(question, &owed) {
         let subject = resolve_question_subject(conn, &execution.work_item_id)?;
-        return Ok(build_scope_decision_question(&owed, &titles, subject));
+        return crate::left_out_work::offer_outcomes(conn, build_scope_decision_question(&owed, &titles, subject));
     }
     Ok(question.clone())
 }
@@ -1118,11 +1125,14 @@ pub(crate) fn refuse_unconfirmed_finish(
              cannot finish yet. Declare it blocked with the decision instead"
         }
     };
-    let followup_note = if has_scope(&owed) {
+    let followup_note = if !has_scope(&owed) {
+        ""
+    } else if crate::left_out_work::enabled(conn)? {
+        "Do not file follow-up tasks yourself: the repo owner's answer files or drops each item. \
+         If you already declared a `followup-task` without `--finding <id>`, cite its task id in --evidence.\n\n"
+    } else {
         "The engine has already filed the follow-up for each scope disposition; do not file another. \
          If you declared one before the disposition without `--finding <id>`, cite its task id in --evidence.\n\n"
-    } else {
-        ""
     };
     Ok(Some(format!(
         "{lead} — write the explanation to a file first:\n\n\
@@ -1239,12 +1249,8 @@ pub(crate) fn raise_engine_decision_in_tx(
         ensure_scope_followups_in_tx(tx, None, &execution.work_item_id)?;
     }
     let subject = resolve_question_subject(tx, &execution.work_item_id)?;
-    let question = resolve_scope_decision_question(
-        tx,
-        &execution.work_item_id,
-        execution_id,
-        &build_decision_question(&owed, &titles, subject),
-    )?;
+    let decision = crate::left_out_work::offer_outcomes(tx, build_decision_question(&owed, &titles, subject))?;
+    let question = resolve_scope_decision_question(tx, &execution.work_item_id, execution_id, &decision)?;
     let effective_proposal_id = if recovering_scope {
         RECOVERED_REVIEW_PROPOSAL
     } else {
@@ -1399,7 +1405,7 @@ pub(crate) fn record_per_item_answer(
 ) -> Result<()> {
     for (finding_id, choice) in choices {
         let answer = match choice.as_str() {
-            SCOPE_ACCEPT | MIXED_ACCEPT | LEGACY_CONFIRM_SCOPE => ANSWER_CONFIRMED,
+            SCOPE_ACCEPT | MIXED_ACCEPT | LEGACY_CONFIRM_SCOPE | LEFT_OUT_FILE | LEFT_OUT_DROP => ANSWER_CONFIRMED,
             SCOPE_FIX | LEGACY_REJECT_SCOPE => ANSWER_OVERTURNED,
             _ => continue,
         };
@@ -1472,9 +1478,10 @@ pub(crate) fn apply_per_item_answer_in_tx(
         options,
         attribution,
     } = input;
-    let OperatorAnswerType::PerItemChoice { items, .. } = &question.answer_type else {
+    let OperatorAnswerType::PerItemChoice { items, choices, .. } = &question.answer_type else {
         anyhow::bail!("apply_per_item_answer_in_tx called for non-per-item question");
     };
+    let left_out = crate::left_out_work::is_left_out_choices(choices);
     let dispositions = dispositions_for_question(tx, &question.id)?;
     let is_scope_item = |item: &OperatorChoiceItem| {
         dispositions
@@ -1484,9 +1491,16 @@ pub(crate) fn apply_per_item_answer_in_tx(
     };
     let mut accepted_scope: Vec<&OperatorChoiceItem> = Vec::new();
     let mut rejected: Vec<&OperatorChoiceItem> = Vec::new();
+    let mut filed: Vec<&OperatorChoiceItem> = Vec::new();
+    let mut dropped: Vec<&OperatorChoiceItem> = Vec::new();
     for item in items {
         match selected.get(&item.id).map(String::as_str) {
-            Some(SCOPE_ACCEPT | MIXED_ACCEPT | LEGACY_CONFIRM_SCOPE) => {
+            Some(choice @ (SCOPE_ACCEPT | MIXED_ACCEPT | LEGACY_CONFIRM_SCOPE | LEFT_OUT_FILE | LEFT_OUT_DROP)) => {
+                match choice {
+                    LEFT_OUT_FILE => filed.push(item),
+                    LEFT_OUT_DROP => dropped.push(item),
+                    _ => {}
+                }
                 if is_scope_item(item) {
                     accepted_scope.push(item);
                 }
@@ -1498,6 +1512,8 @@ pub(crate) fn apply_per_item_answer_in_tx(
 
     let retained: HashSet<_> = accepted_scope
         .iter()
+        .filter(|item| !dropped.iter().any(|other| other.id == item.id))
+        .chain(&filed)
         .flat_map(|item| {
             item.scope_deferral
                 .iter()
@@ -1519,6 +1535,14 @@ pub(crate) fn apply_per_item_answer_in_tx(
             }
         }
     }
+    let answers = crate::left_out_work::FindingAnswers {
+        task,
+        question_id: &question.id,
+        filed: &filed,
+        dropped: &dropped,
+        attribution,
+    };
+    crate::left_out_work::apply_answers_in_tx(db, pending, tx, answers)?;
 
     let author = crate::answer_blocks::AnswerAuthor::from_actor(attribution.actor);
     let answered_by_line = if author.is_human() {
@@ -1550,7 +1574,8 @@ pub(crate) fn apply_per_item_answer_in_tx(
                 .unwrap_or_else(|| "Accepted as deferred scope by the repo owner.".to_owned()),
         };
         let severity = item.severity.as_deref().unwrap_or("review");
-        if !crate::deferred_scope_tracking::classified_routing_enabled(tx)? {
+        // A left-out answer has already filed or dropped the work.
+        if !left_out && !crate::deferred_scope_tracking::classified_routing_enabled(tx)? {
             ensure_scope_followup_in_tx(
                 tx,
                 Some(&mut *pending),
@@ -1591,6 +1616,21 @@ pub(crate) fn apply_per_item_answer_in_tx(
         let choice = selected.get(&item.id).map(String::as_str).unwrap_or("");
         let severity = item.severity.as_deref().unwrap_or("review");
         block.push_str(&format!("- **{} [{}] {}:** {choice}\n", item.id, severity, item.label));
+    }
+    for (items, note) in [
+        (
+            &filed,
+            "Each of these is tracked as follow-up work or already covered by another task.",
+        ),
+        (
+            &dropped,
+            "The repo owner dropped these; no follow-up is filed, so do not raise them again.",
+        ),
+    ] {
+        if !items.is_empty() {
+            let ids = items.iter().map(|item| item.id.as_str()).collect::<Vec<_>>().join(", ");
+            block.push_str(&format!("\n{note} ({ids})\n"));
+        }
     }
     if !rejected.is_empty() {
         block.push_str("\n### Required to fix in this PR (in scope)\n\n");
@@ -1850,7 +1890,12 @@ fn chain_followups(conn: &Connection, root: &str) -> Result<Vec<Task>> {
 /// finding and were declared by this work item, and those the disposition
 /// evidence cites by task id (from any run on the chain). Wording is never
 /// compared.
-fn linked_followups(conn: &Connection, work_item_id: &str, finding_id: &str, evidence: &str) -> Result<Vec<Task>> {
+pub(crate) fn linked_followups(
+    conn: &Connection,
+    work_item_id: &str,
+    finding_id: &str,
+    evidence: &str,
+) -> Result<Vec<Task>> {
     let (root, _) = chain_task_ids(conn, work_item_id)?;
     let own = format!("{CREATED_VIA_DEFERRED_SCOPE_PREFIX}{root}:{work_item_id}:");
     let cited: HashSet<&str> = evidence
@@ -2009,7 +2054,7 @@ fn push_candidate_record(
     );
 }
 
-fn is_tracked_origin_gap(gap: &crate::origin_gaps::OriginGap) -> bool {
+pub(crate) fn is_tracked_origin_gap(gap: &crate::origin_gaps::OriginGap) -> bool {
     matches!(gap.state.as_str(), "pending" | "open" | "answered")
 }
 
@@ -2067,7 +2112,7 @@ fn cited_tokens(evidence: &str) -> HashSet<&str> {
 }
 
 /// Deferral-origin candidates (`later`) linked to `finding_id` on `work_item_id`'s chain.
-fn linked_deferral_candidates(
+pub(crate) fn linked_deferral_candidates(
     conn: &Connection,
     work_item_id: &str,
     finding_id: &str,
@@ -2113,7 +2158,7 @@ fn linked_deferral_candidates(
 }
 
 /// Origin gaps (`blocked`) linked to `finding_id` on `work_item_id`'s chain.
-fn linked_origin_gaps(
+pub(crate) fn linked_origin_gaps(
     conn: &Connection,
     work_item_id: &str,
     finding_id: &str,
@@ -2474,6 +2519,16 @@ pub(crate) fn resolve_scope_decision_question(
     if !is_scope_confirmation_decision(question) {
         return Ok(question.clone());
     }
+    // A card for saved work that no finding covers has nothing owed to
+    // resolve; only what its choices do can have changed.
+    let mut leftover = question.clone();
+    if crate::left_out_work::is_left_out_card(&leftover.answer_type)
+        && let OperatorAnswerType::PerItemChoice { items, .. } = &mut leftover.answer_type
+        && items.iter().all(|item| item.id.starts_with("cand_"))
+    {
+        crate::left_out_work::decorate_leftover_items(conn, work_item_id, items)?;
+        return Ok(leftover);
+    }
     if let OperatorAnswerType::PerItemChoice { items, .. } = &question.answer_type {
         let (owed, titles) = owed_rejections(conn, work_item_id)?;
         let mut resolved = question.clone();
@@ -2532,9 +2587,13 @@ pub(crate) fn resolve_scope_decision_question(
                 gives_up: String::new(),
                 confirm_effect,
                 reject_effect,
+                choice_effects: Vec::new(),
                 archived_task_ids: Vec::new(),
                 records,
             }));
+        }
+        if crate::left_out_work::is_left_out_card(&question.answer_type) {
+            crate::left_out_work::decorate_finding_items(conn, work_item_id, &mut resolved_items)?;
         }
         resolved.explanation = with_brief_notice(&question.explanation, &resolved_items);
         if let OperatorAnswerType::PerItemChoice { items, .. } = &mut resolved.answer_type {
@@ -2597,6 +2656,7 @@ pub(crate) fn resolve_scope_decision_question(
         gives_up,
         confirm_effect,
         reject_effect,
+        choice_effects: Vec::new(),
         archived_task_ids: Vec::new(),
         records,
     };
@@ -2692,6 +2752,7 @@ fn attach_run_followups(
         gives_up: "Leaves the scope this question describes out of the PR.".to_owned(),
         confirm_effect,
         reject_effect,
+        choice_effects: Vec::new(),
         archived_task_ids: Vec::new(),
         records,
     };
@@ -2767,7 +2828,7 @@ pub(crate) struct ScopeDecisionAnswerInput<'a> {
     pub decision_note: Option<&'a str>,
 }
 
-fn retire_rejected_deferral_record_in_tx(
+pub(crate) fn retire_rejected_deferral_record_in_tx(
     db: &WorkDb,
     pending: &mut PendingEvents,
     tx: &rusqlite::Transaction<'_>,
