@@ -199,7 +199,7 @@ async fn interactive_coordinator_can_change_flags_and_allocation_but_workers_sta
 }
 
 #[tokio::test]
-async fn pull_request_file_reads_need_a_bound_event_and_obey_their_kill_switch() {
+async fn pull_request_file_reads_need_a_bound_event() {
     let (state, _dir) = test_server_state();
     state.set_bg_coordinator_pid(Some(pid()));
     let read = json!({"type": "get_gatekeeper_pr_file", "event_id": "gk_1", "path": "docs/a.md", "page": 2});

@@ -433,6 +433,9 @@ impl GatekeeperTimeoutSweep {
     /// progress. `promoted` is what this pass already failed open, used to
     /// attribute timeouts to the bound that fired.
     fn enqueue_followup_backlog(&self, now_epoch: i64, promoted: &[GatekeeperPromotionSummary]) {
+        if !self.feature_flags.is_enabled("background_coordinator") {
+            return;
+        }
         let progress = match self
             .work_db
             .enqueue_pending_followup_batches(self.followup_backlog_max_active)
