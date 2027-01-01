@@ -145,20 +145,23 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
                 .declarations
                 .entry(self.source.to_string_lossy().into_owned())
                 .or_default() += 1;
+            return;
         }
+        let tokens = node.tokens.to_string();
+        if visit_macro_tokens(self, &tokens) {
+            return;
+        }
+        record_is_enabled_from_token_text(self.bindings, self.source, &tokens);
     }
 
     fn visit_item_const(&mut self, item: &'ast syn::ItemConst) {
-        if let syn::Expr::Lit(lit) = &*item.expr
-            && let syn::Lit::Str(value) = &lit.lit
-        {
-            self.bindings
-                .constants
-                .entry((self.source.to_string_lossy().into_owned(), item.ident.to_string()))
-                .or_default()
-                .insert(value.value());
-        }
+        record_str_const(self.bindings, self.source, &item.ident.to_string(), &item.expr);
         visit::visit_item_const(self, item);
+    }
+
+    fn visit_impl_item_const(&mut self, item: &'ast syn::ImplItemConst) {
+        record_str_const(self.bindings, self.source, &item.ident.to_string(), &item.expr);
+        visit::visit_impl_item_const(self, item);
     }
 
     fn visit_field(&mut self, field: &'ast syn::Field) {
@@ -222,23 +225,241 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
         if node.method == "is_enabled"
             && let Some(argument) = node.args.first()
         {
-            let field = match &*node.receiver {
-                syn::Expr::Path(path) if path.path.segments.len() == 1 => Some(Receiver::Local(
-                    self.source.to_string_lossy().into_owned(),
-                    path.path.segments[0].ident.to_string(),
-                )),
-                syn::Expr::Field(field) => match &field.member {
-                    syn::Member::Named(name) => Some(Receiver::Field(name.to_string())),
-                    _ => None,
-                },
-                _ => None,
-            };
-            self.bindings
-                .calls
-                .push((self.source.to_string_lossy().into_owned(), field, argument.clone()));
+            record_is_enabled_call(self.bindings, self.source, &node.receiver, argument);
         }
         visit::visit_expr_method_call(self, node);
     }
+}
+
+fn record_str_const(bindings: &mut Bindings, source: &Path, ident: &str, expr: &syn::Expr) {
+    if let syn::Expr::Lit(lit) = expr
+        && let syn::Lit::Str(value) = &lit.lit
+    {
+        bindings
+            .constants
+            .entry((source.to_string_lossy().into_owned(), ident.to_string()))
+            .or_default()
+            .insert(value.value());
+    }
+}
+
+fn record_is_enabled_call(bindings: &mut Bindings, source: &Path, receiver: &syn::Expr, argument: &syn::Expr) {
+    let field = match receiver {
+        syn::Expr::Path(path) if path.path.segments.len() == 1 => Some(Receiver::Local(
+            source.to_string_lossy().into_owned(),
+            path.path.segments[0].ident.to_string(),
+        )),
+        syn::Expr::Field(field) => match &field.member {
+            syn::Member::Named(name) => Some(Receiver::Field(name.to_string())),
+            _ => None,
+        },
+        _ => None,
+    };
+    bindings
+        .calls
+        .push((source.to_string_lossy().into_owned(), field, argument.clone()));
+}
+
+fn visit_macro_tokens(visitor: &mut Visitor<'_>, tokens: &str) -> bool {
+    if let Ok(block) = syn::parse_str::<syn::Block>(&format!("{{ {tokens} }}")) {
+        for stmt in &block.stmts {
+            visit::visit_stmt(visitor, stmt);
+        }
+        return true;
+    }
+    if let Ok(expr) = syn::parse_str::<syn::Expr>(&format!("({tokens})")) {
+        visit::visit_expr(visitor, &expr);
+        return true;
+    }
+    if let Ok(expr) = syn::parse_str::<syn::Expr>(tokens) {
+        visit::visit_expr(visitor, &expr);
+        return true;
+    }
+    false
+}
+
+fn trailing_ident(text: &str) -> Option<&str> {
+    let end = text.trim_end();
+    if end.is_empty() {
+        return None;
+    }
+    let start = end.rfind(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_');
+    let ident = match start {
+        Some(idx) => end.get(idx + 1..)?.trim(),
+        None => end,
+    };
+    if ident.is_empty() || ident.starts_with(|ch: char| ch.is_ascii_digit()) {
+        return None;
+    }
+    Some(ident)
+}
+
+fn receiver_from_call_prefix(source: &Path, prefix: &str) -> Option<Receiver> {
+    let before_dot = prefix.trim_end().strip_suffix('.')?.trim_end();
+    let ident = trailing_ident(before_dot)?;
+    let before_ident = before_dot[..before_dot.len() - ident.len()].trim_end();
+    if before_ident.is_empty() {
+        Some(Receiver::Local(
+            source.to_string_lossy().into_owned(),
+            ident.to_string(),
+        ))
+    } else {
+        Some(Receiver::Field(ident.to_string()))
+    }
+}
+
+fn record_is_enabled_from_token_text(bindings: &mut Bindings, source: &Path, text: &str) {
+    let mut search = text;
+    while let Some(pos) = search.find("is_enabled") {
+        let after = search[pos + "is_enabled".len()..].trim_start();
+        if let Some(rest) = after.strip_prefix('(')
+            && let Some(arg) = first_paren_arg(rest)
+            && let Ok(expr) = syn::parse_str::<syn::Expr>(arg)
+        {
+            let prefix = &text[..text.len() - search.len() + pos];
+            bindings.calls.push((
+                source.to_string_lossy().into_owned(),
+                receiver_from_call_prefix(source, prefix),
+                expr,
+            ));
+        }
+        search = &search[pos + 1..];
+    }
+}
+
+fn first_paren_arg(rest: &str) -> Option<&str> {
+    let mut depth = 1;
+    for (idx, ch) in rest.char_indices() {
+        match ch {
+            '(' | '{' | '[' => depth += 1,
+            ')' | '}' | ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    let inside = rest[..idx].trim();
+                    return inside.split(',').next().map(str::trim).filter(|arg| !arg.is_empty());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+struct ConstantVisitor<'a> {
+    source: &'a Path,
+    bindings: &'a mut Bindings,
+}
+
+impl<'ast> Visit<'ast> for ConstantVisitor<'_> {
+    fn visit_item(&mut self, item: &'ast syn::Item) {
+        let attrs = match item {
+            syn::Item::Mod(i) => &i.attrs,
+            syn::Item::Fn(i) => &i.attrs,
+            syn::Item::Impl(i) => &i.attrs,
+            syn::Item::Const(i) => &i.attrs,
+            syn::Item::Static(i) => &i.attrs,
+            syn::Item::Macro(i) => &i.attrs,
+            _ => {
+                visit::visit_item(self, item);
+                return;
+            }
+        };
+        if !test_only(attrs) {
+            visit::visit_item(self, item);
+        }
+    }
+
+    fn visit_item_const(&mut self, item: &'ast syn::ItemConst) {
+        record_str_const(self.bindings, self.source, &item.ident.to_string(), &item.expr);
+        visit::visit_item_const(self, item);
+    }
+
+    fn visit_impl_item_const(&mut self, item: &'ast syn::ImplItemConst) {
+        record_str_const(self.bindings, self.source, &item.ident.to_string(), &item.expr);
+        visit::visit_impl_item_const(self, item);
+    }
+}
+
+fn crate_root(path: &str) -> &str {
+    path.rsplit_once("/src/").map(|(root, _)| root).unwrap_or(path)
+}
+
+fn looks_like_constant(symbol: &[String]) -> bool {
+    symbol.len() > 1
+        || symbol
+            .last()
+            .is_some_and(|name| name.starts_with(|ch: char| ch.is_ascii_uppercase()))
+}
+
+fn qualifier_matches(path: &str, source: &str, qualifier: &str) -> bool {
+    match qualifier {
+        "crate" => crate_root(path) == crate_root(source),
+        "self" | "Self" => path == source,
+        "super" => {
+            let source_path = Path::new(source);
+            let super_dir = if matches!(
+                source_path.file_name().and_then(|name| name.to_str()),
+                Some("mod.rs" | "lib.rs" | "main.rs")
+            ) {
+                source_path.parent().and_then(Path::parent)
+            } else {
+                source_path.parent()
+            };
+            super_dir
+                .is_some_and(|dir| Path::new(path).parent() == Some(dir) || Path::new(path) == dir.with_extension("rs"))
+        }
+        stem => {
+            Path::new(path).file_stem().is_some_and(|file_stem| file_stem == stem)
+                || path.contains(&format!("/{stem}/"))
+                || path.contains(&format!("/{stem}.rs"))
+        }
+    }
+}
+
+fn resolve_constant_values(
+    source: &str,
+    symbol: &[String],
+    constants: &BTreeMap<(String, String), BTreeSet<String>>,
+) -> Result<BTreeSet<String>, String> {
+    let name = symbol
+        .last()
+        .ok_or_else(|| format!("empty flag constant path in {source}"))?;
+    let all: Vec<_> = constants.iter().filter(|((_, ident), _)| ident == name).collect();
+    let candidates = if symbol.len() == 1 {
+        if let Some(values) = constants.get(&(source.to_string(), name.clone())) {
+            return Ok(values.clone());
+        }
+        let same_crate: Vec<_> = all
+            .iter()
+            .copied()
+            .filter(|((path, _), _)| crate_root(path) == crate_root(source))
+            .collect();
+        if same_crate.is_empty() { all } else { same_crate }
+    } else {
+        let qualifier = &symbol[symbol.len() - 2];
+        let qualified: Vec<_> = all
+            .iter()
+            .copied()
+            .filter(|((path, _), _)| qualifier_matches(path, source, qualifier))
+            .collect();
+        if qualified.is_empty() { all } else { qualified }
+    };
+    if candidates.is_empty() {
+        if looks_like_constant(symbol) {
+            return Err(format!("unresolved flag constant {symbol:?} in {source}"));
+        }
+        return Ok(BTreeSet::new());
+    }
+    let mut distinct = BTreeSet::new();
+    let mut values = BTreeSet::new();
+    for (_, set) in &candidates {
+        distinct.insert((*set).clone());
+        values.extend(set.iter().cloned());
+    }
+    if distinct.len() > 1 {
+        return Err(format!("ambiguous flag constant {symbol:?} in {source}"));
+    }
+    Ok(values)
 }
 
 pub fn scan(sources: &BTreeMap<PathBuf, String>) -> Scan {
@@ -255,6 +476,17 @@ pub fn scan(sources: &BTreeMap<PathBuf, String>) -> Scan {
     let mut visited = BTreeSet::new();
     let mut scan = Scan::default();
     let mut bindings = Bindings::default();
+    for (path, source) in sources {
+        let file = syn::parse_file(source).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        if test_only(&file.attrs) {
+            continue;
+        }
+        let mut visitor = ConstantVisitor {
+            source: path,
+            bindings: &mut bindings,
+        };
+        visitor.visit_file(&file);
+    }
     while let Some(path) = pending.pop() {
         if !visited.insert(path.clone()) {
             continue;
@@ -314,30 +546,10 @@ pub fn scan(sources: &BTreeMap<PathBuf, String>) -> Scan {
         }
     }
     for (source, symbol) in bindings.references {
-        let name = symbol.last().unwrap();
-        let local = bindings.constants.get(&(source.clone(), name.clone()));
-        let candidates: Vec<_> = bindings
-            .constants
-            .iter()
-            .filter(|((path, ident), _)| {
-                ident == name
-                    && (symbol.len() == 1
-                        || Path::new(path)
-                            .file_stem()
-                            .is_some_and(|stem| stem == symbol[symbol.len() - 2].as_str()))
-            })
-            .collect();
-        if symbol.len() == 1
-            && let Some(values) = local
-        {
-            scan.lookups
-                .extend(values.iter().map(|value| (source.clone(), value.clone())));
-        } else if candidates.len() == 1 {
-            scan.lookups
-                .extend(candidates[0].1.iter().map(|value| (source.clone(), value.clone())));
-        } else {
-            assert!(candidates.is_empty(), "ambiguous flag constant {symbol:?} in {source}");
-        }
+        let values =
+            resolve_constant_values(&source, &symbol, &bindings.constants).unwrap_or_else(|error| panic!("{error}"));
+        scan.lookups
+            .extend(values.into_iter().map(|value| (source.clone(), value)));
     }
     scan
 }
@@ -387,4 +599,77 @@ fn scanner_follows_production_modules_and_ignores_test_fixtures() {
             ("src/flags.rs".into(), "flag_constant".into()),
         ])
     );
+}
+
+#[test]
+fn scanner_resolves_crate_extern_associated_and_macro_constants() {
+    let inputs = BTreeMap::from([
+        (
+            PathBuf::from("engine/example/src/lib.rs"),
+            r##"
+            const CRATE_FLAG: &str = "from_crate";
+            const MACRO_FLAG: &str = "from_macro";
+            fn production() {
+                flags.is_enabled(crate::CRATE_FLAG);
+                flags.is_enabled(boss_feature_flags::EXTERN_FLAG);
+                assert!(flags.is_enabled(MACRO_FLAG));
+                json!({ "flag": flags.is_enabled(MACRO_FLAG) });
+            }
+            impl Holder {
+                const ASSOC: &str = "from_associated";
+                fn read() { flags.is_enabled(Self::ASSOC); }
+            }
+        "##
+            .into(),
+        ),
+        (
+            PathBuf::from("engine/feature-flags/src/flags/extern_flag.rs"),
+            r#"pub const EXTERN_FLAG: &str = "from_extern";"#.into(),
+        ),
+    ]);
+    let found = scan(&inputs);
+    assert_eq!(
+        found.lookups,
+        BTreeSet::from([
+            ("engine/example/src/lib.rs".into(), "from_crate".into()),
+            ("engine/example/src/lib.rs".into(), "from_extern".into()),
+            ("engine/example/src/lib.rs".into(), "from_macro".into()),
+            ("engine/example/src/lib.rs".into(), "from_associated".into()),
+        ])
+    );
+}
+
+#[test]
+fn scanner_skips_settings_store_inside_macros_and_records_flag_lookups() {
+    let inputs = BTreeMap::from([(
+        PathBuf::from("src/lib.rs"),
+        r##"
+            struct Owner { config: Arc<SettingsStore>, switches: Arc<FeatureFlagsStore> }
+            fn production(owner: Owner) {
+                anyhow::ensure!(owner.config.is_enabled("macro_setting"), "msg");
+                anyhow::ensure!(owner.switches.is_enabled("macro_flag"), "msg");
+                json!({ "flag": owner.config.is_enabled("json_setting") });
+                json!({ "flag": owner.switches.is_enabled("json_flag") });
+            }
+        "##
+        .into(),
+    )]);
+    let found = scan(&inputs);
+    assert_eq!(
+        found.lookups,
+        BTreeSet::from([
+            ("src/lib.rs".into(), "macro_flag".into()),
+            ("src/lib.rs".into(), "json_flag".into()),
+        ])
+    );
+}
+
+#[test]
+#[should_panic(expected = "unresolved flag constant")]
+fn scanner_rejects_an_unresolved_crate_qualified_constant() {
+    let inputs = BTreeMap::from([(
+        PathBuf::from("src/lib.rs"),
+        String::from("fn production() { flags.is_enabled(crate::MISSING); }"),
+    )]);
+    let _ = scan(&inputs);
 }

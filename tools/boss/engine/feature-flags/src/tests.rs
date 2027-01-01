@@ -155,6 +155,41 @@ fn unknown_flag_is_enabled_is_false() {
     assert!(!store.is_enabled("not_a_real_flag"));
 }
 
+mod typed_legacy_store_fixture {
+    crate::declare_flags! {
+        pub const DEFAULT_ON: crate::KillSwitch = crate::KillSwitch {
+            name: "typed_legacy_store_default_on",
+            category: "completion",
+            description: "Default-on typed fixture for a legacy-registry store.",
+            default_enabled: true,
+            capability_id: None,
+            added_on: crate::FlagDate::new(2026, 12, 31),
+        };
+        pub const DEFAULT_OFF: crate::KillSwitch = crate::KillSwitch {
+            name: "typed_legacy_store_default_off",
+            category: "completion",
+            description: "Default-off typed fixture for a legacy-registry store.",
+            default_enabled: false,
+            capability_id: None,
+            added_on: crate::FlagDate::new(2026, 12, 31),
+        };
+    }
+}
+
+#[test]
+fn typed_lookup_on_legacy_store_uses_declaration_default() {
+    let tmp = TempDir::new().unwrap();
+    let store = FeatureFlagsStore::new(tmp.path().join("feature-flags.toml"));
+    assert_eq!(typed_legacy_store_fixture::FLAGS.len(), 2);
+    assert_eq!(typed_legacy_store_fixture::FLAG_DECLARATION.entries.len(), 2);
+    assert!(
+        store.is_enabled(&typed_legacy_store_fixture::DEFAULT_ON),
+        "a default-on typed flag must not read as false on FeatureFlagsStore::new"
+    );
+    assert!(!store.is_enabled(&typed_legacy_store_fixture::DEFAULT_OFF));
+    assert!(!store.is_enabled("typed_legacy_store_default_on"));
+}
+
 #[test]
 fn snapshot_lists_every_registered_flag() {
     let tmp = TempDir::new().unwrap();

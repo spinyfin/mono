@@ -68,28 +68,49 @@ into `FeatureFlagsStore::with_registries` at boot. New declarations follow
 legacy entries; declaration order determines lane priority for new experiments.
 The settings RPCs continue to use the injected store, with no schema change.
 
-Choose one required lifecycle type:
+Choose one required lifecycle type. **Only `KillSwitch` and `LastingOption`
+are wired for typed lookups today.**
 
 - `KillSwitch`: requires a valid UTC `added_on: FlagDate`. Seven continuous
   days on is the retirement condition; turning it off resets the soak clock.
+  Read with `flags.is_enabled(&EXAMPLE)`.
 - `LastingOption`: requires an owner-facing `keep_reason` of at least 15
   non-whitespace characters, without placeholder text. It never auto-expires.
-- `ExperimentFlag`: carries `ExperimentSpec`, `description`, and an optional
-  `split_description`. A splitting experiment requires the description; the
-  macro generates its default-on `<key>_ab_split` companion automatically.
-- `RouteTrialFlag`: carries `RouteTrialSpec` and `description`. It ships off
-  and has no split companion.
+- `ExperimentFlag` and `RouteTrialFlag` exist as declaration types (keys are
+  checked at const evaluation) but **must not be declared yet**. Arm
+  assignment, `ExperimentKey::parse`, `is_token_experiment_flag`, retired
+  lookups, routing, admission, and `bossctl` still iterate the legacy static
+  registries (`EXPERIMENT_REGISTRY`, `ROUTE_TRIAL_REGISTRY`,
+  `RETIRED_EXPERIMENTS`). A typed trial would show a toggle that never
+  assigns anyone. `flag_wiring_test` rejects joined `ExperimentFlag`,
+  `RouteTrialFlag`, and typed retired records until those readers consume
+  `ENGINE_EXPERIMENTS` / `ENGINE_ROUTE_TRIALS` / `ENGINE_RETIRED_EXPERIMENTS`.
+  Keep editing existing `src/flags/` experiment and trial files; new files
+  there remain forbidden.
 
-Cross-crate experiments belong in `boss-experiments`. Change kind by editing
-the typed declaration, preserving its name and default. A kill switch becoming
-permanent replaces `added_on` with `keep_reason`; experiment retirement retains
-its historical outcome. Never delete an option merely because it has not changed.
+Cross-crate experiments belong in `boss-experiments` once the joined-list
+readers land. Change kind by editing the typed declaration, preserving its
+name and default. A kill switch becoming permanent replaces `added_on` with
+`keep_reason`; experiment retirement retains its historical outcome. Never
+delete an option merely because it has not changed.
 
 `bazel test //tools/boss/engine/app:flag_wiring_test` scans production modules
 in the actual engine dependency graph. It rejects unjoined declarations,
-duplicate names and non-legacy string lookups, and checks saved settings and
-state timestamps. Legacy `&str` and borrowed `String` lookups remain compatible
-until migration completes. New code uses typed constants.
+duplicate names, non-legacy string lookups, duplicate experiment/trial keys,
+retired-key reuse, and typed experiment/trial/retired declarations. It also
+checks saved settings and state timestamps. Legacy `&str` and borrowed
+`String` lookups remain compatible until migration completes. New kill
+switches and lasting options use typed constants.
+
+**Spoke and ad-hoc stores.** `FeatureFlagsStore::new` loads only the legacy
+registry. A typed `is_enabled(&SOME_FLAG)` call against that store still
+honours the declaration's `default_enabled`; it does not silently read as
+`false` when the name is absent from the legacy list. On-disk overrides apply
+only when the store was built with `with_registries` (app boot injects
+`ENGINE_FLAGS`). Spoke hosts use `peek_enabled` with a legacy name constant
+and a `FeatureFlagsStore::new` replica; they do not see joined typed specs.
+To honour overrides for a typed flag, pass the joined list into
+`with_registries` rather than constructing `FeatureFlagsStore::new`.
 
 ## Safety contract
 
@@ -147,19 +168,20 @@ arm set once per launch (`FeatureFlagsStore::resolve_experiment_arms`), turns
 it into plain options for the prompt composer and the drivers, and passes the
 rest of the engine the recorded set.
 
-New experiments use `ExperimentFlag` in `boss-experiments`, joined as above.
-Legacy per-file declarations and generated `ExperimentKey` constants remain
-available during migration. Existing historical outcomes remain readable.
+Do not declare new experiments with `ExperimentFlag` until routing and
+lookup helpers consume `ENGINE_EXPERIMENTS`. Legacy per-file declarations
+and generated `ExperimentKey` constants remain the live path. Existing
+historical outcomes remain readable.
 
 ## Route trials
 
 A route trial gives a new driver, model, tier or role a fixed share of
-eligible work and measures it against comparable work routed normally. It is
-declared as a `RouteTrialFlag` in `boss-experiments`, with its candidate,
-eligibility, share, guardrails and description in one typed value. The macro
-generates a default-off flag in the experiments category, and the app joins
-the spec into `ENGINE_ROUTE_TRIALS`. Existing per-file trials retain their
-legacy registration during migration.
+eligible work and measures it against comparable work routed normally.
+`RouteTrialFlag` is the future declaration type; production routing and
+admission still iterate `ROUTE_TRIAL_REGISTRY`, so a typed trial is not
+assigned. Existing per-file trials retain their legacy registration.
+`flag_wiring_test` rejects a joined `RouteTrialFlag` until those readers
+consume `ENGINE_ROUTE_TRIALS`.
 
 **The share is part of the key.** Flags are booleans, and a changeable share
 would change who is enrolled, which is a new population. The owner's control
