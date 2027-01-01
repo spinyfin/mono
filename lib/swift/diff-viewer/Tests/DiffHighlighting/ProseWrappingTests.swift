@@ -122,6 +122,20 @@ final class ProseWrappingTests: XCTestCase {
         XCTAssertNil(result.wrapOffset(at: 19), "Closing delimiter line")
     }
 
+    func testSwiftRawMultilineStringWrapsProseAndSkipsInterpolation() async throws {
+        let source = ##"""
+        let raw = #"""
+            This paragraph inside a Swift raw multi-line string explains the whole recovery procedure in plain English sentences.
+            Value is \#(currentValue) and this interpolated line should never wrap even though it reads like prose.
+            """#
+        """##
+        let result = try await highlight(source, .swift)
+        XCTAssertNil(result.wrapOffset(at: 1), "Raw string opener must not wrap")
+        XCTAssertEqual(result.wrapOffset(at: 2), 4)
+        XCTAssertNil(result.wrapOffset(at: 3), "Interpolated raw-string line must not wrap")
+        XCTAssertNil(result.wrapOffset(at: 4), "Raw string closer must not wrap")
+    }
+
     // MARK: TypeScript & TSX
 
     func testTypeScriptCommentsJSDocAndTemplateLiterals() async throws {
@@ -216,6 +230,65 @@ final class ProseWrappingTests: XCTestCase {
         XCTAssertEqual(result.wrapOffset(at: 3), 2)
         XCTAssertNil(result.wrapOffset(at: 4))
         XCTAssertNil(result.wrapOffset(at: 6))
+    }
+
+    func testYAMLAndStarlarkShellScriptsDoNotWrapProseLookingCommandLines() async throws {
+        let yaml = """
+        run: |
+          #!/bin/bash
+          set -euo pipefail
+          echo "Building the release bundle for all supported targets now"
+          echo "Packaging the artifacts into the output directory for upload"
+        """
+        let yamlResult = try await highlight(yaml, .yaml)
+        for lineNumber in 1...yaml.components(separatedBy: "\n").count {
+            XCTAssertNil(yamlResult.wrapOffset(at: lineNumber),
+                         "YAML script line \(lineNumber) must not wrap")
+        }
+
+        let starlark = """
+        native.genrule(
+            name = "bundle",
+            cmd = \"\"\"
+        echo "Building the release bundle for all supported targets now"
+        echo "Uploading the completed package to the release bucket afterwards"
+        \"\"\",
+        )
+        """
+        let starResult = try await highlight(starlark, .starlark)
+        for lineNumber in 1...starlark.components(separatedBy: "\n").count {
+            XCTAssertNil(starResult.wrapOffset(at: lineNumber),
+                         "Starlark script line \(lineNumber) must not wrap")
+        }
+    }
+
+    func testPythonAndStarlarkDocstringDelimiterProseWraps() async throws {
+        let python = """
+        def build_report(name):
+            \"\"\"Long summary sentence explaining how the recovery procedure preserves every original source line.
+            A second paragraph continues the explanation for reviewers who have not seen the surrounding code.
+            Closing sentence that finishes the summary on the same line as the delimiter.\"\"\"
+            notes = \"\"\"Long summary sentence explaining how the recovery procedure preserves every original source line.
+            A second paragraph continues the explanation for reviewers who have not seen the surrounding code.
+            \"\"\"
+        """
+        let pyResult = try await highlight(python, .python)
+        XCTAssertEqual(pyResult.wrapOffset(at: 2), 7, "Opening delimiter plus indent, then prose")
+        XCTAssertEqual(pyResult.wrapOffset(at: 3), 4)
+        XCTAssertEqual(pyResult.wrapOffset(at: 4), 4, "Closing delimiter line prose")
+        XCTAssertNil(pyResult.wrapOffset(at: 5), "Assignment opener must not wrap")
+        XCTAssertEqual(pyResult.wrapOffset(at: 6), 4)
+        XCTAssertNil(pyResult.wrapOffset(at: 7))
+
+        let starlark = """
+        def my_rule(name):
+            \"\"\"Declares a library target with minimal package visibility for downstream consumers who review the change.
+            Closing sentence that finishes the summary on the same line as the delimiter.\"\"\"
+            pass
+        """
+        let starResult = try await highlight(starlark, .starlark)
+        XCTAssertEqual(starResult.wrapOffset(at: 2), 7)
+        XCTAssertEqual(starResult.wrapOffset(at: 3), 4)
     }
 
     // MARK: Proto

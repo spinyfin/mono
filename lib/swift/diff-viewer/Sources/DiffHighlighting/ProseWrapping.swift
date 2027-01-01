@@ -44,7 +44,8 @@ public enum ProseWrapping {
             LanguageRules(
                 commentStyle: .cStyle,
                 commentNodes: ["comment", "multiline_comment"],
-                multiLineStringNodes: ["multi_line_string_literal", "line_string_literal"],
+                multiLineStringNodes: ["multi_line_string_literal", "line_string_literal",
+                                       "raw_string_literal"],
                 interpolationNodes: ["interpolated_expression"]
             )
         case .typeScript, .tsx:
@@ -337,59 +338,161 @@ public enum ProseWrapping {
             // Check whether the last row is strictly inside the string (e.g. a
             // YAML block scalar whose final line has no closing quote) or holds
             // a closing delimiter (`"""`, `'''`, `` ` ``, `"#`, `"`).
-            let lastContentRow: Int
-            if hasClosingDelimiter(bytes, lines[lastRow], nodeEnd: string.endByte) {
-                lastContentRow = lastRow - 1
-            } else {
-                lastContentRow = lastRow
-            }
-            guard firstContentRow <= lastContentRow else { continue }
+            let closesOnLast = hasClosingDelimiter(bytes, lines[lastRow], nodeEnd: string.endByte)
+            let lastContentRow = closesOnLast ? lastRow - 1 : lastRow
+            let inspectEnd = max(lastContentRow, string.startRow)
+            let inspectRows = string.startRow...inspectEnd
 
-            // Reject whole string if it looks like a code/data payload (JSON, SQL).
+            // Reject whole string if it looks like a code/data payload (JSON, SQL)
+            // or a shell script, so prose-looking lines inside it also stay put.
             if looksLikeStructuredDataBlock(bytes: bytes, lines: lines,
-                                            rows: string.startRow...lastContentRow, openingByte: string.startByte) {
+                                            rows: inspectRows, openingByte: string.startByte) {
+                continue
+            }
+            if looksLikeScriptBlock(bytes: bytes, lines: lines,
+                                    rows: inspectRows, openingByte: string.startByte) {
                 continue
             }
 
             var activeFence: UInt8?
             var fenceLength = 0
 
-            for row in firstContentRow...lastContentRow {
-                guard !lineHasError[row], !interpolationLines.contains(row) else { continue }
-                let lineRange = lines[row]
-                let contentEnd = trimmedLineEnd(bytes, lineRange)
-                guard contentEnd > lineRange.lowerBound else { continue }
+            if firstContentRow <= lastContentRow {
+                for row in firstContentRow...lastContentRow {
+                    guard !lineHasError[row], !interpolationLines.contains(row) else { continue }
+                    let lineRange = lines[row]
+                    let contentEnd = trimmedLineEnd(bytes, lineRange)
+                    guard contentEnd > lineRange.lowerBound else { continue }
 
-                // Ensure the whole line lies inside the string node.
-                if lineRange.lowerBound < string.startByte || contentEnd > string.endByte {
-                    continue
-                }
-
-                let textStart = lineRange.lowerBound
-                    + leadingWhitespaceCount(bytes, from: lineRange.lowerBound, to: contentEnd)
-                let textEnd = trimTrailingWhitespace(bytes, from: textStart, to: contentEnd)
-                guard textStart < textEnd else { continue }
-
-                let content = bytes[textStart..<textEnd]
-                if let fence = fenceMarker(content) {
-                    if let current = activeFence {
-                        if fence.byte == current, fence.length >= fenceLength {
-                            activeFence = nil
-                            fenceLength = 0
-                        }
-                    } else {
-                        activeFence = fence.byte
-                        fenceLength = fence.length
+                    // Ensure the whole line lies inside the string node.
+                    if lineRange.lowerBound < string.startByte || contentEnd > string.endByte {
+                        continue
                     }
-                    continue
-                }
 
-                guard activeFence == nil else { continue }
-                guard !looksLikeSQLStatement(String(decoding: content, as: UTF8.self).uppercased()),
-                      isProseBytes(content) else { continue }
-                result[row] = Int32(textStart - lineRange.lowerBound)
+                    let textStart = lineRange.lowerBound
+                        + leadingWhitespaceCount(bytes, from: lineRange.lowerBound, to: contentEnd)
+                    let textEnd = trimTrailingWhitespace(bytes, from: textStart, to: contentEnd)
+                    guard textStart < textEnd else { continue }
+
+                    let content = bytes[textStart..<textEnd]
+                    if let fence = fenceMarker(content) {
+                        if let current = activeFence {
+                            if fence.byte == current, fence.length >= fenceLength {
+                                activeFence = nil
+                                fenceLength = 0
+                            }
+                        } else {
+                            activeFence = fence.byte
+                            fenceLength = fence.length
+                        }
+                        continue
+                    }
+
+                    guard activeFence == nil else { continue }
+                    markStringProse(bytes, row: row, lineStart: lineRange.lowerBound,
+                                    textStart: textStart, textEnd: textEnd, result: &result)
+                }
+            }
+
+            // Opening/closing delimiter lines wrap when only indent and the
+            // delimiter surround the prose (`"""Long summary...` / `...end."""`),
+            // and stay put when surrounding code is present (`query = """...`).
+            markDelimiterLineProse(row: string.startRow, string: string, bytes: bytes, lines: lines,
+                                   lineHasError: lineHasError, interpolationLines: interpolationLines,
+                                   isOpening: true, result: &result)
+            if closesOnLast, lastRow != string.startRow {
+                markDelimiterLineProse(row: lastRow, string: string, bytes: bytes, lines: lines,
+                                       lineHasError: lineHasError, interpolationLines: interpolationLines,
+                                       isOpening: false, result: &result)
             }
         }
+    }
+
+    private static func markStringProse(_ bytes: [UInt8], row: Int, lineStart: Int,
+                                        textStart: Int, textEnd: Int, result: inout [Int32]) {
+        guard textStart < textEnd else { return }
+        let content = bytes[textStart..<textEnd]
+        guard !looksLikeSQLStatement(String(decoding: content, as: UTF8.self).uppercased()),
+              isProseBytes(content) else { return }
+        result[row] = Int32(textStart - lineStart)
+    }
+
+    private static func markDelimiterLineProse(row: Int, string: CandidateSpan, bytes: [UInt8],
+                                               lines: [Range<Int>], lineHasError: [Bool],
+                                               interpolationLines: Set<Int>, isOpening: Bool,
+                                               result: inout [Int32]) {
+        guard !lineHasError[row], !interpolationLines.contains(row) else { return }
+        let lineRange = lines[row]
+        let contentEnd = trimmedLineEnd(bytes, lineRange)
+        guard contentEnd > lineRange.lowerBound else { return }
+        if isOpening {
+            guard isHorizontalWhitespaceOnly(bytes, from: lineRange.lowerBound, to: string.startByte) else {
+                return
+            }
+            guard let afterDelimiter = openingDelimiterEnd(bytes, startByte: string.startByte,
+                                                           lineEnd: min(contentEnd, string.endByte)) else {
+                return
+            }
+            let textStart = afterDelimiter
+                + leadingWhitespaceCount(bytes, from: afterDelimiter, to: min(contentEnd, string.endByte))
+            let textEnd = trimTrailingWhitespace(bytes, from: textStart, to: min(contentEnd, string.endByte))
+            markStringProse(bytes, row: row, lineStart: lineRange.lowerBound,
+                            textStart: textStart, textEnd: textEnd, result: &result)
+            return
+        }
+        guard isHorizontalWhitespaceOnly(bytes, from: string.endByte, to: contentEnd) else { return }
+        guard let closerStart = closingDelimiterStart(bytes, lineStart: lineRange.lowerBound,
+                                                      nodeEnd: string.endByte, lineEnd: contentEnd) else {
+            return
+        }
+        let textStart = lineRange.lowerBound
+            + leadingWhitespaceCount(bytes, from: lineRange.lowerBound, to: closerStart)
+        let textEnd = trimTrailingWhitespace(bytes, from: textStart, to: closerStart)
+        markStringProse(bytes, row: row, lineStart: lineRange.lowerBound,
+                        textStart: textStart, textEnd: textEnd, result: &result)
+    }
+
+    /// Index just after a string opener (`"""`, `r#"`, `#"""`, `` ` ``, …) or
+    /// nil when this line is not a quote-delimited opener.
+    private static func openingDelimiterEnd(_ bytes: [UInt8], startByte: Int, lineEnd: Int) -> Int? {
+        var idx = startByte
+        while idx < lineEnd {
+            let b = bytes[idx]
+            if (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A) {
+                idx += 1
+                continue
+            }
+            break
+        }
+        while idx < lineEnd, bytes[idx] == UInt8(ascii: "#") { idx += 1 }
+        guard idx < lineEnd else { return nil }
+        let quote = bytes[idx]
+        guard quote == UInt8(ascii: "\"") || quote == UInt8(ascii: "'") || quote == UInt8(ascii: "`") else {
+            return nil
+        }
+        idx += 1
+        if idx + 1 < lineEnd, bytes[idx] == quote, bytes[idx + 1] == quote {
+            idx += 2
+        }
+        return idx
+    }
+
+    /// Start index of a closing quote delimiter, including a trailing raw `#`
+    /// run (`"""`, `"#`, `"""#`).
+    private static func closingDelimiterStart(_ bytes: [UInt8], lineStart: Int, nodeEnd: Int,
+                                              lineEnd: Int) -> Int? {
+        var idx = min(trimTrailingWhitespace(bytes, from: lineStart, to: lineEnd), nodeEnd)
+        while idx > lineStart, bytes[idx - 1] == UInt8(ascii: "#") { idx -= 1 }
+        guard idx > lineStart else { return nil }
+        let quote = bytes[idx - 1]
+        guard quote == UInt8(ascii: "\"") || quote == UInt8(ascii: "'") || quote == UInt8(ascii: "`") else {
+            return nil
+        }
+        idx -= 1
+        if idx >= lineStart + 2, bytes[idx - 1] == quote, bytes[idx - 2] == quote {
+            idx -= 2
+        }
+        return idx
     }
 
     private static func hasClosingDelimiter(_ bytes: [UInt8], _ lineRange: Range<Int>, nodeEnd: Int) -> Bool {
@@ -468,6 +571,106 @@ public enum ProseWrapping {
             if (f == UInt8(ascii: "{") && l == UInt8(ascii: "}"))
                 || (f == UInt8(ascii: "[") && l == UInt8(ascii: "]"))
                 || (f == UInt8(ascii: "<") && l == UInt8(ascii: ">")) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Whole multi-line strings that hold a shell script stay unwrapped, including
+    /// prose-looking `echo "…"` lines, because strings of code should not wrap.
+    private static func looksLikeScriptBlock(bytes: [UInt8], lines: [Range<Int>],
+                                             rows: ClosedRange<Int>, openingByte: Int) -> Bool {
+        var activeFence: UInt8?
+        var fenceLength = 0
+        for row in rows {
+            let lineRange = lines[row]
+            let end = trimTrailingWhitespace(bytes, from: lineRange.lowerBound, to: trimmedLineEnd(bytes, lineRange))
+            var start = lineRange.lowerBound + leadingWhitespaceCount(bytes, from: lineRange.lowerBound, to: end)
+            if row == rows.lowerBound {
+                start = openingByte
+                if let afterDelimiter = openingDelimiterEnd(bytes, startByte: openingByte, lineEnd: end) {
+                    start = afterDelimiter
+                }
+                start += leadingWhitespaceCount(bytes, from: start, to: end)
+            }
+            guard start < end else { continue }
+            let slice = bytes[start..<end]
+            if let fence = fenceMarker(slice) {
+                if let current = activeFence {
+                    if fence.byte == current, fence.length >= fenceLength {
+                        activeFence = nil
+                        fenceLength = 0
+                    }
+                } else {
+                    activeFence = fence.byte
+                    fenceLength = fence.length
+                }
+                continue
+            }
+            guard activeFence == nil else { continue }
+            if looksLikeScriptLine(slice) { return true }
+        }
+        return false
+    }
+
+    private static func looksLikeScriptLine(_ slice: ArraySlice<UInt8>) -> Bool {
+        if startsWithASCII(slice, "#!") { return true }
+        if isShellSetOption(slice) { return true }
+        if hasShellExpansion(slice) { return true }
+        if startsWithASCII(slice, "if [") || startsWithASCII(slice, "if [[") { return true }
+        return startsWithShellCommand(slice)
+    }
+
+    private static func isShellSetOption(_ slice: ArraySlice<UInt8>) -> Bool {
+        guard startsWithASCII(slice, "set ") || startsWithASCII(slice, "set\t") else { return false }
+        var idx = slice.startIndex + 4
+        while idx < slice.endIndex, slice[idx] == UInt8(ascii: " ") || slice[idx] == 0x09 {
+            idx += 1
+        }
+        guard idx < slice.endIndex else { return false }
+        let b = slice[idx]
+        return b == UInt8(ascii: "-") || b == UInt8(ascii: "+")
+    }
+
+    private static func hasShellExpansion(_ slice: ArraySlice<UInt8>) -> Bool {
+        var idx = slice.startIndex
+        while idx < slice.endIndex {
+            if slice[idx] == UInt8(ascii: "$"), idx + 1 < slice.endIndex {
+                let next = slice[idx + 1]
+                if next == UInt8(ascii: "{") || next == UInt8(ascii: "(")
+                    || next == UInt8(ascii: "@") || next == UInt8(ascii: "*")
+                    || next == UInt8(ascii: "#") || next == UInt8(ascii: "?")
+                    || next == UInt8(ascii: "$") || next == UInt8(ascii: "!")
+                    || (next >= 0x30 && next <= 0x39)
+                    || (next >= 0x41 && next <= 0x5A) || (next >= 0x61 && next <= 0x7A)
+                    || next == UInt8(ascii: "_") {
+                    return true
+                }
+            }
+            idx += 1
+        }
+        return false
+    }
+
+    private static let shellCommands: [StaticString] = [
+        "echo", "printf", "export", "unset", "readonly", "declare", "local",
+        "cd", "mkdir", "rmdir", "rm", "cp", "mv", "ln", "chmod", "chown", "touch",
+        "cat", "tee", "head", "tail", "grep", "awk", "sed", "cut", "tr", "sort",
+        "uniq", "wc", "xargs", "curl", "wget", "git", "bazel", "npm", "yarn",
+        "pnpm", "pip", "python3", "python", "ruby", "node", "docker", "kubectl",
+        "exit", "source", "eval", "exec", "trap", "wait", "umask", "ulimit",
+        "bash", "zsh", "make", "cmake", "ninja", "cargo",
+    ]
+
+    private static func startsWithShellCommand(_ slice: ArraySlice<UInt8>) -> Bool {
+        for command in shellCommands {
+            let count = command.utf8CodeUnitCount
+            guard slice.count >= count, startsWithASCII(slice, command) else { continue }
+            if slice.count == count { return true }
+            let next = slice[slice.startIndex + count]
+            if next == UInt8(ascii: " ") || next == UInt8(ascii: "\t")
+                || next == UInt8(ascii: "=") || next == UInt8(ascii: ";") {
                 return true
             }
         }
