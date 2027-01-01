@@ -394,7 +394,6 @@ pub(crate) const LEGACY_BEDROCK_TOKEN_FILENAME: &str = "bedrock-token";
 /// The long-command rule leaves waiting to the installed runtime and only
 /// requires the real exit status. [`crate::codex_waiting_rules`] supplies the
 /// `{waiting_rules}` and `{slow_command_rule}` text.
-
 const CODEX_AGENT_RULES_PREAMBLE_TEMPLATE: &str = agent_rules_preamble!(
     "via the Codex rollout JSONL file in this run's isolated CODEX_HOME.",
     "\n\
