@@ -395,6 +395,62 @@ async fn failed_requeue_call_falls_back_to_repair() {
 }
 
 #[tokio::test]
+async fn repair_deferred_after_a_failed_requeue_is_created_on_replay() {
+    let (_dir, db) = open_db();
+    let pr = "https://github.com/foo/bar/pull/6020";
+    let (product, chore) = make_in_review(&db, "queue requeue deferred repair", pr);
+    let candidate = candidate(&product, &chore, pr);
+    request_merge(&db, &chore, pr, "head");
+    // The connection guard must drop before the next WorkDb call.
+    {
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS rebase_attempts (
+             id TEXT PRIMARY KEY,
+             dependent_pr_url TEXT NOT NULL,
+             status TEXT NOT NULL
+         )",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO rebase_attempts (id, dependent_pr_url, status) VALUES ('rebase-1', ?1, 'running')",
+            [pr],
+        )
+        .unwrap();
+    }
+    let publisher = RecordingPublisher::with_enabled_flag(FLAG);
+    let requeuer = FakeRequeuer {
+        fail: true,
+        ..FakeRequeuer::default()
+    };
+    let failure = QueueFailure {
+        head: "head",
+        queue_sha: "queue-1",
+        event_at: "2027-01-01T00:00:01Z",
+    };
+
+    assert!(!detect(&db, &publisher, &requeuer, &candidate, failure, &one_failure()).await);
+    assert!(
+        db.list_ci_remediations(None, &[], Some(&chore), None)
+            .unwrap()
+            .is_empty()
+    );
+
+    db.connect()
+        .unwrap()
+        .execute("UPDATE rebase_attempts SET status = 'succeeded'", [])
+        .unwrap();
+    assert!(detect(&db, &publisher, &requeuer, &candidate, failure, &one_failure()).await);
+    assert!(!detect(&db, &publisher, &requeuer, &candidate, failure, &one_failure()).await);
+
+    assert_eq!(requeuer.calls.lock().unwrap().len(), 1, "no second requeue");
+    let repair = only_repair(&db, &chore);
+    assert_eq!(repair.attempt_kind, "fix");
+    assert_eq!(db.get_ci_attempts_used(&chore).unwrap(), 1);
+}
+
+#[tokio::test]
 async fn flag_off_restores_repair_on_first_failure() {
     let (_dir, db) = open_db();
     let pr = "https://github.com/foo/bar/pull/6006";
@@ -776,7 +832,10 @@ async fn restart_after_claim_before_submission_repairs_without_requeueing() {
     assert!(requeuer.calls.lock().unwrap().is_empty(), "must not enqueue again");
     let row = db.merge_queue_requeue_for_head(&chore, "head").unwrap().unwrap();
     assert_eq!(row.status, "requeue_failed");
-    assert_eq!(only_repair(&db, &chore).attempt_kind, "fix");
+    let repair = only_repair(&db, &chore);
+    assert_eq!(repair.attempt_kind, "fix");
+    let checks: Vec<serde_json::Value> = serde_json::from_str(&repair.failed_checks).unwrap();
+    assert_eq!(checks.len(), 1, "one dequeue lists its check once: {checks:?}");
     assert!(db.list_attention_items_for_work_item(&chore).unwrap().iter().any(
         |item| item.kind == boss_engine_storage_values::attention_kinds::MERGE_QUEUE_REQUEUE_FAILED_ATTENTION_KIND
     ));

@@ -503,7 +503,6 @@ async fn handle_existing_requeue(
     }
 
     let mut row = row;
-    let mut just_failed = false;
     if row.status == "pending" {
         if requeue_is_live(work_db, candidate, pr_head_sha, event.requeue.current_probe) {
             match mark_requeue_accepted(work_db, &row.id) {
@@ -540,19 +539,21 @@ async fn handle_existing_requeue(
                 }
             }
             report_merge_queue_requeue_failure(work_db, publisher, candidate, message).await;
-            just_failed = true;
         }
     }
 
     if row.event_key == event_key {
-        if just_failed {
-            return QueueRequeueOutcome::RepairWithEvidence(combine_queue_failure_evidence(
+        // A failed requeue still owes this dequeue a repair, and creating it
+        // can defer for retryable reasons, so every replay takes the repair
+        // path. The caller's episode check stops a second repair.
+        if row.status == "requeue_failed" {
+            return same_dequeue_repair(
                 &row,
                 failures,
                 before_commit_sha,
                 queue_base_sha,
                 event.requeue.event_created_at,
-            ));
+            );
         }
         return QueueRequeueOutcome::AlreadyHandled;
     }
@@ -605,6 +606,36 @@ fn annotate_queue_checks(
         }
     }
     entries
+}
+
+/// Repair evidence when the stored row and this observation are the same
+/// dequeue: its checks are listed once. The stored checks stand in when this
+/// observation could not fetch any.
+fn same_dequeue_repair(
+    row: &MergeQueueRequeue,
+    failures: &[RequiredCheckFailure],
+    queue_commit_sha: &str,
+    queue_base_sha: Option<&str>,
+    observed_at: Option<&str>,
+) -> QueueRequeueOutcome {
+    let mut entries = annotate_queue_checks(
+        &encode_failed_checks(failures),
+        Some(queue_commit_sha),
+        queue_base_sha,
+        observed_at,
+    );
+    if entries.is_empty() {
+        entries = annotate_queue_checks(
+            &row.failed_checks,
+            row.queue_commit_sha.as_deref(),
+            row.queue_base_sha.as_deref(),
+            Some(&row.event_key),
+        );
+    }
+    match serde_json::to_string(&entries) {
+        Ok(evidence) if !entries.is_empty() => QueueRequeueOutcome::RepairWithEvidence(evidence),
+        _ => QueueRequeueOutcome::NotApplicable,
+    }
 }
 
 fn combine_queue_failure_evidence(
