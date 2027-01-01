@@ -420,6 +420,10 @@ CommentsUpdateAnchor {
     plain_text_projection_version: i64,
 },
 
+// Consolidated CLI/coordinator threads RPC: read operations use the
+// bulk lane and are replay-safe; mutations stay ordered and
+// unreplayable. Refused to Worker and Progression here and to
+// BackgroundCoordinator in background_confinement.rs.
 #[rpc(reply = CoordinatorThreadsResult, contract = match operation {
             CoordinatorThreadsOperation::List { .. } | CoordinatorThreadsOperation::Show { .. } => {
                 bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny)
@@ -1075,6 +1079,9 @@ GetExperimentOutcomes {
     reached_stage: bool,
 },
 
+// Work-item-scoped finding dispositions are part of `boss task show` (same read
+// boundary as `ListOperatorQuestions` / `ListTaskFieldAudit`); aggregate
+// reports without a `work_item_id` stay Coordinator-only.
 #[rpc(reply = FindingDispositionReport, contract = {
             if filter.work_item_id.is_some() {
                 bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow)

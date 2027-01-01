@@ -449,8 +449,7 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         R::HoldRun { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::InterruptWorkerPane { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::ListHostedPaneStatuses => live_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
-        // Live worker state is runtime state. CI marks are attempt-scoped worker
-        // declarations.
+        // Live worker state is runtime state.
         R::ListTmuxWorkerStatuses => live_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::ListWorkerLiveStates => live_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
         // Conflict-worker telemetry records its own attempt's result.
