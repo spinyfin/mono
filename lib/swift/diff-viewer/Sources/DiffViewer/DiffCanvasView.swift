@@ -77,6 +77,8 @@ package final class DiffCanvasView: NSView {
     package override var isFlipped: Bool { true }
     package override var isOpaque: Bool { true }
 
+    package var displayedFiles: Set<Int> = []
+
     package override func draw(_ dirtyRect: NSRect) {
         paintedRows = 0
         // A partial redraw would otherwise drop labels that are still on screen.
@@ -97,6 +99,7 @@ package final class DiffCanvasView: NSView {
             let row = CGRect(x: bounds.minX, y: layoutModel.offset(of: position),
                              width: bounds.width, height: layoutModel.height(of: position))
             if row.minY >= dirtyRect.maxY { break }
+            if row.intersects(visible) { displayedFiles.insert(position.file) }
             widest = max(widest, paint(position, row: row, with: painter, in: layoutModel))
             paintedRows += 1
             next = layoutModel.position(after: position)

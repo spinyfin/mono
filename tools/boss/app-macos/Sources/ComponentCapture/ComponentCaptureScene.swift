@@ -99,6 +99,7 @@ enum ComponentCaptureRegistry {
         CoordinatorDriverComponentScene.scene,
         CoordinatorStatusSummaryComponentScene.scene,
         PRDiffComponentScene.scene,
+        SyntaxContextComponentScene.scene,
         WorkNoticeComponentScene.scene,
         MergeRequestErrorComponentScene.scene,
         RevealComponentScene.scene,

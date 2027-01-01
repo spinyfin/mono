@@ -65,15 +65,16 @@ package struct DiffFileRows: Sendable {
             if file.hunks.isEmpty {
                 rows.append(.notice)
             } else {
+                let boundaryPieces = expansion.map { value in
+                    Dictionary(grouping: value.gaps.indices) { value.gaps[$0].index }
+                } ?? [:]
                 func skipHunkHeader(_ hunkIndex: Int) -> Bool {
-                    guard hunkIndex > 0, let expansion, expansion.gaps.indices.contains(hunkIndex) else {
-                        return false
-                    }
-                    let gap = expansion.gaps[hunkIndex]
-                    return gap.count > 0 && expansion.revealed[hunkIndex].remaining(in: gap) == 0
+                    guard hunkIndex > 0, let expansion else { return false }
+                    let indices = boundaryPieces[hunkIndex] ?? []
+                    return indices.contains { expansion.gaps[$0].count > 0 }
+                        && indices.allSatisfy { expansion.revealed[$0].remaining(in: expansion.gaps[$0]) == 0 }
                 }
-                func appendGap(_ gapIndex: Int) {
-                    guard let expansion, expansion.gaps.indices.contains(gapIndex) else { return }
+                func appendGapPiece(_ gapIndex: Int, expansion: DiffFileExpansion) {
                     let gap = expansion.gaps[gapIndex]
                     guard gap.count > 0 else { return }
                     let reveal = expansion.revealed[gapIndex]
@@ -89,6 +90,12 @@ package struct DiffFileRows: Sendable {
                     }
                     let belowStart = reveal.fromAbove + remaining
                     for offset in belowStart..<gap.count { appendExpanded(offset) }
+                }
+                func appendGap(_ boundary: Int) {
+                    guard let expansion else { return }
+                    for index in boundaryPieces[boundary] ?? [] {
+                        appendGapPiece(index, expansion: expansion)
+                    }
                 }
                 for hunkIndex in file.hunks.indices {
                     appendGap(hunkIndex)

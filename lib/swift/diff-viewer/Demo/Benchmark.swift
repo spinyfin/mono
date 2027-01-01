@@ -40,6 +40,7 @@ struct Benchmark {
                           highlighter: options.highlight ? DiffHighlighter() : nil)
         view.showsMoves = options.showsMoves
         view.wrapsLines = options.wrapsLines
+        view.contextPolicy = options.contextPolicy
         window.contentView = view
         view.scrollView.hasVerticalScroller = false
         view.scrollView.hasHorizontalScroller = false

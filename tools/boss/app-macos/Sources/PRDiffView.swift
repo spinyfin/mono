@@ -92,6 +92,7 @@ struct PRDiffContent: View {
     @AppStorage(PRDiffLayout.preferenceKey, store: BossDefaults.store) private var layout = PRDiffLayout.unified
     #if canImport(DiffViewer)
     @AppStorage(PRDiffLayout.wrapLinesPreferenceKey, store: BossDefaults.store) private var wrapLines = true
+    @AppStorage(PRDiffLayout.syntaxContextPreferenceKey, store: BossDefaults.store) private var syntaxContext = true
     #endif
     @State private var selectedPath: String?
     #if canImport(DiffViewer)
@@ -219,6 +220,10 @@ struct PRDiffContent: View {
                     Spacer(minLength: 8)
                     if nativeViewerEnabled {
                         #if canImport(DiffViewer)
+                        Toggle("Code context", isOn: $syntaxContext)
+                            .toggleStyle(.checkbox)
+                            .help("Show the enclosing code around changes. Files already on screen stay in place while context loads.")
+                            .accessibilityIdentifier("pr-diff-syntax-context")
                         if DiffLineWrapping.supportsWrapping(path: selected.path) {
                             Toggle("Wrap", isOn: $wrapLines)
                                 .toggleStyle(.checkbox)
@@ -277,6 +282,7 @@ struct PRDiffContent: View {
         if nativeViewerEnabled {
             PRDiffNativeView(snapshot: snapshot, layout: layout, showsMoves: nativeMovesEnabled,
                              wrapsLines: wrapLines,
+                             syntaxContext: syntaxContext,
                              highlightsProto: nativeProtoHighlightingEnabled,
                              scrollTarget: $scrollTarget,
                              contents: contentsOverride

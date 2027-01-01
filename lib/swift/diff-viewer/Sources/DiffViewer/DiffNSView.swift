@@ -41,6 +41,11 @@ public final class DiffNSView: NSView {
     /// Set before `document`: a change takes effect with the next snapshot.
     public var contents: (any DiffContentProvider)?
 
+    /// Initial context for files not yet drawn. Set before the next document.
+    /// Default preserves the supplied patch; late parsing never expands a file
+    /// that the reader has already seen.
+    public var contextPolicy: DiffContextPolicy = .patch
+
     /// Called when a different file reaches the top of the view.
     public var onVisibleFileChange: ((DiffFileID) -> Void)?
 
@@ -342,6 +347,7 @@ public final class DiffNSView: NSView {
     }
 
     private func reload() {
+        canvas.displayedFiles.removeAll()
         canvas.dismissAnnotations(.documentChanged)
         canvas.annotations.focused = nil
         let previous = model

@@ -13,7 +13,7 @@ struct DemoError: Error {
 
 struct DemoOptions {
     enum Command: String {
-        case capture, bench, time
+        case capture, bench, time, context
     }
 
     enum Appearance: String {
@@ -28,6 +28,7 @@ struct DemoOptions {
            diff_viewer_demo capture <old> <new> --output <png> [options]
            diff_viewer_demo bench <patch> [--output <json>] [options]
            diff_viewer_demo time <old> <new> [--runs <n>]
+           diff_viewer_demo context <corpus.json> [--output <json>]
 
     A patch alone is coloured from its hunks. Two files have their diff computed.
 
@@ -50,6 +51,7 @@ struct DemoOptions {
       --moves on|off           show moved code as moves, default on
       --wrap on|off            wrap Markdown and prose in comments/strings,
                                default on
+      --context patch|syntax   initial unchanged context, default patch
       --expand closed|step|all after the view settles, leave gaps closed,
                                open 20 lines in each, or open them fully
       --runs <n>               times to compute the diff, default 20
@@ -74,6 +76,7 @@ struct DemoOptions {
     var select: (from: CGPoint, to: CGPoint)?
     var showsMoves = true
     var wrapsLines = true
+    var contextPolicy = DiffContextPolicy.patch
     /// Nil leaves gaps as the view loaded them.
     var expand: DiffContextExpand?
 
@@ -95,7 +98,7 @@ struct DemoOptions {
             guard let value = rest.popFirst() else { throw DemoError.usage("\(argument) needs a value") }
             let invalid = DemoError.usage("invalid value '\(value)' for \(argument)")
             let benchmarks = ["--output", "--appearance", "--base", "--base-dir", "--highlight", "--mode",
-                              "--size", "--scale", "--moves", "--wrap"]
+                              "--size", "--scale", "--moves", "--wrap", "--context"]
             if command == .bench ? !benchmarks.contains(argument) : argument == "--highlight" {
                 throw DemoError.usage("\(command.rawValue) does not take '\(argument)'")
             }
@@ -146,6 +149,9 @@ struct DemoOptions {
             case "--wrap":
                 guard ["on", "off"].contains(value) else { throw invalid }
                 wrapsLines = value == "on"
+            case "--context":
+                guard ["patch", "syntax"].contains(value) else { throw invalid }
+                contextPolicy = value == "syntax" ? .syntax() : .patch
             case "--expand":
                 switch value {
                 case "closed": expand = nil
@@ -156,6 +162,11 @@ struct DemoOptions {
             default:
                 throw DemoError.usage("unknown option '\(argument)'")
             }
+        }
+        if command == .context {
+            guard inputs.count == 1 else { throw DemoError.usage("context needs a corpus file") }
+            self.output = output.map(url)
+            return
         }
         if command == .time {
             guard inputs.count == 2 else { throw DemoError.usage("'time' needs an old and a new file") }

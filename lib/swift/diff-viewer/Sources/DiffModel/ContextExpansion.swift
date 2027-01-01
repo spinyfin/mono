@@ -185,8 +185,10 @@ package struct DiffFileExpansion: Sendable {
     package var isExpanded: Bool { revealed.contains { $0.isOpen } }
 
     package mutating func apply(_ contents: DiffContextContents) {
+        let wasLoaded = self.contents != nil
         self.contents = contents
         loading = false
+        if wasLoaded { return }
         gaps = contents.gaps
         if revealed.count != gaps.count {
             revealed = Array(repeating: .closed, count: gaps.count)
@@ -221,6 +223,7 @@ package struct DiffFileExpansion: Sendable {
     }
 
     package mutating func reset() {
+        if let contents { gaps = contents.gaps }
         revealed = Array(repeating: .closed, count: gaps.count)
     }
 

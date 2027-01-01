@@ -25,6 +25,7 @@ public struct DiffView: NSViewRepresentable {
     private let contents: (any DiffContentProvider)?
     @Binding private var scrollTarget: DiffFileID?
     private let onVisibleFileChange: ((DiffFileID) -> Void)?
+    private let contextPolicy: DiffContextPolicy
     private let showsMoves: Bool
     private let wrapsLines: Bool
     private let onMovesChange: ((DiffMoves) -> Void)?
@@ -46,6 +47,7 @@ public struct DiffView: NSViewRepresentable {
                 scrollTarget: Binding<DiffFileID?> = .constant(nil),
                 onVisibleFileChange: ((DiffFileID) -> Void)? = nil,
                 showsMoves: Bool = true,
+                contextPolicy: DiffContextPolicy = .patch,
                 wrapsLines: Bool = true,
                 onMovesChange: ((DiffMoves) -> Void)? = nil,
                 annotations: [DiffAnnotation] = [],
@@ -57,6 +59,7 @@ public struct DiffView: NSViewRepresentable {
         self.contents = contents
         _scrollTarget = scrollTarget
         self.onVisibleFileChange = onVisibleFileChange
+        self.contextPolicy = contextPolicy
         self.showsMoves = showsMoves
         self.wrapsLines = wrapsLines
         self.onMovesChange = onMovesChange
@@ -127,6 +130,7 @@ public struct DiffView: NSViewRepresentable {
         view.contents = contents
         view.showsMoves = showsMoves
         view.wrapsLines = wrapsLines
+        view.contextPolicy = contextPolicy
         view.document = document
         view.annotations = annotations
         guard let target = scrollTarget else {

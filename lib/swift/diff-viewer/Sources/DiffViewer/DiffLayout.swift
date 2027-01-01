@@ -243,7 +243,7 @@ package struct DiffLayout {
         rebuildRows(ofFile: index)
     }
 
-    package mutating func setContextContents(_ contents: DiffContextContents, ofFile index: Int) {
+    package mutating func setContextContents(_ contents: DiffContextContents, ofFile index: Int, windows: DiffContextWindows? = nil) {
         guard contents.gaps.contains(where: { $0.count > 0 }) else {
             if expansions.removeValue(forKey: index) != nil {
                 wrapCache.removeValue(forKey: index)
@@ -254,6 +254,7 @@ package struct DiffLayout {
         let previousDigits = numberDigits
         var expansion = expansions[index] ?? DiffFileExpansion(contents: contents)
         expansion.apply(contents)
+        if let windows { expansion.open(windows) }
         expansions[index] = expansion
         wrapCache.removeValue(forKey: index)
         numberDigits = max(numberDigits, Self.digits(forLineCount: max(contents.oldLineCount,
@@ -633,8 +634,11 @@ package struct DiffLayout {
                 .min { abs($0 - gap) < abs($1 - gap) }
                 .map { (row.file, $0) }
         case let .hunkHeader(hunk), let .lines(hunk, _, _):
-            if remaining(hunk) { return (row.file, hunk) }
-            if remaining(hunk + 1) { return (row.file, hunk + 1) }
+            for boundary in [hunk, hunk + 1] {
+                if let gap = expansion.gaps.indices.first(where: { expansion.gaps[$0].index == boundary && remaining($0) }) {
+                    return (row.file, gap)
+                }
+            }
             return nil
         case .fileHeader, .notice:
             return expansion.gaps.indices.first { remaining($0) }.map { (row.file, $0) }

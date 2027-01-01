@@ -17,7 +17,7 @@ final class SyntaxStore {
         /// The old side has been asked for so hidden context can be named.
         case contextLoading(file: Int)
         /// Verified old and new sides, for revealing hidden unchanged lines.
-        case context(file: Int, contents: DiffContextContents)
+        case context(file: Int, contents: DiffContextContents, windows: DiffContextWindows?)
         /// The old side is missing, so hidden context cannot be named.
         case contextUnavailable(file: Int)
     }
@@ -37,7 +37,7 @@ final class SyntaxStore {
     }
 
     private enum Outcome: Sendable {
-        case colors(DiffSyntaxHighlights, parse: DiffContextContents.Parse?)
+        case colors(DiffSyntaxHighlights, parse: DiffContextContents.Parse?, windows: DiffContextWindows?)
         case computed(DiffDocument, columns: Int)
         case context(DiffContextContents)
         case contextUnusable
@@ -66,6 +66,7 @@ final class SyntaxStore {
     /// Jobs running at once. Requests to the host are not limited here.
     private static let jobLimit = 2
 
+    private let contextPolicy: DiffContextPolicy
     private let document: DiffDocument
     private let highlighter: (any SyntaxHighlighting)?
     private let contents: (any DiffContentProvider)?
@@ -82,7 +83,9 @@ final class SyntaxStore {
         records.values.allSatisfy { $0.task == nil } && !wanted.contains { records[$0]?.job != nil }
     }
 
-    init(document: DiffDocument, highlighter: (any SyntaxHighlighting)?, contents: (any DiffContentProvider)?) {
+    init(document: DiffDocument, highlighter: (any SyntaxHighlighting)?, contents: (any DiffContentProvider)?,
+         contextPolicy: DiffContextPolicy = .patch) {
+        self.contextPolicy = contextPolicy
         self.document = document
         self.highlighter = highlighter
         self.contents = contents
@@ -217,8 +220,9 @@ final class SyntaxStore {
             runningJobs += 1
             let document = record.document
             let highlighter = highlighter
+            let policy = contextPolicy
             records[file]?.task = Task { [weak self] in
-                let outcome = await Self.run(job, document: document, highlighter: highlighter)
+                let outcome = await Self.run(job, document: document, highlighter: highlighter, policy: policy)
                 guard !Task.isCancelled else { return }
                 self?.finished(job, with: outcome, forFile: file)
             }
@@ -229,7 +233,7 @@ final class SyntaxStore {
         runningJobs -= 1
         records[file]?.task = nil
         switch outcome {
-        case let .colors(highlights, parse):
+        case let .colors(highlights, parse, windows):
             let hadColor = colors[file]?.isEmpty == false
             let previous = colors.fileHighlights(of: file)
             let hadWrap = previous.old?.hasWrappableLine == true || previous.new?.hasWrappableLine == true
@@ -242,7 +246,7 @@ final class SyntaxStore {
                     requestContext(forFile: file)
                 }
             } else {
-                publishParse(parse, forFile: file)
+                publishParse(parse, forFile: file, windows: windows)
             }
         case let .computed(computed, columns):
             records[file]?.document = computed
@@ -264,13 +268,13 @@ final class SyntaxStore {
         startJobs()
     }
 
-    private func publishParse(_ parse: DiffContextContents.Parse?, forFile file: Int) {
+    private func publishParse(_ parse: DiffContextContents.Parse?, forFile file: Int, windows: DiffContextWindows? = nil) {
         guard let parse else { return }
         switch parse {
         case let .ready(contents):
             records[file]?.publishedContext = true
             if contents.gaps.contains(where: { $0.count > 0 }) {
-                onUpdate?(.context(file: file, contents: contents))
+                onUpdate?(.context(file: file, contents: contents, windows: windows))
             } else {
                 onUpdate?(.contextUnavailable(file: file))
             }
@@ -299,7 +303,7 @@ final class SyntaxStore {
     // MARK: Off the main thread
 
     private nonisolated static func run(_ job: Job, document: DiffDocument,
-                                        highlighter: (any SyntaxHighlighting)?) async -> Outcome {
+                                        highlighter: (any SyntaxHighlighting)?, policy: DiffContextPolicy) async -> Outcome {
         let file = document.files[0]
         var old: Data?
         var new: Data?
@@ -331,7 +335,8 @@ final class SyntaxStore {
             let highlights = try await highlighter.highlights(
                 document: document, file: file.id, oldContents: old, newContents: new,
                 language: language(of: file.id))
-            return .colors(highlights, parse: parse)
+            return .colors(highlights, parse: parse, windows: DiffContextWindows.select(
+                file: file, highlights: highlights, policy: policy))
         } catch {
             return parseOutcome(parse) ?? .failed
         }

@@ -30,6 +30,7 @@ public struct FileSyntaxHighlights: Sendable, Equatable {
     /// analysis was not performed (for example hunk-only highlights or Markdown
     /// files, which wrap whole lines by extension).
     public let wrapOffsets: [Int32]
+    public var context: SyntaxContext?
 
     public init(spans: [SyntaxSpan], lineOffsets: [Int], wrapOffsets: [Int32] = []) {
         precondition(lineOffsets.first == 0 && lineOffsets.last == spans.count)
@@ -65,7 +66,7 @@ public struct FileSyntaxHighlights: Sendable, Equatable {
     public var cacheByteCost: Int {
         spans.capacity * MemoryLayout<SyntaxSpan>.stride
             + lineOffsets.capacity * MemoryLayout<Int>.stride
-            + wrapOffsets.capacity * MemoryLayout<Int32>.stride + 256
+            + wrapOffsets.capacity * MemoryLayout<Int32>.stride + (context?.cacheByteCost ?? 0) + 256
     }
 }
 
