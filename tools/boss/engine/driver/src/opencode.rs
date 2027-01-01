@@ -47,7 +47,23 @@ pub fn set_durable_progress_root_enabled(enabled: bool) {
 
 /// Mirror the runtime kill switch for coalesced OpenCode text progress.
 pub fn set_text_progress_batching_enabled(enabled: bool) {
-    TEXT_PROGRESS_BATCHING.store(enabled, std::sync::atomic::Ordering::Release);
+    let scoped = crate::test_support::OPENCODE_TEXT_PROGRESS_BATCHING_OVERRIDE.with(|value| {
+        if value.get().is_some() {
+            value.set(Some(enabled));
+            true
+        } else {
+            false
+        }
+    });
+    if !scoped {
+        TEXT_PROGRESS_BATCHING.store(enabled, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn text_progress_batching_enabled() -> bool {
+    crate::test_support::OPENCODE_TEXT_PROGRESS_BATCHING_OVERRIDE
+        .with(|value| value.get())
+        .unwrap_or_else(|| TEXT_PROGRESS_BATCHING.load(std::sync::atomic::Ordering::Acquire))
 }
 
 /// Whether new OpenCode homes render `reasoning: false` to suppress the
