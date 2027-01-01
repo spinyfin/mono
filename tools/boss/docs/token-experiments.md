@@ -555,7 +555,7 @@ The 30-day pattern is the same: round 1 1,642 → 700, round 2 1,130 → 226, ro
 
 **Exclusion with `codex_reasoning_effort`.** As for the severity bar: it changes the effort of Codex review-finding revisions, so while it splits, this experiment is held.
 
-**Reading it.** `boss cost experiment single_review_pass`. The primary stage is `review_finding_revision`; read it with `pre_merge_review` and `review_supervisor` in the per-stage line, then total tokens per family, merge rate and time to merge. The `tokens/merged family by review round` line gives reviewer and revision tokens for each pre-merge round, so round 1 should match between arms and later rounds should shrink in treatment. It needs `cost_review_attribution` (on by default), and it averages over merged families whose tokens were measured. Do not add `--reached-stage`: the treatment changes which families reach these stages.
+**Reading it.** `boss cost experiment single_review_pass`. The primary stage is `review_finding_revision`; read it with `pre_merge_review` and `review_supervisor` in the per-stage line, then total tokens per family, merge rate and time to merge. The `tokens/merged family by review round` line gives reviewer and revision tokens for each pre-merge round, so round 1 should match between arms and later rounds should shrink in treatment. It averages over merged families whose tokens were measured. Do not add `--reached-stage`: the treatment changes which families reach these stages.
 
 **Escapes** are on the `escapes` lines, described under [`review_fix_severity_bar`](#review_fix_severity_bar): post-merge high or critical findings, and reverts or CI repairs touching the same files within 7 days of the merge.
 

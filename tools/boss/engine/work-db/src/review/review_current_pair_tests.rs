@@ -176,6 +176,33 @@ fn supervisor_uses_the_same_current_pair_resolution() {
 }
 
 #[test]
+fn exhausted_solo_reports_all_candidates_and_earliest_reset() {
+    let db = database();
+    current_pair(&db);
+    let batch = batch_with_single(&db, true);
+    let member = db.review_batch_members(&batch.id).unwrap().remove(0);
+    hold(&db, "claude", Some(86400));
+    hold(&db, "agy", Some(86400));
+    hold(&db, "codex", Some(60));
+    let reset = crate::driver_exhaustion::effective_exhaustion(&db.connect().unwrap()).unwrap()["codex"]
+        .active_refusal_until()
+        .unwrap();
+    let error = resolve(&db.connect().unwrap(), &member, member.execution_id.as_deref().unwrap()).unwrap_err();
+    let wait = error.downcast_ref::<crate::DriverAllocationWait>().unwrap();
+    for driver in ["agy", "claude", "codex"] {
+        assert!(wait.drivers.iter().any(|d| d == driver), "{wait:?}");
+    }
+    assert_eq!(wait.until_epoch_s, reset);
+    db.reconcile_review_batches_for_quota().unwrap();
+    let parked = db.review_batch(&batch.id).unwrap().unwrap();
+    assert_eq!(parked.quota_parked_until, Some(reset));
+    let reason = parked.quota_parked_reason.unwrap();
+    for driver in ["agy", "claude", "codex"] {
+        assert!(reason.contains(driver), "{reason}");
+    }
+}
+
+#[test]
 fn two_reviewer_creation_preserves_diversity_with_current_pair_enabled() {
     let db = database();
     current_pair(&db);

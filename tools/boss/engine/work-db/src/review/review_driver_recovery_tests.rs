@@ -195,8 +195,8 @@ fn waiting_member_can_share_a_driver_and_manual_restart_applies_the_rule() {
     let batch = batch(&db);
     report(&db, &batch, serde_json::json!([]));
     let moved = agy_slot(&db, &batch);
-    // With review_current_pair_fallback permanently on, the pre-merge member
-    // moves onto codex even with the long-hold recovery switch off.
+    // Pre-merge resolution moves the member onto codex even with the
+    // long-hold recovery switch off.
     assert_eq!(moved.requested_driver, "codex");
     assert_ne!(moved.resolved_model, "test-model");
     assert!(
@@ -217,18 +217,31 @@ fn waiting_member_can_share_a_driver_and_manual_restart_applies_the_rule() {
 fn short_throttle_and_exact_threshold_keep_assigned_driver() {
     for seconds in [8, 2 * 3600 + 48 * 60 + 22, HOLD_THRESHOLD_SECS] {
         let db = database();
-        db.set_review_drivers(ReviewDrivers {
-            drivers: ["agy".into(), "codex".into()],
-        })
-        .unwrap();
-        hold(&db, "agy", Some(seconds));
         let batch = post_merge_batch(&db);
         let member = db.review_batch_members(&batch.id).unwrap().remove(0);
-        let initial_driver = member.requested_driver;
+        let initial_driver = member.requested_driver.clone();
+        hold(&db, &initial_driver, Some(seconds));
+        let error = resolve(&db.connect().unwrap(), &member, member.execution_id.as_deref().unwrap()).unwrap_err();
+        let wait = error.downcast_ref::<crate::DriverAllocationWait>().unwrap();
+        assert!(wait.drivers.iter().any(|driver| driver == &initial_driver), "{wait:?}");
         db.reconcile_review_batches_for_quota().unwrap();
         let after = db.review_batch_members(&batch.id).unwrap().remove(0);
         assert_eq!(after.requested_driver, initial_driver);
     }
+}
+
+#[test]
+fn long_hold_moves_post_merge_member_to_another_driver() {
+    let db = database();
+    db.set_review_driver_recovery(true).unwrap();
+    let batch = post_merge_batch(&db);
+    let member = db.review_batch_members(&batch.id).unwrap().remove(0);
+    let initial_driver = member.requested_driver.clone();
+    hold(&db, &initial_driver, Some(HOLD_THRESHOLD_SECS + 60));
+    db.reconcile_review_batches_for_quota().unwrap();
+    let after = db.review_batch_members(&batch.id).unwrap().remove(0);
+    assert_ne!(after.requested_driver, initial_driver);
+    assert!(has_event(&db.connect().unwrap(), &after, "reassigned").unwrap());
 }
 
 #[test]

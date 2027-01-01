@@ -481,7 +481,7 @@ async fn codex_tool_calls_persist_without_usage_or_duration_records() {
 }
 
 #[tokio::test]
-async fn bedrock_sidecar_replays_into_exact_metered_cost_and_live_capture_can_stop() {
+async fn bedrock_sidecar_replays_into_exact_metered_cost() {
     let (dir, db) = open_db();
     let product = create_product(&db);
     let task = create_test_chore(&db, &product, "Bedrock usage");

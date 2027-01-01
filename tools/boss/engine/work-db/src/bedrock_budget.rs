@@ -8,11 +8,10 @@
 //! Enforcement is switched by the default-on `bedrock_monthly_budget` flag (an
 //! emergency off switch), is fail-closed, and is completely independent of
 //! `bedrock_concurrency_cap`:
-//! - Unreadable budget metadata, database or pricing errors fail closed.
-//!   timestamp errors, unpriced Bedrock models, partial token records,
-//!   `usage_unavailable`, or an in-progress run that has recorded no tokens
-//!   past `BEDROCK_PENDING_RUN_GRACE_SECS` all hold new Bedrock launches with
-//!   an explicit reason.
+//! - Unreadable budget metadata, database or timestamp errors, unpriced
+//!   Bedrock models, partial token records, `usage_unavailable`, or an
+//!   in-progress run with no tokens past `BEDROCK_PENDING_RUN_GRACE_SECS` all
+//!   hold new Bedrock launches with an explicit reason.
 //! - A launched run with no recorded tokens that is either still inside the
 //!   grace window or already finished is charged
 //!   `BEDROCK_UNMEASURED_RUN_RESERVATION_MICROUSD` toward the month, so it

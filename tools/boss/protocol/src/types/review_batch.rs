@@ -472,8 +472,9 @@ fn first_generation() -> i64 {
 ///
 /// Slot order is preserved on disk. Both slots must be distinct registered
 /// review-capable drivers (`agy`, `claude`, `codex`). Defaults to claude then
-/// codex. Light single-reviewer batches ignore the pair, using Claude with a
-/// quota fallback to agy.
+/// codex. Light single-reviewer batches start on Claude and, if it is
+/// unavailable before start, move to the configured pair and then to eligible
+/// funded fallbacks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewDrivers {
     pub drivers: [String; 2],

@@ -809,8 +809,7 @@ fn a_codex_batch_member_stays_claimable_when_claude_is_exhausted() {
         .unwrap();
     let claude_exec = db.get_execution(claude.execution_id.as_deref().unwrap()).unwrap();
     let codex_exec = db.get_execution(codex.execution_id.as_deref().unwrap()).unwrap();
-    // With review_current_pair_fallback permanently on, the exhausted claude
-    // slot re-resolves onto another eligible driver.
+    // The exhausted claude slot re-resolves onto another eligible driver.
     assert_ne!(claude.requested_driver, "claude");
     assert_eq!(
         db.claim_execution_for_dispatch(&claude_exec.id).unwrap(),
@@ -831,12 +830,12 @@ fn a_codex_batch_member_stays_claimable_when_claude_is_exhausted() {
 }
 
 #[test]
-fn a_codex_batch_member_waits_on_codex_when_codex_is_exhausted() {
+fn an_exhausted_codex_batch_member_moves_to_another_driver() {
     let (_dir, db) = open_db();
     let product = create_test_product(&db);
     let root = create_test_chore_manual(&db, &product.id, "codex reviewer wait");
-    let _reset = now() + 7200;
-    record_exhaustion(&db.connect().unwrap(), "codex", "failed", &quota(Some(_reset)), now()).unwrap();
+    let reset = now() + 7200;
+    record_exhaustion(&db.connect().unwrap(), "codex", "failed", &quota(Some(reset)), now()).unwrap();
     let ReviewBatchDispatch::Created { batch, .. } = db
         .create_pre_merge_review_batch(review_batch_input(&root.id), "https://github.com/example/repo")
         .unwrap()
@@ -858,8 +857,7 @@ fn a_codex_batch_member_waits_on_codex_when_codex_is_exhausted() {
         db.claim_execution_for_dispatch(&claude_exec.id).unwrap(),
         DispatchClaimOutcome::Won
     );
-    // With review_current_pair_fallback permanently on, the exhausted codex
-    // slot re-resolves onto another eligible driver.
+    // The exhausted codex slot re-resolves onto another eligible driver.
     assert_ne!(codex.requested_driver, "codex");
     assert_eq!(
         db.claim_execution_for_dispatch(&codex_exec.id).unwrap(),

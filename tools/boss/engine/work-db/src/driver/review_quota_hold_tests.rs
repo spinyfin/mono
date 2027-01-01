@@ -57,7 +57,7 @@ fn mark_card_in_review(db: &WorkDb, root: &str) {
 }
 
 #[test]
-fn every_review_tier_holds_claude_and_keeps_codex_claimable() {
+fn every_review_tier_moves_the_claude_slot_off_claude_and_keeps_it_claimable() {
     for profile in [ReviewProfile::Light, ReviewProfile::Standard, ReviewProfile::Deep] {
         for quota_before_creation in [false, true] {
             let (_dir, db) = open_db();
@@ -80,18 +80,18 @@ fn every_review_tier_holds_claude_and_keeps_codex_claimable() {
                     .unwrap();
                 assert_eq!(claude.resolved_model, "opus");
             }
-            let _reset = reset_before.unwrap_or_else(|| exhaust(&db, "claude"));
-            // With review_current_pair_fallback permanently on, the exhausted
-            // claude member re-resolves onto another eligible driver rather
-            // than parking on claude.
+            let _ = reset_before.unwrap_or_else(|| exhaust(&db, "claude"));
+            // The exhausted claude member re-resolves onto another eligible
+            // driver rather than parking on claude.
             let _ = db.reconcile_review_batches_for_quota().unwrap();
             let members = db.review_batch_members(&batch.id).unwrap();
-            let codex = members
+            let claude = members
                 .iter()
-                .find(|member| member.requested_driver == "codex")
+                .find(|member| member.role == ReviewBatchMemberRole::ClaudeReviewer)
                 .unwrap();
+            assert_ne!(claude.requested_driver, "claude");
             assert_eq!(
-                db.claim_execution_for_dispatch(codex.execution_id.as_deref().unwrap())
+                db.claim_execution_for_dispatch(claude.execution_id.as_deref().unwrap())
                     .unwrap(),
                 DispatchClaimOutcome::Won
             );
@@ -101,7 +101,7 @@ fn every_review_tier_holds_claude_and_keeps_codex_claimable() {
                 .unwrap()
                 .execute(
                     "UPDATE work_executions SET status='running' WHERE id=?1",
-                    [codex.execution_id.as_deref().unwrap()],
+                    [claude.execution_id.as_deref().unwrap()],
                 )
                 .unwrap();
             let runtime = db.get_task_runtime(&root.id).unwrap();

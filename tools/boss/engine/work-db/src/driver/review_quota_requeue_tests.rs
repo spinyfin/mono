@@ -15,7 +15,7 @@ fn solo(db: &WorkDb, product: &str, number: i64) -> (ReviewBatch, WorkExecution)
     (batch, executions.remove(0))
 }
 
-fn exhaust_claude(db: &WorkDb) {
+fn exhaust_all_eligible_review_drivers(db: &WorkDb) {
     let observed = now();
     for driver in crate::review_drivers::eligible_review_drivers() {
         db.record_quota_snapshot(
@@ -31,7 +31,7 @@ fn recovered_batches_wait_for_capacity_without_stale_quota_deadlines() {
     let (_dir, db) = open_db();
     let db = db.with_review_pool_size(4);
     let product = create_test_product(&db);
-    exhaust_claude(&db);
+    exhaust_all_eligible_review_drivers(&db);
     let batches: Vec<_> = (1..=5).map(|number| solo(&db, &product.id, number)).collect();
     assert!(batches.iter().all(|(batch, _)| {
         db.review_batch(&batch.id)
@@ -110,7 +110,7 @@ fn running_member_clears_stale_batch_park() {
     let db = db.with_review_pool_size(4);
     let product = create_test_product(&db);
     let (batch, execution) = solo(&db, &product.id, 1);
-    exhaust_claude(&db);
+    exhaust_all_eligible_review_drivers(&db);
     // A replacement member can already be in flight when reconciliation sees
     // the park left by an earlier member. Do not alter that live execution.
     db.connect()
@@ -179,7 +179,7 @@ fn reviewer_and_supervisor_reenter_ready_queue_on_flag_change_or_quota_recovery(
                 .find(|member| member.status == boss_protocol::ReviewBatchMemberStatus::Pending)
                 .unwrap();
             let id = member.execution_id.as_deref().unwrap();
-            exhaust_claude(&db);
+            exhaust_all_eligible_review_drivers(&db);
             assert!(db.review_batch(&batch.id).unwrap().unwrap().quota_parked_until.unwrap() > now());
             assert!(
                 !db.list_ready_executions()
@@ -225,7 +225,7 @@ fn explicit_reevaluation_keeps_active_refusals_and_unrelated_backoff() {
     let (_dir, db) = open_db();
     let product = create_test_product(&db);
     let (batch, execution) = solo(&db, &product.id, 1);
-    exhaust_claude(&db);
+    exhaust_all_eligible_review_drivers(&db);
     db.reevaluate_review_batch_for_pool(&batch.id, 4).unwrap();
     assert!(
         db.review_batch(&batch.id)

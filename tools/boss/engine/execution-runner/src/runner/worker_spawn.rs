@@ -9,6 +9,8 @@ mod codex_review_sol;
 mod compact_build;
 
 #[cfg(test)]
+mod agy_review_model_tests;
+#[cfg(test)]
 mod ci_release_tests;
 #[cfg(test)]
 mod experiment_arm_tests;

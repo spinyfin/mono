@@ -45,6 +45,7 @@ pub(crate) fn record(
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn has_event(conn: &Connection, member: &ReviewBatchMember, kind: &str) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM review_driver_events WHERE member_id=?1 AND kind=?2)",
@@ -217,12 +218,6 @@ fn replacement(
 pub(crate) fn resolve(conn: &Connection, member: &ReviewBatchMember, execution_id: &str) -> Result<String> {
     let current_pair = crate::review_batches::review_batch_by_id_in(conn, &member.batch_id)?
         .is_some_and(|batch| batch.phase == ReviewBatchPhase::PreMerge);
-    // A completed move is permanent, including when the switch is disabled.
-    let reassigned = has_event(conn, member, "reassigned")?;
-    if !current_pair && !reassigned && !enabled(conn)? {
-        available_drivers_for_review_pool(conn, &[member.requested_driver.as_str()], Some(execution_id))?;
-        return Ok(member.requested_driver.clone());
-    }
     let error = match available_drivers_for_review_pool(conn, &[member.requested_driver.as_str()], Some(execution_id)) {
         Ok(_) => return Ok(member.requested_driver.clone()),
         Err(error) => error,
