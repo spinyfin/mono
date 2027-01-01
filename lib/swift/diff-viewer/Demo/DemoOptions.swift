@@ -69,11 +69,15 @@ struct DemoOptions {
                                show the add button on a line
       --mark <path>:<side>:<line>:<symbol>[:<count>]
                                add a gutter mark; repeatable
+      --inline-content <path>:<side>:<line>[-<last>]
+                               show an example conversation below a line or
+                               range; repeatable
       --keys <characters>     send keys before capture (enables line picking)
       --moves on|off           show moved code as moves, default on
       --wrap on|off            wrap Markdown and prose in comments/strings,
                                default on
       --context patch|syntax   initial unchanged context, default patch
+      --inline-count <n>       bench only: insert n example conversations
       --expand closed|step|all after the view settles, leave gaps closed,
                                open 20 lines in each, or open them fully
       --runs <n>               times to compute the diff, default 20
@@ -105,6 +109,8 @@ struct DemoOptions {
     var pick: LineSpec?
     var hover: LineSpec?
     var marks: [MarkSpec] = []
+    var inlineContent: [LineSpec] = []
+    var inlineCount = 0
 
     private static func side(_ text: Substring, invalid: DemoError) throws -> DiffSide {
         switch text {
@@ -154,8 +160,10 @@ struct DemoOptions {
             guard let value = rest.popFirst() else { throw DemoError.usage("\(argument) needs a value") }
             let invalid = DemoError.usage("invalid value '\(value)' for \(argument)")
             let benchmarks = ["--output", "--appearance", "--base", "--base-dir", "--highlight", "--mode",
-                              "--size", "--scale", "--moves", "--wrap", "--context"]
-            if command == .bench ? !benchmarks.contains(argument) : argument == "--highlight" {
+                              "--size", "--scale", "--moves", "--wrap", "--context", "--inline-count"]
+            let captureOnlyRejected = ["--highlight", "--inline-count"]
+            if command == .bench ? !benchmarks.contains(argument)
+                : captureOnlyRejected.contains(argument) {
                 throw DemoError.usage("\(command.rawValue) does not take '\(argument)'")
             }
             switch argument {
@@ -207,6 +215,11 @@ struct DemoOptions {
                 hover = try Self.lineSpec(value, invalid: invalid)
             case "--mark":
                 marks.append(try Self.markSpec(value, invalid: invalid))
+            case "--inline-content":
+                inlineContent.append(try Self.lineSpec(value, invalid: invalid))
+            case "--inline-count":
+                guard let number = Int(value), (0...1_000).contains(number) else { throw invalid }
+                inlineCount = number
             case "--moves":
                 guard ["on", "off"].contains(value) else { throw invalid }
                 showsMoves = value == "on"

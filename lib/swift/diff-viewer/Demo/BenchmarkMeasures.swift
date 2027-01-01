@@ -18,6 +18,7 @@ struct BenchmarkReport: Encodable {
         let scale: Int
         let mode: String
         let highlight: Bool
+        let inlineContent: Int
     }
 
     struct Patch: Encodable {

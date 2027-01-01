@@ -114,6 +114,18 @@ public final class DiffNSView: NSView {
     /// view is laying out: do not change the view from `dismissed`.
     public var onAnnotationEvent: ((DiffAnnotationEvent) -> Void)?
 
+    /// Host content to insert below addressed lines, in the host's order. The
+    /// viewer places and sizes it and keeps its state across scrolling, mode
+    /// switches and document replacements.
+    public var inlineContent: [DiffInlineContent] = [] {
+        didSet { updateInlineContent() }
+    }
+
+    /// Called once for each content item whose addressed line is absent after
+    /// a document or content change. The item is hidden, never moved to a
+    /// nearby line.
+    public var onInlineContentMissing: (([String]) -> Void)?
+
     /// The file at the top of the view, or the last one `scroll(to:)` asked for
     /// until the view scrolls again.
     public private(set) var visibleFile: DiffFileID?
@@ -126,6 +138,9 @@ public final class DiffNSView: NSView {
         didSet {
             canvas.layoutModel = model
             stickyHeader.layoutModel = model
+            if model?.inlineItems.isEmpty == false || !canvas.inlineViews.isEmpty {
+                canvas.needsLayout = true
+            }
             if !suppressAnnotationDismissal {
                 canvas.dismissAnnotations(.geometryChanged)
             }
@@ -162,6 +177,12 @@ public final class DiffNSView: NSView {
     /// Set while the content has changed but the offset is not yet where it
     /// belongs, so no file is reported for it.
     private(set) var isRepositioning = false
+    /// Items represented by `inlineContent`, kept so a new document can check
+    /// that their lines still exist.
+    var inlineItems: [DiffInlineItem] = []
+    var reportedInlineMissing: Set<String> = []
+    var inlineMissingReportScheduled = false
+    var inlineEscapeMonitor: Any?
 
     /// Drops a stale overlay when the document or the option changes.
     private var moveGeneration = 0
@@ -183,6 +204,7 @@ public final class DiffNSView: NSView {
     public var isSettled: Bool {
         !measuring && !moveDetectionPending && !startMovesAfterLayout && wrapFlushTask == nil
             && canvas.words?.isIdle != false && canvas.syntax?.isIdle != false
+            && !canvas.inlineLayoutPending
     }
 
     /// Stops contents fetches for this document. Called when SwiftUI removes
@@ -247,6 +269,9 @@ public final class DiffNSView: NSView {
             // Resizing during a draw is not allowed.
             Task { self?.widen(to: width) }
         }
+        canvas.onInlineMeasurements = { [weak self] measurements in
+            self?.applyInlineMeasurements(measurements)
+        }
 
         let clip = scrollView.contentView
         clip.postsBoundsChangedNotifications = true
@@ -271,6 +296,10 @@ public final class DiffNSView: NSView {
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) is not supported")
+    }
+
+    isolated deinit {
+        if let inlineEscapeMonitor { NSEvent.removeMonitor(inlineEscapeMonitor) }
     }
 
     // MARK: Public operations
@@ -425,7 +454,10 @@ public final class DiffNSView: NSView {
         model = DiffLayout(document: document, metrics: DiffMetrics(fontSize: theme.fontSize), mode: mode,
                            collapsed: collapsed, wrapsLines: wrapsLines,
                            viewportWidth: viewport > 1 ? viewport : .greatestFiniteMagnitude,
-                           picksLines: linePickingEnabled, marks: marks)
+                           picksLines: linePickingEnabled, marks: marks,
+                           inlineItems: inlineItems,
+                           inlineHeights: previous?.inlineHeights ?? [:],
+                           inlineNaturalWidths: previous?.inlineNaturalWidths ?? [:])
         canvas.pickedRange = pickedRange
         canvas.syntax = contentStore(for: document)
         let words = ChangedWordStore()
@@ -454,6 +486,7 @@ public final class DiffNSView: NSView {
             }
             scrollClip(toY: clamped(offset))
         }
+        scheduleInlineMissingReport()
         needsLayout = true
     }
 

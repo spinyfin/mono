@@ -57,6 +57,8 @@ extension DiffLayout {
                 spoken += ". Marks: " + marks.map(\.accessibilityLabel).joined(separator: ", ")
             }
             return spoken
+        case .inlineContent:
+            return "Inline content"
         }
     }
 
@@ -146,6 +148,7 @@ extension DiffLayout {
         }
         if let label = mostlyMoved(ofFile: index)?.label { parts.append(label) }
         if let note = headerNote(ofFile: index) { parts.append(note.text) }
+        if hasInlineContent(file: index) { parts.append("has inline content") }
         parts.append(collapsed.contains(index) ? "collapsed" : "expanded")
         return parts.joined(separator: ", ")
     }
@@ -183,10 +186,21 @@ extension DiffCanvasView {
         visible.origin.y += coveredHeight
         visible.size.height -= coveredHeight
 
-        var elements: [NSAccessibilityElement] = []
+        var elements: [Any] = []
         var kept: [DiffRowPosition: NSAccessibilityElement] = [:]
         var next = layoutModel.position(atOffset: max(0, visible.minY))
         while let row = next, layoutModel.offset(of: row) < visible.maxY {
+            if case .inlineContent = layoutModel[row] {
+                // The hosted views are real accessibility subtrees. Putting
+                // them here keeps them immediately after their line's element.
+                for placement in layoutModel.inlinePlacements(at: row, visible: visible) {
+                    guard let host = inlineViews[placement.id], !host.isHidden else { continue }
+                    host.setAccessibilityParent(self)
+                    elements.append(host)
+                }
+                next = layoutModel.position(after: row)
+                continue
+            }
             let element = accessibilityElements[row] ?? makeElement(for: row, in: layoutModel)
             // A header's row includes the space above it.
             var frame = CGRect(x: visible.minX, y: layoutModel.offset(of: row),
@@ -311,6 +325,8 @@ extension DiffCanvasView {
                 actions.append(contentsOf: pickActions(for: picks))
             }
             rowMarks = layout.marks(on: [line], in: file.id)
+        case .inlineContent:
+            return []
         default:
             return []
         }
@@ -358,8 +374,18 @@ extension DiffCanvasView {
         // AppKit asks on the main thread; `Any` cannot be returned across the check.
         nonisolated(unsafe) var found: Any = self
         MainActor.assumeIsolated {
-            let children = accessibilityChildren() as? [NSAccessibilityElement] ?? []
-            if let child = children.first(where: { $0.accessibilityFrame().contains(point) }) { found = child }
+            let children = accessibilityChildren() ?? []
+            for child in children {
+                if let element = child as? NSAccessibilityElement,
+                   element.accessibilityFrame().contains(point) {
+                    found = element
+                    break
+                }
+                if let view = child as? NSView, view.accessibilityFrame().contains(point) {
+                    found = view
+                    break
+                }
+            }
         }
         return found
     }
