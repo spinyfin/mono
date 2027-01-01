@@ -12,6 +12,16 @@ pub const GUIDE_DISPATCH_FAILED_BASIS: &str = "stamp_dispatch_failed_preserving_
 /// stamps `dispatch_failed_reason` on its PR-bound owning item.
 pub const PR_REVIEW_DISPATCH_FAILED_BASIS: &str = "pr_review_dispatch_failed";
 
+pub const QUESTION_CARD_SCOPE_GATE_PREFIX: &str = "pr_review:scope:";
+
+pub const QUESTION_CARD_MERGE_DECISION_PREFIX: &str = "merge_intent:decision:";
+
+pub const QUESTION_CARD_ARCHIVE_ANSWERED_CAUSE: &str = "operator_question_archive";
+
+pub const QUESTION_CARD_ARCHIVE_WITHDRAWN_CAUSE: &str = "operator_question_dismissed";
+
+pub const QUESTION_CARD_ARCHIVE_RETIRED_CAUSE: &str = "merge_intent_decision_retired";
+
 /// Complete raw database snapshot for one work item's revision family and
 /// bound PR. All timestamp fields remain in their stored string form so the
 /// pure assembly crate can normalize them uniformly and treat missing or
@@ -295,6 +305,8 @@ pub struct ActivityFeedSnapshot {
     pub context_rows: Vec<HistoryAuditRow>,
     #[builder(default)]
     pub tasks: Vec<HistoryTaskRecord>,
+    #[builder(default)]
+    pub operator_questions: Vec<HistoryOperatorQuestionRecord>,
     pub scan_first_id: Option<i64>,
     pub scan_last_id: Option<i64>,
     pub next_cursor: Option<i64>,

@@ -1397,6 +1397,11 @@ pub(super) fn apply_item_answer_in_tx(
             ctx.actor == LAST_STATUS_ACTOR_HUMAN,
             "only the owner can choose to archive an item"
         );
+        let cause = boss_engine_storage_values::work_item_history::QUESTION_CARD_ARCHIVE_ANSWERED_CAUSE;
+        let provenance = match ctx.provenance.map(str::trim).filter(|value| !value.is_empty()) {
+            Some(provenance) => format!("{cause} {provenance}"),
+            None => cause.to_owned(),
+        };
         db.update_task_in_tx(
             tx,
             pending,
@@ -1407,7 +1412,7 @@ pub(super) fn apply_item_answer_in_tx(
                 .build(),
             crate::task_status_audit::WriteAttribution {
                 actor: ctx.actor,
-                provenance: Some(ctx.provenance.unwrap_or("operator_question_archive")),
+                provenance: Some(&provenance),
             },
         )?;
     }

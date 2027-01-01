@@ -22,7 +22,7 @@ use boss_protocol::{
 
 /// `created_via` prefix for merge-intent owner decision chores.
 /// Excluded from `binds_pr_lifecycle_sql` and question deduplication.
-pub const CREATED_VIA_PREFIX: &str = "merge_intent:decision:";
+pub const CREATED_VIA_PREFIX: &str = boss_engine_storage_values::work_item_history::QUESTION_CARD_MERGE_DECISION_PREFIX;
 
 /// Active-intent `reason` stamped once the repo owner explicitly approves
 /// merging `decided_head_sha` via a merge-intent decision card. Cleared when
@@ -1130,6 +1130,11 @@ impl WorkDb {
     ) -> Result<Vec<String>> {
         let touched =
             self.answer_merge_intent_decision_in_tx(pending, tx, decision_task, Some(ChoiceDisposition::Archive))?;
+        let cause = boss_engine_storage_values::work_item_history::QUESTION_CARD_ARCHIVE_WITHDRAWN_CAUSE;
+        let provenance = match provenance.map(str::trim).filter(|value| !value.is_empty()) {
+            Some(provenance) => format!("{cause} {provenance}"),
+            None => cause.to_owned(),
+        };
         self.update_task_in_tx(
             tx,
             pending,
@@ -1140,7 +1145,7 @@ impl WorkDb {
                 .build(),
             crate::task_status_audit::WriteAttribution {
                 actor,
-                provenance: Some(provenance.unwrap_or("operator_question_dismissed")),
+                provenance: Some(&provenance),
             },
         )?;
         Ok(touched)

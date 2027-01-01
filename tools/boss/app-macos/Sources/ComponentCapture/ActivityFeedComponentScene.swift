@@ -94,6 +94,61 @@ enum ActivityFeedFixtures {
         }
     }
 
+    static func questionDecisions(calendar: Calendar = .current) -> [ActivityFeedEvent] {
+        let card = Item(id: "task_scope", shortID: 5850, name: "Scope decision for PR #5850: Tidy the parser")
+        let multiCard = Item(id: "task_scope_multi", shortID: 5861, name: "Scope decision for PR #5861: Split the loader")
+        let withdrawnCard = Item(id: "task_merge_decision", shortID: 5870, name: "Merge decision for PR #5870: Retry the upload")
+        let archivedTask = Item(id: "task_archived", shortID: 5607, name: "Remove the old import path")
+        let owner = Item(id: "task_owner", shortID: 5848, name: "Tidy the parser")
+        let hours: Int64 = 3600
+        func at(_ hour: Int64, _ minute: Int64) -> Int64 { today(hour * hours + minute * 60, calendar: calendar) }
+        func decision(
+            ledger: Int64, kind: String, title: String, detail: String, card: Item,
+            pr: Int, owner: Item? = nil, at epoch: Int64
+        ) -> ActivityFeedEvent {
+            var links = [WorkItemHistoryLink(kind: "work_item", label: card.name, target: card.id)]
+            links.append(WorkItemHistoryLink(
+                kind: "pull_request", label: "PR #\(pr)", target: pullRequestBase + String(pr)))
+            if let owner {
+                links.append(WorkItemHistoryLink(kind: "work_item", label: owner.name, target: owner.id))
+            }
+            var history = WorkItemHistoryEvent(id: "audit:\(ledger)", workItemId: card.id, kind: kind, title: title)
+            history.links = links
+            history.detail = detail
+            history.occurredAtEpochS = epoch
+            history.workItemShortId = card.shortID
+            return ActivityFeedEvent(event: history, ledgerId: ledger, importance: "normal", product: boss)
+        }
+        var archivedHistory = WorkItemHistoryEvent(
+            id: "audit:224", workItemId: archivedTask.id, kind: "work_item_archived", title: "Work item archived")
+        archivedHistory.links = [
+            WorkItemHistoryLink(kind: "work_item", label: archivedTask.name, target: archivedTask.id)
+        ]
+        archivedHistory.detail = "duplicate of the shipped change"
+        archivedHistory.occurredAtEpochS = at(17, 5)
+        archivedHistory.workItemShortId = archivedTask.shortID
+        let archived = ActivityFeedEvent(
+            event: archivedHistory, ledgerId: 224, importance: "normal", product: boss)
+        return [
+            decision(
+                ledger: 228, kind: "decision_recorded",
+                title: "You answered a question about PR #5850: Out of scope: drop",
+                detail: "Question: A review finding goes beyond what PR #5850 set out to do. What should happen to it?\nAnswer: Out of scope: drop",
+                card: card, pr: 5850, owner: owner, at: at(17, 40)),
+            decision(
+                ledger: 227, kind: "decision_recorded",
+                title: "You answered a question about PR #5861: 2 added to a revision, 1 dropped",
+                detail: "Question: 3 review findings go beyond what PR #5861 set out to do. What should happen to each?\nAnswer: 2 added to a revision, 1 dropped",
+                card: multiCard, pr: 5861, at: at(17, 32)),
+            decision(
+                ledger: 226, kind: "attention_resolved",
+                title: "Question withdrawn about PR #5870: superseded by newer pull request commit",
+                detail: "Question: PR #5870 needs confirmation before merging. What should happen to the merge request?\nReason: superseded by newer pull request commit",
+                card: withdrawnCard, pr: 5870, at: at(17, 18)),
+            archived,
+        ]
+    }
+
     /// A state that has loaded `events` for `filters` through the real request path.
     static func loaded(
         _ events: [ActivityFeedEvent], filters: ActivityFeedFilters = ActivityFeedFilters(),
@@ -118,7 +173,10 @@ enum ActivityFeedComponentScene {
         name: "activity-feed",
         summary: "Activity window: significant events by day, with filters",
         defaultSize: defaultSize,
-        states: ["busy-day", "single", "empty", "error", "filtered", "all-products", "new-events", "disabled"],
+        states: [
+            "busy-day", "single", "empty", "error", "filtered", "all-products", "new-events", "disabled",
+            "question-decisions",
+        ],
         makeView: { context in
             AnyView(makeView(state: context.state ?? "busy-day", size: context.size))
         }
@@ -172,6 +230,8 @@ enum ActivityFeedComponentScene {
             loaded.begin(requestID: "refresh", purpose: .refresh, key: key)
             loaded.receive(ActivityFeedPage(events: busy, nextCursor: nil), requestID: "refresh")
             return loaded
+        case "question-decisions":
+            return ActivityFeedFixtures.loaded(ActivityFeedFixtures.questionDecisions())
         case "disabled":
             var off = ActivityFeedState()
             let key = off.filters.requestKey(selectedProductID: ActivityFeedFixtures.boss.id)

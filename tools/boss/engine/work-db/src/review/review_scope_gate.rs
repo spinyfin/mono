@@ -17,7 +17,7 @@ use boss_protocol::{
 
 /// `created_via` prefix for the child decision chore. Exact
 /// `pr_review:<proposal_id>` lookups for ordinary remediations do not match.
-pub const CREATED_VIA_PREFIX: &str = "pr_review:scope:";
+pub const CREATED_VIA_PREFIX: &str = boss_engine_storage_values::work_item_history::QUESTION_CARD_SCOPE_GATE_PREFIX;
 /// Revision/follow-up minted when the human marks held findings in scope.
 pub const CREATED_VIA_ACCEPTED_PREFIX: &str = "pr_review:scope-accepted:";
 /// Follow-up minted when the human asks for separate work.

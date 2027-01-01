@@ -1,6 +1,8 @@
 use std::collections::HashSet;
 
-use boss_engine_storage_values::work_item_history::{ActivityFeedSnapshot, HistoryAuditRow, HistoryTaskRecord};
+use boss_engine_storage_values::work_item_history::{
+    ActivityFeedSnapshot, HistoryAuditRow, HistoryOperatorQuestionRecord, HistoryTaskRecord,
+};
 use boss_protocol::{ActivityCategory, ActivityFeedQuery, ActivityImportance, WorkItemHistoryEventKind as Kind};
 use serde_json::json;
 
@@ -1120,4 +1122,330 @@ fn merge_endings_use_plain_reasons_in_both_surfaces() {
             );
         }
     }
+}
+
+fn question_card(id: &str, created_via: &str, pr_number: i64) -> HistoryTaskRecord {
+    HistoryTaskRecord::builder()
+        .id(id)
+        .short_id(10)
+        .name("Scope decision for PR #5850: tidy the parser")
+        .kind("chore")
+        .status("archived")
+        .created_at("1790000000")
+        .updated_at("1790000000")
+        .created_via(created_via)
+        .origin_pr_number(pr_number)
+        .product_id("prod")
+        .product_name("Product")
+        .product_slug("product")
+        .build()
+}
+
+fn owner_task(id: &str, name: &str, pr_url: &str) -> HistoryTaskRecord {
+    HistoryTaskRecord::builder()
+        .id(id)
+        .short_id(5850)
+        .name(name)
+        .kind("chore")
+        .status("in_review")
+        .created_at("1790000000")
+        .updated_at("1790000000")
+        .created_via("cli")
+        .pr_url(pr_url)
+        .product_id("prod")
+        .product_name("Product")
+        .product_slug("product")
+        .build()
+}
+
+fn scope_question_json(findings: usize, pr_url: &str) -> String {
+    let items: Vec<serde_json::Value> = (0..findings)
+        .map(|i| json!({"id": format!("f{i}"), "label": format!("Finding {i}")}))
+        .collect();
+    json!({
+        "text": "A review finding goes beyond what PR #5850 set out to do. What should happen to it?",
+        "explanation": "Choose what happens to each finding.",
+        "answer_type": {
+            "kind": "per_item_choice",
+            "items": items,
+            "choices": [
+                "In scope: add to a revision",
+                "Out of scope: drop",
+                "Separate work: propose a follow-up"
+            ],
+            "subject": {
+                "pr_number": 5850,
+                "pr_url": pr_url,
+                "work_item_id": "task_pr",
+                "work_item_name": "Tidy the parser"
+            }
+        }
+    })
+    .to_string()
+}
+
+fn scope_question_record(id: &str, card: &str, findings: usize, answer: Option<&str>) -> HistoryOperatorQuestionRecord {
+    let pr_url = "https://github.com/example/repo/pull/5850";
+    HistoryOperatorQuestionRecord::builder()
+        .id(id)
+        .work_item_id(card)
+        .status(if answer.is_some() { "answered" } else { "open" })
+        .question_json(scope_question_json(findings, pr_url))
+        .answered_by("human")
+        .created_at("1790000001")
+        .maybe_answer_json(answer.map(str::to_owned))
+        .maybe_answered_at(answer.map(|_| "1790000003"))
+        .build()
+}
+
+#[test]
+fn answered_scope_gate_question_is_one_line_with_decision_links_and_answer() {
+    let pr_url = "https://github.com/example/repo/pull/5850";
+    let card = question_card("card", "pr_review:scope:task_pr:prop_1", 5850);
+    let owner = owner_task("task_pr", "Tidy the parser", pr_url);
+    let answer = json!({"kind": "per_item_choice", "choices": {"f0": "Out of scope: drop"}}).to_string();
+    let question = scope_question_record("oq_1", "card", 1, Some(&answer));
+    let rows = vec![
+        HistoryAuditRow {
+            detail: Some(json!({"question_id": "oq_1"}).to_string()),
+            ..row(3, "card", "owner_question", None, Some("answered"))
+        },
+        HistoryAuditRow {
+            actor: "human".into(),
+            basis: "operator_question_archive rpc:answer".into(),
+            reason_code: Some("operator_question_archive".into()),
+            ..row(4, "card", "status", Some("blocked"), Some("archived"))
+        },
+    ];
+    let snap = ActivityFeedSnapshot::builder()
+        .context_rows(rows)
+        .tasks(vec![card, owner])
+        .operator_questions(vec![question])
+        .maybe_scan_first_id(Some(4))
+        .maybe_scan_last_id(Some(3))
+        .build();
+    let feed = build(&snap);
+    assert_eq!(feed.events.len(), 1, "events: {:?}", feed.events);
+    let event = &feed.events[0];
+    assert_eq!(event.event.kind, Kind::DecisionRecorded);
+    assert_eq!(
+        event.event.title,
+        "You answered a question about PR #5850: Out of scope: drop"
+    );
+    assert!(event.event.detail.as_deref().unwrap().contains("Question:"));
+    assert_eq!(event.event.metadata.get("answer"), Some(&json!("Out of scope: drop")));
+    assert!(event.event.metadata.get("question").is_some());
+    assert!(
+        event
+            .event
+            .links
+            .iter()
+            .any(|link| link.kind == boss_protocol::WorkItemHistoryLinkKind::PullRequest && link.target == pr_url)
+    );
+    assert!(
+        event
+            .event
+            .links
+            .iter()
+            .any(|link| { link.kind == boss_protocol::WorkItemHistoryLinkKind::WorkItem && link.target == "task_pr" })
+    );
+    assert!(
+        feed.events
+            .iter()
+            .all(|event| event.event.kind != Kind::WorkItemArchived)
+    );
+}
+
+#[test]
+fn answered_scope_gate_question_with_several_findings_summarises_the_choices() {
+    let card = question_card("card", "pr_review:scope:task_pr:prop_1", 5850);
+    let owner = owner_task(
+        "task_pr",
+        "Tidy the parser",
+        "https://github.com/example/repo/pull/5850",
+    );
+    let answer = json!({
+        "kind": "per_item_choice",
+        "choices": {
+            "f0": "In scope: add to a revision",
+            "f1": "In scope: add to a revision",
+            "f2": "Out of scope: drop"
+        }
+    })
+    .to_string();
+    let question = scope_question_record("oq_1", "card", 3, Some(&answer));
+    let rows = vec![
+        HistoryAuditRow {
+            detail: Some(json!({"question_id": "oq_1"}).to_string()),
+            ..row(3, "card", "owner_question", None, Some("answered"))
+        },
+        HistoryAuditRow {
+            actor: "human".into(),
+            basis: "operator_question_archive rpc:answer".into(),
+            ..row(4, "card", "status", Some("blocked"), Some("archived"))
+        },
+    ];
+    let snap = ActivityFeedSnapshot::builder()
+        .context_rows(rows)
+        .tasks(vec![card, owner])
+        .operator_questions(vec![question])
+        .maybe_scan_first_id(Some(4))
+        .maybe_scan_last_id(Some(3))
+        .build();
+    let feed = build(&snap);
+    assert_eq!(feed.events.len(), 1, "events: {:?}", feed.events);
+    assert_eq!(
+        feed.events[0].event.title,
+        "You answered a question about PR #5850: 2 added to a revision, 1 dropped"
+    );
+    assert_eq!(
+        feed.events[0].event.metadata.get("answers"),
+        Some(&json!({
+            "f0": "In scope: add to a revision",
+            "f1": "In scope: add to a revision",
+            "f2": "Out of scope: drop"
+        }))
+    );
+}
+
+#[test]
+fn withdrawn_merge_decision_question_says_so_with_reason_and_no_archive() {
+    let pr_url = "https://github.com/example/repo/pull/5850";
+    let card = question_card("card", "merge_intent:decision:task_pr:mi_1:abc123", 5850);
+    let owner = owner_task("task_pr", "Tidy the parser", pr_url);
+    let question = HistoryOperatorQuestionRecord::builder()
+        .id("oq_w")
+        .work_item_id("card")
+        .status("withdrawn")
+        .question_json(
+            json!({
+                "text": "PR #5850 needs confirmation before merging. What should happen to the merge request?",
+                "explanation": "Explain.",
+                "answer_type": {
+                    "kind": "multiple_choice",
+                    "choices": ["Merge this pull request", "Leave in review without merging"]
+                }
+            })
+            .to_string(),
+        )
+        .withdrawn_reason("superseded by newer pull request commit")
+        .withdrawn_at("1790000005")
+        .created_at("1790000001")
+        .build();
+    let rows = vec![
+        HistoryAuditRow {
+            detail: Some(
+                json!({
+                    "question_id": "oq_w",
+                    "status": "withdrawn",
+                    "withdrawn_reason": "superseded by newer pull request commit"
+                })
+                .to_string(),
+            ),
+            ..row(5, "card", "owner_question", None, Some("closed"))
+        },
+        HistoryAuditRow {
+            actor: "engine".into(),
+            basis: "merge_intent_decision_retired".into(),
+            reason_code: Some("merge_intent_decision_retired".into()),
+            ..row(6, "card", "status", Some("blocked"), Some("archived"))
+        },
+    ];
+    let snap = ActivityFeedSnapshot::builder()
+        .context_rows(rows)
+        .tasks(vec![card, owner])
+        .operator_questions(vec![question])
+        .maybe_scan_first_id(Some(6))
+        .maybe_scan_last_id(Some(5))
+        .build();
+    let feed = build(&snap);
+    assert_eq!(feed.events.len(), 1, "events: {:?}", feed.events);
+    let event = &feed.events[0];
+    assert_eq!(event.event.kind, Kind::AttentionResolved);
+    assert_eq!(
+        event.event.title,
+        "Question withdrawn about PR #5850: superseded by newer pull request commit"
+    );
+    assert!(
+        event
+            .event
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("superseded by newer pull request commit")
+    );
+    assert!(
+        feed.events
+            .iter()
+            .all(|event| event.event.kind != Kind::WorkItemArchived)
+    );
+}
+
+#[test]
+fn ordinary_archived_task_still_shows_archive_with_reason_and_actor() {
+    let root = HistoryTaskRecord::builder()
+        .id("root")
+        .short_id(1)
+        .name("Real work")
+        .kind("chore")
+        .status("archived")
+        .created_at("1790000000")
+        .updated_at("1790000010")
+        .created_via("cli")
+        .archived_reason("duplicate of the shipped change")
+        .archived_by("manual_status_change")
+        .product_id("prod")
+        .product_name("Product")
+        .product_slug("product")
+        .build();
+    let rows = vec![HistoryAuditRow {
+        actor: "human".into(),
+        basis: "manual_status_change".into(),
+        ..row(1, "root", "status", Some("todo"), Some("archived"))
+    }];
+    let snap = ActivityFeedSnapshot::builder()
+        .context_rows(rows)
+        .tasks(vec![root])
+        .maybe_scan_first_id(Some(1))
+        .maybe_scan_last_id(Some(1))
+        .build();
+    let feed = build(&snap);
+    assert_eq!(feed.events.len(), 1, "events: {:?}", feed.events);
+    let event = &feed.events[0];
+    assert_eq!(event.event.kind, Kind::WorkItemArchived);
+    assert_eq!(event.event.title, "Work item archived");
+    assert_eq!(event.event.detail.as_deref(), Some("duplicate of the shipped change"));
+    assert_eq!(event.event.actor.as_deref(), Some("human"));
+}
+
+#[test]
+fn legacy_answered_question_card_without_answer_row_reads_from_its_archive_row() {
+    let card = question_card("card", "pr_review:scope:task_pr:prop_1", 5850);
+    let owner = owner_task(
+        "task_pr",
+        "Tidy the parser",
+        "https://github.com/example/repo/pull/5850",
+    );
+    let answer = json!({"kind": "per_item_choice", "choices": {"f0": "Out of scope: drop"}}).to_string();
+    let question = scope_question_record("oq_1", "card", 1, Some(&answer));
+    let rows = vec![HistoryAuditRow {
+        actor: "human".into(),
+        changed_at: "1790000003".into(),
+        basis: "manual_status_change".into(),
+        ..row(4, "card", "status", Some("blocked"), Some("archived"))
+    }];
+    let snap = ActivityFeedSnapshot::builder()
+        .context_rows(rows)
+        .tasks(vec![card, owner])
+        .operator_questions(vec![question])
+        .maybe_scan_first_id(Some(4))
+        .maybe_scan_last_id(Some(4))
+        .build();
+    let feed = build(&snap);
+    assert_eq!(feed.events.len(), 1, "events: {:?}", feed.events);
+    assert_eq!(
+        feed.events[0].event.title,
+        "You answered a question about PR #5850: Out of scope: drop"
+    );
+    assert_eq!(feed.events[0].ledger_id, 4);
 }
