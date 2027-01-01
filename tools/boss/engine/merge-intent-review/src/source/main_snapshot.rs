@@ -1,26 +1,20 @@
 use super::*;
 
-/// Collect main's changes from the approved merge base, pinned to one metadata read.
-/// Keep only PR paths before validating text patches, so unrelated binary files do
-/// not prevent a comparison. With `recover` set, main is pinned to the repaired
-/// head's merge base and a capped inventory is completed from the unified diff;
-/// without it, main is pinned to its current tip and a capped inventory fails
-/// closed. Relevant missing patches fail closed either way.
+/// Collect main's changes from the approved merge base to the repaired head's
+/// merge base, pinned to one metadata read. Keep only PR paths before validating
+/// text patches, so unrelated binary files do not prevent a comparison. A capped
+/// inventory is completed from the unified diff. Relevant missing patches fail
+/// closed.
 pub(crate) async fn load_main_snapshot(
     fetcher: &dyn SourceFetcher,
     pr_url: &str,
     comparison: &mut RangeDiff,
-    recover: bool,
 ) -> Result<(), SourceError> {
     let metadata = fetcher.metadata(pr_url).await?;
-    let (repository, base, _) = comparison_endpoints(&metadata, &comparison.before.head, &comparison.after.head)?;
+    let (repository, _, _) = comparison_endpoints(&metadata, &comparison.before.head, &comparison.after.head)?;
     // Compare only main that the engine actually incorporated. A later main tip
     // can contain changes that are absent from this PR and cannot justify it.
-    let base = if recover {
-        comparison.after.merge_base.as_str()
-    } else {
-        base
-    };
+    let base = comparison.after.merge_base.as_str();
     let value = fetcher.compare(repository, &comparison.before.merge_base, base).await?;
     if value.pointer("/merge_base_commit/sha").and_then(Value::as_str) != Some(&comparison.before.merge_base) {
         return Err(SourceError::incomplete(
@@ -34,11 +28,10 @@ pub(crate) async fn load_main_snapshot(
         .chain(&comparison.after.files)
         .flat_map(|file| std::iter::once(file.path.as_str()).chain(file.previous_path.as_deref()))
         .collect();
-    if recover
-        && value
-            .get("files")
-            .and_then(Value::as_array)
-            .is_some_and(|files| files.len() >= 300)
+    if value
+        .get("files")
+        .and_then(Value::as_array)
+        .is_some_and(|files| files.len() >= 300)
     {
         comparison.current_main =
             Some(load_uncapped_main(fetcher, repository, &value, &comparison.before.merge_base, base, &paths).await?);

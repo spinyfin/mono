@@ -912,7 +912,7 @@ async fn loader_fetches_each_head_against_the_pinned_base() {
         comparison: Ok(diff("base", "@@ -1 +1 @@\n-old\n+new")),
         requests: Mutex::new(vec![]),
     };
-    let result = source::load_using(&fetcher, "url", "approved", "repaired")
+    let result = source::load_verified(&fetcher, None, "url", "approved", "repaired")
         .await
         .unwrap();
     assert_eq!(result.before.merge_base, "merge-base-of-approved");
@@ -949,7 +949,7 @@ async fn loader_routes_metadata_and_compare_failures_without_model_calls() {
                 requests: Mutex::new(vec![]),
             };
             let model = reviewer("equivalent", "must not be called", &["src/feature.rs"]);
-            let result = match source::load_using(&fetcher, "url", "approved", "repaired").await {
+            let result = match source::load_verified(&fetcher, None, "url", "approved", "repaired").await {
                 Ok(comparison) => assess_comparison(&comparison, &model).await,
                 Err(err) => from_source_error(err),
             };
@@ -1084,7 +1084,7 @@ async fn needs_review_uses_all_authored_changes_despite_model_file_selection() {
 }
 
 #[test]
-fn missing_main_ends_rebased_changes_inside_the_original_scope() {
+fn outside_scope_explanation_keeps_the_pinned_comparison() {
     let mut comparison = RangeDiff::new(
         source::parse_diff(
             &files_diff("base-old", &[("src/feature.rs", "@@ -1 +1 @@\n-a\n+b")]),
@@ -1097,17 +1097,6 @@ fn missing_main_ends_rebased_changes_inside_the_original_scope() {
         )
         .unwrap(),
     );
-    let Decision::NeedsOwnerJudgement(escalation) = ending::missing_main(&comparison).unwrap() else {
-        panic!("missing main must prevent automatic approval");
-    };
-    let note = escalation.ending.unwrap();
-    assert_eq!(note.reason, boss_protocol::MergeRequestEndReason::MissingMainSnapshot);
-    assert_eq!(note.files, vec!["src/feature.rs"]);
-    assert!(
-        note.comparison.unwrap().files[0]
-            .repaired_patch
-            .contains("@@ -12 +12 @@")
-    );
     comparison.current_main = Some(
         source::parse_diff(
             &files_diff("base-old", &[("src/feature.rs", "@@ -1 +1 @@\n-a\n+upstream")]),
@@ -1115,7 +1104,6 @@ fn missing_main_ends_rebased_changes_inside_the_original_scope() {
         )
         .unwrap(),
     );
-    assert!(ending::missing_main(&comparison).is_none());
     let note = ending::explanation(
         boss_protocol::MergeRequestEndReason::OutsideScope,
         vec![],

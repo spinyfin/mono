@@ -319,9 +319,6 @@ impl LiveRepairReview {
             Ok(comparison) => comparison,
             Err(error) => return self.repair_source_error(error),
         };
-        if let Some(ending) = ending::missing_main(&comparison) {
-            return Ok(ending);
-        }
         if let Some(ending) = ending::outside_scope(&comparison) {
             return Ok(ending);
         }
@@ -1382,6 +1379,8 @@ fn format_explanation(reply: &Reply, authored_files: &[String]) -> String {
 
 #[cfg(test)]
 mod lockfile_tests;
+#[cfg(test)]
+mod main_recovery_tests;
 #[cfg(test)]
 mod omitted_patch_tests;
 #[cfg(test)]

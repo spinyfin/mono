@@ -283,7 +283,7 @@ async fn merge_intent_bounce_reviews_a_newer_automatic_publication_while_review_
 }
 
 #[tokio::test]
-async fn merge_intent_bounce_switch_controls_admission_retries_independently() {
+async fn merge_intent_bounce_admission_retries_without_delta_ai_review() {
     let f = DeltaReviewScene::new(APPROVED, FIXED);
     publish(&f, APPROVED, FIXED);
     reserve_review_pair(&f).await;
@@ -522,7 +522,7 @@ async fn merge_intent_bounce_keeps_findings_revisions_and_later_ci_repairs() {
 }
 
 #[tokio::test]
-async fn merge_intent_bounce_clears_on_approval_and_ignores_stale_note_when_switch_is_off() {
+async fn merge_intent_bounce_clears_on_approval() {
     let f = DeltaReviewScene::new(APPROVED, FIXED);
     publish(&f, APPROVED, FIXED);
     let review = AncestryReview(MergeHeadBounceReason::ReviewedCommitsRewritten);

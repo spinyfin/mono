@@ -624,13 +624,11 @@ async fn regeneration_failure_blocks_with_file_and_tool_reason() {
     );
 }
 
-/// Runtime flag toggling and semantic review co-existence: when both a lockfile
-/// (`pnpm-lock.yaml`) and a Rust source file change across the repair, verified
-/// lockfiles stay out of the oversized patch budget while the model still
-/// reviews the source change, and flipping the flag at runtime switches back to
-/// today's block immediately.
+/// Semantic review co-existence: when both a lockfile (`pnpm-lock.yaml`) and a
+/// Rust source file change across the repair, verified lockfiles stay out of the
+/// oversized patch budget while the model still reviews the source change.
 #[tokio::test]
-async fn verified_package_lockfile_combines_with_semantic_review_and_runtime_flag_flip() {
+async fn verified_package_lockfile_combines_with_semantic_review() {
     let ws = tempfile::tempdir().unwrap();
     std::fs::write(ws.path().join("package.json"), "{\"name\":\"web\"}\n").unwrap();
     let lock_body = "lockfileVersion: '9.0'\npackages: {}\n";

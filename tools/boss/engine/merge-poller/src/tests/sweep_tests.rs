@@ -135,7 +135,7 @@ async fn open_pr_is_reported_ready_for_a_guide_only_with_green_checks_and_no_con
 }
 
 #[tokio::test]
-async fn conflicting_pr_is_reported_ready_when_conflict_waits_on_human_and_flag_is_on() {
+async fn conflicting_pr_is_reported_ready_when_conflict_waits_on_human() {
     use boss_observation_contracts::{OpenPrCiStatus, OpenPrMergeability, OpenPrStatus};
     use boss_work_db::ConflictResolutionInsertInput;
 
