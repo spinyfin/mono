@@ -240,7 +240,7 @@ enum RouterStateFixtures {
             ),
             runningWorkers: 0,
             band: "open",
-            sustainableWorkersMilli: 2_000,
+            sustainableWorkersMilli: nil,
             allowances: []
         )
         return RouterStateReport(

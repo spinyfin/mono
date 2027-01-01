@@ -105,7 +105,7 @@ final class TokenUsageCapacityTests: XCTestCase {
             creditBurnMilliPerWorkerHour: 1_800,
             burnSource: "measured"
         )
-        XCTAssertEqual(RouteCapacityFormatter.usedLabel(kiroWindow), "20.28 / 9,326 credits")
+        XCTAssertEqual(RouteCapacityFormatter.usedLabel(kiroWindow), "0.22% · 20.28 / 9,326 credits")
         XCTAssertEqual(RouteCapacityFormatter.creditAmount(20_280), "20.28")
         XCTAssertEqual(RouteCapacityFormatter.creditAmount(9_326_000), "9,326")
         XCTAssertEqual(RouteCapacityFormatter.workers(milli: 1_500), "1.5")
@@ -140,6 +140,22 @@ final class TokenUsageCapacityTests: XCTestCase {
         let help = try XCTUnwrap(RouteCapacityFormatter.resetHelp(window, now: now, calendar: .current))
         XCTAssertTrue(help.contains("Provider reported"))
         XCTAssertTrue(help.contains("exact reset instant is unknown"))
+
+        // With live data the engine also sends a conservative epoch for a
+        // date-only reset; it must still read as a date, not a clock time.
+        let epoch = RouterStateFixtures.now + 3 * 86_400
+        let bounded = RouterStateFixtures.window(
+            id: "plan-credits",
+            resetsAtEpochS: epoch,
+            resetsAtDate: "2027-01-01",
+            resetIsBound: true
+        )
+        let date = try XCTUnwrap(FriendlyDate.parse(epochSeconds: epoch))
+        XCTAssertEqual(
+            RouteCapacityFormatter.resetLine(bounded, now: now, calendar: .current),
+            "Resets by " + FriendlyDate.dateOnly(date, now: now, calendar: .current)
+        )
+        XCTAssertFalse(RouteCapacityFormatter.resetLine(bounded, now: now, calendar: .current).contains(":"))
     }
 
     func testCreditCoverageNamesTheFundedMechanism() {
@@ -151,18 +167,21 @@ final class TokenUsageCapacityTests: XCTestCase {
             RouteCapacityFormatter.creditCoverageLine(claude),
             "Claude usage credits: covering plan windows"
         )
-        let unavailable = RouterStateFixtures.driver(
+        // An enabled switch with exhausted, stale or missing credits arrives
+        // as false/false, the same as a switch that is off.
+        let uncovered = RouterStateFixtures.driver(
             "claude",
-            creditCoverage: RouteCreditCoverage(enabled: true, available: false)
+            creditCoverage: RouteCreditCoverage(enabled: false, available: false)
         )
         XCTAssertEqual(
-            RouteCapacityFormatter.creditCoverageLine(unavailable),
-            "Claude usage credits: enabled, no usable credits"
+            RouteCapacityFormatter.creditCoverageLine(uncovered),
+            "Claude usage credits: not covering plan windows"
         )
+        // Antigravity sends no entry at all when there is nothing to report.
         let agy = RouterStateFixtures.driver("agy")
         XCTAssertEqual(
             RouteCapacityFormatter.creditCoverageLine(agy),
-            "Antigravity AI credits: no coverage"
+            "Antigravity AI credits: not covering plan windows"
         )
         let bedrock = RouterStateFixtures.driver("bedrock")
         XCTAssertNil(RouteCapacityFormatter.creditCoverageLine(bedrock))
@@ -213,14 +232,15 @@ final class TokenUsageCapacityTests: XCTestCase {
     }
 
     func testSingleDriverClassesAreRenderedFromTheReport() {
-        let classes = [
+        var report = RouterStateFixtures.empty()
+        report.singleDriverClasses = [
             RouteSingleDriverClass(workClass: "review_guide", driver: "bedrock"),
             RouteSingleDriverClass(workClass: "custom_future_class", driver: "kiro"),
         ]
-        XCTAssertEqual(classes.map { RouteFormatter.workClassLabel($0.workClass) },
-                       ["Review guide", "Custom Future Class"])
-        XCTAssertEqual(classes.map { RouteFormatter.driverLabel($0.driver) },
-                       ["Bedrock", "Kiro"])
+        XCTAssertEqual(RouteCapacityFormatter.singleDriverClassRows(in: report), [
+            RouteSingleDriverClassRow(id: "review_guide", workClass: "Review guide", driver: "Bedrock"),
+            RouteSingleDriverClassRow(id: "custom_future_class", workClass: "Custom Future Class", driver: "Kiro"),
+        ])
     }
 
     func testRequestSendsRouterStateAndIgnoresStaleReplies() throws {

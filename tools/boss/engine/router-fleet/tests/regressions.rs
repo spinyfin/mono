@@ -18,6 +18,26 @@ fn covered(fleet: &FleetSnapshot, driver: &str) -> bool {
         .is_some_and(DriverCreditCoverage::covers_plan_window)
 }
 
+fn reported_coverage(fleet: &FleetSnapshot, driver: &str) -> Option<(bool, bool)> {
+    router_state(fleet, &Policy::default())
+        .drivers
+        .into_iter()
+        .find(|state| state.driver == driver)
+        .unwrap()
+        .credit_coverage
+        .map(|coverage| (coverage.enabled, coverage.available))
+}
+
+#[test]
+fn missing_credit_observations_are_reported_as_not_covering() {
+    // Both switches default on; nothing has been probed.
+    let fleet = load_fleet_snapshot(&open_db(), 1_700_000_000).unwrap();
+    for driver in ["claude", "codex"] {
+        assert_eq!(reported_coverage(&fleet, driver), Some((false, false)), "{driver}");
+    }
+    assert_eq!(reported_coverage(&fleet, "grok"), None);
+}
+
 fn candidate_among_enabled(fleet: &FleetSnapshot, driver: &str) -> Candidate {
     let request = RouteRequest::builder()
         .work_item_id("snapshot-regression")
@@ -108,6 +128,13 @@ fn funded_exhausted_allowances_route_but_disabled_stale_or_refused_ones_do_not()
         );
         let stale = load_fleet_snapshot(&db, now + 3_601).unwrap();
         assert!(!covered(&stale, driver), "{driver}");
+        // The switch is on here, yet the report cannot say so: stale credits
+        // arrive as false/false, or as no entry for Antigravity.
+        let reported = reported_coverage(&stale, driver);
+        assert!(
+            matches!(reported, None | Some((false, false))),
+            "{driver}: {reported:?}"
+        );
         assert_eq!(candidate(&stale, driver).verdict, Verdict::Rejected);
         let raw = format!(
             r#"{{"{driver}":{{"provider_message":"credits exhausted","until_epoch_s":{},"source":{{"FailedRun":{{"execution_id":"refused-run"}}}},"reset_reported":true,"refusal_on_credits":true}}}}"#,

@@ -817,6 +817,11 @@ struct TokenUsageWindow: View {
                     title: \.title
                 )
                 .frame(width: 720)
+                Spacer(minLength: 0)
+            }
+            // The view picker takes most of the minimum window width, so the
+            // range and the tab's controls sit on their own row.
+            HStack(spacing: 10) {
                 if tab != .capacity {
                     NativeSegmentedPicker(
                         "Range",
@@ -825,14 +830,6 @@ struct TokenUsageWindow: View {
                         title: \.title
                     )
                     .frame(width: 320)
-                    if range == .custom {
-                        DatePicker("From", selection: $customSince, displayedComponents: [.date, .hourAndMinute])
-                            .labelsHidden()
-                        Text("–")
-                            .foregroundStyle(.secondary)
-                        DatePicker("To", selection: $customUntil, displayedComponents: [.date, .hourAndMinute])
-                            .labelsHidden()
-                    }
                 }
                 Spacer()
                 if tab == .breakdown {
@@ -850,6 +847,16 @@ struct TokenUsageWindow: View {
                 .buttonStyle(.borderless)
                 .disabled(!chatModel.isConnected)
                 .help(chatModel.isConnected ? "Refresh token usage" : "Waiting for engine connection")
+            }
+            if tab != .capacity && range == .custom {
+                HStack(spacing: 10) {
+                    DatePicker("From", selection: $customSince, displayedComponents: [.date, .hourAndMinute])
+                        .labelsHidden()
+                    Text("–")
+                        .foregroundStyle(.secondary)
+                    DatePicker("To", selection: $customUntil, displayedComponents: [.date, .hourAndMinute])
+                        .labelsHidden()
+                }
             }
             if tab.usesStageBreakdown {
                 HStack {

@@ -1475,3 +1475,29 @@ fn credit_funded_plan_windows_are_not_holds() {
         assert_eq!(cand.rejection, Some(Rejection::Held), "{name} real hold must win");
     }
 }
+
+#[test]
+fn router_state_reports_each_drivers_credit_coverage() {
+    // Distinct values so that swapped or dropped fields are caught.
+    let mut covered = enabled();
+    covered.credit_coverage = Some(DriverCreditCoverage {
+        enabled: true,
+        available: false,
+    });
+    let report = router_state(
+        &fleet_with(1_000, &[("claude", covered), ("bedrock", enabled())]),
+        &Policy::default(),
+    );
+    let coverage = |slug: &str| {
+        report
+            .drivers
+            .iter()
+            .find(|driver| driver.driver == slug)
+            .unwrap()
+            .credit_coverage
+            .as_ref()
+            .map(|c| (c.enabled, c.available))
+    };
+    assert_eq!(coverage("claude"), Some((true, false)));
+    assert_eq!(coverage("bedrock"), None);
+}

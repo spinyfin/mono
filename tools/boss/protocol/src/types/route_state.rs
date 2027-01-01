@@ -48,10 +48,12 @@ pub struct RouteConcurrencyCap {
     pub reason: Option<String>,
 }
 
-/// Fresh credit-coverage state projected from `work-db` for drivers whose
-/// plan windows can be covered by funded usage credits. Mirrors the router's
-/// `DriverCreditCoverage`: `enabled` is the credit-aware switch, `available`
-/// is a fresh usable observation.
+/// Effective credit coverage for drivers whose plan windows can be covered by
+/// funded usage credits, copied from the router's `DriverCreditCoverage`.
+/// `work-db` stores one answer (credit-aware switch on, observation fresh and
+/// credits usable), so the engine sends that same value in both fields.
+/// Neither field alone reports the switch: `false` can mean the switch is off
+/// or the credits are exhausted, stale or missing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouteCreditCoverage {
     pub enabled: bool,

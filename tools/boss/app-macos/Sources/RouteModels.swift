@@ -619,6 +619,13 @@ struct RouteSingleDriverClass: Codable, Equatable, Identifiable, Sendable {
 
 /// Display strings for the Capacity tab. The engine owns every figure; this
 /// formatter only names them in plain language.
+/// One displayed row of the Capacity tab's single-driver class list.
+struct RouteSingleDriverClassRow: Identifiable, Equatable {
+    let id: String
+    let workClass: String
+    let driver: String
+}
+
 enum RouteCapacityFormatter {
     static func healthLabel(_ raw: String) -> String {
         switch raw {
@@ -730,10 +737,11 @@ enum RouteCapacityFormatter {
         guard hasReading(window) else {
             return window.status == "reset_sentinel" ? "No reset reported" : "No reading"
         }
+        let percent = usedPercent(window.usedBps)
         if let used = window.creditsUsedMilli, let total = window.creditsTotalMilli, total > 0 {
-            return "\(creditAmount(used)) / \(creditAmount(total)) credits"
+            return "\(percent) · \(creditAmount(used)) / \(creditAmount(total)) credits"
         }
-        return usedPercent(window.usedBps)
+        return percent
     }
 
     static func workers(milli: UInt32?) -> String {
@@ -833,6 +841,10 @@ enum RouteCapacityFormatter {
         }
     }
 
+    static func coversPlanWindows(_ driver: RouteDriverState) -> Bool {
+        driver.creditCoverage.map { $0.enabled && $0.available } ?? false
+    }
+
     static func creditCoverageLine(_ driver: RouteDriverState) -> String? {
         let name: String
         switch driver.driver {
@@ -841,16 +853,23 @@ enum RouteCapacityFormatter {
         case "agy", "agy-3p": name = "Antigravity AI credits"
         default: name = "Funded credits"
         }
-        guard let coverage = driver.creditCoverage else {
-            return hasCreditMechanism(driver.driver) ? "\(name): no coverage" : nil
+        guard driver.creditCoverage != nil || hasCreditMechanism(driver.driver) else { return nil }
+        // The engine sends one effective answer in both fields, so a false
+        // value does not say whether the switch is off or the credits are
+        // exhausted, stale or missing.
+        return coversPlanWindows(driver)
+            ? "\(name): covering plan windows"
+            : "\(name): not covering plan windows"
+    }
+
+    static func singleDriverClassRows(in report: RouterStateReport) -> [RouteSingleDriverClassRow] {
+        report.singleDriverClasses.map {
+            RouteSingleDriverClassRow(
+                id: $0.workClass,
+                workClass: RouteFormatter.workClassLabel($0.workClass),
+                driver: RouteFormatter.driverLabel($0.driver)
+            )
         }
-        if coverage.available {
-            return "\(name): covering plan windows"
-        }
-        if coverage.enabled {
-            return "\(name): enabled, no usable credits"
-        }
-        return "\(name): off"
     }
 
     /// Severity order matching `CapacityBand` in `tools/boss/engine/router/src/decision.rs`.

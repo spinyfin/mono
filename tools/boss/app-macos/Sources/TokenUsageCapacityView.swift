@@ -49,7 +49,7 @@ struct TokenUsageCapacityView: View {
                         driverCard(driver)
                     }
                 }
-                singleDriverClasses(report.singleDriverClasses)
+                singleDriverClasses(RouteCapacityFormatter.singleDriverClassRows(in: report))
             }
             .padding(12)
         }
@@ -99,7 +99,7 @@ struct TokenUsageCapacityView: View {
             if let coverage = RouteCapacityFormatter.creditCoverageLine(driver) {
                 Label(coverage, systemImage: "creditcard")
                     .font(.callout)
-                    .foregroundStyle(driver.creditCoverage?.available == true ? Color.green : Color.secondary)
+                    .foregroundStyle(RouteCapacityFormatter.coversPlanWindows(driver) ? Color.green : Color.secondary)
             }
             if let cap = driver.concurrency {
                 Label(RouteCapacityFormatter.concurrencyLine(cap), systemImage: "square.stack.3d.up")
@@ -202,31 +202,31 @@ struct TokenUsageCapacityView: View {
         .help(RouteCapacityFormatter.resetHelp(window) ?? "")
     }
 
-    private func singleDriverClasses(_ classes: [RouteSingleDriverClass]) -> some View {
+    private func singleDriverClasses(_ rows: [RouteSingleDriverClassRow]) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Single-driver classes")
                 .font(.headline)
-            Text("Policy fit gives these classes exactly one driver, so that driver's outage stops them (invariant I2). This list comes from router state.")
+            Text("Policy fit gives these classes exactly one driver, so that driver's outage stops them.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            if classes.isEmpty {
+            if rows.isEmpty {
                 Text("No class depends on a single driver.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             } else {
                 VStack(alignment: .leading, spacing: 0) {
-                    ForEach(classes) { row in
+                    ForEach(rows) { row in
                         HStack(alignment: .firstTextBaseline) {
-                            Text(RouteFormatter.workClassLabel(row.workClass))
+                            Text(row.workClass)
                             Spacer(minLength: 8)
-                            Text(RouteFormatter.driverLabel(row.driver))
+                            Text(row.driver)
                                 .foregroundStyle(.secondary)
                         }
                         .font(.callout)
                         .padding(.vertical, 4)
-                        .accessibilityIdentifier("token-usage-capacity-class-\(row.workClass)")
-                        if row.id != classes.last?.id {
+                        .accessibilityIdentifier("token-usage-capacity-class-\(row.id)")
+                        if row.id != rows.last?.id {
                             Divider()
                         }
                     }
