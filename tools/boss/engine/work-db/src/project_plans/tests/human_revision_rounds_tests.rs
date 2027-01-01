@@ -2,7 +2,8 @@ use super::*;
 use boss_protocol::{
     CREATED_VIA_DOC_COMMENT_PREFIX, CREATED_VIA_MAC_APP, CREATED_VIA_PR_REVIEW_PREFIX,
     DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS, GatekeeperEventState, GatekeeperResolution, OperatorQuestionStatus,
-    ProjectPlanReviewStatus, ProjectPlanReviewVerdict,
+    ProjectPlanConvergence, ProjectPlanConvergenceSummary, ProjectPlanReviewStatus, ProjectPlanReviewVerdict,
+    ProjectPlanSimplerApproach,
 };
 
 fn design_revision_with_origin(db: &WorkDb, design: &str, created_via: &str) -> (String, String) {
@@ -59,6 +60,35 @@ fn request_changes(db: &WorkDb, design: &str, finding: &str) {
             verdict: ProjectPlanReviewVerdict::RequestChanges,
             findings: vec![finding.to_owned()],
             question: None,
+        },
+    )
+    .unwrap();
+}
+
+fn escalate_at_cap(db: &WorkDb, design: &str, finding: &str) {
+    let binding = claim_review_event(db, design);
+    db.resolve_structured_gatekeeper_event(
+        &binding,
+        &review_outcome(finding),
+        GatekeeperResolution::ProjectPlanConvergenceEscalation {
+            assessment: ProjectPlanConvergence {
+                trend: "Review keeps finding gaps.".into(),
+                cause: "The plan grows without closing findings.".into(),
+                cost_assessment: "Existing coverage is enough for the remaining work.".into(),
+                simpler_approach: Some(ProjectPlanSimplerApproach {
+                    description: "Keep the change small.".into(),
+                    gives_up: "Extra coverage.".into(),
+                    dropped_requirement: "Full coverage.".into(),
+                }),
+                no_simpler_approach: None,
+                summary: Some(ProjectPlanConvergenceSummary {
+                    cause: "The plan keeps growing.".into(),
+                    approach: Some("Keep the change small.".into()),
+                    gives_up: Some("Extra coverage.".into()),
+                    no_simpler_approach: None,
+                }),
+            },
+            findings: vec![finding.to_owned()],
         },
     )
     .unwrap();
@@ -155,7 +185,12 @@ fn three_failed_rounds_inside_one_person_requested_revision_still_ask_the_owner(
             &plan(&format!("Human attempt {round}")),
             &format!("human-{round}"),
         );
-        request_changes(&db, &design, &format!("Human round {round} still bundled."));
+        let finding = format!("Human round {round} still bundled.");
+        if round < DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS {
+            request_changes(&db, &design, &finding);
+        } else {
+            escalate_at_cap(&db, &design, &finding);
+        }
         let stored = db.project_plan_for_design_task(&design).unwrap().unwrap();
         if round < DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS {
             assert_eq!(stored.review.status, ProjectPlanReviewStatus::ChangesRequested);
@@ -185,7 +220,7 @@ fn engine_created_revision_does_not_reset_the_round_count() {
         "engine-created revisions must keep the existing cap"
     );
 
-    request_changes(&db, &design, "Still bundled after the review-findings revision.");
+    escalate_at_cap(&db, &design, "Still bundled after the review-findings revision.");
     let after = db.project_plan_for_design_task(&design).unwrap().unwrap();
     assert_eq!(after.review.status, ProjectPlanReviewStatus::Escalated);
     assert!(after.review.escalation_question_id.is_some());
@@ -264,7 +299,7 @@ fn kill_switch_off_keeps_counting_toward_the_same_cap() {
     let pending = db.project_plan_for_design_task(&design).unwrap().unwrap();
     assert_eq!(pending.review.round, DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS);
 
-    request_changes(&db, &design, "Findings after the owner-requested change.");
+    escalate_at_cap(&db, &design, "Findings after the owner-requested change.");
     let after = db.project_plan_for_design_task(&design).unwrap().unwrap();
     assert_eq!(after.review.status, ProjectPlanReviewStatus::Escalated);
 }
@@ -285,7 +320,11 @@ fn advance_to_round_three_escalation(db: &WorkDb, design: &str, execution: &str)
             &plan(&format!("Draft {round}")),
             &format!("orig-{round}"),
         );
-        request_changes(db, design, &format!("Fix round {round}"));
+        if round < DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS {
+            request_changes(db, design, &format!("Fix round {round}"));
+        } else {
+            escalate_at_cap(db, design, &format!("Fix round {round}"));
+        }
     }
     let stored = db.project_plan_for_design_task(design).unwrap().unwrap();
     assert_eq!(stored.review.status, ProjectPlanReviewStatus::Escalated);
