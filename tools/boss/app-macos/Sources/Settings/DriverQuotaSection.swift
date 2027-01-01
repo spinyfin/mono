@@ -461,7 +461,30 @@ extension DriverQuotaSnapshot {
 /// "Checked …" line, and the engine's throttle decision is surfaced rather
 /// than leaving a reader who pressed Refresh wondering why nothing moved.
 struct DriverQuotaSection: View {
-    @EnvironmentObject private var chatModel: ChatViewModel
+    var body: some View {
+        WindowScopedOrLegacyModel {
+            DriverQuotaSectionBody()
+        }
+    }
+
+    static func resolvedPacing(
+        driver: String,
+        routing: DriverEffectiveRouting,
+        quota: DriverQuotaSnapshot
+    ) -> DriverPacingStatus? {
+        DriverQuotaSectionBody.resolvedPacing(driver: driver, routing: routing, quota: quota)
+    }
+
+    static let staleThreshold: TimeInterval = DriverQuotaSectionBody.staleThreshold
+
+    static func roster(from snapshot: DriverQuotaSnapshot) -> [DriverQuotaEntry] {
+        DriverQuotaSectionBody.roster(from: snapshot)
+    }
+}
+
+private struct DriverQuotaSectionBody: View {
+    @EnvironmentObject private var source: SettingsModelSource
+    private var chatModel: ChatViewModel { source.model }
 
     /// Re-rendered once a minute so "Checked 4 min ago" does not sit there
     /// claiming to be fresh while the pane stays open.

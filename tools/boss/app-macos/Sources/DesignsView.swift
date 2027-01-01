@@ -774,6 +774,29 @@ struct AsyncMarkdownViewerView: View {
     }
 }
 
+/// The async viewer observes the window-scoped model, so its markdown
+/// navigation modifier takes the chat model as a plain value instead of
+/// observing `ChatViewModel` through the environment.
+private struct AsyncMarkdownRepositoryNavigation: ViewModifier {
+    let ref: DesignDocRef?
+    let model: ChatViewModel
+    @Environment(\.openWindow) private var openWindow
+
+    func body(content: Content) -> some View {
+        content.environment(\.markdownRepositoryContext, ref.map { ref in
+            MarkdownRepositoryContext(ref: ref) { url, fragment in
+                var next = ref
+                next.path = String(url.path.dropFirst())
+                model.openDesignDocViaEngine(
+                    ref: next, title: next.fileName, artifact: nil, projectShortID: "",
+                    fragment: fragment
+                )
+                openWindow(id: "async-markdown-viewer")
+            }
+        })
+    }
+}
+
 private struct AsyncMarkdownViewerScoped: View {
     let vm: AsyncMarkdownViewerViewModel
     @EnvironmentObject private var windowModel: WindowScopedModel
@@ -842,7 +865,7 @@ private struct AsyncMarkdownViewerScoped: View {
                         collapsedByDefaultHeadings: vm.collapsedByDefaultHeadings,
                         onToggleTask: task.flatMap { chatModel.checklistToggle(for: $0) }
                     )
-                    .modifier(RepositoryMarkdownNavigation(ref: chatModel.pendingAsyncViewerRef))
+                    .modifier(AsyncMarkdownRepositoryNavigation(ref: chatModel.pendingAsyncViewerRef, model: chatModel))
                 }
                 // .id() forces SwiftUI to destroy and recreate MarkdownViewerView on each
                 // content load, so .onAppear fires even when the window is reused across

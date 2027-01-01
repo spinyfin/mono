@@ -11,7 +11,9 @@ import SwiftUI
 /// persisted to the OS Keychain engine-side; this pane never stores or logs
 /// it itself. Mirrors `EngineConfigPane`'s ANTHROPIC_API_KEY control.
 struct TrunkSettingsPane: View {
-    @EnvironmentObject private var chatModel: ChatViewModel
+    @EnvironmentObject private var windowModel: WindowScopedModel
+
+    private var chatModel: ChatViewModel { windowModel.model }
 
     /// SecureField draft — never persisted, cleared on save.
     @State private var tokenDraft: String = ""

@@ -35,17 +35,14 @@ enum WindowVisibility {
     }
 }
 
-/// ChatViewModel without observing `objectWillChange`. Window-scoped views
-/// observe [[WindowScopedModel]] and read the model through this key, so a
-/// hidden window's cards do not subscribe to the whole app model.
-private struct UnobservedChatViewModelKey: EnvironmentKey {
-    static let defaultValue: ChatViewModel? = nil
+private struct WindowScopedModelKey: EnvironmentKey {
+    static let defaultValue: WindowScopedModel? = nil
 }
 
 extension EnvironmentValues {
-    var unobservedChatViewModel: ChatViewModel? {
-        get { self[UnobservedChatViewModelKey.self] }
-        set { self[UnobservedChatViewModelKey.self] = newValue }
+    var windowScopedModel: WindowScopedModel? {
+        get { self[WindowScopedModelKey.self] }
+        set { self[WindowScopedModelKey.self] = newValue }
     }
 }
 
@@ -69,18 +66,26 @@ struct WindowVisibilityProbe: NSViewRepresentable {
     }
 
     static func dismantleNSView(_ probe: Probe, coordinator: ()) {
-        probe.stopObserving()
+        probe.dismantle()
     }
 
     final class Probe: NSView {
         var onChange: (@MainActor (Bool) -> Void)?
         private var tokens: [NSObjectProtocol] = []
         private var observations: [NSKeyValueObservation] = []
+        private var hasBeenAttached = false
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             stopObserving()
-            guard let window else { return }
+            guard let window else {
+                if hasBeenAttached {
+                    onChange?(false)
+                }
+                return
+            }
+            let wasAttached = hasBeenAttached
+            hasBeenAttached = true
             let center = NotificationCenter.default
             let windowNames: [Notification.Name] = [
                 NSWindow.didChangeOcclusionStateNotification,
@@ -105,9 +110,17 @@ struct WindowVisibilityProbe: NSViewRepresentable {
                     MainActor.assumeIsolated { self?.report() }
                 },
             ]
-            if window.isVisible {
+            if window.isVisible || wasAttached {
                 report()
             }
+        }
+
+        func dismantle() {
+            if hasBeenAttached {
+                onChange?(false)
+                hasBeenAttached = false
+            }
+            stopObserving()
         }
 
         func stopObserving() {
@@ -197,17 +210,19 @@ struct WindowScopedContent<Content: View, Identity: Equatable>: View, @MainActor
         self.model = model
         self.identity = identity
         self.content = content
-        let scope = WindowScopedModel(model: model)
-        if let extra {
-            scope.observeAny(extra)
-        }
-        _scope = StateObject(wrappedValue: scope)
+        _scope = StateObject(wrappedValue: {
+            let scope = WindowScopedModel(model: model)
+            if let extra {
+                scope.observeAny(extra)
+            }
+            return scope
+        }())
     }
 
     var body: some View {
         content()
             .environmentObject(scope)
-            .environment(\.unobservedChatViewModel, model)
+            .environment(\.windowScopedModel, scope)
             .background(
                 WindowVisibilityProbe { visible in
                     scope.setWindowVisible(visible)
@@ -229,6 +244,88 @@ extension WindowScopedContent where Identity == Bool {
         @ViewBuilder content: @escaping () -> Content
     ) {
         self.init(model: model, identity: true, extra: extra, content: content)
+    }
+}
+
+/// Supplies a Settings view with the window-scoped chat model when hosted in
+/// the real Settings window, or with a directly injected `ChatViewModel` in
+/// component captures and hosted tests. Observers subscribe to the source so a
+/// hidden window's content stops redrawing and a visible one stays current.
+@MainActor
+final class SettingsModelSource: ObservableObject {
+    let model: ChatViewModel
+    private var subscription: AnyCancellable?
+
+    init(windowModel: WindowScopedModel) {
+        self.model = windowModel.model
+        subscription = windowModel.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
+    }
+
+    init(chatModel: ChatViewModel) {
+        self.model = chatModel
+        subscription = chatModel.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
+    }
+}
+
+struct WindowScopedOrLegacyModel<Content: View>: View {
+    @Environment(\.windowScopedModel) private var windowModel
+    private let content: () -> Content
+
+    init(@ViewBuilder content: @escaping () -> Content) {
+        self.content = content
+    }
+
+    var body: some View {
+        if let windowModel {
+            ScopedModelSourceHost(windowModel: windowModel, content: content)
+        } else {
+            LegacyModelSourceHost(content: content)
+        }
+    }
+}
+
+private struct ScopedModelSourceHost<Content: View>: View {
+    @StateObject private var source: SettingsModelSource
+    private let content: () -> Content
+
+    init(windowModel: WindowScopedModel, @ViewBuilder content: @escaping () -> Content) {
+        _source = StateObject(wrappedValue: SettingsModelSource(windowModel: windowModel))
+        self.content = content
+    }
+
+    var body: some View {
+        content().environmentObject(source)
+    }
+}
+
+private struct LegacyModelSourceHost<Content: View>: View {
+    @EnvironmentObject private var chatModel: ChatViewModel
+    private let content: () -> Content
+
+    init(@ViewBuilder content: @escaping () -> Content) {
+        self.content = content
+    }
+
+    var body: some View {
+        LegacyChatModelSourceHost(chatModel: chatModel, content: content)
+    }
+}
+
+private struct LegacyChatModelSourceHost<Content: View>: View {
+    @StateObject private var source: SettingsModelSource
+    private let content: () -> Content
+
+    init(chatModel: ChatViewModel, @ViewBuilder content: @escaping () -> Content) {
+        _source = StateObject(wrappedValue: SettingsModelSource(chatModel: chatModel))
+        self.content = content
+    }
+
+    var body: some View {
+        content().environmentObject(source)
     }
 }
 

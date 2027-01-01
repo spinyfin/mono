@@ -36,7 +36,16 @@ struct BedrockWorkersState: Equatable, Sendable {
 /// Settings > Engine > driver traffic: the Bedrock concurrency block under the
 /// shares. An engine that does not report a maximum gets the read-only note.
 struct BedrockConcurrencyControls: View {
-    @EnvironmentObject private var chatModel: ChatViewModel
+    var body: some View {
+        WindowScopedOrLegacyModel {
+            BedrockConcurrencyControlsBody()
+        }
+    }
+}
+
+private struct BedrockConcurrencyControlsBody: View {
+    @EnvironmentObject private var source: SettingsModelSource
+    private var chatModel: ChatViewModel { source.model }
 
     var body: some View {
         let routing = chatModel.driverEffectiveRouting

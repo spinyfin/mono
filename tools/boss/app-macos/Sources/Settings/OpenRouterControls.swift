@@ -3,7 +3,16 @@ import SwiftUI
 /// Under the driver shares: what OpenRouter's share covers, and whether
 /// automatic routing uses it at all.
 struct OpenRouterShareNote: View {
-    @EnvironmentObject private var chatModel: ChatViewModel
+    var body: some View {
+        WindowScopedOrLegacyModel {
+            OpenRouterShareNoteBody()
+        }
+    }
+}
+
+private struct OpenRouterShareNoteBody: View {
+    @EnvironmentObject private var source: SettingsModelSource
+    private var chatModel: ChatViewModel { source.model }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -23,7 +32,16 @@ struct OpenRouterShareNote: View {
 /// dollar limit. The engine owns the figures and the rules; these views show
 /// them and send changes.
 struct OpenRouterControls: View {
-    @EnvironmentObject private var chatModel: ChatViewModel
+    var body: some View {
+        WindowScopedOrLegacyModel {
+            OpenRouterControlsBody()
+        }
+    }
+}
+
+private struct OpenRouterControlsBody: View {
+    @EnvironmentObject private var source: SettingsModelSource
+    private var chatModel: ChatViewModel { source.model }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -57,7 +75,8 @@ private struct OpenRouterNotice: View {
 }
 
 private struct OpenRouterWorkersControl: View {
-    @EnvironmentObject private var chatModel: ChatViewModel
+    @EnvironmentObject private var source: SettingsModelSource
+    private var chatModel: ChatViewModel { source.model }
     let setting: OpenRouterMaxWorkersSetting
 
     var body: some View {
@@ -82,7 +101,8 @@ private struct OpenRouterWorkersControl: View {
 }
 
 private struct OpenRouterWeeklyBudgetControl: View {
-    @EnvironmentObject private var chatModel: ChatViewModel
+    @EnvironmentObject private var source: SettingsModelSource
+    private var chatModel: ChatViewModel { source.model }
 
     private var budget: OpenRouterWeeklyBudgetStatus? {
         chatModel.driverEffectiveRouting.openrouterBudget

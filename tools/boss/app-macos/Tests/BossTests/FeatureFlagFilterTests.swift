@@ -617,7 +617,7 @@ final class FeatureFlagFilterTests: XCTestCase {
     func testProductionFlagRowsUseASharedClockAndDoNotFormatTooltips() throws {
         let model = ChatViewModel(socketPath: "/tmp/boss-flag-clock-\(UUID().uuidString).sock")
         model.featureFlags = Array(BossFeatureFlagsCapture.fixtureFlags.prefix(4))
-        let store = FeatureFlagsStore(model: model)
+        let store = FeatureFlagsStore(model: model, clockInterval: 0.05)
         FeatureFlagsPageDiagnostics.reset()
         FeatureFlagDuration.resetTooltipCallCount()
         let host = NSHostingView(rootView: FeatureFlagsPage(
@@ -640,17 +640,32 @@ final class FeatureFlagFilterTests: XCTestCase {
         pumpRunLoop()
         XCTAssertGreaterThan(FeatureFlagsPageDiagnostics.rowEvaluations, 0)
         XCTAssertGreaterThan(FeatureFlagsPageDiagnostics.durationLabelEvaluations, 0)
-        XCTAssertEqual(FeatureFlagsPageDiagnostics.perRowClockInstalls, 0,
-                       "production rows must not install a TimelineView clock")
         XCTAssertEqual(FeatureFlagDuration.tooltipCallCount, 0,
                        "evaluating rows must not format the hover tooltip")
 
+        // With the shared clock stopped, advancing time past its shortened
+        // period is not a store publish, so neither rows nor labels re-evaluate.
         FeatureFlagsPageDiagnostics.reset()
-        store.setNowForTesting(store.now.addingTimeInterval(120))
+        FeatureFlagDuration.resetTooltipCallCount()
+        store.setWindowVisible(false)
+        XCTAssertFalse(store.clockIsRunningForTesting)
+        pumpRunLoop(0.2)
+        XCTAssertEqual(FeatureFlagsPageDiagnostics.rowEvaluations, 0,
+                       "time passing without a store publish must not re-evaluate rows")
+        XCTAssertEqual(FeatureFlagsPageDiagnostics.durationLabelEvaluations, 0,
+                       "time passing without a store publish must not re-evaluate duration labels")
+        XCTAssertEqual(FeatureFlagDuration.tooltipCallCount, 0)
+        store.tickClockForTesting(store.now.addingTimeInterval(120))
         pumpRunLoop()
+        XCTAssertEqual(FeatureFlagsPageDiagnostics.durationLabelEvaluations, 0,
+                       "a hidden store's clock tick must not publish")
+
+        store.setWindowVisible(true)
+        pumpRunLoop()
+        XCTAssertGreaterThan(FeatureFlagsPageDiagnostics.rowEvaluations, 0,
+                             "returning to the store refreshes rows")
         XCTAssertGreaterThan(FeatureFlagsPageDiagnostics.durationLabelEvaluations, 0,
-                             "advancing the shared clock still refreshes duration labels")
-        XCTAssertEqual(FeatureFlagsPageDiagnostics.perRowClockInstalls, 0)
+                             "returning to the store refreshes duration labels")
         XCTAssertEqual(FeatureFlagDuration.tooltipCallCount, 0)
     }
 
@@ -704,7 +719,6 @@ final class FeatureFlagFilterTests: XCTestCase {
         WindowVisibility.ping(window)
         pumpRunLoop()
         XCTAssertGreaterThan(FeatureFlagsPageDiagnostics.rowEvaluations, 0)
-        XCTAssertEqual(FeatureFlagsPageDiagnostics.perRowClockInstalls, 0)
         XCTAssertEqual(FeatureFlagDuration.tooltipCallCount, 0)
 
         func mutateFlagsAndUnrelatedState() {
@@ -723,46 +737,145 @@ final class FeatureFlagFilterTests: XCTestCase {
             model.workErrorMessage = "hidden update"
         }
 
-        window.orderOut(nil)
-        XCTAssertFalse(window.isVisible)
-        settleHidden(window)
-        mutateFlagsAndUnrelatedState()
-        pumpRunLoop()
-        XCTAssertEqual(FeatureFlagsPageDiagnostics.rowEvaluations, 0,
-                       "orderOut must not evaluate flag rows")
-        XCTAssertEqual(FeatureFlagsPageDiagnostics.durationLabelEvaluations, 0)
-        XCTAssertEqual(FeatureFlagDuration.tooltipCallCount, 0)
+        func showAndAssertDelivered(_ message: String) {
+            WindowVisibility.resetTestOverrides()
+            window.alphaValue = 0
+            _ = controller.perform(NSSelectorFromString("showWindow:"), with: nil)
+            window.layoutIfNeeded()
+            pumpRunLoop(0.15)
+            XCTAssertTrue(window.isVisible)
+            WindowVisibility.ping(window)
+            pumpRunLoop()
+            FeatureFlagsPageDiagnostics.reset()
+            FeatureFlagDuration.resetTooltipCallCount()
+            mutateFlagsAndUnrelatedState()
+            pumpRunLoop()
+            XCTAssertGreaterThan(FeatureFlagsPageDiagnostics.rowEvaluations, 0, message)
+            XCTAssertGreaterThan(FeatureFlagsPageDiagnostics.durationLabelEvaluations, 0, message)
+            XCTAssertEqual(FeatureFlagDuration.tooltipCallCount, 0, message)
+        }
 
-        WindowVisibility.testAppHidden = true
-        settleHidden(window)
-        mutateFlagsAndUnrelatedState()
-        pumpRunLoop()
-        XCTAssertEqual(FeatureFlagsPageDiagnostics.rowEvaluations, 0,
-                       "an app-hidden Settings window must not evaluate flag rows")
+        func hideWithOnly(_ condition: () -> Void, _ message: String) {
+            condition()
+            pumpRunLoop()
+            settleHidden(window)
+            mutateFlagsAndUnrelatedState()
+            controller.flagStore.tickClockForTesting(controller.flagStore.now.addingTimeInterval(120))
+            pumpRunLoop()
+            XCTAssertEqual(FeatureFlagsPageDiagnostics.rowEvaluations, 0, message)
+            XCTAssertEqual(FeatureFlagsPageDiagnostics.durationLabelEvaluations, 0, message)
+            XCTAssertEqual(FeatureFlagDuration.tooltipCallCount, 0, message)
+        }
 
-        WindowVisibility.testAppHidden = false
-        WindowVisibility.testOcclusionVisible = false
-        settleHidden(window)
-        mutateFlagsAndUnrelatedState()
-        pumpRunLoop()
-        XCTAssertEqual(FeatureFlagsPageDiagnostics.rowEvaluations, 0,
-                       "a fully covered Settings window must not evaluate flag rows")
+        showAndAssertDelivered("the visible Settings window delivers flag updates")
 
-        window.close()
-        settleHidden(window)
+        hideWithOnly({ window.orderOut(nil) }, "orderOut must not evaluate flag rows")
+        showAndAssertDelivered("re-showing after orderOut delivers updates")
+
+        hideWithOnly({
+            WindowVisibility.testAppHidden = true
+            WindowVisibility.ping(window)
+        }, "an app-hidden Settings window must not evaluate flag rows")
+        showAndAssertDelivered("unhiding the app delivers updates")
+
+        WindowVisibility.resetTestOverrides()
+        window.alphaValue = 1
+        WindowVisibility.testOcclusionVisible = true
+        WindowVisibility.ping(window)
+        pumpRunLoop()
+        FeatureFlagsPageDiagnostics.reset()
         mutateFlagsAndUnrelatedState()
         pumpRunLoop()
-        XCTAssertEqual(FeatureFlagsPageDiagnostics.rowEvaluations, 0,
-                       "a closed Settings window must not evaluate flag rows")
+        XCTAssertGreaterThan(FeatureFlagsPageDiagnostics.rowEvaluations, 0,
+                             "an uncovered Settings window delivers flag updates")
+        hideWithOnly({
+            WindowVisibility.testOcclusionVisible = false
+            WindowVisibility.ping(window)
+        }, "a fully covered Settings window must not evaluate flag rows")
+        showAndAssertDelivered("uncovering the Settings window delivers updates")
+
+        hideWithOnly({ window.close() }, "a closed Settings window must not evaluate flag rows")
 
         FeatureFlagsPageDiagnostics.reset()
+        FeatureFlagDuration.resetTooltipCallCount()
         WindowVisibility.resetTestOverrides()
+        window.alphaValue = 0
         _ = controller.perform(NSSelectorFromString("showWindow:"), with: nil)
         window.layoutIfNeeded()
         pumpRunLoop(0.15)
         XCTAssertGreaterThan(FeatureFlagsPageDiagnostics.rowEvaluations, 0,
                              "returning to view delivers the pending flag update")
         XCTAssertEqual(FeatureFlagDuration.tooltipCallCount, 0)
+    }
+
+    @MainActor
+    func testFeatureFlagsClockStopsWhenLeavingFlagsTabAndClosingSettings() throws {
+        let app = NSApplication.shared
+        let oldPolicy = app.activationPolicy()
+        _ = app.setActivationPolicy(.regular)
+        defer { _ = app.setActivationPolicy(oldPolicy) }
+        WindowVisibility.resetTestOverrides()
+        defer { WindowVisibility.resetTestOverrides() }
+
+        let suite = "FeatureFlagTabSwitch.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = ChatViewModel(socketPath: "/tmp/boss-flag-tab-\(UUID().uuidString).sock")
+        model.featureFlags = Array(BossFeatureFlagsCapture.fixtureFlags.prefix(4))
+        let updates = UpdateModel.makeForApp(defaults: defaults)
+        let controller = SettingsWindowController(chatModel: model, updateModel: updates, defaults: defaults)
+        let window = try XCTUnwrap(controller.window)
+        window.alphaValue = 0
+        defer { window.close() }
+        let flagsIndex = try XCTUnwrap(SettingsTab.allCases.firstIndex(of: .flags))
+        let workersIndex = try XCTUnwrap(SettingsTab.allCases.firstIndex(of: .workers))
+        controller.tabs.selectedTabViewItemIndex = flagsIndex
+        _ = controller.perform(NSSelectorFromString("showWindow:"), with: nil)
+        window.layoutIfNeeded()
+        pumpRunLoop(0.15)
+        WindowVisibility.ping(window)
+        pumpRunLoop()
+        XCTAssertTrue(controller.flagStore.isVisibleForTesting)
+        XCTAssertTrue(controller.flagStore.clockIsRunningForTesting)
+        XCTAssertGreaterThan(FeatureFlagsPageDiagnostics.rowEvaluations, 0)
+
+        controller.tabs.selectedTabViewItemIndex = workersIndex
+        pumpRunLoop(0.15)
+        XCTAssertFalse(controller.flagStore.isVisibleForTesting,
+                       "leaving the Flags tab must report the page not visible")
+        XCTAssertFalse(controller.flagStore.clockIsRunningForTesting,
+                       "leaving the Flags tab must stop the shared flag clock")
+        FeatureFlagsPageDiagnostics.reset()
+        model.workErrorMessage = "detached flag update"
+        pumpRunLoop()
+        XCTAssertEqual(FeatureFlagsPageDiagnostics.rowEvaluations, 0,
+                       "a detached Flags tab must not evaluate rows")
+
+        window.close()
+        pumpRunLoop(0.15)
+        XCTAssertFalse(controller.flagStore.isVisibleForTesting)
+        XCTAssertFalse(controller.flagStore.clockIsRunningForTesting)
+
+        controller.tabs.selectedTabViewItemIndex = flagsIndex
+        pumpRunLoop(0.15)
+        FeatureFlagsPageDiagnostics.reset()
+        model.featureFlags = Array(BossFeatureFlagsCapture.fixtureFlags.prefix(3))
+        pumpRunLoop()
+        XCTAssertFalse(controller.flagStore.isVisibleForTesting,
+                       "reattaching a Flags page into a closed window stays hidden")
+        XCTAssertFalse(controller.flagStore.clockIsRunningForTesting)
+        XCTAssertEqual(FeatureFlagsPageDiagnostics.rowEvaluations, 0,
+                       "reattaching into a closed Settings window must not evaluate rows")
+
+        FeatureFlagsPageDiagnostics.reset()
+        WindowVisibility.resetTestOverrides()
+        _ = controller.perform(NSSelectorFromString("showWindow:"), with: nil)
+        window.layoutIfNeeded()
+        pumpRunLoop(0.15)
+        XCTAssertTrue(controller.flagStore.isVisibleForTesting)
+        XCTAssertTrue(controller.flagStore.clockIsRunningForTesting)
+        XCTAssertGreaterThan(FeatureFlagsPageDiagnostics.rowEvaluations, 0,
+                             "reopening Settings must deliver the flag changes")
     }
 
     @MainActor

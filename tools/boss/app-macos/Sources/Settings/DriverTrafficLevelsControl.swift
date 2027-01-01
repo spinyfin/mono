@@ -3,7 +3,16 @@ import SwiftUI
 /// Driver Traffic as Off / A little / Normal / A lot. Percentages come from
 /// the engine; this view sends one driver's level and renders what comes back.
 struct DriverTrafficLevelsControl: View {
-    @EnvironmentObject private var chatModel: ChatViewModel
+    var body: some View {
+        WindowScopedOrLegacyModel {
+            DriverTrafficLevelsControlBody()
+        }
+    }
+}
+
+private struct DriverTrafficLevelsControlBody: View {
+    @EnvironmentObject private var source: SettingsModelSource
+    private var chatModel: ChatViewModel { source.model }
 
     /// Reserved slot so hover preview text cannot shift the grid under the pointer.
     static let captionSlotHeight: CGFloat = 32

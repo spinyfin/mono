@@ -130,33 +130,19 @@ final class SettingsWindowConfiguratorTests: XCTestCase {
         WindowVisibility.resetTestOverrides()
         defer { WindowVisibility.resetTestOverrides() }
 
-        let setting = EngineIntSetting(
-            key: CoordinatorSettingKey.threadInactivityHours,
-            description: "Inactive threads expire.",
-            defaultValue: 72, value: 72, min: 0, max: 720
-        )
-        let host = NSHostingView(rootView: CoordinatorIntSettingRow(
-            title: "Thread Inactivity",
-            setting: setting,
-            singularUnit: "hour",
-            pluralUnit: "hours",
-            isSaving: false,
-            errorMessage: nil,
-            onApply: { _ in },
-            onClearError: {}
-        ).frame(width: 700, height: 80))
-        host.frame = NSRect(x: 0, y: 0, width: 700, height: 80)
-        let window = NSWindow(
-            contentRect: NSRect(x: -10000, y: -10000, width: 700, height: 80),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
-            backing: .buffered,
-            defer: false
-        )
-        window.isReleasedWhenClosed = false
-        window.contentView = host
+        let suite = "SettingsDraftTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = ChatViewModel(socketPath: "/tmp/boss-settings-draft-\(UUID().uuidString).sock")
+        seedWorkerSettings(on: model, inactivityHours: 72)
+        let updates = UpdateModel.makeForApp(defaults: defaults)
+        let controller = SettingsWindowController(chatModel: model, updateModel: updates, defaults: defaults)
+        let window = try XCTUnwrap(controller.window)
         window.alphaValue = 0
         defer { window.close() }
-        _ = window.perform(NSSelectorFromString("makeKeyAndOrderFront:"), with: nil)
+        controller.tabs.selectedTabViewItemIndex = try XCTUnwrap(SettingsTab.allCases.firstIndex(of: .workers))
+        _ = controller.perform(NSSelectorFromString("showWindow:"), with: nil)
+        window.layoutIfNeeded()
         let field = try XCTUnwrap(
             waitForTextField(in: window, identifier: "settings-int-draft"),
             "integer draft field must materialize; identifiers=\(accessibilityIdentifiers(in: window))"
@@ -169,16 +155,115 @@ final class SettingsWindowConfiguratorTests: XCTestCase {
         XCTAssertEqual(field.stringValue, "42")
 
         window.orderOut(nil)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        _ = controller.perform(NSSelectorFromString("showWindow:"), with: nil)
+        WindowVisibility.ping(window)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
         WindowVisibility.testAppHidden = true
         WindowVisibility.ping(window)
         RunLoop.current.run(until: Date().addingTimeInterval(0.05))
         WindowVisibility.testAppHidden = false
         WindowVisibility.ping(window)
-        _ = window.perform(NSSelectorFromString("makeKeyAndOrderFront:"), with: nil)
+        WindowVisibility.resetTestOverrides()
+        _ = controller.perform(NSSelectorFromString("showWindow:"), with: nil)
         WindowVisibility.ping(window)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
         let restored = try XCTUnwrap(waitForTextField(in: window, identifier: "settings-int-draft"))
         XCTAssertEqual(restored.stringValue, "42",
                        "hiding Settings must not re-run onAppear and discard an unapplied draft")
+    }
+
+    func testNonFlagsPaneStopsEvaluatingWhileHiddenOrClosed() throws {
+        let app = NSApplication.shared
+        let oldPolicy = app.activationPolicy()
+        _ = app.setActivationPolicy(.regular)
+        defer { _ = app.setActivationPolicy(oldPolicy) }
+        WindowVisibility.resetTestOverrides()
+        defer { WindowVisibility.resetTestOverrides() }
+
+        let suite = "SettingsPaneVisibilityTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = ChatViewModel(socketPath: "/tmp/boss-settings-pane-\(UUID().uuidString).sock")
+        seedWorkerSettings(on: model, inactivityHours: 72)
+        let updates = UpdateModel.makeForApp(defaults: defaults)
+        let controller = SettingsWindowController(chatModel: model, updateModel: updates, defaults: defaults)
+        let window = try XCTUnwrap(controller.window)
+        window.alphaValue = 0
+        defer { window.close() }
+        controller.tabs.selectedTabViewItemIndex = try XCTUnwrap(SettingsTab.allCases.firstIndex(of: .workers))
+        SettingsPaneDiagnostics.reset()
+        _ = controller.perform(NSSelectorFromString("showWindow:"), with: nil)
+        window.layoutIfNeeded()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.15))
+        WindowVisibility.ping(window)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertGreaterThan(SettingsPaneDiagnostics.workerPaneEvaluations, 0)
+        let initialField = try XCTUnwrap(waitForTextField(in: window, identifier: "settings-int-draft"))
+        XCTAssertEqual(initialField.stringValue, "72")
+
+        window.orderOut(nil)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        SettingsPaneDiagnostics.reset()
+        seedWorkerSettings(on: model, inactivityHours: 48)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(SettingsPaneDiagnostics.workerPaneEvaluations, 0,
+                       "an ordered-out Settings window must not evaluate a non-Flags pane")
+
+        SettingsPaneDiagnostics.reset()
+        _ = controller.perform(NSSelectorFromString("showWindow:"), with: nil)
+        window.layoutIfNeeded()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.15))
+        XCTAssertGreaterThan(SettingsPaneDiagnostics.workerPaneEvaluations, 0)
+        let updatedField = try XCTUnwrap(waitForTextField(in: window, identifier: "settings-int-draft"))
+        XCTAssertEqual(updatedField.stringValue, "48",
+                       "returning to Settings must render the update published while hidden")
+
+        window.close()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        SettingsPaneDiagnostics.reset()
+        seedWorkerSettings(on: model, inactivityHours: 36)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(SettingsPaneDiagnostics.workerPaneEvaluations, 0,
+                       "a closed Settings window must not evaluate a non-Flags pane")
+
+        SettingsPaneDiagnostics.reset()
+        _ = controller.perform(NSSelectorFromString("showWindow:"), with: nil)
+        window.layoutIfNeeded()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.15))
+        XCTAssertGreaterThan(SettingsPaneDiagnostics.workerPaneEvaluations, 0)
+        let reopenedField = try XCTUnwrap(waitForTextField(in: window, identifier: "settings-int-draft"))
+        XCTAssertEqual(reopenedField.stringValue, "36",
+                       "reopening Settings must render updates made while closed")
+    }
+
+    private func seedWorkerSettings(on model: ChatViewModel, inactivityHours: Int64) {
+        model.engineSettings = [
+            EngineSetting(
+                key: "default_pr_draft_mode",
+                description: "Open PRs as drafts by default.",
+                defaultEnabled: true,
+                enabled: true
+            ),
+        ]
+        model.engineIntSettings = [
+            EngineIntSetting(
+                key: CoordinatorSettingKey.threadInactivityHours,
+                description: "Inactive threads expire.",
+                defaultValue: 72,
+                value: inactivityHours,
+                min: 0,
+                max: 720
+            ),
+            EngineIntSetting(
+                key: CoordinatorSettingKey.historyRetentionDays,
+                description: "Days of coordinator chat history kept.",
+                defaultValue: 0,
+                value: 0,
+                min: 0,
+                max: 3650
+            ),
+        ]
     }
 
     private func waitForTextField(in window: NSWindow, identifier: String) -> NSTextField? {

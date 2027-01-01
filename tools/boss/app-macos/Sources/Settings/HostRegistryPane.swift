@@ -5,7 +5,9 @@ import SwiftUI
 /// `bossctl hosts` through the engine's host-registry RPCs so the app is
 /// always a thin client and never writes `state.db` directly.
 struct HostRegistryPane: View {
-    @EnvironmentObject private var chatModel: ChatViewModel
+    @EnvironmentObject private var windowModel: WindowScopedModel
+
+    private var chatModel: ChatViewModel { windowModel.model }
 
     @State private var showAddSheet = false
     @State private var hostToRemove: EngineHost?
@@ -64,7 +66,7 @@ struct HostRegistryPane: View {
         }
         .sheet(isPresented: $showAddSheet) {
             AddHostSheet()
-                .environmentObject(chatModel)
+                .environmentObject(windowModel)
         }
         .confirmationDialog(
             "Remove host \"\(hostToRemove?.hostId ?? "")\"?",
@@ -89,7 +91,9 @@ struct HostRegistryPane: View {
 // ── Host list row ─────────────────────────────────────────────────────────────
 
 private struct HostRow: View {
-    @EnvironmentObject private var chatModel: ChatViewModel
+    @EnvironmentObject private var windowModel: WindowScopedModel
+
+    private var chatModel: ChatViewModel { windowModel.model }
     let host: EngineHost
 
     @State private var showDetail = false
@@ -162,7 +166,7 @@ private struct HostRow: View {
         .padding(.vertical, 2)
         .sheet(isPresented: $showDetail) {
             HostDetailSheet(host: host)
-                .environmentObject(chatModel)
+                .environmentObject(windowModel)
         }
     }
 
@@ -180,7 +184,9 @@ private struct HostRow: View {
 // ── Host detail sheet ─────────────────────────────────────────────────────────
 
 private struct HostDetailSheet: View {
-    @EnvironmentObject private var chatModel: ChatViewModel
+    @EnvironmentObject private var windowModel: WindowScopedModel
+
+    private var chatModel: ChatViewModel { windowModel.model }
     @Environment(\.dismiss) private var dismiss
 
     let host: EngineHost
@@ -296,7 +302,9 @@ private struct HostDetailSheet: View {
 // ── Add host sheet ────────────────────────────────────────────────────────────
 
 private struct AddHostSheet: View {
-    @EnvironmentObject private var chatModel: ChatViewModel
+    @EnvironmentObject private var windowModel: WindowScopedModel
+
+    private var chatModel: ChatViewModel { windowModel.model }
     @Environment(\.dismiss) private var dismiss
 
     @State private var hostId = ""

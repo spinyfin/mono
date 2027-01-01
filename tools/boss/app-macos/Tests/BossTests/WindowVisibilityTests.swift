@@ -34,35 +34,78 @@ final class WindowVisibilityTests: XCTestCase {
         pump()
         XCTAssertGreaterThan(HiddenWindowTimelineDiagnostics.windowScopedModelEvaluations, 0)
 
+        func assertDelivered(_ message: String) {
+            WindowVisibility.resetTestOverrides()
+            window.alphaValue = 0
+            _ = window.perform(NSSelectorFromString("makeKeyAndOrderFront:"), with: nil)
+            WindowVisibility.ping(window)
+            pump()
+            HiddenWindowTimelineDiagnostics.reset()
+            model.workErrorMessage = "visible \(UUID().uuidString)"
+            pump()
+            XCTAssertGreaterThan(HiddenWindowTimelineDiagnostics.windowScopedModelEvaluations, 0, message)
+        }
+
+        // orderOut
         window.orderOut(nil)
         pump()
         HiddenWindowTimelineDiagnostics.reset()
         model.workErrorMessage = "hidden"
         pump()
         XCTAssertEqual(HiddenWindowTimelineDiagnostics.windowScopedModelEvaluations, 0,
-                       "a hidden window must not re-evaluate scoped content")
+                       "orderOut must not re-evaluate scoped content")
+        assertDelivered("re-showing after orderOut delivers updates")
 
+        // app hidden
         WindowVisibility.testAppHidden = true
         WindowVisibility.ping(window)
+        pump()
+        HiddenWindowTimelineDiagnostics.reset()
         model.workErrorMessage = "app-hidden"
         pump()
-        XCTAssertEqual(HiddenWindowTimelineDiagnostics.windowScopedModelEvaluations, 0)
+        XCTAssertEqual(HiddenWindowTimelineDiagnostics.windowScopedModelEvaluations, 0,
+                       "an app-hidden window must not re-evaluate scoped content")
+        assertDelivered("unhiding the app delivers updates")
 
-        WindowVisibility.testOcclusionVisible = false
-        WindowVisibility.testAppHidden = false
+        // covered by another window
+        WindowVisibility.testOcclusionVisible = true
+        window.alphaValue = 1
         WindowVisibility.ping(window)
+        pump()
+        HiddenWindowTimelineDiagnostics.reset()
+        model.workErrorMessage = "visible before cover"
+        pump()
+        XCTAssertGreaterThan(HiddenWindowTimelineDiagnostics.windowScopedModelEvaluations, 0,
+                             "a window marked uncovered must deliver updates")
+        WindowVisibility.testOcclusionVisible = false
+        WindowVisibility.ping(window)
+        pump()
+        HiddenWindowTimelineDiagnostics.reset()
         model.workErrorMessage = "covered"
         pump()
-        XCTAssertEqual(HiddenWindowTimelineDiagnostics.windowScopedModelEvaluations, 0)
+        XCTAssertEqual(HiddenWindowTimelineDiagnostics.windowScopedModelEvaluations, 0,
+                       "a fully covered window must not re-evaluate scoped content")
+        assertDelivered("uncovering the window delivers updates")
 
+        // closed
+        window.close()
+        pump()
         HiddenWindowTimelineDiagnostics.reset()
+        model.workErrorMessage = "closed"
+        pump()
+        XCTAssertEqual(HiddenWindowTimelineDiagnostics.windowScopedModelEvaluations, 0,
+                       "a closed window must not re-evaluate scoped content")
         WindowVisibility.resetTestOverrides()
+        window.alphaValue = 0
         _ = window.perform(NSSelectorFromString("makeKeyAndOrderFront:"), with: nil)
         WindowVisibility.ping(window)
         pump()
+        HiddenWindowTimelineDiagnostics.reset()
+        model.workErrorMessage = "reopened"
+        pump()
         XCTAssertGreaterThan(HiddenWindowTimelineDiagnostics.windowScopedModelEvaluations, 0,
-                             "returning to view delivers the pending model update")
-        XCTAssertEqual(model.workErrorMessage, "covered")
+                             "reopening delivers the pending model update")
+        XCTAssertEqual(model.workErrorMessage, "reopened")
     }
 
     func testReviewTerminalClockPausesWhileHiddenAndKeepsTheLease() throws {
@@ -129,29 +172,43 @@ final class WindowVisibilityTests: XCTestCase {
         model.isConnected = true
         model.engine.simulateConnectedForTesting = true
         model.engine.outboundRecorder = { _ in }
-        model.tokenUsage.receivedAt = Date().addingTimeInterval(-30)
-        let host = NSHostingView(rootView: TokenUsageWindow(chatModel: model)
+        model.tokenUsage.receivedAt = Date()
+        let host = NSHostingView(rootView: TokenUsageWindow(chatModel: model, staleClockPeriod: 0.1)
             .frame(width: 900, height: 520))
         host.frame = NSRect(x: 0, y: 0, width: 900, height: 520)
         let window = makeOffscreenWindow(hosting: host)
         defer { window.close() }
         window.alphaValue = 0
         _ = window.perform(NSSelectorFromString("makeKeyAndOrderFront:"), with: nil)
-        pump(0.2)
+        pump(0.35)
+
+        let pillBefore = try XCTUnwrap(freshnessPill(in: host), "freshness pill must materialize")
+        XCTAssertEqual(AccessibilityTestHelpers.label(of: pillBefore), "live")
+        let ticksAtHide = HiddenWindowTimelineDiagnostics.tokenUsageStaleTicks
+        XCTAssertGreaterThan(ticksAtHide, 0, "the shortened stale-pill clock must tick while visible")
 
         window.orderOut(nil)
         pump()
-        let ticksAtHide = HiddenWindowTimelineDiagnostics.tokenUsageStaleTicks
-        model.workErrorMessage = "unrelated while hidden"
-        model.tokenUsage.receivedAt = Date().addingTimeInterval(-90)
-        pump(1.2)
-        XCTAssertEqual(HiddenWindowTimelineDiagnostics.tokenUsageStaleTicks, ticksAtHide,
+        let ticksWhenHidden = HiddenWindowTimelineDiagnostics.tokenUsageStaleTicks
+        let hiddenReceivedAt = Date().addingTimeInterval(-120)
+        model.tokenUsage.receivedAt = hiddenReceivedAt
+        pump(0.45)
+        XCTAssertEqual(HiddenWindowTimelineDiagnostics.tokenUsageStaleTicks, ticksWhenHidden,
                        "the stale-pill TimelineView must pause while the window is hidden")
 
         _ = window.perform(NSSelectorFromString("makeKeyAndOrderFront:"), with: nil)
         WindowVisibility.ping(window)
-        pump(0.2)
-        XCTAssertGreaterThanOrEqual(HiddenWindowTimelineDiagnostics.tokenUsageStaleTicks, ticksAtHide)
+        pump(0.35)
+        let pillAfter = try XCTUnwrap(freshnessPill(in: host), "freshness pill must remain")
+        XCTAssertEqual(AccessibilityTestHelpers.label(of: pillAfter), "stale",
+                       "returning must render the pill from the receivedAt set while hidden")
+    }
+
+    private func freshnessPill(in host: NSView) -> NSObject? {
+        AccessibilityTestHelpers.withAccessibilityTree {
+            host.layoutSubtreeIfNeeded()
+            return AccessibilityTestHelpers.findIdentifier("token-usage-freshness-pill", in: host)
+        }
     }
 
     private func makeOffscreenWindow(hosting host: NSView) -> NSWindow {

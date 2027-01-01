@@ -1,7 +1,9 @@
 import SwiftUI
 
 struct OpenRouterSettingsSection: View {
-    @EnvironmentObject private var chatModel: ChatViewModel
+    @EnvironmentObject private var windowModel: WindowScopedModel
+
+    private var chatModel: ChatViewModel { windowModel.model }
 
     var body: some View {
         StoredSecretSettingsSection(

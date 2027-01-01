@@ -8,15 +8,27 @@ import UpdateCore
 /// than `UserDefaults`. Different machines each carry their own
 /// `state.db` and therefore their own independent settings.
 struct SettingsView: View {
-    @EnvironmentObject private var chatModel: ChatViewModel
+    let chatModel: ChatViewModel
+    var tab: SettingsTab = .workers
+
+    var body: some View {
+        WindowScopedContent(model: chatModel, identity: tab) {
+            SettingsPane(tab: tab)
+        }
+        .equatable()
+    }
+}
+
+private struct SettingsPane: View {
+    @EnvironmentObject private var windowModel: WindowScopedModel
     @EnvironmentObject private var updateModel: UpdateModel
     @EnvironmentObject private var flagStore: FeatureFlagsStore
 
     var tab: SettingsTab = .workers
+    private var chatModel: ChatViewModel { windowModel.model }
 
     var body: some View {
         pane
-            .environmentObject(chatModel)
             .onAppear {
                 chatModel.refreshSettings()
                 chatModel.refreshOffsiteBackup()
@@ -69,7 +81,9 @@ struct SettingsView: View {
 /// Finder/Spotlight no longer requires a launchd plist or shell-
 /// inherited env.
 private struct EngineConfigPane: View {
-    @EnvironmentObject private var chatModel: ChatViewModel
+    @EnvironmentObject private var windowModel: WindowScopedModel
+
+    private var chatModel: ChatViewModel { windowModel.model }
 
     /// SecureField draft — never persisted, never inspected by other
     /// state. Cleared on save so a typed-then-cancelled value doesn't
@@ -330,7 +344,16 @@ struct AmazonBedrockSettingsSection: View {
 /// persisted `state.db` value (fetched on Settings appear via
 /// `refreshDriverTrafficSplit`).
 struct DriverTrafficSplitRow: View {
-    @EnvironmentObject private var chatModel: ChatViewModel
+    var body: some View {
+        WindowScopedOrLegacyModel {
+            DriverTrafficSplitRowBody()
+        }
+    }
+}
+
+private struct DriverTrafficSplitRowBody: View {
+    @EnvironmentObject private var source: SettingsModelSource
+    private var chatModel: ChatViewModel { source.model }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -423,7 +446,16 @@ struct BedrockConcurrencyNote: View {
 /// Monthly Bedrock dollar limit editor and live list-price spend summary,
 /// rendered beside the Bedrock concurrency status in Driver Traffic settings.
 struct BedrockMonthlyBudgetControl: View {
-    @EnvironmentObject private var chatModel: ChatViewModel
+    var body: some View {
+        WindowScopedOrLegacyModel {
+            BedrockMonthlyBudgetControlBody()
+        }
+    }
+}
+
+private struct BedrockMonthlyBudgetControlBody: View {
+    @EnvironmentObject private var source: SettingsModelSource
+    private var chatModel: ChatViewModel { source.model }
     @State private var error: String?
 
     private var budget: BedrockMonthlyBudgetStatus? {
@@ -536,7 +568,16 @@ extension DriverSlug {
 /// selected. Changing the pair affects newly dispatched pre-merge batches;
 /// batches already collecting keep their persisted members.
 struct CodeReviewDriversSection: View {
-    @EnvironmentObject private var chatModel: ChatViewModel
+    var body: some View {
+        WindowScopedOrLegacyModel {
+            CodeReviewDriversSectionBody()
+        }
+    }
+}
+
+private struct CodeReviewDriversSectionBody: View {
+    @EnvironmentObject private var source: SettingsModelSource
+    private var chatModel: ChatViewModel { source.model }
 
     private var canEdit: Bool {
         ReviewDrivers.canEdit(eligible: chatModel.eligibleReviewDrivers)
@@ -603,7 +644,16 @@ struct CodeReviewDriversSection: View {
 
 /// "Workers" pane — worker defaults grouped by concern.
 struct WorkerSettingsPane: View {
-    @EnvironmentObject private var chatModel: ChatViewModel
+    var body: some View {
+        WindowScopedOrLegacyModel {
+            WorkerSettingsPaneBody()
+        }
+    }
+}
+
+private struct WorkerSettingsPaneBody: View {
+    @EnvironmentObject private var source: SettingsModelSource
+    private var chatModel: ChatViewModel { source.model }
     @State private var showCoordinatorResetConfirm = false
     @State private var pendingInteractiveApplyConfirmation: CoordinatorModelRecreateConfirmation?
     @State private var pendingHistoryRetentionDays: Int64?
@@ -670,6 +720,7 @@ struct WorkerSettingsPane: View {
     }
 
     var body: some View {
+        let _ = SettingsPaneDiagnostics.recordWorkerPaneEvaluation()
         Form {
             if chatModel.engineSettings.isEmpty {
                 Section {
@@ -1127,4 +1178,15 @@ struct CurrentConditionsSection: View {
             Date(timeIntervalSince1970: TimeInterval(condition.lastSeenEpochS)))
         return "Since \(since)\nLast seen \(seen)"
     }
+}
+
+
+/// Evaluation counter for hosted tests that assert non-Flags Settings panes
+/// stop redrawing while their window is hidden or closed.
+@MainActor
+enum SettingsPaneDiagnostics {
+    private(set) static var workerPaneEvaluations = 0
+
+    static func reset() { workerPaneEvaluations = 0 }
+    static func recordWorkerPaneEvaluation() { workerPaneEvaluations += 1 }
 }

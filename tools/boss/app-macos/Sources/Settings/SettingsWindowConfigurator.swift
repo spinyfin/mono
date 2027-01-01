@@ -30,12 +30,12 @@ enum SettingsTab: String, CaseIterable {
 @MainActor
 final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     let tabs = NSTabViewController()
+    let flagStore: FeatureFlagsStore
     private let defaults: UserDefaults
-    private let flagStore: FeatureFlagsStore
 
     init(chatModel: ChatViewModel, updateModel: UpdateModel, defaults: UserDefaults = BossDefaults.store) {
         self.defaults = defaults
-        self.flagStore = FeatureFlagsStore(model: chatModel)
+        self.flagStore = FeatureFlagsStore(model: chatModel, initiallyVisible: false)
         let minimum = SettingsWindowConfigurator.minContentSize
         let saved = defaults.string(forKey: SettingsWindowConfigurator.sizeKey).map(NSSizeFromString)
         let size = saved.map { NSSize(width: max(minimum.width, $0.width), height: max(minimum.height, $0.height)) }
@@ -53,8 +53,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         // AppKit must preserve the user's size when selecting a different tab.
         tabs.tabView.translatesAutoresizingMaskIntoConstraints = true
         for tab in SettingsTab.allCases {
-            let host = NSHostingController(rootView: SettingsView(tab: tab)
-                .environmentObject(chatModel)
+            let host = NSHostingController(rootView: SettingsView(chatModel: chatModel, tab: tab)
                 .environmentObject(updateModel)
                 .environmentObject(flagStore))
             host.sizingOptions = []

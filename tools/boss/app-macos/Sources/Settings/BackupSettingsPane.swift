@@ -3,7 +3,9 @@ import SwiftUI
 
 /// Off-machine copies of the engine's state.db snapshots.
 struct BackupSettingsPane: View {
-    @EnvironmentObject private var chatModel: ChatViewModel
+    @EnvironmentObject private var windowModel: WindowScopedModel
+
+    private var chatModel: ChatViewModel { windowModel.model }
 
     var body: some View {
         Form {

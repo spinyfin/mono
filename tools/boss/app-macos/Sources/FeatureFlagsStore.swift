@@ -15,18 +15,28 @@ final class FeatureFlagsStore: ObservableObject {
     let chatModel: ChatViewModel
     /// Instant duration labels format against. Tests that pass a page-level
     /// `referenceDate` still win; production rows read this value.
-    @Published private(set) var now: Date
+    private var nowStorage: Date
+    var now: Date { nowStorage }
     private var subscriptions: Set<AnyCancellable> = []
-    private var isVisible = true
+    private var isVisible: Bool
     private var pending = false
     private var clockTimer: Timer?
     private var dayChangeToken: NSObjectProtocol?
     private let clockEnabled: Bool
+    private let clockInterval: TimeInterval
 
-    init(model: ChatViewModel, now: Date = Date(), clockEnabled: Bool = true) {
+    init(
+        model: ChatViewModel,
+        now: Date = Date(),
+        clockEnabled: Bool = true,
+        clockInterval: TimeInterval = 60,
+        initiallyVisible: Bool = true
+    ) {
         self.chatModel = model
-        self.now = now
+        self.nowStorage = now
+        self.isVisible = initiallyVisible
         self.clockEnabled = clockEnabled
+        self.clockInterval = clockInterval
         observe(model.$featureFlags)
         observe(model.$featureFlagExperiments)
         observe(model.$flagCleanupResponses)
@@ -40,7 +50,7 @@ final class FeatureFlagsStore: ObservableObject {
             .dropFirst()
             .sink { [weak self] _ in self?.flagStateChanged() }
             .store(in: &subscriptions)
-        if clockEnabled {
+        if clockEnabled && isVisible {
             startClock()
         }
     }
@@ -66,7 +76,7 @@ final class FeatureFlagsStore: ObservableObject {
         isVisible = visible
         if visible {
             if clockEnabled {
-                now = Date()
+                nowStorage = Date()
                 startClock()
             }
             pending = false
@@ -76,16 +86,18 @@ final class FeatureFlagsStore: ObservableObject {
         }
     }
 
-    /// Hosted tests that drive the production (`referenceDate == nil`) path
-    /// advance the shared clock without installing per-row TimelineViews.
-    func setNowForTesting(_ date: Date) {
-        now = date
-        if isVisible { objectWillChange.send() }
+    var isVisibleForTesting: Bool { isVisible }
+    var clockIsRunningForTesting: Bool { clockTimer != nil }
+
+    /// Hosted tests drive the visibility-gated tick path directly rather than
+    /// assigning a published property, which would publish even while hidden.
+    func tickClockForTesting(_ date: Date = Date()) {
+        advanceClock(to: date)
     }
 
     private func startClock() {
         guard clockTimer == nil else { return }
-        clockTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+        clockTimer = Timer.scheduledTimer(withTimeInterval: clockInterval, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.tickClock() }
         }
         if let clockTimer {
@@ -112,8 +124,12 @@ final class FeatureFlagsStore: ObservableObject {
     }
 
     private func tickClock() {
+        advanceClock(to: Date())
+    }
+
+    private func advanceClock(to date: Date) {
         guard isVisible else { return }
-        now = Date()
+        nowStorage = date
         objectWillChange.send()
     }
 
@@ -161,18 +177,12 @@ final class FeatureFlagsStore: ObservableObject {
 enum FeatureFlagsPageDiagnostics {
     private(set) static var rowEvaluations = 0
     private(set) static var durationLabelEvaluations = 0
-    private(set) static var tooltipEvaluations = 0
-    private(set) static var perRowClockInstalls = 0
 
     static func reset() {
         rowEvaluations = 0
         durationLabelEvaluations = 0
-        tooltipEvaluations = 0
-        perRowClockInstalls = 0
     }
 
     static func recordRowEvaluation() { rowEvaluations += 1 }
     static func recordDurationLabelEvaluation() { durationLabelEvaluations += 1 }
-    static func recordTooltipEvaluation() { tooltipEvaluations += 1 }
-    static func recordPerRowClockInstall() { perRowClockInstalls += 1 }
 }

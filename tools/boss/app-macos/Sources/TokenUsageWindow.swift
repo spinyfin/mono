@@ -306,16 +306,19 @@ struct TokenUsageWindow: View {
     @State private var routingMode: String?
 
     private let captureScene: TokenUsageCaptureScene?
+    private let staleClockPeriod: TimeInterval
     private let pollTimer = Timer.publish(every: 60, on: .main, in: .common).autoconnect()
 
     init(
         chatModel: ChatViewModel,
         captureScene: TokenUsageCaptureScene? = nil,
-        comparisonMemo: ExperimentComparisonMemo = ExperimentComparisonMemo()
+        comparisonMemo: ExperimentComparisonMemo = ExperimentComparisonMemo(),
+        staleClockPeriod: TimeInterval = 15
     ) {
         _store = StateObject(wrappedValue: TokenUsageWindowStore(model: chatModel))
         _comparisonMemo = State(initialValue: comparisonMemo)
         self.captureScene = captureScene
+        self.staleClockPeriod = staleClockPeriod
         switch captureScene {
         case .toolCounts, .toolInspector, .toolUnknown: _toolColumns = State(initialValue: .toolCounts)
         case .toolBytes: _toolColumns = State(initialValue: .toolBytes)
@@ -1160,6 +1163,9 @@ struct TokenUsageWindow: View {
             .padding(.vertical, 2)
             .background((stale ? Color.orange : Color.secondary).opacity(0.12), in: Capsule())
             .help("Last updated \(Int(age))s ago")
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(stale ? "stale" : "live")
+            .accessibilityIdentifier("token-usage-freshness-pill")
     }
 
     private var stalePill: some View {
@@ -1186,7 +1192,7 @@ struct TokenUsageWindow: View {
                 // that clock while the window cannot be seen.
                 Group {
                     if windowVisible {
-                        TimelineView(.periodic(from: received, by: 15)) { _ in
+                        TimelineView(.periodic(from: received, by: staleClockPeriod)) { _ in
                             let _ = HiddenWindowTimelineDiagnostics.tokenUsageStaleTicks += 1
                             stalePillLabel(received: received)
                         }
