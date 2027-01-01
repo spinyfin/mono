@@ -451,6 +451,10 @@ pub(super) fn all() -> Vec<Migration> {
             apply: repeated_query_indexes::migrate,
         },
         Migration {
+            id: repeated_query_indexes::SCAN_FIX_MIGRATION_ID.into(),
+            apply: repeated_query_indexes::migrate_scan_fixes,
+        },
+        Migration {
             id: review_guide_rejected_replies::MIGRATION_ID.into(),
             apply: review_guide_rejected_replies::migrate,
         },

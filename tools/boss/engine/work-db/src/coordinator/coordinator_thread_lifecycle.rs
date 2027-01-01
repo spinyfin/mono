@@ -91,18 +91,18 @@ SELECT o.id, o.status='reported', o.running, o.active_at, o.reported_at, o.last_
     EXISTS(SELECT 1 FROM coordinator_thread_items i
            JOIN coordinator_history_turns h ON h.turn_uid=i.turn_uid
            WHERE i.thread_id=o.id AND i.tag_source!='engine_notice' AND (h.owner_excerpt!='' OR EXISTS(
-                 SELECT 1 FROM coordinator_history_items m WHERE m.turn_uid=h.turn_uid
-                 AND json_extract(m.item_json,'$.kind.role')='operator'))
+                 SELECT 1 FROM coordinator_history_items m INDEXED BY coordinator_history_items_turn_role_idx WHERE m.turn_uid=h.turn_uid
+                 AND (CASE WHEN json_valid(m.item_json) THEN json_extract(m.item_json,'$.kind.role') END)='operator'))
              AND h.started_at > o.reported_at),
-    (SELECT COUNT(*) FROM coordinator_history_turns h
+    (SELECT COUNT(*) FROM coordinator_history_turns h INDEXED BY idx_coord_hist_turns_time
      WHERE h.started_at > MAX(o.active_at, COALESCE(o.last_seen_at,0)) AND (h.owner_excerpt!='' OR EXISTS(
-           SELECT 1 FROM coordinator_history_items m WHERE m.turn_uid=h.turn_uid
-           AND json_extract(m.item_json,'$.kind.role')='operator'))
+           SELECT 1 FROM coordinator_history_items m INDEXED BY coordinator_history_items_turn_role_idx WHERE m.turn_uid=h.turn_uid
+           AND (CASE WHEN json_valid(m.item_json) THEN json_extract(m.item_json,'$.kind.role') END)='operator'))
        AND NOT EXISTS(SELECT 1 FROM coordinator_thread_items i
                       WHERE i.thread_id=o.id AND i.turn_uid=h.turn_uid AND i.tag_source!='engine_notice')
        AND (EXISTS(SELECT 1 FROM coordinator_turn_exchanges e WHERE e.turn_uid=h.turn_uid AND e.operator)
-            OR EXISTS(SELECT 1 FROM coordinator_history_items b WHERE b.turn_uid=h.turn_uid AND b.item_kind='turn_boundary')
-            OR EXISTS(SELECT 1 FROM coordinator_history_turns n WHERE n.started_at > h.started_at))),
+            OR EXISTS(SELECT 1 FROM coordinator_history_items b INDEXED BY coordinator_history_items_turn_boundary_idx WHERE b.turn_uid=h.turn_uid AND b.item_kind='turn_boundary')
+            OR EXISTS(SELECT 1 FROM coordinator_history_turns n INDEXED BY idx_coord_hist_turns_time WHERE n.started_at > h.started_at))),
     {awaiting_owner}
 FROM open o ORDER BY o.id";
 
@@ -175,3 +175,7 @@ impl WorkDb {
         Ok(finished)
     }
 }
+
+#[cfg(test)]
+#[path = "coordinator_lifecycle_baseline.rs"]
+mod read_volume_baseline;

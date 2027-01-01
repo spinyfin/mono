@@ -7,6 +7,7 @@
 //! prepare/explain failure.
 
 use std::collections::{HashMap, HashSet};
+mod scan_sources;
 
 pub use boss_work_db::db_diagnostics::statement_recorder::RecordedStatement;
 
@@ -110,10 +111,15 @@ fn load_views(conn: &rusqlite::Connection) -> rusqlite::Result<HashMap<String, V
     let mut out = HashMap::new();
     for row in rows {
         let (name, sql) = row?;
-        let upper = sql.to_ascii_uppercase();
-        let body = upper
-            .find(" AS ")
-            .map(|pos| sql[pos + 4..].to_owned())
+        let body = tokenize(&sql)
+            .into_iter()
+            .find_map(|tok| match tok {
+                Tok::Word(word) if word.eq_ignore_ascii_case("AS") => {
+                    let end = word.as_ptr() as usize - sql.as_ptr() as usize + word.len();
+                    Some(sql[end..].to_owned())
+                }
+                _ => None,
+            })
             .unwrap_or_default();
         let ctes = cte_names(&body);
         let aliases = table_aliases(&body);
@@ -505,9 +511,33 @@ pub fn check_query_plans(
     let base_tables = load_base_tables(conn).expect("load sqlite_master tables");
     let index_owners = load_index_owners(conn).expect("load sqlite_master indexes");
     let views = load_views(conn).expect("load sqlite_master views");
+    let roots = scan_sources::roots(conn).expect("load sqlite_master root pages");
     let bounded: HashSet<&str> = config.bounded_tables.iter().copied().collect();
-    let live_indexes: HashSet<&str> = config.live_subset_indexes.iter().map(|i| i.name).collect();
     let mut violations = Vec::new();
+    let mut live_indexes = HashSet::new();
+    for index in config.live_subset_indexes {
+        let partial: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master m, pragma_index_list(m.tbl_name) p WHERE m.type = 'index' AND m.name = ?1 AND p.name = m.name AND p.partial = 1)",
+                [index.name],
+                |row| row.get(0),
+            )
+            .expect("validate live subset index");
+        if partial {
+            live_indexes.insert(index.name);
+        } else {
+            violations.push(PlanViolation {
+                sql: String::new(),
+                caller: "live_subset_indexes".to_owned(),
+                attribution: "configuration".to_owned(),
+                table: index_owners.get(index.name).cloned().unwrap_or_default(),
+                detail: format!(
+                    "live_subset_indexes entry {} is missing or has no WHERE clause",
+                    index.name
+                ),
+            });
+        }
+    }
 
     for rec in statements {
         if should_skip_statement(&rec.sql) {
@@ -557,6 +587,46 @@ pub fn check_query_plans(
             continue;
         }
 
+        if steps
+            .iter()
+            .any(|step| step.starts_with("SCAN ") && !step.contains("VIRTUAL TABLE"))
+        {
+            match scan_sources::scans(conn, &rec.sql, &roots) {
+                Ok(sources) => {
+                    for source in sources {
+                        if is_non_table_source(&source.table)
+                            || bounded.contains(source.table.as_str())
+                            || source.index.as_deref().is_some_and(|i| live_indexes.contains(i))
+                            || config
+                                .allowlist
+                                .iter()
+                                .any(|e| e.table == source.table && rec.sql.contains(e.sql_contains))
+                        {
+                            continue;
+                        }
+                        violations.push(PlanViolation {
+                            sql: rec.sql.clone(),
+                            caller: rec.caller.clone(),
+                            attribution: rec.attribution.clone(),
+                            table: source.table.clone(),
+                            detail: format!(
+                                "SCAN {}{}",
+                                source.table,
+                                source.index.map(|i| format!(" USING INDEX {i}")).unwrap_or_default()
+                            ),
+                        });
+                    }
+                }
+                Err(error) => violations.push(PlanViolation {
+                    sql: rec.sql.clone(),
+                    caller: rec.caller.clone(),
+                    attribution: rec.attribution.clone(),
+                    table: "<explain_error>".to_owned(),
+                    detail: format!("failed to resolve scan bytecode: {error}"),
+                }),
+            }
+        }
+
         let (view_ctes, mut aliases) = referenced_view_context(&rec.sql, &views);
         for (alias, table) in table_aliases(&rec.sql) {
             aliases.insert(alias, table);
@@ -566,6 +636,9 @@ pub fn check_query_plans(
         ctes.extend(view_ctes);
 
         for detail in steps {
+            if detail.starts_with("SCAN ") && !detail.contains("USING AUTOMATIC") {
+                continue;
+            }
             if detail.contains("VIRTUAL TABLE") {
                 continue;
             }
@@ -694,6 +767,9 @@ mod tests {
         assert_eq!(v.len(), 1, "{v:#?}");
         assert_eq!(v[0].table, "items");
 
+        let count = check_query_plans(&conn, &[rec("SELECT COUNT(*) FROM items")], &cfg);
+        assert!(count.iter().any(|v| v.table == "items"), "{count:#?}");
+
         // Aliased scan
         let v = check_query_plans(&conn, &[rec("SELECT x.body FROM items AS x")], &cfg);
         assert_eq!(v.len(), 1, "{v:#?}");
@@ -764,6 +840,106 @@ mod tests {
         let live_sql = "SELECT id FROM items INDEXED BY items_open_live_idx WHERE state = 'open'";
         let v_live = check_query_plans(&conn, &[rec(live_sql)], &live_cfg);
         assert!(v_live.is_empty(), "{v_live:#?}");
+        let update = check_query_plans(
+            &conn,
+            &[rec(
+                "UPDATE items INDEXED BY items_open_live_idx SET body = 'changed' WHERE state = 'open'",
+            )],
+            &live_cfg,
+        );
+        assert!(update.is_empty(), "{update:#?}");
+    }
+
+    #[test]
+    fn indexed_membership_null_check_does_not_scan_the_index() {
+        let conn = test_conn();
+        conn.execute_batch("CREATE TABLE keys (id TEXT PRIMARY KEY)").unwrap();
+        let violations = check_query_plans(
+            &conn,
+            &[rec("UPDATE config SET v = NULL WHERE v NOT IN (SELECT id FROM keys)")],
+            &PlanCheckConfig {
+                bounded_tables: &["config"],
+                ..Default::default()
+            },
+        );
+        assert!(violations.is_empty(), "{violations:#?}");
+    }
+
+    #[test]
+    fn rejects_non_partial_live_subset_configuration() {
+        let conn = test_conn();
+        let cfg = PlanCheckConfig {
+            live_subset_indexes: &[LiveSubsetIndex {
+                name: "items_kind_idx",
+                reason: "Invalid full index",
+            }],
+            ..Default::default()
+        };
+        let violations = check_query_plans(&conn, &[], &cfg);
+        assert_eq!(violations.len(), 1);
+        assert!(violations[0].detail.contains("has no WHERE clause"));
+    }
+
+    #[test]
+    fn resolves_materialized_cte_in_multiline_view() {
+        let conn = test_conn();
+        conn.execute_batch(
+            "CREATE VIEW multiline AS\nWITH cte AS MATERIALIZED (SELECT id FROM items WHERE id = 1) SELECT * FROM cte;",
+        )
+        .unwrap();
+        assert!(load_views(&conn).unwrap()["multiline"].ctes.contains("cte"));
+        let violations = check_query_plans(&conn, &[rec("SELECT * FROM multiline")], &PlanCheckConfig::default());
+        assert!(violations.is_empty(), "{violations:#?}");
+    }
+
+    #[test]
+    fn reused_recursive_view_alias_does_not_hide_or_invent_stored_scans() {
+        let conn = test_conn();
+        conn.execute_batch(
+            "CREATE VIEW recursive_alias AS
+             WITH RECURSIVE reach(id) AS (SELECT 1 UNION ALL SELECT r.id + 1 FROM reach r WHERE r.id < 3)
+             SELECT id FROM reach;
+             CREATE VIEW stored_alias AS SELECT r.body FROM items r WHERE r.id = 1;",
+        )
+        .unwrap();
+        let safe = check_query_plans(
+            &conn,
+            &[rec("SELECT * FROM recursive_alias CROSS JOIN stored_alias")],
+            &PlanCheckConfig::default(),
+        );
+        assert!(safe.is_empty(), "{safe:#?}");
+        let unsafe_plan = check_query_plans(
+            &conn,
+            &[rec("SELECT * FROM recursive_alias CROSS JOIN items r")],
+            &PlanCheckConfig::default(),
+        );
+        assert!(unsafe_plan.iter().any(|v| v.table == "items"), "{unsafe_plan:#?}");
+    }
+
+    #[test]
+    fn cte_named_like_a_real_table_cannot_exempt_its_full_index_scan() {
+        let conn = test_conn();
+        let violations = check_query_plans(
+            &conn,
+            &[rec(
+                "WITH items AS (SELECT 1) SELECT kind FROM main.items INDEXED BY items_kind_idx",
+            )],
+            &PlanCheckConfig::default(),
+        );
+        assert!(violations.iter().any(|v| v.table == "items"), "{violations:#?}");
+    }
+
+    #[test]
+    fn indexed_minimum_inside_materialized_cte_is_a_search() {
+        let conn = test_conn();
+        let violations = check_query_plans(
+            &conn,
+            &[rec(
+                "WITH first AS MATERIALIZED (SELECT MIN(id) AS id FROM items) SELECT * FROM first",
+            )],
+            &PlanCheckConfig::default(),
+        );
+        assert!(violations.is_empty(), "{violations:#?}");
     }
 
     #[test]

@@ -1249,7 +1249,7 @@ impl WorkDb {
         Ok(rows)
     }
 
-    /// Non-terminal executions currently attributed to `host_id`.
+    /// Suspension brackets overlapping `[start, end]` for `query.host_id`,
     /// including reversed windows caused by backward wall-clock steps.
     pub fn list_host_suspension_brackets(&self, query: HostTimingWindowQuery) -> Result<Vec<StoredHostTimingBracket>> {
         let conn = self.connect()?;
@@ -1296,3 +1296,7 @@ pub(crate) const LIVE_EXECUTIONS_MISSING_START_SAMPLES_SQL: &str =
 #[cfg(test)]
 #[path = "host_timing_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "repeated_query_host_baseline.rs"]
+mod read_volume_baseline;

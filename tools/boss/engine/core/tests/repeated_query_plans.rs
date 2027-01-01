@@ -52,6 +52,7 @@ const BOUNDED_TABLES: &[&str] = &[
     "auto_merge_control_epoch",           // singleton row (id = 1)
     "automations",                        // operator-configured automations (tens of rows)
     "coordinator_history_import_sources", // one row per configured import source
+    "coordinator_thread_filing_changes",  // filing inputs changed since the preceding settle pass
     "coordinator_thread_agent_activity",  // live active-thread agent status rows only
     "coordinator_thread_conversion",      // singleton migration marker (id = 1)
     "execution_owed_nudges",              // active in-flight executions owed a nudge
@@ -83,16 +84,20 @@ const BOUNDED_TABLES: &[&str] = &[
 /// subset rather than growing with historical rows.
 const LIVE_SUBSET_INDEXES: &[LiveSubsetIndex] = &[
     LiveSubsetIndex {
+        name: "gatekeeper_followup_active_idx",
+        reason: "Contains only queued/evaluating follow-up batches.",
+    },
+    LiveSubsetIndex {
         name: "attention_groups_open_followup_idx",
         reason: "Contains only open/partially_answered followup groups.",
     },
     LiveSubsetIndex {
-        name: "work_executions_ready_idx",
-        reason: "Contains only non-terminal executions.",
-    },
-    LiveSubsetIndex {
         name: "idx_coord_threads_open_lifecycle",
         reason: "Contains only active/reported non-manual, non-ongoing-effort coordinator threads.",
+    },
+    LiveSubsetIndex {
+        name: "coordinator_threads_open_requests_idx",
+        reason: "Contains only active/reported non-manual coordinator threads.",
     },
     LiveSubsetIndex {
         name: "coordinator_thread_notices_pending",
@@ -289,11 +294,6 @@ const ALLOWED_SCANS: &[PlanException] = &[
         reason: "Runs during coordinator thread reconciliation; bounded by coordinator threads linked to work items.",
     },
     PlanException {
-        sql_contains: "SELECT c.id, COALESCE(c.filed,-1)",
-        table: "coordinator_threads",
-        reason: "Runs on coordinator thread settle passes; evaluates non-manual threads for newly filed work.",
-    },
-    PlanException {
         sql_contains: "SELECT id FROM coordinator_threads WHERE status IN ('active','reported')",
         table: "coordinator_threads",
         reason: "Runs during coordinator thread merge; bounded to open active/reported threads.",
@@ -302,16 +302,6 @@ const ALLOWED_SCANS: &[PlanException] = &[
         sql_contains: "SELECT id FROM coordinator_threads WHERE title_source='seed'",
         table: "coordinator_threads",
         reason: "Runs during coordinator thread title follow-up; bounded to threads still carrying a seed title.",
-    },
-    PlanException {
-        sql_contains: "WITH open AS ( SELECT t.id, t.status, t.reported_at",
-        table: "coordinator_history_turns",
-        reason: "Runs every 60s in thread lifecycle sweep; counts unrelated owner turns since open thread activity.",
-    },
-    PlanException {
-        sql_contains: "WITH open AS ( SELECT t.id, t.status, t.reported_at",
-        table: "coordinator_history_items",
-        reason: "Runs every 60s in thread lifecycle sweep; checks operator role inside candidate turns.",
     },
     PlanException {
         sql_contains: "SELECT DISTINCT t.id FROM coordinator_threads t JOIN coordinator_thread_links l ON l.thread_id=t.id WHERE t.status='active' AND l.target_kind='subagent' ORDER BY t.id",
@@ -1021,6 +1011,12 @@ async fn repeated_engine_queries_do_not_scan_unbounded_tables() -> Result<()> {
         allowlist: ALLOWED_SCANS,
     };
     let violations = check_query_plans(&conn, &recorded, &config);
+    eprintln!(
+        "Query-plan guard: {} recorded statements, {} registered startup sweeps, {} violations",
+        recorded.len(),
+        registered_sweeps.len(),
+        violations.len()
+    );
     if !violations.is_empty() {
         let mut msg = format!(
             "Captured {} statements; found {} unindexed scan/bloom/automatic-index/explain violation(s):\n",

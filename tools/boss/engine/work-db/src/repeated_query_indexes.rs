@@ -44,26 +44,51 @@ const INDEX_DEFS: &[(&str, &str)] = &[
     ),
 ];
 
-fn build_indexes_sql() -> String {
-    INDEX_DEFS
+pub(super) const SCAN_FIX_MIGRATION_ID: &str = "20270101_0500_repeated_query_scan_fixes";
+const SCAN_FIX_INDEX_DEFS: &[(&str, &str)] = &[
+    (
+        "gatekeeper_followup_active_idx",
+        "ON gatekeeper_events(work_item_id, id) WHERE trigger_kind = 'followup_proposals' AND state IN ('queued', 'evaluating')",
+    ),
+    (
+        "coordinator_history_items_turn_role_idx",
+        "ON coordinator_history_items(turn_uid, CASE WHEN json_valid(item_json) THEN json_extract(item_json, '$.kind.role') END)",
+    ),
+    (
+        "coordinator_history_items_turn_boundary_idx",
+        "ON coordinator_history_items(turn_uid) WHERE item_kind = 'turn_boundary'",
+    ),
+    (
+        "coordinator_threads_open_requests_idx",
+        "ON coordinator_threads(id) WHERE status IN ('active', 'reported') AND creation_trigger != 'manual'",
+    ),
+    (
+        "operator_questions_created_epoch_idx",
+        "ON operator_questions(CAST(created_at AS INTEGER))",
+    ),
+];
+
+fn apply_indexes(conn: &Connection, definitions: &[(&str, &str)]) -> Result<()> {
+    let create = definitions
         .iter()
         .map(|(name, spec)| format!("CREATE INDEX IF NOT EXISTS {name} {spec};"))
         .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn build_analyze_sql() -> String {
-    INDEX_DEFS
+        .join("\n");
+    let analyze = definitions
         .iter()
         .map(|(name, _)| format!("ANALYZE {name};"))
         .collect::<Vec<_>>()
-        .join("\n")
+        .join("\n");
+    crate::recurring_read_indexes::apply_with_stat1_guard(conn, &create, &analyze)
 }
 
 pub(super) fn migrate(conn: &Connection) -> Result<()> {
-    let indexes_sql = build_indexes_sql();
-    let analyze_sql = build_analyze_sql();
-    crate::recurring_read_indexes::apply_with_stat1_guard(conn, &indexes_sql, &analyze_sql)
+    apply_indexes(conn, INDEX_DEFS)
+}
+
+pub(super) fn migrate_scan_fixes(conn: &Connection) -> Result<()> {
+    apply_indexes(conn, SCAN_FIX_INDEX_DEFS)?;
+    crate::coordinator_filing_changes::migrate(conn)
 }
 
 #[cfg(test)]
@@ -173,9 +198,8 @@ mod tests {
             "{host_timing_plan:#?}"
         );
 
-        let coord_agent_ids_plan = plan_of(
-            crate::coordinator::coordinator_threads::reconciliation::agents::SUBAGENT_THREAD_IDS_BY_GENERATION_SQL,
-        );
+        let coord_agent_ids_plan =
+            plan_of(crate::coordinator::coordinator_threads::reconciliation::SUBAGENT_THREAD_IDS_BY_GENERATION_SQL);
         assert!(
             coord_agent_ids_plan.iter().any(|step| step
                 .contains("idx_coord_thread_links_by_target (target_kind=? AND target_id>? AND target_id<?)")),
@@ -183,7 +207,7 @@ mod tests {
         );
 
         let coord_agent_items_plan =
-            plan_of(crate::coordinator::coordinator_threads::reconciliation::agents::AGENT_ITEMS_BY_SESSION_SQL);
+            plan_of(crate::coordinator::coordinator_threads::reconciliation::AGENT_ITEMS_BY_SESSION_SQL);
         assert!(
             coord_agent_items_plan
                 .iter()
@@ -294,8 +318,15 @@ mod tests {
 
     #[test]
     #[ignore = "Generates a ~2 GB database to measure before/after read_volume pages and lock hold times"]
-    fn measure_repeated_query_read_volume_at_2gb() {
+    fn repeated_query_read_volume_2gb_scale_measurement() {
         use crate::db_diagnostics::read_volume::measure;
+        fn measure_call<T>(
+            path: &std::path::Path,
+            call: impl FnOnce(&crate::WorkDb) -> T,
+        ) -> (T, crate::db_diagnostics::read_volume::Measured) {
+            let db = crate::WorkDb::open_existing(path.to_path_buf()).unwrap();
+            measure(|| call(&db))
+        }
         let (dir, db) = crate::test_support::open_db();
         let path = db.path().to_path_buf();
         let product = db
@@ -341,7 +372,7 @@ mod tests {
                  INSERT INTO gatekeeper_events(id, work_item_id, product_id, execution_id, trigger_kind, original_payload_json,
                      task_snapshot_updated_at, task_description_sha256, state, disposition, created_at, resolved_at)
                  SELECT printf('gk_s_%05d', n), printf('task_s_%05d', n), '{pid}', printf('exec_s_%05d', n),
-                        CASE WHEN n % 5 = 0 THEN 'followup_proposals' ELSE 'live_blocked' END,
+                        CASE WHEN n = 1 OR n % 5 = 0 THEN 'followup_proposals' ELSE 'live_blocked' END,
                         CASE WHEN n = 1 THEN '{{\"group_id\":\"grp_s_0001\",\"proposals\":[{{\"attention_id\":\"atn_s_0001\"}}]}}'
                              ELSE printf('{{\"pad\":\"%s\"}}', hex(zeroblob(12000))) END,
                         '1760000000', 'sha', 'resolved', 'answered',
@@ -378,6 +409,7 @@ mod tests {
                  WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 20000)
                  INSERT INTO coordinator_thread_links(thread_id, target_kind, target_id, created_at)
                  SELECT printf('thr_s_%05d', (n % 5000) + 1), 'work_item', printf('task_s_%05d', n), 1760000000000 + n FROM s;
+                 INSERT INTO coordinator_thread_conversion VALUES (1,1760000000000);
                  COMMIT;
                  ANALYZE;
                  DELETE FROM sqlite_stat4;
@@ -393,93 +425,146 @@ mod tests {
             size_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
         );
 
-        // Measure AFTER (with migration indexes intact).
-        let (_, m_followup_after) = measure(|| db.enqueue_pending_followup_batches(4).unwrap());
-        let (_, m_resolved_after) = measure(|| db.count_followup_events_resolved_since(0).unwrap());
-        let (_, m_host_after) = measure(|| {
-            db.live_execution_ids_missing_start_samples("local", "sess_s_1")
-                .unwrap()
-        });
-        let (_, m_agent_after) = measure(|| db.coordinator_thread_agent_evidence(Some("scale1")).unwrap());
-        let (_, m_reconcile_after) = measure(|| {
-            db.coordinator_work_reconciliation_needed(&["task_s_00001".to_owned()])
-                .unwrap()
-        });
-        let (_, m_lifecycle_after) = measure(|| db.finish_coordinator_threads(1_760_000_010_000, &|_| None).unwrap());
-        let (_, m_settle_after) = measure(|| db.settle_coordinator_threads(1_760_000_010_000).unwrap());
-
-        eprintln!("=== AFTER (with repeated_query_indexes) ===");
-        for (name, m) in [
-            ("enqueue_pending_followup_batches", m_followup_after),
-            ("count_followup_events_resolved_since", m_resolved_after),
-            ("live_execution_ids_missing_start_samples", m_host_after),
-            ("coordinator_thread_agent_evidence", m_agent_after),
-            ("coordinator_work_reconciliation_needed", m_reconcile_after),
-            ("finish_coordinator_threads", m_lifecycle_after),
-            ("settle_coordinator_threads", m_settle_after),
-        ] {
-            eprintln!(
-                "  {name:42} pages={:8} held={:8.2}ms stmts={} full_scans={}",
-                m.pages,
-                m.held.as_secs_f64() * 1000.0,
-                m.statements,
-                m.full_scan_steps
-            );
-        }
-
-        // Drop the migration indexes and measure BEFORE queries using the same WorkDb connection instrumentation.
+        // Every measured call uses a fresh pager cache, the same fixture and full calls.
+        // The covered follow-up group is read-only on both sides.
         {
             let conn = db.connect().unwrap();
-            for (index, _) in INDEX_DEFS {
-                conn.execute_batch(&format!("DROP INDEX IF EXISTS {index};")).unwrap();
+            for (index, _) in INDEX_DEFS.iter().chain(SCAN_FIX_INDEX_DEFS) {
+                conn.execute_batch(&format!("DROP INDEX {index};")).unwrap();
             }
-            conn.execute_batch("ANALYZE; DELETE FROM sqlite_stat4; ANALYZE sqlite_schema;")
+            let triggers: Vec<String> = conn
+                .prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'coordinator_filing_%'")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
                 .unwrap();
+            for trigger in triggers {
+                conn.execute_batch(&format!("DROP TRIGGER {trigger}")).unwrap();
+            }
+            conn.execute_batch("DROP TABLE coordinator_thread_filing_changes; ANALYZE; DELETE FROM sqlite_stat4; ANALYZE sqlite_schema;").unwrap();
+            // Seeding used a temporary journal mode. Restore the engine's persistent WAL mode
+            // before reopening both sides with the normal synchronous setting.
+            conn.execute_batch("PRAGMA journal_mode = WAL;").unwrap();
         }
-        let (_, m_followup_before) = measure(|| {
-            let mut conn = db.connect().unwrap();
-            let tx = conn
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                .unwrap();
-            let c = tx.query_row("SELECT COUNT(*) FROM gatekeeper_events WHERE work_item_id = 'task_s_00001' AND trigger_kind = 'followup_proposals' AND COALESCE(disposition, '') != 'superseded_by_newer_event'", [], |r| r.get::<_, i64>(0)).unwrap();
-            tx.commit().unwrap();
-            c
+        drop(db);
+        // Warm the OS cache with the same full calls, then discard their SQLite pager caches.
+        let warm = crate::WorkDb::open_existing(path.clone()).unwrap();
+        warm.baseline_enqueue_pending_followup_batches(4).unwrap();
+        warm.count_followup_events_resolved_since(0).unwrap();
+        warm.baseline_live_execution_ids_missing_start_samples("local", "sess_s_1")
+            .unwrap();
+        warm.baseline_coordinator_thread_agent_evidence(Some("scale1")).unwrap();
+        warm.baseline_finish_coordinator_threads(1_760_000_010_000, &|_| None)
+            .unwrap();
+        warm.baseline_settle_coordinator_threads(1_760_000_010_000).unwrap();
+        drop(warm);
+        let (followup_before, m_followup_before) = measure_call(&path, |before| {
+            before.baseline_enqueue_pending_followup_batches(4).unwrap()
         });
-        let (_, m_resolved_before) = measure(|| db.count_followup_events_resolved_since(0).unwrap());
-        let (_, m_host_before) = measure(|| {
-            let conn = db.connect().unwrap();
-            conn.query_row("SELECT COUNT(*) FROM work_executions we WHERE COALESCE(we.host_id, 'local') = 'local' AND we.status IN ('running', 'waiting_human') AND NOT EXISTS (SELECT 1 FROM host_clock_samples s WHERE s.execution_id = we.id AND s.session_id = 'sess_s_1' AND s.trigger IN ('execution_start', 'execution_recovery', 'execution_uncertain'))", [], |r| r.get::<_, i64>(0)).unwrap()
-        });
-        let (_, m_agent_before) = measure(|| {
-            let conn = db.connect().unwrap();
-            conn.query_row("SELECT COUNT(*) FROM coordinator_history_items i JOIN coordinator_history_turns h ON h.turn_uid = i.turn_uid JOIN coordinator_history_sessions s ON s.session_id = h.session_id JOIN coordinator_thread_links l ON substr(l.target_id, 1, length(s.generation_id) + 1) = s.generation_id || ':' WHERE i.item_kind = 'agent' AND l.target_kind = 'subagent' AND s.generation_id = 'scale1'", [], |r| r.get::<_, i64>(0)).unwrap()
-        });
-        let (_, m_reconcile_before) = measure(|| {
-            db.coordinator_work_reconciliation_needed(&["task_s_00001".to_owned()])
+        let (resolved_before, m_resolved_before) =
+            measure_call(&path, |before| before.count_followup_events_resolved_since(0).unwrap());
+        let (host_before, m_host_before) = measure_call(&path, |before| {
+            before
+                .baseline_live_execution_ids_missing_start_samples("local", "sess_s_1")
                 .unwrap()
         });
-        let (_, m_lifecycle_before) = measure(|| db.finish_coordinator_threads(1_760_000_010_000, &|_| None).unwrap());
-        let (_, m_settle_before) = measure(|| db.settle_coordinator_threads(1_760_000_010_000).unwrap());
+        let (agent_before, m_agent_before) = measure_call(&path, |before| {
+            before
+                .baseline_coordinator_thread_agent_evidence(Some("scale1"))
+                .unwrap()
+        });
+        let (_, m_lifecycle_before) = measure_call(&path, |before| {
+            before
+                .baseline_finish_coordinator_threads(1_760_000_010_000, &|_| None)
+                .unwrap()
+        });
+        let (_, m_settle_before) = measure_call(&path, |before| {
+            before.baseline_settle_coordinator_threads(1_760_000_010_000).unwrap()
+        });
 
-        eprintln!("=== BEFORE (without repeated_query_indexes) ===");
-        for (name, m) in [
-            ("enqueue_pending_followup_batches (prior lookup)", m_followup_before),
-            ("count_followup_events_resolved_since", m_resolved_before),
-            ("live_execution_ids_missing_start_samples", m_host_before),
-            ("coordinator_thread_agent_evidence", m_agent_before),
-            ("coordinator_work_reconciliation_needed", m_reconcile_before),
-            ("finish_coordinator_threads", m_lifecycle_before),
-            ("settle_coordinator_threads", m_settle_before),
+        let db = crate::WorkDb::open_existing(path.clone()).unwrap();
+        let mut conn = db.connect().unwrap();
+        let started = std::time::Instant::now();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        migrate(&tx).unwrap();
+        migrate_scan_fixes(&tx).unwrap();
+        tx.commit().unwrap();
+        eprintln!(
+            "Index migration on {} bytes: {:.2} ms (BEGIN IMMEDIATE, CREATE INDEX, per-index ANALYZE, COMMIT)",
+            size_bytes,
+            started.elapsed().as_secs_f64() * 1000.0
+        );
+        conn.execute_batch("DELETE FROM sqlite_stat4; ANALYZE sqlite_schema;")
+            .unwrap();
+        drop(conn);
+        drop(db);
+
+        let warm = crate::WorkDb::open_existing(path.clone()).unwrap();
+        warm.enqueue_pending_followup_batches(4).unwrap();
+        warm.count_followup_events_resolved_since(0).unwrap();
+        warm.live_execution_ids_missing_start_samples("local", "sess_s_1")
+            .unwrap();
+        warm.coordinator_thread_agent_evidence(Some("scale1")).unwrap();
+        warm.finish_coordinator_threads(1_760_000_010_000, &|_| None).unwrap();
+        warm.settle_coordinator_threads(1_760_000_010_000).unwrap();
+        drop(warm);
+        let (followup_after, m_followup_after) =
+            measure_call(&path, |after| after.enqueue_pending_followup_batches(4).unwrap());
+        let (resolved_after, m_resolved_after) =
+            measure_call(&path, |after| after.count_followup_events_resolved_since(0).unwrap());
+        let (host_after, m_host_after) = measure_call(&path, |after| {
+            after
+                .live_execution_ids_missing_start_samples("local", "sess_s_1")
+                .unwrap()
+        });
+        let (agent_after, m_agent_after) = measure_call(&path, |after| {
+            after.coordinator_thread_agent_evidence(Some("scale1")).unwrap()
+        });
+        assert_eq!(followup_before.active, followup_after.active);
+        assert_eq!(followup_before.remaining, followup_after.remaining);
+        assert!(followup_before.enqueued.is_empty() && followup_after.enqueued.is_empty());
+        assert_eq!(resolved_before, resolved_after);
+        assert_eq!(host_before, host_after);
+        let signature = |rows: Vec<crate::CoordinatorThreadAgentEvidence>| {
+            rows.into_iter()
+                .map(|r| (r.thread.id, serde_json::to_string(&r.agents).unwrap()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(signature(agent_before), signature(agent_after));
+        let (_, m_lifecycle_after) = measure_call(&path, |after| {
+            after.finish_coordinator_threads(1_760_000_010_000, &|_| None).unwrap()
+        });
+        let (_, m_settle_after) = measure_call(&path, |after| {
+            after.settle_coordinator_threads(1_760_000_010_000).unwrap()
+        });
+        eprintln!("Full-call measurements: pages / connection hold milliseconds / statements / full scan steps");
+        for (name, before, after) in [
+            ("enqueue_pending_followup_batches", m_followup_before, m_followup_after),
+            (
+                "count_followup_events_resolved_since",
+                m_resolved_before,
+                m_resolved_after,
+            ),
+            ("live_execution_ids_missing_start_samples", m_host_before, m_host_after),
+            ("coordinator_thread_agent_evidence", m_agent_before, m_agent_after),
+            ("finish_coordinator_threads", m_lifecycle_before, m_lifecycle_after),
+            ("settle_coordinator_threads", m_settle_before, m_settle_after),
         ] {
             eprintln!(
-                "  {name:48} pages={:8} held={:8.2}ms stmts={} full_scans={}",
-                m.pages,
-                m.held.as_secs_f64() * 1000.0,
-                m.statements,
-                m.full_scan_steps
+                "{name}: BEFORE {} / {:.3} / {} / {}; AFTER {} / {:.3} / {} / {}",
+                before.pages,
+                before.held.as_secs_f64() * 1000.0,
+                before.statements,
+                before.full_scan_steps,
+                after.pages,
+                after.held.as_secs_f64() * 1000.0,
+                after.statements,
+                after.full_scan_steps
             );
         }
-
         drop(dir);
     }
 }

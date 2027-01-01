@@ -4,7 +4,10 @@ load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 rust_library(
     name = "query-plan-guard",
     testonly = True,
-    srcs = ["src/lib.rs"],
+    srcs = [
+        "src/lib.rs",
+        "src/scan_sources.rs",
+    ],
     crate_name = "boss_query_plan_guard",
     crate_root = "src/lib.rs",
     edition = "2024",

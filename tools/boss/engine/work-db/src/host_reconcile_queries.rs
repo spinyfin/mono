@@ -27,15 +27,16 @@ impl WorkDb {
     /// host row being absent (`remove_host`) or present with
     /// `enabled = 0` (`set_host_enabled(false)` / auto-disable).
     pub fn list_nonterminal_executions_on_offline_hosts(&self) -> Result<Vec<HostBoundExecution>> {
+        let unfinished = crate::recurring_read_indexes::unfinished_execution_statuses_sql();
         self.query_vec(
             &format!(
                 "SELECT {EXECUTION_E_COLUMNS},
                     r.host_id, r.id
-             FROM work_executions e
+             FROM work_executions e INDEXED BY work_executions_ready_idx
              JOIN work_runs r ON r.id = (
                  SELECT id FROM work_runs WHERE execution_id = e.id ORDER BY created_at DESC, id DESC LIMIT 1
              )
-             WHERE e.status NOT IN ('completed', 'failed', 'abandoned', 'cancelled', 'orphaned')
+             WHERE e.status IN ({unfinished})
                AND r.host_id != 'local'
                AND (
                    NOT EXISTS (SELECT 1 FROM hosts h WHERE h.id = r.host_id)

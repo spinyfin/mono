@@ -175,13 +175,30 @@ impl WorkDb {
                 [],
             )?;
         }
+        let indexed =
+            reconciliation::default_on_flag_enabled(&tx, boss_feature_flags::COORDINATOR_INDEXED_SETTLE_FLAG)?;
+        let changed = if indexed {
+            "WITH changed(thread_id) AS MATERIALIZED (
+                SELECT thread_id FROM coordinator_thread_filing_changes
+                UNION
+                SELECT id FROM coordinator_threads INDEXED BY coordinator_threads_open_requests_idx
+                WHERE status IN ('active','reported') AND creation_trigger!='manual'
+             )"
+        } else {
+            ""
+        };
+        let scope = if indexed {
+            "AND t.id IN (SELECT thread_id FROM changed)"
+        } else {
+            ""
+        };
         let candidates = tx
             .prepare(&format!(
-                "SELECT c.id, COALESCE(c.filed,-1), c.status IN ('active','reported') FROM (
+                "{changed} SELECT c.id, COALESCE(c.filed,-1), c.status IN ('active','reported') FROM (
                     SELECT t.id, t.status, ({FILED_AT}) AS filed, r.settled_filed_at AS settled
                     FROM coordinator_threads t
                     LEFT JOIN coordinator_thread_requests r ON r.thread_id=t.id
-                    WHERE t.creation_trigger!='manual') c
+                    WHERE t.creation_trigger!='manual' {scope}) c
                  WHERE COALESCE(c.filed,-1)>COALESCE(c.settled,-1) ORDER BY c.id"
             ))?
             .query_map([], |r| {
@@ -199,6 +216,9 @@ impl WorkDb {
             if open {
                 resolved.push(read_thread(&tx, &id)?.context("settled thread missing")?);
             }
+        }
+        if indexed {
+            tx.execute("DELETE FROM coordinator_thread_filing_changes", [])?;
         }
         tx.commit()?;
         Ok(resolved)
@@ -474,3 +494,7 @@ mod question_text {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "coordinator_settle_baseline.rs"]
+mod read_volume_baseline;

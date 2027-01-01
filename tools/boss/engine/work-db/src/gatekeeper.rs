@@ -2235,7 +2235,7 @@ impl WorkDb {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (mut active_event_ids, mut active_origins): (HashSet<String>, HashSet<String>) = {
             let mut stmt = tx.prepare(
-                "SELECT id, work_item_id FROM gatekeeper_events
+                "SELECT id, work_item_id FROM gatekeeper_events INDEXED BY gatekeeper_followup_active_idx
                  WHERE trigger_kind = 'followup_proposals' AND state IN ('queued', 'evaluating')",
             )?;
             let rows: Vec<(String, String)> = collect_rows(stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?)?;
@@ -2516,3 +2516,7 @@ pub(super) fn insert_question_row(
     )?;
     Ok(preserved)
 }
+
+#[cfg(test)]
+#[path = "repeated_query_followup_baseline.rs"]
+mod read_volume_baseline;

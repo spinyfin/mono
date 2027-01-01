@@ -29,7 +29,7 @@ pub(super) fn related_work_is_live(conn: &Connection, task: &Task) -> Result<boo
             SELECT id FROM tasks WHERE deleted_at IS NULL
                 AND (id IN (?1, ?3) OR pr_url = NULLIF(?2, '') OR pr_url = NULLIF(?4, ''))
             UNION
-            SELECT t.id FROM tasks t JOIN family f ON t.parent_task_id = f.id
+            SELECT t.id FROM family f CROSS JOIN tasks t INDEXED BY idx_tasks_parent_kind_id ON t.parent_task_id = f.id
             WHERE t.kind = 'revision' AND t.deleted_at IS NULL
         ) SELECT EXISTS(SELECT 1 FROM family f JOIN work_executions e ON e.work_item_id = f.id
             WHERE f.id != ?3 AND e.status IN ('queued','ready','claimed','running','waiting_human'))",
