@@ -135,9 +135,17 @@ public actor DiffHighlighter: SyntaxHighlighting {
 
     public func highlights(document: DiffDocument, file id: DiffFileID, oldContents: Data?,
                            newContents: Data?, language name: String) async throws -> DiffSyntaxHighlights {
+        try await highlights(document: document, file: id, oldContents: oldContents,
+                             newContents: newContents, language: name, includingContext: true)
+    }
+
+    public func highlights(document: DiffDocument, file id: DiffFileID, oldContents: Data?,
+                           newContents: Data?, language name: String,
+                           includingContext: Bool) async throws -> DiffSyntaxHighlights {
         try Task.checkCancellation()
         let fullResult = try await full.highlights(document: document, file: id, oldContents: oldContents,
-                                                   newContents: newContents, language: name)
+                                                   newContents: newContents, language: name,
+                                                   includingContext: includingContext)
         guard fullResult.oldStatus != .unavailable,
               fullResult.oldStatus != .unsupportedLanguage else {
             return fullResult

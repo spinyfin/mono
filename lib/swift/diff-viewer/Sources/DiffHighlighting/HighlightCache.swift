@@ -6,11 +6,12 @@ import Foundation
 /// trees are never retained in the completed cache. Cancelling one subscriber
 /// leaves shared work alive; cancelling the last subscriber stops it.
 actor HighlightCache {
-    typealias Operation = @Sendable (Data, HighlightLanguage) async throws -> FileSyntaxHighlights
+    typealias Operation = @Sendable (Data, HighlightLanguage, _ includingContext: Bool) async throws -> FileSyntaxHighlights
 
     private struct Key: Hashable, Sendable {
         let digest: SHA256.Digest
         let language: HighlightLanguage
+        let includingContext: Bool
     }
     private struct Entry {
         let value: FileSyntaxHighlights
@@ -37,13 +38,18 @@ actor HighlightCache {
         self.operation = operation
     }
 
-    func highlights(_ contents: Data, language: HighlightLanguage) async throws -> FileSyntaxHighlights {
+    /// A result with context also answers a request without it, never the reverse.
+    func highlights(_ contents: Data, language: HighlightLanguage,
+                    includingContext: Bool) async throws -> FileSyntaxHighlights {
         try Task.checkCancellation()
-        let key = Key(digest: SHA256.hash(data: contents), language: language)
+        let digest = SHA256.hash(data: contents)
+        let key = Key(digest: digest, language: language, includingContext: includingContext)
         clock &+= 1
-        if var entry = entries[key] {
+        let full = Key(digest: digest, language: language, includingContext: true)
+        for candidate in [full, key] {
+            guard var entry = entries[candidate] else { continue }
             entry.used = clock
-            entries[key] = entry
+            entries[candidate] = entry
             return entry.value
         }
         let waiter = UUID()
@@ -62,7 +68,7 @@ actor HighlightCache {
                     let result: Result<FileSyntaxHighlights, Error>
                     do {
                         try Task.checkCancellation()
-                        let value = try await operation(contents, language)
+                        let value = try await operation(contents, language, includingContext)
                         try Task.checkCancellation()
                         result = .success(value)
                     } catch {
@@ -88,6 +94,11 @@ actor HighlightCache {
     private func finish(_ key: Key, generation: UUID, result: Result<FileSyntaxHighlights, Error>) {
         guard flights[key]?.generation == generation, let flight = flights.removeValue(forKey: key) else { return }
         if case let .success(value) = result, value.cacheByteCost <= byteLimit {
+            // The result with context replaces the one without it.
+            if key.includingContext {
+                let plain = Key(digest: key.digest, language: key.language, includingContext: false)
+                if let removed = entries.removeValue(forKey: plain) { byteCount -= removed.value.cacheByteCost }
+            }
             while byteCount > byteLimit - value.cacheByteCost,
                   let oldest = entries.min(by: { $0.value.used < $1.value.used })?.key {
                 if let removed = entries.removeValue(forKey: oldest) { byteCount -= removed.value.cacheByteCost }

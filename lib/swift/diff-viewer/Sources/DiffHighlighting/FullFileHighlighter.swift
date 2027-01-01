@@ -13,23 +13,32 @@ public actor FullFileHighlighter: SyntaxHighlighting {
     }
 
     init(cacheByteLimit: Int = FullFileHighlighter.defaultCacheBytes, parser: WholeFileParser) {
-        cache = HighlightCache(byteLimit: cacheByteLimit) { contents, language in
-            try await parser.highlight(contents, language: language)
+        cache = HighlightCache(byteLimit: cacheByteLimit) { contents, language, includingContext in
+            try await parser.highlight(contents, language: language, includingContext: includingContext)
         }
     }
 
     /// Parses an entire UTF-8 file, including lines outside the displayed hunks.
     /// Empty text has zero lines. A trailing newline adds no phantom final line.
-    public func highlight(contents: Data, language: HighlightLanguage) async throws -> FileSyntaxHighlights {
+    /// Pass `includingContext: false` to skip the syntax context when only colour is wanted.
+    public func highlight(contents: Data, language: HighlightLanguage,
+                          includingContext: Bool = true) async throws -> FileSyntaxHighlights {
         try Task.checkCancellation()
         guard contents.count <= Self.maximumContentBytes else { throw HighlightError.tooLarge }
-        let result = try await cache.highlights(contents, language: language)
+        let result = try await cache.highlights(contents, language: language, includingContext: includingContext)
         try Task.checkCancellation()
         return result
     }
 
     public func highlights(document: DiffDocument, file id: DiffFileID, oldContents: Data?,
                            newContents: Data?, language name: String) async throws -> DiffSyntaxHighlights {
+        try await highlights(document: document, file: id, oldContents: oldContents,
+                             newContents: newContents, language: name, includingContext: true)
+    }
+
+    public func highlights(document: DiffDocument, file id: DiffFileID, oldContents: Data?,
+                           newContents: Data?, language name: String,
+                           includingContext: Bool) async throws -> DiffSyntaxHighlights {
         try Task.checkCancellation()
         guard let file = document.files.first(where: { $0.id == id }),
               file.error == nil, file.unavailable == nil, !file.isBinary else {
@@ -42,8 +51,10 @@ public actor FullFileHighlighter: SyntaxHighlighting {
         // rejects all hunks on that side, even hunks that individually matched.
         let oldStatus = try validate(oldContents, side: .old, file: file, document: document)
         let newStatus = try validate(newContents, side: .new, file: file, document: document)
-        let old = try await acceptedHighlights(oldContents, status: oldStatus, language: language)
-        let new = try await acceptedHighlights(newContents, status: newStatus, language: language)
+        let old = try await acceptedHighlights(oldContents, status: oldStatus, language: language,
+                                               includingContext: includingContext)
+        let new = try await acceptedHighlights(newContents, status: newStatus, language: language,
+                                               includingContext: includingContext)
         var lines: [DiffLineAddress: [SyntaxSpan]] = [:]
         for hunk in file.hunks {
             try Task.checkCancellation()
@@ -60,9 +71,10 @@ public actor FullFileHighlighter: SyntaxHighlighting {
     }
 
     private func acceptedHighlights(_ contents: Data?, status: SyntaxSideStatus,
-                                    language: HighlightLanguage) async throws -> FileSyntaxHighlights? {
+                                    language: HighlightLanguage,
+                                    includingContext: Bool) async throws -> FileSyntaxHighlights? {
         guard status == .highlighted, let contents else { return nil }
-        return try await highlight(contents: contents, language: language)
+        return try await highlight(contents: contents, language: language, includingContext: includingContext)
     }
 
     private func validate(_ contents: Data?, side: DiffSide, file: DiffFile,

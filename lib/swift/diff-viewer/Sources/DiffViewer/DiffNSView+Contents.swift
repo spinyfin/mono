@@ -10,7 +10,7 @@ extension DiffNSView {
             $0.canRevealHiddenContext && $0.hasCompleteContents
         }
         guard highlighter != nil || contents != nil || hasLocalContext else { return nil }
-        let store = SyntaxStore(document: document, highlighter: highlighter, contents: contents)
+        let store = SyntaxStore(document: document, highlighter: highlighter, contents: contents, contextPolicy: contextPolicy)
         store.onUpdate = { [weak self] in self?.apply($0) }
         return store
     }
@@ -59,8 +59,11 @@ extension DiffNSView {
             stickyHeader.needsDisplay = true
         case let .contextLoading(file):
             mutateLayoutKeepingPlace(file: file, isBackgroundContextUpdate: true) { $0.setContextLoading(file: file) }
-        case let .context(file, contents):
-            mutateLayoutKeepingPlace(file: file, isBackgroundContextUpdate: true) { $0.setContextContents(contents, ofFile: file) }
+        case let .context(file, contents, windows):
+            let initial = canvas.displayedFiles.contains(file) ? nil : windows
+            mutateLayoutKeepingPlace(file: file, isBackgroundContextUpdate: true) {
+                $0.setContextContents(contents, ofFile: file, windows: initial)
+            }
         case let .contextUnavailable(file):
             mutateLayoutKeepingPlace(file: file, isBackgroundContextUpdate: true) { $0.clearContext(ofFile: file) }
         }

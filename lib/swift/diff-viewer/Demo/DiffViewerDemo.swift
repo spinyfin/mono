@@ -17,6 +17,7 @@ struct DiffViewerDemo {
             case .capture: try capture(options)
             case .bench: try Benchmark(options).run()
             case .time: try time(options)
+            case .context: try ContextEvaluation.run(options)
             }
         } catch {
             let failure = error as? DemoError ?? DemoError(message: error.localizedDescription)
@@ -48,6 +49,7 @@ struct DiffViewerDemo {
                               highlighter: DiffHighlighter(), contents: contents)
         view.showsMoves = options.showsMoves
         view.wrapsLines = options.wrapsLines
+        view.contextPolicy = options.contextPolicy
         window.contentView = view
         // Whether scroll bars show depends on this machine's settings.
         view.scrollView.hasVerticalScroller = false
