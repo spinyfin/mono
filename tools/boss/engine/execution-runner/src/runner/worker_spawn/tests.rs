@@ -95,13 +95,13 @@ async fn first_prompt_sizes_by_driver_and_kind() {
 }
 
 #[tokio::test]
-async fn compose_worker_spawn_honours_explicit_waiting_flags_without_feature_flags() {
+async fn compose_worker_spawn_uses_native_command_waiting() {
     let workspace = tempfile::tempdir().unwrap();
     std::fs::write(workspace.path().join("MODULE.bazel"), "").unwrap();
     let (_db_dir, db) = crate::test_support::open_db();
     let execution = WorkExecution::builder()
-        .id("exec_wait_flags")
-        .work_item_id("task-wait-flags")
+        .id("exec_native_wait")
+        .work_item_id("task-native-wait")
         .kind(ExecutionKind::ChoreImplementation)
         .status(ExecutionStatus::Running)
         .repo_remote_url("git@github.com:org/repo.git")
@@ -109,8 +109,8 @@ async fn compose_worker_spawn_honours_explicit_waiting_flags_without_feature_fla
         .created_at("2026-05-15T00:00:00Z")
         .build();
     let task = Task::builder()
-        .id("task-wait-flags")
-        .product_id("prod-wait-flags")
+        .id("task-native-wait")
+        .product_id("prod-native-wait")
         .kind(TaskKind::Chore)
         .name("Widget import")
         .description("Implement widget import.")
@@ -119,27 +119,7 @@ async fn compose_worker_spawn_honours_explicit_waiting_flags_without_feature_fla
         .updated_at("2026-05-15T00:00:00Z")
         .driver("claude")
         .build();
-    let native = compose_worker_spawn(
-        &db,
-        "worker-wait",
-        &execution,
-        &WorkItem::Chore(task.clone()),
-        workspace.path(),
-        None,
-        WorkerSpawnOpts::builder()
-            .review_signal_checks(|_| &[])
-            .bazel_workspace(true)
-            .run_done_proposals_seam_enabled(true)
-            .build(),
-    )
-    .await
-    .unwrap();
-    assert!(
-        !native.prompt_text.contains("behind `propose wait`"),
-        "{}",
-        native.prompt_text
-    );
-    let rolled = compose_worker_spawn(
+    let composed = compose_worker_spawn(
         &db,
         "worker-wait",
         &execution,
@@ -150,15 +130,19 @@ async fn compose_worker_spawn_honours_explicit_waiting_flags_without_feature_fla
             .review_signal_checks(|_| &[])
             .bazel_workspace(true)
             .run_done_proposals_seam_enabled(true)
-            .disable_native_command_waiting(true)
             .build(),
     )
     .await
     .unwrap();
     assert!(
-        rolled.prompt_text.contains("behind `propose wait`"),
+        !composed.prompt_text.contains("behind `propose wait`"),
         "{}",
-        rolled.prompt_text
+        composed.prompt_text
+    );
+    assert!(
+        !composed.prompt_text.contains("keep polling a still-running command"),
+        "{}",
+        composed.prompt_text
     );
 }
 

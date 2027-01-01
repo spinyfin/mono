@@ -1100,7 +1100,7 @@ mod tests {
                     .execution_kind(kind)
                     .run_done_proposals_seam_enabled(seam)
                     .build();
-                crate::host_adapter::stage_remote_agent_rules(&exec, &input, &ClaudeDriver, false, false)
+                crate::host_adapter::stage_remote_agent_rules(&exec, &input, &ClaudeDriver)
                     .await
                     .unwrap();
                 let calls = exec.calls();
@@ -1110,8 +1110,7 @@ mod tests {
                     &ClaudeDriver.agent_rules_preamble(false),
                     ".claude",
                 ));
-                let expected =
-                    boss_execution_runner::turn_end_wording::apply(&expected, &crate::driver::LaunchOptions::default());
+                let expected = boss_execution_runner::turn_end_wording::apply(&expected);
                 assert!(calls.iter().any(|call| matches!(call, Call::Push(path, body)
                     if path == &destination.to_string_lossy() && body == &expected)));
                 for rule in [
@@ -1159,7 +1158,7 @@ mod tests {
                 .execution_kind("restricted")
                 .worker_kind(kind)
                 .build();
-            crate::host_adapter::stage_remote_agent_rules(&exec, &input, &driver, false, false)
+            crate::host_adapter::stage_remote_agent_rules(&exec, &input, &driver)
                 .await
                 .unwrap();
             let destination = driver.agent_rules_destination(&input.workspace_path, &input.run_id);

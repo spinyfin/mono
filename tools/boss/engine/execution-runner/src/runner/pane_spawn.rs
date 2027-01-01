@@ -1460,12 +1460,6 @@ impl ExecutionRunner for PaneSpawnRunner {
             &applications,
             checkleft_guard_script,
         );
-        launch_options.restore_in_turn_polling = !self
-            .feature_flags
-            .is_enabled(crate::feature_flags::END_TURN_WHILE_WAITING_FLAG);
-        launch_options.disable_native_command_waiting = !self
-            .feature_flags
-            .is_enabled(crate::feature_flags::NATIVE_COMMAND_WAITING_FLAG);
 
         // Permission artifacts (Codex: hooks + trust attest into CODEX_HOME;
         // Claude: empty — settings still come from worker_setup).

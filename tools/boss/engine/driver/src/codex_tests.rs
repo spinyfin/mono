@@ -448,37 +448,6 @@ fn treated_launch_options_append_only_the_background_terminal_timeout() {
 }
 
 #[test]
-fn the_kill_switch_launch_option_restores_the_in_turn_poll_loop() {
-    let driver = CodexDriver::default();
-    let restored = driver.agent_rules_preamble_with_options(
-        true,
-        &LaunchOptions::builder()
-            .restore_in_turn_polling(true)
-            .disable_native_command_waiting(true)
-            .build(),
-    );
-    for polling in [
-        "while (!(\"exit_code\" in r))",
-        "until the result carries\n`exit_code`.",
-        "yield_time_ms: 300000",
-        "poll them to their real `exit_code`.",
-    ] {
-        assert!(restored.contains(polling), "missing {polling:?}: {restored}");
-    }
-    for placeholder in ["{waiting_rules}", "{slow_command_rule}", "{poll_yield_ms}"] {
-        assert!(!restored.contains(placeholder), "{placeholder}: {restored}");
-    }
-}
-
-#[test]
-fn disabling_native_waiting_restores_the_legacy_end_turn_policy() {
-    let options = LaunchOptions::builder().disable_native_command_waiting(true).build();
-    let restored = CodexDriver::default().agent_rules_preamble_with_options(true, &options);
-    assert!(restored.contains("and end your turn. When you are next prompted"));
-    assert!(restored.contains("text(JSON.stringify(r))"));
-}
-
-#[test]
 fn default_launch_options_leave_the_codex_rules_preamble_unchanged() {
     let driver = CodexDriver::default();
     for pinned in [true, false] {
@@ -488,16 +457,24 @@ fn default_launch_options_leave_the_codex_rules_preamble_unchanged() {
         );
     }
     let preamble = driver.agent_rules_preamble(true);
-    assert!(!preamble.contains("{poll_yield_ms}"));
+    for placeholder in ["{waiting_rules}", "{slow_command_rule}", "{poll_yield_ms}"] {
+        assert!(!preamble.contains(placeholder), "{placeholder}: {preamble}");
+    }
 }
 
 #[test]
 fn native_rules_do_not_prescribe_a_poll_interval() {
     let driver = CodexDriver::default();
-    assert_eq!(
-        driver.agent_rules_preamble(true),
-        driver.agent_rules_preamble_with_options(true, &treated_launch_options())
-    );
+    let preamble = driver.agent_rules_preamble_with_options(true, &treated_launch_options());
+    assert_eq!(preamble, driver.agent_rules_preamble(true));
+    for legacy in [
+        "yield_time_ms: 300000",
+        "while (!(\"exit_code\" in r))",
+        "propose wait --reason",
+        "end your turn",
+    ] {
+        assert!(!preamble.contains(legacy), "unexpected {legacy:?}: {preamble}");
+    }
 }
 
 #[test]

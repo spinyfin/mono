@@ -21,8 +21,8 @@ pub struct LaunchOptions {
     pub boundary_control: Option<crate::BoundaryControlOptions>,
     /// Codex `background_terminal_max_timeout` in milliseconds: the longest
     /// an empty `write_stdin` poll may wait for a running command. `None`
-    /// keeps Codex's own default (300000). Legacy polling guidance uses the
-    /// same value; native guidance leaves the tool arguments to Codex.
+    /// keeps Codex's own default (300000). The native waiting guidance leaves
+    /// the tool arguments to Codex.
     pub codex_background_terminal_timeout_ms: Option<u64>,
     /// Skip the local pre-push checkleft gate (`ci_as_checkleft` experiment):
     /// omit the PreToolUse checkleft push guard, update the generated agent
@@ -32,15 +32,6 @@ pub struct LaunchOptions {
     /// every pre-push checkleft gate enforced.
     #[builder(default)]
     pub skip_prepush_checkleft_gate: bool,
-    /// Keep the in-turn waiting instructions when the `end_turn_while_waiting`
-    /// kill-switch feature flag is off. Applies only when native waiting is
-    /// disabled; then false restores the declare-wait-and-end-turn policy.
-    #[builder(default)]
-    pub restore_in_turn_polling: bool,
-    /// Restore legacy waiting guidance when `native_command_waiting` is off.
-    /// False lets the installed runtime own command waiting and completion.
-    #[builder(default)]
-    pub disable_native_command_waiting: bool,
     /// Write the read-only Haiku exploration subagent definition into the
     /// workspace's `.claude/agents/` directory for treated Claude Standard
     /// workers (`exploration_subagent` experiment). `false` (the default)
