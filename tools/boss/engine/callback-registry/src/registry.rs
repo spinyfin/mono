@@ -4,6 +4,7 @@ use std::fmt;
 use std::future::Future;
 use std::panic::Location;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -377,7 +378,7 @@ impl FixtureControl {
     /// Production RPC dispatch uses this so concurrent requests for one
     /// handler keep their normal concurrency; the fixture driver still uses
     /// the serialized path.
-    pub(crate) async fn invoke_unserialized(
+    pub async fn invoke_unserialized(
         &self,
         request: InvocationRequest,
         observer: Option<Arc<dyn CallbackObserver>>,
@@ -426,6 +427,8 @@ impl FixtureControl {
 #[derive(Default)]
 struct RegistryInner {
     state: Mutex<RegistryState>,
+    catalog_complete: tokio::sync::Notify,
+    catalog_complete_flag: AtomicBool,
 }
 
 #[derive(Default)]
@@ -471,6 +474,34 @@ impl CallbackRegistry {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .scheduling_mode
+    }
+
+    /// Signal that production wiring has finished registering callbacks.
+    ///
+    /// Serve calls this after every sweep, timer, event subscriber, hook and
+    /// RPC route is in the catalog, before the accept loop. Fixture drivers
+    /// wait on [`wait_until_catalog_complete`](Self::wait_until_catalog_complete)
+    /// instead of polling for selected names.
+    pub fn mark_catalog_complete(&self) {
+        self.inner.catalog_complete_flag.store(true, Ordering::SeqCst);
+        self.inner.catalog_complete.notify_waiters();
+    }
+
+    pub fn catalog_is_complete(&self) -> bool {
+        self.inner.catalog_complete_flag.load(Ordering::SeqCst)
+    }
+
+    /// Wait until [`mark_catalog_complete`](Self::mark_catalog_complete).
+    /// Returns immediately if the catalog is already complete.
+    pub async fn wait_until_catalog_complete(&self) {
+        if self.catalog_is_complete() {
+            return;
+        }
+        let notified = self.inner.catalog_complete.notified();
+        if self.catalog_is_complete() {
+            return;
+        }
+        notified.await;
     }
 
     /// Register a callback and return the exact registration stored in the
@@ -593,6 +624,14 @@ impl RegisteredCallback {
     pub async fn invoke(&self, observer: Arc<dyn CallbackObserver>) -> CallbackCompletion {
         self.control.invoke(observer).await
     }
+
+    /// Production RPC entry: the same callback the fixture driver invokes,
+    /// without the per-registration serial lock.
+    pub async fn invoke_rpc(&self, payload: Arc<dyn Any + Send + Sync>) -> CallbackCompletion {
+        self.control
+            .invoke_unserialized(InvocationRequest::rpc(payload), None)
+            .await
+    }
 }
 
 /// Errors a fixture driver can report before invoking a callback.
@@ -652,6 +691,14 @@ impl FixtureDriver {
             completions.push(registration.invoke(Arc::clone(&self.observer)).await);
         }
         completions
+    }
+
+    /// Wait until production wiring has finished registering callbacks, then
+    /// invoke every registration. Fixture tests use this instead of polling
+    /// for selected names.
+    pub async fn invoke_all_once_ready(&self) -> Vec<CallbackCompletion> {
+        self.registry.wait_until_catalog_complete().await;
+        self.invoke_all().await
     }
 }
 

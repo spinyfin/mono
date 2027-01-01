@@ -557,21 +557,23 @@ pub fn spawn_loop(
 ) -> tokio::task::JoinHandle<()> {
     let seen_husks: Arc<tokio::sync::Mutex<HashSet<(String, String)>>> =
         Arc::new(tokio::sync::Mutex::new(HashSet::new()));
-    crate::sweep_loop::spawn_sweep_loop(interval, move || {
-        let source = Arc::clone(&source);
-        let work_db = Arc::clone(&work_db);
-        let dispatch_events = Arc::clone(&dispatch_events);
-        let seen_husks = Arc::clone(&seen_husks);
-        async move {
-            let mut seen_husks = seen_husks.lock().await;
-            run_one_pass(
-                source.as_ref(),
-                work_db.as_ref(),
-                dispatch_events.as_ref(),
-                &mut seen_husks,
-            )
-            .await
-        }
+    boss_engine_callback_registry::with_registration_name("husk_pane_sweep", || {
+        crate::sweep_loop::spawn_sweep_loop(interval, move || {
+            let source = Arc::clone(&source);
+            let work_db = Arc::clone(&work_db);
+            let dispatch_events = Arc::clone(&dispatch_events);
+            let seen_husks = Arc::clone(&seen_husks);
+            async move {
+                let mut seen_husks = seen_husks.lock().await;
+                run_one_pass(
+                    source.as_ref(),
+                    work_db.as_ref(),
+                    dispatch_events.as_ref(),
+                    &mut seen_husks,
+                )
+                .await
+            }
+        })
     })
 }
 

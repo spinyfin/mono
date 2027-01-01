@@ -201,33 +201,35 @@ async fn sample_via_ps() -> Option<SyspolicydSample> {
 /// (not every tick) so the engine log carries the signature without
 /// flooding while the wedge persists.
 pub fn spawn_loop(health: Arc<SyspolicydHealth>, interval: Duration) -> tokio::task::JoinHandle<()> {
-    boss_task_scope::spawn(async move {
-        let mut was_wedged = false;
-        loop {
+    let was_wedged = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    crate::sweep_loop::spawn_named_fixed_loop("syspolicyd_monitor", interval, Duration::ZERO, move || {
+        let health = Arc::clone(&health);
+        let was_wedged = Arc::clone(&was_wedged);
+        async move {
             match sample_via_ps().await {
                 Some(sample) => {
                     let status = health.record_sample(sample, boss_engine_utils::epoch_time::now_epoch_secs());
-                    if status.wedged && !was_wedged {
+                    let previously = was_wedged.swap(status.wedged, std::sync::atomic::Ordering::Relaxed);
+                    if status.wedged && !previously {
                         tracing::error!(
                             pid = status.pid,
                             cpu_pct = status.cpu_pct,
                             "syspolicyd is pinned at ~100% CPU and wedged — all code-signing \
-                             (and therefore all Bazel builds) is stalled machine-wide. Remedy: \
-                             `sudo kill -9 <pid>` (launchd relaunches a fresh syspolicyd; SIP \
-                             blocks launchctl kickstart), or reboot. Killing/expunging Bazel \
-                             will NOT help.",
+                                 (and therefore all Bazel builds) is stalled machine-wide. Remedy: \
+                                 `sudo kill -9 <pid>` (launchd relaunches a fresh syspolicyd; SIP \
+                                 blocks launchctl kickstart), or reboot. Killing/expunging Bazel \
+                                 will NOT help.",
                         );
-                    } else if !status.wedged && was_wedged {
+                    } else if !status.wedged && previously {
                         tracing::info!("syspolicyd CPU recovered below saturation threshold");
                     }
-                    was_wedged = status.wedged;
                 }
                 None => {
                     health.record_absent();
-                    was_wedged = false;
+                    was_wedged.store(false, std::sync::atomic::Ordering::Relaxed);
                 }
             }
-            tokio::time::sleep(interval).await;
+            boss_engine_callback_registry::CallbackOutcome::completed()
         }
     })
 }

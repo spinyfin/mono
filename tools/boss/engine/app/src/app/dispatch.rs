@@ -1,6 +1,29 @@
 //! Frontend handler routing, shared by the ordered live lane and admitted reads.
 use super::*;
 use boss_engine_utils::heap_future::on_heap;
+use std::sync::Arc;
+
+tokio::task_local! {
+    static CURRENT_RPC_DISPATCH: (Dispatch, bool);
+}
+
+pub(in crate::app) fn take_rpc_dispatch() -> Option<(Dispatch, bool)> {
+    CURRENT_RPC_DISPATCH.try_with(|dispatch| dispatch.clone()).ok()
+}
+
+pub(in crate::app) async fn dispatch_attributed_for_callback(ctx: Dispatch, request: FrontendRequest, bulk_read: bool) {
+    dispatch_attributed(ctx, request, bulk_read).await;
+}
+
+fn rpc_registration_name(request: &FrontendRequest) -> Option<String> {
+    let tag = serde_json::to_value(request)
+        .ok()
+        .as_ref()
+        .and_then(|value| value.get("type"))
+        .and_then(|tag| tag.as_str())
+        .map(str::to_owned)?;
+    Some(format!("rpc_{tag}"))
+}
 
 // Keep the outer match exhaustive and use the generated unpacker once per arm.
 // This keeps expansion depth independent of the number of typed routes.
@@ -33,8 +56,24 @@ pub async fn dispatch_request(ctx: Dispatch, request: FrontendRequest, bulk_read
     // `#[async_trait]` callers do not re-prove `Send` across every routed RPC
     // handler under their own lifetime bounds.
     let fut: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
-        boss_engine_utils::heap_future::on_heap(|| dispatch_attributed(ctx, request, bulk_read));
+        boss_engine_utils::heap_future::on_heap(|| dispatch_through_registry(ctx, request, bulk_read));
     attribution.scope(fut).await;
+}
+
+async fn dispatch_through_registry(ctx: Dispatch, request: FrontendRequest, bulk_read: bool) {
+    if let Some(name) = rpc_registration_name(&request)
+        && boss_engine_callback_registry::current_invocation().is_none_or(|inv| inv.registration_name() != name)
+        && let Some(registration) = boss_engine_callback_registry::current_registry()
+            .and_then(|registry| registry.find_by_name(&name).into_iter().next())
+    {
+        CURRENT_RPC_DISPATCH
+            .scope((ctx, bulk_read), async move {
+                let _ = registration.invoke_rpc(Arc::new(request)).await;
+            })
+            .await;
+        return;
+    }
+    dispatch_attributed(ctx, request, bulk_read).await;
 }
 
 #[inline(never)]

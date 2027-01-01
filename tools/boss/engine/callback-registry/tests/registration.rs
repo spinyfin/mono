@@ -121,6 +121,22 @@ async fn explicit_exemption_allows_a_named_non_sql_callback() {
 }
 
 #[tokio::test]
+async fn catalog_complete_unblocks_waiters_without_polling() {
+    let registry = CallbackRegistry::for_fixtures();
+    let waiting = registry.clone();
+    let waiter = tokio::spawn(async move {
+        waiting.wait_until_catalog_complete().await;
+    });
+    assert!(!registry.catalog_is_complete());
+    registry.mark_catalog_complete();
+    tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
+        .await
+        .expect("catalog completion must not require polling")
+        .expect("waiter should finish");
+    registry.wait_until_catalog_complete().await;
+}
+
+#[tokio::test]
 async fn exemption_does_not_excuse_a_missing_invocation() {
     let registry = CallbackRegistry::new();
     let never_run = registry.register_fn(

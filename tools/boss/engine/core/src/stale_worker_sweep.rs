@@ -788,56 +788,58 @@ pub fn spawn_loop(
         broadcaster,
         feature_flags,
     } = deps;
-    crate::sweep_loop::spawn_sweep_loop(interval, move || {
-        let work_db = Arc::clone(&work_db);
-        let live_states = Arc::clone(&live_states);
-        let terminal_inspector = terminal_inspector.clone();
-        let coordinator = Arc::clone(&coordinator);
-        let dispatch_events = Arc::clone(&dispatch_events);
-        let reaper = Arc::clone(&reaper);
-        let hold_registry = Arc::clone(&hold_registry);
-        let cube_client = Arc::clone(&cube_client);
-        let broadcaster = Arc::clone(&broadcaster);
-        let feature_flags = feature_flags.clone();
-        let clock = Arc::clone(&clock);
-        async move {
-            let effective_auto_reap_threshold_secs =
-                effective_auto_reap_threshold_secs(auto_reap_threshold_secs, feature_flags.as_deref());
-            let before = live_states.snapshot();
-            let outcome = run_one_pass_with_policy(
-                work_db.as_ref(),
-                live_states.as_ref(),
-                terminal_inspector.as_deref(),
-                coordinator.clone(),
-                dispatch_events.as_ref(),
-                StaleWorkerSweepControls {
-                    reaper: reaper.as_ref(),
-                    hold_registry: hold_registry.as_ref(),
-                    cube_client: cube_client.as_ref(),
-                },
-                StaleWorkerSweepPolicy {
-                    idle_clock: feature_flags
-                        .as_deref()
-                        .is_none_or(|flags| flags.is_enabled("stale_worker_awake_idle"))
-                        .then_some(clock.as_ref()),
-                    timing: StaleWorkerSweepTiming {
-                        thresholds: StaleWorkerThresholds {
-                            stale_threshold_secs,
-                            auto_reap_threshold_secs: effective_auto_reap_threshold_secs,
-                        },
-                        startup_grace_secs: STALE_GRACE_SECS,
+    boss_engine_callback_registry::with_registration_name("stale_worker_sweep", || {
+        crate::sweep_loop::spawn_sweep_loop(interval, move || {
+            let work_db = Arc::clone(&work_db);
+            let live_states = Arc::clone(&live_states);
+            let terminal_inspector = terminal_inspector.clone();
+            let coordinator = Arc::clone(&coordinator);
+            let dispatch_events = Arc::clone(&dispatch_events);
+            let reaper = Arc::clone(&reaper);
+            let hold_registry = Arc::clone(&hold_registry);
+            let cube_client = Arc::clone(&cube_client);
+            let broadcaster = Arc::clone(&broadcaster);
+            let feature_flags = feature_flags.clone();
+            let clock = Arc::clone(&clock);
+            async move {
+                let effective_auto_reap_threshold_secs =
+                    effective_auto_reap_threshold_secs(auto_reap_threshold_secs, feature_flags.as_deref());
+                let before = live_states.snapshot();
+                let outcome = run_one_pass_with_policy(
+                    work_db.as_ref(),
+                    live_states.as_ref(),
+                    terminal_inspector.as_deref(),
+                    coordinator.clone(),
+                    dispatch_events.as_ref(),
+                    StaleWorkerSweepControls {
+                        reaper: reaper.as_ref(),
+                        hold_registry: hold_registry.as_ref(),
+                        cube_client: cube_client.as_ref(),
                     },
-                    preserve_undeclared: feature_flags
-                        .as_deref()
-                        .is_none_or(|flags| flags.is_enabled("run_done_stuck_run_backstop")),
-                },
-            )
-            .await;
-            if live_states.snapshot() != before {
-                broadcaster.broadcast_live_worker_states().await;
+                    StaleWorkerSweepPolicy {
+                        idle_clock: feature_flags
+                            .as_deref()
+                            .is_none_or(|flags| flags.is_enabled("stale_worker_awake_idle"))
+                            .then_some(clock.as_ref()),
+                        timing: StaleWorkerSweepTiming {
+                            thresholds: StaleWorkerThresholds {
+                                stale_threshold_secs,
+                                auto_reap_threshold_secs: effective_auto_reap_threshold_secs,
+                            },
+                            startup_grace_secs: STALE_GRACE_SECS,
+                        },
+                        preserve_undeclared: feature_flags
+                            .as_deref()
+                            .is_none_or(|flags| flags.is_enabled("run_done_stuck_run_backstop")),
+                    },
+                )
+                .await;
+                if live_states.snapshot() != before {
+                    broadcaster.broadcast_live_worker_states().await;
+                }
+                outcome
             }
-            outcome
-        }
+        })
     })
 }
 

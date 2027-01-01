@@ -352,7 +352,7 @@ use terminal_preparation::{TerminalPreparation, open_review_terminal_async};
 /// Bundling these into one struct keeps the dispatch match a thin
 /// alphabetical table of `Variant => module::handler(ctx, r)` arms so
 /// concurrent PRs adding new requests don't all collide at the tail.
-#[derive(bon::Builder)]
+#[derive(Clone, bon::Builder)]
 #[builder(
     on(String, into),
     builder_type(vis = "pub(in crate::app)"),

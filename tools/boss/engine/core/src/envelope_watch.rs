@@ -166,24 +166,26 @@ pub fn spawn_loop(
     interval: Duration,
 ) -> tokio::task::JoinHandle<()> {
     let mut previous_pass = None;
-    crate::sweep_loop::spawn_sweep_loop(interval, move || {
-        crate::sweep_metrics::ENVELOPE_WATCH.record_tick(work_db.metrics_registry(), &mut previous_pass);
-        let work_db = Arc::clone(&work_db);
-        let live_states = Arc::clone(&live_states);
-        async move {
-            let pass = crate::work::db_diagnostics::spawn_blocking(move || {
-                let now = boss_engine_utils::epoch_time::now_epoch_secs();
-                run_one_pass(work_db.as_ref(), live_states.as_ref(), &thresholds, now)
-            })
-            .await;
-            match pass {
-                Ok(outcome) => outcome,
-                Err(err) => {
-                    tracing::error!(?err, "envelope-watch: sweep pass did not complete");
-                    EnvelopeSweepOutcome::default()
+    boss_engine_callback_registry::with_registration_name("envelope_watch", || {
+        crate::sweep_loop::spawn_sweep_loop(interval, move || {
+            crate::sweep_metrics::ENVELOPE_WATCH.record_tick(work_db.metrics_registry(), &mut previous_pass);
+            let work_db = Arc::clone(&work_db);
+            let live_states = Arc::clone(&live_states);
+            async move {
+                let pass = crate::work::db_diagnostics::spawn_blocking(move || {
+                    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+                    run_one_pass(work_db.as_ref(), live_states.as_ref(), &thresholds, now)
+                })
+                .await;
+                match pass {
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        tracing::error!(?err, "envelope-watch: sweep pass did not complete");
+                        EnvelopeSweepOutcome::default()
+                    }
                 }
             }
-        }
+        })
     })
 }
 

@@ -222,9 +222,75 @@ where
     spawn_adaptive_loop(control, cadence)
 }
 
-fn fixture_scheduling() -> bool {
+pub(crate) fn fixture_scheduling() -> bool {
     boss_engine_callback_registry::current_registry()
         .is_some_and(|registry| registry.scheduling_mode() == SchedulingMode::Fixture)
+}
+
+/// Register a named production callback. The timer loop and the fixture
+/// driver both invoke the returned control, so there is no second inventory.
+pub(crate) fn register_named_callback<F, Fut>(
+    name: &'static str,
+    kind: CallbackKind,
+    schedule: Schedule,
+    pass_fn: F,
+) -> FixtureControl
+where
+    F: FnMut() -> Fut + Send + 'static,
+    Fut: Future<Output = CallbackOutcome> + Send + 'static,
+{
+    let callback = sweep_callback(pass_fn, |outcome| outcome);
+    let spec = RegistrationSpec::new(name, kind, schedule);
+    if let Some(registry) = boss_engine_callback_registry::current_registry() {
+        registry.register_callback(spec, callback).fixture_control()
+    } else {
+        FixtureControl::standalone(spec, callback)
+    }
+}
+
+/// When the catalog is in fixture mode, return a parked handle so the
+/// caller can skip boot and timer invocations while keeping the registration.
+pub(crate) fn pending_if_fixture() -> Option<tokio::task::JoinHandle<()>> {
+    fixture_scheduling().then(|| tokio::spawn(std::future::pending()))
+}
+
+/// Register a named fixed-interval callback and spawn its production timer.
+///
+/// Fixture mode keeps the invokable registration and parks the timer, including
+/// the boot pass. `initial_delay` is slept once before the first invoke.
+#[track_caller]
+pub(crate) fn spawn_named_fixed_loop<F, Fut>(
+    name: &'static str,
+    interval: Duration,
+    initial_delay: Duration,
+    pass_fn: F,
+) -> tokio::task::JoinHandle<()>
+where
+    F: FnMut() -> Fut + Send + 'static,
+    Fut: Future<Output = CallbackOutcome> + Send + 'static,
+{
+    let control = register_named_callback(
+        name,
+        CallbackKind::Sweep,
+        Schedule::Fixed {
+            interval,
+            initial_delay,
+        },
+        pass_fn,
+    );
+    if let Some(handle) = pending_if_fixture() {
+        drop(control);
+        return handle;
+    }
+    crate::work::db_diagnostics::spawn(async move {
+        if !initial_delay.is_zero() {
+            tokio::time::sleep(initial_delay).await;
+        }
+        loop {
+            control.invoke_with(InvocationRequest::scheduled(), None).await;
+            tokio::time::sleep(interval).await;
+        }
+    })
 }
 
 fn sweep_callback<T, F, Fut, P>(pass_fn: F, project: P) -> Arc<CallbackFn>

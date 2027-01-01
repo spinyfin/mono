@@ -604,10 +604,63 @@ mod callback_registration_tests {
     use boss_engine_callback_registry::{CallbackKind, CallbackRegistry, FixtureDriver, StatementCoverage};
     use boss_engine_runtime::config::{RuntimeConfig, WorkConfig};
     use std::sync::Arc;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
+
+    fn serve_boundary_sql_exemptions() -> Vec<(&'static str, &'static str)> {
+        vec![
+            ("syspolicyd_monitor", "OS-only syspolicyd CPU probe"),
+            ("engine_app_queue_logger", "metrics-only outbound queue sample"),
+            ("rpc_get_engine_version", "compile-time identity, no database"),
+            ("rpc_metrics_list_live", "in-process metrics snapshot, no database"),
+            ("rpc_list_worker_live_states", "in-memory live-worker registry snapshot"),
+            ("rpc_list_hosted_pane_statuses", "in-memory hosted pane snapshot"),
+            ("rpc_list_tmux_worker_statuses", "tmux/process snapshot, no database"),
+            (
+                "rpc_worker_pool_summary",
+                "in-memory pool claims; SQL only when a slot is claimed",
+            ),
+            (
+                "rpc_workspace_pool_summary",
+                "cube list first; SQL only after cube returns rows",
+            ),
+            (
+                "dead_pid_sweep",
+                "live-worker snapshot is empty; SQL only per live slot",
+            ),
+            ("ladder_lease_heartbeat", "in-memory rung-1 lease registry; no database"),
+            (
+                "husk_pane_sweep",
+                "tmux candidate list is empty; SQL only for untracked panes",
+            ),
+            (
+                "stale_worker_sweep",
+                "live-worker snapshot is empty; SQL only for idle slots",
+            ),
+            (
+                "envelope_watch",
+                "live-worker snapshot is empty; SQL only per live slot",
+            ),
+            (
+                "run_budget_watch",
+                "live-worker snapshot is empty; SQL only for live run costs",
+            ),
+            (
+                "transient_recovery",
+                "live-worker snapshot is empty; SQL only for wedged executions",
+            ),
+            (
+                "transient_recovery_event",
+                "fixture names a missing execution; production body does not query",
+            ),
+            (
+                "dispatch_stall_escalation",
+                "dispatch timeline index has no stalls; SQL only per stalled execution",
+            ),
+        ]
+    }
 
     #[tokio::test]
-    async fn production_sweeps_register_invokable_callbacks_at_the_serve_boundary() {
+    async fn production_callbacks_register_and_run_at_the_serve_boundary() {
         let temp = tempfile::tempdir().unwrap();
         let socket = temp.path().join("engine.sock");
         let work = WorkConfig::builder()
@@ -639,26 +692,26 @@ mod callback_registration_tests {
             .await
         });
 
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            let ready = !registry.find_by_name("abandoned_branch_pr_sweep").is_empty()
-                && !registry.find_by_name("pr_binding_repair_sweep").is_empty()
-                && !registry.find_by_name("orphan_sweep_event").is_empty();
-            if ready {
-                break;
-            }
-            assert!(Instant::now() < deadline, "production callbacks were not registered");
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        let coverage = Arc::new(StatementCoverage::new());
+        let driver = FixtureDriver::new(registry.clone(), coverage.clone());
+        let completions = tokio::time::timeout(Duration::from_secs(120), driver.invoke_all_once_ready())
+            .await
+            .expect("catalog completion must not require polling selected names");
+        assert_eq!(completions.len(), registry.len());
+        assert!(
+            registry.len() > 20,
+            "serve-boundary catalog must include production registrations, got {}",
+            registry.len()
+        );
 
-        let registration = registry
+        let repair = registry
             .find_by_name("pr_binding_repair_sweep")
             .into_iter()
             .next()
             .expect("pr-binding repair registration");
-        assert_eq!(registration.metadata().kind, CallbackKind::Sweep);
+        assert_eq!(repair.metadata().kind, CallbackKind::Sweep);
         assert_eq!(
-            registration.metadata().schedule.interval(),
+            repair.metadata().schedule.interval(),
             Some(boss_engine_runtime::pr_binding_repair_sweep::DEFAULT_INTERVAL),
         );
 
@@ -669,16 +722,55 @@ mod callback_registration_tests {
             .expect("orphan event subscriber registration");
         assert_eq!(event_registration.metadata().kind, CallbackKind::EventSubscriber);
 
-        let coverage = Arc::new(StatementCoverage::new());
-        let driver = FixtureDriver::new(registry.clone(), coverage.clone());
-        for registration in [&registration, &event_registration] {
-            let completion = driver.invoke(registration.id()).await.unwrap();
-            assert_eq!(completion.registration_id, *registration.id());
+        for name in [
+            "abandoned_branch_pr_sweep",
+            "automation_scheduler",
+            "cli_admission_probe",
+            "cube_lease_heartbeat",
+            "database_backup",
+            "dispatch_stall_escalation",
+            "engine_app_queue_logger",
+            "external_tracker_reconcile",
+            "fleet_episode_sweep",
+            "host_reconcile",
+            "host_reconcile_event",
+            "legacy_store_cleanup",
+            "rpc_get_engine_version",
+            "stalled_spawn_and_activity",
+            "stranded_answering_event",
+            "stranded_answering_sweep",
+            "syspolicyd_monitor",
+            "transient_recovery",
+            "transient_recovery_event",
+            "worker_event_fanout",
+        ] {
             assert!(
-                coverage.statement_count(registration.id()) > 0,
-                "the real production callback must execute its work-db query",
+                !registry.find_by_name(name).is_empty(),
+                "{name} must be registered at the serve boundary"
             );
         }
+
+        for name in [
+            "abandoned_branch_pr_sweep",
+            "database_backup",
+            "host_reconcile",
+            "orphan_sweep_event",
+            "pr_binding_repair_sweep",
+        ] {
+            let registration = registry
+                .find_by_name(name)
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| panic!("{name} must be registered"));
+            assert!(
+                coverage.statement_count(registration.id()) > 0,
+                "{name} must execute its production work-db query"
+            );
+        }
+
+        coverage
+            .ensure_all_contributed_with_exemptions(&registry, &serve_boundary_sql_exemptions())
+            .expect("every production registration must run; successful bodies must contribute SQL");
 
         join.abort();
         let _ = join.await;

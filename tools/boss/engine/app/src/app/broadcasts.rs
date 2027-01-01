@@ -26,7 +26,7 @@ impl ServerState {
     ) -> Result<bool, tokio::task::JoinError> {
         self.resume_expired_waits(now_epoch_secs).await;
         let server = Arc::clone(self);
-        let hung_result = tokio::task::spawn_blocking(move || {
+        let hung_result = boss_work_db::db_diagnostics::spawn_blocking(move || {
             let mut previous = match server.hung_workers.lock() {
                 Ok(guard) => guard,
                 Err(poisoned) => {
@@ -435,7 +435,7 @@ impl ServerState {
 
     pub(super) async fn read_post_start_streaks(&self) -> anyhow::Result<Vec<boss_protocol::SpawnFailureStreak>> {
         let db = Arc::clone(&self.work_db);
-        tokio::task::spawn_blocking(move || db.active_post_start_failure_streaks()).await?
+        boss_work_db::db_diagnostics::spawn_blocking(move || db.active_post_start_failure_streaks()).await?
     }
 
     async fn broadcast_engine_health_with_post_start(

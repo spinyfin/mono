@@ -138,6 +138,7 @@ pub trait TransientRecoveryReaper: Send + Sync {
 
 /// Collaborators of the transient-recovery loop that reach live workers and
 /// the cube workspaces they hold.
+#[derive(Clone)]
 pub struct RecoveryWorkers {
     pub nudger: Arc<dyn WorkerNudger>,
     pub reaper: Arc<dyn TransientRecoveryReaper>,

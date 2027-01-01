@@ -284,17 +284,17 @@ pub fn spawn_loop(
             }
         });
     }
-    crate::work::db_diagnostics::spawn(async move {
-        loop {
-            let db = work_db.clone();
-            let dir = backup_dir.clone();
-            let offsite = offsite.clone();
+    crate::sweep_loop::spawn_named_fixed_loop("database_backup", interval, Duration::ZERO, move || {
+        let db = work_db.clone();
+        let dir = backup_dir.clone();
+        let offsite = offsite.clone();
+        async move {
             crate::work::db_diagnostics::spawn_blocking(move || {
                 run_backup_with_offsite(db.as_ref(), &dir, retention, offsite.as_ref())
             })
             .await
             .ok();
-            tokio::time::sleep(interval).await;
+            boss_engine_callback_registry::CallbackOutcome::completed()
         }
     })
 }

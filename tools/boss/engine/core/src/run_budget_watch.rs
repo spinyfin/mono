@@ -94,28 +94,30 @@ pub fn spawn_loop(
     thresholds: RunBudgetThresholds,
     interval: Duration,
 ) -> tokio::task::JoinHandle<()> {
-    crate::sweep_loop::spawn_sweep_loop(interval, move || {
-        let work_db = Arc::clone(&work_db);
-        let live_states = Arc::clone(&live_states);
-        let feature_flags = Arc::clone(&feature_flags);
-        async move {
-            let pass = crate::work::db_diagnostics::spawn_blocking(move || {
-                run_one_pass(
-                    work_db.as_ref(),
-                    live_states.as_ref(),
-                    feature_flags.as_ref(),
-                    &thresholds,
-                )
-            })
-            .await;
-            match pass {
-                Ok(outcome) => outcome,
-                Err(err) => {
-                    tracing::error!(?err, "run-budget-watch: sweep pass did not complete");
-                    RunBudgetSweepOutcome::default()
+    boss_engine_callback_registry::with_registration_name("run_budget_watch", || {
+        crate::sweep_loop::spawn_sweep_loop(interval, move || {
+            let work_db = Arc::clone(&work_db);
+            let live_states = Arc::clone(&live_states);
+            let feature_flags = Arc::clone(&feature_flags);
+            async move {
+                let pass = crate::work::db_diagnostics::spawn_blocking(move || {
+                    run_one_pass(
+                        work_db.as_ref(),
+                        live_states.as_ref(),
+                        feature_flags.as_ref(),
+                        &thresholds,
+                    )
+                })
+                .await;
+                match pass {
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        tracing::error!(?err, "run-budget-watch: sweep pass did not complete");
+                        RunBudgetSweepOutcome::default()
+                    }
                 }
             }
-        }
+        })
     })
 }
 

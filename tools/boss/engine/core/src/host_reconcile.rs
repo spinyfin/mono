@@ -93,6 +93,11 @@ impl crate::sweep_loop::SweepOutcome for HostReconcileOutcome {
 /// also running an immediate out-of-band pass whenever `host_disabled`
 /// delivers an [`Event::HostDisabled`]. Fires immediately on spawn so a
 /// host disabled while the engine was down is drained at boot.
+#[derive(Clone)]
+struct HostDisabledEvent {
+    host_id: String,
+}
+
 pub fn spawn_loop(
     work_db: Arc<WorkDb>,
     cube_client: Arc<dyn CubeClient>,
@@ -101,6 +106,69 @@ pub fn spawn_loop(
     interval: Duration,
     host_disabled: Subscription,
 ) -> tokio::task::JoinHandle<()> {
+    let control = crate::sweep_loop::register_named_callback(
+        "host_reconcile",
+        boss_engine_callback_registry::CallbackKind::Sweep,
+        boss_engine_callback_registry::Schedule::fixed(interval),
+        {
+            let work_db = Arc::clone(&work_db);
+            let cube_client = Arc::clone(&cube_client);
+            let coordinator = Arc::clone(&coordinator);
+            let dispatch_events = Arc::clone(&dispatch_events);
+            move || {
+                let work_db = Arc::clone(&work_db);
+                let cube_client = Arc::clone(&cube_client);
+                let coordinator = Arc::clone(&coordinator);
+                let dispatch_events = Arc::clone(&dispatch_events);
+                async move {
+                    let outcome =
+                        one_pass(&work_db, cube_client.as_ref(), &coordinator, dispatch_events.as_ref()).await;
+                    if outcome.has_activity() {
+                        outcome.log();
+                    }
+                    boss_engine_callback_registry::CallbackOutcome {
+                        activity: outcome.has_activity(),
+                        next_interval: None,
+                        error: None,
+                    }
+                }
+            }
+        },
+    );
+    let event_adapter = boss_engine_callback_registry::current_registry().map(|registry| {
+        let work_db = Arc::clone(&work_db);
+        let cube_client = Arc::clone(&cube_client);
+        let coordinator = Arc::clone(&coordinator);
+        let dispatch_events = Arc::clone(&dispatch_events);
+        boss_engine_callback_registry::EventSubscriberAdapter::register(
+            &registry,
+            "host_reconcile_event",
+            Some(HostDisabledEvent {
+                host_id: "__boss_fixture_missing_host__".to_owned(),
+            }),
+            move |event: HostDisabledEvent| {
+                let work_db = Arc::clone(&work_db);
+                let cube_client = Arc::clone(&cube_client);
+                let coordinator = Arc::clone(&coordinator);
+                let dispatch_events = Arc::clone(&dispatch_events);
+                async move {
+                    tracing::debug!(
+                        host_id = %event.host_id,
+                        "host reconcile: HostDisabled event received; running immediate pass",
+                    );
+                    let outcome =
+                        one_pass(&work_db, cube_client.as_ref(), &coordinator, dispatch_events.as_ref()).await;
+                    if outcome.has_activity() {
+                        outcome.log();
+                    }
+                }
+            },
+        )
+    });
+    if let Some(handle) = crate::sweep_loop::pending_if_fixture() {
+        drop((control, event_adapter, host_disabled));
+        return handle;
+    }
     boss_task_scope::spawn(async move {
         let mut host_disabled = host_disabled;
         // Once the bus itself is dropped (engine shutdown path in tests /
@@ -108,21 +176,33 @@ pub fn spawn_loop(
         // that arm so the loop doesn't spin, and rely solely on the
         // periodic tick from then on.
         let mut subscription_closed = false;
+        control
+            .invoke_with(boss_engine_callback_registry::InvocationRequest::scheduled(), None)
+            .await;
         loop {
-            let outcome = one_pass(&work_db, cube_client.as_ref(), &coordinator, dispatch_events.as_ref()).await;
-            if outcome.has_activity() {
-                outcome.log();
-            }
-
             tokio::select! {
-                () = tokio::time::sleep(interval) => {}
+                () = tokio::time::sleep(interval) => {
+                    control
+                        .invoke_with(boss_engine_callback_registry::InvocationRequest::scheduled(), None)
+                        .await;
+                }
                 event = host_disabled.recv(), if !subscription_closed => {
                     match event {
                         Some(Event::HostDisabled { host_id }) => {
-                            tracing::debug!(
-                                host_id,
-                                "host reconcile: HostDisabled event received; running immediate pass",
-                            );
+                            if let Some(adapter) = &event_adapter {
+                                adapter.dispatch(HostDisabledEvent { host_id }).await;
+                            } else {
+                                let outcome = one_pass(
+                                    &work_db,
+                                    cube_client.as_ref(),
+                                    &coordinator,
+                                    dispatch_events.as_ref(),
+                                )
+                                .await;
+                                if outcome.has_activity() {
+                                    outcome.log();
+                                }
+                            }
                         }
                         Some(_) => {
                             tracing::warn!(

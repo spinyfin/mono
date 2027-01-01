@@ -216,17 +216,67 @@ async fn clean_one(
 /// is pending, so a finished migration costs nothing for the rest of the
 /// engine's life.
 pub fn spawn_loop(db: Arc<WorkDb>, hosts: Arc<dyn HostAdapterProvider>) -> tokio::task::JoinHandle<()> {
-    let cleaner = HostCleaner::new(Arc::clone(&db), hosts);
+    let cleaner = Arc::new(HostCleaner::new(Arc::clone(&db), hosts));
+    let control = crate::sweep_loop::register_named_callback(
+        "legacy_store_cleanup",
+        boss_engine_callback_registry::CallbackKind::Sweep,
+        boss_engine_callback_registry::Schedule::Fixed {
+            interval: POLL_INTERVAL,
+            initial_delay: STARTUP_DELAY,
+        },
+        {
+            let db = Arc::clone(&db);
+            let cleaner = Arc::clone(&cleaner);
+            move || {
+                let db = Arc::clone(&db);
+                let cleaner = Arc::clone(&cleaner);
+                async move {
+                    match run_one_pass(&db, cleaner.as_ref()).await {
+                        Ok(report) if report != PassReport::default() => {
+                            tracing::info!(?report, "legacy store cleanup pass");
+                            boss_engine_callback_registry::CallbackOutcome::active()
+                        }
+                        Ok(_) => boss_engine_callback_registry::CallbackOutcome::completed(),
+                        Err(err) => {
+                            tracing::error!(error = %format!("{err:#}"), "legacy store cleanup pass failed");
+                            boss_engine_callback_registry::CallbackOutcome::failed(format!("{err:#}"))
+                        }
+                    }
+                }
+            }
+        },
+    );
+    if let Some(handle) = crate::sweep_loop::pending_if_fixture() {
+        drop((control, cleaner));
+        return handle;
+    }
     crate::work::db_diagnostics::spawn(async move {
         tokio::time::sleep(STARTUP_DELAY).await;
-        run_until_clean(&db, &cleaner).await;
+        run_until_clean_via_control(&db, &control).await;
     })
 }
 
+async fn run_until_clean_via_control(db: &WorkDb, control: &boss_engine_callback_registry::FixtureControl) {
+    loop {
+        control
+            .invoke_with(boss_engine_callback_registry::InvocationRequest::scheduled(), None)
+            .await;
+        match db.pending_legacy_store_cleanups(0) {
+            Ok(pending) if pending.is_empty() => return,
+            Ok(_) => {}
+            Err(err) => tracing::error!(error = %format!("{err:#}"), "could not list the stores still to clean"),
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+}
+
+#[cfg(test)]
 async fn run_until_clean(db: &WorkDb, cleaner: &dyn StoreCleaner) {
     loop {
         match run_one_pass(db, cleaner).await {
-            Ok(report) if report != PassReport::default() => tracing::info!(?report, "legacy store cleanup pass"),
+            Ok(report) if report != PassReport::default() => {
+                tracing::info!(?report, "legacy store cleanup pass");
+            }
             Ok(_) => {}
             Err(err) => tracing::error!(error = %format!("{err:#}"), "legacy store cleanup pass failed"),
         }

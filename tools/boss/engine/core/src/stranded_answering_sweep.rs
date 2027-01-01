@@ -148,22 +148,69 @@ impl SweepOutcome for StrandedAnsweringSweepOutcome {
 /// `Arc<EventBus>` rather than a pre-built [`boss_event_bus::Subscription`]
 /// because a `Subscription` cannot be cloned into the restartable closure
 /// `spawn_supervised` requires — each attempt re-subscribes for itself.
+#[derive(Clone)]
+struct AnswerAgentDiedEvent {
+    execution_id: String,
+}
+
 pub fn spawn_loop(work_db: Arc<WorkDb>, interval: Duration, event_bus: Arc<EventBus>) -> tokio::task::JoinHandle<()> {
+    let seen = Arc::new(tokio::sync::Mutex::new(HashSet::<String>::new()));
+    let control = crate::sweep_loop::register_named_callback(
+        "stranded_answering_sweep",
+        boss_engine_callback_registry::CallbackKind::Sweep,
+        boss_engine_callback_registry::Schedule::fixed(interval),
+        {
+            let work_db = Arc::clone(&work_db);
+            let seen = Arc::clone(&seen);
+            move || {
+                let work_db = Arc::clone(&work_db);
+                let seen = Arc::clone(&seen);
+                async move {
+                    let mut seen = seen.lock().await;
+                    let outcome = run_one_pass(work_db.as_ref(), &mut seen).await;
+                    if outcome.has_activity() {
+                        outcome.log();
+                    }
+                    boss_engine_callback_registry::CallbackOutcome {
+                        activity: outcome.has_activity(),
+                        next_interval: None,
+                        error: None,
+                    }
+                }
+            }
+        },
+    );
+    let event_adapter = boss_engine_callback_registry::current_registry().map(|registry| {
+        let work_db = Arc::clone(&work_db);
+        boss_engine_callback_registry::EventSubscriberAdapter::register(
+            &registry,
+            "stranded_answering_event",
+            Some(AnswerAgentDiedEvent {
+                execution_id: "__boss_fixture_missing_execution__".to_owned(),
+            }),
+            move |event: AnswerAgentDiedEvent| {
+                let work_db = Arc::clone(&work_db);
+                async move {
+                    reconcile_on_event(work_db.as_ref(), &event.execution_id).await;
+                }
+            },
+        )
+    });
+    if let Some(handle) = crate::sweep_loop::pending_if_fixture() {
+        drop((control, event_adapter, seen));
+        return handle;
+    }
     boss_event_bus::spawn_supervised("stranded_answering_sweep", move || {
         let work_db = Arc::clone(&work_db);
+        let control = control.clone();
+        let event_adapter = event_adapter.clone();
         let mut answer_agent_died = event_bus.subscribe(TopicFilter::kind(EventKind::AnswerAgentDied));
         async move {
-            // Two-pass confirmation memory for the periodic pass, local to
-            // this attempt — a restart after a panic starts it fresh, which
-            // is fine: the reconcile pass that follows re-derives strandings
-            // from the DB rather than relying on this memory surviving.
-            let mut seen: HashSet<String> = HashSet::new();
             let mut sub_closed = false;
             loop {
-                let outcome = run_one_pass(work_db.as_ref(), &mut seen).await;
-                if outcome.has_activity() {
-                    outcome.log();
-                }
+                control
+                    .invoke_with(boss_engine_callback_registry::InvocationRequest::scheduled(), None)
+                    .await;
                 let last_run_at = Instant::now();
 
                 'wait: loop {
@@ -179,7 +226,11 @@ pub fn spawn_loop(work_db: Arc<WorkDb>, interval: Duration, event_bus: Arc<Event
                         event = answer_agent_died.recv(), if !sub_closed => {
                             match event {
                                 Some(Event::AnswerAgentDied { execution_id }) => {
-                                    reconcile_on_event(work_db.as_ref(), &execution_id).await;
+                                    if let Some(adapter) = &event_adapter {
+                                        adapter.dispatch(AnswerAgentDiedEvent { execution_id }).await;
+                                    } else {
+                                        reconcile_on_event(work_db.as_ref(), &execution_id).await;
+                                    }
                                 }
                                 Some(_) => {
                                     tracing::warn!(

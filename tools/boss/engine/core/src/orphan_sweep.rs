@@ -314,13 +314,15 @@ pub fn spawn_event_subscriber(
         let event_bus = Arc::clone(&event_bus);
         let adapter = adapter.clone();
         async move {
-            run_one_pass(
-                work_db.as_ref(),
-                Arc::clone(&coordinator),
-                dispatch_events.as_ref(),
-                convergence.as_ref(),
-            )
-            .await;
+            if !crate::sweep_loop::fixture_scheduling() {
+                run_one_pass(
+                    work_db.as_ref(),
+                    Arc::clone(&coordinator),
+                    dispatch_events.as_ref(),
+                    convergence.as_ref(),
+                )
+                .await;
+            }
 
             let mut subscription = event_bus.subscribe(TopicFilter::kind(EventKind::ExecutionTerminal));
             while let Some(event) = subscription.recv().await {

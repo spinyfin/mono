@@ -94,9 +94,11 @@ impl SweepOutcome for LadderHeartbeatOutcome {
 /// before a full [`DEFAULT_INTERVAL`] would otherwise elapse — is
 /// unremarkable.
 pub fn spawn_loop(cube_client: Arc<dyn CubeClient>, interval: Duration) -> tokio::task::JoinHandle<()> {
-    spawn_sweep_loop(interval, move || {
-        let cube_client = Arc::clone(&cube_client);
-        async move { run_one_pass(cube_client.as_ref()).await }
+    boss_engine_callback_registry::with_registration_name("ladder_lease_heartbeat", || {
+        spawn_sweep_loop(interval, move || {
+            let cube_client = Arc::clone(&cube_client);
+            async move { run_one_pass(cube_client.as_ref()).await }
+        })
     })
 }
 

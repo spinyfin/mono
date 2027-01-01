@@ -662,15 +662,11 @@ async fn serve_scoped(
         },
         credentials,
     )?;
-    if !skip_cli_admission_probes {
-        let admission_state = server_state.clone();
-        boss_task_scope::spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_secs(60)).await;
-                super::conditions::observe_cli_admission(&admission_state).await;
-            }
-        });
+    inline_callbacks::spawn_cli_admission_probe(&server_state, skip_cli_admission_probes);
+    if let Some(registry) = boss_engine_callback_registry::current_registry() {
+        super::rpc_handlers::register_production_rpc_routes(&registry, &server_state);
     }
+    inline_callbacks::register_worker_event_fanout(&server_state);
 
     pre_bind.mark("server_state");
     super::panic_hook::install(&server_state);
@@ -1708,22 +1704,7 @@ async fn serve_scoped(
         server_state.work_db.set_fleet_episode_review(false)?;
         tracing::warn!(?error, "fleet episode startup snapshot unavailable; reviews suppressed");
     }
-    let fleet_state = Arc::downgrade(&server_state);
-    let _fleet_episode_handle = boss_event_bus::spawn_supervised("fleet_condition_episodes", move || {
-        let fleet_state = fleet_state.clone();
-        async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(15));
-            loop {
-                interval.tick().await;
-                let Some(state) = fleet_state.upgrade() else {
-                    break;
-                };
-                if let Err(error) = super::conditions::record_fleet_episodes(&state) {
-                    tracing::warn!(?error, "fleet episode sweep failed");
-                }
-            }
-        }
-    });
+    let _fleet_episode_handle = inline_callbacks::spawn_fleet_episode_sweep(&server_state);
 
     // Periodic dead-PID reconciler: detects worker slots whose backing
     // OS process has died (kill-9, crash, OOM) and reaps them so the
@@ -2726,106 +2707,11 @@ async fn serve_scoped(
 
     let _driver_quota_sample_handle = super::engine_meta::start_driver_quota_history(&server_state);
 
-    // Periodic stalled-spawn + stale-activity honesty timers. Two complementary
-    // Spawning-lie fixes share one 10s tick so agents-list activity stays
-    // trustworthy after events.sock degrades:
-    //
-    // 1. `mark_stalled_spawns` — Spawning with *no* hook ever
-    //    (`last_event_at == None`) past STALLED_SPAWN_THRESHOLD_SECS →
-    //    `WaitingForInput` in legacy mode (directory-trust prompt before
-    //    SessionStart), or kept in `Spawning` when native evidence is enabled
-    //    and no driver signal has arrived.
-    // 2. `downgrade_stale_activity` — Spawning with a *stale*
-    //    `last_event_at` (an event arrived, then silence) past
-    //    STALE_ACTIVITY_DOWNGRADE_SECS → Idle. Covers SessionStart(Resume)
-    //    reattach stamps and any other path that sets last_event_at
-    //    without leaving Spawning, then loses the events stream.
-    {
-        let live_worker_states = server_state.live_worker_states.clone();
-        let server_clone = Arc::clone(&server_state);
-        boss_task_scope::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(10));
-            loop {
-                interval.tick().await;
-                let now = boss_engine_utils::epoch_time::now_epoch_secs();
-                let stalled = live_worker_states
-                    .mark_stalled_spawns(now, boss_engine_live_worker_state::STALLED_SPAWN_THRESHOLD_SECS);
-                if !stalled.is_empty() {
-                    tracing::info!(
-                        slots = ?stalled,
-                        "stalled-spawn sweep: transitioned slots out of Spawning \
-                         (WaitingForInput for a capability-backed directory-trust stall; \
-                          Idle for a capability-less driver with driver-originated evidence)",
-                    );
-                    // WaitingForInput promotions happen off the hook-dispatch
-                    // path, so `mirror_awaiting_input` never sees them —
-                    // mirror those onto the row here, or a directory-trust
-                    // stall leaves `status = running` forever. Idle
-                    // promotions stay in `stalled` so this timer still
-                    // broadcasts them; `mirror_stalled_spawn_waits` skips
-                    // them so they cannot stamp `waiting_human`.
-                    boss_engine_runtime::awaiting_input_status::mirror_stalled_spawn_waits(
-                        &live_worker_states,
-                        &server_clone.work_db,
-                        &server_clone.publisher,
-                        &stalled,
-                    )
-                    .await;
-                }
-                let downgraded = live_worker_states
-                    .downgrade_stale_activity(now, boss_engine_live_worker_state::STALE_ACTIVITY_DOWNGRADE_SECS);
-                if !downgraded.is_empty() {
-                    tracing::info!(
-                        slots = ?downgraded,
-                        "stale-activity sweep: downgraded slots from Spawning to Idle \
-                         (last_event_at aged out — events stream silent after at least one hook)",
-                    );
-                }
-                let liveness_changed = match server_clone.refresh_worker_liveness().await {
-                    Ok(changed) => changed,
-                    Err(error) => {
-                        tracing::warn!(%error, "worker liveness sweep did not complete");
-                        false
-                    }
-                };
-                if !stalled.is_empty() || !downgraded.is_empty() || liveness_changed {
-                    server_clone.broadcast_live_worker_states().await;
-                }
-            }
-        });
-    }
-
-    // Periodic engine→app queue-depth logger. The engine→app push channel
-    // wedging (small RPCs like reveal / pane-release stuck behind bulk
-    // snapshot traffic) was invisible in the trace: it only showed up as
-    // per-call `Send(Timeout)` WARNs with no queue context. Sample the
-    // registered app session's outbound queue every 15s and log when it is
-    // backed up (or the backpressure latch is set) so saturation is
-    // observable before every RPC starts timing out. Quiet when the queue
-    // is shallow — only emits above a small depth threshold.
-    {
-        let server_clone = Arc::clone(&server_state);
-        boss_task_scope::spawn(async move {
-            const LOG_DEPTH_THRESHOLD: usize = 32;
-            let mut interval = tokio::time::interval(Duration::from_secs(15));
-            loop {
-                interval.tick().await;
-                let Some(stats) = server_clone.app_session_queue_stats().await else {
-                    continue;
-                };
-                if stats.slow || stats.closed || stats.depth >= LOG_DEPTH_THRESHOLD {
-                    tracing::warn!(
-                        queue_depth = stats.depth,
-                        priority_depth = stats.priority_depth,
-                        oldest_age_ms = stats.oldest_age_ms,
-                        slow = stats.slow,
-                        closed = stats.closed,
-                        "engine→app outbound queue backed up (periodic sample)",
-                    );
-                }
-            }
-        });
-    }
+    // Periodic stalled-spawn + stale-activity honesty timers and the
+    // engine→app queue-depth logger. Extracted so the fixture driver can
+    // invoke the same production bodies without waiting on cadence.
+    inline_callbacks::spawn_stalled_spawn_and_activity_sweep(&server_state);
+    inline_callbacks::spawn_engine_app_queue_logger(&server_state);
 
     post_bind.mark("remaining_loops_spawned");
 
@@ -2853,6 +2739,8 @@ async fn serve_scoped(
             }
         });
     }
+
+    inline_callbacks::mark_catalog_complete();
 
     tracing::info!(
         socket_path = %socket_path.display(),
@@ -2972,6 +2860,7 @@ async fn graceful_shutdown_signal() -> &'static str {
 
 mod engine_paths;
 use engine_paths::resolve_engine_paths;
+mod inline_callbacks;
 mod pr_recovery_sweeps;
 #[cfg(test)]
 mod startup_tests;
