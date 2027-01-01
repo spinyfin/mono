@@ -12,7 +12,6 @@ impl WorkDb {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let result = refresh_execution_driver_decision_conn(&tx, execution_id);
-        crate::route_shadow::mark_decision(&tx, execution_id);
         // Persist a failed-decision audit even when allocation is refused or
         // waiting, so launch composition records why the row cannot run. Other
         // errors roll the transaction back.
@@ -62,38 +61,44 @@ pub(crate) fn refresh_execution_driver_decision_conn(
                             ProbeDriverRouting::new(decision, wait.drivers.clone()),
                             err.downcast_ref::<TrialAssignment>().copied(),
                         );
-                        record_execution_driver_decision_with_overflow(
+                        if record_execution_driver_decision_with_overflow(
                             conn,
                             execution_id,
                             &execution.work_item_id,
                             &now_string(),
                             &routing,
-                        )?;
+                        )? {
+                            crate::route_shadow::mark_decision(conn, execution_id);
+                        }
                     }
                 }
                 if let Some(slot_wait) = err.downcast_ref::<crate::DriverPacingSlotWait>() {
                     crate::driver_pacing::park_slot_wait(conn, execution_id, slot_wait)?;
-                    record_execution_driver_decision(
+                    if record_execution_driver_decision(
                         conn,
                         execution_id,
                         &execution.work_item_id,
                         &DriverDecision::allocation_wait(slot_wait.split),
                         &now_string(),
                         &slot_wait.drivers,
-                    )?;
+                    )? {
+                        crate::route_shadow::mark_decision(conn, execution_id);
+                    }
                 }
                 if let Some(refused) = err.downcast_ref::<DriverAllocationRefused>() {
                     let failed = DriverDecision::allocation_failed(refused.split_at_decision);
                     stamp_allocated_driver(conn, execution_id, &failed)?;
                     if previous.as_ref() != Some(&failed) {
-                        record_execution_driver_decision(
+                        if record_execution_driver_decision(
                             conn,
                             execution_id,
                             &execution.work_item_id,
                             &failed,
                             &now_string(),
                             &[],
-                        )?;
+                        )? {
+                            crate::route_shadow::mark_decision(conn, execution_id);
+                        }
                         tracing::info!(
                             execution_id,
                             ?previous,
@@ -111,7 +116,7 @@ pub(crate) fn refresh_execution_driver_decision_conn(
     // equality early return so the card is no longer "Waiting for quota".
     // Pacing slot waits have a null source plus an allocation_wait decision;
     // those also clear, including dispatch_wait_since, so the card is not stuck.
-    conn.execute(
+    let cleared_wait = conn.execute(
         "UPDATE work_executions
             SET dispatch_not_before = NULL,
                 dispatch_not_before_source = NULL,
@@ -147,15 +152,25 @@ pub(crate) fn refresh_execution_driver_decision_conn(
         && previous_trial.1.as_deref() == routing.trial_arm
     {
         stamp_allocated_driver(conn, execution_id, &routing.decision)?;
+        if cleared_wait > 0 {
+            crate::route_shadow::mark_decision(conn, execution_id);
+        } else {
+            crate::route_shadow::mark_decision_if_inputs_changed(conn, execution_id);
+        }
         return Ok(Some(routing.decision));
     }
-    record_execution_driver_decision_with_overflow(
+    let changed = record_execution_driver_decision_with_overflow(
         conn,
         execution_id,
         &execution.work_item_id,
         &now_string(),
         &routing,
     )?;
+    if changed || cleared_wait > 0 {
+        crate::route_shadow::mark_decision(conn, execution_id);
+    } else {
+        crate::route_shadow::mark_decision_if_inputs_changed(conn, execution_id);
+    }
     tracing::info!(
         execution_id,
         ?previous,

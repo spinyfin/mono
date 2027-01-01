@@ -2,13 +2,14 @@
 
 use anyhow::{Context, Result};
 use boss_engine_router::{
-    DecisionMode, Pin, PinSource, PinTarget, Policy, ReviewRole, RouteOutcome, RouteRequest, Signals, WorkClass,
-    WorkContext,
+    DecisionMode, FleetSnapshot, Pin, PinSource, PinTarget, Policy, ReviewRole, RouteOutcome, RouteRequest, Signals,
+    WorkClass, WorkContext,
 };
 use boss_protocol::{CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX, ExecutionKind, ReviewBatchMemberRole, TaskKind};
-use boss_work_db::{RouterFleetInputs, ShadowRoute, ShadowRouteRequest, ShadowRouter};
+use boss_work_db::{PreparedShadowFleet, RouterFleetInputs, ShadowRoute, ShadowRouteRequest, ShadowRouter};
 use serde::Serialize;
 
+use crate::prepared::PreparedFleetSnapshot;
 use crate::snapshot::map_fleet_snapshot;
 
 /// The current policy behind work-db's shadow routing.
@@ -20,28 +21,58 @@ pub struct PolicyShadowRouter {
 impl ShadowRouter for PolicyShadowRouter {
     fn route(&self, fleet: &RouterFleetInputs, request: &ShadowRouteRequest, now_epoch_s: i64) -> Result<ShadowRoute> {
         let fleet = map_fleet_snapshot(fleet.clone(), now_epoch_s);
-        let decision = boss_engine_router::route(&route_request(request, now_epoch_s), &fleet, &self.policy);
-        let (chosen, wait) = match &decision.outcome {
-            RouteOutcome::Route { route } => (Some(route), None),
-            RouteOutcome::Wait {
-                reason,
-                next_eligible_at,
-            } => (None, Some((reason, *next_eligible_at))),
-        };
-        Ok(ShadowRoute::builder()
-            .policy_digest(self.policy.digest())
-            .work_class(serde_name(decision.work_class)?)
-            .band(serde_name(decision.band)?)
-            .tier(serde_name(decision.tier)?)
-            .maybe_chosen_driver(chosen.map(|choice| choice.driver.clone()))
-            .maybe_chosen_model(chosen.map(|choice| choice.model.clone()))
-            .maybe_chosen_effort(chosen.and_then(|choice| choice.effort.clone()))
-            .basis(serde_name(decision.basis)?)
-            .maybe_wait_reason(wait.map(|(reason, _)| reason.clone()))
-            .maybe_next_eligible_at(wait.and_then(|(_, at)| at))
-            .decision_json(serde_json::to_value(&decision)?)
-            .build())
+        route_with_snapshot(&self.policy, &fleet, request, now_epoch_s)
     }
+
+    fn prepare_fleet(&self, fleet: &RouterFleetInputs) -> Option<Box<dyn PreparedShadowFleet>> {
+        Some(Box::new(PreparedPolicyFleet {
+            policy: self.policy.clone(),
+            fleet: PreparedFleetSnapshot::new(fleet),
+        }))
+    }
+}
+
+struct PreparedPolicyFleet {
+    policy: Policy,
+    fleet: PreparedFleetSnapshot,
+}
+
+impl PreparedShadowFleet for PreparedPolicyFleet {
+    fn route(&self, request: &ShadowRouteRequest, now_epoch_s: i64) -> Result<ShadowRoute> {
+        self.fleet
+            .with_snapshot(&request.execution_id, now_epoch_s, |snapshot| {
+                route_with_snapshot(&self.policy, snapshot, request, now_epoch_s)
+            })
+    }
+}
+
+fn route_with_snapshot(
+    policy: &Policy,
+    fleet: &FleetSnapshot,
+    request: &ShadowRouteRequest,
+    now_epoch_s: i64,
+) -> Result<ShadowRoute> {
+    let decision = boss_engine_router::route(&route_request(request, now_epoch_s), fleet, policy);
+    let (chosen, wait) = match &decision.outcome {
+        RouteOutcome::Route { route } => (Some(route), None),
+        RouteOutcome::Wait {
+            reason,
+            next_eligible_at,
+        } => (None, Some((reason, *next_eligible_at))),
+    };
+    Ok(ShadowRoute::builder()
+        .policy_digest(policy.digest())
+        .work_class(serde_name(decision.work_class)?)
+        .band(serde_name(decision.band)?)
+        .tier(serde_name(decision.tier)?)
+        .maybe_chosen_driver(chosen.map(|choice| choice.driver.clone()))
+        .maybe_chosen_model(chosen.map(|choice| choice.model.clone()))
+        .maybe_chosen_effort(chosen.and_then(|choice| choice.effort.clone()))
+        .basis(serde_name(decision.basis)?)
+        .maybe_wait_reason(wait.map(|(reason, _)| reason.clone()))
+        .maybe_next_eligible_at(wait.and_then(|(_, at)| at))
+        .decision_json(serde_json::to_value(&decision)?)
+        .build())
 }
 
 /// The snake_case name a unit enum value serializes to.

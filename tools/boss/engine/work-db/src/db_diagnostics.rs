@@ -164,6 +164,7 @@ boss_metrics::register_counter!(
 pub fn register_metrics(registry: &boss_metrics::Registry) {
     registry.register_counter(&DATABASE_BUSY);
     read_volume::register_metrics(registry);
+    crate::route_shadow::register_metrics(registry);
 }
 
 #[derive(bon::Builder)]

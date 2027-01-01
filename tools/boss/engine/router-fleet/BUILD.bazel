@@ -77,3 +77,33 @@ rust_test(
         normal_dev = True,
     ),
 )
+
+rust_test(
+    name = "unit_test",
+    size = "small",
+    crate = ":router-fleet",
+    edition = "2024",
+    deps = all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+# The 20 ms timing assertions compile only in an optimized build, so CI does not
+# check them. Run with `--compilation_mode=opt` to check the budgets.
+rust_test(
+    name = "perf_test",
+    size = "medium",
+    srcs = ["tests/perf.rs"],
+    edition = "2024",
+    deps = [
+        ":router-fleet",
+        "//tools/boss/engine/work-db",
+        "//tools/boss/protocol",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)

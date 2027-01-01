@@ -1,11 +1,17 @@
 //! Shadow routing: what the router would have chosen for a launch, stored
 //! beside the legacy driver decision. It changes no launch.
 //!
-//! The legacy paths only *mark* an execution: a channel send, made from inside
-//! their own transaction. A dedicated thread does the rest. It cannot read
-//! until the marking transaction releases the shared connection, so it sees the
-//! committed legacy decision, and nothing it does or fails to do reaches the
-//! caller.
+//! The legacy paths only *mark* an execution from inside their own
+//! transaction, pushing into a bounded, coalescing queue ([`MarkQueue`]) read
+//! by a dedicated worker thread. A mark is enqueued at execution insert, when
+//! the legacy decision or a quota-type wait clears, on a retryable pre-start
+//! failure (after recording the failed outcome), and when a refresh observes a
+//! change in the execution's router request facts or relevant fleet state
+//! (holds, capacity, quota snapshot marker, or live runs). Repeated unchanged
+//! defer/release retries are skipped before enqueueing. When the queue is full,
+//! pending marks are dropped and counted in `router_shadow_marks_dropped`; the
+//! next outcome for an execution whose decision mark was dropped is discarded
+//! and counted so it cannot attach to an older decision row.
 //!
 //! A mark carries only the execution id, so a decision reflects the state at
 //! the time the thread evaluates it, not at the time of the mark. A thread that
@@ -13,10 +19,12 @@
 //!
 //! Policy lives above storage: the engine installs a [`ShadowRouter`].
 
-use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{LazyLock, PoisonError};
+use std::sync::mpsc::{Sender, channel};
+use std::sync::{Condvar, LazyLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use boss_engine_utils::epoch_time::now_epoch_secs;
@@ -24,16 +32,56 @@ use boss_feature_flags::ROUTER_SHADOW_FLAG;
 use boss_protocol::{EffortLevel, ReasoningMode, ReviewClassification, ReviewProfile};
 
 use super::*;
+use crate::driver::fleet_inputs::router_fleet_signature_conn;
 
-/// How long one read of the fleet state serves later decisions. The dispatch
-/// claim re-decides a waiting row on each pass, and the read covers the whole
-/// quota history.
+/// How long one read of the fleet history serves later decisions when the
+/// lightweight fleet signature (holds, concurrency caps, live counts, quota
+/// snapshot marker) has not changed. Repeat unchanged claim retries are
+/// suppressed before enqueueing; this bound limits how long quota history and
+/// finished-run projections are reused across distinct evaluations.
 const FLEET_REUSE: Duration = Duration::from_secs(5);
+
+/// Upper bound on distinct pending decision marks. Repeated marks for the same
+/// execution coalesce before this cap applies.
+pub(crate) const MAX_PENDING_DECISIONS: usize = 256;
+
+/// Upper bound on pending launch-outcome marks. Consecutive outcomes for the
+/// same execution coalesce before this cap applies.
+pub(crate) const MAX_PENDING_OUTCOMES: usize = 256;
+
+/// Upper bound on remembered execution ids whose decision mark was dropped.
+const MAX_DROPPED_DECISION_IDS: usize = 512;
+const MAX_LAST_SIGNATURES: usize = 4096;
+
+boss_metrics::register_counter!(
+    ROUTER_SHADOW_MARKS_DROPPED,
+    "router_shadow_marks_dropped",
+    "Shadow routing marks dropped because the pending queue was full."
+);
+
+pub(crate) fn register_metrics(registry: &boss_metrics::Registry) {
+    registry.register_counter(&ROUTER_SHADOW_MARKS_DROPPED);
+}
 
 /// The policy behind shadow routing. Implementations must not call back into
 /// the [`WorkDb`].
 pub trait ShadowRouter: Send + Sync + 'static {
     fn route(&self, fleet: &RouterFleetInputs, request: &ShadowRouteRequest, now_epoch_s: i64) -> Result<ShadowRoute>;
+
+    /// Precompute history-derived state once per loaded fleet snapshot. When
+    /// this returns `Some`, the shadow worker reuses the prepared value across
+    /// executions and timestamps instead of cloning [`RouterFleetInputs`] for
+    /// every decision.
+    fn prepare_fleet(&self, _fleet: &RouterFleetInputs) -> Option<Box<dyn PreparedShadowFleet>> {
+        None
+    }
+}
+
+/// A fleet snapshot prepared once for repeated shadow routing decisions.
+pub trait PreparedShadowFleet: Send + Sync + 'static {
+    /// Route `request` as `request.execution_id` sees the fleet (excluding
+    /// itself from live runs and concurrency occupancy).
+    fn route(&self, request: &ShadowRouteRequest, now_epoch_s: i64) -> Result<ShadowRoute>;
 }
 
 /// The stored facts about one execution that routing reads.
@@ -114,25 +162,275 @@ enum Mark {
     Flush(Sender<()>),
 }
 
+#[derive(Default, bon::Builder)]
+struct MarkQueueState {
+    items: VecDeque<Mark>,
+    pending_decisions: usize,
+    pending_outcomes: usize,
+    dropped_decisions: u64,
+    dropped_outcomes: u64,
+    discarded_outcomes: u64,
+    /// Execution ids whose most recent decision mark was dropped due to queue
+    /// saturation. The next outcome for each id is discarded so it cannot land
+    /// on an older decision row.
+    dropped_decision_ids: HashSet<String>,
+    dropped_decision_order: VecDeque<String>,
+    /// Last accepted router-input signature per execution id for suppressing
+    /// unchanged refresh marks. Bounded: forgetting one costs a repeat mark.
+    last_signatures: HashMap<String, u64>,
+    signature_order: VecDeque<String>,
+    closed: bool,
+}
+
+impl MarkQueueState {
+    fn store_signature(&mut self, execution_id: &str, signature: u64) {
+        if self
+            .last_signatures
+            .insert(execution_id.to_owned(), signature)
+            .is_some()
+        {
+            return;
+        }
+        self.signature_order.push_back(execution_id.to_owned());
+        if self.signature_order.len() > MAX_LAST_SIGNATURES
+            && let Some(oldest) = self.signature_order.pop_front()
+        {
+            self.last_signatures.remove(&oldest);
+        }
+    }
+
+    fn forget_signature(&mut self, execution_id: &str) {
+        if self.last_signatures.remove(execution_id).is_some() {
+            self.signature_order.retain(|id| id != execution_id);
+        }
+    }
+
+    fn remember_dropped_decision(&mut self, execution_id: &str) {
+        // The decision never ran, so an unchanged retry must mark it again.
+        self.forget_signature(execution_id);
+        if self.dropped_decision_ids.contains(execution_id) {
+            return;
+        }
+        if self.dropped_decision_ids.len() >= MAX_DROPPED_DECISION_IDS
+            && let Some(oldest) = self.dropped_decision_order.pop_front()
+        {
+            self.dropped_decision_ids.remove(&oldest);
+        }
+        self.dropped_decision_ids.insert(execution_id.to_owned());
+        self.dropped_decision_order.push_back(execution_id.to_owned());
+    }
+
+    fn clear_dropped_decision(&mut self, execution_id: &str) {
+        if self.dropped_decision_ids.remove(execution_id) {
+            self.dropped_decision_order.retain(|id| id != execution_id);
+        }
+    }
+}
+
+/// Bounded, coalescing queue shared between marking sites and the shadow
+/// worker. All push operations avoid blocking and perform no logging or I/O so
+/// callers inside SQLite transactions never stall.
+struct MarkQueue {
+    state: Mutex<MarkQueueState>,
+    ready: Condvar,
+}
+
+impl MarkQueue {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(MarkQueueState::default()),
+            ready: Condvar::new(),
+        }
+    }
+
+    /// Returns whether the mark was accepted: queued, or merged into a pending
+    /// one.
+    fn push(&self, mark: Mark) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.closed {
+            return false;
+        }
+        match mark {
+            Mark::Decide(execution_id) => {
+                // Coalesce into an earlier pending decision when no outcome for
+                // the same execution sits after it (which must stay ordered
+                // after the decision it annotates).
+                for item in state.items.iter().rev() {
+                    match item {
+                        Mark::Decide(id) if id == &execution_id => {
+                            state.clear_dropped_decision(&execution_id);
+                            return true;
+                        }
+                        Mark::Outcome { execution_id: id, .. } if id == &execution_id => break,
+                        _ => {}
+                    }
+                }
+                if state.pending_decisions >= MAX_PENDING_DECISIONS {
+                    state.dropped_decisions = state.dropped_decisions.saturating_add(1);
+                    state.remember_dropped_decision(&execution_id);
+                    self.ready.notify_one();
+                    return false;
+                }
+                state.clear_dropped_decision(&execution_id);
+                state.pending_decisions += 1;
+                state.items.push_back(Mark::Decide(execution_id));
+            }
+            Mark::Outcome { execution_id, outcome } => {
+                if state.dropped_decision_ids.contains(&execution_id) {
+                    state.clear_dropped_decision(&execution_id);
+                    state.discarded_outcomes = state.discarded_outcomes.saturating_add(1);
+                    self.ready.notify_one();
+                    return false;
+                }
+                for item in state.items.iter_mut().rev() {
+                    match item {
+                        Mark::Outcome {
+                            execution_id: id,
+                            outcome: pending,
+                        } if id == &execution_id => {
+                            if *pending == ROUTE_LAUNCH_OUTCOME_STARTED
+                                && outcome == ROUTE_LAUNCH_OUTCOME_FAILED_BEFORE_BRIEF
+                            {
+                                *pending = outcome;
+                            }
+                            return true;
+                        }
+                        Mark::Decide(id) if id == &execution_id => break,
+                        _ => {}
+                    }
+                }
+                if state.pending_outcomes >= MAX_PENDING_OUTCOMES {
+                    state.dropped_outcomes = state.dropped_outcomes.saturating_add(1);
+                    self.ready.notify_one();
+                    return false;
+                }
+                state.pending_outcomes += 1;
+                state.items.push_back(Mark::Outcome { execution_id, outcome });
+            }
+            Mark::Flush(ack) => {
+                state.items.push_back(Mark::Flush(ack));
+            }
+        }
+        self.ready.notify_one();
+        true
+    }
+
+    fn record_signature(&self, execution_id: &str, signature: u64) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if !state.closed {
+            state.store_signature(execution_id, signature);
+        }
+    }
+
+    fn forget_signature(&self, execution_id: &str) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.forget_signature(execution_id);
+    }
+
+    fn push_decide_if_changed(&self, execution_id: &str, signature: u64) {
+        {
+            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.last_signatures.get(execution_id).copied() == Some(signature) {
+                return;
+            }
+        }
+        if self.push(Mark::Decide(execution_id.to_owned())) {
+            self.record_signature(execution_id, signature);
+        }
+    }
+
+    fn pop(&self) -> Option<(Option<Mark>, u64, u64, u64)> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if !state.items.is_empty()
+                || state.dropped_decisions > 0
+                || state.dropped_outcomes > 0
+                || state.discarded_outcomes > 0
+            {
+                let dropped_decisions = std::mem::take(&mut state.dropped_decisions);
+                let dropped_outcomes = std::mem::take(&mut state.dropped_outcomes);
+                let discarded_outcomes = std::mem::take(&mut state.discarded_outcomes);
+                let mark = state.items.pop_front();
+                match &mark {
+                    Some(Mark::Decide(_)) => state.pending_decisions = state.pending_decisions.saturating_sub(1),
+                    Some(Mark::Outcome { .. }) => state.pending_outcomes = state.pending_outcomes.saturating_sub(1),
+                    Some(Mark::Flush(_)) | None => {}
+                }
+                return Some((mark, dropped_decisions, dropped_outcomes, discarded_outcomes));
+            }
+            if state.closed {
+                return None;
+            }
+            state = self.ready.wait(state).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn close(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.closed = true;
+        self.ready.notify_all();
+    }
+}
+
 /// Marking sites deep in a transaction hold only the [`Connection`], so the
 /// sinks are keyed by its address. An entry lives as long as its [`WorkDb`].
-static SINKS: LazyLock<Mutex<HashMap<usize, Sender<Mark>>>> = LazyLock::new(Default::default);
+static SINKS: LazyLock<Mutex<HashMap<usize, Arc<MarkQueue>>>> = LazyLock::new(Default::default);
 
 fn connection_key(conn: &Connection) -> usize {
     std::ptr::from_ref(conn) as usize
 }
 
-fn mark(conn: &Connection, mark: Mark) {
+fn sink_for(conn: &Connection) -> Option<Arc<MarkQueue>> {
     let sinks = SINKS.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(sink) = sinks.get(&connection_key(conn)) {
-        // A gone worker only means no shadow is recorded.
-        let _ = sink.send(mark);
+    sinks.get(&connection_key(conn)).cloned()
+}
+
+fn mark(conn: &Connection, mark: Mark) {
+    if let Some(sink) = sink_for(conn) {
+        sink.push(mark);
     }
+}
+
+fn shadow_switched_off(conn: &Connection) -> bool {
+    crate::route_flags::router_flag_conn(conn, ROUTER_SHADOW_FLAG)
+        .ok()
+        .flatten()
+        == Some(false)
+}
+
+/// The sink to mark and the current signature of `execution_id`; no sink when
+/// there is nothing to mark.
+fn sink_and_signature(conn: &Connection, execution_id: &str) -> Option<(Arc<MarkQueue>, Option<u64>)> {
+    let sink = sink_for(conn)?;
+    if shadow_switched_off(conn) {
+        return None;
+    }
+    let signature = shadow_input_signature_conn(conn, execution_id).unwrap_or_else(|err| {
+        tracing::warn!(execution_id, error = %format!("{err:#}"), "router shadow signature failed");
+        None
+    });
+    Some((sink, signature))
 }
 
 /// Ask for a shadow decision beside the legacy one for `execution_id`.
 pub(crate) fn mark_decision(conn: &Connection, execution_id: &str) {
-    mark(conn, Mark::Decide(execution_id.to_owned()));
+    let Some((sink, signature)) = sink_and_signature(conn, execution_id) else {
+        return;
+    };
+    if sink.push(Mark::Decide(execution_id.to_owned()))
+        && let Some(signature) = signature
+    {
+        sink.record_signature(execution_id, signature);
+    }
+}
+
+/// Ask for a shadow decision when the request facts, legacy decision or fleet
+/// state (see [`shadow_input_signature_conn`]) differ from the last accepted
+/// mark. Unchanged retries neither enqueue nor wake the shadow worker.
+pub(crate) fn mark_decision_if_inputs_changed(conn: &Connection, execution_id: &str) {
+    if let Some((sink, Some(signature))) = sink_and_signature(conn, execution_id) {
+        sink.push_decide_if_changed(execution_id, signature);
+    }
 }
 
 /// Record on the latest shadow decision how the launch ended.
@@ -146,15 +444,16 @@ pub(crate) fn mark_launch_outcome(conn: &Connection, execution_id: &str, outcome
     );
 }
 
-/// A `WorkDb`'s running shadow worker. Dropping it closes the worker's channel.
+/// A `WorkDb`'s running shadow worker. Dropping it closes the worker's queue.
 pub(crate) struct Installed {
     key: usize,
-    sink: Sender<Mark>,
+    sink: Arc<MarkQueue>,
 }
 
 impl Drop for Installed {
     fn drop(&mut self) {
         SINKS.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.key);
+        self.sink.close();
     }
 }
 
@@ -164,7 +463,8 @@ impl WorkDb {
     pub fn install_shadow_router(&self, router: Arc<dyn ShadowRouter>) -> Result<()> {
         let key = connection_key(&*self.connect()?);
         self.route_shadow.get_or_init(|| {
-            let (sink, marks) = channel();
+            let sink = Arc::new(MarkQueue::new());
+            let marks = Arc::clone(&sink);
             let worker = Worker {
                 conn: Arc::clone(&self.conn),
                 metrics: Arc::clone(&self.persona_metrics),
@@ -183,7 +483,7 @@ impl WorkDb {
             SINKS
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .insert(key, sink.clone());
+                .insert(key, Arc::clone(&sink));
             Installed { key, sink }
         });
         Ok(())
@@ -194,7 +494,7 @@ impl WorkDb {
     /// [`ROUTE_LAUNCH_OUTCOME_FAILED_BEFORE_BRIEF`].
     pub fn note_route_launch_outcome(&self, execution_id: &str, outcome: &'static str) {
         if let Some(installed) = self.route_shadow.get() {
-            let _ = installed.sink.send(Mark::Outcome {
+            installed.sink.push(Mark::Outcome {
                 execution_id: execution_id.to_owned(),
                 outcome,
             });
@@ -208,25 +508,44 @@ impl WorkDb {
             return;
         };
         let (ack, done) = channel();
-        if installed.sink.send(Mark::Flush(ack)).is_ok() {
-            let _ = done.recv();
-        }
+        installed.sink.push(Mark::Flush(ack));
+        let _ = done.recv();
     }
+}
+
+enum CachedFleet {
+    Prepared(Box<dyn PreparedShadowFleet>),
+    Raw(Box<RouterFleetInputs>),
 }
 
 struct Worker {
     conn: Arc<Mutex<Connection>>,
     metrics: Arc<boss_metrics::Registry>,
     router: Arc<dyn ShadowRouter>,
-    fleet: Option<(Instant, RouterFleetInputs)>,
+    fleet: Option<(Instant, u64, CachedFleet)>,
 }
 
 impl Worker {
-    fn run(mut self, marks: Receiver<Mark>) {
-        for mark in marks {
+    fn run(mut self, marks: Arc<MarkQueue>) {
+        while let Some((mark, dropped_decisions, dropped_outcomes, discarded_outcomes)) = marks.pop() {
+            if dropped_decisions > 0 || dropped_outcomes > 0 || discarded_outcomes > 0 {
+                let total = dropped_decisions
+                    .saturating_add(dropped_outcomes)
+                    .saturating_add(discarded_outcomes);
+                ROUTER_SHADOW_MARKS_DROPPED.inc_by(&self.metrics, total);
+                tracing::warn!(
+                    dropped_decisions,
+                    dropped_outcomes,
+                    discarded_outcomes,
+                    "router shadow queue full; dropped pending marks or discarded orphaned outcomes"
+                );
+            }
+            let Some(mark) = mark else {
+                continue;
+            };
             let (execution_id, result) = match mark {
                 Mark::Decide(execution_id) => {
-                    let result = self.decide(&execution_id);
+                    let result = self.decide(&execution_id, &marks);
                     (execution_id, result)
                 }
                 Mark::Outcome { execution_id, outcome } => {
@@ -256,36 +575,60 @@ impl Worker {
         guarded(|| read_or_write(&mut conn))
     }
 
-    fn decide(&mut self, execution_id: &str) -> Result<()> {
+    fn decide(&mut self, execution_id: &str, marks: &MarkQueue) -> Result<()> {
         let now = now_epoch_secs();
-        let cached = self.fleet.take().filter(|(read_at, _)| read_at.elapsed() < FLEET_REUSE);
+        let cached = self
+            .fleet
+            .take()
+            .filter(|(read_at, _, _)| read_at.elapsed() < FLEET_REUSE);
+        let mut fleet_cache = cached;
         let facts = self.with_connection(|conn| {
             if crate::route_flags::router_flag_conn(conn, ROUTER_SHADOW_FLAG)? == Some(false) {
+                // Switched off after the mark: let it be marked again later.
+                marks.forget_signature(execution_id);
                 return Ok(None);
             }
             let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
             let Some((request, legacy)) = load_facts(&tx, execution_id)? else {
                 return Ok(None);
             };
-            let fleet = match cached {
-                Some(cached) => cached,
-                None => (
+            let fleet_sig = signature_of(&router_fleet_signature_conn(&tx, now, None)?);
+            let fleet = match fleet_cache.take() {
+                Some(cached) if cached.1 == fleet_sig => cached,
+                _ => (
                     Instant::now(),
-                    crate::driver::fleet_inputs::load_router_fleet_inputs_conn(&tx, now)?,
+                    fleet_sig,
+                    CachedFleet::Raw(Box::new(crate::driver::fleet_inputs::load_router_fleet_inputs_conn(
+                        &tx, now,
+                    )?)),
                 ),
             };
             tx.commit()?;
             Ok(Some((request, legacy, fleet)))
         })?;
-        let Some((request, legacy, fleet)) = facts else {
+        let Some((request, legacy, (read_at, fleet_sig, cached_fleet))) = facts else {
+            self.fleet = fleet_cache;
             return Ok(());
         };
         // The policy runs off the connection.
-        let route = guarded(|| {
-            self.router
-                .route(&fleet.1.excluding_execution(execution_id), &request, now)
-        });
-        self.fleet = Some(fleet);
+        let (cached_fleet, route) = match cached_fleet {
+            CachedFleet::Prepared(prepared) => {
+                let route = guarded(|| prepared.route(&request, now));
+                (CachedFleet::Prepared(prepared), route)
+            }
+            CachedFleet::Raw(raw) => match guarded(|| Ok(self.router.prepare_fleet(&raw))) {
+                Ok(Some(prepared)) => {
+                    let route = guarded(|| prepared.route(&request, now));
+                    (CachedFleet::Prepared(prepared), route)
+                }
+                Ok(None) => {
+                    let route = guarded(|| self.router.route(&raw.excluding_execution(execution_id), &request, now));
+                    (CachedFleet::Raw(raw), route)
+                }
+                Err(err) => (CachedFleet::Raw(raw), Err(err)),
+            },
+        };
+        self.fleet = Some((read_at, fleet_sig, cached_fleet));
         let route = route?;
         let snapshot = serde_json::json!({ "decision": route.decision_json, "legacy": legacy });
         let input = RecordRouteDecisionInput::builder()
@@ -552,6 +895,23 @@ fn load_legacy_decision(
         reason,
         split_at_decision: split.and_then(|raw| serde_json::from_str(&raw).ok()),
     })
+}
+
+fn signature_of(rendered: &impl Hash) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    rendered.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Signature of everything a shadow decision for `execution_id` reads: the
+/// request and legacy decision from [`load_facts`], and the fleet state without
+/// the execution itself.
+fn shadow_input_signature_conn(conn: &Connection, execution_id: &str) -> Result<Option<u64>> {
+    let Some((request, legacy)) = load_facts(conn, execution_id)? else {
+        return Ok(None);
+    };
+    let fleet = router_fleet_signature_conn(conn, now_epoch_secs(), Some(execution_id))?;
+    Ok(Some(signature_of(&(format!("{request:?} {legacy:?}"), fleet))))
 }
 
 #[cfg(test)]

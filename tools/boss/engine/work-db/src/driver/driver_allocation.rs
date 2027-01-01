@@ -1870,7 +1870,7 @@ pub(crate) fn record_execution_driver_decision(
     decision: &DriverDecision,
     now: &str,
     exhausted_drivers: &[String],
-) -> Result<()> {
+) -> Result<bool> {
     record_execution_driver_decision_with_overflow(
         conn,
         execution_id,
@@ -1880,13 +1880,15 @@ pub(crate) fn record_execution_driver_decision(
     )
 }
 
+/// Returns `true` when the row was inserted or any of `(driver, reason,
+/// split_at_decision)` changed from the previous row for `execution_id`.
 pub(crate) fn record_execution_driver_decision_with_overflow(
     conn: &Connection,
     execution_id: &str,
     work_item_id: &str,
     now: &str,
     routing: &ProbeDriverRouting,
-) -> Result<()> {
+) -> Result<bool> {
     let decision = &routing.decision;
     let split_json = {
         let mut snapshot = match decision.split_at_decision {
@@ -1959,6 +1961,21 @@ pub(crate) fn record_execution_driver_decision_with_overflow(
             None
         }
     };
+    let previous: Option<(Option<String>, String, Option<String>)> = conn
+        .query_row(
+            "SELECT driver, reason, split_at_decision
+               FROM execution_driver_decisions
+              WHERE execution_id = ?1",
+            [execution_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let changed = match previous {
+        None => true,
+        Some((prev_driver, prev_reason, prev_split)) => {
+            prev_driver != decision.driver || prev_reason != decision.reason || prev_split != split_json
+        }
+    };
     conn.execute(
         "INSERT INTO execution_driver_decisions
             (execution_id, work_item_id, driver, reason, split_at_decision, created_at)
@@ -1979,7 +1996,7 @@ pub(crate) fn record_execution_driver_decision_with_overflow(
         ],
     )?;
     stamp_allocated_driver(conn, execution_id, decision)?;
-    Ok(())
+    Ok(changed)
 }
 
 /// Keep unlaunched execution identity in sync with allocation, including withdrawal.
