@@ -46,34 +46,54 @@ enum CommandPlaceholderDetector {
     }
 }
 
-/// Pure staging contract for `"Put in terminal"`:
-/// strips trailing CR/LF so a trailing newline never runs a command, normalizes internal CRLF,
-/// extracts obvious fill-in placeholders, and sets `sendReturn = false` unconditionally.
+/// Pure staging contract for `"Put in terminal"`: what may reach the terminal, one line at a time.
+///
+/// The terminal turns a line break into Return whenever the program in it has not enabled bracketed
+/// paste, so no payload ever contains one, or any other control or invisible formatting character.
 struct TerminalStagePlan: Equatable, Sendable {
-    let body: String
-    let sendReturn: Bool
-    let isMultiLine: Bool
+    /// One payload per press. Backslash continuations are already joined.
+    let lines: [String]
+    /// Set when nothing may be typed at all.
+    let refusal: String?
     let placeholdersToFillIn: [String]
 
     static func make(for rawCommand: String) -> TerminalStagePlan {
         let normalized = rawCommand
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
+        let body = normalized.trimmingCharacters(in: .newlines)
 
-        var scalars = normalized.unicodeScalars
-        while let first = scalars.first, first == "\n" {
-            scalars.removeFirst()
+        var lines: [String] = []
+        var pending = ""
+        for line in body.split(separator: "\n", omittingEmptySubsequences: false) {
+            // An odd number of trailing backslashes continues onto the next line, as in the shell.
+            if line.reversed().prefix(while: { $0 == "\\" }).count % 2 == 1 {
+                pending += line.dropLast()
+            } else {
+                lines.append(pending + line)
+                pending = ""
+            }
         }
-        while let last = scalars.last, last == "\n" {
-            scalars.removeLast()
+        if !pending.isEmpty { lines.append(pending) }
+
+        let unsafe = lines.contains { line in
+            line.unicodeScalars.contains {
+                switch $0.properties.generalCategory {
+                case .control, .format, .lineSeparator, .paragraphSeparator: true
+                default: false
+                }
+            }
         }
-        let cleanBody = String(scalars)
+        if unsafe {
+            return TerminalStagePlan(
+                lines: [],
+                refusal: "This command contains a tab, control or invisible character, so it was not typed. Copy it and check it first.",
+                placeholdersToFillIn: [])
+        }
         return TerminalStagePlan(
-            body: cleanBody,
-            sendReturn: false,
-            isMultiLine: cleanBody.contains("\n"),
-            placeholdersToFillIn: CommandPlaceholderDetector.detect(in: cleanBody)
-        )
+            lines: body.isEmpty ? [] : lines,
+            refusal: nil,
+            placeholdersToFillIn: CommandPlaceholderDetector.detect(in: body))
     }
 }
 
@@ -81,9 +101,16 @@ struct StagedCommandNotice: Equatable, Sendable {
     let stepID: String
     let stepCode: String
     let snippetLabel: String
-    let stagedBody: String
+    let lines: [String]
     let placeholders: [String]
-    let isMultiLine: Bool
+    /// Lines already typed at the prompt.
+    var typedCount = 0
+    /// Why the next line is waiting for the owner's go-ahead, if it is.
+    var confirmation: String?
+    /// The prompt the last line was typed at.
+    var typedAtPrompt = 0
+
+    var hasNextLine: Bool { typedCount < lines.count }
 }
 
 struct SelectionQuestionPreview: Equatable, Identifiable, Sendable {
@@ -121,9 +148,7 @@ final class RunbookTerminalController: ObservableObject {
 
     @Published private(set) var currentWorkingDirectory: String
     @Published private(set) var shellTitle: String = "Login shell"
-    @Published private(set) var hasRunningForegroundCommand: Bool = false
-    @Published private(set) var runningForegroundPid: Int32 = 0
-    @Published private(set) var rootShellPid: Int32 = 0
+    @Published private(set) var shell = ShellStateTracker()
     @Published var stagedNotice: StagedCommandNotice?
     @Published var selectionPreview: SelectionQuestionPreview?
     @Published var transientHint: String?
@@ -136,8 +161,15 @@ final class RunbookTerminalController: ObservableObject {
     private var hostView: RunbookGhosttyHostView?
     private var monitorTimer: Timer?
     private var armedStepIDForAutoCheck: String?
-    private var returnKeyTimestamp: TimeInterval?
     private var pendingStageWork: Task<Void, Never>?
+    private var shellHook: RunbookShellHook?
+    private var surfaceStarted = false
+    /// The prompt this terminal last typed a line at, across stagings.
+    private var lastTypedPromptSerial: Int?
+    /// Replaces the live surface in verification, so the emitted payloads can be inspected.
+    var emitOverride: ((String) -> Void)?
+    /// How long a press waits for the shell's first prompt before asking.
+    var readinessWait: Duration = .seconds(5)
 
     init(liveSurfaceEnabled: Bool = true, startingDirectory: String? = nil) {
         self.liveSurfaceEnabled = liveSurfaceEnabled
@@ -186,10 +218,10 @@ final class RunbookTerminalController: ObservableObject {
         isOpen.toggle()
     }
 
-    /// True whenever a foreground child command is actively running inside the terminal,
-    /// used to ask confirmation before closing the runbook window.
+    /// Closing asks unless the shell has reported that it is idle at its primary prompt.
     var shouldConfirmWindowClose: Bool {
-        hasRunningForegroundCommand
+        readShellEvents()
+        return surfaceStarted && shell.state != .atPrompt
     }
 
     func ensureHostView() -> RunbookGhosttyHostView? {
@@ -199,29 +231,23 @@ final class RunbookTerminalController: ObservableObject {
             return existing
         }
 
+        shell = ShellStateTracker()
+        lastTypedPromptSerial = nil
+        shellHook = try? RunbookShellHook()
         let view = RunbookGhosttyHostView(
             workingDirectory: startingDirectory,
+            environment: shellHook?.environment ?? [:],
             surfaceCreationEnabled: liveSurfaceEnabled
         )
+        surfaceStarted = true
         view.onWorkingDirectoryChanged = { [weak self] pwd in
             guard let self, !pwd.isEmpty else { return }
             self.currentWorkingDirectory = Self.abbreviatePath(pwd)
-            // macOS /etc/zshrc emits OSC 7 (PWD) from precmd right as the idle prompt appears,
-            // when the login shell itself is the foreground process group leader.
-            if let host = self.hostView {
-                let pid = host.foregroundPid
-                if pid > 0, (self.rootShellPid == 0 || Darwin.kill(self.rootShellPid, 0) != 0) {
-                    self.rootShellPid = pid
-                }
-            }
         }
         view.onTitleChanged = { [weak self] title in
             if !title.isEmpty {
                 self?.shellTitle = title
             }
-        }
-        view.onReturnKeyPressed = { [weak self] in
-            self?.recordUserReturnKeypress()
         }
         view.onAskAboutSelectionRequested = { [weak self] selected in
             self?.openSelectionQuestionPreview(selectedText: selected)
@@ -230,73 +256,123 @@ final class RunbookTerminalController: ObservableObject {
             self?.surfaceError = msg
         }
         view.onShellExited = { [weak self] in
-            self?.hasRunningForegroundCommand = false
+            self?.surfaceStarted = false
             self?.transientHint = "Shell exited — hide and reopen Terminal to start a fresh login shell."
             self?.hostView?.tearDown()
             self?.hostView = nil
-            self?.rootShellPid = 0
+            self?.shellHook = nil
         }
         self.hostView = view
         startProcessMonitorIfNeeded()
         return view
     }
 
-    /// Opens the terminal (if hidden) and types `rawCommand` at the prompt WITHOUT pressing Return.
+    /// Opens the terminal (if hidden) and types the first line of `rawCommand` WITHOUT pressing Return.
     @discardableResult
     func putInTerminal(rawCommand: String, label: String, for step: RunbookStepDefinition) -> TerminalStagePlan {
+        let plan = stage(rawCommand: rawCommand, label: label, for: step)
+        armedStepIDForAutoCheck = step.id
+        return plan
+    }
+
+    /// Types the remote machine session command (e.g. `ssh bduff@horza`) without running it. No
+    /// step is armed: the session belongs to the runbook, not to one step.
+    @discardableResult
+    func prepareRemoteSession(_ spec: RemoteHostSessionSpec, currentStep: RunbookStepDefinition) -> TerminalStagePlan {
+        armedStepIDForAutoCheck = nil
+        return stage(rawCommand: spec.sshCommand, label: "Session to \(spec.hostName)", for: currentStep)
+    }
+
+    private func stage(rawCommand: String, label: String, for step: RunbookStepDefinition) -> TerminalStagePlan {
         let plan = TerminalStagePlan.make(for: rawCommand)
         if !isOpen {
             isOpen = true
         }
-        armedStepIDForAutoCheck = step.id
-        transientHint = nil
+        transientHint = plan.refusal
+        pendingStageWork?.cancel()
+        guard !plan.lines.isEmpty else {
+            stagedNotice = nil
+            return plan
+        }
         stagedNotice = StagedCommandNotice(
             stepID: step.id,
             stepCode: step.code,
             snippetLabel: label,
-            stagedBody: plan.body,
-            placeholders: plan.placeholdersToFillIn,
-            isMultiLine: plan.isMultiLine
+            lines: plan.lines,
+            placeholders: plan.placeholdersToFillIn
         )
-
-        guard liveSurfaceEnabled, !plan.body.isEmpty else {
-            return plan
-        }
-
-        pendingStageWork?.cancel()
-        pendingStageWork = Task { @MainActor [weak self] in
-            guard let self else { return }
-            let host = self.ensureHostView()
-            // Wait for a newly spawned login shell to attach and enable bracketed paste (?2004h)
-            // so even multi-line scripts land cleanly in the prompt buffer without running any line.
-            if let host {
-                let age = ProcessInfo.processInfo.systemUptime - host.createdAtUptime
-                if age < 0.55 || self.rootShellPid == 0 {
-                    for _ in 0..<12 {
-                        try? await Task.sleep(for: .milliseconds(50))
-                        guard !Task.isCancelled else { return }
-                        self.pollForegroundProcess()
-                        if self.rootShellPid > 0,
-                           (ProcessInfo.processInfo.systemUptime - host.createdAtUptime) >= 0.45 {
-                            break
-                        }
-                    }
-                }
-                guard !Task.isCancelled else { return }
-                host.stageTextWithoutReturn(plan.body)
-            }
-        }
+        requestNextLine()
         return plan
     }
 
-    /// Stages the remote machine session command (e.g. `ssh bduff@horza`) at the prompt without running it.
-    @discardableResult
-    func prepareRemoteSession(_ spec: RemoteHostSessionSpec, currentStep: RunbookStepDefinition) -> TerminalStagePlan {
-        putInTerminal(
-            rawCommand: spec.sshCommand,
-            label: "Session to \(spec.hostName)",
-            for: currentStep
-        )
+    /// Types the next line once the shell reports a prompt for it; otherwise asks first.
+    func requestNextLine() {
+        guard let notice = stagedNotice, notice.hasNextLine, liveSurfaceEnabled || emitOverride != nil else {
+            return
+        }
+        if ensureHostView() == nil, emitOverride == nil { return }
+        pendingStageWork?.cancel()
+        readShellEvents()
+        if shell.state == .unknown {
+            // A new shell is still loading its startup files.
+            pendingStageWork = Task { @MainActor [weak self] in
+                let clock = ContinuousClock()
+                guard let deadline = self.map({ clock.now + $0.readinessWait }) else { return }
+                while let self, self.shell.state == .unknown, clock.now < deadline {
+                    try? await Task.sleep(for: .milliseconds(50))
+                    guard !Task.isCancelled else { return }
+                    self.readShellEvents()
+                }
+                guard !Task.isCancelled else { return }
+                self?.typeNextLineIfSafe()
+            }
+        } else {
+            typeNextLineIfSafe()
+        }
+    }
+
+    private func typeNextLineIfSafe() {
+        guard var notice = stagedNotice, notice.hasNextLine else { return }
+        switch shell.state {
+        case .atPrompt, .continuation:
+            if notice.typedCount > 0, shell.promptSerial == notice.typedAtPrompt {
+                transientHint = "Press Return in the terminal to run the previous line first."
+            } else if notice.typedCount == 0, shell.state == .continuation {
+                ask("The shell is still waiting for the rest of an earlier command.")
+            } else if notice.typedCount == 0, shell.promptSerial == lastTypedPromptSerial {
+                ask("An earlier command is already typed at this prompt.")
+            } else {
+                typeNextLine()
+            }
+        case .running:
+            ask("A program is running in the terminal. Type into it only if it is the session this command is meant for.")
+        case .unknown:
+            ask("The shell has not reported that it is ready at a prompt.")
+        }
+
+        func ask(_ reason: String) {
+            notice.confirmation = reason
+            stagedNotice = notice
+        }
+    }
+
+    /// Types the next line. Called directly only when the owner answers the confirmation.
+    func typeNextLine() {
+        guard var notice = stagedNotice, notice.hasNextLine else { return }
+        let line = notice.lines[notice.typedCount]
+        if !line.isEmpty {
+            if let emitOverride {
+                emitOverride(line)
+            } else {
+                hostView?.stageTextWithoutReturn(line)
+            }
+        }
+        notice.typedCount += 1
+        notice.typedAtPrompt = shell.promptSerial
+        lastTypedPromptSerial = shell.promptSerial
+        notice.confirmation = nil
+        transientHint = nil
+        stagedNotice = notice
     }
 
     func requestAskAboutCurrentSelection() {
@@ -328,83 +404,39 @@ final class RunbookTerminalController: ObservableObject {
         selectionPreview = nil
     }
 
-    // MARK: - Foreground Process Monitor & Auto-Check
-
-    private func recordUserReturnKeypress() {
-        returnKeyTimestamp = ProcessInfo.processInfo.systemUptime
-        stagedNotice = nil
-        if armedStepIDForAutoCheck == nil, let step = onActiveStepLookup?() {
-            armedStepIDForAutoCheck = step.id
-        }
-    }
+    // MARK: - Shell State & Auto-Check
 
     private func startProcessMonitorIfNeeded() {
         guard liveSurfaceEnabled, monitorTimer == nil else { return }
         let timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.pollForegroundProcess()
+                self?.readShellEvents()
             }
         }
         timer.tolerance = 0.05
         monitorTimer = timer
-        pollForegroundProcess()
     }
 
-    func pollForegroundProcess() {
-        guard let hostView, !hostView.isTornDown else { return }
-        let age = ProcessInfo.processInfo.systemUptime - hostView.createdAtUptime
-        // Let /usr/bin/login and ~/.zshrc finish initial subshells before latching the idle login shell PID.
-        guard age >= 0.48 else { return }
+    func readShellEvents() {
+        guard let shellHook else { return }
+        shellHook.newEvents().forEach(applyShellEvent)
+    }
 
-        let pid = hostView.foregroundPid
-        guard pid > 0 else { return }
-
-        if rootShellPid == 0 || Darwin.kill(rootShellPid, 0) != 0 {
-            rootShellPid = pid
+    func applyShellEvent(_ event: Substring) {
+        surfaceStarted = true
+        if shell.apply(event) {
+            notifyCommandFinished()
         }
-
-        let wasRunning = hasRunningForegroundCommand
-        let nowRunning = (pid != rootShellPid)
-        runningForegroundPid = nowRunning ? pid : 0
-        hasRunningForegroundCommand = nowRunning
-
-        if nowRunning {
-            // A real child process took the foreground; wait for it to return to rootShellPid.
-            returnKeyTimestamp = nil
+        // The banner goes once every line has been typed and the owner has submitted the last one.
+        if event == "submitted", stagedNotice?.hasNextLine == false {
             stagedNotice = nil
-            return
-        }
-
-        if wasRunning && !nowRunning {
-            // Foreground command finished and returned to the login shell prompt!
-            notifyCommandFinished()
-            return
-        }
-
-        if let pressedAt = returnKeyTimestamp,
-           (ProcessInfo.processInfo.systemUptime - pressedAt) >= 0.35,
-           !nowRunning {
-            returnKeyTimestamp = nil
-            notifyCommandFinished()
-        }
-    }
-
-    /// Test & simulation seam for verifying foreground-PID state transitions and auto-check triggers.
-    func applyObservedForegroundPidForTesting(rootPid: Int32, currentPid: Int32) {
-        self.rootShellPid = rootPid
-        let wasRunning = hasRunningForegroundCommand
-        let nowRunning = (currentPid > 0 && rootPid > 0 && currentPid != rootPid)
-        self.runningForegroundPid = nowRunning ? currentPid : 0
-        self.hasRunningForegroundCommand = nowRunning
-        if wasRunning && !nowRunning {
-            notifyCommandFinished()
         }
     }
 
     private func notifyCommandFinished() {
-        guard autoCheckOnCommandFinish else { return }
-        let stepID = armedStepIDForAutoCheck ?? onActiveStepLookup?().id
-        guard let stepID else { return }
+        let armed = armedStepIDForAutoCheck
+        armedStepIDForAutoCheck = nil
+        guard autoCheckOnCommandFinish, let stepID = armed ?? onActiveStepLookup?().id else { return }
         onAutoCheckStepRequested?(stepID)
     }
 
@@ -412,8 +444,9 @@ final class RunbookTerminalController: ObservableObject {
         pendingStageWork?.cancel()
         monitorTimer?.invalidate()
         monitorTimer = nil
-        hasRunningForegroundCommand = false
+        surfaceStarted = false
         hostView?.tearDown()
         hostView = nil
+        shellHook = nil
     }
 }

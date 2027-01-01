@@ -17,6 +17,9 @@ struct RunbookTerminalContainerView<Content: View>: View {
         self.content = content()
     }
 
+    @State private var dragStartHeight: CGFloat?
+    @State private var dragStartWidth: CGFloat?
+
     var body: some View {
         let placement = terminal.effectivePlacement(for: store.design)
 
@@ -79,11 +82,16 @@ struct RunbookTerminalContainerView<Content: View>: View {
         .overlay(alignment: .bottom) { Divider() }
         .contentShape(Rectangle())
         .gesture(
-            DragGesture(minimumDistance: 1)
+            // Global space: the splitter itself moves during the drag.
+            DragGesture(minimumDistance: 1, coordinateSpace: .global)
                 .onChanged { value in
-                    let proposed = terminal.bottomHeight - value.translation.height
+                    // The translation is measured from where the drag began, so apply it to that size.
+                    let start = dragStartHeight ?? terminal.bottomHeight
+                    dragStartHeight = start
+                    let proposed = start - value.translation.height
                     terminal.bottomHeight = min(max(180, proposed), max(220, maxHeight))
                 }
+                .onEnded { _ in dragStartHeight = nil }
         )
         .accessibilityLabel("Resize terminal height")
     }
@@ -101,11 +109,16 @@ struct RunbookTerminalContainerView<Content: View>: View {
         .overlay(alignment: .trailing) { Divider() }
         .contentShape(Rectangle())
         .gesture(
-            DragGesture(minimumDistance: 1)
+            // Global space: the splitter itself moves during the drag.
+            DragGesture(minimumDistance: 1, coordinateSpace: .global)
                 .onChanged { value in
-                    let proposed = terminal.sideWidth - value.translation.width
+                    // The translation is measured from where the drag began, so apply it to that size.
+                    let start = dragStartWidth ?? terminal.sideWidth
+                    dragStartWidth = start
+                    let proposed = start - value.translation.width
                     terminal.sideWidth = min(max(340, proposed), max(380, maxWidth))
                 }
+                .onEnded { _ in dragStartWidth = nil }
         )
         .accessibilityLabel("Resize terminal width")
     }
@@ -190,7 +203,7 @@ struct RunbookTerminalPaneView: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
 
-                if terminal.hasRunningForegroundCommand {
+                if terminal.shell.state == .running {
                     HStack(spacing: 4) {
                         ProgressView()
                             .controlSize(.mini)
@@ -314,16 +327,19 @@ struct RunbookTerminalPaneView: View {
             Image(systemName: "keyboard")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(RunbookTheme.ownerInk)
-            if staged.placeholders.isEmpty {
-                Text("Typed at prompt for \(staged.stepCode) (not run) — read it and press Return in the terminal to run.")
-                    .font(.caption)
-                    .foregroundStyle(RunbookTheme.ink)
-            } else {
-                Text("Typed at prompt for \(staged.stepCode) (not run) — fill in \(staged.placeholders.joined(separator: ", ")) before pressing Return.")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(RunbookTheme.ownerInk)
-            }
+            Text(Self.bannerText(staged))
+                .font(.caption.weight(staged.placeholders.isEmpty ? .regular : .medium))
+                .foregroundStyle(staged.placeholders.isEmpty ? RunbookTheme.ink : RunbookTheme.ownerInk)
             Spacer()
+            if staged.confirmation != nil {
+                Button("Type it anyway") { terminal.typeNextLine() }
+                    .controlSize(.mini)
+            } else if staged.typedCount > 0 && staged.hasNextLine {
+                Button("Put next line (\(staged.typedCount + 1) of \(staged.lines.count))") {
+                    terminal.requestNextLine()
+                }
+                .controlSize(.mini)
+            }
             Button("Dismiss") {
                 terminal.stagedNotice = nil
             }
@@ -334,6 +350,20 @@ struct RunbookTerminalPaneView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
         .background(RunbookTheme.ownerWash)
+    }
+
+    private static func bannerText(_ staged: StagedCommandNotice) -> String {
+        if let confirmation = staged.confirmation {
+            return "Nothing typed for \(staged.stepCode). \(confirmation)"
+        }
+        if staged.typedCount == 0 {
+            return "Waiting for the shell prompt before typing the command for \(staged.stepCode)."
+        }
+        let part = staged.lines.count > 1 ? "Line \(staged.typedCount) of \(staged.lines.count) typed" : "Typed at prompt"
+        if !staged.placeholders.isEmpty {
+            return "\(part) for \(staged.stepCode) (not run) — fill in \(staged.placeholders.joined(separator: ", ")) before pressing Return."
+        }
+        return "\(part) for \(staged.stepCode) (not run) — read it and press Return in the terminal to run."
     }
 
     private func selectionQuestionPreviewBar(_ preview: SelectionQuestionPreview) -> some View {

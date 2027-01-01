@@ -26,6 +26,7 @@ swift_library(
     visibility = [
         "//tools/boss/app-ios:__pkg__",
         "//tools/boss/app-macos:__pkg__",
+        "//tools/boss/app-macos/RunbookPrototype:__pkg__",
     ],
 )
 

@@ -408,6 +408,7 @@ struct RunbookSummaryBannerView: View {
                 .controlSize(.small)
                 .buttonStyle(.bordered)
                 .keyboardShortcut("r", modifiers: [.command, .shift])
+                .disabled(store.checkingAllRunbooks.contains(store.activeRunbookID))
             }
 
             // Progress & clear separation of Checked vs Marked done vs Waiting on you vs Agent

@@ -95,7 +95,7 @@ struct RunbookPrototypeScreen: View {
                     HStack(spacing: 4) {
                         Image(systemName: terminal.isOpen ? "terminal.fill" : "terminal")
                         Text(terminal.isOpen ? "Hide Terminal" : "Terminal")
-                        if terminal.hasRunningForegroundCommand {
+                        if terminal.shell.state == .running {
                             Circle()
                                 .fill(RunbookTheme.agentInk)
                                 .frame(width: 6, height: 6)
@@ -264,8 +264,8 @@ final class PrototypeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     private func presentRunningCommandCloseConfirmation(on win: NSWindow, terminateAfterClose: Bool) {
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = "A command is still running in your terminal"
-        alert.informativeText = "Closing the runbook window will stop the running command in your private terminal. Close anyway?"
+        alert.messageText = "Your terminal may still be running something"
+        alert.informativeText = "The shell has not reported that it is idle at its prompt. Closing the runbook window stops anything still running or half typed. Close anyway?"
         alert.addButton(withTitle: "Keep Open")
         alert.addButton(withTitle: "Close Window")
         alert.beginSheetModal(for: win) { [weak self] response in

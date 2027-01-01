@@ -30,7 +30,13 @@ struct InPlaceChecklistDesignView: View {
                 .padding(.vertical, 18)
                 .frame(maxWidth: .infinity)
             }
-            .onChange(of: store.activeSession.selectedStepID) { _, newID in
+            // Opening the list (or another runbook) lands on the current step.
+            .task(id: store.activeRunbookID) {
+                proxy.scrollTo(store.activeSession.selectedStepID, anchor: .center)
+            }
+            .onChange(of: store.selectionSerial) { _, _ in
+                let newID = store.activeSession.selectedStepID
+                manuallyCollapsedStepIDs.remove(newID)
                 withAnimation(.easeInOut(duration: 0.18)) {
                     proxy.scrollTo(newID, anchor: .center)
                 }
@@ -122,11 +128,11 @@ struct InPlaceChecklistDesignView: View {
 
         return VStack(alignment: .leading, spacing: 0) {
             Button {
-                store.selectStep(step.id)
                 if isOpen {
                     manuallyExpandedStepIDs.remove(step.id)
                     manuallyCollapsedStepIDs.insert(step.id)
                 } else {
+                    store.selectStep(step.id)
                     manuallyCollapsedStepIDs.remove(step.id)
                     manuallyExpandedStepIDs.insert(step.id)
                 }
@@ -160,6 +166,7 @@ struct InPlaceChecklistDesignView: View {
 
                         if !isOpen, let compactNote = compactSubline(for: step, state: state) {
                             Text(compactNote)
+                                .help(state.eventTime.map(RunbookTimeText.exact) ?? "")
                                 .font(.caption)
                                 .foregroundStyle(RunbookTheme.muted)
                                 .lineLimit(1)
@@ -206,7 +213,8 @@ struct InPlaceChecklistDesignView: View {
         switch state {
         case .checked(_, _, let observed, _):
             return observed
-        case .markedDoneByOwner(let whenLabel, _):
+        case .markedDoneByOwner(let at):
+            let whenLabel = RunbookTimeText.markedDone(at)
             if let reason = step.checkSpec.uncheckableReason {
                 return "\(whenLabel) · No automatic check (\(reason))"
             }

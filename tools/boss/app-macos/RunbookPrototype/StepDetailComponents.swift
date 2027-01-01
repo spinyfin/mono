@@ -40,12 +40,13 @@ struct StepStatusBadge: View {
                 )
         )
         .accessibilityLabel(label)
+        .help(state.eventTime.map(RunbookTimeText.exact) ?? "")
     }
 
     var badgeText: String {
         switch state {
-        case .checked(let whenLabel, _, _, _):
-            return whenLabel
+        case .checked(let at, let trigger, _, _):
+            return RunbookTimeText.checked(at, trigger)
         case .markedDoneByOwner:
             return "Marked done by you · Not checked"
         case .needsApproval:
@@ -112,7 +113,7 @@ struct UncheckableNoticePill: View {
 struct PlainApprovalCardView: View {
     let step: RunbookStepDefinition
     let proposal: ApprovalProposal
-    let preparedWhen: String
+    let preparedAt: Date
     let onApprove: () -> Void
     let onNotNow: () -> Void
 
@@ -127,7 +128,8 @@ struct PlainApprovalCardView: View {
                     .font(.body.weight(.semibold))
                     .foregroundStyle(RunbookTheme.approvalInk)
                 Spacer()
-                Text(preparedWhen)
+                Text(RunbookTimeText.prepared(preparedAt))
+                    .help(RunbookTimeText.exact(preparedAt))
                     .font(.caption)
                     .foregroundStyle(RunbookTheme.muted)
             }
@@ -259,7 +261,7 @@ struct AgentProgressBannerView: View {
 }
 
 struct AgentStuckHandbackCardView: View {
-    let whenLabel: String
+    let at: Date
     let doneSoFar: String
     let whatIsLeft: String
     let onRetryAgent: () -> Void
@@ -274,7 +276,8 @@ struct AgentStuckHandbackCardView: View {
                     .font(.body.weight(.semibold))
                     .foregroundStyle(RunbookTheme.dangerInk)
                 Spacer()
-                Text(whenLabel)
+                Text(RunbookTimeText.handedBack(at))
+                    .help(RunbookTimeText.exact(at))
                     .font(.caption)
                     .foregroundStyle(RunbookTheme.muted)
             }
@@ -311,11 +314,18 @@ struct AgentStuckHandbackCardView: View {
 
 struct CheckFailureBannerView: View {
     let isRegression: Bool
-    let wasTrueWhen: String?
-    let failedWhen: String
+    let wasTrueAt: Date?
+    let failedAt: Date
+    let stillFailing: Bool
     let reason: String
     let source: String
     let onCheckAgain: () -> Void
+
+    private var transitionText: String {
+        let failed = RunbookTimeText.failed(failedAt, stillFailing: stillFailing)
+        guard let wasTrueAt else { return failed }
+        return "\(RunbookTimeText.checked(wasTrueAt, .plain)) → \(failed)"
+    }
 
     var body: some View {
         let ink = isRegression ? RunbookTheme.regressedInk : RunbookTheme.dangerInk
@@ -330,15 +340,10 @@ struct CheckFailureBannerView: View {
                     .font(.body.weight(.semibold))
                     .foregroundStyle(ink)
                 Spacer()
-                if let wasTrueWhen {
-                    Text("\(wasTrueWhen) → \(failedWhen)")
-                        .font(.caption)
-                        .foregroundStyle(RunbookTheme.muted)
-                } else {
-                    Text(failedWhen)
-                        .font(.caption)
-                        .foregroundStyle(RunbookTheme.muted)
-                }
+                Text(transitionText)
+                    .font(.caption)
+                    .foregroundStyle(RunbookTheme.muted)
+                    .help(RunbookTimeText.exact(failedAt))
             }
             Text(reason)
                 .font(.body)
@@ -395,15 +400,19 @@ struct CheckEvidenceDisclosureView: View {
                         labeledRow("Check", specSource)
                         labeledRow("Rule", whatItChecks)
                         switch state {
-                        case .checked(let whenLabel, let exactTime, let observed, _):
+                        case .checked(let at, let trigger, let observed, _):
                             labeledRow("Result", observed)
-                            labeledRow("When", "\(whenLabel) (\(exactTime))")
-                        case .checkFailed(let whenLabel, let exactTime, let reason, _):
+                            labeledRow("When", RunbookTimeText.withClock(RunbookTimeText.checked(at, trigger), at))
+                                .help(RunbookTimeText.exact(at))
+                        case .checkFailed(let at, let stillFailing, let reason, _):
                             labeledRow("Result", reason)
-                            labeledRow("When", "\(whenLabel) (\(exactTime))")
-                        case .regressed(let wasTrueWhen, let failedWhen, let exactTime, let reason, _):
-                            labeledRow("Previously", wasTrueWhen)
-                            labeledRow("Now", "\(reason) — \(failedWhen) (\(exactTime))")
+                            labeledRow("When", RunbookTimeText.withClock(RunbookTimeText.failed(at, stillFailing: stillFailing), at))
+                                .help(RunbookTimeText.exact(at))
+                        case .regressed(let wasTrueAt, let failedAt, let stillFailing, let reason, _):
+                            labeledRow("Previously", RunbookTimeText.checked(wasTrueAt, .plain))
+                                .help(RunbookTimeText.exact(wasTrueAt))
+                            labeledRow("Now", "\(reason) — \(RunbookTimeText.withClock(RunbookTimeText.failed(failedAt, stillFailing: stillFailing), failedAt))")
+                                .help(RunbookTimeText.exact(failedAt))
                         case .pending(let note):
                             labeledRow("Last check", note ?? "Not checked yet in this session.")
                         default:
@@ -426,14 +435,14 @@ struct CheckEvidenceDisclosureView: View {
 
     private var summaryTitle: String {
         switch state {
-        case .checked(let whenLabel, _, let observed, _):
-            "\(whenLabel) · \(observed)"
+        case .checked(let at, let trigger, let observed, _):
+            "\(RunbookTimeText.checked(at, trigger)) · \(observed)"
         case .pending(let note):
             note ?? "Automatic check ready"
-        case .checkFailed(let whenLabel, _, _, _):
-            "\(whenLabel) · Click for check details"
-        case .regressed(let wasTrueWhen, let failedWhen, _, _, _):
-            "\(wasTrueWhen) → \(failedWhen)"
+        case .checkFailed(let at, let stillFailing, _, _):
+            "\(RunbookTimeText.failed(at, stillFailing: stillFailing)) · Click for check details"
+        case .regressed(let wasTrueAt, let failedAt, let stillFailing, _, _):
+            "\(RunbookTimeText.checked(wasTrueAt, .plain)) → \(RunbookTimeText.failed(failedAt, stillFailing: stillFailing))"
         default:
             "Automatic check details"
         }
@@ -781,11 +790,11 @@ struct FullStepDetailBodyView: View {
 
         VStack(alignment: .leading, spacing: 12) {
             switch state {
-            case .needsApproval(let proposal, let preparedWhen):
+            case .needsApproval(let proposal, let preparedAt):
                 PlainApprovalCardView(
                     step: step,
                     proposal: proposal,
-                    preparedWhen: preparedWhen,
+                    preparedAt: preparedAt,
                     onApprove: { store.approveStepAction(step.id) },
                     onNotNow: { store.deferStepApproval(step.id) }
                 )
@@ -794,37 +803,39 @@ struct FullStepDetailBodyView: View {
                     stageText: detail,
                     fraction: 0.18,
                     awaitingCheck: false,
-                    onStop: { store.deferStepApproval(step.id) }
+                    onStop: { store.stopStepAgent(step.id) }
                 )
             case .agentWorking(let stageText, let fraction, let awaitingCheck):
                 AgentProgressBannerView(
                     stageText: stageText,
                     fraction: fraction,
                     awaitingCheck: awaitingCheck,
-                    onStop: { store.deferStepApproval(step.id) }
+                    onStop: { store.stopStepAgent(step.id) }
                 )
-            case .agentStuck(let whenLabel, let doneSoFar, let whatIsLeft):
+            case .agentStuck(let at, let doneSoFar, let whatIsLeft):
                 AgentStuckHandbackCardView(
-                    whenLabel: whenLabel,
+                    at: at,
                     doneSoFar: doneSoFar,
                     whatIsLeft: whatIsLeft,
                     onRetryAgent: { store.startAgentOnStep(step.id) },
                     onCheckNow: { store.runCheck(stepID: step.id, outcome: .pass) }
                 )
-            case .checkFailed(let whenLabel, _, let reason, let source):
+            case .checkFailed(let at, let stillFailing, let reason, let source):
                 CheckFailureBannerView(
                     isRegression: false,
-                    wasTrueWhen: nil,
-                    failedWhen: whenLabel,
+                    wasTrueAt: nil,
+                    failedAt: at,
+                    stillFailing: stillFailing,
                     reason: reason,
                     source: source,
                     onCheckAgain: { store.runCheck(stepID: step.id, outcome: .pass) }
                 )
-            case .regressed(let wasTrueWhen, let failedWhen, _, let reason, let source):
+            case .regressed(let wasTrueAt, let failedAt, let stillFailing, let reason, let source):
                 CheckFailureBannerView(
                     isRegression: true,
-                    wasTrueWhen: wasTrueWhen,
-                    failedWhen: failedWhen,
+                    wasTrueAt: wasTrueAt,
+                    failedAt: failedAt,
+                    stillFailing: stillFailing,
                     reason: reason,
                     source: source,
                     onCheckAgain: { store.runCheck(stepID: step.id, outcome: .pass) }

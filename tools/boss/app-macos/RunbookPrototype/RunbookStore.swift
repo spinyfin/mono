@@ -52,6 +52,12 @@ final class RunbookStore: ObservableObject {
     @Published private(set) var waveActiveByRunbook: [String: Bool] = [:]
     @Published var copiedToast: String?
 
+    /// Bumped by every selection, including re-selecting the current step.
+    @Published private(set) var selectionSerial = 0
+    /// Runbooks with a "Check all" run in progress.
+    @Published private(set) var checkingAllRunbooks: Set<String> = []
+    /// Steps the owner stopped or postponed; the current wave leaves them alone.
+    private var heldStepIDs: [String: Set<String>] = [:]
     private var activeTasks: [String: Task<Void, Never>] = [:]
     private var toastTask: Task<Void, Never>?
     private var suppressPersistence = false
@@ -100,9 +106,8 @@ final class RunbookStore: ObservableObject {
             self?.runCheckAfterTerminalCommand(stepID: stepID)
         }
 
-        if autoAdvanceInitialAgent && delayScale > 0 {
-            scheduleBackgroundAgentDemoIfNeeded(for: activeRunbookID)
-        }
+        settleInterruptedSteps()
+        resumeDemoOnActivation(of: activeRunbookID)
     }
 
     private static func defaultSessions() -> [String: PersistedRunbookSession] {
@@ -327,6 +332,7 @@ final class RunbookStore: ObservableObject {
         if openToNextAction, let stepID = nextUpHeadline(for: runbookID).stepID {
             selectStep(stepID, in: runbookID)
         }
+        resumeDemoOnActivation(of: runbookID)
     }
 
     func openFromNeedsAttentionCard(_ runbookID: String) {
@@ -335,10 +341,12 @@ final class RunbookStore: ObservableObject {
         if let stepID = nextUpHeadline(for: runbookID).stepID {
             selectStep(stepID, in: runbookID)
         }
+        resumeDemoOnActivation(of: runbookID)
     }
 
     func selectStep(_ stepID: String, in runbookID: String? = nil) {
         let targetID = runbookID ?? activeRunbookID
+        selectionSerial += 1
         updateSession(for: targetID) { session in
             session.selectedStepID = stepID
         }
@@ -392,6 +400,7 @@ final class RunbookStore: ObservableObject {
         suppressPersistence = false
         persistence.reset()
         persist()
+        resumeDemoOnActivation(of: activeRunbookID)
     }
 
     func resetCurrentSituation() {
@@ -449,8 +458,8 @@ final class RunbookStore: ObservableObject {
                         step.id,
                         in: runbookID,
                         to: .checked(
-                            whenLabel: "Checked on open · just now",
-                            exactTime: Self.currentClockLabel(),
+                            at: Date(),
+                            trigger: .onOpen,
                             observed: passingObservation,
                             source: source
                         )
@@ -472,12 +481,12 @@ final class RunbookStore: ObservableObject {
         }
 
         let previous = stepState(stepID, in: targetID)
-        let previousVerifiedWhen: String? = {
+        let previousVerifiedWhen: Date? = {
             switch previous {
-            case .checked(let whenLabel, _, _, _):
-                return whenLabel
-            case .regressed(let wasTrueWhen, _, _, _, _):
-                return wasTrueWhen
+            case .checked(let at, _, _, _):
+                return at
+            case .regressed(let wasTrueAt, _, _, _, _):
+                return wasTrueAt
             default:
                 return nil
             }
@@ -495,8 +504,8 @@ final class RunbookStore: ObservableObject {
                     stepID,
                     in: targetID,
                     to: .checked(
-                        whenLabel: "Checked just now",
-                        exactTime: Self.currentClockLabel(),
+                        at: Date(),
+                        trigger: .plain,
                         observed: passingObservation,
                         source: source
                     )
@@ -507,9 +516,9 @@ final class RunbookStore: ObservableObject {
                         stepID,
                         in: targetID,
                         to: .regressed(
-                            wasTrueWhen: wasTrue,
-                            failedWhen: "Failed just now",
-                            exactTime: Self.currentClockLabel(),
+                            wasTrueAt: wasTrue,
+                            failedAt: Date(),
+                            stillFailing: false,
                             reason: sampleFailureReason,
                             source: source
                         )
@@ -519,8 +528,8 @@ final class RunbookStore: ObservableObject {
                         stepID,
                         in: targetID,
                         to: .checkFailed(
-                            whenLabel: "Failed just now",
-                            exactTime: Self.currentClockLabel(),
+                            at: Date(),
+                            stillFailing: false,
                             reason: sampleFailureReason,
                             source: source
                         )
@@ -553,8 +562,8 @@ final class RunbookStore: ObservableObject {
                 stepID,
                 in: targetID,
                 to: .checked(
-                    whenLabel: "Checked automatically · just now",
-                    exactTime: Self.currentClockLabel(),
+                    at: Date(),
+                    trigger: .automatically,
                     observed: passingObservation,
                     source: source
                 )
@@ -574,7 +583,12 @@ final class RunbookStore: ObservableObject {
               case .automatic(let source, _, let passingObservation, _) = step.checkSpec else {
             return
         }
-        guard !stepState(stepID, in: targetID).isCheckedTruth else { return }
+        // Approval, agent and owner states are never overwritten by something typed in the terminal.
+        switch stepState(stepID, in: targetID) {
+        case .pending, .checkFailed, .regressed: break
+        default: return
+        }
+        guard step.prerequisiteIDs.allSatisfy({ stepState($0, in: targetID).isSatisfied }) else { return }
 
         updateStepState(stepID, in: targetID, to: .checking(reason: "Command finished — checking…"))
         let key = "\(targetID):termcheck:\(stepID)"
@@ -586,8 +600,8 @@ final class RunbookStore: ObservableObject {
                 stepID,
                 in: targetID,
                 to: .checked(
-                    whenLabel: "Checked after command · just now",
-                    exactTime: Self.currentClockLabel(),
+                    at: Date(),
+                    trigger: .afterCommand,
                     observed: passingObservation,
                     source: source
                 )
@@ -598,13 +612,21 @@ final class RunbookStore: ObservableObject {
     func checkAllSteps() {
         let targetID = activeRunbookID
         let def = runbook(id: targetID)
+        // A second press while a run is in progress is ignored.
+        guard !checkingAllRunbooks.contains(targetID) else { return }
+        checkingAllRunbooks.insert(targetID)
         let key = "\(targetID):checkAll"
-        activeTasks[key]?.cancel()
         activeTasks[key] = Task {
+            // A cancelled run's flag is cleared by `cancelTasks`, which may precede a newer run.
+            defer { if !Task.isCancelled { checkingAllRunbooks.remove(targetID) } }
             for step in def.steps where step.checkSpec.isAutomatic {
                 let current = stepState(step.id, in: targetID)
                 if current.isAgentBusy { continue }
-                if case .needsApproval = current { continue }
+                // These carry something the owner still has to act on, or a check already in flight.
+                switch current {
+                case .needsApproval, .agentStuck, .checking: continue
+                default: break
+                }
                 updateStepState(step.id, in: targetID, to: .checking(reason: "Checking…"))
                 await sleepSeconds(0.18)
                 guard !Task.isCancelled else { return }
@@ -616,20 +638,20 @@ final class RunbookStore: ObservableObject {
                             step.id,
                             in: targetID,
                             to: .checked(
-                                whenLabel: "Checked just now",
-                                exactTime: Self.currentClockLabel(),
+                                at: Date(),
+                                trigger: .plain,
                                 observed: passingObservation,
                                 source: source
                             )
                         )
-                    case .regressed(let wasTrueWhen, _, _, let reason, let src):
+                    case .regressed(let wasTrueAt, _, _, let reason, let src):
                         updateStepState(
                             step.id,
                             in: targetID,
                             to: .regressed(
-                                wasTrueWhen: wasTrueWhen,
-                                failedWhen: "Still failing · checked just now",
-                                exactTime: Self.currentClockLabel(),
+                                wasTrueAt: wasTrueAt,
+                                failedAt: Date(),
+                                stillFailing: true,
                                 reason: reason,
                                 source: src
                             )
@@ -639,8 +661,8 @@ final class RunbookStore: ObservableObject {
                             step.id,
                             in: targetID,
                             to: .checkFailed(
-                                whenLabel: "Still failing · checked just now",
-                                exactTime: Self.currentClockLabel(),
+                                at: Date(),
+                                stillFailing: true,
                                 reason: reason,
                                 source: src
                             )
@@ -662,7 +684,7 @@ final class RunbookStore: ObservableObject {
         updateStepState(
             stepID,
             in: activeRunbookID,
-            to: .markedDoneByOwner(whenLabel: "Marked done just now", exactTime: Self.currentClockLabel())
+            to: .markedDoneByOwner(at: Date())
         )
     }
 
@@ -685,6 +707,7 @@ final class RunbookStore: ObservableObject {
             return
         }
 
+        heldStepIDs[targetID]?.remove(stepID)
         selectStep(stepID, in: targetID)
         updateStepState(stepID, in: targetID, to: .agentPreparing(detail: agentSpec.prepDescription))
 
@@ -697,11 +720,14 @@ final class RunbookStore: ObservableObject {
                 updateStepState(
                     stepID,
                     in: targetID,
-                    to: .needsApproval(proposal: proposal, preparedWhen: "Prepared just now")
+                    to: .needsApproval(proposal: proposal, preparedAt: Date())
                 )
-                return
+            } else {
+                await runAgentStagesAndVerify(step: step, agentSpec: agentSpec, simulateStuck: simulateStuck, in: targetID)
             }
-            await runAgentStagesAndVerify(step: step, agentSpec: agentSpec, simulateStuck: simulateStuck, in: targetID)
+            // A wave waits while any agent is busy, including one the owner started.
+            guard !Task.isCancelled else { return }
+            continueWaveIfNeeded(in: targetID)
         }
     }
 
@@ -717,6 +743,7 @@ final class RunbookStore: ObservableObject {
         activeTasks[key]?.cancel()
         activeTasks[key] = Task {
             await runAgentStagesAndVerify(step: step, agentSpec: agentSpec, simulateStuck: false, in: targetID)
+            guard !Task.isCancelled else { return }
             if waveActiveByRunbook[targetID] == true {
                 continueWaveIfNeeded(in: targetID)
             }
@@ -724,18 +751,27 @@ final class RunbookStore: ObservableObject {
     }
 
     func deferStepApproval(_ stepID: String, in runbookID: String? = nil) {
-        let targetID = runbookID ?? activeRunbookID
-        activeTasks["\(targetID):agent:\(stepID)"]?.cancel()
-        updateStepState(
-            stepID,
-            in: targetID,
-            to: .pending(note: "Postponed — nothing was changed on the outside service.")
-        )
+        holdStep(stepID, in: runbookID ?? activeRunbookID, note: "Postponed — nothing was changed on the outside service.")
+    }
+
+    func stopStepAgent(_ stepID: String, in runbookID: String? = nil) {
+        holdStep(stepID, in: runbookID ?? activeRunbookID, note: Self.agentStoppedNote)
+    }
+
+    static let agentStoppedNote = "Agent stopped by you. Stages it had already finished may have taken effect."
+
+    /// Cancels the step's agent, keeps the wave away from it, and lets the wave move on.
+    private func holdStep(_ stepID: String, in runbookID: String, note: String) {
+        activeTasks["\(runbookID):agent:\(stepID)"]?.cancel()
+        heldStepIDs[runbookID, default: []].insert(stepID)
+        updateStepState(stepID, in: runbookID, to: .pending(note: note))
+        continueWaveIfNeeded(in: runbookID)
     }
 
     func doEverythingYouCan(in runbookID: String? = nil) {
         let targetID = runbookID ?? activeRunbookID
         waveActiveByRunbook[targetID] = true
+        heldStepIDs[targetID] = nil
         continueWaveIfNeeded(in: targetID)
     }
 
@@ -747,19 +783,21 @@ final class RunbookStore: ObservableObject {
         }
         let def = runbook(id: targetID)
         for step in def.steps where stepState(step.id, in: targetID).isAgentBusy {
-            updateStepState(step.id, in: targetID, to: .pending(note: "Stopped by you."))
+            updateStepState(step.id, in: targetID, to: .pending(note: Self.agentStoppedNote))
         }
     }
 
     private func continueWaveIfNeeded(in runbookID: String) {
         guard waveActiveByRunbook[runbookID] == true else { return }
         let def = runbook(id: runbookID)
+        // One agent at a time; whatever is running continues the wave when it finishes.
+        guard !def.steps.contains(where: { stepState($0.id, in: runbookID).isAgentBusy }) else { return }
 
         var launchedAny = false
         for step in def.steps {
             guard let agentSpec = step.agentSpec else { continue }
             let state = stepState(step.id, in: runbookID)
-            guard case .pending = state else { continue }
+            guard case .pending = state, heldStepIDs[runbookID]?.contains(step.id) != true else { continue }
 
             let prereqsDone = step.prerequisiteIDs.allSatisfy { stepState($0, in: runbookID).isSatisfied }
             guard prereqsDone else { continue }
@@ -777,12 +815,13 @@ final class RunbookStore: ObservableObject {
                     updateStepState(
                         step.id,
                         in: runbookID,
-                        to: .needsApproval(proposal: proposal, preparedWhen: "Prepared just now")
+                        to: .needsApproval(proposal: proposal, preparedAt: Date())
                     )
                     selectStep(step.id, in: runbookID)
                     return
                 }
                 await runAgentStagesAndVerify(step: step, agentSpec: agentSpec, simulateStuck: false, in: runbookID)
+                guard !Task.isCancelled else { return }
                 continueWaveIfNeeded(in: runbookID)
             }
             // Launch one wave step at a time on sequential chains so progress reads clearly.
@@ -823,7 +862,7 @@ final class RunbookStore: ObservableObject {
                     step.id,
                     in: runbookID,
                     to: .agentStuck(
-                        whenLabel: "Handed back just now",
+                        at: Date(),
                         doneSoFar: agentSpec.stuckSampleDoneSoFar,
                         whatIsLeft: agentSpec.stuckSampleWhatIsLeft
                     )
@@ -851,12 +890,38 @@ final class RunbookStore: ObservableObject {
                 step.id,
                 in: runbookID,
                 to: .checked(
-                    whenLabel: "Checked just now",
-                    exactTime: Self.currentClockLabel(),
+                    at: Date(),
+                    trigger: .plain,
                     observed: passingObservation,
                     source: source
                 )
             )
+        }
+    }
+
+    private func resumeDemoOnActivation(of runbookID: String) {
+        guard autoAdvanceInitialAgent, delayScale > 0 else { return }
+        scheduleBackgroundAgentDemoIfNeeded(for: runbookID)
+    }
+
+    /// Settles saved in-progress states whose tasks did not survive the relaunch. Nothing here
+    /// runs an external action: a half-done agent stage is resumed when its runbook becomes active.
+    private func settleInterruptedSteps() {
+        for runbook in runbooks {
+            for step in runbook.steps {
+                let note: String
+                switch stepState(step.id, in: runbook.id) {
+                case .checking:
+                    note = "The check was interrupted — run it again."
+                case .agentPreparing:
+                    note = "Preparation was interrupted — start the agent again."
+                case .agentWorking(_, _, true):
+                    note = "The agent finished, but the check was interrupted — run the check to confirm."
+                default:
+                    continue
+                }
+                updateStepState(step.id, in: runbook.id, to: .pending(note: note))
+            }
         }
     }
 
@@ -866,11 +931,13 @@ final class RunbookStore: ObservableObject {
             if case .agentWorking(_, _, false) = stepState(step.id, in: runbookID),
                let agentSpec = step.agentSpec {
                 let key = "\(runbookID):agent:\(step.id)"
-                activeTasks[key]?.cancel()
+                if let running = activeTasks[key], !running.isCancelled { continue }
                 activeTasks[key] = Task {
                     await sleepSeconds(4.5)
                     guard !Task.isCancelled else { return }
                     await runAgentStagesAndVerify(step: step, agentSpec: agentSpec, simulateStuck: false, in: runbookID)
+                    guard !Task.isCancelled else { return }
+                    continueWaveIfNeeded(in: runbookID)
                 }
             }
         }
@@ -901,7 +968,7 @@ final class RunbookStore: ObservableObject {
             question: trimmed,
             selectedTerminalExcerpt: nonEmptyExcerpt,
             answer: answer,
-            askedWhen: "Answered just now"
+            askedAt: Date()
         )
         updateSession(for: targetID) { session in
             session.questionsByStep[stepID, default: []].append(exchange)
@@ -932,8 +999,8 @@ final class RunbookStore: ObservableObject {
         case .automatic(let source, let whatItChecks, _, _):
             let statusNote: String = {
                 switch state {
-                case .checked(let whenLabel, _, let observed, _):
-                    return "Currently passing (\(whenLabel.lowercased())): \(observed)"
+                case .checked(let at, let trigger, let observed, _):
+                    return "Currently passing (\(RunbookTimeText.checked(at, trigger).lowercased())): \(observed)"
                 case .checkFailed(_, _, let reason, _), .regressed(_, _, _, let reason, _):
                     return "Current check failure: \(reason)"
                 default:
@@ -982,22 +1049,13 @@ final class RunbookStore: ObservableObject {
             task.cancel()
             activeTasks.removeValue(forKey: key)
         }
+        checkingAllRunbooks.remove(runbookID)
+        heldStepIDs[runbookID] = nil
     }
 
     private func sleepSeconds(_ base: Double) async {
         let scaled = base * delayScale
         guard scaled > 0 else { return }
         try? await Task.sleep(for: .milliseconds(Int(scaled * 1_000)))
-    }
-
-    private static func currentClockLabel() -> String {
-        let calendar = Calendar.current
-        let comps = calendar.dateComponents([.hour, .minute], from: Date())
-        let hour24 = comps.hour ?? 16
-        let minute = comps.minute ?? 0
-        let period = hour24 >= 12 ? "PM" : "AM"
-        let hour12 = hour24 % 12 == 0 ? 12 : hour24 % 12
-        let minPadded = minute < 10 ? "0\(minute)" : "\(minute)"
-        return "Today at \(hour12):\(minPadded) \(period)"
     }
 }

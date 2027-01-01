@@ -214,22 +214,27 @@ struct StepQuestionSample: Codable, Equatable, Identifiable, Sendable {
 struct QuestionExchange: Codable, Equatable, Identifiable, Sendable {
     let id: UUID
     let question: String
-    let selectedTerminalExcerpt: String?
+    var selectedTerminalExcerpt: String?
     let answer: String
-    let askedWhen: String
+    let askedAt: Date
+
+    /// The terminal excerpt is left out: it stays in memory and is never written to disk.
+    private enum CodingKeys: String, CodingKey {
+        case id, question, answer, askedAt
+    }
 
     init(
         id: UUID = UUID(),
         question: String,
         selectedTerminalExcerpt: String? = nil,
         answer: String,
-        askedWhen: String
+        askedAt: Date
     ) {
         self.id = id
         self.question = question
         self.selectedTerminalExcerpt = selectedTerminalExcerpt
         self.answer = answer
-        self.askedWhen = askedWhen
+        self.askedAt = askedAt
     }
 }
 
@@ -292,14 +297,14 @@ struct RunbookDefinition: Codable, Equatable, Identifiable, Sendable {
 enum StepRunState: Codable, Equatable, Sendable {
     case pending(note: String?)
     case checking(reason: String)
-    case checked(whenLabel: String, exactTime: String, observed: String, source: String)
-    case markedDoneByOwner(whenLabel: String, exactTime: String)
-    case checkFailed(whenLabel: String, exactTime: String, reason: String, source: String)
-    case regressed(wasTrueWhen: String, failedWhen: String, exactTime: String, reason: String, source: String)
+    case checked(at: Date, trigger: CheckTrigger, observed: String, source: String)
+    case markedDoneByOwner(at: Date)
+    case checkFailed(at: Date, stillFailing: Bool, reason: String, source: String)
+    case regressed(wasTrueAt: Date, failedAt: Date, stillFailing: Bool, reason: String, source: String)
     case agentPreparing(detail: String)
-    case needsApproval(proposal: ApprovalProposal, preparedWhen: String)
+    case needsApproval(proposal: ApprovalProposal, preparedAt: Date)
     case agentWorking(stageText: String, fraction: Double, finishedActionAwaitingCheck: Bool)
-    case agentStuck(whenLabel: String, doneSoFar: String, whatIsLeft: String)
+    case agentStuck(at: Date, doneSoFar: String, whatIsLeft: String)
 
     var isSatisfied: Bool {
         switch self {
@@ -397,7 +402,8 @@ struct PersistedRunbookSession: Codable, Equatable, Sendable {
 /// Persisted UI and runbook state. Never stores terminal output, terminal scrollback,
 /// or anything typed in the private Ghostty terminal.
 struct PersistedPrototypeSnapshot: Codable, Equatable, Sendable {
-    var schemaVersion: Int = 1
+    static let currentSchemaVersion = 2
+    var schemaVersion: Int = PersistedPrototypeSnapshot.currentSchemaVersion
     var design: RunbookDesign
     var appearance: PrototypeAppearance
     var activeRunbookID: String

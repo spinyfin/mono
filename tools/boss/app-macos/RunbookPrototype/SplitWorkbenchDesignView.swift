@@ -84,6 +84,9 @@ struct SplitWorkbenchDesignView: View {
                     }
                     .padding(10)
                 }
+                .task(id: store.activeRunbookID) {
+                    proxy.scrollTo(store.activeSession.selectedStepID, anchor: .center)
+                }
                 .onChange(of: store.activeSession.selectedStepID) { _, newID in
                     withAnimation(.easeInOut(duration: 0.15)) {
                         proxy.scrollTo(newID, anchor: .center)
@@ -141,6 +144,7 @@ struct SplitWorkbenchDesignView: View {
                     }
                     HStack(spacing: 6) {
                         Text(outlineStatusSubtitle(step: step, category: category, state: state))
+                            .help(state.eventTime.map(RunbookTimeText.exact) ?? "")
                             .font(.caption2.weight(category.needsOwnerNow ? .semibold : .regular))
                             .foregroundStyle(category.needsOwnerNow ? style.ink : RunbookTheme.muted)
                             .lineLimit(1)
@@ -174,8 +178,8 @@ struct SplitWorkbenchDesignView: View {
 
     private func outlineStatusSubtitle(step: RunbookStepDefinition, category: EffectiveStepCategory, state: StepRunState) -> String {
         switch state {
-        case .checked(let whenLabel, _, _, _):
-            return whenLabel
+        case .checked(let at, let trigger, _, _):
+            return RunbookTimeText.checked(at, trigger)
         case .markedDoneByOwner:
             return "Marked done by you (not checked)"
         case .needsApproval:

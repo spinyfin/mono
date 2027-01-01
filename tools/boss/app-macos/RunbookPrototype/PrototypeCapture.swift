@@ -160,7 +160,13 @@ enum PrototypeCapture {
                 RunbookPrototypeScreen(store: store),
                 pointSize: pointSize,
                 dark: spec.appearance == .dark,
-                extraSettleMs: wantsTerminal ? 650 : 0
+                extraSettleMs: wantsTerminal ? 650 : 0,
+                // A staged command is typed only after the shell's first prompt, which takes as
+                // long as the owner's startup files do.
+                isReady: {
+                    guard let notice = store.terminal.stagedNotice else { return true }
+                    return notice.typedCount > 0 || notice.confirmation != nil
+                }
             )
             store.terminal.tearDownForTermination()
 
@@ -180,7 +186,8 @@ enum PrototypeCapture {
         pointSize: NSSize,
         dark: Bool,
         scale: CGFloat = 2.0,
-        extraSettleMs: Int = 0
+        extraSettleMs: Int = 0,
+        isReady: () -> Bool = { true }
     ) async throws -> NSBitmapImageRep {
         let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
         NSApplication.shared.appearance = appearance
@@ -206,6 +213,10 @@ enum PrototypeCapture {
         for _ in 0..<5 {
             try await Task.sleep(for: .milliseconds(45))
             host.layoutSubtreeIfNeeded()
+        }
+        // Bounded: the terminal itself gives up and asks after `readinessWait`.
+        for _ in 0..<200 where !isReady() {
+            try await Task.sleep(for: .milliseconds(50))
         }
         if extraSettleMs > 0 {
             try await Task.sleep(for: .milliseconds(extraSettleMs))

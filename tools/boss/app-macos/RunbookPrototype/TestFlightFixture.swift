@@ -447,55 +447,54 @@ enum TestFlightFixture {
         ]
     )
 
-    static func initialSession(for situation: RunbookSituation) -> PersistedRunbookSession {
+    static func initialSession(for situation: RunbookSituation, now: Date = Date()) -> PersistedRunbookSession {
         var states: [String: StepRunState] = [:]
         for step in definition.steps {
             states[step.id] = .pending(note: nil)
         }
 
         let s1Pass = StepRunState.checked(
-            whenLabel: "Checked 14 minutes ago",
-            exactTime: "Today at 4:10 PM",
+            at: now.addingTimeInterval(-14 * 60),
+            trigger: .plain,
             observed: "HTTP 200 on /v1/profiles — no pending Program License Agreement blocks team 6ZYE3S7J62.",
             source: "App Store Connect GET /v1/profiles?limit=1"
         )
         let s2Pass = StepRunState.checked(
-            whenLabel: "Checked 14 minutes ago",
-            exactTime: "Today at 4:10 PM",
+            at: now.addingTimeInterval(-14 * 60),
+            trigger: .plain,
             observed: "Found explicit App ID 6ZYE3S7J62.dev.spinyfin.bossios (bundle record 8X92K1L).",
             source: "App Store Connect GET /v1/bundleIds"
         )
         let s3Pass = StepRunState.checked(
-            whenLabel: "Checked 9 minutes ago",
-            exactTime: "Today at 4:15 PM",
+            at: now.addingTimeInterval(-9 * 60),
+            trigger: .plain,
             observed: "Apple Distribution: Brian Duff (6ZYE3S7J62) matches Boss_iOS_App_Store.mobileprovision (0 devices, valid until Feb 23, 2027).",
             source: "Local Security.framework certificate & profile check"
         )
         let s4Done = StepRunState.markedDoneByOwner(
-            whenLabel: "Marked done 8 minutes ago",
-            exactTime: "Today at 4:16 PM"
+            at: now.addingTimeInterval(-8 * 60)
         )
         let s5Pass = StepRunState.checked(
-            whenLabel: "Checked 6 minutes ago",
-            exactTime: "Today at 4:18 PM",
+            at: now.addingTimeInterval(-6 * 60),
+            trigger: .plain,
             observed: "Found App Store Connect app \"Boss\" (dev.spinyfin.bossios, SKU boss-ios, id 6739412804).",
             source: "App Store Connect GET /v1/apps"
         )
         let s6Pass = StepRunState.checked(
-            whenLabel: "Checked 4 minutes ago",
-            exactTime: "Today at 4:20 PM",
+            at: now.addingTimeInterval(-4 * 60),
+            trigger: .plain,
             observed: "Internal group \"Boss Internal\" active with automatic distribution enabled (2 team testers).",
             source: "App Store Connect GET /v1/apps/{id}/betaGroups"
         )
         let s7Pass = StepRunState.checked(
-            whenLabel: "Checked 3 minutes ago",
-            exactTime: "Today at 4:21 PM",
+            at: now.addingTimeInterval(-3 * 60),
+            trigger: .plain,
             observed: "All 8 required secret names present in flunge Default cluster with mono-boss-ios-release access.",
             source: "Buildkite GraphQL clusterSecrets (key names only)"
         )
         let s8Pass = StepRunState.checked(
-            whenLabel: "Checked 2 minutes ago",
-            exactTime: "Today at 4:22 PM",
+            at: now.addingTimeInterval(-2 * 60),
+            trigger: .plain,
             observed: "Pipeline flunge/mono-boss-ios-release registered on spinyfin/mono (main), push/PR off, cron 0 * * * * UTC.",
             source: "Buildkite GET /v2/organizations/flunge/pipelines/mono-boss-ios-release"
         )
@@ -536,16 +535,16 @@ enum TestFlightFixture {
 
         case .failedAndRegressed:
             states["agreements"] = .regressed(
-                wasTrueWhen: "Checked yesterday at 3:40 PM",
-                failedWhen: "Failed 3 minutes ago",
-                exactTime: "Today at 4:21 PM",
+                wasTrueAt: now.addingTimeInterval(-24 * 60 * 60),
+                failedAt: now.addingTimeInterval(-3 * 60),
+                stillFailing: false,
                 reason: "Apple posted a new Program License Agreement. App Store Connect returned 403 (Required agreements missing or expired) on /v1/profiles — accept it at developer.apple.com/account.",
                 source: "App Store Connect GET /v1/profiles?limit=1"
             )
             states["app-id"] = s2Pass
             states["signing-files"] = .checkFailed(
-                whenLabel: "Failed 2 minutes ago",
-                exactTime: "Today at 4:22 PM",
+                at: now.addingTimeInterval(-2 * 60),
+                stillFailing: false,
                 reason: "Profile \"Boss iOS Dev\" is a Development profile (2 devices, get-task-allow=true). Export an App Store Connect distribution profile for dev.spinyfin.bossios with no device list.",
                 source: "Local Security.framework certificate & profile check"
             )
@@ -573,7 +572,7 @@ enum TestFlightFixture {
             if let proposal = definition.steps.first(where: { $0.id == "enable-and-build" })?.agentSpec?.approvalIfExternal {
                 states["enable-and-build"] = .needsApproval(
                     proposal: proposal,
-                    preparedWhen: "Prepared 1 minute ago"
+                    preparedAt: now.addingTimeInterval(-1 * 60)
                 )
             }
             return PersistedRunbookSession(
@@ -594,14 +593,14 @@ enum TestFlightFixture {
             states["cluster-secrets"] = s7Pass
             states["register-pipeline"] = s8Pass
             states["enable-and-build"] = .checked(
-                whenLabel: "Checked 2 minutes ago",
-                exactTime: "Today at 4:22 PM",
+                at: now.addingTimeInterval(-2 * 60),
+                trigger: .plain,
                 observed: "BOSS_IOS_TESTFLIGHT_ENABLED=1 · Buildkite main build #42 passed · App Store Connect build 1.0.0 (42) VALID · tag boss-ios-v1.0.0-b42.",
                 source: "Buildkite builds + App Store Connect /v1/builds"
             )
             states["iphone-testflight"] = .checked(
-                whenLabel: "Checked just now",
-                exactTime: "Today at 4:24 PM",
+                at: now,
+                trigger: .plain,
                 observed: "Brian's iPhone connected over Tailscale running Boss iOS 1.0.0 (42) — verified TestFlight build.",
                 source: "Boss paired devices (Handshake client_version)"
             )

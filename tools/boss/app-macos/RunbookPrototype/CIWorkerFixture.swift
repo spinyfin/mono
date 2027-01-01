@@ -662,7 +662,7 @@ enum CIWorkerFixture {
 
     static let alreadyTrueOnOpenStepIDs: Set<String> = ["a0", "a16"]
 
-    static func initialSession(for situation: RunbookSituation) -> PersistedRunbookSession {
+    static func initialSession(for situation: RunbookSituation, now: Date = Date()) -> PersistedRunbookSession {
         var states: [String: StepRunState] = [:]
         for step in definition.steps {
             states[step.id] = .pending(note: nil)
@@ -673,15 +673,14 @@ enum CIWorkerFixture {
                 switch step.checkSpec {
                 case .automatic(let source, _, let passingObservation, _):
                     states[step.id] = .checked(
-                        whenLabel: "Checked 18 minutes ago",
-                        exactTime: "Today at 4:06 PM",
+                        at: now.addingTimeInterval(-18 * 60),
+                        trigger: .plain,
                         observed: passingObservation,
                         source: source
                     )
                 case .notCheckable:
                     states[step.id] = .markedDoneByOwner(
-                        whenLabel: "Marked done 5 minutes ago",
-                        exactTime: "Today at 4:19 PM"
+                        at: now.addingTimeInterval(-5 * 60)
                     )
                 }
             }
@@ -717,15 +716,15 @@ enum CIWorkerFixture {
         case .failedAndRegressed:
             markCheckedUpTo(26)
             states["e8"] = .regressed(
-                wasTrueWhen: "Checked 25 minutes ago",
-                failedWhen: "Failed 2 minutes ago",
-                exactTime: "Today at 4:22 PM",
+                wasTrueAt: now.addingTimeInterval(-25 * 60),
+                failedAt: now.addingTimeInterval(-2 * 60),
+                stillFailing: false,
                 reason: "Path to rbe.dubh.org fell back to DERP relay ord (94 ms RTT) instead of direct WireGuard UDP after carrier NAT port change.",
                 source: "Tailscale peer path check + TCP 50051/50061"
             )
             states["e9"] = .checkFailed(
-                whenLabel: "Failed 1 minute ago",
-                exactTime: "Today at 4:23 PM",
+                at: now.addingTimeInterval(-1 * 60),
+                stillFailing: false,
                 reason: "Cold-burst upload sustained only 38 Mbps over relayed DERP path (minimum direct gate is 200 Mbps). Restore direct UDP in E8 first.",
                 source: "Sustained cold-burst upload gate"
             )
@@ -743,7 +742,7 @@ enum CIWorkerFixture {
                 if let proposal = definition.steps[j27Index].agentSpec?.approvalIfExternal {
                     states["j27"] = .needsApproval(
                         proposal: proposal,
-                        preparedWhen: "Prepared 1 minute ago"
+                        preparedAt: now.addingTimeInterval(-1 * 60)
                     )
                 }
             }

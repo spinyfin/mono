@@ -31,7 +31,7 @@ struct RunbookPersistence: Sendable {
             guard let data = try? Data(contentsOf: url) else { return nil }
             let decoder = JSONDecoder()
             guard let snapshot = try? decoder.decode(PersistedPrototypeSnapshot.self, from: data),
-                  snapshot.schemaVersion == 1 else {
+                  snapshot.schemaVersion == PersistedPrototypeSnapshot.currentSchemaVersion else {
                 return nil
             }
             return snapshot

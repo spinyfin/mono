@@ -312,11 +312,9 @@ final class RunbookGhosttyHostView: NSView {
     private let surfaceCreationEnabled: Bool
     private(set) var surface: ghostty_surface_t?
     private(set) var isTornDown = false
-    private(set) var createdAtUptime: TimeInterval = 0
 
     var onTitleChanged: ((String) -> Void)?
     var onWorkingDirectoryChanged: ((String) -> Void)?
-    var onReturnKeyPressed: (() -> Void)?
     var onAskAboutSelectionRequested: ((String) -> Void)?
     var onShellExited: (() -> Void)?
     var onSurfaceFailure: ((String) -> Void)?
@@ -332,7 +330,10 @@ final class RunbookGhosttyHostView: NSView {
     private var logicalVisible = true
     private var lastOcclusionVisible: Bool?
 
-    init(workingDirectory: String, surfaceCreationEnabled: Bool = true) {
+    private let environment: [String: String]
+
+    init(workingDirectory: String, environment: [String: String] = [:], surfaceCreationEnabled: Bool = true) {
+        self.environment = environment
         self.initialWorkingDirectory = workingDirectory
         self.surfaceCreationEnabled = surfaceCreationEnabled
         super.init(frame: NSRect(x: 0, y: 0, width: 640, height: 260))
@@ -361,6 +362,16 @@ final class RunbookGhosttyHostView: NSView {
         guard surfaceCreationEnabled, surface == nil, !isTornDown else { return }
         let runtime = RunbookGhosttyRuntime.shared
 
+        var envVars = environment.map {
+            ghostty_env_var_s(key: UnsafePointer(strdup($0.key)), value: UnsafePointer(strdup($0.value)))
+        }
+        defer {
+            for envVar in envVars {
+                free(UnsafeMutablePointer(mutating: envVar.key))
+                free(UnsafeMutablePointer(mutating: envVar.value))
+            }
+        }
+
         let created = initialWorkingDirectory.withCString { cwdPtr in
             "".withCString { emptyInput in
                 var config = ghostty_surface_config_new()
@@ -373,7 +384,11 @@ final class RunbookGhosttyHostView: NSView {
                 config.font_size = 12.5
                 config.working_directory = cwdPtr
                 config.initial_input = emptyInput
-                return ghostty_surface_new(runtime.app, &config)
+                return envVars.withUnsafeMutableBufferPointer { env in
+                    config.env_vars = env.baseAddress
+                    config.env_var_count = env.count
+                    return ghostty_surface_new(runtime.app, &config)
+                }
             }
         }
 
@@ -382,7 +397,6 @@ final class RunbookGhosttyHostView: NSView {
             return
         }
         self.surface = created
-        self.createdAtUptime = ProcessInfo.processInfo.systemUptime
         syncGeometry()
         setLogicalVisible(logicalVisible, force: true)
     }
@@ -402,13 +416,6 @@ final class RunbookGhosttyHostView: NSView {
             ghostty_surface_free(box.surface)
             DispatchQueue.main.async { withExtendedLifetime(self) {} }
         }
-    }
-
-    var foregroundPid: Int32 {
-        guard let surface else { return 0 }
-        let raw = ghostty_surface_foreground_pid(surface)
-        guard raw > 0, raw <= UInt64(Int32.max) else { return 0 }
-        return Int32(raw)
     }
 
     var hasSelection: Bool {
@@ -640,10 +647,6 @@ final class RunbookGhosttyHostView: NSView {
     }
 
     override func keyDown(with event: NSEvent) {
-        // Track physical Return / Keypad Enter so command completion auto-check also works for fast shell commands.
-        if (event.keyCode == 0x24 || event.keyCode == 0x4C) && !event.modifierFlags.contains(.command) {
-            onReturnKeyPressed?()
-        }
         sendKey(event, action: event.isARepeat ? GHOSTTY_ACTION_REPEAT : GHOSTTY_ACTION_PRESS)
     }
 
