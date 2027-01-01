@@ -351,10 +351,8 @@ final class SyntaxStore {
         }
     }
 
-    /// The path's extension, which is how a highlighter knows most languages.
+    /// The language name the highlighter is asked for, taken from the path.
     nonisolated static func language(of file: DiffFileID) -> String {
-        let path = (file.newPath ?? file.oldPath ?? "") as NSString
-        let name = path.lastPathComponent
-        return name == "BUILD" || name == "WORKSPACE" ? "starlark" : path.pathExtension.lowercased()
+        DiffSourceLanguage.languageName(forPath: file.newPath ?? file.oldPath ?? "")
     }
 }

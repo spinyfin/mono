@@ -420,6 +420,7 @@ public enum ProseWrapping {
         var firstNonEmpty: ArraySlice<UInt8>?
         var lastNonEmpty: ArraySlice<UInt8>?
         var sqlKeywordLines = 0
+        var uppercaseSQLKeywordLines = 0
         var jsonKeyLines = 0
         var hasSQLStatement = false
         var sqlLines: [String] = []
@@ -441,22 +442,24 @@ public enum ProseWrapping {
             }
             guard start < end else { continue }
             let slice = bytes[start..<end]
-            let isFirst = firstNonEmpty == nil
-            if isFirst { firstNonEmpty = slice }
+            if firstNonEmpty == nil { firstNonEmpty = slice }
             lastNonEmpty = slice
 
             let upper = String(decoding: slice, as: UTF8.self).uppercased()
-            sqlLines.append(upper)
-            let upperBytes = Array(upper.utf8)
-            if startsWithSQLKeyword(upperBytes[...])
-                || ["AFTER ", "WHEN ", "AND ", "OR ", "ON ", "CASE "].contains(where: upper.hasPrefix) {
-                sqlKeywordLines += 1
+            if startsWithSQLClause(Array(upper.utf8)[...]) { sqlKeywordLines += 1 }
+            if startsWithSQLClause(slice) { uppercaseSQLKeywordLines += 1 }
+            // Leading `--` comments do not decide what kind of statement follows.
+            if !upper.hasPrefix("--") {
+                if sqlLines.isEmpty { hasSQLStatement = looksLikeSQLStatement(upper) }
+                sqlLines.append(upper)
             }
-            if isFirst { hasSQLStatement = looksLikeSQLStatement(upper) }
             if looksLikeJSONKeyValue(slice) { jsonKeyLines += 1 }
         }
 
-        if hasSQLStatement || (sqlKeywordLines >= 2 && looksLikeSQLStatement(sqlLines.joined(separator: " "))) { return true }
+        // Uppercase clauses are SQL even in a fragment that starts mid-statement.
+        // Other casings are also ordinary English, so they need a statement shape.
+        if hasSQLStatement || uppercaseSQLKeywordLines >= 2 { return true }
+        if sqlKeywordLines >= 2, looksLikeSQLStatement(sqlLines.joined(separator: " ")) { return true }
         if jsonKeyLines >= 2 { return true }
 
         if let first = firstNonEmpty, let last = lastNonEmpty {
@@ -476,6 +479,8 @@ public enum ProseWrapping {
     private static func looksLikeSQLStatement(_ upper: String) -> Bool {
         if upper.hasPrefix("SELECT "), upper.contains(" FROM ") { return true }
         if upper.hasPrefix("INSERT INTO ") || upper.hasPrefix("DELETE FROM ")
+            || upper.hasPrefix("INSERT OR IGNORE INTO ") || upper.hasPrefix("INSERT OR REPLACE INTO ")
+            || upper.hasPrefix("CREATE UNIQUE INDEX ")
             || upper.hasPrefix("CREATE TABLE ") || upper.hasPrefix("CREATE TRIGGER ")
             || upper.hasPrefix("CREATE INDEX ") || upper.hasPrefix("ALTER TABLE ")
             || upper.hasPrefix("DROP TABLE ") { return true }
@@ -674,6 +679,13 @@ public enum ProseWrapping {
             return true
         }
         return false
+    }
+
+    /// A line opening a SQL statement or one of its clauses, in uppercase.
+    private static func startsWithSQLClause(_ slice: ArraySlice<UInt8>) -> Bool {
+        if startsWithSQLKeyword(slice) { return true }
+        let clauses: [StaticString] = ["AFTER ", "WHEN ", "AND ", "OR ", "ON ", "CASE "]
+        return clauses.contains { startsWithASCII(slice, $0) }
     }
 
     private static func looksLikeJSONKeyValue(_ slice: ArraySlice<UInt8>) -> Bool {

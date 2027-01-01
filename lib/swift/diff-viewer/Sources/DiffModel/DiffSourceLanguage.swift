@@ -21,8 +21,14 @@ public enum DiffSourceLanguage: String, Sendable {
     }
 
     public init?(path: String) {
-        let url = URL(fileURLWithPath: path)
-        let name = url.lastPathComponent
-        self.init(name: name == "BUILD" || name == "WORKSPACE" ? "starlark" : url.pathExtension)
+        self.init(name: Self.languageName(forPath: path))
+    }
+
+    /// The language name a path implies, including for languages this enum does
+    /// not know: `starlark` for `BUILD` and `WORKSPACE`, otherwise the extension.
+    public static func languageName(forPath path: String) -> String {
+        let path = path as NSString
+        let name = path.lastPathComponent
+        return name == "BUILD" || name == "WORKSPACE" ? "starlark" : path.pathExtension.lowercased()
     }
 }

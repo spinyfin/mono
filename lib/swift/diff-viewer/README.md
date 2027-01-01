@@ -248,7 +248,7 @@ The parser and query cache belong to a background actor. Whole-file state includ
 `ProseWrapping` wraps a line only when all of it (apart from leading indentation and any comment marker) lies inside a comment or multi-line string without parse errors or interpolation expressions, and the text reads as prose:
 
 - Fenced code blocks (` ``` ` / `~~~`) inside comments or multi-line strings are tracked across lines and never wrap.
-- Multi-line strings that look like structured data (two or more SQL-keyword lines, two or more JSON key-value lines, or outer `{...}` / `[...]` / `<...>` delimiters) are skipped as a whole.
+- Multi-line strings that look like structured data (a SQL statement opening in any case, two or more lines starting with an uppercase SQL or clause keyword such as `FROM` or `AND`, two or more lower- or mixed-case keyword lines that together form a statement, two or more JSON key-value lines, or outer `{...}` / `[...]` / `<...>` delimiters) are skipped as a whole.
 - Individual lines are rejected if they start with table/box/fence markers (`|`, `{`, `}`, ` ``` `, `~~~`, `+-`, `+=`, `---`, `===`, `***`), end with `;` or `{`, contain two or more `|` characters, contain box-drawing characters (U+2500–U+257F) or runs of 3+ interior spaces (aligned columns), contain heavy code punctuation (`&&`, `||`, `===`, `!==`, or >10% code symbols), or fail the word check (at least 4 non-marker tokens and 4 word-like tokens, >=65% word-like tokens, and >=65% letters + spaces). Inline backticked identifiers (including prose starting with `` `name` ``) remain word-like.
 
 Known conservative false negatives and false positives observed on this repository:

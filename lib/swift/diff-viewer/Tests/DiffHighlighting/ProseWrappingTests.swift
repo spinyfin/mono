@@ -362,6 +362,25 @@ final class ProseWrappingTests: XCTestCase {
         }
     }
 
+    func testSQLFragmentsAndInsertOrIgnoreStringsDoNotWrap() async throws {
+        let source = """
+        let fragment = r#"
+        FROM operator_questions q
+        WHERE q.status IN ('open', 'answered')
+          AND q.id NOT LIKE 'oq_prom_%'
+          AND t.deleted_at IS NULL AND t.status IN ('in_review', 'blocked')
+        "#;
+        let insert = r#"
+        INSERT OR IGNORE INTO review_notes (summary) VALUES
+          ('the recovery procedure keeps every original attempt identifier for later review')
+        "#;
+        """
+        let result = try await highlight(source, .rust)
+        for number in 1...source.components(separatedBy: "\n").count {
+            XCTAssertNil(result.wrapOffset(at: number), "SQL line \(number)")
+        }
+    }
+
     func testOversizedOrErrorLinesDoNotWrap() async throws {
         let bad = "func broken( { // This comment sits inside a broken syntax construct and should not wrap.\n"
         let badResult = try await highlight(bad, .swift)
