@@ -10,6 +10,8 @@ struct ChecklistStatusBar: View {
     @ObservedObject var model: ChatViewModel
     /// Space around the rows, applied only when there is a row to show.
     var insets = EdgeInsets()
+    /// When true, Mark Done stays disabled alongside read-only boxes.
+    var isReadOnly = false
 
     var body: some View {
         let progress = task.humanDriven ? MarkdownTaskItems.progress(of: source) : nil
@@ -40,6 +42,7 @@ struct ChecklistStatusBar: View {
                     .foregroundStyle(.secondary)
                 Button("Mark Done") { model.moveTask(task.id, to: .done) }
                     .controlSize(.small)
+                    .disabled(isReadOnly)
                     .accessibilityIdentifier("checklist-mark-done")
             }
         }

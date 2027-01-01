@@ -35,4 +35,48 @@ extension ChatViewModel {
         }
         return true
     }
+
+    /// Clear tracked checklist requests for `taskID` once an updated item
+    /// arrives from the engine.
+    func clearChecklistRequests(for taskID: String) {
+        guard !checklistRequestTaskIDs.isEmpty else { return }
+        checklistRequestTaskIDs = checklistRequestTaskIDs.filter { $0.value != taskID }
+    }
+
+    /// Products that currently have an open task description viewer.
+    var openDescriptionProductIDs: Set<String> {
+        Set(openDescriptionConsumersByToken.values.map(\.productID))
+    }
+
+    func beginDescriptionConsumer(taskID: String, productID: String, token: UUID) {
+        if let existing = openDescriptionConsumersByToken[token],
+           existing.taskID == taskID, existing.productID == productID
+        {
+            return
+        }
+        openDescriptionConsumersByToken[token] = (taskID: taskID, productID: productID)
+        refreshWorkSubscriptions(refreshRemediation: false)
+    }
+
+    func endDescriptionConsumer(token: UUID) {
+        guard openDescriptionConsumersByToken.removeValue(forKey: token) != nil else { return }
+        refreshWorkSubscriptions(refreshRemediation: false)
+    }
+
+    /// When another product is selected on the board, `RefetchScope.offBoard`
+    /// skips `get_work_tree`. Refetch any off-board product whose open
+    /// description was invalidated so outside checklist ticks still appear.
+    func refreshOpenDescriptionIfInvalidated(productID: String?, itemIDs: [String]) {
+        var productsToRefetch: Set<String> = []
+        for consumer in openDescriptionConsumersByToken.values {
+            guard consumer.productID != currentSelectedProductID else { continue }
+            if let productID, productID != consumer.productID { continue }
+            if itemIDs.isEmpty || itemIDs.contains(consumer.taskID) {
+                productsToRefetch.insert(consumer.productID)
+            }
+        }
+        for targetProductID in productsToRefetch.sorted() {
+            scheduleWorkTreeRefetch(productID: targetProductID, flow: .invalidationRefetch)
+        }
+    }
 }

@@ -154,6 +154,103 @@ final class MarkdownTaskChecklistTests: XCTestCase {
         XCTAssertNil(WorkCardSnapshot.build(task: workers, context: context).checklistProgress)
     }
 
+    func testSuccessfulTickClearsChecklistRequestTracking() throws {
+        let (model, task) = fixture(description: Self.description)
+        model.setDescriptionChecklistItem(
+            taskID: task.id, line: 1, checked: true, seenDescription: task.description)
+        XCTAssertEqual(model.checklistRequestTaskIDs.count, 1)
+
+        var ticked = task
+        ticked.description = task.description.replacingOccurrences(
+            of: "- [ ] Restart", with: "- [x] Restart")
+        model.applyEventForTest(.workItemUpdated(item: .chore(ticked)))
+
+        XCTAssertTrue(model.checklistRequestTaskIDs.isEmpty)
+    }
+
+    func testOpenDescriptionKeepsSubscriptionAndRefreshesAfterProductSwitch() async throws {
+        let (model, taskA) = fixture(description: Self.description)
+        let productB = WorkProduct(
+            id: "product-b", name: "Other", slug: "other", description: "",
+            repoRemoteURL: nil, status: "active",
+            createdAt: "2026-12-30T12:00:00Z", updatedAt: "2026-12-30T12:00:00Z")
+        model.products.append(productB)
+        var sent: [[String: Any]] = []
+        model.outboundRecorder = { sent.append($0) }
+        model.refetchCoalescingPolicy = RefetchCoalescingPolicy(window: .milliseconds(10), maxWait: .milliseconds(50))
+
+        model.openTaskDescription(taskA)
+        let window = host(
+            AsyncMarkdownViewerView()
+                .environmentObject(model)
+                .environmentObject(model.asyncMarkdownViewerVM))
+        defer { window.contentView = nil }
+
+        try wait { self.boxes(in: window).count == 3 }
+        try wait { model.openDescriptionProductIDs == ["product"] }
+
+        // Switch the board to product B. The open description for product A
+        // must keep A's work topic subscribed.
+        model.selectedWorkProductID = "product-b"
+        model.refreshWorkSubscriptions(refreshRemediation: false)
+        XCTAssertTrue(model.subscribedWorkTopics.contains(model.workTopic(forProductID: "product")))
+        XCTAssertTrue(model.subscribedWorkTopics.contains(model.workTopic(forProductID: "product-b")))
+
+        sent.removeAll()
+        model.applyEventForTest(.workInvalidated(
+            topic: model.workTopic(forProductID: "product"),
+            productId: "product",
+            itemIds: [taskA.id],
+            invalidationClass: .runtime))
+
+        let settled = await model.waitForRefetchBurstsForTest(timeout: .seconds(2))
+        XCTAssertTrue(settled)
+        XCTAssertTrue(sent.contains {
+            $0["type"] as? String == "get_work_tree" && $0["product_id"] as? String == "product"
+        })
+
+        // Apply the external checklist update and verify the open description
+        // updates even though product B is selected on the board.
+        var ticked = taskA
+        var lines = taskA.description.components(separatedBy: "\n")
+        lines[0] = lines[0].replacingOccurrences(of: "[ ]", with: "[x]")
+        ticked.description = lines.joined(separator: "\n")
+        model.applyEventForTest(.workItemUpdated(item: .chore(ticked)))
+
+        try wait { self.boxes(in: window).map(\.state) == [.on, .off, .on] }
+        XCTAssertEqual(MarkdownTaskItems.progress(of: model.task(withID: taskA.id)!.description),
+                       MarkdownTaskProgress(done: 2, total: 3))
+    }
+
+    func testChecklistStatusBarDisablesMarkDoneWhenReadOnly() throws {
+        let allTicked = """
+        - [x] One
+        - [x] Two
+        """
+        let (model, task) = fixture(description: allTicked)
+        let readOnlyWindow = host(ChecklistStatusBar(
+            task: task, source: allTicked, model: model, isReadOnly: true))
+        defer { readOnlyWindow.contentView = nil }
+        try wait { self.markDoneEnabled(in: readOnlyWindow) != nil }
+        XCTAssertEqual(markDoneEnabled(in: readOnlyWindow), false)
+
+        let editableWindow = host(ChecklistStatusBar(
+            task: task, source: allTicked, model: model, isReadOnly: false))
+        defer { editableWindow.contentView = nil }
+        try wait { self.markDoneEnabled(in: editableWindow) != nil }
+        XCTAssertEqual(markDoneEnabled(in: editableWindow), true)
+    }
+
+    private func markDoneEnabled(in window: NSWindow) -> Bool? {
+        AccessibilityTestHelpers.withAccessibilityTree {
+            guard let root = window.contentView else { return nil }
+            root.layoutSubtreeIfNeeded()
+            guard let button = AccessibilityTestHelpers.findIdentifier("checklist-mark-done", in: root)
+            else { return nil }
+            return AccessibilityTestHelpers.isEnabled(button)
+        }
+    }
+
     private func fixture(description: String) -> (ChatViewModel, WorkTask) {
         let model = ComponentCaptureContext.makeDisconnectedModel()
         model.engine.simulateConnectedForTesting = true

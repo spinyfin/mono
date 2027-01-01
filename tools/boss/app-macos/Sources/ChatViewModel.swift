@@ -755,6 +755,9 @@ final class ChatViewModel: ObservableObject {
     @Published var checklistNoticeByTaskID: [String: String] = [:]
     /// Checklist ticks sent, by envelope id, so a refusal finds its task.
     var checklistRequestTaskIDs: [String: String] = [:]
+    /// Open description viewer consumers, by view instance token, so a task
+    /// from another product stays subscribed and refreshes on invalidation.
+    var openDescriptionConsumersByToken: [UUID: (taskID: String, productID: String)] = [:]
 
     /// Per-driver provider quota usage, sourced from
     /// `driver_quota_usage_result`. Starts empty (`neverChecked`), which the

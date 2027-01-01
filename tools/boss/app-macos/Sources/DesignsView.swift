@@ -766,6 +766,12 @@ struct AsyncMarkdownViewerView: View {
     @EnvironmentObject private var vm: AsyncMarkdownViewerViewModel
     @EnvironmentObject private var chatModel: ChatViewModel
     @Environment(\.dismiss) private var dismiss
+    @State private var descriptionConsumerToken = UUID()
+
+    private struct DescriptionConsumerTarget: Equatable {
+        let taskID: String
+        let productID: String
+    }
 
     var body: some View {
         // Wrap in Group so `.registeredInWindowMenu()` is applied once
@@ -868,10 +874,35 @@ struct AsyncMarkdownViewerView: View {
             }
         }
         .registeredInWindowMenu()
-        .onAppear { chatModel.isReviewGuideViewerWindowOpen = true }
-        .onDisappear { chatModel.isReviewGuideViewerWindowOpen = false }
+        .onAppear {
+            chatModel.isReviewGuideViewerWindowOpen = true
+            syncDescriptionConsumer(activeDescriptionConsumer)
+        }
+        .onDisappear {
+            chatModel.isReviewGuideViewerWindowOpen = false
+            chatModel.endDescriptionConsumer(token: descriptionConsumerToken)
+        }
+        .onChange(of: activeDescriptionConsumer) { _, target in
+            syncDescriptionConsumer(target)
+        }
         .onChange(of: chatModel.reviewGuideViewerCloseRequest) { dismiss() }
         .mergeRevisionConfirmationAlert(model: chatModel, surface: .reviewGuideViewer)
+    }
+
+    private var activeDescriptionConsumer: DescriptionConsumerTarget? {
+        guard case .loaded(_, _, let artifact) = vm.state,
+              let task = descriptionTask(artifact)
+        else { return nil }
+        return DescriptionConsumerTarget(taskID: task.id, productID: task.productID)
+    }
+
+    private func syncDescriptionConsumer(_ target: DescriptionConsumerTarget?) {
+        if let target {
+            chatModel.beginDescriptionConsumer(
+                taskID: target.taskID, productID: target.productID, token: descriptionConsumerToken)
+        } else {
+            chatModel.endDescriptionConsumer(token: descriptionConsumerToken)
+        }
     }
 
     /// The task whose description this window is showing, if that is what it is

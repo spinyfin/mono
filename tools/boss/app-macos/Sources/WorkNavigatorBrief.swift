@@ -232,7 +232,8 @@ struct WorkNavigatorBrief: View {
                                productID: document.productID, model: model)
                     .accessibilityIdentifier("navigator-revision-origin")
             }
-            ChecklistStatusBar(task: document, source: document.description, model: model)
+            ChecklistStatusBar(
+                task: document, source: document.description, model: model, isReadOnly: context.isReadOnly)
             WorkItemBriefEditor(
                 documentID: document.id,
                 title: documentTitle,
