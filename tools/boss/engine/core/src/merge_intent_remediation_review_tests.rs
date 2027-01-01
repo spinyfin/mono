@@ -8,10 +8,10 @@ use boss_engine_merge_poller::ConflictHandling;
 use boss_execution_contracts::NoopExecutionPublisher;
 use boss_feature_flags::{FeatureFlagsStore, MERGE_INTENT_REMEDIATION_DIFF_REVIEW_FLAG};
 use boss_protocol::{
-    CreateChoreInput, MERGE_INTENT_ACTIVE, MERGE_INTENT_INVALIDATED, MERGE_INTENT_REASON_NON_REMEDIATION_REVISION,
-    MergeRepairReview, MergeRepairReviewItem, ProposalKind, ReviewBatchMemberRole, ReviewBatchPhase,
-    ReviewClassification, ReviewLanguageBucket, ReviewProfile, ReviewReportProposalPayload, ReviewSection,
-    ReviewVerdictProposalPayload, TaskKind, TaskStatus, WorkItem, WorkItemPatch,
+    CreateChoreInput, MERGE_INTENT_ACTIVE, MergeRepairReview, MergeRepairReviewItem, ProposalKind,
+    ReviewBatchMemberRole, ReviewBatchPhase, ReviewClassification, ReviewLanguageBucket, ReviewProfile,
+    ReviewReportProposalPayload, ReviewSection, ReviewVerdictProposalPayload, TaskKind, TaskStatus, WorkItem,
+    WorkItemPatch,
 };
 use boss_work_db::{
     ConflictResolutionInsertInput, FakePrStateChecker, GithubMergeIntentInsertInput, PrOpenState, PrPollStateInput,
@@ -656,7 +656,7 @@ async fn unrelated_full_review_findings_after_conflict_fix_do_not_end_merge_inte
 }
 
 #[test]
-fn finding_inside_conflict_fix_diff_creates_in_pr_revision_and_ends_standing_merge_intent() {
+fn finding_inside_conflict_fix_diff_creates_in_pr_revision_and_holds_standing_merge_intent() {
     let scene = ConflictRemediationScene::stage_with_findings(serde_json::json!([
         {
             "id": "C1",
@@ -761,29 +761,17 @@ fn finding_inside_conflict_fix_diff_creates_in_pr_revision_and_ends_standing_mer
     assert!(revision_warranted);
     assert_eq!(gate_outcome, REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS);
 
-    // Standing merge request IS ended with `invalidated` / `non_remediation_revision`.
+    // The in-diff blocking finding holds the standing merge request for the
+    // review-fix flow instead of ending it.
     assert!(
         scene
             .db
             .active_merge_intent(&scene.candidate.work_item_id, PR_URL)
             .unwrap()
-            .is_none(),
-        "in-diff blocking finding must end the standing merge request"
-    );
-    let (ended_status, ended_reason): (String, Option<String>) = scene
-        .db
-        .connect()
-        .unwrap()
-        .query_row(
-            "SELECT status, reason FROM merge_intents WHERE work_item_id = ?1 ORDER BY created_at DESC LIMIT 1",
-            [&scene.candidate.work_item_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .unwrap();
-    assert_eq!(ended_status, MERGE_INTENT_INVALIDATED);
-    assert_eq!(
-        ended_reason.as_deref(),
-        Some(MERGE_INTENT_REASON_NON_REMEDIATION_REVISION)
+            .is_some_and(
+                |intent| intent.reason.as_deref() == Some(boss_protocol::MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX)
+            ),
+        "in-diff blocking finding must hold the standing merge request for its review fix"
     );
 }
 
@@ -854,8 +842,6 @@ fn out_of_diff_scope_expanding_finding_awaits_the_owner_without_holding_the_merg
             Some(&delta_review),
             SettleOptions {
                 auto_review_bounce: true,
-                review_wakeup: true,
-                ..Default::default()
             },
         ));
     assert!(
@@ -1119,10 +1105,7 @@ async fn settlement_waits_on_unanswered_scope_hold_instead_of_requesting_repair_
         &review,
         Some(&dispatcher),
         RemediationSettleOptions {
-            settle: SettleOptions {
-                delta_ai_review: true,
-                ..Default::default()
-            },
+            settle: SettleOptions::default(),
             remediation_diff_review: true,
         },
     )
@@ -1227,6 +1210,8 @@ fn runtime_kill_switch_restores_unfiltered_verdict_materialization_without_resta
             .db
             .active_merge_intent(&scene.candidate.work_item_id, PR_URL)
             .unwrap()
-            .is_none()
+            .is_some_and(
+                |intent| intent.reason.as_deref() == Some(boss_protocol::MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX)
+            )
     );
 }

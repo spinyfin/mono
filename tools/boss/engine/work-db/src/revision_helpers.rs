@@ -262,6 +262,8 @@ pub(crate) struct RevisionInsertOptions<'a> {
     pub(crate) actor: &'a str,
     pub(crate) provenance: Option<&'a str>,
     pub(crate) creation_provenance: Option<&'a crate::work_provenance::CreationProvenance>,
+    /// Automatic review-finding revisions hold a human merge request for
+    /// post-fix significance review. Generic revisions do not.
     pub(crate) hold_merge_intent_for_review_fix: bool,
     pub(crate) post_cap_release_max_cycles: Option<usize>,
     pub(crate) trigger: RowTrigger,

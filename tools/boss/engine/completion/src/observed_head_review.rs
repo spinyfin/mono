@@ -96,10 +96,6 @@ impl WorkerCompletionHandler {
                     pr_url,
                     head,
                     Some(boss_work_db::ReviewSkipReason::PureRebase.as_str()),
-                    self.feature_flags
-                        .is_enabled(boss_feature_flags::MERGE_INTENT_KEEP_MINOR_REVIEW_FIX_FLAG),
-                    self.feature_flags
-                        .is_enabled(boss_feature_flags::MERGE_INTENT_DELTA_AI_REVIEW_FLAG),
                 ) {
                     Ok(true) => {
                         self.publisher.request_pr_reconcile(pr_url).await;

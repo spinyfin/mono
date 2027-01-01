@@ -29,7 +29,6 @@ async fn a_hold_started_during_the_submit_keeps_the_held_request() {
                     .created_via(format!("{CREATED_VIA_PR_REVIEW_PREFIX}finding-1"))
                     .build(),
                 &FakePrStateChecker::always(PrOpenState::Open),
-                true,
             )
             .unwrap();
             *seen.lock().unwrap() = db.active_merge_intent(&id, pr_url).unwrap();

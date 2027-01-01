@@ -56,9 +56,8 @@ pub(super) async fn dispatch_delta_review_for_head(
     intent: &MergeIntent,
     head: &str,
     dispatcher: &dyn DeltaReviewDispatcher,
-    pace_batches: bool,
 ) -> anyhow::Result<Assessment> {
-    if !db.merge_intent_delta_dispatch_due(&intent.id, head, pace_batches)? {
+    if !db.merge_intent_delta_dispatch_due(&intent.id, head)? {
         return Ok(Assessment::Unchanged);
     }
     if !(intent.reason.as_deref() == Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW)
@@ -144,7 +143,6 @@ async fn approve_if_already_remediation_reviewed_or_dispatch_delta(
     head: &str,
     dispatcher: &dyn DeltaReviewDispatcher,
     remediation_diff_review: bool,
-    pace_batches: bool,
 ) -> anyhow::Result<Assessment> {
     if remediation_diff_review && db.merge_intent_has_clean_post_request_review_batch(intent, head)? {
         let recorded = db.record_merge_intent_remediation_batch_approved(&intent.id, head)?;
@@ -154,7 +152,7 @@ async fn approve_if_already_remediation_reviewed_or_dispatch_delta(
             Assessment::Unchanged
         });
     }
-    dispatch_delta_review_for_head(db, intent, head, dispatcher, pace_batches).await
+    dispatch_delta_review_for_head(db, intent, head, dispatcher).await
 }
 
 async fn assess_comparison(
@@ -218,7 +216,6 @@ async fn assess_comparison(
             head,
             kind,
             delta_review,
-            options.settle,
             format!("{} did not finish after three attempts.", kind.label()),
         )
         .await;
@@ -354,7 +351,6 @@ async fn assess_comparison(
                             head,
                             dispatcher,
                             options.remediation_diff_review,
-                            options.settle.review_wakeup,
                         )
                         .await;
                     }
@@ -374,7 +370,6 @@ async fn assess_comparison(
                             head,
                             dispatcher,
                             options.remediation_diff_review,
-                            options.settle.review_wakeup,
                         )
                         .await;
                     }
@@ -401,7 +396,6 @@ async fn assess_comparison(
                 head,
                 kind,
                 delta_review,
-                options.settle,
                 format!("{} failed three times: {err}", kind.label()),
             )
             .await
@@ -415,13 +409,12 @@ async fn stop_without_decision(
     head: &str,
     kind: ReviewKind,
     delta_review: Option<&dyn DeltaReviewDispatcher>,
-    options: SettleOptions,
     detail: String,
 ) -> anyhow::Result<Assessment> {
     if kind == ReviewKind::Repair
         && let Some(dispatcher) = delta_review
     {
-        return dispatch_delta_review_for_head(db, intent, head, dispatcher, options.review_wakeup).await;
+        return dispatch_delta_review_for_head(db, intent, head, dispatcher).await;
     }
     let cause = match kind {
         ReviewKind::Repair => MergeDecisionCause::RepairReviewUnavailable,

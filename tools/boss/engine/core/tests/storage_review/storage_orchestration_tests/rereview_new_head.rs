@@ -369,9 +369,6 @@ fn post_cap_findings_churn_under_active_merge_request_allows_one_fix_round_then_
         flags_dir.path().join("feature-flags.toml"),
     ));
     flags.load().unwrap();
-    flags
-        .set(boss_feature_flags::MERGE_INTENT_KEEP_MINOR_REVIEW_FIX_FLAG, true)
-        .unwrap();
     let experiments = crate::review_verdict_apply_sweep::ReviewVerdictExperiments::new(flags)
         .with_max_review_cycles(1)
         .with_comment_poster(std::sync::Arc::new(|_, _| Ok(())));
@@ -473,9 +470,6 @@ fn post_cap_findings_materialization_retry_after_transient_error_still_ends_inte
         flags_dir.path().join("feature-flags.toml"),
     ));
     flags.load().unwrap();
-    flags
-        .set(boss_feature_flags::MERGE_INTENT_KEEP_MINOR_REVIEW_FIX_FLAG, true)
-        .unwrap();
     let experiments = crate::review_verdict_apply_sweep::ReviewVerdictExperiments::new(flags)
         .with_max_review_cycles(1)
         .with_comment_poster(std::sync::Arc::new(|_, _| Ok(())));
@@ -586,7 +580,6 @@ fn retry_after_materialization_does_not_write_superseding_head_into_pr_head_sha(
                 .reasoning(boss_protocol::ReasoningMode::Standard)
                 .build(),
             &checker_at(HEAD_A),
-            false,
         )
         .unwrap();
 

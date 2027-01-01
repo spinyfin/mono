@@ -607,9 +607,6 @@ async fn observed_clean_rebase_approves_waiting_review_fix_and_requests_reconcil
     }
     let flags = Arc::new(FeatureFlagsStore::new(dir.path().join("flags.toml")));
     flags.load().unwrap();
-    flags
-        .set(boss_feature_flags::MERGE_INTENT_KEEP_MINOR_REVIEW_FIX_FLAG, true)
-        .unwrap();
     let harness = TestHarness::new(db.clone(), StubPrDetector::ok(None));
     let publisher = harness.publisher.clone();
     let handler = harness

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use boss_event_bus::EventBus;
-use boss_feature_flags::{FeatureFlagsStore, MERGE_FLOW_REVIEW_WAKEUP_FLAG};
+use boss_feature_flags::FeatureFlagsStore;
 use boss_observation_contracts::{OpenPrCiStatus, OpenPrMergeability, OpenPrStatus, PrLifecycleState};
 use boss_protocol::{
     CreateRevisionInput, MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW, MergeHeadBounceReason, ProposalKind, ProposalState,
@@ -85,7 +85,7 @@ impl Drop for ReviewWakeupFixture {
 }
 
 impl ReviewWakeupFixture {
-    async fn new(review_wakeup_enabled: bool) -> Self {
+    async fn new() -> Self {
         static NEXT_PR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(7100);
         let number = NEXT_PR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let pr = format!("https://github.com/eventbus/review-wakeup/pull/{number}");
@@ -217,7 +217,6 @@ impl ReviewWakeupFixture {
 
         let flag_dir = tempdir().unwrap();
         let flags = Arc::new(FeatureFlagsStore::new(flag_dir.path().join("feature-flags.toml")));
-        flags.set(MERGE_FLOW_REVIEW_WAKEUP_FLAG, review_wakeup_enabled).unwrap();
 
         let queue = Arc::new(RecordingQueue::default());
         let review = Arc::new(EquivalentMainSnapshotReview::default());
@@ -248,7 +247,6 @@ impl ReviewWakeupFixture {
                 .publisher(publisher.clone())
                 .host(host.clone())
                 .event_bus(bus.clone())
-                .feature_flags(flags.clone())
                 .ready(ready.clone())
                 .build(),
         );
@@ -421,7 +419,6 @@ impl ReviewWakeupFixture {
                     severity_gate_bar: boss_pr_review::AlwaysOnCategoryBar::MediumOrAbove,
                     post_merge_pr_metadata_followup_completion: true,
                 },
-                false,
             )
             .unwrap();
     }
@@ -566,7 +563,6 @@ impl ReviewWakeupFixture {
                     severity_gate_bar: boss_pr_review::AlwaysOnCategoryBar::MediumOrAbove,
                     post_merge_pr_metadata_followup_completion: true,
                 },
-                false,
             )
             .unwrap();
         applied
@@ -613,7 +609,7 @@ impl ReviewWakeupFixture {
 ///    and enqueues the PR.
 #[tokio::test]
 async fn ci_green_defers_on_review_then_clean_verdict_wakes_and_merges() {
-    let f = ReviewWakeupFixture::new(true).await;
+    let f = ReviewWakeupFixture::new().await;
     let batch_id = f.start_review_batch(RESOLVED).await;
 
     // 1. CI goes green while the review batch on RESOLVED is still collecting.
@@ -659,7 +655,7 @@ async fn ci_green_defers_on_review_then_clean_verdict_wakes_and_merges() {
 /// enqueuing the reviewed head in a single pass with zero sweep ticks.
 #[tokio::test]
 async fn waiting_for_review_audit_deferral_then_clean_verdict_wakes_and_merges() {
-    let f = ReviewWakeupFixture::new(true).await;
+    let f = ReviewWakeupFixture::new().await;
     // Start with `merge_bounce_auto_review` off so CI turning green while the
     // review batch is still collecting defers directly with `waiting_for_review`.
     f.flags
@@ -700,7 +696,7 @@ async fn waiting_for_review_audit_deferral_then_clean_verdict_wakes_and_merges()
 /// proceeds without a sweep tick.
 #[tokio::test]
 async fn review_skipped_wakes_waiting_merge_request_and_merges() {
-    let f = ReviewWakeupFixture::new(true).await;
+    let f = ReviewWakeupFixture::new().await;
     // Turn off auto-review bounce so a skipped pure-rebase review directly
     // satisfies Ready and settles via repair review + enqueue.
     let dir = tempdir().unwrap();
@@ -734,7 +730,6 @@ async fn review_skipped_wakes_waiting_merge_request_and_merges() {
             .publisher(f.publisher.clone())
             .host(host)
             .event_bus(f.db.event_bus().clone())
-            .feature_flags(flags)
             .ready(ready.clone())
             .build(),
     );
@@ -784,7 +779,7 @@ async fn review_skipped_wakes_waiting_merge_request_and_merges() {
 /// replacement is not dispatched until that delay elapses.
 #[tokio::test]
 async fn review_ending_without_verdict_wakes_waiting_merge_request() {
-    let f = ReviewWakeupFixture::new(true).await;
+    let f = ReviewWakeupFixture::new().await;
     let batch_id = f.start_review_batch(RESOLVED).await;
 
     // 1. CI goes green -> intent attaches the in-flight batch and waits as
@@ -867,7 +862,7 @@ async fn review_ending_without_verdict_wakes_waiting_merge_request() {
 /// settle or a periodic sweep tick.
 #[tokio::test]
 async fn dropping_findings_revision_wakes_waiting_merge_request() {
-    let f = ReviewWakeupFixture::new(true).await;
+    let f = ReviewWakeupFixture::new().await;
     let batch_id = f.start_review_batch(RESOLVED).await;
 
     f.report_ci_green(RESOLVED);
@@ -893,58 +888,6 @@ async fn dropping_findings_revision_wakes_waiting_merge_request() {
     f.wait_until("merge proceeds after the findings revision is dropped", |f| {
         f.queue.submitted.lock().unwrap().as_slice() == [RESOLVED]
     })
-    .await;
-    assert_eq!(f.queue.submitted.lock().unwrap().as_slice(), [RESOLVED]);
-}
-
-/// With `merge_flow_review_wakeup` turned OFF, a clean review landing after CI
-/// went green does NOT wake the waiting merge request until a periodic sweep
-/// tick runs.
-#[tokio::test]
-async fn review_wakeup_flag_off_waits_for_sweep() {
-    let f = ReviewWakeupFixture::new(false).await;
-    let batch_id = f.start_review_batch(RESOLVED).await;
-
-    // 1. CI goes green -> defers on review.
-    f.report_ci_green(RESOLVED);
-    f.wait_until("intent defers on review after CI turns green", |f| {
-        let waiting_delta =
-            f.db.active_merge_intent(&f.id, &f.pr)
-                .unwrap()
-                .is_some_and(|i| i.reason.as_deref() == Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW));
-        f.has_merge_deferral("waiting_for_review") || waiting_delta
-    })
-    .await;
-
-    // 2. Review completes clean, but with the kill switch OFF the subscriber
-    //    does not wake on the review completion.
-    f.apply_clean_review_verdict(&batch_id, RESOLVED);
-    tokio::time::sleep(Duration::from_millis(120)).await;
-    assert!(
-        f.queue.submitted.lock().unwrap().is_empty(),
-        "flag OFF must not enqueue without a sweep tick"
-    );
-
-    // 3. A periodic backstop sweep still settles. Same-pass continuation after
-    //    an already-completed full-pair review is gated off, so hold and
-    //    enqueue can take two passes.
-    run_one_pass(
-        f.db.as_ref(),
-        f.probe.as_ref(),
-        f.publisher.as_ref(),
-        None,
-        None,
-        Some(f.host.as_ref()),
-    )
-    .await;
-    run_one_pass(
-        f.db.as_ref(),
-        f.probe.as_ref(),
-        f.publisher.as_ref(),
-        None,
-        None,
-        Some(f.host.as_ref()),
-    )
     .await;
     assert_eq!(f.queue.submitted.lock().unwrap().as_slice(), [RESOLVED]);
 }

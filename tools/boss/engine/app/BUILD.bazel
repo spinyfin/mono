@@ -735,7 +735,7 @@ attention_sources(
 
 rust_test(
     name = "flag_wiring_test",
-    size = "small",
+    size = "medium",
     srcs = [
         "tests/flag_wiring_scan/mod.rs",
         "tests/flag_wiring_test.rs",

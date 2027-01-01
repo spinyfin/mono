@@ -71,7 +71,7 @@ impl Fixture {
     fn review_finding(&self, name: &str) {
         let checker = FakePrStateChecker::always(PrOpenState::Open);
         let input = self.revision_input(&format!("{CREATED_VIA_PR_REVIEW_PREFIX}{name}"));
-        self.db.create_review_finding_revision(input, &checker, true).unwrap();
+        self.db.create_review_finding_revision(input, &checker).unwrap();
     }
 
     fn request_row(&self) -> (String, Option<String>) {

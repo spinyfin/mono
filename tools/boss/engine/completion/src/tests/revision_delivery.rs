@@ -678,9 +678,6 @@ async fn trivial_review_fix_completion_advances_held_intent_and_wakes_reconcilia
             workspace.path().join("flags.toml"),
         ));
         flags.load().unwrap();
-        flags
-            .set(boss_feature_flags::MERGE_INTENT_KEEP_MINOR_REVIEW_FIX_FLAG, true)
-            .unwrap();
         let harness = TestHarness::new(db.clone(), StubPrDetector::ok(None));
         let publisher = harness.publisher.clone();
         let handler = harness

@@ -62,9 +62,6 @@ async fn pass(f: &DeltaReviewScene, review: &BackgroundRepairReview) {
         Some(&dispatcher),
         SettleOptions {
             auto_review_bounce: true,
-            delta_ai_review: true,
-            keep_minor_review_fix: false,
-            review_wakeup: false,
         },
     )
     .await

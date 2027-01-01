@@ -25,7 +25,6 @@ fn hold(db: &WorkDb, task_id: &str) {
     db.create_review_finding_revision(
         revision_input(task_id, &format!("{CREATED_VIA_PR_REVIEW_PREFIX}finding-1")),
         &FakePrStateChecker::always(PrOpenState::Open),
-        true,
     )
     .unwrap();
 }
