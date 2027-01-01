@@ -1,5 +1,5 @@
 load("@mono_crates_rs//boss-runbook-format:data.bzl", "all_crate_deps")
-load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 
 rust_library(
     name = "runbook_format",
@@ -9,6 +9,17 @@ rust_library(
     edition = "2024",
     visibility = ["//visibility:private"],
     deps = all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)
+
+rust_binary(
+    name = "boss-runbook-json",
+    srcs = ["json_cli/main.rs"],
+    edition = "2024",
+    visibility = ["//tools/remote-execution/runbooks:__pkg__"],
+    deps = [":runbook_format"] + all_crate_deps(
         cargo_only = True,
         normal = True,
     ),

@@ -46,8 +46,9 @@ py_library(
     name = "runbook_snippets",
     testonly = True,
     srcs = ["runbook_snippets.py"],
+    data = ["//tools/boss/runbook-format:boss-runbook-json"],
     imports = ["."],
-    deps = [":serve"],
+    deps = ["@rules_python//python/runfiles"],
 )
 
 py_test(
@@ -60,7 +61,6 @@ py_test(
     deps = [
         ":fake_commands",
         ":runbook_snippets",
-        ":serve",
     ],
 )
 

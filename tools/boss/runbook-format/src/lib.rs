@@ -17,7 +17,9 @@ pub use parser::parse;
 
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+use serde::Serialize;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Diagnostic {
     pub line: usize,
     pub code: &'static str,
@@ -34,28 +36,30 @@ impl Diagnostic {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ActorKind {
     Person { location: Option<String> },
     Agent,
     Either,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Approval {
     #[default]
     Required,
     Auto,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CommandBlock {
     pub language: String,
     pub text: String,
     pub placeholders: Vec<String>,
 }
 
-#[derive(Debug, Clone, bon::Builder)]
+#[derive(Debug, Clone, Serialize, bon::Builder)]
 #[builder(on(String, into))]
 pub struct Step {
     pub id: String,
@@ -79,10 +83,12 @@ pub struct Step {
     pub act_fingerprint_sha256: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Runbook {
     pub front_matter: FrontMatter,
     pub steps: Vec<Step>,
+    /// Command blocks that belong to no step, in document order.
+    pub commands_outside_steps: Vec<CommandBlock>,
     pub is_runbook: bool,
     /// Parseable legacy documents may still fail authoring validation.
     pub diagnostics: Vec<Diagnostic>,

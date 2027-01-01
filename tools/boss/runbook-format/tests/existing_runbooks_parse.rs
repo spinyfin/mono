@@ -221,3 +221,29 @@ fn declarations_cannot_hide_outside_steps_or_replace_each_other() {
         step("a", "kind: engine_state") + "\n  ```sh\n  echo <host>\n  ```\n\n  ```xml\n  <host>name</host>\n  ```\n";
     assert_eq!(parse(&source).unwrap().steps[0].placeholders, ["host"]);
 }
+
+#[test]
+fn commands_outside_steps_are_kept_apart_in_document_order() {
+    let source = "```sh\nbefore <host>\n```\n\n- [ ] Step {#a who=person}\n\n  ```sh\n  inside\n  ```\n\n## After\n\n```python\nnot a command\n```\n\n> ```bash\n> cat <<'EOF'\n>   indented\n>\n> EOF\n> ```\n";
+    let book = parse(source).unwrap();
+    let outside: Vec<_> = book.commands_outside_steps.iter().map(|c| c.text.as_str()).collect();
+    assert_eq!(outside, ["before <host>\n", "cat <<'EOF'\n  indented\n\nEOF\n"]);
+    assert_eq!(book.commands_outside_steps[0].placeholders, ["host"]);
+    assert_eq!(book.steps[0].commands.len(), 1);
+    assert_eq!(book.steps[0].commands[0].text, "inside\n");
+}
+
+#[test]
+fn host_order_follows_the_document_while_hosts_stay_sorted() {
+    let source = "---\nhosts:\n  zebra: {os: linux}\n  aardvark: {os: linux}\n---\n- [ ] Step {#a who=agent}\n";
+    let book = parse(source).unwrap();
+    assert_eq!(book.front_matter.host_order, ["zebra", "aardvark"]);
+    assert_eq!(book.steps[0].hosts, ["aardvark", "zebra"]);
+    assert!(
+        parse("- [ ] Step {#a who=agent}\n")
+            .unwrap()
+            .front_matter
+            .host_order
+            .is_empty()
+    );
+}
