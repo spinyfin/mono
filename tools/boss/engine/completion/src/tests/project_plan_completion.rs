@@ -1,7 +1,7 @@
 use super::*;
 use boss_work_db::WorkDbTestCreators;
 
-async fn staged_design_requires_plan(revision: bool, gate_enabled: bool) {
+async fn staged_design_requires_plan(revision: bool) {
     let workspace = tempdir().unwrap();
     let pr_url = "https://github.com/spinyfin/mono/pull/826";
     let (_dir, db, product, work_item, execution) = if revision {
@@ -55,7 +55,6 @@ async fn staged_design_requires_plan(revision: bool, gate_enabled: bool) {
     flags.set("worker_terminal_protocol", false).unwrap();
     flags.set("worker_proposals", revision).unwrap();
     flags.set("run_done_proposals_seam", revision).unwrap();
-    flags.set("design_plan_completion_gate", gate_enabled).unwrap();
     let branch = expected_branch_name(&execution, &BranchNaming::BossExecPrefix, None);
     let handler = handler
         .with_enable_revision_triggered_reviews(true)
@@ -63,7 +62,7 @@ async fn staged_design_requires_plan(revision: bool, gate_enabled: bool) {
         .with_feature_flags(flags)
         .with_staged_pr_urls(staged)
         .with_branch_verifier(StubBranchVerifier::ok(&branch));
-    if revision && gate_enabled {
+    if revision {
         let outcome = handler
             .finalize_pr_transition(
                 &execution,
@@ -83,13 +82,6 @@ async fn staged_design_requires_plan(revision: bool, gate_enabled: bool) {
         );
     }
     let outcome = handler.on_stop(&execution).await;
-    if !gate_enabled {
-        assert!(
-            db.get_execution(&execution).unwrap().status.is_terminal(),
-            "{outcome:?}"
-        );
-        return;
-    }
     assert_eq!(
         db.connect()
             .unwrap()
@@ -158,12 +150,12 @@ async fn staged_design_requires_plan(revision: bool, gate_enabled: bool) {
 
 #[tokio::test]
 async fn staged_design_revision_requires_project_plan() {
-    staged_design_requires_plan(true, true).await;
+    staged_design_requires_plan(true).await;
 }
 
 #[tokio::test]
 async fn staged_primary_design_requires_project_plan_with_seam_off() {
-    staged_design_requires_plan(false, true).await;
+    staged_design_requires_plan(false).await;
 }
 
 #[test]
@@ -195,11 +187,6 @@ fn merged_design_completion_settles_without_project_plan() {
         );
         assert!(db.get_execution(&execution).unwrap().status.is_terminal());
     }
-}
-
-#[tokio::test]
-async fn staged_design_revision_can_finish_without_project_plan_when_gate_disabled() {
-    staged_design_requires_plan(true, false).await;
 }
 
 struct PlanReviewEnqueuer;

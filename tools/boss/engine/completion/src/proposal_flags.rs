@@ -20,8 +20,6 @@ pub fn proposal_apply_flags(flags: &FeatureFlagsStore) -> ProposalApplyFlags {
         file_count_small_overage_allowance: flags
             .is_enabled(boss_feature_flags::FILE_COUNT_SMALL_OVERAGE_ALLOWANCE_FLAG),
         major_deferred_scope_owner_gate: flags.is_enabled(boss_feature_flags::MAJOR_DEFERRED_SCOPE_OWNER_GATE_FLAG),
-        design_plan_completion_gate: flags.is_enabled("design_plan_completion_gate"),
-        project_plan_submission_gate: flags.is_enabled(boss_feature_flags::PROJECT_PLAN_SUBMISSION_GATE_FLAG),
         deferred_scope_classified_routing: flags.is_enabled(boss_feature_flags::DEFERRED_SCOPE_CLASSIFIED_ROUTING_FLAG),
         planner_mechanical_refactor_file_count_bypass: flags
             .is_enabled(boss_feature_flags::PLANNER_MECHANICAL_REFACTOR_FILE_COUNT_BYPASS_FLAG),

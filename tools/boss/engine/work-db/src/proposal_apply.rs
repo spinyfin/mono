@@ -1668,8 +1668,7 @@ fn apply_pr_created(
     if let Err(reason) = boss_github::pr_url::validate_pr_url(&payload.pr_url, repo_remote_url) {
         // A design doc may live outside the product's code repo. The plan
         // submission gate needs that PR bound here, so accept it too.
-        let in_design_repo = flags.project_plan_submission_gate
-            && task.kind == TaskKind::Design
+        let in_design_repo = task.kind == TaskKind::Design
             && crate::exec_status_helpers::resolve_repo_for_work_item(tx, &task.id)?
                 .is_some_and(|repo| boss_github::pr_url::validate_pr_url(&payload.pr_url, &repo).is_ok());
         if !in_design_repo {
@@ -1913,9 +1912,7 @@ fn apply_run_done(
     let payload: RunDoneProposalPayload =
         serde_json::from_str(payload_json).context("run_done proposal payload_json did not deserialize")?;
     let execution = query_execution(tx, execution_id).require("execution", execution_id)?;
-    if flags.design_plan_completion_gate
-        && let Some(reason) = super::project_plans::refuse_completion_without_plan(tx, execution_id, payload.outcome)?
-    {
+    if let Some(reason) = super::project_plans::refuse_completion_without_plan(tx, execution_id, payload.outcome)? {
         return Ok(ApplyDecision::Rejected(reason));
     }
     let allowance_kind = matches!(

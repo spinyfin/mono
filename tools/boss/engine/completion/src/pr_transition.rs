@@ -773,12 +773,7 @@ impl WorkerCompletionHandler {
         if !matches!(
             target,
             WorkerPrCompletionTarget::Done | WorkerPrCompletionTarget::DoneUnmerged
-        ) && let Err(err) = self
-            .work_db
-            .as_ref()
-            .clone()
-            .with_design_plan_completion_gate(self.feature_flags.is_enabled("design_plan_completion_gate"))
-            .require_project_plan_for_completion(execution_id)
+        ) && let Err(err) = self.work_db.require_project_plan_for_completion(execution_id)
         {
             if err.is::<crate::work::ProjectPlanMissing>() {
                 return self.stop_for_missing_project_plan(execution_id, &err).await;
@@ -1458,20 +1453,15 @@ impl WorkerCompletionHandler {
 
         let completion_source = self.completion_source_for_pr_transition(execution_id, &pr_url, source);
         let record_started = std::time::Instant::now();
-        let completion = match self
-            .work_db
-            .as_ref()
-            .clone()
-            .with_design_plan_completion_gate(self.feature_flags.is_enabled("design_plan_completion_gate"))
-            .record_worker_pr_completion_with_extras(
-                execution_id,
-                &pr_url,
-                effective_target,
-                crate::work::WorkerPrCompletionExtras::builder()
-                    .maybe_pr_head_after(pr_head_after.as_deref())
-                    .completion_source(completion_source)
-                    .build(),
-            ) {
+        let completion = match self.work_db.record_worker_pr_completion_with_extras(
+            execution_id,
+            &pr_url,
+            effective_target,
+            crate::work::WorkerPrCompletionExtras::builder()
+                .maybe_pr_head_after(pr_head_after.as_deref())
+                .completion_source(completion_source)
+                .build(),
+        ) {
             Ok(Some(completion)) => completion,
             Ok(None) => {
                 self.spawn_ci_repair_bandaid_fill(&execution, &pr_url);

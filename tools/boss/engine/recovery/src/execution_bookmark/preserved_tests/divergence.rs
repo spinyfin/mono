@@ -209,23 +209,6 @@ async fn amending_both_commits_of_a_pushed_stack_restages_each_amendment() {
     }
 }
 
-#[tokio::test]
-async fn with_the_kill_switch_off_the_amendment_is_restaged_as_it_is() {
-    let dir = tempfile::tempdir().unwrap();
-    let repo = fixture(dir.path());
-    let (record, saved, pushed) = pushed_then_amended(&repo, rewrite_work).await;
-    JjRepo::run(&repo.replacement, &["new", &pushed]);
-
-    let report = restore_preserved_with(&LocalJj, &record, &repo.replacement, Some(&saved), false)
-        .await
-        .unwrap()
-        .unwrap();
-
-    assert!(report.divergence_repairs.is_empty(), "{}", report.divergence_repairs);
-    assert_eq!(at(&repo, "@", "change_id"), saved.change_id);
-    assert_eq!(visible_commits_of(&repo, &saved.change_id).len(), 2);
-}
-
 /// Real jj that loses `restore`, which the split reaches after it has already
 /// created a commit.
 struct FailsMidSplit;

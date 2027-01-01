@@ -288,11 +288,7 @@ impl HostAdapter for LocalHostAdapter {
                 "preserved work belongs to another host",
             ));
         }
-        let split = self
-            .feature_flags
-            .as_ref()
-            .is_none_or(|flags| flags.is_enabled("recovery_divergence_split"));
-        execution_bookmark::restore_preserved_with(&LocalJj, record, workspace, recorded, split).await
+        execution_bookmark::restore_preserved(&LocalJj, record, workspace, recorded).await
     }
 
     async fn preserved_work_unpublished(
@@ -758,7 +754,6 @@ fn remote_spawn_opts(
         .max_embed_diff_lines(max_embed_diff_lines)
         .maybe_bazel_workspace(bazel_workspace)
         .maybe_repo_guidance(repo_guidance)
-        .omit_review_repo_guidance(flags.is_enabled(boss_feature_flags::REVIEW_PROMPT_OMIT_REPO_GUIDANCE_FLAG))
         .restore_in_turn_polling(!flags.is_enabled(boss_feature_flags::END_TURN_WHILE_WAITING_FLAG))
         .disable_native_command_waiting(!flags.is_enabled(boss_feature_flags::NATIVE_COMMAND_WAITING_FLAG))
         .build()
@@ -989,14 +984,7 @@ impl HostAdapter for SshHostAdapter {
                 "preserved work belongs to another host",
             ));
         }
-        execution_bookmark::restore_preserved_with(
-            self,
-            record,
-            workspace,
-            recorded,
-            self.feature_flags.is_enabled("recovery_divergence_split"),
-        )
-        .await
+        execution_bookmark::restore_preserved(self, record, workspace, recorded).await
     }
 
     async fn preserved_work_unpublished(
@@ -2660,7 +2648,7 @@ mod tests {
     }
 
     #[test]
-    fn ssh_preparation_honours_the_claude_noninteractive_kill_switch() {
+    fn ssh_preparation_applies_claude_noninteractive_settings() {
         let dir = tempfile::tempdir().unwrap();
         let flags = Arc::new(boss_feature_flags::FeatureFlagsStore::new(
             dir.path().join("flags.toml"),
@@ -2671,37 +2659,32 @@ mod tests {
         let chore = crate::test_support::create_test_chore(db, &product.id, "Widget import");
         let execution = crate::test_support::create_ready_chore_execution(db, &chore.id);
         let item = WorkItem::Chore(chore);
-        for enabled in [true, false, true] {
-            flags
-                .set(boss_feature_flags::CLAUDE_NONINTERACTIVE_WORKERS_FLAG, enabled)
-                .unwrap();
-            let opts = remote_spawn_opts(&flags, 0, Some(true), None);
-            assert!(opts.feature_flags.is_none());
-            let launch = adapter
-                .prepare_launch(
-                    crate::hub_spawn::RemoteLaunchInput::builder()
-                        .db(db)
-                        .execution(&execution)
-                        .item(&item)
-                        .driver_slug("claude")
-                        .lease_id("lease")
-                        .host("spoke")
-                        .workspace_path(Path::new("/remote/ws"))
-                        .events_socket_path(Path::new("/remote/events.sock"))
-                        .boss_event_path(Path::new(REMOTE_BOSS_EVENT_BIN))
-                        .opts(opts)
-                        .prompt_text("prompt")
-                        .build(),
-                )
-                .unwrap();
-            assert_eq!(launch.launch_options.disable_claude_noninteractive, !enabled);
-            assert!(!launch.launch_options.disable_native_command_waiting);
-            let settings: serde_json::Value = serde_json::from_str(&launch.settings_json).unwrap();
-            assert_eq!(
-                settings["enabledPlugins"]["cc-plugin-plan@builtin"].as_bool(),
-                enabled.then_some(false)
-            );
-        }
+        let opts = remote_spawn_opts(&flags, 0, Some(true), None);
+        assert!(opts.feature_flags.is_none());
+        let launch = adapter
+            .prepare_launch(
+                crate::hub_spawn::RemoteLaunchInput::builder()
+                    .db(db)
+                    .execution(&execution)
+                    .item(&item)
+                    .driver_slug("claude")
+                    .lease_id("lease")
+                    .host("spoke")
+                    .workspace_path(Path::new("/remote/ws"))
+                    .events_socket_path(Path::new("/remote/events.sock"))
+                    .boss_event_path(Path::new(REMOTE_BOSS_EVENT_BIN))
+                    .opts(opts)
+                    .prompt_text("prompt")
+                    .build(),
+            )
+            .unwrap();
+
+        assert!(!launch.launch_options.disable_native_command_waiting);
+        let settings: serde_json::Value = serde_json::from_str(&launch.settings_json).unwrap();
+        assert_eq!(
+            settings["enabledPlugins"]["cc-plugin-plan@builtin"].as_bool(),
+            Some(false)
+        );
     }
 
     #[test]

@@ -314,11 +314,18 @@ fn submit_with_bg(
     plan: &ProjectPlan,
     key: &str,
 ) -> boss_protocol::WorkerProposal {
+    let pr_head_sha: Option<String> = db
+        .connect()
+        .unwrap()
+        .query_row("SELECT pr_head_sha FROM tasks WHERE id = ?1", [design_task_id], |row| {
+            row.get(0)
+        })
+        .unwrap_or(None);
     let payload = ProjectPlanProposalPayload {
         design_task_id: design_task_id.to_owned(),
         submitted_execution_id: execution_id.to_owned(),
         pr_url: Some("https://github.com/o/r/pull/7".to_owned()),
-        pr_head_sha: Some("head-1".to_owned()),
+        pr_head_sha: pr_head_sha.or_else(|| Some("head-1".to_owned())),
         plan: plan.clone(),
     };
     db.submit_worker_proposal_with_apply_flags(

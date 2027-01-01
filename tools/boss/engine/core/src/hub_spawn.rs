@@ -290,7 +290,6 @@ pub async fn compose_remote_spawn_with_config(request: ComposeRemoteSpawn<'_>) -
         model: composed.spawn_config.model.clone(),
         prompt_utf8: prompt_text.into_bytes(),
         settings_json: settings_json.into_bytes(),
-        disable_claude_noninteractive: launch_options.disable_claude_noninteractive,
         env,
         effort: composed.spawn_config.effort_value.map(str::to_owned),
         structured_output_kind,
@@ -459,8 +458,6 @@ pub(crate) fn prepare_remote_launch(input: RemoteLaunchInput<'_>) -> Result<Remo
     crate::host_adapter::reject_unobservable_remote_driver(driver.as_ref(), driver_slug, &settings_input, host)?;
     let waiting_flags = kill_switches.or(opts.feature_flags.as_deref());
     let remote_launch_options = crate::driver::LaunchOptions {
-        disable_claude_noninteractive: kill_switches
-            .is_some_and(|flags| !flags.is_enabled(boss_feature_flags::CLAUDE_NONINTERACTIVE_WORKERS_FLAG)),
         restore_in_turn_polling: waiting_flags
             .is_some_and(|flags| !flags.is_enabled(boss_feature_flags::END_TURN_WHILE_WAITING_FLAG)),
         disable_native_command_waiting: waiting_flags
@@ -531,46 +528,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remote_claude_kill_switch_matches_settings_and_wire_launch_options() {
+    async fn remote_claude_launch_applies_noninteractive_settings() {
         let workspace = tempfile::tempdir().unwrap();
         let (db, execution, item) = chore_fixture(workspace.path());
         let flags = boss_feature_flags::FeatureFlagsStore::new(workspace.path().join("flags.toml"));
-        for enabled in [true, false] {
-            flags
-                .set(boss_feature_flags::CLAUDE_NONINTERACTIVE_WORKERS_FLAG, enabled)
-                .unwrap();
-            let spawn = compose_remote_spawn(
-                ComposeRemoteSpawn::builder()
-                    .db(&db)
-                    .worker_id("worker")
-                    .host_id("spoke")
-                    .execution(&execution)
-                    .item(&item)
-                    .workspace_path(workspace.path())
-                    .events_socket_path(Path::new("/spoke/events.sock"))
-                    .lease_id("lease")
-                    .workspace_id("workspace")
-                    .opts(opts(Some(true)))
-                    .replica_feature_flags(&flags)
-                    .build(),
-            )
-            .await
-            .unwrap();
-            assert_eq!(spawn.disable_claude_noninteractive, !enabled);
-            for name in ["DISABLE_AUTOUPDATER", "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY"] {
-                let value = spawn
-                    .env
-                    .iter()
-                    .find(|env| env.name == name)
-                    .map(|env| env.value.as_str());
-                assert_eq!(value, enabled.then_some("1"), "{name}");
-            }
-            let settings: serde_json::Value = serde_json::from_slice(&spawn.settings_json).unwrap();
-            assert_eq!(
-                settings["enabledPlugins"]["cc-plugin-plan@builtin"].as_bool(),
-                enabled.then_some(false)
-            );
+        let spawn = compose_remote_spawn(
+            ComposeRemoteSpawn::builder()
+                .db(&db)
+                .worker_id("worker")
+                .host_id("spoke")
+                .execution(&execution)
+                .item(&item)
+                .workspace_path(workspace.path())
+                .events_socket_path(Path::new("/spoke/events.sock"))
+                .lease_id("lease")
+                .workspace_id("workspace")
+                .opts(opts(Some(true)))
+                .replica_feature_flags(&flags)
+                .build(),
+        )
+        .await
+        .unwrap();
+
+        for name in ["DISABLE_AUTOUPDATER", "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY"] {
+            let value = spawn
+                .env
+                .iter()
+                .find(|env| env.name == name)
+                .map(|env| env.value.as_str());
+            assert_eq!(value, Some("1"), "{name}");
         }
+        let settings: serde_json::Value = serde_json::from_slice(&spawn.settings_json).unwrap();
+        assert_eq!(
+            settings["enabledPlugins"]["cc-plugin-plan@builtin"].as_bool(),
+            Some(false)
+        );
     }
 
     #[tokio::test]

@@ -371,8 +371,7 @@ impl WorkDb {
         if !matches!(
             target,
             WorkerPrCompletionTarget::Done | WorkerPrCompletionTarget::DoneUnmerged
-        ) && self.design_plan_completion_gate
-        {
+        ) {
             super::project_plans::require_complete(&tx, execution_id)?;
         }
         let missing_outcomes = match super::review_outcomes::require_complete(&tx, execution_id) {
@@ -754,7 +753,7 @@ impl WorkDb {
         if execution.status.is_terminal() {
             return Ok(None);
         }
-        if opts.confirmed_merged_pr.is_none() && self.design_plan_completion_gate {
+        if opts.confirmed_merged_pr.is_none() {
             super::project_plans::require_complete(&tx, execution_id)?;
         }
         if opts.skip_review_outcomes {

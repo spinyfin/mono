@@ -4,9 +4,7 @@ use boss_protocol::{GatekeeperResolution, ProjectPlanReviewStatus, ProjectPlanRe
 const PR_URL: &str = "https://github.com/o/r/pull/7";
 
 fn gated() -> ProposalApplyFlags {
-    ProposalApplyFlags::default()
-        .with_background_coordinator(true)
-        .with_project_plan_submission_gate(true)
+    ProposalApplyFlags::default().with_background_coordinator(true)
 }
 
 fn submit_flagged(
@@ -129,21 +127,6 @@ fn a_changed_plan_or_document_head_counts_as_a_new_round() {
     let record = stored(&db, &design);
     assert_eq!(record.review.round, 3);
     assert_eq!(record.pr_head_sha.as_deref(), Some("head-2"));
-}
-
-#[test]
-fn switching_the_gate_off_restores_review_of_both_submissions() {
-    let (_dir, db, design, execution) = fixture();
-    unbind_pr(&db, &design);
-    let off = gated().with_project_plan_submission_gate(false);
-
-    let no_pr = submit_flagged(&db, &design, &execution, &plan("A"), "head-1", off);
-    assert_eq!(no_pr.state, ProposalState::Applied);
-    request_changes(&db, &design, &["Link the doc PR."]);
-
-    let unchanged = submit_flagged(&db, &design, &execution, &plan("A"), "head-1", off);
-    assert_eq!(unchanged.state, ProposalState::Applied);
-    assert_eq!(stored(&db, &design).review.round, 2);
 }
 
 /// Quoting internal ids, section headings and line breaks must not stop the
@@ -273,8 +256,6 @@ fn a_design_repo_pull_request_can_be_reported_while_the_gate_is_on() {
         .proposal
     };
 
-    let off = gated().with_project_plan_submission_gate(false);
-    assert_eq!(report("report-off", off).state, ProposalState::Rejected);
     assert_eq!(report("report-on", gated()).state, ProposalState::Applied);
     assert_eq!(
         task(&db, &design).pr_url.as_deref(),

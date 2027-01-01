@@ -69,14 +69,7 @@ pub async fn restore_preserved(
     workspace: &Path,
     request: &HostRecoveryRequest,
 ) -> Result<Value> {
-    let report = recovery::restore_preserved_with(
-        &LocalJj,
-        record,
-        workspace,
-        request.recorded.as_ref(),
-        !request.skip_divergence_split,
-    )
-    .await?;
+    let report = recovery::restore_preserved(&LocalJj, record, workspace, request.recorded.as_ref()).await?;
     Ok(serde_json::to_value(report)?)
 }
 
@@ -137,7 +130,6 @@ mod tests {
             since_unix: Some(1_700_000_000),
             tip_source: Some(WorkspaceTipSource::Live),
             scope: recovery::PreservedScope::TipAndArchives,
-            skip_divergence_split: true,
         };
         let request_json = serde_json::json!({
             "recorded": {
@@ -147,8 +139,7 @@ mod tests {
             },
             "since_unix": 1_700_000_000,
             "tip_source": "Live",
-            "scope": "TipAndArchives",
-            "skip_divergence_split": true
+            "scope": "TipAndArchives"
         });
         assert_eq!(serde_json::to_value(&request).unwrap(), request_json);
         assert_eq!(

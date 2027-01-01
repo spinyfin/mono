@@ -620,10 +620,7 @@ impl<T: CubeJsonTransport, S: ExecutionStore> Supervisor<T, S> {
                 permission_mode_override: spawn.permission_mode.as_deref(),
                 run_id: Some(&record.run_id),
             },
-            &boss_engine_driver::LaunchOptions {
-                disable_claude_noninteractive: spawn.disable_claude_noninteractive,
-                ..Default::default()
-            },
+            &boss_engine_driver::LaunchOptions::default(),
         );
         self.tmux.start_private_server().await?;
         // Caller environment first; the identity keys are stamped last so a

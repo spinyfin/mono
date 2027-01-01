@@ -110,7 +110,7 @@ mod tests {
     }
 
     #[test]
-    fn kill_switch_restores_launch_tools_and_environment_in_each_permission_mode() {
+    fn unattended_launch_protection_applies_in_each_permission_mode() {
         for mode in [None, Some("auto"), Some("dontAsk")] {
             let request = SpawnRequest {
                 model: "sonnet",
@@ -120,29 +120,17 @@ mod tests {
                 permission_mode_override: mode,
                 run_id: None,
             };
-            for disabled in [false, true] {
-                let plan = ClaudeDriver.spawn_invocation_with_options(
-                    request,
-                    &LaunchOptions {
-                        disable_claude_noninteractive: disabled,
-                        ..LaunchOptions::default()
-                    },
-                );
-                assert_eq!(plan.command.contains("EnterPlanMode,ExitPlanMode"), !disabled);
-                assert!(plan.command.contains("AskUserQuestion"));
-                assert_eq!(
-                    plan.env
-                        .contains(&EnvDirective::Set("DISABLE_AUTOUPDATER".into(), "1".into())),
-                    !disabled
-                );
-                assert_eq!(
-                    plan.env.contains(&EnvDirective::Set(
-                        "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY".into(),
-                        "1".into()
-                    )),
-                    !disabled
-                );
-            }
+            let plan = ClaudeDriver.spawn_invocation_with_options(request, &LaunchOptions::default());
+            assert!(plan.command.contains("EnterPlanMode,ExitPlanMode"));
+            assert!(plan.command.contains("AskUserQuestion"));
+            assert!(
+                plan.env
+                    .contains(&EnvDirective::Set("DISABLE_AUTOUPDATER".into(), "1".into()))
+            );
+            assert!(plan.env.contains(&EnvDirective::Set(
+                "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY".into(),
+                "1".into()
+            )));
         }
     }
 }

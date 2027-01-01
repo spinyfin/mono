@@ -2435,10 +2435,11 @@ mod repo_guidance_prompt_tests {
     }
 
     #[tokio::test]
-    async fn switching_omission_off_puts_the_block_back_into_review_prompts() {
+    async fn review_prompts_neither_include_nor_fetch_repository_guidance() {
         let (_db_dir, db) = crate::test_support::open_db();
         let (_product, item) = chore_setup(&db, None);
         for kind in [ExecutionKind::PrReview, ExecutionKind::PrReviewGuide] {
+            let source = FixedSource::loaded("- a rule\n");
             let prompt = compose_worker_spawn(
                 &db,
                 "worker-1",
@@ -2448,14 +2449,15 @@ mod repo_guidance_prompt_tests {
                 None,
                 WorkerSpawnOpts::builder()
                     .review_signal_checks(|_| &[])
-                    .repo_guidance(FixedSource::loaded("- a rule\n") as Arc<dyn RepoGuidanceSource>)
-                    .omit_review_repo_guidance(false)
+                    .repo_guidance(source.clone() as Arc<dyn RepoGuidanceSource>)
                     .build(),
             )
             .await
             .unwrap()
             .prompt_text;
-            assert!(prompt.contains("- a rule"), "{kind}: {prompt}");
+            assert!(!prompt.contains("repo-boss-guidance"), "{kind}: {prompt}");
+            assert!(!prompt.contains("- a rule"), "{kind}: {prompt}");
+            assert_eq!(source.reads.load(Ordering::SeqCst), 0, "{kind}");
         }
     }
 
