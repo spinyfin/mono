@@ -68,6 +68,20 @@ impl CallbackKind {
     }
 }
 
+/// Whether registered sweeps start their production boot pass and timer.
+///
+/// Choose this on the registry before production registrations start. Fixture
+/// mode keeps the same invokable catalog and leaves Automatic scheduling as
+/// the production default.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SchedulingMode {
+    /// Fire immediately on spawn, then on the callback's timer.
+    #[default]
+    Automatic,
+    /// Register the callback and do not start boot or timer invocations.
+    Fixture,
+}
+
 /// How the production callback is normally triggered.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Schedule {
@@ -418,6 +432,7 @@ struct RegistryInner {
 struct RegistryState {
     registrations: Vec<Arc<RegisteredCallback>>,
     used_ids: HashSet<String>,
+    scheduling_mode: SchedulingMode,
 }
 
 /// Catalog of production callback registrations.
@@ -429,6 +444,33 @@ pub struct CallbackRegistry {
 impl CallbackRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A catalog that registers callbacks without starting boot or timer passes.
+    pub fn for_fixtures() -> Self {
+        let registry = Self::new();
+        registry.set_scheduling_mode(SchedulingMode::Fixture);
+        registry
+    }
+
+    /// Set whether scaffolded sweeps start their production boot pass and timer.
+    ///
+    /// Call this before those registrations start. Already-running loops keep
+    /// the mode they observed at spawn.
+    pub fn set_scheduling_mode(&self, mode: SchedulingMode) {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .scheduling_mode = mode;
+    }
+
+    pub fn scheduling_mode(&self) -> SchedulingMode {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .scheduling_mode
     }
 
     /// Register a callback and return the exact registration stored in the
@@ -646,6 +688,18 @@ mod tests {
         let spec = RegistrationSpec::new("alpha", CallbackKind::Sweep, Schedule::Manual);
         assert_eq!(spec.id, RegistrationId::new("alpha"));
         assert_eq!(spec.name, "alpha");
+    }
+
+    #[test]
+    fn fixture_scheduling_is_opt_in() {
+        assert_eq!(CallbackRegistry::new().scheduling_mode(), SchedulingMode::Automatic);
+        assert_eq!(
+            CallbackRegistry::for_fixtures().scheduling_mode(),
+            SchedulingMode::Fixture
+        );
+        let registry = CallbackRegistry::new();
+        registry.set_scheduling_mode(SchedulingMode::Fixture);
+        assert_eq!(registry.scheduling_mode(), SchedulingMode::Fixture);
     }
 
     #[test]

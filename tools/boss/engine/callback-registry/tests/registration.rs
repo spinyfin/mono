@@ -3,8 +3,17 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use boss_engine_callback_registry::{
     CallbackKind, CallbackOutcome, CallbackRegistry, FixtureDriver, RegistrationId, RegistrationSpec, Schedule,
-    StatementCoverage, observe_statement,
+    SchedulingMode, StatementCoverage, observe_statement,
 };
+
+#[test]
+fn fixture_scheduling_mode_is_opt_in() {
+    assert_eq!(CallbackRegistry::new().scheduling_mode(), SchedulingMode::Automatic);
+    assert_eq!(
+        CallbackRegistry::for_fixtures().scheduling_mode(),
+        SchedulingMode::Fixture
+    );
+}
 
 #[test]
 fn a_new_registration_is_enumerated_without_a_second_list() {

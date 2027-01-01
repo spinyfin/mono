@@ -298,8 +298,10 @@ pub fn spawn_loop_with_gate<P: Prober + 'static>(
                 use std::sync::atomic::Ordering;
                 if !initialized.load(Ordering::Relaxed) {
                     let db = work_db.clone();
-                    let result =
-                        tokio::task::spawn_blocking(move || db.configure_progression_calibration(&settings)).await;
+                    let result = crate::work::db_diagnostics::spawn_blocking(move || {
+                        db.configure_progression_calibration(&settings)
+                    })
+                    .await;
                     match result {
                         Ok(Ok(())) => {
                             initialized.store(true, Ordering::Relaxed);
@@ -389,7 +391,7 @@ pub fn spawn_loop_with_gate<P: Prober + 'static>(
         move || {
             let db = cadence_db.clone();
             async move {
-                match tokio::task::spawn_blocking(move || {
+                match crate::work::db_diagnostics::spawn_blocking(move || {
                     db.progression_limit(METADATA_KEY_SWEEP_INTERVAL_SECS, settings.sweep_interval_secs)
                 })
                 .await
@@ -425,7 +427,7 @@ fn publish_launch_backoff(signal: &LaunchBackoffSignal, outcome: &ProgressionSwe
 /// view is a join over the task graph), so it runs off the async runtime's
 /// threads. The loop runs [`run_gated_pass`]; this is the mint on its own.
 pub async fn run_one_pass(work_db: Arc<WorkDb>) -> ProgressionSweepOutcome {
-    match tokio::task::spawn_blocking(move || run_one_pass_blocking(&work_db, None, true)).await {
+    match crate::work::db_diagnostics::spawn_blocking(move || run_one_pass_blocking(&work_db, None, true)).await {
         Ok(outcome) => outcome,
         Err(error) => {
             tracing::warn!(?error, "progression sweep: pass task failed");
@@ -458,16 +460,17 @@ pub async fn run_gated_pass<P: Prober + 'static>(
         }
     };
     let cleared = gated.cleared;
-    let mut outcome =
-        match tokio::task::spawn_blocking(move || run_one_pass_blocking(&work_db, Some(&cleared), split_transaction))
-            .await
-        {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                tracing::warn!(?error, "progression sweep: pass task failed");
-                ProgressionSweepOutcome::default()
-            }
-        };
+    let mut outcome = match crate::work::db_diagnostics::spawn_blocking(move || {
+        run_one_pass_blocking(&work_db, Some(&cleared), split_transaction)
+    })
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            tracing::warn!(?error, "progression sweep: pass task failed");
+            ProgressionSweepOutcome::default()
+        }
+    };
     outcome.attentions.extend(gated.attentions);
     outcome.network_retried = gated.retried;
     outcome.network_held = gated.held;

@@ -248,6 +248,11 @@ pub fn spawn_loop(
     })
 }
 
+#[derive(Clone)]
+struct OrphanSweepEvent {
+    task_id: String,
+}
+
 /// Subscribe to [`Event::ExecutionTerminal`] and redispatch the
 /// terminated execution's work item immediately if it is now orphaned
 /// (`active`, no live execution). This is the event-driven fast path
@@ -261,11 +266,6 @@ pub fn spawn_loop(
 /// each restart after a panic — runs a full [`run_one_pass`] before
 /// settling into its event loop, so a subscriber crash never leaves an
 /// orphan stranded until the next scheduled sweep tick.
-#[derive(Clone)]
-struct OrphanSweepEvent {
-    task_id: String,
-}
-
 pub fn spawn_event_subscriber(
     work_db: Arc<WorkDb>,
     coordinator: Arc<ExecutionCoordinator>,

@@ -392,6 +392,10 @@ pub struct ServeOverrides {
     pub skip_cli_admission_probes: bool,
     /// Catalog receiving the engine's production callback registrations.
     /// `None` creates a private catalog for this engine lifetime.
+    /// Set [`boss_engine_callback_registry::CallbackRegistry::set_scheduling_mode`]
+    /// to [`boss_engine_callback_registry::SchedulingMode::Fixture`] before
+    /// serve starts to suppress boot and timer invocations while keeping the
+    /// same invokable registrations.
     pub callback_registry: Option<boss_engine_callback_registry::CallbackRegistry>,
 }
 

@@ -32,7 +32,7 @@ use std::time::Duration;
 
 use boss_engine_callback_registry::{
     CallbackFn, CallbackFuture, CallbackKind, CallbackOutcome, FixtureControl, InvocationRequest, RegistrationSpec,
-    Schedule,
+    Schedule, SchedulingMode,
 };
 use boss_protocol::WorkExecution;
 
@@ -157,6 +157,7 @@ where
     spawn_sweep_loop_at(Location::caller(), interval, pass_fn)
 }
 
+#[track_caller]
 fn spawn_sweep_loop_at<O, Fut, F>(
     caller: &'static Location<'static>,
     interval: Duration,
@@ -179,6 +180,10 @@ where
         }
     });
     let control = register_sweep_control(caller, Schedule::fixed(interval), callback);
+    if fixture_scheduling() {
+        drop(control);
+        return tokio::spawn(std::future::pending());
+    }
     crate::work::db_diagnostics::spawn(async move {
         loop {
             control.invoke_with(InvocationRequest::scheduled(), None).await;
@@ -217,6 +222,11 @@ where
     spawn_adaptive_loop(control, cadence)
 }
 
+fn fixture_scheduling() -> bool {
+    boss_engine_callback_registry::current_registry()
+        .is_some_and(|registry| registry.scheduling_mode() == SchedulingMode::Fixture)
+}
+
 fn sweep_callback<T, F, Fut, P>(pass_fn: F, project: P) -> Arc<CallbackFn>
 where
     T: Send + 'static,
@@ -250,11 +260,17 @@ fn register_sweep_control(
     }
 }
 
-fn spawn_adaptive_loop<C, CFut>(control: FixtureControl, mut cadence: C) -> tokio::task::JoinHandle<()>
+#[track_caller]
+fn spawn_adaptive_loop<C, CFut>(control: FixtureControl, cadence: C) -> tokio::task::JoinHandle<()>
 where
     C: FnMut() -> CFut + Send + 'static,
     CFut: Future<Output = Option<Duration>> + Send,
 {
+    if fixture_scheduling() {
+        drop((control, cadence));
+        return tokio::spawn(std::future::pending());
+    }
+    let mut cadence = cadence;
     crate::work::db_diagnostics::spawn(async move {
         loop {
             let completion = control.invoke_with(InvocationRequest::scheduled(), None).await;
@@ -586,6 +602,130 @@ mod tests {
         assert_eq!(completion.registration_id, *registration.id());
         assert!(coverage.completion(registration.id()).is_some());
         handle.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fixture_scheduling_runs_only_explicit_driver_invocations() {
+        use boss_engine_callback_registry::{CallbackRegistry, FixtureDriver, StatementCoverage};
+
+        let registry = CallbackRegistry::for_fixtures();
+        let remaining = Arc::new(AtomicUsize::new(1));
+        let remaining_c = Arc::clone(&remaining);
+        let handle = registry.sync_scope(|| {
+            spawn_sweep_loop(Duration::from_secs(1), move || {
+                remaining_c.fetch_sub(1, Ordering::SeqCst);
+                async move {
+                    FakeOutcome {
+                        has_activity: false,
+                        log_calls: Arc::new(AtomicUsize::new(0)),
+                    }
+                }
+            })
+        });
+        settle().await;
+        assert_eq!(
+            remaining.load(Ordering::SeqCst),
+            1,
+            "boot pass must not consume fixture state"
+        );
+        tokio::time::advance(Duration::from_secs(5)).await;
+        settle().await;
+        assert_eq!(
+            remaining.load(Ordering::SeqCst),
+            1,
+            "timer must not consume fixture state"
+        );
+
+        let coverage = Arc::new(StatementCoverage::new());
+        let driver = FixtureDriver::new(registry.clone(), coverage);
+        let registration = Arc::clone(&registry.registrations()[0]);
+        driver.invoke(registration.id()).await.unwrap();
+        assert_eq!(
+            remaining.load(Ordering::SeqCst),
+            0,
+            "only an explicit driver invocation runs the callback"
+        );
+        handle.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fixture_scheduling_suppresses_adaptive_boot_and_timer() {
+        use boss_engine_callback_registry::CallbackRegistry;
+
+        let registry = CallbackRegistry::for_fixtures();
+        let remaining = Arc::new(AtomicUsize::new(1));
+        let remaining_c = Arc::clone(&remaining);
+        let handle = registry.sync_scope(|| {
+            spawn_adaptive_sweep_loop(
+                move || {
+                    remaining_c.fetch_sub(1, Ordering::SeqCst);
+                    async move {
+                        (
+                            FakeOutcome {
+                                has_activity: false,
+                                log_calls: Arc::new(AtomicUsize::new(0)),
+                            },
+                            Duration::from_secs(1),
+                        )
+                    }
+                },
+                || async { Some(Duration::from_secs(1)) },
+            )
+        });
+        settle().await;
+        tokio::time::advance(Duration::from_secs(5)).await;
+        settle().await;
+        assert_eq!(
+            remaining.load(Ordering::SeqCst),
+            1,
+            "adaptive fixture mode must not run boot or timer passes"
+        );
+        handle.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn spawned_sweep_loops_are_attributed_to_the_call_site() {
+        boss_task_scope::run(async {
+            let expected_file = file!();
+            let expected_line = line!() + 1;
+            let handle = spawn_sweep_loop(Duration::from_secs(60), || async {
+                FakeOutcome {
+                    has_activity: false,
+                    log_calls: Arc::new(AtomicUsize::new(0)),
+                }
+            });
+            let locations = boss_task_scope::live_spawn_locations();
+            assert!(
+                locations
+                    .iter()
+                    .any(|loc| loc.file() == expected_file && loc.line() == expected_line),
+                "fixed loop must name the spawn_sweep_loop call site, got {locations:?}"
+            );
+            handle.abort();
+
+            let expected_line = line!() + 1;
+            let handle = spawn_adaptive_sweep_loop(
+                || async {
+                    (
+                        FakeOutcome {
+                            has_activity: false,
+                            log_calls: Arc::new(AtomicUsize::new(0)),
+                        },
+                        Duration::from_secs(1),
+                    )
+                },
+                || async { Some(Duration::from_secs(1)) },
+            );
+            let locations = boss_task_scope::live_spawn_locations();
+            assert!(
+                locations
+                    .iter()
+                    .any(|loc| loc.file() == expected_file && loc.line() == expected_line),
+                "adaptive loop must name the spawn_adaptive_sweep_loop call site, got {locations:?}"
+            );
+            handle.abort();
+        })
+        .await;
     }
 }
 

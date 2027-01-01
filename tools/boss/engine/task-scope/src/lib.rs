@@ -126,6 +126,25 @@ impl Drop for Owner {
     }
 }
 
+/// Locations of tasks currently registered in this engine scope.
+///
+/// Empty outside a [`run`] scope. Tests use this to check that
+/// `#[track_caller]` spawn attribution names the originating call site.
+pub fn live_spawn_locations() -> Vec<&'static Location<'static>> {
+    CURRENT
+        .try_with(|shared| {
+            shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .tasks
+                .values()
+                .map(|entry| entry.spawned_at)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Run one engine lifetime, draining tasks on both successful and error returns.
 pub async fn run<F: Future>(future: F) -> F::Output {
     let owner = Owner(Arc::default());

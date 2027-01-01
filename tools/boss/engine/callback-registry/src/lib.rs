@@ -24,5 +24,5 @@ pub use coverage::{CoverageError, StatementCoverage};
 pub use registry::{
     CallbackCompletion, CallbackFn, CallbackFuture, CallbackKind, CallbackOutcome, CallbackRegistry, FixtureControl,
     FixtureDriver, FixtureError, InvocationRequest, InvocationTrigger, RegisteredCallback, RegistrationId,
-    RegistrationMetadata, RegistrationSpec, Schedule, with_registration_name,
+    RegistrationMetadata, RegistrationSpec, Schedule, SchedulingMode, with_registration_name,
 };

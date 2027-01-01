@@ -730,8 +730,10 @@ fn reap_narrative_for_cause(cause: &ReapCause, execution_id: &str, shell_pid: i3
 /// ## The liveness veto
 ///
 /// Before anything is written, the execution's transcript is looked for on
-/// disk ([`probe_transcript_liveness`], run via [`tokio::task::spawn_blocking`]
-/// so the scan never runs inline on the async runtime). A present transcript
+/// disk ([`probe_transcript_liveness`], run via
+/// [`crate::work::db_diagnostics::spawn_blocking`] so the scan never runs
+/// inline on the async runtime and statement attribution stays on this
+/// invocation). A present transcript
 /// is recorded as the run's driver-start signal and the reap returns
 /// [`ReapOutcome::Vetoed`]; an undeterminable answer returns
 /// [`ReapOutcome::LivenessUndeterminable`] and touches nothing. Only a
@@ -757,7 +759,7 @@ pub(crate) async fn reap_never_started_spawn(
         let work_db = WorkDb::clone(ctx.work_db);
         let execution_id_owned = execution_id.to_owned();
         let started_epoch = execution.started_epoch();
-        match tokio::task::spawn_blocking(move || {
+        match crate::work::db_diagnostics::spawn_blocking(move || {
             #[cfg(test)]
             probe_hold::wait_if_armed(&execution_id_owned);
             probe_transcript_liveness(&work_db, &execution_id_owned, now_epoch_secs, started_epoch)

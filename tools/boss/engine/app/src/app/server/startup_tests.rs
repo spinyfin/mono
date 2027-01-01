@@ -616,7 +616,7 @@ mod callback_registration_tests {
             .tmux_socket_path(temp.path().join("tmux.sock"))
             .build();
         let cfg = Arc::new(RuntimeConfig::from_parts(work, None));
-        let registry = CallbackRegistry::new();
+        let registry = CallbackRegistry::for_fixtures();
         let server_registry = registry.clone();
         let join = tokio::spawn(async move {
             serve_with_overrides(

@@ -5,11 +5,10 @@ use boss_rpc_handler_context::{RequestContext, WorkInvalidation, WorkItemResolve
 
 /// Register an RPC handler with the engine's callback catalog.
 ///
-/// The same adapter is used by production dispatch and by the deterministic
-/// fixture driver: production calls [`RpcHandlerAdapter::dispatch`] with the
-/// real request, while a fixture invokes the registered callback with
-/// `fixture_request`. Keeping both paths on one registration means query
-/// coverage cannot drift from the handlers the engine actually exposes.
+/// This is a fixture seam: a handler registered here must be dispatched
+/// through [`boss_engine_callback_registry::RpcHandlerAdapter::dispatch`] so
+/// production and fixture invocations share one registration. No engine RPC
+/// handler is registered yet.
 pub fn register_rpc_handler_adapter<Req, F, Fut>(
     registry: &boss_engine_callback_registry::CallbackRegistry,
     name: impl Into<String>,
