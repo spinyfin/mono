@@ -3,20 +3,15 @@ use super::*;
 
 #[tokio::test]
 async fn idle_design_worker_receives_escalation_dismissal() {
-    escalation_dismissal(false, false).await;
-}
-
-#[tokio::test]
-async fn escalation_dismissal_delivery_flag_off_preserves_wait_without_probe() {
-    escalation_dismissal(true, false).await;
+    escalation_dismissal(false).await;
 }
 
 #[tokio::test]
 async fn retry_old_escalation_dismissal_preserves_new_card_and_wait() {
-    escalation_dismissal(false, true).await;
+    escalation_dismissal(true).await;
 }
 
-async fn escalation_dismissal(flag_off: bool, retry_old_card: bool) {
+async fn escalation_dismissal(retry_old_card: bool) {
     use boss_engine_app_fixtures::{dispatch_worker_event_fanout, proposal_probes};
     use boss_protocol::{
         GatekeeperOutcome, GatekeeperResolution, OperatorAnswerType, OperatorQuestion, ProjectPlanReviewVerdict,
@@ -139,14 +134,6 @@ async fn escalation_dismissal(flag_off: bool, retry_old_card: bool) {
         )
         .await,
     );
-    if flag_off {
-        fx.server_state
-            .feature_flags
-            .set(boss_feature_flags::PROJECT_PLAN_REVIEW_DELIVERY_FLAG, false)
-            .unwrap();
-    }
-    let writes_before = runner.text_writes();
-    let probes_before = fx.server_state.pending_probe_count(&fx.execution_id);
     let dismiss_reply = call_plan_verb(
         &fx.server_state,
         None,
@@ -161,20 +148,6 @@ async fn escalation_dismissal(flag_off: bool, retry_old_card: bool) {
         matches!(dismiss_reply, FrontendEvent::WorkItemUpdated { .. }),
         "{dismiss_reply:?}"
     );
-    if flag_off {
-        for _ in 0..100 {
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(runner.text_writes(), writes_before);
-        assert_eq!(fx.server_state.pending_probe_count(&fx.execution_id), probes_before);
-        assert!(
-            fx.server_state
-                .wait_registry
-                .active(&fx.execution_id, boss_engine_utils::epoch_time::now_epoch_secs())
-                .is_some()
-        );
-        return;
-    }
     assert!(
         fx.server_state
             .wait_registry

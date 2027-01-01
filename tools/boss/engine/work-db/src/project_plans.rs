@@ -39,28 +39,10 @@ use boss_protocol::{
     ProjectPlanReviewStatus, ProjectPlanReviewVerdict, ProjectPlanValidationContext,
 };
 
-pub(crate) const PROJECT_PLAN_REVIEW_DELIVERY_METADATA_KEY: &str = "project_plan_review_delivery";
-
 pub(crate) use self::owner_decision::{
     PlanCardAnswer, bound_pr_owes_a_run, enabled as design_plan_answer_restart_enabled, has_live_revision_writer,
 };
 
-pub(crate) fn project_plan_review_delivery_enabled(conn: &Connection) -> Result<bool> {
-    let raw: Option<String> = conn
-        .query_row(
-            "SELECT value FROM metadata WHERE key = ?1",
-            [PROJECT_PLAN_REVIEW_DELIVERY_METADATA_KEY],
-            |row| row.get(0),
-        )
-        .optional()?;
-    Ok(match raw.as_deref() {
-        Some("false" | "0" | "off") => false,
-        Some(_) | None => true,
-    })
-}
-
-pub(crate) const PROJECT_PLAN_VALUE_REVIEW_METADATA_KEY: &str = "project_plan_value_review";
-pub(crate) const PROJECT_PLAN_SCOPE_REVIEW_METADATA_KEY: &str = "project_plan_scope_review";
 pub(crate) const PROJECT_PLAN_UNREQUESTED_SCOPE_REVIEW_METADATA_KEY: &str = "project_plan_unrequested_scope_review";
 
 pub use boss_plan_review::guidance::*;
@@ -448,9 +430,6 @@ fn format_project_plan_decision_reason(stored: &ProjectPlanRecord, prefix_note: 
 }
 
 fn sync_project_plan_proposal_decision_reason_in_tx(tx: &Connection, design_task_id: &str) -> Result<()> {
-    if !project_plan_review_delivery_enabled(tx)? {
-        return Ok(());
-    }
     let proposal_id: Option<String> = tx
         .query_row(
             "SELECT proposal_id FROM project_plan_proposals WHERE design_task_id = ?1",
@@ -1417,64 +1396,6 @@ impl WorkDb {
         Ok(enqueued)
     }
 
-    /// Mirror `project_plan_review_delivery` into the transactional read model.
-    /// Missing metadata defaults to `true` (matching the default-on kill switch).
-    pub fn set_project_plan_review_delivery(&self, enabled: bool) -> Result<()> {
-        let conn = self.connect()?;
-        conn.execute(
-            "INSERT INTO metadata(key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![PROJECT_PLAN_REVIEW_DELIVERY_METADATA_KEY, enabled.to_string()],
-        )?;
-        Ok(())
-    }
-
-    /// Read the mirrored `project_plan_review_delivery` kill switch from the
-    /// transactional read model (defaults to `true` when absent).
-    pub fn project_plan_review_delivery_enabled(&self) -> Result<bool> {
-        let conn = self.connect()?;
-        project_plan_review_delivery_enabled(&conn)
-    }
-
-    /// Mirror the `project_plan_keep_approved_entries` kill switch into metadata.
-    pub fn set_project_plan_keep_approved_entries(&self, enabled: bool) -> Result<()> {
-        self.set_metadata(
-            keep_approved::PROJECT_PLAN_KEEP_APPROVED_ENTRIES_METADATA_KEY,
-            &enabled.to_string(),
-        )
-    }
-
-    /// Read the mirrored `project_plan_keep_approved_entries` kill switch
-    /// (defaults to `true` when absent).
-    pub fn project_plan_keep_approved_entries_enabled(&self) -> Result<bool> {
-        let conn = self.connect()?;
-        keep_approved::keep_approved_entries_enabled(&conn)
-    }
-
-    /// Mirror the `project_plan_value_review` kill switch into metadata.
-    pub fn set_project_plan_value_review(&self, enabled: bool) -> Result<()> {
-        self.set_metadata(PROJECT_PLAN_VALUE_REVIEW_METADATA_KEY, &enabled.to_string())
-    }
-
-    /// Read the mirrored `project_plan_value_review` kill switch (defaults to
-    /// `true` when absent).
-    pub fn project_plan_value_review_enabled(&self) -> Result<bool> {
-        let raw = self.get_metadata(PROJECT_PLAN_VALUE_REVIEW_METADATA_KEY)?;
-        Ok(!matches!(raw.as_deref(), Some("false" | "0" | "off")))
-    }
-
-    /// Mirror the `project_plan_scope_review` kill switch into metadata.
-    pub fn set_project_plan_scope_review(&self, enabled: bool) -> Result<()> {
-        self.set_metadata(PROJECT_PLAN_SCOPE_REVIEW_METADATA_KEY, &enabled.to_string())
-    }
-
-    /// Read the mirrored `project_plan_scope_review` kill switch (defaults to
-    /// `true` when absent).
-    pub fn project_plan_scope_review_enabled(&self) -> Result<bool> {
-        let raw = self.get_metadata(PROJECT_PLAN_SCOPE_REVIEW_METADATA_KEY)?;
-        Ok(!matches!(raw.as_deref(), Some("false" | "0" | "off")))
-    }
-
     /// Mirror the `project_plan_unrequested_scope_review` kill switch into
     /// metadata.
     pub fn set_project_plan_unrequested_scope_review(&self, enabled: bool) -> Result<()> {
@@ -1622,9 +1543,7 @@ pub(super) fn apply_project_plan(
         return Ok(proposal_apply::ApplyDecision::Rejected(reason));
     }
 
-    let delivery_fix_enabled = project_plan_review_delivery_enabled(tx)?;
     if flags.background_coordinator
-        && delivery_fix_enabled
         && let Some(ref prev) = previous
         && prev.plan == payload.plan
         && prev.pr_head_sha == context.pr_head_sha
@@ -1768,7 +1687,7 @@ pub(super) fn apply_project_plan(
         Some(prev) => {
             let round = if !flags.background_coordinator {
                 0
-            } else if delivery_fix_enabled {
+            } else {
                 match prev.review.status {
                     ProjectPlanReviewStatus::Pending if prev.review.round > 0 => prev.review.round,
                     ProjectPlanReviewStatus::Approved
@@ -1780,14 +1699,6 @@ pub(super) fn apply_project_plan(
                         .round
                         .saturating_add(1)
                         .min(DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS),
-                }
-            } else {
-                match prev.review.status {
-                    ProjectPlanReviewStatus::Approved | ProjectPlanReviewStatus::AwaitingMergeApproval => 1,
-                    ProjectPlanReviewStatus::Pending if prev.review.round > 0 => prev.review.round,
-                    ProjectPlanReviewStatus::Pending
-                    | ProjectPlanReviewStatus::ChangesRequested
-                    | ProjectPlanReviewStatus::Escalated => prev.review.round.saturating_add(1),
                 }
             };
             (round, prev.review.history)

@@ -1105,15 +1105,10 @@ fn unchanged_resubmission_on_same_head_after_round_three_approval_does_not_open_
 }
 
 #[test]
-fn changed_plan_or_new_head_after_approval_preserves_round_cap_and_kill_switch_restores_reset() {
+fn changed_plan_after_approval_preserves_review_round_cap() {
     let (_dir, db, design, execution) = fixture();
     db.set_project_plan_convergence_review(false).unwrap();
-    // Re-reviewing an identical plan on a new head is the behaviour with
-    // `project_plan_keep_approved_entries` off; with it on, the approval is
-    // kept (see `keep_approved_tests`).
-    db.set_project_plan_keep_approved_entries(false).unwrap();
 
-    // Advance through 2 rounds of request_changes and approve at round 3/3.
     for round in 1..DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS {
         submit_with_bg(
             &db,
@@ -1134,11 +1129,10 @@ fn changed_plan_or_new_head_after_approval_preserves_round_cap_and_kill_switch_r
         )
         .unwrap();
     }
-    let approved_plan = plan("Approved at round 3");
-    submit_with_bg(&db, &design, &execution, &approved_plan, "cap-r3");
-    let b3 = claim_review_event(&db, &design);
+    submit_with_bg(&db, &design, &execution, &plan("Approved at round 3"), "cap-r3");
+    let binding = claim_review_event(&db, &design);
     db.resolve_structured_gatekeeper_event(
-        &b3,
+        &binding,
         &review_outcome("Approved round 3."),
         GatekeeperResolution::ProjectPlanReview {
             verdict: ProjectPlanReviewVerdict::Approve,
@@ -1147,77 +1141,15 @@ fn changed_plan_or_new_head_after_approval_preserves_round_cap_and_kill_switch_r
         },
     )
     .unwrap();
+    let approved = db.project_plan_for_design_task(&design).unwrap().unwrap();
+    assert_eq!(approved.review.status, ProjectPlanReviewStatus::Approved);
+    assert_eq!(approved.review.round, DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS);
 
-    // Advancing the PR head and resubmitting the same plan opens a re-review at
-    // the 3-round cap (round 3/3, NOT reset to round 1/3).
-    db.connect()
-        .unwrap()
-        .execute("UPDATE tasks SET pr_head_sha = 'head-2' WHERE id = ?1", [&design])
-        .unwrap();
-    submit_with_bg(&db, &design, &execution, &approved_plan, "cap-new-head");
-    let active = db
-        .get_active_gatekeeper_event_for_item(&design)
-        .unwrap()
-        .expect("a new PR head requires re-review");
+    submit_with_bg(&db, &design, &execution, &plan("Changed entry"), "cap-changed");
     let pending = db.project_plan_for_design_task(&design).unwrap().unwrap();
     assert_eq!(pending.review.status, ProjectPlanReviewStatus::Pending);
-    assert_eq!(
-        pending.review.round, DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS,
-        "resubmission after round 3 approval must not reset the 3-round cap"
-    );
-
-    // Unchanged resubmission while Pending on the same head preserves the active review event.
-    let dup_pending = submit_with_bg(&db, &design, &execution, &approved_plan, "cap-pending-dup");
-    assert_eq!(dup_pending.state, ProposalState::Applied);
-    let still_active = db
-        .get_active_gatekeeper_event_for_item(&design)
-        .unwrap()
-        .expect("active review event must remain active");
-    assert_eq!(still_active.id, active.id);
-
-    // RequestChanges at the preserved round 3 cap escalates to the owner instead of restarting round 1.
-    let binding_cap = claim_review_event(&db, &design);
-    db.resolve_structured_gatekeeper_event(
-        &binding_cap,
-        &review_outcome("New head drifted from approved plan."),
-        GatekeeperResolution::ProjectPlanReview {
-            verdict: ProjectPlanReviewVerdict::RequestChanges,
-            findings: vec!["Align plan with updated design section.".into()],
-            question: None,
-        },
-    )
-    .unwrap();
-    let escalated = db.project_plan_for_design_task(&design).unwrap().unwrap();
-    assert_eq!(escalated.review.status, ProjectPlanReviewStatus::Escalated);
-    assert!(escalated.review.escalation_question_id.is_some());
-
-    // Verify kill switch OFF restores legacy round-1 reset on unchanged resubmission after approval.
-    let (_dir2, db2, design2, exec2) = fixture();
-    db2.set_project_plan_review_delivery(false).unwrap();
-    db2.set_project_plan_keep_approved_entries(false).unwrap();
-    let p_init = submit_with_bg(&db2, &design2, &exec2, &plan("Legacy"), "leg-1");
-    let orig_reason = p_init.decision_reason.clone();
-    let b_leg = claim_review_event(&db2, &design2);
-    db2.resolve_structured_gatekeeper_event(
-        &b_leg,
-        &review_outcome("Approved."),
-        GatekeeperResolution::ProjectPlanReview {
-            verdict: ProjectPlanReviewVerdict::Approve,
-            findings: vec![],
-            question: None,
-        },
-    )
-    .unwrap();
-    assert_eq!(
-        db2.find_worker_proposal(&p_init.id).unwrap().unwrap().decision_reason,
-        orig_reason,
-        "flag off must preserve legacy submission-time decision_reason"
-    );
-    submit_with_bg(&db2, &design2, &exec2, &plan("Legacy"), "leg-2");
-    let legacy_resub = db2.project_plan_for_design_task(&design2).unwrap().unwrap();
-    assert_eq!(legacy_resub.review.status, ProjectPlanReviewStatus::Pending);
-    assert_eq!(legacy_resub.review.round, 1);
-    assert!(db2.get_active_gatekeeper_event_for_item(&design2).unwrap().is_some());
+    assert_eq!(pending.review.round, DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS);
+    assert!(db.get_active_gatekeeper_event_for_item(&design).unwrap().is_some());
 }
 
 #[test]
@@ -1266,14 +1198,6 @@ fn design_revision_worker_proposals_list_surfaces_parent_design_plan_verdict() {
             .contains("editorial review approved (round 1/3)"),
         "revision worker must see parent design plan's live review status: {:?}",
         visible[0].decision_reason
-    );
-
-    db.set_project_plan_review_delivery(false).unwrap();
-    assert!(
-        db.list_worker_proposals_for_work_item(&revision.id, None, None)
-            .unwrap()
-            .is_empty(),
-        "flag off must restore revision-only proposal listing"
     );
 }
 
@@ -1965,7 +1889,7 @@ fn merge_observed_without_head_sha_clears_approval_and_falls_back_to_owner_card(
 fn project_plan_merge_approval_kill_switch_restores_legacy_behavior_and_converts_in_flight_rows() {
     let (_dir, db, design, execution) = fixture();
     assert!(db.project_plan_merge_approval_enabled().unwrap());
-    assert!(editorial_review_guidance_with_flags(true, true, true, true, true).contains("--verdict merge-signoff"));
+    assert!(editorial_review_guidance_with_flags(true, true, true).contains("--verdict merge-signoff"));
 
     submit_with_bg(&db, &design, &execution, &plan("In-flight signoff"), "ks-1");
     let binding = claim_review_event(&db, &design);
@@ -1995,7 +1919,7 @@ fn project_plan_merge_approval_kill_switch_restores_legacy_behavior_and_converts
     // back into an Escalated owner Yes/No decision card and blocks the design until answered.
     db.set_project_plan_merge_approval(false).unwrap();
     assert!(!db.project_plan_merge_approval_enabled().unwrap());
-    let legacy_guidance = editorial_review_guidance_with_flags(true, true, false, true, true);
+    let legacy_guidance = editorial_review_guidance_with_flags(false, true, true);
     assert!(!legacy_guidance.contains("--verdict merge-signoff"));
     assert!(legacy_guidance.contains("use `--verdict escalate` with a yes/no question"));
     assert!(legacy_guidance.contains("**raise them to the owner** as a card using `--verdict escalate`"));
@@ -2072,9 +1996,9 @@ fn merge_gates_follow_kill_switches_for_unapproved_plans() {
 
 #[test]
 fn editorial_escalation_examples_follow_merge_approval_mode() {
-    let current = editorial_review_guidance_with_flags(true, true, true, true, true);
+    let current = editorial_review_guidance_with_flags(true, true, true);
     assert!(current.contains("unresolved non-size/scope blocker"));
-    let legacy = editorial_review_guidance_with_flags(true, true, false, true, true);
+    let legacy = editorial_review_guidance_with_flags(false, true, true);
     assert!(legacy.contains("such as plan size, scope decisions, or an ambiguous brief"));
     assert!(!legacy.contains("non-size/scope blocker"));
 }
@@ -2372,7 +2296,7 @@ fn design_revision_that_did_not_submit_pending_plan_is_not_held_and_is_not_promi
 
 #[test]
 fn unrequested_scope_review_guidance_covers_open_questions_removals_and_kill_switch() {
-    let on = editorial_review_guidance_with_flags(true, true, true, true, true);
+    let on = editorial_review_guidance_with_flags(true, true, true);
     assert!(on.contains("A question in the brief (\"whether X\", \"should we X\") is not a request for X"));
     assert!(on.contains("option not taken"));
     assert!(on.contains("including one introduced to answer an open question in the brief or placed in its own PR"));
@@ -2393,7 +2317,7 @@ fn unrequested_scope_review_guidance_covers_open_questions_removals_and_kill_swi
     assert!(on.contains(EDITORIAL_REVIEW_UNREQUESTED_SCOPE_APPROVE_CLAUSE));
     assert!(!on.contains(EDITORIAL_REVIEW_SCOPE_APPROVE_CLAUSE));
 
-    let off = editorial_review_guidance_with_flags(true, true, true, false, true);
+    let off = editorial_review_guidance_with_flags(true, false, true);
     assert!(off.contains("Also check `## Scope vs. the ask` against the project goal or design brief:"));
     assert!(off.contains(EDITORIAL_REVIEW_SCOPE_APPROVE_CLAUSE));
     assert!(!off.contains(EDITORIAL_REVIEW_UNREQUESTED_SCOPE_APPROVE_CLAUSE));
@@ -2401,12 +2325,8 @@ fn unrequested_scope_review_guidance_covers_open_questions_removals_and_kill_swi
     assert!(!off.contains("Something the user asked for later"));
     assert!(!off.contains("removing something nobody asked for"));
 
-    let on_no_merge = editorial_review_guidance_with_flags(true, true, false, true, true);
+    let on_no_merge = editorial_review_guidance_with_flags(false, true, true);
     assert!(on_no_merge.contains("do not pass it to the owner via `--verdict escalate`"));
     assert!(!on_no_merge.contains("--verdict merge-signoff"));
     assert!(on_no_merge.contains("use `--verdict escalate`"));
-
-    let scope_off = editorial_review_guidance_with_flags(true, false, true, true, true);
-    assert!(!scope_off.contains("Also check `## Scope vs. the ask`"));
-    assert!(!scope_off.contains(EDITORIAL_REVIEW_UNREQUESTED_SCOPE_APPROVE_CLAUSE));
 }

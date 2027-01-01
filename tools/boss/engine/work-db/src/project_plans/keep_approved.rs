@@ -6,30 +6,13 @@
 //! after the review rules changed; resubmitting the unchanged entries must not
 //! reopen review, spend a review round, or raise an owner card. Any change to
 //! the entries, edges or merge-order hints is reviewed as usual.
-//!
-//! Gated by the `project_plan_keep_approved_entries` kill switch, mirrored into
-//! the `metadata` table so the submission transaction can read it.
 
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Transaction, params};
 
 use super::{format_project_plan_decision_reason, load_project_plan_in_tx};
 use crate::proposal_apply;
 use anyhow::Result;
 use boss_protocol::{ProjectPlan, ProjectPlanRecord, ProjectPlanReviewStatus, ProjectPlanValidationContext};
-
-pub(crate) const PROJECT_PLAN_KEEP_APPROVED_ENTRIES_METADATA_KEY: &str = "project_plan_keep_approved_entries";
-
-/// The mirrored kill switch; absent metadata means on (the flag's default).
-pub(crate) fn keep_approved_entries_enabled(conn: &Connection) -> Result<bool> {
-    let raw: Option<String> = conn
-        .query_row(
-            "SELECT value FROM metadata WHERE key = ?1",
-            [PROJECT_PLAN_KEEP_APPROVED_ENTRIES_METADATA_KEY],
-            |row| row.get(0),
-        )
-        .optional()?;
-    Ok(!matches!(raw.as_deref(), Some("false" | "0" | "off")))
-}
 
 /// Whether two plans describe the same work: the same entries (in order),
 /// dependency edges and merge-order hints. The free-text `notes` and the
@@ -63,7 +46,6 @@ pub(super) fn keep_approved_plan_in_tx(
 ) -> Result<Option<proposal_apply::ApplyDecision>> {
     if previous.review.status != ProjectPlanReviewStatus::Approved
         || !same_plan_entries(&previous.plan, submission.plan)
-        || !keep_approved_entries_enabled(tx)?
     {
         return Ok(None);
     }

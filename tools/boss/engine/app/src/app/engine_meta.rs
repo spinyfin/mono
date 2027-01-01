@@ -37,11 +37,6 @@ pub(super) fn mirror_project_plan_flags(
     work_db: &WorkDb,
     feature_flags: &boss_feature_flags::FeatureFlagsStore,
 ) -> Result<()> {
-    work_db.set_project_plan_review_delivery(
-        feature_flags.is_enabled(boss_feature_flags::PROJECT_PLAN_REVIEW_DELIVERY_FLAG),
-    )?;
-    work_db
-        .set_project_plan_value_review(feature_flags.is_enabled(boss_feature_flags::PROJECT_PLAN_VALUE_REVIEW_FLAG))?;
     work_db.set_metadata(
         boss_feature_flags::PROJECT_PLAN_TARGET_REPOSITORY_FLAG,
         if feature_flags.is_enabled(boss_feature_flags::PROJECT_PLAN_TARGET_REPOSITORY_FLAG) {
@@ -50,11 +45,6 @@ pub(super) fn mirror_project_plan_flags(
             "false"
         },
     )?;
-    work_db.set_project_plan_keep_approved_entries(
-        feature_flags.is_enabled(boss_feature_flags::PROJECT_PLAN_KEEP_APPROVED_ENTRIES_FLAG),
-    )?;
-    work_db
-        .set_project_plan_scope_review(feature_flags.is_enabled(boss_feature_flags::PROJECT_PLAN_SCOPE_REVIEW_FLAG))?;
     work_db.set_project_plan_unrequested_scope_review(
         feature_flags.is_enabled(boss_feature_flags::PROJECT_PLAN_UNREQUESTED_SCOPE_REVIEW_FLAG),
     )?;
@@ -512,12 +502,6 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: rpc::SetFeatureF
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
-            if name == boss_feature_flags::BG_COORDINATOR_RESUME_ANSWERS_FLAG
-                && let Err(err) = server_state.work_db.set_bg_coordinator_resume_answers(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
             if name == boss_feature_flags::BG_COORDINATOR_RESUME_QUESTION_REPAIR_FLAG
                 && let Err(err) = server_state.work_db.set_bg_coordinator_resume_question_repair(enabled)
             {
@@ -576,24 +560,6 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: rpc::SetFeatureF
             }
             if name == boss_feature_flags::GATEKEEPER_CARD_EFFECT_GUARD_FLAG
                 && let Err(err) = server_state.work_db.set_gatekeeper_card_effect_guard(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
-            if name == boss_feature_flags::BG_COORDINATOR_INFRA_CI_RERUN_FLAG
-                && let Err(err) = server_state.work_db.set_bg_coordinator_infra_ci_rerun(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
-            if name == boss_feature_flags::OWNER_APPROVED_CI_RERUN_FLAG
-                && let Err(err) = server_state.work_db.set_owner_approved_ci_rerun(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
-            if name == boss_feature_flags::GATEKEEPER_OVER_LIMIT_SPLIT_GUARD_FLAG
-                && let Err(err) = server_state.work_db.set_gatekeeper_over_limit_split_guard(enabled)
             {
                 send_work_error(&sink, &request_id, &err);
                 return;
@@ -704,40 +670,10 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: rpc::SetFeatureF
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
-            if name == boss_feature_flags::BG_COORDINATOR_WORKSPACE_RETRY_FLAG
-                && let Err(err) = server_state.work_db.set_bg_coordinator_workspace_retry(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
-            if name == boss_feature_flags::PROJECT_PLAN_REVIEW_DELIVERY_FLAG
-                && let Err(err) = server_state.work_db.set_project_plan_review_delivery(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
             if name == boss_feature_flags::PROJECT_PLAN_TARGET_REPOSITORY_FLAG
                 && let Err(err) = server_state
                     .work_db
                     .set_metadata(name.as_str(), if enabled { "true" } else { "false" })
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
-            if name == boss_feature_flags::PROJECT_PLAN_KEEP_APPROVED_ENTRIES_FLAG
-                && let Err(err) = server_state.work_db.set_project_plan_keep_approved_entries(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
-            if name == boss_feature_flags::PROJECT_PLAN_VALUE_REVIEW_FLAG
-                && let Err(err) = server_state.work_db.set_project_plan_value_review(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
-            if name == boss_feature_flags::PROJECT_PLAN_SCOPE_REVIEW_FLAG
-                && let Err(err) = server_state.work_db.set_project_plan_scope_review(enabled)
             {
                 send_work_error(&sink, &request_id, &err);
                 return;
@@ -1012,12 +948,6 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: rpc::UnsetFeat
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
-            if name == boss_feature_flags::BG_COORDINATOR_RESUME_ANSWERS_FLAG
-                && let Err(err) = server_state.work_db.set_bg_coordinator_resume_answers(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
             if name == boss_feature_flags::BG_COORDINATOR_RESUME_QUESTION_REPAIR_FLAG
                 && let Err(err) = server_state.work_db.set_bg_coordinator_resume_question_repair(enabled)
             {
@@ -1076,24 +1006,6 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: rpc::UnsetFeat
             }
             if name == boss_feature_flags::GATEKEEPER_CARD_EFFECT_GUARD_FLAG
                 && let Err(err) = server_state.work_db.set_gatekeeper_card_effect_guard(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
-            if name == boss_feature_flags::BG_COORDINATOR_INFRA_CI_RERUN_FLAG
-                && let Err(err) = server_state.work_db.set_bg_coordinator_infra_ci_rerun(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
-            if name == boss_feature_flags::OWNER_APPROVED_CI_RERUN_FLAG
-                && let Err(err) = server_state.work_db.set_owner_approved_ci_rerun(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
-            if name == boss_feature_flags::GATEKEEPER_OVER_LIMIT_SPLIT_GUARD_FLAG
-                && let Err(err) = server_state.work_db.set_gatekeeper_over_limit_split_guard(enabled)
             {
                 send_work_error(&sink, &request_id, &err);
                 return;
@@ -1204,40 +1116,10 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: rpc::UnsetFeat
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
-            if name == boss_feature_flags::BG_COORDINATOR_WORKSPACE_RETRY_FLAG
-                && let Err(err) = server_state.work_db.set_bg_coordinator_workspace_retry(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
-            if name == boss_feature_flags::PROJECT_PLAN_REVIEW_DELIVERY_FLAG
-                && let Err(err) = server_state.work_db.set_project_plan_review_delivery(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
             if name == boss_feature_flags::PROJECT_PLAN_TARGET_REPOSITORY_FLAG
                 && let Err(err) = server_state
                     .work_db
                     .set_metadata(name.as_str(), if enabled { "true" } else { "false" })
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
-            if name == boss_feature_flags::PROJECT_PLAN_KEEP_APPROVED_ENTRIES_FLAG
-                && let Err(err) = server_state.work_db.set_project_plan_keep_approved_entries(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
-            if name == boss_feature_flags::PROJECT_PLAN_VALUE_REVIEW_FLAG
-                && let Err(err) = server_state.work_db.set_project_plan_value_review(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
-            if name == boss_feature_flags::PROJECT_PLAN_SCOPE_REVIEW_FLAG
-                && let Err(err) = server_state.work_db.set_project_plan_scope_review(enabled)
             {
                 send_work_error(&sink, &request_id, &err);
                 return;

@@ -1688,9 +1688,6 @@ impl ServerState {
         work_db.set_merge_conflict_engine_owned(
             feature_flags.is_enabled(boss_feature_flags::MERGE_CONFLICT_ENGINE_OWNED_FLAG),
         )?;
-        work_db.set_bg_coordinator_resume_answers(
-            feature_flags.is_enabled(boss_feature_flags::BG_COORDINATOR_RESUME_ANSWERS_FLAG),
-        )?;
         work_db.set_bg_coordinator_resume_question_repair(
             feature_flags.is_enabled(boss_feature_flags::BG_COORDINATOR_RESUME_QUESTION_REPAIR_FLAG),
         )?;
@@ -1708,14 +1705,6 @@ impl ServerState {
         )?;
         work_db.set_gatekeeper_card_effect_guard(
             feature_flags.is_enabled(boss_feature_flags::GATEKEEPER_CARD_EFFECT_GUARD_FLAG),
-        )?;
-        work_db.set_bg_coordinator_infra_ci_rerun(
-            feature_flags.is_enabled(boss_feature_flags::BG_COORDINATOR_INFRA_CI_RERUN_FLAG),
-        )?;
-        work_db
-            .set_owner_approved_ci_rerun(feature_flags.is_enabled(boss_feature_flags::OWNER_APPROVED_CI_RERUN_FLAG))?;
-        work_db.set_gatekeeper_over_limit_split_guard(
-            feature_flags.is_enabled(boss_feature_flags::GATEKEEPER_OVER_LIMIT_SPLIT_GUARD_FLAG),
         )?;
         work_db.set_churn_guard_ignores_accepted_splits(
             feature_flags.is_enabled(boss_feature_flags::CHURN_GUARD_IGNORES_ACCEPTED_SPLITS_FLAG),
@@ -1754,9 +1743,6 @@ impl ServerState {
             } else {
                 "false"
             },
-        )?;
-        work_db.set_bg_coordinator_workspace_retry(
-            feature_flags.is_enabled(boss_feature_flags::BG_COORDINATOR_WORKSPACE_RETRY_FLAG),
         )?;
         engine_meta::mirror_project_plan_flags(&work_db, &feature_flags)?;
         match work_db.reset_zero_share_post_start_streaks(
