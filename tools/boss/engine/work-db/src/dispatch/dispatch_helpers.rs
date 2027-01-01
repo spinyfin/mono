@@ -1722,6 +1722,7 @@ pub fn request_execution_in_tx_with_live_check<F: FnOnce(&str) -> bool>(
     )
 }
 
+/// Records `attribution.actor` (this path has no ledger provenance).
 pub(crate) fn request_execution_in_tx_with_attribution<F: FnOnce(&str) -> bool>(
     pending: &mut PendingEvents,
     conn: &Connection,

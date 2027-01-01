@@ -691,6 +691,7 @@ pub fn maybe_engine_block_dependent(
     )
 }
 
+/// Records `attribution.actor` (this path has no ledger provenance).
 pub(crate) fn maybe_engine_block_dependent_with_attribution(
     pending: &mut PendingEvents,
     conn: &Connection,
@@ -1012,6 +1013,7 @@ pub(crate) fn unfinished_origin_dependency(conn: &Connection, origin_id: &str) -
         .unwrap_or_default())
 }
 
+/// Records `attribution.actor` (this path has no ledger provenance).
 pub(crate) fn add_dependency_edge_in_tx_with_attribution(
     pending: &mut PendingEvents,
     conn: &Connection,
@@ -1099,6 +1101,7 @@ pub fn maybe_engine_unblock_dependent(
     )
 }
 
+/// Records `attribution.actor` (this path has no ledger provenance).
 pub(crate) fn maybe_engine_unblock_dependent_with_attribution(
     pending: &mut PendingEvents,
     conn: &Connection,
@@ -1489,6 +1492,7 @@ pub(crate) fn write_engine_project_status(
 /// Task-table counterpart of [`write_engine_project_status`]. See that
 /// function's doc comment for why this is split by table and typed by
 /// [`TaskStatus`] rather than a bare `&str`.
+/// Records `attribution.actor` (this path has no ledger provenance).
 pub(crate) fn write_task_status_with_attribution(
     conn: &Connection,
     task_id: &str,

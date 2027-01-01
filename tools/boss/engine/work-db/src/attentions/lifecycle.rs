@@ -40,6 +40,7 @@ pub(crate) fn dismiss_group_in_tx(conn: &Connection, group_id: &str, reason: &st
     )
 }
 
+/// Records `attribution.actor` (this path has no ledger provenance).
 pub(super) fn dismiss_group_in_tx_with_attribution(
     conn: &Connection,
     group_id: &str,
