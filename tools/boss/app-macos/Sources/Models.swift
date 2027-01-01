@@ -889,7 +889,8 @@ struct ExecutionVM: Identifiable, Hashable, RevisionChainItem {
         case "project_design": "Project Design"
         case "revision_implementation": "Revision"
         case "ci_remediation": "CI Remediation"
-        case "investigation": "Investigation"
+        case "investigation_implementation": "Investigation"
+        case "pr_review": "PR Review"
         case "pr_review_guide": "Review Guide"
         default: kind.replacingOccurrences(of: "_", with: " ").capitalized
         }

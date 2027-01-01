@@ -109,31 +109,51 @@ struct WorkItemRouteSection: View {
 
     @ViewBuilder
     private var expandedContent: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 6) {
-                if lines.isEmpty, !anyLoading, routeError == nil {
-                    Text("No routing decisions recorded for these executions.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                ForEach(lines) { line in
-                    VStack(alignment: .leading, spacing: 2) {
-                        EngineText(line.text, timestamp: line.nextEligibleAt)
-                            .font(.callout)
-                        if let note = line.note {
-                            EngineText(note)
-                                .font(.caption)
-                                .foregroundStyle(.orange)
-                        }
+        CappedContentHeightLayout(maxHeight: 240) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 6) {
+                    if lines.isEmpty, !anyLoading, routeError == nil {
+                        Text("No routing decisions recorded for these executions.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
-                    .accessibilityIdentifier("work-item-route-line-\(line.id)")
+                    ForEach(lines) { line in
+                        VStack(alignment: .leading, spacing: 2) {
+                            EngineText(line.text, timestamp: line.nextEligibleAt)
+                                .font(.callout)
+                            if let note = line.note {
+                                EngineText(note)
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                            }
+                        }
+                        .accessibilityIdentifier("work-item-route-line-\(line.id)")
+                    }
                 }
             }
         }
-        .frame(maxHeight: 240)
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+    }
+}
+
+/// Gives a vertical scroll view the height of its content, up to `maxHeight`.
+/// `.frame(maxHeight:)` would instead take all the height offered up to the
+/// cap, leaving blank space under a short list.
+private struct CappedContentHeightLayout: Layout {
+    let maxHeight: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let scrollView = subviews.first else { return .zero }
+        // An unspecified height makes a scroll view report its content height.
+        let content = scrollView.sizeThatFits(ProposedViewSize(width: proposal.width, height: nil))
+        let height = min(content.height, maxHeight, proposal.height ?? maxHeight)
+        return CGSize(width: proposal.width ?? content.width, height: height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: bounds.origin, proposal: ProposedViewSize(bounds.size))
     }
 }
 

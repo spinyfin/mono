@@ -298,6 +298,36 @@ final class TokenUsageRoutingTests: XCTestCase {
         )
     }
 
+    func testExpandedRouteListFitsItsContentUpToTheCap() {
+        let store = BossDefaults.store
+        let key = WorkItemRouteDetailsPreference.key
+        let previous = store.object(forKey: key)
+        defer {
+            if let previous { store.set(previous, forKey: key) }
+            else { store.removeObject(forKey: key) }
+        }
+        store.set(true, forKey: key)
+
+        func height(executionCount: Int) -> CGFloat {
+            let model = ChatViewModel(socketPath: "/tmp/boss-route-height-\(UUID().uuidString).sock")
+            model.executionsByTaskID["item"] = (0..<executionCount).map { index in
+                ExecutionVM(
+                    id: "execution-\(index)", workItemId: "item", kind: "ci_remediation", status: "completed",
+                    driver: "codex", model: nil, effortLevel: nil, runId: nil, startedAt: nil, endedAt: nil,
+                    startedDate: nil, endedDate: nil
+                )
+            }
+            let host = NSHostingController(rootView: WorkItemRouteSection(model: model, workItemId: "item"))
+            return host.sizeThatFits(in: CGSize(width: 600, height: 2000)).height
+        }
+
+        let single = height(executionCount: 1)
+        let long = height(executionCount: 24)
+        XCTAssertLessThan(single, 120, "a short list must not reserve the whole cap")
+        XCTAssertGreaterThan(long, 240, "a long list grows to the cap")
+        XCTAssertLessThan(long, 320, "a long list scrolls instead of growing past the cap")
+    }
+
     private func render<V: View>(_ view: V, name: String, width: CGFloat = 1180, height: CGFloat = 820) throws {
         let host = NSHostingView(rootView: view.padding().frame(width: width, height: height).background(Color(nsColor: .windowBackgroundColor)))
         host.frame = NSRect(x: 0, y: 0, width: width, height: height)
