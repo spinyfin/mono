@@ -926,6 +926,7 @@ fn archive_provenance_title(mechanism: Option<&str>) -> String {
     let actor = match mechanism {
         Some("manual_status_change" | "human") => Some("human"),
         Some("boss_status_change" | "boss") => Some("boss"),
+        Some("bg_coordinator_status_change" | "bg_coordinator") => Some("bg_coordinator"),
         Some(
             "engine_status_change"
             | "engine"
@@ -944,7 +945,8 @@ fn archive_title(actor: Option<&str>) -> String {
     match actor.map(str::trim).filter(|actor| !actor.is_empty()) {
         Some("human") => "You archived this work item".to_owned(),
         Some("engine" | "progression") => "Boss archived this work item".to_owned(),
-        Some("boss") => "A worker archived this work item".to_owned(),
+        Some("boss") => "The Boss coordinator archived this work item".to_owned(),
+        Some("bg_coordinator") => "The background coordinator archived this work item".to_owned(),
         Some("unknown") | None => "Work item archived".to_owned(),
         Some(actor) => format!("{actor} archived this work item"),
     }

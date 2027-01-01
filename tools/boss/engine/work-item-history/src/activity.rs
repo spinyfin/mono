@@ -13,7 +13,7 @@ use boss_engine_storage_values::work_item_history::{
     HistoryTaskRecord, PR_REVIEW_DISPATCH_FAILED_BASIS, QUESTION_CARD_ARCHIVE_ANSWERED_CAUSE,
     QUESTION_CARD_ARCHIVE_RETIRED_CAUSE, QUESTION_CARD_ARCHIVE_SUPERSEDED_CAUSE, QUESTION_CARD_ARCHIVE_WITHDRAWN_CAUSE,
     QUESTION_CARD_MERGE_DECISION_PREFIX, QUESTION_CARD_SCOPE_GATE_PREFIX, SCOPE_GATE_CHOICE_FOLLOW_UP,
-    SCOPE_GATE_CHOICE_IN_SCOPE, SCOPE_GATE_CHOICE_OUT_OF_SCOPE,
+    SCOPE_GATE_CHOICE_IN_SCOPE, SCOPE_GATE_CHOICE_OUT_OF_SCOPE, question_card_owner_id,
 };
 use boss_protocol::{
     ActivityCursor, ActivityEvent, ActivityFeed, ActivityFeedQuery, ActivityImportance, ActivityProduct,
@@ -997,18 +997,6 @@ fn pick_question_row<'a>(
     rows.last().copied()
 }
 
-fn card_owner_id_from_created_via(created_via: &str) -> Option<String> {
-    if let Some(rest) = created_via.strip_prefix(QUESTION_CARD_SCOPE_GATE_PREFIX) {
-        let (cycle_root, _) = rest.rsplit_once(':')?;
-        return (!cycle_root.is_empty()).then(|| cycle_root.to_owned());
-    }
-    if let Some(rest) = created_via.strip_prefix(QUESTION_CARD_MERGE_DECISION_PREFIX) {
-        let owner = rest.split(':').next()?;
-        return (!owner.is_empty()).then(|| owner.to_owned());
-    }
-    None
-}
-
 fn build_question_resolution_event(
     root: &HistoryTaskRecord,
     card_kind: QuestionCardKind,
@@ -1028,7 +1016,7 @@ fn build_question_resolution_event(
     let owner_id = subject
         .as_ref()
         .and_then(|subject| subject.work_item_id.clone())
-        .or_else(|| card_owner_id_from_created_via(&root.created_via));
+        .or_else(|| question_card_owner_id(&root.created_via).map(str::to_owned));
     let owner_task = owner_id.as_deref().and_then(|id| tasks.get(id).copied());
     let pr_url = subject
         .as_ref()
