@@ -482,6 +482,7 @@ fn project(
                 root_task_id: root_id,
                 root: Some(
                     NavigatorRoot::builder()
+                        .maybe_runbook(crate::runbook_projection::project(conn, family.root)?)
                         .actions(projection.actions.iter().map(wire_action).collect())
                         .activities(projection.activities.iter().map(wire_activity).collect())
                         .commands(

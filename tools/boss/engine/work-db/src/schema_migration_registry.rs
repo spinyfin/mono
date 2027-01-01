@@ -507,6 +507,10 @@ pub(super) fn all() -> Vec<Migration> {
             apply: execution::worker_stops::migrate,
         },
     ]);
+    migrations.push(Migration {
+        id: crate::runbook_schema::MIGRATION_ID.into(),
+        apply: crate::runbook_schema::migrate,
+    });
     migrations
 }
 
