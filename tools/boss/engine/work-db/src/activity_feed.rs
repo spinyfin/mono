@@ -10,7 +10,7 @@ use boss_engine_storage_values::work_item_history::{ActivityFeedSnapshot, Histor
 use rusqlite::{Connection, params, params_from_iter};
 
 use crate::WorkDb;
-use crate::work_item_history::{TASK_SELECT_COLS, map_history_audit_row, map_history_task};
+use crate::work_item_history::{HISTORY_AUDIT_COLUMNS, TASK_SELECT_COLS, map_history_audit_row, map_history_task};
 
 /// Ledger rows one feed page may examine. The feed reads newest-first by
 /// primary key, so this is a bounded page of the ledger, not a table walk.
@@ -138,14 +138,13 @@ fn snapshot_for_window(
 }
 
 fn scan_rows(conn: &Connection, before_id: Option<i64>, limit: usize) -> Result<Vec<HistoryAuditRow>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, work_item_id, property, old_value, new_value, actor, changed_at, basis,
-                age_is_lower_bound, reason_code, detail, operation_id, execution_id, failure_error
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {HISTORY_AUDIT_COLUMNS}
          FROM task_status_audit
          WHERE (?1 IS NULL OR id < ?1)
          ORDER BY id DESC
-         LIMIT ?2",
-    )?;
+         LIMIT ?2"
+    ))?;
     let rows = stmt
         .query_map(params![before_id, limit as i64], map_history_audit_row)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -281,8 +280,7 @@ fn context_rows(
             String::new()
         };
         let sql = format!(
-            "SELECT id, work_item_id, property, old_value, new_value, actor, changed_at, basis,
-                    age_is_lower_bound, reason_code, detail, operation_id, execution_id, failure_error
+            "SELECT {HISTORY_AUDIT_COLUMNS}
              FROM task_status_audit
              WHERE work_item_id IN ({})
                AND property IN ({properties})

@@ -74,7 +74,7 @@ pub(crate) fn map_history_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<Hist
 }
 
 sql_table_mapper! {
-    const HISTORY_AUDIT_COLUMNS columns;
+    pub(crate) const HISTORY_AUDIT_COLUMNS columns;
     pub(crate) fn map_history_audit_row -> HistoryAuditRow {
         id, work_item_id, property, old_value, new_value, actor, changed_at, basis, age_is_lower_bound: flag,
         reason_code, detail, operation_id, execution_id, failure_error,

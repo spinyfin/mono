@@ -416,10 +416,8 @@ impl WorkDb {
     /// `ci_required_detail` lists active checks that no longer include `c.check_name`.
     pub fn list_active_ci_infra_classifications(&self) -> Result<Vec<CiFailureClassification>> {
         let rows = self.query_vec(
-            "SELECT c.id, c.work_item_id, c.pr_url, c.head_sha, c.check_name, c.build_id, c.job_id, c.host,
-                    c.verdict, c.decision, c.matched_signature, c.signal_label, c.log_excerpt, c.retry_job_id,
-                    c.retry_source_job_id, c.prior_host, c.retry_host, c.same_host_retry, c.refunded_attempt_id,
-                    c.created_at, t.ci_required_detail
+            &format!(
+                "SELECT {SELECT_COLUMNS_C}, t.ci_required_detail
                FROM tasks t INDEXED BY tasks_open_pr_idx
                CROSS JOIN ci_failure_classifications c
                  ON c.work_item_id = t.id
@@ -438,6 +436,7 @@ impl WorkDb {
                 AND (NULLIF(t.pr_head_sha, '') IS NULL OR c.head_sha = t.pr_head_sha)
                 AND COALESCE(t.ci_required_state, '') != 'success'
               ORDER BY c.created_at DESC, c.id DESC",
+            ),
             [],
             |row| {
                 let item = map_row(row)?;
