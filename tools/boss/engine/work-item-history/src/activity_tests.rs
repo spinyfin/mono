@@ -1235,7 +1235,7 @@ fn answered_scope_gate_question_is_one_line_with_decision_links_and_answer() {
     );
     assert!(event.event.detail.as_deref().unwrap().contains("Question:"));
     assert_eq!(event.event.metadata.get("answer"), Some(&json!("Out of scope: drop")));
-    assert!(event.event.metadata.get("question").is_some());
+    assert!(event.event.metadata.contains_key("question"));
     assert!(
         event
             .event
