@@ -3,6 +3,9 @@
 //! Labels use lowercase Rust variant names in dotted components, matching
 //! github_api_usage's dynamic registration pattern. No request ids,
 //! topic strings, or payload fields participate in a metric name.
+//!
+//! [`__fixture_test_registry`] is the always-compiled fixture constructor
+//! shared with the cfg-gated `test_registry` helper.
 use boss_metrics::Registry;
 use boss_metrics::sanitize_metric_name_component;
 
@@ -53,6 +56,16 @@ pub fn record_push(registry: &Registry, kind: &str, outcome: &EnqueueOutcome) {
 
 #[cfg(any(test, feature = "test-support"))]
 pub fn test_registry() -> std::sync::Arc<Registry> {
+    __fixture_test_registry()
+}
+
+/// Fixture-only metrics registry with frontend counters already registered.
+///
+/// Production callers must never call this; repository boundary checks
+/// restrict access to `testonly` fixture adapters.
+#[doc(hidden)]
+#[doc(alias = "fixture_control")]
+pub fn __fixture_test_registry() -> std::sync::Arc<Registry> {
     let registry = std::sync::Arc::new(Registry::new());
     register_metrics(&registry);
     registry

@@ -1,5 +1,8 @@
 //! Shared execution service contracts and worker-pool state.
 //! Concrete host operations remain in the host executor and upper adapters.
+//!
+//! [`WorkerPool::__fixture_claim_working`] is the always-compiled fixture
+//! claim used by the cfg-gated `claim_working` helper.
 
 mod worker_labels;
 pub use worker_labels::{worker_page_label, worker_pool_display_label};
@@ -1171,6 +1174,20 @@ impl WorkerPool {
     /// interactive cap with live workers rather than lease-pending claims.
     #[cfg(any(test, feature = "test-support"))]
     pub async fn claim_working(&self, execution_id: &str, preferred_workspace_id: Option<&str>) -> Option<String> {
+        self.__fixture_claim_working(execution_id, preferred_workspace_id).await
+    }
+
+    /// Fixture-only claim of a slot already marked working.
+    ///
+    /// Production callers must never call this; repository boundary checks
+    /// restrict access to `testonly` fixture adapters.
+    #[doc(hidden)]
+    #[doc(alias = "fixture_control")]
+    pub async fn __fixture_claim_working(
+        &self,
+        execution_id: &str,
+        preferred_workspace_id: Option<&str>,
+    ) -> Option<String> {
         let worker_id = self.claim_worker(execution_id, preferred_workspace_id).await?;
         self.mark_working(&worker_id).await;
         Some(worker_id)

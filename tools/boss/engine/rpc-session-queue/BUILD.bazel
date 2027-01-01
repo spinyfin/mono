@@ -12,6 +12,12 @@ filegroup(
     visibility = ["//tools/boss/engine/core:__pkg__"],
 )
 
+filegroup(
+    name = "fixture_boundary_srcs",
+    srcs = SRCS,
+    visibility = ["//tools/boss/engine/service-fixture-adapters:__pkg__"],
+)
+
 DEPS = [
     "//tools/boss/protocol",
     "//tools/boss/engine/rpc-handler-context",
