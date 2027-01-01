@@ -470,9 +470,10 @@ enum LiveStatusAction {
 #[derive(Subcommand, Debug)]
 enum DispatchAction {
     /// Show or set the eight-way driver traffic split. 0% is off for allocated work.
-    /// The OpenRouter share applies among small coding tasks only (implementing
-    /// or revising code at trivial or small effort with standard reasoning), so
-    /// 5% means about 5% of those, not of all work.
+    /// The OpenRouter share applies among small coding tasks and small
+    /// revisions of implementation tasks only (standard reasoning, trivial or
+    /// small effort, excluding CI fixes and conflict repairs), so 5% means
+    /// about 5% of those, not of all work.
     TrafficSplit {
         /// Set the eight-way split, e.g. `--set grok=10,claude=60,codex=30,agy=0,agy-3p=0`.
         #[arg(long, value_name = "DRIVER=PCT,...", conflicts_with_all = ["grok", "claude", "codex", "agy", "agy_3p", "kiro", "bedrock", "openrouter"])]
@@ -497,7 +498,7 @@ enum DispatchAction {
         /// Set the Bedrock share percentage (omitted drivers default to 0).
         #[arg(long)]
         bedrock: Option<u8>,
-        /// Set the OpenRouter share percentage, of small coding tasks only (omitted drivers default to 0).
+        /// Set the OpenRouter share percentage, of small coding tasks and small revisions only (omitted drivers default to 0).
         #[arg(long)]
         openrouter: Option<u8>,
         /// Set one driver's level (`off`, `a_little`, `normal`, `a_lot`), e.g. `--level grok=a_lot`.

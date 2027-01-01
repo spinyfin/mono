@@ -4,7 +4,8 @@
 //! 100 — decides how work that dispatches on its own row's driver is divided
 //! among the `grok`, `claude`, `codex`, `agy`, `agy-3p`, `kiro`, `bedrock`, and
 //! `openrouter` shares. Kiro, Bedrock and OpenRouter default to zero allocated
-//! traffic. OpenRouter's share is offered to small coding work only (see
+//! traffic. OpenRouter's share is offered to small coding work and small
+//! revisions of implementation tasks only (see
 //! [`openrouter_eligibility`]), so it is a fraction of that work rather than of
 //! all of it. This generalises the earlier
 //! single Codex percentage; see [`boss_protocol::DriverTrafficSplit`]
