@@ -4,7 +4,7 @@
 use std::fs;
 
 use super::home::{KiroRuntimeState, reclaim_kiro_run};
-use super::integrity::{INTEGRITY_MANIFEST_FILENAME, read_manifest, verify_workspace_scopes, workspace_root_key};
+use super::integrity::{INTEGRITY_MANIFEST_FILENAME, read_manifest, verify_workspace_scopes};
 use super::tests::{KiroTestFixture, assert_python_gate_rejects, python_gate_output};
 use super::{KIRO_SONNET_MODEL, KiroDriver};
 use crate::{AgentDriver, SpawnRequest};
