@@ -2029,6 +2029,7 @@ impl WorkDb {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut pending = PendingEvents::new();
+        crate::explicit_start_requester::take_back_from_unfinished_run(&tx, execution_id)?;
         tx.execute("UPDATE work_runs SET status='cancelled', finished_at=?2, error_text=?3 WHERE execution_id=?1 AND finished_at IS NULL",
             params![execution_id, now_string(), wait.to_string()])?;
         tx.execute(

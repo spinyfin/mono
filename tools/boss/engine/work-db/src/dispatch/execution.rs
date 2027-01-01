@@ -210,6 +210,7 @@ impl WorkDb {
             // guard count by it. Overwrite only unattributed or reconcile rows.
             // Record the board start so supersede can see it on that stamp.
             stamp_owner_or_board_start(tx, &execution.id)?;
+            crate::explicit_start_requester::record(tx, &execution, &actor)?;
             let mut allocation_refusal = None;
             let claimed = if execution.status == ExecutionStatus::Ready {
                 match crate::dispatch_claim::claim_execution_in_tx(tx, pending, &execution.id) {
@@ -305,6 +306,7 @@ impl WorkDb {
             return Ok(false);
         }
         let mut pending = PendingEvents::new();
+        crate::explicit_start_requester::clear(&tx, execution_id)?;
         match rollback {
             BoardExecutionRollback::CancelNew | BoardExecutionRollback::CancelUnclaimedNew => {
                 executions_runs::cancel_execution_in_tx(

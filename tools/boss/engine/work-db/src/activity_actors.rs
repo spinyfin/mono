@@ -5,10 +5,10 @@ use std::collections::HashSet;
 
 use anyhow::Result;
 use boss_engine_storage_values::work_item_history::{
-    ActivityActorFacts, ActivityCoordinatorCreation, ActivityFeedSnapshot, ActivityPrRun, ActivityReviewRun,
-    ActivityRunRecord, HistoryAuditRow, START_EXECUTION_RUN_BASIS,
+    ActivityActorFacts, ActivityCoordinatorCreation, ActivityCoordinatorStart, ActivityFeedSnapshot, ActivityPrRun,
+    ActivityReviewRun, ActivityRunRecord, HistoryAuditRow, START_EXECUTION_RUN_BASIS,
 };
-use boss_protocol::ActivityActorRun;
+use boss_protocol::{ActivityActorRun, StatusActor};
 use rusqlite::{Connection, Row, params};
 use serde_json::Value;
 
@@ -18,14 +18,29 @@ use crate::WorkDb;
 const AUTHORING_KINDS: &str = "'chore_implementation', 'task_implementation', 'investigation_implementation', \
      'revision_implementation', 'ci_remediation', 'conflict_resolution', 'product_design', 'project_design'";
 
-/// A live run is kept even before its launch evidence is written. A cancelled
-/// run counts only when the launch path recorded evidence for it, so a run
-/// closed by `defer_provider_launch` never reaches an Activity entry.
-const RUN_REACHED_WORKER: &str = "(r.status != 'cancelled' OR EXISTS (
-    SELECT 1 FROM worker_launch_evidence le
-    WHERE le.execution_id = e.id
-      AND (le.run_id = r.id OR le.run_id IS NULL)
-))";
+/// A run that reached a worker: live, or cancelled only after launch evidence
+/// was written. `run` is the alias of the `work_runs` row; the query must join
+/// `work_executions` as `e`.
+fn run_reached_worker(run: &str) -> String {
+    format!(
+        "({run}.status != 'cancelled' OR EXISTS (
+            SELECT 1 FROM worker_launch_evidence le
+            WHERE le.execution_id = e.id
+              AND (le.run_id = {run}.id OR le.run_id IS NULL)
+        ))"
+    )
+}
+
+/// A run closed by `defer_provider_launch` before it reached a worker.
+fn run_cancelled_before_launch(run: &str) -> String {
+    format!(
+        "({run}.status = 'cancelled' AND NOT EXISTS (
+            SELECT 1 FROM worker_launch_evidence le
+            WHERE le.execution_id = e.id
+              AND (le.run_id = {run}.id OR le.run_id IS NULL)
+        ))"
+    )
+}
 
 impl WorkDb {
     /// The recorded runs and creators behind the feed events named by
@@ -75,6 +90,7 @@ impl WorkDb {
             pr_runs: pr_runs(&conn, &family_ids, &pr_urls)?,
             review_runs: review_runs(&conn, &batch_ids)?,
             coordinator_created: coordinator_created(&conn, &created_items)?,
+            coordinator_started: coordinator_started(&conn, &started_items)?,
         })
     }
 }
@@ -92,10 +108,12 @@ fn json_set(values: impl Iterator<Item = String>) -> String {
 
 /// Reads the run columns every query here selects first.
 fn run_record(row: &Row<'_>) -> rusqlite::Result<ActivityRunRecord> {
+    let created_at = row.get(2)?;
     Ok(ActivityRunRecord {
         persona: row.get(0)?,
         agent_type: row.get(1)?,
-        created_at: row.get(2)?,
+        created_at,
+        started_at: created_at,
         source: ActivityActorRun {
             work_item_id: row.get(3)?,
             execution_id: row.get(4)?,
@@ -104,20 +122,68 @@ fn run_record(row: &Row<'_>) -> rusqlite::Result<ActivityRunRecord> {
     })
 }
 
+fn started_run_record(row: &Row<'_>) -> rusqlite::Result<ActivityRunRecord> {
+    let mut run = run_record(row)?;
+    run.started_at = row.get(6)?;
+    Ok(run)
+}
+
 fn started_runs(conn: &Connection, work_item_ids: &str) -> Result<Vec<ActivityRunRecord>> {
+    let reached_worker = run_reached_worker("r");
+    let first_cancelled = run_cancelled_before_launch("first_attempt");
+    let previous_reached_worker = run_reached_worker("previous");
     let mut stmt = conn.prepare_cached(&format!(
-        "SELECT r.persona, e.driver, CAST(r.created_at AS INTEGER), e.work_item_id, e.id, r.id
+        "SELECT r.persona, e.driver, CAST(r.created_at AS INTEGER), e.work_item_id, e.id, r.id,
+                CAST(COALESCE(
+                    (SELECT MIN(CAST(first_attempt.created_at AS INTEGER))
+                     FROM work_runs first_attempt
+                     WHERE first_attempt.execution_id = e.id
+                       AND (CAST(first_attempt.created_at AS INTEGER), first_attempt.rowid)
+                           < (CAST(r.created_at AS INTEGER), r.rowid)
+                       AND {first_cancelled}
+                       AND NOT EXISTS (
+                           SELECT 1 FROM work_runs previous
+                           WHERE previous.execution_id = e.id
+                             AND (CAST(previous.created_at AS INTEGER), previous.rowid)
+                                 < (CAST(r.created_at AS INTEGER), r.rowid)
+                             AND {previous_reached_worker}
+                       )),
+                    CAST(r.created_at AS INTEGER)
+                ) AS INTEGER)
          FROM work_executions e
          JOIN work_runs r ON r.execution_id = e.id
          WHERE e.work_item_id IN (SELECT value FROM json_each(?1))
            AND e.kind NOT IN ('pr_review', 'pr_review_guide', 'answer_agent')
            AND r.persona IS NOT NULL
-           AND {RUN_REACHED_WORKER}"
+           AND {reached_worker}"
     ))?;
     let runs = stmt
-        .query_map(params![work_item_ids], run_record)?
+        .query_map(params![work_item_ids], started_run_record)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(runs)
+}
+
+fn coordinator_started(conn: &Connection, work_item_ids: &str) -> Result<Vec<ActivityCoordinatorStart>> {
+    let background = StatusActor::BgCoordinator.as_str();
+    let mut stmt = conn.prepare_cached(
+        "SELECT r.id, r.start_requester
+         FROM work_executions e
+         JOIN work_runs r ON r.execution_id = e.id
+         WHERE e.work_item_id IN (SELECT value FROM json_each(?1))
+           AND r.start_requester IN (?2, ?3)",
+    )?;
+    let starts = stmt
+        .query_map(
+            params![work_item_ids, boss_protocol::LAST_STATUS_ACTOR_BOSS, background],
+            |row| {
+                Ok(ActivityCoordinatorStart {
+                    run_id: row.get(0)?,
+                    background: row.get::<_, String>(1)? == background,
+                })
+            },
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(starts)
 }
 
 fn pr_runs(conn: &Connection, work_item_ids: &str, pr_urls: &str) -> Result<Vec<ActivityPrRun>> {
@@ -150,6 +216,7 @@ fn pr_runs(conn: &Connection, work_item_ids: &str, pr_urls: &str) -> Result<Vec<
 /// Runs of every attempt, newest attempt first, so the feed can pick the one
 /// that was running at the entry's time.
 fn review_runs(conn: &Connection, batch_ids: &str) -> Result<Vec<ActivityReviewRun>> {
+    let reached_worker = run_reached_worker("r");
     let mut stmt = conn.prepare_cached(&format!(
         "SELECT r.persona, e.driver, CAST(r.created_at AS INTEGER), e.work_item_id, e.id, r.id,
                 m.batch_id, m.role, m.status = 'reported'
@@ -158,7 +225,7 @@ fn review_runs(conn: &Connection, batch_ids: &str) -> Result<Vec<ActivityReviewR
          JOIN work_runs r ON r.execution_id = e.id
          WHERE m.batch_id IN (SELECT value FROM json_each(?1))
            AND r.persona IS NOT NULL
-           AND {RUN_REACHED_WORKER}
+           AND {reached_worker}
          ORDER BY m.batch_id, m.role, m.attempt DESC, CAST(r.created_at AS INTEGER) DESC, r.rowid DESC"
     ))?;
     let runs = stmt
@@ -426,6 +493,23 @@ mod tests {
         let chore = create_test_chore(&db, &product.id, "Deferred start");
         let execution = create_ready_chore_execution(&db, chore.id.clone());
         let cancelled = start_run(&db, &execution.id);
+        let first_created_at: i64 = db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT CAST(created_at AS INTEGER) FROM work_runs WHERE id = ?1",
+                params![cancelled],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let original_start = first_created_at - 60;
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_runs SET created_at = ?2 WHERE id = ?1",
+                params![cancelled, original_start.to_string()],
+            )
+            .unwrap();
         let wait = DriverAllocationWait::builder()
             .drivers(vec!["claude".to_owned()])
             .until_epoch_s(2_000_000_000)
@@ -440,6 +524,71 @@ mod tests {
         };
         assert_eq!(run.source.run_id, launched);
         assert_ne!(run.source.run_id, cancelled);
+        // The replacement is matched to the Started row written for the
+        // cancelled attempt, even though it was created a minute later.
+        assert_eq!(run.started_at, original_start);
+        assert!(run.created_at > run.started_at);
+    }
+
+    #[test]
+    fn a_later_automatic_run_does_not_inherit_the_deferred_start_time() {
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        let chore = create_test_chore(&db, &product.id, "Deferred then automatic");
+        let execution = create_ready_chore_execution(&db, chore.id.clone());
+        let cancelled = start_run(&db, &execution.id);
+        let original_start: i64 = db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT CAST(created_at AS INTEGER) FROM work_runs WHERE id = ?1",
+                params![cancelled],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+            - 120;
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_runs SET created_at = ?2 WHERE id = ?1",
+                params![cancelled, original_start.to_string()],
+            )
+            .unwrap();
+        let wait = DriverAllocationWait::builder()
+            .drivers(vec!["claude".to_owned()])
+            .until_epoch_s(2_000_000_000)
+            .build();
+        db.defer_provider_launch(&execution.id, &wait).unwrap();
+        let replacement = start_run(&db, &execution.id);
+        {
+            let conn = db.connect().unwrap();
+            conn.execute(
+                "UPDATE work_runs SET status = 'completed', finished_at = '1' WHERE id = ?1",
+                params![replacement],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE work_executions SET status = 'ready' WHERE id = ?1",
+                params![execution.id],
+            )
+            .unwrap();
+        }
+        let automatic = start_run(&db, &execution.id);
+        let snapshot = db.activity_feed_snapshot(None, 100, 1000).unwrap();
+        let facts = facts_for(&db, &snapshot);
+        let replacement = facts
+            .started_runs
+            .iter()
+            .find(|run| run.source.run_id == replacement)
+            .expect("replacement run");
+        let automatic = facts
+            .started_runs
+            .iter()
+            .find(|run| run.source.run_id == automatic)
+            .expect("later automatic run");
+        assert_eq!(replacement.started_at, original_start);
+        assert_eq!(automatic.started_at, automatic.created_at);
+        assert_ne!(automatic.started_at, original_start);
     }
 
     #[test]

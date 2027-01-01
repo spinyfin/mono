@@ -98,8 +98,13 @@ pub struct WorkItemHistorySnapshot {
 pub struct ActivityRunRecord {
     pub persona: String,
     pub agent_type: Option<String>,
-    /// Epoch seconds.
+    /// Epoch seconds when the run was created.
     pub created_at: i64,
+    /// Epoch seconds of the Started entry this run belongs to. Usually this
+    /// is `created_at`; a run that replaced a launch deferred before reaching
+    /// a worker carries the first cancelled attempt's `created_at`, so the
+    /// Started row written for that attempt can still find its worker.
+    pub started_at: i64,
     pub source: boss_protocol::ActivityActorRun,
 }
 
@@ -110,7 +115,9 @@ pub struct ActivityPrRun {
     pub run: ActivityRunRecord,
 }
 
-/// The latest run of one review-batch member.
+/// One run of a review-batch member. The list these sit in holds all launched
+/// runs of every attempt, newest attempt first within a batch and role, so
+/// the reader must pick the run that was current at the time it is showing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActivityReviewRun {
     pub batch_id: String,
@@ -127,16 +134,27 @@ pub struct ActivityCoordinatorCreation {
     pub background: bool,
 }
 
+/// A run that a coordinator's explicit start request caused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivityCoordinatorStart {
+    pub run_id: String,
+    /// The background coordinator, not the one in the chat.
+    pub background: bool,
+}
+
 /// What the database records about who was behind a page of Activity rows.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ActivityActorFacts {
-    /// Runs of the items that a page shows as started.
+    /// Runs of the items that a page shows as started. A replacement for a
+    /// deferred pre-launch attempt carries that attempt's `started_at`.
     pub started_runs: Vec<ActivityRunRecord>,
     /// Oldest run first.
     pub pr_runs: Vec<ActivityPrRun>,
     pub review_runs: Vec<ActivityReviewRun>,
     /// Work items whose recorded creator is either coordinator.
     pub coordinator_created: Vec<ActivityCoordinatorCreation>,
+    /// Those of `started_runs` that a coordinator asked for.
+    pub coordinator_started: Vec<ActivityCoordinatorStart>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, bon::Builder)]

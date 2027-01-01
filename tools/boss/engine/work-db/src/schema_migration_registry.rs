@@ -383,6 +383,10 @@ pub(super) fn all() -> Vec<Migration> {
             apply: churn_split_exemption::migrate,
         },
         Migration {
+            id: explicit_start_requester::MIGRATION_ID.into(),
+            apply: explicit_start_requester::migrate,
+        },
+        Migration {
             id: host_timing::BRACKET_END_INDEX_MIGRATION_ID.into(),
             apply: host_timing::migrate_bracket_end_idx,
         },

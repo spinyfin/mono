@@ -442,7 +442,8 @@ struct ActivityFeedState {
     /// Same-id pages can change actor payloads without a new ledger id.
     /// Keep order, pagination and the scroll pin; only replace the rows.
     private mutating func applyUpdatedPayloads(_ page: ActivityFeedPage) {
-        let incoming = Dictionary(uniqueKeysWithValues: page.events.map { ($0.id, $0) })
+        let incoming = Dictionary(
+            page.events.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var changed = false
         let updated = events.map { event -> ActivityFeedEvent in
             guard let next = incoming[event.id], next != event else { return event }

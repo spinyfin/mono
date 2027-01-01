@@ -855,6 +855,7 @@ mod exec_status_helpers;
 mod exec_tail;
 mod execution;
 mod explicit_start_queue;
+mod explicit_start_requester;
 mod family_outcomes;
 mod feedback_target;
 pub mod file_count_allowance;

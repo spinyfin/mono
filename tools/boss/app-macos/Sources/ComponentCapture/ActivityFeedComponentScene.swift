@@ -7,6 +7,19 @@ enum ActivityFeedFixtures {
 
     static let pullRequestBase = "https://github.com/spinyfin/mono/pull/"
 
+    /// A Started entry for an execution. `coordinator` puts Picard ahead of
+    /// the worker when the coordinator asked for the start.
+    static func startedWork(at epoch: Int64, coordinator: Bool) -> ActivityFeedEvent {
+        let item = Item(id: "task_retry", shortID: 5602, name: "Add a retry around artifact upload")
+        let worker = ActivityActor(name: "Data", role: "did the work", agentType: "claude")
+        let actors = coordinator
+            ? [ActivityActor(name: "Picard", role: "started it as the coordinator"), worker]
+            : [worker]
+        return event(
+            ledger: 132, kind: "work_item_started", title: "Started work", item: item,
+            at: epoch, actors: actors)
+    }
+
     struct Item {
         let id: String
         let shortID: Int64
@@ -63,8 +76,7 @@ enum ActivityFeedFixtures {
                   actors: [ActivityActor(name: "Data", role: "did the work", agentType: "claude")]),
             event(ledger: 134, kind: "work_item_failed", title: "Work failed", item: flaky, at: at(14, 12), importance: "key"),
             event(ledger: 133, kind: "merge_ended", title: "Merge intent cleared", item: docs, at: at(13, 40), importance: "key"),
-            event(ledger: 132, kind: "work_item_started", title: "Started work", item: retry, at: at(11, 5),
-                  actors: [ActivityActor(name: "Data", role: "did the work", agentType: "claude")]),
+            startedWork(at: at(11, 5), coordinator: true),
             event(ledger: 131, kind: "work_item_created", title: "Created", item: retry, at: at(10, 48),
                   actors: [ActivityActor(name: "Picard", role: "filed it as the coordinator")]),
             event(ledger: 130, kind: "pr_opened", title: "Pull request opened: PR #5612", item: cache,
@@ -211,7 +223,8 @@ enum ActivityFeedComponentScene {
         defaultSize: defaultSize,
         states: [
             "busy-day", "reported-titles", "single", "empty", "error", "filtered", "all-products", "new-events",
-            "disabled", "question-decisions", "expanded", "expanded-plain",
+            "disabled", "question-decisions", "expanded", "expanded-plain", "started-worker-only",
+            "started-coordinator",
         ],
         makeView: { context in
             AnyView(makeView(state: context.state ?? "busy-day", size: context.size))
@@ -277,6 +290,14 @@ enum ActivityFeedComponentScene {
             var plain = busy[3]
             plain.actors = []
             return ActivityFeedFixtures.loaded([plain])
+        case "started-worker-only":
+            return ActivityFeedFixtures.loaded([
+                ActivityFeedFixtures.startedWork(at: ActivityFeedFixtures.today(11 * 3600 + 5 * 60), coordinator: false)
+            ])
+        case "started-coordinator":
+            return ActivityFeedFixtures.loaded([
+                ActivityFeedFixtures.startedWork(at: ActivityFeedFixtures.today(11 * 3600 + 5 * 60), coordinator: true)
+            ])
         case "disabled":
             var off = ActivityFeedState()
             let key = off.filters.requestKey(selectedProductID: ActivityFeedFixtures.boss.id)
