@@ -1407,20 +1407,31 @@ async fn submit_merge_request_at_head(
     if executor.hold_before_submit(candidate, head).await {
         return Ok(StandingSubmit::HeldForBaseUpdate);
     }
-    db.observe_merge_lifecycle(&candidate.work_item_id, MergeLedgerEvent::MergeAttempted, basis);
     Ok(StandingSubmit::Submitted(
-        executor.execute_matching_head(&candidate.pr_url, Some(head)).await?,
+        submit_head_now(db, candidate, executor, head, basis).await?,
     ))
+}
+
+/// Submit `head` without consulting `hold_before_submit`. Queue-failure
+/// requeue uses this so the failed head goes back unchanged.
+async fn submit_head_now(
+    db: &WorkDb,
+    candidate: &PendingMergeCheck,
+    executor: &dyn DirectMergeExecutor,
+    head: &str,
+    basis: &str,
+) -> anyhow::Result<DirectMergeSuccess> {
+    db.observe_merge_lifecycle(&candidate.work_item_id, MergeLedgerEvent::MergeAttempted, basis);
+    executor.execute_matching_head(&candidate.pr_url, Some(head)).await
 }
 
 /// Put the head of a failed merge-queue construction back into the queue once,
 /// under the person's still-active merge request.
 ///
-/// `HeldForBaseUpdate` means a base update now owns the next submission and
-/// the standing request will continue after it. `NoActiveRequest` means there
-/// is nothing safe to submit. An error means GitHub was called and did not
-/// accept, or an accepted merge could not be recorded, so the caller must fall
-/// back to the ordinary repair path without leaving the PR stranded.
+/// `NoActiveRequest` means there is nothing safe to submit. An error means
+/// GitHub was called and did not accept, or an accepted merge could not be
+/// recorded, so the caller must fall back to the ordinary repair path without
+/// leaving the PR stranded.
 pub(crate) async fn requeue_after_queue_failure(
     db: &WorkDb,
     candidate: &PendingMergeCheck,
@@ -1440,10 +1451,17 @@ pub(crate) async fn requeue_after_queue_failure(
     let prior_github = db
         .get_active_github_merge_intent(&candidate.work_item_id, &candidate.pr_url)?
         .map(|github| github.id);
-    let accepted = match submit_merge_request_at_head(db, candidate, executor, head, "merge_queue_requeue").await? {
-        StandingSubmit::HeldForBaseUpdate => return Ok(QueueRequeueSubmission::HeldForBaseUpdate),
-        StandingSubmit::Submitted(accepted) => accepted,
-    };
+    let result = submit_head_now(db, candidate, executor, head, "merge_queue_requeue").await;
+    let _failure = result.as_ref().err().map(|err| {
+        crate::merge_when_ready::FailedMergeObservation::new(
+            db,
+            candidate,
+            err,
+            Some(head),
+            "merge_queue_requeue_error",
+        )
+    });
+    let accepted = result?;
     match db.record_merge_queue_requeue_rearm(&intent.id, &accepted.head_sha) {
         Ok(MergeIntentRearm::Recorded { .. } | MergeIntentRearm::Superseded) => Ok(QueueRequeueSubmission::Submitted),
         Ok(MergeIntentRearm::Ended) => {

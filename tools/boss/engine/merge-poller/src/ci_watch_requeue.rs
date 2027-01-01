@@ -91,6 +91,21 @@ fn event_is_later(row: &MergeQueueRequeue, event_created_at: Option<&str>, event
     }
 }
 
+/// True when this observation is already answered by the head's durable
+/// requeue row, so the poller can skip fetching CI evidence. Pending
+/// recovery, failed-requeue repairs, and later second failures still go
+/// through.
+pub(crate) fn requeue_row_answers_event(
+    row: &MergeQueueRequeue,
+    event_created_at: Option<&str>,
+    event_key: &str,
+) -> bool {
+    if matches!(row.status.as_str(), "pending" | "requeue_failed") {
+        return false;
+    }
+    !event_is_later(row, event_created_at, event_key)
+}
+
 /// Whether the claimed requeue is actually live: GitHub reports the PR back in
 /// the queue, or the merge-intent ledger holds an active submission for this
 /// head. The stored card is only used when no live probe was available.
@@ -411,24 +426,6 @@ async fn maybe_requeue_after_queue_failure(
                 "ci_watch: requeued the unchanged PR head after its first merge-queue CI failure",
             );
             QueueRequeueOutcome::Requeued
-        }
-        Ok(crate::queue_ci_contract::QueueRequeueSubmission::HeldForBaseUpdate) => {
-            if let Err(err) =
-                work_db.mark_merge_queue_requeue_held(&row.id, "the request's base is being updated first")
-            {
-                tracing::warn!(
-                    work_item_id = %candidate.work_item_id,
-                    ?err,
-                    "ci_watch: could not record the held merge-queue requeue",
-                );
-            }
-            tracing::info!(
-                work_item_id = %candidate.work_item_id,
-                pr_url = %candidate.pr_url,
-                pr_head_sha,
-                "ci_watch: the merge-queue requeue waits for the request's base update",
-            );
-            QueueRequeueOutcome::AlreadyHandled
         }
         Ok(crate::queue_ci_contract::QueueRequeueSubmission::NoActiveRequest) => {
             let message = "the merge request was not submitted".to_owned();
