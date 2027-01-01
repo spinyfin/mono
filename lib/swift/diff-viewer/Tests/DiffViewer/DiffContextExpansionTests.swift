@@ -168,12 +168,36 @@ final class DiffContextExpansionViewTests: XCTestCase {
                 charactersIgnoringModifiers: characters, isARepeat: false, keyCode: 0))
             view.keyDown(with: event)
         }
+        func hasVisibleRevealedRow() -> Bool {
+            guard let model = view.model else { return false }
+            let clip = view.scrollView.contentView.bounds
+            let covered = view.stickyHeader.isHidden ? 0 : model.metrics.fileHeaderHeight
+            let visibleTop = clip.minY + covered
+            let visibleBottom = clip.maxY
+            return (0..<model.rowCount(inFile: 0)).contains { index in
+                let position = DiffRowPosition(file: 0, row: index)
+                guard case .expandedContext = model[position] else { return false }
+                let rowTop = model.offset(of: position)
+                let rowBottom = rowTop + model.height(of: position)
+                return rowBottom > visibleTop && rowTop < visibleBottom
+            }
+        }
+
+        // Start at the second hunk so `=` and `*` open lines above the anchored hunk.
+        view.showNextHunk(nil)
+        view.showNextHunk(nil)
+        view.layoutSubtreeIfNeeded()
         try press("=")
         XCTAssertEqual(view.model?.expansion(ofFile: 0)?.isExpanded, true)
+        XCTAssertTrue(hasVisibleRevealedRow(), "expected a revealed row below the sticky header after '='")
         try press("-")
         XCTAssertEqual(view.model?.expansion(ofFile: 0)?.isExpanded, false)
+        view.showNextHunk(nil)
+        view.showNextHunk(nil)
+        view.layoutSubtreeIfNeeded()
         try press("*")
         XCTAssertEqual(view.model?.expansion(ofFile: 0)?.isExpanded, true)
+        XCTAssertTrue(hasVisibleRevealedRow(), "expected a revealed row below the sticky header after '*'")
     }
 
     func testAPatchWithNoProviderShowsNoExpandControl() async throws {
@@ -446,7 +470,9 @@ final class DiffContextExpansionViewTests: XCTestCase {
             })
             XCTAssertEqual(top(view) + afterN.metrics.fileHeaderHeight,
                            afterN.offset(of: DiffRowPosition(file: 0, row: hunkRow)), accuracy: 2)
-            try press(view, "*")
+            // Direct `expandContext` keeps the top row pinned; keyboard `*` scrolls
+            // to reveal the opened lines below the sticky header.
+            XCTAssertTrue(view.expandContext(.all, file: 0, gap: 1))
             let afterStar = try XCTUnwrap(view.model)
             XCTAssertFalse((0..<afterStar.rowCount(inFile: 0)).contains {
                 afterStar[DiffRowPosition(file: 0, row: $0)] == .hunkHeader(hunk: 1)

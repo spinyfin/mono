@@ -93,9 +93,12 @@ public final class DiffNSView: NSView {
         didSet {
             canvas.layoutModel = model
             stickyHeader.layoutModel = model
-            canvas.dismissAnnotations(.geometryChanged)
+            if !suppressAnnotationDismissal {
+                canvas.dismissAnnotations(.geometryChanged)
+            }
         }
     }
+    private var suppressAnnotationDismissal = false
     /// Kept while the offset stays put, so a file too near the end to reach the
     /// top still counts as visible after it is asked for.
     var request: (file: Int, offset: CGFloat)?
@@ -764,7 +767,16 @@ public final class DiffNSView: NSView {
 
     /// Rebuilds one file's rows and keeps the line under the sticky header, and
     /// the selection, where they were.
-    func mutateLayoutKeepingPlace(_ change: (inout DiffLayout) -> Void) {
+    ///
+    /// When `isBackgroundContextUpdate` is true and `file` is given, only that
+    /// file's cached lines are dropped (unless `numberDigits` changed), and
+    /// annotations are dismissed and accessibility elements are reset only when
+    /// that file sits in or above the visible area.
+    func mutateLayoutKeepingPlace(
+        file: Int? = nil,
+        isBackgroundContextUpdate: Bool = false,
+        _ change: (inout DiffLayout) -> Void
+    ) {
         guard var model else { return }
         let clip = scrollView.contentView.bounds
         let top = model.position(atOffset: clip.minY + canvas.coveredHeight)
@@ -782,15 +794,36 @@ public final class DiffNSView: NSView {
         let dragOrigin = canvas.drag?.origin
         let previous = model
         change(&model)
-        canvas.cache.removeAll()
-        self.model = model
+        let digitsChanged = model.numberDigits != previous.numberDigits
+        let affectsVisibleArea: Bool
+        if let file, !digitsChanged {
+            affectsVisibleArea = file < previous.fileCount && previous.fileTop(file) < clip.maxY
+        } else {
+            affectsVisibleArea = true
+        }
+        if let file, !digitsChanged {
+            canvas.cache.removeLines(inFile: file)
+        } else {
+            canvas.cache.removeAll()
+        }
+        if isBackgroundContextUpdate && !affectsVisibleArea {
+            suppressAnnotationDismissal = true
+            self.model = model
+            suppressAnnotationDismissal = false
+        } else {
+            self.model = model
+        }
         if let selection { canvas.selection = previous.remapped(selection, onto: model) }
         if var drag = canvas.drag, let origin = dragOrigin,
            let remapped = previous.remapped(origin, onto: model) {
             drag.origin = remapped
             canvas.drag = drag
         }
-        canvas.resetAccessibility()
+        if let file, !digitsChanged {
+            canvas.resetAccessibility(inFile: file, notify: affectsVisibleArea || !isBackgroundContextUpdate)
+        } else {
+            canvas.resetAccessibility()
+        }
         reposition {
             updateGeometry()
             guard let topAnchor, let inset, let current = self.model,
@@ -814,14 +847,14 @@ public final class DiffNSView: NSView {
     @discardableResult
     package func expandContext(_ amount: DiffContextExpand, file: Int, gap: Int) -> Bool {
         guard model?.expansion(ofFile: file) != nil else { return false }
-        mutateLayoutKeepingPlace { $0.expandContext(amount, file: file, gap: gap) }
+        mutateLayoutKeepingPlace(file: file) { $0.expandContext(amount, file: file, gap: gap) }
         return true
     }
 
     @discardableResult
     package func resetContext(file: Int) -> Bool {
         guard model?.expansion(ofFile: file)?.isExpanded == true else { return false }
-        mutateLayoutKeepingPlace { $0.resetContext(file: file) }
+        mutateLayoutKeepingPlace(file: file) { $0.resetContext(file: file) }
         return true
     }
 

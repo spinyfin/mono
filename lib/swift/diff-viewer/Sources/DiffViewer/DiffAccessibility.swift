@@ -226,6 +226,14 @@ extension DiffCanvasView {
         accessibilityElements = [:]
         NSAccessibility.post(element: self, notification: .layoutChanged)
     }
+
+    /// Drops cached elements for one file without disturbing unaffected files.
+    func resetAccessibility(inFile file: Int, notify: Bool) {
+        accessibilityElements = accessibilityElements.filter { $0.key.file != file }
+        if notify {
+            NSAccessibility.post(element: self, notification: .layoutChanged)
+        }
+    }
 }
 
 extension StickyHeaderView {

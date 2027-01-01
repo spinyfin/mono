@@ -204,7 +204,7 @@ final class SyntaxStore {
                 }
             }
         }
-        if !gotBase, sides == .old, wantsContext(forFile: file) {
+        if !gotBase, sides == .old, wantsContext(forFile: file), records[file]?.publishedContext != true {
             onUpdate?(.contextUnavailable(file: file))
         }
         startJobs()
@@ -254,7 +254,7 @@ final class SyntaxStore {
         case .rejected:
             onUpdate?(.rejected(file: file))
         case .failed:
-            if wantsContext(forFile: file) {
+            if wantsContext(forFile: file), records[file]?.publishedContext != true {
                 onUpdate?(.contextUnavailable(file: file))
             }
         }

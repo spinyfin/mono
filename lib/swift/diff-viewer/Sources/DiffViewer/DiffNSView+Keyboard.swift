@@ -68,6 +68,8 @@ extension DiffNSView: NSUserInterfaceValidations {
     private func expandNearestGap(all: Bool) {
         guard let model, let row = keyboardContextRow else { return }
         guard let target = model.nearestContextGap(at: row) else { return }
+        let before = model.expansion(ofFile: target.file)?.revealed[target.gap]
+        let anchor = model.anchor(of: row)
         let chosen: DiffContextExpand
         if all {
             chosen = .all
@@ -86,6 +88,62 @@ extension DiffNSView: NSUserInterfaceValidations {
             }
         }
         expandContext(chosen, file: target.file, gap: target.gap)
+        revealExpandedLines(inFile: target.file, gap: target.gap, before: before, anchor: anchor)
+    }
+
+    /// Scrolls up when a keyboard expansion inserted all of its new lines above
+    /// the sticky header, keeping the anchored row on screen when possible.
+    private func revealExpandedLines(inFile file: Int, gap: Int, before: DiffGapReveal?, anchor: DiffRowAnchor) {
+        guard let before,
+              let model = self.model,
+              let expansion = model.expansion(ofFile: file),
+              expansion.gaps.indices.contains(gap),
+              expansion.revealed.indices.contains(gap) else { return }
+        let gapInfo = expansion.gaps[gap]
+        let after = expansion.revealed[gap]
+        let newOffsets: Range<Int>
+        if after.fromAbove > before.fromAbove {
+            newOffsets = before.fromAbove..<(gapInfo.count - before.fromBelow)
+        } else if after.fromBelow > before.fromBelow {
+            newOffsets = (gapInfo.count - after.fromBelow)..<(gapInfo.count - before.fromBelow)
+        } else {
+            return
+        }
+        guard !newOffsets.isEmpty else { return }
+
+        var firstNew: DiffRowPosition?
+        var lastNew: DiffRowPosition?
+        for index in 0..<model.rowCount(inFile: file) {
+            let position = DiffRowPosition(file: file, row: index)
+            guard case let .expandedContext(rowGap, offset) = model[position],
+                  rowGap == gap, newOffsets.contains(offset) else { continue }
+            if firstNew == nil { firstNew = position }
+            lastNew = position
+        }
+        guard let firstNew, let lastNew else { return }
+
+        let clip = scrollView.contentView.bounds
+        let covered = stickyHeader.isHidden ? 0 : model.metrics.fileHeaderHeight
+        let visibleTop = clip.minY + covered
+        let revealedTop = model.offset(of: firstNew)
+        let revealedBottom = model.offset(of: lastNew) + model.height(of: lastNew)
+        guard revealedBottom <= visibleTop + 0.5 else { return }
+
+        let visibleHeight = max(0, clip.height - covered)
+        let previewHeight = max(model.metrics.lineHeight * 3, visibleHeight / 2)
+        let revealHeight = revealedBottom - revealedTop
+        var targetY = revealedBottom - covered - min(revealHeight, previewHeight)
+        let maxForRevealed = model.offset(of: lastNew) - covered
+        targetY = min(targetY, maxForRevealed)
+
+        if let anchorRow = model.position(of: anchor) {
+            let anchorBottom = model.offset(of: anchorRow) + model.height(of: anchorRow)
+            let maxForAnchor = anchorBottom - clip.height
+            if maxForAnchor <= maxForRevealed {
+                targetY = max(targetY, maxForAnchor)
+            }
+        }
+        scrollClip(toY: clamped(targetY))
     }
 
     private func resetCurrentFileContext() {

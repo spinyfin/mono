@@ -23,12 +23,10 @@ package struct DiffLayout {
     private var rejected: Set<Int> = []
     private var projection: DiffRowProjection
     private var heights: DiffHeightIndex
-    private struct WrapCacheKey: Hashable {
-        let byteStart: Int
-        let byteEnd: Int
-        // Initial layout uses greatestFiniteMagnitude until the view has a
-        // viewport. Keep that valid width representable without an Int conversion.
-        let width: CGFloat
+    private enum WrapCacheKey: Hashable {
+        case patch(byteStart: Int, byteEnd: Int, width: CGFloat)
+        // File-buffer line key kept separate from patch byte ranges.
+        case expanded(side: DiffSide, lineNumber: Int, width: CGFloat)
     }
 
     /// Per-file revealed context. Missing means the file has no expand control.
@@ -448,12 +446,19 @@ package struct DiffLayout {
             if raw.isEmpty || LineText.fitsSingleLineASCII(raw, advance: metrics.advance, width: width) {
                 return 1
             }
+            let key: WrapCacheKey
             if expandedBytes != nil {
-                return LineText.wrapCount(LineText(raw).string, font: metrics.font,
-                                          tabInterval: metrics.tabInterval, width: width)
+                let cacheSide: DiffSide = side ?? (line.kind == .deletion ? .old : .new)
+                guard let lineNumber = (cacheSide == .old ? line.oldLineNumber : line.newLineNumber)
+                    ?? line.oldLineNumber ?? line.newLineNumber else {
+                    return LineText.wrapCount(LineText(raw).string, font: metrics.font,
+                                              tabInterval: metrics.tabInterval, width: width)
+                }
+                key = .expanded(side: cacheSide, lineNumber: lineNumber, width: width)
+            } else {
+                key = .patch(byteStart: line.byteRange.lowerBound, byteEnd: line.byteRange.upperBound,
+                             width: width)
             }
-            let key = WrapCacheKey(byteStart: line.byteRange.lowerBound, byteEnd: line.byteRange.upperBound,
-                                   width: width)
             if let cached = wrapCache[index]?[key] { return cached }
             let text = LineText(raw)
             let count = LineText.wrapCount(text.string, font: metrics.font,
