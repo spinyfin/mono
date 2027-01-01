@@ -34,6 +34,61 @@ async fn router_shadow_state_reaches_storage_at_startup_and_on_each_change() {
 }
 
 #[tokio::test]
+async fn route_driver_switches_are_derived_from_the_split_and_keep_explicit_settings() {
+    let (state, _dir) = test_server_state();
+    let sink = make_session_sink();
+    let switch = |name: &str| state.work_db.route_driver_switches().unwrap()[name];
+    let kiro = boss_feature_flags::ROUTE_DRIVER_KIRO_FLAG;
+    let claude = boss_feature_flags::ROUTE_DRIVER_CLAUDE_FLAG;
+    let agy_3p = boss_feature_flags::ROUTE_DRIVER_AGY_3P_FLAG;
+
+    assert!(switch(claude), "fresh install uses the shipped split");
+    assert!(!switch(kiro));
+    assert!(!switch(agy_3p));
+
+    let split = boss_protocol::DriverTrafficSplit {
+        claude: 60,
+        codex: 10,
+        grok: 0,
+        agy: 0,
+        agy_3p: 0,
+        kiro: 20,
+        bedrock: 10,
+        openrouter: 0,
+    };
+    engine_meta::handle_set_driver_traffic_split(
+        dispatch(&state, &sink, "split"),
+        FrontendRequest::SetDriverTrafficSplit { split },
+    )
+    .await;
+    let _ = next_event(&sink, "split").await;
+    assert!(switch(kiro), "positive share becomes on");
+    assert!(!switch(agy_3p), "zero share stays off");
+
+    let flags = list(&state, &sink, "list-derived").await;
+    let listed = find(&flags, kiro);
+    assert!(listed.enabled && !listed.overridden, "a derived-on switch lists as on");
+
+    set(&state, &sink, "kiro-off", kiro, false, Some("bossctl")).await;
+    assert!(!switch(kiro), "explicit off beats a positive share");
+
+    engine_meta::handle_unset_feature_flag(
+        dispatch(&state, &sink, "kiro-unset"),
+        FrontendRequest::UnsetFeatureFlag {
+            name: kiro.to_owned(),
+            source: Some("bossctl".to_owned()),
+        },
+    )
+    .await;
+    let reply = next_event(&sink, "kiro-unset").await;
+    assert!(
+        matches!(reply, FrontendEvent::FeatureFlagSet { enabled: true, .. }),
+        "unset replies with the derived value: {reply:?}"
+    );
+    assert!(switch(kiro), "unset returns to the derived value");
+}
+
+#[tokio::test]
 async fn bedrock_usage_capture_toggle_and_unset_reach_the_capture_reader() {
     let (state, _dir) = test_server_state();
     let sink = make_session_sink();
@@ -1758,6 +1813,9 @@ async fn opencode_text_progress_batching_switch_reaches_an_existing_session() {
     let _switch = boss_engine_driver::test_support::opencode_text_progress_batching_override(true);
     use boss_engine_driver::{AgentDriver, ProgressSessionConfig};
 
+    // Scopes the switch to this thread, so only server startup and the RPCs
+    // below write it. Starting off proves startup turns it on.
+    let _batching = boss_engine_driver::test_support::opencode_text_progress_batching_override(false);
     let (state, _dir) = test_server_state();
     let sink = make_session_sink();
     let flag = boss_feature_flags::OPENCODE_TEXT_PROGRESS_BATCHING_FLAG;
@@ -1798,10 +1856,25 @@ async fn opencode_text_progress_batching_switch_reaches_an_existing_session() {
             }),
         )
     };
+    let assert_batching = |session: &mut dyn boss_engine_driver::ProgressSessionNormalizer| {
+        let mut saw_progress = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if session.normalize_progress_events(&chunk()).unwrap().is_empty() {
+                if saw_progress {
+                    return;
+                }
+            } else {
+                saw_progress = true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(saw_progress, "batching on never emitted progress");
+        panic!("batching on never coalesced an immediate follow-up");
+    };
 
     // Default on: an immediate follow-up heartbeat is coalesced.
-    assert_eq!(session.normalize_progress_events(&chunk()).unwrap().len(), 1);
-    assert!(session.normalize_progress_events(&chunk()).unwrap().is_empty());
+    assert_batching(session.as_mut());
 
     // Explicitly disabling the flag reaches the already-created session now.
     set(&state, &sink, "batching-off", flag, false, Some("bossctl")).await;
@@ -1821,6 +1894,5 @@ async fn opencode_text_progress_batching_switch_reaches_an_existing_session() {
         next_event(&sink, "batching-default").await,
         FrontendEvent::FeatureFlagSet { enabled: true, .. }
     ));
-    let _ = session.normalize_progress_events(&chunk()).unwrap();
-    assert!(session.normalize_progress_events(&chunk()).unwrap().is_empty());
+    assert_batching(session.as_mut());
 }

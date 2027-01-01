@@ -32,6 +32,8 @@ thread_local! {
     pub(crate) static OPENCODE_HOMES_OVERRIDE: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
     pub(crate) static BEDROCK_OPENCODE_SKIP_LOW_REASONING_EFFORT_OVERRIDE: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
+    pub(crate) static OPENCODE_TEXT_PROGRESS_BATCHING_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
     pub(crate) static AGY_HELIUM_DEFAULT_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(crate) static RESTRICTED_POSTURE_GATE_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(crate) static CLAUDE_CONFIG_PATH: std::cell::RefCell<Option<std::path::PathBuf>> = const {
@@ -74,6 +76,25 @@ pub fn bedrock_opencode_skip_low_reasoning_effort_override(
 impl Drop for BedrockOpencodeSkipLowReasoningEffortOverride {
     fn drop(&mut self) {
         BEDROCK_OPENCODE_SKIP_LOW_REASONING_EFFORT_OVERRIDE.with(|value| value.set(self.prior));
+    }
+}
+
+/// Thread-scoped switch for the `opencode_text_progress_batching` flag.
+pub struct OpencodeTextProgressBatchingOverride {
+    prior: Option<bool>,
+    _thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+pub fn opencode_text_progress_batching_override(enabled: bool) -> OpencodeTextProgressBatchingOverride {
+    OpencodeTextProgressBatchingOverride {
+        prior: OPENCODE_TEXT_PROGRESS_BATCHING_OVERRIDE.with(|value| value.replace(Some(enabled))),
+        _thread: std::marker::PhantomData,
+    }
+}
+
+impl Drop for OpencodeTextProgressBatchingOverride {
+    fn drop(&mut self) {
+        OPENCODE_TEXT_PROGRESS_BATCHING_OVERRIDE.with(|value| value.set(self.prior));
     }
 }
 

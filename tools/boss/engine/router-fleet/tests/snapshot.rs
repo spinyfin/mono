@@ -666,3 +666,103 @@ fn skipped_failed_samples_are_not_burn_endpoints() {
 }
 
 mod regressions;
+
+#[test]
+fn route_driver_switches_control_the_fleet_state() {
+    let db = open_db();
+    db.set_router_flags([("route_driver_kiro", false)]).unwrap();
+    let fleet = load_fleet_snapshot(&db, now()).unwrap();
+    assert!(!fleet.drivers[DRIVER_SLUG_KIRO].enabled);
+    assert!(fleet.drivers[DRIVER_SLUG_CLAUDE].enabled);
+
+    // An unset switch is derived from the split on every read.
+    db.set_router_flags([]).unwrap();
+    let fleet = load_fleet_snapshot(&db, now()).unwrap();
+    assert!(fleet.drivers[DRIVER_SLUG_KIRO].enabled);
+
+    sql(
+        &db,
+        "INSERT INTO metadata(key,value) VALUES ('bedrock_traffic_allocation','false') \
+         ON CONFLICT(key) DO UPDATE SET value='false'",
+    );
+    let fleet = load_fleet_snapshot(&db, now()).unwrap();
+    assert!(!fleet.drivers[DRIVER_SLUG_BEDROCK].enabled);
+}
+
+#[test]
+fn bedrock_allocation_off_disables_an_explicitly_on_switch() {
+    let db = open_db();
+    db.set_router_flags([("route_driver_bedrock", true)]).unwrap();
+    let fleet = load_fleet_snapshot(&db, now()).unwrap();
+    assert!(fleet.drivers[DRIVER_SLUG_BEDROCK].enabled);
+
+    sql(
+        &db,
+        "INSERT INTO metadata(key,value) VALUES ('bedrock_traffic_allocation','false') \
+         ON CONFLICT(key) DO UPDATE SET value='false'",
+    );
+    let fleet = load_fleet_snapshot(&db, now()).unwrap();
+    assert!(!fleet.drivers[DRIVER_SLUG_BEDROCK].enabled);
+}
+
+#[test]
+fn unset_switches_track_split_edits_in_the_adapter() {
+    let db = WorkDb::open_in_memory().unwrap();
+    db.set_driver_traffic_split(DriverTrafficSplit {
+        claude: 60,
+        codex: 10,
+        grok: 0,
+        agy: 0,
+        agy_3p: 0,
+        kiro: 20,
+        bedrock: 10,
+        openrouter: 0,
+    })
+    .unwrap();
+    db.set_router_flags([]).unwrap();
+    let fleet = load_fleet_snapshot(&db, now()).unwrap();
+    assert!(fleet.drivers[DRIVER_SLUG_KIRO].enabled);
+    assert!(fleet.drivers[DRIVER_SLUG_BEDROCK].enabled);
+    assert!(!fleet.drivers[DRIVER_SLUG_AGY_3P].enabled);
+
+    db.set_driver_traffic_split(DriverTrafficSplit {
+        claude: 100,
+        codex: 0,
+        grok: 0,
+        agy: 0,
+        agy_3p: 0,
+        kiro: 0,
+        bedrock: 0,
+        openrouter: 0,
+    })
+    .unwrap();
+    let fleet = load_fleet_snapshot(&db, now()).unwrap();
+    assert!(!fleet.drivers[DRIVER_SLUG_KIRO].enabled);
+}
+
+#[test]
+fn a_switched_off_candidate_is_rejected_with_the_switch_reason() {
+    let db = open_db();
+    db.set_router_flags([("route_driver_kiro", false)]).unwrap();
+    let fleet = load_fleet_snapshot(&db, now()).unwrap();
+    let request = boss_engine_router::RouteRequest::builder()
+        .work_item_id("switch-off")
+        .decided_at("2026-12-30T00:00:00Z")
+        .mode(boss_engine_router::DecisionMode::Shadow)
+        .work(
+            boss_engine_router::WorkContext::builder()
+                .execution_kind(ExecutionKind::TaskImplementation)
+                .task_kind(boss_protocol::TaskKind::Task)
+                .build(),
+        )
+        .build();
+    let decision = boss_engine_router::route(&request, &fleet, &boss_engine_router::Policy::default());
+    let candidate = decision
+        .candidates
+        .iter()
+        .find(|candidate| candidate.driver == DRIVER_SLUG_KIRO)
+        .unwrap();
+    assert_eq!(candidate.verdict, boss_engine_router::Verdict::Rejected);
+    assert_eq!(candidate.rejection, Some(boss_engine_router::Rejection::SwitchedOff));
+    assert_eq!(candidate.reason.as_deref(), Some("routing switch is off"));
+}

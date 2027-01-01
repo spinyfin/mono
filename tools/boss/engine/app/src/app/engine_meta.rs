@@ -20,7 +20,9 @@ pub(super) use self::settings::{
 
 mod feature_flag_wire;
 
-use feature_flag_wire::{experiment_listings_to_wire, feature_flags_snapshot_to_wire, push_feature_flag_replicas};
+use feature_flag_wire::{
+    effective_flag_value, experiment_listings_to_wire, feature_flags_snapshot_to_wire, push_feature_flag_replicas,
+};
 #[path = "router_flag_snapshot.rs"]
 mod router_flag_snapshot;
 pub(super) use router_flag_snapshot::push_router_flags;
@@ -900,6 +902,7 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: rpc::UnsetFeat
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
+            let enabled = effective_flag_value(&server_state, &name, enabled);
             if name == boss_feature_flags::OPENCODE_DURABLE_PROGRESS_ROOT_FLAG {
                 boss_engine_driver::opencode::set_durable_progress_root_enabled(enabled);
             }

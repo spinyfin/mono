@@ -32,6 +32,22 @@ pub(super) fn push_feature_flag_replicas(server_state: &ServerState) {
     });
 }
 
+/// The value of flag `name` actually in force, given the flag store's value.
+/// An unset `route_driver_*` switch is derived from the traffic split, and
+/// Bedrock's is gated by its allocation flag, neither of which the store knows.
+pub(super) fn effective_flag_value(server_state: &ServerState, name: &str, stored: bool) -> bool {
+    if !boss_work_db::is_route_driver_flag(name) {
+        return stored;
+    }
+    match server_state.work_db.route_driver_switches() {
+        Ok(switches) => switches.get(name).copied().unwrap_or(stored),
+        Err(err) => {
+            tracing::warn!(error = %format!("{err:#}"), flag = name, "feature-flags: could not read routing switches");
+            stored
+        }
+    }
+}
+
 /// Build the wire-protocol flag list from the live store + capability
 /// registry. Extracted so both `ListFeatureFlags` and
 /// `RegisterCapabilities` share the same mapping code.
@@ -41,11 +57,11 @@ pub(super) fn feature_flags_snapshot_to_wire(server_state: &ServerState) -> Vec<
         .snapshot_all(Some(&server_state.capability_registry))
         .into_iter()
         .map(|snap| boss_protocol::FeatureFlagSnapshot {
+            enabled: effective_flag_value(server_state, &snap.name, snap.enabled),
             name: snap.name,
             description: snap.description,
             category: snap.category,
             default_enabled: snap.default_enabled,
-            enabled: snap.enabled,
             capability_present: snap.capability_present,
             overridden: snap.overridden,
             state_since_epoch_s: snap.state_since_epoch_s,
