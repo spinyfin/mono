@@ -407,6 +407,7 @@ mod callback_tests {
     async fn fixture_summary_publishes_and_drains_the_real_window() {
         let metrics = Arc::new(Registry::new());
         register_metrics(&metrics);
+        crate::db_diagnostics::read_volume::register_metrics(&metrics);
         DB_LOCK_LONGEST_HOLD_MS.set(&metrics, -1);
         let registry = CallbackRegistry::for_fixtures();
         let handle = registry.sync_scope(|| spawn_summary_task(metrics.clone()));
