@@ -51,12 +51,16 @@ struct PrototypeMain {
                 try await RevisionCapture.run(samples: samples, output: URL(fileURLWithPath: arguments[1]))
                 exit(0)
             }
+            if arguments.count == 2, arguments[0] == "--capture-openings" {
+                try await PrototypeCapture.runOpenings(samples: samples, output: URL(fileURLWithPath: arguments[1]))
+                exit(0)
+            }
             if arguments.count == 2, arguments[0] == "--capture" {
                 try await PrototypeCapture.run(samples: samples, output: URL(fileURLWithPath: arguments[1]))
                 exit(0)
             }
             guard arguments.isEmpty else {
-                throw PrototypeError("Usage: review_prototype [--verify | --verify-names | --verify-live | --live-probe | --capture DIR | --capture-revision DIR | --capture-feedback DIR | --capture-names DIR]")
+                throw PrototypeError("Usage: review_prototype [--verify | --verify-names | --verify-live | --live-probe | --capture DIR | --capture-revision DIR | --capture-feedback DIR | --capture-names DIR | --capture-openings DIR]")
             }
             let app = NSApplication.shared
             app.setActivationPolicy(.regular)

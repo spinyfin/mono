@@ -77,6 +77,30 @@ enum PrototypeCapture {
         print("\(screenCount) screens and \(attachments.count) contact sheets written to \(output.path)")
     }
 
+    /// The first screen of each sample PR in Open on demand, before any passage is opened.
+    static func runOpenings(samples: [ReviewSample], output: URL) async throws {
+        guard output.path.hasPrefix("/") else { throw PrototypeError("Capture needs an absolute output directory") }
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        var attachments: [String] = []
+        for appearance in ["Light", "Dark"] {
+            for sample in samples.indices {
+                let state = ReviewState(samples: samples)
+                state.chooseSample(sample)
+                state.design = .demand
+                state.appearance = appearance
+                let bitmap = try await PrototypeCapture.render(state, size: NSSize(width: 1_440, height: 1_000))
+                let fixture = state.sample.fixture
+                let path = output.appendingPathComponent("opening-\(fixture.number)-\(appearance.lowercased()).png")
+                try PrototypeCapture.write(bitmap, to: path)
+                attachments.append("\(path.path)\tOpen on demand, \(appearance.lowercased()): opening view of the \(fixture.size.lowercased()) sample, PR #\(fixture.number). Real prototype in a never-presented 1440×1000 window.")
+            }
+        }
+        try (attachments.joined(separator: "\n") + "\n").write(
+            to: output.appendingPathComponent("attachments.tsv"), atomically: true, encoding: .utf8)
+        print("\(attachments.count) opening views written to \(output.path)")
+    }
+
     private static func configure(_ state: ReviewState, scene: String) {
         if scene == "large" || scene.hasPrefix("large-") { state.chooseSample(2) }
         switch scene {

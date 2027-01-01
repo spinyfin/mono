@@ -1,22 +1,22 @@
 {
   "number": 5800,
   "size": "Small",
-  "title": "Let an open app hear the clock switch",
-  "introduction": "Changing a runtime switch should change the app you already have open. This small repair completes the notification path for agent elapsed-time labels.",
+  "title": "Make the agent clock flag take effect in open windows",
+  "introduction": "The agent clock flag (`coordinator_chat_agent_status_clock`) was added in PR #5680. It controls how the running-time labels next to agents are updated. It was meant to work in windows that were already open, but changing it from the command line had no effect there until the app reconnected. This PR makes the engine tell the app as soon as the flag changes.",
   "guideSource": "Hand-written from the merged PR #5800 diff; no existing guide fixture.",
   "passages": [
     {
       "id": "delivery",
-      "title": "A saved setting is not yet a visible change",
-      "prose": "The engine stores feature switches, while the Mac app draws the elapsed-time labels beside running agents. Those labels can use either a shared clock or the older timeline mechanism. Saving a new switch value is only half the job: an app that is already connected also needs to hear about it.\n\nThis change adds the clock switch to the existing notification list. Turning it off can now reach open surfaces without requiring the reviewer to close and reopen the app.",
-      "summary": "Notify connected apps when the clock switch changes.",
-      "explanation": "Changing the clock switch used to save its value without telling an already-connected app. The condition below decides which settings trigger a fresh app snapshot; the clock switch was missing from that list, so open conversations could keep using the old mode.\n\nAdding `COORDINATOR_CHAT_AGENT_STATUS_CLOCK_FLAG` to `matches!` makes the same notification path run for it. The flag definition in the second excerpt sets `default_enabled` to `true`: the shared clock is on unless overridden. Turning it off restores `TimelineView`; both modes update once per second. The change delivers the setting, rather than adding a timer.",
-      "context": "`push_app_consumed_flag` sends the app a fresh settings snapshot after a flag mutation. A successful save alone cannot update an open screen: the app needs that event to refresh its own copy. The existing transport and timer implementations remain responsible for receiving the snapshot and repainting the labels.",
+      "title": "Add the flag to the notification list",
+      "prose": "When a flag changes, the engine checks a list to decide whether to tell the app. This flag was missing, so the PR adds it. It also corrects the flag's description, which left out one of the two places the labels appear.",
+      "summary": "Tell the app when the agent clock flag changes.",
+      "explanation": "`push_app_consumed_flag` runs after every flag change. It sends the app a fresh list of flag values, but only for the flags named in its `matches!` list. `COORDINATOR_CHAT_AGENT_STATUS_CLOCK_FLAG` was not in that list, so the engine saved the new value and the app did not hear about it. The PR adds the missing line.\n\nThe second excerpt is the flag's definition. It is on by default (`default_enabled: true`). Turning it off brings back `TimelineView`, which the labels used before PR #5680; both update once a second. The description now names both places the labels appear: open chat panels and worker conversation panes.",
+      "context": "The app keeps its own copy of the flag values and updates it only when this message arrives. Nothing changes in the app itself: it already switched the labels when it was told about the flag.",
       "path": "tools/boss/engine/app/src/app/engine_meta.rs",
       "key": "COORDINATOR_CHAT_AGENT_STATUS_CLOCK_FLAG",
-      "question": "Does this add another timer?",
-      "answer": "No. The timer choices already exist. This change forwards the saved switch value through the app-notification path, so an open app can change which existing mechanism it uses. It does not change the one-second update interval.",
-      "request": "Add an assertion that an already-connected worker conversation receives the switch change.",
+      "question": "Does this change how often the labels update?",
+      "answer": "No. Both ways of updating the labels already existed, and both update once a second. This PR only makes sure the app is told when the flag changes.",
+      "request": "Also check that an open worker conversation pane is told about the flag change.",
       "keyRanges": [
         {
           "path": "tools/boss/engine/app/src/app/engine_meta.rs",
@@ -38,16 +38,16 @@
     },
     {
       "id": "regression",
-      "title": "Exercise the path a real switch takes",
-      "prose": "The regression test uses the shared helper that changes a switch through the CLI and checks that the app receives it. That is a useful boundary: merely asserting that the flag appears in a list would miss a broken notification path.\n\nThe test names open surfaces explicitly. It does not measure rendering or timer scheduling, so its evidence should be read as delivery coverage, not a demonstration that every label has repainted.",
-      "summary": "Test a CLI change reaching the connected app.",
-      "explanation": "Tests already checked that other switches reached an open app, but none exercised the clock switch. Its missing notification could therefore survive even while saving the value and acknowledging the CLI request worked.\n\nThe new test calls `assert_cli_switch_reaches_app` with `COORDINATOR_CHAT_AGENT_STATUS_CLOCK_FLAG`. The helper registers an app once, sets the switch to `false`, then removes the override and expects its default of `true`. After each request it checks the app's unsolicited snapshot as well as the CLI acknowledgement. This catches delivery failures without claiming that a label has repainted.",
-      "context": "The helper keeps the app connection registered while requests arrive from a separate CLI connection. That separation matters: a reply to the caller is not evidence that the app was notified. The final assertion inspects the switch value in the app's snapshot. Rendering and timer scheduling are outside this test.",
+      "title": "Test it from the command line",
+      "prose": "A new test turns the flag off and resets it from the command line, and checks that the app is told both times. It does not check that the labels on screen change.",
+      "summary": "Check that the app is told about both command-line changes.",
+      "explanation": "The new test is one line. It calls the existing helper `assert_cli_switch_reaches_app` with `COORDINATOR_CHAT_AGENT_STATUS_CLOCK_FLAG`; the other flags on the list already had the same test.\n\nThe helper connects an app, then sends two commands from a separate command-line connection: turn the flag off (`false`), then reset it to its default (`true`). After each one it checks the reply to the command line and the message the app received without asking for it.",
+      "context": "The app stays connected while the commands come from a different connection. That matters because a reply to the command line on its own would not show that the app was told. The test stops at the message; it does not draw any labels.",
       "path": "tools/boss/engine/app/src/app/merge_reconciliation_flag_tests.rs",
       "key": "cli_agent_status_clock_switch",
-      "question": "What does this regression actually prove?",
-      "answer": "It exercises changing the clock switch through the CLI-to-app path. It is evidence that the connected app receives the change. It does not measure repaint timing or inspect a rendered elapsed-time label.",
-      "request": "Add a UI-level check that the label uses the new clock mode after delivery.",
+      "question": "What does this test show?",
+      "answer": "That an open app is told when the flag is turned off from the command line, and again when it is reset. It does not check that the labels on screen change.",
+      "request": "Add a check that the labels switch to the new mode after the app is told.",
       "keyRanges": [
         {
           "path": "tools/boss/engine/app/src/app/merge_reconciliation_flag_tests.rs",
@@ -72,8 +72,8 @@
     {
       "id": "COORDINATOR_CHAT_AGENT_STATUS_CLOCK_FLAG",
       "name": "COORDINATOR_CHAT_AGENT_STATUS_CLOCK_FLAG",
-      "value": "On by default · one-second updates",
-      "meaning": "Selects the shared clock for elapsed-time labels; turning it off restores the older timer while keeping the same update interval.",
+      "value": "On by default · labels update once a second",
+      "meaning": "The agent clock flag. On: running-time labels use one shared clock. Off: they use TimelineView, as before PR #5680.",
       "definition": {
         "path": "tools/boss/engine/feature-flags/src/flags/coordinator_chat_agent_status_clock.rs",
         "line": 3,
@@ -101,7 +101,7 @@
       "id": "default_enabled",
       "name": "default_enabled",
       "value": "true",
-      "meaning": "Makes the shared clock active when no saved override exists, so removing an override must also refresh an open app.",
+      "meaning": "The flag is on unless someone turns it off, so resetting it can change its value too, and the app must be told.",
       "definition": {
         "path": "tools/boss/engine/feature-flags/src/flags/coordinator_chat_agent_status_clock.rs",
         "line": 13,
@@ -119,7 +119,7 @@
       "id": "capability_id",
       "name": "capability_id",
       "value": "None",
-      "meaning": "The clock switch has no capability prerequisite, so its default applies without waiting for a separate capability to be restored.",
+      "meaning": "The flag does not wait for any other capability to be available.",
       "definition": {
         "path": "tools/boss/engine/feature-flags/src/flags/coordinator_chat_agent_status_clock.rs",
         "line": 14,
@@ -136,8 +136,8 @@
     {
       "id": "assert_cli_switch_reaches_app",
       "name": "assert_cli_switch_reaches_app",
-      "value": "Checks false, then the default true",
-      "meaning": "Registers one app connection and checks both command replies and unsolicited snapshots, catching a switch that saves correctly but never reaches the screen.",
+      "value": "Turns the flag off, then resets it",
+      "meaning": "Connects one app, changes the flag from a separate command-line connection, and checks both the reply and the message the app receives.",
       "definition": {
         "path": "tools/boss/engine/app/src/app/merge_reconciliation_flag_tests.rs",
         "line": 34,
@@ -159,8 +159,8 @@
     {
       "id": "expected",
       "name": "expected",
-      "value": "false for set; true after unset",
-      "meaning": "The expected effective value changes with each request, so the test checks restoring the default as well as disabling the switch.",
+      "value": "false after turning off; true after reset",
+      "meaning": "The value the app should receive after each command.",
       "definition": {
         "path": "tools/boss/engine/app/src/app/merge_reconciliation_flag_tests.rs",
         "line": 38,
@@ -182,8 +182,8 @@
     {
       "id": "push",
       "name": "push",
-      "value": "An unsolicited app event",
-      "meaning": "This queued event is the app notification that was missing; it has no request identifier because the app did not ask for it.",
+      "value": "A message the app did not ask for",
+      "meaning": "The message that was missing for this flag. It has no request id because the app sent no request.",
       "definition": {
         "path": "tools/boss/engine/app/src/app/merge_reconciliation_flag_tests.rs",
         "line": 68,
@@ -200,8 +200,8 @@
     {
       "id": "app",
       "name": "app",
-      "value": "A registered in-memory app connection",
-      "meaning": "The same connection stays registered across both requests, proving the update does not require reconnecting.",
+      "value": "One connected app",
+      "meaning": "Stays connected for both commands, which shows the app does not need to reconnect.",
       "definition": {
         "path": "tools/boss/engine/app/src/app/merge_reconciliation_flag_tests.rs",
         "line": 36,
@@ -229,7 +229,7 @@
       "id": "MERGE_REQUEST_STATE_RECONCILIATION_FLAG",
       "name": "MERGE_REQUEST_STATE_RECONCILIATION_FLAG",
       "value": "On by default",
-      "meaning": "An existing app-consumed switch already takes this notification path; the clock switch is being added alongside it.",
+      "meaning": "Another flag already on the notification list.",
       "definition": {
         "path": "tools/boss/engine/feature-flags/src/flags/merge_request_state_reconciliation.rs",
         "line": 3,
@@ -247,7 +247,7 @@
       "id": "COALESCE_REJECTED_WORK_TREE_REFETCH_FLAG",
       "name": "COALESCE_REJECTED_WORK_TREE_REFETCH_FLAG",
       "value": "On by default",
-      "meaning": "Another switch already delivered to open apps; it controls combining refreshes after rejected work-tree updates.",
+      "meaning": "Another flag already on the notification list. It controls combining refreshes after rejected work-tree updates.",
       "definition": {
         "path": "tools/boss/engine/feature-flags/src/flags/coalesce_rejected_work_tree_refetch.rs",
         "line": 3,

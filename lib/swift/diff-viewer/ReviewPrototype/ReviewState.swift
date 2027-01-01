@@ -125,7 +125,7 @@ final class ReviewState: ObservableObject {
 
     var cannedAnswer: String {
         if outsideSelectedPassage {
-            return "This file is available in the complete patch but has no authored explanation in this demo. Your exact line anchor is retained here. This canned reply does not interpret the selected code."
+            return "This demo has no written explanation for this file. Your comment keeps its place in the file. This reply is prewritten and does not read the code."
         }
         return passage.answer
     }
@@ -269,7 +269,7 @@ final class ReviewState: ObservableObject {
             passage: inventoryOpen ? nil : passage.id, location: location,
             anchor: feedbackAnchor ?? "PR chat", text: draft,
             response: requestChange
-                ? "Demo revision queued on PR #\(sample.id). Your comment and its anchor are included in the revision brief. No real PR was changed."
+                ? "Demo revision queued on PR #\(sample.id), with your comment and where you left it. No real PR was changed."
                 : cannedAnswer, revision: requestChange))
         draft = ""
     }

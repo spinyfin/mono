@@ -163,13 +163,10 @@ struct GuideReader: View {
         ScrollViewReader { reader in
             ScrollView {
                 VStack(alignment: .leading, spacing: 24) {
-                    VStack(alignment: .leading, spacing: 14) {
-                        Text("Start with the problem").font(.system(size: 12, weight: .semibold)).foregroundStyle(ReviewStyle.accent)
-                        prose(state.sample.fixture.introduction)
-                    }
-                    .frame(maxWidth: ReviewStyle.proseWidth, alignment: .leading)
-                    .id(introductionID)
-                    .background(frameReporter(index: -1))
+                    prose(state.sample.fixture.introduction)
+                        .frame(maxWidth: ReviewStyle.proseWidth, alignment: .leading)
+                        .id(introductionID)
+                        .background(frameReporter(index: -1))
                     ForEach(Array(state.sample.fixture.passages.enumerated()), id: \.element.id) { index, passage in
                         HStack(alignment: .top, spacing: ReviewStyle.guideInset) {
                             passageView(passage, index: index)
@@ -183,7 +180,8 @@ struct GuideReader: View {
                         .zIndex(state.design == .margin && state.detailOpen && state.selected == index ? 1 : 0)
                     }
                     Button { state.openInventory(onlyUncovered: true) } label: {
-                        Label("Continue with \(state.sample.uncovered.count) files beyond this guide", systemImage: "arrow.right.circle")
+                        Label("Continue with \(state.sample.uncovered.count) \(state.sample.uncovered.count == 1 ? "file" : "files") beyond this guide",
+                              systemImage: "arrow.right.circle")
                     }.buttonStyle(.bordered).padding(.vertical, 10)
                     ReviewMarkdown(source: state.sample.fixture.guideSource, size: 11, leading: 3)
                         .foregroundStyle(.secondary).frame(maxWidth: ReviewStyle.proseWidth, alignment: .leading)
