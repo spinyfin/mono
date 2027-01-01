@@ -7,7 +7,7 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
         "CREATE TABLE runbook_runs (
             id TEXT PRIMARY KEY NOT NULL,
             work_item_id TEXT NOT NULL REFERENCES tasks(id),
-            target_key TEXT NOT NULL DEFAULT '' CHECK(target_key = ''),
+            target_key TEXT NOT NULL DEFAULT '',
             source_kind TEXT NOT NULL CHECK(source_kind IN ('inline_description', 'repo_doc')),
             source_path TEXT,
             definition_sha256 TEXT NOT NULL,

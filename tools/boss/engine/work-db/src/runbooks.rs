@@ -73,14 +73,41 @@ pub(crate) fn active_step(conn: &Connection, run: &str, step: &str) -> Result<Ru
 }
 
 pub(crate) fn event(conn: &Connection, run: &str, step: &str, kind: &str, actor: &str, summary: &str) -> Result<()> {
+    event_with_proposal(conn, run, step, kind, actor, summary, None, None)
+}
+
+/// Records an audit event, optionally binding the approved proposal and
+/// overriding the detail snapshot's pending proposal when the update cleared it.
+pub(crate) fn event_with_proposal(
+    conn: &Connection,
+    run: &str,
+    step: &str,
+    kind: &str,
+    actor: &str,
+    summary: &str,
+    proposal_sha256: Option<&str>,
+    pending_proposal: Option<&str>,
+) -> Result<()> {
     conn.execute(
-        "INSERT INTO runbook_step_events(id, run_id, step_id, event_kind, actor, summary, created_at, detail_json)
-        SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, json_object(
+        "INSERT INTO runbook_step_events(id, run_id, step_id, event_kind, actor, proposal_sha256,
+            summary, created_at, detail_json)
+        SELECT ?1, ?2, ?3, ?4, ?5, ?8, ?6, ?7, json_object(
             'state', state, 'check_fingerprint_sha256', check_fingerprint_sha256,
             'check_stale', check_stale, 'evidence_detail', json(evidence_detail_json),
-            'pending_proposal', json(pending_proposal_json), 'handback', json(handback_json))
+            'pending_proposal', json(COALESCE(?9, pending_proposal_json)),
+            'handback', json(handback_json))
         FROM runbook_step_states WHERE run_id = ?2 AND step_id = ?3",
-        params![next_id("rbe"), run, step, kind, actor, summary, now_string()],
+        params![
+            next_id("rbe"),
+            run,
+            step,
+            kind,
+            actor,
+            summary,
+            now_string(),
+            proposal_sha256,
+            pending_proposal
+        ],
     )?;
     Ok(())
 }
@@ -184,37 +211,59 @@ impl WorkDb {
             previous.check_fingerprint_sha256 == result.check_fingerprint_sha256,
             "check definition changed while evaluation was running"
         );
-        let state = match result.outcome {
-            CheckOutcome::Pass => "CHECKED",
-            _ if previous.satisfied_at.is_some() => "REGRESSED",
-            CheckOutcome::NotYetPresent
-                if result.reason == CheckReason::Passive
-                    && previous.claim.is_none()
-                    && !matches!(previous.state, StepState::Failed | StepState::AgentRunning) =>
-            {
-                "READY"
+        let in_flight = matches!(previous.state, StepState::AwaitingApproval | StepState::AgentRunning);
+        let preserve_in_flight =
+            result.outcome != CheckOutcome::Pass && result.reason == CheckReason::Passive && in_flight;
+        let state = if preserve_in_flight {
+            match previous.state {
+                StepState::AwaitingApproval => "AWAITING_APPROVAL",
+                _ => "AGENT_RUNNING",
             }
-            _ => "FAILED",
+        } else {
+            match result.outcome {
+                CheckOutcome::Pass => "CHECKED",
+                _ if previous.satisfied_at.is_some() => "REGRESSED",
+                CheckOutcome::NotYetPresent
+                    if result.reason == CheckReason::Passive
+                        && previous.claim.is_none()
+                        && !matches!(previous.state, StepState::Failed | StepState::AgentRunning) =>
+                {
+                    "READY"
+                }
+                _ => "FAILED",
+            }
         };
+        let already_checked = previous.state == StepState::Checked;
+        let old_build = previous
+            .evidence_detail
+            .as_ref()
+            .and_then(|detail| detail.verified_build.as_ref());
+        let new_build = result.detail.as_ref().and_then(|detail| detail.verified_build.as_ref());
+        let replacement_release =
+            already_checked && matches!((old_build, new_build), (Some(old), Some(new)) if old != new);
+        let update_satisfied_at = state == "CHECKED" && (!already_checked || replacement_release);
         let now = now_string();
         tx.execute(
             "UPDATE runbook_step_states SET state = ?3, check_stale = 0, last_checked_at = ?4,
-            satisfied_at = CASE WHEN ?3 = 'CHECKED' THEN ?4 ELSE satisfied_at END,
+            satisfied_at = CASE WHEN ?7 THEN ?4 ELSE satisfied_at END,
             regressed_at = CASE WHEN ?3 = 'REGRESSED' THEN COALESCE(regressed_at, ?4) ELSE NULL END,
             evidence_summary = ?5, evidence_detail_json = COALESCE(?6, evidence_detail_json),
             failure_reason = CASE WHEN ?3 IN ('FAILED', 'REGRESSED') THEN ?5 ELSE NULL END,
-            pending_proposal_json = NULL, updated_at = ?4 WHERE run_id = ?1 AND step_id = ?2",
+            pending_proposal_json = CASE WHEN ?8 THEN pending_proposal_json ELSE NULL END,
+            updated_at = ?4 WHERE run_id = ?1 AND step_id = ?2",
             params![
                 run,
                 step,
                 state,
                 now,
                 result.summary,
-                result.detail.as_ref().map(serde_json::to_string).transpose()?
+                result.detail.as_ref().map(serde_json::to_string).transpose()?,
+                update_satisfied_at,
+                preserve_in_flight
             ],
         )?;
         event(&tx, run, step, state, "check", &result.summary)?;
-        self.finish_runbook_write(&tx, run, &task)?;
+        self.finish_runbook_write(&tx, run)?;
         let mut pending = PendingEvents::new();
         self.complete_verified_runbook(&tx, &mut pending, run, &task, false)?;
         stage_task_board_change(&mut pending, &tx, &task.id)?;
@@ -233,6 +282,17 @@ impl WorkDb {
             previous.check_kind == "none",
             "only check=none steps support owner confirmation or undo"
         );
+        if done {
+            anyhow::ensure!(
+                previous.state == StepState::Ready,
+                "only a ready step can be marked done"
+            );
+        } else {
+            anyhow::ensure!(
+                previous.state == StepState::UnverifiableDone,
+                "only an owner-confirmed step can be undone"
+            );
+        }
         let state = if done { "UNVERIFIABLE_DONE" } else { "READY" };
         tx.execute(
             "UPDATE runbook_step_states SET state = ?3, check_stale = 0, updated_at = ?4
@@ -247,7 +307,7 @@ impl WorkDb {
             "human",
             state,
         )?;
-        self.finish_runbook_write(&tx, run, &task)?;
+        self.finish_runbook_write(&tx, run)?;
         let mut pending = PendingEvents::new();
         stage_task_board_change(&mut pending, &tx, &task.id)?;
         commit_and_publish(tx, pending, self.event_bus())?;
@@ -270,7 +330,7 @@ impl WorkDb {
 }
 
 impl WorkDb {
-    pub(crate) fn finish_runbook_write(&self, tx: &Connection, run: &str, _task: &Task) -> Result<()> {
+    pub(crate) fn finish_runbook_write(&self, tx: &Connection, run: &str) -> Result<()> {
         refresh_ready(tx, run)?;
         tx.execute(
             "UPDATE runbook_runs SET updated_at = ?2 WHERE id = ?1",

@@ -65,6 +65,8 @@ impl WorkDb {
             if old.active && !definition.steps.iter().any(|s| s.id == old.step_id) {
                 tx.execute(
                     "UPDATE runbook_step_states SET active = 0, pending_proposal_json = NULL,
+                    state = CASE WHEN state IN ('AWAITING_APPROVAL', 'AGENT_RUNNING', 'CHECKING')
+                        THEN 'READY' ELSE state END,
                     updated_at = ?3 WHERE run_id = ?1 AND step_id = ?2",
                     params![run, old.step_id, now],
                 )?;
@@ -138,7 +140,7 @@ impl WorkDb {
                 )?;
             }
         }
-        self.finish_runbook_write(&tx, &run, &task)?;
+        self.finish_runbook_write(&tx, &run)?;
         let mut pending = PendingEvents::new();
         self.complete_verified_runbook(&tx, &mut pending, &run, &task, false)?;
         stage_task_board_change(&mut pending, &tx, task_id)?;

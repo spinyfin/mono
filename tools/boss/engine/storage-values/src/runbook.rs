@@ -43,6 +43,7 @@ pub struct LocalSigningFacts {
 /// Pins the passing release rather than following the newest hourly build.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerifiedBuild {
+    pub marketing_version: String,
     pub buildkite_build_number: u64,
     pub testflight_build_numbers: Vec<String>,
 }
