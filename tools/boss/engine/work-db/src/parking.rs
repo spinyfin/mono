@@ -690,6 +690,14 @@ impl WorkDb {
     }
 }
 
+/// Who is parking or un-parking a task, when, and with what audit basis.
+#[derive(Clone, Copy)]
+pub(crate) struct ParkActor<'a> {
+    pub actor: &'a str,
+    pub now: &'a str,
+    pub basis: Option<&'a str>,
+}
+
 /// Park or un-park one task. An un-park returns the rows it released (the
 /// task and the revisions that inherited its stamp); a park returns none.
 pub(crate) fn set_task_parked(
@@ -701,7 +709,18 @@ pub(crate) fn set_task_parked(
     actor: &str,
     now: &str,
 ) -> Result<UnparkReport> {
-    set_task_parked_with_basis(tx, pending, id, parked, reason, actor, now, None)
+    set_task_parked_with_basis(
+        tx,
+        pending,
+        id,
+        parked,
+        reason,
+        ParkActor {
+            actor,
+            now,
+            basis: None,
+        },
+    )
 }
 
 pub(crate) fn set_task_parked_with_basis(
@@ -710,10 +729,9 @@ pub(crate) fn set_task_parked_with_basis(
     id: &str,
     parked: bool,
     reason: Option<&str>,
-    actor: &str,
-    now: &str,
-    basis: Option<&str>,
+    who: ParkActor<'_>,
 ) -> Result<UnparkReport> {
+    let ParkActor { actor, now, basis } = who;
     let park_basis = basis.filter(|s| !s.is_empty()).unwrap_or(BASIS_PARKED);
     let unpark_basis = basis.filter(|s| !s.is_empty()).unwrap_or(BASIS_UNPARKED);
     let task = query_task(tx, id).require("task", id)?;

@@ -16,7 +16,7 @@
 
 use super::*;
 use crate::executions_runs::CancelExecutionOpts;
-use crate::parking::{open_revision_ids, set_task_parked_with_basis};
+use crate::parking::{ParkActor, open_revision_ids, set_task_parked_with_basis};
 use crate::parking_reconcile::UnparkReport;
 use boss_engine_storage_values::work_item_history::HistoryAuditRow;
 use boss_engine_utils::iso8601::{format_epoch_iso8601, parse_iso8601_lenient};
@@ -162,6 +162,7 @@ pub(crate) fn apply_to_task(
     now: &str,
     basis: Option<&str>,
 ) -> Result<(UnparkReport, Vec<String>)> {
+    let who = ParkActor { actor, now, basis };
     match (parked, wake) {
         (false, Some(_)) => bail!("a wake time only applies to a park"),
         (false, None) => {
@@ -169,15 +170,15 @@ pub(crate) fn apply_to_task(
             let report = if was_dated(tx, &task)? {
                 resume(tx, pending, &task, actor, Resume::Early, now, basis)?
             } else {
-                set_task_parked_with_basis(tx, pending, id, false, reason, actor, now, basis)?
+                set_task_parked_with_basis(tx, pending, id, false, reason, who)?
             };
             Ok((report, Vec::new()))
         }
         (true, None) => Ok((
-            set_task_parked_with_basis(tx, pending, id, true, reason, actor, now, basis)?,
+            set_task_parked_with_basis(tx, pending, id, true, reason, who)?,
             Vec::new(),
         )),
-        (true, Some(ParkWake::At(at))) => schedule(tx, pending, id, reason, at, actor, now, basis),
+        (true, Some(ParkWake::At(at))) => schedule(tx, pending, id, reason, at, who),
         (true, Some(ParkWake::Clear)) => {
             let task = query_task(tx, id).require("task", id)?;
             anyhow::ensure!(
@@ -220,10 +221,9 @@ fn schedule(
     id: &str,
     reason: Option<&str>,
     at: &str,
-    actor: &str,
-    now: &str,
-    basis: Option<&str>,
+    who: ParkActor<'_>,
 ) -> Result<(UnparkReport, Vec<String>)> {
+    let ParkActor { actor, now, basis } = who;
     let wake = parse_iso8601_lenient(at).with_context(|| format!("`{at}` is not an RFC 3339 date and time"))?;
     anyhow::ensure!(
         wake > now.parse::<i64>().context("engine clock")?,
@@ -235,7 +235,7 @@ fn schedule(
     // reason its restart is found by. A refused park rolls this back.
     let mut released = interrupt_reviews(tx, pending, id, now)?;
     // Refuses deleted, finished and revision rows.
-    let report = set_task_parked_with_basis(tx, pending, id, true, reason, actor, now, basis)?;
+    let report = set_task_parked_with_basis(tx, pending, id, true, reason, who)?;
     if previous != Some(wake) {
         set_wake(tx, id, Some(wake), now)?;
         let task = query_task(tx, id).require("task", id)?;
@@ -510,7 +510,7 @@ fn resume(
         stage_task_board_change(pending, tx, row)?;
     }
     let Some(project_id) = holding_project else {
-        return set_task_parked_with_basis(tx, pending, &task.id, false, None, actor, now, basis);
+        return set_task_parked_with_basis(tx, pending, &task.id, false, None, ParkActor { actor, now, basis });
     };
     crate::task_status_audit::execute(
         tx,
