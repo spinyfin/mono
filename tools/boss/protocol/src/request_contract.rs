@@ -344,12 +344,7 @@ const fn live_read(worker: WorkerAccess, progression: ProgressionAccess) -> Requ
 
 #[cfg(test)]
 pub(crate) fn live_variants() -> impl Iterator<Item = &'static str> {
-    let legacy = include_str!("request_contract.rs").lines().filter_map(|line| {
-        let row = line.trim().strip_prefix("R::")?;
-        row.contains("=> live_read(")
-            .then(|| row.split([' ', '{']).next().unwrap())
-    });
-    let declared = crate::rpc::CONTRACT_ROWS
+    crate::rpc::CONTRACT_ROWS
         .iter()
         .filter(|row| row.contains("live_read"))
         .map(|row| {
@@ -360,8 +355,7 @@ pub(crate) fn live_variants() -> impl Iterator<Item = &'static str> {
                 .split([' ', '{', '='])
                 .next()
                 .unwrap()
-        });
-    legacy.chain(declared)
+        })
 }
 
 /// The replay, admission, and authorization contract of `request`; see the

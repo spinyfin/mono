@@ -1,7 +1,8 @@
 //! Typed requests generated alongside the unchanged frontend wire enums.
 //!
 //! Each declaration owns its request fields, reply, admission and access rule,
-//! and background read permission. Unconverted variants still live in `wire`.
+//! and background read permission. All requests are declared here; remaining
+//! push, error and shared events live in `wire/events.rs`.
 
 use crate::*;
 use serde::{Deserialize, Serialize};

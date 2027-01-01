@@ -787,29 +787,12 @@ fn per_variant_contract_matches_snapshot() {
             .filter(|c| !c.is_whitespace() && *c != ',')
             .collect()
     }
-    let source = include_str!("request_contract.rs");
-    let table = source.split("    crate::rpc::rpc_contract! { request;").nth(1).unwrap();
-    let table = table.split("\n    }\n}").next().unwrap();
-    let rows: Vec<_> = table.split("\n        R::").skip(1).collect();
-    let names: Vec<_> = rows
-        .iter()
-        .map(|row| row.split([' ', '{', '(']).next().unwrap())
-        .collect();
-    assert!(names.is_empty(), "legacy request_contract arms remain: {names:?}");
-    for pair in names.windows(2) {
-        assert!(pair[0] < pair[1], "contract arms must be unique and sorted: {pair:?}");
-    }
-    let mut actual: Vec<_> = rows
-        .iter()
-        .map(|row| compact(row.trim().trim_end_matches(',')))
-        .collect();
     // The generated arms come from the declarations rather than a second
     // hand-maintained request inventory. Keep the original contract snapshot.
-    actual.extend(
-        crate::rpc::CONTRACT_ROWS
-            .iter()
-            .map(|row| compact(row).strip_prefix("R::").unwrap().to_owned()),
-    );
+    let mut actual: Vec<_> = crate::rpc::CONTRACT_ROWS
+        .iter()
+        .map(|row| compact(row).strip_prefix("R::").unwrap().to_owned())
+        .collect();
     let mut expected = CONTRACT_SNAPSHOT
         .split("\nR::")
         .skip(1)

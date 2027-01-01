@@ -6,7 +6,7 @@ use boss_engine_utils::heap_future::on_heap;
 // This keeps expansion depth independent of the number of typed routes.
 macro_rules! dispatch_handlers {
     ($request:expr; before { $($before:tt)* }
-        typed { $($name:ident => $handler:expr,)* } legacy { $($legacy:tt)* }) => {
+        typed { $($name:ident => $handler:expr,)* }) => {
         match $request {
             $($before)*
             $(request @ FrontendRequest::$name { .. } => boss_protocol::dispatch_rpcs! {
@@ -15,7 +15,6 @@ macro_rules! dispatch_handlers {
                 typed { $name => $handler, }
                 legacy { _ => unreachable!("outer match selected the typed request") }
             },)*
-            $($legacy)*
         }
     };
 }
@@ -399,7 +398,6 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         WorkspacePoolSummary => |r| on_heap(|| engine_meta::handle_workspace_pool_summary(ctx, r)),
         WriteGatekeeperNotes => |r| on_heap(|| gatekeeper::handle_write_gatekeeper_notes(ctx, r)),
     }
-    legacy {}
     };
     dispatch_fut.await;
 }
@@ -407,21 +405,16 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
 #[cfg(test)]
 mod ordering_tests {
     #[test]
-    fn dispatch_has_sorted_typed_and_legacy_arms_after_the_gatekeeper_guard() {
+    fn dispatch_has_sorted_typed_arms_after_the_gatekeeper_guard() {
         let source = include_str!("dispatch.rs");
         let table = source.split("dispatch_handlers! { request;\n").nth(1).unwrap();
         let table = table.split("\n    };").next().unwrap();
-        let (guard, arms) = table.split_once("typed {").unwrap();
+        let (guard, typed) = table.split_once("typed {").unwrap();
         assert_eq!(guard.matches("r if ").count(), 1);
-        assert!(!arms.contains(" if "), "document any new ordering exception");
+        assert!(!typed.contains(" if "), "document any new ordering exception");
         assert!(!table.contains("| FrontendRequest::"));
         assert!(!table.contains("| r @ "));
-        let (typed, legacy) = arms.split_once("legacy {").unwrap();
         let mut seen = std::collections::BTreeSet::new();
-        assert!(
-            legacy.trim().trim_end_matches('}').trim().is_empty(),
-            "legacy dispatch arms remain: {legacy}"
-        );
         let names: Vec<_> = typed
             .lines()
             .filter_map(|line| {
