@@ -2091,11 +2091,10 @@ async fn serve_scoped(
 
     // Runaway-run budget alarm: signals (never stops) once per execution when a
     // live run passes 25M tokens or 150 rounds, read from the tailed cost
-    // snapshot. Gated by `run_budget_alarm` (default on). Runs every 60s.
+    // snapshot. Runs every 60s.
     let _run_budget_watch_handle = boss_engine_runtime::run_budget_watch::spawn_loop(
         server_state.work_db.clone(),
         server_state.live_worker_states.clone(),
-        server_state.feature_flags.clone(),
         boss_engine_runtime::run_budget_watch::RunBudgetThresholds::default(),
         Duration::from_secs(60),
     );
@@ -2487,16 +2486,11 @@ async fn serve_scoped(
     // reviews the PRs merged since the last postmortem against the design
     // doc. Signal-driven and idempotent per completed wave — see
     // project_postmortem_sweep.rs for the full design.
-    // Gated by the `project_postmortem_sweep` flag (default ON, re-checked
-    // every pass) so the sweep — which autonomously creates dispatchable
-    // work — can be killed without a rebuild or restart; see incident
-    // postmortem-archived-fanout-2026-07-20.
     let coord_for_postmortem = server_state.execution_coordinator.clone();
     let _project_postmortem_handle = boss_engine_runtime::project_postmortem_sweep::spawn_loop(
         server_state.work_db.clone(),
         Duration::from_secs(boss_engine_runtime::project_postmortem_sweep::PROJECT_POSTMORTEM_SWEEP_INTERVAL_SECS),
         Arc::new(move || coord_for_postmortem.kick()),
-        server_state.feature_flags.clone(),
     );
 
     // Progression sweep (task-persistence-parking-and-autonomous-progression.md,

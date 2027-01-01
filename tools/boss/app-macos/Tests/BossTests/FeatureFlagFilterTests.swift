@@ -164,8 +164,8 @@ final class FeatureFlagFilterTests: XCTestCase {
 
     private let flags: [FeatureFlag] = [
         FeatureFlag(
-            name: "detect_pr_cold_fallback",
-            description: "Cold-path PR detection fallback.",
+            name: "example_completion_guard",
+            description: "Example completion guard.",
             category: "completion",
             defaultEnabled: true,
             enabled: false,
@@ -256,7 +256,7 @@ final class FeatureFlagFilterTests: XCTestCase {
         let query = FeatureFlagFilter.Query(overriddenOnly: true)
         XCTAssertEqual(
             FeatureFlagFilter.matching(flags, query: query).map(\.name),
-            ["detect_pr_cold_fallback", "token_experiments"]
+            ["example_completion_guard", "token_experiments"]
         )
     }
 
@@ -437,7 +437,7 @@ final class FeatureFlagFilterTests: XCTestCase {
                 total: BossFeatureFlagsCapture.fixtureFlags.count,
                 filterActive: true
             ),
-            "2 of 8 flags"
+            "2 of \(BossFeatureFlagsCapture.fixtureFlags.count) flags"
         )
     }
 

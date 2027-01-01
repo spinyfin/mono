@@ -601,13 +601,6 @@ pub enum StopOutcome {
     /// any positive result would race against its own in-flight push.
     /// Quiet outcome — no probe, no publish, no transition.
     RunningNoStagedPr,
-    /// The human has flipped the
-    /// `detect_pr_cold_fallback` feature flag OFF via the debug pane,
-    /// so the cold-path fallback is suppressed. With no staged URL
-    /// the engine treats the empty staging as "no PR pushed" — the
-    /// chore stays in `waiting_human` for the human to resolve by
-    /// hand. Quiet outcome — no probe, no publish, no transition.
-    FallbackDisabledByFlag,
     /// PR detected; work item moved to `in_review` and execution finalised.
     PrDetected { pr_url: String },
     /// PR detected and already merged at Stop time; work item moved

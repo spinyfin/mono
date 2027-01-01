@@ -385,7 +385,7 @@ async fn a_held_failed_card_deferred_on_a_main_red_wait_needs_attention() {
     // The waiter keeps failing, so its wait stays active through the pass.
     let other_pr = "https://github.com/foo/bar/pull/901";
     probe.set_probe(other_pr, probe_ci_failing(other_pr, "other-head"));
-    run_one_pass(&db, probe.as_ref(), &MainRedWaitPublisher::default(), None, None, None).await;
+    run_one_pass(&db, probe.as_ref(), &RecordingPublisher::default(), None, None, None).await;
 
     assert!(
         db.list_ci_remediations(None, &[], Some(&chore), None)
@@ -396,28 +396,6 @@ async fn a_held_failed_card_deferred_on_a_main_red_wait_needs_attention() {
         panic!("expected task");
     };
     assert_eq!(task.ci_continuation.as_deref(), Some("failed_needs_attention"));
-}
-
-#[derive(Default)]
-struct MainRedWaitPublisher(RecordingPublisher);
-
-#[async_trait::async_trait]
-impl boss_execution_contracts::ExecutionPublisher for MainRedWaitPublisher {
-    async fn publish(&self, execution_id: &str, work_item_id: &str, status: &str, reason: &str) {
-        self.0.publish(execution_id, work_item_id, status, reason).await;
-    }
-    async fn publish_work_item_changed(&self, product_id: &str, work_item_id: &str, reason: &str) {
-        self.0.publish_work_item_changed(product_id, work_item_id, reason).await;
-    }
-    async fn publish_frontend_event_on_product(&self, product_id: &str, event: boss_protocol::FrontendEvent) {
-        self.0.publish_frontend_event_on_product(product_id, event).await;
-    }
-    fn kick_scheduler(&self) {
-        self.0.kick_scheduler();
-    }
-    fn feature_flag_enabled(&self, flag: &str) -> bool {
-        flag == boss_feature_flags::CI_FIX_MAIN_RED_WAIT_FLAG
-    }
 }
 
 struct ReconcileContinuationHost;

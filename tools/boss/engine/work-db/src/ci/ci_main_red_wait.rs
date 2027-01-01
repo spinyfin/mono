@@ -964,15 +964,14 @@ impl WorkDb {
     }
 
     /// Convert active waits into the ordinary worker-failed / in_review path
-    /// (kill-switch off, or persistent unreadable main CI). `mark_unreadable`
-    /// keeps an admit-block so new PRs are not silently deferred until a live
+    /// when main CI remains unreadable. Keep an admit-block so new PRs are
+    /// not silently deferred until a live
     /// main observation returns.
     pub fn abandon_active_main_red_waits(
         &self,
-        repo_slug: Option<&str>,
-        check_name: Option<&str>,
+        repo_slug: &str,
+        check_name: &str,
         reason: &str,
-        mark_unreadable: bool,
     ) -> Result<Vec<ResolvedMainRedWake>> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -981,8 +980,8 @@ impl WorkDb {
                 "SELECT {WAIT_SELECT_COLS}
                    FROM ci_main_red_waits
                   WHERE status = 'waiting'
-                    AND (?1 IS NULL OR LOWER(repo_slug) = LOWER(?1))
-                    AND (?2 IS NULL OR check_name = ?2)
+                    AND LOWER(repo_slug) = LOWER(?1)
+                    AND check_name = ?2
                   ORDER BY created_at ASC, id ASC"
             ))?;
             let rows = stmt.query_map(params![repo_slug, check_name], map_wait_row)?;
@@ -992,7 +991,7 @@ impl WorkDb {
             return Ok(Vec::new());
         }
         let now = now_string();
-        let new_status = if mark_unreadable { "unreadable" } else { "abandoned" };
+        let new_status = "unreadable";
         let mut pending = PendingEvents::new();
         let mut wakes = Vec::with_capacity(waits.len());
         for mut wait in waits {

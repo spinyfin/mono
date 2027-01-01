@@ -1082,11 +1082,7 @@ impl WorkerCompletionHandler {
         };
 
         let mut main_red_fallback_note: Option<String> = None;
-        if question.is_none()
-            && self
-                .feature_flags
-                .is_enabled(boss_feature_flags::CI_FIX_MAIN_RED_WAIT_FLAG)
-        {
+        if question.is_none() {
             match self.work_db.execution_main_red_claim(&execution.id) {
                 Ok(Some((claim, summary))) => {
                     match self

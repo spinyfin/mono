@@ -15,7 +15,6 @@
 //! anchors the cutoff for the sweep), so a later wave of work re-arms it.
 //!
 //! Archived projects and projects without design docs remain ineligible.
-//! The project_postmortem_sweep feature flag gates automatic scheduling only.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -61,24 +60,15 @@ impl crate::sweep_loop::SweepOutcome for ProjectPostmortemSweepOutcome {
 /// `kick_fn` is called whenever the pass creates at least one postmortem
 /// task, so the coordinator scheduler picks up its (autostart) execution
 /// immediately rather than waiting for the next dispatch-triggering event.
-///
-/// `feature_flags` is re-checked every pass (not just at spawn time) so
-/// flipping the `project_postmortem_sweep` kill switch off takes effect
-/// within one `interval` without restarting the engine.
 pub fn spawn_loop(
     work_db: Arc<WorkDb>,
     interval: Duration,
     kick_fn: Arc<dyn Fn() + Send + Sync>,
-    feature_flags: Arc<crate::feature_flags::FeatureFlagsStore>,
 ) -> tokio::task::JoinHandle<()> {
     crate::sweep_loop::spawn_sweep_loop(interval, move || {
         let work_db = Arc::clone(&work_db);
         let kick_fn = Arc::clone(&kick_fn);
-        let feature_flags = Arc::clone(&feature_flags);
         async move {
-            if !feature_flags.is_enabled("project_postmortem_sweep") {
-                return ProjectPostmortemSweepOutcome::default();
-            }
             let outcome = run_one_pass(work_db.as_ref()).await;
             if outcome.postmortems_created > 0 {
                 kick_fn();
@@ -789,53 +779,5 @@ mod tests {
         assert_ne!(second_pm.id, first_pm.id);
         assert!(second_pm.description.contains("pull/2"));
         assert!(!second_pm.description.contains("pull/1"));
-    }
-
-    /// Defect 3 (kill switch): with `project_postmortem_sweep` disabled via
-    /// [`crate::feature_flags::FeatureFlagsStore`], [`spawn_loop`] must not
-    /// run a pass or invoke `kick_fn`, even though the project is a genuine
-    /// trigger candidate.
-    #[tokio::test(start_paused = true)]
-    async fn spawn_loop_flag_disabled_skips_pass_and_never_kicks() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        use crate::feature_flags::FeatureFlagsStore;
-
-        let (_dir, db) = open_db();
-        let product_id = create_product(&db);
-        let project = create_project_no_seed(&db, &product_id, "Alpha");
-        set_design_doc(&db, &project.id);
-        seed_watermark(&db, 0);
-        let task = create_done_project_task(&db, &product_id, &project.id, "impl", "https://github.com/o/r/pull/1");
-        boss_work_db::test_support::force_completed_at_for_test(&db, &task.id, 1_000).unwrap();
-        let db = Arc::new(db);
-
-        let flags_dir = tempfile::TempDir::new().unwrap();
-        let feature_flags = Arc::new(FeatureFlagsStore::new(flags_dir.path().join("feature-flags.toml")));
-        feature_flags.set("project_postmortem_sweep", false).unwrap();
-
-        let kick_calls = Arc::new(AtomicUsize::new(0));
-        let kick_calls_c = Arc::clone(&kick_calls);
-        let kick_fn: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            kick_calls_c.fetch_add(1, Ordering::SeqCst);
-        });
-
-        let handle = spawn_loop(Arc::clone(&db), Duration::from_secs(300), kick_fn, feature_flags);
-
-        for _ in 0..5 {
-            tokio::task::yield_now().await;
-        }
-
-        assert!(
-            db.last_design_postmortem_for_project(&project.id).unwrap().is_none(),
-            "kill switch: no postmortem must be created while the flag is disabled"
-        );
-        assert_eq!(
-            kick_calls.load(Ordering::SeqCst),
-            0,
-            "kick_fn must never fire while the sweep is disabled"
-        );
-
-        handle.abort();
     }
 }

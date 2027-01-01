@@ -7,18 +7,12 @@
 //! enforcement: it never stops, kills, or reaps the worker. It reads the cost
 //! snapshot that `run_cost` already tails onto `work_runs` for live runs only
 //! and files at most one `run_budget_overrun` attention item per execution.
-//!
-//! ## Kill switch
-//!
-//! Gated by the `run_budget_alarm` feature flag (default ON). Flipping it off
-//! makes every pass a no-op with zero DB reads.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use boss_protocol::CreateAttentionItemInput;
 
-use crate::feature_flags::FeatureFlagsStore;
 use crate::live_worker_state::LiveWorkerStateRegistry;
 use crate::work::{LiveRunCostSnapshot, WorkDb};
 
@@ -29,9 +23,6 @@ pub const DEFAULT_TOKEN_BUDGET: i64 = 25_000_000;
 /// Default round budget per live run (150 assistant/turn rounds). Passing this
 /// threshold files a one-time attention item.
 pub const DEFAULT_ROUND_BUDGET: i64 = 150;
-
-/// Feature flag gating the runaway-run budget alarm (default ON).
-pub const RUN_BUDGET_ALARM_FLAG: &str = "run_budget_alarm";
 
 pub use boss_engine_storage_values::attention_kinds::RUN_BUDGET_OVERRUN_ATTENTION_KIND;
 
@@ -55,8 +46,6 @@ impl Default for RunBudgetThresholds {
 /// overrun item is filed.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct RunBudgetSweepOutcome {
-    /// Whether the pass was skipped because `run_budget_alarm` is disabled.
-    pub disabled: bool,
     /// New budget-overrun attention items filed this pass.
     pub signaled: usize,
     /// Live executions observed over either budget (includes already-signaled).
@@ -90,22 +79,15 @@ impl crate::sweep_loop::SweepOutcome for RunBudgetSweepOutcome {
 pub fn spawn_loop(
     work_db: Arc<WorkDb>,
     live_states: Arc<LiveWorkerStateRegistry>,
-    feature_flags: Arc<FeatureFlagsStore>,
     thresholds: RunBudgetThresholds,
     interval: Duration,
 ) -> tokio::task::JoinHandle<()> {
     crate::sweep_loop::spawn_sweep_loop(interval, move || {
         let work_db = Arc::clone(&work_db);
         let live_states = Arc::clone(&live_states);
-        let feature_flags = Arc::clone(&feature_flags);
         async move {
             let pass = crate::work::db_diagnostics::spawn_blocking(move || {
-                run_one_pass(
-                    work_db.as_ref(),
-                    live_states.as_ref(),
-                    feature_flags.as_ref(),
-                    &thresholds,
-                )
+                run_one_pass(work_db.as_ref(), live_states.as_ref(), &thresholds)
             })
             .await;
             match pass {
@@ -123,16 +105,8 @@ pub fn spawn_loop(
 pub fn run_one_pass(
     work_db: &WorkDb,
     live_states: &LiveWorkerStateRegistry,
-    feature_flags: &FeatureFlagsStore,
     thresholds: &RunBudgetThresholds,
 ) -> RunBudgetSweepOutcome {
-    if !feature_flags.is_enabled(RUN_BUDGET_ALARM_FLAG) {
-        return RunBudgetSweepOutcome {
-            disabled: true,
-            ..Default::default()
-        };
-    }
-
     let states = live_states.snapshot();
     if states.is_empty() {
         return RunBudgetSweepOutcome::default();
@@ -240,13 +214,6 @@ mod tests {
     use super::*;
     use crate::test_support::{create_active_chore, create_product, create_spawned_execution, open_db};
 
-    fn make_flags(enabled: bool) -> (tempfile::TempDir, FeatureFlagsStore) {
-        let dir = tempfile::tempdir().unwrap();
-        let store = FeatureFlagsStore::new(dir.path().join("feature-flags.toml"));
-        store.set(RUN_BUDGET_ALARM_FLAG, enabled).unwrap();
-        (dir, store)
-    }
-
     fn register_live_slot(live_states: &LiveWorkerStateRegistry, slot_id: u8, execution_id: &str, work_item_id: &str) {
         live_states.register_spawn(
             slot_id,
@@ -292,7 +259,6 @@ mod tests {
     #[test]
     fn token_budget_exceeded_files_once_per_execution() {
         let (_dir, db) = open_db();
-        let (_flag_dir, flags) = make_flags(true);
         let product_id = create_product(&db);
         let work_item_id = create_active_chore(&db, &product_id, "token heavy chore");
         let execution_id = create_spawned_execution(&db, &work_item_id, 60);
@@ -302,13 +268,13 @@ mod tests {
         register_live_slot(&live_states, 1, &execution_id, &work_item_id);
 
         let thresholds = RunBudgetThresholds::default();
-        let outcome = run_one_pass(&db, &live_states, &flags, &thresholds);
+        let outcome = run_one_pass(&db, &live_states, &thresholds);
         assert_eq!(outcome.signaled, 1);
         assert_eq!(outcome.over_budget, 1);
         assert_eq!(budget_items_count(&db, &execution_id), 1);
 
         // Once-only rule: subsequent passes do not file a second item.
-        let outcome2 = run_one_pass(&db, &live_states, &flags, &thresholds);
+        let outcome2 = run_one_pass(&db, &live_states, &thresholds);
         assert_eq!(outcome2.signaled, 0);
         assert_eq!(outcome2.already_signaled, 1);
         assert_eq!(budget_items_count(&db, &execution_id), 1);
@@ -317,7 +283,6 @@ mod tests {
     #[test]
     fn codex_cache_reads_do_not_trigger_a_false_budget_alarm() {
         let (_dir, db) = open_db();
-        let (_flag_dir, flags) = make_flags(true);
         let product = create_product(&db);
         let task = create_active_chore(&db, &product, "cached Codex run");
         let execution = create_spawned_execution(&db, &task, 60);
@@ -334,18 +299,17 @@ mod tests {
         register_live_slot(&live_states, 1, &execution, &task);
         let snapshots = db.live_run_cost_snapshots(std::slice::from_ref(&execution)).unwrap();
         assert_eq!(snapshots[0].total_tokens, Some(20_000_000));
-        let outcome = run_one_pass(&db, &live_states, &flags, &RunBudgetThresholds::default());
+        let outcome = run_one_pass(&db, &live_states, &RunBudgetThresholds::default());
         assert_eq!(outcome.within_budget, 1);
         assert_eq!(budget_items_count(&db, &execution), 0);
         set_cost(&db, &execution, Some(26_000_000), Some(19_000_000), Some(20));
-        let outcome = run_one_pass(&db, &live_states, &flags, &RunBudgetThresholds::default());
+        let outcome = run_one_pass(&db, &live_states, &RunBudgetThresholds::default());
         assert_eq!(outcome.signaled, 1);
     }
 
     #[test]
     fn round_budget_exceeded_files_once_per_execution() {
         let (_dir, db) = open_db();
-        let (_flag_dir, flags) = make_flags(true);
         let product_id = create_product(&db);
         let work_item_id = create_active_chore(&db, &product_id, "round heavy chore");
         let execution_id = create_spawned_execution(&db, &work_item_id, 60);
@@ -361,7 +325,7 @@ mod tests {
         register_live_slot(&live_states, 1, &execution_id, &work_item_id);
 
         let thresholds = RunBudgetThresholds::default();
-        let outcome = run_one_pass(&db, &live_states, &flags, &thresholds);
+        let outcome = run_one_pass(&db, &live_states, &thresholds);
         assert_eq!(outcome.signaled, 1);
         assert_eq!(outcome.over_budget, 1);
         assert_eq!(budget_items_count(&db, &execution_id), 1);
@@ -370,7 +334,7 @@ mod tests {
         db.resolve_attention_kind_for_execution(&execution_id, RUN_BUDGET_OVERRUN_ATTENTION_KIND)
             .unwrap();
 
-        let outcome2 = run_one_pass(&db, &live_states, &flags, &thresholds);
+        let outcome2 = run_one_pass(&db, &live_states, &thresholds);
         assert_eq!(outcome2.signaled, 0);
         assert_eq!(outcome2.already_signaled, 1);
         assert_eq!(budget_items_count(&db, &execution_id), 1);
@@ -379,7 +343,6 @@ mod tests {
     #[test]
     fn at_threshold_is_within_budget() {
         let (_dir, db) = open_db();
-        let (_flag_dir, flags) = make_flags(true);
         let product_id = create_product(&db);
         let work_item_id = create_active_chore(&db, &product_id, "boundary chore");
         let execution_id = create_spawned_execution(&db, &work_item_id, 60);
@@ -394,34 +357,15 @@ mod tests {
         let live_states = LiveWorkerStateRegistry::new();
         register_live_slot(&live_states, 1, &execution_id, &work_item_id);
 
-        let outcome = run_one_pass(&db, &live_states, &flags, &RunBudgetThresholds::default());
+        let outcome = run_one_pass(&db, &live_states, &RunBudgetThresholds::default());
         assert_eq!(outcome.signaled, 0);
         assert_eq!(outcome.within_budget, 1);
         assert_eq!(budget_items_count(&db, &execution_id), 0);
     }
 
     #[test]
-    fn flag_disabled_skips_pass_even_when_over_budget() {
-        let (_dir, db) = open_db();
-        let (_flag_dir, flags) = make_flags(false);
-        let product_id = create_product(&db);
-        let work_item_id = create_active_chore(&db, &product_id, "flag off chore");
-        let execution_id = create_spawned_execution(&db, &work_item_id, 60);
-        set_cost(&db, &execution_id, Some(DEFAULT_TOKEN_BUDGET + 100), None, Some(200));
-
-        let live_states = LiveWorkerStateRegistry::new();
-        register_live_slot(&live_states, 1, &execution_id, &work_item_id);
-
-        let outcome = run_one_pass(&db, &live_states, &flags, &RunBudgetThresholds::default());
-        assert!(outcome.disabled);
-        assert_eq!(outcome.signaled, 0);
-        assert_eq!(budget_items_count(&db, &execution_id), 0);
-    }
-
-    #[test]
     fn terminal_execution_is_not_signaled() {
         let (_dir, db) = open_db();
-        let (_flag_dir, flags) = make_flags(true);
         let product_id = create_product(&db);
         let work_item_id = create_active_chore(&db, &product_id, "terminal chore");
         let execution_id = create_spawned_execution(&db, &work_item_id, 60);
@@ -431,7 +375,7 @@ mod tests {
         let live_states = LiveWorkerStateRegistry::new();
         register_live_slot(&live_states, 1, &execution_id, &work_item_id);
 
-        let outcome = run_one_pass(&db, &live_states, &flags, &RunBudgetThresholds::default());
+        let outcome = run_one_pass(&db, &live_states, &RunBudgetThresholds::default());
         assert_eq!(outcome.signaled, 0);
         assert_eq!(budget_items_count(&db, &execution_id), 0);
     }

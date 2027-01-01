@@ -197,11 +197,12 @@ fn snapshot_lists_every_registered_flag() {
     store.load().unwrap();
     let snap = store.snapshot_all(None);
     assert_eq!(snap.len(), REGISTRY.len());
-    // detect_pr_cold_fallback is the first entry and defaults ON.
-    let detect = snap.iter().find(|s| s.name == "detect_pr_cold_fallback").unwrap();
-    assert!(detect.default_enabled);
-    assert!(detect.enabled);
-    assert_eq!(detect.category, "completion");
+    for spec in REGISTRY.iter() {
+        let flag = snap.iter().find(|flag| flag.name == spec.name).unwrap();
+        assert_eq!(flag.default_enabled, spec.default_enabled);
+        assert_eq!(flag.enabled, spec.default_enabled);
+        assert_eq!(flag.category, spec.category);
+    }
 }
 
 #[test]
@@ -586,18 +587,21 @@ fn unchanged_flag_records_first_seen_lower_bound_and_preserves_it_across_reloads
 fn peek_enabled_reads_overrides_without_writing_sidecar() {
     let tmp = TempDir::new().unwrap();
     let path = tmp.path().join("feature-flags.toml");
-    std::fs::write(&path, "detect_pr_cold_fallback = false\n").unwrap();
-    let store = FeatureFlagsStore::new(path);
-    assert!(!store.peek_enabled("detect_pr_cold_fallback"));
-    assert!(store.peek_enabled("worker_proposals"));
+    std::fs::write(&path, format!("{LOCAL_FLAG} = false\n")).unwrap();
+    let store = FeatureFlagsStore::with_registries(path, vec![test_support::flag(LOCAL_FLAG, true)], vec![]);
+    assert!(!store.peek_enabled(LOCAL_FLAG));
     assert!(store.state_path().is_some_and(|sidecar| !sidecar.exists()));
 }
 
 #[test]
 fn peek_enabled_missing_file_uses_registry_default() {
     let tmp = TempDir::new().unwrap();
-    let store = FeatureFlagsStore::new(tmp.path().join("feature-flags.toml"));
-    assert!(store.peek_enabled("detect_pr_cold_fallback"));
+    let store = FeatureFlagsStore::with_registries(
+        tmp.path().join("feature-flags.toml"),
+        vec![test_support::flag(LOCAL_FLAG, true)],
+        vec![],
+    );
+    assert!(store.peek_enabled(LOCAL_FLAG));
     assert!(!store.peek_enabled("not-a-registered-flag"));
     assert!(store.state_path().is_some_and(|sidecar| !sidecar.exists()));
 }

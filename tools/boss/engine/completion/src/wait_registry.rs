@@ -19,7 +19,7 @@
 //! In-memory nudge-hold state mirrors [`crate::hold_registry::HoldRegistry`]
 //! and [`crate::nudge_breaker::NudgeBreaker`]: an engine restart clears every
 //! live in-memory nudge hold. Completion separately consults durable active
-//! waits when `completion_respects_declared_wait` is enabled, retaining the
+//! waits, retaining the
 //! finalization hold and bounded expiry observation across restarts. When a
 //! [`boss_work_db::WorkDb`] is attached via [`WaitRegistry::with_work_db`],
 //! each wait also receives a durable identity and monotonic per-execution

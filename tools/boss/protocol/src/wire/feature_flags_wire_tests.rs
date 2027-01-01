@@ -40,18 +40,18 @@ fn list_feature_flags_request_round_trips() {
 #[test]
 fn set_feature_flag_request_round_trips() {
     let original = FrontendRequest::SetFeatureFlag {
-        name: "detect_pr_cold_fallback".into(),
+        name: "example_kill_switch".into(),
         enabled: false,
         source: None,
     };
     let json = serde_json::to_string(&original).unwrap();
     assert!(json.contains("set_feature_flag"));
     assert!(!json.contains("source"), "an absent source is not serialized: {json}");
-    assert!(json.contains("detect_pr_cold_fallback"));
+    assert!(json.contains("example_kill_switch"));
     let parsed: FrontendRequest = serde_json::from_str(&json).unwrap();
     match parsed {
         FrontendRequest::SetFeatureFlag { name, enabled, source } => {
-            assert_eq!(name, "detect_pr_cold_fallback");
+            assert_eq!(name, "example_kill_switch");
             assert!(!enabled);
             assert_eq!(source, None);
         }
@@ -96,7 +96,7 @@ fn feature_flag_snapshot_overridden_defaults_to_false_on_old_payload() {
 #[test]
 fn feature_flags_list_event_round_trips() {
     let snap = FeatureFlagSnapshot {
-        name: "detect_pr_cold_fallback".into(),
+        name: "example_kill_switch".into(),
         description: "test description".into(),
         category: "completion".into(),
         default_enabled: true,
@@ -166,7 +166,7 @@ fn feature_flags_list_event_round_trips_with_capability_present() {
 fn feature_flag_snapshot_capability_present_defaults_to_none_on_old_payload() {
     // Payloads from older engine builds omit capability_present.
     // The #[serde(default)] annotation must round-trip them as None.
-    let json = r#"{"name":"detect_pr_cold_fallback","description":"d","category":"completion","default_enabled":true,"enabled":true}"#;
+    let json = r#"{"name":"example_kill_switch","description":"d","category":"completion","default_enabled":true,"enabled":true}"#;
     let parsed: FeatureFlagSnapshot = serde_json::from_str(json).unwrap();
     assert_eq!(parsed.capability_present, None);
 }
@@ -191,7 +191,7 @@ fn register_capabilities_request_round_trips() {
 #[test]
 fn feature_flag_set_event_round_trips() {
     let original = FrontendEvent::FeatureFlagSet {
-        name: "detect_pr_cold_fallback".into(),
+        name: "example_kill_switch".into(),
         enabled: true,
     };
     let json = serde_json::to_string(&original).unwrap();
@@ -199,7 +199,7 @@ fn feature_flag_set_event_round_trips() {
     let parsed: FrontendEvent = serde_json::from_str(&json).unwrap();
     match parsed {
         FrontendEvent::FeatureFlagSet { name, enabled } => {
-            assert_eq!(name, "detect_pr_cold_fallback");
+            assert_eq!(name, "example_kill_switch");
             assert!(enabled);
         }
         other => panic!("unexpected variant: {other:?}"),

@@ -10,7 +10,7 @@ enum FlagCleanupComponentScene {
         name: "flag-cleanup",
         summary: "Flag cleanup dialog states and the filed confirmation in Feature Flags",
         defaultSize: CGSize(width: 480, height: 260),
-        states: ["filing", "failed", "filed", "existing"],
+        states: ["filing", "failed", "filed", "existing", "all-flags"],
         makeView: { context in
             AnyView(makeView(state: context.state ?? "filing", size: context.size))
         }
@@ -29,11 +29,11 @@ enum FlagCleanupComponentScene {
         )
         model.flagCleanupResponses[flag] = preview
         return Group {
-            if state == "filed" {
+            if state == "filed" || state == "all-flags" {
                 model.featureFlags = BossFeatureFlagsCapture.fixtureFlags
-                model.flagCleanupFiledNotice = preview
+                model.flagCleanupFiledNotice = state == "filed" ? preview : nil
                 return AnyView(FeatureFlagsViewer(
-                    initialQuery: FeatureFlagFilter.Query(text: "ci fix"),
+                    initialQuery: state == "all-flags" ? FeatureFlagFilter.Query() : FeatureFlagFilter.Query(text: "ci fix"),
                     refreshOnAppear: false,
                     referenceDate: BossFeatureFlagsCapture.fixtureReferenceDate
                 ))
