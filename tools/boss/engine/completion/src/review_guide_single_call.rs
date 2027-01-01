@@ -30,8 +30,7 @@ use boss_review_guide::{
 use boss_work_db::PrReviewGuideAttempt;
 
 use crate::feature_flags::{
-    ExperimentArm, FeatureFlagsStore, REVIEW_GUIDE_CONCISE_FORMAT_FLAG, REVIEW_GUIDE_SINGLE_CALL_CORRECTION_FLAG,
-    REVIEW_GUIDE_SINGLE_CALL_EXPERIMENT,
+    ExperimentArm, FeatureFlagsStore, REVIEW_GUIDE_SINGLE_CALL_CORRECTION_FLAG, REVIEW_GUIDE_SINGLE_CALL_EXPERIMENT,
 };
 use crate::review_guide_wait::ReviewGuideWaits;
 use crate::work::{PublishReviewGuideOutcome, WorkDb};
@@ -294,9 +293,9 @@ impl SingleCallContext {
             Ok(screenshots) => screenshots,
             Err(error) => return self.fail(attempt, &format!("could not load the screenshot manifest: {error:#}")),
         };
-        // The format was fixed when the attempt was admitted.
-        let format = boss_review_guide::GuideFormat::for_single_call_version(&attempt.prompt_version);
-        let request = boss_review_guide::render_single_call_prompt_in(format, packet, &context, &screenshots);
+        // Stored attempts recorded with an older prompt version now run with
+        // the current single-call prompt and checks.
+        let request = boss_review_guide::render_single_call_prompt(packet, &context, &screenshots);
 
         // Only a treated family's guide is written by this path, so the call
         // carries that arm even when no execution of the family recorded it.
@@ -311,10 +310,7 @@ impl SingleCallContext {
         let mut usage = TokenTotals::default();
         let mut regenerations = 0;
         let (validated, completion) = loop {
-            let (issues, reply) = match self
-                .generate(attempt, &attribution, packet, format, &prompt, &mut usage)
-                .await
-            {
+            let (issues, reply) = match self.generate(attempt, &attribution, packet, &prompt, &mut usage).await {
                 Ok(generated) => break generated,
                 Err(Rejection::Call(error)) => return self.fail(attempt, &error),
                 Err(Rejection::InvalidGuide { issues, reply }) => (issues, reply),
@@ -386,7 +382,7 @@ impl SingleCallContext {
             }
         };
         // Validating again yields the errors as they stand now.
-        let issues = boss_review_guide::validate_single_call_output(&reply, packet, self.checks()).err()?;
+        let issues = boss_review_guide::validate_single_call_output(&reply, packet).err()?;
         let prompt = render_correction_prompt(request, &reply, &issues, CorrectionRound::EarlierAttempt)?;
         tracing::info!(
             attempt_id = %attempt.id,
@@ -398,12 +394,6 @@ impl SingleCallContext {
         Some(prompt)
     }
 
-    fn checks(&self) -> boss_review_guide::ConciseCheckPolicy {
-        boss_review_guide::ConciseCheckPolicy::from_concise_enabled(
-            self.feature_flags.is_enabled(REVIEW_GUIDE_CONCISE_FORMAT_FLAG),
-        )
-    }
-
     /// Make one model call, record the attempt's usage so far, and validate the
     /// reply.
     async fn generate(
@@ -411,14 +401,13 @@ impl SingleCallContext {
         attempt: &PrReviewGuideAttempt,
         attribution: &UtilityAttribution,
         packet: &SourcePacket,
-        format: boss_review_guide::GuideFormat,
         prompt: &str,
         totals: &mut TokenTotals,
     ) -> Result<(boss_review_guide::ValidatedGuide, GuideCompletion), Rejection> {
         let completion = self
             .guides
             .model
-            .complete(attribution, format.single_call_instructions(), prompt)
+            .complete(attribution, boss_review_guide::SINGLE_CALL_INSTRUCTIONS, prompt)
             .await
             .map_err(Rejection::Call)?;
         totals.input += completion.input_tokens;
@@ -436,7 +425,7 @@ impl SingleCallContext {
             tracing::warn!(attempt_id = %attempt.id, ?error, "review-guide single call: could not record usage");
         }
 
-        match boss_review_guide::validate_single_call_output(&completion.text, packet, self.checks()) {
+        match boss_review_guide::validate_single_call_output(&completion.text, packet) {
             Ok(validated) => Ok((validated, completion)),
             Err(issues) => Err(Rejection::InvalidGuide {
                 issues,

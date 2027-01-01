@@ -26,7 +26,6 @@ use boss_host_execution::types::{CubeRepoSummary, CubeWorkspaceStatus};
 use boss_observation_contracts::{MergeProbe, OpenPrCiStatus, OpenPrMergeability, PrLifecycleProbe, PrLifecycleState};
 use boss_pr_review_sources::SourcePacket;
 use boss_protocol::FrontendEvent;
-use boss_review_guide::ConciseCheckPolicy;
 use boss_work_db::{FakePrStateChecker, PrOpenState, WorkDb};
 use tokio::sync::Mutex;
 

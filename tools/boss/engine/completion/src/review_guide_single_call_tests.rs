@@ -210,25 +210,16 @@ async fn a_valid_reply_is_published_as_the_readable_guide() {
 }
 
 #[tokio::test]
-async fn the_concise_format_flag_controls_the_verdict_check() {
-    for (concise_enabled, expected_status) in [(true, "failed"), (false, "succeeded")] {
-        let f = Fixture::new();
-        f.flags
-            .set(crate::feature_flags::REVIEW_GUIDE_CONCISE_FORMAT_FLAG, concise_enabled)
-            .unwrap();
-        let attempt = f.started_attempt();
-        let guide = VALID_GUIDE.replace("No validation reported.", "Verdict: faster — p95 latency 30% lower");
-        let (handler, _) = harness(&f, FakeModel::replying(Ok(&guide)));
+async fn an_incomplete_verdict_fails_the_attempt() {
+    let f = Fixture::new();
+    let attempt = f.started_attempt();
+    let guide = VALID_GUIDE.replace("No validation reported.", "Verdict: faster — p95 latency 30% lower");
+    let (handler, _) = harness(&f, FakeModel::replying(Ok(&guide)));
 
-        run_to_completion(&handler).await;
+    run_to_completion(&handler).await;
 
-        let stored = f.attempt(&attempt.id);
-        assert_eq!(
-            stored.status, expected_status,
-            "concise_enabled={concise_enabled}: error: {:?}",
-            stored.error
-        );
-    }
+    let stored = f.attempt(&attempt.id);
+    assert_eq!(stored.status, "failed", "error: {:?}", stored.error);
 }
 
 #[tokio::test]
