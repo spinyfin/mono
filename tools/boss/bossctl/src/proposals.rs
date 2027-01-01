@@ -62,7 +62,7 @@ pub(crate) async fn work_proposals_list(
     let mut proposals: Vec<WorkerProposal> = Vec::new();
     loop {
         let outcome = api
-            .call_outcome(LIST_WORKER_PROPOSALS_PATH, || {
+            .call_domain_outcome(LIST_WORKER_PROPOSALS_PATH, || {
                 let mut client = client.clone();
                 let body = ListWorkerProposalsRequest {
                     execution_id: execution_id.clone(),
@@ -176,14 +176,15 @@ pub(crate) async fn work_proposals_show(
         ApiClient::connect_for_state(socket_path, state_root.as_deref(), PermissionHint::CoordinatorAllowed).await?;
     let client = api.runs_client();
     let outcome = api
-        .call_outcome(GET_WORKER_PROPOSAL_PATH, || {
+        .call_domain_outcome(GET_WORKER_PROPOSAL_PATH, || {
             let mut client = client.clone();
             let body = GetWorkerProposalRequest {
                 proposal_id: id.to_owned(),
             };
             async move { client.get_worker_proposal(request(body)).await }
         })
-        .await?;
+        .await
+        .context("reading worker proposal")?;
     match outcome {
         ApiCallOutcome::Ok(response) => {
             let proposal = response

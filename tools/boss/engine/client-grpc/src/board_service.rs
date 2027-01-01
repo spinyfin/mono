@@ -1482,27 +1482,7 @@ fn screenshot_to_proto(screenshot: &ScreenshotMetadata) -> WorkItemScreenshot {
     }
 }
 
-/// Map a domain [`boss_protocol::WorkAttachment`] onto the v1 gRPC message.
-pub fn attachment_to_proto(attachment: &boss_protocol::WorkAttachment) -> Attachment {
-    let media_type = match attachment.media_type {
-        boss_protocol::AttachmentMediaType::Png => AttachmentMediaType::Png,
-        boss_protocol::AttachmentMediaType::Jpeg => AttachmentMediaType::Jpeg,
-    };
-    Attachment {
-        id: attachment.id.clone(),
-        execution_id: attachment.execution_id.clone(),
-        work_item_id: attachment.work_item_id.clone(),
-        caption: attachment.caption.clone(),
-        content_digest: attachment.content_digest.clone(),
-        created_at: attachment.created_at.clone(),
-        media_type: media_type as i32,
-        pixel_height: attachment.pixel_height,
-        pixel_width: attachment.pixel_width,
-        size_bytes: attachment.size_bytes,
-        source_name: attachment.source_name.clone(),
-        reclaimed_at: attachment.reclaimed_at.clone(),
-    }
-}
+pub use boss_protocol_client_convert::attachment_to_proto;
 
 #[cfg(test)]
 mod tests {

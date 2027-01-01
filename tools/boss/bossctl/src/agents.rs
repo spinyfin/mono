@@ -1819,7 +1819,7 @@ pub(crate) async fn agents_transcript(
     let mut assembled: Option<boss_protocol_client_operator::v1::GetExecutionTranscriptResponse> = None;
     loop {
         let outcome = api
-            .call_outcome(GET_EXECUTION_TRANSCRIPT_PATH, || {
+            .call_domain_outcome(GET_EXECUTION_TRANSCRIPT_PATH, || {
                 let mut runs_client = runs_client.clone();
                 let body = GetExecutionTranscriptRequest {
                     run_id: run_id.clone(),
@@ -1833,6 +1833,18 @@ pub(crate) async fn agents_transcript(
                     runs_client
                         .get_execution_transcript(crate::api_client::request(body))
                         .await
+                        .map_err(|status| {
+                            if status.code() == tonic::Code::FailedPrecondition
+                                && crate::api_client::disabled_flag_from_status(&status).is_none()
+                            {
+                                tonic::Status::failed_precondition(format!(
+                                    "engine rejected transcript tail: {}",
+                                    status.message()
+                                ))
+                            } else {
+                                status
+                            }
+                        })
                 }
             })
             .await?;

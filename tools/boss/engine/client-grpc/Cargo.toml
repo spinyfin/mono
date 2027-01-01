@@ -17,6 +17,7 @@ boss-engine-coordinator-instances = { path = "../coordinator-instances" }
 boss-engine-utils = { path = "../utils" }
 boss-feature-flags = { path = "../feature-flags" }
 boss-protocol = { path = "../../protocol" }
+boss-protocol-client-convert = { path = "../../protocol-client-convert" }
 boss-protocol-client = { path = "../../protocol-client" }
 boss-work-db = { path = "../work-db" }
 futures = { workspace = true }

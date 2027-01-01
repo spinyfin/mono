@@ -90,6 +90,7 @@ rust_library(
         "//tools/boss/engine/client-grpc:__pkg__",
         "//tools/boss/engine/client-operator:__pkg__",
         "//tools/boss/engine/merge-request:__pkg__",
+        "//tools/boss/protocol-client-convert:__pkg__",
     ],
     deps = [":client_v1_rust_proto"],
 )
