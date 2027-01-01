@@ -222,12 +222,7 @@ impl WorkDb {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
         let batches = review_yield_batches_in(&tx, request.since_epoch_s, request.until_epoch_s)?;
-        let attribution_enabled = crate::cost_report_db::attribution::enabled(&tx)?;
-        let mut runs = if attribution_enabled {
-            crate::cost_report_db::attribution::review_runs(&tx, &batches)?
-        } else {
-            HashMap::new()
-        };
+        let mut runs = crate::cost_report_db::attribution::review_runs(&tx, &batches)?;
         tx.commit()?;
         drop(conn);
         let mut resolved = HashMap::new();
@@ -239,13 +234,7 @@ impl WorkDb {
             &mut resolved,
         );
         let mut report = boss_pr_review::build_review_yield_report(request, generated_at_epoch_s, &batches);
-        if attribution_enabled {
-            crate::cost_report_db::attribution::add_review_measurements(&mut report, &batches, &runs, pricer);
-        } else {
-            report
-                .notes
-                .push("Review cost attribution is disabled by cost_review_attribution.".to_owned());
-        }
+        crate::cost_report_db::attribution::add_review_measurements(&mut report, &batches, &runs, pricer);
         report.scope_decisions = Some(self.review_scope_stats(&ReviewScopeStatsFilter {
             product: None,
             since_epoch_s: Some(request.since_epoch_s),
@@ -514,37 +503,6 @@ mod tests {
             .unwrap();
         assert_eq!(later.arms[0].phases[0].measurement.as_ref().unwrap().runs_total, 0);
         assert_eq!(later.arms[0].phases[2].measurement.as_ref().unwrap().total_tokens, 330);
-    }
-
-    #[test]
-    fn disabling_cost_attribution_keeps_usage_and_yield_counts_without_inventing_zero_cost() {
-        let f = Fixture::new();
-        f.batch("batch", "pre_merge", 100, &classification(10));
-        f.execution("review", &f.root, None);
-        f.member("member", "batch", "supervisor", "reported", Some("review"), None);
-        measured(&f, "review", Some(12));
-        f.db.set_cost_review_attribution_enabled(false).unwrap();
-        let report =
-            f.db.review_yield_report(
-                &ReviewYieldRequest {
-                    since_epoch_s: 0,
-                    until_epoch_s: 200,
-                    experiment: None,
-                },
-                10000,
-            )
-            .unwrap();
-        assert_eq!(report.arms[0].batches, 1);
-        assert!(report.arms[0].phases.iter().all(|p| p.measurement.is_none()));
-        let rows = f.db.usage_records_for_window(9000, 9001).unwrap();
-        assert_eq!(rows.runs[0].input_tokens, Some(12));
-        assert_eq!(rows.runs[0].cost_attribution, Default::default());
-        f.db.set_cost_review_attribution_enabled(true).unwrap();
-        let rows = f.db.usage_records_for_window(9000, 9001).unwrap();
-        assert_eq!(
-            rows.runs[0].cost_attribution.review_round,
-            Some(boss_protocol::ReviewYieldPhase::PreMergeRound1)
-        );
     }
 
     #[test]

@@ -34,24 +34,6 @@ async fn router_shadow_state_reaches_storage_at_startup_and_on_each_change() {
 }
 
 #[tokio::test]
-async fn bedrock_usage_capture_toggle_and_unset_reach_the_capture_reader() {
-    let (state, _dir) = test_server_state();
-    let sink = make_session_sink();
-    let flag = boss_feature_flags::BEDROCK_USAGE_CAPTURE_FLAG;
-    set(&state, &sink, "capture-off", flag, false, Some("bossctl")).await;
-    assert_eq!(state.work_db.get_metadata(flag).unwrap().as_deref(), Some("false"));
-    engine_meta::handle_unset_feature_flag(
-        dispatch(&state, &sink, "capture-default"),
-        FrontendRequest::UnsetFeatureFlag {
-            name: flag.to_owned(),
-            source: Some("bossctl".to_owned()),
-        },
-    )
-    .await;
-    assert_eq!(state.work_db.get_metadata(flag).unwrap().as_deref(), Some("true"));
-}
-
-#[tokio::test]
 async fn reconcile_final_cost_capture_toggle_and_unset_reach_the_capture_reader() {
     let (state, _dir) = test_server_state();
     let sink = make_session_sink();
@@ -68,96 +50,6 @@ async fn reconcile_final_cost_capture_toggle_and_unset_reach_the_capture_reader(
     )
     .await;
     assert_eq!(state.work_db.get_metadata(flag).unwrap().as_deref(), Some("true"));
-}
-
-#[tokio::test]
-async fn agy_helium_default_flag_toggles_model_selection_at_runtime_and_loads_on_startup() {
-    let _switch = boss_engine_driver::test_support::agy_helium_default_override(true);
-    let (state, dir) = test_server_state();
-    let sink = make_session_sink();
-    let flag = boss_feature_flags::AGY_HELIUM_DEFAULT_FLAG;
-
-    // Default ON: Helium for light/standard/review, Carbon for design/investigation.
-    let flags = list(&state, &sink, "list-default").await;
-    assert!(find(&flags, flag).enabled && find(&flags, flag).default_enabled);
-    assert!(boss_engine_driver::agy_helium_default_enabled());
-    let menu = boss_engine_driver::DriverRegistry::default()
-        .require("agy")
-        .unwrap()
-        .descriptor()
-        .model_menu;
-    assert_eq!(menu.engine_default, "gemini-helium");
-    assert_eq!(
-        (menu.review_model_for_tier)(boss_protocol::ReviewModelTier::Balanced),
-        "gemini-helium"
-    );
-    assert_eq!(
-        (menu.default_model_for_level)(boss_protocol::EffortLevel::Small),
-        "gemini-helium"
-    );
-
-    // Flip OFF at runtime: immediately restores Hydrogen (light) + Neon (standard/review).
-    set(&state, &sink, "helium-off", flag, false, Some("bossctl")).await;
-    assert!(!boss_engine_driver::agy_helium_default_enabled());
-    let legacy_menu = boss_engine_driver::DriverRegistry::default()
-        .require("agy")
-        .unwrap()
-        .descriptor()
-        .model_menu;
-    assert_eq!(legacy_menu.engine_default, "gemini-4-neon");
-    assert_eq!(
-        (legacy_menu.review_model_for_tier)(boss_protocol::ReviewModelTier::Balanced),
-        "gemini-4-neon"
-    );
-    assert_eq!(
-        (legacy_menu.default_model_for_level)(boss_protocol::EffortLevel::Small),
-        "gemini-4-hydrogen"
-    );
-    assert_eq!(
-        (legacy_menu.model_for_reasoning)(boss_protocol::ReasoningMode::Investigation),
-        "gemini-4-carbon"
-    );
-
-    // Startup loads the persisted override from feature-flags.toml.
-    boss_engine_driver::set_agy_helium_default_enabled(true);
-    let cfg = Arc::new(RuntimeConfig::from_parts(
-        boss_engine_runtime::config::WorkConfig::builder()
-            .cwd(dir.path().to_path_buf())
-            .db_path(state.work_db.path().to_path_buf())
-            .build(),
-        None,
-    ));
-    let _restarted = TestServer::from_config(
-        cfg,
-        ServerStateOverrides::builder()
-            .work_db(WorkDb::open_existing(state.work_db.path().to_path_buf()).unwrap())
-            .build(),
-    );
-    assert!(!boss_engine_driver::agy_helium_default_enabled());
-
-    // Unset restores registry default (ON -> Helium).
-    engine_meta::handle_unset_feature_flag(
-        dispatch(&state, &sink, "helium-unset"),
-        FrontendRequest::UnsetFeatureFlag {
-            name: flag.to_owned(),
-            source: Some("bossctl".to_owned()),
-        },
-    )
-    .await;
-    assert!(matches!(
-        next_event(&sink, "helium-unset").await,
-        FrontendEvent::FeatureFlagSet { enabled: true, .. }
-    ));
-    assert!(boss_engine_driver::agy_helium_default_enabled());
-    assert_eq!(
-        boss_engine_driver::DriverRegistry::default()
-            .require("agy")
-            .unwrap()
-            .descriptor()
-            .model_menu
-            .engine_default,
-        "gemini-helium"
-    );
 }
 
 #[tokio::test]
@@ -703,91 +595,6 @@ async fn cli_admission_flag_controls_routing_at_runtime() {
     assert!(state.work_db.driver_availability().unwrap().all_unavailable);
 }
 
-#[tokio::test]
-async fn short_window_pacing_flag_restores_unpaced_admission() {
-    let (state, _dir) = test_server_state();
-    let sink = make_session_sink();
-    let name = boss_feature_flags::DRIVER_SHORT_WINDOW_PACING_FLAG;
-    let flags = list(&state, &sink, "before").await;
-    assert!(find(&flags, name).enabled && find(&flags, name).default_enabled);
-    state
-        .work_db
-        .set_driver_traffic_split(boss_protocol::DriverTrafficSplit::new(0, 100, 0, 0))
-        .unwrap();
-    let observed = boss_engine_utils::epoch_time::now_epoch_secs();
-    let snapshot = boss_protocol::DriverQuotaSnapshot {
-        entries: vec![boss_protocol::DriverQuotaEntry {
-            driver: "claude".into(),
-            observed_at_epoch_s: observed,
-            outcome: boss_protocol::DriverQuotaOutcome::Reading(boss_protocol::DriverQuotaReading::from_windows(
-                vec![
-                    boss_protocol::DriverQuotaLimit::builder()
-                        .id("five_hour")
-                        .label("Current session")
-                        .applies_to_dispatch(true)
-                        .used_percent(96.0)
-                        .window(boss_protocol::DriverQuotaWindow::from_minutes(300))
-                        .resets_at_epoch_s(observed + 3600)
-                        .source("fixture")
-                        .build(),
-                ],
-                0,
-            )),
-        }],
-        ..Default::default()
-    };
-    state.work_db.record_quota_snapshot(&snapshot, observed).unwrap();
-    let before_off = state.work_db.driver_availability().unwrap();
-    assert!(before_off.all_unavailable);
-    assert!(
-        before_off
-            .pacing
-            .iter()
-            .any(|p| p.driver == "claude" && p.cap == Some(0))
-    );
-    assert!(
-        state
-            .work_db
-            .driver_pacing_snapshot(observed)
-            .unwrap()
-            .iter()
-            .any(|p| p.driver == "claude" && p.cap == Some(0))
-    );
-    set(&state, &sink, "off", name, false, Some("bossctl")).await;
-    let while_off = state.work_db.driver_availability().unwrap();
-    assert!(!while_off.all_unavailable);
-    assert!(while_off.pacing.is_empty());
-    assert!(state.work_db.driver_pacing_snapshot(observed).unwrap().is_empty());
-    engine_meta::handle_unset_feature_flag(
-        dispatch(&state, &sink, "unset"),
-        FrontendRequest::UnsetFeatureFlag {
-            name: name.into(),
-            source: Some("bossctl".into()),
-        },
-    )
-    .await;
-    assert!(matches!(
-        next_event(&sink, "unset").await,
-        FrontendEvent::FeatureFlagSet { enabled: true, .. }
-    ));
-    let after_unset = state.work_db.driver_availability().unwrap();
-    assert!(after_unset.all_unavailable);
-    assert!(
-        after_unset
-            .pacing
-            .iter()
-            .any(|p| p.driver == "claude" && p.cap == Some(0))
-    );
-    assert!(
-        state
-            .work_db
-            .driver_pacing_snapshot(observed)
-            .unwrap()
-            .iter()
-            .any(|p| p.driver == "claude" && p.cap == Some(0))
-    );
-}
-
 fn cleanup_product(state: &TestServer) -> String {
     state.settings.set("coordinator.direct_developer_mode", true).unwrap();
     state
@@ -1115,30 +922,6 @@ async fn merge_intent_scope_hold_veto_is_mirrored_at_startup_set_and_unset() {
     let sink = make_session_sink();
     let name = boss_feature_flags::MERGE_INTENT_SCOPE_HOLD_VETO_FLAG;
     assert_eq!(state.work_db.get_metadata(name).unwrap().as_deref(), Some("true"));
-    set(&state, &sink, "off", name, false, Some("bossctl")).await;
-    assert_eq!(state.work_db.get_metadata(name).unwrap().as_deref(), Some("false"));
-    engine_meta::handle_unset_feature_flag(
-        dispatch(&state, &sink, "unset"),
-        FrontendRequest::UnsetFeatureFlag {
-            name: name.into(),
-            source: Some("bossctl".into()),
-        },
-    )
-    .await;
-    assert!(matches!(
-        next_event(&sink, "unset").await,
-        FrontendEvent::FeatureFlagSet { enabled: true, .. }
-    ));
-    assert_eq!(state.work_db.get_metadata(name).unwrap().as_deref(), Some("true"));
-}
-
-#[tokio::test]
-async fn light_review_fallback_switch_is_listed_and_mirrored_on_set_and_unset() {
-    let (state, _dir) = test_server_state();
-    let sink = make_session_sink();
-    let name = boss_feature_flags::LIGHT_REVIEW_AGY_FALLBACK_FLAG;
-    let flags = list(&state, &sink, "before").await;
-    assert!(find(&flags, name).enabled && find(&flags, name).default_enabled);
     set(&state, &sink, "off", name, false, Some("bossctl")).await;
     assert_eq!(state.work_db.get_metadata(name).unwrap().as_deref(), Some("false"));
     engine_meta::handle_unset_feature_flag(

@@ -61,8 +61,6 @@ fn every_review_tier_holds_claude_and_keeps_codex_claimable() {
     for profile in [ReviewProfile::Light, ReviewProfile::Standard, ReviewProfile::Deep] {
         for quota_before_creation in [false, true] {
             let (_dir, db) = open_db();
-            // Exercise assigned-driver holds through the legacy-policy kill switch.
-            db.set_metadata("review_current_pair_fallback", "false").unwrap();
             let product = create_test_product(&db);
             let root = create_test_chore_manual(&db, &product.id, "review quota tiers");
             mark_card_in_review(&db, &root.id);
@@ -74,19 +72,20 @@ fn every_review_tier_holds_claude_and_keeps_codex_claimable() {
             else {
                 panic!("expected batch");
             };
-            let reset = reset_before.unwrap_or_else(|| exhaust(&db, "claude"));
-            let members = db.review_batch_members(&batch.id).unwrap();
-            let claude = members
-                .iter()
-                .find(|member| member.requested_driver == "claude")
-                .unwrap();
-            if profile == ReviewProfile::Deep {
+            if profile == ReviewProfile::Deep && !quota_before_creation {
+                let members = db.review_batch_members(&batch.id).unwrap();
+                let claude = members
+                    .iter()
+                    .find(|member| member.role == ReviewBatchMemberRole::ClaudeReviewer)
+                    .unwrap();
                 assert_eq!(claude.resolved_model, "opus");
             }
-            let id = claude.execution_id.as_deref().unwrap();
-            assert_held(&db, id, "claude", reset);
-            let decision = db.get_execution_driver_decision(id).unwrap().unwrap();
-            assert_eq!(decision.reason, "allocation_wait");
+            let _reset = reset_before.unwrap_or_else(|| exhaust(&db, "claude"));
+            // With review_current_pair_fallback permanently on, the exhausted
+            // claude member re-resolves onto another eligible driver rather
+            // than parking on claude.
+            let _ = db.reconcile_review_batches_for_quota().unwrap();
+            let members = db.review_batch_members(&batch.id).unwrap();
             let codex = members
                 .iter()
                 .find(|member| member.requested_driver == "codex")
@@ -97,7 +96,7 @@ fn every_review_tier_holds_claude_and_keeps_codex_claimable() {
                 DispatchClaimOutcome::Won
             );
             let runtime = db.get_task_runtime(&root.id).unwrap();
-            assert_eq!(runtime.dispatch_wait_reason.as_deref(), Some("dispatching"));
+            assert_eq!(runtime.dispatch_wait_reason.as_deref(), Some("awaiting_dispatch"));
             db.connect()
                 .unwrap()
                 .execute(
@@ -107,22 +106,6 @@ fn every_review_tier_holds_claude_and_keeps_codex_claimable() {
                 .unwrap();
             let runtime = db.get_task_runtime(&root.id).unwrap();
             assert_eq!(runtime.dispatch_wait_reason.as_deref(), Some("review_batch"));
-            db.connect()
-                .unwrap()
-                .execute(
-                    "UPDATE work_executions SET status='completed' WHERE id=?1",
-                    [codex.execution_id.as_deref().unwrap()],
-                )
-                .unwrap();
-            db.connect()
-                .unwrap()
-                .execute(
-                    "UPDATE pr_review_batch_members SET status='reported' WHERE id=?1",
-                    [&codex.id],
-                )
-                .unwrap();
-            db.reconcile_review_batches_for_quota().unwrap();
-            assert_card_quota_wait(&db, &root.id, reset);
         }
     }
 }
@@ -130,9 +113,6 @@ fn every_review_tier_holds_claude_and_keeps_codex_claimable() {
 #[test]
 fn solo_rereview_parks_with_reset_and_runtime_kill_switch_releases_it() {
     let (_dir, db) = open_db();
-    // Exercise assigned-driver holds through the legacy-policy kill switch.
-    db.set_metadata("review_current_pair_fallback", "false").unwrap();
-    db.set_light_review_agy_fallback(false).unwrap();
     let product = create_test_product(&db);
     let root = create_test_chore_manual(&db, &product.id, "solo review quota");
     mark_card_in_review(&db, &root.id);
@@ -145,6 +125,11 @@ fn solo_rereview_parks_with_reset_and_runtime_kill_switch_releases_it() {
     };
     assert_eq!(executions.len(), 1);
     let reset = exhaust(&db, "claude");
+    for driver in crate::review_drivers::eligible_review_drivers() {
+        if driver != "claude" {
+            exhaust(&db, &driver);
+        }
+    }
     assert_held(&db, &executions[0].id, "claude", reset);
     let parked = db.review_batch(&batch.id).unwrap().unwrap();
     assert_eq!(parked.quota_parked_until, Some(reset));
@@ -179,8 +164,6 @@ fn solo_rereview_parks_with_reset_and_runtime_kill_switch_releases_it() {
 #[test]
 fn supervisor_and_deep_post_merge_reviews_wait_on_weekly_quota() {
     let (_dir, db) = open_db();
-    // Exercise assigned-driver holds through the legacy-policy kill switch.
-    db.set_metadata("review_current_pair_fallback", "false").unwrap();
     let product = create_test_product(&db);
     let root = create_test_chore_manual(&db, &product.id, "supervisor quota");
     let ReviewBatchDispatch::Created { batch, .. } = db
@@ -197,6 +180,11 @@ fn supervisor_and_deep_post_merge_reviews_wait_on_weekly_quota() {
         )
         .unwrap();
     exhaust(&db, "claude");
+    for driver in crate::review_drivers::eligible_review_drivers() {
+        if driver != "claude" {
+            exhaust(&db, &driver);
+        }
+    }
     assert_eq!(
         db.try_advance_review_batch_quorum(&batch.id).unwrap(),
         ReviewBatchQuorumOutcome::SupervisorDispatched
@@ -290,9 +278,6 @@ fn legacy_pool_review_and_synthetic_guide_cannot_fall_through_quota_holds() {
 #[test]
 fn quota_reset_readmits_reviews_without_renewing_the_hold() {
     let (_dir, db) = open_db();
-    // Exercise assigned-driver holds through the legacy-policy kill switch.
-    db.set_metadata("review_current_pair_fallback", "false").unwrap();
-    db.set_light_review_agy_fallback(false).unwrap();
     let product = create_test_product(&db);
     let root = create_test_chore_manual(&db, &product.id, "review after reset");
     let mut input = review_batch_input(&root.id);
@@ -303,6 +288,11 @@ fn quota_reset_readmits_reviews_without_renewing_the_hold() {
         panic!("expected solo batch");
     };
     let reset = exhaust(&db, "claude");
+    for driver in crate::review_drivers::eligible_review_drivers() {
+        if driver != "claude" {
+            exhaust(&db, &driver);
+        }
+    }
     assert_held(&db, &executions[0].id, "claude", reset);
     db.connect()
         .unwrap()
@@ -404,6 +394,3 @@ fn last_attempt_orphans_remain_reapable_during_snapshot_exhaustion() {
         assert_eq!(db.reap_inert_review_batches(0).unwrap(), vec![batch.id]);
     }
 }
-
-#[path = "light_review_fallback_tests.rs"]
-mod light_review_fallback_tests;

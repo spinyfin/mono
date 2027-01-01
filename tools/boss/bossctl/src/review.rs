@@ -156,8 +156,7 @@ pub(crate) enum ReviewAction {
     /// Changes take effect for newly dispatched two-reviewer pre-merge batches;
     /// existing members keep their report slots. Unavailable unstarted reviewers,
     /// including light single-reviewer batches, can move to the current pair or
-    /// eligible funded fallbacks with review_current_pair_fallback enabled.
-    /// Disabling it restores the legacy light_review_agy_fallback routing.
+    /// eligible funded fallbacks.
     Drivers {
         #[command(subcommand)]
         action: Option<ReviewDriversAction>,

@@ -21,17 +21,6 @@ pub(crate) fn enabled(conn: &Connection) -> Result<bool> {
     Ok(value.as_deref() != Some("false"))
 }
 
-fn current_pair_enabled(conn: &Connection) -> Result<bool> {
-    let value: Option<String> = conn
-        .query_row(
-            "SELECT value FROM metadata WHERE key='review_current_pair_fallback'",
-            [],
-            |r| r.get(0),
-        )
-        .optional()?;
-    Ok(value.as_deref() != Some("false"))
-}
-
 pub(crate) fn record(
     conn: &Connection,
     member: &ReviewBatchMember,
@@ -226,37 +215,17 @@ fn replacement(
 /// Called by the same allocation path on creation, dispatch and parked-batch
 /// re-evaluation. Roles identify report slots, not the driver after a move.
 pub(crate) fn resolve(conn: &Connection, member: &ReviewBatchMember, execution_id: &str) -> Result<String> {
-    let current_pair = current_pair_enabled(conn)?
-        && crate::review_batches::review_batch_by_id_in(conn, &member.batch_id)?
-            .is_some_and(|batch| batch.phase == ReviewBatchPhase::PreMerge);
+    let current_pair = crate::review_batches::review_batch_by_id_in(conn, &member.batch_id)?
+        .is_some_and(|batch| batch.phase == ReviewBatchPhase::PreMerge);
     // A completed move is permanent, including when the switch is disabled.
     let reassigned = has_event(conn, member, "reassigned")?;
     if !current_pair && !reassigned && !enabled(conn)? {
-        return super::light_review_fallback::resolve(conn, member, execution_id);
+        available_drivers_for_review_pool(conn, &[member.requested_driver.as_str()], Some(execution_id))?;
+        return Ok(member.requested_driver.clone());
     }
-    // The pool check can consume a one-shot probe for this execution, so run
-    // it exactly once and reuse its verdict below.
-    let mut checked = None;
-    if !current_pair && !reassigned && super::light_review_fallback::applies(conn, member, execution_id)? {
-        // Solo light pre-merge reviews keep their immediate Claude-to-agy
-        // fallback (which also restores Claude when it is switched off).
-        // Long-hold reassignment covers every other unstarted member, and a
-        // solo member the fallback leaves waiting once it is switched off.
-        match super::light_review_fallback::resolve(conn, member, execution_id) {
-            Err(error) if !super::light_review_fallback::enabled(conn)? && error.is::<DriverAllocationWait>() => {
-                checked = Some(error);
-            }
-            result => return result,
-        }
-    }
-    let error = match checked {
-        Some(error) => error,
-        None => {
-            match available_drivers_for_review_pool(conn, &[member.requested_driver.as_str()], Some(execution_id)) {
-                Ok(_) => return Ok(member.requested_driver.clone()),
-                Err(error) => error,
-            }
-        }
+    let error = match available_drivers_for_review_pool(conn, &[member.requested_driver.as_str()], Some(execution_id)) {
+        Ok(_) => return Ok(member.requested_driver.clone()),
+        Err(error) => error,
     };
     let Some(wait) = error.downcast_ref::<DriverAllocationWait>() else {
         return Err(error);

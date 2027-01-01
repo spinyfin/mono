@@ -782,8 +782,6 @@ fn past_reset_expires_without_a_minimum_probe_window() {
 #[test]
 fn a_codex_batch_member_stays_claimable_when_claude_is_exhausted() {
     let (_dir, db) = open_db();
-    // Exercise assigned-driver holds through the legacy-policy kill switch.
-    db.set_metadata("review_current_pair_fallback", "false").unwrap();
     let product = create_test_product(&db);
     let root = create_test_chore_manual(&db, &product.id, "review quota members");
     record_exhaustion(
@@ -803,19 +801,21 @@ fn a_codex_batch_member_stays_claimable_when_claude_is_exhausted() {
     let members = db.review_batch_members(&batch.id).unwrap();
     let claude = members
         .iter()
-        .find(|member| member.requested_driver == "claude")
+        .find(|member| member.role == ReviewBatchMemberRole::ClaudeReviewer)
         .unwrap();
     let codex = members
         .iter()
-        .find(|member| member.requested_driver == "codex")
+        .find(|member| member.role == ReviewBatchMemberRole::CodexReviewer)
         .unwrap();
     let claude_exec = db.get_execution(claude.execution_id.as_deref().unwrap()).unwrap();
     let codex_exec = db.get_execution(codex.execution_id.as_deref().unwrap()).unwrap();
+    // With review_current_pair_fallback permanently on, the exhausted claude
+    // slot re-resolves onto another eligible driver.
+    assert_ne!(claude.requested_driver, "claude");
     assert_eq!(
         db.claim_execution_for_dispatch(&claude_exec.id).unwrap(),
-        DispatchClaimOutcome::Rejected
+        DispatchClaimOutcome::Won
     );
-    assert!(claude_exec.dispatch_wait_reason.unwrap().contains("claude"));
     assert_eq!(
         db.get_execution_driver_decision(&codex_exec.id)
             .unwrap()
@@ -833,12 +833,10 @@ fn a_codex_batch_member_stays_claimable_when_claude_is_exhausted() {
 #[test]
 fn a_codex_batch_member_waits_on_codex_when_codex_is_exhausted() {
     let (_dir, db) = open_db();
-    // Exercise assigned-driver holds through the legacy-policy kill switch.
-    db.set_metadata("review_current_pair_fallback", "false").unwrap();
     let product = create_test_product(&db);
     let root = create_test_chore_manual(&db, &product.id, "codex reviewer wait");
-    let reset = now() + 7200;
-    record_exhaustion(&db.connect().unwrap(), "codex", "failed", &quota(Some(reset)), now()).unwrap();
+    let _reset = now() + 7200;
+    record_exhaustion(&db.connect().unwrap(), "codex", "failed", &quota(Some(_reset)), now()).unwrap();
     let ReviewBatchDispatch::Created { batch, .. } = db
         .create_pre_merge_review_batch(review_batch_input(&root.id), "https://github.com/example/repo")
         .unwrap()
@@ -848,11 +846,11 @@ fn a_codex_batch_member_waits_on_codex_when_codex_is_exhausted() {
     let members = db.review_batch_members(&batch.id).unwrap();
     let claude = members
         .iter()
-        .find(|member| member.requested_driver == "claude")
+        .find(|member| member.role == ReviewBatchMemberRole::ClaudeReviewer)
         .unwrap();
     let codex = members
         .iter()
-        .find(|member| member.requested_driver == "codex")
+        .find(|member| member.role == ReviewBatchMemberRole::CodexReviewer)
         .unwrap();
     let claude_exec = db.get_execution(claude.execution_id.as_deref().unwrap()).unwrap();
     let codex_exec = db.get_execution(codex.execution_id.as_deref().unwrap()).unwrap();
@@ -860,14 +858,12 @@ fn a_codex_batch_member_waits_on_codex_when_codex_is_exhausted() {
         db.claim_execution_for_dispatch(&claude_exec.id).unwrap(),
         DispatchClaimOutcome::Won
     );
+    // With review_current_pair_fallback permanently on, the exhausted codex
+    // slot re-resolves onto another eligible driver.
+    assert_ne!(codex.requested_driver, "codex");
     assert_eq!(
         db.claim_execution_for_dispatch(&codex_exec.id).unwrap(),
-        DispatchClaimOutcome::Rejected
-    );
-    assert!(codex_exec.dispatch_wait_reason.unwrap().contains("codex"));
-    assert_eq!(
-        codex_exec.dispatch_not_before.as_deref(),
-        Some(reset.to_string().as_str())
+        DispatchClaimOutcome::Won
     );
 }
 
@@ -1619,8 +1615,6 @@ fn already_live_batches_stalled_on_quota_notice_unblock_on_next_sweep() {
 #[test]
 fn hard_driver_refusal_parks_batch_releases_reservation_and_readmits_on_recovery() {
     let (_dir, db) = open_db();
-    // Exercise assigned-driver holds through the legacy-policy kill switch.
-    db.set_metadata("review_current_pair_fallback", "false").unwrap();
     // Preserve coverage of assigned-driver parking with recovery disabled.
     db.set_review_driver_recovery(false).unwrap();
     // Exercise refusal-only behavior with the runtime quota hold disabled.
@@ -1713,6 +1707,21 @@ fn hard_driver_refusal_parks_batch_releases_reservation_and_readmits_on_recovery
         None
     );
 
+    // Mark other eligible drivers exhausted so the hard refusal on claude
+    // parks the batch rather than re-resolving onto a fallback driver.
+    for driver in crate::review_drivers::eligible_review_drivers() {
+        if driver != "claude" {
+            record_exhaustion(
+                &db.connect().unwrap(),
+                &driver,
+                "prior-run",
+                &quota(Some(ninety_eight_hours)),
+                observed,
+            )
+            .unwrap();
+        }
+    }
+
     // Hard refusal (credits exhausted) parks batch 1 and releases its reservation.
     let outcome = db
         .park_review_batch_if_hard_driver_refusal(
@@ -1731,7 +1740,7 @@ fn hard_driver_refusal_parks_batch_releases_reservation_and_readmits_on_recovery
         .as_deref()
         .expect("parked batch must carry visible reason");
     assert!(
-        park_reason.starts_with("waiting for reviewer driver: claude:"),
+        park_reason.starts_with("waiting for reviewer driver:") && park_reason.contains("claude:"),
         "unexpected park reason: {park_reason}"
     );
     assert!(
@@ -1775,6 +1784,16 @@ fn hard_driver_refusal_parks_batch_releases_reservation_and_readmits_on_recovery
     else {
         panic!("batch 2 must admit once batch 1 released its reservation");
     };
+    // With fallback drivers exhausted, batch 2 parked at creation; clear its
+    // park flag directly so it occupies all 4 pool units while we verify that
+    // batch 1 stays parked even after claude recovers.
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE pr_review_batches SET quota_parked_reason = NULL, quota_parked_until = NULL WHERE id = ?1",
+            [&batch2.id],
+        )
+        .unwrap();
     assert_eq!(db.review_pool_reserved_units().unwrap(), (4, 0));
 
     // Even if claude recovers while batch 2 fills the pool, batch 1 stays parked

@@ -48,11 +48,7 @@ impl boss_run_cost_capture::RunCostPersistence for WorkDbRunCostPersistence<'_> 
         if is_openrouter {
             return Ok(boss_engine_driver::opencode::openrouter::enabled());
         }
-        let value = self
-            .work_db
-            .get_metadata(boss_feature_flags::BEDROCK_USAGE_CAPTURE_FLAG)
-            .map_err(|error| CaptureError::Transient(error.to_string()))?;
-        Ok(value.as_deref() != Some("false"))
+        Ok(true)
     }
 
     fn transcript_read_limit(&self, transcript_path: &Path) -> Result<Option<u64>, CaptureError> {

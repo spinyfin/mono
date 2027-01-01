@@ -1,9 +1,6 @@
 use super::*;
 
 fn solo(db: &WorkDb, product: &str, number: i64) -> (ReviewBatch, WorkExecution) {
-    // Keep this fixture on assigned-driver parking to exercise readmission.
-    db.set_metadata("review_current_pair_fallback", "false").unwrap();
-    db.set_light_review_agy_fallback(false).unwrap();
     let root = create_test_chore_manual(db, product, format!("review recovery {number}"));
     let mut input = review_batch_input(&root.id);
     input.pr_number = number;
@@ -20,11 +17,13 @@ fn solo(db: &WorkDb, product: &str, number: i64) -> (ReviewBatch, WorkExecution)
 
 fn exhaust_claude(db: &WorkDb) {
     let observed = now();
-    db.record_quota_snapshot(
-        &driver_quota_snapshot("claude", observed, Some(observed + 86400)),
-        observed,
-    )
-    .unwrap();
+    for driver in crate::review_drivers::eligible_review_drivers() {
+        db.record_quota_snapshot(
+            &driver_quota_snapshot(&driver, observed, Some(observed + 86400)),
+            observed,
+        )
+        .unwrap();
+    }
 }
 
 #[test]
@@ -147,8 +146,6 @@ fn reviewer_and_supervisor_reenter_ready_queue_on_flag_change_or_quota_recovery(
     for supervisor in [false, true] {
         for recover_quota in [false, true] {
             let (_dir, db) = open_db();
-            // Exercise assigned-driver holds through the legacy-policy kill switch.
-            db.set_metadata("review_current_pair_fallback", "false").unwrap();
             let product = create_test_product(&db);
             let root = create_test_chore_manual(&db, &product.id, "review toggle");
             let ReviewBatchDispatch::Created { batch, .. } = db
@@ -248,16 +245,18 @@ fn explicit_reevaluation_keeps_active_refusals_and_unrelated_backoff() {
         db.get_execution(&execution.id).unwrap().dispatch_not_before,
         Some(deadline)
     );
-    db.record_review_driver_refusal_and_park(
-        &execution.id,
-        "claude",
-        &boss_engine_driver::HardDriverRefusal {
-            reason: "credits exhausted".into(),
-            reset_epoch_s: Some(now() + 600),
-        },
-        now(),
-    )
-    .unwrap();
+    for driver in crate::review_drivers::eligible_review_drivers() {
+        db.record_review_driver_refusal_and_park(
+            &execution.id,
+            &driver,
+            &boss_engine_driver::HardDriverRefusal {
+                reason: "credits exhausted".into(),
+                reset_epoch_s: Some(now() + 600),
+            },
+            now(),
+        )
+        .unwrap();
+    }
     db.reevaluate_review_batch_for_pool(&batch.id, 4).unwrap();
     assert_eq!(
         db.claim_execution_for_dispatch(&execution.id).unwrap(),

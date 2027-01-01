@@ -326,37 +326,10 @@ pub(crate) fn add_review_measurements(
     }
 }
 
-/// Mirror the runtime flag into the existing metadata store, as other
-/// transactional read flags do. No new schema or background work is needed.
-impl WorkDb {
-    pub fn set_cost_review_attribution_enabled(&self, enabled: bool) -> Result<()> {
-        self.connect()?.execute(
-            "INSERT INTO metadata(key,value) VALUES ('cost_review_attribution',?1)
-            ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            [if enabled { "true" } else { "false" }],
-        )?;
-        Ok(())
-    }
-}
-
-pub(crate) fn enabled(conn: &Connection) -> Result<bool> {
-    let value: Option<String> = conn
-        .query_row(
-            "SELECT value FROM metadata WHERE key='cost_review_attribution'",
-            [],
-            |r| r.get(0),
-        )
-        .optional()?;
-    Ok(value.as_deref() != Some("false"))
-}
-
 pub(crate) fn fill_executions<'a>(
     conn: &Connection,
     executions: impl Iterator<Item = (&'a str, &'a mut CostAttribution)>,
 ) -> Result<()> {
-    if !enabled(conn)? {
-        return Ok(());
-    }
     let mut executions: Vec<_> = executions.collect();
     let ids: Vec<_> = executions.iter().map(|(id, _)| *id).collect();
     let attribution = execution_attribution(conn, &ids)?;

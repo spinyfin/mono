@@ -8,7 +8,7 @@
 //! Enforcement is switched by the default-on `bedrock_monthly_budget` flag (an
 //! emergency off switch), is fail-closed, and is completely independent of
 //! `bedrock_concurrency_cap`:
-//! - Unreadable budget metadata, disabled `bedrock_usage_capture`, database or
+//! - Unreadable budget metadata, database or pricing errors fail closed.
 //!   timestamp errors, unpriced Bedrock models, partial token records,
 //!   `usage_unavailable`, or an in-progress run that has recorded no tokens
 //!   past `BEDROCK_PENDING_RUN_GRACE_SECS` all hold new Bedrock launches with
@@ -616,23 +616,6 @@ fn load_limit_usd(conn: &Connection) -> std::result::Result<u32, String> {
     })
 }
 
-fn bedrock_usage_capture_enabled(conn: &Connection) -> std::result::Result<bool, String> {
-    let raw: Option<String> = conn
-        .query_row(
-            "SELECT value FROM metadata WHERE key = ?1",
-            [boss_feature_flags::BEDROCK_USAGE_CAPTURE_FLAG],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(|err| {
-            format!(
-                "could not read {}: {err}",
-                boss_feature_flags::BEDROCK_USAGE_CAPTURE_FLAG
-            )
-        })?;
-    Ok(raw.as_deref() != Some("false"))
-}
-
 fn unavailable_status(
     month_key: String,
     resets_at_epoch_s: i64,
@@ -878,28 +861,6 @@ fn evaluate_inner_with_queries(
             ));
         }
     };
-    match bedrock_usage_capture_enabled(conn) {
-        Ok(true) => {}
-        Ok(false) => {
-            return Ok(unavailable_status(
-                window.month_key,
-                window.resets_at_epoch_s,
-                Some(limit_usd),
-                None,
-                "Bedrock usage capture is off (bedrock_usage_capture=false), so monthly spend cannot be established."
-                    .to_owned(),
-            ));
-        }
-        Err(reason) => {
-            return Ok(unavailable_status(
-                window.month_key,
-                window.resets_at_epoch_s,
-                Some(limit_usd),
-                None,
-                reason,
-            ));
-        }
-    }
 
     let mut spent_microusd: i64 = 0;
     let mut unpriced_models: BTreeSet<String> = BTreeSet::new();
@@ -1314,12 +1275,6 @@ impl WorkDb {
         crate::driver_exhaustion::refresh_quota_waiters(&tx, &mut pending)?;
         commit_and_publish(tx, pending, self.event_bus())?;
         Ok(evaluate(&conn, boss_engine_utils::epoch_time::now_epoch_secs()))
-    }
-
-    /// Mirror `bedrock_usage_capture` into metadata and re-evaluate waiting
-    /// Bedrock work (turning capture off fails closed immediately).
-    pub fn set_bedrock_usage_capture(&self, enabled: bool) -> Result<()> {
-        self.mirror_bedrock_budget_flag(boss_feature_flags::BEDROCK_USAGE_CAPTURE_FLAG, enabled)
     }
 
     /// Mirror the `bedrock_monthly_budget` kill switch into metadata and
@@ -1982,36 +1937,6 @@ mod tests {
             let stale_status = db.bedrock_monthly_budget_status().unwrap();
             assert!(stale_status.held);
             assert_eq!(stale_status.unmeasured_runs, 1);
-        }
-
-        // 3. Usage capture off fails closed and re-enabling releases held work.
-        {
-            let (_dir, db) = test_support::open_db();
-            let product = test_support::create_test_product(&db);
-            let chore = test_support::create_test_chore_manual(&db, &product.id, "capture off");
-            db.connect()
-                .unwrap()
-                .execute("UPDATE tasks SET driver='bedrock' WHERE id=?1", [&chore.id])
-                .unwrap();
-            let exec = test_support::create_ready_chore_execution(&db, &chore.id);
-            db.set_bedrock_usage_capture(false).unwrap();
-            let off = db.bedrock_monthly_budget_status().unwrap();
-            assert_eq!(off.state, BedrockBudgetState::Unavailable);
-            assert!(off.held);
-            assert!(off.reason.as_deref().unwrap().contains("bedrock_usage_capture=false"));
-            assert!(db.refresh_execution_driver_decision(&exec.id).is_err());
-
-            db.set_bedrock_usage_capture(true).unwrap();
-            let on = db.bedrock_monthly_budget_status().unwrap();
-            assert!(!on.held);
-            assert_eq!(
-                db.refresh_execution_driver_decision(&exec.id)
-                    .unwrap()
-                    .unwrap()
-                    .driver
-                    .as_deref(),
-                Some("bedrock")
-            );
         }
 
         // 4. Unpriced Bedrock model fails closed.

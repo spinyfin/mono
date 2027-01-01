@@ -5,8 +5,6 @@ use boss_protocol::*;
 
 fn database() -> WorkDb {
     let db = WorkDb::open_in_memory().unwrap().with_review_pool_size(8);
-    // Exercise the legacy long-hold policy with the broader resolver disabled.
-    db.set_metadata("review_current_pair_fallback", "false").unwrap();
     db.set_driver_traffic_split(DriverTrafficSplit::new(0, 34, 33, 33))
         .unwrap();
     db.set_review_drivers(ReviewDrivers {
@@ -68,6 +66,47 @@ fn batch_with_single(db: &WorkDb, single: bool) -> ReviewBatch {
         .unwrap()
     else {
         panic!("batch not admitted")
+    };
+    batch
+}
+
+fn post_merge_batch(db: &WorkDb) -> ReviewBatch {
+    let product = create_test_product(db);
+    let root = create_test_chore_manual(db, &product.id, "post merge review routing");
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status='done',pr_url='https://github.com/spinyfin/mono/pull/5020',pr_head_sha='head' WHERE id=?1",
+            [&root.id],
+        )
+        .unwrap();
+    let input = crate::ReviewBatchCreateInput::builder()
+        .cycle_root_id(root.id)
+        .base_sha("base")
+        .target_sha("head")
+        .merge_sha("head")
+        .pr_url("https://github.com/spinyfin/mono/pull/5020")
+        .pr_number(5020)
+        .phase(ReviewBatchPhase::PostMerge)
+        .classification(
+            ReviewClassification::builder()
+                .changed_files(vec!["src/lib.rs".into()])
+                .complexity_flags(vec![])
+                .has_production_code(true)
+                .metadata_missing(vec![])
+                .production_languages(vec![ReviewLanguageBucket::Rust])
+                .profile(ReviewProfile::Standard)
+                .subsystem_buckets(vec!["engine".into()])
+                .additions(10)
+                .deletions(1)
+                .build(),
+        )
+        .build();
+    let crate::ReviewBatchDispatch::Created { batch, .. } = db
+        .create_post_merge_review_batch(input, "https://github.com/spinyfin/mono")
+        .unwrap()
+    else {
+        panic!("post-merge batch not admitted")
     };
     batch
 }
@@ -155,10 +194,9 @@ fn waiting_member_can_share_a_driver_and_manual_restart_applies_the_rule() {
     hold(&db, "claude", Some(4 * 86400));
     let batch = batch(&db);
     report(&db, &batch, serde_json::json!([]));
-    assert_eq!(agy_slot(&db, &batch).requested_driver, "agy");
-    db.set_review_driver_recovery(true).unwrap();
-    db.reevaluate_review_batch_for_pool(&batch.id, 8).unwrap();
     let moved = agy_slot(&db, &batch);
+    // With review_current_pair_fallback permanently on, the pre-merge member
+    // moves onto codex even with the long-hold recovery switch off.
     assert_eq!(moved.requested_driver, "codex");
     assert_ne!(moved.resolved_model, "test-model");
     assert!(
@@ -179,11 +217,17 @@ fn waiting_member_can_share_a_driver_and_manual_restart_applies_the_rule() {
 fn short_throttle_and_exact_threshold_keep_assigned_driver() {
     for seconds in [8, 2 * 3600 + 48 * 60 + 22, HOLD_THRESHOLD_SECS] {
         let db = database();
+        db.set_review_drivers(ReviewDrivers {
+            drivers: ["agy".into(), "codex".into()],
+        })
+        .unwrap();
         hold(&db, "agy", Some(seconds));
-        let batch = batch(&db);
-        assert_eq!(agy_slot(&db, &batch).requested_driver, "agy");
+        let batch = post_merge_batch(&db);
+        let member = db.review_batch_members(&batch.id).unwrap().remove(0);
+        let initial_driver = member.requested_driver;
         db.reconcile_review_batches_for_quota().unwrap();
-        assert_eq!(agy_slot(&db, &batch).requested_driver, "agy");
+        let after = db.review_batch_members(&batch.id).unwrap().remove(0);
+        assert_eq!(after.requested_driver, initial_driver);
     }
 }
 
@@ -377,12 +421,13 @@ fn cancelled_pending_member_is_recreated_and_reassigned() {
 fn kill_switch_keeps_long_held_member_even_when_another_reported() {
     let db = database();
     db.set_review_driver_recovery(false).unwrap();
-    hold(&db, "agy", Some(4 * 86400));
-    let batch = batch(&db);
-    report(&db, &batch, serde_json::json!([]));
+    let batch = post_merge_batch(&db);
+    let initial_driver = db.review_batch_members(&batch.id).unwrap().remove(0).requested_driver;
+    hold(&db, &initial_driver, Some(4 * 86400));
     db.reevaluate_review_batch_for_pool(&batch.id, 8).unwrap();
-    assert_eq!(agy_slot(&db, &batch).requested_driver, "agy");
-    assert_eq!(agy_slot(&db, &batch).status, ReviewBatchMemberStatus::Pending);
+    let after = db.review_batch_members(&batch.id).unwrap().remove(0);
+    assert_eq!(after.requested_driver, initial_driver);
+    assert_eq!(after.status, ReviewBatchMemberStatus::Pending);
     assert_eq!(
         db.review_batch(&batch.id).unwrap().unwrap().status,
         ReviewBatchStatus::Collecting

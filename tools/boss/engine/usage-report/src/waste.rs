@@ -297,7 +297,7 @@ pub(crate) fn build_waste_breakdown<'a>(
     {
         notes.push(UsageNote {
             code: PR_OUTCOME_UNAVAILABLE.to_owned(),
-            detail: "PR outcomes and review rounds were not attributed (cost_review_attribution is off), so PRs \
+            detail: "PR outcomes and review rounds were not attributed, so PRs \
                      closed without merging are not counted and review rounds are inferred from revision order"
                 .to_owned(),
         });

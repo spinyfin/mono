@@ -1456,21 +1456,10 @@ impl ServerState {
         boss_engine_driver::codex::set_batched_command_results_enabled(
             feature_flags.is_enabled(boss_feature_flags::CODEX_BATCHED_COMMAND_RESULTS_FLAG),
         );
-        boss_engine_driver::set_agy_helium_default_enabled(
-            feature_flags
-                .get(boss_feature_flags::AGY_HELIUM_DEFAULT_FLAG)
-                .unwrap_or(true),
-        );
         work_db.set_metadata(
             boss_feature_flags::COORDINATOR_THREAD_PER_REQUEST_FLAG,
             &feature_flags
                 .is_enabled(boss_feature_flags::COORDINATOR_THREAD_PER_REQUEST_FLAG)
-                .to_string(),
-        )?;
-        work_db.set_metadata(
-            boss_feature_flags::BEDROCK_USAGE_CAPTURE_FLAG,
-            &feature_flags
-                .is_enabled(boss_feature_flags::BEDROCK_USAGE_CAPTURE_FLAG)
                 .to_string(),
         )?;
         work_db.set_metadata(
@@ -1482,19 +1471,10 @@ impl ServerState {
         work_db
             .set_review_driver_recovery(feature_flags.is_enabled(boss_feature_flags::REVIEW_DRIVER_RECOVERY_FLAG))?;
         work_db.set_metadata(
-            boss_feature_flags::REVIEW_CURRENT_PAIR_FALLBACK_FLAG,
-            &feature_flags
-                .is_enabled(boss_feature_flags::REVIEW_CURRENT_PAIR_FALLBACK_FLAG)
-                .to_string(),
-        )?;
-        work_db.set_metadata(
             boss_feature_flags::REVIEW_BATCH_HEAD_FRESHNESS_FLAG,
             &feature_flags
                 .is_enabled(boss_feature_flags::REVIEW_BATCH_HEAD_FRESHNESS_FLAG)
                 .to_string(),
-        )?;
-        work_db.set_light_review_agy_fallback(
-            feature_flags.is_enabled(boss_feature_flags::LIGHT_REVIEW_AGY_FALLBACK_FLAG),
         )?;
         work_db.set_agy_credit_aware(feature_flags.is_enabled(boss_feature_flags::AGY_CREDIT_AWARE_FLAG))?;
         work_db.set_metadata(
@@ -1546,9 +1526,6 @@ impl ServerState {
         work_db.set_codex_credit_aware(feature_flags.is_enabled(boss_feature_flags::CODEX_CREDIT_AWARE_FLAG))?;
         work_db.set_usage_credit_refusal_recovery(
             feature_flags.is_enabled(boss_feature_flags::USAGE_CREDIT_REFUSAL_RECOVERY_FLAG),
-        )?;
-        work_db.set_driver_short_window_pacing(
-            feature_flags.is_enabled(boss_feature_flags::DRIVER_SHORT_WINDOW_PACING_FLAG),
         )?;
         work_db
             .set_bedrock_concurrency_cap(feature_flags.is_enabled(boss_feature_flags::BEDROCK_CONCURRENCY_CAP_FLAG))?;
@@ -1798,9 +1775,6 @@ impl ServerState {
                 );
             }
         }
-        work_db.set_cost_review_attribution_enabled(
-            feature_flags.is_enabled(boss_feature_flags::COST_REVIEW_ATTRIBUTION_FLAG),
-        )?;
         work_db.set_work_item_provenance_enabled(
             feature_flags.is_enabled(boss_feature_flags::WORK_ITEM_PROVENANCE_FLAG),
         )?;
