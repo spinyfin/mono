@@ -1247,6 +1247,250 @@ final class ActivityFeedTests: XCTestCase {
         XCTAssertFalse(model.activityFeed.canLoadOlder)
     }
 
+    // MARK: Title layout
+
+    func testInlineLabelsHideTheTaskNameButKeepProvenanceLinks() throws {
+        let item = ActivityFeedFixtures.Item(id: "task_review", shortID: 5689, name: "Refresh the landing page theme")
+        let event = ActivityFeedFixtures.event(
+            ledger: 1, kind: "review_completed", title: "Review completed: 4 findings, revision created",
+            item: item, at: 100, pullRequest: 5689)
+        var history = event.event
+        history.links.append(WorkItemHistoryLink(
+            kind: "work_item", label: "Revision", target: "task_review_rev_2"))
+        let row = ActivityFeedRow(ActivityFeedEvent(
+            event: history, ledgerId: event.ledgerId, importance: event.importance, product: event.product))
+
+        let inline = row.presentation.inlineLinks(ownPR: nil, itemName: row.event.itemName)
+        XCTAssertEqual(inline.map(\.link.target), ["task_review_rev_2"],
+                       "the PR link carrying the task's own name adds nothing on the item line")
+
+        var revisionNamedLikeTask = history
+        revisionNamedLikeTask.links = [
+            WorkItemHistoryLink(kind: "work_item", label: item.name, target: item.id),
+            WorkItemHistoryLink(kind: "work_item", label: item.name, target: "task_review_rev_2"),
+        ]
+        let revisionRow = WorkHistoryRowPresentation(event: revisionNamedLikeTask)
+        XCTAssertEqual(
+            revisionRow.inlineLinks(ownPR: nil, itemName: item.name).map(\.link.target),
+            ["task_review_rev_2"],
+            "a revision the event happened on still adds provenance even with the same name")
+
+        var titledPR = history
+        titledPR.links = [
+            WorkItemHistoryLink(kind: "work_item", label: item.name, target: item.id),
+            WorkItemHistoryLink(kind: "pull_request", label: "Refresh theme contrast ratios",
+                                target: "https://github.com/spinyfin/mono/pull/5689"),
+        ]
+        XCTAssertEqual(
+            WorkHistoryRowPresentation(event: titledPR).inlineLinks(ownPR: nil, itemName: item.name).map(\.link.kind),
+            ["pull_request"], "a PR title that adds information stays visible")
+    }
+
+    func testActivityTitleUsesFreeWidthAcrossWindowSizes() throws {
+        try AccessibilityTestHelpers.withAccessibilityTree {
+            let windowWidths: [(String, CGFloat)] = [
+                ("narrow", 620 - 32), ("usual", 675 - 32), ("wide", 900 - 32),
+            ]
+            let item = ActivityFeedFixtures.Item(id: "task_layout", shortID: 5688,
+                                                 name: "Cache the file list between checks")
+            let reviewItem = ActivityFeedFixtures.Item(id: "task_review", shortID: 5689,
+                                                       name: "Refresh the landing page theme")
+            let longWithPR = ActivityFeedFixtures.event(
+                ledger: 1, kind: "merge_cancelled",
+                title: "Merge request cancelled (the pull request has merge conflicts): PR #5688",
+                item: item, at: 100, pullRequest: 5688)
+            let longWithoutPR = ActivityFeedFixtures.event(
+                ledger: 2, kind: "review_completed",
+                title: "A deliberately long activity title that needs every free point of the row to fit without cutting",
+                item: item, at: 99)
+            let shortWithPR = ActivityFeedFixtures.event(
+                ledger: 3, kind: "merge_requested", title: "Set to merge: PR #5688",
+                item: item, at: 98, pullRequest: 5688)
+            let shortWithLabel = makeActivityRow(
+                ActivityFeedFixtures.event(
+                    ledger: 4, kind: "review_completed", title: "Review completed: 4 findings",
+                    item: reviewItem, at: 97, pullRequest: 5689),
+                prLabel: "Refresh theme contrast ratios",
+                extraLinks: [WorkItemHistoryLink(kind: "work_item", label: "Revision", target: "task_review_rev_2")])
+            let rows = [longWithPR, longWithoutPR, shortWithPR, shortWithLabel]
+
+            for (name, width) in windowWidths {
+                for event in rows {
+                    let row = ActivityFeedRow(event)
+                    let frames = try renderedRowFrames(row, width: width)
+                    XCTAssertGreaterThan(frames.header.width, 40, "\(name): title has room")
+                    XCTAssertGreaterThan(frames.time.width, 0, "\(name): time stays visible")
+                    XCTAssertLessThanOrEqual(
+                        abs(frames.time.maxX - (frames.header.minX + width)), 2,
+                        "\(name): the row fills its width")
+                    let trailingFrames = frames.ordered
+                    for (previous, next) in zip(trailingFrames, trailingFrames.dropFirst()) {
+                        XCTAssertLessThanOrEqual(
+                            next.minX - previous.maxX, 10,
+                            "\(name): \(row.id) leaves no empty gap before the next item")
+                        XCTAssertGreaterThanOrEqual(next.minX - previous.maxX, -1,
+                                                    "\(name): \(row.id) items do not overlap")
+                    }
+                    let natural = naturalTitleRowWidth(row)
+                    let trailingWidth = trailingFrames.dropFirst().reduce(CGFloat(0)) { $0 + $1.width }
+                    let spacing = CGFloat(trailingFrames.count - 1) * 8
+                    if natural + trailingWidth + spacing <= width - 1 {
+                        XCTAssertGreaterThanOrEqual(
+                            frames.header.width, natural - 3,
+                            "\(name): \(row.id) shows the whole title when it fits")
+                    }
+                    if row.presentation.namedPR != nil {
+                        XCTAssertNotNil(frames.pullRequest, "\(name): named PR stays visible")
+                    }
+                }
+            }
+        }
+    }
+
+    func testLongTitleKeepsWidthWhileLabelsShrinkFirst() throws {
+        try AccessibilityTestHelpers.withAccessibilityTree {
+            let item = ActivityFeedFixtures.Item(id: "task_labels", shortID: 5690,
+                                                 name: "Cache the file list between checks")
+            let base = ActivityFeedFixtures.event(
+                ledger: 1, kind: "review_completed",
+                title: "A deliberately long activity title that needs every free point of the row to fit without cutting",
+                item: item, at: 100)
+            let withoutLabel = ActivityFeedRow(base)
+            let withLabel = makeActivityRow(
+                ActivityFeedFixtures.event(
+                    ledger: 2, kind: "review_completed",
+                    title: "A deliberately long activity title that needs every free point of the row to fit without cutting",
+                    item: item, at: 99),
+                extraLinks: [WorkItemHistoryLink(kind: "work_item", label: "Revision", target: "task_labels_rev_2")])
+            let width: CGFloat = 620 - 32
+            let noLabelFrames = try renderedRowFrames(withoutLabel, width: width)
+            let labelFrames = try renderedRowFrames(withLabel, width: width)
+
+            XCTAssertGreaterThanOrEqual(
+                labelFrames.header.width, noLabelFrames.header.width - 2,
+                "the title keeps its width; the lower-priority label gives way first")
+            if let revision = labelFrames.links["history-link-work_item-task_labels_rev_2"] {
+                XCTAssertLessThan(revision.width, naturalLabelWidth("Revision"),
+                                  "the revision label shrinks rather than cutting the title")
+            }
+
+            let short = ActivityFeedRow(makeActivityRow(
+                ActivityFeedFixtures.event(
+                    ledger: 3, kind: "review_completed", title: "Review completed: 4 findings",
+                    item: item, at: 98),
+                extraLinks: [WorkItemHistoryLink(kind: "work_item", label: "Revision", target: "task_labels_rev_2")]))
+            let shortFrames = try renderedRowFrames(short, width: 900 - 32)
+            let revision = try XCTUnwrap(shortFrames.links["history-link-work_item-task_labels_rev_2"])
+            XCTAssertGreaterThanOrEqual(revision.width, naturalLabelWidth("Revision") - 3,
+                                        "a label remains readable when there is room")
+
+            let collapsedHeights = [withoutLabel, withLabel, short].map { row in
+                let host = NSHostingView(rootView: WorkHistoryEventRow(
+                    row: row.presentation, ownPR: nil, openLink: { _, _ in }, origin: nil,
+                    initiallyExpanded: false, itemName: row.event.itemName).frame(width: width))
+                host.layoutSubtreeIfNeeded()
+                return host.fittingSize.height
+            }
+            for height in collapsedHeights {
+                XCTAssertEqual(height, collapsedHeights[0], accuracy: 0.5,
+                               "labels and title length leave the row height unchanged")
+            }
+        }
+    }
+
+    private func makeActivityRow(
+        _ event: ActivityFeedEvent, prLabel: String? = nil,
+        extraLinks: [WorkItemHistoryLink] = []
+    ) -> ActivityFeedEvent {
+        var history = event.event
+        if let prLabel {
+            for index in history.links.indices where history.links[index].kind == "pull_request" {
+                history.links[index].label = prLabel
+            }
+        }
+        history.links.append(contentsOf: extraLinks)
+        return ActivityFeedEvent(
+            event: history, ledgerId: event.ledgerId, importance: event.importance, product: event.product)
+    }
+
+    private struct RenderedRowFrames {
+        let header: CGRect
+        let time: CGRect
+        let pullRequest: CGRect?
+        let links: [String: CGRect]
+        var ordered: [CGRect] {
+            ([header] + (pullRequest.map { [$0] } ?? []) + links.values.sorted { $0.minX < $1.minX } + [time])
+                .sorted { $0.minX < $1.minX }
+        }
+    }
+
+    private func renderedRowFrames(_ row: ActivityFeedRow, width: CGFloat) throws -> RenderedRowFrames {
+        let host = NSHostingView(rootView: WorkHistoryEventRow(
+            row: row.presentation, ownPR: nil, openLink: { _, _ in }, origin: nil,
+            initiallyExpanded: false, itemName: row.event.itemName)
+            .frame(width: width, height: 56, alignment: .topLeading))
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: width, height: 56),
+            styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        host.frame = NSRect(x: 0, y: 0, width: width, height: 56)
+        defer { window.close() }
+        for _ in 0..<3 {
+            host.layoutSubtreeIfNeeded()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+        }
+
+        let headerNode = try XCTUnwrap(
+            AccessibilityTestHelpers.findIdentifier("history-disclosure-\(row.id)", in: host))
+        let timeNode = try XCTUnwrap(
+            AccessibilityTestHelpers.findIdentifier("history-time-\(row.id)", in: host))
+        var links: [String: CGRect] = [:]
+        if let prLink = row.presentation.namedPR?.link.link {
+            let identifier = "history-link-pull_request-\(prLink.target)"
+            if let node = AccessibilityTestHelpers.findIdentifier(identifier, in: host) {
+                links[identifier] = try accessibilityScreenFrame(of: node)
+            }
+        }
+        for item in row.presentation.inlineLinks(ownPR: nil, itemName: row.event.itemName) {
+            let identifier = "history-link-\(item.link.kind)-\(item.link.target)"
+            if let node = AccessibilityTestHelpers.findIdentifier(identifier, in: host) {
+                links[identifier] = try accessibilityScreenFrame(of: node)
+            }
+        }
+        let prFrame = row.presentation.namedPR.flatMap { named -> CGRect? in
+            links.removeValue(forKey: "history-link-pull_request-\(named.link.link.target)")
+        }
+        return RenderedRowFrames(
+            header: try accessibilityScreenFrame(of: headerNode),
+            time: try accessibilityScreenFrame(of: timeNode),
+            pullRequest: prFrame,
+            links: links)
+    }
+
+    private func accessibilityScreenFrame(of node: NSObject) throws -> CGRect {
+        let selector = NSSelectorFromString("accessibilityFrame")
+        guard node.responds(to: selector) else { throw NSError(domain: "ActivityFeedTests", code: 1) }
+        typealias Frame = @convention(c) (AnyObject, Selector) -> CGRect
+        let frame = unsafeBitCast(node.method(for: selector), to: Frame.self)(node, selector)
+        guard frame.width > 0, frame.height > 0 else { throw NSError(domain: "ActivityFeedTests", code: 2) }
+        return frame
+    }
+
+    private func naturalTitleRowWidth(_ row: ActivityFeedRow) -> CGFloat {
+        let title = row.presentation.namedPR?.prefix ?? row.presentation.title
+        let host = NSHostingView(rootView: Text(title).fixedSize())
+        host.layoutSubtreeIfNeeded()
+        return host.fittingSize.width + 40
+    }
+
+    private func naturalLabelWidth(_ label: String) -> CGFloat {
+        let host = NSHostingView(rootView: Text(label).font(.caption).lineLimit(1).fixedSize()
+            .padding(.horizontal, 6).padding(.vertical, 2))
+        host.layoutSubtreeIfNeeded()
+        return host.fittingSize.width
+    }
+
     private func settleHostedFeed(_ host: NSView) {
         for _ in 0..<5 {
             host.layoutSubtreeIfNeeded()

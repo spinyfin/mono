@@ -415,7 +415,8 @@ struct ActivityFeedRowView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             WorkHistoryEventRow(row: row.presentation, ownPR: nil, openLink: openLink,
-                                origin: nil, initiallyExpanded: initiallyExpanded, actors: row.event.actors, openRun: openRun)
+                                origin: nil, initiallyExpanded: initiallyExpanded,
+                                itemName: row.event.itemName, actors: row.event.actors, openRun: openRun)
             HStack(spacing: 6) {
                 Button(action: reveal) {
                     HStack(spacing: 6) {

@@ -22,9 +22,22 @@ struct WorkHistoryRowPresentation: Identifiable {
         }
     }
 
-    func inlineLinks(ownPR: String?) -> [Link] {
+    /// A link whose label only repeats `itemName`, such as the task's own name
+    /// already shown under an Activity row, adds nothing and is omitted. A link
+    /// to another work item (a revision the event happened on) still adds that
+    /// provenance even when the names match.
+    func inlineLinks(ownPR: String?, itemName: String? = nil) -> [Link] {
         let named = namedPR?.link.link
-        return links.filter { $0.link != named && ($0.link.kind != "pull_request" || $0.link.target != ownPR) }
+        return links.filter { item in
+            let link = item.link
+            if link == named { return false }
+            if link.kind == "pull_request" && link.target == ownPR { return false }
+            if let itemName, link.label == itemName {
+                let isAnotherWorkItem = link.kind == "work_item" && link.target != event.workItemId
+                return isAnotherWorkItem
+            }
+            return true
+        }
     }
 
     var title: String { title(calendar: .current) }
