@@ -3,6 +3,8 @@
 //! progression buckets are read from the same report as every other.
 use crate::metrics::Registry;
 use crate::work::WorkDb;
+use boss_engine_callback_loops::{Callback, FixedTimer, TaskScope, spawn_fixed};
+use boss_engine_callback_registry::CallbackOutcome;
 use boss_protocol::{StuckBucket, StuckReport};
 use std::sync::Arc;
 use std::time::Duration;
@@ -78,26 +80,34 @@ pub fn register_metrics(registry: &Registry) {
 pub fn spawn<F, Fut>(registry: Arc<Registry>, db: Arc<WorkDb>, refreshed: F) -> tokio::task::JoinHandle<()>
 where
     F: Fn() -> Fut + Send + Sync + 'static,
-    Fut: std::future::Future<Output = ()> + Send,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
 {
-    boss_task_scope::spawn(async move {
-        let mut tick = tokio::time::interval(TICK);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tick.tick().await;
+    let refreshed = Arc::new(refreshed);
+    spawn_fixed(
+        TaskScope,
+        Callback::named("stuck_metrics"),
+        FixedTimer::ticks(TICK).missed_tick_behavior(tokio::time::MissedTickBehavior::Skip),
+        move || {
             let db = Arc::clone(&db);
-            let sampled =
-                tokio::task::spawn_blocking(move || sample(&db, boss_engine_utils::epoch_time::now_epoch_secs())).await;
-            match sampled {
-                Ok(Ok(report)) => {
-                    record(&registry, &report);
-                    refreshed().await;
+            let registry = Arc::clone(&registry);
+            let refreshed = Arc::clone(&refreshed);
+            async move {
+                let sampled = boss_engine_callback_loops::spawn_blocking(move || {
+                    sample(&db, boss_engine_utils::epoch_time::now_epoch_secs())
+                })
+                .await;
+                match sampled {
+                    Ok(Ok(report)) => {
+                        record(&registry, &report);
+                        refreshed().await;
+                    }
+                    Ok(Err(error)) => tracing::warn!(?error, "daily stuck snapshot failed"),
+                    Err(error) => tracing::warn!(?error, "daily stuck snapshot task failed"),
                 }
-                Ok(Err(error)) => tracing::warn!(?error, "daily stuck snapshot failed"),
-                Err(error) => tracing::warn!(?error, "daily stuck snapshot task failed"),
+                CallbackOutcome::default()
             }
-        }
-    })
+        },
+    )
 }
 
 fn sample(db: &WorkDb, now: i64) -> anyhow::Result<StuckReport> {
@@ -151,6 +161,39 @@ mod tests {
             .classification("c")
             .last_ledger_basis("b")
             .build()
+    }
+
+    #[tokio::test]
+    async fn fixture_snapshot_attributes_sql_and_awaits_refresh() {
+        use boss_engine_callback_registry::{CallbackRegistry, FixtureDriver, StatementCoverage};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (_directory, db) = crate::test_support::open_db();
+        let db = Arc::new(db);
+        let metrics = Arc::new(Registry::new());
+        register_metrics(&metrics);
+        STUCK_ENGINE.set(&metrics, -1);
+        let refreshed = Arc::new(AtomicBool::new(false));
+        let refresh = refreshed.clone();
+        let registry = CallbackRegistry::for_fixtures();
+        let handle = registry.sync_scope(|| {
+            spawn(metrics.clone(), db, move || {
+                let refresh = refresh.clone();
+                async move {
+                    refresh.store(true, Ordering::SeqCst);
+                }
+            })
+        });
+        tokio::task::yield_now().await;
+        assert!(!refreshed.load(Ordering::SeqCst));
+        assert_eq!(metrics.gauge_value("task_stuck.engine_stuck"), Some(-1));
+        let coverage = Arc::new(StatementCoverage::new());
+        let driver = FixtureDriver::new(registry.clone(), coverage.clone());
+        driver.invoke_all().await;
+        coverage.ensure_all_contributed(&registry).unwrap();
+        assert!(refreshed.load(Ordering::SeqCst));
+        assert_eq!(metrics.gauge_value("task_stuck.engine_stuck"), Some(0));
+        handle.abort();
     }
 
     #[test]

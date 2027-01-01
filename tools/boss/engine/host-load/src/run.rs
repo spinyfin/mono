@@ -1,5 +1,7 @@
 //! The tick loop: sample, observe, persist, prune.
 
+use boss_engine_callback_loops::{Callback, FixedTimer, TaskScope, spawn_fixed};
+use boss_engine_callback_registry::CallbackOutcome;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -70,62 +72,61 @@ pub fn spawn_sampler(
     observer: SampleObserver,
     config: LoopConfig,
 ) -> JoinHandle<()> {
-    boss_task_scope::spawn(async move {
-        let mut sampler = HostSampler::new(probe);
-        let mut ticker = tokio::time::interval(config.interval);
-        // After a stall (machine sleep) one fresh sample is wanted, not a
-        // burst of catch-up samples.
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let prune_every_ticks = u64::try_from(PRUNE_EVERY.as_millis() / config.interval.as_millis().max(1))
-            .unwrap_or(u64::MAX)
-            .max(1);
-        let mut tick: u64 = 0;
-        let mut insert_failing = false;
-        let mut prune_failing = false;
-        loop {
-            ticker.tick().await;
-            let sample = sampler.sample(now_ms());
-            observer(&sample);
+    let prune_every_ticks = u64::try_from(PRUNE_EVERY.as_millis() / config.interval.as_millis().max(1))
+        .unwrap_or(u64::MAX)
+        .max(1);
+    let state = Arc::new(tokio::sync::Mutex::new((HostSampler::new(probe), 0_u64, false, false)));
+    spawn_fixed(
+        TaskScope,
+        Callback::named("host_load_sampler"),
+        FixedTimer::ticks(config.interval).missed_tick_behavior(tokio::time::MissedTickBehavior::Skip),
+        move || {
+            let state = Arc::clone(&state);
+            let store = Arc::clone(&store);
+            let observer = Arc::clone(&observer);
+            async move {
+                let mut state = state.lock().await;
+                let (sampler, tick, insert_failing, prune_failing) = &mut *state;
+                let sample = sampler.sample(now_ms());
+                observer(&sample);
 
-            let prune_before = tick
-                .is_multiple_of(prune_every_ticks)
-                .then(|| sample.ts_ms - i64::try_from(config.retention.as_millis()).unwrap_or(i64::MAX));
-            tick += 1;
+                let prune_before = (*tick)
+                    .is_multiple_of(prune_every_ticks)
+                    .then(|| sample.ts_ms - i64::try_from(config.retention.as_millis()).unwrap_or(i64::MAX));
+                *tick += 1;
 
-            let store = store.clone();
-            let outcome = tokio::task::spawn_blocking(move || {
-                let insert = store.insert_host_load_sample(&sample);
-                let prune = prune_before.map(|cutoff| store.prune_host_load_samples(cutoff));
-                (insert, prune)
-            })
-            .await;
-            match outcome {
-                Ok((insert, prune)) => {
-                    match insert {
-                        Ok(()) => insert_failing = false,
-                        Err(err) => {
-                            if !insert_failing {
-                                tracing::warn!(?err, "host_load: persisting sample failed; will keep trying");
+                let outcome = boss_engine_callback_loops::spawn_blocking(move || {
+                    let insert = store.insert_host_load_sample(&sample);
+                    let prune = prune_before.map(|cutoff| store.prune_host_load_samples(cutoff));
+                    (insert, prune)
+                })
+                .await;
+                match outcome {
+                    Ok((insert, prune)) => {
+                        match insert {
+                            Ok(()) => *insert_failing = false,
+                            Err(err) => {
+                                if !*insert_failing {
+                                    tracing::warn!(?err, "host_load: persisting sample failed; will keep trying");
+                                }
+                                *insert_failing = true;
                             }
-                            insert_failing = true;
+                        }
+                        match prune {
+                            Some(Ok(_)) => *prune_failing = false,
+                            Some(Err(err)) => {
+                                if !*prune_failing {
+                                    tracing::warn!(?err, "host_load: pruning samples failed; will keep trying");
+                                }
+                                *prune_failing = true;
+                            }
+                            None => {}
                         }
                     }
-                    match prune {
-                        Some(Ok(_)) => prune_failing = false,
-                        Some(Err(err)) => {
-                            if !prune_failing {
-                                tracing::warn!(?err, "host_load: pruning samples failed; will keep trying");
-                            }
-                            prune_failing = true;
-                        }
-                        None => {}
-                    }
+                    Err(join_err) => tracing::warn!(?join_err, "host_load: persist task did not complete"),
                 }
-                Err(join_err) => tracing::warn!(?join_err, "host_load: persist task did not complete"),
+                CallbackOutcome::default()
             }
-        }
-    })
+        },
+    )
 }
-
-#[cfg(test)]
-mod tests;

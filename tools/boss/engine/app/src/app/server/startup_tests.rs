@@ -643,7 +643,8 @@ mod callback_registration_tests {
         loop {
             let ready = !registry.find_by_name("abandoned_branch_pr_sweep").is_empty()
                 && !registry.find_by_name("pr_binding_repair_sweep").is_empty()
-                && !registry.find_by_name("orphan_sweep_event").is_empty();
+                && !registry.find_by_name("orphan_sweep_event").is_empty()
+                && !registry.find_by_name("host_load_sampler").is_empty();
             if ready {
                 break;
             }
@@ -669,9 +670,36 @@ mod callback_registration_tests {
             .expect("orphan event subscriber registration");
         assert_eq!(event_registration.metadata().kind, CallbackKind::EventSubscriber);
 
+        let flush = registry
+            .find_by_name("metrics_flush")
+            .pop()
+            .expect("metrics persistence callback");
+        assert_eq!(flush.metadata().schedule.interval(), Some(boss_metrics::FLUSH_INTERVAL));
+        let stuck = registry
+            .find_by_name("stuck_metrics")
+            .pop()
+            .expect("daily snapshot callback");
+        let host = registry
+            .find_by_name("host_load_sampler")
+            .pop()
+            .expect("host sampler callback");
+        let locks = registry
+            .find_by_name("db_lock_summary")
+            .pop()
+            .expect("lock summary callback");
+        assert_eq!(
+            locks.metadata().schedule.interval(),
+            Some(boss_work_db::lock_stats::SUMMARY_INTERVAL)
+        );
+        let stalled = registry
+            .find_by_name("stage_stalled_detector")
+            .pop()
+            .expect("dispatch detector callback");
+        assert_eq!(stalled.metadata().schedule.interval(), Some(Duration::from_secs(15)));
+
         let coverage = Arc::new(StatementCoverage::new());
         let driver = FixtureDriver::new(registry.clone(), coverage.clone());
-        for registration in [&registration, &event_registration] {
+        for registration in [&registration, &event_registration, &flush, &stuck, &host] {
             let completion = driver.invoke(registration.id()).await.unwrap();
             assert_eq!(completion.registration_id, *registration.id());
             assert!(
@@ -679,6 +707,9 @@ mod callback_registration_tests {
                 "the real production callback must execute its work-db query",
             );
         }
+
+        assert!(driver.invoke(locks.id()).await.unwrap().outcome.error.is_none());
+        assert!(driver.invoke(stalled.id()).await.unwrap().outcome.error.is_none());
 
         join.abort();
         let _ = join.await;

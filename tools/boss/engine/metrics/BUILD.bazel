@@ -22,8 +22,9 @@ rust_library(
         "//tools/boss/engine/work-db:__pkg__",
     ],
     deps = [
+        "//tools/boss/engine/callback-loops",
+        "//tools/boss/engine/callback-registry",
         "//tools/boss/engine/metrics-registry:metrics_registry",
-        "//tools/boss/engine/task-scope",
         "//tools/boss/engine/utils",
         "//tools/boss/log-files",
         "//tools/boss/protocol",
@@ -45,8 +46,9 @@ rust_library(
         "//tools/boss/engine/work-db:__pkg__",
     ],
     deps = [
+        "//tools/boss/engine/callback-loops",
+        "//tools/boss/engine/callback-registry",
         "//tools/boss/engine/metrics-registry:metrics_registry",
-        "//tools/boss/engine/task-scope",
         "//tools/boss/engine/utils",
         "//tools/boss/log-files",
         "//tools/boss/protocol",
@@ -62,8 +64,9 @@ rust_test(
     crate = ":metrics",
     edition = "2024",
     deps = [
+        "//tools/boss/engine/callback-loops",
+        "//tools/boss/engine/callback-registry",
         "//tools/boss/engine/metrics-registry:metrics_registry",
-        "//tools/boss/engine/task-scope",
         "//tools/boss/engine/utils",
         "//tools/boss/log-files",
         "//tools/boss/protocol",

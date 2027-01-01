@@ -11,6 +11,8 @@
 //!   bounded to the flush interval — acceptable for monotonic counts
 //!   (see design §"Persistence: state.db table").
 
+use boss_engine_callback_loops::{Callback, FixedTimer, TaskScope, spawn_fixed};
+use boss_engine_callback_registry::CallbackOutcome;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -56,23 +58,25 @@ pub fn seed_from_db<S: MetricsStore + ?Sized>(registry: &Registry, store: &S) ->
 /// returned `JoinHandle` is held by `ServerState` until shutdown so
 /// the task is bound to the engine's lifetime.
 pub fn spawn_flush_task<S: MetricsStore + 'static>(registry: Arc<Registry>, store: Arc<S>) -> JoinHandle<()> {
-    boss_task_scope::spawn(async move {
-        let mut ticker = tokio::time::interval(FLUSH_INTERVAL);
-        // `Skip` keeps the task from firing many catch-up flushes
-        // after a stall (e.g. machine sleep) — a single fresh flush
-        // is what we want on resume.
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        // The first tick fires immediately; skip it so we don't
-        // double-flush right after startup (seed-from-db already
-        // ran).
-        ticker.tick().await;
-        loop {
-            ticker.tick().await;
-            if let Err(err) = flush_all(&registry, &*store) {
-                tracing::warn!(?err, "metrics flush failed; will retry on next tick");
+    spawn_fixed(
+        TaskScope,
+        Callback::named("metrics_flush"),
+        FixedTimer::ticks(FLUSH_INTERVAL)
+            .initial_delay(FLUSH_INTERVAL)
+            .missed_tick_behavior(tokio::time::MissedTickBehavior::Skip),
+        move || {
+            let registry = Arc::clone(&registry);
+            let store = Arc::clone(&store);
+            async move {
+                match boss_engine_callback_loops::spawn_blocking(move || flush_all(&registry, &*store)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => tracing::warn!(?err, "metrics flush failed; will retry on next tick"),
+                    Err(err) => tracing::warn!(?err, "metrics flush task failed"),
+                }
+                CallbackOutcome::default()
             }
-        }
-    })
+        },
+    )
 }
 
 /// Snapshot every registered counter / gauge and upsert into the

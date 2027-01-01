@@ -5,13 +5,16 @@ edition.workspace = true
 workspace = "../../../.."
 
 [dependencies]
+boss-engine-callback-registry = { path = "../callback-registry" }
+boss-engine-callback-loops = { path = "../callback-loops" }
 anyhow = { workspace = true }
 bon = { workspace = true }
-boss-task-scope = { path = "../task-scope" }
 libc = "0.2"
 serde = { workspace = true, features = ["derive"] }
-tokio = { workspace = true, features = ["rt", "time"] }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
 tracing = { workspace = true }
 
 [dev-dependencies]
+boss-work-db = { path = "../work-db" }
+tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }
