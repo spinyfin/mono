@@ -1283,7 +1283,9 @@ fn resolve_with_admission_and_note(
         .and_then(|i| i.detail.as_deref())
         .filter(|d| d.starts_with(MERGE_INTENT_CONTINUED_REVIEW_FIX_PREFIX));
     if queue == Some("queued") {
-        let requeue_label = field("queue_requeue")
+        let requeue_label = queue_detail
+            .as_ref()
+            .filter(|detail| detail.get("queue_requeue").is_some())
             .and_then(|_| field("status_label"))
             .filter(|label| !label.is_empty());
         let added = "The pull request has been added to the merge queue.";
