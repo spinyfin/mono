@@ -104,16 +104,20 @@ struct FriendlyDateProse {
 /// on hover. See ``FriendlyDateProse/engine(_:now:calendar:)``.
 struct EngineText: View {
     private let prose: FriendlyDateProse
+    private let timestamp: Int64?
 
-    init(_ raw: String) {
+    init(_ raw: String, timestamp: Int64? = nil) {
         prose = .engine(raw)
+        self.timestamp = timestamp
     }
 
     var body: some View {
-        if prose.help.isEmpty {
+        let help = [prose.help, FriendlyDate.absolute(epochSeconds: timestamp) ?? ""]
+            .filter { !$0.isEmpty }.joined(separator: "\n")
+        if help.isEmpty {
             Text(prose.text)
         } else {
-            Text(prose.text).help(prose.help)
+            Text(prose.text).help(help)
         }
     }
 }

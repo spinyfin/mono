@@ -98,6 +98,8 @@ enum WorkItemRouteComponentScene {
             executions = []
         case "expanded-single", "compact", "error":
             executions = [execution(index: 0, kind: "ci_remediation")]
+        case "popover", "history":
+            executions = (0..<24).map { execution(index: $0, kind: "ci_remediation") }
         default:
             executions = [
                 execution(index: 0, kind: "ci_remediation"),

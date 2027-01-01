@@ -64,7 +64,7 @@ struct WorkItemRouteSection: View {
         VStack(alignment: .leading, spacing: 8) {
             header
             if let message = routeError {
-                Label(message, systemImage: "exclamationmark.triangle.fill")
+                Label { EngineText(message) } icon: { Image(systemName: "exclamationmark.triangle.fill") }
                     .font(.caption)
                     .foregroundStyle(.orange)
                     .accessibilityIdentifier("work-item-route-error")
@@ -88,7 +88,7 @@ struct WorkItemRouteSection: View {
     private var header: some View {
         FullRowDisclosureHeader(isExpanded: $detailsExpanded) {
             Text("Route").font(.headline)
-            Text(compactSummary)
+            EngineText(compactSummary, timestamp: lines.count == 1 ? lines.first?.nextEligibleAt : nil)
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
@@ -109,25 +109,28 @@ struct WorkItemRouteSection: View {
 
     @ViewBuilder
     private var expandedContent: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            if lines.isEmpty, !anyLoading, routeError == nil {
-                Text("No routing decisions recorded for these executions.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            ForEach(lines) { line in
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(line.text)
-                        .font(.callout)
-                    if let note = line.note {
-                        Text(note)
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                    }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 6) {
+                if lines.isEmpty, !anyLoading, routeError == nil {
+                    Text("No routing decisions recorded for these executions.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
-                .accessibilityIdentifier("work-item-route-line-\(line.id)")
+                ForEach(lines) { line in
+                    VStack(alignment: .leading, spacing: 2) {
+                        EngineText(line.text, timestamp: line.nextEligibleAt)
+                            .font(.callout)
+                        if let note = line.note {
+                            EngineText(note)
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                    .accessibilityIdentifier("work-item-route-line-\(line.id)")
+                }
             }
         }
+        .frame(maxHeight: 240)
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
@@ -140,6 +143,7 @@ struct WorkItemRouteLine: Equatable, Identifiable, Sendable {
     var note: String?
     /// The shown decision is a shadow one, which did not change the launch.
     var shadow = false
+    var nextEligibleAt: Int64? = nil
 
     static func collapsedSummary(_ lines: [WorkItemRouteLine]) -> String {
         if lines.count == 1 {
@@ -161,25 +165,26 @@ struct WorkItemRouteLine: Equatable, Identifiable, Sendable {
         executions.map { execution in
             let latest = routes[execution.id]?.report.flatMap { RouteFormatter.latestPerExecution($0).first }
             if let latest {
-                let kind = RouteFormatter.executionKindLabel(execution.kind)
+                let kind = execution.kindLabel
                 let shadow = RouteFormatter.isShadow(latest)
                 let head = shadow ? "\(kind) (shadow, not applied)" : kind
                 return WorkItemRouteLine(
                     id: execution.id,
                     text: "\(head): \(RouteFormatter.summaryLine(latest))",
                     note: RouteFormatter.disagreementNote(latest),
-                    shadow: shadow
+                    shadow: shadow,
+                    nextEligibleAt: latest.nextEligibleAt
                 )
             }
             if routes[execution.id]?.loading == true, routes[execution.id]?.report == nil {
-                return WorkItemRouteLine(id: execution.id, text: "\(RouteFormatter.executionKindLabel(execution.kind)): Loading", note: nil)
+                return WorkItemRouteLine(id: execution.id, text: "\(execution.kindLabel): Loading", note: nil)
             }
             if let error = routes[execution.id]?.error {
-                return WorkItemRouteLine(id: execution.id, text: "\(RouteFormatter.executionKindLabel(execution.kind)): \(error)", note: nil)
+                return WorkItemRouteLine(id: execution.id, text: "\(execution.kindLabel): \(error)", note: nil)
             }
             return WorkItemRouteLine(
                 id: execution.id,
-                text: "\(RouteFormatter.executionKindLabel(execution.kind)): No route recorded",
+                text: "\(execution.kindLabel): No route recorded",
                 note: nil
             )
         }

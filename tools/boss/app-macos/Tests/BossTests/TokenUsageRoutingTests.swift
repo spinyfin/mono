@@ -94,7 +94,7 @@ final class TokenUsageRoutingTests: XCTestCase {
             routes: model.executionRoutes
         )
         XCTAssertEqual(lines.count, 1)
-        XCTAssertTrue(lines[0].text.hasPrefix("CI fix (shadow, not applied): Would choose Codex"))
+        XCTAssertTrue(lines[0].text.hasPrefix("CI Remediation (shadow, not applied): Would choose Codex"))
         XCTAssertEqual(lines[0].note, "Legacy chose Claude")
     }
 
@@ -117,17 +117,17 @@ final class TokenUsageRoutingTests: XCTestCase {
         loading.loading = true
         XCTAssertEqual(
             WorkItemRouteLine.lines(executions: [execution], routes: ["execution-0": loading]).first?.text,
-            "Chore: Loading"
+            "Chore Implementation: Loading"
         )
         var failed = RouteDecisionSessionState()
         failed.error = "timed out"
         XCTAssertEqual(
             WorkItemRouteLine.lines(executions: [execution], routes: ["execution-0": failed]).first?.text,
-            "Chore: timed out"
+            "Chore Implementation: timed out"
         )
         XCTAssertEqual(
             WorkItemRouteLine.lines(executions: [execution], routes: [:]).first?.text,
-            "Chore: No route recorded"
+            "Chore Implementation: No route recorded"
         )
     }
 

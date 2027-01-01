@@ -884,6 +884,17 @@ struct ExternalDependencyPeer: Hashable, Decodable {
 /// One execution of a task, mirroring `boss_protocol::WorkExecution`.
 /// Used by the transcript viewer's execution list.
 struct ExecutionVM: Identifiable, Hashable, RevisionChainItem {
+    var kindLabel: String {
+        switch kind {
+        case "project_design": "Project Design"
+        case "revision_implementation": "Revision"
+        case "ci_remediation": "CI Remediation"
+        case "investigation": "Investigation"
+        case "pr_review_guide": "Review Guide"
+        default: kind.replacingOccurrences(of: "_", with: " ").capitalized
+        }
+    }
+
     let id: String
     /// The task id that owns this execution. When a transcript viewer
     /// loads the full revision chain, executions from revision tasks

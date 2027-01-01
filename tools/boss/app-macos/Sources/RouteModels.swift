@@ -301,25 +301,6 @@ enum RouteFormatter {
         }
     }
 
-    static func executionKindLabel(_ raw: String) -> String {
-        switch raw {
-        case "chore_implementation": return "Chore"
-        case "task_implementation": return "Task"
-        case "revision_implementation": return "Revision"
-        case "investigation_implementation": return "Investigation"
-        case "product_design": return "Product design"
-        case "project_design": return "Project design"
-        case "conflict_resolution": return "Conflict"
-        case "ci_remediation": return "CI fix"
-        case "pr_review": return "Review"
-        case "pr_review_guide": return "Review guide"
-        case "answer_agent": return "Answer"
-        case "automation_triage": return "Triage"
-        case "progression": return "Progression"
-        default: return titleCase(raw)
-        }
-    }
-
     /// Newest rows requested for the Routing tab.
     static let listLimit: UInt32 = 200
 
@@ -366,6 +347,7 @@ enum RouteFormatter {
     struct InputLine: Equatable, Identifiable, Sendable {
         var label: String
         var value: String
+        var timestamp: Int64? = nil
         var id: String { label }
     }
 
@@ -377,7 +359,7 @@ enum RouteFormatter {
             InputLine(label: "Tier", value: tierLabel(decision.tier)),
             InputLine(label: "Mode", value: modeLabel(decision.mode)),
             InputLine(label: "Basis", value: basisLabel(decision.basis)),
-            InputLine(label: "Decided", value: timeLabel(decision.decidedAt)),
+            InputLine(label: "Decided", value: timeLabel(decision.decidedAt), timestamp: decision.decidedAt),
         ]
         if let digest = optionalText(decision.policyDigest) {
             lines.append(InputLine(label: "Policy", value: digest))

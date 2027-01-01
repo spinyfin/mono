@@ -33,6 +33,7 @@ final class RouteModelsTests: XCTestCase {
         let inputs = RouteFormatter.inputLines(decision)
         XCTAssertTrue(inputs.contains { $0.label == "Class" && $0.value == "Revision · CI" })
         XCTAssertTrue(inputs.contains { $0.label == "Legacy" && $0.value.contains("Claude") })
+        XCTAssertEqual(inputs.first { $0.label == "Decided" }?.timestamp, decision.decidedAt)
         XCTAssertTrue(
             snapshot.decision?.candidates?.contains { $0.driver == "bedrock" } == true,
             "fixture includes the Bedrock candidate so the expanded row names it"
@@ -154,7 +155,7 @@ final class RouteModelsTests: XCTestCase {
         }
 
         let shadow = try XCTUnwrap(lines(RouteDecisionFixtures.weighted()).first)
-        XCTAssertEqual(shadow.text, "CI fix (shadow, not applied): Would choose Codex · gpt-6.1-sol · medium · Weighted")
+        XCTAssertEqual(shadow.text, "CI Remediation (shadow, not applied): Would choose Codex · gpt-6.1-sol · medium · Weighted")
         XCTAssertEqual(shadow.note, "Legacy chose Claude")
         XCTAssertEqual(
             WorkItemRouteLine.collapsedSummary([shadow, shadow]),
@@ -162,13 +163,15 @@ final class RouteModelsTests: XCTestCase {
         )
 
         let enforced = try XCTUnwrap(lines(RouteDecisionFixtures.weighted(mode: "enforce")).first)
-        XCTAssertEqual(enforced.text, "CI fix: Codex · gpt-6.1-sol · medium · Weighted")
+        XCTAssertEqual(enforced.text, "CI Remediation: Codex · gpt-6.1-sol · medium · Weighted")
         XCTAssertEqual(enforced.note, "Legacy would have used Claude")
         XCTAssertEqual(
             WorkItemRouteLine.collapsedSummary([shadow, enforced]),
             "2 executions · 1 shadow, not applied"
         )
         XCTAssertEqual(WorkItemRouteLine.collapsedSummary([enforced, enforced]), "2 executions")
-        XCTAssertEqual(RouteFormatter.executionKindLabel("chore_implementation"), "Chore")
+        XCTAssertEqual(execution.kindLabel, "CI Remediation")
+        let wait = RouteDecisionFixtures.wait(executionId: execution.id)
+        XCTAssertEqual(try XCTUnwrap(lines(wait).first).nextEligibleAt, wait.nextEligibleAt)
     }
 }
