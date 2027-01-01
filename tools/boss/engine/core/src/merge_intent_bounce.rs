@@ -28,7 +28,7 @@ pub(super) async fn reconcile(
     input: ReconcileInput<'_>,
     review: &dyn boss_engine_merge_intent_review::RepairReview,
     dispatcher: &dyn DeltaReviewDispatcher,
-    full_options: RemediationSettleOptions,
+    remediation_diff_review: bool,
 ) -> anyhow::Result<ReconcileOutcome> {
     let ReconcileInput {
         task,
@@ -109,7 +109,7 @@ pub(super) async fn reconcile(
     let assessment = if waiting_for_review_fix {
         continuation::assess_review_fix(db, intent, head, review).await?
     } else {
-        continuation::assess(db, intent, head, review, Some(dispatcher), full_options).await?
+        continuation::assess(db, intent, head, review, Some(dispatcher), remediation_diff_review).await?
     };
     let mut progress = bounce_changed;
     if assessment == continuation::Assessment::Approved {

@@ -82,27 +82,6 @@ impl MergeServices {
             return;
         }
         let mut live = boss_engine_merge_intent_review::LiveRepairReview::new();
-        if let Some(flags) = feature_flags.cloned() {
-            let workspace_flags = flags.clone();
-            live = live.with_workspace_snapshots_enabled(move || {
-                workspace_flags.is_enabled(boss_feature_flags::MERGE_WORKSPACE_SNAPSHOTS_FLAG)
-            });
-            let snapshot_flags = flags.clone();
-            live = live.with_main_snapshot_recovery_enabled(move || {
-                snapshot_flags.is_enabled(boss_feature_flags::MERGE_MAIN_SNAPSHOT_RECOVERY_FLAG)
-            });
-            let main_flags = flags.clone();
-            live = live.with_main_aware_enabled(move || {
-                main_flags.is_enabled(boss_feature_flags::MERGE_INTENT_MAIN_AWARE_REVIEW_FLAG)
-            });
-            let rename_flags = flags.clone();
-            live = live.with_rename_comparison_enabled(move || {
-                rename_flags.is_enabled(boss_feature_flags::MERGE_INTENT_COMPARE_RENAMES_FLAG)
-            });
-            live = live.with_lockfile_verification_enabled(move || {
-                flags.is_enabled(boss_feature_flags::MERGE_INTENT_LOCKFILE_VERIFICATION_FLAG)
-            });
-        }
         if let Some(verifier) = self.lockfile_verifier.clone() {
             live = live.with_lockfile_verifier(verifier);
         }
@@ -540,22 +519,8 @@ impl CoreSweepHost {
         self
     }
 
-    /// Attach the workspace-backed lockfile verifier used by live repair
-    /// review. Production [`Self::new`] already supplies [`CubeLockfileVerifier`];
-    /// tests inject a recording double to observe flag dispatch.
-    #[cfg(test)]
-    pub(crate) fn with_lockfile_verifier(
-        mut self,
-        verifier: Arc<dyn boss_engine_merge_intent_review::LockfileVerifier>,
-    ) -> Self {
-        self.merge.lockfile_verifier = Some(verifier);
-        self.merge.rebuild_live_review(self.feature_flags.as_ref());
-        self
-    }
-
-    /// Read the merge-intent lockfile-verification flag
-    /// from `feature_flags`, so runtime flag changes take effect on the next
-    /// probe or assessment without restarting the engine.
+    /// Read runtime feature flags from `feature_flags`, so flag changes take
+    /// effect on the next probe or assessment without restarting the engine.
     pub fn with_feature_flags(mut self, feature_flags: Arc<FeatureFlagsStore>) -> Self {
         self.merge.rebuild_live_review(Some(&feature_flags));
         if let Some(slot) = &self.remediation_feature_flags {
@@ -703,15 +668,7 @@ impl ConflictHandling for CoreSweepHost {
             self.merge.executor.as_ref(),
             self.merge.review.as_ref(),
             Some(self.merge.delta_review.as_ref()),
-            crate::merge_intent::RemediationSettleOptions {
-                settle: crate::merge_intent::SettleOptions {
-                    auto_review_bounce: self
-                        .feature_flags
-                        .as_deref()
-                        .is_none_or(|flags| flags.is_enabled(boss_feature_flags::MERGE_BOUNCE_AUTO_REVIEW_FLAG)),
-                },
-                remediation_diff_review,
-            },
+            remediation_diff_review,
         )
         .await;
     }
@@ -1144,48 +1101,6 @@ mod tests {
         }
     }
 
-    #[derive(Default)]
-    struct RecordingLockfileVerifier {
-        requests: Mutex<Vec<LockfileVerifyRequest>>,
-    }
-
-    #[async_trait]
-    impl LockfileVerifier for RecordingLockfileVerifier {
-        async fn verify(&self, request: &LockfileVerifyRequest) -> LockfileVerification {
-            self.requests.lock().unwrap().push(request.clone());
-            LockfileVerification::Verified
-        }
-    }
-
-    struct FlagDispatchFetcher {
-        metadata: boss_github::pr_files::PrComparisonMetadata,
-        before: serde_json::Value,
-        after: serde_json::Value,
-    }
-
-    #[async_trait]
-    impl boss_engine_merge_intent_review::SourceFetcher for FlagDispatchFetcher {
-        async fn metadata(
-            &self,
-            _: &str,
-        ) -> Result<boss_github::pr_files::PrComparisonMetadata, boss_engine_merge_intent_review::SourceError> {
-            Ok(self.metadata.clone())
-        }
-
-        async fn compare(
-            &self,
-            _: &str,
-            _: &str,
-            head: &str,
-        ) -> Result<serde_json::Value, boss_engine_merge_intent_review::SourceError> {
-            if head == "approved" {
-                Ok(self.before.clone())
-            } else {
-                Ok(self.after.clone())
-            }
-        }
-    }
-
     #[tokio::test]
     async fn cube_lockfile_verifier_cancels_mid_run_unregisters_and_releases_lease() {
         let dir = tempfile::tempdir().unwrap();
@@ -1240,96 +1155,6 @@ mod tests {
             }
             tokio::task::yield_now().await;
         }
-    }
-
-    #[tokio::test]
-    async fn host_flag_off_does_not_invoke_lockfile_verifier() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(FeatureFlagsStore::new(dir.path().join("feature-flags.toml")));
-        store.load().unwrap();
-        store
-            .set(boss_feature_flags::MERGE_INTENT_LOCKFILE_VERIFICATION_FLAG, false)
-            .unwrap();
-        let verifier = Arc::new(RecordingLockfileVerifier::default());
-        let host = CoreSweepHost::with_remediation(None)
-            .with_lockfile_verifier(verifier.clone())
-            .with_feature_flags(store.clone());
-        let live = host.merge.live.clone().expect("live review wired through the host");
-        let patchless = serde_json::json!({
-            "merge_base_commit": {"sha": "new-main"},
-            "files": [{
-                "filename": "MODULE.bazel.lock",
-                "status": "modified",
-                "additions": 5,
-                "deletions": 5,
-                "sha": "002e0ef7d0c614a5f9153cf811e696a554aa143d"
-            }]
-        });
-        let fetcher = FlagDispatchFetcher {
-            metadata: boss_github::pr_files::PrComparisonMetadata::builder()
-                .number(3839)
-                .title("Fix retry backoff")
-                .base_repository("spinyfin/mono")
-                .head_repository("spinyfin/mono")
-                .head_ref_name("boss/exec_retry")
-                .base_sha("pinned-main")
-                .head_sha("repaired")
-                .changed_files(1)
-                .build(),
-            before: patchless.clone(),
-            after: patchless,
-        };
-        let decision = live
-            .assess_for_ready_with(
-                &fetcher,
-                "https://github.com/spinyfin/mono/pull/3839",
-                "approved",
-                "repaired",
-                &boss_engine_merge_intent_review::RepairReviewContext::default(),
-            )
-            .await
-            .unwrap();
-        assert!(
-            matches!(decision, boss_engine_merge_intent_review::Decision::ComparisonUnavailable { ref detail, retryable: false } if detail.contains("no complete text patch for MODULE.bazel.lock")),
-            "PR comparison failures must stay ComparisonUnavailable rather than CannotVerifyRebase, got {decision:?}"
-        );
-        store
-            .set(boss_feature_flags::MERGE_WORKSPACE_SNAPSHOTS_FLAG, false)
-            .unwrap();
-        let decision = live
-            .assess_for_ready_with(
-                &fetcher,
-                "https://github.com/spinyfin/mono/pull/3839",
-                "approved",
-                "repaired",
-                &boss_engine_merge_intent_review::RepairReviewContext::default(),
-            )
-            .await
-            .unwrap();
-        assert!(
-            matches!(decision, boss_engine_merge_intent_review::Decision::ComparisonUnavailable { ref detail, retryable: false } if detail.contains("no complete text patch for MODULE.bazel.lock")),
-            "flag-off must keep the legacy block, got {decision:?}"
-        );
-        assert!(
-            verifier.requests.lock().unwrap().is_empty(),
-            "production flag dispatch must not invoke the verifier when the flag is off"
-        );
-    }
-
-    #[test]
-    fn feature_flag_is_registered_on_by_default_and_toggles_at_runtime() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = FeatureFlagsStore::new(dir.path().join("feature-flags.toml"));
-        store.load().unwrap();
-        assert!(store.is_enabled(boss_feature_flags::MERGE_INTENT_LOCKFILE_VERIFICATION_FLAG));
-        store
-            .set(boss_feature_flags::MERGE_INTENT_LOCKFILE_VERIFICATION_FLAG, false)
-            .unwrap();
-        assert!(!store.is_enabled(boss_feature_flags::MERGE_INTENT_LOCKFILE_VERIFICATION_FLAG));
-        store
-            .unset(boss_feature_flags::MERGE_INTENT_LOCKFILE_VERIFICATION_FLAG)
-            .unwrap();
-        assert!(store.is_enabled(boss_feature_flags::MERGE_INTENT_LOCKFILE_VERIFICATION_FLAG));
     }
 
     struct HangsThenAnswers(std::sync::atomic::AtomicUsize);

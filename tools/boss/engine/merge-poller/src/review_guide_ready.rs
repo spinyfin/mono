@@ -21,10 +21,7 @@ pub(super) fn maybe_report_ready(
     }
     let ready_for_human = match open.mergeability {
         OpenPrMergeability::Clean => true,
-        OpenPrMergeability::Conflict => {
-            handler.review_guide_conflicting_ready_enabled()
-                && conflict_resolution_waits_on_human(work_db, candidate, &probe_result.labels)
-        }
+        OpenPrMergeability::Conflict => conflict_resolution_waits_on_human(work_db, candidate, &probe_result.labels),
         OpenPrMergeability::Unknown => false,
     };
     if ready_for_human {

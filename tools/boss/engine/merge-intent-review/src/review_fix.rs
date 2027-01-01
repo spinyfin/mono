@@ -25,7 +25,7 @@ use serde::Serialize;
 use crate::source::RangeDiff;
 use crate::{
     AuthoredFile, ComparisonKind, Decision, SemanticReviewer, TransientFailure, authored_files_excluding,
-    changed_authored_files_with, run_comparison_with_options,
+    changed_authored_files, run_comparison_with_options,
 };
 
 /// Maximum number of changed authored files (excluding verified/generated
@@ -68,25 +68,15 @@ struct ReviewFixPayload<'a> {
 /// Deterministic hard disqualifiers and size bounds always run before the
 /// model and cannot be overridden by semantic judgment. Any unclassifiable
 /// input fails closed.
-#[cfg(test)]
 pub(crate) async fn assess_review_fix_comparison(
     comparison: &RangeDiff,
     context: &ReviewFixContext,
     reviewer: &dyn SemanticReviewer,
 ) -> Result<Decision, TransientFailure> {
-    assess_review_fix_comparison_with_options(comparison, context, reviewer, true).await
-}
-
-pub(crate) async fn assess_review_fix_comparison_with_options(
-    comparison: &RangeDiff,
-    context: &ReviewFixContext,
-    reviewer: &dyn SemanticReviewer,
-    rename_comparison_enabled: bool,
-) -> Result<Decision, TransientFailure> {
-    if let Some(decision) = classify_deterministic_with_options(comparison, context, rename_comparison_enabled) {
+    if let Some(decision) = classify_deterministic(comparison, context) {
         return Ok(crate::binary::record_changes(decision, comparison));
     }
-    let changed_files = review_fix_changed_files(comparison, rename_comparison_enabled);
+    let changed_files = review_fix_changed_files(comparison);
     let payload = ReviewFixPayload {
         before: &comparison.before,
         after: &comparison.after,
@@ -100,7 +90,6 @@ pub(crate) async fn assess_review_fix_comparison_with_options(
         serde_json::to_string(&payload),
         &changed_files,
         ComparisonKind::ReviewFix,
-        rename_comparison_enabled,
     )
     .await
     .map(|decision| crate::binary::record_changes(decision, comparison))
@@ -115,25 +104,15 @@ fn review_fix_authored_files(comparison: &RangeDiff, files: &[crate::source::Fil
     })
 }
 
-fn review_fix_changed_files(comparison: &RangeDiff, rename_comparison_enabled: bool) -> Vec<String> {
-    changed_authored_files_with(
+fn review_fix_changed_files(comparison: &RangeDiff) -> Vec<String> {
+    changed_authored_files(
         &review_fix_authored_files(comparison, &comparison.before.files),
         &review_fix_authored_files(comparison, &comparison.after.files),
         comparison.before.merge_base == comparison.after.merge_base,
-        rename_comparison_enabled,
     )
 }
 
-#[cfg(test)]
 pub(crate) fn classify_deterministic(comparison: &RangeDiff, context: &ReviewFixContext) -> Option<Decision> {
-    classify_deterministic_with_options(comparison, context, true)
-}
-
-pub(crate) fn classify_deterministic_with_options(
-    comparison: &RangeDiff,
-    context: &ReviewFixContext,
-    rename_comparison_enabled: bool,
-) -> Option<Decision> {
     // Patchless or mode-changed files lack complete content/mode evidence -> fail closed.
     let unclassifiable_files: Vec<String> = comparison
         .before
@@ -161,7 +140,7 @@ pub(crate) fn classify_deterministic_with_options(
 
     let before_authored = review_fix_authored_files(comparison, &comparison.before.files);
     let after_authored = review_fix_authored_files(comparison, &comparison.after.files);
-    let unverified: Vec<_> = review_fix_changed_files(comparison, rename_comparison_enabled)
+    let unverified: Vec<_> = review_fix_changed_files(comparison)
         .into_iter()
         .filter(|path| boss_deterministic_resolvers::is_generated_lockfile(path))
         .map(|file| MergeRepairReviewItem {
@@ -188,7 +167,7 @@ pub(crate) fn classify_deterministic_with_options(
         return Some(Decision::Equivalent(summary));
     }
 
-    let changed_files = review_fix_changed_files(comparison, rename_comparison_enabled);
+    let changed_files = review_fix_changed_files(comparison);
     let finding_files: HashSet<String> = context
         .finding_files
         .iter()

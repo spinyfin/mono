@@ -17,10 +17,9 @@ pub(super) fn outside_scope(comparison: &RangeDiff) -> Option<crate::Decision> {
     Some(escalation(note))
 }
 
-pub(super) fn missing_main(comparison: &RangeDiff, renames: bool, main_aware: bool) -> Option<crate::Decision> {
-    let files = crate::authored_file_changes_with(comparison, renames);
-    if !main_aware
-        || comparison.before.merge_base == comparison.after.merge_base
+pub(super) fn missing_main(comparison: &RangeDiff) -> Option<crate::Decision> {
+    let files = crate::authored_file_changes(comparison);
+    if comparison.before.merge_base == comparison.after.merge_base
         || comparison.current_main.is_some()
         || files.is_empty()
     {

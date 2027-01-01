@@ -16,9 +16,8 @@ use boss_protocol::{
 };
 use boss_work_db::{
     ConflictResolutionInsertInput, CreateExecutionInput, FakePrStateChecker, PrOpenState, PrPollStateInput,
-    PreMergeTargetFreshness, REVIEW_GATE_OUTCOME_COMPLETED_CLEAN, REVIEW_GATE_OUTCOME_SKIPPED_NOOP,
-    ReviewBatchDispatch, ReviewVerdictInput, ReviewVerdictObservation, SubmitWorkerProposalInput,
-    WorkerPrCompletionTarget,
+    PreMergeTargetFreshness, REVIEW_GATE_OUTCOME_COMPLETED_CLEAN, ReviewBatchDispatch, ReviewVerdictInput,
+    ReviewVerdictObservation, SubmitWorkerProposalInput, WorkerPrCompletionTarget,
 };
 use tempfile::tempdir;
 
@@ -74,7 +73,6 @@ struct ReviewWakeupFixture {
     publisher: Arc<RecordingPublisher>,
     probe: Arc<StubProbe>,
     _flag_dir: tempfile::TempDir,
-    flags: Arc<FeatureFlagsStore>,
     subscriber: tokio::task::JoinHandle<()>,
 }
 
@@ -265,7 +263,6 @@ impl ReviewWakeupFixture {
             .publisher(publisher)
             .probe(probe)
             .flag_dir(flag_dir)
-            .flags(flags)
             .subscriber(subscriber)
             .build()
     }
@@ -646,131 +643,6 @@ async fn ci_green_defers_on_review_then_clean_verdict_wakes_and_merges() {
         f.db.active_merge_intent(&f.id, &f.pr).unwrap().is_some(),
         "standing merge request remains active after enqueue"
     );
-}
-
-/// Exact `waiting_for_review` audit deferral when CI goes green while an
-/// ordinary pre-merge review is still running, followed by the clean review
-/// verdict waking the subscriber, running main-snapshot assessment, reusing
-/// the completed full-pair review via `ContinueWithCompletedReview`, and
-/// enqueuing the reviewed head in a single pass with zero sweep ticks.
-#[tokio::test]
-async fn waiting_for_review_audit_deferral_then_clean_verdict_wakes_and_merges() {
-    let f = ReviewWakeupFixture::new().await;
-    // Start with `merge_bounce_auto_review` off so CI turning green while the
-    // review batch is still collecting defers directly with `waiting_for_review`.
-    f.flags
-        .set(boss_feature_flags::MERGE_BOUNCE_AUTO_REVIEW_FLAG, false)
-        .unwrap();
-    let batch_id = f.start_review_batch(RESOLVED).await;
-
-    // 1. CI goes green -> intent re-checks immediately and records `waiting_for_review`.
-    f.report_ci_green(RESOLVED);
-    f.wait_until("waiting_for_review recorded when CI turns green", |f| {
-        f.has_merge_deferral("waiting_for_review")
-    })
-    .await;
-    assert!(f.queue.submitted.lock().unwrap().is_empty());
-
-    // Re-enable `merge_bounce_auto_review` before the review completes so the
-    // wakeup also verifies single-pass settlement when bounce sees an already-
-    // completed full-pair review on the repaired head.
-    f.flags
-        .set(boss_feature_flags::MERGE_BOUNCE_AUTO_REVIEW_FLAG, true)
-        .unwrap();
-
-    // 2. The review finishes clean on RESOLVED (publishing MergeIntentWaitSatisfied).
-    f.apply_clean_review_verdict(&batch_id, RESOLVED);
-
-    // 3. Subscriber wakes immediately, runs main-snapshot assessment, sees the
-    //    already-completed full pair review, and enqueues RESOLVED in one pass.
-    f.wait_until("merge proceeds after review finishes clean", |f| {
-        f.queue.submitted.lock().unwrap().as_slice() == [RESOLVED]
-    })
-    .await;
-    assert_eq!(f.queue.submitted.lock().unwrap().as_slice(), [RESOLVED]);
-    assert!(!f.review.assessed.lock().unwrap().is_empty());
-}
-
-/// When a review is skipped after CI goes green and the intent deferred on
-/// `waiting_for_review`, the skip wakes the waiting merge request and the merge
-/// proceeds without a sweep tick.
-#[tokio::test]
-async fn review_skipped_wakes_waiting_merge_request_and_merges() {
-    let f = ReviewWakeupFixture::new().await;
-    // Turn off auto-review bounce so a skipped pure-rebase review directly
-    // satisfies Ready and settles via repair review + enqueue.
-    let dir = tempdir().unwrap();
-    let flags = Arc::new(FeatureFlagsStore::new(dir.path().join("flags.toml")));
-    flags
-        .set(boss_feature_flags::MERGE_BOUNCE_AUTO_REVIEW_FLAG, false)
-        .unwrap();
-    // Hold an open review execution so CI going green defers as `waiting_for_review`.
-    let rev_exec =
-        f.db.create_execution(
-            CreateExecutionInput::builder()
-                .work_item_id(&f.id)
-                .kind(ExecutionKind::PrReview)
-                .status(ExecutionStatus::Running)
-                .build(),
-        )
-        .unwrap();
-    let host = Arc::new(
-        core_host()
-            .with_merge_executor(f.queue.clone())
-            .with_merge_review(f.review.clone())
-            .with_delta_review_dispatcher(f.delta_dispatcher.clone())
-            .with_feature_flags(flags.clone()),
-    );
-    f.subscriber.abort();
-    let ready = Arc::new(tokio::sync::Notify::new());
-    let sub = spawn_merge_flow_subscriber(
-        MergeFlowSubscriberServices::builder()
-            .work_db(f.db.clone())
-            .probe(f.probe.clone())
-            .publisher(f.publisher.clone())
-            .host(host)
-            .event_bus(f.db.event_bus().clone())
-            .ready(ready.clone())
-            .build(),
-    );
-    tokio::time::timeout(Duration::from_secs(5), ready.notified())
-        .await
-        .expect("subscriber ready");
-
-    // 1. CI goes green -> defers on `waiting_for_review`.
-    f.report_ci_green(RESOLVED);
-    f.wait_until("waiting_for_review recorded before skip", |f| {
-        f.has_merge_deferral("waiting_for_review")
-    })
-    .await;
-    assert!(f.queue.submitted.lock().unwrap().is_empty());
-
-    // 2. End the pending review execution and record a settled skip on RESOLVED
-    //    carrying APPROVED's clean baseline.
-    f.db.connect()
-        .unwrap()
-        .execute(
-            "UPDATE work_executions SET status = 'cancelled', finished_at = unixepoch() WHERE id = ?1",
-            [&rev_exec.id],
-        )
-        .unwrap();
-    f.db.record_settled_review_skip(
-        &rev_exec.id,
-        &f.id,
-        Some(RESOLVED),
-        REVIEW_GATE_OUTCOME_SKIPPED_NOOP,
-        Some(APPROVED),
-        None,
-    )
-    .unwrap();
-
-    // 3. The skip immediately wakes the waiting merge request and enqueues.
-    f.wait_until("merge proceeds after review skip", |f| {
-        f.queue.submitted.lock().unwrap().as_slice() == [RESOLVED]
-    })
-    .await;
-    assert_eq!(f.queue.submitted.lock().unwrap().as_slice(), [RESOLVED]);
-    sub.abort();
 }
 
 /// When a review batch ends without a verdict (insufficient quorum), the

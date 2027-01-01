@@ -33,10 +33,6 @@ fn scripted(
 
 #[async_trait::async_trait]
 impl RepairReview for ScriptedReview {
-    fn workspace_snapshots_enabled(&self) -> bool {
-        true
-    }
-
     async fn assess_for_ready(
         &self,
         _: &str,
@@ -54,18 +50,9 @@ impl RepairReview for ScriptedReview {
 
 async fn pass(f: &DeltaReviewScene, review: &BackgroundRepairReview) {
     let dispatcher = StubDeltaReviewDispatcher::new("base-new");
-    settle_with_delta_options(
-        &f.db,
-        &f.candidate,
-        &f.github,
-        review,
-        Some(&dispatcher),
-        SettleOptions {
-            auto_review_bounce: true,
-        },
-    )
-    .await
-    .unwrap();
+    settle_with_delta_review(&f.db, &f.candidate, &f.github, review, Some(&dispatcher))
+        .await
+        .unwrap();
 }
 
 /// The pass that starts an execution, then the pass that applies its result.

@@ -404,7 +404,7 @@ async fn binary_rename_across_different_bases_still_compares_blobs() {
 }
 
 #[tokio::test]
-async fn disabling_rename_comparison_restores_the_patchless_rename_hold() {
+async fn patchless_pure_rename_is_equivalent_when_verified() {
     let inventory = side(
         "pinned-main",
         vec![rename_file("src/area/feature.rs", "src/feature.rs", None, "blob-same")],
@@ -422,27 +422,10 @@ async fn disabling_rename_comparison_restores_the_patchless_rename_hold() {
     };
     let url = "https://github.com/spinyfin/mono/pull/3839";
     let enabled = LiveRepairReview::new()
-        .with_workspace_snapshots_enabled(|| false)
-        .with_main_aware_enabled(|| false)
-        .with_rename_comparison_enabled(|| true)
         .assess_for_ready_with(&fetcher, url, "approved", "repaired", &RepairReviewContext::default())
         .await
         .unwrap();
     assert!(matches!(enabled, Decision::Equivalent(_)), "{enabled:?}");
-    let disabled = LiveRepairReview::new()
-        .with_workspace_snapshots_enabled(|| false)
-        .with_main_aware_enabled(|| false)
-        .with_rename_comparison_enabled(|| false)
-        .assess_for_ready_with(&fetcher, url, "approved", "repaired", &RepairReviewContext::default())
-        .await
-        .unwrap();
-    assert!(
-        matches!(
-            disabled,
-            Decision::NeedsReview(ref detail) if detail.contains("Patchless renames")
-        ),
-        "{disabled:?}"
-    );
 }
 
 #[tokio::test]
@@ -546,8 +529,6 @@ async fn patchless_rename_fails_closed_without_positive_diff_evidence() {
         diff_requests: Mutex::new(Vec::new()),
     };
     let decision = LiveRepairReview::new()
-        .with_workspace_snapshots_enabled(|| false)
-        .with_main_aware_enabled(|| false)
         .assess_for_ready_with(
             &unavailable,
             url,
@@ -575,8 +556,6 @@ async fn patchless_rename_fails_closed_without_positive_diff_evidence() {
         diff_requests: Mutex::new(Vec::new()),
     };
     let decision = LiveRepairReview::new()
-        .with_workspace_snapshots_enabled(|| false)
-        .with_main_aware_enabled(|| false)
         .assess_for_ready_with(
             &missing_section,
             url,
@@ -611,8 +590,6 @@ rename to src/area/feature.rs
         diff_requests: Mutex::new(Vec::new()),
     };
     let decision = LiveRepairReview::new()
-        .with_workspace_snapshots_enabled(|| false)
-        .with_main_aware_enabled(|| false)
         .assess_for_ready_with(
             &mode_changed,
             url,
@@ -673,7 +650,7 @@ rename to src/area/feature.rs
 }
 
 #[tokio::test]
-async fn disabling_rename_comparison_turns_off_inline_rename_coalescing_and_main_remap() {
+async fn inline_rename_coalescing_and_main_remap_preserve_equivalence() {
     let patch = "@@ -1 +1 @@\n-old\n+approved";
 
     // 1. Inline-patch rename with main-remapped origin
@@ -704,53 +681,10 @@ async fn disabling_rename_comparison_turns_off_inline_rename_coalescing_and_main
         ),
         "new-main",
     ));
-    let on = assess_comparison_with_context(
-        &inline_rename,
-        &silent_reviewer(),
-        &RepairReviewContext::default(),
-        true,
-    )
-    .await
-    .unwrap();
+    let on = assess_comparison(&inline_rename, &silent_reviewer()).await.unwrap();
     assert!(matches!(on, Decision::Equivalent(_)), "{on:?}");
-    let model = needs_review_model("src/area/feature.rs");
-    let off = assess_comparison_with_context(&inline_rename, &model, &RepairReviewContext::default(), false)
-        .await
-        .unwrap();
-    assert!(matches!(off, Decision::StructuredNeedsReview(_)), "{off:?}");
-    assert_eq!(model.prompts.lock().unwrap().len(), 1);
 
-    // 2. Add+delete coalescing (inline-patch rename vs add+delete)
-    let coalesce = comparison(
-        side(
-            "old-main",
-            vec![rename_file(
-                "src/area/feature.rs",
-                "src/feature.rs",
-                Some("@@ -1 +1 @@\n-hello\n+hello"),
-                "b1",
-            )],
-        ),
-        side(
-            "new-main",
-            vec![
-                add_delete("src/feature.rs", "removed", "@@ -1 +0,0 @@\n-hello"),
-                add_delete("src/area/feature.rs", "added", "@@ -0,0 +1 @@\n+hello"),
-            ],
-        ),
-    );
-    let model = needs_review_model("src/area/feature.rs");
-    let off = assess_comparison_with_context(&coalesce, &model, &RepairReviewContext::default(), false)
-        .await
-        .unwrap();
-    assert!(matches!(off, Decision::StructuredNeedsReview(_)), "{off:?}");
-    assert_eq!(model.prompts.lock().unwrap().len(), 1);
-    assert_eq!(
-        authored_file_changes_with(&coalesce, false),
-        vec!["src/area/feature.rs", "src/feature.rs"]
-    );
-
-    // 3. Main-remapped edit
+    // 2. Main-remapped edit
     let mut main_remap = comparison(
         side("old-main", vec![modified("src/old/feature.rs", patch)]),
         side("new-main", vec![modified("src/new/feature.rs", patch)]),
@@ -762,20 +696,8 @@ async fn disabling_rename_comparison_turns_off_inline_rename_coalescing_and_main
         ),
         "new-main",
     ));
-    let on = assess_comparison_with_context(&main_remap, &silent_reviewer(), &RepairReviewContext::default(), true)
-        .await
-        .unwrap();
+    let on = assess_comparison(&main_remap, &silent_reviewer()).await.unwrap();
     assert!(matches!(on, Decision::Equivalent(_)), "{on:?}");
-    let model = needs_review_model("src/new/feature.rs");
-    let off = assess_comparison_with_context(&main_remap, &model, &RepairReviewContext::default(), false)
-        .await
-        .unwrap();
-    assert!(matches!(off, Decision::StructuredNeedsReview(_)), "{off:?}");
-    assert_eq!(model.prompts.lock().unwrap().len(), 1);
-    assert_eq!(
-        authored_file_changes_with(&main_remap, false),
-        vec!["src/new/feature.rs", "src/old/feature.rs"]
-    );
 }
 
 #[tokio::test]

@@ -19,9 +19,18 @@ pub(super) async fn assess(
     head: &str,
     review: &dyn RepairReview,
     delta_review: Option<&dyn DeltaReviewDispatcher>,
-    options: RemediationSettleOptions,
+    remediation_diff_review: bool,
 ) -> anyhow::Result<Assessment> {
-    assess_comparison(db, intent, head, review, delta_review, ReviewKind::Repair, options).await
+    assess_comparison(
+        db,
+        intent,
+        head,
+        review,
+        delta_review,
+        ReviewKind::Repair,
+        remediation_diff_review,
+    )
+    .await
 }
 
 /// Assess whether an automatic PR review-finding revision's cumulative diff
@@ -34,19 +43,7 @@ pub(super) async fn assess_review_fix(
     head: &str,
     review: &dyn RepairReview,
 ) -> anyhow::Result<Assessment> {
-    assess_comparison(
-        db,
-        intent,
-        head,
-        review,
-        None,
-        ReviewKind::ReviewFix,
-        RemediationSettleOptions {
-            settle: SettleOptions::default(),
-            remediation_diff_review: false,
-        },
-    )
-    .await
+    assess_comparison(db, intent, head, review, None, ReviewKind::ReviewFix, false).await
 }
 
 /// Hold `intent` in `awaiting_delta_review` and dispatch the normal AI reviewer
@@ -162,7 +159,7 @@ async fn assess_comparison(
     review: &dyn RepairReview,
     delta_review: Option<&dyn DeltaReviewDispatcher>,
     kind: ReviewKind,
-    options: RemediationSettleOptions,
+    remediation_diff_review: bool,
 ) -> anyhow::Result<Assessment> {
     if intent.decided_head_sha.as_deref() == Some(head)
         && intent.reason.as_deref() != Some(MERGE_INTENT_REASON_AWAITING_OWNER_DECISION)
@@ -174,7 +171,6 @@ async fn assess_comparison(
     if db.is_merge_intent_awaiting_owner_decision(&intent.id, Some(head))? {
         return Ok(Assessment::Unchanged);
     }
-    let workspace_snapshots = review.workspace_snapshots_enabled();
     let approved = intent.approved_head_sha.as_deref().expect("approved head checked");
     // The review fix is judged from its own baseline, which is also what a
     // background run is recorded under.
@@ -191,8 +187,7 @@ async fn assess_comparison(
     if run_state == ReviewRunState::Pending {
         return Ok(Assessment::Unchanged);
     }
-    let recover_snapshot =
-        kind == ReviewKind::Repair && (review.main_snapshot_recovery_enabled() || workspace_snapshots);
+    let recover_snapshot = kind == ReviewKind::Repair;
     // A finished result belongs to the attempt that started it, so it is read
     // without claiming another, even once the allowance is used up.
     let finished = match run_state {
@@ -204,7 +199,7 @@ async fn assess_comparison(
         None => db.claim_merge_repair_review_with_snapshot_recovery(&intent.id, head, recover_snapshot)?,
     };
     let Some((mut attempt, snapshot_retry)) = claimed else {
-        if workspace_snapshots && intent.reason.as_deref() == Some("waiting_for_main_snapshot") {
+        if intent.reason.as_deref() == Some("waiting_for_main_snapshot") {
             observe_wait(db, &intent.work_item_id, "waiting_for_main_snapshot");
         }
         return Ok(Assessment::Unchanged);
@@ -260,7 +255,7 @@ async fn assess_comparison(
         Ok(Decision::ComparisonUnavailable {
             detail,
             retryable: false,
-        }) if snapshot_retry && workspace_snapshots => Ok(Decision::CannotVerifyRebase(detail)),
+        }) if snapshot_retry => Ok(Decision::CannotVerifyRebase(detail)),
         Ok(Decision::ComparisonUnavailable { detail, .. }) if snapshot_retry => {
             Ok(Decision::AwaitingMainSnapshot(detail))
         }
@@ -298,10 +293,8 @@ async fn assess_comparison(
         }
         Ok(Decision::AwaitingMainSnapshot(detail)) => {
             db.record_merge_repair_review_failure(&intent.id, head, "main_snapshot", &detail)?;
-            if workspace_snapshots {
-                db.record_merge_main_snapshot_wait(&intent.id, head)?;
-                observe_wait(db, &intent.work_item_id, "waiting_for_main_snapshot");
-            }
+            db.record_merge_main_snapshot_wait(&intent.id, head)?;
+            observe_wait(db, &intent.work_item_id, "waiting_for_main_snapshot");
             tracing::warn!(intent_id = %intent.id, head_sha = %head, attempt, %detail,
                 "merge intent: main snapshot unavailable; keeping request for retry");
             Ok(Assessment::Progress)
@@ -350,7 +343,7 @@ async fn assess_comparison(
                             intent,
                             head,
                             dispatcher,
-                            options.remediation_diff_review,
+                            remediation_diff_review,
                         )
                         .await;
                     }
@@ -369,7 +362,7 @@ async fn assess_comparison(
                             intent,
                             head,
                             dispatcher,
-                            options.remediation_diff_review,
+                            remediation_diff_review,
                         )
                         .await;
                     }

@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -57,63 +56,60 @@ async fn binary_inventory_does_not_block_mixed_or_binary_only_reviews() {
     // No image extension: classification comes from GitHub's binary marker.
     for with_text in [false, true] {
         for explicit_binary in [false, true] {
-            for verification_enabled in [false, true] {
-                let value = |base: &str| {
-                    let mut files = vec![json!({
-                        "filename": "assets/icon", "status": "modified", "sha": "same-blob",
-                        "additions": 0, "deletions": 0, "size": 1234,
-                        "binary": explicit_binary
-                    })];
-                    if with_text {
-                        files.push(json!({
-                            "filename": "src/lib.rs", "status": "modified",
-                            "patch": "@@ -1 +1 @@\n-old\n+approved", "additions": 1, "deletions": 1
-                        }));
-                    }
-                    json!({"merge_base_commit": {"sha": base}, "files": files})
-                };
-                let binary_diff =
-                    "diff --git a/assets/icon b/assets/icon\nBinary files a/assets/icon and b/assets/icon differ\n";
-                let fetcher = DualFetcher {
-                    metadata: pr_metadata(if with_text { 2 } else { 1 }),
-                    before: value("old-main"),
-                    after: value("new-main"),
-                    diffs: HashMap::from([
-                        (("old-main".into(), "approved".into()), binary_diff.into()),
-                        (("new-main".into(), "repaired".into()), binary_diff.into()),
-                    ]),
-                    diff_requests: Mutex::new(Vec::new()),
-                };
-                let model = NoopReviewer::new();
-                let decision = run_gate(verification_enabled, &fetcher, None, &model).await.unwrap();
-                let Decision::Equivalent(detail) = decision else {
-                    panic!("binary inventory blocked review");
-                };
-                assert!(detail.contains("assets/icon"));
-                assert!(detail.contains("Binary change (modified, 1234 bytes)"));
-                assert!(model.calls.lock().unwrap().is_empty());
+            let value = |base: &str| {
+                let mut files = vec![json!({
+                    "filename": "assets/icon", "status": "modified", "sha": "same-blob",
+                    "additions": 0, "deletions": 0, "size": 1234,
+                    "binary": explicit_binary
+                })];
+                if with_text {
+                    files.push(json!({
+                        "filename": "src/lib.rs", "status": "modified",
+                        "patch": "@@ -1 +1 @@\n-old\n+approved", "additions": 1, "deletions": 1
+                    }));
+                }
+                json!({"merge_base_commit": {"sha": base}, "files": files})
+            };
+            let binary_diff =
+                "diff --git a/assets/icon b/assets/icon\nBinary files a/assets/icon and b/assets/icon differ\n";
+            let fetcher = DualFetcher {
+                metadata: pr_metadata(if with_text { 2 } else { 1 }),
+                before: value("old-main"),
+                after: value("new-main"),
+                diffs: HashMap::from([
+                    (("old-main".into(), "approved".into()), binary_diff.into()),
+                    (("new-main".into(), "repaired".into()), binary_diff.into()),
+                ]),
+                diff_requests: Mutex::new(Vec::new()),
+            };
+            let model = NoopReviewer::new();
+            let decision = run_gate(&fetcher, None, &model).await.unwrap();
+            let Decision::Equivalent(detail) = decision else {
+                panic!("binary inventory blocked review");
+            };
+            assert!(detail.contains("assets/icon"));
+            assert!(detail.contains("Binary change (modified, 1234 bytes)"));
+            assert!(model.calls.lock().unwrap().is_empty());
 
-                // A different binary blob must not disappear in the authored-line shortcut.
-                let mut changed = fetcher;
-                changed.after["files"][0]["sha"] = json!("changed-blob");
-                let comparison = LiveRepairReview::new()
-                    .with_workspace_snapshots_enabled(|| false)
-                    .comparison_with(
-                        &changed,
-                        "https://github.com/spinyfin/mono/pull/8",
-                        "approved",
-                        "repaired",
-                    )
-                    .await
-                    .unwrap();
-                assert_eq!(authored_file_changes(&comparison), vec!["assets/icon"]);
-                let held = assess_comparison(&comparison, &model).await.unwrap();
-                let Decision::StructuredNeedsReview(review) = held else {
-                    panic!("expected model failure hold");
-                };
-                assert!(review.items.iter().any(|item| item.file == "assets/icon"));
-                assert!(review.detail.contains("Binary change"));
-            }
+            // A different binary blob must not disappear in the authored-line shortcut.
+            let mut changed = fetcher;
+            changed.after["files"][0]["sha"] = json!("changed-blob");
+            let comparison = LiveRepairReview::new()
+                .comparison_with(
+                    &changed,
+                    "https://github.com/spinyfin/mono/pull/8",
+                    "approved",
+                    "repaired",
+                )
+                .await
+                .unwrap();
+            assert_eq!(authored_file_changes(&comparison), vec!["assets/icon"]);
+            let held = assess_comparison(&comparison, &model).await.unwrap();
+            let Decision::StructuredNeedsReview(review) = held else {
+                panic!("expected model failure hold");
+            };
+            assert!(review.items.iter().any(|item| item.file == "assets/icon"));
+            assert!(review.detail.contains("Binary change"));
         }
     }
 }
@@ -139,12 +135,10 @@ async fn missing_text_patch_with_zero_counts_is_not_assumed_binary() {
         ]),
         diff_requests: Mutex::new(Vec::new()),
     };
-    for enabled in [false, true] {
-        assert_eq!(
-            run_gate(enabled, &fetcher, None, &NoopReviewer::new()).await.unwrap(),
-            Decision::NeedsReview("no complete text patch for assets/icon.png".into())
-        );
-    }
+    assert_eq!(
+        run_gate(&fetcher, None, &NoopReviewer::new()).await.unwrap(),
+        Decision::NeedsReview("no complete text patch for assets/icon.png".into())
+    );
 }
 
 #[async_trait]
@@ -296,14 +290,11 @@ pub(super) fn pr_metadata(changed_files: u64) -> boss_github::pr_files::PrCompar
 }
 
 pub(super) async fn run_gate(
-    flag_enabled: bool,
     fetcher: &dyn source::SourceFetcher,
     verifier: Option<Arc<dyn LockfileVerifier>>,
     reviewer: &dyn SemanticReviewer,
 ) -> Result<Decision, TransientFailure> {
-    let mut live = LiveRepairReview::new()
-        .with_workspace_snapshots_enabled(|| false)
-        .with_lockfile_verification_enabled(move || flag_enabled);
+    let mut live = LiveRepairReview::new();
     if let Some(verifier) = verifier {
         live = live.with_lockfile_verifier(verifier);
     }
@@ -322,11 +313,9 @@ pub(super) async fn run_gate(
 }
 
 /// Patchless `MODULE.bazel.lock` on the approved head, omitted from the repaired
-/// inventory after regeneration against `main`. Flag on: equal regeneration
-/// verifies it. Flag off: the gate keeps the legacy `"no complete text patch
-/// for MODULE.bazel.lock"` block and does not call the verifier.
+/// inventory after regeneration against `main`: equal regeneration verifies it.
 #[tokio::test]
-async fn module_bazel_lock_missing_patch_verifies_when_regenerated_equal_and_blocks_when_flag_off() {
+async fn module_bazel_lock_missing_patch_verifies_when_regenerated_equal() {
     let ws = tempfile::tempdir().unwrap();
     std::fs::write(ws.path().join("MODULE.bazel"), "module(name = \"mono\")\n").unwrap();
     let expected_lock = "{\n  \"lockFileVersion\": 28,\n  \"facts\": {\"ok\": true}\n}\n";
@@ -393,19 +382,10 @@ async fn module_bazel_lock_missing_patch_verifies_when_regenerated_equal_and_blo
         diff_requests: Mutex::new(Vec::new()),
     };
     let model = NoopReviewer::new();
-
-    let flag_off = run_gate(false, &fetcher, Some(verifier.clone()), &model).await.unwrap();
-    assert_eq!(
-        flag_off,
-        Decision::NeedsReview("no complete text patch for MODULE.bazel.lock".into())
-    );
-    assert!(verifier.requests.lock().unwrap().is_empty());
-    assert!(runner.calls.lock().unwrap().is_empty());
-
-    let flag_on = run_gate(true, &fetcher, Some(verifier.clone()), &model).await.unwrap();
+    let verdict = run_gate(&fetcher, Some(verifier.clone()), &model).await.unwrap();
     assert!(
-        matches!(&flag_on, Decision::Equivalent(detail) if detail.contains("MODULE.bazel.lock")),
-        "expected Equivalent naming MODULE.bazel.lock, got {flag_on:?}"
+        matches!(&verdict, Decision::Equivalent(detail) if detail.contains("MODULE.bazel.lock")),
+        "expected Equivalent naming MODULE.bazel.lock, got {verdict:?}"
     );
     let requests = verifier.requests.lock().unwrap();
     assert_eq!(requests.len(), 1);
@@ -480,7 +460,7 @@ async fn hand_edited_lockfile_is_blocked_with_specific_file_and_line_reason() {
         diff_requests: Mutex::new(Vec::new()),
     };
 
-    let verdict = run_gate(true, &fetcher, Some(verifier.clone()), &NoopReviewer::new())
+    let verdict = run_gate(&fetcher, Some(verifier.clone()), &NoopReviewer::new())
         .await
         .unwrap();
     let Decision::NeedsReview(reason) = verdict else {
@@ -630,7 +610,7 @@ async fn regeneration_failure_blocks_with_file_and_tool_reason() {
         diff_requests: Mutex::new(Vec::new()),
     };
 
-    let verdict = run_gate(true, &fetcher, Some(verifier.clone()), &NoopReviewer::new())
+    let verdict = run_gate(&fetcher, Some(verifier.clone()), &NoopReviewer::new())
         .await
         .unwrap();
     let Decision::NeedsReview(reason) = verdict else {
@@ -740,12 +720,7 @@ async fn verified_package_lockfile_combines_with_semantic_review_and_runtime_fla
         prompts: Mutex::new(Vec::new()),
     };
 
-    let flag = Arc::new(AtomicBool::new(true));
-    let flag_for_live = flag.clone();
-    let live = LiveRepairReview::new()
-        .with_workspace_snapshots_enabled(|| false)
-        .with_lockfile_verification_enabled(move || flag_for_live.load(Ordering::SeqCst))
-        .with_lockfile_verifier(verifier);
+    let live = LiveRepairReview::new().with_lockfile_verifier(verifier);
     let decision = match live
         .comparison_with(
             &fetcher,
@@ -788,24 +763,6 @@ async fn verified_package_lockfile_combines_with_semantic_review_and_runtime_fla
     assert!(generated.approved_patch.contains("Content identity:"));
     assert!(generated.repaired_patch.contains("Content identity:"));
     assert!(!serde_json::to_string(&comparison).unwrap().contains("verified_patches"));
-
-    flag.store(false, Ordering::SeqCst);
-    let off_decision = match live
-        .comparison_with(
-            &fetcher,
-            "https://github.com/spinyfin/mono/pull/3839",
-            "approved",
-            "repaired",
-        )
-        .await
-    {
-        Ok(comparison) => assess_comparison(&comparison, &model).await.unwrap(),
-        Err(err) => from_source_error(err).unwrap(),
-    };
-    assert_eq!(
-        off_decision,
-        Decision::NeedsReview("no complete text patch for pnpm-lock.yaml".into())
-    );
 }
 
 /// Ordinary large text files whose `files[].patch` GitHub omitted in JSON
@@ -850,7 +807,7 @@ async fn ordinary_large_text_files_recover_complete_patches_from_unified_diff_an
         diff_requests: Mutex::new(Vec::new()),
     };
     let model = NoopReviewer::new();
-    let verdict = run_gate(true, &fetcher, None, &model).await.unwrap();
+    let verdict = run_gate(&fetcher, None, &model).await.unwrap();
     assert_eq!(
         verdict,
         Decision::Equivalent("The PR's changes are unchanged after rebasing onto main.".into())
@@ -876,7 +833,7 @@ diff --git a/fixtures/large_golden.txt b/fixtures/large_golden.txt\n\
         diff_requests: Mutex::new(Vec::new()),
     };
     assert!(matches!(
-        run_gate(true, &truncated_fetcher, None, &model).await.unwrap(),
+        run_gate(&truncated_fetcher, None, &model).await.unwrap(),
         Decision::NeedsReview(detail) if detail.contains("invalid or truncated")
     ));
 
@@ -901,7 +858,7 @@ new mode 100755\n\
         diff_requests: Mutex::new(Vec::new()),
     };
     assert!(matches!(
-        run_gate(true, &mode_fetcher, None, &model).await.unwrap(),
+        run_gate(&mode_fetcher, None, &model).await.unwrap(),
         Decision::NeedsReview(detail) if detail.contains("file mode changed")
     ));
 
@@ -918,7 +875,7 @@ new mode 100755\n\
         ]),
         diff_requests: Mutex::new(Vec::new()),
     };
-    let Decision::StructuredNeedsReview(review) = run_gate(true, &binary_fetcher, None, &model).await.unwrap() else {
+    let Decision::StructuredNeedsReview(review) = run_gate(&binary_fetcher, None, &model).await.unwrap() else {
         panic!("changed binary must reach semantic review");
     };
     assert!(review.items.iter().any(|item| item.file == "fixtures/large_golden.txt"));
@@ -964,7 +921,7 @@ async fn added_and_removed_large_text_files_recover_from_unified_diff_regular_mo
         diff_requests: Mutex::new(Vec::new()),
     };
     assert_eq!(
-        run_gate(true, &added_fetcher, None, &model).await.unwrap(),
+        run_gate(&added_fetcher, None, &model).await.unwrap(),
         Decision::Equivalent("The PR's changes are unchanged after rebasing onto main.".into())
     );
 
@@ -1001,7 +958,7 @@ async fn added_and_removed_large_text_files_recover_from_unified_diff_regular_mo
         diff_requests: Mutex::new(Vec::new()),
     };
     assert_eq!(
-        run_gate(true, &removed_fetcher, None, &model).await.unwrap(),
+        run_gate(&removed_fetcher, None, &model).await.unwrap(),
         Decision::Equivalent("The PR's changes are unchanged after rebasing onto main.".into())
     );
 
@@ -1026,7 +983,7 @@ async fn added_and_removed_large_text_files_recover_from_unified_diff_regular_mo
         diff_requests: Mutex::new(Vec::new()),
     };
     assert!(matches!(
-        run_gate(true, &symlink_fetcher, None, &model).await.unwrap(),
+        run_gate(&symlink_fetcher, None, &model).await.unwrap(),
         Decision::NeedsReview(detail) if detail.contains("file mode changed")
     ));
 }
@@ -1068,7 +1025,7 @@ rename to MODULE.bazel.lock
         ]),
         diff_requests: Mutex::new(Vec::new()),
     };
-    let verdict = run_gate(true, &fetcher, Some(verifier.clone()), &NoopReviewer::new())
+    let verdict = run_gate(&fetcher, Some(verifier.clone()), &NoopReviewer::new())
         .await
         .unwrap();
     assert!(
@@ -1132,17 +1089,13 @@ rename to MODULE.bazel.lock
         diffs: HashMap::from([(("new-main".into(), "repaired".into()), rename_diff.into())]),
         diff_requests: Mutex::new(Vec::new()),
     };
-    for lockfile_verification in [false, true] {
-        let model = NoopReviewer::new();
-        let verdict = run_gate(lockfile_verification, &fetcher, Some(verifier.clone()), &model)
-            .await
-            .unwrap();
-        assert!(
-            matches!(verdict, Decision::StructuredNeedsReview(ref review) if review.items.iter().any(|i| i.file == "MODULE.bazel.lock")),
-            "repair-only rename onto MODULE.bazel.lock must not pass as Equivalent (flag={lockfile_verification}): {verdict:?}"
-        );
-        assert!(!model.calls.lock().unwrap().is_empty());
-    }
+    let model = NoopReviewer::new();
+    let verdict = run_gate(&fetcher, Some(verifier.clone()), &model).await.unwrap();
+    assert!(
+        matches!(verdict, Decision::StructuredNeedsReview(ref review) if review.items.iter().any(|i| i.file == "MODULE.bazel.lock")),
+        "repair-only rename onto MODULE.bazel.lock must not pass as Equivalent: {verdict:?}"
+    );
+    assert!(!model.calls.lock().unwrap().is_empty());
     assert!(verifier.requests.lock().unwrap().is_empty());
 }
 
@@ -1198,7 +1151,7 @@ new mode 100755\n";
         ]),
         diff_requests: Mutex::new(Vec::new()),
     };
-    let verdict = run_gate(true, &fetcher, Some(verifier.clone()), &NoopReviewer::new())
+    let verdict = run_gate(&fetcher, Some(verifier.clone()), &NoopReviewer::new())
         .await
         .unwrap();
     assert!(
@@ -1275,7 +1228,7 @@ new mode 100755\n\
         ]),
         diff_requests: Mutex::new(Vec::new()),
     };
-    let verdict = run_gate(true, &fetcher, Some(verifier.clone()), &NoopReviewer::new())
+    let verdict = run_gate(&fetcher, Some(verifier.clone()), &NoopReviewer::new())
         .await
         .unwrap();
     assert!(
@@ -1332,7 +1285,7 @@ async fn remote_execution_outage_is_transient_not_rejected() {
         diffs: HashMap::new(),
         diff_requests: Mutex::new(Vec::new()),
     };
-    let result = run_gate(true, &fetcher, Some(verifier), &NoopReviewer::new()).await;
+    let result = run_gate(&fetcher, Some(verifier), &NoopReviewer::new()).await;
     match result {
         Err(TransientFailure(detail)) => {
             assert!(detail.contains("MODULE.bazel.lock"), "{detail}");
@@ -1372,27 +1325,22 @@ async fn review_fix_lockfile_only_revision_requires_positive_verification() {
         finding_summaries: vec![],
     };
     let reviewer = NoopReviewer::new();
-    for enabled in [false, true] {
-        // No verifier is installed: test both the disabled flag and the
-        // enabled-but-unavailable verifier through the production loader.
-        let live = LiveRepairReview::new()
-            .with_workspace_snapshots_enabled(|| false)
-            .with_lockfile_verification_enabled(move || enabled);
-        let result = match live
-            .comparison_with(
-                &fetcher,
-                "https://github.com/spinyfin/mono/pull/3839",
-                "approved",
-                "repaired",
-            )
+    // No verifier is installed: test unavailable verifier through the production loader.
+    let live = LiveRepairReview::new();
+    let result = match live
+        .comparison_with(
+            &fetcher,
+            "https://github.com/spinyfin/mono/pull/3839",
+            "approved",
+            "repaired",
+        )
+        .await
+    {
+        Ok(comparison) => review_fix::assess_review_fix_comparison(&comparison, &context, &reviewer)
             .await
-        {
-            Ok(comparison) => review_fix::assess_review_fix_comparison(&comparison, &context, &reviewer)
-                .await
-                .unwrap(),
-            Err(error) => from_source_error(error).unwrap(),
-        };
-        assert!(!matches!(result, Decision::Equivalent(_)), "{result:?}");
-    }
+            .unwrap(),
+        Err(error) => from_source_error(error).unwrap(),
+    };
+    assert!(!matches!(result, Decision::Equivalent(_)), "{result:?}");
     assert!(reviewer.calls.lock().unwrap().is_empty());
 }

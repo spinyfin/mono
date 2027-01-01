@@ -253,15 +253,12 @@ async fn review_fix_refused_skip_still_reconciles_awaiting_delta_review() {
         .hold_merge_intent_for_delta_review(&intent.id, FIXED_1)
         .unwrap();
     let dispatcher = DeferredReviewFixDispatcher(std::sync::atomic::AtomicBool::new(false));
-    settle_with_delta_options(
+    settle_with_delta_review(
         &scene.db,
         &scene.candidate,
         &scene.executor,
         &UnconfiguredReviewer,
         Some(&dispatcher),
-        SettleOptions {
-            auto_review_bounce: false,
-        },
     )
     .await
     .unwrap();

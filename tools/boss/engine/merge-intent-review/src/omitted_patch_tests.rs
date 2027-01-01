@@ -138,10 +138,8 @@ fn fetcher(approved: &Side<'_>, repaired: &Side<'_>, repaired_diff: String) -> D
     }
 }
 
-async fn comparison(flag_enabled: bool, fetcher: &DualFetcher) -> source::RangeDiff {
+async fn comparison(fetcher: &DualFetcher) -> source::RangeDiff {
     LiveRepairReview::new()
-        .with_workspace_snapshots_enabled(|| false)
-        .with_lockfile_verification_enabled(move || flag_enabled)
         .comparison_with(
             fetcher,
             "https://github.com/spinyfin/mono/pull/3839",
@@ -156,66 +154,56 @@ fn patch_of<'a>(diff: &'a source::PrDiff, path: &str) -> &'a source::FilePatch {
     diff.files.iter().find(|file| file.path == path).unwrap()
 }
 
-/// With generated-lockfile verification on or off, each head's omitted
-/// source patch is recovered from its own unified diff, and an unchanged
-/// contribution is recognised as unchanged after rebasing.
+/// Each head's omitted source patch is recovered from its own unified diff,
+/// and an unchanged contribution is recognised as unchanged after rebasing.
 #[tokio::test]
 async fn stacked_rebase_onto_a_new_base_recovers_the_omitted_source_patch() {
-    for flag_enabled in [true, false] {
-        let fetcher = fetcher(&APPROVED, &REPAIRED, compare_diff(&REPAIRED));
-        let model = NoopReviewer::new();
+    let fetcher = fetcher(&APPROVED, &REPAIRED, compare_diff(&REPAIRED));
+    let model = NoopReviewer::new();
 
-        let verdict = run_gate(flag_enabled, &fetcher, None, &model).await.unwrap();
+    let verdict = run_gate(&fetcher, None, &model).await.unwrap();
 
-        assert_eq!(
-            verdict,
-            Decision::Equivalent(UNCHANGED.into()),
-            "flag_enabled={flag_enabled}"
-        );
-        assert!(model.calls.lock().unwrap().is_empty());
-        // Each head is diffed against its own merge base, never the other's.
-        assert_eq!(
-            *fetcher.diff_requests.lock().unwrap(),
-            vec![
-                (
-                    "spinyfin/mono".to_owned(),
-                    "stack-parent-before-rebase".to_owned(),
-                    "approved".to_owned()
-                ),
-                (
-                    "spinyfin/mono".to_owned(),
-                    "stack-parent-after-rebase".to_owned(),
-                    "repaired".to_owned()
-                ),
-            ],
-            "flag_enabled={flag_enabled}"
-        );
-    }
+    assert_eq!(verdict, Decision::Equivalent(UNCHANGED.into()));
+    assert!(model.calls.lock().unwrap().is_empty());
+    // Each head is diffed against its own merge base, never the other's.
+    assert_eq!(
+        *fetcher.diff_requests.lock().unwrap(),
+        vec![
+            (
+                "spinyfin/mono".to_owned(),
+                "stack-parent-before-rebase".to_owned(),
+                "approved".to_owned()
+            ),
+            (
+                "spinyfin/mono".to_owned(),
+                "stack-parent-after-rebase".to_owned(),
+                "repaired".to_owned()
+            ),
+        ],
+    );
 }
 
 /// The recovered patch is the whole change, hunk for hunk, and reads the same
 /// on both heads once the moved line numbers are normalized away.
 #[tokio::test]
 async fn recovered_patch_is_complete_and_position_independent() {
-    for flag_enabled in [true, false] {
-        let fetcher = fetcher(&APPROVED, &REPAIRED, compare_diff(&REPAIRED));
-        let result = comparison(flag_enabled, &fetcher).await;
+    let fetcher = fetcher(&APPROVED, &REPAIRED, compare_diff(&REPAIRED));
+    let result = comparison(&fetcher).await;
 
-        assert_eq!(result.before.merge_base, "stack-parent-before-rebase");
-        assert_eq!(result.after.merge_base, "stack-parent-after-rebase");
-        let before = patch_of(&result.before, LARGE);
-        let after = patch_of(&result.after, LARGE);
-        assert_eq!(before, after);
-        assert_eq!(before.evidence.blob_sha, None);
-        let lines: Vec<&str> = before.patch.lines().collect();
-        assert_eq!(lines.iter().filter(|line| line.starts_with("@@")).count(), HUNKS);
-        assert_eq!(lines.iter().filter(|line| line.starts_with('+')).count(), HUNKS * 5);
-        assert_eq!(lines.iter().filter(|line| line.starts_with('-')).count(), HUNKS * 5);
-        assert!(before.patch.contains("+  plan.add(step(35, 4, options));"));
-        // The inline patches are untouched by the recovery.
-        assert_eq!(patch_of(&result.before, SMALL), patch_of(&result.after, SMALL));
-        assert_eq!(patch_of(&result.before, ADDED), patch_of(&result.after, ADDED));
-    }
+    assert_eq!(result.before.merge_base, "stack-parent-before-rebase");
+    assert_eq!(result.after.merge_base, "stack-parent-after-rebase");
+    let before = patch_of(&result.before, LARGE);
+    let after = patch_of(&result.after, LARGE);
+    assert_eq!(before, after);
+    assert_eq!(before.evidence.blob_sha, None);
+    let lines: Vec<&str> = before.patch.lines().collect();
+    assert_eq!(lines.iter().filter(|line| line.starts_with("@@")).count(), HUNKS);
+    assert_eq!(lines.iter().filter(|line| line.starts_with('+')).count(), HUNKS * 5);
+    assert_eq!(lines.iter().filter(|line| line.starts_with('-')).count(), HUNKS * 5);
+    assert!(before.patch.contains("+  plan.add(step(35, 4, options));"));
+    // The inline patches are untouched by the recovery.
+    assert_eq!(patch_of(&result.before, SMALL), patch_of(&result.after, SMALL));
+    assert_eq!(patch_of(&result.before, ADDED), patch_of(&result.after, ADDED));
 }
 
 /// A recovered patch is evidence, not a pass: when the repair changed the
@@ -227,89 +215,80 @@ async fn a_changed_large_source_file_still_reaches_the_review() {
         edited_hunk: Some(20),
         ..REPAIRED
     };
-    for flag_enabled in [true, false] {
-        let fetcher = fetcher(&APPROVED, &changed, compare_diff(&changed));
-        let model = CannedReviewer {
-            reply: Reply {
-                decision: Verdict::NeedsReview,
-                verdict: "The repair replaced a lesson step with a skipped step.".into(),
-                differences: vec![Difference {
-                    file: LARGE.into(),
-                    kind: DifferenceKind::BehaviorChange,
-                    detail: "The repair replaced a lesson step with a skipped step.".into(),
-                }],
-                primary_concern: "`step20` no longer adds its first step.".into(),
-                files: vec![LARGE.into()],
-            },
-            prompts: Mutex::new(Vec::new()),
-        };
+    let fetcher = fetcher(&APPROVED, &changed, compare_diff(&changed));
+    let model = CannedReviewer {
+        reply: Reply {
+            decision: Verdict::NeedsReview,
+            verdict: "The repair replaced a lesson step with a skipped step.".into(),
+            differences: vec![Difference {
+                file: LARGE.into(),
+                kind: DifferenceKind::BehaviorChange,
+                detail: "The repair replaced a lesson step with a skipped step.".into(),
+            }],
+            primary_concern: "`step20` no longer adds its first step.".into(),
+            files: vec![LARGE.into()],
+        },
+        prompts: Mutex::new(Vec::new()),
+    };
 
-        let verdict = run_gate(flag_enabled, &fetcher, None, &model).await.unwrap();
+    let verdict = run_gate(&fetcher, None, &model).await.unwrap();
 
-        assert!(
-            matches!(&verdict, Decision::StructuredNeedsReview(review)
-            if review.summary.contains("skipped step")
-                && review.items == vec![MergeRepairReviewItem {
-                    file: LARGE.into(),
-                    description: "The repair replaced a lesson step with a skipped step.".into(),
-                }]),
-            "flag_enabled={flag_enabled}: {verdict:?}"
-        );
-        let prompts = model.prompts.lock().unwrap();
-        assert_eq!(prompts.len(), 1);
-        assert!(prompts[0].contains("plan.add(skippedStep(20));"));
-        assert!(prompts[0].contains("plan.add(step(20, 0, options));"));
-    }
+    assert!(
+        matches!(&verdict, Decision::StructuredNeedsReview(review)
+        if review.summary.contains("skipped step")
+            && review.items == vec![MergeRepairReviewItem {
+                file: LARGE.into(),
+                description: "The repair replaced a lesson step with a skipped step.".into(),
+            }]),
+        "{verdict:?}"
+    );
+    let prompts = model.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].contains("plan.add(skippedStep(20));"));
+    assert!(prompts[0].contains("plan.add(step(20, 0, options));"));
 }
 
 /// What cannot be recovered completely never passes for "no change": a
 /// truncated unified diff, a changed file mode, and inconsistent line counts each
-/// stop the merge for a person, on both flag settings.
+/// stop the merge for a person.
 #[tokio::test]
 async fn unrecoverable_patches_fail_closed() {
     let model = NoopReviewer::new();
-    for flag_enabled in [true, false] {
-        // The diff stops one hunk short of the counts the inventory reports.
-        let full = compare_diff(&REPAIRED);
-        let last_hunk = full.rfind("@@ -2140,9 ").unwrap();
-        let after_large = full.find(&format!("diff --git a/{ADDED}")).unwrap();
-        let truncated = format!("{}{}", &full[..last_hunk], &full[after_large..]);
-        let verdict = run_gate(flag_enabled, &fetcher(&APPROVED, &REPAIRED, truncated), None, &model)
-            .await
-            .unwrap();
-        assert!(
-            matches!(&verdict, Decision::NeedsReview(_)),
-            "truncated, flag_enabled={flag_enabled}: {verdict:?}"
-        );
+    // The diff stops one hunk short of the counts the inventory reports.
+    let full = compare_diff(&REPAIRED);
+    let last_hunk = full.rfind("@@ -2140,9 ").unwrap();
+    let after_large = full.find(&format!("diff --git a/{ADDED}")).unwrap();
+    let truncated = format!("{}{}", &full[..last_hunk], &full[after_large..]);
+    let verdict = run_gate(&fetcher(&APPROVED, &REPAIRED, truncated), None, &model)
+        .await
+        .unwrap();
+    assert!(matches!(&verdict, Decision::NeedsReview(_)), "truncated: {verdict:?}");
 
-        let mode_changed = full.replacen(
-            &format!("diff --git a/{LARGE} b/{LARGE}\n"),
-            &format!("diff --git a/{LARGE} b/{LARGE}\nold mode 100644\nnew mode 100755\n"),
-            1,
-        );
-        let verdict = run_gate(flag_enabled, &fetcher(&APPROVED, &REPAIRED, mode_changed), None, &model)
-            .await
-            .unwrap();
-        assert!(
-            matches!(&verdict, Decision::NeedsReview(detail) if detail.contains("file mode changed")),
-            "mode, flag_enabled={flag_enabled}: {verdict:?}"
-        );
+    let mode_changed = full.replacen(
+        &format!("diff --git a/{LARGE} b/{LARGE}\n"),
+        &format!("diff --git a/{LARGE} b/{LARGE}\nold mode 100644\nnew mode 100755\n"),
+        1,
+    );
+    let verdict = run_gate(&fetcher(&APPROVED, &REPAIRED, mode_changed), None, &model)
+        .await
+        .unwrap();
+    assert!(
+        matches!(&verdict, Decision::NeedsReview(detail) if detail.contains("file mode changed")),
+        "mode: {verdict:?}"
+    );
 
-        // Zero counts contradict the nonempty text diff. Recovering the text
-        // must validate those counts rather than treating the file as binary.
-        let mut inconsistent_counts = fetcher(&APPROVED, &REPAIRED, compare_diff(&REPAIRED));
-        for side in [&mut inconsistent_counts.before, &mut inconsistent_counts.after] {
-            side["files"][1]["additions"] = json!(0);
-            side["files"][1]["deletions"] = json!(0);
-        }
-        let verdict = run_gate(flag_enabled, &inconsistent_counts, None, &model)
-            .await
-            .unwrap();
-        assert_eq!(
-            verdict,
-            Decision::NeedsReview("invalid or truncated unified patch".into()),
-            "inconsistent counts, flag_enabled={flag_enabled}"
-        );
+    // Zero counts contradict the nonempty text diff. Recovering the text
+    // must validate those counts rather than treating the file as binary.
+    let mut inconsistent_counts = fetcher(&APPROVED, &REPAIRED, compare_diff(&REPAIRED));
+    for side in [&mut inconsistent_counts.before, &mut inconsistent_counts.after] {
+        side["files"][1]["additions"] = json!(0);
+        side["files"][1]["deletions"] = json!(0);
     }
+    let verdict = run_gate(&inconsistent_counts, None, &model).await.unwrap();
+    assert_eq!(
+        verdict,
+        Decision::NeedsReview("invalid or truncated unified patch".into()),
+        "inconsistent counts"
+    );
     assert!(model.calls.lock().unwrap().is_empty());
 }

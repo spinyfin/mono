@@ -160,11 +160,17 @@ impl RepairReviewAgent for ScriptedAgent {
 }
 
 async fn assess_using(fetcher: &dyn SourceFetcher, agent: &Arc<ScriptedAgent>) -> Result<Decision, TransientFailure> {
+    struct EmptyMainSnapshot;
+
+    #[async_trait]
+    impl MainSnapshotSource for EmptyMainSnapshot {
+        async fn snapshot(&self, _: &SnapshotRequest<'_>) -> Result<String, SourceError> {
+            Ok(String::new())
+        }
+    }
+
     LiveRepairReview::new()
-        .with_workspace_snapshots_enabled(|| false)
-        .with_lockfile_verification_enabled(|| false)
-        .with_main_snapshot_recovery_enabled(|| false)
-        .with_main_aware_enabled(|| false)
+        .with_main_snapshot_source(Arc::new(EmptyMainSnapshot))
         .with_repair_review_agent(agent.clone())
         .assess_for_ready_with(fetcher, PR_URL, "approved", "repaired", &RepairReviewContext::default())
         .await
@@ -290,10 +296,6 @@ async fn a_review_fix_uses_the_agent_path_for_one_pass_and_one_hold() {
         let context = context.clone();
         async move {
             LiveRepairReview::new()
-                .with_workspace_snapshots_enabled(|| false)
-                .with_lockfile_verification_enabled(|| false)
-                .with_main_snapshot_recovery_enabled(|| false)
-                .with_main_aware_enabled(|| false)
                 .with_repair_review_agent(agent)
                 .assess_review_fix_with(&ReviewFixFetcher, PR_URL, "approved", "repaired", &context)
                 .await

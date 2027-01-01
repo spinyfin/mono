@@ -145,6 +145,7 @@ impl SourceFetcher for GithubFetcher {
 /// not send the merge to a human on either path. Generated lockfiles keep
 /// requiring an inline patch while their verification is off, because
 /// regeneration is the only evidence this gate accepts for them.
+#[cfg(test)]
 pub(super) async fn load_using(
     fetcher: &dyn SourceFetcher,
     pr_url: &str,

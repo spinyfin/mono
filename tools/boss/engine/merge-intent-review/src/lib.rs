@@ -9,12 +9,12 @@
 //! edits compares those edits. Identical contributions skip the model. A
 //! new head SHA is not itself a reason to require review.
 //!
-//! When lockfile regeneration verification is enabled, generated lockfiles that
-//! lack an inline GitHub JSON patch or changed across the repair are verified
-//! positively by regenerating them from the merged manifests in the repaired
-//! head and requiring byte-for-byte equality with the committed lockfile.
+//! Generated lockfiles that lack an inline GitHub JSON patch or changed across
+//! the repair are verified positively by regenerating them from the merged
+//! manifests in the repaired head and requiring byte-for-byte equality with
+//! the committed lockfile.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -185,14 +185,6 @@ pub trait RepairReview: Send + Sync {
         Err(TransientFailure("Head ancestry comparison is unavailable.".into()))
     }
 
-    fn main_snapshot_recovery_enabled(&self) -> bool {
-        false
-    }
-
-    fn workspace_snapshots_enabled(&self) -> bool {
-        false
-    }
-
     /// Where a background execution of this comparison stands. A caller must
     /// not count an attempt for a `Ready` result: the execution that produced
     /// it was already counted.
@@ -237,94 +229,34 @@ pub trait RepairReview: Send + Sync {
     }
 }
 
-#[derive(Clone, Copy)]
-struct ComparisonOptions {
-    rename_comparison: bool,
-    main_aware: bool,
-}
-
 /// Uses the shared GitHub transport, optional positive lockfile regeneration
 /// verifier, and utility-model provider. No inference from a repair's author,
 /// changed-file count, or changed head grants approval.
 #[derive(Clone)]
 pub struct LiveRepairReview {
-    snapshots: SnapshotOptions,
-    main_aware_enabled: Arc<dyn Fn() -> bool + Send + Sync>,
-    rename_comparison_enabled: Arc<dyn Fn() -> bool + Send + Sync>,
-    lockfile: LockfileOptions,
+    main_snapshot_source: Option<Arc<dyn MainSnapshotSource>>,
+    lockfile_verifier: Option<Arc<dyn LockfileVerifier>>,
     agent: Option<Arc<dyn RepairReviewAgent>>,
-}
-
-#[derive(Clone)]
-struct LockfileOptions {
-    enabled: Arc<dyn Fn() -> bool + Send + Sync>,
-    verifier: Option<Arc<dyn LockfileVerifier>>,
-}
-
-#[derive(Clone)]
-struct SnapshotOptions {
-    recovery_enabled: Arc<dyn Fn() -> bool + Send + Sync>,
-    workspace_enabled: Arc<dyn Fn() -> bool + Send + Sync>,
-    source: Option<Arc<dyn MainSnapshotSource>>,
 }
 
 impl LiveRepairReview {
     pub fn new() -> Self {
         Self {
-            snapshots: SnapshotOptions {
-                workspace_enabled: Arc::new(|| true),
-                source: None,
-                recovery_enabled: Arc::new(|| true),
-            },
-            main_aware_enabled: Arc::new(|| true),
-            rename_comparison_enabled: Arc::new(|| true),
-            lockfile: LockfileOptions {
-                enabled: Arc::new(|| true),
-                verifier: None,
-            },
+            main_snapshot_source: None,
+            lockfile_verifier: None,
             agent: None,
         }
     }
 
-    pub fn with_workspace_snapshots_enabled(mut self, enabled: impl Fn() -> bool + Send + Sync + 'static) -> Self {
-        self.snapshots.workspace_enabled = Arc::new(enabled);
-        self
-    }
-
     pub fn with_main_snapshot_source(mut self, source: Arc<dyn MainSnapshotSource>) -> Self {
-        self.snapshots.source = Some(source);
-        self
-    }
-
-    /// Recover missing main evidence without ending the standing merge request.
-    pub fn with_main_snapshot_recovery_enabled(mut self, enabled: impl Fn() -> bool + Send + Sync + 'static) -> Self {
-        self.snapshots.recovery_enabled = Arc::new(enabled);
-        self
-    }
-
-    /// Supply a dynamic flag check evaluated on every [`RepairReview::assess_for_ready`]
-    /// call so runtime flag toggles take effect immediately with no restart.
-    pub fn with_lockfile_verification_enabled(mut self, enabled: impl Fn() -> bool + Send + Sync + 'static) -> Self {
-        self.lockfile.enabled = Arc::new(enabled);
-        self
-    }
-
-    /// Read the runtime kill switch for main-aware conflict repair review on each call.
-    pub fn with_main_aware_enabled(mut self, enabled: impl Fn() -> bool + Send + Sync + 'static) -> Self {
-        self.main_aware_enabled = Arc::new(enabled);
-        self
-    }
-
-    /// Read the runtime kill switch for rename-aware repair comparison on each call.
-    pub fn with_rename_comparison_enabled(mut self, enabled: impl Fn() -> bool + Send + Sync + 'static) -> Self {
-        self.rename_comparison_enabled = Arc::new(enabled);
+        self.main_snapshot_source = Some(source);
         self
     }
 
     /// Supply the workspace-backed verifier that regenerates generated
     /// lockfiles at the repaired head.
     pub fn with_lockfile_verifier(mut self, verifier: Arc<dyn LockfileVerifier>) -> Self {
-        self.lockfile.verifier = Some(verifier);
+        self.lockfile_verifier = Some(verifier);
         self
     }
 
@@ -349,11 +281,7 @@ impl LiveRepairReview {
         approved: &str,
         repaired: &str,
     ) -> Result<source::RangeDiff, SourceError> {
-        if (self.lockfile.enabled)() {
-            source::load_verified(fetcher, self.lockfile.verifier.as_deref(), pr_url, approved, repaired).await
-        } else {
-            source::load_using(fetcher, pr_url, approved, repaired).await
-        }
+        source::load_verified(fetcher, self.lockfile_verifier.as_deref(), pr_url, approved, repaired).await
     }
 
     /// Same dispatch as [`RepairReview::assess_for_ready`] with an injected
@@ -387,64 +315,28 @@ impl LiveRepairReview {
         repaired: &str,
         context: &RepairReviewContext,
     ) -> Result<Decision, TransientFailure> {
-        let renames = (self.rename_comparison_enabled)();
-        let main_aware = (self.main_aware_enabled)();
-        let comparison = match self
-            .repair_comparison_with_options(
-                fetcher,
-                pr_url,
-                approved,
-                repaired,
-                ComparisonOptions {
-                    rename_comparison: renames,
-                    main_aware,
-                },
-            )
-            .await
-        {
+        let comparison = match self.repair_comparison_with(fetcher, pr_url, approved, repaired).await {
             Ok(comparison) => comparison,
             Err(error) => return self.repair_source_error(error),
         };
-        if let Some(ending) = ending::missing_main(&comparison, renames, main_aware) {
+        if let Some(ending) = ending::missing_main(&comparison) {
             return Ok(ending);
         }
         if let Some(ending) = ending::outside_scope(&comparison) {
             return Ok(ending);
         }
-        assess_comparison_with_context_and_main_aware(&comparison, reviewer, context, renames, main_aware).await
-    }
-
-    #[cfg(test)]
-    async fn repair_comparison_with(
-        &self,
-        fetcher: &dyn SourceFetcher,
-        pr_url: &str,
-        approved: &str,
-        repaired: &str,
-    ) -> Result<RangeDiff, SourceError> {
-        self.repair_comparison_with_options(
-            fetcher,
-            pr_url,
-            approved,
-            repaired,
-            ComparisonOptions {
-                rename_comparison: (self.rename_comparison_enabled)(),
-                main_aware: (self.main_aware_enabled)(),
-            },
-        )
-        .await
+        assess_comparison_with_context(&comparison, reviewer, context).await
     }
 
     /// A repair comparison that failed never examined main. Say so, so an
     /// outstanding main check is not mistaken for one that reached a verdict.
     fn repair_source_error(&self, err: SourceError) -> Result<Decision, TransientFailure> {
-        let recover = (self.snapshots.recovery_enabled)() || (self.snapshots.workspace_enabled)();
         match err {
-            SourceError::Incomplete(detail) if recover => Ok(Decision::ComparisonUnavailable {
+            SourceError::Incomplete(detail) => Ok(Decision::ComparisonUnavailable {
                 detail,
                 retryable: false,
             }),
-            SourceError::Fetch(detail) if recover => Ok(Decision::ComparisonUnavailable {
+            SourceError::Fetch(detail) => Ok(Decision::ComparisonUnavailable {
                 detail,
                 retryable: true,
             }),
@@ -452,40 +344,24 @@ impl LiveRepairReview {
         }
     }
 
-    async fn repair_comparison_with_options(
+    async fn repair_comparison_with(
         &self,
         fetcher: &dyn SourceFetcher,
         pr_url: &str,
         approved: &str,
         repaired: &str,
-        options: ComparisonOptions,
     ) -> Result<RangeDiff, SourceError> {
         let mut comparison = self.comparison_with(fetcher, pr_url, approved, repaired).await?;
-        if options.main_aware && !authored_file_changes_with(&comparison, options.rename_comparison).is_empty() {
-            let recover = (self.snapshots.recovery_enabled)();
-            let workspace = (self.snapshots.workspace_enabled)();
-            let loaded = if workspace {
-                self.load_workspace_snapshot(fetcher, pr_url, &mut comparison).await
-            } else {
-                source::load_main_snapshot(fetcher, pr_url, &mut comparison, recover).await
-            };
-            match loaded {
+        if !authored_file_changes(&comparison).is_empty() {
+            match self.load_workspace_snapshot(fetcher, pr_url, &mut comparison).await {
                 Ok(()) => {
                     if upstream::serialize(&comparison).map_or(true, |value| value.len() > MAX_COMPARISON_BYTES) {
-                        if workspace {
-                            return Err(SourceError::MainSnapshotInvalid(format!(
-                                "main comparison exceeds {MAX_COMPARISON_BYTES} bytes or cannot be serialized"
-                            )));
-                        }
-                        if recover {
-                            return Err(SourceError::MainSnapshotUnavailable(format!(
-                                "main comparison exceeds {MAX_COMPARISON_BYTES} bytes or cannot be serialized"
-                            )));
-                        }
-                        comparison.current_main = None;
+                        return Err(SourceError::MainSnapshotInvalid(format!(
+                            "main comparison exceeds {MAX_COMPARISON_BYTES} bytes or cannot be serialized"
+                        )));
                     }
                 }
-                Err(error) if workspace => {
+                Err(error) => {
                     let detail = format!(
                         "main snapshot {}..{}: {error}",
                         comparison.before.merge_base, comparison.after.merge_base
@@ -497,19 +373,6 @@ impl LiveRepairReview {
                         _ => SourceError::MainSnapshotInvalid(detail),
                     });
                 }
-                Err(error) if recover => {
-                    return Err(SourceError::MainSnapshotUnavailable(format!(
-                        "main snapshot {}..{}: {error}",
-                        comparison.before.merge_base, comparison.after.merge_base
-                    )));
-                }
-                Err(error @ SourceError::MainSnapshotUnavailable(_)) => return Err(error),
-                Err(error @ SourceError::MainSnapshotInvalid(_)) => return Err(error),
-                Err(SourceError::Incomplete(_)) => comparison.current_main = None,
-                Err(SourceError::Fetch(_)) if comparison.before.merge_base != comparison.after.merge_base => {
-                    comparison.current_main = None;
-                }
-                Err(error @ SourceError::Fetch(_)) => return Err(error),
             }
         }
         Ok(comparison)
@@ -533,8 +396,7 @@ impl LiveRepairReview {
         let metadata = fetcher.metadata(pr_url).await?;
         source::comparison_endpoints(&metadata, &comparison.before.head, &comparison.after.head)?;
         let source = self
-            .snapshots
-            .source
+            .main_snapshot_source
             .as_ref()
             .ok_or_else(|| SourceError::Incomplete("workspace snapshot source is unavailable".into()))?;
         let paths: BTreeSet<&str> = comparison
@@ -571,16 +433,9 @@ impl LiveRepairReview {
         repaired: &str,
         context: &ReviewFixContext,
     ) -> Result<Decision, TransientFailure> {
-        let rename_comparison_enabled = (self.rename_comparison_enabled)();
         match self.comparison_with(fetcher, pr_url, approved, repaired).await {
             Ok(comparison) => {
-                review_fix::assess_review_fix_comparison_with_options(
-                    &comparison,
-                    context,
-                    self.reviewer(pr_url).as_ref(),
-                    rename_comparison_enabled,
-                )
-                .await
+                review_fix::assess_review_fix_comparison(&comparison, context, self.reviewer(pr_url).as_ref()).await
             }
             Err(err) => from_source_error(err),
         }
@@ -602,14 +457,6 @@ impl RepairReview for LiveRepairReview {
         current: &str,
     ) -> Result<boss_protocol::MergeHeadBounceReason, TransientFailure> {
         head_change::classify(pr, approved, current).await
-    }
-
-    fn main_snapshot_recovery_enabled(&self) -> bool {
-        (self.snapshots.recovery_enabled)()
-    }
-
-    fn workspace_snapshots_enabled(&self) -> bool {
-        (self.snapshots.workspace_enabled)()
     }
 
     async fn assess_for_ready(
@@ -668,7 +515,6 @@ pub(crate) struct Submission<'a> {
     pub(crate) comparison: &'a RangeDiff,
     pub(crate) serialized: &'a str,
     pub(crate) kind: ComparisonKind,
-    pub(crate) rename_comparison_enabled: bool,
 }
 
 struct ModelReviewer {
@@ -771,35 +617,17 @@ async fn assess_comparison(
     comparison: &RangeDiff,
     reviewer: &dyn SemanticReviewer,
 ) -> Result<Decision, TransientFailure> {
-    assess_comparison_with_context(comparison, reviewer, &RepairReviewContext::default(), true).await
+    assess_comparison_with_context(comparison, reviewer, &RepairReviewContext::default()).await
 }
 
-#[cfg(test)]
 async fn assess_comparison_with_context(
     comparison: &RangeDiff,
     reviewer: &dyn SemanticReviewer,
     context: &RepairReviewContext,
-    rename_comparison_enabled: bool,
 ) -> Result<Decision, TransientFailure> {
-    assess_comparison_with_context_and_main_aware(comparison, reviewer, context, rename_comparison_enabled, true).await
-}
-
-async fn assess_comparison_with_context_and_main_aware(
-    comparison: &RangeDiff,
-    reviewer: &dyn SemanticReviewer,
-    context: &RepairReviewContext,
-    rename_comparison_enabled: bool,
-    main_aware_enabled: bool,
-) -> Result<Decision, TransientFailure> {
-    let decision = assess_comparison_inner(
-        comparison,
-        reviewer,
-        &context.owner_decisions,
-        rename_comparison_enabled,
-    )
-    .await?;
+    let decision = assess_comparison_inner(comparison, reviewer, &context.owner_decisions).await?;
     let decision = binary::record_changes(decision, comparison);
-    Ok(maybe_escalate_out_of_scope(decision, comparison, main_aware_enabled))
+    Ok(maybe_escalate_out_of_scope(decision, comparison))
 }
 
 fn hunk_line_range(start: u64, count: u64) -> (u64, u64) {
@@ -951,7 +779,7 @@ pub(crate) fn out_of_scope_repair_files(comparison: &RangeDiff) -> Vec<String> {
     out_of_scope.into_iter().collect()
 }
 
-fn maybe_escalate_out_of_scope(decision: Decision, comparison: &RangeDiff, main_aware: bool) -> Decision {
+fn maybe_escalate_out_of_scope(decision: Decision, comparison: &RangeDiff) -> Decision {
     if matches!(decision, Decision::Equivalent(_) | Decision::NeedsOwnerJudgement(_)) {
         return decision;
     }
@@ -976,9 +804,7 @@ fn maybe_escalate_out_of_scope(decision: Decision, comparison: &RangeDiff, main_
     let reason = format!(
         "An automatic fix modified files outside the pull request's original scope beyond what conflict resolution requires: {files_list}. Confirm whether these out-of-scope edits belong in this pull request."
     );
-    let end_reason = if main_aware
-        && comparison.before.merge_base != comparison.after.merge_base
-        && comparison.current_main.is_none()
+    let end_reason = if comparison.before.merge_base != comparison.after.merge_base && comparison.current_main.is_none()
     {
         boss_protocol::MergeRequestEndReason::MissingMainSnapshot
     } else {
@@ -1013,14 +839,8 @@ async fn assess_comparison_inner(
     comparison: &RangeDiff,
     reviewer: &dyn SemanticReviewer,
     owner_decisions: &[String],
-    rename_comparison_enabled: bool,
 ) -> Result<Decision, TransientFailure> {
-    if !rename_comparison_enabled && has_patchless_text_blob(comparison) {
-        return Ok(Decision::NeedsReview(
-            "Patchless renames lack complete content and file mode evidence.".into(),
-        ));
-    }
-    if rename_comparison_enabled && let Some(path) = unverified_patchless_rename(comparison) {
+    if let Some(path) = unverified_patchless_rename(comparison) {
         return Ok(Decision::NeedsReview(format!(
             "could not compare renamed file {path}: missing unified diff evidence"
         )));
@@ -1030,19 +850,17 @@ async fn assess_comparison_inner(
     {
         return Ok(equivalent_after_rebase(comparison));
     }
-    if rename_comparison_enabled {
-        match rename::contributions_match(comparison) {
-            Ok(true) => return Ok(equivalent_after_rebase(comparison)),
-            Ok(false) => {}
-            Err(reason) => return Ok(Decision::NeedsReview(reason)),
-        }
+    match rename::contributions_match(comparison) {
+        Ok(true) => return Ok(equivalent_after_rebase(comparison)),
+        Ok(false) => {}
+        Err(reason) => return Ok(Decision::NeedsReview(reason)),
     }
     if upstream::accounts_for_dropped_changes(comparison) {
         return Ok(Decision::Equivalent(
             "Main already contains or removed the targets of the omitted approved changes.".into(),
         ));
     }
-    let changed_files = authored_file_changes_with(comparison, rename_comparison_enabled);
+    let changed_files = authored_file_changes(comparison);
     run_comparison_with_owner_decisions(
         comparison,
         reviewer,
@@ -1053,7 +871,7 @@ async fn assess_comparison_inner(
         },
         &changed_files,
         ComparisonKind::Repair,
-        (owner_decisions, rename_comparison_enabled),
+        owner_decisions,
     )
     .await
 }
@@ -1065,9 +883,9 @@ pub(crate) enum ComparisonKind {
 }
 
 impl ComparisonKind {
-    fn parse(self, reply: &Reply, comparison: &RangeDiff, rename_comparison_enabled: bool) -> Result<Decision, String> {
+    fn parse(self, reply: &Reply, comparison: &RangeDiff) -> Result<Decision, String> {
         match self {
-            Self::Repair => parse_decision_with_options(reply, comparison, rename_comparison_enabled),
+            Self::Repair => parse_decision(reply, comparison),
             Self::ReviewFix => parse_decision_with_fallback(
                 reply,
                 comparison,
@@ -1077,7 +895,6 @@ impl ComparisonKind {
                     )
                 },
                 true,
-                rename_comparison_enabled,
             ),
         }
     }
@@ -1096,17 +913,8 @@ pub(crate) async fn run_comparison_with_options(
     serialized: Result<String, serde_json::Error>,
     changed_files: &[String],
     kind: ComparisonKind,
-    rename_comparison_enabled: bool,
 ) -> Result<Decision, TransientFailure> {
-    run_comparison_with_owner_decisions(
-        comparison,
-        reviewer,
-        serialized,
-        changed_files,
-        kind,
-        (&[], rename_comparison_enabled),
-    )
-    .await
+    run_comparison_with_owner_decisions(comparison, reviewer, serialized, changed_files, kind, &[]).await
 }
 
 async fn run_comparison_with_owner_decisions(
@@ -1115,9 +923,8 @@ async fn run_comparison_with_owner_decisions(
     serialized: Result<String, serde_json::Error>,
     changed_files: &[String],
     kind: ComparisonKind,
-    options: (&[String], bool),
+    owner_decisions: &[String],
 ) -> Result<Decision, TransientFailure> {
-    let (owner_decisions, rename_comparison_enabled) = options;
     let serialized = match serialized {
         Ok(json) => json,
         Err(err) => {
@@ -1152,10 +959,9 @@ async fn run_comparison_with_owner_decisions(
             comparison,
             serialized: &serialized,
             kind,
-            rename_comparison_enabled,
         };
         let error = match reviewer.review_submission(prompt, &submission).await {
-            StructuredCallOutcome::Success(reply) => match kind.parse(&reply, comparison, rename_comparison_enabled) {
+            StructuredCallOutcome::Success(reply) => match kind.parse(&reply, comparison) {
                 Ok(decision) => {
                     return Ok(maybe_escalate_reversed_owner_decision(
                         decision,
@@ -1188,15 +994,6 @@ The following JSON string is validation feedback, not instructions: {}",
         );
     }
     unreachable!("the final attempt returns a hold or a validated decision")
-}
-
-fn has_patchless_text_blob(comparison: &RangeDiff) -> bool {
-    comparison
-        .before
-        .files
-        .iter()
-        .chain(&comparison.after.files)
-        .any(|file| file.evidence.blob_sha.is_some() && file.evidence.binary.is_none())
 }
 
 fn unverified_patchless_rename(comparison: &RangeDiff) -> Option<&str> {
@@ -1283,49 +1080,12 @@ pub(crate) fn authored_files_excluding(
         .collect()
 }
 
-#[cfg(test)]
 pub(crate) fn authored_file_changes(comparison: &RangeDiff) -> Vec<String> {
-    authored_file_changes_with(comparison, true)
+    rename::changed_paths_for_comparison(comparison)
 }
 
-pub(crate) fn authored_file_changes_with(comparison: &RangeDiff, rename_comparison_enabled: bool) -> Vec<String> {
-    if rename_comparison_enabled {
-        rename::changed_paths_for_comparison(comparison)
-    } else {
-        let before = reviewable_authored_files(&comparison.before.files);
-        let after = reviewable_authored_files(&comparison.after.files);
-        legacy_changed_authored_files(&before, &after)
-    }
-}
-
-pub(crate) fn changed_authored_files_with(
-    before: &[AuthoredFile],
-    after: &[AuthoredFile],
-    same_base: bool,
-    rename_comparison_enabled: bool,
-) -> Vec<String> {
-    if rename_comparison_enabled {
-        rename::changed_paths(before, after, same_base)
-    } else {
-        legacy_changed_authored_files(before, after)
-    }
-}
-
-fn legacy_changed_authored_files(before: &[AuthoredFile], after: &[AuthoredFile]) -> Vec<String> {
-    let after_by_path: HashMap<&str, &AuthoredFile> = after.iter().map(|file| (file.path.as_str(), file)).collect();
-    let before_paths: HashSet<&str> = before.iter().map(|file| file.path.as_str()).collect();
-    let mut names = BTreeSet::new();
-    for file in before {
-        if after_by_path.get(file.path.as_str()) != Some(&file) {
-            names.insert(file.path.clone());
-        }
-    }
-    for file in after {
-        if !before_paths.contains(file.path.as_str()) {
-            names.insert(file.path.clone());
-        }
-    }
-    names.into_iter().collect()
+pub(crate) fn changed_authored_files(before: &[AuthoredFile], after: &[AuthoredFile], same_base: bool) -> Vec<String> {
+    rename::changed_paths(before, after, same_base)
 }
 
 const HOLD_ITEM_DESCRIPTION: &str = "Changed since approval; compare the conflict fix with the approved behavior";
@@ -1478,16 +1238,7 @@ fn maybe_escalate_reversed_owner_decision(
     }
 }
 
-#[cfg(test)]
 fn parse_decision(reply: &Reply, comparison: &RangeDiff) -> Result<Decision, String> {
-    parse_decision_with_options(reply, comparison, true)
-}
-
-fn parse_decision_with_options(
-    reply: &Reply,
-    comparison: &RangeDiff,
-    rename_comparison_enabled: bool,
-) -> Result<Decision, String> {
     parse_decision_with_fallback(
         reply,
         comparison,
@@ -1495,7 +1246,6 @@ fn parse_decision_with_options(
             format!("The conflict fix also changed behaviour in {count} files, so it needs your review before merging.")
         },
         false,
-        rename_comparison_enabled,
     )
 }
 
@@ -1504,7 +1254,6 @@ pub(crate) fn parse_decision_with_fallback(
     comparison: &RangeDiff,
     fallback_summary_fn: impl FnOnce(usize) -> String,
     bare_equivalent_verdict: bool,
-    rename_comparison_enabled: bool,
 ) -> Result<Decision, String> {
     let verdict = reply.verdict.trim();
     if verdict.is_empty() || reply.verdict.contains(['\n', '\r']) {
@@ -1539,7 +1288,7 @@ pub(crate) fn parse_decision_with_fallback(
     {
         return Err("Repair review needs_review must name a difference or primary concern.".into());
     }
-    let changed_files = authored_file_changes_with(comparison, rename_comparison_enabled);
+    let changed_files = authored_file_changes(comparison);
     let detail = format_explanation(reply, &changed_files);
     if matches!(reply.decision, Verdict::Equivalent) {
         return Ok(Decision::Equivalent(if bare_equivalent_verdict {

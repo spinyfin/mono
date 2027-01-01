@@ -19,7 +19,7 @@
 //! (`resume_waiting_merge` + `on_conflict_detected`), merge retry once
 //! resolution lands and checks are green (`maybe_clear_blocked` +
 //! `resume_waiting_merge` + `resume_merge_after_conflict`), and merge-intent
-//! state settlement (`settle_after_clean_probe_with_options` + disarm drain).
+//! state settlement (`settle_after_clean_probe_with_remediation_review` + disarm drain).
 //!
 //! The periodic merge-poller sweep remains untouched as the correctness
 //! backstop for dropped events and external GitHub state transitions.
