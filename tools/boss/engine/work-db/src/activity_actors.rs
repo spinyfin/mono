@@ -18,6 +18,15 @@ use crate::WorkDb;
 const AUTHORING_KINDS: &str = "'chore_implementation', 'task_implementation', 'investigation_implementation', \
      'revision_implementation', 'ci_remediation', 'conflict_resolution', 'product_design', 'project_design'";
 
+/// A live run is kept even before its launch evidence is written. A cancelled
+/// run counts only when the launch path recorded evidence for it, so a run
+/// closed by `defer_provider_launch` never reaches an Activity entry.
+const RUN_REACHED_WORKER: &str = "(r.status != 'cancelled' OR EXISTS (
+    SELECT 1 FROM worker_launch_evidence le
+    WHERE le.execution_id = e.id
+      AND (le.run_id = r.id OR le.run_id IS NULL)
+))";
+
 impl WorkDb {
     /// The recorded runs and creators behind the feed events named by
     /// `ledger_ids` (the page's `ledger_id` values), not the whole loaded
@@ -96,14 +105,15 @@ fn run_record(row: &Row<'_>) -> rusqlite::Result<ActivityRunRecord> {
 }
 
 fn started_runs(conn: &Connection, work_item_ids: &str) -> Result<Vec<ActivityRunRecord>> {
-    let mut stmt = conn.prepare_cached(
+    let mut stmt = conn.prepare_cached(&format!(
         "SELECT r.persona, e.driver, CAST(r.created_at AS INTEGER), e.work_item_id, e.id, r.id
          FROM work_executions e
          JOIN work_runs r ON r.execution_id = e.id
          WHERE e.work_item_id IN (SELECT value FROM json_each(?1))
            AND e.kind NOT IN ('pr_review', 'pr_review_guide', 'answer_agent')
-           AND r.persona IS NOT NULL",
-    )?;
+           AND r.persona IS NOT NULL
+           AND {RUN_REACHED_WORKER}"
+    ))?;
     let runs = stmt
         .query_map(params![work_item_ids], run_record)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -140,7 +150,7 @@ fn pr_runs(conn: &Connection, work_item_ids: &str, pr_urls: &str) -> Result<Vec<
 /// Runs of every attempt, newest attempt first, so the feed can pick the one
 /// that was running at the entry's time.
 fn review_runs(conn: &Connection, batch_ids: &str) -> Result<Vec<ActivityReviewRun>> {
-    let mut stmt = conn.prepare_cached(
+    let mut stmt = conn.prepare_cached(&format!(
         "SELECT r.persona, e.driver, CAST(r.created_at AS INTEGER), e.work_item_id, e.id, r.id,
                 m.batch_id, m.role, m.status = 'reported'
          FROM pr_review_batch_members m
@@ -148,8 +158,9 @@ fn review_runs(conn: &Connection, batch_ids: &str) -> Result<Vec<ActivityReviewR
          JOIN work_runs r ON r.execution_id = e.id
          WHERE m.batch_id IN (SELECT value FROM json_each(?1))
            AND r.persona IS NOT NULL
-         ORDER BY m.batch_id, m.role, m.attempt DESC, CAST(r.created_at AS INTEGER) DESC, r.rowid DESC",
-    )?;
+           AND {RUN_REACHED_WORKER}
+         ORDER BY m.batch_id, m.role, m.attempt DESC, CAST(r.created_at AS INTEGER) DESC, r.rowid DESC"
+    ))?;
     let runs = stmt
         .query_map(params![batch_ids], |row| {
             Ok(ActivityReviewRun {
@@ -409,6 +420,50 @@ mod tests {
     }
 
     #[test]
+    fn started_runs_skip_a_cancelled_pre_launch_run() {
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        let chore = create_test_chore(&db, &product.id, "Deferred start");
+        let execution = create_ready_chore_execution(&db, chore.id.clone());
+        let cancelled = start_run(&db, &execution.id);
+        let wait = DriverAllocationWait::builder()
+            .drivers(vec!["claude".to_owned()])
+            .until_epoch_s(2_000_000_000)
+            .build();
+        db.defer_provider_launch(&execution.id, &wait).unwrap();
+        // No launch evidence yet: the live run must still be attributable.
+        let launched = start_run(&db, &execution.id);
+        let snapshot = db.activity_feed_snapshot(None, 100, 1000).unwrap();
+        let facts = facts_for(&db, &snapshot);
+        let [run] = facts.started_runs.as_slice() else {
+            panic!("only the launched run, got {:?}", facts.started_runs);
+        };
+        assert_eq!(run.source.run_id, launched);
+        assert_ne!(run.source.run_id, cancelled);
+    }
+
+    #[test]
+    fn a_cancelled_run_with_launch_evidence_stays_attributable() {
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        let chore = create_test_chore(&db, &product.id, "Launched then cancelled");
+        let execution = create_ready_chore_execution(&db, chore.id.clone());
+        let launched = start_run(&db, &execution.id);
+        record_launch(&db, &execution.id);
+        let wait = DriverAllocationWait::builder()
+            .drivers(vec!["claude".to_owned()])
+            .until_epoch_s(2_000_000_000)
+            .build();
+        db.defer_provider_launch(&execution.id, &wait).unwrap();
+        let snapshot = db.activity_feed_snapshot(None, 100, 1000).unwrap();
+        let facts = facts_for(&db, &snapshot);
+        let [run] = facts.started_runs.as_slice() else {
+            panic!("the launched cancelled run, got {:?}", facts.started_runs);
+        };
+        assert_eq!(run.source.run_id, launched);
+    }
+
+    #[test]
     fn review_runs_keep_each_attempt_and_reported_follows_member_status() {
         let (_dir, db) = open_db();
         let product = create_test_product(&db);
@@ -487,5 +542,67 @@ mod tests {
             .collect();
         assert_eq!(supervisor_runs.len(), 1);
         assert!(supervisor_runs[0].reported);
+    }
+
+    #[test]
+    fn review_runs_skip_a_cancelled_pre_launch_run() {
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        let chore = create_test_chore(&db, &product.id, "Deferred review");
+        let execution = |kind| {
+            db.create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(&chore.id)
+                    .kind(kind)
+                    .status(ExecutionStatus::Ready)
+                    .build(),
+            )
+            .unwrap()
+        };
+        let cancelled_execution = execution(ExecutionKind::PrReview);
+        let live_execution = execution(ExecutionKind::PrReview);
+        let cancelled = start_run(&db, &cancelled_execution.id);
+        let wait = DriverAllocationWait::builder()
+            .drivers(vec!["claude".to_owned()])
+            .until_epoch_s(2_000_000_000)
+            .build();
+        db.defer_provider_launch(&cancelled_execution.id, &wait).unwrap();
+        let live = start_run(&db, &live_execution.id);
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "INSERT INTO pr_review_batches
+             (id, cycle_root_id, base_sha, classification_json, created_at, phase, pr_number, pr_url, status, target_sha, updated_at)
+             VALUES ('batch-deferred', ?1, 'base', '{}', '1', 'pre_merge', 7, ?2, 'collecting', 'head', '1')",
+            params![chore.id, PR],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO pr_review_batch_members
+             (id, batch_id, attempt, created_at, provider_effort, requested_driver, resolved_model, role, status, updated_at, execution_id)
+             VALUES
+             ('m-cancelled', 'batch-deferred', 1, '1', 'medium', 'claude', 'test', 'claude_reviewer', 'failed', '1', ?1),
+             ('m-live', 'batch-deferred', 2, '2', 'medium', 'claude', 'test', 'claude_reviewer', 'running', '2', ?2)",
+            params![cancelled_execution.id, live_execution.id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO task_status_audit (work_item_id, property, new_value, actor, changed_at, basis, detail)
+             VALUES (?1, 'review_batch', 'started', 'engine', '2000000000', 'test', ?2)",
+            params![chore.id, serde_json::json!({"batch_id": "batch-deferred"}).to_string()],
+        )
+        .unwrap();
+        drop(conn);
+        let snapshot = db.activity_feed_snapshot(None, 100, 1000).unwrap();
+        let facts = facts_for(&db, &snapshot);
+        let reviewers: Vec<_> = facts
+            .review_runs
+            .iter()
+            .filter(|member| member.role == "claude_reviewer")
+            .collect();
+        let [reviewer] = reviewers.as_slice() else {
+            panic!("only the launched reviewer, got {:?}", facts.review_runs);
+        };
+        assert_eq!(reviewer.run.source.run_id, live);
+        assert_ne!(reviewer.run.source.run_id, cancelled);
     }
 }
