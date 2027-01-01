@@ -3,6 +3,18 @@ load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_doc_test", "rust_library
 
 exports_files(["Cargo.toml"])
 
+# Per-file declarations are include!'d into generated_flags rather than
+# listed on the library srcs. The wiring scan needs the original files so
+# `boss_feature_flags::SOME_FLAG` string constants can be resolved.
+filegroup(
+    name = "declaration_srcs",
+    srcs = glob([
+        "src/flags/*.rs",
+        "src/retired/*.rs",
+    ]),
+    visibility = ["//tools/boss/engine/app:__pkg__"],
+)
+
 # One file per flag under src/flags/ and retired experiment under src/retired/.
 # Globs collect new declarations without a list in BUILD.bazel or lib.rs.
 #

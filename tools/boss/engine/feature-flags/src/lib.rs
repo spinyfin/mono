@@ -651,11 +651,14 @@ impl FeatureFlagsStore {
     }
 
     /// Convenience for the consumer-side one-line check.
-    /// Treats an unknown name as `false` — there is no caller-side
-    /// "default true" for an unknown flag, since an unknown flag must
-    /// be a typo on the consumer side that wasn't caught by review.
+    ///
+    /// String names missing from this store's registry are `false` (unknown
+    /// names are treated as typos). A typed flag whose name is not in the
+    /// registry — including a `FeatureFlagsStore::new` store that only knows
+    /// the legacy list — falls back to the declaration's `default_enabled`.
     pub fn is_enabled(&self, flag: impl FlagQuery) -> bool {
-        self.get(flag.name()).unwrap_or(false)
+        self.get(flag.name())
+            .unwrap_or_else(|| flag.declared_default().unwrap_or(false))
     }
 
     /// Read `name` from the override file without loading or writing the

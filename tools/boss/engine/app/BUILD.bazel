@@ -738,7 +738,10 @@ rust_test(
         "tests/flag_wiring_test.rs",
     ],
     crate_root = "tests/flag_wiring_test.rs",
-    data = [":flag_wiring_sources"],
+    data = [
+        ":flag_wiring_sources",
+        "//tools/boss/engine/feature-flags:declaration_srcs",
+    ],
     edition = "2024",
     deps = [
         ":app",
