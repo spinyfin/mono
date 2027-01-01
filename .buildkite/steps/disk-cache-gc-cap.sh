@@ -449,3 +449,32 @@ ci_disk_cache_gc_configure() {
   ci_disk_cache_gc_cap_log_line "$os_type" "$CI_DISK_CACHE_DIR" \
     "$CI_DISK_CACHE_BUDGET_TOTAL_KB" "$CI_DISK_CACHE_GC_MAX_SIZE" "$CI_DISK_CACHE_GC_PERCENT"
 }
+
+# ci_repobin_cache_configure <os_type>
+#
+# On Darwin CI hosts with a mounted, writable /Volumes/build-storage external
+# disk (arbitrary, determinist, rascal), place repobin's binary/checkout cache
+# (~9-11 GB per host) on that external disk rather than ~/.cache/repobin on the
+# 245 GB internal APFS container. Never creates /Volumes/build-storage itself;
+# leaves REPOBIN_CACHE_DIR untouched when already set or on hosts without
+# /Volumes/build-storage.
+ci_repobin_cache_configure() {
+  local os_type="$1"
+  local root build_storage target
+  if [[ -n "${REPOBIN_CACHE_DIR:-}" || "$os_type" != "darwin" ]]; then
+    return 0
+  fi
+  root="$(_ci_disk_cache_trim_slash "$CI_DISK_CACHE_VOLUMES_ROOT")"
+  if [[ -z "$root" || "$root" != /* ]]; then
+    return 0
+  fi
+  build_storage="${root}/build-storage"
+  if [[ -d "$build_storage" && -w "$build_storage" ]] && ci_disk_cache_is_mount_point "$build_storage" 2>/dev/null; then
+    target="${build_storage}/repobin-cache"
+    if mkdir -p "$target" 2>/dev/null; then
+      export REPOBIN_CACHE_DIR="$target"
+      printf '%s\n' "--- [ci-env] repobin cache ${REPOBIN_CACHE_DIR}"
+    fi
+  fi
+  return 0
+}

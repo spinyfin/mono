@@ -2,6 +2,7 @@
   "hub": "headcrash",
   "controller_user": "nativelink-publisher",
   "admin": "http://127.0.0.1:50071",
+  "canary_hosts": ["arbitrary"],
   "hosts": [
     {
       "name": "anaplian",
@@ -35,7 +36,8 @@
       "hub_host": "rbe.local",
       "slots": 10,
       "store_cap": 40000000000,
-      "data": "/Users/brianduff/nativelink/v1.8",
+      "data": "/Volumes/build-storage/nativelink/v1.8",
+      "previous_data": "/Users/brianduff/nativelink/v1.8",
       "log_max_bytes": 33554432,
       "log_backups": 8
     },
@@ -48,7 +50,8 @@
       "slots": 12,
       "previous_slots": 10,
       "store_cap": 40000000000,
-      "data": "/Users/brianduff/nativelink/v1.8",
+      "data": "/Volumes/build-storage/nativelink/v1.8",
+      "previous_data": "/Users/brianduff/nativelink/v1.8",
       "log_max_bytes": 33554432,
       "log_backups": 8
     },
@@ -60,7 +63,8 @@
       "hub_host": "rbe.local",
       "slots": 10,
       "store_cap": 40000000000,
-      "data": "/Users/brianduff/nativelink/v1.8",
+      "data": "/Volumes/build-storage/nativelink/v1.8",
+      "previous_data": "/Users/brianduff/nativelink/v1.8",
       "log_max_bytes": 33554432,
       "log_backups": 8
     },

@@ -41,6 +41,7 @@ if ! ci_disk_cache_gc_configure "$OS_TYPE" "$CI_BAZELRC"; then
   echo "[ci-env] error: could not size the Bazel disk-cache GC cap for this host (see above). Refusing to run bazel with .ci.bazelrc's fleet-wide 3T cap: on a smaller disk it never fires and the cache fills the disk." >&2
   exit 1
 fi
+ci_repobin_cache_configure "$OS_TYPE"
 
 # Decide whether this step's bazel actions execute on remote workers or on
 # this agent. The conditions (the step opted in with

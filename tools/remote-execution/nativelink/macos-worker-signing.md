@@ -83,6 +83,14 @@ plutil -lint "$HOME/Library/LaunchAgents/com.brianduff.nativelink.plist"
 
 Leave the slot and store-cap settings unchanged. Refresh the [volume probe configuration](../README.md#mac-worker-volume-stalls) with the existing agent bazelrc paths, because it snapshots `NL_WORKER_DATA`. Grant access, bootstrap, and verify actual remote actions and TCC attribution as above. Only after that succeeds, remove the old **internal** `~/nativelink-data/v1.8` copy to reclaim space, after checking the exact path and the active plist. Do not delete either copy while actions are running. If validation fails, boot out and restore the old `NL_WORKER_DATA` value while diagnosing; retain both copies until recovery is verified.
 
+## Move `arbitrary`, `determinist`, and `rascal` data to `/Volumes/build-storage`
+
+On the three 245.1 GB M6 minis (`arbitrary`, `determinist`, `rascal`), `/Volumes/ssd` is an APFS sibling volume with a 40 GB quota inside the internal container `disk3`, whereas `/Volumes/build-storage` is each machine's 2.0 TB external case-insensitive PCIe APFS SSD. `release/hosts.json` declares `data: "/Volumes/build-storage/nativelink/v1.8"` with `previous_data: "/Users/brianduff/nativelink/v1.8"` and `canary_hosts: ["arbitrary"]`.
+
+Read-only inspection on 2026-12-29 confirmed all three hosts already run the Developer ID-signed worker (`com.brianduff.nativelink`, team `6ZYE3S7J62`) and hold `kTCCServiceDeveloperTool` (`auth_value=2`), **but `/Users/brianduff/nativelink/nativelink` does not yet hold `kTCCServiceSystemPolicyAllFiles` (Full Disk Access) in `/Library/Application Support/com.apple.TCC/TCC.db` on any of the three hosts** (only `buildkite-agent` does). Subprocess TCC attribution for every Xcode/toolchain helper on macOS 27.2.1 and grant persistence across the next binary replacement with an external `NL_WORKER_DATA` also remain unproven until exercised on hardware.
+
+Before unblocking each stage in Buildkite (`nativelink-canary-approve` for `arbitrary` first, then `nativelink-remaining-approve` for `determinist` and `rascal` after `arbitrary` soaks cleanly), complete the one-time Full Disk Access grant and external-drive speed check in [`runbooks/ci-worker-runbook.md` N12](../runbooks/ci-worker-runbook.md). During deploy (and on rollback), `install.py` verifies `/Volumes/build-storage` is mounted on an external APFS container distinct from `/System/Volumes/Data`, case-insensitive APFS, and writable — refusing to create directories on the internal disk if unmounted — and automatically updates `~/.local/lib/nativelink-volume/volume-health.json`, restarts `com.brianduff.nativelink-volume`, and checks `POST http://127.0.0.1:9111/check`.
+
 ## One-time Local Network access
 
 The worker itself opens LAN connections to `rbe.local:50051` (CAS/client API) and `rbe.local:50061` (worker API). The release health client uses forwarded loopback ports, which does not remove the worker's Local Network permission requirement.

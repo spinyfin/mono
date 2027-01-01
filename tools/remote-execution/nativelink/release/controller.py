@@ -248,11 +248,13 @@ def fleet_ready(scheduler, hosts, ephemeral_hosts=(), allow_ephemeral=None, hub=
 
 
 def rollout(hosts, releases, transport, scheduler, team, state_path, ephemeral_hosts=(),
-            allow_ephemeral=None, hub=None):
+            allow_ephemeral=None, hub=None, fleet_hosts=None):
     if state_path.exists():
         raise RuntimeError(f"Interrupted rollout recorded in {state_path}; roll back that host first")
+    check_hosts = hosts if fleet_hosts is None else fleet_hosts
     fleet_ready(
-        scheduler, hosts, ephemeral_hosts=ephemeral_hosts, allow_ephemeral=allow_ephemeral, hub=hub
+        scheduler, check_hosts, ephemeral_hosts=ephemeral_hosts,
+        allow_ephemeral=allow_ephemeral, hub=hub,
     )
     failures = []
     for host in hosts:
@@ -274,7 +276,7 @@ def rollout(hosts, releases, transport, scheduler, team, state_path, ephemeral_h
         # runs the last deployed slot count is not drift; one that matches
         # neither that count nor the newly declared count is.
         fleet_ready(
-            scheduler, hosts, ephemeral_hosts=ephemeral_hosts,
+            scheduler, check_hosts, ephemeral_hosts=ephemeral_hosts,
             allow_ephemeral=allow_ephemeral, hub=hub,
         )
         release = releases[host["name"]]
@@ -516,6 +518,11 @@ def main(argv=None):
     parser.add_argument("--ci-policy", action="store_true")
     parser.add_argument("--artifacts", type=Path)
     parser.add_argument("--host")
+    parser.add_argument(
+        "--hosts",
+        default="",
+        help="Comma-separated static host subset for staged deploy",
+    )
     parser.add_argument("--release", help="Installed version directory for one-host rollback or recovery")
     parser.add_argument("--identity", required=True, type=Path)
     parser.add_argument("--known-hosts", required=True, type=Path)
@@ -523,6 +530,18 @@ def main(argv=None):
     parser.add_argument("--watch-seconds", type=int, default=None)
     args = parser.parse_args(argv)
     fleet = inventory(Path(__file__).with_name("hosts.json"))
+    if args.hosts and args.command != "deploy":
+        raise ValueError("--hosts applies only to deploy")
+    selected_names = None
+    if args.hosts:
+        raw_names = [item.strip() for item in args.hosts.split(",")]
+        if not raw_names or any(not item for item in raw_names) or len(set(raw_names)) != len(raw_names):
+            raise ValueError(f"Invalid --hosts list: {args.hosts!r}")
+        known_static = {h["name"] for h in fleet["hosts"]}
+        unknown = [name for name in raw_names if name not in known_static]
+        if unknown:
+            raise ValueError(f"Unknown host(s) in --hosts: {', '.join(unknown)}")
+        selected_names = set(raw_names)
     hub_commands = ("deploy-hub", "rollback-hub", "record-release")
     if args.command not in hub_commands and not re.fullmatch(r"[A-Z0-9]{10}", args.team or ""):
         raise ValueError("Expected Apple team ID is required")
@@ -619,10 +638,31 @@ def main(argv=None):
         if hub_state_path.exists():
             raise RuntimeError("Recover pending hub rollout before staging another release")
         if args.ci_policy:
-            from worker_policy import SKIPPED, parse_auto_rollout, skip_reason
-            reason = skip_reason(
-                args.artifacts.name,
-                [transport.installed_version(h) for h in fleet["hosts"]])
+            from worker_policy import SKIPPED, build_number, parse_auto_rollout, skip_reason
+            installed_by_name = {
+                h["name"]: transport.installed_version(h) for h in fleet["hosts"]
+            }
+            target_number = build_number(args.artifacts.name)
+            fleet_numbers = [build_number(v) for v in installed_by_name.values()]
+            target_versions = [
+                installed_by_name[h["name"]]
+                for h in fleet["hosts"]
+                if selected_names is None or h["name"] in selected_names
+            ]
+            if fleet_numbers and max(fleet_numbers) > target_number and min(
+                build_number(v) for v in target_versions
+            ) <= target_number:
+                raise RuntimeError(
+                    f"workers already run newer release {max(fleet_numbers)} while others are at "
+                    f"or below requested release {target_number}; refusing to downgrade"
+                )
+            reason = skip_reason(args.artifacts.name, target_versions)
+            # A --hosts step can fail after its release committed (a missing
+            # grant, a lost agent). Retrying it verifies those hosts instead of
+            # skipping, so the step can pass and unblock the remaining workers.
+            if selected_names is not None and all(
+                    v == args.artifacts.name for v in target_versions):
+                reason = None
             if reason:
                 automatic = parse_auto_rollout(os.environ.get("NATIVELINK_WORKER_AUTO_ROLLOUT", "1"))
                 if automatic:
@@ -654,6 +694,11 @@ def main(argv=None):
                     hub_bin_ver = _binary_version_best_effort(root / "hub/nativelink")
                     hub_bin_sha = digest(root / "hub/nativelink")
             hosts = copy.deepcopy(fleet["hosts"])
+            target_hosts = (
+                [h for h in hosts if h["name"] in selected_names]
+                if selected_names is not None
+                else hosts
+            )
             ephemeral_hosts = copy.deepcopy(fleet.get("ephemeral_hosts", []))
             hub_cfg = _load_hub_cfg(fleet=fleet)
             allow_ephemeral = ephemeral_workers_enabled(hub=hub_cfg)
@@ -669,12 +714,12 @@ def main(argv=None):
                 binary_sha256=hub_bin_sha,
                 source="workers",
             )
-            for host in hosts:
+            for host in target_hosts:
                 archive = args.artifacts / f"{host['platform']}.tar.gz"
                 releases[host["name"]] = transport.stage(
                     host, archive, version, bootstrap)
             rollout(
-                hosts,
+                target_hosts,
                 releases,
                 transport,
                 scheduler,
@@ -682,6 +727,7 @@ def main(argv=None):
                 state_path,
                 ephemeral_hosts=ephemeral_hosts,
                 allow_ephemeral=allow_ephemeral,
+                fleet_hosts=hosts,
             )
 
 

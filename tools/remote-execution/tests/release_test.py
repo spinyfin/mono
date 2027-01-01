@@ -2125,6 +2125,402 @@ class ReleaseTests(LogReleaseMixin, unittest.TestCase):
                 f"throwaway launchd job still loaded after cleanup: {target}", stderr
             )
 
+    def test_inventory_validates_previous_data_and_canary_hosts(self):
+        for bad_prev in ("", "relative/path", "/Users/brianduff/../escape",
+                         "/Volumes", "/Volumes/build-storage", 123):
+            fleet = copy.deepcopy(self.fleet)
+            fleet["hosts"][0]["previous_data"] = bad_prev
+            with self.assertRaisesRegex(ValueError, "Invalid previous_data"):
+                config.inventory(fleet)
+
+        same_prev = copy.deepcopy(self.fleet)
+        same_prev["hosts"][0]["previous_data"] = same_prev["hosts"][0]["data"]
+        with self.assertRaisesRegex(ValueError, "matches data"):
+            config.inventory(same_prev)
+
+        for bad_data in ("/Volumes", "/Volumes/build-storage"):
+            fleet = copy.deepcopy(self.fleet)
+            fleet["hosts"][0]["data"] = bad_data
+            with self.assertRaisesRegex(ValueError, "Invalid data"):
+                config.inventory(fleet)
+
+        for bad_canary in (
+            [],
+            "arbitrary",
+            ["unknown-host"],
+            ["arbitrary", "arbitrary"],
+            ["horza"],
+            [h["name"] for h in self.fleet["hosts"]],
+        ):
+            fleet = copy.deepcopy(self.fleet)
+            fleet["canary_hosts"] = bad_canary
+            with self.assertRaisesRegex(ValueError, "canary_hosts"):
+                config.inventory(fleet)
+
+    def _configure_external_volume_fixture(
+        self,
+        inst,
+        volumes_root,
+        *,
+        mounted=True,
+        distinct_dev=True,
+        vol_container="disk7",
+        int_container="disk3",
+        fs_type="apfs",
+        fs_name="APFS",
+        fs_visible="APFS",
+        case_sensitive=False,
+        writable_volume=True,
+    ):
+        inst.volumes_root = volumes_root
+        inst.internal_data_path = self.root / "InternalData"
+        inst.internal_data_path.mkdir(exist_ok=True)
+        real_stat_dev = inst._stat_dev
+
+        def fake_is_mount(path):
+            p = Path(path)
+            return bool(mounted) and p.parent == volumes_root
+
+        def fake_stat_dev(path):
+            p = Path(path)
+            if distinct_dev and (p == volumes_root / p.name or volumes_root in p.parents):
+                if p != volumes_root:
+                    return real_stat_dev(volumes_root) + 777
+            return real_stat_dev(p)
+
+        def fake_diskutil_info(path):
+            p = Path(path)
+            if p == inst.internal_data_path or p == volumes_root:
+                return {
+                    "MountPoint": str(p),
+                    "FilesystemType": "apfs",
+                    "FilesystemName": "APFS",
+                    "FilesystemUserVisibleName": "APFS",
+                    "APFSContainerReference": int_container,
+                    "WritableVolume": True,
+                }
+            return {
+                "MountPoint": str(p),
+                "FilesystemType": fs_type,
+                "FilesystemName": fs_name,
+                "FilesystemUserVisibleName": fs_visible,
+                "CaseSensitive": case_sensitive,
+                "APFSContainerReference": vol_container,
+                "WritableVolume": writable_volume,
+            }
+
+        inst._is_mount = fake_is_mount
+        inst._stat_dev = fake_stat_dev
+        inst._diskutil_info = fake_diskutil_info
+
+    def test_external_macos_volume_fails_closed_when_missing_unmounted_internal_or_unwritable(self):
+        base = self.transaction()
+        base.deploy()
+        volumes_root = self.root / "FakeVolumes"
+        volumes_root.mkdir()
+        ext_vol = volumes_root / "build-storage"
+        new_data = str(ext_vol / "nativelink/v1.8")
+
+        host = copy.deepcopy(base.host)
+        host["previous_data"] = host["data"]
+        host["data"] = new_data
+        rel = self.staged_release(host, "2-" + "b" * 40, "candidate-ext")
+
+        def make_inst(**kwargs):
+            inst = install.Installation(rel, host, "ABCDE12345", base.scheduler)
+            inst.signature = Mock()
+            self._configure_external_volume_fixture(inst, volumes_root, **kwargs)
+            return inst
+
+        # 1. Missing external volume directory: fails closed and never creates it.
+        missing = make_inst(mounted=False)
+        with self.assertRaisesRegex(RuntimeError, "missing or not a directory"):
+            missing.preflight()
+        with self.assertRaisesRegex(RuntimeError, "missing or not a directory"):
+            missing.verify_data_storage(new_data, prepare=True)
+        self.assertFalse(ext_vol.exists())
+
+        # 2. Symlink at /Volumes/build-storage: fails closed without creating subdirectories.
+        decoy = self.root / "internal-decoy"
+        decoy.mkdir()
+        ext_vol.symlink_to(decoy, target_is_directory=True)
+        symlink_inst = make_inst(mounted=True)
+        with self.assertRaisesRegex(RuntimeError, "missing or not a directory"):
+            symlink_inst.preflight()
+        self.assertFalse((decoy / "nativelink").exists())
+        ext_vol.unlink()
+
+        # 3. Unmounted leftover stub directory on internal disk (ismount=False or shared st_dev).
+        ext_vol.mkdir()
+        for kwargs in ({"mounted": False, "distinct_dev": True},
+                       {"mounted": True, "distinct_dev": False}):
+            stub = make_inst(**kwargs)
+            with self.assertRaisesRegex(RuntimeError, "not mounted"):
+                stub.preflight()
+            with self.assertRaisesRegex(RuntimeError, "not mounted"):
+                stub.verify_data_storage(new_data, prepare=True)
+            self.assertFalse((ext_vol / "nativelink").exists())
+
+        # 4. Internal-container APFS sibling quota volume (same APFSContainerReference).
+        sibling = make_inst(vol_container="disk3", int_container="disk3")
+        with self.assertRaisesRegex(RuntimeError, "shares internal APFS container"):
+            sibling.preflight()
+        self.assertFalse((ext_vol / "nativelink").exists())
+
+        # 5. Case-sensitive APFS or non-APFS filesystem.
+        for kwargs in (
+            {"fs_name": "Case-sensitive APFS", "case_sensitive": True},
+            {"fs_visible": "APFS (Case-sensitive)"},
+            {"fs_type": "exfat", "fs_name": "ExFAT"},
+        ):
+            bad_fs = make_inst(**kwargs)
+            with self.assertRaisesRegex(RuntimeError, "case-insensitive APFS"):
+                bad_fs.preflight()
+            self.assertFalse((ext_vol / "nativelink").exists())
+
+        # 6. Read-only or non-writable external volume.
+        ro_meta = make_inst(writable_volume=False)
+        with self.assertRaisesRegex(RuntimeError, "read-only"):
+            ro_meta.preflight()
+
+        if os.getuid() != 0:
+            ext_vol.chmod(0o555)
+            try:
+                unwritable = make_inst()
+                with self.assertRaisesRegex(RuntimeError, "not writable"):
+                    unwritable.preflight()
+                with self.assertRaisesRegex(RuntimeError, "not writable"):
+                    unwritable.verify_data_storage(new_data, prepare=True)
+                self.assertFalse((ext_vol / "nativelink").exists())
+            finally:
+                ext_vol.chmod(0o755)
+
+    def test_planned_data_migration_updates_probe_and_restores_old_path_on_failure_or_rollback(self):
+        base = self.transaction()
+        old_data = base.host["data"]
+        base.deploy()
+
+        volumes_root = self.root / "FakeVolumes"
+        ext_vol = volumes_root / "build-storage"
+        ext_vol.mkdir(parents=True)
+        ssd_vol = volumes_root / "ssd"
+        new_data = str(ext_vol / "nativelink/v1.8")
+
+        home = Path(base.host["home"])
+        probe_cfg_path = home / ".local/lib/nativelink-volume/volume-health.json"
+        probe_plist_path = home / f"Library/LaunchAgents/{install.VOLUME_PROBE_LABEL}.plist"
+        probe_cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        probe_plist_path.parent.mkdir(parents=True, exist_ok=True)
+        initial_probe_paths = [
+            old_data,
+            str(ssd_vol),
+            str(ssd_vol / "bazel/disk_cache"),
+            str(ssd_vol / "bazel/repo_cache"),
+        ]
+        install.save(probe_cfg_path, {"paths": initial_probe_paths, "port": 19111})
+        probe_plist_path.write_bytes(plistlib.dumps({"Label": install.VOLUME_PROBE_LABEL}))
+
+        host = copy.deepcopy(base.host)
+        host["previous_data"] = old_data
+        host["data"] = new_data
+        rel = self.staged_release(host, "2-" + "b" * 40, "migrated")
+
+        def make_migrating_inst():
+            inst = install.Installation(rel, host, "ABCDE12345", base.scheduler)
+            inst.signature = Mock()
+            self._configure_external_volume_fixture(inst, volumes_root)
+            inst._stop_macos_service = Mock()
+            inst._start_macos_service = Mock()
+            inst._check_volume_probe = Mock()
+            inst._service_active = Mock(return_value=True)
+            inst._ensure_logger_started = Mock()
+            return inst
+
+        # Preflight prints the planned data path update without creating directories yet.
+        preview = make_migrating_inst()
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            preview.preflight()
+        self.assertIn("preflight planned data path update on anaplian", stdout.getvalue())
+        self.assertFalse(Path(new_data).exists())
+
+        # Failed deploy (health check failure after start & probe sync) restores old NL_WORKER_DATA
+        # AND restores volume-health.json back to initial_probe_paths.
+        failing = make_migrating_inst()
+        observed_mid_deploy_paths = []
+
+        def fail_once(*_args, **_kwargs):
+            if not observed_mid_deploy_paths:
+                observed_mid_deploy_paths.append(
+                    list(json.loads(probe_cfg_path.read_text())["paths"])
+                )
+                raise RuntimeError("post-migration probe failed")
+            return "restored"
+
+        base.scheduler.healthy.side_effect = fail_once
+        with patch.object(install.log_service, "start"):
+            with self.assertRaisesRegex(install.RestoredAfterFailure, "post-migration probe failed"):
+                failing.deploy()
+        base.scheduler.healthy.side_effect = None
+
+        expected_migrated_probe_paths = sorted([
+            str(ext_vol),
+            new_data,
+            str(ssd_vol),
+            str(ssd_vol / "bazel/disk_cache"),
+            str(ssd_vol / "bazel/repo_cache"),
+        ])
+        self.assertEqual(observed_mid_deploy_paths, [expected_migrated_probe_paths])
+        live_env = plistlib.loads(base.service.read_bytes())["EnvironmentVariables"]
+        self.assertEqual(live_env["NL_WORKER_DATA"], old_data)
+        self.assertEqual(json.loads(probe_cfg_path.read_text())["paths"], sorted(initial_probe_paths))
+        self.assertNotIn("pending", json.loads(base.state_path.read_text()))
+
+        # Successful deploy migrates NL_WORKER_DATA, creates target dir, records old_data in
+        # state["previous"]["data"], and updates volume-health.json.
+        succeeding = make_migrating_inst()
+        with patch.object(install.log_service, "start"):
+            succeeding.deploy()
+        self.assertTrue(Path(new_data).is_dir())
+        live_env = plistlib.loads(base.service.read_bytes())["EnvironmentVariables"]
+        self.assertEqual(live_env["NL_WORKER_DATA"], new_data)
+        saved = json.loads(base.state_path.read_text())
+        self.assertEqual(saved["previous"]["data"], old_data)
+        self.assertEqual(
+            json.loads(probe_cfg_path.read_text())["paths"],
+            expected_migrated_probe_paths,
+        )
+        succeeding._check_volume_probe.assert_called_with([new_data, str(ext_vol)], 19111)
+
+        # Once committed, hand-editing the live plist back to old_data is rejected as drift
+        # even while previous_data remains declared in hosts.json.
+        tampered = plistlib.loads(base.service.read_bytes())
+        tampered["EnvironmentVariables"]["NL_WORKER_DATA"] = old_data
+        base.service.write_bytes(plistlib.dumps(tampered))
+        with self.assertRaisesRegex(RuntimeError, "drift"):
+            make_migrating_inst().preflight()
+        tampered["EnvironmentVariables"]["NL_WORKER_DATA"] = new_data
+        base.service.write_bytes(plistlib.dumps(tampered))
+
+        # Explicit rollback restores old_data in both the service plist and volume-health.json.
+        rb = make_migrating_inst()
+        with patch.object(install.log_service, "start"):
+            rb.rollback()
+        live_env = plistlib.loads(base.service.read_bytes())["EnvironmentVariables"]
+        self.assertEqual(live_env["NL_WORKER_DATA"], old_data)
+        self.assertEqual(json.loads(probe_cfg_path.read_text())["paths"], sorted(initial_probe_paths))
+
+        # cleanup_store retains previous_data while declared, and safely retires external v*
+        # stores only when the external volume is mounted.
+        old_dir = Path(old_data)
+        old_dir.mkdir(parents=True, exist_ok=True)
+        (old_dir / "marker").write_text("keep")
+        rb.cleanup_store(old_data)
+        self.assertTrue((old_dir / "marker").exists())
+
+        retired_ext = ext_vol / "nativelink/v-retired"
+        retired_ext.mkdir(parents=True)
+        (retired_ext / "blob").write_text("x")
+        rb._is_mount = lambda _p: False
+        rb.cleanup_store(str(retired_ext))
+        self.assertTrue(retired_ext.exists())
+        rb._is_mount = lambda p: Path(p) == ext_vol
+        rb.cleanup_store(str(retired_ext))
+        self.assertFalse(retired_ext.exists())
+
+    def _volume_probe_fixture(self, *, install_probe=True):
+        """An installation whose /check answer is `self.probe_health`."""
+        root = self.root / "probe"
+        volumes_root = root / "Volumes"
+        new_data = str(volumes_root / "build-storage/nativelink/v1.8")
+        old_data = str(root / "internal/v1.8")
+        home = root / "home"
+        config = home / ".local/lib/nativelink-volume/volume-health.json"
+        plist = home / f"Library/LaunchAgents/{install.VOLUME_PROBE_LABEL}.plist"
+        if install_probe:
+            config.parent.mkdir(parents=True, exist_ok=True)
+            plist.parent.mkdir(parents=True, exist_ok=True)
+            install.save(config, {"paths": [old_data], "port": 19111})
+            plist.write_bytes(plistlib.dumps({"Label": install.VOLUME_PROBE_LABEL}))
+        inst = install.Installation.__new__(install.Installation)
+        inst.mac = True
+        inst.host = {"name": "anaplian", "home": str(home)}
+        inst.volumes_root = volumes_root
+        inst._macos_domain = Mock(return_value="gui/501")
+        inst._stop_macos_service = Mock()
+        inst._start_macos_service = Mock()
+        return inst, old_data, new_data
+
+    def _sync_with_health(self, inst, old, new, up, down, **kwargs):
+        rows = ([{"path": p, "up": True, "kind": "ok"} for p in up]
+                + [{"path": p, "up": False, "kind": "timeout"} for p in down])
+        health = {"ok": not down, "fresh": True, "paths": rows}
+        stderr = io.StringIO()
+        with patch.object(install.urllib.request, "urlopen",
+                          return_value=io.BytesIO(json.dumps(health).encode())), \
+                contextlib.redirect_stderr(stderr):
+            inst._sync_volume_probe(old, new, **kwargs)
+        return stderr.getvalue()
+
+    def test_volume_probe_judges_only_the_data_path_being_activated(self):
+        inst, internal, external = self._volume_probe_fixture()
+        volume = str(inst.volumes_root / "build-storage")
+        cache = "/Volumes/ssd/bazel/disk_cache"
+
+        warning = self._sync_with_health(
+            inst, internal, external, [external, volume], [cache])
+        self.assertIn(cache, warning)
+
+        # Restoring the internal path succeeds although the abandoned drive times out.
+        warning = self._sync_with_health(
+            inst, external, internal, [internal], [external, volume], recovering=True)
+        self.assertIn(external, warning)
+
+        for up, down in (([volume], [external]), ([external], [volume])):
+            with self.subTest(down=down):
+                config = Path(inst.host["home"]) / ".local/lib/nativelink-volume/volume-health.json"
+                install.save(config, {"paths": [internal], "port": 19111})
+                with self.assertRaisesRegex(RuntimeError, "did not report"):
+                    self._sync_with_health(inst, internal, external, up, down)
+
+    def test_missing_volume_probe_blocks_external_activation_but_not_a_restore(self):
+        inst, internal, external = self._volume_probe_fixture(install_probe=False)
+        with self.assertRaisesRegex(RuntimeError, "volume-health.json.*install-volume-probe.py"):
+            inst._sync_volume_probe(internal, external)
+        for old, new in ((external, internal), (internal, external)):
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                inst._sync_volume_probe(old, new, recovering=True)
+            self.assertIn("install-volume-probe.py", stderr.getvalue())
+        inst._start_macos_service.assert_not_called()
+
+    def test_unrecorded_release_accepts_previous_data_and_rejects_third_path(self):
+        base = self.transaction()
+        old_data = base.host["data"]
+        volumes_root = self.root / "FakeVolumesUnrec"
+        ext_vol = volumes_root / "build-storage"
+        ext_vol.mkdir(parents=True)
+        new_data = str(ext_vol / "nativelink/v1.8")
+
+        host = copy.deepcopy(base.host)
+        host["previous_data"] = old_data
+        host["data"] = new_data
+        rel = self.staged_release(host, "1-" + "f" * 40, "first-recorded")
+
+        inst = install.Installation(rel, host, "ABCDE12345", base.scheduler)
+        inst.signature = Mock()
+        self._configure_external_volume_fixture(inst, volumes_root)
+        # Empty release-state.json (no recorded release).
+        inst.state = {}
+        inst.preflight()
+
+        # Live plist pointing at a third unapproved path fails preflight as drift.
+        plist = plistlib.loads(base.service.read_bytes())
+        plist["EnvironmentVariables"]["NL_WORKER_DATA"] = old_data + "-other"
+        base.service.write_bytes(plistlib.dumps(plist))
+        with self.assertRaisesRegex(RuntimeError, "drift"):
+            inst.preflight()
+
 
 if __name__ == "__main__":
     unittest.main()
