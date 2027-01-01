@@ -290,58 +290,74 @@ pub fn spawn_loop(
     publisher: Arc<dyn WorkInvalidationPublisher>,
     credential_resolver: Arc<dyn TrackerCredentialResolver>,
 ) -> tokio::task::JoinHandle<()> {
-    boss_task_scope::spawn(async move {
-        loop {
-            // The reconciler's GitHub calls go out through `GhRunner`
-            // (`gh api graphql` / `gh api`), which is instrumented but
-            // has no idea who is driving it. Scoping the whole pass is
-            // what separates tracker traffic from the merge poller's in
-            // the usage profile.
-            let outcome = boss_gh_telemetry::scope(
-                boss_gh_telemetry::callers::EXTERNAL_TRACKER,
-                run_one_pass(
-                    work_db.as_ref(),
-                    registry.as_ref(),
-                    metrics.as_ref(),
-                    publisher.as_ref(),
-                    credential_resolver.as_ref(),
-                ),
-            )
-            .await;
-            if outcome.products_processed > 0
-                || outcome.products_skipped > 0
-                || outcome.items_imported > 0
-                || outcome.items_closed > 0
-                || outcome.pr_attached > 0
-                || outcome.close_issue_succeeded > 0
-                || outcome.close_issue_failed > 0
-                || outcome.items_unbound > 0
-                || outcome.in_progress_set_succeeded > 0
-                || outcome.in_progress_set_failed > 0
-                || outcome.tracked_label_attach_succeeded > 0
-                || outcome.tracked_label_attach_failed > 0
-                || outcome.title_body_synced > 0
-                || outcome.title_body_conflict > 0
-            {
-                tracing::info!(
-                    products_processed = outcome.products_processed,
-                    products_skipped = outcome.products_skipped,
-                    items_imported = outcome.items_imported,
-                    items_closed = outcome.items_closed,
-                    pr_attached = outcome.pr_attached,
-                    close_issue_succeeded = outcome.close_issue_succeeded,
-                    close_issue_failed = outcome.close_issue_failed,
-                    items_unbound = outcome.items_unbound,
-                    in_progress_set_succeeded = outcome.in_progress_set_succeeded,
-                    in_progress_set_failed = outcome.in_progress_set_failed,
-                    tracked_label_attach_succeeded = outcome.tracked_label_attach_succeeded,
-                    tracked_label_attach_failed = outcome.tracked_label_attach_failed,
-                    title_body_synced = outcome.title_body_synced,
-                    title_body_conflict = outcome.title_body_conflict,
-                    "external tracker reconciler: pass complete",
-                );
+    crate::sweep_loop::spawn_named_fixed_loop("external_tracker_reconcile", interval, Duration::ZERO, {
+        let work_db = Arc::clone(&work_db);
+        let registry = Arc::clone(&registry);
+        let metrics = Arc::clone(&metrics);
+        let publisher = Arc::clone(&publisher);
+        let credential_resolver = Arc::clone(&credential_resolver);
+        move || {
+            let work_db = Arc::clone(&work_db);
+            let registry = Arc::clone(&registry);
+            let metrics = Arc::clone(&metrics);
+            let publisher = Arc::clone(&publisher);
+            let credential_resolver = Arc::clone(&credential_resolver);
+            async move {
+                // The reconciler's GitHub calls go out through `GhRunner`
+                // (`gh api graphql` / `gh api`), which is instrumented but
+                // has no idea who is driving it. Scoping the whole pass is
+                // what separates tracker traffic from the merge poller's in
+                // the usage profile.
+                let outcome = boss_gh_telemetry::scope(
+                    boss_gh_telemetry::callers::EXTERNAL_TRACKER,
+                    run_one_pass(
+                        work_db.as_ref(),
+                        registry.as_ref(),
+                        metrics.as_ref(),
+                        publisher.as_ref(),
+                        credential_resolver.as_ref(),
+                    ),
+                )
+                .await;
+                let activity = outcome.products_processed > 0
+                    || outcome.products_skipped > 0
+                    || outcome.items_imported > 0
+                    || outcome.items_closed > 0
+                    || outcome.pr_attached > 0
+                    || outcome.close_issue_succeeded > 0
+                    || outcome.close_issue_failed > 0
+                    || outcome.items_unbound > 0
+                    || outcome.in_progress_set_succeeded > 0
+                    || outcome.in_progress_set_failed > 0
+                    || outcome.tracked_label_attach_succeeded > 0
+                    || outcome.tracked_label_attach_failed > 0
+                    || outcome.title_body_synced > 0
+                    || outcome.title_body_conflict > 0;
+                if activity {
+                    tracing::info!(
+                        products_processed = outcome.products_processed,
+                        products_skipped = outcome.products_skipped,
+                        items_imported = outcome.items_imported,
+                        items_closed = outcome.items_closed,
+                        pr_attached = outcome.pr_attached,
+                        close_issue_succeeded = outcome.close_issue_succeeded,
+                        close_issue_failed = outcome.close_issue_failed,
+                        items_unbound = outcome.items_unbound,
+                        in_progress_set_succeeded = outcome.in_progress_set_succeeded,
+                        in_progress_set_failed = outcome.in_progress_set_failed,
+                        tracked_label_attach_succeeded = outcome.tracked_label_attach_succeeded,
+                        tracked_label_attach_failed = outcome.tracked_label_attach_failed,
+                        title_body_synced = outcome.title_body_synced,
+                        title_body_conflict = outcome.title_body_conflict,
+                        "external tracker reconciler: pass complete",
+                    );
+                }
+                boss_engine_callback_registry::CallbackOutcome {
+                    activity,
+                    next_interval: None,
+                    error: None,
+                }
             }
-            tokio::time::sleep(interval).await;
         }
     })
 }

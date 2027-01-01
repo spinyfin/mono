@@ -352,25 +352,43 @@ pub fn spawn_loop(
     dispatch_events: Arc<dyn DispatchEventSink>,
     interval: Duration,
 ) -> tokio::task::JoinHandle<()> {
-    boss_task_scope::spawn(async move {
-        let breaker = HeartbeatFailureBreaker::default();
-        loop {
-            let outcome = run_one_pass(
-                work_db.as_ref(),
-                live_states.as_ref(),
-                cubes.as_ref(),
-                dispatch_events.as_ref(),
-                &breaker,
-            )
-            .await;
-            if outcome.auto_reaped > 0 {
-                // An auto-reap clears the redundant-spawn guard's blocker
-                // for that work item; kick the scheduler so a queued retry
-                // dispatches immediately instead of waiting for the next
-                // opportunistic kick.
-                coordinator.kick();
+    let breaker = Arc::new(HeartbeatFailureBreaker::default());
+    crate::sweep_loop::spawn_named_fixed_loop("cube_lease_heartbeat", interval, Duration::ZERO, {
+        let work_db = Arc::clone(&work_db);
+        let live_states = Arc::clone(&live_states);
+        let coordinator = Arc::clone(&coordinator);
+        let cubes = Arc::clone(&cubes);
+        let dispatch_events = Arc::clone(&dispatch_events);
+        let breaker = Arc::clone(&breaker);
+        move || {
+            let work_db = Arc::clone(&work_db);
+            let live_states = Arc::clone(&live_states);
+            let coordinator = Arc::clone(&coordinator);
+            let cubes = Arc::clone(&cubes);
+            let dispatch_events = Arc::clone(&dispatch_events);
+            let breaker = Arc::clone(&breaker);
+            async move {
+                let outcome = run_one_pass(
+                    work_db.as_ref(),
+                    live_states.as_ref(),
+                    cubes.as_ref(),
+                    dispatch_events.as_ref(),
+                    breaker.as_ref(),
+                )
+                .await;
+                if outcome.auto_reaped > 0 {
+                    // An auto-reap clears the redundant-spawn guard's blocker
+                    // for that work item; kick the scheduler so a queued retry
+                    // dispatches immediately instead of waiting for the next
+                    // opportunistic kick.
+                    coordinator.kick();
+                }
+                boss_engine_callback_registry::CallbackOutcome {
+                    activity: outcome.has_activity(),
+                    next_interval: None,
+                    error: None,
+                }
             }
-            tokio::time::sleep(interval).await;
         }
     })
 }

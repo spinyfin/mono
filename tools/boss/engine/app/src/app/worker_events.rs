@@ -234,7 +234,34 @@ pub(super) fn dispatch_staged_worker_event_fanout<'a>(
     server_state: &'a Arc<ServerState>,
     incoming: &'a boss_engine_runtime::events_socket::IncomingHookEvent,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
-    on_heap(|| dispatch_staged_worker_event_fanout_inner(server_state, incoming))
+    on_heap(|| dispatch_staged_worker_event_fanout_registered(server_state, incoming))
+}
+
+async fn dispatch_staged_worker_event_fanout_registered(
+    server_state: &Arc<ServerState>,
+    incoming: &boss_engine_runtime::events_socket::IncomingHookEvent,
+) {
+    const NAME: &str = "worker_event_fanout";
+    if boss_engine_callback_registry::current_invocation().is_none_or(|inv| inv.registration_name() != NAME)
+        && let Some(registration) = boss_engine_callback_registry::current_registry()
+            .and_then(|registry| registry.find_by_name(NAME).into_iter().next())
+    {
+        let request = boss_engine_callback_registry::InvocationRequest::event(std::sync::Arc::new(incoming.clone()));
+        let control = registration.fixture_control();
+        // Production events stay concurrent; the fixture driver still serializes.
+        // Await through `on_heap` so invoke_inner is not copied into this frame
+        // (the Stop path has a 256 KiB stack budget to the GitHub probe).
+        let _ = on_heap(|| control.invoke_unserialized(request, None)).await;
+        return;
+    }
+    on_heap(|| dispatch_staged_worker_event_fanout_inner(server_state, incoming)).await;
+}
+
+pub(super) async fn dispatch_staged_worker_event_fanout_body(
+    server_state: &Arc<ServerState>,
+    incoming: &boss_engine_runtime::events_socket::IncomingHookEvent,
+) {
+    on_heap(|| dispatch_staged_worker_event_fanout_inner(server_state, incoming)).await;
 }
 
 async fn dispatch_staged_worker_event_fanout_inner(

@@ -67,20 +67,33 @@ pub fn spawn_loop(
     threshold: Duration,
     interval: Duration,
 ) -> tokio::task::JoinHandle<()> {
-    boss_task_scope::spawn(async move {
-        tokio::time::sleep(interval).await;
-        loop {
+    crate::sweep_loop::spawn_named_fixed_loop("dispatch_stall_escalation", interval, interval, move || {
+        let index = index.clone();
+        let work_db = work_db.clone();
+        async move {
             // The pass reads the dispatch stream and then hits SQLite once
             // per stall — both blocking, neither belongs on a tokio worker.
-            let index = index.clone();
-            let work_db = work_db.clone();
-            let pass = tokio::task::spawn_blocking(move || run_one_pass(&index, work_db.as_ref(), threshold)).await;
+            let pass =
+                crate::work::db_diagnostics::spawn_blocking(move || run_one_pass(&index, work_db.as_ref(), threshold))
+                    .await;
             match pass {
-                Ok(Ok(outcome)) => log_pass(&outcome),
-                Ok(Err(err)) => tracing::warn!(?err, "dispatch stall attention sweep: pass failed"),
-                Err(err) => tracing::warn!(?err, "dispatch stall attention sweep: pass task panicked"),
+                Ok(Ok(outcome)) => {
+                    log_pass(&outcome);
+                    boss_engine_callback_registry::CallbackOutcome {
+                        activity: outcome.filed > 0 || !outcome.errors.is_empty(),
+                        next_interval: None,
+                        error: None,
+                    }
+                }
+                Ok(Err(err)) => {
+                    tracing::warn!(?err, "dispatch stall attention sweep: pass failed");
+                    boss_engine_callback_registry::CallbackOutcome::failed(err.to_string())
+                }
+                Err(err) => {
+                    tracing::warn!(?err, "dispatch stall attention sweep: pass task panicked");
+                    boss_engine_callback_registry::CallbackOutcome::failed(err.to_string())
+                }
             }
-            tokio::time::sleep(interval).await;
         }
     })
 }

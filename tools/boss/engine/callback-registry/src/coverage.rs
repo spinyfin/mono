@@ -95,7 +95,9 @@ impl StatementCoverage {
     /// exemption is `(registration id, reason)`; the reason is for the
     /// caller's report and is not otherwise interpreted. An exemption only
     /// waives the statement requirement: an exempt registration that never
-    /// ran is still a `not_invoked` failure.
+    /// ran is still a `not_invoked` failure. A skipped or failed completion
+    /// (`CallbackOutcome::error`) also does not require SQL: the production
+    /// body did not run.
     pub fn ensure_all_contributed_with_exemptions(
         &self,
         registry: &CallbackRegistry,
@@ -107,7 +109,11 @@ impl StatementCoverage {
         for registration in registry.registrations() {
             match state.completions.get(registration.id()) {
                 None => error.not_invoked.push(registration.id().clone()),
-                Some(completion) if completion.statement_count == 0 && !exempt.contains(registration.id().as_str()) => {
+                Some(completion)
+                    if completion.statement_count == 0
+                        && completion.outcome.is_success()
+                        && !exempt.contains(registration.id().as_str()) =>
+                {
                     error.no_statements.push(registration.id().clone());
                 }
                 Some(_) => {}
@@ -148,5 +154,41 @@ mod tests {
         StatementCoverage::new()
             .ensure_all_contributed(&registry)
             .expect("empty registry has no missing callbacks");
+    }
+
+    #[tokio::test]
+    async fn skipped_and_failed_callbacks_do_not_require_sql() {
+        let registry = CallbackRegistry::new();
+        registry.register_fn(
+            crate::RegistrationSpec::new("skipped", crate::CallbackKind::RpcHandler, crate::Schedule::Manual),
+            |_request| async { crate::CallbackOutcome::skipped("RPC handler has no fixture request") },
+        );
+        registry.register_fn(
+            crate::RegistrationSpec::new("failed", crate::CallbackKind::Sweep, crate::Schedule::Manual),
+            |_request| async { crate::CallbackOutcome::failed("production body panicked") },
+        );
+        let coverage = std::sync::Arc::new(StatementCoverage::new());
+        crate::FixtureDriver::new(registry.clone(), coverage.clone())
+            .invoke_all()
+            .await;
+        coverage
+            .ensure_all_contributed(&registry)
+            .expect("skipped and failed completions do not require SQL");
+    }
+
+    #[tokio::test]
+    async fn successful_callback_with_no_statements_fails_coverage() {
+        let registry = CallbackRegistry::new();
+        registry.register_fn(
+            crate::RegistrationSpec::new("silent", crate::CallbackKind::Sweep, crate::Schedule::Manual),
+            |_request| async { crate::CallbackOutcome::completed() },
+        );
+        let coverage = std::sync::Arc::new(StatementCoverage::new());
+        crate::FixtureDriver::new(registry.clone(), coverage.clone())
+            .invoke_all()
+            .await;
+        let error = coverage.ensure_all_contributed(&registry).unwrap_err();
+        assert_eq!(error.no_statements, vec![crate::RegistrationId::new("silent")]);
+        assert!(error.not_invoked.is_empty(), "{error}");
     }
 }

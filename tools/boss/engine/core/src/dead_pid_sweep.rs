@@ -190,22 +190,24 @@ pub fn spawn_loop(
     cube_client: Arc<dyn CubeClient>,
     interval: Duration,
 ) -> tokio::task::JoinHandle<()> {
-    crate::sweep_loop::spawn_sweep_loop(interval, move || {
-        let work_db = Arc::clone(&work_db);
-        let live_states = Arc::clone(&live_states);
-        let coordinator = Arc::clone(&coordinator);
-        let dispatch_events = Arc::clone(&dispatch_events);
-        let cube_client = Arc::clone(&cube_client);
-        async move {
-            run_one_pass(
-                work_db.as_ref(),
-                live_states.as_ref(),
-                coordinator.clone(),
-                dispatch_events.as_ref(),
-                cube_client.as_ref(),
-            )
-            .await
-        }
+    boss_engine_callback_registry::with_registration_name("dead_pid_sweep", || {
+        crate::sweep_loop::spawn_sweep_loop(interval, move || {
+            let work_db = Arc::clone(&work_db);
+            let live_states = Arc::clone(&live_states);
+            let coordinator = Arc::clone(&coordinator);
+            let dispatch_events = Arc::clone(&dispatch_events);
+            let cube_client = Arc::clone(&cube_client);
+            async move {
+                run_one_pass(
+                    work_db.as_ref(),
+                    live_states.as_ref(),
+                    coordinator.clone(),
+                    dispatch_events.as_ref(),
+                    cube_client.as_ref(),
+                )
+                .await
+            }
+        })
     })
 }
 

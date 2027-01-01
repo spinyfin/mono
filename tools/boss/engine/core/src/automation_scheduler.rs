@@ -376,6 +376,50 @@ pub fn spawn_loop(
     is_paused: Arc<dyn Fn() -> bool + Send + Sync>,
     timer_wheel: Arc<TimerWheel>,
 ) -> tokio::task::JoinHandle<()> {
+    let control = crate::sweep_loop::register_named_callback(
+        "automation_scheduler",
+        boss_engine_callback_registry::CallbackKind::Sweep,
+        boss_engine_callback_registry::Schedule::adaptive(),
+        {
+            let work_db = Arc::clone(&work_db);
+            let dispatcher = Arc::clone(&dispatcher);
+            move || {
+                let work_db = Arc::clone(&work_db);
+                let dispatcher = Arc::clone(&dispatcher);
+                async move {
+                    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+                    let pass = run_one_pass(work_db.as_ref(), now, dispatcher.as_ref()).await;
+                    if pass.evaluated > 0 {
+                        tracing::info!(
+                            evaluated = pass.evaluated,
+                            initialized = pass.initialized,
+                            fired = pass.fired,
+                            suppressed = pass.suppressed,
+                            skipped_stale = pass.skipped_stale,
+                            held_transient = pass.held_transient,
+                            held_gated = pass.held_gated,
+                            retry_deferred = pass.retry_deferred,
+                            gave_up = pass.gave_up,
+                            config_errors = pass.config_errors,
+                            "automation scheduler: pass complete",
+                        );
+                    }
+                    let next_interval = pass.wake_hint.map(|wake| {
+                        Duration::from_secs((wake - now).clamp(1, AUTOMATION_SCHEDULER_MAX_SLEEP_SECS as i64) as u64)
+                    });
+                    boss_engine_callback_registry::CallbackOutcome {
+                        activity: pass.evaluated > 0,
+                        next_interval,
+                        error: None,
+                    }
+                }
+            }
+        },
+    );
+    if let Some(handle) = crate::sweep_loop::pending_if_fixture() {
+        drop(control);
+        return handle;
+    }
     boss_task_scope::spawn(async move {
         let mut was_paused = false;
         loop {
@@ -393,32 +437,18 @@ pub fn spawn_loop(
                 was_paused = paused;
             }
 
-            let pass = if paused {
+            let pass_interval = if paused {
                 None
             } else {
-                let pass = run_one_pass(work_db.as_ref(), now, dispatcher.as_ref()).await;
-                if pass.evaluated > 0 {
-                    tracing::info!(
-                        evaluated = pass.evaluated,
-                        initialized = pass.initialized,
-                        fired = pass.fired,
-                        suppressed = pass.suppressed,
-                        skipped_stale = pass.skipped_stale,
-                        held_transient = pass.held_transient,
-                        held_gated = pass.held_gated,
-                        retry_deferred = pass.retry_deferred,
-                        gave_up = pass.gave_up,
-                        config_errors = pass.config_errors,
-                        "automation scheduler: pass complete",
-                    );
-                }
-                Some(pass)
+                let completion = control
+                    .invoke_with(boss_engine_callback_registry::InvocationRequest::scheduled(), None)
+                    .await;
+                completion.outcome.next_interval
             };
 
             let mut sleep_secs = next_sleep_secs(work_db.as_ref(), now, paused);
-            if let Some(wake) = pass.and_then(|p| p.wake_hint) {
-                let wait = (wake - now).clamp(1, AUTOMATION_SCHEDULER_MAX_SLEEP_SECS as i64) as u64;
-                sleep_secs = sleep_secs.min(wait);
+            if let Some(interval) = pass_interval {
+                sleep_secs = sleep_secs.min(interval.as_secs().max(1));
             }
             timer_wheel.schedule_after(AUTOMATION_SCHEDULER_TIMER_DEADLINE_ID, Duration::from_secs(sleep_secs));
             tokio::select! {
