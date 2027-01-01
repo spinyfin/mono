@@ -57,7 +57,7 @@ pub struct PlanCheckConfig<'a> {
 
 /// Return true for statements that do not plan queries over stored tables.
 fn should_skip_statement(sql: &str) -> bool {
-    let upper = sql.to_ascii_uppercase();
+    let upper = sql.trim_start().to_ascii_uppercase();
     for prefix in [
         "PRAGMA ",
         "BEGIN",
@@ -336,6 +336,7 @@ fn is_non_table_source(name: &str) -> bool {
     let bare = name.split('.').next_back().unwrap_or(name);
     let upper = bare.to_ascii_uppercase();
     bare.starts_with("sqlite_")
+        || (bare.starts_with("(subquery-") && bare.ends_with(')'))
         || matches!(
             upper.as_str(),
             "CONSTANT" | "SUBQUERY" | "MATERIALIZE" | "CO-ROUTINE" | "JSON_EACH" | "JSON_TREE" | "LIST"
@@ -343,95 +344,146 @@ fn is_non_table_source(name: &str) -> bool {
         || bare.starts_with("virtual")
 }
 
-/// Extract CTE names defined in `WITH [RECURSIVE] cte_name[(...)] AS (...)` so
+/// Extract CTE names defined in any `WITH [RECURSIVE] cte_name[(...)] AS (...)`
+/// clause in `sql` (including CTEs inside view bodies or subqueries) so
 /// `SCAN cte_name` is not mistaken for a base-table scan (SQLite emits the
 /// base-table steps separately inside each CTE's `MATERIALIZE` / `CO-ROUTINE`).
 fn cte_names(sql: &str) -> HashSet<String> {
+    let toks = tokenize(sql);
     let mut names = HashSet::new();
-    let trimmed = sql.trim_start();
-    if !trimmed.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("WITH ")) {
-        return names;
+    collect_cte_names(&toks, &mut names);
+    names
+}
+
+/// Extract aliases of derived subqueries (`FROM (...) [AS] alias` or
+/// `JOIN (...) [AS] alias`) so SQLite's `SCAN alias` step is recognized as
+/// scanning the subquery rather than an unresolved base table.
+fn derived_table_aliases(sql: &str) -> HashSet<String> {
+    let toks = tokenize(sql);
+    let mut names = HashSet::new();
+    let mut i = 0;
+    while i < toks.len() {
+        let is_from_or_join = matches!(
+            toks[i],
+            Tok::Word(w) if w.eq_ignore_ascii_case("FROM") || w.eq_ignore_ascii_case("JOIN")
+        );
+        if is_from_or_join && matches!(toks.get(i + 1), Some(Tok::LParen)) {
+            let mut depth = 1usize;
+            let mut j = i + 2;
+            while j < toks.len() && depth > 0 {
+                match toks[j] {
+                    Tok::LParen => depth += 1,
+                    Tok::RParen => depth -= 1,
+                    _ => {}
+                }
+                j += 1;
+            }
+            if matches!(toks.get(j), Some(Tok::Word(w)) if w.eq_ignore_ascii_case("AS")) {
+                j += 1;
+            }
+            if let Some(Tok::Word(alias)) = toks.get(j)
+                && !matches!(
+                    alias.to_ascii_uppercase().as_str(),
+                    "WHERE"
+                        | "ON"
+                        | "USING"
+                        | "GROUP"
+                        | "ORDER"
+                        | "HAVING"
+                        | "LIMIT"
+                        | "UNION"
+                        | "INTERSECT"
+                        | "EXCEPT"
+                        | "JOIN"
+                        | "INNER"
+                        | "LEFT"
+                        | "RIGHT"
+                        | "FULL"
+                        | "CROSS"
+                        | "NATURAL"
+                        | "SET"
+                        | "VALUES"
+                )
+            {
+                names.insert((*alias).to_owned());
+            }
+        }
+        i += 1;
     }
-    let bytes = trimmed.as_bytes();
-    let mut i = 5;
-    let skip_ws = |idx: &mut usize| {
-        while *idx < bytes.len() && bytes[*idx].is_ascii_whitespace() {
-            *idx += 1;
+    names
+}
+
+fn collect_cte_names(toks: &[Tok<'_>], names: &mut HashSet<String>) {
+    let mut i = 0;
+    while i < toks.len() {
+        let Tok::Word(w) = toks[i] else {
+            i += 1;
+            continue;
+        };
+        if !w.eq_ignore_ascii_case("WITH") {
+            i += 1;
+            continue;
         }
-    };
-    let read_ident = |idx: &mut usize| -> String {
-        let start = *idx;
-        while *idx < bytes.len() && (bytes[*idx].is_ascii_alphanumeric() || bytes[*idx] == b'_') {
-            *idx += 1;
+        i += 1;
+        if let Some(Tok::Word(r)) = toks.get(i)
+            && r.eq_ignore_ascii_case("RECURSIVE")
+        {
+            i += 1;
         }
-        trimmed[start..*idx].to_owned()
-    };
-    skip_ws(&mut i);
-    if trimmed[i..]
-        .get(..10)
-        .is_some_and(|p| p.eq_ignore_ascii_case("RECURSIVE "))
-    {
-        i += 10;
-    }
-    loop {
-        skip_ws(&mut i);
-        let name = read_ident(&mut i);
-        if name.is_empty() {
-            break;
-        }
-        skip_ws(&mut i);
-        if i < bytes.len() && bytes[i] == b'(' {
+        loop {
+            let Some(Tok::Word(name)) = toks.get(i) else {
+                break;
+            };
+            i += 1;
+            // Optional column list: cte(a, b, c)
+            if matches!(toks.get(i), Some(Tok::LParen)) {
+                let mut depth = 1usize;
+                i += 1;
+                while i < toks.len() && depth > 0 {
+                    match toks[i] {
+                        Tok::LParen => depth += 1,
+                        Tok::RParen => depth -= 1,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+            }
+            if !matches!(toks.get(i), Some(Tok::Word(kw)) if kw.eq_ignore_ascii_case("AS")) {
+                break;
+            }
+            i += 1;
+            // Optional NOT MATERIALIZED / MATERIALIZED
+            while let Some(Tok::Word(kw)) = toks.get(i) {
+                if kw.eq_ignore_ascii_case("NOT") || kw.eq_ignore_ascii_case("MATERIALIZED") {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            if !matches!(toks.get(i), Some(Tok::LParen)) {
+                break;
+            }
+            names.insert((*name).to_owned());
+            let body_start = i + 1;
             let mut depth = 1usize;
             i += 1;
-            while i < bytes.len() && depth > 0 {
-                match bytes[i] {
-                    b'(' => depth += 1,
-                    b')' => depth -= 1,
+            while i < toks.len() && depth > 0 {
+                match toks[i] {
+                    Tok::LParen => depth += 1,
+                    Tok::RParen => depth -= 1,
                     _ => {}
                 }
                 i += 1;
             }
-            skip_ws(&mut i);
-        }
-        if !trimmed[i..].get(..2).is_some_and(|p| p.eq_ignore_ascii_case("AS")) {
-            break;
-        }
-        i += 2;
-        skip_ws(&mut i);
-        for kw in ["NOT ", "MATERIALIZED "] {
-            if trimmed[i..].get(..kw.len()).is_some_and(|p| p.eq_ignore_ascii_case(kw)) {
-                i += kw.len();
-                skip_ws(&mut i);
+            let body_end = i.saturating_sub(1);
+            collect_cte_names(&toks[body_start..body_end], names);
+            if matches!(toks.get(i), Some(Tok::Comma)) {
+                i += 1;
+            } else {
+                break;
             }
-        }
-        if i >= bytes.len() || bytes[i] != b'(' {
-            break;
-        }
-        names.insert(name);
-        let mut depth = 1usize;
-        i += 1;
-        let mut in_single = false;
-        while i < bytes.len() && depth > 0 {
-            let b = bytes[i];
-            if b == b'\'' {
-                in_single = !in_single;
-            } else if !in_single {
-                match b {
-                    b'(' => depth += 1,
-                    b')' => depth -= 1,
-                    _ => {}
-                }
-            }
-            i += 1;
-        }
-        skip_ws(&mut i);
-        if i < bytes.len() && bytes[i] == b',' {
-            i += 1;
-        } else {
-            break;
         }
     }
-    names
 }
 
 /// Inspect `EXPLAIN QUERY PLAN` for every recorded statement against `conn`.
@@ -513,6 +565,7 @@ pub fn check_query_plans(
             aliases.insert(alias, table);
         }
         let mut ctes = cte_names(&rec.sql);
+        ctes.extend(derived_table_aliases(&rec.sql));
         ctes.extend(view_ctes);
 
         for detail in steps {

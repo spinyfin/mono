@@ -351,5 +351,5 @@ pub(super) fn per_request_enabled(conn: &Connection) -> Result<bool> {
 mod notices;
 
 #[path = "coordinator_thread_agents.rs"]
-mod agents;
+pub(crate) mod agents;
 pub use agents::CoordinatorThreadAgentEvidence;

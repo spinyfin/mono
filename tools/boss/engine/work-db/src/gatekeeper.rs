@@ -1740,7 +1740,6 @@ pub(crate) fn record_gatekeeper_action_in_tx(
         .build())
 }
 
-#[work_db_boundary::instrument]
 pub(crate) const FOLLOWUP_CANDIDATE_GROUPS_SQL: &str = "SELECT g.id, COALESCE(g.association_task_id, g.source_task_id)
                  FROM attention_groups g
                  WHERE g.kind = 'followup'
@@ -1762,6 +1761,7 @@ pub(crate) const FOLLOWUP_RESOLVED_SINCE_SQL: &str = "SELECT COUNT(*) FROM gatek
                AND state = 'resolved'
                AND CAST(resolved_at AS INTEGER) >= ?1";
 
+#[work_db_boundary::instrument]
 impl WorkDb {
     /// Fetch a single `gatekeeper_events` row by id.
     pub fn get_gatekeeper_event(&self, event_id: &str) -> Result<Option<GatekeeperEvent>> {

@@ -1249,19 +1249,6 @@ impl WorkDb {
         Ok(rows)
     }
 
-    pub(crate) const LIVE_EXECUTIONS_MISSING_START_SAMPLES_SQL: &str =
-        "SELECT we.id FROM work_executions we INDEXED BY work_executions_ready_idx
-             WHERE COALESCE(we.host_id, 'local') = ?1
-               AND we.status IN ('running', 'waiting_human')
-               AND NOT EXISTS (
-                   SELECT 1 FROM host_clock_samples s INDEXED BY host_clock_samples_execution_session_trigger_idx
-                    WHERE s.execution_id IS NOT NULL
-                      AND s.execution_id = we.id
-                      AND s.session_id = ?2
-                      AND s.trigger IN ('execution_start', 'execution_recovery', 'execution_uncertain')
-               )
-             ORDER BY we.started_at ASC, we.id ASC";
-
     /// Non-terminal executions currently attributed to `host_id`.
     /// including reversed windows caused by backward wall-clock steps.
     pub fn list_host_suspension_brackets(&self, query: HostTimingWindowQuery) -> Result<Vec<StoredHostTimingBracket>> {
@@ -1292,6 +1279,19 @@ impl WorkDb {
         )
     }
 }
+
+pub(crate) const LIVE_EXECUTIONS_MISSING_START_SAMPLES_SQL: &str =
+    "SELECT we.id FROM work_executions we INDEXED BY work_executions_ready_idx
+         WHERE COALESCE(we.host_id, 'local') = ?1
+           AND we.status IN ('running', 'waiting_human')
+           AND NOT EXISTS (
+               SELECT 1 FROM host_clock_samples s INDEXED BY host_clock_samples_execution_session_trigger_idx
+                WHERE s.execution_id IS NOT NULL
+                  AND s.execution_id = we.id
+                  AND s.session_id = ?2
+                  AND s.trigger IN ('execution_start', 'execution_recovery', 'execution_uncertain')
+           )
+         ORDER BY we.started_at ASC, we.id ASC";
 
 #[cfg(test)]
 #[path = "host_timing_tests.rs"]
