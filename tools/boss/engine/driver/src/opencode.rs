@@ -76,14 +76,36 @@ pub fn set_bedrock_opencode_skip_low_reasoning_effort_enabled(enabled: bool) {
 }
 
 /// Mirror the OpenCode runtime kill switches from the engine flag store.
+///
+/// A switch the store does not register keeps its current value. These values
+/// are process-wide, so a server built over a local flag registry must not
+/// reset them for every other server in the process.
 pub fn set_runtime_flags(flags: &boss_feature_flags::FeatureFlagsStore) {
-    set_text_progress_batching_enabled(flags.is_enabled(boss_feature_flags::OPENCODE_TEXT_PROGRESS_BATCHING_FLAG));
-    set_durable_progress_root_enabled(flags.is_enabled(boss_feature_flags::OPENCODE_DURABLE_PROGRESS_ROOT_FLAG));
-    set_bedrock_opencode_skip_low_reasoning_effort_enabled(
-        flags.is_enabled(boss_feature_flags::BEDROCK_OPENCODE_SKIP_LOW_REASONING_EFFORT_FLAG),
+    let mirror = |name: &str, set: fn(bool)| {
+        if let Some(enabled) = flags.get(name) {
+            set(enabled);
+        }
+    };
+    mirror(
+        boss_feature_flags::OPENCODE_TEXT_PROGRESS_BATCHING_FLAG,
+        set_text_progress_batching_enabled,
     );
-    openrouter::set_enabled(flags.is_enabled(boss_feature_flags::OPENROUTER_OPENCODE_ACP_FLAG));
-    openrouter::set_host_check_enabled(flags.is_enabled(boss_feature_flags::OPENROUTER_RESPONSE_HOST_CHECK_FLAG));
+    mirror(
+        boss_feature_flags::OPENCODE_DURABLE_PROGRESS_ROOT_FLAG,
+        set_durable_progress_root_enabled,
+    );
+    mirror(
+        boss_feature_flags::BEDROCK_OPENCODE_SKIP_LOW_REASONING_EFFORT_FLAG,
+        set_bedrock_opencode_skip_low_reasoning_effort_enabled,
+    );
+    mirror(
+        boss_feature_flags::OPENROUTER_OPENCODE_ACP_FLAG,
+        openrouter::set_enabled,
+    );
+    mirror(
+        boss_feature_flags::OPENROUTER_RESPONSE_HOST_CHECK_FLAG,
+        openrouter::set_host_check_enabled,
+    );
 }
 
 #[derive(Clone)]
