@@ -446,8 +446,7 @@ macro_rules! rpc_reply_list {
         /// Reply for [`FrontendRequest::GetConflictRules`]: the per-path conflict
         /// rules the engine is configured with (empty when none are configured),
         /// and whether the resolver should repair a divergent jj change before it
-        /// resolves (the `conflict_divergence_repair` kill switch; an engine that
-        /// predates the field leaves it at its default, on).
+        /// resolves (an engine that predates the field leaves it at its default, on).
         #[worker(passthrough)]
         ConflictRulesResult {
             rules: ConflictRulesView,

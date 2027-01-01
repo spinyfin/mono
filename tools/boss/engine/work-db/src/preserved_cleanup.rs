@@ -11,19 +11,18 @@
 //!   [`CLOSED_CHAIN_RETENTION_SECS`], so the work was either carried by a
 //!   later execution or abandoned; open unrecovered-work items keep the tip.
 //!
-//! `preserved-archive/<execution>/…` references follow their own rule when
-//! archive retention is on: they are forgotten once the chain (and the
-//! execution's own item) has been closed for [`ARCHIVE_RETENTION_SECS`],
-//! whatever attention items are still open. An open item keeps them forever.
+//! `preserved-archive/<execution>/…` references follow their own rule: they
+//! are forgotten once the chain (and the execution's own item) has been closed
+//! for [`ARCHIVE_RETENTION_SECS`], whatever attention items are still open.
+//! An open item keeps them forever.
 use super::*;
 use boss_engine_recovery::execution_bookmark::PreservedScope;
-use boss_engine_storage_values::attention_kinds::PRESERVED_WORK_NEEDS_INSPECTION_ATTENTION_KIND;
 
 /// How long a closed item's preserved tip is kept before it is forgotten.
 pub const CLOSED_CHAIN_RETENTION_SECS: i64 = 14 * 24 * 60 * 60;
 
 /// How long a closed item's preserved archives are kept before they are
-/// forgotten, when archive retention is on.
+/// forgotten.
 pub const ARCHIVE_RETENTION_SECS: i64 = 30 * 24 * 60 * 60;
 
 /// `status, completed_at, archived_at, updated_at` of a work item.
@@ -49,8 +48,7 @@ pub struct PreservedCleanup {
     pub reason: PreservedCleanupReason,
     /// Which of the execution's references to forget. A superseded tip goes
     /// alone: inspection archives hold variants that were not restaged. A
-    /// closed chain's archives go with it unless a
-    /// `preserved_work_needs_inspection` item for the execution is open.
+    /// closed chain's archives follow [`ARCHIVE_RETENTION_SECS`].
     pub scope: PreservedScope,
 }
 
@@ -130,21 +128,20 @@ impl WorkDb {
         limit: usize,
         excluded: &[String],
     ) -> Result<Vec<PreservedCleanup>> {
-        self.list_closed_chain_preserved_after(retention_secs, limit, excluded, None, None)
+        self.list_closed_chain_preserved_after(retention_secs, limit, excluded, None)
     }
 
     /// As [`Self::list_closed_chain_preserved`], but only executions whose id
     /// sorts after `after`, so a sweep can walk the whole set in fair batches.
     ///
-    /// With `archive_retention_secs`, archives follow that period instead of
-    /// going with the tip, and no attention item holds them past it.
+    /// Archives follow [`ARCHIVE_RETENTION_SECS`] instead of going with the
+    /// tip, and no attention item holds them past it.
     pub fn list_closed_chain_preserved_after(
         &self,
         retention_secs: i64,
         limit: usize,
         excluded: &[String],
         after: Option<&str>,
-        archive_retention_secs: Option<i64>,
     ) -> Result<Vec<PreservedCleanup>> {
         let conn = self.connect()?;
         let mut stmt = conn.prepare(
@@ -160,19 +157,12 @@ impl WorkDb {
              CROSS JOIN execution_bookmarks eb ON eb.execution_id = we.id
              WHERE we.id NOT IN (SELECT value FROM json_each(?1))
                AND we.id > ?2
-               AND (?3 OR NOT EXISTS (SELECT 1 FROM work_attention_items a
-                   WHERE a.execution_id = we.id AND a.status = 'open'
-                     AND a.kind IN ('preserved_work_not_restaged', 'abandoned_execution_bookmark')))
                AND we.status IN ('completed', 'failed', 'cancelled', 'orphaned', 'abandoned')
              ORDER BY we.id ASC",
         )?;
         let ids = stmt
             .query_map(
-                params![
-                    serde_json::to_string(excluded)?,
-                    after.unwrap_or_default(),
-                    archive_retention_secs.is_some()
-                ],
+                params![serde_json::to_string(excluded)?, after.unwrap_or_default()],
                 |row| row.get::<_, String>(0),
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -190,7 +180,7 @@ impl WorkDb {
             if closed_at_epoch > cutoff {
                 continue;
             }
-            let keep_archives = archives_held(&conn, &execution, archive_retention_secs)?;
+            let keep_archives = archives_held(&conn, &execution)?;
             let (has_tip, archives_pending, tip_held): (bool, bool, bool) = conn.query_row(
                 "SELECT we.preserved_commit_id IS NOT NULL, eb.archive_cleanup_pending,
                         EXISTS (SELECT 1 FROM work_attention_items a
@@ -201,13 +191,11 @@ impl WorkDb {
                 [&id],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?;
-            // Without archive retention a held tip never reaches this point,
-            // and archives go with the tip even when none were recorded.
-            let take_tip = archive_retention_secs.is_none() || (has_tip && !tip_held);
+            let take_tip = has_tip && !tip_held;
             let take_archives = !keep_archives && (take_tip || archives_pending);
             let scope = match (take_tip, take_archives) {
                 (true, true) => PreservedScope::TipAndArchives,
-                (true, false) if has_tip => PreservedScope::Tip,
+                (true, false) => PreservedScope::Tip,
                 (false, true) => PreservedScope::Archives,
                 _ => continue,
             };
@@ -220,22 +208,15 @@ impl WorkDb {
         Ok(cleanups)
     }
 
-    /// Whether `execution_id`'s inspection archives must be kept right now: an
-    /// inspection item is open, or the legacy cleanup of the execution's store
-    /// has not completed and may still be creating archives. Callers recheck
-    /// this immediately before forgetting, since the list they chose from may
-    /// be stale.
-    pub fn preserved_archives_protected(&self, execution_id: &str) -> Result<bool> {
-        archives_protected(&*self.connect()?, execution_id)
-    }
-
-    /// Whether `execution_id`'s archives must be kept right now. Without a
-    /// retention period this is [`Self::preserved_archives_protected`]; with
-    /// one, only the period and an unfinished legacy cleanup hold them.
-    pub fn preserved_archives_held(&self, execution_id: &str, archive_retention_secs: Option<i64>) -> Result<bool> {
+    /// Whether `execution_id`'s archives must be kept right now: the
+    /// retention period has not passed, or the legacy cleanup of the
+    /// execution's store has not completed and may still be creating archives.
+    /// Callers recheck this immediately before forgetting, since the list they
+    /// chose from may be stale.
+    pub fn preserved_archives_held(&self, execution_id: &str) -> Result<bool> {
         let conn = self.connect()?;
         let execution = query_execution(&conn, execution_id)?.context("preserved execution disappeared")?;
-        archives_held(&conn, &execution, archive_retention_secs)
+        archives_held(&conn, &execution)
     }
 
     /// Note that `execution_id` may still have archives after its tip is
@@ -310,11 +291,8 @@ fn chain_closed_at(conn: &Connection, work_item_id: &str) -> Result<Option<i64>>
     closed_at(conn, &super::chain_helpers::chain_root(conn, work_item_id)?)
 }
 
-fn archives_held(conn: &Connection, execution: &WorkExecution, retention_secs: Option<i64>) -> Result<bool> {
-    let Some(retention_secs) = retention_secs else {
-        return archives_protected(conn, &execution.id);
-    };
-    let cutoff = boss_engine_utils::epoch_time::now_epoch_secs() - retention_secs;
+fn archives_held(conn: &Connection, execution: &WorkExecution) -> Result<bool> {
+    let cutoff = boss_engine_utils::epoch_time::now_epoch_secs() - ARCHIVE_RETENTION_SECS;
     let expired = |at: Option<i64>| at.is_some_and(|at| at <= cutoff);
     Ok(legacy_cleanup_unfinished(conn, &execution.id)?
         || !expired(chain_closed_at(conn, &execution.work_item_id)?)
@@ -322,6 +300,10 @@ fn archives_held(conn: &Connection, execution: &WorkExecution, retention_secs: O
         || !expired(closed_at(conn, &execution.work_item_id)?))
 }
 
+/// An unfinished legacy cleanup of the execution's store holds its archives:
+/// that cleanup creates archives of unpublished work and files their
+/// inspection items only when it completes, and the sweep must not forget an
+/// archive in between.
 fn legacy_cleanup_unfinished(conn: &Connection, execution_id: &str) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM execution_bookmarks eb
@@ -330,18 +312,4 @@ fn legacy_cleanup_unfinished(conn: &Connection, execution_id: &str) -> Result<bo
         [execution_id],
         |row| row.get(0),
     )?)
-}
-
-/// An open inspection item protects an execution's archives. So does an
-/// unfinished legacy cleanup of its store: that cleanup creates archives of
-/// unpublished work and files their inspection items only when it completes,
-/// and the sweep must not forget an archive in between.
-fn archives_protected(conn: &Connection, execution_id: &str) -> Result<bool> {
-    let inspecting: bool = conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM work_attention_items
-                        WHERE execution_id = ?1 AND kind = ?2 AND status = 'open')",
-        params![execution_id, PRESERVED_WORK_NEEDS_INSPECTION_ATTENTION_KIND],
-        |row| row.get(0),
-    )?;
-    Ok(inspecting || legacy_cleanup_unfinished(conn, execution_id)?)
 }

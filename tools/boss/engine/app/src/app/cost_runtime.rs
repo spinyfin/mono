@@ -31,9 +31,6 @@ impl ServerState {
             return;
         }
         let db = self.work_db.clone();
-        let codex_usage = self
-            .feature_flags
-            .is_enabled(boss_feature_flags::COORDINATOR_CODEX_USAGE_FLAG);
         let registry_instance_ids = self
             .coordinator
             .chat
@@ -82,7 +79,6 @@ impl ServerState {
         // with no matching launch stays unrecorded; live flags are not sampled.
         let context = boss_engine_runtime::coordinator_usage::CoordinatorUsageContext::builder()
             .maybe_chat_store_root(self.coordinator_chat_store_root())
-            .codex_capture_enabled(codex_usage)
             .maybe_working_directory(working_directory)
             .maybe_live_record(live_record)
             .secondary_sources(secondary_sources)
@@ -318,7 +314,7 @@ mod tests {
         );
     }
     #[tokio::test]
-    async fn token_usage_pages_and_pushes_only_while_the_flag_is_on() {
+    async fn token_usage_pages_and_pushes_on_change() {
         let (state, _dir) = test_server_state();
         state
             .work_db
@@ -358,12 +354,8 @@ mod tests {
         state.topic_broker.subscribe("watcher", &topics).await;
 
         let mut seen = Default::default();
-        // The last step pushes nothing; turning the flag off pushes once.
-        for (enabled, input, pushed) in [(true, 20, 1), (false, 30, 1), (false, 40, 0)] {
-            state
-                .feature_flags
-                .set(boss_feature_flags::TOKEN_USAGE_PAGING_FLAG, enabled)
-                .unwrap();
+        // A look with nothing new since the last one pushes nothing.
+        for (input, pushed) in [(Some(20), 1), (None, 0)] {
             let sink = make_session_sink();
             let ctx = Dispatch::builder()
                 .server_state(state.clone())
@@ -379,18 +371,20 @@ mod tests {
             let FrontendEvent::TokenUsageRows { report } = payload else {
                 panic!("expected TokenUsageRows, got {payload:?}");
             };
-            assert_eq!(report.listing.is_some(), enabled);
-            assert_eq!(report.tasks[0].executions.is_empty(), enabled);
+            assert!(report.listing.is_some());
+            assert!(report.tasks[0].executions.is_empty());
 
-            let snapshot = boss_engine_storage_values::RunCostSnapshot {
-                input_tokens: Some(input),
-                ..Default::default()
-            };
-            state.work_db.set_run_cost_snapshot("e1", snapshot).unwrap();
+            if input.is_some() {
+                let snapshot = boss_engine_storage_values::RunCostSnapshot {
+                    input_tokens: input,
+                    ..Default::default()
+                };
+                state.work_db.set_run_cost_snapshot("e1", snapshot).unwrap();
+            }
             state.publish_token_usage_change(&mut seen).await;
             // Drained per step: pending invalidations of one topic coalesce.
             let pushes = std::iter::from_fn(|| watcher.try_next()).count();
-            assert_eq!(pushes, pushed, "enabled={enabled} input={input}");
+            assert_eq!(pushes, pushed, "input={input:?}");
         }
     }
 

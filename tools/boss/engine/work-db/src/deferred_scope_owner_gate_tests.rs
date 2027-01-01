@@ -516,28 +516,6 @@ fn unparseable_deferral_keeps_existing_followup_behaviour() {
 }
 
 #[test]
-fn kill_switch_off_restores_automatic_followup_for_major_deferral() {
-    let db = WorkDb::open_in_memory().unwrap();
-    let (product_id, chore_id, exec_id) = setup_chore_with_execution(&db, "Publish 102 verified comparisons");
-
-    let outcome = submit_deferral(
-        &db,
-        &exec_id,
-        &chore_id,
-        "97 of 102 comparison slots remain unfilled",
-        "requirement revised",
-        "flag-off",
-        ProposalApplyFlags::default().with_major_deferred_scope_owner_gate(false),
-    );
-
-    assert_eq!(outcome.proposal.state, ProposalState::Applied);
-    let followups = deferred_scope_followups(&db, &product_id);
-    assert_eq!(followups.len(), 1, "flag OFF must restore automatic follow-up creation");
-    assert_eq!(outcome.proposal.applied_ref.as_deref(), Some(followups[0].id.as_str()));
-    assert!(db.list_operator_questions(&chore_id).unwrap().is_empty());
-}
-
-#[test]
 fn revision_major_deferral_routes_question_to_originating_item() {
     let db = WorkDb::open_in_memory().unwrap();
     let (product_id, origin_id, origin_exec_id) = setup_chore_with_execution(&db, "Publish 102 comparisons");

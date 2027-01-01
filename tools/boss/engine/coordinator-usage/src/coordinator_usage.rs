@@ -84,9 +84,6 @@ struct LaneSource<'a> {
 pub struct CoordinatorUsageContext {
     /// Engine-owned interactive chat generations, including isolated Codex homes.
     pub chat_store_root: Option<PathBuf>,
-    /// Runtime kill switch; disabling capture must not prune its stored facts.
-    #[builder(default = true)]
-    pub codex_capture_enabled: bool,
     /// Coordinator session working directory (`boss-session` in production, or
     /// the fixture-scoped session directory in an isolated engine). `None` when
     /// the interactive directory could not be resolved; the background lane

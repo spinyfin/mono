@@ -11,7 +11,6 @@ const POLL: Duration = Duration::from_secs(5);
 #[derive(Default)]
 pub(super) struct SeenUsage {
     generation: u64,
-    paging_enabled: bool,
 }
 
 impl ServerState {
@@ -38,18 +37,9 @@ impl ServerState {
     pub(super) async fn publish_token_usage_change(&self, seen: &mut SeenUsage) {
         self.usage_page_cache.evict_idle(std::time::Instant::now());
         let generation = self.work_db.usage_generation();
-        let paging_enabled = self
-            .feature_flags
-            .is_enabled(boss_feature_flags::TOKEN_USAGE_PAGING_FLAG);
-        // Turning paging off pushes once: a window holding a paged report only
-        // reads again when told to, and that read returns it to its own timer.
-        let turned_off = seen.paging_enabled && !paging_enabled;
-        let changed = paging_enabled && generation != seen.generation;
-        *seen = SeenUsage {
-            generation,
-            paging_enabled,
-        };
-        if !(turned_off || changed) {
+        let changed = generation != seen.generation;
+        *seen = SeenUsage { generation };
+        if !changed {
             return;
         }
         let envelope = FrontendEventEnvelope::push(FrontendEvent::TopicEvent {

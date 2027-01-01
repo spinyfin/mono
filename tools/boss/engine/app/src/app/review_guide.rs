@@ -206,14 +206,8 @@ async fn generate_review_guide(
     }
     capture?;
     // Opening a skipped guide never overrides the automatic rule. Only an
-    // explicit Generate action may do so, with a runtime emergency off switch.
-    if db.review_guide_root_is_doc_only(task_id)?
-        && (on_open
-            || !ctx
-                .server_state
-                .feature_flags
-                .is_enabled("review_guide_manual_skip_override"))
-    {
+    // explicit Generate action may do so.
+    if on_open && db.review_guide_root_is_doc_only(task_id)? {
         return Err(ReviewGuideIneligible {
             // Echo the requested card so a caller that asked through a
             // revision id can still clear that card's in-flight state.
@@ -391,16 +385,10 @@ pub(crate) fn record_review_guide_open(server_state: &ServerState, found_current
     count_review_guide_open(&server_state.metrics, found_current_guide);
 }
 
-/// Metric plus viewed audit (gated on `work_item_history_rpc`) for one open.
+/// Metric plus viewed audit for one open.
 /// Used by the Mac content handler and the phone `GetReviewGuide` path.
 pub(crate) fn record_review_guide_opened(server_state: &ServerState, observation: &ReviewGuideOpenObservation) {
     record_review_guide_open(server_state, observation.found_current_guide);
-    if !server_state
-        .feature_flags
-        .is_enabled(boss_feature_flags::WORK_ITEM_HISTORY_RPC_FLAG)
-    {
-        return;
-    }
     if let Err(err) = server_state.work_db.record_review_guide_viewed(
         &boss_work_db::ReviewGuideViewedObservation::builder()
             .root_task_id(&observation.root_task_id)

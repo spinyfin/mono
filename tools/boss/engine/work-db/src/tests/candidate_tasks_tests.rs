@@ -1471,9 +1471,7 @@ fn classified_routing_off_preserves_the_major_deferral_owner_gate() {
             payload_json: &payload,
             idempotency_key: "routing-off-major",
         },
-        ProposalApplyFlags::default()
-            .with_deferred_scope_classified_routing(false)
-            .with_major_deferred_scope_owner_gate(true),
+        ProposalApplyFlags::default().with_deferred_scope_classified_routing(false),
     )
     .unwrap()
     .unwrap();

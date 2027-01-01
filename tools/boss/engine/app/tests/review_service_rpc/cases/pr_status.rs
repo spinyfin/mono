@@ -683,7 +683,8 @@ async fn conflict_rules_deliver_the_configured_rules_to_the_attributed_worker() 
             rules,
             repair_divergence,
         } => {
-            assert!(repair_divergence, "the divergence repair is on by default");
+            assert!(repair_divergence, "the worker's resolver repairs divergence");
+            assert!(rules.forget_leftover_bookmarks, "leftover bookmarks are forgotten");
             rules
         }
         other => panic!("expected ConflictRulesResult, got {other:?}"),
@@ -696,16 +697,12 @@ async fn conflict_rules_deliver_the_configured_rules_to_the_attributed_worker() 
          [[keep_both]]\nname = \"entry_list\"\nglob = \"registry.list\"\n",
     )
     .unwrap();
-    fx.server_state
-        .feature_flags
-        .set("conflict_divergence_repair", false)
-        .unwrap();
     let rules = match call_conflict_rules(&fx.server_state, Some(self_pid()), &fx.execution_id).await {
         FrontendEvent::ConflictRulesResult {
             rules,
             repair_divergence,
         } => {
-            assert!(!repair_divergence, "the kill switch turns the repair off");
+            assert!(repair_divergence);
             rules
         }
         other => panic!("expected ConflictRulesResult, got {other:?}"),
@@ -714,23 +711,6 @@ async fn conflict_rules_deliver_the_configured_rules_to_the_attributed_worker() 
     assert_eq!(rules.recipes[0].glob, "**/Cargo.lock");
     assert_eq!(rules.keep_both.len(), 1);
     assert_eq!(rules.keep_both[0].name, "entry_list");
-}
-
-#[tokio::test]
-async fn conflict_rules_follow_the_live_cleanup_flag() {
-    let fx = PrFixture::new();
-    for enabled in [true, false] {
-        fx.server_state
-            .feature_flags
-            .set(boss_feature_flags::EXPIRED_BOOKMARK_CLEANUP_FLAG, enabled)
-            .unwrap();
-        match call_conflict_rules(&fx.server_state, Some(self_pid()), &fx.execution_id).await {
-            FrontendEvent::ConflictRulesResult { rules, .. } => {
-                assert_eq!(rules.forget_leftover_bookmarks, enabled);
-            }
-            other => panic!("expected ConflictRulesResult, got {other:?}"),
-        }
-    }
 }
 
 #[tokio::test]

@@ -860,39 +860,8 @@ mod preserved_cleanup_sweep {
     }
 
     #[tokio::test]
-    async fn an_open_inspection_request_keeps_the_archives_when_the_tip_goes() {
-        let mut f = fixture();
-        let closed = f.chore("Closed with unsafe work set aside");
-        let id = f.preserved(&closed, "old.txt").await;
-        let archive = format!(
-            "{}unsafe/change/commit",
-            boss_engine_recovery::execution_bookmark::preserved_archive_prefix(&id)
-        );
-        JjRepo::run(
-            &f.repo.repo,
-            &["bookmark", "create", &archive, "-r", &preserved_name(&id)],
-        );
-        f.db.upsert_execution_attention(&id, PRESERVED_WORK_NEEDS_INSPECTION_ATTENTION_KIND, "Inspect", "body")
-            .unwrap();
-        f.close_chain(&closed, 30 * DAY);
-        assert_eq!(f.pass().await.closed_chain, 1);
-        assert!(!f.exists(&preserved_name(&id)));
-        assert!(f.exists(&archive), "work a human was asked to inspect is not deleted");
-        assert_eq!(f.db.list_attention_items(&id).unwrap()[0].status, "open");
-        assert_eq!(f.pass().await, CleanupReport::default());
-        f.sql(
-            "UPDATE work_attention_items SET status = 'resolved' WHERE execution_id = ?1",
-            [&id],
-        );
-        assert_eq!(f.pass().await.closed_chain, 1);
-        assert!(!f.exists(&archive));
-        assert_eq!(f.pass().await, CleanupReport::default());
-    }
-
-    #[tokio::test]
     async fn archive_retention_forgets_expired_archives_and_keeps_open_work() {
         let mut f = fixture();
-        f.backoff.archive_retention = true;
         let open = f.chore("Still open");
         let closed = f.chore("Closed past retention");
         let kept = f.preserved(&open, "open.txt").await;
@@ -925,7 +894,6 @@ mod preserved_cleanup_sweep {
     #[tokio::test]
     async fn expired_archives_already_gone_still_resolve_inspection() {
         let mut f = fixture();
-        f.backoff.archive_retention = true;
         let closed = f.chore("Closed with archives already removed");
         let id = f.preserved(&closed, "old.txt").await;
         f.db.upsert_execution_attention(&id, PRESERVED_WORK_NEEDS_INSPECTION_ATTENTION_KIND, "Inspect", "body")

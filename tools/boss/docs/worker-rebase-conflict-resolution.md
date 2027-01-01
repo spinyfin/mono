@@ -43,7 +43,7 @@ Before the walk, the command repairs each divergent change among the commits it 
 
 Each repair is listed under `repaired_divergence` in the JSON report and printed in the human report. A failed resolution after a repair keeps the repair and names it in the failure reason; the trees are rolled back, the change identity is not. A repair that itself fails partway is reported as having changed the workspace: the failure lists the repairs that completed and the change it stopped on. When an identical copy is abandoned and its description differed, the record quotes the discarded description.
 
-The repair is behind the engine feature flag `conflict_divergence_repair` (default on), which the engine returns with the resolver rules. Turned off, the command refuses a divergent branch as before, without touching it.
+The engine enables the repair in its reply with the resolver rules. When those rules cannot be fetched, the command does not repair, and refuses a divergent branch without touching it.
 
 ## Outcomes
 

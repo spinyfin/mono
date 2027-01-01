@@ -15,10 +15,6 @@ pub struct ProposalApplyFlags {
     /// registry; off restores honouring worker `max`.
     #[builder(default = true)]
     pub worker_effort_escalation_caps_at_large: bool,
-    #[builder(default)]
-    pub file_count_small_overage_allowance: bool,
-    #[builder(default = true)]
-    pub major_deferred_scope_owner_gate: bool,
     /// Kill switch for classified deferred-scope admission and routing.
     /// Defaults on to match the registry; off restores legacy gated follow-ups.
     #[builder(default = true)]
@@ -63,18 +59,6 @@ impl ProposalApplyFlags {
     #[must_use]
     pub fn with_bg_coordinator_followup_triage(mut self, enabled: bool) -> Self {
         self.bg_coordinator_followup_triage = enabled;
-        self
-    }
-
-    #[must_use]
-    pub fn with_file_count_small_overage_allowance(mut self, enabled: bool) -> Self {
-        self.file_count_small_overage_allowance = enabled;
-        self
-    }
-
-    #[must_use]
-    pub fn with_major_deferred_scope_owner_gate(mut self, enabled: bool) -> Self {
-        self.major_deferred_scope_owner_gate = enabled;
         self
     }
 

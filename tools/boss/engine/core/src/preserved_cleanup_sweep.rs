@@ -14,10 +14,8 @@
 //!   items keep the tip.
 //!
 //! Inspection archives (`preserved-archive/<execution>/…`) are forgotten once
-//! their item has been closed for [`ARCHIVE_RETENTION_SECS`]. The
-//! `expired_bookmark_cleanup` flag turns that rule off, restoring the
-//! older one: archives go with a closed chain's tip unless an inspection item
-//! is open.
+//! their item has been closed for the archive retention period, whatever
+//! inspection items are still open.
 //!
 //! Each pass forgets a bounded batch, one jj operation per execution. A host
 //! that cannot be reached is retried after [`RETRY_AFTER`] rather than on every
@@ -35,9 +33,7 @@ use boss_engine_storage_values::attention_kinds::{
 };
 
 use crate::coordinator::ExecutionCoordinator;
-use crate::work::{
-    ARCHIVE_RETENTION_SECS, CLOSED_CHAIN_RETENTION_SECS, PreservedCleanup, PreservedCleanupReason, WorkDb,
-};
+use crate::work::{CLOSED_CHAIN_RETENTION_SECS, PreservedCleanup, PreservedCleanupReason, WorkDb};
 
 /// Executions examined per list per pass.
 pub(crate) const BATCH_SIZE: usize = 50;
@@ -47,18 +43,12 @@ pub const RETRY_AFTER: Duration = Duration::from_secs(60 * 60);
 /// Which records failed recently, kept across passes by the sweep loop.
 #[derive(Debug, Default)]
 pub struct Backoff {
-    /// Set by the sweep loop from the feature flag before each pass.
-    pub archive_retention: bool,
     failed_at: HashMap<String, Instant>,
     superseded_cursor: Option<String>,
     closed_chain_cursor: Option<String>,
 }
 
 impl Backoff {
-    fn archive_retention_secs(&self) -> Option<i64> {
-        self.archive_retention.then_some(ARCHIVE_RETENTION_SECS)
-    }
-
     fn due(&self, execution_id: &str, now: Instant) -> bool {
         self.failed_at
             .get(execution_id)
@@ -116,7 +106,6 @@ pub async fn run_one_pass_with(
         batch_size,
         &excluded,
         backoff.closed_chain_cursor.as_deref(),
-        backoff.archive_retention_secs(),
     )?;
     backoff.closed_chain_cursor = (closed.len() >= batch_size)
         .then(|| closed.last().map(|c| c.execution.id.clone()))
@@ -135,7 +124,7 @@ pub async fn run_one_pass_with(
             report.deferred += 1;
             continue;
         }
-        match forget_one(db, coordinator, &cleanup, backoff.archive_retention_secs()).await {
+        match forget_one(db, coordinator, &cleanup).await {
             Ok(forgotten) => {
                 backoff.failed_at.remove(&execution_id);
                 report.references_forgotten += forgotten;
@@ -163,20 +152,14 @@ pub async fn run_one_pass_with(
 
 /// Forget one execution's references and record that they are gone. Returns how
 /// many references were forgotten.
-pub async fn forget_one(
-    db: &WorkDb,
-    coordinator: &ExecutionCoordinator,
-    cleanup: &PreservedCleanup,
-    archive_retention_secs: Option<i64>,
-) -> Result<usize> {
+pub async fn forget_one(db: &WorkDb, coordinator: &ExecutionCoordinator, cleanup: &PreservedCleanup) -> Result<usize> {
     let execution = &cleanup.execution;
     let record = db
         .preservation_source(&execution.id)?
         .ok_or_else(|| anyhow!("no store location recorded for execution {}", execution.id))?;
     // The scope was chosen when the list was read. A legacy store cleanup may
     // have created archives, or an inspection item been filed, since then.
-    let held =
-        cleanup.scope != PreservedScope::Tip && db.preserved_archives_held(&execution.id, archive_retention_secs)?;
+    let held = cleanup.scope != PreservedScope::Tip && db.preserved_archives_held(&execution.id)?;
     let scope = match cleanup.scope {
         PreservedScope::TipAndArchives if held => PreservedScope::Tip,
         PreservedScope::Archives if held => return Ok(0),
@@ -199,10 +182,8 @@ pub async fn forget_one(
         resolved.push(PRESERVED_WORK_ARCHIVED_ATTENTION_KIND);
         // Retention expired: an inspection item naming these archives has
         // nothing left to inspect.
-        if archive_retention_secs.is_some() {
-            resolved.push(PRESERVED_WORK_NEEDS_INSPECTION_ATTENTION_KIND);
-        }
-    } else if archive_retention_secs.is_some() {
+        resolved.push(PRESERVED_WORK_NEEDS_INSPECTION_ATTENTION_KIND);
+    } else {
         db.mark_preserved_archives_pending(&execution.id)?;
     }
     db.finish_preserved_cleanup(&execution.id, scope, &resolved)?;

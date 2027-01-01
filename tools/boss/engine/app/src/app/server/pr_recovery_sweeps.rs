@@ -33,7 +33,6 @@ pub(super) fn spawn_pr_recovery_sweeps(
                 server_state.dispatch_events.clone(),
                 server_state.pr_state_checker.clone(),
                 boss_engine_runtime::abandoned_branch_pr_sweep::DEFAULT_INTERVAL,
-                server_state.feature_flags.clone(),
             )
         })
     });

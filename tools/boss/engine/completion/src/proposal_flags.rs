@@ -16,9 +16,6 @@ pub fn proposal_apply_flags(flags: &FeatureFlagsStore) -> ProposalApplyFlags {
         bg_coordinator_followup_triage: flags.is_enabled(boss_feature_flags::BG_COORDINATOR_FOLLOWUP_TRIAGE_FLAG),
         worker_effort_escalation_caps_at_large: flags
             .is_enabled(boss_feature_flags::WORKER_EFFORT_ESCALATION_CAPS_AT_LARGE_FLAG),
-        file_count_small_overage_allowance: flags
-            .is_enabled(boss_feature_flags::FILE_COUNT_SMALL_OVERAGE_ALLOWANCE_FLAG),
-        major_deferred_scope_owner_gate: flags.is_enabled(boss_feature_flags::MAJOR_DEFERRED_SCOPE_OWNER_GATE_FLAG),
         deferred_scope_classified_routing: flags.is_enabled(boss_feature_flags::DEFERRED_SCOPE_CLASSIFIED_ROUTING_FLAG),
         post_merge_pr_metadata_followup_completion: flags
             .is_enabled(boss_feature_flags::POST_MERGE_PR_METADATA_FOLLOWUP_COMPLETION_FLAG),

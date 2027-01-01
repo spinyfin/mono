@@ -42,16 +42,6 @@ impl CodexSource {
                 false,
             )
         }));
-        if !context.codex_capture_enabled {
-            // No listing means no fact pruning. Keep the durable live identity
-            // without reading files or changing its last measured usage.
-            result.active_session_ids.extend(
-                sources
-                    .filter_map(|(_, live, _)| live.and_then(|r| r.chat_generation_id.as_ref()))
-                    .map(|id| format!("codex:{id}")),
-            );
-            return result;
-        }
         let mut captures = self.captures.lock().await;
         let mut listed = Vec::new();
         let mut listing_complete = true;

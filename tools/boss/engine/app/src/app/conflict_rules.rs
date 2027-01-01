@@ -5,8 +5,7 @@
 //! The rules live in Boss's own state directory, which workers must not read.
 //! The engine parses them with the same loader rung 0 of the conflict ladder
 //! uses and returns the parsed rules, attributing the caller exactly as
-//! `GetPrBody` does. The reply also carries the `conflict_divergence_repair`
-//! kill switch, which the worker's resolver cannot read itself.
+//! `GetPrBody` does.
 
 use super::proposals::{attribute_caller, send_rejection};
 use super::*;
@@ -33,16 +32,13 @@ pub(super) async fn handle_get_conflict_rules(ctx: Dispatch, req: rpc::GetConfli
     }
 
     let mut rules = boss_engine_runtime::conflict_ladder::conflict_rules_view(&work_db);
-    rules.forget_leftover_bookmarks = server_state
-        .feature_flags
-        .is_enabled(boss_feature_flags::EXPIRED_BOOKMARK_CLEANUP_FLAG);
-    let repair_divergence = server_state.feature_flags.is_enabled("conflict_divergence_repair");
+    rules.forget_leftover_bookmarks = true;
     send_response(
         &sink,
         &request_id,
         FrontendEvent::ConflictRulesResult {
             rules,
-            repair_divergence,
+            repair_divergence: true,
         },
     );
 }

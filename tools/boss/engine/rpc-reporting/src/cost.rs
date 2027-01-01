@@ -478,14 +478,7 @@ pub async fn handle_get_token_usage_rows(
                 )
             })
     };
-    // With the flag off a page request is answered with every row, which the
-    // app recognises by the missing aggregates.
-    let paging = page.filter(|_| {
-        services
-            .feature_flags()
-            .is_enabled(boss_feature_flags::TOKEN_USAGE_PAGING_FLAG)
-    });
-    let report = match paging {
+    let report = match page {
         Some(page) => services.usage_page_cache().reply(
             &query,
             estimate_usd,

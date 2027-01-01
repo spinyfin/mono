@@ -438,12 +438,8 @@ async fn generate_and_retry_wake_the_scheduler() {
 }
 
 #[tokio::test]
-async fn manual_generation_refuses_a_revision_of_a_markdown_design_root() {
+async fn opening_a_revision_of_a_markdown_design_root_refuses_generation() {
     let f = Fixture::with_markdown_files();
-    f.state
-        .feature_flags
-        .set("review_guide_manual_skip_override", false)
-        .unwrap();
     let db = &f.state.work_db;
     db.connect()
         .unwrap()
@@ -461,7 +457,7 @@ async fn manual_generation_refuses_a_revision_of_a_markdown_design_root() {
 
     let FrontendEvent::ReviewGuideGenerationRefused {
         root_task_id, reason, ..
-    } = f.request(&revision, "design-revision").await
+    } = f.request_with(&revision, "design-revision", true).await
     else {
         panic!("expected structured ineligible refusal")
     };
@@ -1334,12 +1330,8 @@ async fn coalesced_opens_observe_wait_only_for_their_published_attempt_and_compa
 }
 
 #[tokio::test]
-async fn on_demand_generation_refuses_markdown_design_and_still_serves_implementation_work() {
+async fn opening_a_markdown_design_refuses_generation_and_implementation_work_is_still_served() {
     let f = Fixture::with_markdown_files();
-    f.state
-        .feature_flags
-        .set("review_guide_manual_skip_override", false)
-        .unwrap();
     let db = &f.state.work_db;
     let product = create_product(db);
     let project = db
@@ -1368,7 +1360,7 @@ async fn on_demand_generation_refuses_markdown_design_and_still_serves_implement
         .unwrap();
 
     let calls_before = f.calls.load(Ordering::SeqCst);
-    let reply = f.request(&design.id, "design-ineligible").await;
+    let reply = f.request_with(&design.id, "design-ineligible", true).await;
     let FrontendEvent::ReviewGuideGenerationRefused {
         root_task_id,
         reason,
