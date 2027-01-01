@@ -69,16 +69,27 @@ fn major_later_payload(conn: &Connection, proposal_id: &str) -> Result<Option<De
     Ok((payload.category == Some(boss_protocol::DeferredScopeCategory::Later)).then_some(payload))
 }
 
+pub(crate) fn prepare_major_payload(
+    conn: &Connection,
+    execution_id: &str,
+    proposal_id: &str,
+    payload: &DeferredScopeProposalPayload,
+) -> Result<CandidateIntakeOutcome> {
+    let outcome = intake(conn, execution_id, proposal_id, payload)?;
+    if let CandidateIntakeOutcome::PreviouslyRejected(id) = &outcome {
+        let execution = crate::query_execution(conn, execution_id)?.context("unknown execution")?;
+        let source_key = crate::deferred_scope::deferral_candidate_source_key(proposal_id, None);
+        crate::left_out_work::add_origin_in_tx(conn, id, &source_key, &execution.work_item_id)?;
+    }
+    Ok(outcome)
+}
+
 pub(crate) fn prepare_major(conn: &Connection, execution_id: &str, proposal_id: &str) -> Result<()> {
     if !crate::left_out_work::enabled(conn)? {
         return Ok(());
     }
-    if let Some(payload) = major_later_payload(conn, proposal_id)?
-        && let CandidateIntakeOutcome::PreviouslyRejected(id) = intake(conn, execution_id, proposal_id, &payload)?
-    {
-        let execution = crate::query_execution(conn, execution_id)?.context("unknown execution")?;
-        let source_key = crate::deferred_scope::deferral_candidate_source_key(proposal_id, None);
-        crate::left_out_work::add_origin_in_tx(conn, &id, &source_key, &execution.work_item_id)?;
+    if let Some(payload) = major_later_payload(conn, proposal_id)? {
+        prepare_major_payload(conn, execution_id, proposal_id, &payload)?;
     }
     Ok(())
 }

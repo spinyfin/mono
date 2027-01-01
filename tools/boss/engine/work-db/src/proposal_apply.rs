@@ -1285,7 +1285,7 @@ fn apply_deferred_scope(
             && payload.category == Some(DeferredScopeCategory::Later)
             && crate::left_out_work::enabled(tx)?
         {
-            crate::left_out_proposals::intake(tx, execution_id, proposal_id, &payload)?;
+            crate::left_out_proposals::prepare_major_payload(tx, execution_id, proposal_id, &payload)?;
         }
         let route = crate::deferred_scope_owner_gate::route_major_deferral_to_owner_in_tx(
             tx,
