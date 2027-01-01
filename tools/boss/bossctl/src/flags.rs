@@ -125,7 +125,10 @@ async fn fetch(client: &mut BossClient) -> Result<FlagsSnapshot> {
     })
 }
 
-async fn change<R: rpc::RpcRequest>(client: &mut BossClient, request: R) -> Result<()> {
+async fn change<R>(client: &mut BossClient, request: R) -> Result<()>
+where
+    R: rpc::RpcRequest<Reply = rpc::replies::FeatureFlagSet>,
+{
     match client.call(request).await {
         Ok(_) => Ok(()),
         Err(RpcCallError::Transport(error)) => Err(error).context("sending feature flag change"),

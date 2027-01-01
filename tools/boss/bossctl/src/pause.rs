@@ -4,12 +4,16 @@
 //! must carry (see [`boss_protocol::PauseReason`] at the engine layer).
 
 use anyhow::{Result, bail};
+use boss_client::RpcCallError;
 use boss_protocol::{
     CoordinatorConfigStatus, CoordinatorsConfigSnapshot, DRIVER_QUOTA_EXHAUSTED_ISSUE_KIND, DispatchPauseScope,
     EngineHealthIssue, EngineHealthReport, FailureStreakPhase, SpawnFailureStreak, rpc,
 };
 
 use super::{PauseArg, PauseSystem, connect, typed_rpc_reply};
+
+const ALL_SPAWNS_UNCONFIRMED: &str = "engine did not confirm an operator all_spawns pause; \
+     update the running engine and retry --all-spawns, then verify with dispatch state";
 
 /// Require an operator-supplied `--reason` before `bossctl pause`
 /// actually pauses anything. `Command::Pause::reason` stays
@@ -130,18 +134,32 @@ async fn set_dispatch_paused_raw(
 ) -> Result<DispatchPauseState> {
     let paused = reason.is_some();
     let mut client = connect(socket_path).await?;
-    let response = typed_rpc_reply(
+    let require_all_spawns = paused && scope == DispatchPauseScope::AllSpawns;
+    set_dispatch_paused_from_call(
         client
             .call(rpc::SetDispatchPaused {
                 paused,
                 reason,
-                scope: (paused && scope == DispatchPauseScope::AllSpawns).then_some(scope),
+                scope: require_all_spawns.then_some(scope),
             })
             .await,
-        "sending SetDispatchPaused",
-        "SetDispatchPaused",
-    )?;
-    validate_dispatch_pause_reply(response, paused && scope == DispatchPauseScope::AllSpawns)
+        require_all_spawns,
+    )
+}
+
+/// Map a SetDispatchPaused wire result. An all-spawns pause that the engine
+/// does not confirm — Error, WorkError, a worker-tier denial, or any other
+/// non-DispatchStateResult reply — keeps the previous recovery advice.
+/// Transport errors and non-all-spawns replies stay on the typed-RPC path.
+pub(super) fn set_dispatch_paused_from_call(
+    result: Result<rpc::replies::DispatchStateResult, RpcCallError>,
+    require_all_spawns: bool,
+) -> Result<DispatchPauseState> {
+    let response = match result {
+        Err(RpcCallError::Reply(_)) if require_all_spawns => bail!("{ALL_SPAWNS_UNCONFIRMED}"),
+        other => typed_rpc_reply(other, "sending SetDispatchPaused", "SetDispatchPaused")?,
+    };
+    validate_dispatch_pause_reply(response, require_all_spawns)
 }
 
 pub(super) fn validate_dispatch_pause_reply(
@@ -153,9 +171,7 @@ pub(super) fn validate_dispatch_pause_reply(
             && response.scope == Some(DispatchPauseScope::AllSpawns)
             && response.origin.as_deref() == Some("operator"))
     {
-        bail!(
-            "engine did not confirm an operator all_spawns pause; update the running engine and retry --all-spawns, then verify with dispatch state"
-        );
+        bail!("{ALL_SPAWNS_UNCONFIRMED}");
     }
     Ok(DispatchPauseState::from_reply(response))
 }

@@ -373,10 +373,7 @@ async fn resolve_execution_id(client: &mut BossClient, agent: &str, states: &[Li
         Err(err) => {
             if agent.starts_with("run_") {
                 let response = client.call(rpc::GetRun { id: agent.to_owned() }).await;
-                return match typed_rpc_reply(response, "sending GetRun", "run lookup") {
-                    Ok(reply) => Ok(reply.run.execution_id),
-                    Err(error) => Err(error),
-                };
+                return typed_rpc_reply(response, "sending GetRun", "run lookup").map(|reply| reply.run.execution_id);
             }
             let hosted = fetch_hosted_pane_statuses(client).await?;
             if let Some(pane) = resolve_hosted_pane_ref(agent, &hosted)? {
@@ -419,18 +416,16 @@ pub(crate) async fn agents_prompt(
         launch,
         prompt,
     } = reply;
-    {
-        print!(
-            "{}",
-            prompt_text(
-                &execution_id,
-                requested_launch,
-                state,
-                launch.as_ref(),
-                prompt.as_deref(),
-                json
-            )
-        );
-        Ok(())
-    }
+    print!(
+        "{}",
+        prompt_text(
+            &execution_id,
+            requested_launch,
+            state,
+            launch.as_ref(),
+            prompt.as_deref(),
+            json
+        )
+    );
+    Ok(())
 }

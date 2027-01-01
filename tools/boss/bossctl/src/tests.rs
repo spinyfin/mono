@@ -1,5 +1,5 @@
 use super::*;
-use boss_protocol::{DispatchPauseScope, WorkerActivity};
+use boss_protocol::{DispatchPauseScope, WorkerActivity, WorkerTierDenial, WorkerTierDenialReason};
 
 #[test]
 fn clear_predecessor_requires_explicit_discard_opt_in() {
@@ -1018,6 +1018,56 @@ fn all_spawns_mutation_requires_explicit_operator_acknowledgment() {
         origin: Some("operator".into()),
     };
     assert!(pause::validate_dispatch_pause_reply(reply, true).is_ok());
+}
+
+#[test]
+fn all_spawns_error_or_denial_reply_keeps_confirmation_message() {
+    const EXPECTED: &str = "engine did not confirm an operator all_spawns pause; update the running engine and retry --all-spawns, then verify with dispatch state";
+    let replies = [
+        FrontendEvent::Error {
+            message: "unknown request".into(),
+        },
+        FrontendEvent::WorkError {
+            message: "older engine has no all_spawns scope".into(),
+        },
+        FrontendEvent::WorkerTierDenied {
+            denial: WorkerTierDenial::closed("SetDispatchPaused", WorkerTierDenialReason::CoordinatorOnly),
+        },
+    ];
+    for event in replies {
+        let err = match pause::set_dispatch_paused_from_call(Err(RpcCallError::Reply(Box::new(event))), true) {
+            Err(err) => err,
+            Ok(_) => panic!("expected all-spawns wire refusal to fail"),
+        };
+        assert_eq!(err.to_string(), EXPECTED);
+    }
+
+    let default_err = match pause::set_dispatch_paused_from_call(
+        Err(RpcCallError::Reply(Box::new(FrontendEvent::Error {
+            message: "unknown request".into(),
+        }))),
+        false,
+    ) {
+        Err(err) => err,
+        Ok(_) => panic!("expected default-scope error reply to fail"),
+    };
+    assert!(
+        default_err
+            .to_string()
+            .contains("engine rejected SetDispatchPaused: unknown request"),
+        "{default_err}"
+    );
+
+    let transport_err = match pause::set_dispatch_paused_from_call(
+        Err(RpcCallError::Transport(anyhow::anyhow!("connection reset"))),
+        true,
+    ) {
+        Err(err) => err,
+        Ok(_) => panic!("expected transport error to fail"),
+    };
+    let transport = format!("{transport_err:#}");
+    assert!(transport.contains("sending SetDispatchPaused"), "{transport}");
+    assert!(transport.contains("connection reset"), "{transport}");
 }
 
 #[test]

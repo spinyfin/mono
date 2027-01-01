@@ -407,38 +407,36 @@ pub async fn probe_status(socket_path: &Option<String>, json: bool, probe_id: St
             other => bail!("engine returned unexpected response: {other:?}"),
         },
     };
-    {
-        if json {
-            println!(
-                "{}",
-                probe_status_json(&returned, &run_id, state, urgent, detail.as_deref(), submitted, resumed)
-            );
-        } else {
-            let urgency = if urgent { " urgent" } else { "" };
-            println!(
-                "{returned}:{urgency} run={run_id} state={} safe_to_reissue={}",
-                state.as_str(),
-                state.is_safe_to_reissue(),
-            );
-            if let Some(detail) = detail.as_deref() {
-                println!("  {detail}");
-            }
-            if let Some(submitted) = submitted {
-                println!(
-                    "  submitted={submitted} resumed={}",
-                    resumed.map(boss_protocol::ProbeResumeEvidence::as_str).unwrap_or("n/a"),
-                );
-            }
+    if json {
+        println!(
+            "{}",
+            probe_status_json(&returned, &run_id, state, urgent, detail.as_deref(), submitted, resumed)
+        );
+    } else {
+        let urgency = if urgent { " urgent" } else { "" };
+        println!(
+            "{returned}:{urgency} run={run_id} state={} safe_to_reissue={}",
+            state.as_str(),
+            state.is_safe_to_reissue(),
+        );
+        if let Some(detail) = detail.as_deref() {
+            println!("  {detail}");
         }
-        // The read succeeded, so this exits 0 whatever the state is —
-        // `delivered` / `state=` carry the judgement. Terminal/unproven
-        // states still warrant a warning, on stderr so it does not corrupt
-        // `--json` stdout.
-        if let Some(warning) = probe_status_warning(&returned, state) {
-            eprintln!("{warning}");
+        if let Some(submitted) = submitted {
+            println!(
+                "  submitted={submitted} resumed={}",
+                resumed.map(boss_protocol::ProbeResumeEvidence::as_str).unwrap_or("n/a"),
+            );
         }
-        Ok(())
     }
+    // The read succeeded, so this exits 0 whatever the state is —
+    // `delivered` / `state=` carry the judgement. Terminal/unproven
+    // states still warrant a warning, on stderr so it does not corrupt
+    // `--json` stdout.
+    if let Some(warning) = probe_status_warning(&returned, state) {
+        eprintln!("{warning}");
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -948,46 +948,44 @@ pub(crate) async fn review_start(
         batch_execution_ids,
         already_active,
     } = reply;
-    {
-        if json {
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string(&serde_json::json!({
+                "execution": &execution,
+                "work_item_id": &work_item_id,
+                "pr_url": &pr_url,
+                "batch_id": &batch_id,
+                "batch_generation": &batch_generation,
+                "batch_execution_ids": &batch_execution_ids,
+                "already_active": already_active,
+            }))
+            .expect("response serializes")
+        );
+    } else if let (Some(batch_id), Some(batch_generation)) = (batch_id, batch_generation) {
+        if already_active {
             println!(
-                "{}",
-                serde_json::to_string(&serde_json::json!({
-                    "execution": &execution,
-                    "work_item_id": &work_item_id,
-                    "pr_url": &pr_url,
-                    "batch_id": &batch_id,
-                    "batch_generation": &batch_generation,
-                    "batch_execution_ids": &batch_execution_ids,
-                    "already_active": already_active,
-                }))
-                .expect("response serializes")
+                "re-evaluated existing review batch {batch_id} (generation {batch_generation}); \
+                 eligible pending members queued for dispatch"
             );
-        } else if let (Some(batch_id), Some(batch_generation)) = (batch_id, batch_generation) {
-            if already_active {
-                println!(
-                    "re-evaluated existing review batch {batch_id} (generation {batch_generation}); \
-                     eligible pending members queued for dispatch"
-                );
-            } else {
-                println!(
-                    "admitted review batch {batch_id} (generation {batch_generation}) - {} reviewers",
-                    batch_execution_ids.len()
-                );
-            }
-            println!("  work item: {work_item_id}");
-            println!("  pr url:    {pr_url}");
-            for execution_id in &batch_execution_ids {
-                println!("  execution: {execution_id}");
-            }
         } else {
-            println!("re-enqueued review for PR #{pr_number}");
-            println!("  work item: {work_item_id}");
-            println!("  pr url:    {pr_url}");
-            println!("  execution: {}  [{}]", execution.id, execution.status);
+            println!(
+                "admitted review batch {batch_id} (generation {batch_generation}) - {} reviewers",
+                batch_execution_ids.len()
+            );
         }
-        Ok(())
+        println!("  work item: {work_item_id}");
+        println!("  pr url:    {pr_url}");
+        for execution_id in &batch_execution_ids {
+            println!("  execution: {execution_id}");
+        }
+    } else {
+        println!("re-enqueued review for PR #{pr_number}");
+        println!("  work item: {work_item_id}");
+        println!("  pr url:    {pr_url}");
+        println!("  execution: {}  [{}]", execution.id, execution.status);
     }
+    Ok(())
 }
 
 #[derive(Debug, PartialEq, Eq)]
