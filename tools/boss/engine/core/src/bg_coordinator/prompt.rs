@@ -423,6 +423,8 @@ pub fn compose_turn_prompt(
     );
     let base_instruction = if event.trigger_kind == boss_protocol::GatekeeperTriggerKind::DeferredScope {
         boss_work_db::deferred_scope_triage::GUIDANCE
+    } else if event.trigger_kind == boss_protocol::GatekeeperTriggerKind::RequiredHumanSetup {
+        boss_work_db::human_setup::GUIDANCE
     } else if event.trigger_kind == boss_protocol::GatekeeperTriggerKind::CandidateReview {
         boss_work_db::candidate_review::GUIDANCE
     } else if event.trigger_kind == boss_protocol::GatekeeperTriggerKind::ProjectPlanReview {
@@ -477,6 +479,7 @@ pub fn compose_turn_prompt(
         event.trigger_kind,
         boss_protocol::GatekeeperTriggerKind::DeferredScope
             | boss_protocol::GatekeeperTriggerKind::CandidateReview
+            | boss_protocol::GatekeeperTriggerKind::RequiredHumanSetup
             | boss_protocol::GatekeeperTriggerKind::ProjectPlanReview
             | boss_protocol::GatekeeperTriggerKind::FollowupProposals
     );

@@ -29,7 +29,11 @@ boss_feature_flags::declare_flags! {
     };
 }
 
-pub const ENGINE_DECLARATIONS: &[FlagDeclaration] = &[FLAG_DECLARATION, boss_experiments::FLAG_DECLARATION];
+pub const ENGINE_DECLARATIONS: &[FlagDeclaration] = &[
+    FLAG_DECLARATION,
+    boss_experiments::FLAG_DECLARATION,
+    boss_work_db::human_setup::FLAG_DECLARATION,
+];
 
 /// Legacy ordering is preserved; new declarations follow in joined-slice order.
 pub static ENGINE_FLAGS: LazyLock<Vec<FeatureFlagSpec>> = LazyLock::new(|| {

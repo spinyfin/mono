@@ -318,6 +318,15 @@ impl WorkDb {
                 "Deferred scope can only be changed through its recorded triage verdict.",
             ));
         }
+        if event.trigger_kind == boss_protocol::GatekeeperTriggerKind::RequiredHumanSetup
+            && kind != GatekeeperActionKind::WriteNotes
+            && (kind != GatekeeperActionKind::ResolveEvent || detail.get("verdict").is_none())
+        {
+            return Err(refuse(
+                GatekeeperRefusal::Scope,
+                "Required human setup can only change through its recorded review verdict.",
+            ));
+        }
         if event.trigger_kind == boss_protocol::GatekeeperTriggerKind::CandidateReview
             && kind != GatekeeperActionKind::WriteNotes
             && (!matches!(

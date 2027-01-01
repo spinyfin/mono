@@ -1509,6 +1509,12 @@ impl ServerState {
                 .is_enabled(boss_feature_flags::HUMAN_GATE_QUESTION_GUARD_FLAG)
                 .to_string(),
         )?;
+        work_db.set_metadata(
+            boss_work_db::human_setup::REQUIRED_HUMAN_SETUP_TASKS.name,
+            &feature_flags
+                .is_enabled(&boss_work_db::human_setup::REQUIRED_HUMAN_SETUP_TASKS)
+                .to_string(),
+        )?;
         work_db.set_review_waiting_on_person_in_ready(
             feature_flags.is_enabled(boss_feature_flags::REVIEW_WAITING_ON_PERSON_IN_READY_FLAG),
         )?;

@@ -1337,6 +1337,43 @@ fn payload_for_blocked_pins_wire_shape() {
 }
 
 #[test]
+fn required_human_setup_file_is_validated_and_carried_with_a_blocked_gap() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("setup.json");
+    let setup = serde_json::json!({
+        "action": "Enable distribution signing", "nonfunctional_without": "Releases cannot be signed",
+        "human_only_reason": "Only the account owner can export the credential",
+        "steps": ["Sign in and export the distribution credential", "Store the credential in Buildkite"],
+        "before_merge": "The credential can be created before merge", "completion": "Buildkite has the signing credential"
+    });
+    std::fs::write(&path, setup.to_string()).unwrap();
+    let args = [
+        "deferred-scope",
+        "--category",
+        "blocked",
+        "--blocker-kind",
+        "credentials",
+        "--summary",
+        "Distribution setup",
+        "--reason",
+        "Owner account needed",
+        "--unblock",
+        "Export signing credential",
+        "--human-setup-file",
+        path.to_str().unwrap(),
+    ];
+    let (_, payload, _) = payload_for(command_for(&args)).unwrap();
+    assert_eq!(payload["human_setup"]["steps"], setup["steps"]);
+    std::fs::write(&path, r#"{"action":"Verify the release"}"#).unwrap();
+    assert!(
+        payload_for(command_for(&args))
+            .unwrap_err()
+            .to_string()
+            .contains("invalid human setup")
+    );
+}
+
+#[test]
 fn payload_for_deferred_scope_pins_wire_shape() {
     let (kind, payload, _) = payload_for(command_for(&[
         "deferred-scope",

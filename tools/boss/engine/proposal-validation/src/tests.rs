@@ -534,6 +534,25 @@ fn deferred_scope_rejects_an_embedded_newline_in_summary_or_reason() {
 }
 
 #[test]
+fn required_human_setup_requires_blocked_scope_and_complete_instructions() {
+    let setup = json!({
+        "action": "Enable signing", "nonfunctional_without": "Uploads cannot be signed",
+        "human_only_reason": "The account owner exports the key", "steps": ["Export the key"],
+        "before_merge": "Export before merge", "completion": "The signing key is configured"
+    });
+    let mut payload = json!({"category": "blocked", "blocker_kind": "credentials",
+        "unblock_condition": "Export signing key", "summary": "Signing setup", "reason": "Owner login required", "human_setup": setup});
+    let canonical = ok(ProposalKind::DeferredScope, payload.clone());
+    let parsed: DeferredScopeProposalPayload = serde_json::from_str(&canonical).unwrap();
+    assert_eq!(parsed.human_setup.unwrap().action, "Enable signing");
+    payload["human_setup"]["steps"] = json!([]);
+    assert!(message_for(&errs(ProposalKind::DeferredScope, payload.clone()), "human_setup").contains("checklist"));
+    payload["human_setup"]["steps"] = json!(["Export the key"]);
+    payload["category"] = json!("later");
+    assert!(message_for(&errs(ProposalKind::DeferredScope, payload), "human_setup").contains("blocked capability gap"));
+}
+
+#[test]
 fn deferred_scope_requires_explicit_category_and_validates_blocked_fields() {
     let missing_category = errs(
         ProposalKind::DeferredScope,

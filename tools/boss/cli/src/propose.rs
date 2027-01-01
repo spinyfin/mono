@@ -539,10 +539,16 @@ struct DeferredScopeExplanationSource {
 
 #[derive(Debug, Clone, Args)]
 pub(crate) struct DeferredScopeArgs {
+    /// JSON required human setup: action, nonfunctional_without, human_only_reason,
+    /// steps, before_merge, completion, and optional waiting_work_items.
+    #[arg(long)]
+    human_setup_file: Option<PathBuf>,
+
     /// Required classification: `later` (coherent, worker-executable later work,
     /// stored as a candidate for reviewer triage) or `blocked` (prevented here
     /// by missing access, credentials, hardware/environment, an owner decision,
-    /// or another external constraint; never creates a work item).
+    /// or another external constraint; recorded as a gap, with required human
+    /// setup reviewed before a human task can be created).
     #[arg(long, value_enum)]
     category: DeferredScopeCategoryArg,
 
@@ -1671,7 +1677,26 @@ fn deferred_scope_payload_from_args(
         OperatorQuestion,
     };
 
+    let proposed_outcome = proposed_outcome_from_args(&args)?;
+    let human_setup = args
+        .human_setup_file
+        .map(|path| {
+            let value = read_json_object_file("human setup", path)?;
+            let setup: boss_protocol::RequiredHumanSetup = serde_json::from_value(value)
+                .map_err(|error| CliError::usage(format!("invalid human setup: {error}")))?;
+            setup.validate().map_err(CliError::usage)?;
+            Ok::<_, CliError>(setup)
+        })
+        .transpose()?;
     let category = DeferredScopeCategory::from(args.category);
+    if human_setup.is_some()
+        && (category != DeferredScopeCategory::Blocked
+            || matches!(args.blocker_kind, Some(DeferredScopeBlockerKindArg::OwnerDecision)))
+    {
+        return Err(CliError::usage(
+            "--human-setup-file requires a blocked capability gap, not an owner decision",
+        ));
+    }
     let raw_explanation = match (
         args.explanation_source.explanation.as_slice(),
         args.explanation_source.explanation_file.as_ref(),
@@ -1688,7 +1713,6 @@ fn deferred_scope_payload_from_args(
         || !args.dispositions.is_empty()
         || raw_explanation.is_some();
 
-    let proposed_outcome = proposed_outcome_from_args(&args)?;
     if category == DeferredScopeCategory::Blocked && proposed_outcome.is_some() {
         return Err(CliError::usage(
             "--outcome and follow-up flags only apply when --category is later",
@@ -1703,6 +1727,7 @@ fn deferred_scope_payload_from_args(
                 ));
             }
             Ok(DeferredScopeProposalPayload {
+                human_setup,
                 category: Some(category),
                 blocker_kind: None,
                 finding: args.finding,
@@ -1781,6 +1806,7 @@ fn deferred_scope_payload_from_args(
             };
 
             Ok(DeferredScopeProposalPayload {
+                human_setup,
                 category: Some(category),
                 blocker_kind: Some(blocker_kind),
                 finding: args.finding,

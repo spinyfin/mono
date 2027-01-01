@@ -554,6 +554,9 @@ impl std::str::FromStr for DeferredScopeBlockerKind {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, bon::Builder)]
 #[builder(on(String, into))]
 pub struct DeferredScopeProposalPayload {
+    /// Optional required setup for background human-task review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_setup: Option<crate::RequiredHumanSetup>,
     /// Classified later/blocked routing. Absent on historical owner-gate
     /// payloads, which still take the major-deferral question or follow-up path.
     #[serde(default, skip_serializing_if = "Option::is_none")]

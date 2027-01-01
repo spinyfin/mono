@@ -65,6 +65,11 @@ to produce numbers.
 does not take effect on deploy (a default-off flag, per-environment config,
 unscheduled task, missing capability, or other human action), state that it
 ships inert, the specific action that makes it live, and who can take it.
+Required human-only setup must also be proposed with `"$BOSS_BIN" propose deferred-scope`
+`--category blocked --human-setup-file <JSON file>`; the PR body alone is insufficient.
+State what cannot function, why only a person can act, a finite checklist, what can
+happen before merge, and completion criteria. Never create human work for verifying,
+testing, reviewing, measurements, screenshots, merging, or optional improvements.
 Treat this as disclosure, not an approval step or merge gate.
 - A final response alone does not declare completion. When a done declaration is required, complete all PR verification first, then make the done declaration your last tool call.
 - Confirm the published PR contains your commit: `"$CUBE_BIN" pr update` prints

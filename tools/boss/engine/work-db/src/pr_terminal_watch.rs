@@ -271,6 +271,9 @@ impl WorkDb {
     /// The PR is the one stamped on the revision, or the root's when the
     /// revision carries none. A chain with no resolvable PR is not listed:
     /// there is nothing to probe.
+    ///
+    /// Also lists, with no revision to settle, a terminal or deleted root's PR
+    /// that still has an open required setup task.
     pub fn list_orphaned_in_review_revision_chains(&self) -> Result<Vec<OrphanedRevisionChain>> {
         // The walk joins parents without a tombstone filter, so a deleted
         // root is still resolved; a missing parent row ends the walk on the
@@ -282,7 +285,7 @@ impl WorkDb {
                AND t.kind = 'revision'
                AND (t.status = 'in_review' OR ({delivered_held}))"
         ));
-        self.query_vec(
+        let mut chains = self.query_vec(
             &format!(
                 "{walk}
              SELECT DISTINCT roots.cycle_root_id,
@@ -305,7 +308,13 @@ impl WorkDb {
                     pr_url: row.get(2)?,
                 })
             },
-        )
+        )?;
+        for watch in crate::human_setup_resolution::unwatched_setup_prs(&*self.connect()?)? {
+            if !chains.contains(&watch) {
+                chains.push(watch);
+            }
+        }
+        Ok(chains)
     }
 
     /// Move the `in_review` revisions of an orphaned chain to `done` because

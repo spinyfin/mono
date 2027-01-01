@@ -213,6 +213,13 @@ pub struct GatekeeperSplitPlan {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
 pub enum GatekeeperResolution {
+    /// Accept a required manual setup, or reject it with the audited outcome reason.
+    RequiredHumanSetup {
+        /// None rejects. Acceptance requires a complete, reviewed setup.
+        setup: Option<Box<crate::RequiredHumanSetup>>,
+        #[serde(default)]
+        existing_task_id: Option<String>,
+    },
     FleetEpisode {
         decision: FleetReviewDecision,
     },
@@ -664,6 +671,7 @@ pub enum GatekeeperTriggerKind {
     FollowupProposals,
     DeferredScope,
     CandidateReview,
+    RequiredHumanSetup,
     ProjectPlanReview,
 }
 
@@ -681,6 +689,7 @@ impl GatekeeperTriggerKind {
         Self::FollowupProposals,
         Self::DeferredScope,
         Self::CandidateReview,
+        Self::RequiredHumanSetup,
         Self::ProjectPlanReview,
     ];
 
@@ -698,6 +707,7 @@ impl GatekeeperTriggerKind {
             Self::FollowupProposals => "followup_proposals",
             Self::DeferredScope => "deferred_scope",
             Self::CandidateReview => "candidate_review",
+            Self::RequiredHumanSetup => "required_human_setup",
             Self::ProjectPlanReview => "project_plan_review",
         }
     }
@@ -737,6 +747,7 @@ impl std::str::FromStr for GatekeeperTriggerKind {
             "followup_proposals" => Ok(Self::FollowupProposals),
             "deferred_scope" => Ok(Self::DeferredScope),
             "candidate_review" => Ok(Self::CandidateReview),
+            "required_human_setup" => Ok(Self::RequiredHumanSetup),
             "project_plan_review" => Ok(Self::ProjectPlanReview),
             other => Err(format!("unknown gatekeeper trigger_kind `{other}`")),
         }

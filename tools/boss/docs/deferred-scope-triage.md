@@ -17,7 +17,50 @@ explicit `--category`:
   Requires `--blocker-kind` and `--unblock`. The engine records an
   `origin_gaps` row (and one compact decision request on the origin for
   `owner-decision` blockers) without creating any work item, candidate, or
-  execution.
+  execution at intake. Non-decision gaps are also reviewed for strictly
+  required human setup once their implementation PR is known.
+
+## Required human setup
+
+A PR that cannot function until a person completes setup must propose that
+setup, not merely say it ships inert. Add `--human-setup-file <path>` to a
+blocked deferred-scope proposal. Its JSON contains `action`,
+`nonfunctional_without`, `human_only_reason`, `steps` (a checklist array),
+`before_merge`, `completion`, and optional `waiting_work_items` (selectors
+for existing work that cannot succeed before setup).
+
+The background coordinator checks the PR, project plan and existing human
+tasks. It accepts only finite actions necessary to make the delivered work
+function that an agent cannot perform with its access. Signing in, accepting
+terms, exporting a credential, buying something or touching a device can
+qualify. Verification, tests, review, measurement, screenshots, monitoring,
+merging and optional improvements never justify a human task. Uncertainty
+means rejection with a recorded reason; the original gap remains.
+
+`boss gatekeeper resolve --outcome required-human-setup --verdict accept`
+requires a reviewed `--human-setup-file`. `--existing-task` merges into an
+open human task in the same project, including one already in the plan.
+Otherwise an existing open setup for the PR is updated, or one human-driven
+task is created. A repeat preserves checklist progress and existing plan
+prose. Named dependent work waits on that task; completing it uses the normal
+human completion flow. No worker runs for setup. Closing the implementation
+PR without merging archives a task this feature created once no other live PR
+needs it. A task that already existed (such as a plan task) stays open and
+keeps gating its dependents; only the closed PR's generated section is removed.
+This also applies when the originating item is already done, archived or
+deleted. Reopening the PR puts its accepted setup back for review, which
+restores the task or section; the reopen is seen once the originating item is
+back in a status whose PR is watched. Setup already completed is not reopened.
+
+Reject with `--verdict reject`; both verdicts require the ordinary structured
+outcome (`--summary-file`) explaining the evidence. Old blocked reports can
+be reviewed without a setup file: the coordinator must recover complete
+instructions from the PR or reject them. Review uses the existing bounded
+retry mechanism and does not ask the owner a creation question.
+
+`required_human_setup_tasks` defaults on and can be disabled at runtime to
+restore gap-only recording and stop setup review and lifecycle changes.
+Review also requires `background_coordinator` to be enabled.
 
 Declarations without `--category` are rejected. Historical deferred-scope
 follow-up tasks (created before classification or converted from legacy

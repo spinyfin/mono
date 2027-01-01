@@ -208,6 +208,12 @@ impl GatekeeperTimeoutSweep {
             GatekeeperTriggerKind::FleetEpisode => self
                 .feature_flags
                 .is_enabled(boss_feature_flags::FLEET_EPISODE_REVIEW_FLAG),
+            GatekeeperTriggerKind::RequiredHumanSetup => {
+                self.feature_flags.is_enabled("background_coordinator")
+                    && self
+                        .feature_flags
+                        .is_enabled(&boss_work_db::human_setup::REQUIRED_HUMAN_SETUP_TASKS)
+            }
             GatekeeperTriggerKind::CandidateReview => {
                 self.feature_flags.is_enabled("background_coordinator")
                     && self.feature_flags.is_enabled("candidate_tasks")
@@ -387,6 +393,11 @@ impl GatekeeperTimeoutSweep {
                 && let Err(error) = self.work_db.enqueue_deferred_scope_reviews()
             {
                 tracing::warn!(%error, "Could not enqueue held deferred scope reviews");
+            }
+            if self.is_feature_enabled(GatekeeperTriggerKind::RequiredHumanSetup)
+                && let Err(error) = self.work_db.enqueue_required_human_setup_reviews()
+            {
+                tracing::warn!(%error, "Could not enqueue required human setup reviews");
             }
             if self.is_ordinary_candidate_review_active() {
                 if let Err(error) = self.work_db.enqueue_candidate_reviews() {

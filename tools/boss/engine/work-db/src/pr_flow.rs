@@ -2285,14 +2285,15 @@ impl WorkDb {
         let Some(task) = query_task(&tx, work_item_id)? else {
             return Ok(None);
         };
+        self.archive_human_setup_for_closed_pr_in_tx(&tx, &mut pending, &task, pr_url)?;
         if task.deleted_at.is_some() {
             resolve_attention_kind_in_tx(&tx, work_item_id, WORKSPACE_POSITIONING_REFUSED)?;
-            tx.commit()?;
+            commit_and_publish(tx, pending, self.event_bus())?;
             return Ok(None);
         }
         if task.status == TaskStatus::Done || task.status == TaskStatus::Archived {
             resolve_attention_kind_in_tx(&tx, work_item_id, WORKSPACE_POSITIONING_REFUSED)?;
-            tx.commit()?;
+            commit_and_publish(tx, pending, self.event_bus())?;
             return Ok(None);
         }
         // Human-driven rows close only via the human complete ritual —
@@ -2304,11 +2305,13 @@ impl WorkDb {
                 %pr_url,
                 "mark_chore_pr_closed_unmerged: skipping human-driven row — only `boss task complete --summary` closes it",
             );
+            commit_and_publish(tx, pending, self.event_bus())?;
             return Ok(None);
         }
         // An `active` row with an unfinished writer belongs to that run; do
         // not retire it underneath it.
         if task.status == TaskStatus::Active && super::pr_terminal_watch::has_unfinished_writer_in_tx(&tx, &task.id)? {
+            commit_and_publish(tx, pending, self.event_bus())?;
             return Ok(None);
         }
         let now = now_string();

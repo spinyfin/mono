@@ -169,7 +169,7 @@ impl WorkDb {
         let mut events = self.query_vec(
             &format!(
                 "{GATEKEEPER_EVENT_SELECT} WHERE state IN ('queued', 'evaluating')
-             ORDER BY (trigger_kind IN ('followup_proposals', 'deferred_scope', 'candidate_review')), created_at, id"
+             ORDER BY (trigger_kind IN ('followup_proposals', 'deferred_scope', 'candidate_review', 'required_human_setup')), created_at, id"
             ),
             [],
             map_gatekeeper_event,

@@ -1747,6 +1747,16 @@ async fn sweep_one_inner(
     // the columns stay fresh even when no status transition fired.
     // Merged / closed-unmerged probes are skipped — the row will
     // transition away from `in_review` and the indicators become moot.
+    if !matches!(probe_result.state, PrLifecycleState::ClosedUnmerged)
+        && let Err(err) = work_db.reopen_required_human_setup_pr(&candidate.product_id, &candidate.pr_url)
+    {
+        tracing::warn!(
+            work_item_id = %candidate.work_item_id,
+            pr_url = %candidate.pr_url,
+            ?err,
+            "merge poller: failed to restore required setup for reopened PR",
+        );
+    }
     if let PrLifecycleState::Open(open) = &probe_result.state {
         if let Err(err) = work_db.clear_pr_review_guide_terminal_observation(&candidate.work_item_id, &candidate.pr_url)
         {

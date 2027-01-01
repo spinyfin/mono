@@ -1179,11 +1179,27 @@ pub(crate) fn deferred_scope_directive() -> String {
        files nothing, so never write that a follow-up exists or will start.\n\
      - `--category blocked`: work this run could not perform because of missing access, \
        credentials, hardware/environment, an owner-only decision, or another external constraint. \
-       Never creates a task or candidate; requires `--blocker-kind \
+       Records a gap; required human setup is reviewed before any task is created. Requires `--blocker-kind \
        <access|credentials|hardware-environment|owner-decision|other>` and `--unblock \
        \"<what unblocks it>\"`. When `--blocker-kind owner-decision`, also attach one compact \
        structured question (`--question`, `--answer-type <yes-no|multiple-choice>`, and \
        `--explanation-file`).\n\n\
+     **Required manual setup:** if a PR ships switched off or incomplete because a person must act, \n\
+     propose it using `deferred-scope --category blocked --blocker-kind credentials` (or access, \n\
+     hardware-environment, other) with `--human-setup-file /absolute/path/setup.json`, as well as \n\
+     `--summary`, `--reason`, and `--unblock`. Do not leave it only in the PR body. The JSON fields \n\
+     are `action`, `nonfunctional_without` (what stays broken or switched off), `human_only_reason`, \n\
+     `steps` (one checklist array), `before_merge`, `completion`, and optional `waiting_work_items` \n\
+     (existing item selectors). All text fields and the checklist must be nonempty.\n\
+     The bar is high: without the action the work cannot function or be completed; only a person \n\
+     can do it (sign in, accept terms, create/export credentials, buy something, touch a device); \n\
+     and it is a specific action with a clear end. If an agent has access, the agent does it. \n\
+     Never propose a human task for verification, testing, reviewing, trying it out, watching \n\
+     results, measurements, screenshots, deciding later, merging a PR, or optional improvements. \n\
+     A check may finish required setup but never justify the task. One setup is one task with \n\
+     a checklist. Name only existing work that cannot succeed until setup is complete. Each \n\
+     report is checked against this bar: uncertainty is rejected with a reason, and accepted \n\
+     reports create or update the human task in the same project. Submission does not mean a task exists.\n\n\
      Examples:\n\n\
      ```\n\
      \"$BOSS_BIN\" propose deferred-scope --category later --summary \"wiring for the third data source\" --reason \"separate ingestion pipeline; kept out of this wiring-only PR\" --outcome file --follow-up-title \"Wire up the third data source\" --follow-up-description \"Connect the third data source to the ingestion pipeline and cover it with tests.\" --fits-one-pr yes\n\

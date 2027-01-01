@@ -1411,7 +1411,10 @@ fn apply_deferred_scope(
                 | crate::origin_gaps::OriginGapIntakeOutcome::Existing(gap) => gap,
             };
             crate::stage_task_board_change(&mut pending_events, tx, &gap.origin_task_id)?;
-            let reason = if blocker_kind == crate::origin_gaps::BlockerKind::OwnerDecision {
+            let setup_review = crate::human_setup::record_in_tx(tx, &gap, payload.human_setup.as_ref())?;
+            let reason = if setup_review {
+                "Recorded blocked gap for required human setup review; no task is created before acceptance"
+            } else if blocker_kind == crate::origin_gaps::BlockerKind::OwnerDecision {
                 "Recorded blocked gap with an owner decision request on the origin; no task created"
             } else {
                 "Recorded blocked capability gap on the origin; no task created"
