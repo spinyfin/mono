@@ -178,10 +178,6 @@ fn live_review_takes_precedence_over_previous_skip_and_cycle_attention() {
         db.get_task_runtime(&id).unwrap().dispatch_wait_reason.as_deref(),
         Some("review_batch")
     );
-    assert_eq!(
-        db.get_task_runtime(&id).unwrap().dispatch_wait_reason.as_deref(),
-        Some("review_batch")
-    );
 }
 
 fn skip_batch_input(root_id: &str, target_sha: &str) -> crate::ReviewBatchCreateInput {
@@ -684,12 +680,13 @@ fn skip_evidence_is_recorded_without_a_merge_request_or_enabled_settlement() {
         Some("trivial_diff")
     );
     assert_eq!(db.review_skip_reason(&id, "other").unwrap(), None);
-    db.record_skip_review_verdict_with_reason(
+    db.record_settled_review_skip(
         &execution,
         &id,
         Some("legacy"),
         REVIEW_GATE_OUTCOME_SKIPPED_NOOP,
-        "pure_rebase",
+        None,
+        Some("pure_rebase"),
     )
     .unwrap();
     assert_eq!(

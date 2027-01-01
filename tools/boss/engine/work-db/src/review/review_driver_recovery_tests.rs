@@ -508,10 +508,8 @@ fn explicit_cancel_with_a_completed_report_drops_the_member_and_finishes() {
     let db = database();
     let batch = batch(&db);
     report(&db, &batch, serde_json::json!([]));
-    // Codex already reported; the remaining unreported members must be held or
-    // cancelled so cancel's recovery reconcile can finish the batch.
+    // Keep Claude available so cancellation cannot finish the batch yet.
     hold(&db, "agy", Some(4 * 86400));
-    hold(&db, "claude", Some(4 * 86400));
     let before = agy_slot(&db, &batch);
     db.cancel_execution_with_provenance(
         before.execution_id.as_ref().unwrap(),
@@ -520,6 +518,22 @@ fn explicit_cancel_with_a_completed_report_drops_the_member_and_finishes() {
         Default::default(),
     )
     .unwrap();
+    assert_eq!(agy_slot(&db, &batch).status, ReviewBatchMemberStatus::Pending);
+    assert_eq!(
+        db.review_batch(&batch.id).unwrap().unwrap().status,
+        ReviewBatchStatus::Collecting
+    );
+    hold(&db, "claude", Some(4 * 86400));
+    let mut conn = db.connect().unwrap();
+    let tx = conn.transaction().unwrap();
+    let mut pending = crate::PendingEvents::new();
+    assert!(super::super::review_driver_completion::finish_if_all_held(&tx, &batch, &mut pending).unwrap());
+    assert!(!pending.into_events().iter().any(|event| matches!(
+        event,
+        boss_event_bus::Event::ExecutionTerminal { execution_id, .. }
+            if Some(execution_id) == before.execution_id.as_ref()
+    )));
+    tx.commit().unwrap();
     let after = agy_slot(&db, &batch);
     assert_eq!(after.status, ReviewBatchMemberStatus::Failed);
     assert!(has_event(&db.connect().unwrap(), &after, "dropped").unwrap());

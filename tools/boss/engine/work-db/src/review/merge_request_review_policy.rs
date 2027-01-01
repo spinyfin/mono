@@ -8,9 +8,6 @@
 
 use crate::*;
 
-/// An active merge request always authorises a current-head pre-merge review.
-pub(crate) const ENABLED_SQL: &str = "1";
-
 /// SQL boolean over a cycle-root id expression (`cycle_root_expr`) and an
 /// optional head SHA expression (`head_expr`): true when `cycle_root_expr` has
 /// an active standing merge request whose next step requires pre-merge AI
@@ -34,8 +31,7 @@ pub(crate) fn authorizes_head_review_sql(cycle_root_expr: &str, head_expr: Optio
         None => "AND COALESCE(mr_intent.reason, '') != 'waiting_for_checks'".to_owned(),
     };
     format!(
-        "({ENABLED_SQL}
-          AND EXISTS (
+        "(EXISTS (
               SELECT 1 FROM tasks mr_root
               CROSS JOIN merge_intents mr_intent
                 ON mr_intent.work_item_id = mr_root.id AND mr_intent.status = '{active}'

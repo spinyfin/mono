@@ -27,7 +27,6 @@ impl DirectMergeExecutor for Executor {
                 "policy" => super::super::MergeFailure::BranchRules.into(),
                 "failed" => MergeFailure::FailedChecks.into(),
                 "other" => super::super::MergeFailure::Other.into(),
-                "ProbeUnavailable" => MergeFailure::ProbeUnavailable.into(),
                 "ProbeAccessDenied" => MergeFailure::ProbeAccessDenied.into(),
                 "IncompletePr" => MergeFailure::IncompletePr.into(),
                 "MissingHead" => MergeFailure::MissingHead.into(),
@@ -305,7 +304,6 @@ async fn readiness_without_a_live_request_never_merges() {
 #[tokio::test]
 async fn temporary_network_failure_preserves_approval_for_next_sweep() {
     for failure in [
-        "ProbeUnavailable",
         "ProbeAccessDenied",
         "IncompletePr",
         "MissingHead",
@@ -490,7 +488,6 @@ async fn unclassified_refusals_do_not_touch_automatic_merges() {
 #[tokio::test]
 async fn repeated_temporary_failures_pause_at_refusal_limit() {
     for failure in [
-        "ProbeUnavailable",
         "ProbeAccessDenied",
         "IncompletePr",
         "MissingHead",

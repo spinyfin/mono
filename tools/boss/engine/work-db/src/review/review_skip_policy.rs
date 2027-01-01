@@ -1,12 +1,6 @@
-//! Skipped-review settlement is always on: a recorded skip clears superseded
-//! admission waits and carries verified clean clearance to a no-op head.
+//! A recorded review skip clears superseded admission waits and carries verified
+//! clean clearance to a no-op head.
 use crate::*;
-
-pub(crate) const ENABLED_SQL: &str = "1";
-
-pub(crate) fn enabled(_conn: &Connection) -> Result<bool> {
-    Ok(true)
-}
 
 /// Evidence explaining why automatic review did not run.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

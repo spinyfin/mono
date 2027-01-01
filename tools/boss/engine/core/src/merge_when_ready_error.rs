@@ -97,7 +97,6 @@ merge_failures! {
     ReviewRequired => NotAConflict, "review_required",
     ChangesRequested => NotAConflict, "changes_requested",
     FailedChecks => NotAConflict, "failed_checks",
-    ProbeUnavailable => NotAConflict, "probe_unavailable",
     ProbeAccessDenied => NotAConflict, "probe_access_denied",
     IncompletePr => NotAConflict, "incomplete_pr",
     MissingHead => NotAConflict, "missing_head",
@@ -235,9 +234,6 @@ impl std::fmt::Display for MergeFailure {
             Self::ChangesRequested => "Address the requested review changes before merging again.",
             Self::FailedChecks => "This PR’s required checks failed; fix them before merging again.",
             Self::HeadChanged => "This PR changed since the merge was requested; review it and merge again.",
-            Self::ProbeUnavailable => {
-                "Could not read the PR from GitHub; check your connection and sign-in, then try again."
-            }
             Self::ProbeAccessDenied => {
                 "Could not read the PR from GitHub; check your connection and repository access, then try again."
             }
