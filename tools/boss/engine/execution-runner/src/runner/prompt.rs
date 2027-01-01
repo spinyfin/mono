@@ -969,11 +969,6 @@ pub(super) fn with_bazel_caching_rule(prompt: String) -> String {
     insert_under_opening_line(prompt, bazel_caching_rule_text())
 }
 
-/// Append cache policy without splitting a pinned template.
-pub(super) fn append_bazel_caching_rule(prompt: String) -> String {
-    format!("{prompt}{}", bazel_caching_rule_text())
-}
-
 fn bazel_caching_rule_text() -> &'static str {
     "\n**Trust Bazel's caching.** Bazel's action cache, disk cache and remote cache are reliable. Never disable, bypass or bust them in CI steps, scripts, verification gates, or as a debugging reflex. That means no `--disk_cache=` overrides, no `--remote_accept_cached=false`, no `--noremote_*` or `--nouse_action_cache`, no `bazel clean` \"to be sure\", no cache-key-busting env/`--action_env` changes, and no \"rebuild uncached and compare\" determinism checks. If a result looks stale, treat it as a defect to root-cause (an undeclared input, a non-hermetic action, a toolchain auto-detection leak) and fix that. Never route around the cache. The one documented exception is `bazel clean --expunge` to repair Xcode/Apple-toolchain config after an Xcode or macOS upgrade.\n"
 }

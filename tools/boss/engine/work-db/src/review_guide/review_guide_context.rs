@@ -132,8 +132,7 @@ impl WorkDb {
                 .context("reading the revisions that pushed to this PR")?
         };
 
-        // Optional detail that only the concise format renders, so a failure
-        // here must not stop a guide of either format.
+        // Optional detail; a failure here must not stop a guide from loading.
         let push_references = push_references::load(&conn, root_task_id, pr_url, head_sha, &root.name, |comparison| {
             let capture = self.pr_review_guide_comparison_on(&conn, comparison).ok().flatten();
             let commits = capture.and_then(|capture| capture.packet.commits).unwrap_or_default();

@@ -9,32 +9,8 @@ use boss_pr_template::HeadingToken;
 const MEASURED: [&str; 3] = ["faster", "slower", "no measurable change"];
 const UNPROVEN: &str = "unproven";
 
-/// Whether the runtime's current guide policy asks for the verdict check.
-///
-/// The policy is passed separately from the guide's structure so turning the
-/// `review_guide_concise_format` flag off restores the previous acceptance
-/// behaviour for verdicts and concrete change references.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConciseCheckPolicy {
-    Required,
-    Skipped,
-}
-
-impl ConciseCheckPolicy {
-    pub const fn from_concise_enabled(concise_enabled: bool) -> Self {
-        if concise_enabled { Self::Required } else { Self::Skipped }
-    }
-}
-
 /// Check the `Verdict:` line of the `## Evidence` section, if it has one.
-pub(crate) fn validate_verdict(
-    raw: &str,
-    headings: &[HeadingToken],
-    policy: ConciseCheckPolicy,
-) -> Result<(), &'static str> {
-    if policy == ConciseCheckPolicy::Skipped {
-        return Ok(());
-    }
+pub(crate) fn validate_verdict(raw: &str, headings: &[HeadingToken]) -> Result<(), &'static str> {
     let Some(evidence) = headings
         .iter()
         .find(|heading| heading.level == 2 && heading.title == "Evidence")
@@ -125,14 +101,10 @@ fn has_standalone_figure(text: &str, number: &regex::Regex, percent: bool) -> bo
 
 #[cfg(test)]
 mod tests {
-    use crate::{ConciseCheckPolicy, GuideValidationIssue, validate_guide_output_with_resolver};
+    use crate::{GuideValidationIssue, validate_guide_output_with_resolver};
     use boss_pr_review_sources::SourcePacket;
 
     fn validate(evidence: &str) -> Result<(), Vec<GuideValidationIssue>> {
-        validate_with_policy(evidence, ConciseCheckPolicy::Required)
-    }
-
-    fn validate_with_policy(evidence: &str, policy: ConciseCheckPolicy) -> Result<(), Vec<GuideValidationIssue>> {
         let packet = SourcePacket::builder()
             .schema_version(3)
             .canonical_pr_url("https://github.com/acme/widgets/pull/7")
@@ -149,7 +121,7 @@ mod tests {
         let guide = format!(
             "# Guide\n\n## Orientation\n\nA change.\n\n## Core implementation\n\nA cache.\n\n## Evidence\n\n{evidence}\n"
         );
-        validate_guide_output_with_resolver(&guide, &packet, policy, |_, _, _, _| false).map(drop)
+        validate_guide_output_with_resolver(&guide, &packet, |_, _, _, _| false).map(drop)
     }
 
     #[test]
@@ -226,24 +198,5 @@ mod tests {
                 "{evidence}: {issues:?}"
             );
         }
-    }
-
-    #[test]
-    fn the_runtime_policy_can_skip_only_the_verdict_check() {
-        let evidence = "Verdict: faster — 30% less time";
-        assert!(validate(evidence).is_err());
-        assert_eq!(
-            validate_with_policy(evidence, ConciseCheckPolicy::Skipped),
-            Ok(()),
-            "turning the concise-format flag off must restore the old acceptance"
-        );
-        assert_eq!(
-            ConciseCheckPolicy::from_concise_enabled(true),
-            ConciseCheckPolicy::Required
-        );
-        assert_eq!(
-            ConciseCheckPolicy::from_concise_enabled(false),
-            ConciseCheckPolicy::Skipped
-        );
     }
 }

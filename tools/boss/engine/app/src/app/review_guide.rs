@@ -148,17 +148,11 @@ async fn recapture_review_guide_source(
 /// How a requested attempt runs: one model call when the family is treated in
 /// `review_guide_single_call` (`model` is then the resolved model), otherwise
 /// an agent session.
-fn guide_runner<'a>(
-    model: Option<&'a str>,
-    flags: &boss_feature_flags::FeatureFlagsStore,
-) -> boss_work_db::GuideRunner<'a> {
+fn guide_runner<'a>(model: Option<&'a str>) -> boss_work_db::GuideRunner<'a> {
     match model {
         Some(model) => boss_work_db::GuideRunner::SingleCall {
             model,
-            prompt_version: boss_review_guide::GuideFormat::from_flag(
-                flags.is_enabled(boss_feature_flags::REVIEW_GUIDE_CONCISE_FORMAT_FLAG),
-            )
-            .single_call_prompt_version(),
+            prompt_version: boss_review_guide::SINGLE_CALL_PROMPT_VERSION,
         },
         None => boss_work_db::GuideRunner::AgentSession,
     }
@@ -258,7 +252,7 @@ async fn generate_review_guide(
         &root_id,
         pr_url,
         idempotency_token,
-        guide_runner(single_call_model.as_deref(), &ctx.server_state.feature_flags),
+        guide_runner(single_call_model.as_deref()),
     )?;
     if single_call_model.is_some() {
         ctx.server_state.completion_handler.run_pending_single_call_guides();
@@ -471,7 +465,7 @@ pub(super) async fn handle_retry_review_guide(ctx: Dispatch, req: boss_protocol:
         &root_task_id,
         idempotency_token.as_deref(),
         boss_review_guide::PROMPT_VERSION,
-        guide_runner(single_call_model.as_deref(), &server_state.feature_flags),
+        guide_runner(single_call_model.as_deref()),
     );
     if single_call_model.is_some() {
         server_state.completion_handler.run_pending_single_call_guides();

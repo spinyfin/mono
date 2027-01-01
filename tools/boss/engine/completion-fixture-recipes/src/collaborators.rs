@@ -4,7 +4,7 @@
 /// validate review guides.
 ///
 /// Requires in scope: `Arc`, `Result` (anyhow), `WorkDb`, `SourcePacket`,
-/// `ConciseCheckPolicy`, `ReviewGuideValidation`, `CompletionCollaborators`,
+/// `ReviewGuideValidation`, `CompletionCollaborators`,
 /// `EmptyOccupancy`; the expanding crate depends on `boss_review_guide` and
 /// `boss_observation_contracts`.
 #[macro_export]
@@ -18,7 +18,6 @@ macro_rules! noop_completion_collaborators {
                 _: &str,
                 _: &str,
                 _: &SourcePacket,
-                _: ConciseCheckPolicy,
             ) -> Result<::boss_review_guide::ValidatedGuide> {
                 ::anyhow::bail!("review-guide validation is not wired in this fixture")
             }

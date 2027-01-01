@@ -978,11 +978,6 @@ pub(super) async fn submit_for_caller(
         payload_json: plan_at_live_head.as_deref().unwrap_or(canonical_json),
         idempotency_key,
     };
-    let check_policy = boss_review_guide::ConciseCheckPolicy::from_concise_enabled(
-        server_state
-            .feature_flags
-            .is_enabled(boss_feature_flags::REVIEW_GUIDE_CONCISE_FORMAT_FLAG),
-    );
     // A progression verb mutates the taxonomy, so it never takes the generic
     // auto-apply route: it is scope-checked and applied in its own transaction,
     // and only a live progression run may submit one (a worker's identical
@@ -994,7 +989,6 @@ pub(super) async fn submit_for_caller(
             work_db,
             submission,
             boss_engine_completion::proposal_flags::proposal_apply_flags(&server_state.feature_flags),
-            check_policy,
             verified_ci.as_ref(),
             ci_probe_error.as_deref(),
         )
