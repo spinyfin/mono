@@ -490,30 +490,21 @@ pub(super) async fn handle_submit_proposal(ctx: Dispatch, req: rpc::SubmitPropos
     let classified_routing = server_state
         .feature_flags
         .is_enabled(boss_feature_flags::DEFERRED_SCOPE_CLASSIFIED_ROUTING_FLAG);
-    let mechanical_bypass = server_state
-        .feature_flags
-        .is_enabled(boss_feature_flags::PLANNER_MECHANICAL_REFACTOR_FILE_COUNT_BYPASS_FLAG);
-    let validated = match validate_submission_for_execution(
-        &work_db,
-        &caller.execution_id,
-        kind,
-        &payload,
-        classified_routing,
-        mechanical_bypass,
-    ) {
-        Ok(validated) => validated,
-        Err(field_errors) => {
-            let error = ProposalSubmissionError::validation(field_errors);
-            PROPOSAL_VALIDATION_FAILED.inc(&server_state.metrics);
-            tracing::debug!(
-                execution_id = %caller.execution_id,
-                kind = %kind,
-                fields = ?error.field_errors.iter().map(|e| e.field.as_str()).collect::<Vec<_>>(),
-                "submit_proposal rejected: payload validation failed",
-            );
-            return send_rejection(&sink, &request_id, error);
-        }
-    };
+    let validated =
+        match validate_submission_for_execution(&work_db, &caller.execution_id, kind, &payload, classified_routing) {
+            Ok(validated) => validated,
+            Err(field_errors) => {
+                let error = ProposalSubmissionError::validation(field_errors);
+                PROPOSAL_VALIDATION_FAILED.inc(&server_state.metrics);
+                tracing::debug!(
+                    execution_id = %caller.execution_id,
+                    kind = %kind,
+                    fields = ?error.field_errors.iter().map(|e| e.field.as_str()).collect::<Vec<_>>(),
+                    "submit_proposal rejected: payload validation failed",
+                );
+                return send_rejection(&sink, &request_id, error);
+            }
+        };
 
     if let Some(short_result) = server_state
         .propose_runs
@@ -632,7 +623,6 @@ pub(super) fn validate_submission_for_execution(
     kind: ProposalKind,
     payload: &serde_json::Value,
     deferred_scope_classified_routing: bool,
-    allow_mechanical_refactor_file_count_bypass: bool,
 ) -> Result<ValidatedPayload, Vec<ProposalFieldError>> {
     if kind != ProposalKind::ProjectPlan {
         return validate_payload_with_options(
@@ -646,12 +636,7 @@ pub(super) fn validate_submission_for_execution(
     let context = work_db
         .project_plan_validation_context(execution_id)
         .map_err(|err| vec![ProposalFieldError::new("payload", err.to_string())])?;
-    validate_project_plan_payload(
-        payload,
-        &context,
-        execution_id,
-        allow_mechanical_refactor_file_count_bypass,
-    )
+    validate_project_plan_payload(payload, &context, execution_id)
 }
 
 /// How a transport-independent submission ended, short of a refusal.

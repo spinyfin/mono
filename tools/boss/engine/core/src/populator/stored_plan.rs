@@ -9,12 +9,11 @@
 //! inferring replacement work. Changes published to the
 //! same PR after submission are not detectable from the URL binding alone.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use boss_engine_planner_validation::{
-    ProjectPlanValidationOptions, ValidationResult,
-    footprint::{TaskFootprintValidationOptions, parse_task_footprint_with_options},
-    validate_project_plan_with_options, validate_with_existing_handles,
+    ProjectPlanValidationOptions, footprint::parse_task_footprint_with_bypass_source,
+    validate_project_plan_with_options,
 };
 use boss_protocol::{
     Confidence, PLANNER_OUTCOME_NO_BREAKDOWN, PLANNER_OUTCOME_REJECTED_CYCLE,
@@ -37,8 +36,6 @@ pub(super) fn attempt_stored_project_plan(
     db: &WorkDb,
     params: &AttemptPlanParams<'_>,
     record: &ProjectPlanRecord,
-    merge_validation_enabled: bool,
-    mechanical_refactor_file_count_bypass_enabled: bool,
 ) -> anyhow::Result<PlanAttempt> {
     let AttemptPlanParams {
         project_id,
@@ -78,8 +75,7 @@ pub(super) fn attempt_stored_project_plan(
     }
 
     let (current_pr_url, current_pr_head_sha) = db.project_plan_design_task_pr_binding(&record.design_task_id)?;
-    if merge_validation_enabled
-        && let Some(record_pr_url) = record.pr_url.as_deref().map(str::trim).filter(|url| !url.is_empty())
+    if let Some(record_pr_url) = record.pr_url.as_deref().map(str::trim).filter(|url| !url.is_empty())
         && current_pr_url.as_deref() != Some(record_pr_url)
     {
         return Ok(stale_project_plan_attempt(
@@ -102,44 +98,40 @@ pub(super) fn attempt_stored_project_plan(
     }
 
     let all_existing_tasks = db.project_plan_existing_tasks(project_id)?;
-    if merge_validation_enabled {
-        let validation_context = ProjectPlanValidationContext {
-            design_task_id: record.design_task_id.clone(),
-            pr_url: current_pr_url,
-            pr_head_sha: current_pr_head_sha,
-            existing_tasks: all_existing_tasks.clone(),
-        };
+    let validation_context = ProjectPlanValidationContext {
+        design_task_id: record.design_task_id.clone(),
+        pr_url: current_pr_url,
+        pr_head_sha: current_pr_head_sha,
+        existing_tasks: all_existing_tasks.clone(),
+    };
 
-        let violations = validate_project_plan_with_options(
-            plan,
-            &validation_context,
-            max_tasks,
-            ProjectPlanValidationOptions {
-                force_dedup_existing_titles: force,
-                allow_mechanical_refactor_file_count_bypass: mechanical_refactor_file_count_bypass_enabled,
-            },
-        );
-        if !violations.is_empty() {
-            let reason = violations
-                .iter()
-                .map(|err| format!("- {}: {}", err.field, err.message))
-                .collect::<Vec<_>>()
-                .join("\n");
-            let is_graph_error = violations.iter().any(|err| {
-                err.field.starts_with("edges")
-                    || err.field.starts_with("merge_order_hints")
-                    || err.message.contains("edge reference")
-                    || err.message.contains("dependency cycle")
-            });
-            if is_graph_error {
-                return Ok(stored_plan_bad_graph_attempt(&record.design_task_id, reason));
-            }
-            return Ok(stored_plan_bad_breakdown_attempt(&record.design_task_id, reason));
+    let violations = validate_project_plan_with_options(
+        plan,
+        &validation_context,
+        max_tasks,
+        ProjectPlanValidationOptions {
+            force_dedup_existing_titles: force,
+        },
+    );
+    if !violations.is_empty() {
+        let reason = violations
+            .iter()
+            .map(|err| format!("- {}: {}", err.field, err.message))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let is_graph_error = violations.iter().any(|err| {
+            err.field.starts_with("edges")
+                || err.field.starts_with("merge_order_hints")
+                || err.message.contains("edge reference")
+                || err.message.contains("dependency cycle")
+        });
+        if is_graph_error {
+            return Ok(stored_plan_bad_graph_attempt(&record.design_task_id, reason));
         }
+        return Ok(stored_plan_bad_breakdown_attempt(&record.design_task_id, reason));
     }
 
-    let output =
-        project_plan_to_planner_output(plan, &all_existing_tasks, mechanical_refactor_file_count_bypass_enabled);
+    let output = project_plan_to_planner_output(plan, &all_existing_tasks);
 
     if let Some(run_id) = run_id {
         let raw_output = serde_json::to_string(&output).unwrap_or_else(|e| format!("<unserializable: {e}>"));
@@ -151,43 +143,6 @@ pub(super) fn attempt_stored_project_plan(
                 .effort_audit(output.effort_audit.join("\n"))
                 .build(),
         );
-    }
-
-    if !merge_validation_enabled {
-        let existing_ids: HashSet<&str> = all_existing_tasks
-            .iter()
-            .map(|task| task.id.trim())
-            .filter(|id| !id.is_empty())
-            .collect();
-        match validate_with_existing_handles(&output, &existing_ids, max_tasks) {
-            ValidationResult::Valid { low_confidence } => {
-                return Ok(PlanAttempt::Valid { low_confidence, output });
-            }
-            ValidationResult::RejectedDuplicateHandle { handle } => {
-                return Ok(stored_plan_bad_graph_attempt(
-                    &record.design_task_id,
-                    format!("duplicate task handle `{handle}`"),
-                ));
-            }
-            ValidationResult::RejectedUnknownHandle { handle } => {
-                return Ok(stored_plan_bad_graph_attempt(
-                    &record.design_task_id,
-                    format!("edge or hint references unknown handle `{handle}`"),
-                ));
-            }
-            ValidationResult::RejectedCycle { cycle } => {
-                return Ok(stored_plan_bad_graph_attempt(
-                    &record.design_task_id,
-                    format!("dependency cycle: {}", cycle.join(" -> ")),
-                ));
-            }
-            ValidationResult::NoBreakdown | ValidationResult::EmptyBreakdown => {
-                return Ok(stored_plan_empty_attempt(&record.design_task_id));
-            }
-            ValidationResult::RejectedTooMany { count, max } => {
-                return Ok(stored_plan_too_many_attempt(&record.design_task_id, count, max));
-            }
-        }
     }
 
     Ok(PlanAttempt::Valid {
@@ -275,8 +230,7 @@ fn stale_project_plan_attempt(
             "The stored project plan was submitted for design PR {recorded_pr_url}, but the design \
              task is now bound to {current}. No tasks were created. Inspect the stored plan with \
              `bossctl work project-plan {design_task_id}` and create the implementation tasks \
-             manually from the merged design (or disable the `stored_plan_merge_validation` feature \
-             flag and re-run `boss project plan <project>` if the stored plan is still accurate)."
+             manually from the merged design."
         ),
     }
 }
@@ -294,8 +248,7 @@ fn stored_plan_bad_breakdown_attempt(design_task_id: &str, reason: String) -> Pl
             "The stored project plan failed validation and no tasks were created:\n{reason}\n\n\
              Inspect the stored plan with `bossctl work project-plan {design_task_id}` and create \
              the implementation tasks manually from the merged design (re-running `boss project plan \
-             <project>` will re-read the same stored plan unless the `stored_plan_merge_validation` \
-             feature flag is disabled)."
+             <project>` will re-read the same stored plan)."
         ),
     }
 }
@@ -323,7 +276,6 @@ fn stored_plan_bad_graph_attempt(design_task_id: &str, reason: String) -> PlanAt
 pub(super) fn project_plan_to_planner_output(
     plan: &ProjectPlan,
     existing_tasks: &[ProjectPlanExistingTask],
-    mechanical_refactor_file_count_bypass_enabled: bool,
 ) -> PlannerOutput {
     let mut alias_to_canonical: HashMap<String, String> = HashMap::new();
     let mut canonical_handles: Vec<String> = Vec::with_capacity(plan.entries.len());
@@ -383,16 +335,10 @@ pub(super) fn project_plan_to_planner_output(
         effort_audit.push(effort_line.clone());
 
         let footprint_markdown = entry.render_footprint_markdown();
-        let extra_bypass = mechanical_refactor_file_count_bypass_enabled.then_some(entry.description.as_str());
-        let footprint_brief = parse_task_footprint_with_options(
-            &footprint_markdown,
-            extra_bypass,
-            TaskFootprintValidationOptions {
-                allow_mechanical_refactor_file_count_bypass: mechanical_refactor_file_count_bypass_enabled,
-            },
-        )
-        .map(|footprint| footprint.brief())
-        .unwrap_or(footprint_markdown);
+        let footprint_brief =
+            parse_task_footprint_with_bypass_source(&footprint_markdown, Some(entry.description.as_str()))
+                .map(|footprint| footprint.brief())
+                .unwrap_or(footprint_markdown);
 
         let mut description = entry.description.trim().to_owned();
         if !entry.deliverables.is_empty() {

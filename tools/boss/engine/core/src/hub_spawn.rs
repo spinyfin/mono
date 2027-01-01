@@ -243,11 +243,11 @@ pub async fn compose_remote_spawn_with_config(request: ComposeRemoteSpawn<'_>) -
             });
         }
     }
-    if let Some((name, value)) =
-        replica_feature_flags.and_then(boss_feature_flags::flags::checkleft_no_progress_ui::worker_env)
-        && seen.insert(name.clone())
-    {
-        env.push(Env { name, value });
+    if seen.insert(boss_engine_driver::CHECKLEFT_SHOW_PROGRESS_ENV.to_owned()) {
+        env.push(Env {
+            name: boss_engine_driver::CHECKLEFT_SHOW_PROGRESS_ENV.into(),
+            value: boss_engine_driver::CHECKLEFT_SHOW_PROGRESS_VALUE.into(),
+        });
     }
     if seen.insert("BOSS_RUN_ID".to_owned()) {
         env.push(Env {
@@ -1449,16 +1449,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compose_remote_spawn_sets_checkleft_show_progress_when_flag_enabled_and_omits_when_disabled() {
-        use boss_feature_flags::flags::checkleft_no_progress_ui::{
-            CHECKLEFT_NO_PROGRESS_UI_FLAG, CHECKLEFT_SHOW_PROGRESS_ENV,
-        };
+    async fn compose_remote_spawn_hides_checkleft_progress() {
+        use boss_engine_driver::CHECKLEFT_SHOW_PROGRESS_ENV;
 
         let workspace = tempfile::tempdir().unwrap();
         let (db, execution, item) = chore_fixture(workspace.path());
-        let flags = crate::feature_flags::FeatureFlagsStore::new(workspace.path().join("feature-flags.toml"));
 
-        let spawn_enabled = compose_remote_spawn(
+        let spawn = compose_remote_spawn(
             ComposeRemoteSpawn::builder()
                 .db(&db)
                 .worker_id("worker-1")
@@ -1470,45 +1467,18 @@ mod tests {
                 .lease_id("lease-1")
                 .workspace_id("ws-1")
                 .opts(opts(Some(true)))
-                .replica_feature_flags(&flags)
                 .build(),
         )
         .await
         .unwrap();
         assert_eq!(
-            spawn_enabled
+            spawn
                 .env
                 .iter()
                 .find(|entry| entry.name == CHECKLEFT_SHOW_PROGRESS_ENV)
                 .map(|entry| entry.value.as_str()),
             Some("false"),
-            "default-ON checkleft_no_progress_ui flag must populate CHECKLEFT_SHOW_PROGRESS=false on spoke spawn",
-        );
-
-        flags.set(CHECKLEFT_NO_PROGRESS_UI_FLAG, false).unwrap();
-        let spawn_disabled = compose_remote_spawn(
-            ComposeRemoteSpawn::builder()
-                .db(&db)
-                .worker_id("worker-2")
-                .host_id("spoke-1")
-                .execution(&execution)
-                .item(&item)
-                .workspace_path(workspace.path())
-                .events_socket_path(Path::new("/spoke/run/events.sock"))
-                .lease_id("lease-2")
-                .workspace_id("ws-1")
-                .opts(opts(Some(true)))
-                .replica_feature_flags(&flags)
-                .build(),
-        )
-        .await
-        .unwrap();
-        assert!(
-            !spawn_disabled
-                .env
-                .iter()
-                .any(|entry| entry.name == CHECKLEFT_SHOW_PROGRESS_ENV),
-            "disabling checkleft_no_progress_ui must omit CHECKLEFT_SHOW_PROGRESS from spoke spawn",
+            "spoke spawns must set CHECKLEFT_SHOW_PROGRESS=false",
         );
     }
 }

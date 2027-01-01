@@ -21,8 +21,6 @@ pub fn proposal_apply_flags(flags: &FeatureFlagsStore) -> ProposalApplyFlags {
             .is_enabled(boss_feature_flags::FILE_COUNT_SMALL_OVERAGE_ALLOWANCE_FLAG),
         major_deferred_scope_owner_gate: flags.is_enabled(boss_feature_flags::MAJOR_DEFERRED_SCOPE_OWNER_GATE_FLAG),
         deferred_scope_classified_routing: flags.is_enabled(boss_feature_flags::DEFERRED_SCOPE_CLASSIFIED_ROUTING_FLAG),
-        planner_mechanical_refactor_file_count_bypass: flags
-            .is_enabled(boss_feature_flags::PLANNER_MECHANICAL_REFACTOR_FILE_COUNT_BYPASS_FLAG),
         post_merge_pr_metadata_followup_completion: flags
             .is_enabled(boss_feature_flags::POST_MERGE_PR_METADATA_FOLLOWUP_COMPLETION_FLAG),
         review_required_change_accounting: flags.is_enabled(boss_feature_flags::REVIEW_REQUIRED_CHANGE_ACCOUNTING_FLAG),

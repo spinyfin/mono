@@ -568,8 +568,6 @@ fn stored_populator_steps() -> boss_engine_runtime::populator::LivePopulatorStep
     boss_engine_runtime::populator::LivePopulatorSteps {
         project_plan_worker_recovery_enabled: true,
         background_coordinator_enabled: true,
-        stored_plan_merge_validation_enabled: true,
-        mechanical_refactor_file_count_bypass_enabled: true,
     }
 }
 

@@ -5,7 +5,7 @@
 //! scoped here. The confinement applies whether or not `worker_rpc_tier` is
 //! on, because it is per-row scoping rather than verb policy.
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 use boss_github::pr_url;
 
 use super::ci_jobs::resolve_pr_url;
@@ -25,15 +25,6 @@ pub(super) async fn authorize_ci_log_pr(
         (None, PeerClass::Worker { run_id }) => run_id,
         (None, _) => return resolve_pr_url(work_db, raw),
     };
-    if !server_state
-        .feature_flags
-        .is_enabled(boss_feature_flags::WORKER_CI_LOG_FLAG)
-    {
-        bail!(
-            "`boss ci log` is disabled (`worker_ci_log` is off); read the log with `bk job log` \
-             or `gh run view --log-failed` instead"
-        );
-    }
     let caller = attribute_caller(server_state, work_db, peer_pid, &run_id).map_err(|err| anyhow!(err.message))?;
 
     let execution = work_db.get_execution(&caller.execution_id)?;

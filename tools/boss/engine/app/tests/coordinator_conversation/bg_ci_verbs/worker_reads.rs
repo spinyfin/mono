@@ -1,5 +1,5 @@
 //! Worker (`boss ci log`) reads of `ReadCiJobLog`: confined to the caller's
-//! own PR, and switchable off with `worker_ci_log`.
+//! own PR.
 
 use super::*;
 use crate::app::ci_jobs::handle_read_ci_job_log;
@@ -141,16 +141,4 @@ async fn worker_cannot_claim_another_run() {
     register_worker(&fx, &fx.item.id, boss_protocol::ExecutionKind::RevisionImplementation);
 
     assert_refused(read(&fx, Some("exec_someone_else"), "42").await, "BOSS_RUN_ID");
-}
-
-#[tokio::test]
-async fn worker_reads_are_refused_when_the_kill_switch_is_off() {
-    let fx = fixture();
-    let run_id = register_worker(&fx, &fx.item.id, boss_protocol::ExecutionKind::RevisionImplementation);
-    fx.state
-        .feature_flags
-        .set(boss_feature_flags::WORKER_CI_LOG_FLAG, false)
-        .unwrap();
-
-    assert_refused(read(&fx, Some(&run_id), "42").await, "worker_ci_log");
 }

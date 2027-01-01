@@ -1497,15 +1497,7 @@ pub(super) fn apply_project_plan(
             payload.design_task_id, context.design_task_id
         )));
     }
-    let violations = boss_engine_proposal_validation::validate_project_plan_with_options(
-        &payload.plan,
-        &context,
-        boss_engine_proposal_validation::DEFAULT_MAX_TASKS,
-        boss_engine_proposal_validation::ProjectPlanValidationOptions {
-            allow_mechanical_refactor_file_count_bypass: flags.planner_mechanical_refactor_file_count_bypass,
-            ..Default::default()
-        },
-    );
+    let violations = boss_engine_proposal_validation::validate_project_plan(&payload.plan, &context);
     if !violations.is_empty() {
         let reason = violations
             .iter()

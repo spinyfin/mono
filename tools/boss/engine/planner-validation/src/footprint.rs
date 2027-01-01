@@ -68,23 +68,6 @@ impl TaskFootprint {
     }
 }
 
-/// Runtime options for [`validate_task_footprint_with_options`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TaskFootprintValidationOptions {
-    /// When true, a recorded non-empty `BYPASS_CHANGE_FILE_COUNT=Mechanical refactor:`
-    /// line skips only the estimated-file limit. When false, over-limit entries
-    /// are always rejected and bypass lines are not interpreted.
-    pub allow_mechanical_refactor_file_count_bypass: bool,
-}
-
-impl Default for TaskFootprintValidationOptions {
-    fn default() -> Self {
-        Self {
-            allow_mechanical_refactor_file_count_bypass: true,
-        }
-    }
-}
-
 const MECHANICAL_BYPASS_FORM: &str =
     "expected BYPASS_CHANGE_FILE_COUNT=Mechanical refactor: <what moved> with a non-empty description of what moved";
 
@@ -92,21 +75,20 @@ const MECHANICAL_BYPASS_FORM: &str =
 /// Fenced examples cannot satisfy a required field. Reject duplicate fields so
 /// a second, larger estimate cannot be hidden behind the first.
 pub fn parse_task_footprint(body: &str) -> Result<TaskFootprint, String> {
-    parse_task_footprint_with_options(body, None, TaskFootprintValidationOptions::default())
+    parse_task_footprint_with_bypass_source(body, None)
 }
 
-/// [`parse_task_footprint`] with an optional extra bypass source and kill-switch options.
-pub fn parse_task_footprint_with_options(
+/// [`parse_task_footprint`] with an optional extra bypass source.
+pub fn parse_task_footprint_with_bypass_source(
     body: &str,
     extra_bypass_source: Option<&str>,
-    options: TaskFootprintValidationOptions,
 ) -> Result<TaskFootprint, String> {
-    validate_task_footprint_with_options(body, extra_bypass_source, options).map_err(|errors| errors.join("; "))
+    validate_task_footprint_with_bypass_source(body, extra_bypass_source).map_err(|errors| errors.join("; "))
 }
 
 /// Report independently detectable footprint violations together.
 pub fn validate_task_footprint(body: &str) -> Result<TaskFootprint, Vec<String>> {
-    validate_task_footprint_with_options(body, None, TaskFootprintValidationOptions::default())
+    validate_task_footprint_with_bypass_source(body, None)
 }
 
 /// Validate a structured footprint block, optionally combining a separately
@@ -114,18 +96,15 @@ pub fn validate_task_footprint(body: &str) -> Result<TaskFootprint, Vec<String>>
 ///
 /// `extra_bypass_source` is scanned only for bypass directives (closed fences
 /// are skipped; an unclosed fence marker does not hide later lines). It is not
-/// parsed for deliverables, file lists, or estimates. When the mechanical
-/// bypass option is off, that source is ignored and `BYPASS_CHANGE_FILE_COUNT`
-/// lines in `body` are ordinary text.
+/// parsed for deliverables, file lists, or estimates.
 ///
 /// A `BYPASS_CHANGE_FILE_COUNT` line in `body` does not end the current
-/// deliverable or file list. When the option is on, a line that uses that
-/// prefix but is not the documented mechanical form is always an error,
+/// deliverable or file list. A line that uses that prefix but is not the
+/// documented mechanical form is always an error,
 /// including on under-limit entries: the prefix is a directive, not prose.
-pub fn validate_task_footprint_with_options(
+pub fn validate_task_footprint_with_bypass_source(
     body: &str,
     extra_bypass_source: Option<&str>,
-    options: TaskFootprintValidationOptions,
 ) -> Result<TaskFootprint, Vec<String>> {
     let mut errors = Vec::new();
     let mut deliverables = Vec::new();
@@ -151,9 +130,7 @@ pub fn validate_task_footprint_with_options(
             continue;
         }
         let directive = normalize_directive_line(line);
-        if options.allow_mechanical_refactor_file_count_bypass
-            && let Some(parsed) = parse_mechanical_refactor_bypass_line(directive)
-        {
+        if let Some(parsed) = parse_mechanical_refactor_bypass_line(directive) {
             if !seen.insert("file-count bypass") {
                 errors.push("duplicate file-count bypass field".to_owned());
             }
@@ -227,9 +204,7 @@ pub fn validate_task_footprint_with_options(
             _ => {}
         }
     }
-    if options.allow_mechanical_refactor_file_count_bypass
-        && let Some(source) = extra_bypass_source
-    {
+    if let Some(source) = extra_bypass_source {
         match extract_mechanical_refactor_bypass(source) {
             Ok(Some(extra)) => {
                 if !seen.insert("file-count bypass") {

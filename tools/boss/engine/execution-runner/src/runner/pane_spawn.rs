@@ -511,18 +511,6 @@ fn checkleft_gate_env_directive(skip_prepush_checkleft_gate: bool) -> crate::dri
     }
 }
 
-/// The worker's `CUBE_FETCH_COALESCING` directive. Cube coalesces fetches by
-/// default, so an enabled flag unsets any ambient value and a disabled one
-/// sets `0`, which makes every cube command the worker runs fetch on its own.
-fn fetch_coalescing_env_directive(enabled: bool) -> crate::driver::EnvDirective {
-    let key = crate::feature_flags::CUBE_FETCH_COALESCING_ENV.to_owned();
-    if enabled {
-        crate::driver::EnvDirective::Unset(key)
-    } else {
-        crate::driver::EnvDirective::Set(key, "0".to_owned())
-    }
-}
-
 /// Resolve per-run launch options, PreToolUse checkleft guard wiring, and the
 /// checkleft-gate env directive from the recorded experiment arms and
 /// composition-time treatment applications.
@@ -1537,15 +1525,10 @@ impl ExecutionRunner for PaneSpawnRunner {
             &launch_options,
         );
         spawn_plan.env.push(checkleft_gate_env);
-        // Cube commands the worker runs follow the fetch-coalescing kill
-        // switch, including changes made while this pane is running.
-        spawn_plan.env.push(fetch_coalescing_env_directive(
-            self.feature_flags
-                .is_enabled(crate::feature_flags::CUBE_FETCH_COALESCING_FLAG),
-        ));
-        spawn_plan.env.push(crate::driver::EnvDirective::Set(
-            "CUBE_FETCH_COALESCING_FLAGS".to_owned(),
-            self.feature_flags.path().display().to_string(),
+        // Cube commands the worker runs always coalesce fetches, whatever the
+        // ambient environment says.
+        spawn_plan.env.push(crate::driver::EnvDirective::Unset(
+            crate::driver::CUBE_FETCH_COALESCING_ENV.to_owned(),
         ));
         // Merge permission-policy env (e.g. Codex CODEX_HOME) without
         // duplicating keys the spawn plan already set.
@@ -1742,8 +1725,9 @@ impl ExecutionRunner for PaneSpawnRunner {
                             boss_engine_worker_bin::WORKER_BIN_DIR_ENV.to_owned(),
                             worker_bin_dir.display().to_string(),
                         ));
-                        env.extend(boss_feature_flags::flags::checkleft_no_progress_ui::worker_env(
-                            &self.feature_flags,
+                        env.push((
+                            crate::driver::CHECKLEFT_SHOW_PROGRESS_ENV.to_owned(),
+                            crate::driver::CHECKLEFT_SHOW_PROGRESS_VALUE.to_owned(),
                         ));
                         env
                     })

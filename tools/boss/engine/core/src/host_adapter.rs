@@ -1311,7 +1311,7 @@ impl HostAdapter for SshHostAdapter {
         // wrapper still re-checks PATH so a race between probe and
         // launch surfaces as `host_missing_driver` rather than a silent
         // substitute.
-        let driver_env = render_remote_driver_env(&driver_spawn_plan.env, &self.feature_flags);
+        let driver_env = render_remote_driver_env(&driver_spawn_plan.env);
         let remote_events_socket = remote_socket.clone();
         never_reached.disarm();
         let launch = |command: String| {
@@ -2013,17 +2013,14 @@ pub(crate) async fn stage_remote_initial_input(
     Ok(command)
 }
 
-fn render_remote_driver_env(
-    plan_env: &[crate::driver::EnvDirective],
-    feature_flags: &boss_feature_flags::FeatureFlagsStore,
-) -> String {
+fn render_remote_driver_env(plan_env: &[crate::driver::EnvDirective]) -> String {
     plan_env
         .iter()
         .cloned()
-        .chain(
-            boss_feature_flags::flags::checkleft_no_progress_ui::worker_env(feature_flags)
-                .map(|(name, value)| crate::driver::EnvDirective::Set(name, value)),
-        )
+        .chain(std::iter::once(crate::driver::EnvDirective::Set(
+            crate::driver::CHECKLEFT_SHOW_PROGRESS_ENV.to_owned(),
+            crate::driver::CHECKLEFT_SHOW_PROGRESS_VALUE.to_owned(),
+        )))
         .map(|directive| crate::runner::pane_spawn::render_env_directive(&directive))
         .collect()
 }
@@ -2871,29 +2868,11 @@ mod tests {
     }
 
     #[test]
-    fn remote_driver_env_sets_checkleft_show_progress_when_flag_enabled_and_omits_when_disabled() {
-        use boss_feature_flags::flags::checkleft_no_progress_ui::{
-            CHECKLEFT_NO_PROGRESS_UI_FLAG, CHECKLEFT_SHOW_PROGRESS_ENV,
-        };
-
-        let dir = tempfile::tempdir().unwrap();
-        let flags = boss_feature_flags::FeatureFlagsStore::new(dir.path().join("flags.toml"));
+    fn remote_driver_env_keeps_plan_env_and_hides_checkleft_progress() {
         let plan_env = vec![crate::driver::EnvDirective::Set("FOO".into(), "bar".into())];
 
-        let rendered_on = render_remote_driver_env(&plan_env, &flags);
-        assert!(rendered_on.contains("export FOO='bar'; "), "got: {rendered_on}");
-        assert!(
-            rendered_on.contains(&format!("export {CHECKLEFT_SHOW_PROGRESS_ENV}='false'; ")),
-            "expected CHECKLEFT_SHOW_PROGRESS=false when flag is on, got: {rendered_on}",
-        );
-
-        flags.set(CHECKLEFT_NO_PROGRESS_UI_FLAG, false).unwrap();
-        let rendered_off = render_remote_driver_env(&plan_env, &flags);
-        assert!(rendered_off.contains("export FOO='bar'; "), "got: {rendered_off}");
-        assert!(
-            !rendered_off.contains(CHECKLEFT_SHOW_PROGRESS_ENV),
-            "expected CHECKLEFT_SHOW_PROGRESS to be absent when flag is off, got: {rendered_off}",
-        );
+        let rendered = render_remote_driver_env(&plan_env);
+        assert_eq!(rendered, "export FOO='bar'; export CHECKLEFT_SHOW_PROGRESS='false'; ");
     }
 }
 

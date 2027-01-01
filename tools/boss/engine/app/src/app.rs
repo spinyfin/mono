@@ -1438,14 +1438,8 @@ impl ServerState {
         work_db.set_driver_cli_admission_enabled(
             feature_flags.is_enabled(boss_feature_flags::DRIVER_CLI_ADMISSION_FLAG),
         )?;
-        // Built after the flag store so every cube command it runs carries
-        // the current fetch-coalescing kill switch.
-        let cube_client: Arc<dyn CubeClient> = cube_client_override.unwrap_or_else(|| {
-            Arc::new(
-                CommandCubeClient::new(cfg.clone(), Arc::clone(&lifecycle))
-                    .with_feature_flags(Arc::clone(&feature_flags)),
-            )
-        });
+        let cube_client: Arc<dyn CubeClient> = cube_client_override
+            .unwrap_or_else(|| Arc::new(CommandCubeClient::new(cfg.clone(), Arc::clone(&lifecycle))));
         // Homes can be provisioned before the first pane spawn refreshes this.
         boss_engine_driver::scoped_home::set_buildkite_cli_delegate_enabled(
             feature_flags.is_enabled(boss_feature_flags::SCOPED_HOME_BUILDKITE_CLI_FLAG),
