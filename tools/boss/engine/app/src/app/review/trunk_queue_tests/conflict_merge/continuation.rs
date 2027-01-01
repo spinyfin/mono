@@ -594,11 +594,13 @@ async fn confirmed_revision_survives_unknown_acceptance_and_conflict_resolution(
         .unwrap();
     state
         .work_db
-        .record_skip_review_verdict(
+        .record_settled_review_skip(
             &review_exec.id,
             &id,
             Some("resolved-head"),
             boss_work_db::REVIEW_GATE_OUTCOME_COMPLETED_CLEAN,
+            None,
+            None,
         )
         .unwrap();
     assert!(

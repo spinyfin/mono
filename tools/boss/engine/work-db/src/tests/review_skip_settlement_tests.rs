@@ -658,7 +658,7 @@ fn standing_request_readmission_still_admits_waiting_for_checks_head_without_bat
 }
 
 #[test]
-fn skip_evidence_is_recorded_without_a_merge_request_or_enabled_settlement() {
+fn skip_evidence_is_recorded_without_a_merge_request() {
     let (db, _, id, execution) = fixture();
     db.set_merge_intent_review_fix_settlement(false).unwrap();
     db.record_settled_review_skip(
@@ -683,14 +683,14 @@ fn skip_evidence_is_recorded_without_a_merge_request_or_enabled_settlement() {
     db.record_settled_review_skip(
         &execution,
         &id,
-        Some("legacy"),
+        Some("other"),
         REVIEW_GATE_OUTCOME_SKIPPED_NOOP,
         None,
         Some("pure_rebase"),
     )
     .unwrap();
     assert_eq!(
-        db.review_skip_reason(&id, "legacy").unwrap().as_deref(),
+        db.review_skip_reason(&id, "other").unwrap().as_deref(),
         Some("pure_rebase")
     );
 }
@@ -730,8 +730,15 @@ fn skip_evidence_lives_and_expires_with_its_verdict() {
 #[test]
 fn legacy_skip_metadata_migrates_without_losing_head_evidence() {
     let (db, _, id, execution) = fixture();
-    db.record_skip_review_verdict(&execution, &id, Some("new"), REVIEW_GATE_OUTCOME_SKIPPED_NOOP)
-        .unwrap();
+    db.record_settled_review_skip(
+        &execution,
+        &id,
+        Some("new"),
+        REVIEW_GATE_OUTCOME_SKIPPED_NOOP,
+        None,
+        None,
+    )
+    .unwrap();
     let conn = db.connect().unwrap();
     conn.execute_batch("ALTER TABLE pr_review_verdicts DROP COLUMN skip_reason")
         .unwrap();

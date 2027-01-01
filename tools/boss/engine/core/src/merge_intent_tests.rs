@@ -594,7 +594,14 @@ impl Fixture {
             )
             .unwrap();
         self.db
-            .record_skip_review_verdict(&producer.id, &self.candidate.work_item_id, Some(head), gate_outcome)
+            .record_settled_review_skip(
+                &producer.id,
+                &self.candidate.work_item_id,
+                Some(head),
+                gate_outcome,
+                None,
+                None,
+            )
             .unwrap();
     }
 
