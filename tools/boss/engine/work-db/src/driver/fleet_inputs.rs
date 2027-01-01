@@ -133,12 +133,13 @@ pub(crate) fn router_fleet_signature_conn(
     }
     state.live.sort_by(|a, b| a.execution_id.cmp(&b.execution_id));
     // A hold waiting on a preparing probe is renewed from `now` on every read.
-    let rolling = super::driver_exhaustion::rolling_probe_hold_epoch(now_epoch_s);
+    // Its exact deadline alternates between an epoch and a fresh now+120, so
+    // render it from the hold's state instead of the stored timestamp.
     for entry in state.exhaustion.values_mut() {
-        if entry.until_epoch_s == rolling {
+        if entry.is_rolling_probe_hold() {
             entry.until_epoch_s = 0;
         }
-        if entry.refusal_until_epoch_s == Some(rolling) {
+        if entry.refusal_until_epoch_s.is_some() && entry.is_rolling_refusal_probe_hold() {
             entry.refusal_until_epoch_s = Some(0);
         }
     }

@@ -1928,10 +1928,12 @@ pub(crate) fn record_execution_driver_decision_with_overflow(
                         }
                     }
                     if let Some(until) = crate::driver_exhaustion::driver_blocking_until(&entries, driver, None, now) {
-                        exclusions.push(format!(
-                            "{driver}: quota exhausted until {}",
+                        let until = if entries.get(driver).is_some_and(|entry| entry.is_rolling_probe_hold()) {
+                            "<probe-hold>".to_owned()
+                        } else {
                             boss_engine_utils::iso8601::format_epoch_iso8601(until)
-                        ));
+                        };
+                        exclusions.push(format!("{driver}: quota exhausted until {until}"));
                     }
                 }
                 snapshot["exclusions"] = serde_json::to_value(exclusions)?;

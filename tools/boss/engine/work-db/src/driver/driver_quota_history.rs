@@ -121,17 +121,20 @@ fn map_sample_row(row: &Row<'_>) -> rusqlite::Result<QuotaSampleRow> {
 }
 
 /// Cheap marker that moves whenever a quota sample is added or pruned:
-/// `(oldest id, newest id, newest observation)`. Indexed MIN/MAX lookups
-/// stand in for a table-wide `COUNT(*)`.
+/// `(oldest id, newest id, newest observation)`. Each extremum is its own
+/// scalar subquery so SQLite resolves it as an index endpoint lookup; a single
+/// SELECT with several MIN/MAX aggregates scans the whole history instead.
 pub(crate) fn quota_sample_marker(conn: &Connection) -> Result<(i64, i64, i64)> {
-    conn.query_row(
-        "SELECT COALESCE(MIN(id), 0), COALESCE(MAX(id), 0), COALESCE(MAX(observed_at_epoch_s), 0)
-           FROM driver_quota_snapshots",
-        [],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    )
+    conn.query_row(QUOTA_SAMPLE_MARKER_SQL, [], |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+    })
     .map_err(Into::into)
 }
+
+const QUOTA_SAMPLE_MARKER_SQL: &str = "SELECT
+       (SELECT COALESCE(MIN(id), 0) FROM driver_quota_snapshots),
+       (SELECT COALESCE(MAX(id), 0) FROM driver_quota_snapshots),
+       (SELECT COALESCE(MAX(observed_at_epoch_s), 0) FROM driver_quota_snapshots)";
 
 /// Snapshots in `[since_epoch_s, until_epoch_s]`, oldest first. Callers that
 /// already hold a transaction pass that connection so the read stays in one
@@ -392,6 +395,57 @@ mod tests {
                 reason: "no answer within 25s".to_owned(),
             },
         }
+    }
+
+    fn query_plan(conn: &Connection, sql: &str) -> Vec<String> {
+        conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn quota_sample_marker_reads_index_endpoints_instead_of_scanning_history() {
+        let db = WorkDb::open_in_memory().unwrap();
+        let conn = db.connect().unwrap();
+        assert_eq!(quota_sample_marker(&conn).unwrap(), (0, 0, 0));
+        conn.execute_batch("BEGIN").unwrap();
+        for i in 0..2_000_i64 {
+            conn.execute(
+                "INSERT INTO driver_quota_snapshots (driver, observed_at_epoch_s, state)
+                 VALUES (?1, ?2, 'unavailable')",
+                rusqlite::params![format!("driver-{}", i % 5), i],
+            )
+            .unwrap();
+        }
+        conn.execute_batch("COMMIT").unwrap();
+        assert_eq!(quota_sample_marker(&conn).unwrap(), (1, 2_000, 1_999));
+
+        let plan = query_plan(&conn, QUOTA_SAMPLE_MARKER_SQL);
+        assert!(
+            plan.iter().all(|step| !step.starts_with("SCAN driver_quota_snapshots")),
+            "marker must not scan the quota history: {plan:?}"
+        );
+        assert!(
+            plan.iter()
+                .filter(|step| step.contains("SEARCH driver_quota_snapshots"))
+                .count()
+                >= 3,
+            "each extremum must be an index endpoint lookup: {plan:?}"
+        );
+
+        let mut stmt = conn.prepare(QUOTA_SAMPLE_MARKER_SQL).unwrap();
+        let marker: (i64, i64, i64) = stmt
+            .query_row([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap();
+        assert_eq!(marker, (1, 2_000, 1_999));
+        let fullscan_steps = stmt.get_status(rusqlite::StatementStatus::FullscanStep);
+        assert_eq!(
+            fullscan_steps, 0,
+            "indexed endpoint lookups must not walk the quota history, took {fullscan_steps} full-scan steps"
+        );
     }
 
     #[test]

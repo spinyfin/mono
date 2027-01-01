@@ -92,8 +92,9 @@ rust_test(
 
 # Strict 20 ms timing assertions compile only in an optimized build. CI
 # (fastbuild) still checks a generous 200 ms bound on the warm prepared
-# decision, far below the old ~800 ms full-history rescan. Run with
-# `--compilation_mode=opt` to check the 20 ms budgets.
+# decision, which fails if a decision starts doing work proportional to the
+# retained quota history again. Run with `--compilation_mode=opt` to check the
+# 20 ms budgets.
 rust_test(
     name = "perf_test",
     size = "medium",

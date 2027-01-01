@@ -170,15 +170,21 @@ struct MarkQueueState {
     dropped_decisions: u64,
     dropped_outcomes: u64,
     discarded_outcomes: u64,
-    /// Execution ids whose most recent decision mark was dropped due to queue
-    /// saturation. The next outcome for each id is discarded so it cannot land
-    /// on an older decision row.
+    /// Execution ids whose most recent decision mark did not produce a
+    /// decision (dropped by queue saturation or a failed evaluation). Outcomes
+    /// for each id are discarded until a new decision is accepted, so they
+    /// cannot land on an older decision row.
     dropped_decision_ids: HashSet<String>,
     dropped_decision_order: VecDeque<String>,
     /// Last accepted router-input signature per execution id for suppressing
     /// unchanged refresh marks. Bounded: forgetting one costs a repeat mark.
     last_signatures: HashMap<String, u64>,
     signature_order: VecDeque<String>,
+    /// Executions whose last evaluation failed. The next recorded decision
+    /// inserts a new row even when it matches the older outcome-less one, so a
+    /// later launch cannot land on that older row.
+    fresh_decision_ids: HashSet<String>,
+    fresh_decision_order: VecDeque<String>,
     closed: bool,
 }
 
@@ -223,6 +229,28 @@ impl MarkQueueState {
     fn clear_dropped_decision(&mut self, execution_id: &str) {
         if self.dropped_decision_ids.remove(execution_id) {
             self.dropped_decision_order.retain(|id| id != execution_id);
+        }
+    }
+
+    fn note_fresh_decision(&mut self, execution_id: &str) {
+        if self.fresh_decision_ids.contains(execution_id) {
+            return;
+        }
+        if self.fresh_decision_ids.len() >= MAX_DROPPED_DECISION_IDS
+            && let Some(oldest) = self.fresh_decision_order.pop_front()
+        {
+            self.fresh_decision_ids.remove(&oldest);
+        }
+        self.fresh_decision_ids.insert(execution_id.to_owned());
+        self.fresh_decision_order.push_back(execution_id.to_owned());
+    }
+
+    fn take_fresh_decision(&mut self, execution_id: &str) -> bool {
+        if self.fresh_decision_ids.remove(execution_id) {
+            self.fresh_decision_order.retain(|id| id != execution_id);
+            true
+        } else {
+            false
         }
     }
 }
@@ -277,7 +305,9 @@ impl MarkQueue {
             }
             Mark::Outcome { execution_id, outcome } => {
                 if state.dropped_decision_ids.contains(&execution_id) {
-                    state.clear_dropped_decision(&execution_id);
+                    // No decision exists to attribute this to. Keep the id
+                    // invalidated until a new Decide is accepted, so every
+                    // outcome from this attempt is discarded, not just one.
                     state.discarded_outcomes = state.discarded_outcomes.saturating_add(1);
                     self.ready.notify_one();
                     return false;
@@ -325,6 +355,53 @@ impl MarkQueue {
     fn forget_signature(&self, execution_id: &str) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.forget_signature(execution_id);
+    }
+
+    /// A failed evaluation leaves no decision to attribute a launch outcome
+    /// to. Forget the signature so an unchanged retry can mark again, discard
+    /// outcomes already queued behind the failure, and ignore later outcomes
+    /// until a new decision is accepted. This mirrors the handling of a
+    /// decision mark dropped by queue saturation.
+    fn invalidate_decision(&self, execution_id: &str) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.closed {
+            return;
+        }
+        state.remember_dropped_decision(execution_id);
+        state.note_fresh_decision(execution_id);
+        let mut discarded = 0_u64;
+        state.items.retain(|item| match item {
+            Mark::Outcome { execution_id: id, .. } if id == execution_id => {
+                discarded += 1;
+                false
+            }
+            _ => true,
+        });
+        if discarded > 0 {
+            state.pending_outcomes = state.pending_outcomes.saturating_sub(discarded as usize);
+            state.discarded_outcomes = state.discarded_outcomes.saturating_add(discarded);
+            self.ready.notify_one();
+        }
+    }
+
+    /// A Decide has recorded a decision, so outcomes may be attributed to it
+    /// again.
+    fn clear_decision_invalidation(&self, execution_id: &str) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.clear_dropped_decision(execution_id);
+        state.take_fresh_decision(execution_id);
+    }
+
+    fn take_fresh_decision(&self, execution_id: &str) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.take_fresh_decision(execution_id)
+    }
+
+    fn note_fresh_decision(&self, execution_id: &str) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if !state.closed {
+            state.note_fresh_decision(execution_id);
+        }
     }
 
     fn push_decide_if_changed(&self, execution_id: &str, signature: u64) {
@@ -543,13 +620,13 @@ impl Worker {
             let Some(mark) = mark else {
                 continue;
             };
-            let (execution_id, result, forget_signature_on_err) = match mark {
+            let (execution_id, result, decide_mark) = match mark {
                 Mark::Decide(execution_id) => {
                     let result = self.decide(&execution_id, &marks);
                     (execution_id, result, true)
                 }
                 Mark::Outcome { execution_id, outcome } => {
-                    let result = self.record_outcome(&execution_id, outcome);
+                    let result = self.record_outcome(&execution_id, outcome).map(|()| false);
                     (execution_id, result, false)
                 }
                 Mark::Flush(ack) => {
@@ -557,17 +634,28 @@ impl Worker {
                     continue;
                 }
             };
-            if let Err(err) = result {
-                if forget_signature_on_err {
-                    // The signature was recorded when the mark was accepted, before
-                    // this evaluation. Forget it so an unchanged retry can mark again.
-                    marks.forget_signature(&execution_id);
+            match result {
+                Ok(recorded) => {
+                    if decide_mark && recorded {
+                        // The retry accepted a decision, so outcomes queued
+                        // behind it may be attributed to it.
+                        marks.clear_decision_invalidation(&execution_id);
+                    }
                 }
-                tracing::warn!(
-                    execution_id = %execution_id,
-                    error = %format!("{err:#}"),
-                    "router shadow failed; the legacy decision is unaffected",
-                );
+                Err(err) => {
+                    if decide_mark {
+                        // The signature was recorded when the mark was accepted, before
+                        // this evaluation. Forget it so an unchanged retry can mark again,
+                        // and keep the failed evaluation's launch outcomes off an older
+                        // decision row.
+                        marks.invalidate_decision(&execution_id);
+                    }
+                    tracing::warn!(
+                        execution_id = %execution_id,
+                        error = %format!("{err:#}"),
+                        "router shadow failed; the legacy decision is unaffected",
+                    );
+                }
             }
         }
     }
@@ -580,7 +668,9 @@ impl Worker {
         guarded(|| read_or_write(&mut conn))
     }
 
-    fn decide(&mut self, execution_id: &str, marks: &MarkQueue) -> Result<()> {
+    /// Evaluate and record one shadow decision. Returns whether a decision row
+    /// was recorded, so the caller can restore outcome attribution.
+    fn decide(&mut self, execution_id: &str, marks: &MarkQueue) -> Result<bool> {
         let now = now_epoch_secs();
         let cached = self
             .fleet
@@ -613,7 +703,7 @@ impl Worker {
         })?;
         let Some((request, legacy, (read_at, fleet_sig, cached_fleet))) = facts else {
             self.fleet = fleet_cache;
-            return Ok(());
+            return Ok(false);
         };
         // The policy runs off the connection.
         let (cached_fleet, route) = match cached_fleet {
@@ -636,6 +726,7 @@ impl Worker {
         self.fleet = Some((read_at, fleet_sig, cached_fleet));
         let route = route?;
         let snapshot = serde_json::json!({ "decision": route.decision_json, "legacy": legacy });
+        let force_insert = marks.take_fresh_decision(execution_id);
         let input = RecordRouteDecisionInput::builder()
             .execution_id(execution_id)
             .decided_at(now)
@@ -654,15 +745,21 @@ impl Worker {
             .maybe_trial_key(legacy.split_field("trial_key"))
             .maybe_trial_arm(legacy.split_field("trial_arm"))
             .snapshot_json(snapshot.to_string())
+            .force_insert(force_insert)
             .build();
-        self.with_connection(|conn| {
+        let recorded = self.with_connection(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            if query_execution(&tx, execution_id)?.is_some() {
+            let recorded = query_execution(&tx, execution_id)?.is_some();
+            if recorded {
                 crate::route_decisions::record_route_decision_in_tx(&tx, &input)?;
             }
             tx.commit()?;
-            Ok(())
-        })
+            Ok(recorded)
+        })?;
+        if force_insert && !recorded {
+            marks.note_fresh_decision(execution_id);
+        }
+        Ok(recorded)
     }
 
     /// Write `outcome` to the latest decision. A start that then fails before

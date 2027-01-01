@@ -376,11 +376,12 @@ fn realistic_history_shadow_decision_stays_under_budget() {
     assert_eq!(cold_route.chosen_driver, cold_direct_route.chosen_driver);
     assert_eq!(cold_route.wait_reason, cold_direct_route.wait_reason);
 
-    // Fastbuild/CI bound: far below the old ~800 ms full-history rescan, loose
-    // enough not to flake under debug assertions. Opt builds keep 20 ms.
+    // Fastbuild/CI bound: loose enough not to flake under debug assertions,
+    // while still failing if a decision starts doing work proportional to the
+    // retained quota history again. Opt builds keep the strict 20 ms budget.
     assert!(
         avg_decision_ms < 200.0,
-        "average prepared shadow decision took {avg_decision_ms:.2} ms, exceeding 200 ms fastbuild budget (old full-scan cost was ~800 ms)"
+        "average prepared shadow decision took {avg_decision_ms:.2} ms, exceeding the 200 ms fastbuild budget"
     );
 
     #[cfg(not(debug_assertions))]

@@ -128,6 +128,11 @@ pub struct RecordRouteDecisionInput {
     pub trial_arm: Option<String>,
     /// JSON string containing the input snapshot and candidate list.
     pub snapshot_json: String,
+    /// Insert a new row even when the latest decision matches and has no launch
+    /// outcome. Used after a failed shadow evaluation so a later launch cannot
+    /// land on the older row.
+    #[builder(default)]
+    pub force_insert: bool,
 }
 
 /// Result of [`WorkDb::record_route_decision`].
@@ -228,7 +233,8 @@ pub(crate) fn record_route_decision_in_tx(
     input: &RecordRouteDecisionInput,
 ) -> Result<RecordRouteDecisionOutcome> {
     validate_input(input)?;
-    if let Some(latest) = latest_for_execution_on(conn, &input.execution_id)?
+    if !input.force_insert
+        && let Some(latest) = latest_for_execution_on(conn, &input.execution_id)?
         && latest.launch_outcome.is_none()
         && latest.matches_outcome(input)
     {

@@ -27,7 +27,12 @@ pub(crate) fn rolling_probe_hold_epoch(now_epoch_s: i64) -> i64 {
 }
 
 /// True when two `split_at_decision` JSON blobs name the same decision after
-/// stripping a renewed now+120 probe-hold timestamp from `exclusions`.
+/// stripping probe-hold timestamps from `exclusions`.
+///
+/// A hold is renewed only after its stored timestamp expires, so an expired
+/// timestamp and the renewed now+120 timestamp are the same hold. A real
+/// reported reset stays outside the rolling window and still counts as a
+/// change.
 pub(crate) fn split_json_equal_ignoring_rolling_probe_hold(
     left: Option<&str>,
     right: Option<&str>,
@@ -43,8 +48,8 @@ pub(crate) fn split_json_equal_ignoring_rolling_probe_hold(
             let Ok(mut right_value) = serde_json::from_str::<serde_json::Value>(right) else {
                 return false;
             };
-            normalize_rolling_probe_hold_in_split_value(&mut left_value, now_epoch_s);
-            normalize_rolling_probe_hold_in_split_value(&mut right_value, now_epoch_s);
+            normalize_probe_hold_in_split_value(&mut left_value, now_epoch_s, true);
+            normalize_probe_hold_in_split_value(&mut right_value, now_epoch_s, true);
             left_value == right_value
         }
         _ => false,
@@ -56,6 +61,10 @@ pub(crate) fn split_json_equal_ignoring_rolling_probe_hold(
 /// timestamp in `(now, now+PROBE_HOLD]` is the rolling hold from this or a
 /// recent retry, not a distinct reset.
 pub(crate) fn normalize_rolling_probe_hold_in_split_value(split: &mut serde_json::Value, now_epoch_s: i64) {
+    normalize_probe_hold_in_split_value(split, now_epoch_s, false);
+}
+
+fn normalize_probe_hold_in_split_value(split: &mut serde_json::Value, now_epoch_s: i64, include_expired: bool) {
     let Some(exclusions) = split.get_mut("exclusions").and_then(|value| value.as_array_mut()) else {
         return;
     };
@@ -63,17 +72,26 @@ pub(crate) fn normalize_rolling_probe_hold_in_split_value(split: &mut serde_json
         let Some(text) = item.as_str() else {
             continue;
         };
-        if let Some(normalized) = replace_rolling_probe_hold_until(text, now_epoch_s) {
+        if let Some(normalized) = replace_rolling_probe_hold_until(text, now_epoch_s, include_expired) {
             *item = serde_json::Value::String(normalized);
         }
     }
 }
 
-fn replace_rolling_probe_hold_until(text: &str, now_epoch_s: i64) -> Option<String> {
+/// Replace a rolling probe-hold timestamp with a stable marker. A hold is
+/// renewed only after its stored timestamp expires, so for the `changed`
+/// comparison an expired timestamp is the same hold; the comparison must not
+/// treat it as a new reset.
+fn replace_rolling_probe_hold_until(text: &str, now_epoch_s: i64, include_expired: bool) -> Option<String> {
     const MARKER: &str = " until ";
     let stamp_at = text.rfind(MARKER)? + MARKER.len();
     let epoch = boss_engine_utils::iso8601::parse_iso8601_to_epoch(text[stamp_at..].trim())?;
-    if epoch > now_epoch_s && epoch <= rolling_probe_hold_epoch(now_epoch_s) {
+    let in_rolling_window = epoch > now_epoch_s && epoch <= rolling_probe_hold_epoch(now_epoch_s);
+    // Renewal happens just after the stored now+120 timestamp expires. A real
+    // reported reset is hours away and stays a change even after it elapses.
+    let recently_expired_probe_hold =
+        include_expired && epoch <= now_epoch_s && now_epoch_s.saturating_sub(epoch) <= DRIVER_PROBE_HOLD_SECS;
+    if in_rolling_window || recently_expired_probe_hold {
         Some(format!("{}<probe-hold>", &text[..stamp_at]))
     } else {
         None
@@ -162,6 +180,20 @@ impl DriverExhaustion {
                 .then_some(self.probe_execution_id.as_deref())
                 .flatten()
         })
+    }
+
+    /// The quota deadline is a rolling probe hold: an unreported reset kept
+    /// alive by a claimed, unstarted probe owner. `reconcile_view_at` renews
+    /// it from `now` on every read, so the exact timestamp is not a routing
+    /// input.
+    pub(crate) fn is_rolling_probe_hold(&self) -> bool {
+        !self.reset_reported && self.probe_execution_id.is_some()
+    }
+
+    /// The independent refusal deadline is a rolling probe hold, renewed from
+    /// `now` while its probe owner is preparing.
+    pub(crate) fn is_rolling_refusal_probe_hold(&self) -> bool {
+        !self.refusal_reset_is_reported() && self.effective_refusal_probe().is_some()
     }
 }
 
@@ -1823,24 +1855,51 @@ mod rolling_probe_hold_split_tests {
     #[test]
     fn renewed_probe_hold_iso_is_stripped_from_exclusions() {
         let now = 1_700_000_000_i64;
-        let later = now + 5;
         let at = |epoch| boss_engine_utils::iso8601::format_epoch_iso8601(epoch);
         let split = |until: i64| format!(r#"{{"exclusions":["agy: quota exhausted until {}"]}}"#, at(until));
+        let placeholder = r#"{"exclusions":["agy: quota exhausted until <probe-hold>"]}"#;
+        // Renewal happens only after the stored hold expired. At `renewed_at`
+        // the previous row holds `now + 120`, which is already in the past.
+        let renewed_at = rolling_probe_hold_epoch(now) + 1;
         assert!(
             split_json_equal_ignoring_rolling_probe_hold(
                 Some(&split(rolling_probe_hold_epoch(now))),
-                Some(&split(rolling_probe_hold_epoch(later))),
-                later,
+                Some(&split(rolling_probe_hold_epoch(renewed_at))),
+                renewed_at,
             ),
-            "a later retry must treat the previous now+120 exclusion as the current probe hold"
+            "a hold renewed after the previous timestamp expired must compare as the same hold"
+        );
+        assert!(
+            split_json_equal_ignoring_rolling_probe_hold(
+                Some(&split(rolling_probe_hold_epoch(now))),
+                Some(placeholder),
+                renewed_at,
+            ),
+            "the expired timestamp must also match the rendered probe-hold marker"
         );
         assert!(
             !split_json_equal_ignoring_rolling_probe_hold(
-                Some(&split(rolling_probe_hold_epoch(now))),
-                Some(&split(now + 3_600)),
-                now,
+                Some(&split(rolling_probe_hold_epoch(renewed_at))),
+                Some(&split(renewed_at + 3_600)),
+                renewed_at,
             ),
             "a real later reset must still compare as a change"
+        );
+        assert!(
+            !split_json_equal_ignoring_rolling_probe_hold(
+                Some(&split(now + 60)),
+                Some(&split(renewed_at + 3_600)),
+                renewed_at,
+            ),
+            "a real reported reset must not be swallowed by probe-hold normalisation"
+        );
+        assert!(
+            !split_json_equal_ignoring_rolling_probe_hold(
+                Some(&split(renewed_at - 3_600)),
+                Some(&split(rolling_probe_hold_epoch(renewed_at))),
+                renewed_at,
+            ),
+            "an expired reported reset must still compare as a change against a new probe hold"
         );
     }
 }
