@@ -72,6 +72,7 @@ tracing = { workspace = true }
 unicode-segmentation = { workspace = true }
 
 [dev-dependencies]
+boss-work-item-history = { path = "../work-item-history" }
 boss-work-db-fixtures = { path = "../work-db-fixtures" }
 boss-work-db-test-support = { path = "../work-db-test-support" }
 boss-metrics = { path = "../metrics", features = ["test-support"] }

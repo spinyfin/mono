@@ -16,7 +16,7 @@
 
 use super::*;
 use crate::executions_runs::CancelExecutionOpts;
-use crate::parking::{open_revision_ids, set_task_parked};
+use crate::parking::{open_revision_ids, set_task_parked_with_basis};
 use crate::parking_reconcile::UnparkReport;
 use boss_engine_storage_values::work_item_history::HistoryAuditRow;
 use boss_engine_utils::iso8601::{format_epoch_iso8601, parse_iso8601_lenient};
@@ -167,7 +167,7 @@ pub(crate) fn apply_to_task(
         (false, None) => {
             let task = query_task(tx, id).require("task", id)?;
             let report = if was_dated(tx, &task)? {
-                resume(tx, pending, &task, actor, Resume::Early, now)?
+                resume(tx, pending, &task, actor, Resume::Early, now, basis)?
             } else {
                 set_task_parked_with_basis(tx, pending, id, false, reason, actor, now, basis)?
             };
@@ -257,10 +257,6 @@ fn set_wake(tx: &Connection, id: &str, wake: Option<i64>, now: &str) -> Result<(
         params![id, wake.map(|at| at.to_string()), now],
     )?;
     Ok(())
-}
-
-fn record(tx: &Connection, task: &Task, event: &str, wake: Option<i64>, actor: &str, now: &str) -> Result<()> {
-    record_with_basis(tx, task, event, wake, actor, now, None)
 }
 
 fn record_with_basis(
@@ -480,6 +476,7 @@ fn resume(
     actor: &str,
     how: Resume,
     now: &str,
+    basis: Option<&str>,
 ) -> Result<UnparkReport> {
     // A wake under a parked project cannot start anything. The item's own date
     // is spent, so hand the hold over to the project's park, which its un-park
@@ -506,14 +503,14 @@ fn resume(
         Resume::Wake => EVENT_WOKEN,
         Resume::Early => EVENT_STARTED_EARLY,
     };
-    record(tx, task, event, wake_at(task), actor, now)?;
+    record_with_basis(tx, task, event, wake_at(task), actor, now, basis)?;
     // Staged rows are read now but published after the commit, so the board
     // refetches the finished state.
     for row in &rows {
         stage_task_board_change(pending, tx, row)?;
     }
     let Some(project_id) = holding_project else {
-        return set_task_parked(tx, pending, &task.id, false, None, actor, now);
+        return set_task_parked_with_basis(tx, pending, &task.id, false, None, actor, now, basis);
     };
     crate::task_status_audit::execute(
         tx,
@@ -690,6 +687,7 @@ impl WorkDb {
             LAST_STATUS_ACTOR_ENGINE,
             Resume::Wake,
             &now.to_string(),
+            None,
         )?;
         commit_and_publish(tx, pending, self.event_bus())?;
         tracing::info!(work_item_id = %id, "park wake: un-parked at its scheduled time");

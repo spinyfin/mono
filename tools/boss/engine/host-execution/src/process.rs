@@ -51,6 +51,31 @@ pub fn process_snapshot(_pid: libc::pid_t) -> io::Result<ProcessSnapshot> {
     ))
 }
 
+/// Parent pid and short command, readable across user boundaries on macOS
+/// (`PROC_PIDT_SHORTBSDINFO` has no same-user check). Start time is unset:
+/// this flavor does not report it.
+#[cfg(target_os = "macos")]
+pub fn ancestry_snapshot(pid: libc::pid_t) -> io::Result<ProcessSnapshot> {
+    let info = darwin::proc_short_bsd_info(pid)?;
+    Ok(ProcessSnapshot {
+        ppid: if info.ppid == 0 { None } else { Some(info.ppid) },
+        start: 0,
+        command: info.command,
+    })
+}
+
+/// Parent pid and short command from Linux `/proc/<pid>/stat`, which is
+/// readable across users.
+#[cfg(target_os = "linux")]
+pub fn ancestry_snapshot(pid: libc::pid_t) -> io::Result<ProcessSnapshot> {
+    process_snapshot(pid)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn ancestry_snapshot(pid: libc::pid_t) -> io::Result<ProcessSnapshot> {
+    process_snapshot(pid)
+}
+
 /// True when `pid` currently has a controlling terminal attached.
 #[cfg(target_os = "macos")]
 pub fn has_controlling_terminal(pid: libc::pid_t) -> bool {

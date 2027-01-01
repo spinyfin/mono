@@ -949,23 +949,28 @@ pub(crate) fn merge_intent_title(
             }
             None => format!("Set to merge: {label}"),
         },
-        "cleared" => match actor {
-            Some(actor) => {
-                let subject = actor_subject_with_basis(actor, basis);
-                if why.is_empty() {
-                    format!("{subject} cancelled merging {label}")
-                } else {
-                    format!("{subject} cancelled merging {label} — {why}")
+        "cleared" => {
+            // Legacy withdrawals stamped `engine` (production did not record
+            // the person) must not read as "Boss engine cancelled merging".
+            let named = actor.filter(|actor| !(actor.trim() == "engine" && reason == "withdrawn_by_user"));
+            match named {
+                Some(actor) => {
+                    let subject = actor_subject_with_basis(actor, basis);
+                    if why.is_empty() {
+                        format!("{subject} cancelled merging {label}")
+                    } else {
+                        format!("{subject} cancelled merging {label} — {why}")
+                    }
+                }
+                None => {
+                    if why.is_empty() {
+                        format!("Merge cancelled: {label}")
+                    } else {
+                        format!("Merge cancelled: {label} — {why}")
+                    }
                 }
             }
-            None => {
-                if why.is_empty() {
-                    format!("Merge cancelled: {label}")
-                } else {
-                    format!("Merge cancelled: {label} — {why}")
-                }
-            }
-        },
+        }
         "dequeued" => {
             if why.is_empty() {
                 format!("Removed from the merge queue: {label}")

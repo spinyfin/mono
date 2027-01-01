@@ -93,28 +93,83 @@ pub(super) fn resolve_status_actor(server_state: &ServerState, peer_pid: Option<
     }
 }
 
+/// One process in a CLI ancestry walk: parent pid and short command.
+#[derive(Clone, Debug)]
+pub(super) struct AncestryProcess {
+    pub ppid: Option<libc::pid_t>,
+    pub command: String,
+}
+
+/// Source of ancestry snapshots. Production reads the live OS table;
+/// tests inject a fabricated tree (including root-owned `login` / `launchd`).
+pub(super) trait ProcessAncestry {
+    fn inspect(&self, pid: libc::pid_t) -> std::io::Result<AncestryProcess>;
+    fn has_controlling_terminal(&self, pid: libc::pid_t) -> bool;
+}
+
+struct LiveProcessAncestry;
+
+impl ProcessAncestry for LiveProcessAncestry {
+    fn inspect(&self, pid: libc::pid_t) -> std::io::Result<AncestryProcess> {
+        let snapshot = boss_engine_runtime::worker_registry::inspect_ancestry(pid)?;
+        Ok(AncestryProcess {
+            ppid: snapshot.ppid,
+            command: snapshot.command,
+        })
+    }
+
+    fn has_controlling_terminal(&self, pid: libc::pid_t) -> bool {
+        boss_engine_runtime::worker_registry::has_controlling_terminal(pid)
+    }
+}
+
+const AGENT_CLIS: &[&str] = &["claude", "codex", "gemini", "agy", "cursor", "opencode", "aider"];
+
+fn command_basename(command: &str) -> &str {
+    command.rsplit('/').next().unwrap_or(command)
+}
+
+fn is_agent_cli(command: &str) -> bool {
+    let name = command_basename(command);
+    AGENT_CLIS.iter().any(|agent| name.eq_ignore_ascii_case(agent))
+}
+
+/// True after no agent was found and the walk reached a typical macOS
+/// terminal root: `/usr/bin/login` (root) or `launchd` / pid 1.
+fn is_human_terminal_root(pid: libc::pid_t, snapshot: &AncestryProcess) -> bool {
+    if snapshot.ppid.is_none() || pid == 1 {
+        return true;
+    }
+    let name = command_basename(&snapshot.command);
+    name.eq_ignore_ascii_case("login") || name.eq_ignore_ascii_case("launchd") || name.eq_ignore_ascii_case("init")
+}
+
 /// True when `pid` has a controlling terminal and none of its ancestors
 /// (bounded depth) is a known coding-agent CLI. A bare PID alone is never
-/// evidence that a person ran the command.
+/// evidence that a person ran the command. Other-user ancestors are readable
+/// via `inspect_ancestry`; any other inspect error still returns false.
 pub(super) fn has_positive_human_cli_evidence(peer_pid: Option<libc::pid_t>) -> bool {
+    has_positive_human_cli_evidence_in(peer_pid, live_or_test_ancestry().as_ref())
+}
+
+pub(super) fn has_positive_human_cli_evidence_in(peer_pid: Option<libc::pid_t>, table: &dyn ProcessAncestry) -> bool {
     let Some(pid) = peer_pid else {
         return false;
     };
-    if !boss_engine_runtime::worker_registry::has_controlling_terminal(pid) {
+    if !table.has_controlling_terminal(pid) {
         return false;
     }
     const WALK_DEPTH: usize = 16;
     let mut current = pid;
     for _ in 0..WALK_DEPTH {
-        let Ok(snapshot) = boss_engine_runtime::worker_registry::inspect_process(current) else {
+        let Ok(snapshot) = table.inspect(current) else {
             return false;
         };
-        let command = snapshot.command.to_ascii_lowercase();
-        if matches!(
-            command.as_str(),
-            "claude" | "codex" | "gemini" | "agy" | "cursor" | "opencode" | "aider"
-        ) {
+        if is_agent_cli(&snapshot.command) {
             return false;
+        }
+        if is_human_terminal_root(current, &snapshot) {
+            return true;
         }
         match snapshot.ppid {
             Some(parent) => current = parent,
@@ -124,12 +179,99 @@ pub(super) fn has_positive_human_cli_evidence(peer_pid: Option<libc::pid_t>) -> 
     true
 }
 
+fn live_or_test_ancestry() -> Box<dyn ProcessAncestry> {
+    #[cfg(test)]
+    if let Some(table) = TEST_ANCESTRY.with(|slot| slot.borrow().clone()) {
+        return Box::new(table);
+    }
+    Box::new(LiveProcessAncestry)
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_ANCESTRY: std::cell::RefCell<Option<MapAncestry>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+struct MapAncestry {
+    tty: std::collections::HashSet<libc::pid_t>,
+    procs: std::collections::HashMap<libc::pid_t, AncestryProcess>,
+}
+
+#[cfg(test)]
+impl ProcessAncestry for MapAncestry {
+    fn inspect(&self, pid: libc::pid_t) -> std::io::Result<AncestryProcess> {
+        self.procs
+            .get(&pid)
+            .cloned()
+            .ok_or_else(|| std::io::Error::from_raw_os_error(libc::ESRCH))
+    }
+
+    fn has_controlling_terminal(&self, pid: libc::pid_t) -> bool {
+        self.tty.contains(&pid)
+    }
+}
+
+/// Install a fabricated ancestry tree for the rest of this test. Drop the
+/// guard before returning so later tests on this thread see the live table.
+#[cfg(test)]
+pub(super) struct HumanCliAncestryGuard;
+
+#[cfg(test)]
+impl HumanCliAncestryGuard {
+    pub(super) fn install(peer_pid: libc::pid_t) -> Self {
+        let table = MapAncestry {
+            tty: std::iter::once(peer_pid).collect(),
+            procs: [
+                (
+                    peer_pid,
+                    AncestryProcess {
+                        ppid: Some(peer_pid.saturating_add(1)),
+                        command: "boss".into(),
+                    },
+                ),
+                (
+                    peer_pid.saturating_add(1),
+                    AncestryProcess {
+                        ppid: Some(peer_pid.saturating_add(2)),
+                        command: "zsh".into(),
+                    },
+                ),
+                (
+                    peer_pid.saturating_add(2),
+                    AncestryProcess {
+                        ppid: Some(1),
+                        command: "login".into(),
+                    },
+                ),
+                (
+                    1,
+                    AncestryProcess {
+                        ppid: None,
+                        command: "launchd".into(),
+                    },
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        TEST_ANCESTRY.with(|slot| *slot.borrow_mut() = Some(table));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for HumanCliAncestryGuard {
+    fn drop(&mut self) {
+        TEST_ANCESTRY.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
 /// True when a write basis records positive evidence of a person
 /// (`peer=mac_app` or a non-empty `human_evidence=` token).
 pub(super) fn basis_has_human_evidence(basis: &str) -> bool {
-    basis
-        .split_whitespace()
-        .any(|token| token == "peer=mac_app" || token.strip_prefix("human_evidence=").is_some_and(|v| !v.is_empty()))
+    boss_protocol::basis_has_human_evidence(basis)
 }
 
 /// The ledger basis for a work-item write that arrived over the socket: the
@@ -227,5 +369,70 @@ pub(super) fn signal_shell_pids(pids: &[libc::pid_t], grace: Duration) {
                 "shutdown_workers: SIGKILL returned non-zero",
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn proc(ppid: Option<libc::pid_t>, command: &str) -> AncestryProcess {
+        AncestryProcess {
+            ppid,
+            command: command.to_owned(),
+        }
+    }
+
+    fn table(tty: &[libc::pid_t], procs: &[(libc::pid_t, Option<libc::pid_t>, &str)]) -> MapAncestry {
+        MapAncestry {
+            tty: tty.iter().copied().collect(),
+            procs: procs
+                .iter()
+                .map(|(pid, ppid, command)| (*pid, proc(*ppid, command)))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn terminal_chain_through_root_login_is_human() {
+        let ancestry = table(
+            &[100],
+            &[
+                (100, Some(101), "boss"),
+                (101, Some(102), "zsh"),
+                (102, Some(1), "login"),
+                (1, None, "launchd"),
+            ],
+        );
+        assert!(has_positive_human_cli_evidence_in(Some(100), &ancestry));
+    }
+
+    #[test]
+    fn terminal_chain_through_claude_is_not_human() {
+        let ancestry = table(
+            &[200],
+            &[
+                (200, Some(201), "boss"),
+                (201, Some(202), "zsh"),
+                (202, Some(1), "claude"),
+                (1, None, "launchd"),
+            ],
+        );
+        assert!(!has_positive_human_cli_evidence_in(Some(200), &ancestry));
+    }
+
+    #[test]
+    fn inspect_error_is_not_human() {
+        let ancestry = table(&[300], &[(300, Some(301), "boss")]);
+        assert!(!has_positive_human_cli_evidence_in(Some(300), &ancestry));
+    }
+
+    #[test]
+    fn no_controlling_terminal_is_not_human() {
+        let ancestry = table(
+            &[],
+            &[(100, Some(101), "boss"), (101, Some(1), "login"), (1, None, "launchd")],
+        );
+        assert!(!has_positive_human_cli_evidence_in(Some(100), &ancestry));
     }
 }

@@ -138,6 +138,35 @@ fn starting_early_cancels_the_wake() {
 }
 
 #[test]
+fn starting_early_records_the_caller_basis_as_you() {
+    let (_dir, db, product) = fixture();
+    let (id, _) = running_chore(&db, &product);
+    park_until(&db, &id, next_week());
+    let basis = "rpc:park_work_item peer=mac_app pid=20";
+    db.park_work_item_with_wake_and_basis(&id, false, None, None, LAST_STATUS_ACTOR_HUMAN, Some(basis))
+        .unwrap();
+    let started = db
+        .work_item_history_snapshot(&id)
+        .unwrap()
+        .audit_rows
+        .into_iter()
+        .find(|row| {
+            row.property == "park_schedule"
+                && row
+                    .new_value
+                    .as_deref()
+                    .is_some_and(|value| value.contains("started_early"))
+        })
+        .expect("start-early writes a park_schedule row");
+    assert_eq!(started.actor, LAST_STATUS_ACTOR_HUMAN);
+    assert_eq!(started.basis, basis);
+    assert_eq!(
+        boss_protocol::actor_subject_with_basis(&started.actor, Some(&started.basis)),
+        "You"
+    );
+}
+
+#[test]
 fn a_changed_date_replaces_the_wake() {
     let (_dir, db, product) = fixture();
     let chore = create_test_chore_manual(&db, &product, "measure").id;

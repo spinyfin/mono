@@ -323,18 +323,26 @@ pub fn actor_subject(actor: &str) -> String {
     }
 }
 
+/// True when a write basis records positive evidence of a person
+/// (`peer=mac_app` or a non-empty `human_evidence=` token).
+pub fn basis_has_human_evidence(basis: &str) -> bool {
+    basis.split_whitespace().any(|token| {
+        token == "peer=mac_app"
+            || token
+                .strip_prefix("human_evidence=")
+                .is_some_and(|value| !value.is_empty())
+    })
+}
+
 /// Name for the person or process behind an audit-history row, using both
 /// `actor` and `basis` so worker peers and unidentified `human` callers are
 /// never misattributed to "You".
 pub fn actor_subject_with_basis(actor: &str, basis: Option<&str>) -> String {
     let mut peer_token = None;
-    let mut human_evidence = None;
     if let Some(basis) = basis {
         for token in basis.split_whitespace() {
             if let Some(peer) = token.strip_prefix("peer=") {
                 peer_token = Some(peer);
-            } else if let Some(evidence) = token.strip_prefix("human_evidence=") {
-                human_evidence = Some(evidence);
             }
         }
     }
@@ -347,11 +355,10 @@ pub fn actor_subject_with_basis(actor: &str, basis: Option<&str>) -> String {
         }
     }
     if actor.trim() == "human" {
-        return match (peer_token, human_evidence) {
-            (Some("mac_app"), _) => "You".to_owned(),
-            (Some("socket_client"), Some(evidence)) if !evidence.is_empty() => "You".to_owned(),
-            _ => "Someone".to_owned(),
-        };
+        if basis.is_some_and(basis_has_human_evidence) {
+            return "You".to_owned();
+        }
+        return "Someone".to_owned();
     }
     actor_subject(actor)
 }
@@ -564,5 +571,13 @@ mod tests {
             actor_subject_with_basis("human", Some("rpc:update_task peer=worker:exec_1 pid=1234")),
             "Agent"
         );
+        assert!(basis_has_human_evidence("rpc:create_task peer=mac_app pid=1"));
+        assert!(basis_has_human_evidence(
+            "rpc:create_task peer=socket_client pid=1 human_evidence=tty"
+        ));
+        assert!(!basis_has_human_evidence("rpc:create_task peer=socket_client pid=1"));
+        assert!(!basis_has_human_evidence(
+            "rpc:create_task peer=socket_client human_evidence="
+        ));
     }
 }

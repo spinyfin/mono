@@ -1836,13 +1836,9 @@ fn try_assemble_human_and_cli(ctx: &AssemblyContext<'_>) -> Option<WorkProvenanc
     let has_human_cli_evidence = match created.and_then(|r| r.source_kind.as_deref()) {
         Some("human_rpc") => true,
         Some(_) => false,
-        None => ctx.legacy.is_some_and(|row| {
-            matches!(parse_legacy_peer(&row.basis), Some(LegacyPeer::MacApp))
-                || row
-                    .basis
-                    .split_whitespace()
-                    .any(|token| token.strip_prefix("human_evidence=").is_some_and(|v| !v.is_empty()))
-        }),
+        None => ctx
+            .legacy
+            .is_some_and(|row| boss_protocol::basis_has_human_evidence(&row.basis)),
     };
     if (via == CREATED_VIA_CLI || via == CREATED_VIA_BOSSCTL)
         && ctx.creator_actor.as_deref() == Some(boss_protocol::LAST_STATUS_ACTOR_HUMAN)

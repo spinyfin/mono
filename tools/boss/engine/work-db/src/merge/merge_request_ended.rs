@@ -102,6 +102,17 @@ impl WorkDb {
     /// queue submission or armed auto-merge. The card's status is untouched.
     /// Returns `false` when no request was standing.
     pub fn withdraw_merge_request(&self, work_item_id: &str) -> Result<bool> {
+        self.withdraw_merge_request_as_actor(work_item_id, "engine", None)
+    }
+
+    /// [`Self::withdraw_merge_request`] that records the requester's `actor`
+    /// and write `basis` on the merge-lifecycle ledger row.
+    pub fn withdraw_merge_request_as_actor(
+        &self,
+        work_item_id: &str,
+        actor: &str,
+        basis: Option<&str>,
+    ) -> Result<bool> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let Some(intent) =
@@ -111,7 +122,7 @@ impl WorkDb {
         };
         let mut pending = PendingEvents::new();
         retire_decisions_in_tx(&tx, &mut pending, &intent)?;
-        crate::merge_intent::end_by_id(
+        crate::merge_intent::end_by_id_as_actor(
             &tx,
             &intent.id,
             &crate::MergeIntentEnd {
@@ -120,6 +131,8 @@ impl WorkDb {
                 detail: None,
                 decided_head_sha: None,
             },
+            actor,
+            basis,
         )?;
         release_submissions_in_tx(&tx, &mut pending, &intent)?;
         commit_and_publish(tx, pending, self.event_bus())?;

@@ -1760,6 +1760,32 @@ fn merge_accepted_and_cancelled_name_actor_and_basis() {
 }
 
 #[test]
+fn engine_stamped_user_withdrawal_does_not_name_the_engine() {
+    let root = task("root", "revision", None);
+    let mut cleared = row(
+        3,
+        "root",
+        "merge_intent",
+        None,
+        Some(&json!({"event":"cleared","pr_url":PR}).to_string()),
+    );
+    cleared.actor = "engine".into();
+    cleared.basis = "merge_intent::end_by_id caller=work.rs:1".into();
+    cleared.reason_code = Some("withdrawn_by_user".into());
+    let feed = build(&snapshot(vec![cleared], vec![root]));
+    let cleared_event = feed
+        .events
+        .iter()
+        .find(|event| event.event.kind == Kind::MergeCancelled)
+        .unwrap();
+    assert_eq!(
+        cleared_event.event.title,
+        "Merge cancelled: PR #7 — you withdrew the request"
+    );
+    assert!(!cleared_event.event.title.contains("Boss engine"));
+}
+
+#[test]
 fn delete_restore_and_wake_schedule_use_recorded_peer_basis() {
     for (basis, expected_subject, expected_phrase) in [
         ("peer=mac_app pid=20", "You", "you"),

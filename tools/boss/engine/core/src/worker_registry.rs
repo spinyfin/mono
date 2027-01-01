@@ -69,7 +69,7 @@ pub struct WorkerRegistry {
     processes: Arc<dyn ProcessTable>,
 }
 
-pub use boss_host_execution::process::{ProcessSnapshot, process_snapshot};
+pub use boss_host_execution::process::{ProcessSnapshot, ancestry_snapshot, process_snapshot};
 
 /// Reads live process identity. A seam so the ancestor walk is testable
 /// against a fabricated process tree, including pid reuse.
@@ -668,6 +668,13 @@ pub fn has_controlling_terminal(pid: libc::pid_t) -> bool {
 /// Read the OS snapshot (`ppid`, `start`, `command`) for `pid`.
 pub fn inspect_process(pid: libc::pid_t) -> io::Result<ProcessSnapshot> {
     process_snapshot(pid)
+}
+
+/// Read `ppid` and `command` for an ancestry walk. On macOS this uses
+/// `PROC_PIDT_SHORTBSDINFO`, which is not same-user-restricted, so a
+/// non-root engine can see root-owned `login` and `launchd` ancestors.
+pub fn inspect_ancestry(pid: libc::pid_t) -> io::Result<ProcessSnapshot> {
+    ancestry_snapshot(pid)
 }
 
 #[cfg(test)]

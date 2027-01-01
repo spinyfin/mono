@@ -3,6 +3,12 @@
 use std::os::raw::c_void;
 
 const PROC_PIDTBSDINFO: libc::c_int = 3;
+/// `PROC_PIDT_SHORTBSDINFO` in `<sys/proc_info.h>`. Unlike `PROC_PIDTBSDINFO`,
+/// XNU does not same-user-check this flavor, so a non-root caller can read
+/// `ppid` and `comm` of root-owned ancestors (`login`, `launchd`).
+const PROC_PIDT_SHORTBSDINFO: libc::c_int = 13;
+/// Darwin `MAXCOMLEN` (`sys/param.h`): length of `pbsi_comm`.
+const MAXCOMLEN: usize = 16;
 
 // Layout per <sys/proc_info.h> on Darwin. Grouping adjacent C fields into
 // `repr(C)` components preserves the ABI while keeping the public
@@ -77,6 +83,33 @@ pub struct ProcBsdInfo {
     pub command: String,
     /// True when the kernel reports a controlling terminal (`e_tdev != NODEV`).
     pub has_controlling_terminal: bool,
+}
+
+/// Rust layout mirror of Darwin's `proc_bsdshortinfo` (64 bytes).
+#[repr(C)]
+#[derive(Default)]
+struct RawProcBsdShortInfo {
+    pid: u32,
+    ppid: u32,
+    pgid: u32,
+    status: u32,
+    comm: [u8; MAXCOMLEN],
+    flags: u32,
+    uid: u32,
+    gid: u32,
+    ruid: u32,
+    rgid: u32,
+    svuid: u32,
+    svgid: u32,
+    reserved: u32,
+}
+
+/// The subset of `proc_bsdshortinfo` needed to walk ancestry across users.
+#[derive(Clone, Debug)]
+pub struct ProcBsdShortInfo {
+    pub ppid: libc::pid_t,
+    /// Short process name (`pbsi_comm`).
+    pub command: String,
 }
 
 const PROC_PIDVNODEPATHINFO: libc::c_int = 9;
@@ -211,6 +244,40 @@ pub fn proc_bsd_info(pid: libc::pid_t) -> std::io::Result<ProcBsdInfo> {
     })
 }
 
+/// Fetch `pid`'s `proc_bsdshortinfo` via `libproc`. XNU does not apply the
+/// same-user check that `PROC_PIDTBSDINFO` does, so this is the flavor to use
+/// when walking past root-owned ancestors.
+pub fn proc_short_bsd_info(pid: libc::pid_t) -> std::io::Result<ProcBsdShortInfo> {
+    let mut info = RawProcBsdShortInfo::default();
+    let info_size = std::mem::size_of::<RawProcBsdShortInfo>() as libc::c_int;
+    // SAFETY: `info` is a valid buffer of exactly `info_size` bytes.
+    let n = unsafe {
+        proc_pidinfo(
+            pid,
+            PROC_PIDT_SHORTBSDINFO,
+            0,
+            &mut info as *mut _ as *mut c_void,
+            info_size,
+        )
+    };
+    if n <= 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if n != info_size {
+        return Err(std::io::Error::other(format!(
+            "proc_pidinfo shortbsdinfo returned {n} bytes for pid {pid}; expected {info_size}"
+        )));
+    }
+    // Darwin sys/proc.h: SZOMB = 5, awaiting collection by the parent.
+    if info.status == 5 {
+        return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+    }
+    Ok(ProcBsdShortInfo {
+        ppid: info.ppid as libc::pid_t,
+        command: c_name(&info.comm).unwrap_or_default(),
+    })
+}
+
 /// Decode a NUL-terminated fixed-size C name buffer.
 fn c_name(raw: &[u8]) -> Option<String> {
     let end = raw.iter().position(|b| *b == 0).unwrap_or(raw.len());
@@ -235,6 +302,7 @@ mod tests {
         assert!(child.wait().unwrap().success());
         assert_eq!(proc_cwd(pid).unwrap_err().raw_os_error(), Some(libc::ESRCH));
         assert_eq!(proc_bsd_info(pid).unwrap_err().raw_os_error(), Some(libc::ESRCH));
+        assert_eq!(proc_short_bsd_info(pid).unwrap_err().raw_os_error(), Some(libc::ESRCH));
     }
 
     #[test]
@@ -242,11 +310,15 @@ mod tests {
         let info = proc_bsd_info(std::process::id() as libc::pid_t).unwrap();
         assert!(info.start_micros > 0);
         assert!(!info.command.is_empty());
+        let short = proc_short_bsd_info(std::process::id() as libc::pid_t).unwrap();
+        assert!(!short.command.is_empty());
+        assert_eq!(short.ppid, info.ppid);
     }
 
     #[test]
     fn layout_matches_darwin_abi() {
         assert_eq!(std::mem::size_of::<RawProcBsdInfo>(), 136);
+        assert_eq!(std::mem::size_of::<RawProcBsdShortInfo>(), 64);
         assert_eq!(std::mem::offset_of!(RawProcBsdInfo, job_control.process_group), 100);
         assert_eq!(
             std::mem::offset_of!(RawProcBsdInfo, job_control.terminal_foreground_group),

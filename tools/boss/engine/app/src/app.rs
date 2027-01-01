@@ -260,8 +260,8 @@ use isolation::IsolationPaths;
 // Re-import shared token comparison and process-signal helpers so child modules can access them via `use super::*`.
 use boss_engine_utils::token::constant_time_eq;
 use process_signals::{
-    current_parent_pid, is_descendant_of_any, reap_worker_process_tree, register_app_session_trust_ok,
-    resolve_status_actor, resolve_write_basis, signal_shell_pids,
+    basis_has_human_evidence, current_parent_pid, is_descendant_of_any, reap_worker_process_tree,
+    register_app_session_trust_ok, resolve_status_actor, resolve_write_basis, signal_shell_pids,
 };
 
 // Re-import worker event dispatch functions so child modules can access them via `use super::*`.

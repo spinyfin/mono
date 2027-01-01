@@ -354,7 +354,28 @@ fn stays_on_card(status: &str) -> bool {
 /// through here, addressed by id.
 #[track_caller]
 pub(crate) fn end_by_id(conn: &Connection, intent_id: &str, end: &MergeIntentEnd) -> Result<bool> {
-    end_by_id_at(conn, intent_id, end, std::panic::Location::caller(), true)
+    end_by_id_at(
+        conn,
+        intent_id,
+        end,
+        std::panic::Location::caller(),
+        true,
+        "engine",
+        None,
+    )
+}
+
+/// End one intent, recording `actor` and `basis` on the ledger instead of the
+/// engine-internal default. Used when a person withdraws a standing request.
+#[track_caller]
+pub(crate) fn end_by_id_as_actor(
+    conn: &Connection,
+    intent_id: &str,
+    end: &MergeIntentEnd,
+    actor: &str,
+    basis: Option<&str>,
+) -> Result<bool> {
+    end_by_id_at(conn, intent_id, end, std::panic::Location::caller(), true, actor, basis)
 }
 
 /// End one intent without running the generic decision-chore retirement sweep.
@@ -367,7 +388,15 @@ pub(crate) fn end_by_id_without_decision_retirement(
     intent_id: &str,
     end: &MergeIntentEnd,
 ) -> Result<bool> {
-    end_by_id_at(conn, intent_id, end, std::panic::Location::caller(), false)
+    end_by_id_at(
+        conn,
+        intent_id,
+        end,
+        std::panic::Location::caller(),
+        false,
+        "engine",
+        None,
+    )
 }
 
 fn end_by_id_at(
@@ -376,6 +405,8 @@ fn end_by_id_at(
     end: &MergeIntentEnd,
     caller: &std::panic::Location<'_>,
     retire_decisions: bool,
+    actor: &str,
+    basis: Option<&str>,
 ) -> Result<bool> {
     let identity: Option<(String, String)> = conn
         .query_row(
@@ -384,11 +415,16 @@ fn end_by_id_at(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    let basis = format!("merge_intent::end_by_id caller={caller}");
+    let actor = if actor.trim().is_empty() { "engine" } else { actor };
+    let basis = basis
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("merge_intent::end_by_id caller={caller}"));
     let ended = crate::task_status_audit::execute(
         conn,
         &basis,
-        "engine",
+        actor,
         &format!(
             "UPDATE merge_intents
              SET status = ?2, reason = ?3, detail = ?4, decided_head_sha = COALESCE(?5, decided_head_sha),
@@ -1765,7 +1801,7 @@ impl WorkDb {
             let mut conn = self.connect()?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let intent = query_intent(&tx, "id = ?1", [intent_id])?;
-            let ended = end_by_id_at(&tx, intent_id, end, caller, true)?;
+            let ended = end_by_id_at(&tx, intent_id, end, caller, true, "engine", None)?;
             if ended && let Some(intent) = intent {
                 let resolving: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM tasks WHERE id = ?1 AND pr_url = ?2

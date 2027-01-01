@@ -287,7 +287,15 @@ fn a_retired_submission_is_worded_for_what_happened() {
         titles(&cleared),
         [
             "You asked to merge when ready: PR #5428",
-            "Merge request cancelled (changes were requested): PR #5428",
+            "Boss engine cancelled merging PR #5428 — changes were requested",
+        ]
+    );
+    let withdrawn = [&trunk[..], &[(601, "cleared", "withdrawn_by_user")]].concat();
+    assert_eq!(
+        titles(&withdrawn),
+        [
+            "You asked to merge when ready: PR #5428",
+            "Merge cancelled: PR #5428 — you withdrew the request",
         ]
     );
 }

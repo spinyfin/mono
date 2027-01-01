@@ -1096,7 +1096,16 @@ fn reply_with_current_row(ctx: &Dispatch, id: &str) {
 /// Withdraw the card's standing merge request, tell the boards, and wake the
 /// poller so any queue submission or armed auto-merge is called off promptly.
 async fn withdraw_merge_request(ctx: &Dispatch, id: &str) -> Result<()> {
-    if !ctx.work_db.withdraw_merge_request(id)? {
+    let actor = resolve_status_actor(&ctx.server_state, ctx.peer_pid);
+    let basis = resolve_write_basis(
+        &ctx.server_state,
+        ctx.peer_pid,
+        &ctx.session_id,
+        &ctx.request_id,
+        "rpc:withdraw_merge_request",
+    )
+    .await;
+    if !ctx.work_db.withdraw_merge_request_as_actor(id, actor, Some(&basis))? {
         return Ok(());
     }
     if let WorkItem::Task(task) | WorkItem::Chore(task) = ctx.work_db.get_work_item(id)? {
@@ -2738,6 +2747,71 @@ mod provenance_tests {
         );
         assert_eq!(prov.summary, "Created from the command line");
         assert!(!prov.summary.to_lowercase().contains("you"));
+    }
+
+    #[tokio::test]
+    async fn person_in_a_terminal_creates_with_you_wording() {
+        let (state, _dir) = crate::app::tests::test_server_state();
+        let product = state
+            .work_db
+            .create_product(
+                boss_protocol::CreateProductInput::builder()
+                    .name("Human CLI provenance")
+                    .repo_remote_url("git@github.com:acme/widget.git")
+                    .build(),
+            )
+            .unwrap();
+        let project = state
+            .work_db
+            .create_project(
+                boss_protocol::CreateProjectInput::builder()
+                    .product_id(&product.id)
+                    .name("Human CLI project")
+                    .no_design_task(true)
+                    .build(),
+            )
+            .unwrap();
+        let pid = 10_000;
+        let _guard = crate::app::process_signals::HumanCliAncestryGuard::install(pid);
+        assert!(crate::app::process_signals::has_positive_human_cli_evidence(Some(pid)));
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::oneshot::channel();
+        let sink = Arc::new(SessionSink::new(
+            shutdown_tx,
+            crate::app::frontend_metrics::test_registry(),
+        ));
+        let ctx = Dispatch::builder()
+            .server_state(state.clone())
+            .work_db(state.work_db.clone())
+            .sink(sink.clone())
+            .session_id("human-cli-session")
+            .request_id("human-create-task")
+            .peer_pid(pid)
+            .recv_instant(std::time::Instant::now())
+            .decode_ms(0.0)
+            .build();
+        handle_create_task(
+            ctx,
+            FrontendRequest::CreateTask {
+                input: boss_protocol::CreateTaskInput::builder()
+                    .product_id(&product.id)
+                    .project_id(&project.id)
+                    .name("Created from a terminal")
+                    .created_via(boss_protocol::CREATED_VIA_CLI)
+                    .autostart(false)
+                    .build(),
+            },
+        )
+        .await;
+        let response = sink.next().await.unwrap();
+        let WorkItem::Task(created) = (match response.payload {
+            FrontendEvent::WorkItemCreated { item } => item,
+            other => panic!("expected WorkItemCreated response: {other:?}"),
+        }) else {
+            panic!("expected task item");
+        };
+        let prov = created.provenance.as_ref().unwrap();
+        assert_eq!(prov.creator_kind, boss_protocol::WorkProvenanceCreatorKind::HumanCli);
+        assert_eq!(prov.summary, "You created a task from the command line");
     }
 
     #[tokio::test]
