@@ -271,6 +271,27 @@ pub(crate) fn assert_parent_revisable_and_insert_with_attribution(
     )
 }
 
+/// Actor-and-provenance compatibility wrapper for callers that have not moved
+/// to [`WriteAttribution`].
+pub(crate) fn assert_parent_revisable_and_insert_as_actor_with_provenance(
+    pending: &mut PendingEvents,
+    conn: &Connection,
+    input: CreateRevisionInput,
+    pr_checker: &dyn PrStateChecker,
+    actor: &str,
+    provenance: Option<&str>,
+    trigger: impl Into<RowTrigger>,
+) -> Result<Task> {
+    assert_parent_revisable_and_insert_with_attribution(
+        pending,
+        conn,
+        input,
+        pr_checker,
+        WriteAttribution { actor, provenance },
+        trigger,
+    )
+}
+
 #[derive(bon::Builder)]
 pub(crate) struct RevisionInsertOptions<'a> {
     pub(crate) actor: &'a str,

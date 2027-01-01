@@ -211,6 +211,25 @@ pub fn insert_task_in_tx_with_attribution(
     insert_task_in_tx_with_creation_provenance(conn, input, attribution.actor, attribution.provenance, None, trigger)
 }
 
+/// Actor-only compatibility wrapper for callers that have not moved to
+/// [`WriteAttribution`].
+pub fn insert_task_in_tx_as_actor(
+    conn: &Connection,
+    input: CreateTaskInput,
+    actor: &str,
+    trigger: impl Into<RowTrigger>,
+) -> Result<Task> {
+    insert_task_in_tx_with_attribution(
+        conn,
+        input,
+        WriteAttribution {
+            actor,
+            provenance: None,
+        },
+        trigger,
+    )
+}
+
 pub(crate) fn insert_task_in_tx_with_creation_provenance(
     conn: &Connection,
     input: CreateTaskInput,
@@ -358,6 +377,25 @@ pub(crate) fn insert_chore_in_tx_with_attribution(
     trigger: impl Into<RowTrigger>,
 ) -> Result<Task> {
     insert_chore_with_project_in_tx_with_attribution(conn, input, None, attribution, None, trigger)
+}
+
+/// Actor-only compatibility wrapper for callers that have not moved to
+/// [`WriteAttribution`].
+pub(crate) fn insert_chore_in_tx_as_actor(
+    conn: &Connection,
+    input: CreateChoreInput,
+    actor: &str,
+    trigger: impl Into<RowTrigger>,
+) -> Result<Task> {
+    insert_chore_in_tx_with_attribution(
+        conn,
+        input,
+        WriteAttribution {
+            actor,
+            provenance: None,
+        },
+        trigger,
+    )
 }
 
 pub(crate) fn insert_chore_in_tx_with_creation_provenance(

@@ -6,7 +6,6 @@
 //! context every handler receives.
 
 use super::*;
-use boss_work_db::WriteAttribution;
 
 pub(in crate::app) use revision_dispatch::flag_interrupted_on_startup as flag_interrupted_comment_revisions_on_startup;
 
@@ -1114,97 +1113,6 @@ pub(super) async fn handle_comments_resolve(ctx: Dispatch, req: rpc::CommentsRes
                     comments,
                 },
             ),
-            Err(err) => send_work_error(&sink, &request_id, &err),
-        }
-    }
-}
-
-/// Batch-address every unaddressed `revision` comment on a
-/// design/investigation-owned `pr_doc` artifact or a `pr_review_guide`
-/// series: creates a revision (open PR) or, for documents only, a chore
-/// (merged/closed/no-PR) — the `[Revise]` / **Revise PR** banner action.
-/// App-or-Boss tier — replaces the retired magic-wand dispatch path.
-/// Design: `tools/boss/docs/designs/comment-triggered-document-revisions.md`
-/// §"Buckets 1 & 3" and `automatic-pr-review-guides.md`
-/// §"Comments target the implementation".
-pub(super) async fn handle_comments_revise_doc(ctx: Dispatch, req: rpc::CommentsReviseDoc) {
-    let Dispatch {
-        server_state,
-        work_db,
-        sink,
-        session_id,
-        request_id,
-        peer_pid,
-        ..
-    } = ctx;
-    let rpc::CommentsReviseDoc { input } = req;
-    {
-        if !server_state.authorize_rpc(RpcTier::AppOrBoss, peer_pid) {
-            tracing::warn!(
-                peer_pid = ?peer_pid,
-                artifact_id = %input.artifact_id,
-                "comments_revise_doc rejected: caller not in app/Boss subtree",
-            );
-            send_response(
-                &sink,
-                &request_id,
-                FrontendEvent::Error {
-                    message: "comments_revise_doc requires app or Boss authority".to_owned(),
-                },
-            );
-            return;
-        }
-
-        let artifact_kind = input.artifact_kind.clone();
-        let artifact_id = input.artifact_id.clone();
-        let actor = super::process_signals::resolve_status_actor(&server_state, peer_pid);
-        match work_db.revise_doc_with_attribution(
-            input,
-            server_state.pr_state_checker.as_ref(),
-            WriteAttribution {
-                actor,
-                provenance: None,
-            },
-        ) {
-            Ok(outcome) => {
-                let revision = if let ReviseDocOutcome::Created { ref task_id, .. } = outcome {
-                    let product_id = work_db
-                        .get_work_item(task_id)
-                        .ok()
-                        .map(|item| item.product_id().to_string());
-                    let work_revision = publish_work_invalidation(
-                        &server_state,
-                        &session_id,
-                        &request_id,
-                        product_id
-                            .as_deref()
-                            .map(|id| vec![work_product_topic(id)])
-                            .unwrap_or_default(),
-                        "doc_comment_revise_created",
-                        product_id.clone(),
-                        vec![task_id.clone()],
-                    )
-                    .await;
-                    let comment_revision = publish_comment_invalidation(
-                        &server_state,
-                        &session_id,
-                        &request_id,
-                        &artifact_kind,
-                        &artifact_id,
-                        "comment_revise_doc",
-                    )
-                    .await;
-                    comment_revision.max(work_revision)
-                } else {
-                    server_state.current_work_revision()
-                };
-                send_response_with_revision(
-                    &sink,
-                    &request_id,
-                    revision,
-                    FrontendEvent::CommentsReviseDocResult { outcome },
-                );
-            }
             Err(err) => send_work_error(&sink, &request_id, &err),
         }
     }

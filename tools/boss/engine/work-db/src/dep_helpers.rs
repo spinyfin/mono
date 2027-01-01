@@ -1039,6 +1039,30 @@ pub(crate) fn add_dependency_edge_in_tx_with_attribution(
     Ok((edge, reaped))
 }
 
+/// Actor-only compatibility wrapper for callers that have not moved to
+/// [`WriteAttribution`].
+pub(crate) fn add_dependency_edge_in_tx_as_actor(
+    pending: &mut PendingEvents,
+    conn: &Connection,
+    dependent_id: &str,
+    prerequisite_id: &str,
+    relation: &str,
+    now_epoch: &str,
+    actor: &str,
+) -> Result<(WorkItemDependency, Option<WorkExecution>)> {
+    add_dependency_edge_in_tx_with_attribution(
+        pending,
+        conn,
+        dependent_id,
+        prerequisite_id,
+        relation,
+        now_epoch,
+        WriteAttribution {
+            actor,
+            provenance: None,
+        },
+    )
+}
 /// Outcome of evaluating a dependent for dependency unblock and prerequisite
 /// decision reconciliation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
