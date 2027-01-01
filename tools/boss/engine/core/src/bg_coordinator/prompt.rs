@@ -961,7 +961,6 @@ mod followup_prompt_tests {
                 idempotency_key: "over-limit-esc",
             },
             ProposalApplyFlags {
-                auto_apply_effort_escalation: true,
                 background_coordinator: true,
                 ..Default::default()
             },

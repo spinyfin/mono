@@ -3,13 +3,12 @@
 //! Effort escalation uses `boss propose effort-escalation --level <level> --reason "<why>"`.
 //! Blockers use `boss propose blocked` or a terminal `boss propose done --outcome blocked`.
 //! Blockers file an attention item synchronously through the proposal apply
-//! pipeline. Effort escalations are applied there too: with
-//! `auto_apply_effort_escalation` on (the default), task/chore effort changes
-//! up to `large` and the run is released. A request for `max` is recorded
-//! without changing effort or releasing the run
-//! (`worker_effort_escalation_caps_at_large`, default on). With auto-apply
-//! off, or without a task/chore effort field, an attention item is filed
-//! instead and the run continues.
+//! pipeline. Effort escalations are applied there too: task/chore effort
+//! changes up to `large` and the run is released. A request for `max` is
+//! recorded without changing effort or releasing the run
+//! (`worker_effort_escalation_caps_at_large`, default on). For a run that
+//! cannot take a new effort level, or without a task/chore effort field, an
+//! attention item is filed instead and the run continues.
 //!
 //! Transcript markers (`[effort-escalation]`, `[blocked]`) and guidance-ask
 //! prose are never turned into records. The one exception to not reading them:

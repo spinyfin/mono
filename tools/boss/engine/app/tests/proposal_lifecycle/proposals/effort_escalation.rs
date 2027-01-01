@@ -3,10 +3,6 @@ use super::*;
 #[tokio::test]
 async fn effort_escalation_auto_applies_updates_provenance_audit_and_releases_run() {
     let fx = WorkerFixture::new_running();
-    assert!(
-        fx.server_state.feature_flags.is_enabled("auto_apply_effort_escalation"),
-        "auto_apply_effort_escalation must default ON",
-    );
     let reason = "requires cross-subsystem allocation, probe scheduling, and CLI controls";
     let (proposal, already_submitted) = submitted(
         submit(
@@ -260,126 +256,6 @@ async fn effort_escalation_max_from_large_records_request_and_keeps_run_live() {
     assert_eq!(
         fx.server_state.work_db.get_execution(&fx.execution_id).unwrap().status,
         ExecutionStatus::Running,
-    );
-}
-
-#[tokio::test]
-async fn effort_escalation_flag_off_restores_prior_attention_and_keeps_run_live() {
-    let fx = WorkerFixture::new_running();
-    fx.server_state
-        .feature_flags
-        .set("auto_apply_effort_escalation", false)
-        .unwrap();
-
-    let (proposal, _) = submitted(
-        submit(
-            &fx,
-            ProposalKind::EffortEscalation,
-            json!({"requested_level": "large", "reason": "flag off check"}),
-        )
-        .await,
-    );
-    assert_eq!(proposal.state, ProposalState::Applied);
-    assert!(
-        proposal.decision_reason.is_none(),
-        "with flag off, prior behaviour leaves decision_reason unset",
-    );
-
-    let WorkItem::Chore(task) = fx.server_state.work_db.get_work_item(&fx.work_item_id).unwrap() else {
-        panic!("expected chore");
-    };
-    assert!(
-        task.effort_level.is_none(),
-        "with flag off, effort_level must not be auto-updated",
-    );
-    assert!(
-        fx.server_state
-            .work_db
-            .list_effort_escalations_for_product(&task.product_id, None)
-            .unwrap()
-            .is_empty(),
-        "with flag off, effort_escalations table must stay untouched",
-    );
-
-    let items = fx.server_state.work_db.list_attention_items(&fx.execution_id).unwrap();
-    assert_eq!(
-        items
-            .iter()
-            .filter(|i| {
-                i.kind == boss_engine_storage_values::attention_kinds::WORKER_ESCALATION_ATTENTION_KIND
-                    && i.status == "open"
-            })
-            .count(),
-        1,
-        "with flag off, open worker_escalation attention must be filed; got {items:?}",
-    );
-    assert!(
-        fx.server_state
-            .work_db
-            .get_execution(&fx.execution_id)
-            .unwrap()
-            .status
-            .is_live(),
-        "with flag off, execution stays live awaiting manual ack",
-    );
-}
-
-#[tokio::test]
-async fn effort_escalation_flag_off_submit_then_flag_on_replay_does_not_release() {
-    let fx = WorkerFixture::new_running();
-    fx.server_state
-        .feature_flags
-        .set("auto_apply_effort_escalation", false)
-        .unwrap();
-    let payload = json!({"requested_level": "large", "reason": "flag toggle replay"});
-    let (first, _) = submitted(
-        call_with_peer(
-            &fx.server_state,
-            Some(fx.peer_pid),
-            submit_request_keyed(
-                &fx.execution_id,
-                ProposalKind::EffortEscalation,
-                payload.clone(),
-                "esc-toggle",
-            ),
-        )
-        .await,
-    );
-    assert!(
-        first.applied_ref.as_deref().is_some_and(|r| r.starts_with("attn_")),
-        "flag-off submit stores an attention applied_ref; got {:?}",
-        first.applied_ref,
-    );
-
-    fx.server_state
-        .feature_flags
-        .set("auto_apply_effort_escalation", true)
-        .unwrap();
-    let (replay, already) = submitted(
-        call_with_peer(
-            &fx.server_state,
-            Some(fx.peer_pid),
-            submit_request_keyed(&fx.execution_id, ProposalKind::EffortEscalation, payload, "esc-toggle"),
-        )
-        .await,
-    );
-    assert!(already, "same idempotency key must replay");
-    assert_eq!(replay.id, first.id);
-    let WorkItem::Chore(task) = fx.server_state.work_db.get_work_item(&fx.work_item_id).unwrap() else {
-        panic!("expected chore");
-    };
-    assert!(
-        task.effort_level.is_none(),
-        "replay of an attention-only proposal must not change effort",
-    );
-    assert!(
-        fx.server_state
-            .work_db
-            .get_execution(&fx.execution_id)
-            .unwrap()
-            .status
-            .is_live(),
-        "replay after enabling auto-apply must not cancel the still-live run",
     );
 }
 

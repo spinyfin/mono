@@ -1377,10 +1377,8 @@ fn guide_accepted(kind: ProposalKind, state: boss_protocol::ProposalState) -> bo
 
 /// Whether this accepted effort escalation still owes a run release: it
 /// applied an effort change, or stored effort already covered the request.
-/// Discriminated by the durable `applied_ref` prefix, not
-/// the live `auto_apply_effort_escalation` flag: a flag-off attention-only
-/// submit stores `attn_…`, and replaying that key after the flag is turned
-/// on must not cancel the worker.
+/// Discriminated by the durable `applied_ref` prefix: an attention-only
+/// submit stores `attn_…`, and replaying that key must not cancel the worker.
 fn effort_escalation_run_release_owed(
     kind: ProposalKind,
     state: boss_protocol::ProposalState,

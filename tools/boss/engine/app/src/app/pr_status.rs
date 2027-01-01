@@ -335,10 +335,7 @@ pub(super) async fn handle_get_pr_status(ctx: Dispatch, req: boss_protocol::rpc:
     };
     let effective = resolve_effective_pr(&work_db, &task, &execution);
     let create_draft = draft_creation_policy(&server_state, &work_db, &effective, &execution);
-    let append_only = execution.kind == ExecutionKind::RevisionImplementation
-        && server_state
-            .feature_flags
-            .is_enabled(boss_feature_flags::APPEND_FIX_COMMITS_FLAG);
+    let append_only = execution.kind == ExecutionKind::RevisionImplementation;
     let rebase_requirement = (execution.kind == ExecutionKind::RevisionImplementation)
         .then(|| work_db.revision_rebase_requirement(Some(task.created_via.as_str()), &execution.id))
         .flatten();

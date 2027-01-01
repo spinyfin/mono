@@ -2628,7 +2628,7 @@ fn source_mention_does_not_replace_effort_instructions() {
     ));
     assert!(prompt.contains("Automatic application stops at `large`"));
     assert!(prompt.contains("only a human can set `max`"));
-    assert!(prompt.contains("`auto_apply_effort_escalation` enabled (the default)"));
+    assert!(prompt.contains("Effort changes up to `large` for work with an effort field apply immediately"));
     assert!(prompt.contains(
         "Legacy effort markers receive corrective guidance only; they neither apply effort nor file attention."
     ));

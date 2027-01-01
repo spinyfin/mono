@@ -24,7 +24,7 @@ fn conflict_prompt_uses_the_diagnosed_tip_independently_of_the_recorded_base() {
 }
 
 #[test]
-fn every_revision_rebases_before_edits_and_preserves_the_existing_gate() {
+fn a_main_red_resume_rebases_before_edits_and_preserves_the_existing_gate() {
     for bazel in [true, false] {
         for recovered in [true, false] {
             let prompt = compose_execution_prompt(
@@ -32,6 +32,7 @@ fn every_revision_rebases_before_edits_and_preserves_the_existing_gate() {
                     .review_signal_checks(|_| &[])
                     .execution(&revision_execution("https://github.com/org/repo/pull/77"))
                     .work_item(&revision_task_with_created_via(None, "operator"))
+                    .main_red_resume(true)
                     .workspace_path(Path::new("/tmp/workspace"))
                     .bookmark_recovery(&("recovery".into(), recovered))
                     .bazel_workspace(bazel)

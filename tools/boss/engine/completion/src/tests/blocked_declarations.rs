@@ -209,6 +209,9 @@ async fn an_unanswered_signal_is_escalated_at_the_limit_even_after_a_restart() {
     ] {
         let workspace = tempdir().unwrap();
         let (_dir, db, _, chore_id, execution_id) = fixture(workspace.path());
+        if kind == ProposalKind::EffortEscalation {
+            as_ci_remediation_run(&db, &execution_id, PR);
+        }
         propose(&db, &execution_id, &chore_id, kind, payload, "signal");
         let TestHarness { handler, cube, .. } = shipped_harness(&db, workspace.path());
 
@@ -331,6 +334,7 @@ async fn a_tool_in_flight_protects_a_signalled_run_only_until_its_driver_goes_si
 async fn a_timed_out_escalation_says_what_was_asked_for() {
     let workspace = tempdir().unwrap();
     let (_dir, db, _, chore_id, execution_id) = fixture(workspace.path());
+    as_ci_remediation_run(&db, &execution_id, PR);
     propose(
         &db,
         &execution_id,
@@ -625,6 +629,7 @@ async fn verified_delivery_drops_only_the_old_blocker_while_escalation_holds() {
         &serde_json::json!({"pr_url": PR}).to_string(),
         "pr-created",
     );
+    as_ci_remediation_run(&db, &execution_id, PR);
     propose(
         &db,
         &execution_id,
@@ -633,6 +638,16 @@ async fn verified_delivery_drops_only_the_old_blocker_while_escalation_holds() {
         r#"{"requested_level":"large","reason":"needs attention"}"#,
         "escalation",
     );
+    // Back to the chore run whose delivery is under test; the item stays open.
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "UPDATE work_executions SET kind = 'chore_implementation' WHERE id = ?1",
+        [&execution_id],
+    )
+    .unwrap();
+    conn.execute("UPDATE tasks SET pr_url = NULL WHERE id = ?1", [&chore_id])
+        .unwrap();
+    drop(conn);
     let TestHarness { handler, .. } = shipped_harness(&db, workspace.path());
     let handler = handler.with_branch_verifier(StubBranchVerifier::ok(&expected_branch_name(
         &execution_id,

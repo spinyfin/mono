@@ -1079,7 +1079,7 @@ declare_attention_kinds! {
         "Asserts the worker's driver never started. A later run start is the direct contradiction.";
 
     /// Engine-owned `work_attention_items.kind` for a filed effort-escalation signal
-    /// (used when `auto_apply_effort_escalation` is turned off).
+    /// (used when a run cannot take a new effort level).
     WORKER_ESCALATION_ATTENTION_KIND = "worker_escalation",
         ClearedBy::ProducerReconciles,
         "The coordinator's probe IS the documented ack gesture; \

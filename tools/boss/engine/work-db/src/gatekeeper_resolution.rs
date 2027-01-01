@@ -1584,7 +1584,7 @@ impl WorkDb {
                     } else if event.trigger_kind.is_live_signal() {
                         // The live-signal guard above already enforced that no open
                         // `worker_blocked` or `worker_escalation` attention remains on
-                        // `event.execution_id`: either `auto_apply_effort_escalation`
+                        // `event.execution_id`: either the engine
                         // already applied and released the escalation (leaving a
                         // notify-only event the coordinator defers to the
                         // worker/auto-split path), or this turn probed the live worker

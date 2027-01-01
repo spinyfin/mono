@@ -77,6 +77,8 @@ fn ci_fix_prompt_with(attempt: &CiRemediation, compose: fn(ExecutionPromptParams
             .work_item(&work_item)
             .workspace_path(std::path::Path::new("/tmp/workspace"))
             .ci_attempt(attempt)
+            // A main-red resume is a CI fix that still rebases first.
+            .main_red_resume(true)
             .pr_template_set(&crate::pr_template::PrTemplateSet::default())
             .run_done_proposals_seam_enabled(true)
             .build(),
