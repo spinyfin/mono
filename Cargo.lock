@@ -3083,6 +3083,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "boss-runbook-format"
+version = "0.1.0"
+dependencies = [
+ "bon",
+ "pulldown-cmark",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2",
+]
+
+[[package]]
 name = "boss-service-fixture-adapters"
 version = "0.1.0"
 dependencies = [
