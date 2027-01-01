@@ -1824,3 +1824,209 @@ async fn opencode_text_progress_batching_switch_reaches_an_existing_session() {
     let _ = session.normalize_progress_events(&chunk()).unwrap();
     assert!(session.normalize_progress_events(&chunk()).unwrap().is_empty());
 }
+
+const LOCAL_DECISION_SWITCH: &str = "local_decision_switch";
+
+fn local_cleanup_state() -> (TestServer, tempfile::TempDir) {
+    test_server_state_with_flag_registries(
+        vec![
+            test_support::flag("auto_flag_cleanup", true),
+            test_support::flag("activity_events", true),
+            test_support::flag("editorial_controls", true),
+            test_support::flag("agent_bazel_config", true),
+            test_support::flag(LOCAL_FLAG, true),
+        ],
+        vec![],
+    )
+}
+
+fn local_decision_state() -> (TestServer, tempfile::TempDir) {
+    test_server_state_with_flag_registries(vec![test_support::flag(LOCAL_DECISION_SWITCH, true)], vec![])
+}
+
+fn decision_switch(added_on: boss_feature_flags::FlagDate) -> boss_feature_flags::KillSwitch {
+    boss_feature_flags::KillSwitch {
+        name: LOCAL_DECISION_SWITCH,
+        category: "completion",
+        description: "local decision fixture",
+        default_enabled: true,
+        capability_id: None,
+        added_on,
+    }
+}
+
+#[tokio::test]
+async fn auto_cleanup_sweep_files_one_batch_and_honours_the_pause_switch() {
+    let (state, _dir) = local_cleanup_state();
+    let product = cleanup_product(&state);
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+
+    engine_meta::run_auto_flag_cleanup_sweep(&state, now + 7 * 86_400).await;
+
+    let tasks = state.work_db.list_tasks(&product, None, None, false).unwrap();
+    let cleanup: Vec<_> = tasks
+        .iter()
+        .filter(|task| {
+            task.created_via
+                .starts_with(boss_protocol::CREATED_VIA_FLAG_CLEANUP_PREFIX)
+        })
+        .collect();
+    assert_eq!(cleanup.len(), 1, "{cleanup:#?}");
+    let task = cleanup[0];
+    assert!(task.created_via.ends_with("activity_events"), "{}", task.created_via);
+    assert!(task.description.contains("activity_events"));
+    assert!(task.description.contains("on since at least"));
+    assert!(!task.created_via.contains("editorial_controls"));
+    assert!(!task.created_via.contains("agent_bazel_config"));
+    assert!(!task.created_via.contains(LOCAL_FLAG));
+
+    // The same expired set does not file a second chore.
+    engine_meta::run_auto_flag_cleanup_sweep(&state, now + 7 * 86_400).await;
+    let tasks = state.work_db.list_tasks(&product, None, None, false).unwrap();
+    assert_eq!(
+        tasks
+            .iter()
+            .filter(|task| {
+                task.created_via
+                    .starts_with(boss_protocol::CREATED_VIA_FLAG_CLEANUP_PREFIX)
+            })
+            .count(),
+        1
+    );
+
+    // The pause switch stops new automatic cleanup work.
+    state.feature_flags.set("auto_flag_cleanup", false).unwrap();
+    engine_meta::run_auto_flag_cleanup_sweep(&state, now + 14 * 86_400).await;
+    let tasks = state.work_db.list_tasks(&product, None, None, false).unwrap();
+    assert_eq!(
+        tasks
+            .iter()
+            .filter(|task| {
+                task.created_via
+                    .starts_with(boss_protocol::CREATED_VIA_FLAG_CLEANUP_PREFIX)
+            })
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn decision_chore_requires_a_long_off_period_and_age_and_files_once_per_switch_off() {
+    let (state, _dir) = local_decision_state();
+    cleanup_product(&state);
+    state.feature_flags.set(LOCAL_DECISION_SWITCH, false).unwrap();
+    let settings_before = state.feature_flags.toml_bytes().unwrap();
+    let real_now = boss_engine_utils::epoch_time::now_epoch_secs();
+    let old = boss_feature_flags::flag_date_from_epoch_s(real_now - 60 * 86_400);
+
+    // Six days off is too short.
+    assert!(
+        engine_meta::run_flag_cleanup_decision_sweep(&state, real_now + 6 * 86_400, &[decision_switch(old)]).is_empty()
+    );
+    // Eight days off but only a few days past added_on is too young.
+    let young = boss_feature_flags::flag_date_from_epoch_s(real_now);
+    assert!(
+        engine_meta::run_flag_cleanup_decision_sweep(&state, real_now + 8 * 86_400, &[decision_switch(young)])
+            .is_empty()
+    );
+
+    let now = real_now + 8 * 86_400;
+    let first = engine_meta::run_flag_cleanup_decision_sweep(&state, now, &[decision_switch(old)]);
+    assert_eq!(first.len(), 1);
+    let again = engine_meta::run_flag_cleanup_decision_sweep(&state, now, &[decision_switch(old)]);
+    assert!(again.is_empty(), "the same off period must not file a second chore");
+
+    // No saved setting changed while filing the chore.
+    assert_eq!(state.feature_flags.toml_bytes().unwrap(), settings_before);
+    let tasks = state
+        .work_db
+        .list_tasks(&state.work_db.list_products().unwrap()[0].id, None, None, false)
+        .unwrap();
+    let task = tasks
+        .iter()
+        .find(|task| task.created_via.starts_with("feature-flag-decision:"))
+        .unwrap();
+    let task = state.work_db.get_task_including_deleted(&task.id).unwrap().unwrap();
+    assert!(task.human_driven);
+    assert!(!task.autostart);
+    assert!(task.name.contains("Decide the future"));
+    assert!(task.description.contains("Keep it as a `LastingOption`"));
+    assert!(task.description.contains("Remove it as `off`"));
+    assert!(task.description.contains("Fix it and turn it back on"));
+}
+
+#[tokio::test]
+async fn auto_cleanup_sweep_holds_legacy_teardown_until_on_switches_drain() {
+    let (state, _dir) = local_cleanup_state();
+    let product = cleanup_product(&state);
+    let teardown = state
+        .work_db
+        .create_chore(
+            CreateChoreInput::builder()
+                .product_id(product.clone())
+                .name("Delete legacy generated_flags mechanism and &str FlagQuery after sweep drain, and time builds")
+                .autostart(true)
+                .build(),
+        )
+        .unwrap();
+    assert!(!teardown.autostart, "held at creation, before the first sweep");
+
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    engine_meta::run_auto_flag_cleanup_sweep(&state, now + 7 * 86_400).await;
+
+    let held = state.work_db.flag_cleanup_teardown_task(&product).unwrap().unwrap();
+    assert!(!held.autostart, "first observation stamps autostart false");
+    let cleanups: Vec<_> = state
+        .work_db
+        .flag_cleanup_tasks(&product)
+        .unwrap()
+        .into_iter()
+        .filter(|task| task.id != held.id)
+        .collect();
+    assert_eq!(cleanups.len(), 1, "{cleanups:#?}");
+    let prereqs: Vec<_> = state
+        .work_db
+        .list_dependencies(boss_protocol::ListDependenciesInput {
+            work_item: held.id.clone(),
+            direction: Some(boss_protocol::DependencyDirection::Prereqs),
+        })
+        .unwrap()
+        .prerequisites
+        .into_iter()
+        .map(|edge| edge.prerequisite_id)
+        .collect();
+    assert_eq!(prereqs, vec![cleanups[0].id.clone()]);
+
+    state.feature_flags.set("activity_events", false).unwrap();
+    engine_meta::run_auto_flag_cleanup_sweep(&state, now + 8 * 86_400).await;
+    let still_held = state.work_db.flag_cleanup_teardown_task(&product).unwrap().unwrap();
+    assert!(!still_held.autostart, "an open legacy cleanup still holds teardown");
+
+    state
+        .work_db
+        .update_work_item(
+            &cleanups[0].id,
+            boss_protocol::WorkItemPatch::builder().status("done").build(),
+        )
+        .unwrap();
+    engine_meta::run_auto_flag_cleanup_sweep(&state, now + 9 * 86_400).await;
+    let released = state.work_db.flag_cleanup_teardown_task(&product).unwrap().unwrap();
+    assert!(released.autostart);
+    state
+        .work_db
+        .update_work_item(
+            &released.id,
+            boss_protocol::WorkItemPatch::builder().autostart(false).build(),
+        )
+        .unwrap();
+    engine_meta::run_auto_flag_cleanup_sweep(&state, now + 10 * 86_400).await;
+    assert!(
+        !state
+            .work_db
+            .flag_cleanup_teardown_task(&product)
+            .unwrap()
+            .unwrap()
+            .autostart,
+        "owner pause survives subsequent sweeps"
+    );
+}

@@ -866,6 +866,7 @@ mod finding_decision_reconcile;
 mod finding_disposition_report;
 mod finding_dispositions;
 mod finding_identity;
+pub mod flag_cleanup_gate;
 pub mod fleet_episodes;
 mod followup_placement;
 mod followup_shape;

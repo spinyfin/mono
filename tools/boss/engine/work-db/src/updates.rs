@@ -592,6 +592,15 @@ impl WorkDb {
         apply_optional_string_patch(&mut task.archived_reason, patch.archived_reason);
         if let Some(autostart) = patch.autostart {
             task.autostart = autostart;
+            if autostart
+                && attribution.actor == boss_protocol::LAST_STATUS_ACTOR_HUMAN
+                && crate::flag_cleanup_gate::is_legacy_teardown(&task.name, &task.description)
+            {
+                tx.execute(
+                    "INSERT OR REPLACE INTO metadata(key, value) VALUES (?1, 'human_start')",
+                    [format!("flag_cleanup.teardown_released:{}", task.id)],
+                )?;
+            }
         }
         // Approving (`--deferred false`) pulls a future-scope item into
         // scope so the reconciler/cascade can mint a `ready` execution for

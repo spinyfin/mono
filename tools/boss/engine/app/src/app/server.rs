@@ -2174,6 +2174,10 @@ async fn serve_scoped(
         boss_engine_runtime::proposal_expiry_sweep::DEFAULT_INTERVAL,
     );
 
+    // Automatic 7-day kill-switch cleanup: files batched removal chores, gates
+    // the final legacy teardown, and files default-off decision chores.
+    let _auto_flag_cleanup_handle = super::engine_meta::flag_cleanup::spawn_auto_flag_cleanup_sweep(&server_state);
+
     let _thread_lifecycle_sweep_handle = super::coordinator_threads::spawn_lifecycle_sweep(&server_state);
 
     // Durable recovery for accepted `run_done` declarations whose finalize

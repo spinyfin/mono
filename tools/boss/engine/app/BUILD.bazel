@@ -23,6 +23,7 @@ filegroup(
 )
 
 APP_DEPS = [
+    "//tools/boss/engine/flag-cleanup",
     "//tools/boss/engine/merge-request",
     "//tools/boss/engine/client-auth",
     "//tools/boss/engine/client-grpc",
@@ -749,4 +750,22 @@ rust_test(
         "@mono_crates_rs//tempfile",
         "@mono_crates_rs//toml",
     ],
+)
+
+rust_test(
+    name = "overdue_kill_switches_integrity_test",
+    size = "small",
+    srcs = ["tests/overdue_kill_switches_integrity_test.rs"],
+    crate_root = "tests/overdue_kill_switches_integrity_test.rs",
+    edition = "2024",
+    tags = ["manual"],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":app",
+        "//tools/boss/engine/feature-flags",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
 )

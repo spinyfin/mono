@@ -3,7 +3,8 @@
 use std::sync::LazyLock;
 
 use boss_feature_flags::{
-    ExperimentSpec, FeatureFlagSpec, FlagDate, FlagDeclaration, FlagKind, KillSwitch, RetiredExperiment, RouteTrialSpec,
+    ExperimentSpec, FeatureFlagSpec, FlagDate, FlagDeclaration, FlagKind, KillSwitch, RetiredExperiment,
+    RouteTrialSpec, kill_switches_in,
 };
 
 boss_feature_flags::declare_flags! {
@@ -29,11 +30,20 @@ boss_feature_flags::declare_flags! {
     };
 }
 
+pub use boss_work_db::flag_cleanup_gate::AUTO_FLAG_CLEANUP;
+
 pub const ENGINE_DECLARATIONS: &[FlagDeclaration] = &[
     FLAG_DECLARATION,
+    boss_work_db::flag_cleanup_gate::FLAG_DECLARATION,
     boss_experiments::FLAG_DECLARATION,
     boss_work_db::human_setup::FLAG_DECLARATION,
 ];
+
+/// Typed kill switches from every joined declaration. The sweep and the
+/// integrity test read this list; legacy kill switches are classified in
+/// `boss_feature_flags::CLASSIFIED_LEGACY_KILL_SWITCHES`.
+pub static ENGINE_TYPED_KILL_SWITCHES: LazyLock<Vec<KillSwitch>> =
+    LazyLock::new(|| kill_switches_in(ENGINE_DECLARATIONS));
 
 /// Legacy ordering is preserved; new declarations follow in joined-slice order.
 pub static ENGINE_FLAGS: LazyLock<Vec<FeatureFlagSpec>> = LazyLock::new(|| {

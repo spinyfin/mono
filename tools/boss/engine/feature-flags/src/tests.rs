@@ -831,3 +831,233 @@ fn transient_sidecar_read_error_preserves_exact_timestamps_on_disk() {
         "transient read error must not overwrite the on-disk exact timestamp"
     );
 }
+
+// ── Kill-switch classification and expiry ─────────────────────────────
+
+#[test]
+fn every_registry_flag_has_exactly_one_cleanup_classification() {
+    for spec in REGISTRY.iter() {
+        let memberships = [
+            is_first_cleanup_flag(spec.name),
+            is_classified_legacy_kill_switch(spec.name),
+            is_protected_non_kill_switch(spec.name),
+        ]
+        .into_iter()
+        .filter(|member| *member)
+        .count();
+        assert_eq!(
+            memberships, 1,
+            "{} must appear in exactly one of FIRST_CLEANUP_FLAGS, \
+             CLASSIFIED_LEGACY_KILL_SWITCHES and PROTECTED_NON_KILL_SWITCH_FLAGS",
+            spec.name
+        );
+    }
+    for (label, names) in [
+        ("FIRST_CLEANUP_FLAGS", FIRST_CLEANUP_FLAGS),
+        ("CLASSIFIED_LEGACY_KILL_SWITCHES", CLASSIFIED_LEGACY_KILL_SWITCHES),
+        ("PROTECTED_NON_KILL_SWITCH_FLAGS", PROTECTED_NON_KILL_SWITCH_FLAGS),
+    ] {
+        let mut seen = HashSet::new();
+        for name in names {
+            assert!(seen.insert(*name), "{label} lists {name} twice");
+        }
+    }
+    for name in CLASSIFIED_LEGACY_KILL_SWITCHES {
+        assert!(
+            !is_first_cleanup_flag(name),
+            "{name} is both classified and a First Cleanup flag"
+        );
+        assert!(
+            !is_protected_non_kill_switch(name),
+            "{name} is both classified and protected"
+        );
+    }
+}
+
+fn expiry_store(
+    now_epoch_s: i64,
+    flags: Vec<FeatureFlagSpec>,
+    typed: &'static [&'static str],
+) -> (TempDir, FeatureFlagsStore, std::sync::Arc<std::sync::atomic::AtomicI64>) {
+    let (tmp, store, clock) = clocked_store(flags, vec![], now_epoch_s);
+    let store = store.with_typed_kill_switches(typed.iter().copied());
+    store.load().unwrap();
+    // Materialise the first-seen lower bound for every registered flag.
+    store.snapshot_all(None);
+    (tmp, store, clock)
+}
+
+fn expired_names(store: &FeatureFlagsStore, now_epoch_s: i64) -> Vec<String> {
+    store
+        .expired_kill_switches(now_epoch_s)
+        .into_iter()
+        .map(|entry| entry.name)
+        .collect()
+}
+
+#[test]
+fn expiry_queues_only_kill_switches_that_have_been_on_for_seven_days() {
+    use std::sync::atomic::Ordering;
+
+    let now = 1_800_000_000;
+    let (_tmp, store, clock) = expiry_store(
+        now,
+        vec![
+            test_support::flag("activity_events", true),
+            test_support::flag("typed_switch", true),
+            test_support::flag("editorial_controls", true),
+            test_support::flag("agent_bazel_config", true),
+            test_support::flag("local_plain_flag", true),
+        ],
+        &["typed_switch", "editorial_controls"],
+    );
+
+    // Just under seven days: nothing is expired.
+    clock.store(now + KILL_SWITCH_EXPIRY_SECS - 1, Ordering::SeqCst);
+    assert!(expired_names(&store, now + KILL_SWITCH_EXPIRY_SECS - 1).is_empty());
+
+    // At exactly seven days the classified legacy switch and the typed switch
+    // expire. The lasting option, First Cleanup switch and unclassified local
+    // flag never do. The typed switch and lasting option were injected as "typed".
+    let at_threshold = now + KILL_SWITCH_EXPIRY_SECS;
+    assert_eq!(
+        expired_names(&store, at_threshold),
+        vec!["activity_events".to_owned(), "typed_switch".to_owned()]
+    );
+}
+
+#[test]
+fn expiry_never_queues_off_switches_and_restarts_the_clock_when_turned_back_on() {
+    use std::sync::atomic::Ordering;
+
+    let now = 1_800_000_000;
+    let (_tmp, store, clock) = expiry_store(now, vec![test_support::flag("activity_events", true)], &[]);
+    store.set("activity_events", false).unwrap();
+    clock.store(now + 30 * 86_400, Ordering::SeqCst);
+    assert!(expired_names(&store, now + 30 * 86_400).is_empty());
+
+    store.set("activity_events", true).unwrap();
+    clock.store(now + 30 * 86_400 + KILL_SWITCH_EXPIRY_SECS, Ordering::SeqCst);
+    assert_eq!(
+        expired_names(&store, now + 30 * 86_400 + KILL_SWITCH_EXPIRY_SECS),
+        vec!["activity_events".to_owned()]
+    );
+}
+
+#[test]
+fn expiry_skips_typed_names_that_are_protected_first_cleanup_or_unclassified() {
+    use std::sync::atomic::Ordering;
+
+    let now = 1_800_000_000;
+    let (_tmp, store, clock) = expiry_store(
+        now,
+        vec![
+            test_support::flag("editorial_controls", true),
+            test_support::flag("agent_bazel_config", true),
+            test_support::flag("unclassified_typed", true),
+        ],
+        &["editorial_controls", "agent_bazel_config"],
+    );
+    clock.store(now + 60 * 86_400, Ordering::SeqCst);
+    assert!(expired_names(&store, now + 60 * 86_400).is_empty());
+}
+
+#[test]
+fn default_off_decision_requires_seven_days_off_and_thirty_days_of_age() {
+    let added = FlagDate::new(2026, 1, 1);
+    let added_epoch = flag_date_epoch_s(added);
+    let now = added_epoch + 40 * 86_400;
+    assert!(default_off_decision_due(
+        now,
+        added,
+        true,
+        false,
+        Some(now - 7 * 86_400)
+    ));
+    assert!(!default_off_decision_due(
+        now,
+        added,
+        true,
+        false,
+        Some(now - 7 * 86_400 + 1)
+    ));
+    assert!(!default_off_decision_due(
+        added_epoch + 29 * 86_400,
+        added,
+        true,
+        false,
+        Some(added_epoch + 20 * 86_400)
+    ));
+    assert!(!default_off_decision_due(
+        now,
+        added,
+        false,
+        false,
+        Some(now - 7 * 86_400)
+    ));
+    assert!(!default_off_decision_due(
+        now,
+        added,
+        true,
+        true,
+        Some(now - 7 * 86_400)
+    ));
+    assert!(!default_off_decision_due(now, added, true, false, None));
+}
+
+#[test]
+fn typed_integrity_backstop_uses_added_on_and_default() {
+    let added = FlagDate::new(2026, 1, 1);
+    let added_epoch = flag_date_epoch_s(added);
+    assert!(!typed_kill_switch_is_overdue(added_epoch + 45 * 86_400, true, added));
+    assert!(typed_kill_switch_is_overdue(added_epoch + 45 * 86_400 + 1, true, added));
+    assert!(!typed_kill_switch_is_overdue(added_epoch + 90 * 86_400, false, added));
+}
+
+#[test]
+fn expiry_excludes_typed_and_legacy_experiments_and_route_trials() {
+    mod declarations {
+        use crate::{ExperimentFlag, RouteTrialFlag, test_support};
+        crate::declare_flags! {
+            pub const EXPERIMENT: ExperimentFlag = ExperimentFlag {
+                spec: test_support::experiment("expiry_experiment", None),
+                description: "expiry experiment", split_description: Some("split"),
+            };
+            pub const TRIAL: RouteTrialFlag = RouteTrialFlag {
+                spec: test_support::trial("expiry_trial"), description: "expiry trial",
+            };
+        }
+    }
+    let declarations = &[declarations::FLAG_DECLARATION];
+    let mut flags = REGISTRY.clone();
+    let mut experiments = EXPERIMENT_REGISTRY.clone();
+    for entry in declarations.iter().flat_map(|d| d.entries) {
+        flags.push(entry.spec.clone());
+        flags.extend(entry.companion.clone());
+        if let crate::FlagKind::ExperimentFlag(spec) = entry.kind {
+            experiments.push(spec);
+        }
+    }
+    let now = 1_800_000_000;
+    let (_tmp, store, clock) = clocked_store(flags, experiments, now);
+    let typed = crate::kill_switches_in(declarations);
+    let store = store.with_typed_kill_switches(typed.iter().map(|s| s.name));
+    store.load().unwrap();
+    for spec in store.flag_specs() {
+        store.set(spec.name, true).unwrap();
+    }
+    store.snapshot_all(None);
+    clock.store(now + 8 * 86_400, std::sync::atomic::Ordering::SeqCst);
+    let expired = expired_names(&store, now + 8 * 86_400);
+    assert!(
+        !expired
+            .iter()
+            .any(|n| n == declarations::EXPERIMENT.spec.key || n == declarations::TRIAL.spec.key)
+    );
+    for spec in EXPERIMENT_REGISTRY.iter() {
+        assert!(!expired.iter().any(|n| n == spec.key));
+    }
+    for spec in ROUTE_TRIAL_REGISTRY.iter() {
+        assert!(!expired.iter().any(|n| n == spec.key));
+    }
+}

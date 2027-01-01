@@ -230,6 +230,26 @@ pub mod engine_meta {
     use super::super::{Dispatch, TestServer};
     use boss_protocol::FrontendRequest;
 
+    /// Fixture-only forwarder for the automatic flag-cleanup sweep.
+    pub async fn run_auto_flag_cleanup_sweep(server: &TestServer, now_epoch_s: i64) {
+        crate::app::engine_meta::flag_cleanup::run_auto_flag_cleanup_sweep(&server.inner, now_epoch_s)
+            .await
+            .unwrap()
+    }
+
+    /// Fixture-only forwarder for the default-off decision-chore sweep.
+    pub fn run_flag_cleanup_decision_sweep(
+        server: &TestServer,
+        now_epoch_s: i64,
+        typed_kill_switches: &[boss_feature_flags::KillSwitch],
+    ) -> Vec<String> {
+        crate::app::engine_meta::flag_cleanup::decision_chore_sweep(&server.inner, now_epoch_s, typed_kill_switches)
+            .unwrap()
+            .into_iter()
+            .map(|task| task.id)
+            .collect()
+    }
+
     macro_rules! wrap_typed {
         ($($fn:ident),+ $(,)?) => {
             $(

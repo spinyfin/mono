@@ -1179,6 +1179,7 @@ dependencies = [
  "boss-experiments",
  "boss-feature-flags",
  "boss-finding-decision",
+ "boss-flag-cleanup",
  "boss-frame-lanes",
  "boss-gh-telemetry",
  "boss-github",
@@ -2516,6 +2517,18 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "boss-flag-cleanup"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "boss-engine-utils",
+ "boss-feature-flags",
+ "boss-protocol",
+ "boss-work-db",
+ "tempfile",
 ]
 
 [[package]]

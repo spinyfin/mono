@@ -366,11 +366,20 @@ bazel_verify_only() {
                                 self.assertIn('except //tools/boss/installer/...', query)
                                 self.assertIn('except //lib/swift/...', query)
                                 self.assertIn('except //tools/capture-service/macos/...', query)
-                            self.assertEqual(len(invocations), 3)
+                            self.assertEqual(len(invocations), 4 if name == 'integrity-bazel.sh' else 3)
                             test = invocations[2]
                             self.assertEqual(test[0], 'test')
                             self.assertEqual([arg for arg in test if arg.startswith(('//', '-//'))],
-                                             expected_targets)
+                                             list(expected_targets))
+                            self.assertFalse(any(arg.startswith('--test_env=FLAG_CLEANUP_EVALUATION_EPOCH=') for arg in test))
+                            if name == 'integrity-bazel.sh':
+                                dated = invocations[3]
+                                self.assertEqual(dated[0], 'test')
+                                self.assertEqual([arg for arg in dated if arg.startswith('//')],
+                                                 ['//tools/boss/engine/app:overdue_kill_switches_integrity_test'])
+                                evaluation = next(arg.split('=', 2)[2] for arg in dated
+                                                  if arg.startswith('--test_env=FLAG_CLEANUP_EVALUATION_EPOCH='))
+                                self.assertGreater(int(evaluation), 0)
                         for invocation in invocations:
                             # Diagnostic settings belong in the shared rc, not in a step override.
                             self.assertFalse(any(arg.startswith('--@rules_rust//rust/settings:')

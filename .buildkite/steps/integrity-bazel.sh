@@ -49,6 +49,8 @@ echo "--- [integrity-bazel] bazel test //..."
 report_dir=$(mktemp -d "${TMPDIR:-/tmp}/bazel-failed.XXXXXX")
 test_status=0
 bazel_verify_only test --remote_download_regex='.*testlogs/.*\.(log|xml)$' --build_event_json_file="${report_dir}/events.json" --nobuild_event_json_file_path_conversion --test_output=errors --keep_going //... || test_status=$?
+# Only this manual target depends on the UTC evaluation date.
+bazel_verify_only test --test_env="FLAG_CLEANUP_EVALUATION_EPOCH=$(date -u +%s)" --test_output=errors //tools/boss/engine/app:overdue_kill_switches_integrity_test || test_status=$?
 upload_status=0
 python3 "$(dirname "${BASH_SOURCE[0]}")/upload-failed-test-logs.py" "${report_dir}/events.json" "${report_dir}/failed-test-logs" || upload_status=$?
 if ((upload_status == 0)); then

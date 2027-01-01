@@ -242,7 +242,12 @@ Each of these stays protected from the sweep until answered; the teardown (Row 3
 
 #### Full classification table (346 engine flags on `main` + 2 macOS app-local flags)
 
-In addition to the 348 flags below, `tools/boss/engine/feature-flags/src/flags/` contains 14 files that declare no flag (listed in Section 1; they move in Rows 22–27) and 1 `#[cfg(test)]` genrule fixture (`route_trial_fixture`, deleted with the genrule in Row 30). The table reflects `main` as of 2026-12-31. Recorded states are the 2026-12-28 live snapshot; flags added after it show their code default. Three flags the snapshot listed have since been removed and have no row: `bedrock_opencode_acp` (`mono#5736`) and `ci_fix_detailed_brief` with its split flag (`mono#5740`).
+In addition to the 348 flags below, `tools/boss/engine/feature-flags/src/flags/` contains 14 files that declare no flag (listed in Section 1; they move in Rows 22–27) and 1 `#[cfg(test)]` genrule fixture (`route_trial_fixture`, deleted with the genrule in Row 30). The table reflects `main` as of 2026-12-31. It also includes the six
+flags that landed between that baseline and the Row 2 implementation
+(`left_out_work_outcomes`, `mac_shared_merge_gates`,
+`opencode_text_progress_batching`, `openrouter_model_scoped_holds`,
+`openrouter_response_host_check`, `openrouter_week_scoped_spend_read`):
+The work-outcome, shared-merge-gate and text-progress-batching switches are temporary rollout fallbacks and are classified as legacy kill switches. The three OpenRouter switches affect provider eligibility, host verification or budget accounting; they remain protected pending the repo owner's classification decision. Recorded states are the 2026-12-28 live snapshot; flags added after it show their code default. Three flags the snapshot listed have since been removed and have no row: `bedrock_opencode_acp` (`mono#5736`) and `ci_fix_detailed_brief` with its split flag (`mono#5740`).
 
 | Flag                                            | Kind             | Recorded state                        | Action        |
 | :---------------------------------------------- | :--------------- | :------------------------------------ | :------------ |
@@ -433,8 +438,10 @@ In addition to the 348 flags below, `tools/boss/engine/feature-flags/src/flags/`
 | `kiro_throttle_turn_recovery`                   | `KillSwitch`     | on 14d                                | remove as on  |
 | `kiro_verified_resume`                          | `KillSwitch`     | on 14d                                | remove as on  |
 | `kiro_workspace_reclamation`                    | `KillSwitch`     | on 14d                                | remove as on  |
+| `left_out_work_outcomes`                        | `KillSwitch`     | on (code default)                     | keep          |
 | `light_review_agy_fallback`                     | `KillSwitch`     | on 14d                                | remove as on  |
 | `local_only_driver_host_placement`              | `KillSwitch`     | on <7d                                | keep          |
+| `mac_shared_merge_gates`                        | `KillSwitch`     | on (code default)                     | keep          |
 | `macos_explicit_shadow_paths`                   | `KillSwitch`     | on <7d                                | keep          |
 | `macos_static_progress`                         | `KillSwitch`     | on <7d                                | keep          |
 | `macos_suspend_hidden_animations`               | `KillSwitch`     | on <7d                                | keep          |
@@ -476,7 +483,11 @@ In addition to the 348 flags below, `tools/boss/engine/feature-flags/src/flags/`
 | `native_diff_proto_highlighting`                | `KillSwitch`     | on <7d                                | keep          |
 | `native_diff_viewer`                            | `KillSwitch`     | on 9d                                 | remove as on  |
 | `non_blocking_review_finding_routing`           | `KillSwitch`     | on <7d                                | keep          |
+| `opencode_text_progress_batching`               | `KillSwitch`     | on (code default)                     | keep          |
 | `opencode_durable_progress_root`                | `KillSwitch`     | on <7d                                | keep          |
+| `openrouter_model_scoped_holds`                 | `LastingOption`  | on (code default)                     | ask owner     |
+| `openrouter_response_host_check`                | `LastingOption`  | on (code default)                     | ask owner     |
+| `openrouter_week_scoped_spend_read`             | `LastingOption`  | on (code default)                     | ask owner     |
 | `openrouter_opencode_acp`                       | `LastingOption`  | on <7d                                | keep          |
 | `openrouter_traffic_allocation`                 | `LastingOption`  | on <7d                                | keep          |
 | `openrouter_weekly_budget`                      | `LastingOption`  | on <7d                                | keep          |

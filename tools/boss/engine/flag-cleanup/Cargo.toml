@@ -1,0 +1,14 @@
+[package]
+name = "boss-flag-cleanup"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = { workspace = true }
+boss-feature-flags = { path = "../feature-flags" }
+boss-work-db = { path = "../work-db" }
+boss-protocol = { path = "../../protocol" }
+boss-engine-utils = { path = "../utils" }
+
+[dev-dependencies]
+tempfile = { workspace = true }

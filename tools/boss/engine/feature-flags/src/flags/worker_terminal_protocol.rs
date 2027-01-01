@@ -26,7 +26,7 @@ impl FeatureFlagsStore {
     pub fn worker_terminal_policy(&self) -> WorkerTerminalPolicy {
         let inner = self.inner.lock().expect("feature-flags lock poisoned");
         let enabled = |name: &str| {
-            self.flags
+            self.flag_specs()
                 .iter()
                 .find(|spec| spec.name == name)
                 .is_some_and(|spec| inner.overrides.get(name).copied().unwrap_or(spec.default_enabled))

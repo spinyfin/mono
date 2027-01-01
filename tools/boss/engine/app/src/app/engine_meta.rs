@@ -1355,7 +1355,8 @@ async fn apply_driver_flags(server_state: &Arc<ServerState>, name: &str, enabled
         server_state.execution_coordinator.kick();
         server_state.publish_driver_availability_if_changed().await;
     }
-    if name == boss_feature_flags::SPLIT_PREREQUISITE_RESUME_FLAG
+    if name == boss_work_db::flag_cleanup_gate::AUTO_FLAG_CLEANUP.name
+        || name == boss_feature_flags::SPLIT_PREREQUISITE_RESUME_FLAG
         || name == boss_feature_flags::DESIGN_PLAN_ANSWER_RESTART_FLAG
         || name == boss_feature_flags::BG_COORDINATOR_CROSS_PRODUCT_EDGE_REMOVAL_FLAG
         || name == boss_feature_flags::MERGE_INTENT_SCOPE_HOLD_VETO_FLAG

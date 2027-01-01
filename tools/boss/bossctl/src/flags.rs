@@ -9,7 +9,10 @@ use anyhow::{Context, Result, bail};
 use boss_client::BossClient;
 use boss_engine::cost_report::outcomes::experiment_list_entry;
 use boss_engine::feature_flags::{EXPERIMENT_FLAG_CATEGORY, EXPERIMENT_REGISTRY, ab_split_flag_name, list_experiments};
-use boss_protocol::{ExperimentListEntry, FeatureFlagSnapshot, FrontendEvent, FrontendRequest};
+use boss_protocol::{
+    CREATED_VIA_FLAG_CLEANUP_PREFIX, ExperimentListEntry, FeatureFlagSnapshot, FrontendEvent, FrontendRequest,
+    TaskStatus,
+};
 use clap::Subcommand;
 use serde_json::json;
 
@@ -64,6 +67,9 @@ fn parse_flag_value(text: &str) -> std::result::Result<bool, String> {
 struct FlagsSnapshot {
     flags: Vec<FeatureFlagSnapshot>,
     experiments: Vec<ExperimentListEntry>,
+    /// Flag names claimed by an open cleanup task, used to suppress the
+    /// overdue summary for switches that already have cleanup in flight.
+    open_cleanup_flags: std::collections::HashSet<String>,
 }
 
 pub(crate) async fn run(socket_path: &Option<String>, json: bool, action: FlagsAction) -> Result<()> {
@@ -101,7 +107,7 @@ pub(crate) async fn run(socket_path: &Option<String>, json: bool, action: FlagsA
 }
 
 async fn fetch(client: &mut BossClient) -> Result<FlagsSnapshot> {
-    match client
+    let (flags, experiments) = match client
         .send_request(&FrontendRequest::ListFeatureFlags)
         .await
         .context("listing feature flags")?
@@ -113,13 +119,64 @@ async fn fetch(client: &mut BossClient) -> Result<FlagsSnapshot> {
             } else {
                 experiments
             };
-            Ok(FlagsSnapshot { flags, experiments })
+            (flags, experiments)
         }
         FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
             bail!("listing feature flags failed: {message}")
         }
         other => bail!("engine returned unexpected response: {other:?}"),
+    };
+    // An older engine or a failed read must not hide the flag list. The
+    // overdue summary simply has no open-cleanup suppression in that case.
+    let open_cleanup_flags = fetch_open_cleanup_flags(client).await.unwrap_or_else(|error| {
+        eprintln!("Could not read open flag cleanups: {error:#}");
+        Default::default()
+    });
+    Ok(FlagsSnapshot {
+        flags,
+        experiments,
+        open_cleanup_flags,
+    })
+}
+
+/// Flag names claimed by an open manual or automatic cleanup chore. Used to
+/// keep the `overdue` summary from repeating work already in flight.
+async fn fetch_open_cleanup_flags(client: &mut BossClient) -> Result<std::collections::HashSet<String>> {
+    let mut open = std::collections::HashSet::new();
+    let products = match client.send_request(&FrontendRequest::ListProducts).await? {
+        FrontendEvent::ProductsList { products } => products,
+        _ => return Ok(open),
+    };
+    for product in products {
+        let tasks = match client
+            .send_request(&FrontendRequest::ListTasks {
+                query: Default::default(),
+                product_id: product.id,
+                project_id: None,
+                dep_filter: None,
+                include_deleted: false,
+            })
+            .await?
+        {
+            FrontendEvent::TasksList { tasks, .. } => tasks,
+            _ => continue,
+        };
+        for task in tasks {
+            if !matches!(
+                task.status,
+                TaskStatus::Todo | TaskStatus::Active | TaskStatus::InReview | TaskStatus::Blocked
+            ) {
+                continue;
+            }
+            let Some(flags) = task.created_via.strip_prefix(CREATED_VIA_FLAG_CLEANUP_PREFIX) else {
+                continue;
+            };
+            for flag in flags.split(',').map(str::trim).filter(|flag| !flag.is_empty()) {
+                open.insert(flag.to_owned());
+            }
+        }
     }
+    Ok(open)
 }
 
 async fn change(client: &mut BossClient, request: FrontendRequest) -> Result<()> {
@@ -198,6 +255,7 @@ fn flag_json(flag: &FeatureFlagSnapshot) -> serde_json::Value {
         "default": flag.default_enabled,
         "overridden": flag.overridden,
         "description": flag.description,
+        "kill_switch": flag.kill_switch,
         "capability_present": flag.capability_present,
         "state_since": flag.state_since_epoch_s.map(boss_engine_utils::format_local::format_local_epoch),
         "state_since_epoch_s": flag.state_since_epoch_s,
@@ -209,11 +267,53 @@ fn render_list(snapshot: &FlagsSnapshot, json: bool) -> Result<String> {
     render_list_at(snapshot, json, boss_engine_utils::epoch_time::now_epoch_secs())
 }
 
+fn disabled_kill_switches(snapshot: &FlagsSnapshot) -> Vec<&FeatureFlagSnapshot> {
+    snapshot
+        .flags
+        .iter()
+        .filter(|flag| flag.kill_switch && !flag.enabled)
+        .collect()
+}
+
+fn overdue_kill_switches(snapshot: &FlagsSnapshot, now_epoch_s: i64) -> Vec<&FeatureFlagSnapshot> {
+    snapshot
+        .flags
+        .iter()
+        .filter(|flag| {
+            flag.kill_switch
+                && flag.enabled
+                && !snapshot.open_cleanup_flags.contains(&flag.name)
+                && flag.state_since_epoch_s.is_some_and(|since| {
+                    now_epoch_s.saturating_sub(since) > boss_engine::feature_flags::OVERDUE_KILL_SWITCH_SECS
+                })
+        })
+        .collect()
+}
+
+fn kill_switch_summary_json(flag: &FeatureFlagSnapshot, now_epoch_s: i64) -> serde_json::Value {
+    json!({
+        "name": flag.name,
+        "state": format_state_column(flag, now_epoch_s),
+        "state_since_epoch_s": flag.state_since_epoch_s,
+        "state_since_exact": flag.state_since_epoch_s.map(|_| flag.state_since_exact),
+    })
+}
+
 fn render_list_at(snapshot: &FlagsSnapshot, json: bool, now_epoch_s: i64) -> Result<String> {
+    let disabled = disabled_kill_switches(snapshot);
+    let overdue = overdue_kill_switches(snapshot, now_epoch_s);
     if json {
         return Ok(serde_json::to_string(&json!({
             "flags": snapshot.flags.iter().map(flag_json).collect::<Vec<_>>(),
             "experiments": &snapshot.experiments,
+            "disabled_kill_switches": disabled
+                .iter()
+                .map(|flag| kill_switch_summary_json(flag, now_epoch_s))
+                .collect::<Vec<_>>(),
+            "overdue_kill_switches": overdue
+                .iter()
+                .map(|flag| kill_switch_summary_json(flag, now_epoch_s))
+                .collect::<Vec<_>>(),
         }))?);
     }
     let width = snapshot.flags.iter().map(|flag| flag.name.len()).max().unwrap_or(0);
@@ -250,6 +350,25 @@ fn render_list_at(snapshot: &FlagsSnapshot, json: bool, now_epoch_s: i64) -> Res
                 line.push_str("  (capability absent from this build)");
             }
             lines.push(line.trim_end().to_owned());
+        }
+    }
+    if !disabled.is_empty() {
+        lines.push(String::new());
+        lines.push("disabled kill switches:".to_owned());
+        for flag in &disabled {
+            let state_col = state_labels
+                .get(flag.name.as_str())
+                .map(String::as_str)
+                .unwrap_or("off");
+            lines.push(format!("  {:<width$}  {state_col}", flag.name));
+        }
+    }
+    if !overdue.is_empty() {
+        lines.push(String::new());
+        lines.push("overdue kill switches (on > 21d, no open cleanup task):".to_owned());
+        for flag in &overdue {
+            let state_col = state_labels.get(flag.name.as_str()).map(String::as_str).unwrap_or("on");
+            lines.push(format!("  {:<width$}  {state_col}", flag.name));
         }
     }
     if snapshot
@@ -325,6 +444,61 @@ mod tests {
     const LOCAL_EXPERIMENT: &str = "local_experiment";
     const LOCAL_EXPERIMENT_SPLIT: &str = "local_experiment_ab_split";
 
+    fn cleanup_fixture(id: &str, status: TaskStatus, names: &str) -> boss_protocol::Task {
+        boss_protocol::Task::builder()
+            .id(id)
+            .product_id("prod_flags")
+            .kind(boss_protocol::TaskKind::Chore)
+            .name(id)
+            .description("")
+            .status(status)
+            .created_via(format!("{CREATED_VIA_FLAG_CLEANUP_PREFIX}{names}"))
+            .created_at("")
+            .updated_at("")
+            .build()
+    }
+
+    #[tokio::test]
+    async fn open_batched_cleanup_claims_are_read_from_the_engine_and_suppress_only_open_flags() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (socket, _) = spawn_engine(&dir);
+        let mut client = super::super::connect(&socket).await.unwrap();
+        let open = fetch_open_cleanup_flags(&mut client).await.unwrap();
+        assert!(open.contains("activity_events"));
+        assert!(open.contains("claimed_switch"));
+        assert!(!open.contains("old_switch"));
+        let now = 1_800_000_000;
+        let flags = ["activity_events", "claimed_switch", "old_switch"]
+            .into_iter()
+            .map(|name| FeatureFlagSnapshot {
+                name: name.into(),
+                description: String::new(),
+                category: "completion".into(),
+                default_enabled: true,
+                enabled: true,
+                capability_present: None,
+                overridden: false,
+                kill_switch: true,
+                state_since_epoch_s: Some(now - 30 * 86_400),
+                state_since_exact: true,
+            })
+            .collect();
+        let text = render_list_at(
+            &FlagsSnapshot {
+                flags,
+                experiments: vec![],
+                open_cleanup_flags: open,
+            },
+            false,
+            now,
+        )
+        .unwrap();
+        let overdue = text.split("overdue kill switches").nth(1).unwrap();
+        assert!(overdue.contains("old_switch"));
+        assert!(!overdue.contains("activity_events"));
+        assert!(!overdue.contains("claimed_switch"));
+    }
+
     /// Serve the three flag RPCs from a real [`FeatureFlagsStore`], the way
     /// the engine does, and return it so a test can read it as the engine's
     /// own consumers do.
@@ -366,16 +540,20 @@ mod tests {
                                 flags: store
                                     .snapshot_all(None)
                                     .into_iter()
-                                    .map(|snap| FeatureFlagSnapshot {
-                                        name: snap.name,
-                                        description: snap.description,
-                                        category: snap.category,
-                                        default_enabled: snap.default_enabled,
-                                        enabled: snap.enabled,
-                                        capability_present: snap.capability_present,
-                                        overridden: snap.overridden,
-                                        state_since_epoch_s: snap.state_since_epoch_s,
-                                        state_since_exact: snap.state_since_exact,
+                                    .map(|snap| {
+                                        let kill_switch = boss_engine::feature_flags::is_legacy_kill_switch(&snap.name);
+                                        FeatureFlagSnapshot {
+                                            name: snap.name,
+                                            description: snap.description,
+                                            category: snap.category,
+                                            default_enabled: snap.default_enabled,
+                                            enabled: snap.enabled,
+                                            capability_present: snap.capability_present,
+                                            kill_switch,
+                                            overridden: snap.overridden,
+                                            state_since_epoch_s: snap.state_since_epoch_s,
+                                            state_since_exact: snap.state_since_exact,
+                                        }
                                     })
                                     .collect(),
                                 experiments: store
@@ -383,6 +561,27 @@ mod tests {
                                     .into_iter()
                                     .map(experiment_list_entry)
                                     .collect(),
+                            },
+                            FrontendRequest::ListProducts => FrontendEvent::ProductsList {
+                                products: vec![
+                                    boss_protocol::Product::builder()
+                                        .id("prod_flags")
+                                        .name("flags")
+                                        .slug("flags")
+                                        .description("")
+                                        .status("active")
+                                        .created_at("")
+                                        .updated_at("")
+                                        .build(),
+                                ],
+                            },
+                            FrontendRequest::ListTasks { product_id, .. } => FrontendEvent::TasksList {
+                                product_id,
+                                project_id: None,
+                                tasks: vec![
+                                    cleanup_fixture("open", TaskStatus::Todo, "activity_events,claimed_switch"),
+                                    cleanup_fixture("done", TaskStatus::Done, "old_switch"),
+                                ],
                             },
                             FrontendRequest::SetFeatureFlag { name, enabled, source } => {
                                 assert_eq!(source.as_deref(), Some("bossctl"));
@@ -610,6 +809,7 @@ mod tests {
                     enabled: if *name == LOCAL_EXPERIMENT { enabled } else { true },
                     capability_present: None,
                     overridden: overridden && *name == LOCAL_EXPERIMENT,
+                    kill_switch: false,
                     state_since_epoch_s: Some(1_765_000_000),
                     state_since_exact: overridden && *name == LOCAL_EXPERIMENT,
                 })
@@ -626,6 +826,7 @@ mod tests {
                     .build(),
             ],
             flags: after_flags,
+            open_cleanup_flags: Default::default(),
         };
         let text = render_change(&before, &after, false).unwrap();
         assert!(
@@ -654,6 +855,7 @@ mod tests {
                 enabled: true,
                 capability_present: None,
                 overridden: true,
+                kill_switch: false,
                 state_since_epoch_s: Some(1_765_000_000),
                 state_since_exact: true,
             }],
@@ -672,6 +874,7 @@ mod tests {
                     .held_by("worker_autocompact")
                     .build(),
             ],
+            open_cleanup_flags: Default::default(),
         };
         let text = render_list(&snapshot, false).unwrap();
         assert!(text.contains("waiting on prereq_flag"), "{text}");
@@ -691,6 +894,7 @@ mod tests {
                     enabled: true,
                     capability_present: None,
                     overridden: true,
+                    kill_switch: false,
                     state_since_epoch_s: Some(now - 12 * 86_400),
                     state_since_exact: true,
                 },
@@ -702,6 +906,7 @@ mod tests {
                     enabled: false,
                     capability_present: None,
                     overridden: true,
+                    kill_switch: false,
                     state_since_epoch_s: Some(now - 3 * 3_600),
                     state_since_exact: true,
                 },
@@ -713,6 +918,7 @@ mod tests {
                     enabled: true,
                     capability_present: None,
                     overridden: true,
+                    kill_switch: false,
                     state_since_epoch_s: Some(now - 15 * 60),
                     state_since_exact: true,
                 },
@@ -724,6 +930,7 @@ mod tests {
                     enabled: false,
                     capability_present: None,
                     overridden: false,
+                    kill_switch: false,
                     state_since_epoch_s: Some(now - 12 * 86_400),
                     state_since_exact: false,
                 },
@@ -735,11 +942,13 @@ mod tests {
                     enabled: true,
                     capability_present: None,
                     overridden: false,
+                    kill_switch: false,
                     state_since_epoch_s: None,
                     state_since_exact: false,
                 },
             ],
             experiments: vec![],
+            open_cleanup_flags: Default::default(),
         };
 
         let text = render_list_at(&snapshot, false, now).unwrap();
@@ -775,5 +984,54 @@ mod tests {
         assert!(legacy["state_since"].is_null());
         assert!(legacy["state_since_epoch_s"].is_null());
         assert!(legacy["state_since_exact"].is_null());
+    }
+
+    #[test]
+    fn list_summarizes_disabled_and_overdue_kill_switches() {
+        let now = 1_800_000_000;
+        let flag = |name: &str, kill_switch: bool, enabled: bool, since: i64| FeatureFlagSnapshot {
+            name: name.into(),
+            description: String::new(),
+            category: "completion".into(),
+            default_enabled: true,
+            enabled,
+            capability_present: None,
+            overridden: true,
+            kill_switch,
+            state_since_epoch_s: Some(since),
+            state_since_exact: true,
+        };
+        let snapshot = FlagsSnapshot {
+            flags: vec![
+                flag("off_switch", true, false, now - 3 * 86_400),
+                flag("old_switch", true, true, now - 22 * 86_400),
+                flag("claimed_switch", true, true, now - 30 * 86_400),
+                flag("young_switch", true, true, now - 20 * 86_400),
+                flag("ordinary_flag", false, true, now - 40 * 86_400),
+            ],
+            experiments: vec![],
+            open_cleanup_flags: std::collections::HashSet::from(["claimed_switch".to_owned()]),
+        };
+
+        let text = render_list_at(&snapshot, false, now).unwrap();
+        let disabled = text
+            .split("disabled kill switches:")
+            .nth(1)
+            .unwrap()
+            .split("overdue kill switches")
+            .next()
+            .unwrap();
+        assert!(disabled.contains("off_switch"), "{disabled}");
+        assert!(!disabled.contains("old_switch"), "{disabled}");
+        let overdue = text.split("overdue kill switches").nth(1).unwrap();
+        assert!(overdue.contains("old_switch"), "{overdue}");
+        assert!(!overdue.contains("claimed_switch"), "{overdue}");
+        assert!(!overdue.contains("young_switch"), "{overdue}");
+        assert!(!overdue.contains("ordinary_flag"), "{overdue}");
+
+        let json: serde_json::Value = serde_json::from_str(&render_list_at(&snapshot, true, now).unwrap()).unwrap();
+        assert_eq!(json["disabled_kill_switches"][0]["name"], "off_switch");
+        assert_eq!(json["overdue_kill_switches"][0]["name"], "old_switch");
+        assert_eq!(json["overdue_kill_switches"].as_array().unwrap().len(), 1);
     }
 }
