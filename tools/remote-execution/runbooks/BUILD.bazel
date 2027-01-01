@@ -2,12 +2,19 @@ load("@rules_python//python:py_binary.bzl", "py_binary")
 load("@rules_python//python:py_library.bzl", "py_library")
 load("@rules_python//python:py_test.bzl", "py_test")
 
+py_library(
+    name = "runbook_parser",
+    srcs = ["runbook_parser.py"],
+    imports = ["."],
+)
+
 py_binary(
     name = "serve",
     srcs = ["serve.py"],
     data = ["ci-worker-runbook.md"],
     imports = ["."],
     main = "serve.py",
+    deps = [":runbook_parser"],
 )
 
 py_test(
