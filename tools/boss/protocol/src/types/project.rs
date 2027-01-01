@@ -340,16 +340,6 @@ pub struct CommentsBannerState {
     #[serde(default)]
     #[builder(default)]
     pub pr_closed: bool,
-    /// Mirrors the engine's `auto_comment_revision` feature flag so the client
-    /// distinguishes "waiting for Revise" from "Starting revision…" when
-    /// automatic dispatch is turned off.
-    #[serde(default = "default_auto_revise_enabled")]
-    #[builder(default = true)]
-    pub auto_revise_enabled: bool,
-}
-
-fn default_auto_revise_enabled() -> bool {
-    true
 }
 
 /// A coarse, DB-only summary of a doc-owning task's PR lifecycle — derived

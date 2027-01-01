@@ -141,8 +141,15 @@ final class CoordinatorChatSelectionQuoteView: NSView {
     }
 
     static func descendants<T>(of view: NSView, as type: T.Type) -> [T] {
-        view.subviews.flatMap { subview in
-            ((subview as? T).map { [$0] } ?? []) + descendants(of: subview, as: type)
+        view.descendants(as: type)
+    }
+}
+
+extension NSView {
+    /// Pre-order walk of subviews matching `type`. Does not include `self`.
+    func descendants<T>(as type: T.Type) -> [T] {
+        subviews.flatMap { subview in
+            ((subview as? T).map { [$0] } ?? []) + subview.descendants(as: type)
         }
     }
 }

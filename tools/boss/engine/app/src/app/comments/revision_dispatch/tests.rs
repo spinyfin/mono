@@ -171,21 +171,6 @@ async fn auto_comment_revision_flag_gates_auto_dispatch_but_keeps_explicit_revis
     assert!(still_active.revise_task_id.is_none());
     assert!(still_active.revise_error.is_none());
 
-    // Banner read exposes auto_revise_enabled = false.
-    handle_comments_banner_state(
-        dispatch_ctx(&server_state, &work_db, &sink),
-        rpc::CommentsBannerState {
-            artifact_kind: "pr_doc".into(),
-            artifact_id: artifact_id.clone(),
-        },
-    )
-    .await;
-    let banner_off = sink.next().await.expect("banner response");
-    match banner_off.payload {
-        FrontendEvent::CommentsBannerState { state, .. } => assert!(!state.auto_revise_enabled),
-        other => panic!("expected CommentsBannerState, got {other:?}"),
-    }
-
     // Explicit Revise still works while the kill switch is off.
     handle_comments_revise_doc(
         dispatch_ctx(&server_state, &work_db, &sink),

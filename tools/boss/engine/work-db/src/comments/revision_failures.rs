@@ -55,8 +55,8 @@ fn flag_stuck_candidates_on(
     for comment in candidates {
         // Active review-guide comments on a still-open PR intentionally wait
         // for the reviewer's batch "Revise PR" action rather than auto-starting
-        // on classification. Orphaned guide comments (previously excluded from
-        // `revisable_comment_predicate`) and comments on closed PRs are stuck.
+        // on classification. Orphaned guide comments and comments on closed
+        // PRs are stuck.
         if comment.artifact_kind == "pr_review_guide"
             && comment.status == COMMENT_STATUS_ACTIVE
             && matches!(
@@ -343,8 +343,7 @@ mod tests {
         )
         .unwrap();
 
-        // Reproduce the incident comment: classified `revision`, orphaned 2s
-        // later, no revision ever created.
+        // A `revision` comment orphaned before any revision claims it.
         let stuck_orphan = make_comment(&db, &artifact_id, "  3.   2. Unix-socket daemon placement first");
         db.set_comment_intent(&stuck_orphan.id, "revision", 0.8).unwrap();
         db.set_comment_status(&stuck_orphan.id, "orphaned", Some("engine"))
