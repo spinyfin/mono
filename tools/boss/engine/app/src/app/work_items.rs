@@ -89,30 +89,45 @@ pub(super) async fn handle_list_task_field_audit(ctx: Dispatch, req: rpc::ListTa
     }
 }
 
-/// Answer or dismiss a question card.
+pub(super) async fn handle_answer_operator_question(ctx: Dispatch, req: rpc::AnswerOperatorQuestion) {
+    let op = OperatorQuestionOp::Answer {
+        answer: req.answer,
+        suppress_start: req.suppress_start,
+    };
+    operator_question(ctx, req.id, op).await;
+}
+
+pub(super) async fn handle_dismiss_operator_question(ctx: Dispatch, req: rpc::DismissOperatorQuestion) {
+    let op = OperatorQuestionOp::Dismiss {
+        question_id: req.question_id,
+        note: req.note,
+    };
+    operator_question(ctx, req.id, op).await;
+}
+
+pub(super) async fn handle_list_operator_questions(ctx: Dispatch, req: rpc::ListOperatorQuestions) {
+    operator_question(ctx, req.id, OperatorQuestionOp::List).await;
+}
+
+/// What a question card request asks [`operator_question`] to do.
+enum OperatorQuestionOp {
+    Answer {
+        answer: boss_protocol::OperatorAnswer,
+        suppress_start: bool,
+    },
+    Dismiss {
+        question_id: Option<String>,
+        note: Option<String>,
+    },
+    List,
+}
+
+/// Answer or dismiss a question card, or list an item's cards.
 ///
 /// Each hop of a mutation logs one `operator answer ...` line carrying the
 /// request id, so a slow answer can be attributed to the hop that was slow:
 /// see `tools/boss/docs/operator-answer-latency.md`.
-pub(super) async fn handle_answer_operator_question(ctx: Dispatch, req: rpc::AnswerOperatorQuestion) {
-    operator_question(ctx, req.id, Some(req.answer), req.suppress_start, None).await;
-}
-
-pub(super) async fn handle_dismiss_operator_question(ctx: Dispatch, req: rpc::DismissOperatorQuestion) {
-    operator_question(ctx, req.id, None, false, Some((req.question_id, req.note))).await;
-}
-
-pub(super) async fn handle_list_operator_questions(ctx: Dispatch, req: rpc::ListOperatorQuestions) {
-    operator_question(ctx, req.id, None, false, None).await;
-}
-
-async fn operator_question(
-    ctx: Dispatch,
-    id: String,
-    answer: Option<boss_protocol::OperatorAnswer>,
-    suppress: bool,
-    dismissal: Option<(Option<String>, Option<String>)>,
-) {
+async fn operator_question(ctx: Dispatch, id: String, op: OperatorQuestionOp) {
     use boss_metrics::population_timing::elapsed_ms;
     let Dispatch {
         server_state,
@@ -142,12 +157,16 @@ async fn operator_question(
             return;
         }
     };
-    if answer.is_none() && dismissal.is_none() {
-        match work_db.list_operator_questions(&id) {
-            Ok(questions) => send_response(&sink, &request_id, FrontendEvent::OperatorQuestionsList { questions }),
-            Err(err) => send_work_error(&sink, &request_id, &err),
+    let (verb, source) = match &op {
+        OperatorQuestionOp::Answer { .. } => ("answer", "rpc:answer"),
+        OperatorQuestionOp::Dismiss { .. } => ("dismiss", "rpc:dismiss_question"),
+        OperatorQuestionOp::List => {
+            match work_db.list_operator_questions(&id) {
+                Ok(questions) => send_response(&sink, &request_id, FrontendEvent::OperatorQuestionsList { questions }),
+                Err(err) => send_work_error(&sink, &request_id, &err),
+            }
+            return;
         }
-        return;
     };
     // Worker panes do not descend from `boss_pid`, so `resolve_status_actor`
     // would report them as `human`; classify them explicitly so a worker peer
@@ -158,70 +177,64 @@ async fn operator_question(
     } else {
         resolve_status_actor(&server_state, peer_pid)
     };
-    let provenance = resolve_write_basis(
-        &server_state,
-        peer_pid,
-        &session_id,
-        &request_id,
-        if dismissal.is_some() {
-            "rpc:dismiss_question"
-        } else {
-            "rpc:answer"
-        },
-    )
-    .await;
-    let is_dismissal = dismissal.is_some();
-    let dismissal_note = dismissal.as_ref().and_then(|(_, note)| note.clone());
-    let verb = if is_dismissal { "dismiss" } else { "answer" };
+    let provenance = resolve_write_basis(&server_state, peer_pid, &session_id, &request_id, source).await;
     tracing::info!(%request_id, target_id = %id, verb, elapsed_ms = elapsed_ms(recv_instant), "operator answer handler entered");
-    if let Some(answer) = answer {
-        match super::operator_question_answer::answer_operator_question(
-            super::operator_question_answer::OperatorQuestionAnswerRequest::builder()
-                .server_state(server_state.clone())
-                .work_db(work_db.clone())
-                .target_id(id)
-                .answer(answer)
-                .actor(actor)
-                .provenance(provenance)
-                .suppress_start(suppress)
-                .request_id(request_id.clone())
-                .recv_instant(recv_instant)
-                .session_id(session_id.clone())
-                .build(),
-        )
-        .await
-        {
-            Ok(result) => {
-                let delivered = sink.enqueue_response_awaiting_delivery(FrontendEventEnvelope::response_with_revision(
-                    request_id.clone(),
-                    result.revision,
-                    FrontendEvent::WorkItemUpdated { item: result.item },
-                ));
-                tracing::info!(%request_id, verb, elapsed_ms = elapsed_ms(recv_instant), "operator answer reply enqueued");
-                boss_task_scope::spawn(async move {
-                    let written = delivered.await.unwrap_or(false);
-                    tracing::info!(%request_id, verb, written, elapsed_ms = elapsed_ms(recv_instant), "operator answer reply socket write completed");
-                });
+    let (question_id, dismissal_note) = match op {
+        OperatorQuestionOp::Answer { answer, suppress_start } => {
+            match super::operator_question_answer::answer_operator_question(
+                super::operator_question_answer::OperatorQuestionAnswerRequest::builder()
+                    .server_state(server_state.clone())
+                    .work_db(work_db.clone())
+                    .target_id(id)
+                    .answer(answer)
+                    .actor(actor)
+                    .provenance(provenance)
+                    .suppress_start(suppress_start)
+                    .request_id(request_id.clone())
+                    .recv_instant(recv_instant)
+                    .session_id(session_id.clone())
+                    .build(),
+            )
+            .await
+            {
+                Ok(result) => {
+                    let delivered =
+                        sink.enqueue_response_awaiting_delivery(FrontendEventEnvelope::response_with_revision(
+                            request_id.clone(),
+                            result.revision,
+                            FrontendEvent::WorkItemUpdated { item: result.item },
+                        ));
+                    tracing::info!(%request_id, verb, elapsed_ms = elapsed_ms(recv_instant), "operator answer reply enqueued");
+                    boss_task_scope::spawn(async move {
+                        let written = delivered.await.unwrap_or(false);
+                        tracing::info!(%request_id, verb, written, elapsed_ms = elapsed_ms(recv_instant), "operator answer reply socket write completed");
+                    });
+                }
+                Err(super::operator_question_answer::OperatorQuestionAnswerError::Protocol(error)) => {
+                    send_response(&sink, &request_id, FrontendEvent::OperatorQuestionError { error });
+                }
+                Err(
+                    super::operator_question_answer::OperatorQuestionAnswerError::Work(err)
+                    | super::operator_question_answer::OperatorQuestionAnswerError::CiRerunProvider(err),
+                ) => {
+                    send_work_error(&sink, &request_id, &err);
+                }
             }
-            Err(super::operator_question_answer::OperatorQuestionAnswerError::Protocol(error)) => {
-                send_response(&sink, &request_id, FrontendEvent::OperatorQuestionError { error });
-            }
-            Err(
-                super::operator_question_answer::OperatorQuestionAnswerError::Work(err)
-                | super::operator_question_answer::OperatorQuestionAnswerError::CiRerunProvider(err),
-            ) => {
-                send_work_error(&sink, &request_id, &err);
-            }
+            return;
         }
-        return;
-    }
+        OperatorQuestionOp::Dismiss { question_id, note } => (question_id, note),
+        OperatorQuestionOp::List => return,
+    };
     // Includes any wait for the shared connection; a wait or hold of 100 ms or
     // more also logs `work DB connection lock timing` with this request id.
     let write_started = Instant::now();
-    let result = {
-        let (question_id, note) = dismissal.expect("dismiss request");
-        work_db.dismiss_operator_question_from(&id, question_id.as_deref(), note.as_deref(), actor, Some(&provenance))
-    };
+    let result = work_db.dismiss_operator_question_from(
+        &id,
+        question_id.as_deref(),
+        dismissal_note.as_deref(),
+        actor,
+        Some(&provenance),
+    );
     let write_ms = elapsed_ms(write_started);
     match result {
         Ok(outcome) => {
