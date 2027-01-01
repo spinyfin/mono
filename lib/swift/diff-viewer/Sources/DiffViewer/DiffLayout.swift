@@ -41,9 +41,11 @@ package struct DiffLayout {
     package private(set) var viewportWidth: CGFloat
     /// During live resize, wrapping files keep columns and heights at the applied width.
     package var holdsViewportWidth = false
-    /// Cached wrap counts (text lines only) per file, keyed by byte range and
-    /// wrap width.
+    /// Cached wrap counts (text lines only) per file, keyed by byte range or
+    /// expanded line and wrap width.
     private var wrapCache: [Int: [WrapCacheKey: Int]] = [:]
+    /// Number of uncached `LineText.wrapCount` calls performed on this layout.
+    package private(set) var wrapMeasurements = 0
     /// Wrapping Markdown files whose heights were deferred during a resize.
     package private(set) var staleWrappingFiles: Set<Int> = []
 
@@ -157,6 +159,7 @@ package struct DiffLayout {
     package mutating func rejectContents(ofFile index: Int) {
         rejected.insert(index)
         expansions.removeValue(forKey: index)
+        wrapCache.removeValue(forKey: index)
         rebuildRows(ofFile: index)
     }
 
@@ -206,13 +209,17 @@ package struct DiffLayout {
 
     package mutating func setContextContents(_ contents: DiffContextContents, ofFile index: Int) {
         guard contents.gaps.contains(where: { $0.count > 0 }) else {
-            if expansions.removeValue(forKey: index) != nil { rebuildRows(ofFile: index) }
+            if expansions.removeValue(forKey: index) != nil {
+                wrapCache.removeValue(forKey: index)
+                rebuildRows(ofFile: index)
+            }
             return
         }
         let previousDigits = numberDigits
         var expansion = expansions[index] ?? DiffFileExpansion(contents: contents)
         expansion.apply(contents)
         expansions[index] = expansion
+        wrapCache.removeValue(forKey: index)
         numberDigits = max(numberDigits, Self.digits(forLineCount: max(contents.oldLineCount,
                                                                       contents.newLineCount)))
         rebuildRows(ofFile: index)
@@ -224,6 +231,7 @@ package struct DiffLayout {
 
     package mutating func clearContext(ofFile index: Int) {
         guard expansions.removeValue(forKey: index) != nil else { return }
+        wrapCache.removeValue(forKey: index)
         rebuildRows(ofFile: index)
     }
 
@@ -383,7 +391,6 @@ package struct DiffLayout {
     private mutating func rebuildRows(ofFile file: Int) {
         projection.replaceFile(at: file, with: diffFile(at: file), isCollapsed: collapsed.contains(file),
                                expansion: expansions[file])
-        wrapCache.removeValue(forKey: file)
         heights.replaceFile(at: file, heights: heights(ofFile: file))
     }
 
@@ -460,6 +467,7 @@ package struct DiffLayout {
                              width: width)
             }
             if let cached = wrapCache[index]?[key] { return cached }
+            wrapMeasurements += 1
             let text = LineText(raw)
             let count = LineText.wrapCount(text.string, font: metrics.font,
                                            tabInterval: metrics.tabInterval, width: width)
@@ -528,8 +536,15 @@ package struct DiffLayout {
             expansion.gaps.indices.contains(gap) && expansion.revealed[gap].remaining(in: expansion.gaps[gap]) > 0
         }
         switch self[row] {
-        case let .contextGap(gap), let .expandedContext(gap, _):
+        case let .contextGap(gap):
             return remaining(gap) ? (row.file, gap) : nil
+        case let .expandedContext(gap, _):
+            if remaining(gap) { return (row.file, gap) }
+            if remaining(gap - 1) { return (row.file, gap - 1) }
+            if remaining(gap + 1) { return (row.file, gap + 1) }
+            return expansion.gaps.indices.filter(remaining)
+                .min { abs($0 - gap) < abs($1 - gap) }
+                .map { (row.file, $0) }
         case let .hunkHeader(hunk), let .lines(hunk, _, _):
             if remaining(hunk) { return (row.file, hunk) }
             if remaining(hunk + 1) { return (row.file, hunk + 1) }

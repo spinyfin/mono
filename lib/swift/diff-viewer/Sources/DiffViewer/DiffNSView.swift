@@ -183,7 +183,9 @@ public final class DiffNSView: NSView {
         canvas.onClickHeader = { [weak self] in self?.toggle(file: $0) }
         canvas.onClickMoveLabel = { [weak self] in self?.scroll(to: $0) }
         canvas.onClickSourceFile = { [weak self] in self?.scroll(to: $0) }
-        canvas.onClickContext = { [weak self] in self?.expandContext($0.amount, file: $0.file, gap: $0.gap) }
+        canvas.onClickContext = { [weak self] in
+            self?.expandContextFromControl($0.amount, file: $0.file, gap: $0.gap)
+        }
         canvas.onResetContext = { [weak self] in self?.resetContext(file: $0) }
         canvas.onMouseDown = { [weak self] in
             guard let self else { return }

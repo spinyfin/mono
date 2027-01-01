@@ -91,8 +91,25 @@ extension DiffNSView: NSUserInterfaceValidations {
         revealExpandedLines(inFile: target.file, gap: target.gap, before: before, anchor: anchor)
     }
 
-    /// Scrolls up when a keyboard expansion inserted all of its new lines above
-    /// the sticky header, keeping the anchored row on screen when possible.
+    /// Expands a gap from a user-initiated gap control (click or accessibility
+    /// action) and scrolls up if all newly revealed lines landed above the
+    /// sticky header.
+    package func expandContextFromControl(_ amount: DiffContextExpand, file: Int, gap: Int) {
+        guard let model,
+              let expansion = model.expansion(ofFile: file),
+              expansion.gaps.indices.contains(gap),
+              expansion.revealed.indices.contains(gap) else { return }
+        let before = expansion.revealed[gap]
+        let anchor = keyboardContextRow.map { model.anchor(of: $0) }
+        guard expandContext(amount, file: file, gap: gap) else { return }
+        if let anchor {
+            revealExpandedLines(inFile: file, gap: gap, before: before, anchor: anchor)
+        }
+    }
+
+    /// Scrolls up when a keyboard or gap-control expansion inserted all of its
+    /// new lines above the sticky header, keeping the anchored row on screen
+    /// when possible.
     private func revealExpandedLines(inFile file: Int, gap: Int, before: DiffGapReveal?, anchor: DiffRowAnchor) {
         guard let before,
               let model = self.model,
@@ -143,7 +160,16 @@ extension DiffNSView: NSUserInterfaceValidations {
                 targetY = max(targetY, maxForAnchor)
             }
         }
+        let oldTop = clip.minY
+        let cursorWasCurrent = hunkCursor.map { cursor in
+            abs(cursor.offset - oldTop) <= 2
+                || (cursor.row.row < model.rowCount(inFile: cursor.row.file)
+                    && abs(model.offset(of: cursor.row) - model.metrics.fileHeaderHeight - oldTop) <= 2)
+        } ?? false
         scrollClip(toY: clamped(targetY))
+        if cursorWasCurrent {
+            hunkCursor?.offset = scrollView.contentView.bounds.minY
+        }
     }
 
     private func resetCurrentFileContext() {

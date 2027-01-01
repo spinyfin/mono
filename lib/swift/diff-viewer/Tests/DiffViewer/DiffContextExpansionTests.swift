@@ -152,34 +152,34 @@ final class DiffContextExpansionViewTests: XCTestCase {
     }
 
     func testKeysExpandTheNearestGapAndResetTheFile() async throws {
-        let sample = sample()
-        let window = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
-        let view = DiffNSView(frame: frame, theme: .light)
-        window.contentView = view
-        view.document = sample.document
-        view.layoutSubtreeIfNeeded()
-        repeat { try await Task.sleep(for: .milliseconds(5)) } while !view.isSettled
+        let view = try await makeView(threeHunkDocument())
+        try await waitForExpansion(view)
 
-        func press(_ characters: String) throws {
-            let event = try XCTUnwrap(NSEvent.keyEvent(
-                with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
-                windowNumber: window.windowNumber, context: nil, characters: characters,
-                charactersIgnoringModifiers: characters, isARepeat: false, keyCode: 0))
-            view.keyDown(with: event)
+        func rowBelowStickyHeader() -> DiffRowPosition? {
+            guard let model = view.model else { return nil }
+            let topY = top(view)
+            let covered = view.stickyHeader.isHidden ? 0 : model.metrics.fileHeaderHeight
+            var next = model.position(atOffset: topY)
+            while let row = next {
+                if model.offset(of: row) >= topY + covered { return row }
+                next = model.position(after: row)
+            }
+            return nil
         }
-        func hasVisibleRevealedRow() -> Bool {
+        func isRowVisible(_ position: DiffRowPosition) -> Bool {
             guard let model = view.model else { return false }
             let clip = view.scrollView.contentView.bounds
             let covered = view.stickyHeader.isHidden ? 0 : model.metrics.fileHeaderHeight
-            let visibleTop = clip.minY + covered
-            let visibleBottom = clip.maxY
+            let rowTop = model.offset(of: position)
+            let rowBottom = rowTop + model.height(of: position)
+            return rowBottom > clip.minY + covered && rowTop < clip.maxY
+        }
+        func hasVisibleRevealedRow(inGap gap: Int) -> Bool {
+            guard let model = view.model else { return false }
             return (0..<model.rowCount(inFile: 0)).contains { index in
                 let position = DiffRowPosition(file: 0, row: index)
-                guard case .expandedContext = model[position] else { return false }
-                let rowTop = model.offset(of: position)
-                let rowBottom = rowTop + model.height(of: position)
-                return rowBottom > visibleTop && rowTop < visibleBottom
+                guard case let .expandedContext(rowGap, _) = model[position], rowGap == gap else { return false }
+                return isRowVisible(position)
             }
         }
 
@@ -187,17 +187,235 @@ final class DiffContextExpansionViewTests: XCTestCase {
         view.showNextHunk(nil)
         view.showNextHunk(nil)
         view.layoutSubtreeIfNeeded()
-        try press("=")
-        XCTAssertEqual(view.model?.expansion(ofFile: 0)?.isExpanded, true)
-        XCTAssertTrue(hasVisibleRevealedRow(), "expected a revealed row below the sticky header after '='")
-        try press("-")
+        let beforeEquals = try XCTUnwrap(rowBelowStickyHeader())
+        XCTAssertEqual(view.model?[beforeEquals], .hunkHeader(hunk: 1))
+
+        try press(view, "=")
+        let afterEquals = try XCTUnwrap(view.model)
+        XCTAssertEqual(afterEquals.expansion(ofFile: 0)?.isExpanded, true)
+        XCTAssertTrue(hasVisibleRevealedRow(inGap: 1),
+                      "expected a revealed row from gap 1 below the sticky header after '='")
+        let hunk1AfterEquals = try XCTUnwrap((0..<afterEquals.rowCount(inFile: 0)).first {
+            afterEquals[DiffRowPosition(file: 0, row: $0)] == .hunkHeader(hunk: 1)
+        })
+        XCTAssertTrue(isRowVisible(DiffRowPosition(file: 0, row: hunk1AfterEquals)),
+                      "expected hunk 1 header to remain visible after '='")
+
+        try press(view, "-")
         XCTAssertEqual(view.model?.expansion(ofFile: 0)?.isExpanded, false)
+
         view.showNextHunk(nil)
         view.showNextHunk(nil)
         view.layoutSubtreeIfNeeded()
-        try press("*")
-        XCTAssertEqual(view.model?.expansion(ofFile: 0)?.isExpanded, true)
-        XCTAssertTrue(hasVisibleRevealedRow(), "expected a revealed row below the sticky header after '*'")
+        let beforeStar = try XCTUnwrap(rowBelowStickyHeader())
+        XCTAssertEqual(view.model?[beforeStar], .hunkHeader(hunk: 1))
+
+        try press(view, "*")
+        let afterStar = try XCTUnwrap(view.model)
+        XCTAssertEqual(afterStar.expansion(ofFile: 0)?.isExpanded, true)
+        XCTAssertTrue(hasVisibleRevealedRow(inGap: 1),
+                      "expected a revealed row from gap 1 below the sticky header after '*'")
+        let hunk1FirstLine = try XCTUnwrap(afterStar.diffFile(at: 0).hunks[1].id.oldStart as Int?)
+        let hunk1LineRow = try XCTUnwrap(afterStar.row(side: .old, lineNumber: hunk1FirstLine, inFile: 0))
+        XCTAssertTrue(isRowVisible(DiffRowPosition(file: 0, row: hunk1LineRow)),
+                      "expected hunk 1 to remain visible after '*'")
+    }
+
+    func testGapControlFromAboveUnderStickyHeaderRevealsNewLines() async throws {
+        let view = try await makeView(threeHunkDocument())
+        try await waitForExpansion(view)
+        let layout = try XCTUnwrap(view.model)
+        let gapRowIndex = try XCTUnwrap((0..<layout.rowCount(inFile: 0)).first {
+            layout[DiffRowPosition(file: 0, row: $0)] == .contextGap(gap: 1)
+        })
+        let target = layout.offset(of: DiffRowPosition(file: 0, row: gapRowIndex)) - layout.metrics.fileHeaderHeight
+        view.scroll(by: CGPoint(x: 0, y: target - top(view)))
+        view.layoutSubtreeIfNeeded()
+
+        let children = view.canvas.accessibilityChildren() as? [NSAccessibilityElement] ?? []
+        let gapElement = try XCTUnwrap(children.first {
+            $0.accessibilityCustomActions()?.contains { $0.name == "20 more below" } == true
+        })
+        let moreBelow = try XCTUnwrap(gapElement.accessibilityCustomActions()?.first { $0.name == "20 more below" })
+        XCTAssertEqual(moreBelow.handler?(), true)
+
+        let after = try XCTUnwrap(view.model)
+        let clip = view.scrollView.contentView.bounds
+        let covered = view.stickyHeader.isHidden ? 0 : after.metrics.fileHeaderHeight
+        let visibleTop = clip.minY + covered
+        let hasVisible = (0..<after.rowCount(inFile: 0)).contains { index in
+            let position = DiffRowPosition(file: 0, row: index)
+            guard case .expandedContext(gap: 1, _) = after[position] else { return false }
+            let rowTop = after.offset(of: position)
+            return rowTop + after.height(of: position) > visibleTop && rowTop < clip.maxY
+        }
+        XCTAssertTrue(hasVisible, "expected newly revealed lines below the sticky header after '20 more below'")
+    }
+
+    func testKeysFromFullyOpenedGapActOnNearbyHiddenGap() async throws {
+        for key in ["=", "*"] {
+            let view = try await makeView(threeHunkDocument())
+            try await waitForExpansion(view)
+            XCTAssertTrue(view.expandContext(.all, file: 0, gap: 0))
+            let layout = try XCTUnwrap(view.model)
+            let revealedRow = try XCTUnwrap((0..<layout.rowCount(inFile: 0)).first {
+                if case .expandedContext(gap: 0, _) = layout[DiffRowPosition(file: 0, row: $0)] { return true }
+                return false
+            })
+            let target = layout.offset(of: DiffRowPosition(file: 0, row: revealedRow)) - layout.metrics.fileHeaderHeight
+            view.scroll(by: CGPoint(x: 0, y: target - top(view)))
+            view.layoutSubtreeIfNeeded()
+            XCTAssertEqual(view.model?.expansion(ofFile: 0)?.revealed[0].remaining(
+                in: try XCTUnwrap(view.model?.expansion(ofFile: 0)?.gaps[0])), 0)
+
+            try press(view, key)
+            let after = try XCTUnwrap(view.model)
+            let gap1 = try XCTUnwrap(after.expansion(ofFile: 0)?.revealed[1])
+            XCTAssertGreaterThan(gap1.fromAbove + gap1.fromBelow, 0,
+                                 "expected '\(key)' on a fully opened gap to expand nearby gap 1")
+        }
+    }
+
+    func testWrapCacheIsReusedAcrossExpandAndReset() {
+        let oldLines = (1...60).map { "line \($0) café " + String(repeating: "wrapword ", count: 8) }
+        var newLines = oldLines
+        newLines[44] = "changed 45 café " + String(repeating: "wrapword ", count: 8)
+        let old = Data((oldLines.joined(separator: "\n") + "\n").utf8)
+        let new = Data((newLines.joined(separator: "\n") + "\n").utf8)
+        let document = DiffDocument(files: [
+            DiffFileInput(oldPath: "README.md", newPath: "README.md", status: .modified,
+                          source: .contents(old: old, new: new)),
+        ])
+        var layout = DiffLayout(document: document, metrics: metrics, mode: .unified,
+                                viewportWidth: 240)
+        let contents = DiffContextContents.make(old: old, new: new, file: document.files[0])!
+        layout.setContextContents(contents, ofFile: 0)
+        let afterLoad = layout.wrapMeasurements
+
+        XCTAssertTrue(layout.expandContext(.fromAbove, file: 0, gap: 0))
+        let afterFirstExpand = layout.wrapMeasurements
+        XCTAssertGreaterThan(afterFirstExpand, afterLoad,
+                             "expected initial expansion to measure newly revealed wrapped lines")
+
+        XCTAssertTrue(layout.resetContext(file: 0))
+        XCTAssertEqual(layout.wrapMeasurements, afterFirstExpand,
+                       "expected reset to reuse cached wrap counts")
+
+        XCTAssertTrue(layout.expandContext(.fromAbove, file: 0, gap: 0))
+        XCTAssertEqual(layout.wrapMeasurements, afterFirstExpand,
+                       "expected second expansion to reuse cached wrap counts")
+    }
+
+    func testNextHunkAfterPartialExpandAdvancesToFollowingHunk() async throws {
+        let view = try await makeView(threeHunkDocument())
+        try await waitForExpansion(view)
+        try goToHunk(view, hunk: 1)
+
+        try press(view, "=")
+        let expanded = try XCTUnwrap(view.model)
+        let gap1 = try XCTUnwrap(expanded.expansion(ofFile: 0)?.gaps[1])
+        let revealed1 = try XCTUnwrap(expanded.expansion(ofFile: 0)?.revealed[1])
+        XCTAssertGreaterThan(revealed1.remaining(in: gap1), 0, "expected partial expansion")
+
+        try press(view, "n")
+        let after = try XCTUnwrap(view.model)
+        XCTAssertEqual(view.hunkCursor.map { after[$0.row] }, .hunkHeader(hunk: 2))
+    }
+
+    func testBackgroundContextUpdateBelowViewportKeepsAnnotation() async throws {
+        let patch = """
+        @@ -9,7 +9,7 @@
+         line 9
+         line 10
+         line 11
+        -line 12
+        +changed 12
+         line 13
+         line 14
+         line 15
+
+        """
+        let old = Data(((1...40).map { "line \($0)" }.joined(separator: "\n") + "\n").utf8)
+        let file0 = DiffFileInput(oldPath: "first.rs", newPath: "first.rs", status: .modified,
+                                  source: .patch(patch))
+        let file1 = DiffFileInput(oldPath: "second.rs", newPath: "second.rs", status: .modified,
+                                  source: .patch(patch))
+        let document = DiffDocument(files: [file0, file1])
+        let gate = AsyncGate()
+        let provider = GatedProvider(contents: DiffFileContents(old: old),
+                                     gatedFile: document.files[1].id, gate: gate)
+        let view = try await makeView(document, contents: provider,
+                                      frame: NSRect(x: 0, y: 0, width: 700, height: 150))
+        var events: [DiffAnnotationEvent] = []
+        view.onAnnotationEvent = { events.append($0) }
+        let address = DiffLineAddress(file: document.files[0].id, side: .new, lineNumber: 12)
+        view.annotations = [DiffAnnotation(id: "note", address: address, range: 0..<7)]
+        view.layoutSubtreeIfNeeded()
+        // Wait until file 1's request is suspended at the gate.
+        let startedDeadline = ContinuousClock.now + .seconds(2)
+        while !(await gate.hasWaiter), ContinuousClock.now < startedDeadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertTrue(await gate.hasWaiter)
+
+        let row = try XCTUnwrap(view.model?.row(side: .new, lineNumber: 12, inFile: 0))
+        try click(view, at: point(view, row: row, column: 2))
+        XCTAssertTrue(events.contains { if case .activated = $0 { return true }; return false })
+        events.removeAll()
+
+        await gate.open()
+        let arrivedDeadline = ContinuousClock.now + .seconds(2)
+        while view.model?.expansion(ofFile: 1) == nil, ContinuousClock.now < arrivedDeadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertNotNil(view.model?.expansion(ofFile: 1))
+        XCTAssertFalse(events.contains { if case .dismissed = $0 { return true }; return false },
+                       "background context update below the viewport must not dismiss annotations")
+    }
+
+    func testFailedRefetchAfterColorEvictionKeepsExpandedContext() async throws {
+        let old = Data(((1...40).map { "line \($0)" }.joined(separator: "\n") + "\n").utf8)
+        let patch = """
+        @@ -9,7 +9,7 @@
+         line 9
+         line 10
+         line 11
+        -line 12
+        +changed 12
+         line 13
+         line 14
+         line 15
+
+        """
+        let files = (0..<10).map { index in
+            DiffFileInput(oldPath: "f\(index).rs", newPath: "f\(index).rs", status: .modified,
+                          source: .patch(patch))
+        }
+        let document = DiffDocument(files: files)
+        let provider = SucceedOnceThenThrowProvider(file: document.files[0].id,
+                                                    contents: DiffFileContents(old: old))
+        let view = try await makeView(document, highlighter: CommentThenKeyword(), contents: provider,
+                                      frame: NSRect(x: 0, y: 0, width: 700, height: 150))
+        try await waitForExpansion(view, file: 0)
+        XCTAssertTrue(view.expandContext(.fromAbove, file: 0, gap: 0))
+        let revealedBefore = try XCTUnwrap(view.model?.expansion(ofFile: 0)?.revealed[0])
+        XCTAssertGreaterThan(revealedBefore.fromAbove, 0)
+
+        // Scroll through the remaining files to evict file 0 from SyntaxSpanCache (limit 8).
+        for index in 1..<files.count {
+            view.scroll(to: document.files[index].id)
+            view.layoutSubtreeIfNeeded()
+            repeat { try await Task.sleep(for: .milliseconds(5)) } while !view.isSettled
+        }
+
+        // Scroll back to file 0; re-colouring triggers a re-fetch that now throws.
+        view.scroll(to: document.files[0].id)
+        view.layoutSubtreeIfNeeded()
+        repeat { try await Task.sleep(for: .milliseconds(5)) } while !view.isSettled
+
+        let expansionAfter = try XCTUnwrap(view.model?.expansion(ofFile: 0))
+        XCTAssertEqual(expansionAfter.revealed[0], revealedBefore)
+        XCTAssertNotNil(view.model?.row(side: .old, lineNumber: 1, inFile: 0))
     }
 
     func testAPatchWithNoProviderShowsNoExpandControl() async throws {
@@ -701,6 +919,64 @@ private actor RecordingProvider: DiffContentProvider {
 
     func contents(for _: DiffFileID, needing sides: DiffSides) async throws -> DiffFileContents {
         requests.append(sides)
+        return contents
+    }
+}
+
+private actor AsyncGate {
+    private var isOpen = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    var hasWaiter: Bool { !waiters.isEmpty }
+
+    func wait() async {
+        guard !isOpen else { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func open() {
+        isOpen = true
+        let pending = waiters
+        waiters.removeAll()
+        for waiter in pending { waiter.resume() }
+    }
+}
+
+private actor GatedProvider: DiffContentProvider {
+    private let contents: DiffFileContents
+    private let gatedFile: DiffFileID
+    private let gate: AsyncGate
+
+    init(contents: DiffFileContents, gatedFile: DiffFileID, gate: AsyncGate) {
+        self.contents = contents
+        self.gatedFile = gatedFile
+        self.gate = gate
+    }
+
+    func contents(for file: DiffFileID, needing _: DiffSides) async throws -> DiffFileContents {
+        if file == gatedFile {
+            await gate.wait()
+        }
+        return contents
+    }
+}
+
+private actor SucceedOnceThenThrowProvider: DiffContentProvider {
+    private struct RefetchError: Error {}
+    private let file: DiffFileID
+    private let contents: DiffFileContents
+    private var succeeded = false
+
+    init(file: DiffFileID, contents: DiffFileContents) {
+        self.file = file
+        self.contents = contents
+    }
+
+    func contents(for id: DiffFileID, needing _: DiffSides) async throws -> DiffFileContents {
+        if id == file {
+            if succeeded { throw RefetchError() }
+            succeeded = true
+        }
         return contents
     }
 }
