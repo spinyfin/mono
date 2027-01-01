@@ -52,13 +52,18 @@ Clicking the text gives the view the keyboard; a host can also make it first res
 | Home, End, Command-Up, Command-Down                                    | Go to the start or end                                              |
 | `]`, `[`                                                               | Next or previous file (`showNextFile`, `showPreviousFile`)          |
 | `n`, `p`                                                               | Next or previous hunk (`showNextHunk`, `showPreviousHunk`)          |
+| `=`, `+`                                                               | Reveal 20 more unchanged lines at the nearest gap                   |
+| `*`                                                                    | Reveal the rest of the nearest gap                                  |
+| `-`                                                                    | Restore the file's original hunks                                   |
 | Shift with arrows, Home, End or Page keys; also with Option or Command | Extend the selection by character, line, word, line end or document |
 | Command-A, Command-C                                                   | Select all, copy                                                    |
 | `a`, Shift-A, Return, Escape                                           | With [annotations](#name-annotations): move, open, dismiss          |
 
 The file and hunk commands and `copy` are Objective-C actions, so host menu items can send them up the responder chain. Without a selection, extending starts at the first line fully in view. Side by side, that is in the new column unless only the old one has a line there, and Command-A takes the selection's column, or else the new one.
 
-VoiceOver gets an element for each row in view. A source line reads its line number, whether it was added, removed, moved or unchanged, and its text; a deleted line uses its old number. A moved line also reads the partner file and line. Side by side, a row holding a deletion and an addition reads both. A file header reads the path, status, counts and state, and pressing it collapses or expands the file. Pressing a move label jumps to the other end.
+Between hunks, and above the first and below the last hunk of a file, a row says how many unchanged lines are hidden. It offers 20 more from the hunk above, 20 more from the hunk below, or all of them; when 20 or fewer remain, only all. Opening a gap does not change added, removed or moved counts, and rebuilding that file keeps the line under the sticky header and the selection. A fully open gap joins the hunks on either side, with correct old and new line numbers; the file header's "Hide extra context" control, or `-`, restores the original hunks. The hidden lines come from the verified old side of the file, never guessed: while that side is loading the row says so, and if it is missing, too large or does not match the patch the control is omitted.
+
+VoiceOver gets an element for each row in view. A source line reads its line number, whether it was added, removed, moved or unchanged, and its text; a deleted line uses its old number. A moved line also reads the partner file and line. Side by side, a row holding a deletion and an addition reads both. A file header reads the path, status, counts and state, and pressing it collapses or expands the file. Pressing a move label jumps to the other end. A hidden-context row reads how many lines remain and the offers, and pressing it shows all of them.
 
 Only rows in the area being redrawn are laid out and drawn, and only lines near the viewport stay cached. Changed words and the widest line are computed off the main thread. A line is cut at 4,096 UTF-16 units.
 
@@ -124,13 +129,13 @@ In AppKit, pass both to `DiffNSView(highlighter:contents:)` or set `highlighter`
 
 Text is drawn plain at once, and colour arrives by repainting rows: no row changes height and nothing scrolls. Work is done for files within a viewport of the visible area, those in view first, and is cancelled when the document changes.
 
-| File in the document                   | What the provider is asked for | What is shown                                                             |
-| -------------------------------------- | ------------------------------ | ------------------------------------------------------------------------- |
-| Patch                                  | The old side                   | Hunk-only colour, then whole-file colour once the base has been verified  |
-| `.unavailable` with `canCompute`       | Both sides                     | The message, then the computed diff, marked "Computed from file contents" |
-| Both sides already held by `DiffModel` | Nothing                        | Whole-file colour                                                         |
+| File in the document                   | What the provider is asked for | What is shown                                                                                          |
+| -------------------------------------- | ------------------------------ | ------------------------------------------------------------------------------------------------------ |
+| Patch                                  | The old side                   | Hunk-only colour, then whole-file colour once the base has been verified; hidden context can be opened |
+| `.unavailable` with `canCompute`       | Both sides                     | The message, then the computed diff, marked "Computed from file contents"                              |
+| Both sides already held by `DiffModel` | Nothing                        | Whole-file colour; hidden context can be opened                                                        |
 
-The new side of a patched file is derived from the base and the patch, never taken from the provider. A base is not asked for when it could give no colour, as with a language the highlighter does not cover. A provider that throws or returns no base leaves hunk-only colour, or the message. A base that does not match the patch does the same, and the file header says "File contents do not match the patch". A computed diff needs every side the file has, and keeps the line at the top of the view where it was. The view asks for each file at most once per document and does not limit requests in flight; queueing and retries belong to the provider.
+The new side of a patched file is derived from the base and the patch, never taken from the provider. The old side is asked for every expandable text file, including languages the highlighter does not cover and when no highlighter is set, so hidden context can be named. A provider that throws or returns no base leaves hunk-only colour, or the message, and no expand control. A base that does not match the patch does the same, and the file header says "File contents do not match the patch". A computed diff needs every side the file has, and keeps the line at the top of the view where it was. The view asks for each file at most once per document and does not limit requests in flight; queueing and retries belong to the provider.
 
 ```sh
 bazel test //lib/swift/diff-viewer/...
@@ -155,7 +160,7 @@ bazel run //lib/swift/diff-viewer/Demo:diff_viewer_demo -- \
     capture old.swift new.swift --output diff.png
 ```
 
-Relative paths are resolved against the directory `bazel run` was called from. `--size 1200x800` and `--scale 2` set the image size, `--mode side-by-side` picks the layout, `--collapse <path>` collapses a file, `--scroll-to <path>` brings a file to the top, and `--scroll-by <x>,<y>` then scrolls by that many points. `--select <x>,<y>,<x>,<y>` selects between two points of the view, measured from its top left. `--moves off` keeps ordinary added and removed colours. Scroll bars are left out, so the result does not depend on the machine's scroll bar setting.
+Relative paths are resolved against the directory `bazel run` was called from. `--size 1200x800` and `--scale 2` set the image size, `--mode side-by-side` picks the layout, `--collapse <path>` collapses a file, `--scroll-to <path>` brings a file to the top, and `--scroll-by <x>,<y>` then scrolls by that many points. `--select <x>,<y>,<x>,<y>` selects between two points of the view, measured from its top left. `--moves off` keeps ordinary added and removed colours. `--expand step` or `--expand all` opens hidden context after the view settles (`closed` is the default). Scroll bars are left out, so the result does not depend on the machine's scroll bar setting.
 
 `time` prints how long the diff of two files takes to compute. The target is 25 ms off the main thread for two 3,000-line files with one line in ten changed; measure an optimised build.
 

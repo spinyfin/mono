@@ -6,7 +6,9 @@ import DiffModel
 /// their code scrolls sideways. Clicking a file header collapses or expands
 /// the file. Source text can be selected with the mouse or keyboard and copied,
 /// from one column at a time when side by side. `]` and `[` go to the next and
-/// previous file, `n` and `p` to the next and previous hunk.
+/// previous file, `n` and `p` to the next and previous hunk. `=` or `+` reveals
+/// 20 more unchanged lines at the nearest gap, `*` the rest of that gap, and `-`
+/// the file's original hunks.
 @MainActor
 public final class DiffNSView: NSView {
     /// Each new document snapshot is laid out again. Collapsed files and the
@@ -98,7 +100,7 @@ public final class DiffNSView: NSView {
     /// top still counts as visible after it is asked for.
     var request: (file: Int, offset: CGFloat)?
     /// The hunk last gone to, while the view stays where that put it.
-    var hunkCursor: (row: DiffRowPosition, offset: CGFloat)?
+    package var hunkCursor: (row: DiffRowPosition, offset: CGFloat)?
     /// What the last mode switch kept at the top.
     var modeAnchor: DiffTopAnchor?
     /// Where `copy` writes.
@@ -178,6 +180,8 @@ public final class DiffNSView: NSView {
         canvas.onClickHeader = { [weak self] in self?.toggle(file: $0) }
         canvas.onClickMoveLabel = { [weak self] in self?.scroll(to: $0) }
         canvas.onClickSourceFile = { [weak self] in self?.scroll(to: $0) }
+        canvas.onClickContext = { [weak self] in self?.expandContext($0.amount, file: $0.file, gap: $0.gap) }
+        canvas.onResetContext = { [weak self] in self?.resetContext(file: $0) }
         canvas.onMouseDown = { [weak self] in
             guard let self else { return }
             window?.makeFirstResponder(self)
@@ -186,6 +190,7 @@ public final class DiffNSView: NSView {
         canvas.onPerformAnnotation = { [weak self] in self?.performAnnotation($0, by: .accessibility) ?? false }
         stickyHeader.onClick = { [weak self] in self?.toggle(file: $0) }
         stickyHeader.onClickSourceFile = { [weak self] in self?.scroll(to: $0) }
+        stickyHeader.onResetContext = { [weak self] in self?.resetContext(file: $0) }
         canvas.onWiderContent = { [weak self] width in
             // Resizing during a draw is not allowed.
             Task { self?.widen(to: width) }
@@ -752,6 +757,84 @@ public final class DiffNSView: NSView {
         reposition {
             updateGeometry()
             if headerScrolledAway { scrollClip(toY: clamped(model.headerTop(index))) }
+        }
+    }
+
+    // MARK: Hidden context
+
+    /// Rebuilds one file's rows and keeps the line under the sticky header, and
+    /// the selection, where they were.
+    func mutateLayoutKeepingPlace(_ change: (inout DiffLayout) -> Void) {
+        guard var model else { return }
+        let clip = scrollView.contentView.bounds
+        let top = model.position(atOffset: clip.minY + canvas.coveredHeight)
+        let inset = top.map { model.offset(of: $0) - clip.minY }
+        let covered = canvas.coveredHeight
+        let topAnchor = top.map { model.anchor(of: $0) }
+        let selection = canvas.selection
+        let cursor = hunkCursor
+        let cursorWasCurrent = cursor.map {
+            abs($0.offset - clip.minY) <= 2
+                || ($0.row.row < model.rowCount(inFile: $0.row.file)
+                    && abs(model.offset(of: $0.row) - model.metrics.fileHeaderHeight - clip.minY) <= 2)
+        } ?? false
+        let hunkAnchor = cursor.map { model.anchor(of: $0.row) }
+        let dragOrigin = canvas.drag?.origin
+        let previous = model
+        change(&model)
+        canvas.cache.removeAll()
+        self.model = model
+        if let selection { canvas.selection = previous.remapped(selection, onto: model) }
+        if var drag = canvas.drag, let origin = dragOrigin,
+           let remapped = previous.remapped(origin, onto: model) {
+            drag.origin = remapped
+            canvas.drag = drag
+        }
+        canvas.resetAccessibility()
+        reposition {
+            updateGeometry()
+            guard let topAnchor, let inset, let current = self.model,
+                  let position = current.position(of: topAnchor) else { return }
+            scrollClip(toY: clamped(current.offset(of: position, keepingInset: inset, coveredHeight: covered)))
+            let newTop = scrollView.contentView.bounds.minY
+            let delta = newTop - clip.minY
+            request?.offset += delta
+            if let hunkAnchor, let mapped = current.position(of: hunkAnchor), let cursor {
+                hunkCursor = (mapped, cursorWasCurrent ? newTop : cursor.offset + delta)
+            } else if cursorWasCurrent, case .hunkHeader = current[position] {
+                hunkCursor = (position, newTop)
+            } else if let cursor {
+                hunkCursor = (cursor.row, cursor.offset + delta)
+            }
+            modeAnchor?.offset += delta
+        }
+        stickyHeader.needsDisplay = true
+    }
+
+    @discardableResult
+    package func expandContext(_ amount: DiffContextExpand, file: Int, gap: Int) -> Bool {
+        guard model?.expansion(ofFile: file) != nil else { return false }
+        mutateLayoutKeepingPlace { $0.expandContext(amount, file: file, gap: gap) }
+        return true
+    }
+
+    @discardableResult
+    package func resetContext(file: Int) -> Bool {
+        guard model?.expansion(ofFile: file)?.isExpanded == true else { return false }
+        mutateLayoutKeepingPlace { $0.resetContext(file: file) }
+        return true
+    }
+
+    /// Opens every remaining gap in every file. Used by the demo capture flags.
+    package func expandEveryGap(_ amount: DiffContextExpand) {
+        guard let model else { return }
+        mutateLayoutKeepingPlace { layout in
+            for file in 0..<model.fileCount {
+                guard let expansion = layout.expansion(ofFile: file) else { continue }
+                for gap in expansion.gaps.indices where expansion.gaps[gap].count > 0 {
+                    layout.expandContext(amount, file: file, gap: gap)
+                }
+            }
         }
     }
 }

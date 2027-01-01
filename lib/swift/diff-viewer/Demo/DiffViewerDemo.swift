@@ -67,6 +67,10 @@ struct DiffViewerDemo {
             } while !view.isSettled
         }
         try drawAndSettle()
+        if let expand = options.expand {
+            view.expandEveryGap(expand)
+            try drawAndSettle()
+        }
         // Scrolling sideways needs the line widths found above.
         view.scroll(by: options.scrollBy)
         try drawAndSettle()

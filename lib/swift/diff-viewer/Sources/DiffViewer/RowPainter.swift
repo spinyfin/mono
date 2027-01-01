@@ -199,10 +199,15 @@ struct RowPainter {
 
     // MARK: Headers and notices
 
+    struct FileHeaderHits {
+        var source: (source: DiffFileID, frame: CGRect)?
+        var resetContext: CGRect?
+    }
+
     /// `row` includes the space above the header, if the file has one.
     /// Returns the clickable "Mostly moved from" label when one was drawn.
     @discardableResult
-    func drawFileHeader(file index: Int, in row: CGRect) -> (source: DiffFileID, frame: CGRect)? {
+    func drawFileHeader(file index: Int, in row: CGRect) -> FileHeaderHits {
         let file = layout.diffFile(at: index)
         let band = CGRect(x: row.minX, y: row.maxY - metrics.fileHeaderHeight,
                           width: row.width, height: metrics.fileHeaderHeight)
@@ -254,7 +259,17 @@ struct RowPainter {
         }
         var notes: [String] = []
         if let old = file.oldMode, let new = file.newMode, old != new { notes.append("\(old) → \(new)") }
-        if let note = layout.headerNote(ofFile: index) { notes.append(note) }
+        var resetContext: CGRect?
+        if let note = layout.headerNote(ofFile: index) {
+            if note == .hideExtraContext {
+                let badgeWidth = width(of: LineText.layOut(note.text, font: metrics.font)) + 8
+                right -= badgeWidth
+                resetContext = drawBadge(note.text, x: right, in: band).frame
+                right -= metrics.advance
+            } else {
+                notes.append(note.text)
+            }
+        }
         for note in notes {
             let line = LineText.layOut(note, font: metrics.font)
             right -= width(of: line) + metrics.advance
@@ -267,7 +282,7 @@ struct RowPainter {
                                                   LineText.layOut("…", font: metrics.boldFont)) {
             draw(fitted, theme.text, x: x, baseline: baseline)
         }
-        return sourceHit
+        return FileHeaderHits(source: sourceHit, resetContext: resetContext)
     }
 
     private static func badge(for status: DiffFileStatus) -> String {
@@ -295,6 +310,46 @@ struct RowPainter {
         fill(row, theme.hunkBackground)
         draw(LineText.layOut(LineText(ArraySlice(title.utf8)).string, font: metrics.font), theme.secondaryText,
              x: visible.minX + layout.gutterWidth + metrics.codePadding, baseline: baseline(in: row))
+    }
+
+    /// Returns the clickable expand/collapse hits painted in `row`.
+    func drawContextGap(file: Int, gap: Int, in row: CGRect) -> [DiffContextHit] {
+        fill(row, theme.hunkBackground)
+        guard let expansion = layout.expansion(ofFile: file),
+              expansion.gaps.indices.contains(gap) else { return [] }
+        let info = expansion.gaps[gap]
+        let remaining = expansion.revealed[gap].remaining(in: info)
+        let base = baseline(in: row)
+        if expansion.loading || expansion.contents == nil {
+            let text = remaining > 0
+                ? "\(remaining) unchanged \(remaining == 1 ? "line" : "lines") hidden — loading file…"
+                : "Loading file contents…"
+            draw(LineText.layOut(text, font: metrics.font), theme.secondaryText,
+                 x: visible.minX + layout.gutterWidth + metrics.codePadding, baseline: base)
+            return []
+        }
+        let offers = expansion.offers(gap: gap)
+        var hits: [DiffContextHit] = []
+        var x = visible.minX + layout.gutterWidth + metrics.codePadding
+        if offers.fromAbove {
+            let badge = drawBadge("20 more below", x: x, in: row)
+            hits.append(DiffContextHit(frame: badge.frame, file: file, gap: gap, amount: .fromAbove))
+            x += badge.width + metrics.advance
+        }
+        if offers.fromBelow {
+            let badge = drawBadge("20 more above", x: x, in: row)
+            hits.append(DiffContextHit(frame: badge.frame, file: file, gap: gap, amount: .fromBelow))
+            x += badge.width + metrics.advance
+        }
+        let label = remaining == 1 ? "1 unchanged line hidden" : "\(remaining) unchanged lines hidden"
+        let title = LineText.layOut(label, font: metrics.font)
+        draw(title, theme.secondaryText, x: x, baseline: base)
+        x += width(of: title) + metrics.advance * 2
+        if offers.all {
+            let badge = drawBadge("Show all", x: x, in: row, color: theme.text)
+            hits.append(DiffContextHit(frame: badge.frame, file: file, gap: gap, amount: .all))
+        }
+        return hits
     }
 
     func drawNotice(_ message: String, in row: CGRect) {
