@@ -287,7 +287,7 @@ fn opened_draft(output: &str) -> bool {
         || output.lines().any(|line| line.trim() == "draft true")
 }
 
-pub(super) async fn handle_get_pr_status(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_get_pr_status(ctx: Dispatch, req: boss_protocol::rpc::GetPrStatus) {
     let Dispatch {
         server_state,
         work_db,
@@ -296,9 +296,7 @@ pub(super) async fn handle_get_pr_status(ctx: Dispatch, req: FrontendRequest) {
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::GetPrStatus { run_id, refresh } = req else {
-        unreachable!()
-    };
+    let boss_protocol::rpc::GetPrStatus { run_id, refresh } = req;
 
     let caller = match attribute_caller(&server_state, &work_db, peer_pid, &run_id) {
         Ok(caller) => caller,
@@ -558,7 +556,7 @@ pub(super) async fn handle_get_pr_status(ctx: Dispatch, req: FrontendRequest) {
     );
 }
 
-pub(super) async fn handle_get_pr_body(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_get_pr_body(ctx: Dispatch, req: boss_protocol::rpc::GetPrBody) {
     let Dispatch {
         server_state,
         work_db,
@@ -567,9 +565,7 @@ pub(super) async fn handle_get_pr_body(ctx: Dispatch, req: FrontendRequest) {
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::GetPrBody { run_id } = req else {
-        unreachable!()
-    };
+    let boss_protocol::rpc::GetPrBody { run_id } = req;
 
     let caller = match attribute_caller(&server_state, &work_db, peer_pid, &run_id) {
         Ok(caller) => caller,
@@ -854,7 +850,7 @@ impl Drop for DeclaredWaitGuard {
     }
 }
 
-pub(super) async fn handle_get_pr_checks(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_get_pr_checks(ctx: Dispatch, req: boss_protocol::rpc::GetPrChecks) {
     let Dispatch {
         server_state,
         work_db,
@@ -863,15 +859,12 @@ pub(super) async fn handle_get_pr_checks(ctx: Dispatch, req: FrontendRequest) {
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::GetPrChecks {
+    let boss_protocol::rpc::GetPrChecks {
         run_id,
         wait,
         timeout_secs,
         pushed_head,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
 
     let caller = match attribute_caller(&server_state, &work_db, peer_pid, &run_id) {
         Ok(caller) => caller,
@@ -1328,7 +1321,7 @@ fn epoch_secs_string(at: SystemTime) -> Option<String> {
         .map(|duration| duration.as_secs().to_string())
 }
 
-pub(super) async fn handle_recheck_pr_checks(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_recheck_pr_checks(ctx: Dispatch, req: boss_protocol::rpc::RecheckPrChecks) {
     let Dispatch {
         server_state,
         work_db,
@@ -1337,9 +1330,7 @@ pub(super) async fn handle_recheck_pr_checks(ctx: Dispatch, req: FrontendRequest
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::RecheckPrChecks { work_item_id } = req else {
-        unreachable!()
-    };
+    let boss_protocol::rpc::RecheckPrChecks { work_item_id } = req;
 
     let task = match work_db.get_work_item(&work_item_id) {
         Ok(WorkItem::Task(task) | WorkItem::Chore(task)) => task,

@@ -795,7 +795,7 @@ fn per_variant_contract_matches_snapshot() {
         .iter()
         .map(|row| row.split([' ', '{', '(']).next().unwrap())
         .collect();
-    assert!(!names.is_empty());
+    assert!(names.is_empty(), "legacy request_contract arms remain: {names:?}");
     for pair in names.windows(2) {
         assert!(pair[0] < pair[1], "contract arms must be unique and sorted: {pair:?}");
     }
@@ -1145,7 +1145,10 @@ R::ProbeStatus { .. } => live_read(WorkerAccess::Runtime, ProgressionAccess::Den
 R::QueryExecutions { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::ReadCiJobLog { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Deny),
 R::ReapRun { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
-R::RecheckPrChecks { .. } | R::RecheckWorkerLiveness { .. } => {
+R::RecheckPrChecks { .. } => {
+    ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny)
+}
+R::RecheckWorkerLiveness { .. } => {
     ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny)
 }
 R::RecordEffortEscalation { .. } => ordered_unreplayable(

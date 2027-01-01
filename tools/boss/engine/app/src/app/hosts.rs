@@ -22,16 +22,13 @@ fn send_error_msg(sink: &super::SessionSink, request_id: &str, msg: impl Into<St
 
 // ── Handlers ─────────────────────────────────────────────────────────────────
 
-pub(super) async fn handle_list_hosts(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_list_hosts(ctx: Dispatch, _req: boss_protocol::rpc::ListHosts) {
     let Dispatch {
         work_db,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::ListHosts = req else {
-        unreachable!()
-    };
     let result = boss_client_operator::host_lifecycle::list_hosts(&work_db, false);
     match result {
         Ok(hosts) => {
@@ -44,16 +41,14 @@ pub(super) async fn handle_list_hosts(ctx: Dispatch, req: FrontendRequest) {
     }
 }
 
-pub(super) async fn handle_get_host(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_get_host(ctx: Dispatch, req: boss_protocol::rpc::GetHost) {
     let Dispatch {
         work_db,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::GetHost { id } = req else {
-        unreachable!()
-    };
+    let boss_protocol::rpc::GetHost { id } = req;
     match fetch_snapshot(&work_db, &id) {
         Ok(host) => {
             send_response(&sink, &request_id, FrontendEvent::HostResult { host });
@@ -64,29 +59,30 @@ pub(super) async fn handle_get_host(ctx: Dispatch, req: FrontendRequest) {
     }
 }
 
-pub(super) async fn handle_add_host(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_add_host(ctx: Dispatch, req: boss_protocol::rpc::AddHost) {
     handle_add_host_with(ctx, req, &SshHostProvisioner).await
 }
 
 /// [`handle_add_host`] with the remote-provisioning step injected.
 /// Production passes [`SshHostProvisioner`]; tests pass a double so the
 /// registration path can be driven without an actual remote host.
-pub(super) async fn handle_add_host_with(ctx: Dispatch, req: FrontendRequest, provisioner: &dyn HostProvisioner) {
+pub(super) async fn handle_add_host_with(
+    ctx: Dispatch,
+    req: boss_protocol::rpc::AddHost,
+    provisioner: &dyn HostProvisioner,
+) {
     let Dispatch {
         work_db,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::AddHost {
+    let boss_protocol::rpc::AddHost {
         id,
         ssh_target,
         pool_size,
         tags,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
 
     let result = boss_client_operator::host_lifecycle::add_host(
         &work_db,
@@ -103,16 +99,14 @@ pub(super) async fn handle_add_host_with(ctx: Dispatch, req: FrontendRequest, pr
     }
 }
 
-pub(super) async fn handle_set_host_enabled(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_set_host_enabled(ctx: Dispatch, req: boss_protocol::rpc::SetHostEnabled) {
     let Dispatch {
         work_db,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::SetHostEnabled { id, enabled } = req else {
-        unreachable!()
-    };
+    let boss_protocol::rpc::SetHostEnabled { id, enabled } = req;
     match boss_client_operator::host_lifecycle::set_host_enabled(&work_db, &id, enabled) {
         Ok(host) => {
             send_response(&sink, &request_id, FrontendEvent::HostUpdated { host });
@@ -123,16 +117,14 @@ pub(super) async fn handle_set_host_enabled(ctx: Dispatch, req: FrontendRequest)
     }
 }
 
-pub(super) async fn handle_remove_host(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_remove_host(ctx: Dispatch, req: boss_protocol::rpc::RemoveHost) {
     let Dispatch {
         work_db,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::RemoveHost { id } = req else {
-        unreachable!()
-    };
+    let boss_protocol::rpc::RemoveHost { id } = req;
     match boss_client_operator::host_lifecycle::remove_host(&work_db, &id) {
         Ok(()) => {
             send_response(&sink, &request_id, FrontendEvent::HostRemoved { id });
@@ -143,16 +135,14 @@ pub(super) async fn handle_remove_host(ctx: Dispatch, req: FrontendRequest) {
     }
 }
 
-pub(super) async fn handle_add_host_tag(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_add_host_tag(ctx: Dispatch, req: boss_protocol::rpc::AddHostTag) {
     let Dispatch {
         work_db,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::AddHostTag { host_id, tag } = req else {
-        unreachable!()
-    };
+    let boss_protocol::rpc::AddHostTag { host_id, tag } = req;
     match boss_client_operator::host_lifecycle::add_host_tag(&work_db, &host_id, &tag) {
         Ok(host) => {
             send_response(&sink, &request_id, FrontendEvent::HostUpdated { host });
@@ -163,16 +153,14 @@ pub(super) async fn handle_add_host_tag(ctx: Dispatch, req: FrontendRequest) {
     }
 }
 
-pub(super) async fn handle_remove_host_tag(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_remove_host_tag(ctx: Dispatch, req: boss_protocol::rpc::RemoveHostTag) {
     let Dispatch {
         work_db,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::RemoveHostTag { host_id, tag } = req else {
-        unreachable!()
-    };
+    let boss_protocol::rpc::RemoveHostTag { host_id, tag } = req;
     match boss_client_operator::host_lifecycle::remove_host_tag(&work_db, &host_id, &tag) {
         Ok(host) => {
             send_response(&sink, &request_id, FrontendEvent::HostUpdated { host });

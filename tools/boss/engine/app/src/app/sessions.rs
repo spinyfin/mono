@@ -46,7 +46,7 @@ fn coordinator_size_rotation_flag_active(feature_flags: &boss_feature_flags::Fea
         .is_treated(boss_feature_flags::COORDINATOR_SIZE_ROTATION_EXPERIMENT)
 }
 
-pub(super) async fn handle_register_app_session(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_register_app_session(ctx: Dispatch, _req: boss_protocol::rpc::RegisterAppSession) {
     let Dispatch {
         server_state,
         sink,
@@ -55,9 +55,6 @@ pub(super) async fn handle_register_app_session(ctx: Dispatch, req: FrontendRequ
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::RegisterAppSession = req else {
-        unreachable!()
-    };
     {
         // Trust the peer if any of:
         //   (a) it matches the declared app pid exactly. The
@@ -1091,7 +1088,7 @@ mod update_available_tests {
 /// of the current conversation — either an automatic model-mismatch prompt
 /// or a user-initiated reset (see `reason`). The app cannot choose a
 /// session name or model here; both remain engine-owned configuration.
-pub(super) async fn handle_recreate_coordinator(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_recreate_coordinator(ctx: Dispatch, req: boss_protocol::rpc::RecreateCoordinator) {
     boss_engine_runtime::audit::record_event(
         "coordinator_reset_handler_started",
         &serde_json::json!({
@@ -1106,14 +1103,11 @@ pub(super) async fn handle_recreate_coordinator(ctx: Dispatch, req: FrontendRequ
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::RecreateCoordinator {
+    let boss_protocol::rpc::RecreateCoordinator {
         expected_spawn_token,
         reason,
         force_without_handoff,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     let app_session_id = server_state
         .app_session
         .lock()
@@ -2293,13 +2287,10 @@ async fn rotate_coordinator_for_context_size(
 /// a `ready` row that never got a slot while the app couldn't host a
 /// surface — redispatches right away instead of waiting for the next
 /// periodic sweep or the scheduler heartbeat.
-pub(super) async fn handle_spawn_capability_restored(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_spawn_capability_restored(ctx: Dispatch, _req: boss_protocol::rpc::SpawnCapabilityRestored) {
     let Dispatch {
         server_state, peer_pid, ..
     } = ctx;
-    let FrontendRequest::SpawnCapabilityRestored = req else {
-        unreachable!()
-    };
     if !server_state.authorize_rpc(RpcTier::AppOrBoss, peer_pid) {
         tracing::warn!(
             peer_pid = ?peer_pid,
@@ -2311,19 +2302,16 @@ pub(super) async fn handle_spawn_capability_restored(ctx: Dispatch, req: Fronten
     server_state.execution_coordinator.kick();
 }
 
-pub(super) async fn handle_engine_response(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_engine_response(ctx: Dispatch, req: boss_protocol::rpc::EngineResponse) {
     let Dispatch {
         server_state,
         session_id,
         ..
     } = ctx;
-    let FrontendRequest::EngineResponse {
+    let boss_protocol::rpc::EngineResponse {
         request_id: response_request_id,
         response,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     {
         server_state
             .deliver_app_response(&session_id, &response_request_id, response)
@@ -2331,7 +2319,7 @@ pub(super) async fn handle_engine_response(ctx: Dispatch, req: FrontendRequest) 
     }
 }
 
-pub(super) async fn handle_shutdown(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_shutdown(ctx: Dispatch, req: boss_protocol::rpc::Shutdown) {
     let Dispatch {
         server_state,
         sink,
@@ -2339,9 +2327,7 @@ pub(super) async fn handle_shutdown(ctx: Dispatch, req: FrontendRequest) {
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::Shutdown { token } = req else {
-        unreachable!()
-    };
+    let boss_protocol::rpc::Shutdown { token } = req;
     {
         // The token written to disk at startup is the auth
         // credential — there is no pid-based tier check on
@@ -2435,7 +2421,7 @@ mod tests {
         let sink = make_session_sink();
         let ctx = dispatch_ctx(&server_state, &sink);
 
-        handle_register_app_session(ctx, FrontendRequest::RegisterAppSession).await;
+        handle_register_app_session(ctx, boss_protocol::rpc::RegisterAppSession).await;
 
         // First envelope is the AppSessionRegistered response; the pool
         // config is pushed immediately after.

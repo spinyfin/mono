@@ -14,8 +14,8 @@ struct Request {
     variant: Variant,
     replies: Vec<Ident>,
     contract: Expr,
-    background: bool,
-    bind: Option<Ident>,
+    background: Expr,
+    bind: Vec<Ident>,
 }
 
 impl Parse for Definitions {
@@ -31,7 +31,7 @@ impl Parse for Definitions {
                 .position(|a| a.path().is_ident("rpc"))
                 .ok_or_else(|| syn::Error::new_spanned(&variant, "request requires rpc metadata"))?;
             let attr = variant.attrs.remove(index);
-            let (mut reply, mut contract, mut background, mut bind) = (None, None, None, None);
+            let (mut reply, mut contract, mut background, mut bind) = (None, None, None, Vec::new());
             attr.parse_nested_meta(|meta| {
                 if meta.path.is_ident("reply") {
                     if reply.is_some() {
@@ -54,12 +54,19 @@ impl Parse for Definitions {
                     if background.is_some() {
                         return Err(meta.error("duplicate background permission"));
                     }
-                    background = Some(meta.value()?.parse::<syn::LitBool>()?.value);
+                    background = Some(meta.value()?.parse()?);
                 } else if meta.path.is_ident("bind") {
-                    if bind.is_some() {
+                    if !bind.is_empty() {
                         return Err(meta.error("duplicate binding"));
                     }
-                    bind = Some(meta.value()?.parse()?);
+                    let value = meta.value()?;
+                    if value.peek(syn::token::Bracket) {
+                        let names;
+                        syn::bracketed!(names in value);
+                        bind = names.parse_terminated(Ident::parse, Token![,])?.into_iter().collect();
+                    } else {
+                        bind = vec![value.parse()?];
+                    }
                 } else {
                     return Err(meta.error("expected reply, contract, background, or bind"));
                 }
@@ -201,10 +208,23 @@ pub fn expand(definitions: Definitions) -> syn::Result<TokenStream> {
             bind,
         } = request;
         let name = &variant.ident;
-        if *allowed && !is_replay_safe_read(contract) {
+        let background_literal = match allowed {
+            Expr::Lit(expr_lit) => match &expr_lit.lit {
+                syn::Lit::Bool(value) => Some(value.value),
+                _ => None,
+            },
+            _ => None,
+        };
+        if background_literal == Some(true) && !is_replay_safe_read(contract) {
             return Err(syn::Error::new_spanned(
                 contract,
                 "background = true requires a bulk_read or live_read contract on every branch",
+            ));
+        }
+        if background_literal.is_none() && bind.is_empty() {
+            return Err(syn::Error::new_spanned(
+                allowed,
+                "conditional background expression requires bind = [...]",
             ));
         }
         if !names.insert(name.to_string()) {
@@ -216,8 +236,8 @@ pub fn expand(definitions: Definitions) -> syn::Result<TokenStream> {
             }
         }
         let reply = match replies.as_slice() {
-            [] => return Err(syn::Error::new_spanned(name, "RPC requires at least one reply")),
-            [reply] => reply.clone(),
+            [] => None,
+            [reply] => Some(reply.clone()),
             _ => {
                 let group = format_ident!("{name}Reply");
                 let arms = replies.iter().map(|reply| {
@@ -241,7 +261,7 @@ pub fn expand(definitions: Definitions) -> syn::Result<TokenStream> {
                         }
                     }
                 });
-                group
+                Some(group)
             }
         };
         let payload = payload(variant, quote!(crate::FrontendRequest));
@@ -255,25 +275,42 @@ pub fn expand(definitions: Definitions) -> syn::Result<TokenStream> {
                     [$($legacy)*]; $($rest)*)
             };
         });
-        request_payloads.push(quote! {
-            #payload
-            impl crate::rpc::RpcRequest for #name {
-                type Reply = replies::#reply;
+        let rpc_request_impl = reply.map(|reply| {
+            quote! {
+                impl crate::rpc::RpcRequest for #name {
+                    type Reply = replies::#reply;
+                }
             }
         });
+        request_payloads.push(quote! {
+            #payload
+            #rpc_request_impl
+        });
         let ignored = pattern(variant, quote!(R), true);
-        let selected = bind.as_ref().map_or_else(
-            || ignored.clone(),
-            |field| {
-                if variant.fields.len() == 1 {
-                    quote!(R::#name { #field })
-                } else {
-                    quote!(R::#name { #field, .. })
-                }
-            },
-        );
+        let selected = if bind.is_empty() {
+            ignored.clone()
+        } else if variant.fields.len() == bind.len() {
+            quote!(R::#name { #(#bind),* })
+        } else {
+            quote!(R::#name { #(#bind),*, .. })
+        };
         contracts.push(quote!(#selected => #contract));
-        background.push(quote!(#ignored => Some(#allowed)));
+        if let Some(value) = background_literal {
+            background.push(quote!(#ignored => #value));
+        } else {
+            background.push(quote!(#selected => {
+                let allowed: bool = #allowed;
+                if allowed {
+                    let contract = #contract;
+                    let safe = contract.replay == crate::ReplayContract::Always
+                        && matches!(contract.admission, crate::AdmissionLane::Bulk | crate::AdmissionLane::Live);
+                    debug_assert!(safe, "conditional background read must be a replay-safe bulk or live read");
+                    safe
+                } else {
+                    false
+                }
+            }));
+        }
         request_variants.push(variant);
     }
     let reply_payloads = reply_variants.iter().map(|v| payload(v, quote!(crate::FrontendEvent)));
@@ -331,9 +368,9 @@ pub fn expand(definitions: Definitions) -> syn::Result<TokenStream> {
         #[cfg(test)]
         pub(crate) const REPLY_NAMES: &[&str] = &[#(#reply_names),*];
 
-        fn declared_background_read(request: &crate::FrontendRequest) -> Option<bool> {
+        fn declared_background_read(request: &crate::FrontendRequest) -> bool {
             use crate::FrontendRequest as R;
-            match request { #(#background,)* _ => None }
+            match request { #(#background,)* }
         }
 
         #[cfg(test)]
@@ -397,5 +434,25 @@ mod tests {
             let error = expanded(contract).unwrap_err().to_string();
             assert!(error.contains("background = true requires"), "{contract}: {error}");
         }
+    }
+
+    #[test]
+    fn reply_less_requests_omit_rpc_request_impl() {
+        let source = "{ #[rpc(reply = [], contract = ordered_unreplayable(a), background = false)] Notice, } {}";
+        let tokens = expand(syn::parse_str(source).unwrap()).unwrap().to_string();
+        assert!(tokens.contains("pub struct Notice"));
+        assert!(!tokens.contains("impl crate :: rpc :: RpcRequest for Notice"));
+    }
+
+    #[test]
+    fn multi_field_bind_and_conditional_background_require_explicit_binding() {
+        let missing = "{ #[rpc(reply = [], contract = bulk_read(a), background = !*wait)] Req { wait: bool }, } {}";
+        let error = expand(syn::parse_str(missing).unwrap()).unwrap_err().to_string();
+        assert!(error.contains("requires bind = [...]"), "{error}");
+
+        let bound = "{ #[rpc(reply = [], contract = bulk_read(a), background = !*wait && timeout.is_none(), bind = [wait, timeout])] Req { id: u8, wait: bool, timeout: Option<u8> }, } {}";
+        let tokens = expand(syn::parse_str(bound).unwrap()).unwrap().to_string();
+        assert!(tokens.contains("R :: Req { wait , timeout , .. }"));
+        assert!(tokens.contains("let allowed : bool = ! * wait && timeout . is_none ()"));
     }
 }

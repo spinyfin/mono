@@ -517,8 +517,8 @@ mod flow_tests {
     use async_trait::async_trait;
     use boss_execution_contracts::*;
     use boss_protocol::{
-        FrontendEvent, FrontendEventEnvelope, FrontendRequest, InvalidationClass, PaneCaptureState, TopicEventPayload,
-        WorkExecution, WorkItem, pane_capture_topic,
+        FrontendEvent, FrontendEventEnvelope, InvalidationClass, PaneCaptureState, TopicEventPayload, WorkExecution,
+        WorkItem, pane_capture_topic,
     };
     use std::{
         path::Path,
@@ -699,7 +699,7 @@ mod flow_tests {
                 .recv_instant(std::time::Instant::now())
                 .decode_ms(0.0)
                 .build(),
-            FrontendRequest::Subscribe {
+            boss_protocol::rpc::Subscribe {
                 topics: vec![pane_capture_topic(RUN)],
             },
         )
@@ -719,7 +719,7 @@ mod flow_tests {
                 .recv_instant(std::time::Instant::now())
                 .decode_ms(0.0)
                 .build(),
-            FrontendRequest::Unsubscribe {
+            boss_protocol::rpc::Unsubscribe {
                 topics: vec![pane_capture_topic(RUN)],
             },
         )

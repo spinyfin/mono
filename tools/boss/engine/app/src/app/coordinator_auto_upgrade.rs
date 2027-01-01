@@ -180,15 +180,16 @@ impl ServerState {
 }
 
 /// App-only handler for [`FrontendRequest::ReportCoordinatorDraftState`].
-pub(super) async fn handle_report_coordinator_draft_state(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_report_coordinator_draft_state(
+    ctx: Dispatch,
+    req: boss_protocol::rpc::ReportCoordinatorDraftState,
+) {
     let Dispatch {
         server_state,
         session_id,
         ..
     } = ctx;
-    let FrontendRequest::ReportCoordinatorDraftState { has_draft } = req else {
-        unreachable!()
-    };
+    let boss_protocol::rpc::ReportCoordinatorDraftState { has_draft } = req;
     if !super::coordinator_chat::is_app_session(&server_state, &session_id).await {
         tracing::warn!(
             session_id = %session_id,

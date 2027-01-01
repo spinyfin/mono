@@ -439,7 +439,7 @@ async fn mac_guide(
 ) -> (boss_protocol::ReviewGuideSummary, boss_protocol::ReviewGuideVersion) {
     use crate::app::review_guide::{handle_get_review_guide_content, handle_get_review_guide_summary};
     use crate::app::tests::make_session_sink;
-    use crate::app::{Dispatch, FrontendEvent, FrontendRequest};
+    use crate::app::{Dispatch, FrontendEvent};
 
     async fn sole_response(sink: &crate::app::SessionSink) -> FrontendEvent {
         sink.close();
@@ -462,7 +462,7 @@ async fn mac_guide(
     let sink = make_session_sink();
     handle_get_review_guide_summary(
         dispatch(&sink),
-        FrontendRequest::GetReviewGuideSummary {
+        boss_protocol::rpc::GetReviewGuideSummary {
             root_task_id: root.to_owned(),
             series_id: None,
         },
@@ -477,7 +477,7 @@ async fn mac_guide(
     let sink = make_session_sink();
     handle_get_review_guide_content(
         dispatch(&sink),
-        FrontendRequest::GetReviewGuideContent {
+        boss_protocol::rpc::GetReviewGuideContent {
             version_id,
             on_open: false,
         },

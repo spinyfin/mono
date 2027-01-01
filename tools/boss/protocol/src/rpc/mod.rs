@@ -4,6 +4,7 @@
 //! and background read permission. Unconverted variants still live in `wire`.
 
 use crate::*;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 /// A request and the successful reply shapes accepted by the typed client.
@@ -11,8 +12,8 @@ pub trait RpcRequest: Into<FrontendRequest> {
     type Reply: TryFrom<FrontendEvent, Error = Box<FrontendEvent>> + Into<FrontendEvent>;
 }
 
-/// Background access for converted requests; legacy requests remain separately classified.
-pub fn background_read(request: &FrontendRequest) -> Option<bool> {
+/// Background read permission declared alongside each request.
+pub fn background_read(request: &FrontendRequest) -> bool {
     declared_background_read(request)
 }
 
@@ -21,6 +22,7 @@ mod request_list;
 mod request_list_tail;
 
 reply_list::rpc_reply_list!();
+rpc_requests! {}
 
 #[cfg(test)]
 mod tests {
@@ -115,18 +117,18 @@ mod tests {
             assert_eq!(contract.worker, WorkerAccess::Runtime);
             assert_eq!(contract.progression, ProgressionAccess::Deny);
             assert_eq!(contract.admission, AdmissionLane::Live);
-            assert_eq!(background_read(&request), Some(true));
+            assert!(background_read(&request));
         }
         let version = GetEngineVersion.into();
         assert_eq!(request_contract(&version).worker, WorkerAccess::Allow);
         assert_eq!(request_contract(&version).progression, ProgressionAccess::Allow);
-        assert_eq!(background_read(&version), Some(true));
+        assert!(background_read(&version));
         let settings = GetCodexSolPercentage.into();
-        assert_eq!(background_read(&settings), Some(true));
+        assert!(background_read(&settings));
         assert_eq!(request_contract(&settings).worker, WorkerAccess::Runtime);
         assert_eq!(request_contract(&settings).progression, ProgressionAccess::Deny);
         let questions = ListOperatorQuestions { id: "task".into() }.into();
-        assert_eq!(background_read(&questions), Some(true));
+        assert!(background_read(&questions));
         assert_eq!(request_contract(&questions).worker, WorkerAccess::Allow);
         assert_eq!(request_contract(&questions).progression, ProgressionAccess::Allow);
         for request in [
@@ -149,7 +151,7 @@ mod tests {
             }
             .into(),
         ] {
-            assert_eq!(background_read(&request), Some(false));
+            assert!(!background_read(&request));
             assert_eq!(request_contract(&request).progression, ProgressionAccess::Deny);
         }
     }
@@ -167,7 +169,7 @@ mod tests {
             let contract = request_contract(&request);
             assert_eq!(contract.worker, WorkerAccess::Coordinator);
             assert_eq!(contract.progression, ProgressionAccess::Deny);
-            assert_eq!(background_read(&request), Some(true));
+            assert!(background_read(&request));
         }
         let request = CaptureStatus {
             run_id: "run".into(),
@@ -176,8 +178,96 @@ mod tests {
         .into();
         assert_eq!(request_contract(&request).worker, WorkerAccess::Allow);
         assert_eq!(request_contract(&request).progression, ProgressionAccess::Deny);
-        assert_eq!(background_read(&request), Some(false));
-        assert_eq!(background_read(&FrontendRequest::GetEngineVersion), Some(true));
+        assert!(!background_read(&request));
+        assert!(background_read(&FrontendRequest::GetEngineVersion));
+    }
+
+    #[test]
+    fn conditional_background_reads_and_reply_less_requests_keep_wire_and_access_rules() {
+        assert!(background_read(&FrontendRequest::GetCoordinatorHandoff {
+            redeliver: false
+        }));
+        assert!(!background_read(&FrontendRequest::GetCoordinatorHandoff {
+            redeliver: true
+        }));
+        assert!(background_read(&FrontendRequest::GetPrStatus {
+            run_id: "run".into(),
+            refresh: false,
+        }));
+        assert!(!background_read(&FrontendRequest::GetPrStatus {
+            run_id: "run".into(),
+            refresh: true,
+        }));
+        assert!(background_read(&FrontendRequest::GetPrChecks {
+            run_id: "run".into(),
+            wait: false,
+            timeout_secs: None,
+            pushed_head: None,
+        }));
+        for (wait, timeout_secs) in [(true, None), (false, Some(30)), (true, Some(30))] {
+            assert!(!background_read(&FrontendRequest::GetPrChecks {
+                run_id: "run".into(),
+                wait,
+                timeout_secs,
+                pushed_head: None,
+            }));
+        }
+
+        let add_host: FrontendRequest =
+            serde_json::from_value(json!({"type":"add_host", "id":"h1", "ssh_target":"user@host"})).unwrap();
+        assert!(matches!(add_host, FrontendRequest::AddHost { pool_size: 1, .. }));
+        let probe: FrontendRequest =
+            serde_json::from_value(json!({"type":"probe_run", "run_id":"run", "text":"hi"})).unwrap();
+        assert!(matches!(probe, FrontendRequest::ProbeRun { interrupt: true, .. }));
+        let add_host_bytes = serde_json::to_vec(&add_host).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&FrontendRequest::from(AddHost::try_from(add_host).unwrap())).unwrap(),
+            add_host_bytes
+        );
+        let probe_bytes = serde_json::to_vec(&probe).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&FrontendRequest::from(ProbeRun::try_from(probe).unwrap())).unwrap(),
+            probe_bytes
+        );
+
+        for (request, expected_worker) in [
+            (
+                FrontendRequest::from(ReleaseReviewTerminal {
+                    lease_id: "lease".into(),
+                }),
+                WorkerAccess::Runtime,
+            ),
+            (
+                FrontendRequest::from(ReportCoordinatorDraftState { has_draft: true }),
+                WorkerAccess::Coordinator,
+            ),
+            (
+                FrontendRequest::from(RequestWorkerPaneAttach { run_id: "run".into() }),
+                WorkerAccess::Coordinator,
+            ),
+            (
+                FrontendRequest::from(SpawnCapabilityRestored),
+                WorkerAccess::Coordinator,
+            ),
+        ] {
+            let contract = request_contract(&request);
+            assert_eq!(contract.worker, expected_worker);
+            assert_eq!(contract.progression, ProgressionAccess::Deny);
+            assert_eq!(contract.replay, ReplayContract::Never);
+            assert_eq!(contract.admission, AdmissionLane::Ordered);
+            assert!(!background_read(&request));
+        }
+        let engine_response: FrontendRequest = EngineResponse {
+            request_id: "req-1".into(),
+            response: EngineToAppResponse::ListHostedPanes {
+                result: Ok(ListHostedPanesResult { panes: vec![] }),
+            },
+        }
+        .into();
+        let contract = request_contract(&engine_response);
+        assert_eq!(contract.worker, WorkerAccess::Coordinator);
+        assert_eq!(contract.progression, ProgressionAccess::Deny);
+        assert!(!background_read(&engine_response));
     }
 
     #[test]

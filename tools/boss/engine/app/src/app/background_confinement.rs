@@ -246,23 +246,7 @@ fn targets_coordinator_permission_switch(request: &FrontendRequest) -> bool {
 /// Deliberate read allowlist, independent of replay safety or queue selection.
 /// In particular, a setter being idempotent never makes it a background read.
 fn background_read(request: &FrontendRequest) -> bool {
-    if let Some(allowed) = boss_protocol::rpc::background_read(request) {
-        return allowed;
-    }
-    use FrontendRequest as R;
-    matches!(
-        request,
-        R::GetPrChecks {
-            wait: false,
-            timeout_secs: None,
-            ..
-        } | R::ListHostedPaneStatuses
-            | R::ListTmuxWorkerStatuses
-            | R::ListWorkerLiveStates
-            | R::ProbeStatus { .. }
-            | R::GetCoordinatorHandoff { redeliver: false }
-            | R::GetPrStatus { refresh: false, .. }
-    )
+    boss_protocol::rpc::background_read(request)
 }
 
 // Keep critical writes permanently human-only when ordinary event mutations open.
