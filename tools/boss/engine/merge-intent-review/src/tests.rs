@@ -122,7 +122,6 @@ async fn out_of_scope_file_in_repair_escalates_to_owner_judgement() {
         panic!("expected owner judgement escalation, got {decision:?}");
     };
     assert!(escalation.reason.contains("src/unrelated.rs"));
-    assert!(escalation.summary.contains("src/unrelated.rs"));
     let note = escalation.ending.unwrap();
     assert_eq!(note.reason, boss_protocol::MergeRequestEndReason::OutsideScope);
     assert_eq!(note.files, vec!["src/unrelated.rs"]);
@@ -1195,18 +1194,6 @@ async fn snapshot_recovery_off_failed_main_fetch_ends_as_missing_main_without_mo
         boss_protocol::MergeRequestEndReason::MissingMainSnapshot
     );
     assert!(model.prompts.lock().unwrap().is_empty());
-
-    // When the Ready-return path is not used, a failed main fetch stays transient.
-    let legacy = review
-        .assess_for_merge_intent_with(
-            &fetcher,
-            "https://github.com/acme/widget/pull/1",
-            "approved",
-            "repaired",
-            &RepairReviewContext::default(),
-        )
-        .await;
-    assert!(matches!(legacy, Err(TransientFailure(_))));
 }
 
 #[tokio::test]
@@ -1257,7 +1244,7 @@ async fn assess_for_ready_with_main_aware_disabled_uses_two_patch_review() {
         .unwrap(),
     );
     assert!(ending::missing_main(&comparison, true, false).is_none());
-    let escalated = maybe_escalate_out_of_scope(Decision::NeedsReview("changed".into()), &comparison, false, true);
+    let escalated = maybe_escalate_out_of_scope(Decision::NeedsReview("changed".into()), &comparison, false);
     let Decision::NeedsOwnerJudgement(escalation) = escalated else {
         panic!("expected OutsideScope escalation, got {escalated:?}");
     };
@@ -1294,31 +1281,6 @@ async fn unrelated_hunk_in_main_touched_file_ends_request_as_outside_scope() {
         )
         .unwrap(),
     );
-    // The flag-off continuation uses the legacy merge-intent assessment policy:
-    // main's path-level exemption leaves this decision with delta AI review.
-    let model = reviewer_with_differences(
-        "needs_review",
-        "The caller changes behavior.",
-        vec![Difference {
-            file: "src/caller.rs".into(),
-            kind: DifferenceKind::BehaviorChange,
-            detail: "Changed an unrelated caller.".into(),
-        }],
-        "Caller behavior changed.",
-        &["src/caller.rs"],
-    );
-    let legacy = assess_comparison_with_context_and_main_aware(
-        &comparison,
-        &model,
-        &RepairReviewContext::default(),
-        true,
-        true,
-        false,
-    )
-    .await
-    .unwrap();
-    assert!(matches!(legacy, Decision::StructuredNeedsReview(_)), "got {legacy:?}");
-    assert_eq!(model.prompts.lock().unwrap().len(), 1);
     let Decision::NeedsOwnerJudgement(escalation) = ending::outside_scope(&comparison).unwrap() else {
         panic!("unrelated hunk in main-touched file must end request as OutsideScope");
     };

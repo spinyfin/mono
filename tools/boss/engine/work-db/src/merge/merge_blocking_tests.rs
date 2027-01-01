@@ -2830,7 +2830,6 @@ fn a_standing_request_never_hands_an_engine_fixable_cause_to_the_person() {
             "Can't verify rebase equivalence",
             "Inspect the rebased change and confirm or decline",
             "missing Git object",
-            None,
         )
         .unwrap();
         let held = get_chore(&db, &product, &id);

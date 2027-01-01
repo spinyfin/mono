@@ -46,8 +46,6 @@ const MAX_DELTA_REVIEW_DISPATCH_ATTEMPTS: i64 = 3;
 pub struct SettleOptions {
     /// Automatically re-review a head published by engine repairs.
     pub auto_review_bounce: bool,
-    /// End scope/decision escalations on the Ready card instead of asking.
-    pub repair_return_to_ready: bool,
     /// Whether `merge_intent_keep_minor_review_fix` is enabled.
     pub keep_minor_review_fix: bool,
     /// Whether `merge_intent_delta_ai_review` is enabled.
@@ -799,7 +797,6 @@ async fn settle_with_options(
         None,
         SettleOptions {
             auto_review_bounce: false,
-            repair_return_to_ready: false,
             keep_minor_review_fix,
             delta_ai_review: false,
             review_wakeup: false,

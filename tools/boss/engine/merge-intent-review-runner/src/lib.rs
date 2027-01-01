@@ -166,21 +166,6 @@ async fn execute(inner: Arc<dyn RepairReview>, request: ReviewRequest) -> Result
     let started = std::time::Instant::now();
     let (kind, pr_url) = (request.kind(), request.pr_url().to_owned());
     let result = match request {
-        ReviewRequest::Assess {
-            pr_url,
-            approved_head,
-            repaired_head,
-        } => inner.assess(&pr_url, &approved_head, &repaired_head).await,
-        ReviewRequest::Repair {
-            pr_url,
-            approved_head,
-            repaired_head,
-            context,
-        } => {
-            inner
-                .assess_for_merge_intent(&pr_url, &approved_head, &repaired_head, &context)
-                .await
-        }
         ReviewRequest::Ready {
             pr_url,
             approved_head,
@@ -359,15 +344,6 @@ impl RepairReview for BackgroundRepairReview {
         self.inner.ending_comparison(pr_url, approved, repaired).await
     }
 
-    async fn assess(&self, pr_url: &str, approved: &str, repaired: &str) -> Result<Decision, TransientFailure> {
-        self.dispatch(ReviewRequest::Assess {
-            pr_url: pr_url.to_owned(),
-            approved_head: approved.to_owned(),
-            repaired_head: repaired.to_owned(),
-        })
-        .await
-    }
-
     async fn assess_for_ready(
         &self,
         pr_url: &str,
@@ -376,22 +352,6 @@ impl RepairReview for BackgroundRepairReview {
         context: &RepairReviewContext,
     ) -> Result<Decision, TransientFailure> {
         self.dispatch(ReviewRequest::Ready {
-            pr_url: pr_url.to_owned(),
-            approved_head: approved.to_owned(),
-            repaired_head: repaired.to_owned(),
-            context: context.clone(),
-        })
-        .await
-    }
-
-    async fn assess_for_merge_intent(
-        &self,
-        pr_url: &str,
-        approved: &str,
-        repaired: &str,
-        context: &RepairReviewContext,
-    ) -> Result<Decision, TransientFailure> {
-        self.dispatch(ReviewRequest::Repair {
             pr_url: pr_url.to_owned(),
             approved_head: approved.to_owned(),
             repaired_head: repaired.to_owned(),
@@ -420,18 +380,6 @@ impl RepairReview for BackgroundRepairReview {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum ReviewRequest {
-    /// The plain comparison, with none of the merge-intent follow-on work.
-    Assess {
-        pr_url: String,
-        approved_head: String,
-        repaired_head: String,
-    },
-    Repair {
-        pr_url: String,
-        approved_head: String,
-        repaired_head: String,
-        context: RepairReviewContext,
-    },
     Ready {
         pr_url: String,
         approved_head: String,
@@ -449,7 +397,6 @@ enum ReviewRequest {
 impl ReviewRequest {
     fn kind(&self) -> AssessmentKind {
         match self {
-            ReviewRequest::Assess { .. } | ReviewRequest::Repair { .. } => AssessmentKind::Repair,
             ReviewRequest::Ready { .. } => AssessmentKind::Ready,
             ReviewRequest::ReviewFix { .. } => AssessmentKind::ReviewFix,
         }
@@ -457,27 +404,13 @@ impl ReviewRequest {
 
     fn pr_url(&self) -> &str {
         match self {
-            ReviewRequest::Assess { pr_url, .. }
-            | ReviewRequest::Repair { pr_url, .. }
-            | ReviewRequest::Ready { pr_url, .. }
-            | ReviewRequest::ReviewFix { pr_url, .. } => pr_url,
+            ReviewRequest::Ready { pr_url, .. } | ReviewRequest::ReviewFix { pr_url, .. } => pr_url,
         }
     }
 
     fn key(&self) -> MergeIntentReviewRunKey {
         match self {
-            ReviewRequest::Assess {
-                pr_url,
-                approved_head,
-                repaired_head,
-            }
-            | ReviewRequest::Repair {
-                pr_url,
-                approved_head,
-                repaired_head,
-                ..
-            }
-            | ReviewRequest::Ready {
+            ReviewRequest::Ready {
                 pr_url,
                 approved_head,
                 repaired_head,

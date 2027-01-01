@@ -306,7 +306,6 @@ async fn review_fix_refused_skip_still_reconciles_awaiting_delta_review() {
             keep_minor_review_fix: true,
             delta_ai_review: true,
             auto_review_bounce: false,
-            repair_return_to_ready: false,
             review_wakeup: false,
         },
     )

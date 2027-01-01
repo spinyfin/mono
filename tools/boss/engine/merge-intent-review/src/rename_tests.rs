@@ -425,7 +425,7 @@ async fn disabling_rename_comparison_restores_the_patchless_rename_hold() {
         .with_workspace_snapshots_enabled(|| false)
         .with_main_aware_enabled(|| false)
         .with_rename_comparison_enabled(|| true)
-        .assess_with(&fetcher, url, "approved", "repaired")
+        .assess_for_ready_with(&fetcher, url, "approved", "repaired", &RepairReviewContext::default())
         .await
         .unwrap();
     assert!(matches!(enabled, Decision::Equivalent(_)), "{enabled:?}");
@@ -433,7 +433,7 @@ async fn disabling_rename_comparison_restores_the_patchless_rename_hold() {
         .with_workspace_snapshots_enabled(|| false)
         .with_main_aware_enabled(|| false)
         .with_rename_comparison_enabled(|| false)
-        .assess_with(&fetcher, url, "approved", "repaired")
+        .assess_for_ready_with(&fetcher, url, "approved", "repaired", &RepairReviewContext::default())
         .await
         .unwrap();
     assert!(
@@ -548,7 +548,13 @@ async fn patchless_rename_fails_closed_without_positive_diff_evidence() {
     let decision = LiveRepairReview::new()
         .with_workspace_snapshots_enabled(|| false)
         .with_main_aware_enabled(|| false)
-        .assess_with(&unavailable, url, "approved", "repaired")
+        .assess_for_ready_with(
+            &unavailable,
+            url,
+            "approved",
+            "repaired",
+            &RepairReviewContext::default(),
+        )
         .await
         .unwrap();
     assert!(
@@ -571,7 +577,13 @@ async fn patchless_rename_fails_closed_without_positive_diff_evidence() {
     let decision = LiveRepairReview::new()
         .with_workspace_snapshots_enabled(|| false)
         .with_main_aware_enabled(|| false)
-        .assess_with(&missing_section, url, "approved", "repaired")
+        .assess_for_ready_with(
+            &missing_section,
+            url,
+            "approved",
+            "repaired",
+            &RepairReviewContext::default(),
+        )
         .await
         .unwrap();
     assert!(
@@ -601,7 +613,13 @@ rename to src/area/feature.rs
     let decision = LiveRepairReview::new()
         .with_workspace_snapshots_enabled(|| false)
         .with_main_aware_enabled(|| false)
-        .assess_with(&mode_changed, url, "approved", "repaired")
+        .assess_for_ready_with(
+            &mode_changed,
+            url,
+            "approved",
+            "repaired",
+            &RepairReviewContext::default(),
+        )
         .await
         .unwrap();
     assert!(
@@ -686,12 +704,17 @@ async fn disabling_rename_comparison_turns_off_inline_rename_coalescing_and_main
         ),
         "new-main",
     ));
-    let on = assess_comparison_with_options(&inline_rename, &silent_reviewer(), true)
-        .await
-        .unwrap();
+    let on = assess_comparison_with_context(
+        &inline_rename,
+        &silent_reviewer(),
+        &RepairReviewContext::default(),
+        true,
+    )
+    .await
+    .unwrap();
     assert!(matches!(on, Decision::Equivalent(_)), "{on:?}");
     let model = needs_review_model("src/area/feature.rs");
-    let off = assess_comparison_with_options(&inline_rename, &model, false)
+    let off = assess_comparison_with_context(&inline_rename, &model, &RepairReviewContext::default(), false)
         .await
         .unwrap();
     assert!(matches!(off, Decision::StructuredNeedsReview(_)), "{off:?}");
@@ -717,7 +740,9 @@ async fn disabling_rename_comparison_turns_off_inline_rename_coalescing_and_main
         ),
     );
     let model = needs_review_model("src/area/feature.rs");
-    let off = assess_comparison_with_options(&coalesce, &model, false).await.unwrap();
+    let off = assess_comparison_with_context(&coalesce, &model, &RepairReviewContext::default(), false)
+        .await
+        .unwrap();
     assert!(matches!(off, Decision::StructuredNeedsReview(_)), "{off:?}");
     assert_eq!(model.prompts.lock().unwrap().len(), 1);
     assert_eq!(
@@ -737,12 +762,12 @@ async fn disabling_rename_comparison_turns_off_inline_rename_coalescing_and_main
         ),
         "new-main",
     ));
-    let on = assess_comparison_with_options(&main_remap, &silent_reviewer(), true)
+    let on = assess_comparison_with_context(&main_remap, &silent_reviewer(), &RepairReviewContext::default(), true)
         .await
         .unwrap();
     assert!(matches!(on, Decision::Equivalent(_)), "{on:?}");
     let model = needs_review_model("src/new/feature.rs");
-    let off = assess_comparison_with_options(&main_remap, &model, false)
+    let off = assess_comparison_with_context(&main_remap, &model, &RepairReviewContext::default(), false)
         .await
         .unwrap();
     assert!(matches!(off, Decision::StructuredNeedsReview(_)), "{off:?}");
@@ -769,7 +794,7 @@ async fn stale_main_renames_are_ignored_when_repair_lacks_them() {
     let model = needs_review_model("src/b.rs");
     assert!(matches!(
         assess_comparison(&cmp, &model).await.unwrap(),
-        Decision::StructuredNeedsReview(_)
+        Decision::NeedsOwnerJudgement(_)
     ));
     assert_eq!(model.prompts.lock().unwrap().len(), 1);
 }

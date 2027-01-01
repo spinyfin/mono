@@ -186,8 +186,7 @@ async fn assess_comparison(
     };
     let compare_base = review_fix_baseline.as_deref().unwrap_or(approved);
     let assessment_kind = match kind {
-        ReviewKind::Repair if options.settle.repair_return_to_ready => AssessmentKind::Ready,
-        ReviewKind::Repair => AssessmentKind::Repair,
+        ReviewKind::Repair => AssessmentKind::Ready,
         ReviewKind::ReviewFix => AssessmentKind::ReviewFix,
     };
     let run_state = review.review_state(&intent.pr_url, compare_base, head, assessment_kind);
@@ -228,15 +227,7 @@ async fn assess_comparison(
         ReviewKind::Repair => {
             let owner_decisions = db.recorded_owner_decisions_for_work_item(&intent.work_item_id)?;
             let ctx = RepairReviewContext { owner_decisions };
-            let result = if options.settle.repair_return_to_ready {
-                review.assess_for_ready(&intent.pr_url, approved, head, &ctx).await
-            } else if delta_review.is_some() {
-                review
-                    .assess_for_merge_intent(&intent.pr_url, approved, head, &ctx)
-                    .await
-            } else {
-                review.assess(&intent.pr_url, approved, head).await
-            };
+            let result = review.assess_for_ready(&intent.pr_url, approved, head, &ctx).await;
             (result, None)
         }
         ReviewKind::ReviewFix => {
@@ -304,7 +295,6 @@ async fn assess_comparison(
                 "Can't verify rebase equivalence. The merge request is held for your decision.",
                 "Boss could not verify that the rebase preserves the approved change. Inspect the approved and current PR changes, then confirm or decline the merge decision.",
                 &detail,
-                None,
             )?;
             observe_wait(db, &intent.work_item_id, "cannot_verify_rebase_equivalence");
             Ok(Assessment::Progress)
@@ -335,32 +325,15 @@ async fn assess_comparison(
         Ok(Decision::NeedsOwnerJudgement(escalation)) => {
             match kind {
                 ReviewKind::Repair => {
-                    if options.settle.repair_return_to_ready {
-                        let note = escalation.ending.map(|note| *note).unwrap_or_else(|| {
-                            boss_work_db::merge_request_ended::legacy_explanation(
-                                approved,
-                                head,
-                                &format!("{}\n{}", escalation.reason, escalation.detail),
-                            )
-                        });
-                        db.end_merge_request_after_repair(&intent.id, &note)?;
-                        return Ok(Assessment::Progress);
-                    }
-                    if delta_review.is_none() {
-                        let fallback = escalation
-                            .review
-                            .unwrap_or_else(|| boss_protocol::MergeRepairReview::fallback(escalation.detail));
-                        db.hold_merge_intent_after_structured_review(&intent.id, head, &fallback)?;
-                        return Ok(Assessment::Progress);
-                    }
-                    let _ = db.hold_merge_intent_for_owner_judgement(
-                        &intent.id,
-                        head,
-                        &escalation.summary,
-                        &escalation.reason,
-                        &escalation.detail,
-                        escalation.review.as_ref(),
-                    )?;
+                    let note = escalation.ending.map(|note| *note).unwrap_or_else(|| {
+                        boss_work_db::merge_request_ended::legacy_explanation(
+                            approved,
+                            head,
+                            &format!("{}\n{}", escalation.reason, escalation.detail),
+                        )
+                    });
+                    db.end_merge_request_after_repair(&intent.id, &note)?;
+                    return Ok(Assessment::Progress);
                 }
                 ReviewKind::ReviewFix => {
                     let fallback = escalation

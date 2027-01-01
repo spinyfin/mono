@@ -79,7 +79,13 @@ impl RecordingReviewFixReviewer {
 
 #[async_trait::async_trait]
 impl RepairReview for RecordingReviewFixReviewer {
-    async fn assess(&self, _pr_url: &str, _approved: &str, _repaired: &str) -> Result<Decision, TransientFailure> {
+    async fn assess_for_ready(
+        &self,
+        _pr_url: &str,
+        _approved: &str,
+        _repaired: &str,
+        _: &boss_engine_merge_intent_review::RepairReviewContext,
+    ) -> Result<Decision, TransientFailure> {
         panic!("expected assess_review_fix, not conflict assess")
     }
 
@@ -107,7 +113,13 @@ struct UnconfiguredReviewer;
 
 #[async_trait::async_trait]
 impl RepairReview for UnconfiguredReviewer {
-    async fn assess(&self, _pr_url: &str, _approved: &str, _repaired: &str) -> Result<Decision, TransientFailure> {
+    async fn assess_for_ready(
+        &self,
+        _pr_url: &str,
+        _approved: &str,
+        _repaired: &str,
+        _: &boss_engine_merge_intent_review::RepairReviewContext,
+    ) -> Result<Decision, TransientFailure> {
         panic!("unexpected conflict assess")
     }
 }
@@ -689,7 +701,13 @@ struct NewRevisionDuringAssessment<'a>(&'a ReviewFixScene);
 
 #[async_trait::async_trait]
 impl RepairReview for NewRevisionDuringAssessment<'_> {
-    async fn assess(&self, _: &str, _: &str, _: &str) -> Result<Decision, TransientFailure> {
+    async fn assess_for_ready(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: &boss_engine_merge_intent_review::RepairReviewContext,
+    ) -> Result<Decision, TransientFailure> {
         panic!("unexpected conflict assessment")
     }
 
@@ -1657,7 +1675,6 @@ async fn review_fix_owner_holds_survive_delta_review_recovery() {
         let dispatcher = StubDeltaReviewDispatcher::new("base111");
         let options = SettleOptions {
             auto_review_bounce: true,
-            repair_return_to_ready: true,
             delta_ai_review: true,
             keep_minor_review_fix: true,
             review_wakeup: false,

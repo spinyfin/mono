@@ -44,11 +44,12 @@ impl boss_engine_merge_intent_review::RepairReview for EquivalentMainSnapshotRev
         Ok(MergeHeadBounceReason::ReviewedCommitsRewritten)
     }
 
-    async fn assess(
+    async fn assess_for_ready(
         &self,
         _: &str,
         approved: &str,
         repaired: &str,
+        _: &boss_engine_merge_intent_review::RepairReviewContext,
     ) -> Result<boss_engine_merge_intent_review::Decision, boss_engine_merge_intent_review::TransientFailure> {
         self.assessed
             .lock()

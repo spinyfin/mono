@@ -7,11 +7,12 @@ mod base_freshness;
 struct EquivalentReview;
 #[async_trait::async_trait]
 impl boss_engine_merge_intent_review::RepairReview for EquivalentReview {
-    async fn assess(
+    async fn assess_for_ready(
         &self,
         _: &str,
         _: &str,
         _: &str,
+        _: &boss_engine_merge_intent_review::RepairReviewContext,
     ) -> Result<boss_engine_merge_intent_review::Decision, boss_engine_merge_intent_review::TransientFailure> {
         Ok(boss_engine_merge_intent_review::Decision::Equivalent(
             "Same behavior".into(),
@@ -2328,11 +2329,12 @@ async fn an_unchanged_head_without_submission_or_repair_ends_visibly() {
 struct FailingReview(std::sync::atomic::AtomicUsize);
 #[async_trait]
 impl boss_engine_merge_intent_review::RepairReview for FailingReview {
-    async fn assess(
+    async fn assess_for_ready(
         &self,
         _: &str,
         _: &str,
         _: &str,
+        _: &boss_engine_merge_intent_review::RepairReviewContext,
     ) -> Result<boss_engine_merge_intent_review::Decision, boss_engine_merge_intent_review::TransientFailure> {
         self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Err(boss_engine_merge_intent_review::TransientFailure(
@@ -2513,11 +2515,12 @@ struct VerdictReview {
 }
 #[async_trait]
 impl boss_engine_merge_intent_review::RepairReview for VerdictReview {
-    async fn assess(
+    async fn assess_for_ready(
         &self,
         _: &str,
         approved: &str,
         repaired: &str,
+        _: &boss_engine_merge_intent_review::RepairReviewContext,
     ) -> Result<boss_engine_merge_intent_review::Decision, boss_engine_merge_intent_review::TransientFailure> {
         assert_eq!((approved, repaired), (APPROVED, self.repaired));
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -2567,11 +2570,12 @@ async fn repair_review_hold_raises_owner_decision_and_clears_or_continues_across
     }
     #[async_trait]
     impl boss_engine_merge_intent_review::RepairReview for PerHeadReview {
-        async fn assess(
+        async fn assess_for_ready(
             &self,
             _: &str,
             approved: &str,
             repaired: &str,
+            _: &boss_engine_merge_intent_review::RepairReviewContext,
         ) -> Result<Decision, boss_engine_merge_intent_review::TransientFailure> {
             assert_eq!(approved, APPROVED);
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);

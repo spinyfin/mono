@@ -669,31 +669,25 @@ impl ConflictHandling for CoreSweepHost {
         publisher: &dyn ExecutionPublisher,
         candidate: &PendingMergeCheck,
     ) {
-        if self
-            .feature_flags
-            .as_deref()
-            .is_none_or(|flags| flags.is_enabled(boss_feature_flags::MERGE_REPAIR_RETURN_TO_READY_FLAG))
-        {
-            match work_db.claim_merge_ending_comparison(&candidate.work_item_id) {
-                Ok(Some((id, pr, note))) if !note.approved_head.is_empty() => {
-                    match self
-                        .merge
-                        .review
-                        .ending_comparison(&pr, &note.approved_head, &note.repaired_head)
-                        .await
-                    {
-                        Ok(Some(comparison)) => {
-                            if let Err(err) = work_db.record_merge_ending_comparison(&id, &comparison) {
-                                tracing::warn!(?err, "could not store automatic-fix comparison");
-                            }
+        match work_db.claim_merge_ending_comparison(&candidate.work_item_id) {
+            Ok(Some((id, pr, note))) if !note.approved_head.is_empty() => {
+                match self
+                    .merge
+                    .review
+                    .ending_comparison(&pr, &note.approved_head, &note.repaired_head)
+                    .await
+                {
+                    Ok(Some(comparison)) => {
+                        if let Err(err) = work_db.record_merge_ending_comparison(&id, &comparison) {
+                            tracing::warn!(?err, "could not store automatic-fix comparison");
                         }
-                        Err(err) => tracing::warn!(?err, "could not recover automatic-fix comparison"),
-                        _ => {}
                     }
+                    Err(err) => tracing::warn!(?err, "could not recover automatic-fix comparison"),
+                    _ => {}
                 }
-                Err(err) => tracing::warn!(?err, "could not read automatic-fix comparison"),
-                _ => {}
             }
+            Err(err) => tracing::warn!(?err, "could not read automatic-fix comparison"),
+            _ => {}
         }
         crate::merge_when_ready::resume_after_conflict(work_db, publisher, candidate, self.merge.executor.as_ref())
             .await;
@@ -731,10 +725,6 @@ impl ConflictHandling for CoreSweepHost {
                         .feature_flags
                         .as_deref()
                         .is_none_or(|flags| flags.is_enabled(boss_feature_flags::MERGE_BOUNCE_AUTO_REVIEW_FLAG)),
-                    repair_return_to_ready: self
-                        .feature_flags
-                        .as_deref()
-                        .is_none_or(|flags| flags.is_enabled(boss_feature_flags::MERGE_REPAIR_RETURN_TO_READY_FLAG)),
                     keep_minor_review_fix,
                     delta_ai_review,
                     review_wakeup: self
@@ -909,12 +899,7 @@ impl boss_engine_merge_poller::SweepHost for CoreSweepHost {
     }
 
     fn emit_merge_intent_audit(&self, work_db: &WorkDb) {
-        if self
-            .feature_flags
-            .as_deref()
-            .is_none_or(|flags| flags.is_enabled(boss_feature_flags::MERGE_REPAIR_RETURN_TO_READY_FLAG))
-            && let Err(err) = work_db.migrate_merge_repair_questions()
-        {
+        if let Err(err) = work_db.migrate_merge_repair_questions() {
             tracing::warn!(?err, "could not return merge repair questions to Ready");
         }
         if let Err(err) = work_db.emit_merge_intent_audit(crate::audit::record_merge_intent_event) {
@@ -1343,11 +1328,12 @@ mod tests {
             after: patchless,
         };
         let decision = live
-            .assess_with(
+            .assess_for_ready_with(
                 &fetcher,
                 "https://github.com/spinyfin/mono/pull/3839",
                 "approved",
                 "repaired",
+                &boss_engine_merge_intent_review::RepairReviewContext::default(),
             )
             .await
             .unwrap();
@@ -1359,11 +1345,12 @@ mod tests {
             .set(boss_feature_flags::MERGE_WORKSPACE_SNAPSHOTS_FLAG, false)
             .unwrap();
         let decision = live
-            .assess_with(
+            .assess_for_ready_with(
                 &fetcher,
                 "https://github.com/spinyfin/mono/pull/3839",
                 "approved",
                 "repaired",
+                &boss_engine_merge_intent_review::RepairReviewContext::default(),
             )
             .await
             .unwrap();
@@ -1397,11 +1384,12 @@ mod tests {
 
     #[async_trait]
     impl boss_engine_merge_intent_review::RepairReview for HangsThenAnswers {
-        async fn assess(
+        async fn assess_for_ready(
             &self,
             _: &str,
             _: &str,
             _: &str,
+            _: &boss_engine_merge_intent_review::RepairReviewContext,
         ) -> Result<boss_engine_merge_intent_review::Decision, boss_engine_merge_intent_review::TransientFailure>
         {
             if self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
@@ -1434,8 +1422,9 @@ mod tests {
             .with_feature_flags(flags.clone())
             .with_background_merge_review(Arc::new(HangsThenAnswers(Default::default())));
         let review = &host.merge.review;
-        let state = || review.review_state("pr", "approved", "repaired", AssessmentKind::Repair);
-        let assess = || review.assess("pr", "approved", "repaired");
+        let state = || review.review_state("pr", "approved", "repaired", AssessmentKind::Ready);
+        let context = boss_engine_merge_intent_review::RepairReviewContext::default();
+        let assess = || review.assess_for_ready("pr", "approved", "repaired", &context);
 
         assert_eq!(assess().await.unwrap(), Decision::ReviewPending);
         // Let the background execution reach the reviewer and hang there.
