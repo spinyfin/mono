@@ -97,9 +97,6 @@ pub(super) async fn resume(
     outcome: &mut TransientRecoveryOutcome,
 ) -> anyhow::Result<Resume> {
     let key = format!("kiro_credit_recovery.{}", execution.id);
-    if !enabled(cx) {
-        anyhow::bail!("kiro throttle-turn recovery is disabled");
-    }
     if recovery.throttle_resumes >= MAX_IN_PLACE_RESUMES {
         audit(
             cx,
