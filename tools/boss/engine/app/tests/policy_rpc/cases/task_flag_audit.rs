@@ -186,11 +186,15 @@ async fn move_human_task_to_doing_refuses_only_when_ready_and_unparked() {
         },
     )
     .await;
-    if let FrontendEvent::WorkItemRefused { message, .. } = next_event(&sink, "human-blocked-to-doing").await {
-        assert!(
-            !message.contains("Needs Attention"),
-            "blocked human task must not get Needs Attention refusal, got: {message}"
-        );
+    match next_event(&sink, "human-blocked-to-doing").await {
+        FrontendEvent::WorkItemRefused { code, message, .. } => {
+            assert_eq!(code, boss_protocol::BoardRefusalCode::UpdateRejected);
+            assert!(
+                message.contains("waiting on \"Prerequisite\""),
+                "expected dependency refusal for blocked human task, got: {message}"
+            );
+        }
+        other => panic!("expected dependency WorkItemRefused for blocked human task, got: {other:?}"),
     }
 
     // Human task inside a parked project does not get the Needs Attention refusal.
@@ -231,11 +235,13 @@ async fn move_human_task_to_doing_refuses_only_when_ready_and_unparked() {
         },
     )
     .await;
-    if let FrontendEvent::WorkItemRefused { message, .. } = next_event(&sink, "human-parked-to-doing").await {
-        assert!(
-            !message.contains("Needs Attention"),
-            "parked human task must not get Needs Attention refusal, got: {message}"
-        );
+    match next_event(&sink, "human-parked-to-doing").await {
+        FrontendEvent::WorkItemUpdated {
+            item: WorkItem::Task(task),
+        } => {
+            assert_eq!(task.id, parked_human.id);
+        }
+        other => panic!("expected WorkItemUpdated for parked human task, got: {other:?}"),
     }
 
     // With human_task_placement off, the ready human task does not get the Needs Attention refusal.
@@ -251,11 +257,13 @@ async fn move_human_task_to_doing_refuses_only_when_ready_and_unparked() {
         },
     )
     .await;
-    if let FrontendEvent::WorkItemRefused { message, .. } = next_event(&sink, "human-flag-off-to-doing").await {
-        assert!(
-            !message.contains("Needs Attention"),
-            "flag-off human task must not get Needs Attention refusal, got: {message}"
-        );
+    match next_event(&sink, "human-flag-off-to-doing").await {
+        FrontendEvent::WorkItemUpdated {
+            item: WorkItem::Chore(task),
+        } => {
+            assert_eq!(task.id, ready.id);
+        }
+        other => panic!("expected WorkItemUpdated for flag-off human task, got: {other:?}"),
     }
 }
 

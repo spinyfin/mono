@@ -606,7 +606,7 @@ final class WorkBoardViewModelTests: XCTestCase {
 
         try await waitUntil { board.status == .live }
         XCTAssertEqual(transport.products, ["prod-a"])
-        XCTAssertEqual(transport.sections, [[.working, .ready]])
+        XCTAssertEqual(transport.sections, [[.working, .ready, .needsAttention]])
         XCTAssertEqual(board.workingCards.map(\.rootID), ["w-a", "w-b"])
         XCTAssertEqual(board.readyCards.map(\.rootID), ["r-a"])
 

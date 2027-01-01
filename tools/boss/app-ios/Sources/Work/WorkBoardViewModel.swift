@@ -6,9 +6,10 @@ import Observation
 
 /// State and actions for the In Progress, Review and Merging tabs.
 ///
-/// Follows one product's `BoardService.WatchNavigator` stream across `working`
-/// and `ready`, and adds `needsAttention` only after Handshake advertises
-/// `owner-questions/1` (resubscribing whenever that capability changes).
+/// Follows one product's `BoardService.WatchNavigator` stream across `working`,
+/// `ready`, and `needsAttention`. Owner-question content and question-only
+/// cards stay gated on Handshake advertising `owner-questions/1`; human-driven
+/// tasks in `needsAttention` are shown independently of that capability.
 @MainActor
 @Observable
 final class WorkBoardViewModel {
@@ -17,7 +18,6 @@ final class WorkBoardViewModel {
     private var mergeCapability = false
     private(set) var ownerQuestionsCapability = false
     private var answerOwnerQuestionsCapability = false
-    private var subscribedWithOwnerQuestions = false
     private(set) var products: [Boss_Client_V1_ProductSummary] = []
 
     @ObservationIgnored private let transport: any BoardTransport
@@ -46,13 +46,13 @@ final class WorkBoardViewModel {
 
     /// Tasks needing the owner's attention: open questions first (oldest
     /// question first, then id), then ready human-driven tasks, ordered by
-    /// engine `sort_key`. Always empty when `owner-questions/1` is disabled or
-    /// absent.
+    /// engine `sort_key`. Owner-question cards are included only when
+    /// `owner-questions/1` is advertised; human-driven tasks are always shown.
     var needsAttentionCards: [Boss_Client_V1_NavigatorCard] {
-        guard ownerQuestionsCapability else { return [] }
-        return sortedCards(
+        sortedCards(
             (store?.projection.cards ?? []).filter {
-                Self.hasOpenOwnerQuestion($0) || Self.isHumanTaskNeedsAttention($0)
+                (ownerQuestionsCapability && Self.hasOpenOwnerQuestion($0))
+                    || Self.isHumanTaskNeedsAttention($0)
             }
         )
     }
@@ -63,8 +63,8 @@ final class WorkBoardViewModel {
         sortedCards(
             (store?.projection.cards ?? []).filter {
                 Self.tab(for: $0, ownerQuestionsEnabled: ownerQuestionsCapability) == .ready
-                    && !(ownerQuestionsCapability
-                        && (Self.hasOpenOwnerQuestion($0) || Self.isHumanTaskNeedsAttention($0)))
+                    && !((ownerQuestionsCapability && Self.hasOpenOwnerQuestion($0))
+                        || Self.isHumanTaskNeedsAttention($0))
             }
         )
     }
@@ -107,7 +107,7 @@ final class WorkBoardViewModel {
         for card: Boss_Client_V1_NavigatorCard,
         ownerQuestionsEnabled: Bool = true
     ) -> ShellTab? {
-        if ownerQuestionsEnabled && (hasOpenOwnerQuestion(card) || isHumanTaskNeedsAttention(card)) {
+        if (ownerQuestionsEnabled && hasOpenOwnerQuestion(card)) || isHumanTaskNeedsAttention(card) {
             return .ready
         }
         if card.hasMerge {
@@ -175,8 +175,8 @@ final class WorkBoardViewModel {
     }
 
     /// Catches up from the cursor after foregrounding or a network path change,
-    /// and re-checks capabilities so a restarted engine with changed flags
-    /// resubscribes with the matching section list.
+    /// and re-checks capabilities. A changed `owner-questions/1` replaces the
+    /// stream with a fresh one, whose snapshot matches the engine's flag.
     func resume() {
         guard isActive else { return }
         observeCapabilityUpdates()
@@ -185,8 +185,8 @@ final class WorkBoardViewModel {
             return
         }
         Task {
-            let changed = await refreshCapabilities()
-            if changed || !isActive || self.store !== store { return }
+            await refreshCapabilities()
+            if !isActive || self.store !== store { return }
             switch store.status {
             case .idle, .failed, .upgradeRequired:
                 run(store)
@@ -346,34 +346,32 @@ final class WorkBoardViewModel {
             .joined(separator: "|")
     }
 
-    /// Re-checks server capabilities and resubscribes if `owner-questions/1`
-    /// changed. Returns `true` when a resubscription replaced the stream.
-    /// Leaves last known capabilities unchanged when the handshake fails.
-    @discardableResult
-    func refreshCapabilities() async -> Bool {
+    /// Re-checks server capabilities. Leaves last known capabilities unchanged
+    /// when the handshake fails.
+    func refreshCapabilities() async {
         let merge = await transport.capabilityState(BoardCapabilities.mergeWhenReady)
         let questions = await transport.capabilityState(BoardCapabilities.ownerQuestions)
         let answers = await transport.capabilityState(BoardCapabilities.answerOwnerQuestions)
-        guard !Task.isCancelled else { return false }
-        guard merge != nil || questions != nil || answers != nil else { return false }
-        return applyCapabilities(
+        guard !Task.isCancelled else { return }
+        guard merge != nil || questions != nil || answers != nil else { return }
+        applyCapabilities(
             merge: merge ?? mergeCapability,
             ownerQuestions: questions ?? ownerQuestionsCapability,
             answerOwnerQuestions: answers ?? answerOwnerQuestionsCapability
         )
     }
 
-    @discardableResult
-    private func applyCapabilities(merge: Bool, ownerQuestions: Bool, answerOwnerQuestions: Bool) -> Bool {
+    private func applyCapabilities(merge: Bool, ownerQuestions: Bool, answerOwnerQuestions: Bool) {
         mergeCapability = merge
         answerOwnerQuestionsCapability = answerOwnerQuestions
         let changed = ownerQuestions != ownerQuestionsCapability
         ownerQuestionsCapability = ownerQuestions
-        if isActive, let productID = selectedProductID, ownerQuestions != subscribedWithOwnerQuestions {
-            subscribe(to: productID)
-            return true
+        // The engine omits question cards while the capability is off, and a
+        // cursor resume replays only later deltas, so a started stream needs a
+        // new snapshot. An idle one has not subscribed yet.
+        if changed, isActive, let store, store.status != .idle, let selectedProductID {
+            subscribe(to: selectedProductID)
         }
-        return changed && store == nil
     }
 
     private func observeCapabilityUpdates() {
@@ -408,10 +406,7 @@ final class WorkBoardViewModel {
     }
 
     private func subscribe(to productID: String) {
-        let sections: [Boss_Client_V1_NavigatorSection] = ownerQuestionsCapability
-            ? [.working, .ready, .needsAttention]
-            : [.working, .ready]
-        subscribedWithOwnerQuestions = ownerQuestionsCapability
+        let sections: [Boss_Client_V1_NavigatorSection] = [.working, .ready, .needsAttention]
         let next = transport.navigator(productID: productID, sections: sections)
         store = next
         run(next)
@@ -420,8 +415,8 @@ final class WorkBoardViewModel {
     private func run(_ store: NavigatorStreamStore) {
         streamTask?.cancel()
         streamTask = Task {
-            let changed = await refreshCapabilities()
-            guard !Task.isCancelled, self.store === store, !changed else { return }
+            await refreshCapabilities()
+            guard !Task.isCancelled, self.store === store else { return }
             await store.run()
         }
     }
@@ -433,6 +428,5 @@ final class WorkBoardViewModel {
         mergeCapability = false
         ownerQuestionsCapability = false
         answerOwnerQuestionsCapability = false
-        subscribedWithOwnerQuestions = false
     }
 }

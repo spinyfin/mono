@@ -573,6 +573,17 @@ enum WorkPriority: String, CaseIterable, Identifiable {
         return value
     }
 
+    /// Larger is more urgent. Matches the engine's
+    /// `navigator_projection::priority_rank`.
+    var rank: Int {
+        switch self {
+        case .low: return 0
+        case .medium: return 1
+        case .high: return 2
+        case .critical: return 3
+        }
+    }
+
     var label: String {
         switch self {
         case .low: return "Low"

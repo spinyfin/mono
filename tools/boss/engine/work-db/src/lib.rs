@@ -920,6 +920,7 @@ pub mod park_wake;
 pub mod parking;
 pub mod parking_reconcile;
 pub mod personas;
+mod placement_switch;
 mod planner_runs;
 mod post_start_streak;
 mod pr_binding;
