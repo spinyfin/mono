@@ -7,7 +7,7 @@ use boss_feature_flags::{FeatureFlagSpec, FeatureFlagsStore, FlagDeclaration, RE
 mod flag_wiring_scan;
 
 fn source_key(path: &str) -> &str {
-    path.split_once("tools/boss/").map_or(path, |(_, suffix)| suffix)
+    path.rsplit_once("tools/boss/").map_or(path, |(_, suffix)| suffix)
 }
 
 fn wiring_errors(

@@ -13,8 +13,30 @@ pub struct Scan {
 
 #[derive(Default)]
 struct Bindings {
-    constants: BTreeMap<String, BTreeSet<String>>,
-    references: BTreeSet<(String, String)>,
+    constants: BTreeMap<(String, String), BTreeSet<String>>,
+    references: BTreeSet<(String, Vec<String>)>,
+    settings_receivers: BTreeSet<Receiver>,
+    flag_receivers: BTreeSet<Receiver>,
+    calls: Vec<(String, Option<Receiver>, syn::Expr)>,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Receiver {
+    Field(String),
+    Local(String, String),
+}
+
+fn contains_type(ty: &syn::Type, name: &str) -> bool {
+    match ty {
+        syn::Type::Reference(reference) => contains_type(&reference.elem, name),
+        syn::Type::Path(path) => path.path.segments.iter().any(|segment| {
+            segment.ident == name
+                || matches!(&segment.arguments,
+                        syn::PathArguments::AngleBracketed(args) if args.args.iter().any(|arg|
+                            matches!(arg, syn::GenericArgument::Type(ty) if contains_type(ty, name))))
+        }),
+        _ => false,
+    }
 }
 
 pub fn sources(root: &Path) -> BTreeMap<PathBuf, String> {
@@ -132,31 +154,88 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
         {
             self.bindings
                 .constants
-                .entry(item.ident.to_string())
+                .entry((self.source.to_string_lossy().into_owned(), item.ident.to_string()))
                 .or_default()
                 .insert(value.value());
         }
         visit::visit_item_const(self, item);
     }
 
+    fn visit_field(&mut self, field: &'ast syn::Field) {
+        if let Some(name) = &field.ident {
+            if contains_type(&field.ty, "SettingsStore") {
+                self.bindings
+                    .settings_receivers
+                    .insert(Receiver::Field(name.to_string()));
+            }
+            if contains_type(&field.ty, "FeatureFlagsStore") {
+                self.bindings.flag_receivers.insert(Receiver::Field(name.to_string()));
+            }
+        }
+        visit::visit_field(self, field);
+    }
+
+    fn visit_local(&mut self, local: &'ast syn::Local) {
+        fn constructs(expr: &syn::Expr, name: &str) -> bool {
+            let syn::Expr::Call(call) = expr else {
+                return false;
+            };
+            let syn::Expr::Path(path) = &*call.func else {
+                return false;
+            };
+            let segments: Vec<_> = path.path.segments.iter().map(|s| s.ident.to_string()).collect();
+            if segments.len() < 2 {
+                return false;
+            }
+            let owner = &segments[segments.len() - 2];
+            if owner == name {
+                return true;
+            }
+            matches!(owner.as_str(), "Arc" | "Box") && call.args.first().is_some_and(|arg| constructs(arg, name))
+        }
+        if let syn::Pat::Ident(name) = &local.pat
+            && let Some(init) = &local.init
+        {
+            let receiver = Receiver::Local(self.source.to_string_lossy().into_owned(), name.ident.to_string());
+            if constructs(&init.expr, "SettingsStore") {
+                self.bindings.settings_receivers.insert(receiver);
+            } else if constructs(&init.expr, "FeatureFlagsStore") {
+                self.bindings.flag_receivers.insert(receiver);
+            }
+        }
+        visit::visit_local(self, local);
+    }
+
+    fn visit_pat_type(&mut self, pat: &'ast syn::PatType) {
+        if let syn::Pat::Ident(name) = &*pat.pat {
+            let receiver = Receiver::Local(self.source.to_string_lossy().into_owned(), name.ident.to_string());
+            if contains_type(&pat.ty, "SettingsStore") {
+                self.bindings.settings_receivers.insert(receiver);
+            } else if contains_type(&pat.ty, "FeatureFlagsStore") {
+                self.bindings.flag_receivers.insert(receiver);
+            }
+        }
+        visit::visit_pat_type(self, pat);
+    }
+
     fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
         if node.method == "is_enabled"
             && let Some(argument) = node.args.first()
         {
-            let source = self.source.to_string_lossy().into_owned();
-            match argument {
-                syn::Expr::Lit(lit) => {
-                    if let syn::Lit::Str(name) = &lit.lit {
-                        self.scan.lookups.insert((source, name.value()));
-                    }
-                }
-                syn::Expr::Path(path) => {
-                    if let Some(name) = path.path.segments.last() {
-                        self.bindings.references.insert((source, name.ident.to_string()));
-                    }
-                }
-                _ => {}
-            }
+            let field = match &*node.receiver {
+                syn::Expr::Path(path) if path.path.segments.len() == 1 => Some(Receiver::Local(
+                    self.source.to_string_lossy().into_owned(),
+                    path.path.segments[0].ident.to_string(),
+                )),
+                syn::Expr::Field(field) => match &field.member {
+                    syn::Member::Named(name) => Some(Receiver::Field(name.to_string())),
+                    _ => None,
+                },
+                _ => None,
+            };
+            self.bindings
+                .calls
+                .push((self.source.to_string_lossy().into_owned(), field, argument.clone()));
         }
         visit::visit_expr_method_call(self, node);
     }
@@ -206,10 +285,58 @@ pub fn scan(sources: &BTreeMap<PathBuf, String>) -> Scan {
         visitor.visit_file(&file);
         pending.extend(visitor.children);
     }
+    for (source, receiver, argument) in bindings.calls {
+        // SettingsStore has an unrelated method with the same name. Resolve
+        // its declared field type, rather than exempting any setting keys.
+        if receiver.is_some_and(|field| {
+            bindings.settings_receivers.contains(&field) && !bindings.flag_receivers.contains(&field)
+        }) {
+            continue;
+        }
+        match argument {
+            syn::Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Str(name),
+                ..
+            }) => {
+                scan.lookups.insert((source, name.value()));
+            }
+            syn::Expr::Path(path) => {
+                bindings.references.insert((
+                    source,
+                    path.path
+                        .segments
+                        .iter()
+                        .map(|segment| segment.ident.to_string())
+                        .collect(),
+                ));
+            }
+            _ => {}
+        }
+    }
     for (source, symbol) in bindings.references {
-        if let Some(values) = bindings.constants.get(&symbol) {
+        let name = symbol.last().unwrap();
+        let local = bindings.constants.get(&(source.clone(), name.clone()));
+        let candidates: Vec<_> = bindings
+            .constants
+            .iter()
+            .filter(|((path, ident), _)| {
+                ident == name
+                    && (symbol.len() == 1
+                        || Path::new(path)
+                            .file_stem()
+                            .is_some_and(|stem| stem == symbol[symbol.len() - 2].as_str()))
+            })
+            .collect();
+        if symbol.len() == 1
+            && let Some(values) = local
+        {
             scan.lookups
                 .extend(values.iter().map(|value| (source.clone(), value.clone())));
+        } else if candidates.len() == 1 {
+            scan.lookups
+                .extend(candidates[0].1.iter().map(|value| (source.clone(), value.clone())));
+        } else {
+            assert!(candidates.is_empty(), "ambiguous flag constant {symbol:?} in {source}");
         }
     }
     scan
@@ -222,8 +349,18 @@ fn scanner_follows_production_modules_and_ignores_test_fixtures() {
             PathBuf::from("src/lib.rs"),
             r##"
             mod flags;
+            mod unrelated;
+            struct Owner { config: Arc<SettingsStore>, switches: Arc<FeatureFlagsStore> }
+            fn different_stores(owner: Owner, preferences: &SettingsStore) {
+                let local = Arc::new(SettingsStore::new(path));
+                local.is_enabled("local_setting");
+                preferences.is_enabled("parameter_setting");
+                owner.config.is_enabled("setting_key");
+                owner.switches.is_enabled("typed_store_key");
+                owner.switches.is_enabled(flags::FLAG);
+            }
             #[cfg(test)] mod fixture;
-            #[cfg(test)] mod tests { declare_flags! {}; fn test() { flags.is_enabled("fixture"); } }
+            #[cfg(test)] mod tests { declare_flags! {} fn test() { flags.is_enabled("fixture"); } }
             // declare_flags! {} and flags.is_enabled("comment") are not code.
             const DOC: &str = "declare_flags! {}";
             const NEW_FLAG: &str = "constant_flag";
@@ -233,9 +370,10 @@ fn scanner_follows_production_modules_and_ignores_test_fixtures() {
         ),
         (
             PathBuf::from("src/flags.rs"),
-            "boss_feature_flags::declare_flags! {}".into(),
+            "boss_feature_flags::declare_flags! {} const FLAG: &str = \"flag_constant\"; fn read() { flags.is_enabled(FLAG); }".into(),
         ),
         (PathBuf::from("src/fixture.rs"), "declare_flags! {}".into()),
+        (PathBuf::from("src/unrelated.rs"), "const FLAG: &str = \"unrelated_constant\";".into()),
     ]);
     let found = scan(&inputs);
     assert_eq!(found.declarations, BTreeMap::from([("src/flags.rs".into(), 1)]));
@@ -244,6 +382,9 @@ fn scanner_follows_production_modules_and_ignores_test_fixtures() {
         BTreeSet::from([
             ("src/lib.rs".into(), "unknown_flag".into()),
             ("src/lib.rs".into(), "constant_flag".into()),
+            ("src/lib.rs".into(), "typed_store_key".into()),
+            ("src/lib.rs".into(), "flag_constant".into()),
+            ("src/flags.rs".into(), "flag_constant".into()),
         ])
     );
 }
