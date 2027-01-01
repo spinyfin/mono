@@ -95,6 +95,7 @@ APP_DEPS = [
     "//tools/boss/engine/worker-policy",
     "//tools/boss/gh_telemetry",
     "//tools/boss/engine/capture",
+    "//tools/boss/engine/callback-registry",
     "//tools/boss/github",
     "//tools/boss/http_retry",
     "//tools/boss/credential-store",

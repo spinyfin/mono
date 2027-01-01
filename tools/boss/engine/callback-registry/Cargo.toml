@@ -1,0 +1,11 @@
+[package]
+name = "boss-engine-callback-registry"
+version.workspace = true
+edition.workspace = true
+workspace = "../../../.."
+
+[dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util", "time"] }
