@@ -238,11 +238,7 @@ impl ProgressSessionNormalizer for OpencodeProgress {
             .ok_or_else(|| NormalizeError::UnknownEvent("ACP bookkeeping".into()))
     }
     fn normalize_progress_events(&mut self, raw: &Value) -> Result<Vec<WorkerEvent>, NormalizeError> {
-        self.normalize_at(
-            raw,
-            Instant::now(),
-            super::TEXT_PROGRESS_BATCHING.load(std::sync::atomic::Ordering::Acquire),
-        )
+        self.normalize_at(raw, Instant::now(), super::text_progress_batching_enabled())
     }
     fn tool_call_id(&self, raw: &Value) -> Option<String> {
         let f = frame(raw).ok()?;
