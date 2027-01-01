@@ -160,7 +160,13 @@ pub(crate) fn preserve_major(
                 return Ok(candidate.accepted_task_id);
             }
             // An owner's drop is final, including when its origin disappears.
-            if candidate.state == "rejected" || candidate.closure_reason.is_some() || available {
+            // Deleting the last origin closes a candidate automatically; that
+            // closure is not an owner's decision to drop the remaining work.
+            let closed_by_decision = candidate
+                .closure_reason
+                .as_deref()
+                .is_some_and(|reason| reason != "origins_deleted");
+            if candidate.state == "rejected" || closed_by_decision || available {
                 return Ok(None);
             }
         }
