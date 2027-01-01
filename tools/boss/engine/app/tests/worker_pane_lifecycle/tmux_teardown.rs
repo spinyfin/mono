@@ -1621,11 +1621,13 @@ fn arm_grok_ingest_db_stall(state: &app::ServerState) -> GrokIngestStall {
     let locked_at_writer = Arc::clone(&locked_at);
     state.set_grok_ingest_gate_for_test(started_tx, proceed_rx);
     let work_db = Arc::clone(&state.work_db);
+    let (opened_tx, opened_rx) = mpsc::sync_channel::<()>(1);
     std::thread::spawn(move || {
+        let conn = work_db.connect_new().unwrap();
+        let _ = opened_tx.send(());
         if started_rx.recv_timeout(Duration::from_secs(5)).is_err() {
             return;
         }
-        let conn = work_db.connect_new().unwrap();
         conn.execute_batch("BEGIN EXCLUSIVE;").unwrap();
         *locked_at_writer.lock().unwrap() = Some(Instant::now());
         let _ = proceed_tx.send(());
@@ -1636,6 +1638,9 @@ fn arm_grok_ingest_db_stall(state: &app::ServerState) -> GrokIngestStall {
         let _ = conn.execute_batch("ROLLBACK;");
         let _ = unlocked_tx.send(());
     });
+    // Open before teardown starts: only the lock itself may spend the settle
+    // window, or a loaded host reaps before the stall is in place.
+    opened_rx.recv().unwrap();
     GrokIngestStall {
         unlock: unlock_tx,
         unlocked: unlocked_rx,
