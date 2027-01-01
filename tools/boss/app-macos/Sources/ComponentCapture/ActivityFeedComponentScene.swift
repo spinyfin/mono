@@ -163,6 +163,28 @@ enum ActivityFeedFixtures {
         ]
     }
 
+    /// Two rows that stress the title line: a long merge cancellation whose
+    /// reason must stay readable, and a review row whose link label repeats the
+    /// task name shown underneath.
+    static func reportedTitles(calendar: Calendar = .current) -> [ActivityFeedEvent] {
+        let mergeItem = Item(id: "task_merge_cancelled", shortID: 5688, name: "Cache the file list between checks")
+        let reviewItem = Item(id: "task_review_findings", shortID: 5689, name: "Refresh the landing page theme")
+        let merge = event(
+            ledger: 143, kind: "merge_cancelled",
+            title: "Merge request cancelled (the pull request has merge conflicts): PR #5688",
+            item: mergeItem, at: today(16 * 3600 + 12 * 60, calendar: calendar), importance: "key", pullRequest: 5688)
+        let review = event(
+            ledger: 142, kind: "review_completed",
+            title: "Review completed: 4 findings, revision created",
+            item: reviewItem, at: today(15 * 3600 + 44 * 60, calendar: calendar), importance: "key", pullRequest: 5689)
+        var revisionHistory = review.event
+        revisionHistory.links.append(WorkItemHistoryLink(
+            kind: "work_item", label: "Revision", target: "task_review_findings_rev_2"))
+        let reviewWithRevision = ActivityFeedEvent(
+            event: revisionHistory, ledgerId: review.ledgerId, importance: review.importance, product: review.product)
+        return [merge, reviewWithRevision]
+    }
+
     /// A state that has loaded `events` for `filters` through the real request path.
     static func loaded(
         _ events: [ActivityFeedEvent], filters: ActivityFeedFilters = ActivityFeedFilters(),
@@ -188,8 +210,8 @@ enum ActivityFeedComponentScene {
         summary: "Activity window: significant events by day, with filters",
         defaultSize: defaultSize,
         states: [
-            "busy-day", "single", "empty", "error", "filtered", "all-products", "new-events", "disabled",
-            "question-decisions", "expanded", "expanded-plain",
+            "busy-day", "reported-titles", "single", "empty", "error", "filtered", "all-products", "new-events",
+            "disabled", "question-decisions", "expanded", "expanded-plain",
         ],
         makeView: { context in
             AnyView(makeView(state: context.state ?? "busy-day", size: context.size))
@@ -218,6 +240,8 @@ enum ActivityFeedComponentScene {
     static func feedState(_ state: String) -> ActivityFeedState {
         let busy = ActivityFeedFixtures.busyDay()
         switch state {
+        case "reported-titles":
+            return ActivityFeedFixtures.loaded(ActivityFeedFixtures.reportedTitles())
         case "single":
             return ActivityFeedFixtures.loaded([busy[0]])
         case "empty":
