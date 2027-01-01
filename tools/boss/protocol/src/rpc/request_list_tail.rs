@@ -515,6 +515,13 @@ ListRevisions {
     include_deleted: bool,
 },
 
+#[rpc(reply = RouteDecisions, contract = bulk_read(WorkerAccess::Allow, ProgressionAccess::Deny), background = true)]
+/// Read-only routing diagnostics from stored engine state.
+ListRouteDecisions {
+    #[serde(default, flatten)]
+    filter: crate::RouteDecisionFilter,
+},
+
 // GetRun/ListRuns require own-execution scoping at the connection gate.
 #[rpc(reply = RunsList, contract = bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow), background = true)]
 ListRuns { execution_id: String },

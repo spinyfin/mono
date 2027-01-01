@@ -2997,6 +2997,7 @@ dependencies = [
  "async-trait",
  "boss-cost-pricing",
  "boss-cost-report",
+ "boss-engine-router-fleet",
  "boss-engine-storage-values",
  "boss-engine-utils",
  "boss-feature-flags",

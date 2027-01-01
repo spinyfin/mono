@@ -1046,6 +1046,12 @@ GetExecutionLaunchPrompt {
     launch_id: Option<i64>,
 },
 
+#[rpc(reply = ExecutionRouteDecisions, contract = bulk_read(WorkerAccess::Allow, ProgressionAccess::Deny), background = true)]
+/// Read-only routing diagnostics from stored engine state.
+GetExecutionRouteDecisions {
+    execution_id: String,
+},
+
 #[rpc(reply = ExperimentOutcomesReport, contract = bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny), background = true)]
 /// PR-family outcomes per arm of one token experiment, or for every
 /// family when `experiment` is omitted, plus the list of registered
@@ -1262,6 +1268,10 @@ GetReviewGuideSummary {
 /// What automated reviews found in a time window and what became of it.
 /// Read-only; replies with [`FrontendEvent::ReviewYieldReport`].
 GetReviewYieldReport(crate::ReviewYieldRequest),
+
+#[rpc(reply = RouterState, contract = bulk_read(WorkerAccess::Allow, ProgressionAccess::Deny), background = true)]
+/// Read-only routing diagnostics from stored engine state.
+GetRouterState,
 
 // GetRun/ListRuns require own-execution scoping at the connection gate.
 #[rpc(reply = RunResult, contract = bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow), background = true)]

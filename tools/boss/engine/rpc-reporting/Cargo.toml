@@ -7,6 +7,7 @@ edition = "2024"
 boss-protocol = { path = "../../protocol" }
 boss-rpc-handler-context = { path = "../rpc-handler-context" }
 boss-work-db = { path = "../work-db" }
+boss-engine-router-fleet = { path = "../router-fleet" }
 boss-cost-report = { path = "../cost-report" }
 boss-cost-pricing = { path = "../cost-pricing" }
 boss-feature-flags = { path = "../feature-flags" }

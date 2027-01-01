@@ -25,6 +25,7 @@ pub mod activity;
 pub mod attention_report;
 pub mod cost;
 pub mod history;
+pub mod route;
 
 #[cfg(test)]
 mod tests;

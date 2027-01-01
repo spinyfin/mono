@@ -776,6 +776,9 @@ macro_rules! rpc_reply_list {
         #[worker(transform = execution_result)]
         ExecutionResult { execution: WorkExecution },
 
+        /// Stored routing decisions for one execution.
+        #[worker(passthrough)]
+        ExecutionRouteDecisions { execution_id: String, decisions: Vec<crate::RouteDecision> },
         #[worker(transform = executions_list)]
         ExecutionsList { work_item_id: Option<String>, executions: Vec<WorkExecution> },
 
@@ -1252,6 +1255,12 @@ macro_rules! rpc_reply_list {
         #[worker(passthrough)]
         RevisionsList { product_id: String, revisions: Vec<Task> },
 
+        /// Stored routing decision query results.
+        #[worker(passthrough)]
+        RouteDecisions { decisions: Vec<crate::RouteDecision> },
+        /// Stored fleet and policy state.
+        #[worker(passthrough)]
+        RouterState { report: crate::RouterStateReport },
         /// Response to [`FrontendRequest::GetRunHistory`].
         #[worker(passthrough)]
         RunHistory { report: crate::RunsListReport },

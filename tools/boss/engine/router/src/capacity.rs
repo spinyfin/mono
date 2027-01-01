@@ -12,6 +12,9 @@
 //! See `burn.rs` for how worker-hour burn estimation relates to
 //! `engine/driver-pacing` and `engine/quota-calibration`.
 
+mod reporting;
+pub use reporting::router_state;
+
 use crate::{
     AllowanceId, BOUNDED_ADMISSION_WEIGHT_MILLI, Band, BoundedAdmissionLedger, CapacityBand, CapacityParams,
     DriverCreditCoverage, FULL_WINDOW_BPS, FleetSnapshot, HOURS_PER_WEEK, Policy, QuotaWindow, Rejection, RouteRequest,

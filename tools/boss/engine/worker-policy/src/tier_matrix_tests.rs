@@ -63,9 +63,16 @@ fn progression_allowed_fixtures() -> Vec<FrontendRequest> {
     ]
 }
 
-/// One request per `Allow` arm the worker match marks as a sanctioned write.
-fn sanctioned_write_fixtures() -> Vec<FrontendRequest> {
+/// Requests available to workers but not progression, including diagnostic reads.
+fn worker_only_fixtures() -> Vec<FrontendRequest> {
     vec![
+        FrontendRequest::ListRouteDecisions {
+            filter: Default::default(),
+        },
+        FrontendRequest::GetExecutionRouteDecisions {
+            execution_id: "e".into(),
+        },
+        FrontendRequest::GetRouterState,
         // Not a write: the engine reads the live log of the worker's own PR
         // with its Buildkite access, which progression does not get.
         FrontendRequest::ReadCiJobLog {
@@ -219,7 +226,7 @@ fn denied_for_both_fixtures() -> Vec<FrontendRequest> {
 
 #[test]
 fn sanctioned_writes_are_allowed_to_workers_and_denied_to_progression() {
-    for request in sanctioned_write_fixtures() {
+    for request in worker_only_fixtures() {
         let verb = variant_name(&request);
         assert!(verb_decision(RpcTier::Worker, &request).is_allowed(), "{verb} / Worker");
         assert!(
@@ -486,10 +493,10 @@ fn every_frontend_request_variant_has_an_explicit_decision_for_both_tiers() {
 
     // Expected decisions, spelled out per tier from independently authored
     // fixtures. Workers are allowed exactly the progression fixtures plus the
-    // sanctioned writes; progression is allowed exactly the fixtures.
+    // worker-only fixtures; progression is allowed exactly the fixtures.
     // Everything else is denied to both: deny is the default.
     let progression_allowed: BTreeSet<String> = progression_allowed_fixtures().iter().map(variant_name).collect();
-    let sanctioned: BTreeSet<String> = sanctioned_write_fixtures().iter().map(variant_name).collect();
+    let sanctioned: BTreeSet<String> = worker_only_fixtures().iter().map(variant_name).collect();
     let worker_allowed: BTreeSet<String> = progression_allowed.union(&sanctioned).cloned().collect();
     let human_only_fixtures = coordinator_human_only_fixtures();
     let coordinator_human_only: BTreeSet<String> = human_only_fixtures.iter().map(variant_name).collect();
