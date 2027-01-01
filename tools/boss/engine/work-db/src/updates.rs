@@ -594,7 +594,7 @@ impl WorkDb {
             task.autostart = autostart;
             if autostart
                 && attribution.actor == boss_protocol::LAST_STATUS_ACTOR_HUMAN
-                && task.name.contains("[teardown-after-legacy-drain]")
+                && crate::flag_cleanup_gate::is_legacy_teardown(&task.name, &task.description)
             {
                 tx.execute(
                     "INSERT OR REPLACE INTO metadata(key, value) VALUES (?1, 'human_start')",

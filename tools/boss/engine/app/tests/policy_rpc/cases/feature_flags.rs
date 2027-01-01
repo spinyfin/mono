@@ -1964,7 +1964,7 @@ async fn auto_cleanup_sweep_holds_legacy_teardown_until_on_switches_drain() {
         .create_chore(
             CreateChoreInput::builder()
                 .product_id(product.clone())
-                .name("Final teardown [teardown-after-legacy-drain]")
+                .name("Delete legacy generated_flags mechanism and &str FlagQuery after sweep drain, and time builds")
                 .autostart(true)
                 .build(),
         )

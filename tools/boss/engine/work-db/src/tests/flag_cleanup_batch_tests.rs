@@ -164,14 +164,14 @@ fn decision_chore_is_filed_once_per_switch_off_period() {
 }
 
 #[test]
-fn teardown_lookup_and_cleanup_task_listing_find_the_marker() {
+fn teardown_lookup_finds_the_plan_title_and_cleanup_listing_skips_it() {
     let db = open_with_cached_schema(temp_db_path("flag-teardown")).unwrap();
     let product = product(&db);
     let teardown = db
         .create_chore_with_creation_provenance(
             CreateChoreInput::builder()
                 .product_id(product.id.clone())
-                .name("Final teardown [teardown-after-legacy-drain]")
+                .name("Delete legacy generated_flags mechanism and &str FlagQuery after sweep drain, and time builds")
                 .build(),
             boss_protocol::LAST_STATUS_ACTOR_ENGINE,
             None,
@@ -248,7 +248,10 @@ fn staged_teardown_is_held_before_commit_and_bulk_release_preserves_hold() {
     let product = product(&db);
     let teardown = db
         .create_chore_with_creation_provenance(
-            chore(&product.id, "Final teardown [teardown-after-legacy-drain]"),
+            chore(
+                &product.id,
+                "Delete legacy generated_flags mechanism and &str FlagQuery after sweep drain, and time builds",
+            ),
             boss_protocol::LAST_STATUS_ACTOR_ENGINE,
             None,
             None,
@@ -270,4 +273,45 @@ fn staged_teardown_is_held_before_commit_and_bulk_release_preserves_hold() {
         .unwrap();
     // An explicit individual human start is preserved by subsequent sweeps.
     assert!(db.get_task_including_deleted(&teardown.id).unwrap().unwrap().autostart);
+}
+
+#[test]
+fn teardown_is_recognised_from_the_plan_entry_and_a_task_mentioning_the_marker_is_not() {
+    let db = open_with_cached_schema(temp_db_path("flag-teardown-plan")).unwrap();
+    let product = product(&db);
+    let create = |name: &str, description: &str| {
+        db.create_chore(
+            CreateChoreInput::builder()
+                .product_id(product.id.clone())
+                .name(name)
+                .description(description)
+                .autostart(true)
+                .build(),
+        )
+        .unwrap()
+    };
+    // Created first, so a loose match would also win the lookup.
+    let sweep = create(
+        "Add 7-day kill-switch cleanup sweep, lasting-option protection, and overdue integrity check",
+        "Implement the 7-day-on `KillSwitch` expiry evaluator and drain the legacy switches in place before releasing `[teardown-after-legacy-drain]`.",
+    );
+    assert!(sweep.autostart);
+    assert!(db.flag_cleanup_teardown_task(&product.id).unwrap().is_none());
+
+    let description = "Final teardown (`[teardown-after-legacy-drain]`): held at `autostart = false` by Row 2's sweep (and linked to each auto-filed legacy cleanup task) until zero `on` switches from `CLASSIFIED_LEGACY_KILL_SWITCHES` remain in `REGISTRY` and all legacy cleanup tasks are `done`.";
+    for name in [
+        "Delete legacy generated_flags mechanism and &str FlagQuery after sweep drain, and time builds",
+        "Retitled teardown",
+    ] {
+        let teardown = create(name, description);
+        assert!(!teardown.autostart, "{name}");
+        assert_eq!(
+            db.flag_cleanup_teardown_task(&product.id).unwrap().unwrap().id,
+            teardown.id
+        );
+        db.release_project_task_with_cleanup_hold(&teardown.id, boss_protocol::LAST_STATUS_ACTOR_HUMAN, "release")
+            .unwrap();
+        assert!(!db.get_task_including_deleted(&teardown.id).unwrap().unwrap().autostart);
+        db.delete_work_item(&teardown.id).unwrap();
+    }
 }

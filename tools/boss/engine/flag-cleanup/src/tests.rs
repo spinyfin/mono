@@ -113,7 +113,7 @@ fn staged_teardown_seen_by_sweep_stays_held_on_release_and_human_start_wins() {
         .create_chore_with_creation_provenance(
             CreateChoreInput::builder()
                 .product_id(&product)
-                .name("Final teardown [teardown-after-legacy-drain]")
+                .name("Delete legacy generated_flags mechanism and &str FlagQuery after sweep drain, and time builds")
                 .autostart(false)
                 .build(),
             boss_protocol::LAST_STATUS_ACTOR_ENGINE,
@@ -179,4 +179,56 @@ fn completed_batch_is_not_refiled_and_the_sweep_advances_with_flags_still_regist
             .iter()
             .all(|name| flags.is_enabled(name) && !next_names.contains(name))
     );
+}
+
+#[test]
+fn existing_blocked_teardown_is_held_instead_of_counted_as_human_started() {
+    let (_dir, db, flags, clock, product) = fixture();
+    let create = |name: &str| {
+        db.create_chore_with_creation_provenance(
+            CreateChoreInput::builder()
+                .product_id(&product)
+                .name(name)
+                .autostart(true)
+                .build(),
+            boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+            None,
+            None,
+            boss_protocol::CreationTrigger::FlagCleanup { flag: "fixture".into() },
+        )
+        .unwrap()
+    };
+    let prerequisite = create("Move the remaining flags");
+    // A task created before the creation-time hold existed has no markers.
+    db.set_metadata("auto_flag_cleanup", "false").unwrap();
+    let teardown =
+        create("Delete legacy generated_flags mechanism and &str FlagQuery after sweep drain, and time builds");
+    db.set_metadata("auto_flag_cleanup", "true").unwrap();
+    db.add_dependency(boss_protocol::AddDependencyInput {
+        dependent: teardown.id.clone(),
+        prerequisite: prerequisite.id.clone(),
+        relation: Some("blocks".to_owned()),
+    })
+    .unwrap();
+    let current = || db.get_task_including_deleted(&teardown.id).unwrap().unwrap();
+    assert!(current().autostart);
+    assert_eq!(current().status, boss_protocol::TaskStatus::Blocked);
+
+    let context = Context {
+        work_db: &db,
+        feature_flags: &flags,
+    };
+    let now = clock.load(Ordering::SeqCst);
+    run(&context, now, &[]).unwrap();
+    assert!(!current().autostart);
+
+    db.update_work_item_with_basis(
+        &prerequisite.id,
+        boss_protocol::WorkItemPatch::builder().status("done").build(),
+        boss_protocol::LAST_STATUS_ACTOR_HUMAN,
+        "test completion",
+    )
+    .unwrap();
+    run(&context, now, &[]).unwrap();
+    assert!(!current().autostart, "a legacy switch is still on");
 }

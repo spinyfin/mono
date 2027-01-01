@@ -593,24 +593,6 @@ impl WorkDb {
         Ok(tasks)
     }
 
-    /// The `[teardown-after-legacy-drain]` task, if it exists.
-    pub fn flag_cleanup_teardown_task(&self, product_id: &str) -> Result<Option<Task>> {
-        let conn = self.connect()?;
-        let id: Option<String> = conn
-            .query_row(
-                "SELECT id FROM tasks WHERE product_id = ?1
-                 AND name LIKE '%[teardown-after-legacy-drain]%'
-                 AND deleted_at IS NULL ORDER BY created_at, id LIMIT 1",
-                params![product_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        match id {
-            Some(id) => query_task(&conn, &id),
-            None => Ok(None),
-        }
-    }
-
     /// Create a chore with the caller tier, socket identity and structured
     /// creation-time provenance (for example coordinator session context).
     pub fn create_chore_with_creation_provenance(

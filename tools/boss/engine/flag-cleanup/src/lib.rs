@@ -259,7 +259,7 @@ fn is_legacy_cleanup_task(task: &boss_protocol::Task) -> bool {
 
 /// Hold the final teardown at `autostart = false` until every classified
 /// legacy switch has drained. Creation and project release stamp the hold before dispatch; the
-/// sweep supports older tasks and releases once when the drain completes.
+/// sweep also holds older `todo` or `blocked` tasks and releases once when the drain completes.
 fn gate_legacy_teardown(state: &Context<'_>, product_id: &str) -> anyhow::Result<()> {
     let Some(teardown) = state.work_db.flag_cleanup_teardown_task(product_id)? else {
         return Ok(());
@@ -270,7 +270,12 @@ fn gate_legacy_teardown(state: &Context<'_>, product_id: &str) -> anyhow::Result
     }
     let hold_key = format!("flag_cleanup.teardown_hold_stamped:{}", teardown.id);
     let hold_stamped = state.work_db.get_metadata(&hold_key)?.is_some();
-    if !hold_stamped && teardown.status == boss_protocol::TaskStatus::Todo {
+    if !hold_stamped
+        && matches!(
+            teardown.status,
+            boss_protocol::TaskStatus::Todo | boss_protocol::TaskStatus::Blocked
+        )
+    {
         state.work_db.release_project_task_with_cleanup_hold(
             &teardown.id,
             boss_protocol::LAST_STATUS_ACTOR_ENGINE,
@@ -298,7 +303,10 @@ fn gate_legacy_teardown(state: &Context<'_>, product_id: &str) -> anyhow::Result
         return Ok(());
     }
     if current.autostart {
-        state.work_db.set_metadata(&release_key, "human_start")?;
+        // Only a task that was already held can have been started over the hold.
+        if hold_stamped {
+            state.work_db.set_metadata(&release_key, "human_start")?;
+        }
         return Ok(());
     }
     let any_legacy_on = state.feature_flags.flag_specs().iter().any(|spec| {
