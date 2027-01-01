@@ -45,6 +45,9 @@ package final class DiffCanvasView: NSView {
     var onClickContext: ((DiffContextHit) -> Void)?
     var onToggleContext: ((Int) -> Void)?
     package var onPickRange: ((DiffLineRange?) -> Void)?
+    /// The mouse was released after picking lines with it.
+    var onPickDragEnd: (() -> Void)?
+    var isPickDragging: Bool { pickDrag != nil }
     package var onMarkClick: ((DiffLineMark) -> Void)?
     package var onMarkNavigate: ((Bool) -> Void)?
     package var pickedRange: DiffLineRange? {

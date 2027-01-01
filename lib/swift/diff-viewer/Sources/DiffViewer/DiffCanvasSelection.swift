@@ -251,7 +251,9 @@ extension DiffCanvasView {
     package override func mouseUp(with event: NSEvent) {
         endDrag()
         releaseAnnotation(at: convert(event.locationInWindow, from: nil))
+        let wasPicking = isPickDragging
         endPickDrag()
+        if wasPicking { onPickDragEnd?() }
     }
 
     func endDrag() {

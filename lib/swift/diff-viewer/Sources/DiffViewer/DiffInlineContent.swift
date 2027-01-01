@@ -15,6 +15,10 @@ public struct DiffInlineContent: Identifiable {
     public let range: DiffLineRange?
 
     let source: DiffInlineContentSource
+    /// Set when the content reads everything it shows from the object this
+    /// names. A hosted view built for the same object is then left alone,
+    /// so supplying the content again costs nothing and moves no focus.
+    var rootToken: ObjectIdentifier?
 
     /// Content shown below `address`, or below the last line of `range`.
     public init<Content: View>(id: String, address: DiffLineAddress,
@@ -115,6 +119,7 @@ package final class DiffInlineContentHostView: NSView {
     private var hosting: DiffInlineHostingView?
     private var widthModel: DiffInlineRootModel?
     private var swiftUIMaker: (@MainActor () -> AnyView)?
+    private var rootToken: ObjectIdentifier?
     private var naturalWidth: CGFloat = 0
     private var naturalWidthDirty = true
     private var isMeasuring = false
@@ -139,6 +144,7 @@ package final class DiffInlineContentHostView: NSView {
         if case let .swiftUI(make) = descriptor.source {
             self.swiftUIMaker = make
         }
+        self.rootToken = descriptor.rootToken
         super.init(frame: .zero)
         clipsToBounds = true
         addSubview(contentView)
@@ -178,12 +184,15 @@ package final class DiffInlineContentHostView: NSView {
         switch descriptor.source {
         case let .swiftUI(make):
             guard let hosting, let widthModel else { return }
+            if let token = descriptor.rootToken, token == rootToken { return }
+            rootToken = descriptor.rootToken
             swiftUIMaker = make
             let focus = captureFocus()
             hosting.rootView = DiffInlineRoot(model: widthModel, content: make())
             restoreFocus(focus)
         case let .appKit(view):
             guard view !== contentView else { break }
+            rootToken = nil
             contentView.removeFromSuperview()
             NotificationCenter.default.removeObserver(self, name: NSView.frameDidChangeNotification,
                                                       object: contentView)
@@ -272,8 +281,9 @@ package final class DiffInlineContentHostView: NSView {
               responder === self || responder.isDescendant(of: self) else { return nil }
         let control = (responder as? NSTextField)
             ?? ((responder as? NSTextView)?.delegate as? NSView)
+            ?? responder
         let controls = focusableControls()
-        let index = control.flatMap { controls.firstIndex(of: $0) }
+        let index = controls.firstIndex(of: control)
         let range = (responder as? NSTextView)?.selectedRange
             ?? (control as? NSTextField)?.currentEditor()?.selectedRange
         return FocusSnapshot(controlIndex: index, selectedRange: range)

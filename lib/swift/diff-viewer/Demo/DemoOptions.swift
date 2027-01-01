@@ -41,6 +41,7 @@ struct DemoOptions {
     static let usage = """
     usage: diff_viewer_demo capture <patch> --output <png> [options]
            diff_viewer_demo capture <old> <new> --output <png> [options]
+           diff_viewer_demo capture --comments <state> --output <png> [options]
            diff_viewer_demo bench <patch> [--output <json>] [options]
            diff_viewer_demo time <old> <new> [--runs <n>]
            diff_viewer_demo context <corpus.json> [--output <json>]
@@ -73,6 +74,9 @@ struct DemoOptions {
                                show an example conversation below a line or
                                range; repeatable
       --keys <characters>     send keys before capture (enables line picking)
+      --comments <state>       show the commenting example, a built-in patch
+                               with an in-memory backend, in one state:
+                               \(DemoCommentState.allCases.map(\.rawValue).joined(separator: ", "))
       --moves on|off           show moved code as moves, default on
       --wrap on|off            wrap Markdown and prose in comments/strings,
                                default on
@@ -111,6 +115,8 @@ struct DemoOptions {
     var marks: [MarkSpec] = []
     var inlineContent: [LineSpec] = []
     var inlineCount = 0
+    /// The state of the commenting example to show in place of a patch.
+    var comments: DemoCommentState?
 
     private static func side(_ text: Substring, invalid: DemoError) throws -> DiffSide {
         switch text {
@@ -217,6 +223,9 @@ struct DemoOptions {
                 marks.append(try Self.markSpec(value, invalid: invalid))
             case "--inline-content":
                 inlineContent.append(try Self.lineSpec(value, invalid: invalid))
+            case "--comments":
+                guard let state = DemoCommentState(rawValue: value) else { throw invalid }
+                comments = state
             case "--inline-count":
                 guard let number = Int(value), (0...1_000).contains(number) else { throw invalid }
                 inlineCount = number
@@ -251,6 +260,10 @@ struct DemoOptions {
         }
         if command == .bench {
             guard inputs.count == 1 else { throw DemoError.usage("'bench' needs one patch") }
+        } else if comments != nil {
+            guard inputs.isEmpty, base == nil, baseDirectory == nil, output != nil else {
+                throw DemoError.usage("--comments shows its own patch and needs only --output")
+            }
         } else {
             guard !inputs.isEmpty, output != nil else { throw DemoError.usage("an input and --output are required") }
         }

@@ -9,7 +9,10 @@ swift_library(
     name = "DiffViewer",
     # Targets sharing this name can use each other's `package` declarations.
     package_name = "diff_viewer",
-    srcs = glob(["*.swift"]),
+    srcs = glob([
+        "*.swift",
+        "Commenting/*.swift",
+    ]),
     copts = [
         "-swift-version",
         "6",
@@ -20,5 +23,8 @@ swift_library(
         "//lib/swift/diff-viewer:__subpackages__",
         "//tools/boss/app-macos:__pkg__",
     ],
-    deps = ["//lib/swift/diff-viewer/Sources/DiffModel"],
+    deps = [
+        "//lib/swift/diff-viewer/Sources/DiffCommenting",
+        "//lib/swift/diff-viewer/Sources/DiffModel",
+    ],
 )

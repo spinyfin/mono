@@ -1,6 +1,6 @@
 # Diff viewer
 
-A native macOS diff viewer with no Boss dependency, built with Bazel for macOS 14. `DiffModel` reads diffs, `DiffViewer` draws them and `DiffHighlighting` colours them.
+A native macOS diff viewer with no Boss dependency, built with Bazel for macOS 14. `DiffModel` reads diffs, `DiffViewer` draws them, `DiffHighlighting` colours them and `DiffCommenting` holds the types a host uses to offer conversations on the lines. `//lib/swift/diff-viewer:no_boss_deps_test` fails if the viewer or its demo comes to depend on anything under `tools/boss`.
 
 ## DiffViewer
 
@@ -100,7 +100,7 @@ With annotations set, `a` and Shift-A move to the next or previous marked name (
 
 ### Picking lines and marks
 
-A host can let a reader pick one line or a range, and can put marks in the gutter. Both are keyed by `DiffLineAddress`; a range is a `DiffLineRange` with two addresses on one side of one file. No row index is exposed. The viewer knows only about picked lines and marks, not about comments or questions.
+A host can let a reader pick one line or a range, and can put marks in the gutter. Both are keyed by `DiffLineAddress`; a range is a `DiffLineRange` with two addresses on one side of one file. No row index is exposed. Picking and marks carry no meaning of their own; [commenting](#commenting) is built on them.
 
 ```swift
 struct Review: View {
@@ -185,6 +185,111 @@ done
 ```
 
 `bench` takes `--inline-count <n>` to insert that many example conversations spread over the patch, and records the count in its JSON report.
+
+### Commenting
+
+A host can offer conversations on the lines of a diff by giving the viewer a commenting backend. The viewer draws the writing box, the conversations, their gutter marks and the keys; the host decides what can be written, what it means and where it is kept. Without a backend nothing appears and the viewer behaves and performs as before.
+
+The value types and protocols are in `DiffCommenting`, which depends only on `DiffModel` and Foundation, so a backend can be written and tested without the views. `DiffViewer` does not re-export it: `import DiffCommenting`.
+
+```swift
+import DiffCommenting
+import DiffModel
+import DiffViewer
+import SwiftUI
+
+@MainActor
+final class Notes: DiffCommentBackend {
+    private var list: [DiffConversation] = []
+    private var listeners: [UUID: AsyncStream<[DiffConversation]>.Continuation] = [:]
+
+    func actions(for place: DiffCommentPlace) -> [DiffCommentAction] {
+        var actions = [DiffCommentAction(id: "note", title: "Note", symbol: "note.text",
+                                         placeholder: "Write a note")]
+        if place.range.side == .new {
+            actions.append(DiffCommentAction(id: "suggest", title: "Suggest", symbol: "pencil.line",
+                                             placeholder: "Why this is better",
+                                             collects: .messageAndEditedLines))
+        }
+        return actions
+    }
+
+    func conversations() -> AsyncStream<[DiffConversation]> {
+        AsyncStream { continuation in
+            let id = UUID()
+            listeners[id] = continuation
+            continuation.yield(list)
+            continuation.onTermination = { [weak self] _ in
+                Task { @MainActor in self?.listeners[id] = nil }
+            }
+        }
+    }
+
+    func submit(_ submission: DiffCommentSubmission) async throws {
+        let message = DiffCommentMessage(id: UUID().uuidString, author: "You", date: .now,
+                                         markdown: submission.message,
+                                         editedLines: submission.editedLines)
+        list.append(DiffConversation(id: UUID().uuidString, place: submission.place, messages: [message]))
+        listeners.values.forEach { $0.yield(list) }
+    }
+
+    func reply(_ text: String, to conversation: DiffConversation.ID) async throws {
+        // Add a message and yield the list again.
+    }
+}
+
+struct Review: View {
+    let document: DiffDocument
+    let notes: Notes
+
+    var body: some View {
+        DiffView(document: document, commenting: notes)
+    }
+}
+```
+
+In AppKit, assign `DiffNSView.commenting`. Commenting turns line picking on by itself; a `pickedRange` binding is still honoured.
+
+**Actions.** `actions(for:)` is asked for each picked place and returns the `DiffCommentAction`s offered there: an `id`, a `title`, an SF Symbol name, placeholder text, and what it `collects`. `.message` collects text. `.messageAndEditedLines` also gives the reader a copy of the picked lines to edit and shows the difference as a small diff. The viewer attaches no meaning to an action: it shows the titles and hands the chosen one back in the `DiffCommentSubmission`. Return one, two or more, vary them by file, side or line, or return none to offer no writing box there.
+
+**Conversations.** A `DiffConversation` has an `id`, a `DiffCommentPlace` (a `DiffLineRange` and the exact text of those lines when it was written), its `DiffCommentMessage`s (`author`, `date`, `markdown`, and `editedLines` for a message that proposes replacement lines), an optional `DiffConversationState` and `isResolved`. The state is a `label`, a `symbol` and a `tone` (`neutral`, `accent`, `positive`, `caution`, `critical`) that the host chooses; the viewer shows it as a badge and never decides it. A resolved conversation starts collapsed.
+
+**The backend.** `DiffCommentBackend` is main-actor bound. `conversations()` returns a stream of the whole current list: yield it once on subscription and again after every change. For text that arrives gradually, yield the list again as the message's `markdown` grows, with `isStreaming` set until it is complete. `submit(_:)` and `reply(_:to:)` are `async throws`: while one runs the box shows "Sending…", and if it throws, the text is kept, the error's description is shown under it and the button becomes "Retry". The viewer adds nothing to the list itself; a submitted message appears when the backend publishes it.
+
+Editing, deleting and resolving are optional. `operations(for:message:)` returns the `DiffCommentOperations` (`.edit`, `.delete`, `.resolve`) the backend supports for a message, or for the conversation when `message` is `nil`, so a host can allow editing only the reader's own messages. Controls for operations not returned are not shown. The default returns none, and the default `edit`, `delete` and `setResolved` throw `DiffCommentError.unsupported`.
+
+**Drafts.** Unsent text is saved on every change through a `DiffCommentDraftStore` (`drafts()`, `save(_:)`, `removeDraft(for:)`), keyed by what it is for: a place, a reply to a conversation, or an edit of a message. The default, `DiffCommentMemoryDrafts`, lasts as long as the view. Pass `commentDrafts:` to `DiffView`, or set `DiffNSView.commentDrafts`, to keep them across launches. Picking somewhere else leaves a ✎ mark on the lines with a draft; picking them again brings the text back. A draft is removed when it is sent or cancelled.
+
+**Missing places.** A conversation is shown under the last line of its place when those lines are in the diff with the same text. When they are not, it goes in a list at the end of that file, with its original lines, and can still be read and replied to. The viewer never guesses a new place. A host that knows where the lines went publishes the conversation again with a new `place`.
+
+A place outside the hunks is compared with the file's contents. Until a `DiffContentProvider` has supplied them, the place is unknown and the conversation waits; it appears once the hidden context around it is expanded. When the contents cannot be had (no provider, or the fetch failed), the conversation is listed as missing, so none is silently dropped. This differs from [inline content](#inline-content), which stays unknown in that case. Conversations for a file that is not in the document are not shown, and a file with no lines to draw, such as a binary file, shows no list.
+
+**Drawing messages.** Message text is drawn as Markdown. Pass `commentMessage:` to `DiffView`, or set `DiffNSView.commentMessageContent`, to draw the body of a message yourself; the viewer still draws the author, time and controls. Colours and fonts come from the viewer's `DiffTheme`, which gains `commentAccent` and `commentCaution`.
+
+**Marks and ids.** Each placed conversation has a gutter mark with its message count (● open, ✓ resolved); clicking it collapses or reopens the conversation. The viewer's own marks and inline items use ids beginning `diff-comment/`; a host's `marks` and `inlineContent` are kept beside them and must not use that prefix.
+
+The keys add:
+
+| Keys     | Action                                                                          |
+| -------- | ------------------------------------------------------------------------------- |
+| `c`      | Write on the picked lines, picking the current line if nothing is picked        |
+| `t`, `T` | Go to the next or previous conversation, wrapping at the ends                   |
+| `o`      | Collapse or reopen the current conversation                                     |
+| `r`      | Reply to the current conversation                                               |
+| ⌘Return  | In a writing box, send                                                          |
+| ⌘1 … ⌘9  | In a writing box, choose that action                                            |
+| Escape   | In a writing box, return to the diff; again, clear the pick (the draft is kept) |
+
+VoiceOver reads a conversation's mark after its line ("Conversation, 2 messages", then the state), a writing box as "Write on" and its lines, each line of an edited copy as unchanged, removed or added, and a send that failed as "Not sent" with the error.
+
+The demo has a commenting example with an in-memory backend and three actions, "Note", "Suggest" (which collects edited lines, on the new side only) and "Flag". It shows its own patch, so it needs only `--output`:
+
+```sh
+bazel run //lib/swift/diff-viewer/Demo:diff_viewer_demo -- \
+    capture --comments conversation --output conversation.png
+```
+
+`--comments` takes `compose`, `suggest`, `sending`, `failed`, `draft`, `conversation`, `streaming`, `reply`, `collapsed` or `missing`, with `--mode`, `--appearance`, `--size` and `--scale` as usual.
 
 ### Initial code context
 

@@ -24,14 +24,14 @@ extension DiffNSView: NSUserInterfaceValidations {
             case "-": return resetCurrentFileContext()
             case " ": return scrollPage(forward: !event.modifierFlags.contains(.shift))
             case "\u{1b}" where pickedRange != nil: return clearPickedRange()
-            case "j" where linePickingEnabled: return moveLineCursor(forward: true)
-            case "k" where linePickingEnabled: return moveLineCursor(forward: false)
-            case "s" where linePickingEnabled && model?.mode == .sideBySide: return toggleLineCursorSide()
-            case "x" where linePickingEnabled: return pickCurrentLine()
-            case "X" where linePickingEnabled: return extendPickedRange()
-            case "m" where !marks.isEmpty: return showMark(forward: true)
-            case "M" where !marks.isEmpty: return showMark(forward: false)
-            default: if handleAnnotationKey(characters) { return }
+            case "j" where picksLines: return moveLineCursor(forward: true)
+            case "k" where picksLines: return moveLineCursor(forward: false)
+            case "s" where picksLines && model?.mode == .sideBySide: return toggleLineCursorSide()
+            case "x" where picksLines: return pickCurrentLine()
+            case "X" where picksLines: return extendPickedRange()
+            case "m" where !allMarks.isEmpty: return showMark(forward: true)
+            case "M" where !allMarks.isEmpty: return showMark(forward: false)
+            default: if handleCommentKey(characters) || handleAnnotationKey(characters) { return }
             }
         }
         // Arrows, paging keys, Home and End are turned into the commands below;
@@ -426,7 +426,7 @@ extension DiffNSView: NSUserInterfaceValidations {
         }
     }
 
-    private func pickCurrentLine() {
+    func pickCurrentLine() {
         guard let address = currentLineAddress(side: nil) else { return }
         lineCursor = address
         canvas.pick(address, extending: false)
@@ -487,23 +487,45 @@ extension DiffNSView: NSUserInterfaceValidations {
     }
 
     func showMark(forward: Bool) {
-        guard let model, !marks.isEmpty else { return }
+        showMark(forward: forward, among: allMarks)
+    }
+
+    /// Scrolls to the mark after or before the current place, wrapping round,
+    /// and returns it.
+    @discardableResult
+    func showMark(forward: Bool, among marks: [DiffLineMark]) -> DiffLineMark? {
+        guard let model, !marks.isEmpty else { return nil }
         var collapsedRows: [Int: DiffFileRows] = [:]
-        let ordered = marks.compactMap { mark -> (key: MarkKey, address: DiffLineAddress)? in
-            markKey(mark.address, in: model, collapsedRows: &collapsedRows).map { ($0, mark.address) }
+        let ordered = marks.compactMap { mark -> (key: MarkKey, mark: DiffLineMark)? in
+            markKey(mark.address, in: model, collapsedRows: &collapsedRows).map { ($0, mark) }
         }.sorted { $0.key < $1.key }
-        guard !ordered.isEmpty else { return }
+        guard !ordered.isEmpty else { return nil }
         let current = currentMarkKey(in: model, collapsedRows: &collapsedRows)
-        let target: (key: MarkKey, address: DiffLineAddress)?
+        let target: (key: MarkKey, mark: DiffLineMark)?
         if forward {
             target = ordered.first { entry in current.map { entry.key > $0 } ?? true } ?? ordered.first
         } else {
             target = ordered.last { entry in current.map { entry.key < $0 } ?? true } ?? ordered.last
         }
-        guard let target else { return }
-        scroll(to: target.address)
-        guard let currentModel = self.model, let position = currentModel.position(of: target.address) else { return }
-        markCursor = (target.address, clamped(currentModel.offset(of: position) - currentModel.metrics.fileHeaderHeight))
+        guard let target else { return nil }
+        show(mark: target.mark)
+        return target.mark
+    }
+
+    /// Puts a mark's line at the top and makes it the place `m` continues from.
+    func show(mark: DiffLineMark) {
+        scroll(to: mark.address)
+        guard let currentModel = self.model, let position = currentModel.position(of: mark.address) else { return }
+        markCursor = (mark.address, clamped(currentModel.offset(of: position) - currentModel.metrics.fileHeaderHeight))
+    }
+
+    /// `marks` in reading order. A mark on a line that is not shown is left out.
+    func orderedMarks(_ marks: [DiffLineMark]) -> [DiffLineMark] {
+        guard let model else { return [] }
+        var collapsedRows: [Int: DiffFileRows] = [:]
+        return marks.compactMap { mark -> (key: MarkKey, mark: DiffLineMark)? in
+            markKey(mark.address, in: model, collapsedRows: &collapsedRows).map { ($0, mark) }
+        }.sorted { $0.key < $1.key }.map(\.mark)
     }
 
     // MARK: Scrolling

@@ -78,6 +78,15 @@ capture expand-all "$TEST_TMPDIR/expand-old.txt" "$TEST_TMPDIR/expand-new.txt" -
 expect_different expand-closed expand-step
 expect_different expand-closed expand-all
 
+# The commenting example brings its own patch and backend.
+for state in compose failed conversation missing; do
+    capture "comments-$state" --comments "$state"
+done
+capture comments-side-by-side --comments conversation --mode side-by-side
+expect_different comments-compose comments-failed
+expect_different comments-conversation comments-missing
+expect_different comments-conversation comments-side-by-side
+
 # Each section of the report must be there. Its times are not checked.
 expect_keys() {
     local report=$1

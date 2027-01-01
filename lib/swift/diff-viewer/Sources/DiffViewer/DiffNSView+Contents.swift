@@ -71,17 +71,20 @@ extension DiffNSView {
         case let .computed(file, document, columns):
             show(computed: document, inFile: file, columns: columns)
         case let .rejected(file):
+            contextGaveUp.insert(file)
             mutateLayoutKeepingPlace(file: file, isBackgroundContextUpdate: true) { $0.rejectContents(ofFile: file) }
             stickyHeader.needsDisplay = true
         case let .contextLoading(file):
             mutateLayoutKeepingPlace(file: file, isBackgroundContextUpdate: true) { $0.setContextLoading(file: file) }
         case let .context(file, contents, windows):
             let opening = !canvas.displayedFiles.contains(file)
+            contextGaveUp.remove(file)
             mutateLayoutKeepingPlace(file: file, isBackgroundContextUpdate: true) {
                 $0.setContextContents(contents, ofFile: file, windows: windows, opening: opening)
             }
             stickyHeader.needsDisplay = true
         case let .contextUnavailable(file):
+            contextGaveUp.insert(file)
             mutateLayoutKeepingPlace(file: file, isBackgroundContextUpdate: true) { $0.clearContext(ofFile: file) }
         }
     }

@@ -98,6 +98,8 @@ final class SyntaxStore {
     private let document: DiffDocument
     private let highlighter: (any SyntaxHighlighting)?
     private let contents: (any DiffContentProvider)?
+    /// True when a host supplies the contents this document lacks.
+    var fetchesContents: Bool { contents != nil }
     private var records: [Int: Record] = [:]
     private let colors = SyntaxSpanCache()
     /// The files wanted now, most urgent first.
