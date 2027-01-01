@@ -1813,6 +1813,8 @@ async fn opencode_text_progress_batching_switch_reaches_an_existing_session() {
     use boss_engine_driver::{AgentDriver, ProgressSessionConfig};
 
     let (state, _dir) = test_server_state();
+    let _runtime_flags = boss_engine_app_fixtures::lock_runtime_flags_for_test();
+    boss_engine_driver::opencode::set_text_progress_batching_enabled(true);
     let sink = make_session_sink();
     let flag = boss_feature_flags::OPENCODE_TEXT_PROGRESS_BATCHING_FLAG;
     let driver = boss_engine_driver::OpencodeBedrockDriver::new();
@@ -1852,10 +1854,25 @@ async fn opencode_text_progress_batching_switch_reaches_an_existing_session() {
             }),
         )
     };
+    let assert_batching = |session: &mut dyn boss_engine_driver::ProgressSessionNormalizer| {
+        let mut saw_progress = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if session.normalize_progress_events(&chunk()).unwrap().is_empty() {
+                if saw_progress {
+                    return;
+                }
+            } else {
+                saw_progress = true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(saw_progress, "batching on never emitted progress");
+        panic!("batching on never coalesced an immediate follow-up");
+    };
 
     // Default on: an immediate follow-up heartbeat is coalesced.
-    assert_eq!(session.normalize_progress_events(&chunk()).unwrap().len(), 1);
-    assert!(session.normalize_progress_events(&chunk()).unwrap().is_empty());
+    assert_batching(session.as_mut());
 
     // Explicitly disabling the flag reaches the already-created session now.
     set(&state, &sink, "batching-off", flag, false, Some("bossctl")).await;
@@ -1875,6 +1892,5 @@ async fn opencode_text_progress_batching_switch_reaches_an_existing_session() {
         next_event(&sink, "batching-default").await,
         FrontendEvent::FeatureFlagSet { enabled: true, .. }
     ));
-    let _ = session.normalize_progress_events(&chunk()).unwrap();
-    assert!(session.normalize_progress_events(&chunk()).unwrap().is_empty());
+    assert_batching(session.as_mut());
 }

@@ -2,7 +2,7 @@
 //! worker/proposal/runtime helper-trait adapters.
 
 use std::ops::Deref;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::Result;
 use boss_engine_app::app::test_api::{
@@ -19,6 +19,14 @@ use tokio::net::UnixStream;
 /// adding fixture-recipe crates to `boss_engine_app`.
 #[derive(Clone)]
 pub struct TestServer(InnerTestServer);
+
+static RUNTIME_FLAGS_LOCK: Mutex<()> = Mutex::new(());
+
+pub fn lock_runtime_flags_for_test() -> MutexGuard<'static, ()> {
+    RUNTIME_FLAGS_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 impl Deref for TestServer {
     type Target = InnerTestServer;
@@ -58,6 +66,7 @@ impl TestServer {
             .run_cost_capture
             .get_or_insert_with(|| Arc::new(boss_engine_runtime::run_cost::RunCostCapture::new()));
         let cfg = crate::service_adapters::config_at(temp.path());
+        let _runtime_flags = lock_runtime_flags_for_test();
         let inner = InnerTestServer::from_config_with_credentials(cfg, None, None, overrides, credentials).unwrap();
         (Self(inner), temp)
     }
@@ -75,6 +84,7 @@ impl TestServer {
         app_pid: Option<libc::pid_t>,
         overrides: ServerStateOverrides,
     ) -> Self {
+        let _runtime_flags = lock_runtime_flags_for_test();
         let inner =
             InnerTestServer::from_config_with_credentials(cfg, app_pid, None, overrides, test_credentials()).unwrap();
         Self(inner)
@@ -86,12 +96,14 @@ impl TestServer {
         control_token: Option<Arc<String>>,
         overrides: ServerStateOverrides,
     ) -> Result<Self> {
+        let _runtime_flags = lock_runtime_flags_for_test();
         let inner =
             InnerTestServer::from_config_with_credentials(cfg, app_pid, control_token, overrides, test_credentials())?;
         Ok(Self(inner))
     }
 
     pub fn try_from_config(cfg: Arc<RuntimeConfig>) -> Result<Self> {
+        let _runtime_flags = lock_runtime_flags_for_test();
         let inner = InnerTestServer::from_config_with_credentials(
             cfg,
             None,
@@ -118,6 +130,7 @@ impl TestServer {
         overrides: ServerStateOverrides,
         credentials: Credentials,
     ) -> Result<Arc<Self>> {
+        let _runtime_flags = lock_runtime_flags_for_test();
         let inner = InnerTestServer::from_config_with_credentials(cfg, app_pid, control_token, overrides, credentials)?;
         Ok(Arc::new(Self(inner)))
     }

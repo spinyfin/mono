@@ -35,9 +35,9 @@ pub use proposal_support::{proposal_fixtures, proposal_prelude, proposal_probes,
 pub use test_server::{
     TestServer, attach_coordinator_to_registered_app, coordinator_chat, coordinator_handoff, coordinator_history,
     deliver_authorization, fakes_pr_detector_overrides, forward_chat_service_events, handle_frontend_connection,
-    maybe_rotate_coordinator_for_context_size_at, serve_frontend_connection, sessions, source_collector_overrides,
-    spawn_startup_history_import, test_credentials, test_server_state, test_server_state_with_credentials,
-    test_server_state_with_fakes, test_server_state_with_fakes_and_pr_detector,
+    lock_runtime_flags_for_test, maybe_rotate_coordinator_for_context_size_at, serve_frontend_connection, sessions,
+    source_collector_overrides, spawn_startup_history_import, test_credentials, test_server_state,
+    test_server_state_with_credentials, test_server_state_with_fakes, test_server_state_with_fakes_and_pr_detector,
     test_server_state_with_fakes_pr_detector_and_verifier, test_server_state_with_flag_registries,
     test_server_state_with_overrides, test_server_state_with_pr_state_checker, test_server_state_with_source_collector,
 };
