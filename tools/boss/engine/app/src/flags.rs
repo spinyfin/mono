@@ -3,17 +3,29 @@
 use std::sync::LazyLock;
 
 use boss_feature_flags::{
-    ExperimentSpec, FeatureFlagSpec, FlagDeclaration, FlagKind, RetiredExperiment, RouteTrialSpec,
+    ExperimentSpec, FeatureFlagSpec, FlagDate, FlagDeclaration, FlagKind, KillSwitch, RetiredExperiment, RouteTrialSpec,
 };
 
 boss_feature_flags::declare_flags! {
-    pub const HUMAN_TASK_PLACEMENT: boss_feature_flags::KillSwitch = boss_feature_flags::KillSwitch {
+    pub const HUMAN_TASK_PLACEMENT: KillSwitch = KillSwitch {
         name: "human_task_placement",
         category: "coordinator",
         description: "Place unfinished, unparked human-driven root tasks with no unfinished dependency in Review > Needs Attention and refuse dragging them to Doing or Backlog. Default on; turn off to restore previous placement and drag behaviour.",
         default_enabled: true,
         capability_id: None,
-        added_on: boss_feature_flags::FlagDate::new(2026, 12, 31),
+        added_on: FlagDate::new(2026, 12, 31),
+    };
+    /// Automatically create a revision (or chore) for each document comment
+    /// classified as a revision. Off leaves classified revision comments waiting
+    /// for an explicit Revise or Retry click; review-guide comments always
+    /// accumulate for Revise PR.
+    pub const AUTO_COMMENT_REVISION: KillSwitch = KillSwitch {
+        name: "auto_comment_revision",
+        category: "comments",
+        description: "Automatically create a revision (or chore) for each document comment classified as a revision. DEFAULT ON. Kill switch: set false to leave classified revision comments waiting for an explicit Revise or Retry click; review-guide comments always accumulate for Revise PR.",
+        default_enabled: true,
+        capability_id: None,
+        added_on: FlagDate::new(2026, 12, 31),
     };
 }
 

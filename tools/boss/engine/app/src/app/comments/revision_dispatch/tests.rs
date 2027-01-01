@@ -149,7 +149,7 @@ async fn auto_comment_revision_flag_gates_auto_dispatch_but_keeps_explicit_revis
 
     server_state
         .feature_flags
-        .set(boss_feature_flags::AUTO_COMMENT_REVISION_FLAG, false)
+        .set(crate::flags::AUTO_COMMENT_REVISION.name, false)
         .unwrap();
     let tasks_before = work_db.list_tasks(&product_id, None, None, true).unwrap().len();
     dispatch_auto_comment_revision(
@@ -213,7 +213,7 @@ async fn auto_comment_revision_flag_gates_auto_dispatch_but_keeps_explicit_revis
     // With the flag back on, automatic dispatch creates a revision.
     server_state
         .feature_flags
-        .set(boss_feature_flags::AUTO_COMMENT_REVISION_FLAG, true)
+        .set(crate::flags::AUTO_COMMENT_REVISION.name, true)
         .unwrap();
     let comment_on = work_db
         .create_comment(CreateCommentInput {

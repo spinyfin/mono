@@ -1058,7 +1058,7 @@ pub(super) async fn handle_comments_banner_state(ctx: Dispatch, req: rpc::Commen
         Ok(mut state) => {
             state.auto_revise_enabled = server_state
                 .feature_flags
-                .is_enabled(boss_feature_flags::AUTO_COMMENT_REVISION_FLAG);
+                .is_enabled(&crate::flags::AUTO_COMMENT_REVISION);
             send_response_with_revision(
                 &sink,
                 &request_id,

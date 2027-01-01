@@ -26,7 +26,7 @@ pub(super) async fn dispatch_auto_comment_revision(
     }
     if !server_state
         .feature_flags
-        .is_enabled(boss_feature_flags::AUTO_COMMENT_REVISION_FLAG)
+        .is_enabled(&crate::flags::AUTO_COMMENT_REVISION)
     {
         tracing::debug!(
             comment_id = %comment.id,
@@ -205,7 +205,7 @@ pub(in crate::app) async fn handle_comments_revise_doc(ctx: Dispatch, req: rpc::
 pub(in crate::app) fn flag_interrupted_on_startup(server_state: &Arc<ServerState>) {
     let auto_revise_enabled = server_state
         .feature_flags
-        .is_enabled(boss_feature_flags::AUTO_COMMENT_REVISION_FLAG);
+        .is_enabled(&crate::flags::AUTO_COMMENT_REVISION);
     if let Err(err) = server_state
         .work_db
         .flag_interrupted_revision_comments_on_startup(auto_revise_enabled)
