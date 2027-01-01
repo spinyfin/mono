@@ -284,15 +284,6 @@ enum StepRunState: Codable, Equatable, Sendable {
             false
         }
     }
-
-    var isUrgentProblemOrApproval: Bool {
-        switch self {
-        case .needsApproval, .regressed, .checkFailed, .agentStuck:
-            true
-        default:
-            false
-        }
-    }
 }
 
 enum EffectiveStepCategory: Equatable, Sendable {

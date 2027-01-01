@@ -49,8 +49,6 @@ enum RunbookTheme {
 
     // Standard Boss macOS text scale (13pt system body, 15pt title3, 11pt caption).
     static let titleFont = Font.title3.weight(.semibold)
-    static let sectionFont = Font.headline
-    static let stepTitleFont = Font.body.weight(.medium)
     static let proseFont = Font.body
     static let metaFont = Font.caption
     static let badgeFont = Font.caption.weight(.semibold)

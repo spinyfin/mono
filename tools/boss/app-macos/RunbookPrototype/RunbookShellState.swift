@@ -101,10 +101,18 @@ final class RunbookShellHook {
 
         if [[ -o interactive && -n $_runbook_events ]]; then
           _runbook_emit() { print -r -- $1 >>| $_runbook_events }
+          # `vared` and `select` also run the line editor, inside a running command: report nothing.
           _runbook_line_init() {
-            if [[ $CONTEXT == cont ]]; then _runbook_emit continuation; else _runbook_emit prompt; fi
+            case $CONTEXT in
+              start) _runbook_emit prompt ;;
+              cont) _runbook_emit continuation ;;
+            esac
           }
-          _runbook_line_finish() { _runbook_emit submitted }
+          _runbook_line_finish() {
+            case $CONTEXT in
+              start|cont) _runbook_emit submitted ;;
+            esac
+          }
           _runbook_preexec() { typeset -g _runbook_ran=1; _runbook_emit running }
           _runbook_precmd() {
             local command_status=$?

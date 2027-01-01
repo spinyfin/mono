@@ -103,8 +103,12 @@ struct StagedCommandNotice: Equatable, Sendable {
     let snippetLabel: String
     let lines: [String]
     let placeholders: [String]
+    /// False for the remote session command, which belongs to the runbook rather than a step.
+    var checksStep = true
     /// Lines already typed at the prompt.
     var typedCount = 0
+    /// Whether the first line went into a running program (a remote session) rather than the shell.
+    var startedInProgram = false
     /// Why the next line is waiting for the owner's go-ahead, if it is.
     var confirmation: String?
     var readinessRefused = false
@@ -150,7 +154,7 @@ final class RunbookTerminalController: ObservableObject {
     @Published private(set) var currentWorkingDirectory: String
     @Published private(set) var shellTitle: String = "Login shell"
     @Published private(set) var shell = ShellStateTracker()
-    @Published var stagedNotice: StagedCommandNotice?
+    @Published private(set) var stagedNotice: StagedCommandNotice?
     @Published var selectionPreview: SelectionQuestionPreview?
     @Published var transientHint: String?
     @Published var surfaceError: String?
@@ -161,7 +165,10 @@ final class RunbookTerminalController: ObservableObject {
 
     private var hostView: RunbookGhosttyHostView?
     private var monitorTimer: Timer?
+    /// The step whose command was last actually typed into the terminal.
     private var armedStepIDForAutoCheck: String?
+    /// Steps with a multi-line command only partly typed. A successful exit cannot check these.
+    private var unfinishedStepIDs: Set<String> = []
     private var pendingStageWork: Task<Void, Never>?
     private var shellHook: RunbookShellHook?
     private var surfaceStarted = false
@@ -234,6 +241,7 @@ final class RunbookTerminalController: ObservableObject {
 
         shell = ShellStateTracker()
         lastTypedPromptSerial = nil
+        armedStepIDForAutoCheck = nil
         shellHook = try? RunbookShellHook()
         let view = RunbookGhosttyHostView(
             workingDirectory: startingDirectory,
@@ -258,6 +266,7 @@ final class RunbookTerminalController: ObservableObject {
         }
         view.onShellExited = { [weak self] in
             self?.surfaceStarted = false
+            self?.armedStepIDForAutoCheck = nil
             self?.transientHint = "Shell exited — hide and reopen Terminal to start a fresh login shell."
             self?.hostView?.tearDown()
             self?.hostView = nil
@@ -271,26 +280,27 @@ final class RunbookTerminalController: ObservableObject {
     /// Opens the terminal (if hidden) and types the first line of `rawCommand` WITHOUT pressing Return.
     @discardableResult
     func putInTerminal(rawCommand: String, label: String, for step: RunbookStepDefinition) -> TerminalStagePlan {
-        let plan = stage(rawCommand: rawCommand, label: label, for: step)
-        armedStepIDForAutoCheck = step.id
-        return plan
+        stage(rawCommand: rawCommand, label: label, for: step, checksStep: true)
     }
 
     /// Types the remote machine session command (e.g. `ssh bduff@horza`) without running it. No
     /// step is armed: the session belongs to the runbook, not to one step.
     @discardableResult
     func prepareRemoteSession(_ spec: RemoteHostSessionSpec, currentStep: RunbookStepDefinition) -> TerminalStagePlan {
-        armedStepIDForAutoCheck = nil
-        return stage(rawCommand: spec.sshCommand, label: "Session to \(spec.hostName)", for: currentStep)
+        stage(rawCommand: spec.sshCommand, label: "Session to \(spec.hostName)", for: currentStep, checksStep: false)
     }
 
-    private func stage(rawCommand: String, label: String, for step: RunbookStepDefinition) -> TerminalStagePlan {
+    private func stage(
+        rawCommand: String, label: String, for step: RunbookStepDefinition, checksStep: Bool
+    ) -> TerminalStagePlan {
         let plan = TerminalStagePlan.make(for: rawCommand)
         if !isOpen {
             isOpen = true
         }
         transientHint = plan.refusal
         pendingStageWork?.cancel()
+        // A new staging abandons whatever was left of a partly typed command.
+        disarmIfUnfinished()
         guard !plan.lines.isEmpty else {
             stagedNotice = nil
             return plan
@@ -300,10 +310,30 @@ final class RunbookTerminalController: ObservableObject {
             stepCode: step.code,
             snippetLabel: label,
             lines: plan.lines,
-            placeholders: plan.placeholdersToFillIn
+            placeholders: plan.placeholdersToFillIn,
+            checksStep: checksStep
         )
         requestNextLine()
         return plan
+    }
+
+    func dismissStagedNotice() {
+        pendingStageWork?.cancel()
+        disarmIfUnfinished()
+        stagedNotice = nil
+    }
+
+    /// Forgets everything staged, including which steps are partly typed.
+    func resetStaging() {
+        dismissStagedNotice()
+        armedStepIDForAutoCheck = nil
+        unfinishedStepIDs = []
+    }
+
+    private func disarmIfUnfinished() {
+        if let armed = armedStepIDForAutoCheck, unfinishedStepIDs.contains(armed) {
+            armedStepIDForAutoCheck = nil
+        }
     }
 
     /// Types the next line once the shell reports a prompt for it; otherwise asks first.
@@ -370,12 +400,32 @@ final class RunbookTerminalController: ObservableObject {
                 hostView?.stageTextWithoutReturn(line)
             }
         }
+        if notice.typedCount == 0 {
+            notice.startedInProgram = shell.state == .running
+        }
+        // A later line typed while the previous one is still running at the shell: the next exit
+        // status belongs to that earlier line, so it cannot stand for the whole command.
+        let overtakesRunningLine = shell.state == .running && notice.typedCount > 0 && !notice.startedInProgram
         notice.typedCount += 1
+        armStepCheck(for: notice, overtakesRunningLine: overtakesRunningLine)
         notice.typedAtPrompt = shell.promptSerial
         lastTypedPromptSerial = shell.promptSerial
         notice.confirmation = nil
         transientHint = nil
         stagedNotice = notice
+    }
+
+    private func armStepCheck(for notice: StagedCommandNotice, overtakesRunningLine: Bool) {
+        guard notice.checksStep else {
+            armedStepIDForAutoCheck = nil
+            return
+        }
+        if notice.hasNextLine || overtakesRunningLine {
+            unfinishedStepIDs.insert(notice.stepID)
+        } else {
+            unfinishedStepIDs.remove(notice.stepID)
+        }
+        armedStepIDForAutoCheck = overtakesRunningLine ? nil : notice.stepID
     }
 
     func requestAskAboutCurrentSelection() {
@@ -436,15 +486,37 @@ final class RunbookTerminalController: ObservableObject {
         }
     }
 
+    /// Attributes a finished command to a step. The shell reports no command text, so only a step
+    /// whose command was typed here can be failed; success may also check the selected step.
     private func notifyCommandFinished() {
-        let armed = armedStepIDForAutoCheck
-        armedStepIDForAutoCheck = nil
-        guard autoCheckOnCommandFinish, let stepID = armed ?? onActiveStepLookup?().id else { return }
         guard let exitCode = shell.lastExitCode else { return }
-        transientHint = exitCode == 0
-            ? "Command succeeded (exit code 0). Step checks are simulated."
-            : "Command failed with exit code \(exitCode). No simulated check ran."
-        onAutoCheckStepRequested?(stepID, exitCode)
+        let armed = armedStepIDForAutoCheck
+        if exitCode != 0 {
+            armedStepIDForAutoCheck = nil
+            // Do not offer the rest of a command whose earlier line failed.
+            if let notice = stagedNotice, notice.stepID == armed, notice.typedCount > 0, notice.hasNextLine {
+                stagedNotice = nil
+            }
+            guard autoCheckOnCommandFinish else { return }
+            transientHint = armed == nil
+                ? "Command failed with exit code \(exitCode). No step was changed."
+                : "Command failed with exit code \(exitCode). No simulated check ran."
+            if let armed {
+                onAutoCheckStepRequested?(armed, exitCode)
+            }
+            return
+        }
+        // The selected-step fallback never applies while a command is still waiting to be typed.
+        let fallback = stagedNotice?.hasNextLine == true ? nil : onActiveStepLookup?().id
+        let target = armed ?? fallback
+        if let target, !unfinishedStepIDs.contains(target) {
+            armedStepIDForAutoCheck = nil
+            guard autoCheckOnCommandFinish else { return }
+            transientHint = "Command succeeded (exit code 0). Step checks are simulated."
+            onAutoCheckStepRequested?(target, exitCode)
+        } else if autoCheckOnCommandFinish {
+            transientHint = "Command succeeded (exit code 0). No step was checked: its command has not all run."
+        }
     }
 
     func tearDownForTermination() {

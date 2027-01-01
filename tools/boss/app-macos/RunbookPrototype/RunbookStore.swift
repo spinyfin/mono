@@ -384,7 +384,7 @@ final class RunbookStore: ObservableObject {
         terminal.isOpen = false
         terminal.placementOverride = nil
         terminal.autoCheckOnCommandFinish = true
-        terminal.stagedNotice = nil
+        terminal.resetStaging()
         terminal.selectionPreview = nil
         sessionsByRunbook = Self.defaultSessions()
         suppressPersistence = false
@@ -581,8 +581,15 @@ final class RunbookStore: ObservableObject {
         guard step.prerequisiteIDs.allSatisfy({ stepState($0, in: targetID).isSatisfied }) else { return }
 
         guard exitCode == 0 else {
+            let stillFailing: Bool
+            switch stepState(stepID, in: targetID) {
+            // A regressed step keeps its record of when it was true; the hint shows the exit code.
+            case .regressed: return
+            case .checkFailed: stillFailing = true
+            default: stillFailing = false
+            }
             updateStepState(stepID, in: targetID, to: .checkFailed(
-                at: Date(), stillFailing: true,
+                at: Date(), stillFailing: stillFailing,
                 reason: "Terminal command failed with exit code \(exitCode). Step remains open; no simulated check ran.",
                 source: "Terminal exit status"))
             return

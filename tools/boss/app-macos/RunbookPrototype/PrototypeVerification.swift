@@ -12,6 +12,7 @@ enum PrototypeVerification {
         try await verifyApprovalNotNowApproveStuckHandbackAndWave()
         try await verifyTerminalStagingAutoCheckPrivacyAndCloseGuard()
         try await verifyShellThatNeverReportsRefusesTyping()
+        try await verifyOnlyAWholeTypedCommandDecidesItsStep()
         try await verifyShellHookAgainstRealZsh()
         try await verifyTerminalNeverOverwritesApprovalAndStopHolds()
         try await verifyWaveResumesAfterOwnerStartedAgent()
@@ -196,6 +197,8 @@ enum PrototypeVerification {
         try expect(!store.terminal.isOpen, "Terminal starts closed until wanted")
         try expect(!store.stepState("cluster-secrets").isCheckedTruth, "S7 starts waiting on owner in Situation 2")
 
+        store.terminal.emitOverride = { _ in }
+        store.terminal.applyShellEvent("prompt")
         let plan = store.terminal.putInTerminal(
             rawCommand: "base64 -i <path-to-exported-cert.p12> | pbcopy\n",
             label: "Encode .p12",
@@ -206,13 +209,12 @@ enum PrototypeVerification {
         try expect(!store.stepState("cluster-secrets").isCheckedTruth, "Staging alone must not mark step checked")
 
         // 3. A finished command auto-checks S7.
-        store.terminal.applyShellEvent("prompt")
         store.terminal.applyShellEvent("submitted")
         store.terminal.applyShellEvent("running")
         try expect(store.terminal.shouldConfirmWindowClose, "Window close must ask first while a command is running")
         store.terminal.applyShellEvent("finished:23")
         try await Task.sleep(for: .milliseconds(50))
-        guard case .checkFailed(_, _, let failure, _) = store.stepState("cluster-secrets") else {
+        guard case .checkFailed(_, false, let failure, _) = store.stepState("cluster-secrets") else {
             throw PrototypeError("Failed command must leave its step open")
         }
         try expect(failure.contains("23"), "Command failure must show the exit code")
@@ -309,6 +311,75 @@ enum PrototypeVerification {
         terminal.typeNextLine()
         try expect(emitted.isEmpty && terminal.stagedNotice?.readinessRefused == true,
                    "Even a direct typing request must not bypass missing prompt readiness")
+    }
+
+    private static func verifyOnlyAWholeTypedCommandDecidesItsStep() async throws {
+        let store = RunbookStore(delayScale: 0, autoAdvanceInitialAgent: false)
+        store.selectRunbook(TestFlightFixture.runbookID)
+        store.selectSituation(.halfDone)
+        store.selectStep("cluster-secrets")
+        let step = store.selectedStep
+        let terminal = store.terminal
+        var emitted: [String] = []
+        terminal.emitOverride = { emitted.append($0) }
+        terminal.applyShellEvent("prompt")
+
+        func finish(_ code: Int) async throws {
+            for event in ["submitted", "running", "finished:\(code)", "prompt"] {
+                terminal.applyShellEvent(Substring(event))
+            }
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        func put() {
+            terminal.putInTerminal(rawCommand: "NAME=ci\nmake-it", label: "Two lines", for: step)
+        }
+
+        let before = store.stepState(step.id)
+        try await finish(1)
+        try expect(store.stepState(step.id) == before, "An unrelated failure must leave the selected step unchanged")
+
+        // A busy shell: the command waits for the owner, so the program's exit is not the step's.
+        terminal.applyShellEvent("running")
+        put()
+        for code in [1, 0] {
+            try await finish(code)
+            try expect(emitted.isEmpty && store.stepState(step.id) == before,
+                       "A command still waiting to be typed must not receive an exit status")
+        }
+
+        terminal.dismissStagedNotice()
+        put()
+        try await finish(0)
+        try expect(store.stepState(step.id) == before, "Line 1 of 2 succeeding must leave the step open")
+        terminal.dismissStagedNotice()
+        try await finish(0)
+        try expect(store.stepState(step.id) == before, "Dismissing part-way must not let a later command tick the step")
+
+        put()
+        try await finish(0)
+        terminal.requestNextLine()
+        try await finish(2)
+        guard case .checkFailed(_, false, _, _) = store.stepState(step.id) else {
+            throw PrototypeError("A failing line 2 must keep the step open")
+        }
+
+        put()
+        try await finish(0)
+        terminal.requestNextLine()
+        try await finish(0)
+        try expect(store.stepState(step.id).isCheckedTruth, "A successful last line must tick the step")
+
+        store.selectSituation(.failedAndRegressed)
+        guard let regressed = store.activeRunbook.steps.first(where: {
+            if case .regressed = store.stepState($0.id) { return $0.checkSpec.isAutomatic }
+            return false
+        }) else {
+            throw PrototypeError("Expected a regressed step in the fixture")
+        }
+        let history = store.stepState(regressed.id)
+        terminal.putInTerminal(rawCommand: "make-it", label: "One line", for: regressed)
+        try await finish(1)
+        try expect(store.stepState(regressed.id) == history, "A failed command must not replace a regression's record")
     }
 
     private static func verifyTerminalNeverOverwritesApprovalAndStopHolds() async throws {
@@ -473,7 +544,11 @@ enum PrototypeVerification {
                    "Neither line of a multiline command may run without Return")
         // Clear the staged line using the owner's normal line-editor action.
         type("\u{15}")
-        terminal.stagedNotice = nil
+        // The first line was never run, so re-stage a whole command to leave nothing partly typed.
+        terminal.putInTerminal(rawCommand: "true", label: "Reset", for: TestFlightFixture.definition.steps[0])
+        terminal.typeNextLine()
+        type("\u{15}")
+        terminal.dismissStagedNotice()
         try expect(!terminal.shouldConfirmWindowClose, "An idle prompt closes without asking")
 
         type("/usr/bin/true\r")
@@ -499,8 +574,21 @@ enum PrototypeVerification {
                    "A waiting builtin is still running, and closing asks")
         type("yes\r")
         try await wait("the builtin to end") { finished == 3 }
-        type("/usr/bin/false\r")
-        try await wait("a failed command") { finished == 4 && terminal.shell.state == .atPrompt }
+        for (command, answer) in [("vared -c answer", "x"), ("select choice in one; do break; done", "1")] {
+            let before = finished
+            type("\(command)\r")
+            try await wait("\(command) to start") { terminal.shell.state == .running }
+            try await Task.sleep(for: .milliseconds(300))
+            hook.newEvents().forEach(terminal.applyShellEvent)
+            try expect(terminal.shell.state == .running, "The line editor inside \(command) is not a ready prompt")
+            type("\(answer)\r")
+            try await wait("\(command) to end") { finished == before + 1 && terminal.shell.state == .atPrompt }
+        }
+        terminal.putInTerminal(
+            rawCommand: "/usr/bin/false", label: "Failing", for: TestFlightFixture.definition.steps[0])
+        try await wait("the staged command") { payloads.last == "/usr/bin/false" }
+        type("\r")
+        try await wait("a failed command") { finished == 6 && terminal.shell.state == .atPrompt }
         try expect(terminal.shell.lastExitCode == 1, "The shell hook must preserve a nonzero exit status")
     }
 

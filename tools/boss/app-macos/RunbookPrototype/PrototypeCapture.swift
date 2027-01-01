@@ -16,6 +16,20 @@ enum PrototypeCapture {
         let caption: String
         var terminalOutcome: Int? = nil
         var missingPrompt = false
+        var banner: Banner? = nil
+    }
+
+    /// Staging banners reached by feeding the controller shell events, without a live surface.
+    enum Banner: String, CaseIterable {
+        case confirmation
+        case nextLine = "next-line"
+
+        var caption: String {
+            switch self {
+            case .confirmation: "Busy shell: nothing typed, Type it anyway offered"
+            case .nextLine: "Line 1 of 2 typed, Put next line offered"
+            }
+        }
     }
 
     static func run(output: URL) async throws {
@@ -63,6 +77,15 @@ enum PrototypeCapture {
                 stageSampleCommand: false, showSelectionPreview: false,
                 caption: "Missing shell prompt — \(appearance.rawValue); nothing typed, Copy offered",
                 missingPrompt: true))
+            for banner in Banner.allCases {
+                specs.append(CaptureSpec(
+                    filename: "banner-\(banner.rawValue)-\(appearance.rawValue).png",
+                    runbookID: TestFlightFixture.runbookID, situation: .halfDone, appearance: appearance,
+                    showsBoardOverview: false, terminalPlacement: .below,
+                    stageSampleCommand: false, showSelectionPreview: false,
+                    caption: "\(banner.caption) — \(appearance.rawValue)",
+                    banner: banner))
+            }
             specs.append(CaptureSpec(
                 filename: "needs-attention-\(appearance.rawValue).png",
                 runbookID: TestFlightFixture.runbookID, situation: .halfDone, appearance: appearance,
@@ -81,6 +104,7 @@ enum PrototypeCapture {
                 delayScale: 0,
                 autoAdvanceInitialAgent: false,
                 liveTerminalEnabled: wantsTerminal && spec.terminalOutcome == nil && !spec.missingPrompt
+                    && spec.banner == nil
             )
             store.appearance = spec.appearance
             store.selectRunbook(spec.runbookID)
@@ -109,7 +133,20 @@ enum PrototypeCapture {
                 }
             }
 
+            if let banner = spec.banner {
+                store.terminal.emitOverride = { _ in }
+                store.terminal.applyShellEvent("prompt")
+                if banner == .confirmation {
+                    store.terminal.applyShellEvent("running")
+                }
+                store.terminal.putInTerminal(
+                    rawCommand: "echo first\necho second", label: "Multiline command", for: store.selectedStep)
+            }
             if let exitCode = spec.terminalOutcome {
+                store.terminal.emitOverride = { _ in }
+                store.terminal.applyShellEvent("prompt")
+                store.terminal.putInTerminal(rawCommand: "echo one", label: "Command", for: store.selectedStep)
+                store.terminal.applyShellEvent("submitted")
                 store.terminal.applyShellEvent("running")
                 store.terminal.applyShellEvent(Substring("finished:\(exitCode)"))
             }

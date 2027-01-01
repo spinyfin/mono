@@ -347,7 +347,7 @@ struct RunbookTerminalPaneView: View {
                 .controlSize(.mini)
             }
             Button("Dismiss") {
-                terminal.stagedNotice = nil
+                terminal.dismissStagedNotice()
             }
             .controlSize(.mini)
             .buttonStyle(.plain)
