@@ -162,6 +162,13 @@ async fn reply_driver_traffic_split(
                     "request_id": request_id,
                 }),
             );
+            // Unset routing switches are derived from the split, so refresh
+            // the router-flags snapshot after every split edit.
+            if let Err(err) = super::engine_meta::push_router_flags(&server_state.work_db, &server_state.feature_flags)
+            {
+                send_work_error(&sink, &request_id, err);
+                return;
+            }
             let streak_withdrawn = server_state.withdraw_disabled_traffic_pre_start_streaks();
             let event = server_state
                 .publish_and_traffic_split_event_with_health(streak_withdrawn)

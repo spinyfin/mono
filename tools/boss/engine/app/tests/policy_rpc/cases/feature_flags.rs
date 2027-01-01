@@ -34,6 +34,56 @@ async fn router_shadow_state_reaches_storage_at_startup_and_on_each_change() {
 }
 
 #[tokio::test]
+async fn route_driver_switches_are_derived_from_the_split_and_keep_explicit_settings() {
+    let (state, _dir) = test_server_state();
+    let sink = make_session_sink();
+    let stored = || -> serde_json::Value {
+        let raw = state.work_db.get_metadata("router_flags").unwrap().unwrap();
+        serde_json::from_str::<serde_json::Value>(&raw).unwrap()
+    };
+    let kiro = boss_feature_flags::ROUTE_DRIVER_KIRO_FLAG;
+    let claude = boss_feature_flags::ROUTE_DRIVER_CLAUDE_FLAG;
+    let agy_3p = boss_feature_flags::ROUTE_DRIVER_AGY_3P_FLAG;
+
+    assert_eq!(stored()[claude], true, "fresh install uses the shipped split");
+    assert_eq!(stored()[kiro], false);
+    assert_eq!(stored()[agy_3p], false);
+
+    let split = boss_protocol::DriverTrafficSplit {
+        claude: 60,
+        codex: 10,
+        grok: 0,
+        agy: 0,
+        agy_3p: 0,
+        kiro: 20,
+        bedrock: 10,
+        openrouter: 0,
+    };
+    engine_meta::handle_set_driver_traffic_split(
+        dispatch(&state, &sink, "split"),
+        FrontendRequest::SetDriverTrafficSplit { split },
+    )
+    .await;
+    let _ = next_event(&sink, "split").await;
+    assert_eq!(stored()[kiro], true, "positive share becomes on");
+    assert_eq!(stored()[agy_3p], false, "zero share stays off");
+
+    set(&state, &sink, "kiro-off", kiro, false, Some("bossctl")).await;
+    assert_eq!(stored()[kiro], false, "explicit off beats a positive share");
+
+    engine_meta::handle_unset_feature_flag(
+        dispatch(&state, &sink, "kiro-unset"),
+        FrontendRequest::UnsetFeatureFlag {
+            name: kiro.to_owned(),
+            source: Some("bossctl".to_owned()),
+        },
+    )
+    .await;
+    let _ = next_event(&sink, "kiro-unset").await;
+    assert_eq!(stored()[kiro], true, "unset returns to the derived value");
+}
+
+#[tokio::test]
 async fn bedrock_usage_capture_toggle_and_unset_reach_the_capture_reader() {
     let (state, _dir) = test_server_state();
     let sink = make_session_sink();

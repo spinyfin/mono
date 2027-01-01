@@ -1208,7 +1208,10 @@ pub use route_decisions::{
     ROUTE_MODE_ENFORCE, ROUTE_MODE_SHADOW, RecordRouteDecisionInput, RecordRouteDecisionOutcome, RouteDecision,
     RouteDecisionFilter,
 };
-pub use route_flags::is_router_flag;
+pub use route_flags::{
+    ROUTE_DRIVER_FLAG_PREFIX, ROUTE_DRIVER_SWITCH_DRIVERS, derive_route_driver_switches, is_route_driver_flag,
+    is_router_flag, propose_route_driver_switches, route_driver_flag_driver, route_driver_flag_name,
+};
 pub use route_shadow::{PreparedShadowFleet, ShadowRoute, ShadowRouteRequest, ShadowRouter};
 pub use run_report_limit::{RunReportLimit, RunReportLimitResolution};
 pub use run_rows::REDISPATCH_PID_TRUST_SECS;

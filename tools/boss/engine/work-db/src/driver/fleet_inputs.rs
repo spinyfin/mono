@@ -21,6 +21,10 @@ pub struct RouterFleetInputs {
     pub traffic_split: DriverTrafficSplit,
     pub bedrock_traffic_allocation: bool,
     pub openrouter_traffic_allocation: bool,
+    /// Effective per-driver routing switches, including unset switches derived
+    /// from the current split. Empty falls back to the split in the adapter.
+    #[builder(default)]
+    pub route_driver_switches: BTreeMap<String, bool>,
     pub openrouter_max_workers: u32,
     pub quota_samples: Vec<DriverQuotaEntry>,
     pub funded_credit_coverage: BTreeMap<String, bool>,
@@ -160,6 +164,7 @@ fn load_router_fleet_state_conn(conn: &Connection, now_epoch_s: i64) -> Result<R
     let traffic_split = super::driver_allocation::load_driver_traffic_split_conn(conn)?;
     let bedrock_traffic_allocation = super::driver_allocation::bedrock_traffic_allocation_enabled(conn)?;
     let openrouter_traffic_allocation = super::driver_allocation::openrouter_traffic_allocation_enabled(conn)?;
+    let route_driver_switches = crate::route_flags::load_route_driver_switches_conn(conn)?;
     let openrouter_max_workers = crate::openrouter_concurrency::max_workers_setting(conn)?.max_workers;
     let (mut exhaustion, _) = super::driver_exhaustion::reconcile_view_at(conn, now_epoch_s)?;
     super::driver_exhaustion::credits::project_at(conn, &mut exhaustion, now_epoch_s)?;
@@ -190,6 +195,7 @@ fn load_router_fleet_state_conn(conn: &Connection, now_epoch_s: i64) -> Result<R
         traffic_split,
         bedrock_traffic_allocation,
         openrouter_traffic_allocation,
+        route_driver_switches,
         openrouter_max_workers,
         quota_samples: Vec::new(),
         funded_credit_coverage,

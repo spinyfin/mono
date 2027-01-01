@@ -51,6 +51,26 @@ The latest decision for an execution gets `started` when its worker starts, or `
 
 Storage has no flag store, so the engine app pushes one snapshot of every router flag into it, at startup and after each change. A router flag is one named `router`, `router_*` or `route_*`; a new flag with such a name needs no other plumbing.
 
+## Per-driver routing switches
+
+`route_driver_<driver>` is the owner's off control for a driver. There are seven:
+`route_driver_claude`, `route_driver_codex`, `route_driver_grok`,
+`route_driver_agy`, `route_driver_agy_3p`, `route_driver_kiro` and
+`route_driver_bedrock`. On means the driver is a routed candidate for the
+classes it is qualified for. Off means it is never automatically routed. An
+owner pin, or an enabled trial whose candidate it is, can still reach it,
+subject to its capabilities and allowances. While routing is shadow-only,
+these switches affect shadow decisions only; legacy allocation continues to
+use the traffic split.
+
+A switch the owner has not set is derived from the stored split at read time:
+a positive share is on and a zero share is off. Bedrock also honours
+`bedrock_traffic_allocation`, so a positive Bedrock share stays off while
+that allocation flag is off. Explicit settings always win and are never
+rewritten. Unset switches are not persisted as owner settings, so later
+traffic-split edits during calibration remain visible; first enable commits
+them. No periodic health or quota update writes a switch.
+
 ## When something goes wrong
 
 A router error or panic is logged as a warning starting `router shadow failed`, with the execution id, and no row is written for that attempt. The legacy decision is unaffected.

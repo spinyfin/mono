@@ -389,7 +389,7 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: rpc::SetFeatureF
     let before = server_state.feature_flags.get(&name);
     match server_state.feature_flags.set(&name, enabled) {
         Ok(()) => {
-            if boss_work_db::is_router_flag(&name)
+            if (boss_work_db::is_router_flag(&name) || name == boss_feature_flags::BEDROCK_TRAFFIC_ALLOCATION_FLAG)
                 && let Err(err) = push_router_flags(&server_state.work_db, &server_state.feature_flags)
             {
                 send_work_error(&sink, &request_id, &err);
@@ -887,7 +887,7 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: rpc::UnsetFeat
     match server_state.feature_flags.unset(&name) {
         Ok(was_overridden) => {
             let enabled = server_state.feature_flags.get(&name).unwrap_or(false);
-            if boss_work_db::is_router_flag(&name)
+            if (boss_work_db::is_router_flag(&name) || name == boss_feature_flags::BEDROCK_TRAFFIC_ALLOCATION_FLAG)
                 && let Err(err) = push_router_flags(&server_state.work_db, &server_state.feature_flags)
             {
                 send_work_error(&sink, &request_id, &err);

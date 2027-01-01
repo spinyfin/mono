@@ -79,6 +79,14 @@ pub(crate) fn map_fleet_snapshot(inputs: RouterFleetInputs, now_epoch_s: i64) ->
 }
 
 pub(crate) fn driver_enabled(inputs: &RouterFleetInputs, driver: &str) -> bool {
+    // The adapter's switch is authoritative for the seven routed drivers.
+    // OpenRouter has no route_driver switch and keeps its allocation flag.
+    let switch = boss_work_db::route_driver_flag_name(driver)
+        .and_then(|flag| inputs.route_driver_switches.get(flag).copied())
+        .or_else(|| inputs.route_driver_switches.get(driver).copied());
+    if let Some(enabled) = switch {
+        return enabled;
+    }
     let share = inputs.traffic_split.share_for(driver).unwrap_or(0);
     if share == 0 {
         return false;
