@@ -1,15 +1,6 @@
 //! Launch credit context shared by providers; observations can expire mid-run.
 use super::*;
 
-pub(super) const FLAG: &str = "usage_credit_refusal_recovery";
-
-pub(super) fn enabled(conn: &Connection) -> Result<bool> {
-    let flag: Option<String> = conn
-        .query_row("SELECT value FROM metadata WHERE key=?1", [FLAG], |row| row.get(0))
-        .optional()?;
-    Ok(flag.as_deref() != Some("false"))
-}
-
 fn supported(driver: &str) -> bool {
     crate::agy_credits::is_agy(driver) || super::credits::provider(driver).is_some()
 }
@@ -35,7 +26,7 @@ fn available(conn: &Connection, driver: &str, now: i64) -> Result<bool> {
     }
 }
 
-// A generation advances only for fresh, flag-enabled usable observations. The
+// A generation advances only for fresh usable observations. The
 // launch baseline distinguishes new evidence even within the same clock second.
 fn generation(conn: &Connection, driver: &str) -> Result<i64> {
     Ok(conn
@@ -97,7 +88,7 @@ pub(crate) fn execution_had_credits(conn: &Connection, execution: &str, driver: 
         return Ok(true);
     }
     if context.as_deref() == Some("false") {
-        if crate::agy_credits::is_agy(driver) && (!enabled(conn)? || !crate::agy_credits::credit_aware(conn)?) {
+        if crate::agy_credits::is_agy(driver) && !crate::agy_credits::credit_aware(conn)? {
             return Ok(false);
         }
         let baseline: Option<i64> = conn

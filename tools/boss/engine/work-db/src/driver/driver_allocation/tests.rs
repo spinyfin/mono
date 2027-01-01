@@ -1844,7 +1844,6 @@ fn standard_path_independently_enabled_evaluates_capability_fallback_regardless_
 
     // With host-capability filtering enabled and claude absent from enabled hosts,
     // claude is no longer an eligible fallback target.
-    db.set_metadata("traffic_split_host_capability", "true").unwrap();
     db.replace_auto_host_capabilities("local", &["drivers-probed=true".into(), "driver=codex".into()])
         .unwrap();
     assert!(

@@ -1221,9 +1221,8 @@ pub fn slot_id_from_worker_id(worker_id: &str) -> Option<u8> {
 }
 
 pub use boss_engine_storage_values::pool_policy::{
-    PoolDispatchPolicy, kind_always_dispatches_on_pool_driver, kind_always_dispatches_on_pool_driver_with,
-    pool_dispatch_policy_for_worker_id, pool_dispatch_policy_for_worker_id_with, pool_driver_slug_for_execution_kind,
-    pool_driver_slug_for_execution_kind_with,
+    PoolDispatchPolicy, kind_always_dispatches_on_pool_driver, pool_dispatch_policy_for_worker_id,
+    pool_driver_slug_for_execution_kind,
 };
 
 /// Format a valid legacy slot using the shared protocol codec, or `None` for

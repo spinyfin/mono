@@ -56,7 +56,6 @@ async fn declared_repository_survives_submission_and_holds_cross_repository_depe
     let (product, project, design) = seed(&db);
     create_test_product_with_repo(&db, "Flunge", Some("git@github.com:brianduff/flunge.git"));
     // The plan flag must protect dispatch independently of coordinator routing.
-    db.set_bg_cross_product_creation_enabled(false).unwrap();
     let plan = plan(Some("brianduff/flunge"));
     assert!(plan.render_markdown().contains("Target repository: `brianduff/flunge`"));
     store_project_plan_with_review(&db, &design, plan, false);

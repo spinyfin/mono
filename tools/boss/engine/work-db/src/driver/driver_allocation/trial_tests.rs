@@ -336,7 +336,7 @@ fn control_refresh_adds_and_removes_trial_stamp_without_changing_driver() {
 }
 
 #[test]
-fn unhosted_trial_candidate_excludes_both_arms_until_host_filter_is_disabled() {
+fn unhosted_trial_candidate_excludes_both_arms() {
     let (_dir, db) = open_db();
     enable_bedrock_trial(&db);
     let product = create_test_product(&db);
@@ -347,15 +347,17 @@ fn unhosted_trial_candidate_excludes_both_arms_until_host_filter_is_disabled() {
         let execution = create_ready_chore_execution(&db, &chore.id);
         let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
         assert_eq!(decision.driver.as_deref(), Some("claude"));
-        assert!(decision_snapshot(&db, &execution.id)["trial_arm"].is_null());
+        let snapshot = decision_snapshot(&db, &execution.id);
+        assert!(snapshot["trial_key"].is_null());
+        assert!(snapshot["trial_arm"].is_null());
 
-        db.set_metadata("traffic_split_host_capability", "false").unwrap();
-        db.refresh_execution_driver_decision(&execution.id).unwrap();
         assert_eq!(
-            decision_snapshot(&db, &execution.id)["trial_arm"],
-            if treatment { "treatment" } else { "control" }
+            db.refresh_execution_driver_decision(&execution.id).unwrap(),
+            Some(decision)
         );
-        db.set_metadata("traffic_split_host_capability", "true").unwrap();
+        let snapshot = decision_snapshot(&db, &execution.id);
+        assert!(snapshot["trial_key"].is_null());
+        assert!(snapshot["trial_arm"].is_null());
     }
 }
 

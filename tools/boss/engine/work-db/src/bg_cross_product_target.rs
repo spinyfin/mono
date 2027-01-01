@@ -7,30 +7,16 @@
 //! whose declared repository is not the one its product works in.
 //!
 //! The target is never inferred: a caller that names neither a repository nor
-//! a different product stays in the asking product, as before. Turning the
-//! `bg_cross_product_creation` flag off restores the earlier refusal.
+//! a different product stays in the asking product, as before.
 
 use super::*;
 use crate::gatekeeper_guard::refuse;
 use boss_protocol::GatekeeperRefusal as Refusal;
 
-/// `metadata` key mirroring the engine's `bg_cross_product_creation` flag.
-const ENABLED_METADATA_KEY: &str = "bg_cross_product_creation";
-
 /// `tasks.blocked_reason` when an item's declared repository is not the
 /// one its product works in. Dispatch holds the item instead of leaving a
 /// ready row that is rejected on every pass.
 pub(crate) const BLOCKED_REASON_REPO_MISMATCH: &str = "repo_mismatch";
-
-/// Whether the coordinator may create in another product. A database that was
-/// never told otherwise allows it.
-pub(crate) fn creation_allowed(conn: &Connection) -> Result<bool> {
-    Ok(conn.query_row(
-        "SELECT COALESCE((SELECT value != 'false' FROM metadata WHERE key = ?1), 1)",
-        [ENABLED_METADATA_KEY],
-        |row| row.get(0),
-    )?)
-}
 
 /// The key two spellings of one repository share: `owner/name` for GitHub
 /// remotes (SSH, HTTPS, bare slug), the trimmed lower-cased URL otherwise.
@@ -66,25 +52,16 @@ pub(crate) struct ResolvedTarget {
 /// Why a named destination could not be used.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TargetError {
-    /// The flag is off: creation must stay in the asking product.
-    Disabled,
     UnknownProduct(String),
     ArchivedProduct(String),
     NoProductForRepo(String),
-    AmbiguousRepo {
-        repo: String,
-        products: Vec<String>,
-    },
-    ProductDoesNotOwnRepo {
-        product: String,
-        repo: String,
-    },
+    AmbiguousRepo { repo: String, products: Vec<String> },
+    ProductDoesNotOwnRepo { product: String, repo: String },
 }
 
 impl TargetError {
     pub(crate) fn into_error(self) -> anyhow::Error {
         let message = match self {
-            Self::Disabled => "Creation must stay in the asking product.".to_owned(),
             Self::UnknownProduct(product) => {
                 format!("No product `{product}` exists, so nothing was created. Name the product by id or slug.")
             }
@@ -176,15 +153,6 @@ pub(crate) fn resolve_creation_target(
     if !names_other_product && named_repo.is_none() {
         return Ok(None);
     }
-    if !creation_allowed(conn)? {
-        // Flag off: only today's refusal applies. A named repository is left
-        // for the caller's own field checks to refuse.
-        return if names_other_product {
-            Err(TargetError::Disabled.into_error())
-        } else {
-            Ok(None)
-        };
-    }
     let products = active_products(conn)?;
     let chosen = if names_other_product {
         let Some((product, active)) = products
@@ -240,7 +208,6 @@ pub(crate) fn resolve_creation_target(
 /// shared creation helper files it there. The product comes from
 /// `overrides.product_id` and the repository from
 /// `overrides.target_repo_remote_url`; neither set means the event's product.
-/// With the flag off an override naming another product is refused as before.
 pub(crate) fn route_followup_acceptance(
     conn: &Connection,
     event_product_id: &str,
@@ -250,20 +217,6 @@ pub(crate) fn route_followup_acceptance(
         .product_id
         .clone()
         .unwrap_or_else(|| event_product_id.to_owned());
-    if !creation_allowed(conn)? {
-        let names_other_product = named_product != event_product_id;
-        let names_repo = overrides
-            .target_repo_remote_url
-            .as_deref()
-            .is_some_and(|repo| !repo.trim().is_empty());
-        if names_other_product || names_repo {
-            return Err(refuse(
-                Refusal::Scope,
-                "Follow-up acceptance must stay in the event's product.",
-            ));
-        }
-        return Ok(None);
-    }
     let target = resolve_creation_target(
         conn,
         event_product_id,
@@ -364,16 +317,13 @@ impl std::fmt::Display for RepoMismatch {
 impl std::error::Error for RepoMismatch {}
 
 /// True when this event created `item_id` in another product through the
-/// routed creation path, with the flag on. Used to let the coordinator
-/// link, update, and start that item.
+/// routed creation path. Used to let the coordinator link, update, and start
+/// that item.
 pub(crate) fn created_in_this_event(
     tx: &Connection,
     event: &boss_protocol::GatekeeperEvent,
     item_id: &str,
 ) -> Result<bool> {
-    if !creation_allowed(tx)? {
-        return Ok(false);
-    }
     Ok(tx.query_row(
         "SELECT EXISTS (SELECT 1 FROM gatekeeper_actions
           WHERE gatekeeper_event_id = ?1 AND target_id = ?2
@@ -435,8 +385,8 @@ pub(crate) fn effective_repository(product_repo: Option<String>, task_repo: Opti
 
 /// The mismatch between an item's declared repository and the repository its
 /// product (or its own override, for a product without a repository) names.
-/// `None` when the flag is off (stored declarations stay so re-enabling
-/// works), nothing was declared, or the two agree.
+/// `None` when the declaring project plan's repository routing is disabled,
+/// nothing was declared, or the two agree.
 pub(crate) fn repo_mismatch(conn: &Connection, work_item_id: &str) -> Result<Option<RepoMismatch>> {
     let declared_by: Option<String> = conn
         .query_row(
@@ -445,12 +395,7 @@ pub(crate) fn repo_mismatch(conn: &Connection, work_item_id: &str) -> Result<Opt
             |row| row.get(0),
         )
         .optional()?;
-    let enabled = if declared_by.as_deref() == Some("project_plan") {
-        crate::project_plans::repositories::enabled(conn)?
-    } else {
-        creation_allowed(conn)?
-    };
-    if !enabled {
+    if declared_by.as_deref() == Some("project_plan") && !crate::project_plans::repositories::enabled(conn)? {
         return Ok(None);
     }
     let row: Option<(String, Option<String>, Option<String>, String)> = conn
@@ -477,12 +422,6 @@ pub(crate) fn repo_mismatch(conn: &Connection, work_item_id: &str) -> Result<Opt
         effective,
         product_slug,
     }))
-}
-
-impl WorkDb {
-    pub fn set_bg_cross_product_creation_enabled(&self, enabled: bool) -> Result<()> {
-        self.set_metadata(ENABLED_METADATA_KEY, &enabled.to_string())
-    }
 }
 
 #[cfg(test)]
