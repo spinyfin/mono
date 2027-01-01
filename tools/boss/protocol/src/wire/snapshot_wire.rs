@@ -58,6 +58,12 @@ pub struct FeatureFlagSnapshot {
     /// the debug pane shows a warning badge in this state.
     #[serde(default)]
     pub capability_present: Option<bool>,
+    /// `true` when the flag is a lifecycle kill switch (typed `KillSwitch` or
+    /// a legacy kill switch classified for automatic cleanup). Used by
+    /// `bossctl flags list` to summarize disabled and overdue switches.
+    #[serde(default)]
+    #[builder(default)]
+    pub kill_switch: bool,
     /// Whether the flag has an explicit override, as opposed to reading
     /// `default_enabled`. Absent from an engine that predates the field,
     /// which reads as `false`.

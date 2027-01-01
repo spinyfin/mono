@@ -3,10 +3,21 @@
 use std::sync::LazyLock;
 
 use boss_feature_flags::{
-    ExperimentSpec, FeatureFlagSpec, FlagDate, FlagDeclaration, FlagKind, KillSwitch, RetiredExperiment, RouteTrialSpec,
+    ExperimentSpec, FeatureFlagSpec, FlagDate, FlagDeclaration, FlagKind, KillSwitch, LastingOption, RetiredExperiment,
+    RouteTrialSpec, kill_switches_in,
 };
 
 boss_feature_flags::declare_flags! {
+    /// Operational pause switch for automatic 7-day kill-switch cleanup task
+    /// creation during merge freezes.
+    pub const AUTO_FLAG_CLEANUP: LastingOption = LastingOption {
+        name: "auto_flag_cleanup",
+        category: "coordinator",
+        description: "File batched kill-switch cleanup chores after seven continuous days on.",
+        default_enabled: true,
+        capability_id: None,
+        keep_reason: "Operational pause switch for automatic 7-day kill-switch cleanup task creation during merge freezes.",
+    };
     pub const HUMAN_TASK_PLACEMENT: KillSwitch = KillSwitch {
         name: "human_task_placement",
         category: "coordinator",
@@ -34,6 +45,12 @@ pub const ENGINE_DECLARATIONS: &[FlagDeclaration] = &[
     boss_experiments::FLAG_DECLARATION,
     boss_work_db::human_setup::FLAG_DECLARATION,
 ];
+
+/// Typed kill switches from every joined declaration. The sweep and the
+/// integrity test read this list; legacy kill switches are classified in
+/// `boss_feature_flags::CLASSIFIED_LEGACY_KILL_SWITCHES`.
+pub static ENGINE_TYPED_KILL_SWITCHES: LazyLock<Vec<KillSwitch>> =
+    LazyLock::new(|| kill_switches_in(ENGINE_DECLARATIONS));
 
 /// Legacy ordering is preserved; new declarations follow in joined-slice order.
 pub static ENGINE_FLAGS: LazyLock<Vec<FeatureFlagSpec>> = LazyLock::new(|| {

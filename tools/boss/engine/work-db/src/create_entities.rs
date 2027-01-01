@@ -1,5 +1,24 @@
 use super::*;
 
+/// Result of [`WorkDb::flag_cleanup_tasks_batch`].
+#[derive(Debug, Clone)]
+pub struct FlagCleanupBatchOutcome {
+    /// The created or already-existing batch chore, when one exists.
+    pub task: Option<Task>,
+    /// Flag names claimed by the batch (after skipping manual cleanups).
+    pub flags: Vec<String>,
+    /// `true` only when this call inserted the chore.
+    pub created: bool,
+}
+
+/// Result of [`WorkDb::flag_decision_task`].
+#[derive(Debug, Clone)]
+pub struct FlagDecisionTaskOutcome {
+    pub task: Option<Task>,
+    /// `true` only when this call inserted the chore.
+    pub created: bool,
+}
+
 /// Insert a project (and, unless `no_design_task`, its auto-minted design
 /// seed task) inside a caller-supplied transaction. Factored out of
 /// [`WorkDb::create_project`] so idea graduation can create the
@@ -399,8 +418,221 @@ impl WorkDb {
         Ok(task)
     }
 
-    /// Create a chore with the caller tier, socket identity and structured
-    /// creation-time provenance (for example coordinator session context).
+    /// Resolve or create an automatic batched flag-cleanup chore.
+    ///
+    /// `flags` is normalised (trimmed, deduplicated, sorted) and any flag
+    /// already claimed by an active single-flag UI cleanup is skipped. The
+    /// remaining names are stored as `created_via =
+    /// "feature-flag-cleanup:<sorted_flags>"` in the same `IMMEDIATE`
+    /// transaction that creates the chore, so a concurrent confirmation or
+    /// sweep cannot file a duplicate. Automatic batches are capped at
+    /// [`boss_feature_flags::MAX_ACTIVE_AUTO_FLAG_CLEANUPS`] active chore.
+    pub fn flag_cleanup_tasks_batch(
+        &self,
+        product_id: &str,
+        flags: &[String],
+        input: Option<CreateChoreInput>,
+    ) -> Result<FlagCleanupBatchOutcome> {
+        let mut requested: Vec<String> = flags
+            .iter()
+            .map(|flag| flag.trim().to_owned())
+            .filter(|flag| !flag.is_empty())
+            .collect();
+        requested.sort();
+        requested.dedup();
+        if requested.is_empty() {
+            return Ok(FlagCleanupBatchOutcome {
+                task: None,
+                flags: Vec::new(),
+                created: false,
+            });
+        }
+
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut eligible = Vec::new();
+        for flag in &requested {
+            let source = format!("{}{flag}", boss_protocol::CREATED_VIA_FLAG_CLEANUP_PREFIX);
+            let claimed: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM tasks WHERE product_id = ?1 AND created_via = ?2
+                     AND status NOT IN ('done', 'archived') AND deleted_at IS NULL
+                     ORDER BY created_at, id LIMIT 1",
+                    params![product_id, source],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if claimed.is_none() {
+                eligible.push(flag.clone());
+            }
+        }
+        if eligible.is_empty() {
+            return Ok(FlagCleanupBatchOutcome {
+                task: None,
+                flags: Vec::new(),
+                created: false,
+            });
+        }
+
+        let source = format!(
+            "{}{}",
+            boss_protocol::CREATED_VIA_FLAG_CLEANUP_PREFIX,
+            eligible.join(",")
+        );
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT id FROM tasks WHERE product_id = ?1 AND created_via = ?2
+                 AND status NOT IN ('done', 'archived') AND deleted_at IS NULL
+                 ORDER BY created_at, id LIMIT 1",
+                params![product_id, source],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(id) = existing {
+            let task = query_task(&tx, &id)?;
+            tx.commit()?;
+            return Ok(FlagCleanupBatchOutcome {
+                task,
+                flags: eligible,
+                created: false,
+            });
+        }
+
+        let Some(mut input) = input else {
+            return Ok(FlagCleanupBatchOutcome {
+                task: None,
+                flags: eligible,
+                created: false,
+            });
+        };
+        let active_auto: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM tasks t
+             JOIN work_item_creation_provenance p ON p.work_item_id = t.id
+             WHERE t.product_id = ?1
+               AND t.created_via LIKE ?2
+               AND p.creator_actor = ?3
+               AND t.status IN ('todo', 'active', 'in_review', 'blocked')
+               AND t.deleted_at IS NULL",
+            params![
+                product_id,
+                format!("{}%", boss_protocol::CREATED_VIA_FLAG_CLEANUP_PREFIX),
+                boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+            ],
+            |row| row.get(0),
+        )?;
+        if active_auto >= boss_feature_flags::MAX_ACTIVE_AUTO_FLAG_CLEANUPS as i64 {
+            return Ok(FlagCleanupBatchOutcome {
+                task: None,
+                flags: eligible,
+                created: false,
+            });
+        }
+
+        anyhow::ensure!(input.product_id == product_id, "cleanup product mismatch");
+        input.created_via = Some(source);
+        let task = insert_chore_in_tx_as_actor(
+            &tx,
+            input,
+            boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+            boss_protocol::CreationTrigger::FlagCleanup {
+                flag: eligible.join(","),
+            },
+        )?;
+        tx.commit()?;
+        Ok(FlagCleanupBatchOutcome {
+            task: Some(task),
+            flags: eligible,
+            created: true,
+        })
+    }
+
+    /// Resolve or create the owner decision chore for a default-on typed kill
+    /// switch that has been continuously off. `switch_off_since_epoch_s` is
+    /// part of the source marker, so a new off period files a new chore while
+    /// the same off period never files twice, even after the chore closes.
+    pub fn flag_decision_task(
+        &self,
+        product_id: &str,
+        flag: &str,
+        switch_off_since_epoch_s: i64,
+        input: Option<CreateChoreInput>,
+    ) -> Result<FlagDecisionTaskOutcome> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let source = format!(
+            "{}{flag}:{switch_off_since_epoch_s}",
+            boss_protocol::CREATED_VIA_FLAG_DECISION_PREFIX
+        );
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT id FROM tasks WHERE product_id = ?1 AND created_via = ?2
+                 AND deleted_at IS NULL ORDER BY created_at, id LIMIT 1",
+                params![product_id, source],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let (task, created) = if let Some(id) = existing {
+            (query_task(&tx, &id)?, false)
+        } else if let Some(mut input) = input {
+            anyhow::ensure!(input.product_id == product_id, "decision product mismatch");
+            input.created_via = Some(source);
+            let task = insert_chore_in_tx_as_actor(
+                &tx,
+                input,
+                boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+                boss_protocol::CreationTrigger::FlagCleanup { flag: flag.to_owned() },
+            )?;
+            (Some(task), true)
+        } else {
+            (None, false)
+        };
+        tx.commit()?;
+        Ok(FlagDecisionTaskOutcome { task, created })
+    }
+
+    /// Every non-deleted flag-cleanup chore (manual single or automatic batch)
+    /// for `product_id`, oldest first.
+    pub fn flag_cleanup_tasks(&self, product_id: &str) -> Result<Vec<Task>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT id FROM tasks WHERE product_id = ?1 AND created_via LIKE ?2
+             AND deleted_at IS NULL ORDER BY created_at, id",
+        )?;
+        let ids = stmt
+            .query_map(
+                params![
+                    product_id,
+                    format!("{}%", boss_protocol::CREATED_VIA_FLAG_CLEANUP_PREFIX)
+                ],
+                |row| row.get::<_, String>(0),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut tasks = Vec::new();
+        for id in ids {
+            if let Some(task) = query_task(&conn, &id)? {
+                tasks.push(task);
+            }
+        }
+        Ok(tasks)
+    }
+
+    /// The `[teardown-after-legacy-drain]` task, if it exists.
+    pub fn flag_cleanup_teardown_task(&self, product_id: &str) -> Result<Option<Task>> {
+        let conn = self.connect()?;
+        let id: Option<String> = conn
+            .query_row(
+                "SELECT id FROM tasks WHERE product_id = ?1
+                 AND name LIKE '%[teardown-after-legacy-drain]%'
+                 AND deleted_at IS NULL ORDER BY created_at, id LIMIT 1",
+                params![product_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match id {
+            Some(id) => query_task(&conn, &id),
+            None => Ok(None),
+        }
+    }
     pub fn create_chore_with_creation_provenance(
         &self,
         input: CreateChoreInput,

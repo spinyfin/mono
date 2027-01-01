@@ -9,6 +9,9 @@
 # Schedule: ~every 30 minutes.  Configure in the Buildkite pipeline settings
 # for the mono-integrity pipeline with a cron expression such as "*/30 * * * *".
 #
+# The manual-tagged //tools/boss/engine/app:overdue_kill_switches_integrity_test
+# runs only here (never on PRs), via integrity-bazel.sh.
+#
 # Agent queues:
 #   bazel-any   — Linux agents for the commit-delta check and checkleft.
 #   macos-arm64 — Zakalwe-1 for the full bazel build + test (includes Swift/macOS targets).

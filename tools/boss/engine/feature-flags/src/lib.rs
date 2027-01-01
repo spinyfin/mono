@@ -44,9 +44,11 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 mod experiment_history;
+mod expiry;
 mod typed;
 mod watch;
 pub use experiment_history::ExperimentSwitchTime;
+pub use expiry::*;
 pub use typed::*;
 mod experiment_key;
 pub use experiment_key::{ExperimentKey, KnownExperimentKey, RetiredExperimentKey, UnknownExperimentKey};
@@ -412,6 +414,15 @@ fn bump_snapshot_generation(current: &mut u64) {
     *current = current.saturating_add(1).max(wall_clock_snapshot_generation());
 }
 
+/// Specs and typed kill-switch names this store resolves against.
+#[derive(Clone, Debug)]
+struct FlagCatalog {
+    flags: Vec<FeatureFlagSpec>,
+    /// Typed `KillSwitch` names from the final program's joined declarations.
+    /// Legacy kill switches are classified by `expiry::CLASSIFIED_LEGACY_KILL_SWITCHES`.
+    typed_kill_switches: HashSet<&'static str>,
+}
+
 /// Thread-safe store. Holds an in-memory map of overrides keyed by
 /// flag name; falls back to the registry default for any flag not in
 /// the map. Backed by a TOML file the engine reads at boot and
@@ -420,7 +431,7 @@ fn bump_snapshot_generation(current: &mut u64) {
 pub struct FeatureFlagsStore {
     path: PathBuf,
     inner: Mutex<StoreState>,
-    flags: Vec<FeatureFlagSpec>,
+    catalog: FlagCatalog,
     experiments: Vec<ExperimentSpec>,
     clock: Clock,
 }
@@ -442,10 +453,21 @@ impl FeatureFlagsStore {
         Self {
             path,
             inner: Mutex::new(StoreState::default()),
-            flags,
+            catalog: FlagCatalog {
+                flags,
+                typed_kill_switches: HashSet::new(),
+            },
             experiments,
             clock: Clock::default(),
         }
+    }
+
+    /// Record the typed `KillSwitch` names from the final program's joined
+    /// declarations. Only these names and the classified legacy switches are
+    /// eligible for automatic expiry.
+    pub fn with_typed_kill_switches(mut self, names: impl IntoIterator<Item = &'static str>) -> Self {
+        self.catalog.typed_kill_switches = names.into_iter().collect();
+        self
     }
 
     /// Override the wall clock used for recording state-since timestamps.
@@ -459,13 +481,19 @@ impl FeatureFlagsStore {
     pub fn with_path(&self, path: PathBuf) -> Self {
         Self {
             clock: self.clock.clone(),
-            ..Self::with_registries(path, self.flags.clone(), self.experiments.clone())
+            catalog: self.catalog.clone(),
+            ..Self::with_registries(path, self.catalog.flags.clone(), self.experiments.clone())
         }
     }
 
     /// Flag specs this store resolves against.
     pub fn flag_specs(&self) -> &[FeatureFlagSpec] {
-        &self.flags
+        &self.catalog.flags
+    }
+
+    /// Names the final program declared as typed `KillSwitch`es.
+    pub fn typed_kill_switches(&self) -> &HashSet<&'static str> {
+        &self.catalog.typed_kill_switches
     }
 
     /// Experiment specs this store resolves against.
@@ -534,7 +562,7 @@ impl FeatureFlagsStore {
                 parsed
                     .flags
                     .into_iter()
-                    .filter(|(key, _)| self.flags.iter().any(|spec| spec.name == key))
+                    .filter(|(key, _)| self.catalog.flags.iter().any(|spec| spec.name == key))
                     .collect()
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
@@ -574,15 +602,15 @@ impl FeatureFlagsStore {
         };
 
         let now = self.now_epoch_secs();
-        let mut reconciled = HashMap::with_capacity(self.flags.len());
+        let mut reconciled = HashMap::with_capacity(self.catalog.flags.len());
         let mut changed = !sidecar_existed
             || loaded_since
                 .keys()
-                .any(|key| !self.flags.iter().any(|spec| spec.name == key))
+                .any(|key| !self.catalog.flags.iter().any(|spec| spec.name == key))
             || loaded_experiments
                 .keys()
                 .any(|key| !self.experiments.iter().any(|spec| spec.key == key));
-        for spec in &self.flags {
+        for spec in &self.catalog.flags {
             let effective = loaded_overrides.get(spec.name).copied().unwrap_or(spec.default_enabled);
             let record = match loaded_since.get(spec.name).copied() {
                 Some(existing) if existing.enabled == effective => existing,
@@ -645,7 +673,7 @@ impl FeatureFlagsStore {
     /// when the flag has no on-disk override; returns `None` only when
     /// `name` doesn't match any registered flag.
     pub fn get(&self, name: &str) -> Option<bool> {
-        let spec = self.flags.iter().find(|spec| spec.name == name)?;
+        let spec = self.catalog.flags.iter().find(|spec| spec.name == name)?;
         let inner = self.inner.lock().expect("feature-flags lock poisoned");
         Some(inner.overrides.get(name).copied().unwrap_or(spec.default_enabled))
     }
@@ -662,7 +690,7 @@ impl FeatureFlagsStore {
     /// state-since sidecar. Missing, unreadable, or unparseable files fall
     /// back to the registry default. Unknown names are `false`.
     pub fn peek_enabled(&self, name: &str) -> bool {
-        let Some(spec) = self.flags.iter().find(|spec| spec.name == name) else {
+        let Some(spec) = self.catalog.flags.iter().find(|spec| spec.name == name) else {
             return false;
         };
         match std::fs::read_to_string(&self.path) {
@@ -679,6 +707,7 @@ impl FeatureFlagsStore {
     pub fn value_and_generation(&self, name: &str) -> (bool, u64) {
         let inner = self.inner.lock().expect("feature-flags lock poisoned");
         let default = self
+            .catalog
             .flags
             .iter()
             .find(|spec| spec.name == name)
@@ -737,7 +766,7 @@ impl FeatureFlagsStore {
 
     fn set_values(&self, values: &[(&str, bool)]) -> Result<()> {
         for (name, _) in values {
-            if !self.flags.iter().any(|spec| spec.name == *name) {
+            if !self.catalog.flags.iter().any(|spec| spec.name == *name) {
                 anyhow::bail!("unknown feature flag: {name}");
             }
         }
@@ -748,6 +777,7 @@ impl FeatureFlagsStore {
         let mut since_changed = false;
         for (name, enabled) in values {
             let default = self
+                .catalog
                 .flags
                 .iter()
                 .find(|spec| spec.name == *name)
@@ -785,6 +815,7 @@ impl FeatureFlagsStore {
         }
         for (name, enabled) in values {
             let default = self
+                .catalog
                 .flags
                 .iter()
                 .find(|spec| spec.name == *name)
@@ -808,7 +839,7 @@ impl FeatureFlagsStore {
     /// preserved so a retry after fixing the filesystem still persists the
     /// removal.
     pub fn unset(&self, name: &str) -> Result<bool> {
-        if !self.flags.iter().any(|spec| spec.name == name) {
+        if !self.catalog.flags.iter().any(|spec| spec.name == name) {
             anyhow::bail!("unknown feature flag: {name}");
         }
         let mut inner = self.inner.lock().expect("feature-flags lock poisoned");
@@ -818,6 +849,7 @@ impl FeatureFlagsStore {
         let mut proposed = inner.overrides.clone();
         proposed.remove(name);
         let default = self
+            .catalog
             .flags
             .iter()
             .find(|spec| spec.name == name)
@@ -855,9 +887,45 @@ impl FeatureFlagsStore {
     /// Whether `name` has an explicit override (as opposed to reading its
     /// registry default). `None` when `name` is not a registered flag.
     pub fn is_overridden(&self, name: &str) -> Option<bool> {
-        self.flags.iter().find(|spec| spec.name == name)?;
+        self.catalog.flags.iter().find(|spec| spec.name == name)?;
         let inner = self.inner.lock().expect("feature-flags lock poisoned");
         Some(inner.overrides.contains_key(name))
+    }
+
+    /// Kill switches eligible for automatic removal at `now_epoch_s`: a typed
+    /// `KillSwitch` from the joined declarations or a legacy switch listed in
+    /// [`CLASSIFIED_LEGACY_KILL_SWITCHES`], currently `on`, and continuously
+    /// `on` for at least seven days according to the recorded state timestamp.
+    ///
+    /// `off` switches, lasting options, experiments, route trials, First
+    /// Cleanup switches and unclassified legacy flags are never returned.
+    pub fn expired_kill_switches(&self, now_epoch_s: i64) -> Vec<ExpiredKillSwitch> {
+        let inner = self.inner.lock().expect("feature-flags lock poisoned");
+        let mut expired = Vec::new();
+        for spec in &self.catalog.flags {
+            let typed = self.catalog.typed_kill_switches.contains(spec.name);
+            let legacy = is_classified_legacy_kill_switch(spec.name);
+            if !(typed || legacy) || is_protected_non_kill_switch(spec.name) || is_first_cleanup_flag(spec.name) {
+                continue;
+            }
+            let enabled = inner.overrides.get(spec.name).copied().unwrap_or(spec.default_enabled);
+            if !enabled {
+                continue;
+            }
+            let Some(record) = inner.state_since.get(spec.name) else {
+                continue;
+            };
+            if !record.enabled || now_epoch_s.saturating_sub(record.since_epoch_secs) < KILL_SWITCH_EXPIRY_SECS {
+                continue;
+            }
+            expired.push(ExpiredKillSwitch {
+                name: spec.name.to_owned(),
+                state_since_epoch_s: record.since_epoch_secs,
+                state_since_exact: record.exact,
+            });
+        }
+        expired.sort_by(|a, b| a.name.cmp(&b.name));
+        expired
     }
 
     /// Current snapshot of every registered flag, sorted case-insensitively
@@ -870,7 +938,7 @@ impl FeatureFlagsStore {
     /// any flag with a `capability_id` will report
     /// `capability_present: Some(false)` in that case.
     pub fn snapshot_all(&self, capabilities: Option<&CapabilityRegistry>) -> Vec<FeatureFlagSnapshot> {
-        self.snapshot_registry(&self.flags.clone(), capabilities)
+        self.snapshot_registry(&self.catalog.flags.clone(), capabilities)
     }
 
     pub(crate) fn snapshot_registry(
@@ -928,6 +996,7 @@ impl FeatureFlagsStore {
     ) -> HashMap<String, PersistedExperimentState> {
         let flag = |name: &str| {
             let default = self
+                .catalog
                 .flags
                 .iter()
                 .find(|spec| spec.name == name)

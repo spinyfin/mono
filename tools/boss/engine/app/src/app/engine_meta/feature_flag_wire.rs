@@ -36,11 +36,17 @@ pub(super) fn push_feature_flag_replicas(server_state: &ServerState) {
 /// registry. Extracted so both `ListFeatureFlags` and
 /// `RegisterCapabilities` share the same mapping code.
 pub(super) fn feature_flags_snapshot_to_wire(server_state: &ServerState) -> Vec<boss_protocol::FeatureFlagSnapshot> {
+    let typed_kill_switches: std::collections::HashSet<&str> = crate::flags::ENGINE_TYPED_KILL_SWITCHES
+        .iter()
+        .map(|kill_switch| kill_switch.name)
+        .collect();
     server_state
         .feature_flags
         .snapshot_all(Some(&server_state.capability_registry))
         .into_iter()
         .map(|snap| boss_protocol::FeatureFlagSnapshot {
+            kill_switch: boss_feature_flags::is_legacy_kill_switch(&snap.name)
+                || typed_kill_switches.contains(snap.name.as_str()),
             name: snap.name,
             description: snap.description,
             category: snap.category,

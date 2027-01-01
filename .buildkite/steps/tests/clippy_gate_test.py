@@ -369,8 +369,12 @@ bazel_verify_only() {
                             self.assertEqual(len(invocations), 3)
                             test = invocations[2]
                             self.assertEqual(test[0], 'test')
+                            test_targets = list(expected_targets)
+                            if name == 'integrity-bazel.sh':
+                                test_targets.append(
+                                    '//tools/boss/engine/app:overdue_kill_switches_integrity_test')
                             self.assertEqual([arg for arg in test if arg.startswith(('//', '-//'))],
-                                             expected_targets)
+                                             test_targets)
                         for invocation in invocations:
                             # Diagnostic settings belong in the shared rc, not in a step override.
                             self.assertFalse(any(arg.startswith('--@rules_rust//rust/settings:')

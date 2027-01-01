@@ -405,6 +405,9 @@ pub const CREATED_VIA_MAC_APP: &str = "mac_app";
 /// Human-confirmed flag cleanup chores; the suffix is the canonical flag or
 /// experiment key, used to recognize an open cleanup after title edits.
 pub const CREATED_VIA_FLAG_CLEANUP_PREFIX: &str = "feature-flag-cleanup:";
+/// Owner decision chore for a default-on typed kill switch that has been
+/// continuously off: `feature-flag-decision:<flag>:<switch_off_epoch_s>`.
+pub const CREATED_VIA_FLAG_DECISION_PREFIX: &str = "feature-flag-decision:";
 pub const CREATED_VIA_ENGINE_AUTO: &str = "engine_auto";
 /// A design task seeded by `boss project plan` to recover a missing project
 /// plan. It dispatches on its own, outside the project's ordinal chain.
@@ -539,6 +542,7 @@ const KNOWN_CREATED_VIA_PREFIXES: &[&str] = &[
     CREATED_VIA_BG_FOLLOWUP_PROPOSAL_PREFIX,
     CREATED_VIA_BG_FOLLOWUP_CARD_PREFIX,
     CREATED_VIA_FLAG_CLEANUP_PREFIX,
+    CREATED_VIA_FLAG_DECISION_PREFIX,
     CREATED_VIA_CONFLICT_RECOVERY_PREFIX,
     CREATED_VIA_MERGE_CONFLICT_PREFIX,
     CREATED_VIA_CI_FIX_PREFIX,

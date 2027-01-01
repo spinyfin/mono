@@ -1466,6 +1466,8 @@ fn is_known_created_via_recognises_engine_trigger_prefixes() {
     assert!(is_known_created_via("guide-comment:prgs_abc"));
     assert!(is_known_created_via("progression:exec_abc"));
     assert!(is_known_created_via("progression:rebase:exec_abc"));
+    assert!(is_known_created_via("feature-flag-cleanup:activity_events"));
+    assert!(is_known_created_via("feature-flag-decision:local_switch:1800000000"));
 
     // Unknown values still return false
     assert!(!is_known_created_via("something_undocumented"));

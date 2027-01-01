@@ -1266,16 +1266,23 @@ impl ServerState {
             .map(Path::to_path_buf)
             .unwrap_or_else(|| cfg.work.cwd.clone());
         let flags_path = boss_feature_flags::FeatureFlagsStore::default_path(&state_root);
-        let feature_flags = Arc::new(match feature_flag_registries_override {
-            Some((flags, experiments)) => {
-                boss_feature_flags::FeatureFlagsStore::with_registries(flags_path, flags, experiments)
+        let typed_kill_switches: Vec<&'static str> = crate::flags::ENGINE_TYPED_KILL_SWITCHES
+            .iter()
+            .map(|kill_switch| kill_switch.name)
+            .collect();
+        let feature_flags = Arc::new(
+            match feature_flag_registries_override {
+                Some((flags, experiments)) => {
+                    boss_feature_flags::FeatureFlagsStore::with_registries(flags_path, flags, experiments)
+                }
+                None => boss_feature_flags::FeatureFlagsStore::with_registries(
+                    flags_path,
+                    crate::flags::ENGINE_FLAGS.clone(),
+                    crate::flags::ENGINE_EXPERIMENTS.clone(),
+                ),
             }
-            None => boss_feature_flags::FeatureFlagsStore::with_registries(
-                flags_path,
-                crate::flags::ENGINE_FLAGS.clone(),
-                crate::flags::ENGINE_EXPERIMENTS.clone(),
-            ),
-        });
+            .with_typed_kill_switches(typed_kill_switches),
+        );
         if let Err(err) = feature_flags.load() {
             tracing::warn!(
                 ?err,

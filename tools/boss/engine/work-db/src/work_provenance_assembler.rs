@@ -12,12 +12,12 @@ use boss_protocol::{
     CREATED_VIA_BG_FOLLOWUP_CARD_PREFIX, CREATED_VIA_BG_FOLLOWUP_PROPOSAL_PREFIX, CREATED_VIA_BOSSCTL,
     CREATED_VIA_CI_FIX_PREFIX, CREATED_VIA_CLI, CREATED_VIA_CONFLICT_RECOVERY_PREFIX,
     CREATED_VIA_DEFERRED_SCOPE_PREFIX, CREATED_VIA_DOC_COMMENT_PREFIX, CREATED_VIA_ENGINE_AUTO,
-    CREATED_VIA_EXTERNAL_TRACKER_SYNC, CREATED_VIA_FLAG_CLEANUP_PREFIX, CREATED_VIA_GUIDE_COMMENT_PREFIX,
-    CREATED_VIA_IDEA_GRADUATION_PREFIX, CREATED_VIA_MAC_APP, CREATED_VIA_MERGE_CONFLICT_PREFIX,
-    CREATED_VIA_PLAN_RECOVERY, CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX, CREATED_VIA_PR_REVIEW_PREFIX,
-    CREATED_VIA_PROGRESSION_PREFIX, CREATED_VIA_UNKNOWN, CreationTrigger, LAST_STATUS_ACTOR_BOSS, Task, TaskKind,
-    WorkProvenance, WorkProvenanceAvailability, WorkProvenanceCreatorKind, WorkProvenancePart, WorkProvenanceSource,
-    short_id_label,
+    CREATED_VIA_EXTERNAL_TRACKER_SYNC, CREATED_VIA_FLAG_CLEANUP_PREFIX, CREATED_VIA_FLAG_DECISION_PREFIX,
+    CREATED_VIA_GUIDE_COMMENT_PREFIX, CREATED_VIA_IDEA_GRADUATION_PREFIX, CREATED_VIA_MAC_APP,
+    CREATED_VIA_MERGE_CONFLICT_PREFIX, CREATED_VIA_PLAN_RECOVERY, CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX,
+    CREATED_VIA_PR_REVIEW_PREFIX, CREATED_VIA_PROGRESSION_PREFIX, CREATED_VIA_UNKNOWN, CreationTrigger,
+    LAST_STATUS_ACTOR_BOSS, Task, TaskKind, WorkProvenance, WorkProvenanceAvailability, WorkProvenanceCreatorKind,
+    WorkProvenancePart, WorkProvenanceSource, short_id_label,
 };
 use rusqlite::{Connection, params};
 
@@ -1660,6 +1660,16 @@ fn try_assemble_automation_and_engine(ctx: &AssemblyContext<'_>) -> Option<WorkP
     if let Some(flag_key) = via.strip_prefix(CREATED_VIA_FLAG_CLEANUP_PREFIX) {
         let mut draft = ctx.draft(WorkProvenanceCreatorKind::FlagCleanup, "Flag cleanup");
         draft.summary = format!("Feature-flag cleanup for `{flag_key}`");
+        draft.push_text(&draft.summary.clone());
+        if draft.reason.is_none() && !flag_key.is_empty() {
+            draft.reason = Some(format!("flag {flag_key}"));
+        }
+        return Some(draft.finish(task));
+    }
+    if let Some(rest) = via.strip_prefix(CREATED_VIA_FLAG_DECISION_PREFIX) {
+        let flag_key = rest.split(':').next().unwrap_or(rest);
+        let mut draft = ctx.draft(WorkProvenanceCreatorKind::FlagCleanup, "Flag cleanup");
+        draft.summary = format!("Feature-flag decision for `{flag_key}`");
         draft.push_text(&draft.summary.clone());
         if draft.reason.is_none() && !flag_key.is_empty() {
             draft.reason = Some(format!("flag {flag_key}"));

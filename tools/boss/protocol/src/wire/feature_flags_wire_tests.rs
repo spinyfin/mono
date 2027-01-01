@@ -103,6 +103,7 @@ fn feature_flags_list_event_round_trips() {
         enabled: false,
         capability_present: None,
         overridden: false,
+        kill_switch: false,
         state_since_epoch_s: Some(1_765_000_000),
         state_since_exact: true,
     };
@@ -149,6 +150,7 @@ fn feature_flags_list_event_round_trips_with_capability_present() {
         enabled: true,
         capability_present: Some(false),
         overridden: false,
+        kill_switch: false,
         state_since_epoch_s: Some(1_765_100_000),
         state_since_exact: false,
     };
@@ -169,6 +171,7 @@ fn feature_flag_snapshot_capability_present_defaults_to_none_on_old_payload() {
     let json = r#"{"name":"detect_pr_cold_fallback","description":"d","category":"completion","default_enabled":true,"enabled":true}"#;
     let parsed: FeatureFlagSnapshot = serde_json::from_str(json).unwrap();
     assert_eq!(parsed.capability_present, None);
+    assert!(!parsed.kill_switch);
 }
 
 #[test]

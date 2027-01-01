@@ -7,7 +7,7 @@ impl FeatureFlagsStore {
     /// Subscribe atomically to the effective value and its transition counter.
     /// The counter preserves an off/on transition even if a receiver is busy.
     pub fn subscribe(&self, name: &str) -> Option<watch::Receiver<(bool, u64)>> {
-        let spec = self.flags.iter().find(|spec| spec.name == name)?;
+        let spec = self.flag_specs().iter().find(|spec| spec.name == name)?;
         let mut inner = self.inner.lock().expect("feature-flags lock poisoned");
         let enabled = inner.overrides.get(name).copied().unwrap_or(spec.default_enabled);
         Some(
@@ -21,11 +21,11 @@ impl FeatureFlagsStore {
 
     pub(super) fn notify_watchers(&self, inner: &StoreState) {
         for (name, sender) in &inner.watchers {
-            let enabled = inner
-                .overrides
-                .get(name)
-                .copied()
-                .unwrap_or_else(|| self.flags.iter().any(|spec| spec.name == name && spec.default_enabled));
+            let enabled = inner.overrides.get(name).copied().unwrap_or_else(|| {
+                self.flag_specs()
+                    .iter()
+                    .any(|spec| spec.name == name && spec.default_enabled)
+            });
             sender.send_if_modified(|state| {
                 if state.0 == enabled {
                     return false;

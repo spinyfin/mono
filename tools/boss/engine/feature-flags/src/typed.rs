@@ -327,6 +327,28 @@ pub const fn split_name<const N: usize>(name: &str) -> [u8; N] {
     bytes
 }
 
+/// Collect the typed `KillSwitch` values from one or more joined declarations.
+/// The final program injects these names into [`crate::FeatureFlagsStore`] so
+/// the expiry evaluator can distinguish typed kill switches from other typed
+/// kinds.
+pub fn kill_switches_in(declarations: &[FlagDeclaration]) -> Vec<KillSwitch> {
+    declarations
+        .iter()
+        .flat_map(|declaration| declaration.entries)
+        .filter_map(|entry| match entry.kind {
+            FlagKind::KillSwitch { added_on } => Some(KillSwitch {
+                name: entry.spec.name,
+                category: entry.spec.category,
+                description: entry.spec.description,
+                default_enabled: entry.spec.default_enabled,
+                capability_id: entry.spec.capability_id,
+                added_on,
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Declare one crate/module's typed constants, `FLAGS`, and `FLAG_DECLARATION`.
 /// The final program joins `FLAG_DECLARATION`; metadata and companion flags
 /// are derived from the declarations rather than maintained as separate lists.
