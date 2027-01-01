@@ -8,17 +8,17 @@ enum PrototypeVerification {
         try verifyFixtureGroundingAndSecretSafety()
         try verifyPlainLanguageLabelsHaveNoInternalStateLeakage()
         try await verifyOpeningSelfChecksAndCheckedVsClaimedSeparation()
-        try await verifyDesignSwitchingPreservesStateAndQuestions()
+        try await verifyPlacementSwitchingPreservesStateAndQuestions()
         try await verifyApprovalNotNowApproveStuckHandbackAndWave()
         try await verifyTerminalStagingAutoCheckPrivacyAndCloseGuard()
-        try await verifyShellThatNeverReportsIsAskedAbout()
+        try await verifyShellThatNeverReportsRefusesTyping()
         try await verifyShellHookAgainstRealZsh()
         try await verifyTerminalNeverOverwritesApprovalAndStopHolds()
         try await verifyWaveResumesAfterOwnerStartedAgent()
         try await verifyRepeatedCheckAll()
         try await verifyInterruptedStatesSettleOnRelaunch()
         try verifyDiskPersistenceAndReset()
-        try await verifyHeadlessRenderingAcrossDesignsAndTerminalPlacements()
+        try await verifyHeadlessRenderingAcrossTerminalPlacements()
         print("runbook_prototype verification passed")
     }
 
@@ -121,7 +121,7 @@ enum PrototypeVerification {
         }
     }
 
-    private static func verifyDesignSwitchingPreservesStateAndQuestions() async throws {
+    private static func verifyPlacementSwitchingPreservesStateAndQuestions() async throws {
         let store = RunbookStore(delayScale: 0, autoAdvanceInitialAgent: false)
         store.selectSituation(.halfDone)
         store.selectStep("cluster-secrets")
@@ -129,11 +129,11 @@ enum PrototypeVerification {
         store.askQuestion(on: "cluster-secrets", question: "Where do secret values go when uploaded?")
         let snapshotBefore = store.activeSession
 
-        for design in RunbookDesign.allCases {
-            store.selectDesign(design)
-            try expect(store.activeSession == snapshotBefore, "Switching to \(design.rawValue) must not lose runbook state")
-            try expect(store.terminal.isOpen, "Terminal open state must persist across design switches")
-            try expect(store.questions(for: "cluster-secrets").count == 1, "Step Q&A must survive design switches")
+        for placement in TerminalPlacement.allCases {
+            store.terminal.setPlacement(placement)
+            try expect(store.activeSession == snapshotBefore, "Switching to \(placement.rawValue) must not lose runbook state")
+            try expect(store.terminal.isOpen, "Terminal open state must persist across placement switches")
+            try expect(store.questions(for: "cluster-secrets").count == 1, "Step Q&A must survive placement switches")
         }
     }
 
@@ -210,12 +210,22 @@ enum PrototypeVerification {
         store.terminal.applyShellEvent("submitted")
         store.terminal.applyShellEvent("running")
         try expect(store.terminal.shouldConfirmWindowClose, "Window close must ask first while a command is running")
-        store.terminal.applyShellEvent("finished")
+        store.terminal.applyShellEvent("finished:23")
+        try await Task.sleep(for: .milliseconds(50))
+        guard case .checkFailed(_, _, let failure, _) = store.stepState("cluster-secrets") else {
+            throw PrototypeError("Failed command must leave its step open")
+        }
+        try expect(failure.contains("23"), "Command failure must show the exit code")
+        store.terminal.applyShellEvent("running")
+        store.terminal.applyShellEvent("finished:0")
         store.terminal.applyShellEvent("prompt")
         try expect(!store.terminal.shouldConfirmWindowClose, "Window close must not block once shell is idle")
         try await Task.sleep(for: .milliseconds(60))
-        try expect(store.stepState("cluster-secrets").isCheckedTruth,
-                   "Finishing a terminal command must automatically run S7's check and tick S7")
+        guard case .checked(_, _, let observation, let source) = store.stepState("cluster-secrets") else {
+            throw PrototypeError("Successful command must trigger the simulated check")
+        }
+        try expect(observation.contains("Simulated") && source.contains("Simulated"),
+                   "Successful command evidence must be visibly labelled simulated")
 
         // 4. Remote host session offer stages `ssh bduff@horza` without running it.
         store.selectRunbook(CIWorkerFixture.runbookID)
@@ -279,7 +289,7 @@ enum PrototypeVerification {
         busy.typeNextLine()
         try expect(emitted == ["echo one"], "The owner can still choose to type it")
 
-        busy.applyShellEvent("finished")
+        busy.applyShellEvent("finished:0")
         busy.applyShellEvent("prompt")
         busy.putInTerminal(rawCommand: "echo two", label: "Test", for: step)
         busy.putInTerminal(rawCommand: "echo three", label: "Test", for: step)
@@ -287,15 +297,18 @@ enum PrototypeVerification {
                    "A second command must not be appended to one still typed at the prompt")
     }
 
-    private static func verifyShellThatNeverReportsIsAskedAbout() async throws {
+    private static func verifyShellThatNeverReportsRefusesTyping() async throws {
         let terminal = RunbookTerminalController(liveSurfaceEnabled: false)
         var emitted: [String] = []
         terminal.emitOverride = { emitted.append($0) }
         terminal.readinessWait = .milliseconds(20)
-        terminal.putInTerminal(rawCommand: "echo one", label: "Test", for: TestFlightFixture.definition.steps[0])
+        terminal.putInTerminal(rawCommand: "echo one\necho two", label: "Test", for: TestFlightFixture.definition.steps[0])
         try await Task.sleep(for: .milliseconds(200))
         try expect(emitted.isEmpty && terminal.stagedNotice?.confirmation != nil,
-                   "A shell that is not ready must not be typed into without asking")
+                   "A shell that is not ready must refuse typing")
+        terminal.typeNextLine()
+        try expect(emitted.isEmpty && terminal.stagedNotice?.readinessRefused == true,
+                   "Even a direct typing request must not bypass missing prompt readiness")
     }
 
     private static func verifyTerminalNeverOverwritesApprovalAndStopHolds() async throws {
@@ -310,7 +323,7 @@ enum PrototypeVerification {
         }
         store.selectStep("a17")
         store.terminal.applyShellEvent("running")
-        store.terminal.applyShellEvent("finished")
+        store.terminal.applyShellEvent("finished:0")
         try await Task.sleep(for: .milliseconds(100))
         guard case .needsApproval = store.stepState("a17") else {
             throw PrototypeError("A finished terminal command must leave an approval step waiting")
@@ -366,7 +379,6 @@ enum PrototypeVerification {
         var worker = CIWorkerFixture.initialSession(for: .halfDone)
         worker.stepStates["a17"] = .agentWorking(stageText: "…", fraction: 0.9, finishedActionAwaitingCheck: true)
         persistence.save(PersistedPrototypeSnapshot(
-            design: .inPlace,
             appearance: .light,
             activeRunbookID: TestFlightFixture.runbookID,
             showsSidebar: true,
@@ -399,6 +411,10 @@ enum PrototypeVerification {
         let home = try verificationDirectory()
         defer { try? FileManager.default.removeItem(at: home) }
         let hook = try RunbookShellHook()
+        let release = home.appendingPathComponent("release-startup")
+        let marker = home.appendingPathComponent("command-ran")
+        try "while [[ ! -f '\(release.path)' ]]; do /bin/sleep 0.02; done\n".write(
+            to: home.appendingPathComponent(".zshrc"), atomically: false, encoding: .utf8)
 
         var master: Int32 = 0
         var slave: Int32 = 0
@@ -409,7 +425,7 @@ enum PrototypeVerification {
         zsh.executableURL = URL(fileURLWithPath: "/bin/zsh")
         zsh.arguments = ["-i"]
         zsh.environment = hook.environment.merging(
-            ["HOME": home.path, "PATH": "/usr/bin:/bin", "TERM": "xterm-256color"]
+            ["HOME": home.path, "RUNBOOK_ORIG_ZDOTDIR": home.path, "PATH": "/usr/bin:/bin", "TERM": "xterm-256color"]
         ) { _, new in new }
         zsh.standardInput = terminalEnd
         zsh.standardOutput = terminalEnd
@@ -423,7 +439,7 @@ enum PrototypeVerification {
         let terminal = RunbookTerminalController(liveSurfaceEnabled: false)
         var finished = 0
         terminal.onActiveStepLookup = { TestFlightFixture.definition.steps[0] }
-        terminal.onAutoCheckStepRequested = { _ in finished += 1 }
+        terminal.onAutoCheckStepRequested = { _, _ in finished += 1 }
 
         func wait(_ what: String, until condition: () -> Bool) async throws {
             for _ in 0..<500 {
@@ -439,7 +455,25 @@ enum PrototypeVerification {
             _ = text.withCString { write(master, $0, strlen($0)) }
         }
 
-        try await wait("the first prompt") { terminal.shell.state == .atPrompt }
+        var payloads: [String] = []
+        terminal.emitOverride = { payloads.append($0); type($0) }
+        terminal.putInTerminal(
+            rawCommand: "print first > '\(marker.path)'\nprint second >> '\(marker.path)'",
+            label: "Multiline startup regression", for: TestFlightFixture.definition.steps[0])
+        try await Task.sleep(for: .milliseconds(100))
+        hook.newEvents().forEach(terminal.applyShellEvent)
+        try expect(payloads.isEmpty && !FileManager.default.fileExists(atPath: marker.path),
+                   "A closed terminal must not receive any line before its prompt signal")
+        try Data().write(to: release)
+        try await wait("the first prompt and staged line") {
+            terminal.shell.state == .atPrompt && payloads.count == 1
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        try expect(!FileManager.default.fileExists(atPath: marker.path),
+                   "Neither line of a multiline command may run without Return")
+        // Clear the staged line using the owner's normal line-editor action.
+        type("\u{15}")
+        terminal.stagedNotice = nil
         try expect(!terminal.shouldConfirmWindowClose, "An idle prompt closes without asking")
 
         type("/usr/bin/true\r")
@@ -465,6 +499,9 @@ enum PrototypeVerification {
                    "A waiting builtin is still running, and closing asks")
         type("yes\r")
         try await wait("the builtin to end") { finished == 3 }
+        type("/usr/bin/false\r")
+        try await wait("a failed command") { finished == 4 && terminal.shell.state == .atPrompt }
+        try expect(terminal.shell.lastExitCode == 1, "The shell hook must preserve a nonzero exit status")
     }
 
     private static func verificationDirectory() throws -> URL {
@@ -482,10 +519,9 @@ enum PrototypeVerification {
 
         let persistence = RunbookPersistence(backend: .file(stateFile))
         let first = RunbookStore(persistence: persistence, delayScale: 0, autoAdvanceInitialAgent: false)
-        first.selectDesign(.splitLanes)
         first.appearance = .dark
         first.terminal.isOpen = true
-        first.terminal.setPlacement(.beside, for: .splitLanes)
+        first.terminal.setPlacement(.beside)
         first.terminal.putInTerminal(
             rawCommand: "SECRET_TOKEN='never-persist-terminal-buffer'",
             label: "Private command",
@@ -502,35 +538,30 @@ enum PrototypeVerification {
         try expect(!rawSavedJSON.contains("excerpt-that-stays-in-memory"), "Terminal excerpts must not be saved")
 
         let relaunched = RunbookStore(persistence: persistence, delayScale: 0, autoAdvanceInitialAgent: false)
-        try expect(relaunched.design == .splitLanes, "Persisted design was not restored")
         try expect(relaunched.appearance == .dark, "Persisted appearance was not restored")
         try expect(relaunched.terminal.isOpen, "Persisted terminal open preference was not restored")
-        try expect(relaunched.terminal.effectivePlacement(for: .splitLanes) == .beside, "Persisted placement was not restored")
+        try expect(relaunched.terminal.effectivePlacement == .beside, "Persisted placement was not restored")
         try expect(relaunched.questions(for: "cluster-secrets").contains(where: { $0.question == "Custom persisted question?" }),
                    "Persisted Q&A was not restored")
 
         relaunched.resetAllToFreshDefaults()
-        try expect(relaunched.design == .inPlace && relaunched.appearance == .light && !relaunched.terminal.isOpen,
+        try expect(relaunched.appearance == .light && !relaunched.terminal.isOpen,
                    "Reset did not restore defaults")
     }
 
-    private static func verifyHeadlessRenderingAcrossDesignsAndTerminalPlacements() async throws {
+    private static func verifyHeadlessRenderingAcrossTerminalPlacements() async throws {
         let store = RunbookStore(delayScale: 0, autoAdvanceInitialAgent: false, liveTerminalEnabled: false)
         store.selectSituation(.needsApproval)
-        for (idx, design) in RunbookDesign.allCases.enumerated() {
-            store.selectDesign(design)
-            store.terminal.isOpen = (idx % 2 == 1)
-            if store.terminal.isOpen {
-                let place = TerminalPlacement.allCases[idx % TerminalPlacement.allCases.count]
-                store.terminal.setPlacement(place, for: design)
-            }
+        for placement in TerminalPlacement.allCases {
+            store.terminal.isOpen = true
+            store.terminal.setPlacement(placement)
             let rep = try await PrototypeCapture.renderRetina(
                 RunbookPrototypeScreen(store: store),
                 pointSize: NSSize(width: 1_280, height: 820),
-                dark: design == .splitLanes,
+                dark: placement == .beside,
                 scale: 1.0
             )
-            try expect(rep.pixelsWide == 1_280 && rep.pixelsHigh == 820, "Unexpected rendered dimensions for \(design.rawValue)")
+            try expect(rep.pixelsWide == 1_280 && rep.pixelsHigh == 820, "Unexpected rendered dimensions for \(placement.rawValue)")
         }
     }
 }

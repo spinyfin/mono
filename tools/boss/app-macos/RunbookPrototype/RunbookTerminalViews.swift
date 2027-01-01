@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Hosts any of the four runbook workflow designs alongside the owner's real GhosttyKit terminal
+/// Hosts Split Workbench alongside the owner's real GhosttyKit terminal
 /// in one of three user-selectable placements: `Below` (bottom dock), `Beside` (right split), or `Drawer`.
 struct RunbookTerminalContainerView<Content: View>: View {
     @ObservedObject var store: RunbookStore
@@ -21,7 +21,7 @@ struct RunbookTerminalContainerView<Content: View>: View {
     @State private var dragStartWidth: CGFloat?
 
     var body: some View {
-        let placement = terminal.effectivePlacement(for: store.design)
+        let placement = terminal.effectivePlacement
 
         GeometryReader { geo in
             if !terminal.isOpen {
@@ -129,7 +129,7 @@ struct RunbookTerminalPaneView: View {
     @ObservedObject var terminal: RunbookTerminalController
 
     var body: some View {
-        let activePlacement = terminal.effectivePlacement(for: store.design)
+        let activePlacement = terminal.effectivePlacement
 
         VStack(spacing: 0) {
             terminalHeaderBar(activePlacement: activePlacement)
@@ -233,13 +233,16 @@ struct RunbookTerminalPaneView: View {
             }
 
             if compact {
-                HStack(spacing: 8) {
-                    Label("Private · Not read by agents", systemImage: "lock.fill")
+                VStack(alignment: .leading, spacing: 5) {
+                    Label("Private · Not read by agents or saved", systemImage: "lock.fill")
                         .font(.caption2)
                         .foregroundStyle(RunbookTheme.muted)
                         .lineLimit(1)
-                    Spacer(minLength: 4)
-                    terminalActionControls
+                        .fixedSize()
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 8) { terminalActionControls }
+                        VStack(alignment: .leading, spacing: 5) { terminalActionControls }
+                    }
                 }
             }
         }
@@ -287,7 +290,7 @@ struct RunbookTerminalPaneView: View {
                 ForEach(TerminalPlacement.allCases) { place in
                     let isCurrent = activePlacement == place
                     Button {
-                        terminal.setPlacement(place, for: store.design)
+                        terminal.setPlacement(place)
                     } label: {
                         Image(systemName: place.icon)
                             .font(.caption2)
@@ -331,7 +334,10 @@ struct RunbookTerminalPaneView: View {
                 .font(.caption.weight(staged.placeholders.isEmpty ? .regular : .medium))
                 .foregroundStyle(staged.placeholders.isEmpty ? RunbookTheme.ink : RunbookTheme.ownerInk)
             Spacer()
-            if staged.confirmation != nil {
+            if staged.readinessRefused {
+                Button("Copy") { store.copyToPasteboard(staged.lines.joined(separator: "\n"), label: "Command") }
+                    .controlSize(.mini)
+            } else if staged.confirmation != nil {
                 Button("Type it anyway") { terminal.typeNextLine() }
                     .controlSize(.mini)
             } else if staged.typedCount > 0 && staged.hasNextLine {

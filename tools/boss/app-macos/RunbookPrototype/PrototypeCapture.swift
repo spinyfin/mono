@@ -7,7 +7,6 @@ enum PrototypeCapture {
     struct CaptureSpec {
         let filename: String
         let runbookID: String
-        let design: RunbookDesign
         let situation: RunbookSituation
         let appearance: PrototypeAppearance
         let showsBoardOverview: Bool
@@ -15,6 +14,8 @@ enum PrototypeCapture {
         let stageSampleCommand: Bool
         let showSelectionPreview: Bool
         let caption: String
+        var terminalOutcome: Int? = nil
+        var missingPrompt = false
     }
 
     static func run(output: URL) async throws {
@@ -25,98 +26,50 @@ enum PrototypeCapture {
         NSApplication.shared.setActivationPolicy(.prohibited)
 
         var specs: [CaptureSpec] = []
-        let designSlug: [RunbookDesign: String] = [
-            .inPlace: "1-in-place-list",
-            .workbench: "2-split-workbench",
-            .focusedGuide: "3-focused-guide",
-            .splitLanes: "4-your-queue-vs-agents"
-        ]
-
-        // Required set: each of the 4 designs in situations 2 and 4, light and dark (16 screenshots).
-        for design in RunbookDesign.allCases {
-            let slug = designSlug[design] ?? "design"
-            for situation in [RunbookSituation.halfDone, RunbookSituation.needsApproval] {
-                let sitSlug = situation == .halfDone ? "sit2-half-done" : "sit4-needs-approval"
-                let sitDesc = situation == .halfDone
-                    ? "Situation 2 (Half done: checked steps, S4 marked done without check, S7 waiting for owner with Put in terminal & highlighted placeholder, S8 agent working, S9–S10 waiting on prerequisites)"
-                    : "Situation 4 (Agent prepared outside-service change on S9 needing approval)"
+        for runbook in [TestFlightFixture.definition, CIWorkerFixture.definition] {
+            for situation in RunbookSituation.allCases {
                 for appearance in PrototypeAppearance.allCases {
-                    let appSlug = appearance.rawValue.lowercased()
-                    specs.append(
-                        CaptureSpec(
-                            filename: "\(slug)-\(sitSlug)-\(appSlug).png",
-                            runbookID: TestFlightFixture.runbookID,
-                            design: design,
-                            situation: situation,
-                            appearance: appearance,
-                            showsBoardOverview: false,
-                            terminalPlacement: nil,
-                            stageSampleCommand: false,
-                            showSelectionPreview: false,
-                            caption: "\(design.rawValue) — TestFlight \(sitDesc), \(appSlug) mode"
-                        )
-                    )
+                    specs.append(CaptureSpec(
+                        filename: "\(runbook.id)-situation-\(situation.rawValue)-\(appearance.rawValue).png",
+                        runbookID: runbook.id, situation: situation, appearance: appearance,
+                        showsBoardOverview: false, terminalPlacement: nil,
+                        stageSampleCommand: false, showSelectionPreview: false,
+                        caption: "Split Workbench — \(runbook.shortPickerTitle), \(situation.menuTitle), \(appearance.rawValue)"))
                 }
             }
         }
-
-        // Real GhosttyKit terminal placements (Below, Beside, Drawer) + selection Q&A privacy preview + remote host SSH session.
-        specs.append(
-            CaptureSpec(
-                filename: "5-terminal-below-workbench-light.png",
-                runbookID: TestFlightFixture.runbookID,
-                design: .workbench,
-                situation: .halfDone,
-                appearance: .light,
-                showsBoardOverview: false,
-                terminalPlacement: .below,
-                stageSampleCommand: true,
-                showSelectionPreview: false,
-                caption: "Real GhosttyKit terminal placed Below (Split Workbench) — S7 command staged at prompt without running and fill-in placeholder highlighted, light mode"
-            )
-        )
-        specs.append(
-            CaptureSpec(
-                filename: "6-terminal-beside-in-place-dark.png",
-                runbookID: CIWorkerFixture.runbookID,
-                design: .inPlace,
-                situation: .halfDone,
-                appearance: .dark,
-                showsBoardOverview: false,
-                terminalPlacement: .beside,
-                stageSampleCommand: true,
-                showSelectionPreview: true,
-                caption: "Real GhosttyKit terminal placed Beside (In-Place List, 47-step horza runbook) — Open session to horza staged without running and explicit Ask about selection privacy preview, dark mode"
-            )
-        )
-        specs.append(
-            CaptureSpec(
-                filename: "7-terminal-drawer-split-lanes-light.png",
-                runbookID: CIWorkerFixture.runbookID,
-                design: .splitLanes,
-                situation: .needsApproval,
-                appearance: .light,
-                showsBoardOverview: false,
-                terminalPlacement: .drawer,
-                stageSampleCommand: true,
-                showSelectionPreview: false,
-                caption: "Real GhosttyKit terminal as slide-up Drawer (Your Queue vs Agents, 47-step horza runbook) — J27 quarantine release approval pinned in owner queue with private terminal drawer open, light mode"
-            )
-        )
-        specs.append(
-            CaptureSpec(
-                filename: "8-needs-attention-board-cards-light.png",
-                runbookID: TestFlightFixture.runbookID,
-                design: .workbench,
-                situation: .halfDone,
-                appearance: .light,
-                showsBoardOverview: true,
-                terminalPlacement: nil,
-                stageSampleCommand: false,
-                showSelectionPreview: false,
-                caption: "Needs Attention board cards — how both runbooks appear as cards in Review ▸ Needs Attention and open directly to the step waiting on the owner, light mode"
-            )
-        )
+        for appearance in PrototypeAppearance.allCases {
+            for placement in TerminalPlacement.allCases {
+                specs.append(CaptureSpec(
+                    filename: "terminal-\(placement.rawValue)-\(appearance.rawValue).png",
+                    runbookID: CIWorkerFixture.runbookID, situation: .halfDone, appearance: appearance,
+                    showsBoardOverview: false, terminalPlacement: placement,
+                    stageSampleCommand: true, showSelectionPreview: false,
+                    caption: "Split Workbench — terminal \(placement.rawValue), \(appearance.rawValue); Beside uses minimum 340pt width"))
+            }
+            for exitCode in [0, 23] {
+                specs.append(CaptureSpec(
+                    filename: "command-exit-\(exitCode)-\(appearance.rawValue).png",
+                    runbookID: TestFlightFixture.runbookID, situation: .halfDone, appearance: appearance,
+                    showsBoardOverview: false, terminalPlacement: .below,
+                    stageSampleCommand: false, showSelectionPreview: false,
+                    caption: "Terminal exit \(exitCode) — \(appearance.rawValue); simulated success or step left open on failure",
+                    terminalOutcome: exitCode))
+            }
+            specs.append(CaptureSpec(
+                filename: "missing-prompt-\(appearance.rawValue).png",
+                runbookID: TestFlightFixture.runbookID, situation: .halfDone, appearance: appearance,
+                showsBoardOverview: false, terminalPlacement: .below,
+                stageSampleCommand: false, showSelectionPreview: false,
+                caption: "Missing shell prompt — \(appearance.rawValue); nothing typed, Copy offered",
+                missingPrompt: true))
+            specs.append(CaptureSpec(
+                filename: "needs-attention-\(appearance.rawValue).png",
+                runbookID: TestFlightFixture.runbookID, situation: .halfDone, appearance: appearance,
+                showsBoardOverview: true, terminalPlacement: nil,
+                stageSampleCommand: false, showSelectionPreview: false,
+                caption: "Needs Attention cards — \(appearance.rawValue)"))
+        }
 
         let pointSize = NSSize(width: 1_440, height: 940)
         var manifestLines: [String] = []
@@ -127,16 +80,16 @@ enum PrototypeCapture {
                 persistence: RunbookPersistence(backend: .inMemory),
                 delayScale: 0,
                 autoAdvanceInitialAgent: false,
-                liveTerminalEnabled: wantsTerminal
+                liveTerminalEnabled: wantsTerminal && spec.terminalOutcome == nil && !spec.missingPrompt
             )
             store.appearance = spec.appearance
-            store.selectDesign(spec.design)
             store.selectRunbook(spec.runbookID)
             store.selectSituation(spec.situation, for: spec.runbookID)
             store.showsNeedsAttentionOverview = spec.showsBoardOverview
 
             if let place = spec.terminalPlacement {
-                store.terminal.setPlacement(place, for: spec.design)
+                store.terminal.setPlacement(place)
+                store.terminal.sideWidth = 340
                 if spec.stageSampleCommand {
                     if let remote = store.activeRunbook.remoteHostSession {
                         store.terminal.prepareRemoteSession(remote, currentStep: store.selectedStep)
@@ -154,6 +107,17 @@ enum PrototypeCapture {
                         for: store.selectedStep
                     )
                 }
+            }
+
+            if let exitCode = spec.terminalOutcome {
+                store.terminal.applyShellEvent("running")
+                store.terminal.applyShellEvent(Substring("finished:\(exitCode)"))
+            }
+            if spec.missingPrompt {
+                store.terminal.emitOverride = { _ in }
+                store.terminal.readinessWait = .zero
+                store.terminal.putInTerminal(
+                    rawCommand: "echo first\necho second", label: "Multiline command", for: store.selectedStep)
             }
 
             let rep = try await renderRetina(

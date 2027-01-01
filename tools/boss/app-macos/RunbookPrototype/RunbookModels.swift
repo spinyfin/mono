@@ -24,55 +24,6 @@ enum TerminalPlacement: String, CaseIterable, Codable, Identifiable, Sendable {
     }
 }
 
-enum RunbookDesign: String, CaseIterable, Codable, Identifiable, Sendable {
-    case inPlace = "In-Place List"
-    case workbench = "Split Workbench"
-    case focusedGuide = "Focused Guide"
-    case splitLanes = "Your Queue vs Agents"
-
-    var id: String { rawValue }
-
-    var shortcutNumber: Int {
-        switch self {
-        case .inPlace: 1
-        case .workbench: 2
-        case .focusedGuide: 3
-        case .splitLanes: 4
-        }
-    }
-
-    var defaultTerminalPlacement: TerminalPlacement {
-        switch self {
-        case .inPlace: .beside
-        case .workbench: .below
-        case .focusedGuide: .below
-        case .splitLanes: .drawer
-        }
-    }
-
-    var subtitle: String {
-        switch self {
-        case .inPlace:
-            "Steps open in place in document order; finished steps fold to one line."
-        case .workbench:
-            "Full step outline stays visible on the left; instructions, evidence, and actions sit on the right."
-        case .focusedGuide:
-            "One active step on stage at a time, with the rest shown as clickable progress."
-        case .splitLanes:
-            "What needs you right now is separated from what agents are doing and what is finished."
-        }
-    }
-
-    var icon: String {
-        switch self {
-        case .inPlace: "list.bullet.indent"
-        case .workbench: "sidebar.left"
-        case .focusedGuide: "rectangle.center.inset.filled"
-        case .splitLanes: "rectangle.split.2x1"
-        }
-    }
-}
-
 enum PrototypeAppearance: String, CaseIterable, Codable, Identifiable, Sendable {
     case light = "Light"
     case dark = "Dark"
@@ -404,7 +355,6 @@ struct PersistedRunbookSession: Codable, Equatable, Sendable {
 struct PersistedPrototypeSnapshot: Codable, Equatable, Sendable {
     static let currentSchemaVersion = 2
     var schemaVersion: Int = PersistedPrototypeSnapshot.currentSchemaVersion
-    var design: RunbookDesign
     var appearance: PrototypeAppearance
     var activeRunbookID: String
     var showsSidebar: Bool

@@ -17,9 +17,15 @@ struct ShellStateTracker: Equatable, Sendable {
     private(set) var state: ShellPromptState = .unknown
     /// Counts prompts, so callers can tell a fresh prompt from the one they already typed at.
     private(set) var promptSerial = 0
+    private(set) var lastExitCode: Int?
 
     /// Returns true when the event reports that a command finished.
     mutating func apply(_ event: Substring) -> Bool {
+        if event.hasPrefix("finished:"), let code = Int(event.dropFirst("finished:".count)) {
+            state = .unknown
+            lastExitCode = code
+            return true
+        }
         switch event {
         case "prompt":
             state = .atPrompt
@@ -31,9 +37,6 @@ struct ShellStateTracker: Equatable, Sendable {
             state = .unknown
         case "running":
             state = .running
-        case "finished":
-            state = .unknown
-            return true
         default:
             break
         }
@@ -45,7 +48,7 @@ struct ShellStateTracker: Equatable, Sendable {
 ///
 /// It restores the owner's own `ZDOTDIR`, loads their startup files as usual, and appends one word
 /// per shell event to `eventsURL`. It changes none of their files. Other shells report nothing, so
-/// their state stays `unknown` and the terminal asks before typing or closing.
+/// their state stays `unknown`: typing is refused and closing asks for confirmation.
 final class RunbookShellHook {
     let directory: URL
     let eventsURL: URL
@@ -104,7 +107,8 @@ final class RunbookShellHook {
           _runbook_line_finish() { _runbook_emit submitted }
           _runbook_preexec() { typeset -g _runbook_ran=1; _runbook_emit running }
           _runbook_precmd() {
-            if [[ -n $_runbook_ran ]]; then unset _runbook_ran; _runbook_emit finished; fi
+            local command_status=$?
+            if [[ -n $_runbook_ran ]]; then unset _runbook_ran; _runbook_emit "finished:$command_status"; fi
             # Installed at the first prompt, after every startup file has run.
             if [[ -z $_runbook_zle ]]; then
               typeset -g _runbook_zle=1

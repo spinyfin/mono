@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Design 2: Split Workbench
+/// Split Workbench
 /// Keeps the entire step list scannable on the left (with quick outline filters for 40+ step
 /// runbooks) while displaying full instructions, check evidence, and actions in a stable workbench on the right.
 struct SplitWorkbenchDesignView: View {

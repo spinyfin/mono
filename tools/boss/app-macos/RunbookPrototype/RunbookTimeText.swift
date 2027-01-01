@@ -16,7 +16,7 @@ enum RunbookTimeText {
         switch trigger {
         case .plain: return "Checked \(when)"
         case .onOpen: return "Checked on open · \(when)"
-        case .afterCommand: return "Checked after command · \(when)"
+        case .afterCommand: return "Simulated check after command · \(when)"
         case .automatically: return "Checked automatically · \(when)"
         }
     }

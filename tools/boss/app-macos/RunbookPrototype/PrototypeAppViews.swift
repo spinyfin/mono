@@ -30,7 +30,7 @@ struct RunbookPrototypeScreen: View {
                         RunbookSummaryBannerView(store: store)
                         Divider()
                         RunbookTerminalContainerView(store: store, terminal: terminal) {
-                            activeDesignContent
+                            SplitWorkbenchDesignView(store: store)
                         }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
@@ -57,33 +57,6 @@ struct RunbookPrototypeScreen: View {
                 .controlSize(.small)
                 .help("Show or hide Needs Attention navigator (⌘0)")
                 .accessibilityLabel("Toggle Needs Attention sidebar")
-
-                // Design switcher — preserves all state and live terminal session
-                HStack(spacing: 4) {
-                    ForEach(RunbookDesign.allCases) { mode in
-                        let selected = !store.showsNeedsAttentionOverview && store.design == mode
-                        Button {
-                            store.showsNeedsAttentionOverview = false
-                            store.selectDesign(mode)
-                        } label: {
-                            Label("\(mode.shortcutNumber). \(mode.rawValue)", systemImage: mode.icon)
-                                .font(.caption.weight(selected ? .semibold : .regular))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 5)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 7)
-                                        .fill(selected ? Color.accentColor.opacity(0.16) : Color.clear)
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 7)
-                                        .strokeBorder(selected ? Color.accentColor : RunbookTheme.border.opacity(0.7), lineWidth: 1)
-                                )
-                                .foregroundStyle(selected ? Color.accentColor : RunbookTheme.ink)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Design \(mode.shortcutNumber): \(mode.rawValue)")
-                    }
-                }
 
                 Spacer(minLength: 4)
 
@@ -178,20 +151,6 @@ struct RunbookPrototypeScreen: View {
         .background(RunbookTheme.surface)
     }
 
-    @ViewBuilder
-    private var activeDesignContent: some View {
-        switch store.design {
-        case .inPlace:
-            InPlaceChecklistDesignView(store: store)
-        case .workbench:
-            SplitWorkbenchDesignView(store: store)
-        case .focusedGuide:
-            FocusedGuideDesignView(store: store)
-        case .splitLanes:
-            SplitLanesDesignView(store: store)
-        }
-    }
-
     private var bottomStatusBar: some View {
         HStack(spacing: 12) {
             Label("Stand-alone prototype · Real GhosttyKit shell · Simulated checks & agents · Does not touch Boss", systemImage: "flask")
@@ -201,7 +160,7 @@ struct RunbookPrototypeScreen: View {
                     .foregroundStyle(RunbookTheme.checkedInk)
             }
             Spacer()
-            Text(store.design.subtitle)
+            Text("Split Workbench")
                 .lineLimit(1)
         }
         .font(.caption)
@@ -310,7 +269,7 @@ final class PrototypeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
 
         let viewItem = NSMenuItem()
         mainMenu.addItem(viewItem)
-        let viewMenu = NSMenu(title: "Designs & Terminal")
+        let viewMenu = NSMenu(title: "View & Terminal")
         viewItem.submenu = viewMenu
 
         let sidebarToggle = NSMenuItem(title: "Toggle Needs Attention Sidebar", action: #selector(toggleSidebar), keyEquivalent: "0")
@@ -321,17 +280,6 @@ final class PrototypeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         termToggle.target = self
         viewMenu.addItem(termToggle)
         viewMenu.addItem(NSMenuItem.separator())
-
-        for design in RunbookDesign.allCases {
-            let item = NSMenuItem(
-                title: "\(design.shortcutNumber). \(design.rawValue)",
-                action: #selector(switchDesign(_:)),
-                keyEquivalent: "\(design.shortcutNumber)"
-            )
-            item.tag = design.shortcutNumber
-            item.target = self
-            viewMenu.addItem(item)
-        }
 
         viewMenu.addItem(NSMenuItem.separator())
         for (idx, place) in TerminalPlacement.allCases.enumerated() {
@@ -369,17 +317,10 @@ final class PrototypeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         store.resetCurrentSituation()
     }
 
-    @objc private func switchDesign(_ sender: NSMenuItem) {
-        if let match = RunbookDesign.allCases.first(where: { $0.shortcutNumber == sender.tag }) {
-            store.showsNeedsAttentionOverview = false
-            store.selectDesign(match)
-        }
-    }
-
     @objc private func switchTerminalPlacement(_ sender: NSMenuItem) {
         let all = TerminalPlacement.allCases
         guard sender.tag >= 0, sender.tag < all.count else { return }
-        store.terminal.setPlacement(all[sender.tag], for: store.design)
+        store.terminal.setPlacement(all[sender.tag])
     }
 
     @objc private func previousStep() {

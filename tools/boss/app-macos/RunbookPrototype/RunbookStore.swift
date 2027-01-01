@@ -33,9 +33,6 @@ final class RunbookStore: ObservableObject {
     let autoAdvanceInitialAgent: Bool
     let terminal: RunbookTerminalController
 
-    @Published var design: RunbookDesign {
-        didSet { persist() }
-    }
     @Published var appearance: PrototypeAppearance {
         didSet { persist() }
     }
@@ -74,7 +71,6 @@ final class RunbookStore: ObservableObject {
         self.terminal = RunbookTerminalController(liveSurfaceEnabled: liveTerminalEnabled)
 
         if let loaded = persistence.load() {
-            self.design = loaded.design
             self.appearance = loaded.appearance
             self.activeRunbookID = loaded.activeRunbookID
             self.showsSidebar = loaded.showsSidebar
@@ -88,7 +84,6 @@ final class RunbookStore: ObservableObject {
             }
             self.sessionsByRunbook = merged
         } else {
-            self.design = .inPlace
             self.appearance = .light
             self.activeRunbookID = TestFlightFixture.runbookID
             self.showsSidebar = true
@@ -102,8 +97,8 @@ final class RunbookStore: ObservableObject {
         self.terminal.onActiveStepLookup = { [weak self] in
             self?.selectedStep ?? TestFlightFixture.definition.steps[0]
         }
-        self.terminal.onAutoCheckStepRequested = { [weak self] stepID in
-            self?.runCheckAfterTerminalCommand(stepID: stepID)
+        self.terminal.onAutoCheckStepRequested = { [weak self] stepID, exitCode in
+            self?.runCheckAfterTerminalCommand(stepID: stepID, exitCode: exitCode)
         }
 
         settleInterruptedSteps()
@@ -322,10 +317,6 @@ final class RunbookStore: ObservableObject {
         return .needsAttention
     }
 
-    func selectDesign(_ newDesign: RunbookDesign) {
-        design = newDesign
-    }
-
     func selectRunbook(_ runbookID: String, openToNextAction: Bool = false) {
         activeRunbookID = runbookID
         showsNeedsAttentionOverview = false
@@ -386,7 +377,6 @@ final class RunbookStore: ObservableObject {
             waveActiveByRunbook[rb.id] = false
         }
         suppressPersistence = true
-        design = .inPlace
         appearance = .light
         activeRunbookID = TestFlightFixture.runbookID
         showsSidebar = true
@@ -576,7 +566,7 @@ final class RunbookStore: ObservableObject {
 
     /// Runs automatically when a command in the owner's terminal finishes,
     /// ticking the step without another click when its check passes.
-    func runCheckAfterTerminalCommand(stepID: String) {
+    func runCheckAfterTerminalCommand(stepID: String, exitCode: Int) {
         let targetID = activeRunbookID
         let def = runbook(id: targetID)
         guard let step = def.steps.first(where: { $0.id == stepID }),
@@ -590,7 +580,14 @@ final class RunbookStore: ObservableObject {
         }
         guard step.prerequisiteIDs.allSatisfy({ stepState($0, in: targetID).isSatisfied }) else { return }
 
-        updateStepState(stepID, in: targetID, to: .checking(reason: "Command finished — checking…"))
+        guard exitCode == 0 else {
+            updateStepState(stepID, in: targetID, to: .checkFailed(
+                at: Date(), stillFailing: true,
+                reason: "Terminal command failed with exit code \(exitCode). Step remains open; no simulated check ran.",
+                source: "Terminal exit status"))
+            return
+        }
+        updateStepState(stepID, in: targetID, to: .checking(reason: "Command succeeded — simulated check…"))
         let key = "\(targetID):termcheck:\(stepID)"
         activeTasks[key]?.cancel()
         activeTasks[key] = Task {
@@ -602,8 +599,8 @@ final class RunbookStore: ObservableObject {
                 to: .checked(
                     at: Date(),
                     trigger: .afterCommand,
-                    observed: passingObservation,
-                    source: source
+                    observed: "Simulated check: " + passingObservation,
+                    source: "Simulated · " + source
                 )
             )
         }
@@ -1031,7 +1028,6 @@ final class RunbookStore: ObservableObject {
     private func persist() {
         guard !suppressPersistence else { return }
         let snapshot = PersistedPrototypeSnapshot(
-            design: design,
             appearance: appearance,
             activeRunbookID: activeRunbookID,
             showsSidebar: showsSidebar,

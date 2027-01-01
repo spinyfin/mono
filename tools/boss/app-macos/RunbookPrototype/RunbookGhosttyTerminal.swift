@@ -806,7 +806,7 @@ final class RunbookGhosttyHostView: NSView {
 }
 
 /// Reparenting container so moving the terminal between Below, Beside, and Drawer
-/// or switching between the four workflow designs keeps the exact same live PTY alive.
+/// keeps the exact same live PTY alive.
 final class RunbookTerminalContainerNSView: NSView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -856,7 +856,7 @@ struct RunbookGhosttySurfaceView: NSViewRepresentable {
     }
 
     static func dismantleNSView(_ container: RunbookTerminalContainerNSView, coordinator: ()) {
-        // Do NOT tear down the PTY here: hiding the pane or switching placement/design
+        // Do NOT tear down the PTY here: hiding the pane or switching placement
         // keeps the owner's live login shell running until app close.
     }
 }

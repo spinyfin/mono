@@ -107,6 +107,7 @@ struct StagedCommandNotice: Equatable, Sendable {
     var typedCount = 0
     /// Why the next line is waiting for the owner's go-ahead, if it is.
     var confirmation: String?
+    var readinessRefused = false
     /// The prompt the last line was typed at.
     var typedAtPrompt = 0
 
@@ -155,7 +156,7 @@ final class RunbookTerminalController: ObservableObject {
     @Published var surfaceError: String?
 
     var onSettingsChanged: (() -> Void)?
-    var onAutoCheckStepRequested: ((String) -> Void)?
+    var onAutoCheckStepRequested: ((String, Int) -> Void)?
     var onActiveStepLookup: (() -> RunbookStepDefinition)?
 
     private var hostView: RunbookGhosttyHostView?
@@ -168,7 +169,7 @@ final class RunbookTerminalController: ObservableObject {
     private var lastTypedPromptSerial: Int?
     /// Replaces the live surface in verification, so the emitted payloads can be inspected.
     var emitOverride: ((String) -> Void)?
-    /// How long a press waits for the shell's first prompt before asking.
+    /// How long a press waits for the shell's first prompt before refusing typing.
     var readinessWait: Duration = .seconds(5)
 
     init(liveSurfaceEnabled: Bool = true, startingDirectory: String? = nil) {
@@ -199,12 +200,12 @@ final class RunbookTerminalController: ObservableObject {
         return path
     }
 
-    func effectivePlacement(for design: RunbookDesign) -> TerminalPlacement {
-        placementOverride ?? design.defaultTerminalPlacement
+    var effectivePlacement: TerminalPlacement {
+        placementOverride ?? .below
     }
 
-    func setPlacement(_ placement: TerminalPlacement, for design: RunbookDesign) {
-        if placement == design.defaultTerminalPlacement {
+    func setPlacement(_ placement: TerminalPlacement) {
+        if placement == .below {
             placementOverride = nil
         } else {
             placementOverride = placement
@@ -347,7 +348,8 @@ final class RunbookTerminalController: ObservableObject {
         case .running:
             ask("A program is running in the terminal. Type into it only if it is the session this command is meant for.")
         case .unknown:
-            ask("The shell has not reported that it is ready at a prompt.")
+            notice.readinessRefused = true
+            ask("The shell did not report a ready prompt. Nothing was typed. Copy the command instead.")
         }
 
         func ask(_ reason: String) {
@@ -358,7 +360,8 @@ final class RunbookTerminalController: ObservableObject {
 
     /// Types the next line. Called directly only when the owner answers the confirmation.
     func typeNextLine() {
-        guard var notice = stagedNotice, notice.hasNextLine else { return }
+        guard var notice = stagedNotice, notice.hasNextLine, !notice.readinessRefused,
+              shell.state != .unknown else { return }
         let line = notice.lines[notice.typedCount]
         if !line.isEmpty {
             if let emitOverride {
@@ -437,7 +440,11 @@ final class RunbookTerminalController: ObservableObject {
         let armed = armedStepIDForAutoCheck
         armedStepIDForAutoCheck = nil
         guard autoCheckOnCommandFinish, let stepID = armed ?? onActiveStepLookup?().id else { return }
-        onAutoCheckStepRequested?(stepID)
+        guard let exitCode = shell.lastExitCode else { return }
+        transientHint = exitCode == 0
+            ? "Command succeeded (exit code 0). Step checks are simulated."
+            : "Command failed with exit code \(exitCode). No simulated check ran."
+        onAutoCheckStepRequested?(stepID, exitCode)
     }
 
     func tearDownForTermination() {
