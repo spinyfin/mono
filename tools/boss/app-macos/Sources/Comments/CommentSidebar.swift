@@ -382,8 +382,9 @@ private struct FollowupClassifyingIndicator: View {
 /// Never renders `"Revision"` as though a revision had been accepted when none
 /// exists: comments on the revision track show `"In revision"` / `"Resolved"`
 /// once claimed, `"Needs attention"` / `"Revision failed"` / `"Revision reopened"`
-/// when no revision exists, `"Queued for Revise PR"` on review guides, or
-/// `"Starting revision…"` while dispatch is in flight.
+/// when no revision exists, `"Queued for Revise PR"` on review guides,
+/// `"Waiting for Revise"` when nothing is dispatching, or `"Starting revision…"`
+/// only while a set-intent or retry is actually in flight.
 private struct IntentBadge: View {
     @Environment(\.commentsReadOnly) private var readOnly
     let comment: Comment
@@ -475,18 +476,10 @@ private struct IntentBadge: View {
             Label("Queued for Revise PR", systemImage: "clock")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
-        } else if !layer.isEngineBacked {
-            Label("Revision pending", systemImage: "clock")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-        } else if !layer.bannerState.autoReviseEnabled {
-            Label("Waiting for Revise", systemImage: "clock")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
         } else {
-            Label("Starting revision…", systemImage: "ellipsis.circle")
+            Label(layer.unclaimedRevisionWaitingCaption, systemImage: "clock")
                 .font(.caption2)
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(.secondary)
         }
     }
 

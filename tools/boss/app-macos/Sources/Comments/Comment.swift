@@ -206,7 +206,8 @@ struct Comment: Identifiable, Equatable {
     /// comment isn't on the revision track at all, or when an unclaimed
     /// `revision`-classified comment is rendered by `IntentBadge`'s own
     /// status label (`"Waiting for Revise"`, `"Needs attention"`,
-    /// `"Revision failed"`, `"Queued for Revise PR"`, or `"Starting revision…"`).
+    /// `"Revision failed"`, `"Queued for Revise PR"`, or `"Starting revision…"`
+    /// while a dispatch is in flight).
     var revisionChipState: RevisionChipState? {
         switch status {
         case .inRevision:

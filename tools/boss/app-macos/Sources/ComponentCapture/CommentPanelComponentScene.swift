@@ -24,6 +24,7 @@ enum CommentPanelComponentScene {
         "failed-retry",
         "stuck-attention",
         "waiting-for-revise",
+        "unclaimed-auto-revise",
         "empty",
     ]
 
@@ -111,6 +112,8 @@ enum CommentPanelComponentScene {
             return CommentsBannerState(revisable: true, unresolvedCount: 1, inRevisionCount: 0)
         case "waiting-for-revise":
             return CommentsBannerState(revisable: true, unresolvedCount: 1, inRevisionCount: 0, autoReviseEnabled: false)
+        case "unclaimed-auto-revise":
+            return CommentsBannerState(revisable: true, unresolvedCount: 1, inRevisionCount: 0, autoReviseEnabled: true)
         default:
             return CommentsBannerState(revisable: false, unresolvedCount: 0, inRevisionCount: 0)
         }
@@ -203,7 +206,7 @@ enum CommentPanelComponentScene {
                     answerAgentFailed: false
                 ),
             ]
-        case "waiting-for-revise":
+        case "waiting-for-revise", "unclaimed-auto-revise":
             return [
                 CommentWithThread(
                     comment: WorkComment(
@@ -260,7 +263,7 @@ enum CommentPanelComponentScene {
     private static func fixtureResolutions(for state: String, artifactId: String) -> [ResolvedComment] {
         let rows = fixtureComments(for: state, artifactId: artifactId)
         switch state {
-        case "in-revision", "failed-retry", "waiting-for-revise":
+        case "in-revision", "failed-retry", "waiting-for-revise", "unclaimed-auto-revise":
             guard let row = rows.first else { return [] }
             return [
                 ResolvedComment(
