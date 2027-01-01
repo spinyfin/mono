@@ -176,8 +176,9 @@ pub fn deep_criterion_rule(criterion: DeepCriterion) -> String {
 /// stay eligible for a post-merge review on size.
 pub const POST_MERGE_FLAGGED_MIN_CHANGED_LINES: i64 = 400;
 
-/// Whether a merged PR stays eligible for a post-merge review when
-/// eligibility is decided by size: it changed more than
+/// Historical size eligibility rule for review-yield reporting, retained after
+/// the experiment was dropped. The automatic trigger uses the frozen Deep
+/// profile instead. Under this rule, it changed more than
 /// [`DEEP_CHANGED_LINES_OVER`] lines or [`DEEP_CHANGED_FILES_OVER`] files, or
 /// it raised at least [`DEEP_COMPLEXITY_FLAGS_AT_LEAST`] complexity flags and
 /// changed at least [`POST_MERGE_FLAGGED_MIN_CHANGED_LINES`] lines. A path

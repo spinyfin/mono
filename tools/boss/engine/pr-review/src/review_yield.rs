@@ -7,10 +7,10 @@
 //! them into a [`ReviewYieldReport`]. Nothing here reads a database, so every
 //! rule below is tested with literal inputs.
 //!
-//! Three definitions are shared with the code that decides things, not
-//! restated: the severity gate (`gate_basis`), the Deep thresholds
-//! (`deep_criteria_for`) and the post-merge size-eligibility rule
-//! (`post_merge_size_eligible`), all in [`crate::parsing`].
+//! The severity gate (`gate_basis`) and Deep thresholds (`deep_criteria_for`)
+//! share the decision rules in [`crate::parsing`]. The retired post-merge size
+//! rule (`post_merge_size_eligible`) remains there for historical breakdowns;
+//! it no longer controls automatic review admission.
 
 use std::collections::BTreeMap;
 

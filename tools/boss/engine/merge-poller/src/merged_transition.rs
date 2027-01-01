@@ -82,7 +82,7 @@ pub(crate) async fn run(
     // landed-code post-merge review. This is independent of `mark_merged`'s
     // own bookkeeping outcome and runs for a parked row too: the merge is a
     // terminal fact and no later path would trigger this review.
-    maybe_trigger_post_merge_review(work_db, publisher, candidate, probe, host).await;
+    maybe_trigger_post_merge_review(work_db, publisher, candidate, probe).await;
 }
 
 /// Cancel pending reviews of a PR on its first terminal (`Merged` or

@@ -11,8 +11,7 @@ use super::*;
 /// - **Deep-production eligibility** is read from the cycle root's most
 ///   recent pre-merge review batch's frozen [`boss_protocol::ReviewClassification`]
 ///   rather than recomputed — only a `Deep` profile (large/complex PR)
-///   qualifies for control. Treated families instead use the size predicate shared
-///   with the yield report, without changing the frozen profile. A cycle root
+///   qualifies, including small PRs classified Deep by path words. A cycle root
 ///   with no pre-merge batch on record (a manual/human-driven PR) has nothing to gate
 ///   eligibility on and is skipped.
 /// - **Merge-SHA batch creation** is keyed on `(cycle_root_id, PostMerge,
@@ -34,7 +33,6 @@ pub(crate) async fn maybe_trigger_post_merge_review(
     publisher: &dyn ExecutionPublisher,
     candidate: &PendingMergeCheck,
     probe: &PrLifecycleProbe,
-    host: Option<&dyn crate::host::SweepHost>,
 ) {
     let cycle_root_id = work_db.review_cycle_root_id(&candidate.work_item_id);
 
@@ -64,15 +62,7 @@ pub(crate) async fn maybe_trigger_post_merge_review(
         return; // no pre-merge classification on record; nothing to gate eligibility on
     };
     let classification = &pre_merge_batch.classification;
-    let eligible = if host.is_some_and(|host| host.post_merge_size_eligibility(&cycle_root_id)) {
-        classification.metadata_missing.is_empty()
-            && boss_pr_review::post_merge_size_eligible(&boss_pr_review::DeepInputs::from_classification(
-                classification,
-            ))
-    } else {
-        classification.profile == boss_protocol::ReviewProfile::Deep
-    };
-    if !eligible {
+    if classification.profile != boss_protocol::ReviewProfile::Deep {
         return;
     }
 
