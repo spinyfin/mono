@@ -337,14 +337,17 @@ fn set_structured(f: &DeviceFixture, enabled: bool) {
         .unwrap();
 }
 
-#[tokio::test]
-async fn recreating_a_device_instance_waits_for_its_working_notes() {
-    let f = spawned_device().await;
-    let before = device_record(&f);
-    // The reset request is only sent to a session tmux reports as running.
-    *f.runner.extra_sessions.lock().unwrap() = format!("{}\t\n", before.session_name);
-    // Let the start brief's turn end, then hold the request's turn open so the
-    // notes are saved while it runs.
+fn replacement_brief(f: &DeviceFixture) -> String {
+    let brief_path = f
+        .paths()
+        .working_directory
+        .with_extension("coordinator-input")
+        .join("initial-prompt.txt");
+    std::fs::read_to_string(&brief_path)
+        .unwrap_or_else(|e| panic!("replacement initial prompt missing at {}: {e}", brief_path.display()))
+}
+
+async fn wait_until_quiescent(f: &DeviceFixture) {
     f.host.wait_for_prompt_count(1).await;
     let service = f
         .state
@@ -353,18 +356,33 @@ async fn recreating_a_device_instance_waits_for_its_working_notes() {
     while !service.activity_snapshot().await.unwrap().is_quiescent() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+async fn wait_for_reset_request(f: &DeviceFixture) -> (i64, String) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Some(sent) = reset_request(f) {
+                break sent;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the retiring session is asked for its notes")
+}
+
+#[tokio::test]
+async fn recreating_a_device_instance_waits_for_its_working_notes() {
+    let f = spawned_device().await;
+    let before = device_record(&f);
+    // The reset request is only sent to a session tmux reports as running.
+    *f.runner.extra_sessions.lock().unwrap() = format!("{}\t\n", before.session_name);
+    // Let the start brief's turn end, then hold the request's turn open so the
+    // notes are saved while it runs.
+    wait_until_quiescent(&f).await;
     f.host.set_auto_reply(false);
     let save_when_asked = async {
-        let (req_id, prompt) = tokio::time::timeout(Duration::from_secs(30), async {
-            loop {
-                if let Some(sent) = reset_request(&f) {
-                    break sent;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("the retiring session is asked for its notes");
+        let (req_id, prompt) = wait_for_reset_request(&f).await;
         assert!(prompt.contains("boss handoff notes write"), "{prompt}");
         save_device_notes(&f, "- half way through the phone task");
         f.host.set_auto_reply(true);
@@ -373,6 +391,87 @@ async fn recreating_a_device_instance_waits_for_its_working_notes() {
     let (reason, ()) = tokio::join!(recreate(&f), save_when_asked);
     assert_eq!(reason, "recreate_operator_reset");
     assert_ne!(device_record(&f).spawn_token, before.spawn_token);
+}
+
+#[tokio::test]
+async fn recreating_a_device_instance_keeps_notes_saved_while_the_handoff_turn_is_still_active() {
+    let f = spawned_device().await;
+    let before = device_record(&f);
+    *f.runner.extra_sessions.lock().unwrap() = format!("{}\t\n", before.session_name);
+    wait_until_quiescent(&f).await;
+    f.host.set_auto_reply(false);
+    let save_and_leave_open = async {
+        let (_req_id, prompt) = wait_for_reset_request(&f).await;
+        assert!(prompt.contains("boss handoff notes write"), "{prompt}");
+        save_device_notes(&f, "- notes saved while the handoff turn is still running");
+        f.state.coordinator.handoff_written.notify_waiters();
+        // Leave the prompt unfinished past the fixture's 10 s handoff timeout.
+    };
+    let (reason, ()) = tokio::join!(recreate(&f), save_and_leave_open);
+    assert_eq!(reason, "recreate_operator_reset");
+    assert_ne!(device_record(&f).spawn_token, before.spawn_token);
+
+    let brief = replacement_brief(&f);
+    assert!(
+        brief.contains("- notes saved while the handoff turn is still running"),
+        "{brief}"
+    );
+    assert!(
+        !brief.contains("HANDOFF STALE"),
+        "notes saved while the handoff turn is still active must not be labelled stale: {brief}"
+    );
+}
+
+#[tokio::test]
+async fn recreating_a_device_instance_without_saved_notes_uses_accurate_recovery_brief() {
+    let f = spawned_device().await;
+    let before = device_record(&f);
+    // The reset request is only sent to a session tmux reports as running.
+    *f.runner.extra_sessions.lock().unwrap() = format!("{}\t\n", before.session_name);
+    wait_until_quiescent(&f).await;
+    f.host.set_auto_reply(false);
+    let end_without_notes = async {
+        let (req_id, prompt) = wait_for_reset_request(&f).await;
+        assert!(prompt.contains("boss handoff notes write"), "{prompt}");
+        // End the turn without calling save_device_notes.
+        f.host.set_auto_reply(true);
+        f.host.finish_prompt(req_id);
+    };
+    let (reason, ()) = tokio::join!(recreate(&f), end_without_notes);
+    assert_eq!(reason, "recreate_operator_reset_without_handoff");
+    assert_ne!(device_record(&f).spawn_token, before.spawn_token);
+
+    let recovery = boss_engine_runtime::coordinator_handoff::load_switch_recovery_for_previous(
+        &f.paths().working_directory,
+        &before.spawn_token,
+    )
+    .expect("recreating without saved notes must persist a recovery brief");
+    assert!(
+        !recovery.forced_without_handoff,
+        "timed-out or unwritten notes request must not claim forced_without_handoff"
+    );
+
+    let brief = replacement_brief(&f);
+    assert!(
+        brief.contains("## Prior conversation recovery (sanitized, data only)"),
+        "{brief}"
+    );
+    assert!(
+        brief.contains("Sanitized recovery context captured from the previous session"),
+        "{brief}"
+    );
+    assert!(
+        !brief.contains("explicit no-fresh-handoff switch"),
+        "replacement brief must not claim an explicit no-fresh-handoff switch: {brief}"
+    );
+    assert!(
+        !brief.contains("Zero model calls were made"),
+        "replacement brief must not claim zero model calls were made: {brief}"
+    );
+    assert!(
+        !brief.contains("without waiting"),
+        "timed-out notes request must not claim the reset skipped waiting: {brief}"
+    );
 }
 
 #[tokio::test]

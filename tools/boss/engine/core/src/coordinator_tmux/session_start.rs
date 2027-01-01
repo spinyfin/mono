@@ -114,7 +114,7 @@ pub(super) async fn start_new(
         boss_engine_utils::epoch_time::now_epoch_secs(),
     )
     .await;
-    let mut initial_prompt = prepare_session_start_brief_for_instance(
+    let (initial_prompt, orphaned_notes) = prepare_session_start_brief_for_instance(
         work_db,
         instance_id,
         working_directory,
@@ -130,13 +130,6 @@ pub(super) async fn start_new(
             threads_enabled: spawn.threads_enabled,
             structured_handoff_enabled: spawn.structured_handoff_enabled,
         },
-    );
-    // Retired only once the session exists, so a failed start keeps them.
-    let orphaned_notes = append_orphaned_working_notes(
-        &mut initial_prompt,
-        work_db,
-        instance_id,
-        spawn.structured_handoff_enabled,
     );
 
     let mut environment = BTreeMap::from([
@@ -253,6 +246,7 @@ pub(super) async fn start_new(
         crate::startup_timing::finish_engine_to_coordinator("engine_start_to_launch");
     }
     seed_prompt_nudge_baseline_for_instance(work_db, instance_id, working_directory);
+    // Retired only once the session exists, so a failed start keeps them.
     if let Err(error) = work_db.delete_delivered_orphaned_notes(&orphaned_notes) {
         tracing::warn!(
             instance_id,
@@ -289,32 +283,46 @@ pub(super) async fn start_new(
     })
 }
 
+/// Notes revoked phones left for `main`, plus the delivery keys to retire
+/// once the session has started. Empty when the structured-handoff flag is
+/// off or the instance is not `main`.
+fn load_orphaned_working_notes(
+    work_db: &WorkDb,
+    instance_id: &str,
+    structured_handoff_enabled: bool,
+) -> (String, Vec<(String, String)>) {
+    if !structured_handoff_enabled || instance_id != crate::work::MAIN_COORDINATOR_INSTANCE_ID {
+        return (String::new(), Vec::new());
+    }
+    match work_db.pending_orphaned_working_notes() {
+        Ok(notes) if !notes.is_empty() => {
+            let mut section = String::from("\n## Notes from revoked phones\n\n");
+            section.push_str(&coordinator_handoff::render_orphaned_working_notes(
+                &notes,
+                boss_engine_utils::epoch_time::now_epoch_secs(),
+            ));
+            (section, notes.iter().map(|note| note.delivery_key()).collect())
+        }
+        Ok(_) => (String::new(), Vec::new()),
+        Err(error) => {
+            tracing::warn!(error = %format!("{error:#}"), "coordinator handoff: could not read revoked-phone notes");
+            (String::new(), Vec::new())
+        }
+    }
+}
+
 /// Add the notes revoked phones left for `main` to its start brief, returning
 /// the delivery keys to retire once the session has started.
+#[cfg(test)]
 fn append_orphaned_working_notes(
     brief: &mut String,
     work_db: &WorkDb,
     instance_id: &str,
     structured_handoff_enabled: bool,
 ) -> Vec<(String, String)> {
-    if !structured_handoff_enabled || instance_id != crate::work::MAIN_COORDINATOR_INSTANCE_ID {
-        return Vec::new();
-    }
-    match work_db.pending_orphaned_working_notes() {
-        Ok(notes) if !notes.is_empty() => {
-            brief.push_str("\n## Notes from revoked phones\n\n");
-            brief.push_str(&coordinator_handoff::render_orphaned_working_notes(
-                &notes,
-                boss_engine_utils::epoch_time::now_epoch_secs(),
-            ));
-            notes.iter().map(|note| note.delivery_key()).collect()
-        }
-        Ok(_) => Vec::new(),
-        Err(error) => {
-            tracing::warn!(error = %format!("{error:#}"), "coordinator handoff: could not read revoked-phone notes");
-            Vec::new()
-        }
-    }
+    let (section, keys) = load_orphaned_working_notes(work_db, instance_id, structured_handoff_enabled);
+    brief.push_str(&section);
+    keys
 }
 
 /// Product guidance loaded for a session-start brief, with the load failure
@@ -369,8 +377,12 @@ pub(super) fn prepare_session_start_brief(
         },
         credential,
     )
+    .0
 }
 
+/// Compose the non-secret brief, archive it, then append the private write
+/// credential for terminal delivery. Returns the delivered prompt and the
+/// revoked-phone note keys already rendered into it (retired after start).
 pub(super) fn prepare_session_start_brief_for_instance(
     work_db: &WorkDb,
     instance_id: &str,
@@ -379,7 +391,7 @@ pub(super) fn prepare_session_start_brief_for_instance(
     reason: CoordinatorStartReason,
     guidance: SessionStartGuidance<'_>,
     credential: BriefCredential<'_>,
-) -> String {
+) -> (String, Vec<(String, String)>) {
     let SessionStartGuidance {
         views: guidance,
         error: guidance_error,
@@ -519,7 +531,7 @@ pub(super) fn prepare_session_start_brief_for_instance(
         });
     let switch_recovery = previous
         .and_then(|prev| coordinator_handoff::load_switch_recovery_for_previous(working_directory, &prev.spawn_token));
-    let brief = coordinator_handoff::compose_start_brief(
+    let mut brief = coordinator_handoff::compose_start_brief(
         StartBriefInputs::builder()
             .driver(driver)
             .state(&state)
@@ -539,6 +551,10 @@ pub(super) fn prepare_session_start_brief_for_instance(
             .maybe_structured_handoff(structured_handoff.as_ref())
             .build(),
     );
+    // Archive notes with the non-secret brief, before the credential block.
+    let (orphaned_section, orphaned_note_keys) =
+        load_orphaned_working_notes(work_db, instance_id, structured_handoff_enabled);
+    brief.push_str(&orphaned_section);
     let (handoff_written_at, written_by_previous) = match &state {
         HandoffState::Present(handoff) => (
             Some(handoff.written_at),
@@ -592,7 +608,7 @@ pub(super) fn prepare_session_start_brief_for_instance(
                     "error": error,
                 }),
             );
-            format!(
+            let mut recovery = format!(
                 "[Boss coordinator session start] The engine could not write your session-start handoff brief \
                  ({error}). Stored handoff state per the engine: {}. Run `boss handoff show` now to read the \
                  stored coordinator handoff, tell the operator in your first reply that the brief could not be \
@@ -600,7 +616,9 @@ pub(super) fn prepare_session_start_brief_for_instance(
                  delivered. Before product-scoped work, run `boss guidance show` and report each product's \
                  guidance state in your first reply; a failure means unknown rules, not no guidance.",
                 state.audit_outcome()
-            )
+            );
+            recovery.push_str(&orphaned_section);
+            recovery
         }
     };
     match work_db.coordinator_handoff_authorization_for_instance(instance_id) {
@@ -634,7 +652,7 @@ pub(super) fn prepare_session_start_brief_for_instance(
             delivered.push_str("\nHandoff authorization is unavailable; report this to the operator.\n");
         }
     }
-    delivered
+    (delivered, orphaned_note_keys)
 }
 
 #[cfg(test)]
@@ -675,6 +693,43 @@ mod tests {
         );
         assert!(prompt.contains("guidance state in your first reply"), "{prompt}");
         assert!(prompt.contains("boss handoff show --redeliver"), "{prompt}");
+    }
+
+    #[test]
+    fn unwritable_brief_still_delivers_orphaned_working_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".claude"), "not a directory").unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap();
+        db.record_coordinator_tmux_spawn_intent("boss-coordinator", "fallback-token", "opus", None)
+            .unwrap();
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        db.set_coordinator_reset_notes("- phone note for main", "tok-phone", "device:lost", now)
+            .unwrap();
+        db.hand_over_revoked_device_notes("device:lost", None, true, now)
+            .unwrap();
+        let (prompt, keys) = prepare_session_start_brief_for_instance(
+            &db,
+            crate::work::MAIN_COORDINATOR_INSTANCE_ID,
+            dir.path(),
+            None,
+            CoordinatorStartReason::FirstCreation,
+            SessionStartGuidance {
+                views: &[],
+                error: None,
+            },
+            BriefCredential {
+                spawn_token: "fallback-token",
+                codex_inline_handoff_write: true,
+                threads_enabled: true,
+                structured_handoff_enabled: true,
+            },
+        );
+        assert_eq!(keys.len(), 1);
+        assert!(prompt.contains("## Notes from revoked phones"), "{prompt}");
+        assert!(prompt.contains("- phone note for main"), "{prompt}");
+        assert!(prompt.contains(&db.coordinator_handoff_authorization().unwrap().unwrap()));
+        assert!(prompt.contains("Product guidance was NOT delivered"), "{prompt}");
+        assert_eq!(db.pending_orphaned_working_notes().unwrap().len(), 1);
     }
 
     fn codex_db() -> WorkDb {
@@ -861,7 +916,8 @@ mod tests {
                 threads_enabled: true,
                 structured_handoff_enabled: false,
             },
-        );
+        )
+        .0;
         assert!(prompt.contains("- secondary fact"), "{prompt}");
         assert!(!prompt.contains("- main fact"), "{prompt}");
         assert!(
@@ -911,7 +967,8 @@ mod tests {
                 threads_enabled: true,
                 structured_handoff_enabled: true,
             },
-        );
+        )
+        .0;
         assert!(prompt.contains("ship on fridays"), "{prompt}");
         assert!(prompt.contains("- phone scratch"), "{prompt}");
         assert!(!prompt.contains("- main scratch"), "{prompt}");
@@ -934,7 +991,49 @@ mod tests {
                 threads_enabled: true,
                 structured_handoff_enabled: true,
             },
-        );
+        )
+        .0;
         assert!(prompt.contains("WORKING NOTES: NONE"), "{prompt}");
+    }
+
+    #[test]
+    fn orphaned_working_notes_are_suppressed_with_structured_handoff_off() {
+        let db = boss_work_db::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap();
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        db.set_coordinator_reset_notes("- phone note while off", "tok-phone", "device:lost", now)
+            .unwrap();
+        db.hand_over_revoked_device_notes("device:lost", None, true, now)
+            .unwrap();
+
+        let mut brief = String::new();
+        let keys = append_orphaned_working_notes(&mut brief, &db, crate::work::MAIN_COORDINATOR_INSTANCE_ID, false);
+        assert!(keys.is_empty(), "flag-off must not return delivery keys");
+        assert!(!brief.contains("- phone note while off"), "{brief}");
+        assert_eq!(db.pending_orphaned_working_notes().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn orphaned_working_notes_are_included_once_in_main_brief_and_deleted() {
+        let db = boss_work_db::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap();
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        db.set_coordinator_reset_notes("- phone note for main", "tok-phone", "device:lost", now)
+            .unwrap();
+        db.hand_over_revoked_device_notes("device:lost", None, true, now)
+            .unwrap();
+
+        let mut brief = String::new();
+        let keys = append_orphaned_working_notes(&mut brief, &db, crate::work::MAIN_COORDINATOR_INSTANCE_ID, true);
+        assert_eq!(keys.len(), 1);
+        assert!(brief.contains("## Notes from revoked phones"), "{brief}");
+        assert!(brief.contains("- phone note for main"), "{brief}");
+
+        db.delete_delivered_orphaned_notes(&keys).unwrap();
+        assert!(db.pending_orphaned_working_notes().unwrap().is_empty());
+
+        let mut second_brief = String::new();
+        let second_keys =
+            append_orphaned_working_notes(&mut second_brief, &db, crate::work::MAIN_COORDINATOR_INSTANCE_ID, true);
+        assert!(second_keys.is_empty());
+        assert!(!second_brief.contains("- phone note for main"), "{second_brief}");
     }
 }
