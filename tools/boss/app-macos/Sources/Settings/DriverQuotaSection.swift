@@ -1,4 +1,3 @@
-import Combine
 import SwiftUI
 
 /// Mirror of the engine's `DriverQuotaSnapshot` — what each driver's own
@@ -461,9 +460,13 @@ extension DriverQuotaSnapshot {
 /// "Checked …" line, and the engine's throttle decision is surfaced rather
 /// than leaving a reader who pressed Refresh wondering why nothing moved.
 struct DriverQuotaSection: View {
+    /// How often the visible pane refreshes its "Checked … ago" text. Hosted
+    /// tests shorten this so the hidden-window tick behaviour is observable.
+    var tickPeriod: TimeInterval = 60
+
     var body: some View {
         WindowScopedOrLegacyModel {
-            DriverQuotaSectionBody()
+            DriverQuotaSectionBody(tickPeriod: tickPeriod)
         }
     }
 
@@ -486,13 +489,21 @@ private struct DriverQuotaSectionBody: View {
     @EnvironmentObject private var source: SettingsModelSource
     private var chatModel: ChatViewModel { source.model }
 
-    /// Re-rendered once a minute so "Checked 4 min ago" does not sit there
-    /// claiming to be fresh while the pane stays open.
+    /// Re-rendered once a minute while the window is visible so
+    /// "Checked 4 min ago" does not sit there claiming to be fresh while the
+    /// pane stays open. The tick publisher is mounted only while the window
+    /// can be seen; returning refreshes `now` once.
     @State private var now: Date = Date()
+    private let tickPeriod: TimeInterval
 
-    private let tick = Timer.publish(every: 60, on: .main, in: .common).autoconnect()
+    init(tickPeriod: TimeInterval) {
+        self.tickPeriod = tickPeriod
+    }
 
     var body: some View {
+        let _ = SettingsPaneDiagnostics.recordDriverQuotaPaneEvaluation(
+            now: now, windowIsVisible: source.windowIsVisible
+        )
         let roster = DriverQuotaSection.roster(from: chatModel.driverQuota)
         Section {
             ForEach(roster, id: \.driver) { entry in
@@ -547,7 +558,17 @@ private struct DriverQuotaSectionBody: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .onReceive(tick) { now = $0 }
+        .background {
+            if source.windowIsVisible {
+                DriverQuotaTick(period: tickPeriod) { now = $0 }
+                    .frame(width: 0, height: 0)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
+        .onChange(of: source.windowIsVisible) { _, visible in
+            if visible { now = Date() }
+        }
         .onAppear { chatModel.refreshFeatureFlags() }
     }
 
@@ -604,6 +625,51 @@ private struct DriverQuotaSectionBody: View {
                     )
                 )
             }
+    }
+}
+
+/// Minute clock for the quota "Checked … ago" line. Mounted only while the
+/// Settings window can be seen; `dismantleNSView` invalidates the timer so a
+/// hidden or closed Engine tab cannot keep ticking.
+private struct DriverQuotaTick: NSViewRepresentable {
+    let period: TimeInterval
+    let onTick: @MainActor (Date) -> Void
+
+    func makeNSView(context: Context) -> Probe {
+        let probe = Probe()
+        probe.period = period
+        probe.onTick = onTick
+        probe.start()
+        return probe
+    }
+
+    func updateNSView(_ probe: Probe, context: Context) {
+        probe.period = period
+        probe.onTick = onTick
+    }
+
+    static func dismantleNSView(_ probe: Probe, coordinator: ()) {
+        probe.stop()
+    }
+
+    final class Probe: NSView {
+        var period: TimeInterval = 60
+        var onTick: (@MainActor (Date) -> Void)?
+        private var timer: Timer?
+
+        func start() {
+            guard timer == nil else { return }
+            let timer = Timer(timeInterval: period, repeats: true) { [weak self] _ in
+                Task { @MainActor in self?.onTick?(Date()) }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            self.timer = timer
+        }
+
+        func stop() {
+            timer?.invalidate()
+            timer = nil
+        }
     }
 }
 

@@ -33,7 +33,12 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     let flagStore: FeatureFlagsStore
     private let defaults: UserDefaults
 
-    init(chatModel: ChatViewModel, updateModel: UpdateModel, defaults: UserDefaults = BossDefaults.store) {
+    init(
+        chatModel: ChatViewModel,
+        updateModel: UpdateModel,
+        defaults: UserDefaults = BossDefaults.store,
+        driverQuotaTickPeriod: TimeInterval = 60
+    ) {
         self.defaults = defaults
         self.flagStore = FeatureFlagsStore(model: chatModel, initiallyVisible: false)
         let minimum = SettingsWindowConfigurator.minContentSize
@@ -53,9 +58,13 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         // AppKit must preserve the user's size when selecting a different tab.
         tabs.tabView.translatesAutoresizingMaskIntoConstraints = true
         for tab in SettingsTab.allCases {
-            let host = NSHostingController(rootView: SettingsView(chatModel: chatModel, tab: tab)
-                .environmentObject(updateModel)
-                .environmentObject(flagStore))
+            let host = NSHostingController(rootView: SettingsView(
+                chatModel: chatModel,
+                tab: tab,
+                driverQuotaTickPeriod: driverQuotaTickPeriod
+            )
+            .environmentObject(updateModel)
+            .environmentObject(flagStore))
             host.sizingOptions = []
             let item = NSTabViewItem(viewController: host)
             item.label = tab.rawValue

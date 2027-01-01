@@ -255,9 +255,13 @@ extension WindowScopedContent where Identity == Bool {
 final class SettingsModelSource: ObservableObject {
     let model: ChatViewModel
     private var subscription: AnyCancellable?
+    /// Nil on the direct-injection path (component captures and hosted tests),
+    /// where there is no window whose visibility could gate redraws.
+    private let windowModel: WindowScopedModel?
 
     init(windowModel: WindowScopedModel) {
         self.model = windowModel.model
+        self.windowModel = windowModel
         subscription = windowModel.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()
         }
@@ -265,9 +269,16 @@ final class SettingsModelSource: ObservableObject {
 
     init(chatModel: ChatViewModel) {
         self.model = chatModel
+        self.windowModel = nil
         subscription = chatModel.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()
         }
+    }
+
+    /// Whether the hosting window can be seen. Direct-injection callers have
+    /// no window to hide, so they stay visible and keep their clock running.
+    var windowIsVisible: Bool {
+        windowModel?.windowIsVisible ?? true
     }
 }
 

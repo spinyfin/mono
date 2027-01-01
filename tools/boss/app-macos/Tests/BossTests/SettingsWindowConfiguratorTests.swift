@@ -237,6 +237,86 @@ final class SettingsWindowConfiguratorTests: XCTestCase {
                        "reopening Settings must render updates made while closed")
     }
 
+    func testDriverQuotaClockPausesWhileSettingsIsHiddenOrClosed() throws {
+        let app = NSApplication.shared
+        let oldPolicy = app.activationPolicy()
+        _ = app.setActivationPolicy(.regular)
+        defer { _ = app.setActivationPolicy(oldPolicy) }
+        WindowVisibility.resetTestOverrides()
+        defer { WindowVisibility.resetTestOverrides() }
+
+        let suite = "SettingsQuotaClockTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = ChatViewModel(socketPath: "/tmp/boss-settings-quota-\(UUID().uuidString).sock")
+        let updates = UpdateModel.makeForApp(defaults: defaults)
+        let controller = SettingsWindowController(
+            chatModel: model,
+            updateModel: updates,
+            defaults: defaults,
+            driverQuotaTickPeriod: 0.1
+        )
+        let window = try XCTUnwrap(controller.window)
+        window.alphaValue = 0
+        defer { window.close() }
+        controller.tabs.selectedTabViewItemIndex = try XCTUnwrap(SettingsTab.allCases.firstIndex(of: .engine))
+        SettingsPaneDiagnostics.reset()
+        _ = controller.perform(NSSelectorFromString("showWindow:"), with: nil)
+        window.layoutIfNeeded()
+        waitForQuotaWindowVisible(window, true)
+        XCTAssertGreaterThan(SettingsPaneDiagnostics.driverQuotaPaneEvaluations, 0,
+                             "the Engine tab must render the quota section while visible")
+        let renderedAt = try XCTUnwrap(SettingsPaneDiagnostics.driverQuotaRenderedAt)
+
+        window.orderOut(nil)
+        waitForQuotaWindowVisible(window, false)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        SettingsPaneDiagnostics.reset()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.35))
+        XCTAssertEqual(SettingsPaneDiagnostics.driverQuotaPaneEvaluations, 0,
+                       "an ordered-out Settings window must not redraw the quota section")
+
+        SettingsPaneDiagnostics.reset()
+        _ = controller.perform(NSSelectorFromString("showWindow:"), with: nil)
+        window.layoutIfNeeded()
+        waitForQuotaWindowVisible(window, true)
+        XCTAssertGreaterThan(SettingsPaneDiagnostics.driverQuotaPaneEvaluations, 0,
+                             "reopening Settings must redraw the quota section")
+        let reopenedAt = try XCTUnwrap(SettingsPaneDiagnostics.driverQuotaRenderedAt)
+        XCTAssertGreaterThan(reopenedAt, renderedAt,
+                             "returning to Settings must refresh the 'Checked … ago' clock")
+
+        window.close()
+        waitForQuotaWindowVisible(window, false)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        SettingsPaneDiagnostics.reset()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.35))
+        XCTAssertEqual(SettingsPaneDiagnostics.driverQuotaPaneEvaluations, 0,
+                       "a closed Settings window must not redraw the quota section")
+
+        SettingsPaneDiagnostics.reset()
+        _ = controller.perform(NSSelectorFromString("showWindow:"), with: nil)
+        window.layoutIfNeeded()
+        waitForQuotaWindowVisible(window, true)
+        XCTAssertGreaterThan(SettingsPaneDiagnostics.driverQuotaPaneEvaluations, 0,
+                             "reopening a closed Settings window must redraw the quota section")
+        let reopenedAfterClose = try XCTUnwrap(SettingsPaneDiagnostics.driverQuotaRenderedAt)
+        XCTAssertGreaterThan(reopenedAfterClose, reopenedAt,
+                             "reopening after close must refresh the 'Checked … ago' clock")
+    }
+
+    private func waitForQuotaWindowVisible(_ window: NSWindow, _ visible: Bool) {
+        let deadline = Date().addingTimeInterval(2)
+        while Date() < deadline {
+            window.layoutIfNeeded()
+            WindowVisibility.ping(window)
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+            if SettingsPaneDiagnostics.driverQuotaWindowIsVisible == visible { return }
+        }
+        XCTAssertEqual(SettingsPaneDiagnostics.driverQuotaWindowIsVisible, visible,
+                       "quota section visibility did not settle; window.isVisible=\(window.isVisible)")
+    }
+
     private func seedWorkerSettings(on model: ChatViewModel, inactivityHours: Int64) {
         model.engineSettings = [
             EngineSetting(

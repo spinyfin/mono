@@ -10,10 +10,11 @@ import UpdateCore
 struct SettingsView: View {
     let chatModel: ChatViewModel
     var tab: SettingsTab = .workers
+    var driverQuotaTickPeriod: TimeInterval = 60
 
     var body: some View {
         WindowScopedContent(model: chatModel, identity: tab) {
-            SettingsPane(tab: tab)
+            SettingsPane(tab: tab, driverQuotaTickPeriod: driverQuotaTickPeriod)
         }
         .equatable()
     }
@@ -25,6 +26,7 @@ private struct SettingsPane: View {
     @EnvironmentObject private var flagStore: FeatureFlagsStore
 
     var tab: SettingsTab = .workers
+    var driverQuotaTickPeriod: TimeInterval = 60
     private var chatModel: ChatViewModel { windowModel.model }
 
     var body: some View {
@@ -56,7 +58,7 @@ private struct SettingsPane: View {
     @ViewBuilder private var pane: some View {
         switch tab {
         case .workers: WorkerSettingsPane()
-        case .engine: EngineConfigPane()
+        case .engine: EngineConfigPane(driverQuotaTickPeriod: driverQuotaTickPeriod)
         case .backups: BackupSettingsPane()
         case .hosts: HostRegistryPane()
         case .flags:
@@ -82,6 +84,9 @@ private struct SettingsPane: View {
 /// inherited env.
 private struct EngineConfigPane: View {
     @EnvironmentObject private var windowModel: WindowScopedModel
+
+    /// Test seam for the Driver Quota "Checked … ago" clock.
+    var driverQuotaTickPeriod: TimeInterval = 60
 
     private var chatModel: ChatViewModel { windowModel.model }
 
@@ -212,7 +217,7 @@ private struct EngineConfigPane: View {
 
             CodeReviewDriversSection()
 
-            DriverQuotaSection()
+            DriverQuotaSection(tickPeriod: driverQuotaTickPeriod)
 
             CurrentConditionsSection(conditions: chatModel.engineConditions)
 
@@ -1186,7 +1191,22 @@ struct CurrentConditionsSection: View {
 @MainActor
 enum SettingsPaneDiagnostics {
     private(set) static var workerPaneEvaluations = 0
+    private(set) static var driverQuotaPaneEvaluations = 0
+    private(set) static var driverQuotaRenderedAt: Date?
+    private(set) static var driverQuotaWindowIsVisible: Bool?
 
-    static func reset() { workerPaneEvaluations = 0 }
+    static func reset() {
+        workerPaneEvaluations = 0
+        driverQuotaPaneEvaluations = 0
+        driverQuotaRenderedAt = nil
+        driverQuotaWindowIsVisible = nil
+    }
+
     static func recordWorkerPaneEvaluation() { workerPaneEvaluations += 1 }
+
+    static func recordDriverQuotaPaneEvaluation(now: Date, windowIsVisible: Bool) {
+        driverQuotaPaneEvaluations += 1
+        driverQuotaRenderedAt = now
+        driverQuotaWindowIsVisible = windowIsVisible
+    }
 }

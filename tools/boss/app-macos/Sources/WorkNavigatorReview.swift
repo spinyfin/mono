@@ -199,7 +199,7 @@ struct WorkNavigatorReview: View {
                         artifact: attached.artifact
                     )
                     .environment(\.markdownCompactHeadings, true)
-                    .modifier(RepositoryMarkdownNavigation(ref: attached.ref))
+                    .modifier(RepositoryMarkdownNavigation(ref: attached.ref, model: model))
                     .id(attached.ref)
                     .accessibilityIdentifier("navigator-review-attached-doc")
                 }

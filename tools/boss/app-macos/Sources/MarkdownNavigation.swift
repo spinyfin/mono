@@ -57,7 +57,10 @@ extension EnvironmentValues {
 
 struct RepositoryMarkdownNavigation: ViewModifier {
     let ref: DesignDocRef?
-    @EnvironmentObject private var model: ChatViewModel
+    /// Plain value, not `@EnvironmentObject`: every host passes the model it
+    /// already observes (a window-scoped model in the viewers), so relative
+    /// link navigation cannot subscribe a viewer to the whole `ChatViewModel`.
+    let model: ChatViewModel
     @Environment(\.openWindow) private var openWindow
 
     func body(content: Content) -> some View {
