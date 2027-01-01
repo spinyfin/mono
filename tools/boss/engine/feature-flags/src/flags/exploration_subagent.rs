@@ -114,11 +114,7 @@ mod tests {
         }
 
         // Earlier worker_prompt experiments hold the lane when splitting.
-        for holder in [
-            BLOCKING_WAITS_EXPERIMENT,
-            crate::flags::ci_as_checkleft::KEY,
-            CONTAINING_PROJECT_SLIM_EXPERIMENT,
-        ] {
+        for holder in [crate::flags::ci_as_checkleft::KEY, CONTAINING_PROJECT_SLIM_EXPERIMENT] {
             store.set(holder, true).unwrap();
             assert_eq!(
                 store.experiment_state(EXPLORATION_SUBAGENT_EXPERIMENT),

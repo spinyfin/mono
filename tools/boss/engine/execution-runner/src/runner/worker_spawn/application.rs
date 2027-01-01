@@ -104,20 +104,6 @@ pub(crate) fn decision(
 
 /// Remote launchers currently use the default launch options, regardless of arms.
 pub fn remote_launch_options(applications: &mut TreatmentApplications) {
-    // Claude's prompt directive is applied during composition; Codex's option
-    // cannot be applied by the remote launcher.
-    if !applications
-        .get(crate::feature_flags::BLOCKING_WAITS_EXPERIMENT)
-        .is_some_and(TreatmentApplication::is_applied)
-    {
-        decision(
-            applications,
-            crate::feature_flags::BLOCKING_WAITS_EXPERIMENT,
-            false,
-            None,
-            "remote_launch_options_unsupported",
-        );
-    }
     // The per-run exploration subagent file is never shipped to a remote host.
     decision(
         applications,
@@ -132,8 +118,7 @@ pub fn remote_launch_options(applications: &mut TreatmentApplications) {
 mod tests {
     use super::*;
     use crate::feature_flags::{
-        BLOCKING_WAITS_EXPERIMENT, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, EXPLORATION_SUBAGENT_EXPERIMENT,
-        RANGED_READS_EXPERIMENT,
+        CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, EXPLORATION_SUBAGENT_EXPERIMENT, RANGED_READS_EXPERIMENT,
     };
 
     #[test]
@@ -169,7 +154,7 @@ mod tests {
                 .0,
             None
         );
-        let arms = r#"{"blocking_waits":"treatment"}"#;
+        let arms = r#"{"exploration_subagent":"treatment"}"#;
         db.record_execution_launch(
             &crate::work::ExecutionLaunchRecord::builder()
                 .execution_id(&execution.id)
@@ -183,13 +168,13 @@ mod tests {
         assert_eq!(recorded.as_deref(), Some(arms));
         decision(
             &mut applications,
-            crate::feature_flags::BLOCKING_WAITS_EXPERIMENT,
+            crate::feature_flags::EXPLORATION_SUBAGENT_EXPERIMENT,
             false,
             None,
             "worker_kind",
         );
         assert_eq!(
-            applications[crate::feature_flags::BLOCKING_WAITS_EXPERIMENT],
+            applications[crate::feature_flags::EXPLORATION_SUBAGENT_EXPERIMENT],
             TreatmentApplication::not_applied("launch_experiments_unconfigured")
         );
         assert_eq!(
@@ -202,7 +187,6 @@ mod tests {
     fn remote_options_do_not_claim_local_treatments() {
         let mut arms = ExperimentArmSet::new();
         arms.insert(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, ExperimentArm::Treatment);
-        arms.insert(BLOCKING_WAITS_EXPERIMENT, ExperimentArm::Treatment);
         arms.insert(RANGED_READS_EXPERIMENT, ExperimentArm::Treatment);
         arms.insert(EXPLORATION_SUBAGENT_EXPERIMENT, ExperimentArm::Treatment);
         let mut outcomes = initial(&arms);
@@ -212,10 +196,6 @@ mod tests {
             TreatmentApplication::not_applied("retired_dropped")
         );
         assert_eq!(
-            outcomes[BLOCKING_WAITS_EXPERIMENT],
-            TreatmentApplication::not_applied("remote_launch_options_unsupported")
-        );
-        assert_eq!(
             outcomes[RANGED_READS_EXPERIMENT],
             TreatmentApplication::not_applied("retired_dropped")
         );
@@ -223,11 +203,17 @@ mod tests {
             outcomes[EXPLORATION_SUBAGENT_EXPERIMENT],
             TreatmentApplication::not_applied("remote_launch_options_unsupported")
         );
-        decision(&mut outcomes, BLOCKING_WAITS_EXPERIMENT, true, Some("prompt"), "");
+        decision(
+            &mut outcomes,
+            EXPLORATION_SUBAGENT_EXPERIMENT,
+            true,
+            Some("prompt_and_launch_option"),
+            "",
+        );
         remote_launch_options(&mut outcomes);
         assert_eq!(
-            outcomes[BLOCKING_WAITS_EXPERIMENT],
-            TreatmentApplication::applied(Some("prompt"))
+            outcomes[EXPLORATION_SUBAGENT_EXPERIMENT],
+            TreatmentApplication::not_applied("remote_launch_options_unsupported")
         );
     }
 
@@ -239,11 +225,17 @@ mod tests {
             (ExperimentArm::NotApplicable, "driver_not_applicable"),
         ] {
             let mut arms = ExperimentArmSet::new();
-            arms.insert(BLOCKING_WAITS_EXPERIMENT, arm);
+            arms.insert(EXPLORATION_SUBAGENT_EXPERIMENT, arm);
             let mut outcomes = initial(&arms);
-            decision(&mut outcomes, BLOCKING_WAITS_EXPERIMENT, true, Some("prompt"), "");
+            decision(
+                &mut outcomes,
+                EXPLORATION_SUBAGENT_EXPERIMENT,
+                true,
+                Some("prompt_and_launch_option"),
+                "",
+            );
             assert_eq!(
-                outcomes[BLOCKING_WAITS_EXPERIMENT],
+                outcomes[EXPLORATION_SUBAGENT_EXPERIMENT],
                 TreatmentApplication::not_applied(reason)
             );
         }

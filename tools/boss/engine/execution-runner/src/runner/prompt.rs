@@ -46,9 +46,6 @@ use ci_monitoring::ci_monitoring_directive;
 use conflict_ground_truth::{compose_conflict_ground_truth_fragment, conflict_origin};
 use design::{compose_design_directive, compose_design_postmortem_directive};
 pub(super) use revision_rebase::revision_conflict_notice;
-pub(super) use tool_use::with_blocking_waits_evidence;
-#[cfg(test)]
-pub(super) use tool_use::with_blocking_waits_rule;
 pub(super) use tool_use::with_exploration_subagent_evidence;
 #[cfg(test)]
 pub(super) use tool_use::with_exploration_subagent_rule;

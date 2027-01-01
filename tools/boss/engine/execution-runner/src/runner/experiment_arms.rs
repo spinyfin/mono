@@ -508,11 +508,11 @@ mod tests {
 
     #[test]
     fn driver_scoped_experiment_records_not_applicable_for_inapplicable_first_launch_and_later_executions() {
-        use crate::feature_flags::{BLOCKING_WAITS_AB_SPLIT_FLAG, BLOCKING_WAITS_EXPERIMENT};
+        use crate::feature_flags::COMPACT_BUILD_OUTPUT_EXPERIMENT;
         let (_db_dir, db) = open_db();
         let (_flags_dir, flags) = flags();
-        flags.set(BLOCKING_WAITS_EXPERIMENT, true).unwrap();
-        flags.set(BLOCKING_WAITS_AB_SPLIT_FLAG, false).unwrap();
+        flags.set(COMPACT_BUILD_OUTPUT_EXPERIMENT, true).unwrap();
+        flags.set("compact_build_output_v1_ab_split", false).unwrap();
         flags
             .set(crate::feature_flags::CI_FIX_STANDARD_TIER_V2_EXPERIMENT, true)
             .unwrap();
@@ -521,11 +521,11 @@ mod tests {
         let root = create_test_chore(&db, product, "grok family");
         let first = create_ready_chore_execution(&db, &root.id);
 
-        // First launch on grok: blocking_waits records not_applicable,
+        // First launch on grok: compact_build_output_v1 records not_applicable,
         // ci_fix_standard_tier_v2 (all drivers) still draws an arm.
         let first_arms = resolve_launch_experiment_arms(&flags, &db, &first, "grok");
         assert_eq!(
-            first_arms.get(BLOCKING_WAITS_EXPERIMENT),
+            first_arms.get(COMPACT_BUILD_OUTPUT_EXPERIMENT),
             Some(ExperimentArm::NotApplicable)
         );
         assert!(matches!(
@@ -548,7 +548,7 @@ mod tests {
             .unwrap();
         let later_arms = resolve_launch_experiment_arms(&flags, &db, &later, "claude");
         assert_eq!(
-            later_arms.get(BLOCKING_WAITS_EXPERIMENT),
+            later_arms.get(COMPACT_BUILD_OUTPUT_EXPERIMENT),
             Some(ExperimentArm::NotApplicable)
         );
         assert_eq!(
@@ -557,28 +557,28 @@ mod tests {
         );
 
         // Turning the experiment off and retrying keeps not_applicable.
-        flags.set(BLOCKING_WAITS_EXPERIMENT, false).unwrap();
+        flags.set(COMPACT_BUILD_OUTPUT_EXPERIMENT, false).unwrap();
         let retry_arms = resolve_launch_experiment_arms(&flags, &db, &first, "grok");
         assert_eq!(
-            retry_arms.get(BLOCKING_WAITS_EXPERIMENT),
+            retry_arms.get(COMPACT_BUILD_OUTPUT_EXPERIMENT),
             Some(ExperimentArm::NotApplicable)
         );
     }
 
     #[test]
     fn claude_first_family_keeps_its_arm_on_later_non_claude_executions() {
-        use crate::feature_flags::{BLOCKING_WAITS_AB_SPLIT_FLAG, BLOCKING_WAITS_EXPERIMENT};
+        use crate::feature_flags::COMPACT_BUILD_OUTPUT_EXPERIMENT;
         let (_db_dir, db) = open_db();
         let (_flags_dir, flags) = flags();
-        flags.set(BLOCKING_WAITS_EXPERIMENT, true).unwrap();
-        flags.set(BLOCKING_WAITS_AB_SPLIT_FLAG, false).unwrap();
+        flags.set(COMPACT_BUILD_OUTPUT_EXPERIMENT, true).unwrap();
+        flags.set("compact_build_output_v1_ab_split", false).unwrap();
 
         let product = create_product(&db);
         let root = create_test_chore(&db, product, "claude family");
         let first = create_ready_chore_execution(&db, &root.id);
         let first_arms = resolve_launch_experiment_arms(&flags, &db, &first, "claude");
         assert_eq!(
-            first_arms.get(BLOCKING_WAITS_EXPERIMENT),
+            first_arms.get(COMPACT_BUILD_OUTPUT_EXPERIMENT),
             Some(ExperimentArm::Treatment)
         );
         launch_on(&db, &first, "claude", &first_arms);
@@ -597,18 +597,18 @@ mod tests {
             .unwrap();
         let later_arms = resolve_launch_experiment_arms(&flags, &db, &later, "grok");
         assert_eq!(
-            later_arms.get(BLOCKING_WAITS_EXPERIMENT),
+            later_arms.get(COMPACT_BUILD_OUTPUT_EXPERIMENT),
             Some(ExperimentArm::Treatment)
         );
     }
 
     #[test]
     fn agy_3p_family_is_not_applicable_to_a_scoped_experiment_and_enrols_in_unscoped() {
-        use crate::feature_flags::{BLOCKING_WAITS_AB_SPLIT_FLAG, BLOCKING_WAITS_EXPERIMENT};
+        use crate::feature_flags::COMPACT_BUILD_OUTPUT_EXPERIMENT;
         let (_db_dir, db) = open_db();
         let (_flags_dir, flags) = flags();
-        flags.set(BLOCKING_WAITS_EXPERIMENT, true).unwrap();
-        flags.set(BLOCKING_WAITS_AB_SPLIT_FLAG, false).unwrap();
+        flags.set(COMPACT_BUILD_OUTPUT_EXPERIMENT, true).unwrap();
+        flags.set("compact_build_output_v1_ab_split", false).unwrap();
         flags.set(CI_FIX_STANDARD_TIER_V2_EXPERIMENT, true).unwrap();
 
         let product = create_product(&db);
@@ -619,7 +619,7 @@ mod tests {
         // marks the family not_applicable; unscoped experiments enrol it.
         let first_arms = resolve_launch_experiment_arms(&flags, &db, &first, "agy-3p");
         assert_eq!(
-            first_arms.get(BLOCKING_WAITS_EXPERIMENT),
+            first_arms.get(COMPACT_BUILD_OUTPUT_EXPERIMENT),
             Some(ExperimentArm::NotApplicable)
         );
         assert!(matches!(
@@ -641,7 +641,7 @@ mod tests {
             .unwrap();
         let later_arms = resolve_launch_experiment_arms(&flags, &db, &later, "claude");
         assert_eq!(
-            later_arms.get(BLOCKING_WAITS_EXPERIMENT),
+            later_arms.get(COMPACT_BUILD_OUTPUT_EXPERIMENT),
             Some(ExperimentArm::NotApplicable)
         );
         assert_eq!(

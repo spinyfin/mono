@@ -2,11 +2,10 @@
 /// launch uses this value. Compact instructions in the worker rules match it.
 pub const CLAUDE_WORKER_AUTO_COMPACT_WINDOW: &str = "200k";
 
-/// Background-terminal timeout, in milliseconds, treated Codex workers
-/// launch with (see [`LaunchOptions::codex_background_terminal_timeout_ms`]).
-/// Fifteen minutes: three times Codex's 300000 default, and still well
-/// inside the engine's 30-minute stale-worker threshold, so a worker
-/// blocked in one long poll is not mistaken for a stuck one.
+/// Historical Codex background-terminal timeout, in milliseconds, from the
+/// dropped `blocking_waits` experiment. Stored launch records still carry
+/// [`LaunchOptions::codex_background_terminal_timeout_ms`]; new launches
+/// leave it unset.
 pub const CODEX_BLOCKING_WAITS_BACKGROUND_TERMINAL_TIMEOUT_MS: u64 = 900_000;
 
 /// Plain launch knobs the runner builds from a launch's experiment arms

@@ -504,10 +504,10 @@ async fn interactive_coordinator_may_change_runtime_config_behind_permission_swi
     let allowed = vec![
         json!({"type": "set_feature_flag", "name": "background_coordinator", "enabled": true, "source": "bossctl"}),
         json!({"type": "unset_feature_flag", "name": "background_coordinator", "source": "bossctl"}),
-        json!({"type": "set_feature_flag", "name": "blocking_waits", "enabled": true, "source": "bossctl"}),
-        json!({"type": "set_feature_flag", "name": "blocking_waits_ab_split", "enabled": false, "source": "bossctl"}),
-        json!({"type": "unset_feature_flag", "name": "blocking_waits_ab_split", "source": "bossctl"}),
-        json!({"type": "unset_feature_flag", "name": "blocking_waits", "source": "bossctl"}),
+        json!({"type": "set_feature_flag", "name": "ci_as_checkleft", "enabled": true, "source": "bossctl"}),
+        json!({"type": "set_feature_flag", "name": "ci_as_checkleft_ab_split", "enabled": false, "source": "bossctl"}),
+        json!({"type": "unset_feature_flag", "name": "ci_as_checkleft_ab_split", "source": "bossctl"}),
+        json!({"type": "unset_feature_flag", "name": "ci_as_checkleft", "source": "bossctl"}),
         json!({"type": "set_driver_traffic_split", "split": {"claude": 0, "codex": 100, "grok": 0, "agy": 0}}),
         json!({"type": "set_codex_sol_percentage", "percentage": 100}),
     ];

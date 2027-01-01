@@ -405,7 +405,7 @@ fn codex_declares_rich_progress_fidelity_without_command_outcome_observation() {
     assert!(!driver.capabilities().provides(Capability::CommandOutcomeObservation));
 }
 
-fn treated_launch_options() -> LaunchOptions {
+fn timeout_override_launch_options() -> LaunchOptions {
     LaunchOptions {
         codex_background_terminal_timeout_ms: Some(crate::CODEX_BLOCKING_WAITS_BACKGROUND_TERMINAL_TIMEOUT_MS),
         ..LaunchOptions::default()
@@ -425,12 +425,12 @@ fn default_launch_options_leave_the_codex_launch_line_unchanged() {
 }
 
 #[test]
-fn treated_launch_options_append_only_the_background_terminal_timeout() {
+fn timeout_override_appends_only_the_background_terminal_timeout() {
     let driver = CodexDriver::default();
     let control = driver.spawn_invocation(spawn_request("gpt-5.6-terra", "run-blocking-2"));
     let treated = driver.spawn_invocation_with_options(
         spawn_request("gpt-5.6-terra", "run-blocking-2"),
-        &treated_launch_options(),
+        &timeout_override_launch_options(),
     );
     assert!(
         treated.command.contains(" -c background_terminal_max_timeout=900000"),
@@ -465,7 +465,7 @@ fn default_launch_options_leave_the_codex_rules_preamble_unchanged() {
 #[test]
 fn native_rules_do_not_prescribe_a_poll_interval() {
     let driver = CodexDriver::default();
-    let preamble = driver.agent_rules_preamble_with_options(true, &treated_launch_options());
+    let preamble = driver.agent_rules_preamble_with_options(true, &timeout_override_launch_options());
     assert_eq!(preamble, driver.agent_rules_preamble(true));
     for legacy in [
         "yield_time_ms: 300000",

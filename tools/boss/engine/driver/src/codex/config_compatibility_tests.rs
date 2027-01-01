@@ -501,14 +501,14 @@ fn a_progression_launch_in_a_symlinked_workspace_attaches_its_rollout() {
 /// The per-launch timeout override a treated Codex worker is launched with.
 /// Taken from the production command line, so the probe below can never
 /// drift from what the engine really passes.
-fn blocking_waits_override() -> String {
+fn background_terminal_timeout_override() -> String {
     let request = SpawnRequest {
         model: "gpt-5.6-terra",
         effort: None,
         settings_path: None,
         non_opus_auto_mode: false,
         permission_mode_override: None,
-        run_id: Some("blocking-waits-compat"),
+        run_id: Some("timeout-override-compat"),
     };
     let command = build_codex_command_with_options(
         &request,
@@ -612,8 +612,8 @@ fn run_pinned_codex_with_override(override_arg: &str) -> String {
 }
 
 #[test]
-fn blocking_waits_timeout_override_loads_under_strict_config_on_pinned_codex() {
-    let override_arg = blocking_waits_override();
+fn background_terminal_timeout_override_loads_under_strict_config_on_pinned_codex() {
+    let override_arg = background_terminal_timeout_override();
     assert_eq!(override_arg, "background_terminal_max_timeout=900000");
     let seen = run_pinned_codex_with_override(&override_arg);
     assert!(

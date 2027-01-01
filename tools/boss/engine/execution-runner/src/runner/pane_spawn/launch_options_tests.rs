@@ -14,34 +14,27 @@ fn arms_for(key: &str, arm: ExperimentArm) -> ExperimentArmSet {
 }
 
 #[test]
-fn launch_options_keep_the_resolved_harness_when_active_entry_changes() {
+fn launch_options_follow_the_resolved_driver_descriptor() {
     use crate::driver::test_support::{StubDriver, stub_descriptor};
     use crate::driver::{CapabilitySet, DriverRegistry};
     use std::sync::Arc;
 
     let registry = DriverRegistry::default();
-    let launching = registry.require("codex").unwrap();
+    let launching = registry.require("claude").unwrap();
     let registry = registry.with_driver(
-        "codex",
+        "claude",
         Arc::new(StubDriver::new(
             crate::driver::DriverDescriptor {
-                name: "codex",
+                name: "not-claude",
                 harness: "test-acp",
                 ..stub_descriptor()
             },
             CapabilitySet::new([]),
         )),
     );
-    let arms = arms_for(BLOCKING_WAITS_EXPERIMENT, ExperimentArm::Treatment);
-    assert_eq!(
-        worker_launch_options_in(launching.as_ref(), true, &arms).codex_background_terminal_timeout_ms,
-        Some(crate::driver::CODEX_BLOCKING_WAITS_BACKGROUND_TERMINAL_TIMEOUT_MS),
-    );
-    assert_eq!(
-        worker_launch_options_in(registry.require("codex").unwrap().as_ref(), true, &arms)
-            .codex_background_terminal_timeout_ms,
-        None,
-    );
+    let arms = arms_for(EXPLORATION_SUBAGENT_EXPERIMENT, ExperimentArm::Treatment);
+    assert!(worker_launch_options_in(launching.as_ref(), true, &arms).exploration_subagent);
+    assert!(!worker_launch_options_in(registry.require("claude").unwrap().as_ref(), true, &arms).exploration_subagent);
 }
 
 #[test]
@@ -68,39 +61,21 @@ fn launch_options_do_not_read_retired_lean_or_autocompact_arms() {
 }
 
 #[test]
-fn only_a_treated_codex_standard_worker_gets_the_background_terminal_timeout() {
-    let treated_arms = arms_for(BLOCKING_WAITS_EXPERIMENT, ExperimentArm::Treatment);
-    assert_eq!(
-        worker_launch_options("codex", true, &treated_arms).codex_background_terminal_timeout_ms,
-        Some(crate::driver::CODEX_BLOCKING_WAITS_BACKGROUND_TERMINAL_TIMEOUT_MS)
-    );
-    // Not a Standard worker, or not Codex: today's launch line.
-    assert_eq!(
-        worker_launch_options("codex", false, &treated_arms).codex_background_terminal_timeout_ms,
-        None
-    );
-    for driver in ["claude", "grok", "agy"] {
-        assert_eq!(
-            worker_launch_options(driver, true, &treated_arms),
-            if driver == "claude" {
-                worker_launch_options("claude", true, &ExperimentArmSet::new())
-            } else {
-                Default::default()
-            },
-            "{driver}"
-        );
-    }
-    for arm in [ExperimentArm::Control, ExperimentArm::Stopped] {
+fn dropped_blocking_waits_arms_do_not_set_the_background_terminal_timeout() {
+    let empty = worker_launch_options("codex", true, &ExperimentArmSet::new());
+    assert_eq!(empty.codex_background_terminal_timeout_ms, None);
+    for arm in [
+        ExperimentArm::Treatment,
+        ExperimentArm::Control,
+        ExperimentArm::Stopped,
+        ExperimentArm::NotApplicable,
+    ] {
         assert_eq!(
             worker_launch_options("codex", true, &arms_for(BLOCKING_WAITS_EXPERIMENT, arm)),
-            Default::default(),
+            empty,
             "{arm:?}"
         );
     }
-    assert_eq!(
-        worker_launch_options("codex", true, &ExperimentArmSet::new()),
-        Default::default()
-    );
 }
 
 #[test]

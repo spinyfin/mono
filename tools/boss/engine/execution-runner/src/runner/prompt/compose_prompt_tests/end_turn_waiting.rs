@@ -222,7 +222,10 @@ fn generated_rules_drop_waiting_guidance_and_preserve_first_stop_runs() {
 
 #[test]
 fn native_policy_preserves_claudes_background_completion_mechanism() {
-    let prompt = super::super::tool_use::long_command_directive();
+    let wait = crate::prompt_fragments::background_wait_declaration(boss_engine_worker_bin::WORKER_BOSS_INVOCATION);
+    let prompt = format!(
+        "{wait} Then end your turn. You are resumed when the background command exits; read its exit code and log at that point."
+    );
     let native = crate::turn_end_wording::apply(&prompt);
     assert_eq!(native, prompt);
 }

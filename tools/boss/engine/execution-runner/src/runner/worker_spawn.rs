@@ -1342,7 +1342,6 @@ pub async fn compose_worker_spawn(
         &experiment_arms,
         remote_workspace && feature_flags.is_none() && experiment_arms.is_empty(),
     )?;
-    let blocking_waits = experiment_arms.is_treated(crate::feature_flags::BLOCKING_WAITS_EXPERIMENT);
     let exploration_subagent = experiment_arms.is_treated(crate::feature_flags::EXPLORATION_SUBAGENT_EXPERIMENT);
     let ci_release = experiment_arms.is_treated(crate::feature_flags::FREE_WORKERS_DURING_CI_EXPERIMENT)
         && feature_flags
@@ -2337,15 +2336,6 @@ pub async fn compose_worker_spawn(
     // that framing contradicts their mandate. Effort resolution is
     // unchanged (`spawn_config.prompt_addendum` still reflects the
     // level); this is the single prepend gate.
-    // The long-command rule needs the resolved driver, so it is applied here
-    // rather than with the rest of the composed brief.
-    let prompt_text = super::prompt::with_blocking_waits_evidence(
-        prompt_text,
-        blocking_waits,
-        &spawn_config.driver,
-        &execution.kind,
-        &mut applications,
-    );
     let prompt_text = super::prompt::with_exploration_subagent_evidence(
         prompt_text,
         exploration_subagent,

@@ -30,8 +30,8 @@ pub const COMPANIONS: &[(u32, FeatureFlagSpec)] = &[(
     },
 )];
 
-/// Behind `blocking_waits` (120), `ci_as_checkleft` (160),
-/// and `containing_project_slim_v2` (180) in `ExperimentLane::WorkerPrompt`.
+/// Behind `ci_as_checkleft` (160) and `containing_project_slim_v2` (180) in
+/// `ExperimentLane::WorkerPrompt`.
 pub const EXPERIMENT_PRIORITY: u32 = 190;
 pub const EXPERIMENT: ExperimentSpec = ExperimentSpec {
     description: "Treatment review-finding revisions start with compact findings anchors, affected diff hunks, and recorded test outcomes pinned to the reviewed commit; control revisions get today's prompt.",
@@ -83,11 +83,7 @@ mod tests {
         assert!(flags.is_experiment_treated(key, 49));
         assert!(!flags.is_experiment_treated(key, 50));
 
-        for holder in [
-            BLOCKING_WAITS_EXPERIMENT,
-            crate::flags::ci_as_checkleft::KEY,
-            CONTAINING_PROJECT_SLIM_EXPERIMENT,
-        ] {
+        for holder in [crate::flags::ci_as_checkleft::KEY, CONTAINING_PROJECT_SLIM_EXPERIMENT] {
             flags.set(holder, true).unwrap();
             assert_eq!(flags.experiment_state(key), ExperimentState::Held { holder });
             assert_eq!(flags.resolve_experiment_arms(|_| 0).get(key), None);

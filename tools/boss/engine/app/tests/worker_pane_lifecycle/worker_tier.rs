@@ -593,7 +593,7 @@ async fn registered_worker_under_coordinator_root_keeps_human_only_refusal_with_
         "worker registration must win over coordinator ancestry"
     );
 
-    for name in ["blocking_waits", "blocking_waits_ab_split"] {
+    for name in ["ci_as_checkleft", "ci_as_checkleft_ab_split"] {
         let before = state.feature_flags.is_enabled(name);
         let set = serde_json::json!({"request_id": "worker-exp-set", "payload": {
             "type": "set_feature_flag", "name": name, "enabled": !before, "source": "bossctl"
