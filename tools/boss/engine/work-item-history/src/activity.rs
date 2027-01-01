@@ -320,7 +320,7 @@ fn append_started_resumed(
         if row.id < scan_lo || row.id > scan_hi {
             continue;
         }
-        let subject = boss_protocol::actor_subject(&row.actor);
+        let subject = boss_protocol::actor_subject_with_basis(&row.actor, Some(&row.basis));
         let noun = boss_protocol::work_item_kind_noun(&root.kind);
         let title = if kind == WorkItemHistoryEventKind::WorkItemStarted {
             format!("{subject} started a {noun}")
@@ -415,7 +415,7 @@ fn append_pr_events(
             "pr_draft_returned" => (WorkItemHistoryEventKind::PrReturnedToDraft, ActivityImportance::Normal),
             _ => continue,
         };
-        let Some(mut event) = build_audit_event(row, root.short_id, root.pr_url.as_deref()) else {
+        let Some(mut event) = build_audit_event(row, root.short_id, root.pr_url.as_deref(), &root.kind) else {
             continue;
         };
         event.kind = kind;
@@ -450,7 +450,7 @@ fn append_merge_events(
     let folded = crate::merge::fold(
         merge_rows
             .iter()
-            .filter_map(|row| build_audit_event(row, root.short_id, root.pr_url.as_deref()))
+            .filter_map(|row| build_audit_event(row, root.short_id, root.pr_url.as_deref(), &root.kind))
             .collect(),
         0,
     );
@@ -486,7 +486,13 @@ fn append_merge_events(
             event.kind = WorkItemHistoryEventKind::MergeRequested;
             let pr = event.links.iter().find(|link| link.target.contains("/pull/"));
             let label = pr.map(|link| short_pr_label(&link.target));
-            event.title = crate::merge_intent_title("accepted", label.as_deref(), "");
+            event.title = crate::merge_intent_title(
+                "accepted",
+                label.as_deref(),
+                "",
+                event.actor.as_deref(),
+                event.metadata.get("basis").and_then(Value::as_str),
+            );
         }
         let importance = match event.kind {
             WorkItemHistoryEventKind::PrMerged => ActivityImportance::Key,
@@ -567,7 +573,7 @@ fn append_activity_rows(
             "review_batch" => ActivityImportance::Normal,
             _ => continue,
         };
-        let Some(event) = build_audit_event(row, root_short_id, root_pr_url) else {
+        let Some(event) = build_audit_event(row, root_short_id, root_pr_url, &root.kind) else {
             continue;
         };
         events.push(wrap(event, row.id, importance, root, product));
@@ -777,7 +783,7 @@ fn append_lifecycle_events(
         if !matches!(row.property.as_str(), "status" | "deleted_at") {
             continue;
         }
-        let Some(mut event) = build_audit_event(row, root.short_id, root.pr_url.as_deref()) else {
+        let Some(mut event) = build_audit_event(row, root.short_id, root.pr_url.as_deref(), &root.kind) else {
             continue;
         };
         if !matches!(

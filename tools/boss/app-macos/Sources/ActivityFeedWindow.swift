@@ -347,23 +347,81 @@ private struct ActivityFeedWindowContent: View {
         .accessibilityIdentifier("activity-feed-back-to-latest")
     }
 
-    private func open(_ link: WorkItemHistoryLink, row: ActivityFeedRow) {
+    enum LinkAction: Equatable {
+        case openURL(URL)
+        case revealProject(id: String)
+        case revealWorkItem(id: String)
+        case openDocument(WorkItemHistoryLink.DocumentTarget, workItemId: String)
+        case openCoordinator(target: String)
+        case openTranscript(taskId: String, executionId: String)
+        case none
+    }
+
+    static func resolveLinkAction(
+        _ link: WorkItemHistoryLink,
+        eventWorkItemId: String,
+        isKnownProject: (String) -> Bool
+    ) -> LinkAction {
         switch link.kind {
         case "pull_request", "origin":
             if let url = URL(string: link.target), let scheme = url.scheme, ["https", "http"].contains(scheme) {
-                openURL(url)
+                return .openURL(url)
             }
+            if link.kind == "origin", isKnownProject(link.target) {
+                return .revealProject(id: link.target)
+            }
+            return .revealWorkItem(id: link.target)
         case "work_item":
-            reveal(link.target, row: row)
+            return .revealWorkItem(id: link.target)
+        case "document":
+            return .openDocument(link.documentTarget(), workItemId: eventWorkItemId)
         case "coordinator_chat", "thread":
-            model.openCoordinatorConversation(target: link.target)
+            return .openCoordinator(target: link.target)
         case "transcript":
-            let executionId = link.target
-            let taskId = row.event.event.workItemId
+            guard let target = link.transcriptTarget() else { return .none }
+            return .openTranscript(
+                taskId: target.workItemId ?? eventWorkItemId,
+                executionId: target.executionId
+            )
+        default:
+            return .none
+        }
+    }
+
+    private func open(_ link: WorkItemHistoryLink, row: ActivityFeedRow) {
+        switch Self.resolveLinkAction(
+            link,
+            eventWorkItemId: row.event.event.workItemId,
+            isKnownProject: { model.project(withID: $0) != nil }
+        ) {
+        case .openURL(let url):
+            openURL(url)
+        case .revealProject(let id):
+            model.openPlannerInspector(projectID: id)
+            bringMainWindowToFront()
+        case .revealWorkItem(let itemID):
+            reveal(itemID, row: row)
+        case .openDocument(let doc, let workItemId):
+            if let repo = doc.repoRemoteURL {
+                let shortID = row.event.event.workItemShortId.map { "\($0)" } ?? workItemId
+                model.openDesignDocViaEngine(
+                    ref: DesignDocRef(repoRemoteURL: repo, path: doc.path, gitRef: doc.gitRef ?? "HEAD"),
+                    title: link.label,
+                    artifact: nil,
+                    projectShortID: shortID
+                )
+            } else if let task = model.task(withID: workItemId) {
+                model.openWorkItemDoc(task)
+            } else {
+                reveal(workItemId, row: row)
+            }
+        case .openCoordinator(let target):
+            model.openCoordinatorConversation(target: target)
+        case .openTranscript(let taskId, let executionId):
             model.requestTranscriptSelection(taskId: taskId, executionId: executionId, runId: nil)
             openWindow(id: "transcript-viewer", value: TranscriptViewerRef(
                 taskId: taskId, preselectExecutionId: executionId, preselectRunId: nil))
-        default:
+        case .none:
             break
         }
     }
@@ -379,6 +437,10 @@ private struct ActivityFeedWindowContent: View {
 
     private func reveal(_ itemID: String, row: ActivityFeedRow) {
         model.revealWorkCard(itemID, productID: row.event.product.id)
+        bringMainWindowToFront()
+    }
+
+    private func bringMainWindowToFront() {
         if let main = MainWindowQuit.mainWindow(in: NSApp.windows) {
             if main.isMiniaturized { main.deminiaturize(nil) }
             main.makeKeyAndOrderFront(nil)

@@ -1809,8 +1809,14 @@ fn try_assemble_human_and_cli(ctx: &AssemblyContext<'_>) -> Option<WorkProvenanc
         return Some(draft.default_actor("worker").finish(task));
     }
 
-    // Human macOS app.
-    if via == CREATED_VIA_MAC_APP || via == "operator" {
+    // Human macOS app. Require a creation record or audit evidence so old rows
+    // with only `created_via = "mac_app"` keep legacy wording without "You".
+    let has_human_app_evidence = match created.and_then(|r| r.source_kind.as_deref()) {
+        Some("human_rpc") => true,
+        Some(_) => false,
+        None => created.is_some() || matches!(legacy_peer, Some(LegacyPeer::MacApp)),
+    };
+    if (via == CREATED_VIA_MAC_APP || via == "operator") && has_human_app_evidence {
         let mut draft = ctx.draft(WorkProvenanceCreatorKind::HumanApp, "macOS app");
         let sentence =
             direct_creation_sentence(WorkProvenanceCreatorKind::HumanApp, Some(via), task.kind.as_str(), None);
@@ -1823,15 +1829,21 @@ fn try_assemble_human_and_cli(ctx: &AssemblyContext<'_>) -> Option<WorkProvenanc
         return Some(draft.finish(task));
     }
 
-    // Human CLI / bossctl. For legacy rows without a creation-provenance record,
-    // require a `basis` that rules out a worker peer (`peer=socket_client` with a
-    // known pid or `peer=mac_app`) so older worker-created items are never
-    // mislabelled as human.
-    let legacy_rules_out_worker =
-        created.is_some() || matches!(legacy_peer, Some(LegacyPeer::SocketClient | LegacyPeer::MacApp));
+    // Human CLI / bossctl. Require positive evidence that a person ran the
+    // command (`source_kind = "human_rpc"` written at RPC create time, or a
+    // legacy audit `basis` naming `peer=socket_client` with a known pid or
+    // `peer=mac_app`) so unidentified processes are never labelled "You".
+    let has_human_cli_evidence = match created.and_then(|r| r.source_kind.as_deref()) {
+        Some("human_rpc") => true,
+        Some(_) => false,
+        None => matches!(
+            ctx.legacy.map(|row| parse_legacy_peer(&row.basis)),
+            Some(LegacyPeer::SocketClient | LegacyPeer::MacApp)
+        ),
+    };
     if (via == CREATED_VIA_CLI || via == CREATED_VIA_BOSSCTL)
         && ctx.creator_actor.as_deref() == Some(boss_protocol::LAST_STATUS_ACTOR_HUMAN)
-        && legacy_rules_out_worker
+        && has_human_cli_evidence
     {
         let surface = if via == CREATED_VIA_BOSSCTL { "bossctl" } else { "CLI" };
         let mut draft = ctx.draft(WorkProvenanceCreatorKind::HumanCli, surface);
@@ -1853,6 +1865,12 @@ fn try_assemble_engine_auto(ctx: &AssemblyContext<'_>) -> Option<WorkProvenance>
     if ![CREATED_VIA_ENGINE_AUTO, CREATED_VIA_PLAN_RECOVERY].contains(&ctx.via()) {
         return None;
     }
+    // Older items that only carry `created_via` with no creation record or
+    // audit evidence fall through to `assemble_legacy_unknown` so they keep
+    // their legacy wording.
+    if ctx.created.is_none() && ctx.legacy.is_none() {
+        return None;
+    }
     let mut draft = ctx.draft(WorkProvenanceCreatorKind::EngineAuto, "Boss engine");
     draft.summary = match ctx.task.kind {
         TaskKind::Design if ctx.via() == CREATED_VIA_PLAN_RECOVERY => {
@@ -1869,7 +1887,9 @@ fn try_assemble_engine_auto(ctx: &AssemblyContext<'_>) -> Option<WorkProvenance>
 fn assemble_legacy_unknown(ctx: &AssemblyContext<'_>) -> WorkProvenance {
     let via = ctx.via();
     let mut draft = ctx.draft(WorkProvenanceCreatorKind::LegacyUnknown, "Unknown");
-    let recorded_rpc = ctx.created.is_some()
+    let recorded_rpc = ctx
+        .created
+        .is_some_and(|r| r.source_kind.as_deref() == Some("unidentified_rpc"))
         || ctx
             .legacy
             .is_some_and(|row| row.basis.split_whitespace().any(|token| token.starts_with("peer=")));

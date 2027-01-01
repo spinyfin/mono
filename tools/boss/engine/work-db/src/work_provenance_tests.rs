@@ -1234,8 +1234,14 @@ fn linked_summary_matches_parts_for_document_and_coordinator_revisions() {
                 boss_protocol::WorkProvenancePart::Timestamp { value } => value.as_str(),
             })
             .collect();
-        if !prov.parts.is_empty() {
+        if name == "Document" {
+            assert!(!prov.parts.is_empty(), "document revision should have linked parts");
             assert_eq!(prov.summary, text);
+        } else {
+            assert!(
+                prov.parts.is_empty(),
+                "coordinator text-only parts should be compacted away"
+            );
         }
         assert!(prov.summary.contains(if name == "Coordinator" {
             "Coordinator created a revision"
@@ -1258,9 +1264,11 @@ fn creation_provenance_creator_actor_override_and_worker_assembly_and_kill_switc
         )
         .unwrap();
 
-    // Batch write actor "engine" with CreationProvenance::creator_actor("human") -> HumanCli.
+    // Batch write actor "engine" with CreationProvenance::creator_actor("human")
+    // and positive `source_kind = "human_rpc"` -> HumanCli.
     let human_override = CreationProvenance::builder()
         .creator_actor(boss_protocol::LAST_STATUS_ACTOR_HUMAN)
+        .source_kind("human_rpc")
         .build();
     let batch_items = db
         .create_many_chores_with_creation_provenance(
@@ -1871,9 +1879,14 @@ fn the_same_command_is_worded_from_who_ran_it_including_unidentified_and_old_ite
                 .name("Unidentified command")
                 .created_via(CREATED_VIA_CLI)
                 .build(),
-            boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+            LAST_STATUS_ACTOR_HUMAN,
             Some("rpc:create_chore peer=socket_client pid=unknown session=s4 request=r4"),
-            None,
+            Some(
+                &CreationProvenance::builder()
+                    .creator_actor(LAST_STATUS_ACTOR_HUMAN)
+                    .source_kind("unidentified_rpc")
+                    .build(),
+            ),
             crate::insert_helpers::RowTrigger::fixture(),
         )
         .unwrap();
@@ -1882,23 +1895,49 @@ fn the_same_command_is_worded_from_who_ran_it_including_unidentified_and_old_ite
     assert_eq!(unidentified_prov.summary, "Created from the command line");
     assert!(!unidentified_prov.summary.to_lowercase().contains("you"));
 
+    // Legacy items with only `created_via` (no creation record or audit row)
+    // keep their legacy wording and never say "You".
     db.set_work_item_provenance_enabled(false).unwrap();
-    let old = db
-        .create_chore_with_creation_provenance(
-            CreateChoreInput::builder()
-                .product_id(&product.id)
-                .name("Old item")
-                .created_via(CREATED_VIA_CLI)
-                .build(),
-            LAST_STATUS_ACTOR_HUMAN,
-            None,
-            None,
-            crate::insert_helpers::RowTrigger::fixture(),
-        )
-        .unwrap();
+    let mut legacy_items = Vec::new();
+    for (name, via, expected) in [
+        ("Old CLI", CREATED_VIA_CLI, "Work item created from the command line"),
+        (
+            "Old app",
+            boss_protocol::CREATED_VIA_MAC_APP,
+            "Work item created in the Boss app",
+        ),
+        (
+            "Old engine auto",
+            boss_protocol::CREATED_VIA_ENGINE_AUTO,
+            "Work item created automatically",
+        ),
+        (
+            "Old unknown",
+            boss_protocol::CREATED_VIA_UNKNOWN,
+            "Origin unavailable (legacy item)",
+        ),
+    ] {
+        let item = db
+            .create_chore_with_creation_provenance(
+                CreateChoreInput::builder()
+                    .product_id(&product.id)
+                    .name(name)
+                    .created_via(via)
+                    .build(),
+                LAST_STATUS_ACTOR_HUMAN,
+                None,
+                None,
+                crate::insert_helpers::RowTrigger::fixture(),
+            )
+            .unwrap();
+        legacy_items.push((item.id, expected));
+    }
     db.set_work_item_provenance_enabled(true).unwrap();
-    let old_read = task_from_item(db.get_work_item(&old.id).unwrap());
-    let old_prov = old_read.provenance.as_deref().unwrap();
-    assert_eq!(old_prov.creator_kind, WorkProvenanceCreatorKind::LegacyUnknown);
-    assert_eq!(old_prov.summary, "Work item created from the command line");
+    for (id, expected) in legacy_items {
+        let read = task_from_item(db.get_work_item(&id).unwrap());
+        let prov = read.provenance.as_deref().unwrap();
+        assert_eq!(prov.creator_kind, WorkProvenanceCreatorKind::LegacyUnknown, "{id}");
+        assert_eq!(prov.summary, expected, "{id}");
+        assert!(!prov.summary.to_lowercase().contains("you"), "{id}: {}", prov.summary);
+    }
 }

@@ -323,6 +323,41 @@ pub fn actor_subject(actor: &str) -> String {
     }
 }
 
+/// Name for the person or process behind an audit-history row, using both
+/// `actor` and `basis` so worker peers and unidentified `human` callers are
+/// never misattributed to "You".
+pub fn actor_subject_with_basis(actor: &str, basis: Option<&str>) -> String {
+    let mut peer_token = None;
+    let mut pid_token = None;
+    if let Some(basis) = basis {
+        for token in basis.split_whitespace() {
+            if let Some(peer) = token.strip_prefix("peer=") {
+                peer_token = Some(peer);
+            } else if let Some(pid) = token.strip_prefix("pid=") {
+                pid_token = Some(pid);
+            }
+        }
+    }
+    if let Some(peer) = peer_token {
+        if peer.starts_with("worker:") {
+            return "Agent".to_owned();
+        }
+        if peer.starts_with("progression:") {
+            return "Progression".to_owned();
+        }
+    }
+    if actor.trim() == "human" {
+        return match peer_token {
+            Some("mac_app") => "You".to_owned(),
+            Some("socket_client") if pid_token.is_some_and(|pid| !pid.is_empty() && pid != "unknown") => {
+                "You".to_owned()
+            }
+            _ => "Someone".to_owned(),
+        };
+    }
+    actor_subject(actor)
+}
+
 /// How a newly created work item is named in a sentence. Chores and project
 /// tasks read as tasks, matching the rest of the app.
 pub fn work_item_kind_noun(kind: &str) -> &'static str {

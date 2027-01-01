@@ -995,6 +995,29 @@ final class CoordinatorChatThreadFilterTests: XCTestCase {
         XCTAssertNil(model.pendingScrollJump)
     }
 
+    func testRevealConversationSeeksUnloadedGenerationAndClearsUnrelatedFilter() {
+        let (model, recorder) = connectedModel()
+        loadHistoryWithCursor(model)
+        model.selectThreadFilter("thr_cache")
+        XCTAssertEqual(model.activeFilterThreadID, "thr_cache")
+
+        model.revealConversation(target: #"{"session_id":"sess-0","generation_id":"gen-0"}"#)
+        XCTAssertNil(model.activeFilterThreadID)
+        XCTAssertEqual(model.seekingFullChatEntryID, "session-divider:gen:gen-0")
+        XCTAssertEqual(model.pendingScrollJump, .entry(id: "session-divider:gen:gen-0"))
+        XCTAssertEqual(recorder.history.last?.cursor, "older-1")
+    }
+
+    func testRevealConversationKeepsAlreadySelectedThreadOpen() {
+        let (model, _) = connectedModel()
+        loadTaggedChat(model)
+        model.selectThreadFilter("thr_cache")
+        XCTAssertEqual(model.activeFilterThreadID, "thr_cache")
+
+        model.revealConversation(target: #"{"thread_id":"thr_cache"}"#)
+        XCTAssertEqual(model.activeFilterThreadID, "thr_cache")
+    }
+
     // MARK: - Rollover while filtered
 
     func testClearingTheFilterRefreshesUnfilteredHistoryAfterARollover() {

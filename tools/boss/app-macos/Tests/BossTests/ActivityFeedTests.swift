@@ -1735,6 +1735,49 @@ final class ActivityFeedTests: XCTestCase {
         XCTAssertEqual(SecondaryWindowMenu.diagnostics.shortcutLabel, "⇧⌘L")
         XCTAssertNotEqual(SecondaryWindowMenu.activity.shortcutLabel, "⇧⌘L")
     }
+
+    // MARK: Provenance link routing
+
+    func testSourceTranscriptLinkUsesOwningWorkItemIDInsteadOfCreatedItem() {
+        let link = WorkItemHistoryLink(
+            kind: "transcript",
+            label: "Agent run",
+            target: #"{"execution_id":"exec_origin","work_item_id":"task_origin"}"#
+        )
+        XCTAssertEqual(
+            ActivityFeedWindow.resolveLinkAction(link, eventWorkItemId: "task_new", isKnownProject: { _ in false }),
+            .openTranscript(taskId: "task_origin", executionId: "exec_origin")
+        )
+    }
+
+    func testProjectOriginAndPlanDocumentWithoutWebURLResolveToActions() {
+        let projectLink = WorkItemHistoryLink(kind: "origin", label: "My project", target: "proj_123")
+        XCTAssertEqual(
+            ActivityFeedWindow.resolveLinkAction(
+                projectLink,
+                eventWorkItemId: "task_new",
+                isKnownProject: { $0 == "proj_123" }
+            ),
+            .revealProject(id: "proj_123")
+        )
+
+        let docLink = WorkItemHistoryLink(
+            kind: "document",
+            label: "docs/plan.md",
+            target: #"{"path":"docs/plan.md","repo_remote_url":"https://github.com/acme/repo","git_ref":"main"}"#
+        )
+        XCTAssertEqual(
+            ActivityFeedWindow.resolveLinkAction(docLink, eventWorkItemId: "task_new", isKnownProject: { _ in false }),
+            .openDocument(
+                WorkItemHistoryLink.DocumentTarget(
+                    path: "docs/plan.md",
+                    repoRemoteURL: "https://github.com/acme/repo",
+                    gitRef: "main"
+                ),
+                workItemId: "task_new"
+            )
+        )
+    }
 }
 
 final class ActivityActorPortraitsTests: XCTestCase {

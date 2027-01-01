@@ -242,7 +242,9 @@ extension CoordinatorChatModel {
             return trimmed.isEmpty ? nil : trimmed
         }
         if let threadId = value("thread_id"), threads.thread(id: threadId) != nil {
-            selectThreadFilter(threadId, unfilteredSnapshot: followState.captureScrollSnapshot())
+            if activeFilterThreadID != threadId {
+                selectThreadFilter(threadId, unfilteredSnapshot: followState.captureScrollSnapshot())
+            }
             return
         }
         let sessionId = value("session_id")
@@ -284,7 +286,15 @@ extension CoordinatorChatModel {
                     return
                 }
             }
+            showInFullChat(itemUid: liveDivider)
+            return
         }
+        if let sessionId {
+            let dividerId = "session-divider:\(sessionId)"
+            showInFullChat(itemUid: dividerId)
+            return
+        }
+        clearThreadFilter()
         pendingScrollJump = .pinToBottom
         bumpScrollVersion()
     }

@@ -594,7 +594,20 @@ fn rpc_creation_provenance(
         );
     }
     if actor != boss_protocol::LAST_STATUS_ACTOR_BOSS {
-        return None;
+        // Positive evidence that a non-worker, non-coordinator peer ran the
+        // command requires a kernel-observed peer PID; otherwise record the
+        // caller as unidentified so UI wording never says "You".
+        let source_kind = if peer_pid.is_some() {
+            "human_rpc"
+        } else {
+            "unidentified_rpc"
+        };
+        return Some(
+            boss_work_db::work_provenance::CreationProvenance::builder()
+                .creator_actor(actor)
+                .source_kind(source_kind)
+                .build(),
+        );
     }
     let live_chat = server_state.live_coordinator_chat_service();
     let coord_record = server_state.work_db.coordinator_tmux_record().ok().flatten();

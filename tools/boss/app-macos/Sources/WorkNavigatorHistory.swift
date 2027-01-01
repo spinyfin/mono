@@ -84,16 +84,26 @@ struct WorkNavigatorHistory: View {
     private func open(_ link: WorkItemHistoryLink, event: WorkItemHistoryEvent) {
         switch link.kind {
         case "transcript":
-            let executionId = event.metadata["execution_id"]?.text
-            let runId = event.metadata["run_id"]?.text
-            if let executionId {
-                model.requestTranscriptSelection(taskId: event.workItemId, executionId: executionId, runId: runId)
+            if let target = link.transcriptTarget(requireJSON: true) {
+                let taskId = target.workItemId ?? event.workItemId
+                model.requestTranscriptSelection(taskId: taskId, executionId: target.executionId, runId: nil)
+                openWindow(id: "transcript-viewer", value: TranscriptViewerRef(
+                    taskId: taskId,
+                    preselectExecutionId: target.executionId,
+                    preselectRunId: nil
+                ))
+            } else {
+                let executionId = event.metadata["execution_id"]?.text
+                let runId = event.metadata["run_id"]?.text
+                if let executionId {
+                    model.requestTranscriptSelection(taskId: event.workItemId, executionId: executionId, runId: runId)
+                }
+                openWindow(id: "transcript-viewer", value: TranscriptViewerRef(
+                    taskId: event.workItemId,
+                    preselectExecutionId: executionId,
+                    preselectRunId: runId
+                ))
             }
-            openWindow(id: "transcript-viewer", value: TranscriptViewerRef(
-                taskId: event.workItemId,
-                preselectExecutionId: executionId,
-                preselectRunId: runId
-            ))
         case "review_guide":
             model.openReviewGuide(versionId: link.target, rootTaskId: context.root.id)
         case "work_item":
