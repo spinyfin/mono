@@ -292,10 +292,6 @@ extension ChatViewModel {
                 projectsByProductID[productId] = sortedProjects
             }
         case .workTree(let product, let projects, let tasks, let chores, let taskRuntimes, let dependencies, let ideas, let attentionItems, let attentionGroups, let attentionMembers, let plannerRuns, let requestID, let revision, let doneMetadata):
-            if let urls = doneMetadata.repositoryURLs {
-                repositoryHistoryByProductID[product.id] = urls
-                return
-            }
             guard acceptWorkTree(productID: product.id, requestID: requestID, revision: revision) else { return }
             guard acceptDoneSelection(doneMetadata, productID: product.id) else { return }
             let rows = preservingNewerRows(
@@ -642,16 +638,11 @@ extension ChatViewModel {
                 queuedDispatchByID = queuedDispatch
             }
         case .featureFlagsList(let flags, let experiments):
-            let previousHistoryFlag = pagedDoneHistoryEnabled
             featureFlags = flags
             MergeClickLedger.shared.setRecordingEnabled(
                 flags.first(where: { $0.name == MergeClickLedger.flagName })?.enabled ?? true
             )
             featureFlagExperiments = experiments
-            if previousHistoryFlag != pagedDoneHistoryEnabled {
-                clearDoneHistoryState()
-                doneHistoryContextChanged()
-            }
             reconcilePendingMergeRequests()
         case .featureFlagCleanup(let preview, let requestId):
             settleFlagCleanupReply(preview, requestId: requestId)
@@ -677,13 +668,6 @@ extension ChatViewModel {
             // "held by …" badge is current after this toggle.
             refreshFeatureFlags()
             reconcilePendingMergeRequests()
-            if name == "paged_done_history" {
-                clearDoneHistoryState()
-                doneHistoryContextChanged()
-            }
-            if name == "current_conditions_feed" {
-                refreshEngineHealth()
-            }
             if name == "background_coordinator", let snapshot = coordinatorsConfig {
                 let priorBg = snapshot.background
                 let updatedBg = CoordinatorConfigStatus(
@@ -704,11 +688,10 @@ extension ChatViewModel {
                     background: updatedBg
                 )
             }
-        case .engineHealthResult(let apiKeyPresent, let issues, let conditions, let conditionsEnabled):
+        case .engineHealthResult(let apiKeyPresent, let issues, let conditions):
             engineAnthropicApiKeyPresent = apiKeyPresent
             engineHealthIssues = issues
             engineConditions = conditions
-            engineConditionsEnabled = conditionsEnabled
         case .driverTrafficSplitResult(let split, let routing, let levels, let requestId):
             applyDriverTrafficSplitResult(split: split, routing: routing, levels: levels, requestId: requestId)
         case .codexSolPercentage(let percentage):

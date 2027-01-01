@@ -500,7 +500,7 @@ pub(super) fn build_engine_health_report_with_post_start_and_availability(
             post_start,
             availability,
         ),
-        conditions_enabled: conditions::conditions_feed_enabled(server_state),
+        conditions_enabled: true,
         post_bind_startup: server_state.post_bind_startup_ledger(),
         background_startup: server_state
             .background_startup

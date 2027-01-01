@@ -868,7 +868,7 @@ pub(super) async fn run_conditions(socket_path: &Option<String>, json: bool) -> 
         println!("{}", conditions_json(enabled, &conditions));
     } else {
         let now = boss_engine_utils::epoch_time::now_epoch_secs();
-        for line in format_conditions_lines(enabled, &conditions, now) {
+        for line in format_conditions_lines(&conditions, now) {
             println!("{line}");
         }
     }
@@ -882,14 +882,7 @@ pub(super) fn conditions_json(enabled: bool, conditions: &[boss_protocol::Engine
     })
 }
 
-pub(super) fn format_conditions_lines(
-    enabled: bool,
-    conditions: &[boss_protocol::EngineCondition],
-    now_epoch_s: i64,
-) -> Vec<String> {
-    if !enabled {
-        return vec!["conditions: disabled (feature flag `current_conditions_feed` is off)".to_owned()];
-    }
+pub(super) fn format_conditions_lines(conditions: &[boss_protocol::EngineCondition], now_epoch_s: i64) -> Vec<String> {
     if conditions.is_empty() {
         return vec!["conditions: none active".to_owned()];
     }
@@ -941,7 +934,7 @@ mod conditions_tests {
                 .recommended_handling("Inspect recovery diagnostics")
                 .build()
         });
-        let text = format_conditions_lines(true, &conditions, 130).join("\n");
+        let text = format_conditions_lines(&conditions, 130).join("\n");
         let json = conditions_json(true, &conditions);
         for (index, condition) in conditions.iter().enumerate() {
             assert!(text.contains(condition.kind.as_str()));
@@ -952,15 +945,8 @@ mod conditions_tests {
     }
 
     #[test]
-    fn conditions_cli_renders_disabled_empty_and_active_in_text_and_json() {
-        assert_eq!(
-            format_conditions_lines(false, &[], 1_000),
-            vec!["conditions: disabled (feature flag `current_conditions_feed` is off)"]
-        );
-        assert_eq!(
-            format_conditions_lines(true, &[], 1_000),
-            vec!["conditions: none active"]
-        );
+    fn conditions_cli_renders_empty_and_active_in_text_and_json() {
+        assert_eq!(format_conditions_lines(&[], 1_000), vec!["conditions: none active"]);
 
         let cond = EngineCondition::builder()
             .kind(ConditionKind::CiInfrastructureFailure)
@@ -970,7 +956,7 @@ mod conditions_tests {
             .evidence("disk full (disk_full) across 2 open PR(s); latest log: No space left on device")
             .recommended_handling("Retry or wait for the Buildkite job retry — do not escalate.")
             .build();
-        let text = format_conditions_lines(true, std::slice::from_ref(&cond), 1_180);
+        let text = format_conditions_lines(std::slice::from_ref(&cond), 1_180);
         assert_eq!(text[0], "conditions: 1 active");
         assert!(text[1].contains("[ci_infrastructure_failure] scope=host:rascal"));
         assert!(text[2].contains("No space left on device"));
@@ -992,7 +978,7 @@ mod conditions_tests {
             .evidence("3 open PR(s) waiting on required CI checks with no check or job state change since 1970-01-01T00:16:40Z (spinyfin/mono#1, spinyfin/mono#2, spinyfin/mono#3)")
             .recommended_handling("Inspect CI provider/runner status; condition clears automatically when any check moves.")
             .build();
-        let stalled_text = format_conditions_lines(true, std::slice::from_ref(&stalled), 2_860);
+        let stalled_text = format_conditions_lines(std::slice::from_ref(&stalled), 2_860);
         assert_eq!(stalled_text[0], "conditions: 1 active");
         assert!(stalled_text[1].contains("[ci_stalled] scope=queue:ci"));
         assert!(stalled_text[2].contains("3 open PR(s) waiting"));
@@ -1024,7 +1010,7 @@ mod conditions_tests {
             .recommended_handling("ci")
             .build();
 
-        let conditions_text = format_conditions_lines(true, std::slice::from_ref(&storm), 1_100);
+        let conditions_text = format_conditions_lines(std::slice::from_ref(&storm), 1_100);
         assert!(
             conditions_text[1].contains("[driver_throttling_storm] scope=driver:bedrock"),
             "{conditions_text:?}"
