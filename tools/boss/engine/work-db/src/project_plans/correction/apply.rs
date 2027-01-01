@@ -137,6 +137,7 @@ pub(super) fn apply_plan_to_tasks(
     };
     let mut new_tasks: HashMap<usize, String> = HashMap::new();
     let mut archived: HashSet<String> = HashSet::new();
+    let mut replacements: HashMap<String, String> = HashMap::new();
     let mut renames: Vec<(String, String)> = Vec::new();
     let mut created: Vec<(String, String)> = Vec::new();
 
@@ -157,6 +158,7 @@ pub(super) fn apply_plan_to_tasks(
                 let target = apply_matched(tx, pending, ctx, entry, &before[&task_id], &mut out)?;
                 if target != task_id {
                     archived.insert(task_id.clone());
+                    replacements.insert(task_id.clone(), target.clone());
                 }
                 new_tasks.insert(new_index, target);
                 // The mapping follows the entry to its new key, whether or
@@ -246,6 +248,7 @@ pub(super) fn apply_plan_to_tasks(
             before: &before,
             archived: &archived,
         },
+        &replacements,
         &mut out,
     )?;
 
@@ -289,6 +292,7 @@ fn apply_matched(
         && prior.task.product_id != owner
     {
         let moved = create_from_entry(tx, pending, ctx, new_index)?;
+        crate::parking::copy_effective_parking(tx, &task_id, &moved.id, ctx.now)?;
         archive_unstarted(tx, &task_id, ctx.pr_url, ctx.now)?;
         tx.execute(
             "UPDATE project_plan_entry_tasks
@@ -507,18 +511,28 @@ fn rewire_blocks(
     pending: &mut PendingEvents,
     ctx: &Correction<'_>,
     edges: EdgeChange<'_>,
+    replacements: &HashMap<String, String>,
     out: &mut ApplyOutcome,
 ) -> Result<()> {
     let EdgeChange {
         mut old,
-        new,
+        mut new,
         before,
         archived,
     } = edges;
+    for (old_id, new_id) in replacements {
+        for edge in dependents_of(tx, old_id, Some(RELATION_BLOCKS))? {
+            old.insert((edge.dependent_id.clone(), old_id.clone()));
+            new.insert((edge.dependent_id, new_id.clone()));
+        }
+    }
     // Edges onto archived tasks from outside the plan are obsolete too when
     // the new plan says where that work waits now.
     let replaced: HashSet<&str> = new.iter().map(|(dependent, _)| dependent.as_str()).collect();
     for task_id in archived {
+        if replacements.contains_key(task_id) {
+            continue;
+        }
         for edge in dependents_of(tx, task_id, Some(RELATION_BLOCKS))? {
             if replaced.contains(edge.dependent_id.as_str()) {
                 old.insert((edge.dependent_id, task_id.clone()));
@@ -584,6 +598,63 @@ fn rewire_blocks(
             maybe_engine_unblock_dependent(pending, tx, dependent, ctx.now)?;
         }
         maybe_engine_block_dependent(pending, tx, dependent, ctx.now)?;
+    }
+    Ok(())
+}
+
+/// End keep-gating holds whose dropped tasks no longer have unstarted outside
+/// waiters. `held_task_id` limits the scan to one task; `skip_dependent` treats
+/// that waiter as already resolved (the owner answered its decision).
+pub(super) fn settle_keep_gating_holds_in_tx(
+    tx: &Transaction<'_>,
+    pending: &mut PendingEvents,
+    now: &str,
+    held_task_id: Option<&str>,
+    skip_dependent: Option<&str>,
+) -> Result<()> {
+    let holds: Vec<(String, Option<String>)> = if let Some(task_id) = held_task_id {
+        let mut stmt = tx.prepare(
+            "SELECT task_id, pr_url FROM project_plan_holds
+             WHERE task_id = ?1 AND correction_work_item_id = design_task_id",
+        )?;
+        let rows = stmt.query_map([task_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    } else {
+        let mut stmt = tx.prepare(
+            "SELECT task_id, pr_url FROM project_plan_holds
+             WHERE correction_work_item_id = design_task_id",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    for (task_id, pr_url) in holds {
+        let waiters = dependents_of(tx, &task_id, Some(RELATION_BLOCKS))?;
+        let mut remaining = false;
+        for edge in &waiters {
+            if skip_dependent == Some(edge.dependent_id.as_str()) {
+                continue;
+            }
+            let Some(dependent) = query_task(tx, &edge.dependent_id)? else {
+                continue;
+            };
+            if dependent.status.is_terminal() {
+                continue;
+            }
+            if task_is_underway(tx, &dependent)? {
+                continue;
+            }
+            remaining = true;
+            break;
+        }
+        if remaining {
+            continue;
+        }
+        archive_unstarted(tx, &task_id, pr_url.as_deref().unwrap_or(""), now)?;
+        tx.execute("DELETE FROM project_plan_holds WHERE task_id = ?1", [&task_id])?;
+        for edge in waiters {
+            maybe_engine_unblock_dependent(pending, tx, &edge.dependent_id, now)?;
+        }
+        crate::project_plans::stage_task_board_change(pending, tx, &task_id)?;
     }
     Ok(())
 }

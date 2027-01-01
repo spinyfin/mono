@@ -16,8 +16,18 @@ mod lifecycle;
 pub(crate) use lifecycle::{
     apply_deferred_correction_in_tx, apply_merged_correction_in_tx, open_correction_in_tx, plan_identity_in_tx,
     plan_source_item_in_tx, reconcile_open_corrections_in_tx, refuse_second_correction_in_tx,
-    reject_merged_correction_in_tx, restore_closed_correction_in_tx,
+    reject_merged_correction_in_tx, restore_closed_correction_in_tx, restore_unsubmitted_corrections_for_in_tx,
 };
+
+pub(crate) fn settle_keep_gating_holds_in_tx(
+    tx: &Transaction<'_>,
+    pending: &mut PendingEvents,
+    now: &str,
+    held_task_id: Option<&str>,
+    skip_dependent: Option<&str>,
+) -> Result<()> {
+    apply::settle_keep_gating_holds_in_tx(tx, pending, now, held_task_id, skip_dependent)
+}
 
 use std::collections::{HashMap, HashSet};
 
@@ -28,6 +38,7 @@ use super::keep_approved::same_plan_entries;
 use super::{non_blank, query_task, stage_task_board_change};
 
 pub(crate) const PROJECT_PLAN_CORRECTION_METADATA_KEY: &str = "project_plan_correction";
+use crate::chain_helpers::chain_root;
 use crate::event_publish::PendingEvents;
 use crate::schema_init::table_has_column;
 use boss_protocol::{
@@ -383,7 +394,12 @@ pub(crate) fn match_plan_entries(
                         pairs.push((None, Some(new_index), mapping_key(entry)));
                     }
                 }
-                None => pairs.push((None, Some(new_index), mapping_key(entry))),
+                None => {
+                    return Err(
+                        "the stored plan has entry ids; keep those ids on updated entries and assign a new id to each added entry"
+                            .to_owned(),
+                    );
+                }
             }
         }
         for (old_index, entry) in old.entries.iter().enumerate() {
@@ -449,6 +465,31 @@ pub(crate) fn match_plan_entries(
             return Err(format!("continues[{index}].new `{new_label}` is listed more than once"));
         }
         new_to_old.insert(new_index, old_index);
+    }
+
+    for (old_index, old_entry) in old.entries.iter().enumerate() {
+        if used_old.contains(&old_index) {
+            continue;
+        }
+        for (new_index, new_entry) in new.entries.iter().enumerate() {
+            if new_to_old.contains_key(&new_index) {
+                continue;
+            }
+            let same_handle = match (
+                trimmed(old_entry.handle.as_deref()),
+                trimmed(new_entry.handle.as_deref()),
+            ) {
+                (Some(left), Some(right)) => left == right,
+                _ => false,
+            };
+            let same_title = old_entry.title.trim() == new_entry.title.trim() && !old_entry.title.trim().is_empty();
+            if same_handle || same_title {
+                let label = trimmed(old_entry.handle.as_deref()).unwrap_or(old_entry.title.trim());
+                return Err(format!(
+                    "old entry `{label}` and a new entry share a handle or exact title but neither is listed in `continues`; state the continuation explicitly"
+                ));
+            }
+        }
     }
 
     let mut pairs = Vec::new();
@@ -653,11 +694,12 @@ pub(super) fn open_correction_pr_url(
     design_task_id: &str,
     work_item_id: &str,
 ) -> Result<Option<String>> {
+    let root = chain_root(conn, work_item_id)?;
     let url = conn
         .query_row(
             "SELECT correction_pr_url FROM project_plan_proposals
              WHERE design_task_id = ?1 AND correction_work_item_id = ?2",
-            [design_task_id, work_item_id],
+            [design_task_id, &root],
             |row| row.get::<_, Option<String>>(0),
         )
         .optional()?
@@ -741,10 +783,11 @@ pub(super) fn correcting_item_ids(conn: &Connection) -> std::collections::HashSe
 }
 
 pub(crate) fn correction_summary_for_work_item(conn: &Connection, work_item_id: &str) -> Result<Option<String>> {
+    let root = chain_root(conn, work_item_id)?;
     conn.query_row(
         "SELECT correction_summary FROM project_plan_proposals
          WHERE correction_work_item_id = ?1 AND correction_summary IS NOT NULL",
-        [work_item_id],
+        [root],
         |row| row.get(0),
     )
     .optional()
@@ -943,7 +986,7 @@ pub(crate) fn on_correction_submitted_in_tx(
         return Ok(None);
     }
     let diff = diff_plan(&applied.plan, &payload.plan, &payload.continues).map_err(anyhow::Error::msg)?;
-    let work_item_id = submitting_work_item_id(tx, execution_id)?;
+    let work_item_id = chain_root(tx, &submitting_work_item_id(tx, execution_id)?)?;
     let summary = diff.summary();
     let continues_json = serde_json::to_string(&payload.continues)?;
     tx.execute(
@@ -976,11 +1019,12 @@ pub(crate) fn on_correction_submitted_in_tx(
 }
 
 fn open_correction_design_id(conn: &Connection, work_item_id: &str, pr_url: &str) -> Result<Option<String>> {
+    let root = chain_root(conn, work_item_id)?;
     let by_item: Option<String> = conn
         .query_row(
             "SELECT design_task_id FROM project_plan_proposals
              WHERE correction_work_item_id = ?1",
-            [work_item_id],
+            [root],
             |row| row.get(0),
         )
         .optional()?;
@@ -1079,15 +1123,9 @@ fn resolve_design<'a>(
     if designs.len() <= 1 {
         return Ok(designs.first());
     }
-    let mut root = owner_task_id.to_owned();
-    if let Some(task) = query_task(conn, owner_task_id)?
-        && task.kind == TaskKind::Revision
-        && let Some(parent) = task.parent_task_id
-    {
-        root = parent;
-    }
+    let root = chain_root(conn, owner_task_id)?;
     if let Some(design) = only(designs, |design| {
-        design.correction_work_item_id.as_deref() == Some(owner_task_id)
+        design.correction_work_item_id.as_deref() == Some(root.as_str())
     }) {
         return Ok(Some(design));
     }
@@ -1195,6 +1233,10 @@ fn gate_changed_breakdowns(
     }
     let designs = populated_designs(tx, &project_id)?;
     if designs.is_empty() {
+        return Ok(None);
+    }
+    if changed.is_empty() {
+        restore_unsubmitted_corrections_for_in_tx(tx, pending, &owner)?;
         return Ok(None);
     }
     for section in changed {
@@ -1433,6 +1475,36 @@ mod match_tests {
         )
         .unwrap_err();
         assert!(err.contains("omit continues"), "{err}");
+    }
+
+    #[test]
+    fn refuses_a_new_entry_without_an_id_when_the_stored_plan_has_ids() {
+        let old = plan(vec![entry(Some("storage"), Some("storage"), "Add storage")]);
+        let new = plan(vec![entry(None, Some("storage"), "Add storage")]);
+        let err = match_plan_entries(&old, &new, &[]).unwrap_err();
+        assert!(err.contains("keep those ids"), "{err}");
+    }
+
+    #[test]
+    fn refuses_an_unlisted_same_handle_when_continues_is_partial() {
+        let old = plan(vec![
+            entry(None, Some("cleanup"), "Clean flags"),
+            entry(None, Some("docs"), "Tidy the docs"),
+        ]);
+        let new = plan(vec![
+            entry(Some("cleanup-core"), Some("cleanup-core"), "Clean core flags"),
+            entry(None, Some("docs"), "Rewrite the docs"),
+        ]);
+        let err = match_plan_entries(
+            &old,
+            &new,
+            &[PlanEntryContinuation {
+                new: "cleanup-core".to_owned(),
+                previous: "cleanup".to_owned(),
+            }],
+        )
+        .unwrap_err();
+        assert!(err.contains("state the continuation explicitly"), "{err}");
     }
 
     #[test]

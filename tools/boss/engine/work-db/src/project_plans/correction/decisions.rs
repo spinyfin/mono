@@ -429,6 +429,7 @@ pub(crate) fn answer_in_tx(
         _ => {}
     }
     resolve(tx, id, choice, now)?;
+    super::apply::settle_keep_gating_holds_in_tx(tx, pending, now, None, Some(&task_id))?;
     raise_next(tx, pending, &design_task_id, now)?;
     Ok(Some(effect))
 }

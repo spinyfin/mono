@@ -357,3 +357,106 @@ async fn follow_up_changing_the_breakdown_needs_an_updated_plan() {
 async fn follow_up_leaving_the_breakdown_alone_completes() {
     follow_up_breakdown_gate("### Implement storage", false).await;
 }
+
+#[tokio::test]
+async fn follow_up_that_does_not_change_the_breakdown_releases_holds_while_the_pr_is_open() {
+    let workspace = tempdir().unwrap();
+    let pr_url = "https://github.com/spinyfin/mono/pull/827";
+    let design_pr = "https://github.com/spinyfin/mono/pull/826";
+    let (_dir, db, product, work_item, execution) = fixture(workspace.path());
+    let project = db
+        .create_project(boss_protocol::CreateProjectInput {
+            product_id: product.clone(),
+            name: "Corrected plan".into(),
+            description: None,
+            goal: None,
+            autostart: false,
+            no_design_task: true,
+            design_reasoning_effort_xhigh: false,
+        })
+        .unwrap();
+    let design = create_test_chore(&db, product.clone(), "Design storage").id;
+    let mapped = create_test_chore_manual(&db, product, "Implement storage");
+    let plan = serde_json::json!({
+        "entries": [{"id": "storage", "title": "Implement storage", "kind": "project_task", "deliverables": ["Store records"],
+            "likely_changed_files": ["src/storage.rs"], "estimated_changed_files": 1, "estimated_changed_lines": 100,
+            "effort": "small", "reasoning": "One bounded storage change", "description": "Implement record storage"}],
+        "edges": [], "merge_order_hints": [], "confidence": "high", "notes": "One bounded change"
+    });
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "UPDATE tasks SET kind = 'design', project_id = ?2, status = 'done', pr_url = ?3 WHERE id = ?1",
+        rusqlite::params![design, project.id, design_pr],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE tasks SET project_id = ?2, description = ?3, pr_url = ?4 WHERE id = ?1",
+        rusqlite::params![work_item, project.id, format!("Follow-up of {design_pr}"), pr_url],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE tasks SET project_id = ?2, status = 'todo' WHERE id = ?1",
+        rusqlite::params![mapped.id, project.id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO project_plan_proposals (design_task_id, proposal_id, submitted_execution_id, plan_json,
+             applied_plan_json, review_status, created_at, updated_at)
+         VALUES (?1, 'first-plan', ?2, ?3, ?3, 'approved', '1', '1')",
+        rusqlite::params![design, execution, plan.to_string()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO project_plan_entry_tasks
+             (design_task_id, entry_key, task_id, last_engine_name, last_engine_description, last_engine_priority)
+         VALUES (?1, 'id:storage', ?2, 'Implement storage', 'Implement record storage', 'medium')",
+        rusqlite::params![design, mapped.id],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE work_executions SET status = 'ready' WHERE id = ?1",
+        [&execution],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE work_executions SET status = 'running' WHERE id = ?1",
+        [&execution],
+    )
+    .unwrap();
+    let held: i64 = conn
+        .query_row("SELECT COUNT(*) FROM project_plan_holds", [], |row| row.get(0))
+        .unwrap();
+    drop(conn);
+    assert!(held > 0, "starting the follow-up holds unstarted mapped tasks");
+
+    let TestHarness { handler, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    let branch = expected_branch_name(&execution, &BranchNaming::BossExecPrefix, None);
+    let handler = handler
+        .with_breakdown_source(Arc::new(StubBreakdownSource {
+            head: "### Implement storage",
+        }))
+        .with_branch_verifier(StubBranchVerifier::ok(&branch));
+    let outcome = handler
+        .finalize_pr_transition(
+            &execution,
+            pr_url.to_owned(),
+            WorkerPrCompletionTarget::InReview,
+            "test",
+        )
+        .await;
+    assert!(!matches!(outcome, StopOutcome::DbError), "{outcome:?}");
+    assert!(
+        db.get_execution(&execution).unwrap().status.is_terminal(),
+        "{outcome:?}"
+    );
+    let conn = db.connect().unwrap();
+    let held: i64 = conn
+        .query_row("SELECT COUNT(*) FROM project_plan_holds", [], |row| row.get(0))
+        .unwrap();
+    let follow_pr: Option<String> = conn
+        .query_row("SELECT pr_url FROM tasks WHERE id = ?1", [&work_item], |row| row.get(0))
+        .unwrap();
+    drop(conn);
+    assert_eq!(held, 0);
+    assert_eq!(follow_pr.as_deref(), Some(pr_url));
+}

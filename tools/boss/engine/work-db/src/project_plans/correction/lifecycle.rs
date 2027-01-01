@@ -71,13 +71,36 @@ pub(crate) fn open_correction_in_tx(
     if open_row(tx, design_task_id)?.is_some() {
         return Ok(());
     }
+    let root = chain_root(tx, work_item_id)?;
     tx.execute(
         "UPDATE project_plan_proposals
          SET correction_work_item_id = ?2, correction_pr_url = ?3
          WHERE design_task_id = ?1",
-        params![design_task_id, work_item_id, pr_url],
+        params![design_task_id, root, pr_url],
     )?;
-    place_holds(tx, design_task_id, work_item_id, pr_url, None, pending)
+    place_holds(tx, design_task_id, &root, pr_url, None, pending)
+}
+
+/// End an unsubmitted correction for `work_item_id`'s chain: the PR did not
+/// change the breakdown, so held tasks may continue.
+pub(crate) fn restore_unsubmitted_corrections_for_in_tx(
+    tx: &Transaction<'_>,
+    pending: &mut PendingEvents,
+    work_item_id: &str,
+) -> Result<()> {
+    let root = chain_root(tx, work_item_id)?;
+    let designs: Vec<String> = {
+        let mut stmt = tx.prepare(
+            "SELECT design_task_id FROM project_plan_proposals
+             WHERE correction_work_item_id = ?1 AND correction_summary IS NULL",
+        )?;
+        let rows = stmt.query_map([&root], |row| row.get(0))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    for design_task_id in designs {
+        restore(tx, pending, &design_task_id)?;
+    }
+    Ok(())
 }
 
 /// End a correction without applying it: release holds and put the applied
@@ -183,6 +206,7 @@ pub(crate) fn reconcile_open_corrections_in_tx(
     for design_task_id in designs {
         reconcile_one(tx, pending, &design_task_id, background_coordinator_enabled, now)?;
     }
+    apply::settle_keep_gating_holds_in_tx(tx, pending, now, None, None)?;
     for design_task_id in decisions::pending_designs(tx)? {
         decisions::raise_next(tx, pending, &design_task_id, now)?;
     }
@@ -412,13 +436,14 @@ pub(crate) fn reject_merged_correction_in_tx(
 /// The design task whose stored plan a card carries: a correcting work item
 /// with a submitted correction stands in for its design.
 pub(crate) fn plan_identity_in_tx(conn: &Connection, work_item_id: &str) -> Result<String> {
+    let root = chain_root(conn, work_item_id)?;
     let design = conn
         .query_row(
             "SELECT design_task_id FROM project_plan_proposals
              WHERE correction_work_item_id = ?1 AND correction_summary IS NOT NULL",
-            [work_item_id],
+            [&root],
             |row| row.get(0),
         )
         .optional()?;
-    Ok(design.unwrap_or_else(|| work_item_id.to_owned()))
+    Ok(design.unwrap_or(root))
 }

@@ -1900,16 +1900,25 @@ fn load_design_plan_requiring_review_in_tx(
     execution_id: &str,
     background_coordinator_enabled: bool,
 ) -> Result<Option<ProjectPlanRecord>> {
+    let owner: Option<String> = tx
+        .query_row(
+            "SELECT work_item_id FROM work_executions WHERE id = ?1",
+            [execution_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(owner) = owner else {
+        return Ok(None);
+    };
+    let root = crate::chain_helpers::chain_root(tx, &owner)?;
     let design_task_id: Option<String> = tx
         .query_row(
             "SELECT COALESCE(p.design_task_id, t.id)
-             FROM work_executions we
-             JOIN tasks owner ON owner.id = we.work_item_id
-             JOIN tasks t ON t.id = CASE WHEN owner.kind = 'revision' THEN owner.parent_task_id ELSE owner.id END
+             FROM tasks t
              LEFT JOIN project_plan_proposals p
                ON p.correction_work_item_id = t.id AND p.correction_summary IS NOT NULL
-             WHERE we.id = ?1 AND (t.kind = 'design' OR p.design_task_id IS NOT NULL)",
-            [execution_id],
+             WHERE t.id = ?1 AND (t.kind = 'design' OR p.design_task_id IS NOT NULL)",
+            [&root],
             |row| row.get(0),
         )
         .optional()?;

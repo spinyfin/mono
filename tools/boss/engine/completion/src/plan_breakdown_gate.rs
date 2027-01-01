@@ -16,6 +16,7 @@ const BREAKDOWN_HEADING: &str = "## Proposed implementation task breakdown";
 /// The two ends of a PR and the files it changes.
 #[derive(Debug, Clone)]
 pub struct PrRevisions {
+    /// Merge-base commit of the PR, not the current tip of the base branch.
     pub base_sha: String,
     pub head_sha: String,
     pub files: Vec<String>,
@@ -42,9 +43,14 @@ impl BreakdownSource for GhBreakdownSource {
                 .map(str::to_owned)
                 .with_context(|| format!("PR view of {pr_url} has no `{key}`"))
         };
+        let base_ref = sha("baseRefOid")?;
+        let head_sha = sha("headRefOid")?;
+        let repo = boss_github::pr_url::repo_from_pr_url(pr_url)
+            .with_context(|| format!("`{pr_url}` is not a GitHub pull request URL"))?;
+        let base_sha = boss_github::compare::fetch_merge_base(repo, &base_ref, &head_sha).await?;
         Ok(PrRevisions {
-            base_sha: sha("baseRefOid")?,
-            head_sha: sha("headRefOid")?,
+            base_sha,
+            head_sha,
             files: boss_github::pr_files::parse_changed_file_paths(&view),
         })
     }
@@ -111,9 +117,6 @@ impl WorkerCompletionHandler {
         }
         let checked = async {
             let (head_sha, changed) = changed_breakdowns(&self.breakdown_source, pr_url).await?;
-            if changed.is_empty() {
-                return Ok(None);
-            }
             self.work_db
                 .refuse_project_plan_breakdown_without_plan(&execution.id, pr_url, &head_sha, &changed)
         }
@@ -133,5 +136,89 @@ impl WorkerCompletionHandler {
                 Some(self.stop_for_missing_project_plan(&execution.id, &reason).await)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    struct MapSource {
+        revisions: PrRevisions,
+        files: HashMap<(String, String), String>,
+    }
+
+    #[async_trait]
+    impl BreakdownSource for MapSource {
+        async fn revisions(&self, _pr_url: &str) -> Result<PrRevisions> {
+            Ok(self.revisions.clone())
+        }
+
+        async fn file_at(&self, _pr_url: &str, path: &str, sha: &str) -> Result<Option<String>> {
+            Ok(self.files.get(&(path.to_owned(), sha.to_owned())).cloned())
+        }
+    }
+
+    fn design(section: &str) -> String {
+        format!("# Design\n\n## Proposed implementation task breakdown\n\n{section}\n")
+    }
+
+    #[tokio::test]
+    async fn compares_the_breakdown_at_the_reported_base_sha() {
+        let source: Arc<dyn BreakdownSource> = Arc::new(MapSource {
+            revisions: PrRevisions {
+                base_sha: "merge-base".into(),
+                head_sha: "head".into(),
+                files: vec!["docs/design.md".into()],
+            },
+            files: HashMap::from([
+                (
+                    ("docs/design.md".into(), "merge-base".into()),
+                    design("### Implement storage"),
+                ),
+                (
+                    ("docs/design.md".into(), "head".into()),
+                    design("### Implement storage"),
+                ),
+                (
+                    ("docs/design.md".into(), "base-branch-tip".into()),
+                    design("### Implement storage and an index"),
+                ),
+            ]),
+        });
+        let (_, changed) = changed_breakdowns(&source, "https://github.com/o/r/pull/1")
+            .await
+            .unwrap();
+        assert!(
+            changed.is_empty(),
+            "the merge-base section matches the head; a later base-branch tip must not refuse"
+        );
+    }
+
+    #[tokio::test]
+    async fn reports_a_breakdown_that_differs_from_the_merge_base() {
+        let source: Arc<dyn BreakdownSource> = Arc::new(MapSource {
+            revisions: PrRevisions {
+                base_sha: "merge-base".into(),
+                head_sha: "head".into(),
+                files: vec!["docs/design.md".into()],
+            },
+            files: HashMap::from([
+                (
+                    ("docs/design.md".into(), "merge-base".into()),
+                    design("### Implement storage"),
+                ),
+                (
+                    ("docs/design.md".into(), "head".into()),
+                    design("### Implement storage and an index"),
+                ),
+            ]),
+        });
+        let (_, changed) = changed_breakdowns(&source, "https://github.com/o/r/pull/1")
+            .await
+            .unwrap();
+        assert_eq!(changed.len(), 1);
     }
 }
