@@ -57,7 +57,6 @@ pub trait OperatorRuntime: Send + Sync {
 
     /// The engine-owned writer, retaining its event bus and connection pool.
     fn host_db(&self) -> WorkDb;
-    fn host_provisioning_enabled(&self) -> bool;
     async fn provision_host(&self, id: &str, ssh_target: &str) -> WrapperPushOutcome;
 
     /// Relay one engine→app request and wait up to `wait` for the reply.
@@ -82,11 +81,6 @@ pub trait OperatorRuntime: Send + Sync {
     /// Reset live in-memory metrics, returning `(counters, gauges)`.
     fn reset_live_metrics(&self, _name: Option<&str>) -> (u64, u64) {
         (0, 0)
-    }
-
-    /// Whether the `operator_retention_pass` switch is on.
-    fn retention_pass_enabled(&self) -> bool {
-        true
     }
 
     /// Run one retention pass in the engine, serialized with its hourly

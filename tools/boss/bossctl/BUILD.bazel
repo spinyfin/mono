@@ -107,7 +107,6 @@ rust_test(
         "//tools/boss/engine/execution-contracts",
         "//tools/boss/engine/storage-values",
         "//tools/boss/engine/utils",
-        "//tools/boss/engine/work-db-fixtures",
         "//tools/boss/github",
         "//tools/boss/log-files",
         "//tools/boss/protocol",

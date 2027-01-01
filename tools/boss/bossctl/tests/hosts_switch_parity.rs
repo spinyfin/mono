@@ -1,5 +1,4 @@
 use super::*;
-use boss_feature_flags::OPERATOR_HOST_PROVISIONING_FLAG;
 
 fn reset_host(db: &WorkDb) {
     for id in ["sample", "new"] {
@@ -29,29 +28,111 @@ async fn run_hosts(engine: &Engine, root: &Path, command: &[&str], json: bool) -
     bossctl_with_home(&args, &[], true).await
 }
 
+fn redact_created_at(text: &str) -> String {
+    const SAMPLE: &str = "1234567890";
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(pos) = rest.find("created_at") {
+        out.push_str(&rest[..pos]);
+        out.push_str("created_at");
+        rest = &rest[pos + "created_at".len()..];
+        let skip = rest
+            .bytes()
+            .take_while(|byte| matches!(*byte, b':' | b' ' | b'"'))
+            .count();
+        out.push_str(&rest[..skip]);
+        rest = &rest[skip..];
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits >= 10 {
+            if &rest[..digits] == SAMPLE {
+                out.push_str(SAMPLE);
+            } else {
+                out.push_str("<created_at>");
+            }
+            rest = &rest[digits..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 fn normalize_registration_time(output: &[u8], json: bool, db: &WorkDb, command: &[&str]) -> String {
     let text = String::from_utf8(output.to_vec()).unwrap();
-    if command[0] != "add" {
-        return text;
-    }
-    let created = db.get_host("new").unwrap().unwrap().created_at;
-    assert!(created.parse::<i64>().is_ok(), "registration has a real timestamp");
-    if json {
-        let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(value["created_at"], created);
-        value["created_at"] = "<registration time>".into();
-        value.to_string()
+    let text = if command[0] == "add" && db.get_host("new").unwrap().is_some() {
+        let created = db.get_host("new").unwrap().unwrap().created_at;
+        assert!(created.parse::<i64>().is_ok(), "registration has a real timestamp");
+        if json {
+            let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(value["created_at"], created);
+            value["created_at"] = "<registration time>".into();
+            value.to_string()
+        } else {
+            assert!(text.contains(&format!("  created_at:  {created}")));
+            text.replace(
+                &format!("  created_at:  {created}"),
+                "  created_at:  <registration time>",
+            )
+        }
     } else {
-        assert!(text.contains(&format!("  created_at:  {created}")));
-        text.replace(
-            &format!("  created_at:  {created}"),
-            "  created_at:  <registration time>",
-        )
+        text
+    };
+    redact_created_at(&text)
+}
+
+fn cap_names(db: &WorkDb, id: &str) -> Vec<String> {
+    let mut caps: Vec<String> = db
+        .list_host_capabilities(id)
+        .unwrap()
+        .into_iter()
+        .map(|cap| cap.capability)
+        .collect();
+    caps.sort();
+    caps
+}
+
+fn assert_host_row_after(db: &WorkDb, command: &[&str]) {
+    match command {
+        ["add", "new", ..] => {
+            let host = db.get_host("new").unwrap().expect("add must persist the host");
+            assert_eq!(host.ssh_target.as_deref(), Some("user@new"));
+            assert!(host.enabled, "added host starts enabled");
+            if command.contains(&"rack=north") {
+                assert!(
+                    cap_names(db, "new").iter().any(|cap| cap == "rack=north"),
+                    "add --tag must persist the tag: {:?}",
+                    cap_names(db, "new")
+                );
+            }
+        }
+        ["remove", "sample"] => {
+            assert!(db.get_host("sample").unwrap().is_none(), "remove must delete the host");
+        }
+        ["enable", "sample"] => {
+            assert!(db.get_host("sample").unwrap().unwrap().enabled);
+        }
+        ["disable", "sample"] => {
+            assert!(!db.get_host("sample").unwrap().unwrap().enabled);
+        }
+        ["tag", "add", "sample", tag] => {
+            assert!(
+                cap_names(db, "sample").iter().any(|cap| cap == tag),
+                "tag add must persist {tag}: {:?}",
+                cap_names(db, "sample")
+            );
+        }
+        ["tag", "remove", "sample", tag] => {
+            assert!(
+                !cap_names(db, "sample").iter().any(|cap| cap == *tag),
+                "tag remove must drop {tag}: {:?}",
+                cap_names(db, "sample")
+            );
+        }
+        _ => {}
     }
 }
 
 #[tokio::test]
-async fn every_host_command_matches_with_operator_switch_on_and_off() {
+async fn every_host_command_goes_through_the_engine_api() {
     let dir = tempfile::tempdir().unwrap();
     let db = WorkDb::open(dir.path().join("state.db")).unwrap();
     let engine = Engine::start(dir.path(), db.clone()).await;
@@ -77,80 +158,36 @@ async fn every_host_command_matches_with_operator_switch_on_and_off() {
         &["disable", "sample"],
         &["remove", "sample"],
     ];
+    let mut recorded = String::new();
     for command in commands {
-        for json in [false, true] {
-            let mut outputs = Vec::new();
-            let mut states = Vec::new();
-            for on in [true, false] {
-                reset_host(&db);
-                engine.set_switch(on);
-                let before = engine.reads();
-                let output = run_hosts(&engine, dir.path(), command, json).await;
-                assert!(
-                    output.status.success(),
-                    "{command:?}: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-                assert_eq!(
-                    engine.reads(),
-                    before + usize::from(on),
-                    "{command:?}: engine selected only with switch on"
-                );
-                outputs.push(normalize_registration_time(&output.stdout, json, &db, command));
-                let mut hosts = db.list_hosts().unwrap();
-                for host in &mut hosts {
-                    if host.id == "new" {
-                        host.created_at.clear();
-                    }
-                }
-                let caps: Vec<_> = hosts
-                    .iter()
-                    .map(|host| db.list_host_capabilities(&host.id).unwrap())
-                    .collect();
-                // Derived Debug includes every storage field without requiring
-                // serialization on the database's internal value types.
-                states.push(format!("{hosts:?} {caps:?}"));
-            }
-            assert_eq!(outputs[0], outputs[1], "{command:?}, json={json}");
-            assert_eq!(states[0], states[1], "persisted state: {command:?}");
-        }
+        let before = engine.reads();
+        reset_host(&db);
+        let text = run_hosts(&engine, dir.path(), command, false).await;
+        let text_out = normalize_registration_time(&text.stdout, false, &db, command);
+        assert_host_row_after(&db, command);
+        reset_host(&db);
+        let json = run_hosts(&engine, dir.path(), command, true).await;
+        let json_out = normalize_registration_time(&json.stdout, true, &db, command);
+        assert_host_row_after(&db, command);
+        assert_eq!(
+            engine.reads(),
+            before + 2,
+            "{command:?}: must go through the engine API"
+        );
+        let mut text_norm = text.clone();
+        let mut json_norm = json.clone();
+        text_norm.stdout = text_out.into_bytes();
+        json_norm.stdout = json_out.into_bytes();
+        append_recorded(
+            &mut recorded,
+            &command.join(" "),
+            &text_norm,
+            &json_norm,
+            true,
+            &|out: &str| out.to_owned(),
+        );
     }
-    engine.stop().await;
-}
-
-#[tokio::test]
-async fn provisioning_switch_selects_terminal_add_and_probe_only() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("state.db")).unwrap();
-    let engine = Engine::start(dir.path(), db.clone()).await;
-    for command in [
-        &["add", "new", "--ssh-target", "user@new"][..],
-        &["probe", "sample"][..],
-    ] {
-        let mut outputs = Vec::new();
-        for on in [true, false] {
-            reset_host(&db);
-            engine.flags.set(OPERATOR_HOST_PROVISIONING_FLAG, on).unwrap();
-            let before = engine.reads();
-            let output = run_hosts(&engine, dir.path(), command, true).await;
-            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-            assert_eq!(engine.reads(), before + usize::from(on));
-            outputs.push(normalize_registration_time(&output.stdout, true, &db, command));
-        }
-        assert_eq!(outputs[0], outputs[1]);
-    }
-    let before = engine.reads();
-    assert!(
-        run_hosts(&engine, dir.path(), &["show", "sample"], true)
-            .await
-            .status
-            .success()
-    );
-    assert_eq!(
-        engine.reads(),
-        before + 1,
-        "provisioning switch leaves reads on the API"
-    );
+    assert_snapshot(&recorded, include_str!("snapshots/hosts.txt"), "hosts");
     engine.stop().await;
 }
 
@@ -215,7 +252,7 @@ async fn host_commands_do_not_fall_back_when_api_is_missing_or_unimplemented() {
 }
 
 #[tokio::test]
-async fn host_domain_errors_keep_their_text_and_exit_status_with_switch_on_and_off() {
+async fn host_domain_errors_exit_nonzero_without_stdout() {
     let dir = tempfile::tempdir().unwrap();
     let db = WorkDb::open(dir.path().join("state.db")).unwrap();
     let engine = Engine::start(dir.path(), db.clone()).await;
@@ -228,16 +265,15 @@ async fn host_domain_errors_keep_their_text_and_exit_status_with_switch_on_and_o
         &["enable", "missing"],
         &["tag", "remove", "sample", "os=linux"],
     ];
+    let mut recorded = String::new();
     for command in commands {
-        let mut results = Vec::new();
-        for on in [true, false] {
-            reset_host(&db);
-            engine.set_switch(on);
-            let output = run_hosts(&engine, dir.path(), command, true).await;
-            assert!(!output.status.success() && output.stdout.is_empty());
-            results.push((output.status.code(), output.stderr));
-        }
-        assert_eq!(results[0], results[1], "{command:?}");
+        reset_host(&db);
+        let text = run_hosts(&engine, dir.path(), command, false).await;
+        let json = run_hosts(&engine, dir.path(), command, true).await;
+        append_recorded(&mut recorded, &command.join(" "), &text, &json, false, &|out: &str| {
+            out.to_owned()
+        });
     }
+    assert_snapshot(&recorded, include_str!("snapshots/hosts_errors.txt"), "host-errors");
     engine.stop().await;
 }

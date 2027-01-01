@@ -1,0 +1,35 @@
+=== add sample --ssh-target user@sample --skip-wrapper-push
+--- stderr
+bossctl: host 'sample' already exists; use `bossctl hosts show sample` to inspect it
+--- json-stderr
+bossctl: host 'sample' already exists; use `bossctl hosts show sample` to inspect it
+=== remove local
+--- stderr
+bossctl: the 'local' host cannot be removed
+--- json-stderr
+bossctl: the 'local' host cannot be removed
+=== remove missing
+--- stderr
+bossctl: host 'missing' not found
+--- json-stderr
+bossctl: host 'missing' not found
+=== probe missing
+--- stderr
+bossctl: host not found
+--- json-stderr
+bossctl: host not found
+=== disable missing
+--- stderr
+bossctl: host 'missing' not found
+--- json-stderr
+bossctl: host 'missing' not found
+=== enable missing
+--- stderr
+bossctl: host 'missing' not found
+--- json-stderr
+bossctl: host 'missing' not found
+=== tag remove sample os=linux
+--- stderr
+bossctl: capability 'os=linux' on host 'sample' is auto-discovered and cannot be removed manually; it will be refreshed on the next engine startup
+--- json-stderr
+bossctl: capability 'os=linux' on host 'sample' is auto-discovered and cannot be removed manually; it will be refreshed on the next engine startup

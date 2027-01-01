@@ -34,8 +34,9 @@ const NO_RETRY_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Outcome of an operator gRPC call.
 ///
-/// `DisabledByFlag` is the **only** signal that selects a command's direct
-/// `state.db` path. Missing sockets, `UNIMPLEMENTED`, unreachable engines, and
+/// `DisabledByFlag` is the engine reporting that the operation is disabled by a
+/// feature flag. Callers print the flag name and the `bossctl flags set <flag> on`
+/// command and exit 1. Missing sockets, `UNIMPLEMENTED`, unreachable engines, and
 /// all other errors return `Err`.
 #[derive(Debug)]
 pub(crate) enum ApiCallOutcome<T> {
@@ -251,51 +252,69 @@ impl ApiClient {
 
     /// Preserve an existing command's domain-error text while retaining the
     /// shared transport, permission, retry, and disabled-by-flag handling.
-    pub(crate) async fn call_domain_outcome<T, F, Fut>(&self, method_path: &str, call: F) -> Result<ApiCallOutcome<T>>
+    pub(crate) async fn call_domain<T, F, Fut>(&self, method_path: &str, call: F) -> Result<T>
     where
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<T, Status>>,
     {
-        self.call_outcome_with_error_text(method_path, call, true, TimeoutOverride::Default)
-            .await
+        self.unwrap_outcome(
+            method_path,
+            self.call_outcome_with_error_text(method_path, call, true, TimeoutOverride::Default)
+                .await?,
+        )
     }
 
-    /// Like [`Self::call_domain_outcome`], but overrides the remaining
+    /// Like [`Self::call_domain`], but overrides the remaining
     /// response budget independently of `--no-retry` / `--engine-max-wait`.
-    pub(crate) async fn call_domain_outcome_with_timeout<T, F, Fut>(
+    pub(crate) async fn call_domain_with_timeout<T, F, Fut>(
         &self,
         method_path: &str,
         response_timeout: Duration,
         call: F,
-    ) -> Result<ApiCallOutcome<T>>
+    ) -> Result<T>
     where
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<T, Status>>,
     {
-        self.call_outcome_with_error_text(
+        self.unwrap_outcome(
             method_path,
-            call,
-            true,
-            TimeoutOverride::RemainingBudget(response_timeout),
+            self.call_outcome_with_error_text(
+                method_path,
+                call,
+                true,
+                TimeoutOverride::RemainingBudget(response_timeout),
+            )
+            .await?,
         )
-        .await
     }
 
-    /// Like [`Self::call_domain_outcome`], but overrides the per-attempt
+    /// Like [`Self::call_domain`], but overrides the per-attempt
     /// timeout regardless of `--no-retry`. Use for long server-side operations
     /// that may wait on an internal lock.
-    pub(crate) async fn call_domain_outcome_with_attempt_timeout<T, F, Fut>(
+    pub(crate) async fn call_domain_with_attempt_timeout<T, F, Fut>(
         &self,
         method_path: &str,
         attempt_timeout: Duration,
         call: F,
-    ) -> Result<ApiCallOutcome<T>>
+    ) -> Result<T>
     where
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<T, Status>>,
     {
-        self.call_outcome_with_error_text(method_path, call, true, TimeoutOverride::PerAttempt(attempt_timeout))
-            .await
+        self.unwrap_outcome(
+            method_path,
+            self.call_outcome_with_error_text(method_path, call, true, TimeoutOverride::PerAttempt(attempt_timeout))
+                .await?,
+        )
+    }
+
+    fn unwrap_outcome<T>(&self, method_path: &str, outcome: ApiCallOutcome<T>) -> Result<T> {
+        match outcome {
+            ApiCallOutcome::Ok(value) => Ok(value),
+            ApiCallOutcome::DisabledByFlag { flag, message } => {
+                Err(disabled_by_flag_error(method_path, &flag, &message))
+            }
+        }
     }
 
     async fn call_outcome_with_error_text<T, F, Fut>(
@@ -368,19 +387,13 @@ impl ApiClient {
         self.explain_for_method(method_path, level, status)
     }
 
-    /// [`Self::call_outcome`] for a read with a `state.db` fallback.
-    /// `Ok(None)` means the engine has the operation switched off, so the
-    /// caller reads the database itself. A refusal of the request returns
-    /// the engine's message unchanged.
-    pub(crate) async fn read<T, F, Fut>(&self, method_path: &str, call: F) -> Result<Option<T>>
+    /// [`Self::call_domain`] for a read that requires a responding engine.
+    pub(crate) async fn read<T, F, Fut>(&self, method_path: &str, call: F) -> Result<T>
     where
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<T, Status>>,
     {
-        Ok(match self.call_domain_outcome(method_path, call).await? {
-            ApiCallOutcome::Ok(value) => Some(value),
-            ApiCallOutcome::DisabledByFlag { .. } => None,
-        })
+        self.call_domain(method_path, call).await
     }
 
     /// Convenience wrapper for operations with no fallback path.
@@ -389,12 +402,7 @@ impl ApiClient {
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<T, Status>>,
     {
-        match self.call_outcome(method_path, call).await? {
-            ApiCallOutcome::Ok(value) => Ok(value),
-            ApiCallOutcome::DisabledByFlag { flag, message } => {
-                bail!("engine disabled `{method_path}`: {message}; run `bossctl flags set {flag} on`")
-            }
-        }
+        self.unwrap_outcome(method_path, self.call_outcome(method_path, call).await?)
     }
 
     fn explain_for_method(&self, method_path: &str, level: IdempotencyLevel, status: Status) -> anyhow::Error {
@@ -428,6 +436,12 @@ impl ApiClient {
             code => anyhow!("engine refused ({code:?}): {message}"),
         }
     }
+}
+
+/// Format a disabled-by-flag refusal from an older engine, naming the flag and
+/// the command that turns it back on.
+pub(crate) fn disabled_by_flag_error(method_path: &str, flag: &str, message: &str) -> anyhow::Error {
+    anyhow!("engine disabled `{method_path}`: {message}; run `bossctl flags set {flag} on`")
 }
 
 /// Extract the kill-switch flag name iff `status` represents a disabled-by-flag

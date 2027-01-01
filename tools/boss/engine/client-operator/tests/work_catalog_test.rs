@@ -14,7 +14,7 @@ use boss_client_grpc::{
 use boss_client_operator::{
     OperatorRuntime, OperatorServices, RetentionPassPolicy, RetentionPassReport, RetentionPassTarget,
 };
-use boss_feature_flags::{CLIENT_OPERATOR_API_FLAG, FeatureFlagsStore};
+use boss_feature_flags::FeatureFlagsStore;
 use boss_protocol::{
     AppUpdatePhase, AppUpdateResult, Confidence, CoordinatorAccess, CreateProjectInput, EffortLevel,
     EngineToAppRequest, EngineToAppResponse, FrontendRequest, ProjectPlan, ProjectPlanEntry,
@@ -77,7 +77,6 @@ type RetentionCalls = Arc<std::sync::Mutex<Vec<(RetentionPassTarget, Option<Rete
 #[derive(bon::Builder)]
 struct TestRuntime {
     db: WorkDb,
-    flags: Arc<FeatureFlagsStore>,
     provisioning: Arc<std::sync::Mutex<boss_protocol::WrapperPushOutcome>>,
     admit_denial: SharedAdmitDenial,
     app_update: Arc<std::sync::Mutex<AppUpdateScript>>,
@@ -90,10 +89,6 @@ struct TestRuntime {
 impl OperatorRuntime for TestRuntime {
     fn host_db(&self) -> WorkDb {
         self.db.clone()
-    }
-    fn host_provisioning_enabled(&self) -> bool {
-        self.flags
-            .is_enabled(boss_feature_flags::OPERATOR_HOST_PROVISIONING_FLAG)
     }
     async fn provision_host(&self, _id: &str, _ssh_target: &str) -> boss_protocol::WrapperPushOutcome {
         self.provisioning.lock().unwrap().clone()
@@ -147,10 +142,6 @@ impl OperatorRuntime for TestRuntime {
             }
         }
         (counters, gauges)
-    }
-
-    fn retention_pass_enabled(&self) -> bool {
-        self.flags.is_enabled(boss_feature_flags::OPERATOR_RETENTION_PASS_FLAG)
     }
 
     async fn run_retention_pass(
@@ -232,7 +223,6 @@ impl Fixture {
         let retention_report = Arc::new(std::sync::Mutex::new(RetentionPassReport::default()));
         let operator = Arc::new(OperatorServices::new(Arc::new(TestRuntime {
             db: db.clone(),
-            flags: flags.clone(),
             provisioning: provisioning.clone(),
             admit_denial: admit_denial.clone(),
             app_update: app_update.clone(),
@@ -457,7 +447,7 @@ fn every_operator_rpc_has_a_local_only_policy() {
 }
 
 #[tokio::test]
-async fn get_project_plan_enforces_callers_kill_switch_and_round_trips() {
+async fn get_project_plan_enforces_callers_and_round_trips() {
     let (fixture, mut clients) = Fixture::start(LocalPeerClass::Operator, None).await;
     let task_id = fixture.seed_project_plan();
     let token = fixture.paired_token();
@@ -491,45 +481,6 @@ async fn get_project_plan_enforces_callers_kill_switch_and_round_trips() {
         .await
         .unwrap_err();
     assert_eq!(remote_err.code(), Code::PermissionDenied);
-
-    // Turning off client_operator_api returns FAILED_PRECONDITION with the flag trailer.
-    fixture.flags.set(CLIENT_OPERATOR_API_FLAG, false).unwrap();
-    let disabled_err = clients
-        .local
-        .get_project_plan(req(
-            GetProjectPlanRequest {
-                design_task_id: task_id.clone(),
-            },
-            None,
-        ))
-        .await
-        .unwrap_err();
-    assert_eq!(disabled_err.code(), Code::FailedPrecondition);
-    assert_eq!(
-        disabled_err
-            .metadata()
-            .get(DISABLED_FLAG_TRAILER)
-            .and_then(|v| v.to_str().ok()),
-        Some(CLIENT_OPERATOR_API_FLAG)
-    );
-    assert!(
-        disabled_err.message().contains(CLIENT_OPERATOR_API_FLAG),
-        "{}",
-        disabled_err.message()
-    );
-
-    // Remote caller is still refused with PERMISSION_DENIED when the kill switch is off.
-    let remote_err_off = clients
-        .remote
-        .get_project_plan(req(
-            GetProjectPlanRequest {
-                design_task_id: task_id.clone(),
-            },
-            Some(&token),
-        ))
-        .await
-        .unwrap_err();
-    assert_eq!(remote_err_off.code(), Code::PermissionDenied);
 
     // Unknown method returns UNIMPLEMENTED, never disabled-by-flag.
     let path = fixture.server.local_path.clone();

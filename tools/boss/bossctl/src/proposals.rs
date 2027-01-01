@@ -1,8 +1,7 @@
 //! `bossctl work proposals list` / `bossctl work proposals show` — the
 //! coordinator-facing read surface for the `worker_proposals` ledger.
 //!
-//! Uses `RunsService` over the engine's client API; falls back to direct
-//! `state.db` reads only when `client_operator_api` is reported disabled.
+//! Uses `RunsService` over the engine's client API.
 //! Per the proposal-API design's §"UI visibility and provenance", proposals get
 //! no app-side listing surface; this is the full ledger, including
 //! `rejected`/`expired`/`superseded` history.
@@ -17,8 +16,7 @@ use boss_protocol_client_convert::{
 use boss_protocol_client_operator::v1::{GetProjectPlanRequest, GetWorkerProposalRequest, ListWorkerProposalsRequest};
 use tonic::Code;
 
-use crate::api_client::{ApiCallOutcome, ApiClient, PermissionHint, request};
-use crate::open_state_db_read_only;
+use crate::api_client::{ApiClient, PermissionHint, request};
 
 const GET_PROJECT_PLAN_PATH: &str = "/boss.client.v1.WorkCatalogService/GetProjectPlan";
 const LIST_WORKER_PROPOSALS_PATH: &str = "/boss.client.v1.RunsService/ListWorkerProposals";
@@ -58,11 +56,10 @@ pub(crate) async fn work_proposals_list(
         ApiClient::connect_for_state(socket_path, state_root.as_deref(), PermissionHint::CoordinatorAllowed).await?;
     let client = api.runs_client();
     let mut offset = 0u64;
-    let mut fetched_any = false;
     let mut proposals: Vec<WorkerProposal> = Vec::new();
     loop {
-        let outcome = api
-            .call_domain_outcome(LIST_WORKER_PROPOSALS_PATH, || {
+        let response = api
+            .call_domain(LIST_WORKER_PROPOSALS_PATH, || {
                 let mut client = client.clone();
                 let body = ListWorkerProposalsRequest {
                     execution_id: execution_id.clone(),
@@ -74,65 +71,27 @@ pub(crate) async fn work_proposals_list(
                 };
                 async move { client.list_worker_proposals(request(body)).await }
             })
-            .await?;
-        match outcome {
-            ApiCallOutcome::Ok(response) => {
-                fetched_any = true;
-                let response = response.into_inner();
-                let next_offset = response.next_offset;
-                let page: Vec<WorkerProposal> = response
-                    .proposals
-                    .into_iter()
-                    .map(worker_proposal_from_proto)
-                    .collect::<std::result::Result<_, _>>()
-                    .context("decoding worker proposals")?;
-                proposals.extend(page);
-                match next_offset {
-                    Some(next) if next > offset => offset = next,
-                    Some(_) => {
-                        anyhow::bail!("server returned non-advancing pagination offset for ListWorkerProposals")
-                    }
-                    None => {
-                        render_proposals_list(json, limit, &proposals);
-                        return Ok(());
-                    }
-                }
+            .await?
+            .into_inner();
+        let next_offset = response.next_offset;
+        let page: Vec<WorkerProposal> = response
+            .proposals
+            .into_iter()
+            .map(worker_proposal_from_proto)
+            .collect::<std::result::Result<_, _>>()
+            .context("decoding worker proposals")?;
+        proposals.extend(page);
+        match next_offset {
+            Some(next) if next > offset => offset = next,
+            Some(_) => {
+                anyhow::bail!("server returned non-advancing pagination offset for ListWorkerProposals")
             }
-            ApiCallOutcome::DisabledByFlag { flag, message } => {
-                if fetched_any {
-                    anyhow::bail!(
-                        "engine disabled `{LIST_WORKER_PROPOSALS_PATH}` mid-read: {message}; run `bossctl flags set {flag} on`"
-                    );
-                }
-                return work_proposals_list_from_db(json, state_root, execution_id, work_item_id, kind, state, limit);
+            None => {
+                render_proposals_list(json, limit, &proposals);
+                return Ok(());
             }
         }
     }
-}
-
-/// Direct `state.db` read of `work proposals list`, kept only while the
-/// `client_operator_api` kill switch is off.
-fn work_proposals_list_from_db(
-    json: bool,
-    state_root: Option<PathBuf>,
-    execution_id: Option<String>,
-    work_item_id: Option<String>,
-    kind: Option<ProposalKind>,
-    state: Option<ProposalState>,
-    limit: Option<usize>,
-) -> Result<()> {
-    let db = open_state_db_read_only(state_root)?;
-    // Shared choke point: short ids resolve (or hard-error) before the
-    // proposals filter so a bare T-form never silently matches nothing.
-    let work_item_id = work_item_id
-        .map(|id| db.resolve_work_item_ref_strict(&id))
-        .transpose()
-        .map_err(|err| anyhow::anyhow!("{err}"))?;
-    let proposals = db
-        .list_worker_proposals(execution_id.as_deref(), work_item_id.as_deref(), kind, state, limit)
-        .context("listing worker proposals")?;
-    render_proposals_list(json, limit, &proposals);
-    Ok(())
 }
 
 fn render_proposals_list(json: bool, limit: Option<usize>, proposals: &[WorkerProposal]) {
@@ -164,8 +123,7 @@ fn truncation_note(limit: Option<usize>, proposal_count: usize) -> Option<String
 
 /// `bossctl work proposals show <prp_id>` — the full stored record for one
 /// proposal, including its payload and disposition. Uses
-/// `RunsService.GetWorkerProposal`; falls back to direct `state.db` only when
-/// `client_operator_api` is reported disabled.
+/// `RunsService.GetWorkerProposal` over the engine's client API.
 pub(crate) async fn work_proposals_show(
     socket_path: &Option<String>,
     json: bool,
@@ -175,8 +133,8 @@ pub(crate) async fn work_proposals_show(
     let api =
         ApiClient::connect_for_state(socket_path, state_root.as_deref(), PermissionHint::CoordinatorAllowed).await?;
     let client = api.runs_client();
-    let outcome = api
-        .call_domain_outcome(GET_WORKER_PROPOSAL_PATH, || {
+    let response = api
+        .call_domain(GET_WORKER_PROPOSAL_PATH, || {
             let mut client = client.clone();
             let body = GetWorkerProposalRequest {
                 proposal_id: id.to_owned(),
@@ -185,25 +143,11 @@ pub(crate) async fn work_proposals_show(
         })
         .await
         .context("reading worker proposal")?;
-    match outcome {
-        ApiCallOutcome::Ok(response) => {
-            let proposal = response
-                .into_inner()
-                .proposal
-                .ok_or_else(|| anyhow::anyhow!("missing proposal in GetWorkerProposal response"))?;
-            let proposal = worker_proposal_from_proto(proposal).context("decoding worker proposal")?;
-            render_proposal_show(json, &proposal);
-            Ok(())
-        }
-        ApiCallOutcome::DisabledByFlag { .. } => work_proposals_show_from_db(json, state_root, id),
-    }
-}
-
-/// Direct `state.db` read of `work proposals show`, kept only while the
-/// `client_operator_api` kill switch is off.
-fn work_proposals_show_from_db(json: bool, state_root: Option<PathBuf>, id: &str) -> Result<()> {
-    let db = open_state_db_read_only(state_root)?;
-    let proposal = db.get_worker_proposal(id).context("reading worker proposal")?;
+    let proposal = response
+        .into_inner()
+        .proposal
+        .ok_or_else(|| anyhow::anyhow!("missing proposal in GetWorkerProposal response"))?;
+    let proposal = worker_proposal_from_proto(proposal).context("decoding worker proposal")?;
     render_proposal_show(json, &proposal);
     Ok(())
 }
@@ -218,8 +162,7 @@ fn render_proposal_show(json: bool, proposal: &WorkerProposal) {
 
 /// `bossctl work project-plan <design-task>` — the latest validated plan
 /// stored against a design task. Uses `WorkCatalogService.GetProjectPlan` over
-/// the engine's client API; reads `state.db` directly **only** when the engine
-/// reports `client_operator_api` disabled.
+/// the engine's client API.
 pub(crate) async fn work_project_plan(
     socket_path: &Option<String>,
     json: bool,
@@ -229,7 +172,7 @@ pub(crate) async fn work_project_plan(
     let api =
         ApiClient::connect_for_state(socket_path, state_root.as_deref(), PermissionHint::CoordinatorAllowed).await?;
     let client = api.work_catalog_client();
-    let outcome = api
+    let response = api
         .call_outcome_with_status(GET_PROJECT_PLAN_PATH, || {
             let mut client = client.clone();
             let body = GetProjectPlanRequest {
@@ -245,35 +188,22 @@ pub(crate) async fn work_project_plan(
                 api.explain_call_status(GET_PROJECT_PLAN_PATH, *status)
             }
         })?;
-    match outcome {
-        ApiCallOutcome::Ok(response) => {
-            let response = response.into_inner();
-            let plan = response
-                .project_plan
-                .map(project_plan_record_from_proto)
-                .transpose()
-                .context("decoding stored project plan")?;
-            render_project_plan(json, &response.design_task_id, plan.as_ref());
-            Ok(())
+    let response = match response {
+        crate::api_client::ApiCallOutcome::Ok(response) => response.into_inner(),
+        crate::api_client::ApiCallOutcome::DisabledByFlag { flag, message } => {
+            return Err(crate::api_client::disabled_by_flag_error(
+                GET_PROJECT_PLAN_PATH,
+                &flag,
+                &message,
+            ));
         }
-        ApiCallOutcome::DisabledByFlag { .. } => work_project_plan_from_db(json, state_root, design_task_id),
-    }
-}
-
-/// Direct `state.db` read of `work project-plan`, used only while the
-/// `client_operator_api` kill switch is off.
-fn work_project_plan_from_db(json: bool, state_root: Option<PathBuf>, design_task_id: &str) -> Result<()> {
-    if design_task_id.trim().is_empty() || design_task_id.chars().any(char::is_control) {
-        anyhow::bail!("invalid design_task_id");
-    }
-    let db = open_state_db_read_only(state_root)?;
-    let design_task_id = db
-        .resolve_work_item_ref_strict(design_task_id)
-        .map_err(|err| anyhow::anyhow!("{err}"))?;
-    let plan = db
-        .project_plan_for_design_task(&design_task_id)
-        .context("reading stored project plan")?;
-    render_project_plan(json, &design_task_id, plan.as_ref());
+    };
+    let plan = response
+        .project_plan
+        .map(project_plan_record_from_proto)
+        .transpose()
+        .context("decoding stored project plan")?;
+    render_project_plan(json, &response.design_task_id, plan.as_ref());
     Ok(())
 }
 
@@ -372,123 +302,7 @@ fn print_proposal_detail(proposal: &WorkerProposal) {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
-    use boss_engine::work::{
-        CreateChoreInput, CreateExecutionInput, CreateProductInput, ExecutionKind, ExecutionStatus,
-        SubmitWorkerProposalInput, WorkDb,
-    };
-    use boss_protocol::ProposalKind;
-    use boss_work_db_fixtures::WorkDbFixtures;
-
-    use crate::resolve_db_path;
-
-    use super::{truncation_note, work_proposals_list_from_db, work_proposals_show_from_db};
-
-    /// Minimal RAII scratch-directory guard — this crate has no `tempfile`
-    /// dev-dependency, so this is the cheapest way to clean up a real,
-    /// file-backed `WorkDb` without adding one just for a smoke test.
-    struct ScratchDir(PathBuf);
-
-    impl ScratchDir {
-        fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("bossctl-proposals-test-{name}-{}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-    }
-
-    impl Drop for ScratchDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    /// End-to-end smoke test against a real, file-backed `state.db`: seeds a
-    /// product/chore/execution, submits a proposal through the same
-    /// `WorkDb::submit_worker_proposal` write path `boss propose` uses, then
-    /// calls the exact `work_proposals_list`/`work_proposals_show` functions
-    /// `bossctl`'s CLI dispatches to. `bossctl`'s compiled binary is not
-    /// exercised here; this covers the dispatch functions and the real
-    /// `WorkDb` query path they call.
-    #[test]
-    fn list_and_show_round_trip_against_a_real_db() {
-        let scratch = ScratchDir::new("round-trip");
-        let db = WorkDb::open(scratch.0.join("state.db")).unwrap();
-
-        let product = db
-            .create_product(
-                CreateProductInput::builder()
-                    .name("Proposals Smoke")
-                    .repo_remote_url("git@github.com:spinyfin/mono.git")
-                    .build(),
-            )
-            .unwrap();
-        let chore = db
-            .fixture_chore(
-                CreateChoreInput::builder()
-                    .product_id(product.id)
-                    .name("Smoke chore")
-                    .autostart(false)
-                    .build(),
-            )
-            .unwrap();
-        let execution = db
-            .create_execution(
-                CreateExecutionInput::builder()
-                    .work_item_id(chore.id.clone())
-                    .kind(ExecutionKind::ChoreImplementation)
-                    .status(ExecutionStatus::Ready)
-                    .build(),
-            )
-            .unwrap();
-
-        let outcome = db
-            .submit_worker_proposal_with_liveness(
-                SubmitWorkerProposalInput {
-                    execution_id: &execution.id,
-                    work_item_id: &chore.id,
-                    kind: ProposalKind::Blocked,
-                    payload_json: r#"{"reason":"smoke test"}"#,
-                    idempotency_key: "smoke-1",
-                },
-                &|_| false,
-            )
-            .unwrap()
-            .unwrap();
-
-        assert_eq!(
-            resolve_db_path(Some(scratch.0.clone())).unwrap(),
-            scratch.0.join("state.db")
-        );
-        let listed = db
-            .list_worker_proposals(Some(&execution.id), None, None, None, Some(50))
-            .unwrap();
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].id, outcome.proposal.id);
-        assert_eq!(
-            db.get_worker_proposal(&outcome.proposal.id).unwrap().payload_json,
-            r#"{"reason":"smoke test"}"#
-        );
-
-        println!(
-            "=== bossctl work proposals list --execution-id {} --json ===",
-            execution.id
-        );
-        work_proposals_list_from_db(
-            true,
-            Some(scratch.0.clone()),
-            Some(execution.id.clone()),
-            None,
-            None,
-            None,
-            Some(50),
-        )
-        .unwrap();
-
-        println!("=== bossctl work proposals show {} --json ===", outcome.proposal.id);
-        work_proposals_show_from_db(true, Some(scratch.0.clone()), &outcome.proposal.id).unwrap();
-    }
+    use super::truncation_note;
 
     #[test]
     fn capped_list_emits_a_truncation_note() {

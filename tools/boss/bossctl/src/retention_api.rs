@@ -1,8 +1,7 @@
-//! Typed on-demand retention client. Either kill switch selects the
-//! command's previous in-process implementation.
+//! Typed on-demand retention client over the engine's `SettingsService` API.
 
-use crate::api_client::{ApiCallOutcome, ApiClient, PermissionHint, request};
-use anyhow::{Result, bail};
+use crate::api_client::{ApiClient, PermissionHint, request};
+use anyhow::Result;
 use boss_protocol_client_operator::v1::{self as proto, settings_service_client::SettingsServiceClient};
 use std::path::Path;
 use std::time::Duration;
@@ -46,11 +45,11 @@ pub(crate) async fn run_retention_pass(
     target: RetentionTarget,
     policy: RetentionPolicy,
     dry_run: bool,
-) -> Result<Option<proto::RetentionReport>> {
+) -> Result<proto::RetentionReport> {
     let api = ApiClient::connect_for_state(socket, state_root, PermissionHint::CoordinatorAllowed).await?;
     let client = SettingsServiceClient::new(api.channel());
-    match api
-        .call_domain_outcome_with_attempt_timeout(
+    let response = api
+        .call_domain_with_attempt_timeout(
             "/boss.client.v1.SettingsService/RunRetentionPass",
             RETENTION_PASS_ATTEMPT_TIMEOUT,
             || {
@@ -67,15 +66,6 @@ pub(crate) async fn run_retention_pass(
                 async move { client.run_retention_pass(request(body)).await }
             },
         )
-        .await?
-    {
-        ApiCallOutcome::Ok(response) => Ok(Some(response.into_inner().report.unwrap_or_default())),
-        ApiCallOutcome::DisabledByFlag { flag, message } => {
-            if flag == "client_operator_api" || flag == "operator_retention_pass" {
-                Ok(None)
-            } else {
-                bail!("{message}")
-            }
-        }
-    }
+        .await?;
+    Ok(response.into_inner().report.unwrap_or_default())
 }

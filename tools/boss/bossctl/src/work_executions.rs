@@ -5,25 +5,22 @@ use std::future::Future;
 use boss_protocol_client_convert::{task_field_audit_row_from_proto, work_execution_from_proto, work_run_from_proto};
 use boss_protocol_client_operator::v1::{ListExecutionsRequest, ListExecutionsResponse};
 
-use crate::api_client::{ApiCallOutcome, ApiClient, PermissionHint, request};
+use crate::api_client::{ApiClient, PermissionHint, request};
 
 use super::*;
 
 const LIST_EXECUTIONS_PATH: &str = "/boss.client.v1.RunsService/ListExecutions";
 
-enum CollectedExecutions {
-    Ok {
-        work_item_id: String,
-        rows: Vec<ExecutionRow>,
-        reconciliation: Vec<boss_protocol::TaskFieldAuditRow>,
-    },
-    DisabledByFlag,
+struct CollectedExecutions {
+    work_item_id: String,
+    rows: Vec<ExecutionRow>,
+    reconciliation: Vec<boss_protocol::TaskFieldAuditRow>,
 }
 
 async fn collect_work_executions<F, Fut>(work_item_id: &str, mut fetch_page: F) -> Result<CollectedExecutions>
 where
     F: FnMut(u64, u64) -> Fut,
-    Fut: Future<Output = Result<ApiCallOutcome<ListExecutionsResponse>>>,
+    Fut: Future<Output = Result<ListExecutionsResponse>>,
 {
     let mut offset = 0u64;
     let mut reconciliation_offset = 0u64;
@@ -31,54 +28,41 @@ where
     let mut rows: Vec<ExecutionRow> = Vec::new();
     let mut reconciliation: Vec<boss_protocol::TaskFieldAuditRow> = Vec::new();
     loop {
-        match fetch_page(offset, reconciliation_offset).await? {
-            ApiCallOutcome::Ok(response) => {
-                let next_offset = response.next_offset;
-                let next_recon_offset = response.next_reconciliation_offset;
-                if resolved_work_item_id.is_none() {
-                    resolved_work_item_id = Some(response.work_item_id);
-                }
-                for row in response.executions {
-                    let exec = work_execution_from_proto(
-                        row.execution
-                            .ok_or_else(|| anyhow::anyhow!("missing execution in ListExecutions response"))?,
-                    )
-                    .context("decoding execution")?;
-                    let runs = row.runs.into_iter().map(work_run_from_proto).collect();
-                    rows.push(ExecutionRow { exec, runs });
-                }
-                reconciliation.extend(response.reconciliation.into_iter().map(task_field_audit_row_from_proto));
-                if next_offset.is_none() && next_recon_offset.is_none() {
-                    return Ok(CollectedExecutions::Ok {
-                        work_item_id: resolved_work_item_id.unwrap_or_else(|| work_item_id.to_owned()),
-                        rows,
-                        reconciliation,
-                    });
-                }
-                let next_exec = next_offset.unwrap_or(rows.len() as u64);
-                let next_recon = next_recon_offset.unwrap_or(reconciliation.len() as u64);
-                if next_exec <= offset && next_recon <= reconciliation_offset {
-                    anyhow::bail!("server returned non-advancing pagination offset for ListExecutions");
-                }
-                offset = next_exec;
-                reconciliation_offset = next_recon;
-            }
-            ApiCallOutcome::DisabledByFlag { flag, message } => {
-                if resolved_work_item_id.is_some() {
-                    anyhow::bail!(
-                        "engine disabled `{LIST_EXECUTIONS_PATH}` mid-read: {message}; run `bossctl flags set {flag} on`"
-                    );
-                }
-                return Ok(CollectedExecutions::DisabledByFlag);
-            }
+        let response = fetch_page(offset, reconciliation_offset).await?;
+        let next_offset = response.next_offset;
+        let next_recon_offset = response.next_reconciliation_offset;
+        if resolved_work_item_id.is_none() {
+            resolved_work_item_id = Some(response.work_item_id);
         }
+        for row in response.executions {
+            let exec = work_execution_from_proto(
+                row.execution
+                    .ok_or_else(|| anyhow::anyhow!("missing execution in ListExecutions response"))?,
+            )
+            .context("decoding execution")?;
+            let runs = row.runs.into_iter().map(work_run_from_proto).collect();
+            rows.push(ExecutionRow { exec, runs });
+        }
+        reconciliation.extend(response.reconciliation.into_iter().map(task_field_audit_row_from_proto));
+        if next_offset.is_none() && next_recon_offset.is_none() {
+            return Ok(CollectedExecutions {
+                work_item_id: resolved_work_item_id.unwrap_or_else(|| work_item_id.to_owned()),
+                rows,
+                reconciliation,
+            });
+        }
+        let next_exec = next_offset.unwrap_or(rows.len() as u64);
+        let next_recon = next_recon_offset.unwrap_or(reconciliation.len() as u64);
+        if next_exec <= offset && next_recon <= reconciliation_offset {
+            anyhow::bail!("server returned non-advancing pagination offset for ListExecutions");
+        }
+        offset = next_exec;
+        reconciliation_offset = next_recon;
     }
 }
 
 /// Full execution history for a work item, oldest first. Calls
-/// `RunsService.ListExecutions` over the engine's client API; falls back to
-/// the previous direct `state.db` read **only** when the engine reports
-/// `client_operator_api` disabled.
+/// `RunsService.ListExecutions` over the engine's client API.
 pub(crate) async fn work_executions(
     socket_path: &Option<String>,
     json: bool,
@@ -92,8 +76,8 @@ pub(crate) async fn work_executions(
         let api = &api;
         let client = client.clone();
         async move {
-            let outcome = api
-                .call_domain_outcome(LIST_EXECUTIONS_PATH, || {
+            let response = api
+                .call_domain(LIST_EXECUTIONS_PATH, || {
                     let mut client = client.clone();
                     let body = ListExecutionsRequest {
                         work_item_id: work_item_id.to_owned(),
@@ -103,65 +87,18 @@ pub(crate) async fn work_executions(
                     async move { client.list_executions(request(body)).await }
                 })
                 .await?;
-            Ok(match outcome {
-                ApiCallOutcome::Ok(response) => ApiCallOutcome::Ok(response.into_inner()),
-                ApiCallOutcome::DisabledByFlag { flag, message } => ApiCallOutcome::DisabledByFlag { flag, message },
-            })
+            Ok(response.into_inner())
         }
     })
     .await?;
-    match collected {
-        CollectedExecutions::Ok {
-            work_item_id,
-            rows,
-            reconciliation,
-        } => {
-            print!(
-                "{}",
-                format_work_executions(json, &work_item_id, &rows, &reconciliation)
-            );
-            Ok(())
-        }
-        CollectedExecutions::DisabledByFlag => work_executions_from_db(json, state_root, work_item_id),
-    }
-}
-
-/// Direct `state.db` read for `work executions`, kept only while the
-/// `client_operator_api` kill switch is off.
-fn work_executions_from_db(json: bool, state_root: Option<PathBuf>, work_item_id: &str) -> Result<()> {
-    let db = open_state_db(state_root)?;
-    // Strict choke point: only work-item ids (not exec_…). A typo that is
-    // not a friendly form and not a known primary id hard-errors instead
-    // of querying with the literal and printing an empty list.
-    let work_item_id = db
-        .resolve_work_item_ref_strict(work_item_id)
-        .map_err(|err| anyhow::anyhow!("{err}"))?;
-    let executions = db.list_executions(Some(&work_item_id)).context("listing executions")?;
-    let rows: Vec<ExecutionRow> = executions
-        .into_iter()
-        .map(|exec| {
-            // A pre-start failure records its error only on the run row, so
-            // load runs when the execution itself carries no error text.
-            let needs_runs = exec.status == boss_protocol::ExecutionStatus::Failed
-                && exec.last_error.as_deref().is_none_or(|text| text.trim().is_empty());
-            let runs = if needs_runs {
-                db.list_runs(&exec.id).context("listing execution runs")?
-            } else {
-                Vec::new()
-            };
-            Ok(ExecutionRow { exec, runs })
-        })
-        .collect::<Result<_>>()?;
-    let reconciliation: Vec<_> = db
-        .list_task_field_audit(&work_item_id)
-        .context("listing reconciliation history")?
-        .into_iter()
-        .filter(|row| row.property == boss_engine::work::RECONCILIATION_PROPERTY)
-        .collect();
-
     print!(
         "{}",
-        format_work_executions(json, &work_item_id, &rows, &reconciliation)
+        format_work_executions(
+            json,
+            &collected.work_item_id,
+            &collected.rows,
+            &collected.reconciliation
+        )
     );
     Ok(())
 }
@@ -289,18 +226,15 @@ mod tests {
         let collected = collect_work_executions("task_1", |exec_offset, recon_offset| {
             seen_requests.push((exec_offset, recon_offset));
             let page = serve_page(&all_execs, &all_recon, exec_offset, recon_offset, 10, 1);
-            async move { Ok(ApiCallOutcome::Ok(page)) }
+            async move { Ok(page) }
         })
         .await
         .unwrap();
-        let CollectedExecutions::Ok {
+        let CollectedExecutions {
             work_item_id,
             rows,
             reconciliation,
-        } = collected
-        else {
-            panic!("expected Ok outcome");
-        };
+        } = collected;
         assert_eq!(work_item_id, "task_1");
         assert_eq!(seen_requests, vec![(0, 0), (2, 1), (2, 2)]);
         let exec_ids: Vec<_> = rows.iter().map(|r| r.exec.id.as_str()).collect();
@@ -317,18 +251,15 @@ mod tests {
         let collected = collect_work_executions("task_1", |exec_offset, recon_offset| {
             seen_requests.push((exec_offset, recon_offset));
             let page = serve_page(&all_execs, &all_recon, exec_offset, recon_offset, 2, 1);
-            async move { Ok(ApiCallOutcome::Ok(page)) }
+            async move { Ok(page) }
         })
         .await
         .unwrap();
-        let CollectedExecutions::Ok {
+        let CollectedExecutions {
             work_item_id,
             rows,
             reconciliation,
-        } = collected
-        else {
-            panic!("expected Ok outcome");
-        };
+        } = collected;
         assert_eq!(work_item_id, "task_1");
         assert_eq!(seen_requests, vec![(0, 0), (2, 0), (3, 1), (3, 2)]);
         let exec_ids: Vec<_> = rows.iter().map(|r| r.exec.id.as_str()).collect();

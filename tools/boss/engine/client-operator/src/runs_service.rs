@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use boss_client_grpc::auth_interceptor::CallerIdentity;
 use boss_client_grpc::{AuthMode, LocalAccess, MethodPolicy, paginate_by_bytes};
-use boss_feature_flags::CLIENT_OPERATOR_API_FLAG;
 use boss_protocol::{CoordinatorAccess, ExecutionStatus, FrontendEvent, FrontendRequest};
 use boss_protocol_client::DEFAULT_PAGE_BYTES;
 use boss_protocol_client_convert::{
@@ -33,7 +32,7 @@ const fn local_read_policy(path: &'static str) -> MethodPolicy {
             access: CoordinatorAccess::Allow,
             is_read: true,
         },
-        kill_switch: Some(CLIENT_OPERATOR_API_FLAG),
+        kill_switch: None,
     }
 }
 

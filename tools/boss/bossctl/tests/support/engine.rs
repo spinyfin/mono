@@ -14,7 +14,7 @@ use boss_client_grpc::{
 use boss_client_operator::{OperatorServices, RetentionPassPolicy, RetentionPassReport, RetentionPassTarget};
 use boss_client_operator_test_support::{RuntimeExtension, TestRuntime};
 use boss_engine::work::WorkDb;
-use boss_feature_flags::{CLIENT_OPERATOR_API_FLAG, FeatureFlagsStore};
+use boss_feature_flags::FeatureFlagsStore;
 use boss_protocol::{CoordinatorAccess, FrontendEvent, FrontendRequest, FrontendRequestEnvelope, MetricLiveEntry};
 use boss_protocol_client::v1::ListAttachmentsResponse;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -72,7 +72,6 @@ pub fn fixture_transcript_reply(run_id: String, lines: usize) -> FrontendEvent {
 /// The metrics, retention, and local-request operations, backed by the real engine code.
 #[derive(bon::Builder)]
 struct EngineOperations {
-    flags: Arc<FeatureFlagsStore>,
     db: WorkDb,
     reads: Arc<AtomicUsize>,
     state_root: PathBuf,
@@ -104,10 +103,6 @@ impl RuntimeExtension for EngineOperations {
 
     fn reset_live_metrics(&self, name: Option<&str>) -> (u64, u64) {
         reset_live_entries(&mut self.live_metrics.lock().unwrap(), name)
-    }
-
-    fn retention_pass_enabled(&self) -> bool {
-        self.flags.is_enabled(boss_feature_flags::OPERATOR_RETENTION_PASS_FLAG)
     }
 
     async fn run_retention_pass(
@@ -240,7 +235,6 @@ impl Engine {
         let (changes_tx, _) = broadcast::channel(16);
         let operations = EngineOperations::builder()
             .db(db.clone())
-            .flags(flags.clone())
             .reads(reads.clone())
             .state_root(dir.to_path_buf())
             .live_metrics(live_metrics.clone())
@@ -288,16 +282,6 @@ impl Engine {
             .server(server)
             .frontend_task(frontend_task)
             .build()
-    }
-
-    pub fn set_switch(&self, on: bool) {
-        self.flags.set(CLIENT_OPERATOR_API_FLAG, on).unwrap();
-    }
-
-    pub fn set_retention_switch(&self, on: bool) {
-        self.flags
-            .set(boss_feature_flags::OPERATOR_RETENTION_PASS_FLAG, on)
-            .unwrap();
     }
 
     pub fn reads(&self) -> usize {

@@ -5,8 +5,7 @@ use crate::host_lifecycle::{
     apply_provision_outcome, get_host, host_error, remove_host, require_host, set_host_enabled, update_host_tags,
 };
 use boss_client_grpc::auth_interceptor::CallerIdentity;
-use boss_client_grpc::{AuthMode, LocalAccess, MethodPolicy, disabled_by_flag_status};
-use boss_feature_flags::{CLIENT_OPERATOR_API_FLAG, OPERATOR_HOST_PROVISIONING_FLAG};
+use boss_client_grpc::{AuthMode, LocalAccess, MethodPolicy};
 use boss_protocol::{CoordinatorAccess, FrontendRequest, WrapperPushOutcome};
 use boss_protocol_client_convert::{host_to_proto, wrapper_push_to_proto};
 use boss_protocol_client_operator::v1::{self as proto, settings_service_server::SettingsService};
@@ -22,7 +21,7 @@ pub const POLICIES: &[MethodPolicy] = &[
             access: CoordinatorAccess::Allow,
             is_read: true,
         },
-        kill_switch: Some(CLIENT_OPERATOR_API_FLAG),
+        kill_switch: None,
     },
     MethodPolicy {
         path: "/boss.client.v1.SettingsService/GetHost",
@@ -32,7 +31,7 @@ pub const POLICIES: &[MethodPolicy] = &[
             access: CoordinatorAccess::Allow,
             is_read: true,
         },
-        kill_switch: Some(CLIENT_OPERATOR_API_FLAG),
+        kill_switch: None,
     },
     MethodPolicy {
         path: "/boss.client.v1.SettingsService/AddHost",
@@ -42,7 +41,7 @@ pub const POLICIES: &[MethodPolicy] = &[
             access: CoordinatorAccess::Allow,
             is_read: false,
         },
-        kill_switch: Some(CLIENT_OPERATOR_API_FLAG),
+        kill_switch: None,
     },
     MethodPolicy {
         path: "/boss.client.v1.SettingsService/ProbeHost",
@@ -52,7 +51,7 @@ pub const POLICIES: &[MethodPolicy] = &[
             access: CoordinatorAccess::Allow,
             is_read: false,
         },
-        kill_switch: Some(CLIENT_OPERATOR_API_FLAG),
+        kill_switch: None,
     },
     MethodPolicy {
         path: "/boss.client.v1.SettingsService/RemoveHost",
@@ -62,7 +61,7 @@ pub const POLICIES: &[MethodPolicy] = &[
             access: CoordinatorAccess::Allow,
             is_read: false,
         },
-        kill_switch: Some(CLIENT_OPERATOR_API_FLAG),
+        kill_switch: None,
     },
     MethodPolicy {
         path: "/boss.client.v1.SettingsService/SetHostEnabled",
@@ -72,7 +71,7 @@ pub const POLICIES: &[MethodPolicy] = &[
             access: CoordinatorAccess::Allow,
             is_read: false,
         },
-        kill_switch: Some(CLIENT_OPERATOR_API_FLAG),
+        kill_switch: None,
     },
     MethodPolicy {
         path: "/boss.client.v1.SettingsService/UpdateHostTags",
@@ -82,7 +81,7 @@ pub const POLICIES: &[MethodPolicy] = &[
             access: CoordinatorAccess::Allow,
             is_read: false,
         },
-        kill_switch: Some(CLIENT_OPERATOR_API_FLAG),
+        kill_switch: None,
     },
 ];
 
@@ -106,14 +105,6 @@ impl SettingsServiceImpl {
             }
         };
         self.runtime.admit_local_request(pid, &legacy)
-    }
-
-    fn require_provisioning(&self) -> Result<(), Box<Status>> {
-        if self.runtime.host_provisioning_enabled() {
-            Ok(())
-        } else {
-            Err(Box::new(disabled_by_flag_status(OPERATOR_HOST_PROVISIONING_FLAG)))
-        }
     }
 }
 
@@ -167,7 +158,6 @@ impl SettingsService for SettingsServiceImpl {
             },
         )
         .map_err(|error| *error)?;
-        self.require_provisioning().map_err(|error| *error)?;
         let body = request.into_inner();
         let runtime = self.runtime.clone();
         // Once accepted, finish recording the provisioning result even if the caller disconnects.
@@ -203,7 +193,6 @@ impl SettingsService for SettingsServiceImpl {
         &self,
         request: Request<proto::ProbeHostRequest>,
     ) -> Result<Response<proto::ProbeHostResponse>, Status> {
-        self.require_provisioning().map_err(|error| *error)?;
         let id = request.into_inner().id;
         let runtime = self.runtime.clone();
         let result = tokio::spawn(async move {
