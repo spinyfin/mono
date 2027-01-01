@@ -76,7 +76,7 @@ fn cli_mac_app_and_coordinator_attribution_are_distinct_and_never_invent_message
     let (_dir, db) = open_db();
     let product = create_test_product_named(&db, "Attribution");
 
-    // 1. User CLI chore.
+    // 1. User CLI chore (with positive human terminal evidence).
     let cli_chore = db
         .create_chore_with_creation_provenance(
             CreateChoreInput::builder()
@@ -85,7 +85,7 @@ fn cli_mac_app_and_coordinator_attribution_are_distinct_and_never_invent_message
                 .created_via(CREATED_VIA_CLI)
                 .build(),
             LAST_STATUS_ACTOR_HUMAN,
-            Some("rpc:create_chore"),
+            Some("rpc:create_chore peer=socket_client human_evidence=tty"),
             None,
             crate::insert_helpers::RowTrigger::fixture(),
         )
@@ -670,6 +670,49 @@ fn provenance_writes_are_journaled_for_the_board() {
             assert_eq!(changed, item.id);
         }
     }
+    // 2. Kill switch OFF: omits provenance and skips side-table writes.
+    db.set_work_item_provenance_enabled(false).unwrap();
+    assert!(!db.work_item_provenance_enabled().unwrap());
+    let off_chore = db
+        .create_chore_with_creation_provenance(
+            CreateChoreInput::builder()
+                .product_id(&product.id)
+                .name("Created while flag off")
+                .created_via(CREATED_VIA_CLI)
+                .build(),
+            LAST_STATUS_ACTOR_HUMAN,
+            Some("rpc:create_chore peer=socket_client pid=1234 session=s1 request=r1 human_evidence=tty"),
+            None,
+            crate::insert_helpers::RowTrigger::fixture(),
+        )
+        .unwrap();
+    assert!(off_chore.provenance.is_none());
+    assert!(
+        task_from_item(db.get_work_item(&off_chore.id).unwrap())
+            .provenance
+            .is_none()
+    );
+    let tree_off = db.get_work_tree(&product.id).unwrap();
+    assert!(find_tree_task(&tree_off, &off_chore.id).provenance.is_none());
+    {
+        let conn = db.connect().unwrap();
+        let row_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM work_item_creation_provenance WHERE work_item_id = ?1",
+                [&off_chore.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(row_count, 0);
+    }
+
+    // 3. Kill switch back ON: immediately projects provenance again.
+    db.set_work_item_provenance_enabled(true).unwrap();
+    let on_item = task_from_item(db.get_work_item(&off_chore.id).unwrap());
+    assert_eq!(
+        on_item.provenance.as_ref().unwrap().creator_kind,
+        WorkProvenanceCreatorKind::HumanCli
+    );
 }
 
 #[test]
@@ -1339,7 +1382,7 @@ fn live_revision_and_merge_decision_stamps_link_their_origin() {
             "operator",
             "human",
             WorkProvenanceCreatorKind::HumanApp,
-            "Human-requested revision via macOS app",
+            "You created a revision in the app",
         ),
         (
             "major-deferred-scope-continue:question",
@@ -1826,7 +1869,7 @@ fn the_same_command_is_worded_from_who_ran_it_including_unidentified_and_old_ite
                 .created_via(CREATED_VIA_CLI)
                 .build(),
             LAST_STATUS_ACTOR_HUMAN,
-            Some("rpc:create_chore peer=socket_client pid=1234 session=s2 request=r2"),
+            Some("rpc:create_chore peer=socket_client pid=1234 session=s2 request=r2 human_evidence=tty"),
             None,
             crate::insert_helpers::RowTrigger::fixture(),
         )

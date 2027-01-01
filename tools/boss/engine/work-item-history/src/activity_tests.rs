@@ -541,11 +541,13 @@ fn deleted_and_archived_carry_actor_and_reason() {
         },
         HistoryAuditRow {
             actor: "human".into(),
+            basis: "task_deleted peer=mac_app".into(),
             reason_code: Some("task_deleted".into()),
             ..row(5, "root", "deleted_at", None, Some("1790000100"))
         },
         HistoryAuditRow {
             actor: "human".into(),
+            basis: "restore_task peer=mac_app".into(),
             reason_code: Some("restore_task".into()),
             ..row(6, "root", "deleted_at", Some("1790000100"), None)
         },
@@ -655,11 +657,13 @@ fn common_events_agree_with_per_item_history() {
         },
         HistoryAuditRow {
             actor: "human".into(),
+            basis: "task_deleted peer=mac_app".into(),
             reason_code: Some("task_deleted".into()),
             ..row(5, "root", "deleted_at", None, Some("1790000100"))
         },
         HistoryAuditRow {
             actor: "human".into(),
+            basis: "restore_task peer=mac_app".into(),
             reason_code: Some("restore_task".into()),
             ..row(6, "root", "deleted_at", Some("1790000100"), None)
         },
@@ -1721,7 +1725,7 @@ fn worker_peer_archive_with_human_actor_is_not_worded_as_you() {
 
 #[test]
 fn merge_accepted_and_cancelled_name_actor_and_basis() {
-    let root = task("root", "revision", None);
+    let root = task("root", "task", None);
     let mut accepted = row(
         2,
         "root",
@@ -1761,7 +1765,7 @@ fn merge_accepted_and_cancelled_name_actor_and_basis() {
 
 #[test]
 fn engine_stamped_user_withdrawal_does_not_name_the_engine() {
-    let root = task("root", "revision", None);
+    let root = task("root", "task", None);
     let mut cleared = row(
         3,
         "root",
@@ -1807,7 +1811,7 @@ fn delete_restore_and_wake_schedule_use_recorded_peer_basis() {
         );
         scheduled.actor = "human".into();
         scheduled.basis = format!("rpc:park_work_item {basis}");
-        let feed = build(&snapshot(vec![deleted, restored, scheduled], vec![root]));
+        let feed = build(&snapshot(vec![deleted, restored], vec![root.clone()]));
 
         let del_event = feed
             .events
@@ -1831,18 +1835,32 @@ fn delete_restore_and_wake_schedule_use_recorded_peer_basis() {
             Some(format!("Restored by {expected_phrase}").as_str())
         );
 
-        let wake_event = feed.events.iter().find(|event| event.ledger_id == 4).unwrap();
+        let timeline = build_work_item_history(
+            &boss_engine_storage_values::work_item_history::WorkItemHistorySnapshot {
+                requested_work_item_id: "root".into(),
+                root: root.clone(),
+                audit_rows: vec![scheduled],
+                ..Default::default()
+            },
+            false,
+            1_790_100_000,
+        );
+        let wake_event = timeline
+            .events
+            .iter()
+            .find(|event| event.kind == Kind::ParkScheduleChanged)
+            .unwrap();
         assert!(
-            wake_event.event.title.starts_with(expected_subject),
+            wake_event.title.starts_with(expected_subject),
             "expected {expected_subject} prefix, got: {}",
-            wake_event.event.title
+            wake_event.title
         );
     }
 }
 
 #[test]
 fn boss_status_change_has_no_contradicting_worker_detail_and_uses_item_kind() {
-    let root = task("root", "revision", None);
+    let root = task("root", "task", None);
     let mut archived = row(2, "root", "status", Some("in_review"), Some("archived"));
     archived.actor = "boss".into();
     archived.basis = "boss_status_change".into();
@@ -1852,7 +1870,7 @@ fn boss_status_change_has_no_contradicting_worker_detail_and_uses_item_kind() {
         .iter()
         .find(|event| event.event.kind == Kind::WorkItemArchived)
         .unwrap();
-    assert_eq!(event.event.title, "Coordinator archived a revision");
+    assert_eq!(event.event.title, "Coordinator archived a task");
     assert_eq!(event.event.detail, None);
 }
 
