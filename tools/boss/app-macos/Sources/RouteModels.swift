@@ -83,7 +83,6 @@ struct RouteSnapshot: Codable, Equatable, Hashable, Sendable {
 struct RouteDecisionDetail: Codable, Equatable, Hashable, Sendable {
     var signals: RouteSignals?
     var pins: [RoutePin]?
-    var overlays: [RouteOverlayRecord]?
     var candidates: [RouteCandidate]?
     var pick: RoutePick?
     var basis: String?
@@ -108,12 +107,6 @@ struct RoutePin: Codable, Equatable, Hashable, Sendable {
     var driver: String?
     var model: String?
     var effort: String?
-}
-
-struct RouteOverlayRecord: Codable, Equatable, Hashable, Sendable {
-    var kind: String?
-    var driver: String?
-    var reason: String?
 }
 
 struct RouteCandidate: Codable, Equatable, Hashable, Identifiable, Sendable {
@@ -261,40 +254,51 @@ enum RouteFormatter {
         return FriendlyDate.format(epochSeconds: epoch) ?? "—"
     }
 
+    /// A shadow decision is only recorded; the launch follows the legacy path.
+    static func isShadow(_ decision: RouteDecision) -> Bool {
+        decision.mode == "shadow"
+    }
+
+    private static func isWait(_ decision: RouteDecision) -> Bool {
+        decision.basis == "wait" || decision.chosenDriver == nil
+    }
+
     /// Compact one-line summary for a table row or work-item line.
     static func summaryLine(_ decision: RouteDecision) -> String {
-        if decision.basis == "wait" || decision.chosenDriver == nil {
-            if let reason = decision.waitReason, !reason.isEmpty {
+        let shadow = isShadow(decision)
+        if isWait(decision) {
+            let head = shadow ? "Would wait" : "Waiting"
+            if let reason = optionalText(decision.waitReason) {
                 if let until = decision.nextEligibleAt {
-                    return "Waiting: \(reason) until \(timeLabel(until))"
+                    return "\(head): \(reason) until \(timeLabel(until))"
                 }
-                return "Waiting: \(reason)"
+                return "\(head): \(reason)"
             }
-            return "Waiting"
+            return head
         }
         var parts = [driverLabel(decision.chosenDriver)]
+        if shadow { parts[0] = "Would choose \(parts[0])" }
         if let model = decision.chosenModel, !model.isEmpty { parts.append(model) }
         if let effort = decision.chosenEffort, !effort.isEmpty { parts.append(effort) }
         parts.append(basisLabel(decision.basis))
         return parts.joined(separator: " · ")
     }
 
+    /// What the legacy path did, when it is worth saying beside the router's
+    /// choice: a differing driver, or any legacy driver on a shadow wait.
     static func disagreementNote(_ decision: RouteDecision) -> String? {
-        guard decision.mode == "shadow" || decision.mode == "enforce" || decision.mode == "enforced",
-              let chosen = decision.chosenDriver, !chosen.isEmpty,
-              let legacy = decision.legacyDriver, !legacy.isEmpty,
-              chosen != legacy
-        else { return nil }
-        return "Legacy would have used \(driverLabel(legacy))"
-    }
-
-    static func workItemLine(decision: RouteDecision, kind: String?) -> String {
-        let head = kind.map { "\(executionKindLabel($0)): " } ?? ""
-        let summary = summaryLine(decision)
-        if let note = disagreementNote(decision) {
-            return "\(head)\(summary) · \(note)"
+        guard let legacy = optionalText(decision.legacyDriver) else { return nil }
+        let chosen = optionalText(decision.chosenDriver)
+        switch decision.mode {
+        case "shadow":
+            guard isWait(decision) || chosen != legacy else { return nil }
+            return "Legacy chose \(driverLabel(legacy))"
+        case "enforce", "enforced":
+            guard let chosen, chosen != legacy else { return nil }
+            return "Legacy would have used \(driverLabel(legacy))"
+        default:
+            return nil
         }
-        return "\(head)\(summary)"
     }
 
     static func executionKindLabel(_ raw: String) -> String {
@@ -314,6 +318,16 @@ enum RouteFormatter {
         case "progression": return "Progression"
         default: return titleCase(raw)
         }
+    }
+
+    /// Newest rows requested for the Routing tab.
+    static let listLimit: UInt32 = 200
+
+    /// Says that the disagreement figure is partial once the list is full.
+    static func disagreementTruncationNote(_ decisions: [RouteDecision]) -> String? {
+        decisions.count >= Int(listLimit)
+            ? "Covers only the newest \(listLimit) decisions; any older ones in this range are not counted."
+            : nil
     }
 
     struct DisagreementSummary: Equatable, Sendable {
@@ -357,6 +371,7 @@ enum RouteFormatter {
 
     static func inputLines(_ decision: RouteDecision) -> [InputLine] {
         var lines: [InputLine] = [
+            InputLine(label: "Execution", value: decision.executionId),
             InputLine(label: "Class", value: workClassLabel(decision.workClass)),
             InputLine(label: "Band", value: bandLabel(decision.band)),
             InputLine(label: "Tier", value: tierLabel(decision.tier)),
@@ -422,28 +437,36 @@ enum RouteFormatter {
     }
 
     static func verdictParagraph(_ decision: RouteDecision) -> String {
-        if decision.basis == "wait" || decision.chosenDriver == nil {
+        let shadow = isShadow(decision)
+        var sentences: [String] = []
+        if isWait(decision) {
             if let reason = optionalText(decision.waitReason) {
+                sentences.append("Nothing was admissible. \(shadow ? "The router would have waited" : "Waiting"): \(reason).")
                 if let until = decision.nextEligibleAt {
-                    return "Nothing was admissible. Waiting: \(reason). Next eligible \(timeLabel(until))."
+                    sentences.append("Next eligible \(timeLabel(until)).")
                 }
-                return "Nothing was admissible. Waiting: \(reason)."
+            } else {
+                sentences.append("Nothing was admissible; the router \(shadow ? "would have waited" : "waited").")
             }
-            return "Nothing was admissible; the router waited."
+        } else {
+            var sentence = "\(shadow ? "The router would have chosen" : "Chose") \(driverLabel(decision.chosenDriver))"
+            var extras: [String] = []
+            if let model = optionalText(decision.chosenModel) { extras.append(model) }
+            if let effort = optionalText(decision.chosenEffort) { extras.append(effort) }
+            if !extras.isEmpty {
+                sentence += " (\(extras.joined(separator: ", ")))"
+            }
+            sentences.append(sentence + " because \(basisReason(decision.basis)).")
         }
-        let driver = driverLabel(decision.chosenDriver)
-        var sentence = "Chose \(driver)"
-        var extras: [String] = []
-        if let model = optionalText(decision.chosenModel) { extras.append(model) }
-        if let effort = optionalText(decision.chosenEffort) { extras.append(effort) }
-        if !extras.isEmpty {
-            sentence += " (\(extras.joined(separator: ", ")))"
+        if shadow {
+            sentences.append(isWait(decision)
+                ? "Shadow only: the router did not hold the launch."
+                : "Shadow only: the router did not change the launch.")
         }
-        sentence += " because \(basisReason(decision.basis))."
         if let note = disagreementNote(decision) {
-            sentence += " \(note)."
+            sentences.append("\(note).")
         }
-        return sentence
+        return sentences.joined(separator: " ")
     }
 
     static func snapshotMissingNote(_ decision: RouteDecision) -> String? {

@@ -78,10 +78,18 @@ struct TokenUsageRoutingView: View {
                     ProgressView().controlSize(.small)
                 }
             }
-            Text(RouteFormatter.disagreement(decisions).line)
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .accessibilityIdentifier("token-usage-routing-disagreement")
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(RouteFormatter.disagreement(decisions).line)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("token-usage-routing-disagreement")
+                if let note = RouteFormatter.disagreementTruncationNote(decisions) {
+                    Text(note)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .accessibilityIdentifier("token-usage-routing-truncated")
+                }
+            }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -192,6 +200,7 @@ struct TokenUsageRoutingView: View {
                             .foregroundStyle(.secondary)
                             .frame(width: 150, alignment: .leading)
                         Text(line.value)
+                            .textSelection(.enabled)
                         Spacer(minLength: 0)
                     }
                     .font(.callout)

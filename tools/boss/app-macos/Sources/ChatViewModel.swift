@@ -808,6 +808,12 @@ final class ChatViewModel: ObservableObject {
     /// Per-execution routing decisions, keyed by execution id, for the work
     /// item route section.
     @Published var executionRoutes: [String: RouteDecisionSessionState] = [:]
+    /// Filters and range of the last Routing tab request.
+    var routeDecisionsSelection: String?
+    /// Route sections on screen, by work item.
+    var routeConsumerTokensByTaskID: [String: Set<UUID>] = [:]
+    /// Executions updated while their decision request was in flight.
+    var executionRoutesStale: Set<String> = []
     @Published var workItemHistories: [String: WorkItemHistoryState] = [:]
     var workItemHistoryRefreshTask: Task<Void, Never>?
     var workItemHistoryRefreshTaskID: String?

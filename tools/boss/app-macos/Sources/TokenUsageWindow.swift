@@ -1568,7 +1568,9 @@ struct TokenUsageWindow: View {
     /// Range plus Routing-tab filters. Kept off `queryFingerprint` so changing
     /// a routing filter does not re-request the rows the other tabs share.
     private var routingFingerprint: String {
-        "\(range.rawValue)-\(customSince.timeIntervalSince1970)-\(customUntil.timeIntervalSince1970)-\(routingDriver ?? "")-\(routingClass ?? "")-\(routingBasis ?? "")-\(routingMode ?? "")"
+        // Custom dates count only while the custom range is selected.
+        let custom = range == .custom ? "\(customSince.timeIntervalSince1970)-\(customUntil.timeIntervalSince1970)" : ""
+        return "\(range.rawValue)-\(custom)-\(routingDriver ?? "")-\(routingClass ?? "")-\(routingBasis ?? "")-\(routingMode ?? "")"
     }
 
     private var seriesFingerprint: String {
@@ -1794,7 +1796,6 @@ struct TokenUsageWindow: View {
     }
 
     private func requestRouteDecisions() {
-        guard chatModel.isConnected else { return }
         let rows = makeQuery()
         chatModel.requestRouteDecisions(RouteDecisionFilter(
             driver: routingDriver,
@@ -1803,8 +1804,8 @@ struct TokenUsageWindow: View {
             mode: routingMode,
             sinceEpochS: range == .all ? nil : rows.sinceEpochS,
             untilEpochS: range == .all ? nil : rows.untilEpochS,
-            limit: 200
-        ))
+            limit: RouteFormatter.listLimit
+        ), selection: routingFingerprint)
     }
 
     private func issueRowsQuery() {

@@ -14,6 +14,8 @@ struct WorkItemRouteSection: View {
     @AppStorage(WorkItemRouteDetailsPreference.key, store: BossDefaults.store)
     private var detailsExpanded = WorkItemRouteDetailsPreference.defaultExpanded
 
+    @State private var consumer = WorkItemRouteConsumer()
+
     private var executions: [ExecutionVM] {
         model.executionsByTaskID[workItemId] ?? []
     }
@@ -28,7 +30,8 @@ struct WorkItemRouteSection: View {
 
     private var anyLoading: Bool {
         let loadingRoutes = executions.contains { execution in
-            model.executionRoutes[execution.id]?.loading == true
+            let state = model.executionRoutes[execution.id]
+            return state?.loading == true && state?.report == nil
         }
         let waitingForExecutions = model.executionsByTaskID[workItemId] == nil
             && loadError == nil
@@ -52,6 +55,9 @@ struct WorkItemRouteSection: View {
             )
         }) { _ in content }
         .id(workItemId)
+        .onAppear { consumer.update(workItemId: workItemId, model: model) }
+        .onChange(of: workItemId) { _, next in consumer.update(workItemId: next, model: model) }
+        .onDisappear { consumer.update(workItemId: nil, model: model) }
     }
 
     private var content: some View {
@@ -74,13 +80,8 @@ struct WorkItemRouteSection: View {
             }
         }
         .accessibilityIdentifier("work-item-route-section")
-        .onAppear { request() }
-        .onChange(of: workItemId) { _, _ in request() }
         .onChange(of: model.isConnected) { _, connected in
-            if connected { request() }
-        }
-        .onChange(of: executions.map(\.id)) { _, _ in
-            model.requestWorkItemRoutes(workItemId: workItemId)
+            if connected { model.requestWorkItemRoutes(workItemId: workItemId) }
         }
     }
 
@@ -103,13 +104,7 @@ struct WorkItemRouteSection: View {
         if anyLoading, lines.isEmpty { return "Loading" }
         if routeError != nil, lines.isEmpty { return "Could not load" }
         if lines.isEmpty { return "No decisions" }
-        if lines.count == 1 {
-            if let note = lines[0].note {
-                return "\(lines[0].text) · \(note)"
-            }
-            return lines[0].text
-        }
-        return "\(lines.count) executions"
+        return WorkItemRouteLine.collapsedSummary(lines)
     }
 
     @ViewBuilder
@@ -137,16 +132,27 @@ struct WorkItemRouteSection: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
     }
-
-    private func request() {
-        model.requestWorkItemRoutes(workItemId: workItemId)
-    }
 }
 
 struct WorkItemRouteLine: Equatable, Identifiable, Sendable {
     var id: String
     var text: String
     var note: String?
+    /// The shown decision is a shadow one, which did not change the launch.
+    var shadow = false
+
+    static func collapsedSummary(_ lines: [WorkItemRouteLine]) -> String {
+        if lines.count == 1 {
+            if let note = lines[0].note {
+                return "\(lines[0].text) · \(note)"
+            }
+            return lines[0].text
+        }
+        let shadow = lines.filter(\.shadow).count
+        if shadow == 0 { return "\(lines.count) executions" }
+        if shadow == lines.count { return "\(lines.count) executions · shadow, not applied" }
+        return "\(lines.count) executions · \(shadow) shadow, not applied"
+    }
 
     static func lines(
         executions: [ExecutionVM],
@@ -156,13 +162,16 @@ struct WorkItemRouteLine: Equatable, Identifiable, Sendable {
             let latest = routes[execution.id]?.report.flatMap { RouteFormatter.latestPerExecution($0).first }
             if let latest {
                 let kind = RouteFormatter.executionKindLabel(execution.kind)
+                let shadow = RouteFormatter.isShadow(latest)
+                let head = shadow ? "\(kind) (shadow, not applied)" : kind
                 return WorkItemRouteLine(
                     id: execution.id,
-                    text: "\(kind): \(RouteFormatter.summaryLine(latest))",
-                    note: RouteFormatter.disagreementNote(latest)
+                    text: "\(head): \(RouteFormatter.summaryLine(latest))",
+                    note: RouteFormatter.disagreementNote(latest),
+                    shadow: shadow
                 )
             }
-            if routes[execution.id]?.loading == true {
+            if routes[execution.id]?.loading == true, routes[execution.id]?.report == nil {
                 return WorkItemRouteLine(id: execution.id, text: "\(RouteFormatter.executionKindLabel(execution.kind)): Loading", note: nil)
             }
             if let error = routes[execution.id]?.error {
@@ -174,6 +183,20 @@ struct WorkItemRouteLine: Equatable, Identifiable, Sendable {
                 note: nil
             )
         }
+    }
+}
+
+/// Tracks which work item this section instance has registered.
+@MainActor
+final class WorkItemRouteConsumer {
+    private let token = UUID()
+    private var registered: String?
+
+    func update(workItemId: String?, model: ChatViewModel) {
+        guard workItemId != registered else { return }
+        if let registered { model.endRouteConsumer(workItemId: registered, token: token) }
+        registered = workItemId
+        if let workItemId { model.beginRouteConsumer(workItemId: workItemId, token: token) }
     }
 }
 

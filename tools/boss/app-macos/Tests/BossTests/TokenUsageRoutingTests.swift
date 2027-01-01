@@ -21,7 +21,7 @@ final class TokenUsageRoutingTests: XCTestCase {
             sinceEpochS: 100,
             untilEpochS: 200,
             limit: 200
-        ))
+        ), selection: "a")
         let old = try XCTUnwrap(model.routeDecisions.pendingRequestId)
         XCTAssertEqual(sent.last?["type"] as? String, "list_route_decisions")
         XCTAssertEqual(sent.last?["driver"] as? String, "codex")
@@ -29,7 +29,7 @@ final class TokenUsageRoutingTests: XCTestCase {
         XCTAssertNil(sent.last?["filter"])
 
         model.routeDecisions.invalidatePending(clearingReport: true)
-        model.requestRouteDecisions(RouteDecisionFilter(mode: "enforce", sinceEpochS: 300, untilEpochS: 400, limit: 50))
+        model.requestRouteDecisions(RouteDecisionFilter(mode: "enforce", sinceEpochS: 300, untilEpochS: 400, limit: 50), selection: "b")
         let current = try XCTUnwrap(model.routeDecisions.pendingRequestId)
         XCTAssertEqual(sent.last?["mode"] as? String, "enforce")
         model.applyEventForTest(.routeDecisions(decisions: RouteDecisionFixtures.populatedList(), requestId: old))
@@ -37,7 +37,7 @@ final class TokenUsageRoutingTests: XCTestCase {
         model.applyEventForTest(.routeDecisions(decisions: RouteDecisionFixtures.populatedList(), requestId: current))
         XCTAssertEqual(model.routeDecisions.report?.count, 5)
         XCTAssertTrue(model.receiveTokenUsageError(message: "query failed", requestId: current) == false)
-        model.requestRouteDecisions(RouteDecisionFilter())
+        model.requestRouteDecisions(RouteDecisionFilter(), selection: "b")
         let failed = try XCTUnwrap(model.routeDecisions.pendingRequestId)
         XCTAssertTrue(model.receiveTokenUsageError(message: "query failed", requestId: failed))
         XCTAssertEqual(model.routeDecisions.error, "query failed")
@@ -94,8 +94,8 @@ final class TokenUsageRoutingTests: XCTestCase {
             routes: model.executionRoutes
         )
         XCTAssertEqual(lines.count, 1)
-        XCTAssertTrue(lines[0].text.hasPrefix("CI fix: Codex"))
-        XCTAssertEqual(lines[0].note, "Legacy would have used Claude")
+        XCTAssertTrue(lines[0].text.hasPrefix("CI fix (shadow, not applied): Would choose Codex"))
+        XCTAssertEqual(lines[0].note, "Legacy chose Claude")
     }
 
     func testWorkItemLinesCoverLoadingErrorAndMissing() {
@@ -129,6 +129,91 @@ final class TokenUsageRoutingTests: XCTestCase {
             WorkItemRouteLine.lines(executions: [execution], routes: [:]).first?.text,
             "Chore: No route recorded"
         )
+    }
+
+    func testChangedSelectionClearsRowsAndSameSelectionKeepsThem() throws {
+        let model = ChatViewModel(socketPath: "/tmp/boss-routing-sel-\(UUID().uuidString).sock")
+        model.isConnected = true
+        model.engine.simulateConnectedForTesting = true
+        model.engine.outboundRecorder = { _ in }
+        defer { model.applyEventForTest(.disconnected); model.engine.outboundRecorder = nil }
+
+        model.requestRouteDecisions(RouteDecisionFilter(), selection: "7d")
+        model.receiveRouteDecisions(
+            RouteDecisionFixtures.populatedList(),
+            requestId: model.routeDecisions.pendingRequestId
+        )
+        model.requestRouteDecisions(RouteDecisionFilter(), selection: "7d")
+        XCTAssertEqual(model.routeDecisions.report?.count, 5)
+
+        model.requestRouteDecisions(RouteDecisionFilter(driver: "codex"), selection: "7d-codex")
+        XCTAssertNil(model.routeDecisions.report)
+        XCTAssertTrue(model.routeDecisions.loading)
+
+        model.receiveRouteDecisions(
+            RouteDecisionFixtures.populatedList(),
+            requestId: model.routeDecisions.pendingRequestId
+        )
+        model.isConnected = false
+        model.requestRouteDecisions(RouteDecisionFilter(), selection: "30d")
+        XCTAssertNil(model.routeDecisions.report)
+        XCTAssertFalse(model.routeDecisions.loading)
+    }
+
+    func testRouteSectionPicksUpNewExecutionsAndNewerDecisions() async throws {
+        let model = ChatViewModel(socketPath: "/tmp/boss-route-live-\(UUID().uuidString).sock")
+        model.isConnected = true
+        model.engine.simulateConnectedForTesting = true
+        var sent: [[String: Any]] = []
+        model.engine.outboundRecorder = { sent.append($0) }
+        defer { model.applyEventForTest(.disconnected); model.engine.outboundRecorder = nil }
+        func count(_ type: String) -> Int { sent.filter { $0["type"] as? String == type }.count }
+        func invalidate() async {
+            model.scheduleRefetch(productID: "product", scope: .executions, flow: .reconnect, itemIDs: ["item"])
+            let settled = await model.waitForRefetchBurstsForTest()
+            XCTAssertTrue(settled)
+        }
+        func reply(_ decisions: [RouteDecision]) {
+            model.applyEventForTest(.executionRouteDecisions(
+                executionId: "execution-0",
+                decisions: decisions,
+                requestId: model.executionRoutes["execution-0"]?.pendingRequestId
+            ))
+        }
+        let execution = ExecutionVM(
+            id: "execution-0", workItemId: "item", kind: "ci_remediation", status: "running",
+            driver: "claude", model: nil, effortLevel: nil, runId: nil, startedAt: nil, endedAt: nil,
+            startedDate: nil, endedDate: nil
+        )
+
+        let token = UUID()
+        model.beginRouteConsumer(workItemId: "item", token: token)
+        XCTAssertTrue(model.hasLiveExecutionsConsumer(taskID: "item"))
+        model.applyEventForTest(.executionsList(taskId: "item", executions: []))
+        XCTAssertEqual(count("get_execution_route_decisions"), 0)
+
+        // An initially empty list gains an execution.
+        await invalidate()
+        XCTAssertEqual(count("list_executions"), 2)
+        model.applyEventForTest(.executionsList(taskId: "item", executions: [execution]))
+        XCTAssertEqual(count("get_execution_route_decisions"), 1)
+
+        // An update while that request is in flight is asked again afterwards.
+        model.applyEventForTest(.executionsList(taskId: "item", executions: [execution]))
+        XCTAssertEqual(count("get_execution_route_decisions"), 1)
+        reply([RouteDecisionFixtures.weighted(id: 1)])
+        XCTAssertEqual(count("get_execution_route_decisions"), 2)
+        reply([RouteDecisionFixtures.weighted(id: 1)])
+
+        // The same execution gains a newer decision; Refresh picks it up.
+        model.refreshWorkItemRoutes(workItemId: "item")
+        model.applyEventForTest(.executionsList(taskId: "item", executions: [execution]))
+        XCTAssertEqual(count("get_execution_route_decisions"), 3)
+        reply([RouteDecisionFixtures.weighted(id: 2), RouteDecisionFixtures.weighted(id: 1)])
+        XCTAssertEqual(model.executionRoutes["execution-0"]?.report?.first?.id, 2)
+
+        model.endRouteConsumer(workItemId: "item", token: token)
+        XCTAssertFalse(model.hasOpenExecutionsConsumer(taskID: "item"))
     }
 
     func testRenderRoutingStates() throws {

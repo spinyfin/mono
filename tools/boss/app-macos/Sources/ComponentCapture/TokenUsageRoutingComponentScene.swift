@@ -10,7 +10,7 @@ enum TokenUsageRoutingComponentScene {
         name: "token-usage-routing",
         summary: "Token Usage window, Routing tab",
         defaultSize: defaultSize,
-        states: ["populated", "empty", "error", "expanded"],
+        states: ["populated", "empty", "error", "expanded", "capped"],
         makeView: { context in
             let model = ComponentCaptureContext.makeDisconnectedModel()
             let captureScene: TokenUsageCaptureScene
@@ -28,7 +28,11 @@ enum TokenUsageRoutingComponentScene {
                 model.routeDecisions.error = "The engine did not answer in time."
                 model.routeDecisions.receivedAt = Date()
             default:
-                model.routeDecisions.report = RouteDecisionFixtures.populatedList()
+                model.routeDecisions.report = context.state == "capped"
+                    ? (1...Int64(RouteFormatter.listLimit)).map {
+                        RouteDecisionFixtures.weighted(id: $0, executionId: "execution-\($0)")
+                    }
+                    : RouteDecisionFixtures.populatedList()
                 model.routeDecisions.receivedAt = Date()
             }
             return AnyView(

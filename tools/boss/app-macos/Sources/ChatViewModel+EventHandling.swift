@@ -1068,6 +1068,7 @@ extension ChatViewModel {
                 executionsByTaskID[taskId] = executions
             }
             executionsLoadFailureByTaskID.removeValue(forKey: taskId)
+            refreshWatchedWorkItemRoutes(workItemId: taskId)
         case .attachmentsList(let taskId, let attachments):
             attachmentsByTaskID[taskId] = attachments
             attachmentsInFlightTaskIDs.remove(taskId)

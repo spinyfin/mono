@@ -61,26 +61,57 @@ final class RouteModelsTests: XCTestCase {
         XCTAssertNil(filled["filter"])
     }
 
-    func testSummaryWaitAndModeLabels() {
-        XCTAssertEqual(
-            RouteFormatter.summaryLine(RouteDecisionFixtures.weighted()),
-            "Codex · gpt-6.1-sol · medium · Weighted"
-        )
-        XCTAssertTrue(RouteFormatter.summaryLine(RouteDecisionFixtures.wait()).hasPrefix("Waiting: quota held until "))
+    func testModeAndDriverLabels() {
         XCTAssertEqual(RouteFormatter.modeLabel("shadow"), "Shadow")
         XCTAssertEqual(RouteFormatter.modeLabel("enforce"), "Enforce")
         XCTAssertEqual(RouteFormatter.modeLabel("enforced"), "Enforce")
         XCTAssertEqual(RouteFormatter.driverLabel("agy-3p"), DriverSlug.agy3p.displayName)
         XCTAssertEqual(RouteFormatter.driverLabel("bedrock"), DriverSlug.bedrock.displayName)
+    }
+
+    func testDifferingChoiceIsWordedByMode() {
+        let shadow = RouteDecisionFixtures.weighted()
+        XCTAssertEqual(RouteFormatter.summaryLine(shadow), "Would choose Codex · gpt-6.1-sol · medium · Weighted")
+        XCTAssertEqual(RouteFormatter.disagreementNote(shadow), "Legacy chose Claude")
         XCTAssertEqual(
-            RouteFormatter.verdictParagraph(RouteDecisionFixtures.weighted()),
-            "Chose Codex (gpt-6.1-sol, medium) because it won the weighted draw among open candidates. Legacy would have used Claude."
-        )
-        XCTAssertEqual(
-            RouteFormatter.disagreementNote(RouteDecisionFixtures.weighted()),
-            "Legacy would have used Claude"
+            RouteFormatter.verdictParagraph(shadow),
+            "The router would have chosen Codex (gpt-6.1-sol, medium) because it won the weighted draw among open candidates. "
+                + "Shadow only: the router did not change the launch. Legacy chose Claude."
         )
         XCTAssertNil(RouteFormatter.disagreementNote(RouteDecisionFixtures.matchingShadow()))
+
+        let enforced = RouteDecisionFixtures.weighted(mode: "enforce")
+        XCTAssertEqual(RouteFormatter.summaryLine(enforced), "Codex · gpt-6.1-sol · medium · Weighted")
+        XCTAssertEqual(RouteFormatter.disagreementNote(enforced), "Legacy would have used Claude")
+        XCTAssertEqual(
+            RouteFormatter.verdictParagraph(enforced),
+            "Chose Codex (gpt-6.1-sol, medium) because it won the weighted draw among open candidates. Legacy would have used Claude."
+        )
+    }
+
+    func testWaitIsWordedByMode() {
+        var shadow = RouteDecisionFixtures.wait()
+        shadow.legacyDriver = "claude"
+        XCTAssertTrue(RouteFormatter.summaryLine(shadow).hasPrefix("Would wait: quota held until "))
+        XCTAssertEqual(RouteFormatter.disagreementNote(shadow), "Legacy chose Claude")
+        let shadowVerdict = RouteFormatter.verdictParagraph(shadow)
+        XCTAssertTrue(shadowVerdict.hasPrefix("Nothing was admissible. The router would have waited: quota held."))
+        XCTAssertTrue(shadowVerdict.hasSuffix("Shadow only: the router did not hold the launch. Legacy chose Claude."))
+
+        var enforced = shadow
+        enforced.mode = "enforce"
+        XCTAssertTrue(RouteFormatter.summaryLine(enforced).hasPrefix("Waiting: quota held until "))
+        XCTAssertNil(RouteFormatter.disagreementNote(enforced))
+        let enforcedVerdict = RouteFormatter.verdictParagraph(enforced)
+        XCTAssertTrue(enforcedVerdict.hasPrefix("Nothing was admissible. Waiting: quota held."))
+        XCTAssertFalse(enforcedVerdict.contains("Shadow"))
+    }
+
+    func testTruncationNoteAppearsOnlyAtTheRequestLimit() {
+        let limit = Int(RouteFormatter.listLimit)
+        let row = RouteDecisionFixtures.weighted()
+        XCTAssertNil(RouteFormatter.disagreementTruncationNote(Array(repeating: row, count: limit - 1)))
+        XCTAssertNotNil(RouteFormatter.disagreementTruncationNote(Array(repeating: row, count: limit)))
     }
 
     func testShadowDisagreementIgnoresEnforceAndUncomparedRows() {
@@ -109,13 +140,35 @@ final class RouteModelsTests: XCTestCase {
         XCTAssertEqual(latest.map(\.id), [2, 3])
     }
 
-    func testWorkItemLineNamesTheExecutionKind() {
-        let line = RouteFormatter.workItemLine(
-            decision: RouteDecisionFixtures.weighted(),
-            kind: "ci_remediation"
+    @MainActor
+    func testWorkItemLineNamesTheExecutionKindAndShadow() throws {
+        let execution = ExecutionVM(
+            id: "execution-0", workItemId: "item", kind: "ci_remediation", status: "completed",
+            driver: "claude", model: nil, effortLevel: nil, runId: nil, startedAt: nil, endedAt: nil,
+            startedDate: nil, endedDate: nil
         )
-        XCTAssertTrue(line.hasPrefix("CI fix: Codex"))
-        XCTAssertTrue(line.contains("Legacy would have used Claude"))
+        func lines(_ decision: RouteDecision) -> [WorkItemRouteLine] {
+            var session = RouteDecisionSessionState()
+            session.report = [decision]
+            return WorkItemRouteLine.lines(executions: [execution], routes: ["execution-0": session])
+        }
+
+        let shadow = try XCTUnwrap(lines(RouteDecisionFixtures.weighted()).first)
+        XCTAssertEqual(shadow.text, "CI fix (shadow, not applied): Would choose Codex · gpt-6.1-sol · medium · Weighted")
+        XCTAssertEqual(shadow.note, "Legacy chose Claude")
+        XCTAssertEqual(
+            WorkItemRouteLine.collapsedSummary([shadow, shadow]),
+            "2 executions · shadow, not applied"
+        )
+
+        let enforced = try XCTUnwrap(lines(RouteDecisionFixtures.weighted(mode: "enforce")).first)
+        XCTAssertEqual(enforced.text, "CI fix: Codex · gpt-6.1-sol · medium · Weighted")
+        XCTAssertEqual(enforced.note, "Legacy would have used Claude")
+        XCTAssertEqual(
+            WorkItemRouteLine.collapsedSummary([shadow, enforced]),
+            "2 executions · 1 shadow, not applied"
+        )
+        XCTAssertEqual(WorkItemRouteLine.collapsedSummary([enforced, enforced]), "2 executions")
         XCTAssertEqual(RouteFormatter.executionKindLabel("chore_implementation"), "Chore")
     }
 }

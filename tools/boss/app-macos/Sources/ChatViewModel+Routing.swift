@@ -1,8 +1,17 @@
 import Foundation
 
 extension ChatViewModel {
-    /// One round trip for the Token Usage Routing tab.
-    func requestRouteDecisions(_ filter: RouteDecisionFilter) {
+    /// One round trip for the Token Usage Routing tab. `selection` names the
+    /// filters and range the user picked; rows of a different selection are
+    /// dropped, while polls and refreshes of the same one keep them.
+    func requestRouteDecisions(_ filter: RouteDecisionFilter, selection: String) {
+        if let previous = routeDecisionsSelection, previous != selection {
+            routeDecisions.invalidatePending(clearingReport: true)
+            routeDecisions.loading = false
+            routeDecisions.error = nil
+            routeDecisions.receivedAt = nil
+        }
+        routeDecisionsSelection = selection
         guard isConnected else { return }
         let requestId = engine.sendListRouteDecisions(filter)
         guard let generation = routeDecisions.beginRequest(requestId: requestId) else {
@@ -17,6 +26,44 @@ extension ChatViewModel {
 
     func receiveRouteDecisions(_ decisions: [RouteDecision], requestId: String?) {
         _ = routeDecisions.receive(decisions, requestId: requestId)
+    }
+
+    // MARK: - Work item route section
+
+    /// A route section for `workItemId` is on screen. It holds a live
+    /// execution consumer, so invalidations refetch the execution list, and
+    /// each list reply re-reads the decisions.
+    func beginRouteConsumer(workItemId: String, token: UUID) {
+        routeConsumerTokensByTaskID[workItemId, default: []].insert(token)
+        beginExecutionsConsumer(taskID: workItemId, token: token)
+        requestWorkItemRoutes(workItemId: workItemId)
+    }
+
+    func endRouteConsumer(workItemId: String, token: UUID) {
+        routeConsumerTokensByTaskID[workItemId]?.remove(token)
+        if routeConsumerTokensByTaskID[workItemId]?.isEmpty == true {
+            routeConsumerTokensByTaskID.removeValue(forKey: workItemId)
+        }
+        endExecutionsConsumer(taskID: workItemId, token: token)
+    }
+
+    /// An execution list arrived: re-read decisions when a route section shows
+    /// it, even if the execution ids are unchanged.
+    func refreshWatchedWorkItemRoutes(workItemId: String) {
+        guard routeConsumerTokensByTaskID[workItemId] != nil else { return }
+        requestWorkItemRoutes(workItemId: workItemId)
+    }
+
+    /// Explicit refresh: re-read the execution list (keeping the shown rows)
+    /// and, through its reply, every decision.
+    func refreshWorkItemRoutes(workItemId: String) {
+        guard isConnected, !executionsInFlightTaskIDs.contains(workItemId) else { return }
+        if executionsByTaskID[workItemId] == nil {
+            loadExecutions(taskId: workItemId)
+        } else {
+            executionsStaleTaskIDs.remove(workItemId)
+            engine.sendListExecutions(taskId: workItemId)
+        }
     }
 
     /// Latest stored decisions for every execution of a work item. Loads the
@@ -39,7 +86,12 @@ extension ChatViewModel {
     func requestExecutionRoutes(executionId: String) {
         guard isConnected else { return }
         var state = executionRoutes[executionId] ?? RouteDecisionSessionState()
-        if state.loading { return }
+        if state.loading {
+            // The reply in flight may predate this update; ask again after it.
+            executionRoutesStale.insert(executionId)
+            return
+        }
+        executionRoutesStale.remove(executionId)
         let requestId = engine.sendGetExecutionRouteDecisions(executionId: executionId)
         let generation = state.beginRequest(requestId: requestId)
         executionRoutes[executionId] = state
@@ -69,6 +121,7 @@ extension ChatViewModel {
         guard let key, var state = executionRoutes[key] else { return }
         if state.receive(decisions, requestId: requestId) {
             executionRoutes[key] = state
+            if executionRoutesStale.contains(key) { requestExecutionRoutes(executionId: key) }
         }
     }
 
