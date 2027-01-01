@@ -305,10 +305,22 @@ struct WorkItemDetailSheet: View {
     private var headerSection: some View {
         Section {
             VStack(alignment: .leading, spacing: 6) {
-                if let shortID = WorkPresentation.shortIDLabel(displayShortID) {
-                    Text(shortID)
-                        .font(.caption.monospacedDigit().weight(.semibold))
-                        .foregroundStyle(.secondary)
+                HStack(spacing: 6) {
+                    if let shortID = WorkPresentation.shortIDLabel(displayShortID) {
+                        Text(shortID)
+                            .font(.caption.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    if displayCard.humanDriven {
+                        StatusBadgeView(
+                            badge: .init(
+                                label: "Your task",
+                                systemImage: "person.fill",
+                                tone: .info
+                            ),
+                            allowsWrapping: false
+                        )
+                    }
                 }
                 Text(displayTitle)
                     .font(.title3.weight(.semibold))

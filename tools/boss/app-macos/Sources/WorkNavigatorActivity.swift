@@ -172,9 +172,20 @@ struct WorkNavigatorActivity: View {
 
     @ViewBuilder
     private var commandRow: some View {
+        let canMarkDone = root.humanDriven && !["done", "archived"].contains(root.status)
         let commands = (projection?.commands ?? []).filter { ["start", "retry", "park", "edit_brief"].contains($0.kind) }
-        if !commands.isEmpty {
+        if canMarkDone || !commands.isEmpty {
             HStack {
+                if canMarkDone {
+                    Button {
+                        model.moveTask(root.id, to: .done)
+                    } label: {
+                        Label("Mark Done", systemImage: "checkmark.circle")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(context.isReadOnly)
+                    .accessibilityIdentifier("navigator-mark-done")
+                }
                 ForEach(commands, id: \.self) { command in
                     Button(command.kind == "edit_brief" ? "Edit brief" : command.kind.capitalized) {
                         model.performNavigatorCommand(command)

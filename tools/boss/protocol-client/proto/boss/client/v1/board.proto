@@ -139,6 +139,8 @@ message NavigatorCard {
   // NAVIGATOR_SECTION_NEEDS_ATTENTION. Ordered oldest asked_at first, then id.
   // Long explanation/evidence text stays on WorkItem.owner_questions.
   repeated OwnerQuestionSummary owner_questions = 14;
+  // True when the work item is performed by a person rather than an agent.
+  bool human_driven = 15;
 }
 message NavigatorActivity {
   string execution_id = 1;

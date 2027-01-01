@@ -6,7 +6,16 @@ use boss_feature_flags::{
     ExperimentSpec, FeatureFlagSpec, FlagDeclaration, FlagKind, RetiredExperiment, RouteTrialSpec,
 };
 
-boss_feature_flags::declare_flags! {}
+boss_feature_flags::declare_flags! {
+    pub const HUMAN_TASK_PLACEMENT: boss_feature_flags::KillSwitch = boss_feature_flags::KillSwitch {
+        name: "human_task_placement",
+        category: "coordinator",
+        description: "Place unfinished, unparked human-driven root tasks with no unfinished dependency in Review > Needs Attention and refuse dragging them to Doing or Backlog. Default on; turn off to restore previous placement and drag behaviour.",
+        default_enabled: true,
+        capability_id: None,
+        added_on: boss_feature_flags::FlagDate::new(2026, 12, 31),
+    };
+}
 
 pub const ENGINE_DECLARATIONS: &[FlagDeclaration] = &[FLAG_DECLARATION, boss_experiments::FLAG_DECLARATION];
 

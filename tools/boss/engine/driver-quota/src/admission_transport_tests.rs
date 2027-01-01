@@ -181,6 +181,9 @@ async fn grok_network_and_deadline_are_distinct_and_reset_is_retained() {
     assert_eq!(report.outcome, AdmissionOutcome::Failed(AdmissionFailure::Network));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
+    // HTTP-date Retry-After is judged against the live clock: a 429 is exhaustion
+    // only when reset is far enough ahead of now (a hardcoded 2027-01-01 date
+    // became a short throttle once that instant passed).
     let reset_at = chrono::Utc::now() + chrono::Duration::days(1);
     let reset_at_epoch_s = reset_at.timestamp();
     let retry_after = reset_at.format("%a, %d %b %Y %H:%M:%S GMT").to_string();

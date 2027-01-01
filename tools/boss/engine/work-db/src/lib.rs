@@ -890,6 +890,7 @@ mod host_reconcile_queries;
 mod host_storage;
 mod host_timing;
 mod human_prerequisite;
+mod human_task_placement;
 mod ideas;
 mod ingress_writer;
 mod insert_helpers;

@@ -128,6 +128,7 @@ fn board_column(task: &Task) -> BoardColumn {
         blocked_reason: task.blocked_reason.clone(),
         merge_queue_state: task.merge_queue_state.clone(),
         has_open_question: task.operator_question.is_some(),
+        is_actionable_human_task: false,
         merge_request_withdrawable: false,
     }
     .position()

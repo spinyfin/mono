@@ -359,7 +359,7 @@ fn local_driver_state() -> (TestServer, tempfile::TempDir) {
     test_server_state_with_flag_registries(flags, vec![spec])
 }
 
-async fn next_event(sink: &Arc<SessionSink>, request_id: &str) -> FrontendEvent {
+pub(super) async fn next_event(sink: &Arc<SessionSink>, request_id: &str) -> FrontendEvent {
     let envelope = tokio::time::timeout(std::time::Duration::from_secs(10), sink.next())
         .await
         .unwrap()

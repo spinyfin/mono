@@ -563,6 +563,10 @@ extension ChatViewModel {
                 guard !rows.isEmpty else { return nil }
                 return rows.map(\.title).joined(separator: ", ")
             }
+            if task.humanDriven, !["done", "archived"].contains(task.status) {
+                let names = cachedGating.filter { $0.kind != .unknown }.map(\.title)
+                return names.isEmpty ? nil : names.joined(separator: ", ")
+            }
             return nil
         }()
         let isAutoBlocked = task.status == "blocked"

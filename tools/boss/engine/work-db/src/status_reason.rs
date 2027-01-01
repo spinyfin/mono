@@ -949,6 +949,58 @@ fn summarize_open_revisions(
         .build()
 }
 
+/// Ids of unfinished, unparked human-driven root tasks with no unfinished
+/// gating dependency (checked against direct and project-level parking via
+/// `parking::parked_task_sql` and dependencies via `deps::gating_prereqs_for`).
+/// Returns an empty set when the `human_task_placement` kill switch is off.
+pub(crate) fn actionable_human_tasks(conn: &Connection, tasks: &[Task], chores: &[Task]) -> Result<HashSet<String>> {
+    if !crate::human_task_placement::enabled(conn)? {
+        return Ok(HashSet::new());
+    }
+    let candidates: Vec<&Task> = tasks
+        .iter()
+        .chain(chores.iter())
+        .filter(|task| {
+            task.human_driven && !task.status.is_terminal() && task.kind != TaskKind::Revision && !task.is_parked()
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let ids: Vec<&str> = candidates.iter().map(|task| task.id.as_str()).collect();
+    let sql = format!(
+        "SELECT t.id FROM tasks t
+         WHERE t.id IN (SELECT value FROM json_each(?1))
+           AND {}",
+        parking::parked_task_sql("t")
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let parked: HashSet<String> = stmt
+        .query_map([id_array(&ids)], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut result = HashSet::new();
+    for task in candidates {
+        if parked.contains(&task.id) {
+            continue;
+        }
+        if deps::gating_prereqs_for(conn, &task.id)?.is_empty() {
+            result.insert(task.id.clone());
+        }
+    }
+    Ok(result)
+}
+
+impl crate::WorkDb {
+    /// Whether `task` is currently an actionable human-driven root task
+    /// (unfinished, unparked directly or via its project, with no unfinished
+    /// gating dependency, and with `human_task_placement` enabled). Shares
+    /// the exact predicate used by the review-section and navigator projections.
+    pub fn is_actionable_human_task(&self, task: &Task) -> Result<bool> {
+        let conn = self.connect()?;
+        Ok(actionable_human_tasks(&conn, std::slice::from_ref(task), &[])?.contains(&task.id))
+    }
+}
+
 /// Attach `blocked_status_summary` on every `status == blocked` card and
 /// `in_progress_revision_status` on every chain-root card with open revisions.
 ///
