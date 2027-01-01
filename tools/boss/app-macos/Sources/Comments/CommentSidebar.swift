@@ -874,6 +874,14 @@ struct ProposedEditCard: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
             }
+            if edit.canAct,
+               let comment = layer.comments.first(where: { $0.threadEntries.contains(where: { $0.id == entryID }) }),
+               let reason = comment.reviseError, !reason.isEmpty
+            {
+                Label(reason, systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if edit.canAct, editing {
                 TextEditor(text: $instruction).frame(minHeight: 80)
                 HStack {

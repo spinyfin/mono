@@ -72,6 +72,7 @@ pub(super) async fn answer_reply(
             "run '{run_id}' is not an answer-agent execution"
         )));
     }
+    let proposed_edit = suppress_disabled_document_proposal(state, &execution.work_item_id, proposed_edit);
     let comment = state
         .work_db
         .apply_answer_agent_reply(run_id, body, proposed_edit, application)?;
@@ -86,6 +87,29 @@ pub(super) async fn answer_reply(
     )
     .await;
     Ok((comment, revision))
+}
+
+/// When `document_answer_proposals` is off, keep the prose document answer and
+/// drop the structured proposal so the card and approve actions never appear.
+fn suppress_disabled_document_proposal(
+    state: &ServerState,
+    comment_id: &str,
+    proposed_edit: Option<boss_protocol::ProposedEditInput>,
+) -> Option<boss_protocol::ProposedEditInput> {
+    let proposal = proposed_edit?;
+    if state.feature_flags.is_enabled(&crate::flags::DOCUMENT_ANSWER_PROPOSALS) {
+        return Some(proposal);
+    }
+    match state.work_db.get_comment(comment_id) {
+        Ok(Some(comment)) if comment.artifact_kind == "pr_doc" => {
+            tracing::info!(
+                comment_id = %comment.id,
+                "document_answer_proposals is off; keeping the prose answer without a stored proposal"
+            );
+            None
+        }
+        _ => Some(proposal),
+    }
 }
 
 /// Record a revision worker's grounded outcome for a guide comment, announce a

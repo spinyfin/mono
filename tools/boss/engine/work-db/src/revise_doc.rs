@@ -7,7 +7,7 @@
 use super::*;
 
 /// Outcome of the guarded batch UPDATE that claims comments for a freshly
-/// created revision/chore. See [`WorkDb::claim_revisable_comments`].
+/// created revision/chore. See [`claim_revisable_comments_in_tx`].
 #[derive(Debug)]
 pub(super) enum ClaimOutcome {
     /// The comments actually claimed by this call's task (may be a subset
@@ -45,6 +45,22 @@ impl WorkDb {
         if input.artifact_kind == "pr_review_guide" {
             return self.revise_guide_pr(input, pr_checker, actor);
         }
+        self.revise_doc_with_approval(input, pr_checker, actor, None)
+    }
+
+    /// Document revision and optional proposal approval share one transaction.
+    pub(crate) fn revise_doc_with_approval(
+        &self,
+        input: ReviseDocInput,
+        pr_checker: &dyn PrStateChecker,
+        actor: &str,
+        approval: Option<(&str, Option<String>)>,
+    ) -> Result<ReviseDocOutcome> {
+        if let Some((entry_id, _)) = &approval
+            && let Some(task_id) = self.approved_proposal_revision(entry_id)?
+        {
+            return Ok(ReviseDocOutcome::AlreadyInFlight { task_id });
+        }
         let Some(owner) = self.resolve_doc_owner(&input.artifact_kind, &input.artifact_id)? else {
             let reason = if input.artifact_kind == "work_item" {
                 "Revisions are not available for task description comments. You can dismiss this comment.".to_owned()
@@ -57,9 +73,21 @@ impl WorkDb {
             return Ok(ReviseDocOutcome::NotApplicable { reason });
         };
 
-        let conn = self.connect()?;
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some((entry_id, instruction)) = &approval {
+            let entry = comment_thread_entries::load_entry(&tx, entry_id)?;
+            if let Some(proposal) = entry.proposed_edit
+                && proposal.state == boss_protocol::ProposedEditState::Approved
+            {
+                return Ok(ReviseDocOutcome::AlreadyInFlight {
+                    task_id: proposal.revision_id.context("approved proposal has no revision")?,
+                });
+            }
+            comment_thread_entries::prepare_approval(&tx, entry_id, instruction.clone())?;
+        }
         let candidates = comments::query_revisable_comments(
-            &conn,
+            &tx,
             &input.artifact_kind,
             &input.artifact_id,
             input.comment_ids.as_deref(),
@@ -68,8 +96,7 @@ impl WorkDb {
             return Ok(ReviseDocOutcome::NoUnresolvedComments);
         }
 
-        let directive = compose_doc_comment_directive(&conn, &input.artifact_id, &candidates);
-        drop(conn);
+        let directive = compose_doc_comment_directive(&tx, &input.artifact_id, &candidates);
         let name = format!(
             "Address {} reviewer comment{}",
             candidates.len(),
@@ -85,9 +112,12 @@ impl WorkDb {
             artifact_kind: Some(input.artifact_kind.clone()),
             artifact_id: Some(input.artifact_id.clone()),
         };
+        let mut pending = PendingEvents::new();
         let (task_id, task_kind, pr_url) = match owner.pr_lifecycle {
             DocOwnerPrLifecycle::Open => {
-                match self.create_revision_with_creation_provenance(
+                match revision_helpers::assert_parent_revisable_and_insert_as_actor(
+                    &mut pending,
+                    &tx,
                     CreateRevisionInput::builder()
                         .parent_task_id(owner.chain_root_id.clone())
                         .description(directive.clone())
@@ -95,7 +125,7 @@ impl WorkDb {
                         .created_via(created_via.clone())
                         // Two racing CommentsReviseDoc calls on the same
                         // artifact produce identical task names; the
-                        // guarded UPDATE in `claim_revisable_comments` is
+                        // guarded UPDATE in `claim_revisable_comments_in_tx` is
                         // the single source of race arbitration
                         // (AlreadyInFlight), so the recent-duplicate guard
                         // must not preempt it here.
@@ -112,8 +142,6 @@ impl WorkDb {
                         .build(),
                     pr_checker,
                     actor,
-                    None,
-                    None,
                     trigger.clone(),
                 ) {
                     Ok(task) => (task.id, "revision".to_owned(), owner.pr_url.clone()),
@@ -127,26 +155,25 @@ impl WorkDb {
                             error = %format!("{err:#}"),
                             "revise_doc: create_revision gate refused; falling through to a chore",
                         );
-                        let task = self.create_doc_comment_chore(&owner, &directive, &name, &created_via, trigger)?;
+                        let task = create_doc_comment_chore_on(&tx, &owner, &directive, &name, &created_via, trigger)?;
                         (task.id, "chore".to_owned(), None)
                     }
                     Err(err) => return Err(err),
                 }
             }
             DocOwnerPrLifecycle::Merged | DocOwnerPrLifecycle::NoPr => {
-                let task = self.create_doc_comment_chore(&owner, &directive, &name, &created_via, trigger)?;
+                let task = create_doc_comment_chore_on(&tx, &owner, &directive, &name, &created_via, trigger)?;
                 (task.id, "chore".to_owned(), None)
             }
         };
 
-        match self.claim_revisable_comments(&candidates, &task_id)? {
+        match claim_revisable_comments_in_tx(&tx, &candidates, &task_id)? {
             ClaimOutcome::Claimed(addressed_comment_ids) => {
                 // Read the exclusions AFTER the claim so the comments this
                 // batch just moved to `in_revision` aren't reported as its
                 // own leftovers.
                 let excluded_comment_ids = {
-                    let conn = self.connect()?;
-                    comments::query_excluded_revisable_comment_ids(&conn, &input.artifact_kind, &input.artifact_id)?
+                    comments::query_excluded_revisable_comment_ids(&tx, &input.artifact_kind, &input.artifact_id)?
                         .into_iter()
                         .filter(|id| !addressed_comment_ids.contains(id))
                         .collect::<Vec<_>>()
@@ -159,6 +186,13 @@ impl WorkDb {
                         "revise_doc: batch excluded comments badged revision whose status disqualified them",
                     );
                 }
+                if let Some((entry_id, _)) = &approval {
+                    let entry = comment_thread_entries::load_entry(&tx, entry_id)?;
+                    let mut proposal = entry.proposed_edit.context("approved answer has no proposal")?;
+                    proposal.revision_id = Some(task_id.clone());
+                    comment_thread_entries::save_proposal(&tx, entry_id, &proposal)?;
+                }
+                commit_and_publish(tx, pending, self.event_bus())?;
                 Ok(ReviseDocOutcome::Created {
                     task_id,
                     task_kind,
@@ -173,53 +207,33 @@ impl WorkDb {
             ClaimOutcome::NoneLeft => Ok(ReviseDocOutcome::NoUnresolvedComments),
         }
     }
+}
 
-    /// Create the general-task (chore) vehicle for the merged/closed/no-PR
-    /// branches of the decision table, inheriting `product_id` from the
-    /// doc's owning task.
-    fn create_doc_comment_chore(
-        &self,
-        owner: &DocOwner,
-        directive: &str,
-        name: &str,
-        created_via: &str,
-        trigger: boss_protocol::CreationTrigger,
-    ) -> Result<Task> {
-        let owner_task = {
-            let conn = self.connect()?;
-            query_task(&conn, &owner.task_id)?
-                .with_context(|| format!("doc owner task not found: {}", owner.task_id))?
-        };
-        self.create_chore_with_creation_provenance(
-            CreateChoreInput::builder()
-                .product_id(owner_task.product_id)
-                .name(name.to_owned())
-                .description(directive.to_owned())
-                .created_via(created_via.to_owned())
-                // See the matching comment on the revision path in
-                // `revise_doc`: the guarded UPDATE in
-                // `claim_revisable_comments` is the single source of race
-                // arbitration, so the recent-duplicate guard must not
-                // preempt it here either.
-                .force_duplicate(true)
-                .build(),
-            boss_protocol::LAST_STATUS_ACTOR_ENGINE,
-            None,
-            None,
-            trigger,
-        )
-    }
-
-    /// The guarded batch UPDATE: claim exactly the still-revisable comments
-    /// among `candidates` for `task_id`. Design §"Concurrency/idempotency" —
-    /// "a racing second call finds nothing left and returns `AlreadyInFlight{task_id}`".
-    fn claim_revisable_comments(&self, candidates: &[WorkComment], task_id: &str) -> Result<ClaimOutcome> {
-        let mut conn = self.connect()?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let outcome = claim_revisable_comments_in_tx(&tx, candidates, task_id)?;
-        tx.commit()?;
-        Ok(outcome)
-    }
+/// Preserve the document revision rule: merged, closed, or missing PRs use a chore.
+fn create_doc_comment_chore_on(
+    conn: &Connection,
+    owner: &DocOwner,
+    directive: &str,
+    name: &str,
+    created_via: &str,
+    trigger: boss_protocol::CreationTrigger,
+) -> Result<Task> {
+    let owner_task =
+        query_task(conn, &owner.task_id)?.with_context(|| format!("doc owner task not found: {}", owner.task_id))?;
+    insert_chore_in_tx_with_creation_provenance(
+        conn,
+        CreateChoreInput::builder()
+            .product_id(owner_task.product_id)
+            .name(name)
+            .description(directive)
+            .created_via(created_via)
+            .force_duplicate(true)
+            .build(),
+        boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+        None,
+        None,
+        trigger,
+    )
 }
 
 /// Guarded batch UPDATE used by both document and guide `[Revise]` paths.
@@ -338,50 +352,60 @@ pub fn push_comment_directive_block(conn: &Connection, out: &mut String, comment
     out.push_str(&comment.body);
     out.push('\n');
 
+    let entries = super::comment_thread_entries::list_comment_thread_entries_on(conn, &comment.id).unwrap_or_default();
+    // Approval assigns the revision id only after this directive is composed
+    // in the same transaction, so an approved proposal with no revision yet
+    // is the one being approved now; earlier approvals are conversation history.
+    let approved_answers: Vec<_> = entries
+        .iter()
+        .filter(|entry| {
+            entry.proposed_edit.as_ref().is_some_and(|edit| {
+                edit.state == boss_protocol::ProposedEditState::Approved && edit.revision_id.is_none()
+            })
+        })
+        .collect();
     // Only a genuinely `replied` run is bridge context. A run the operator
     // stood down by reclassifying the comment (`superseded`) is a question
     // they retracted — feeding its answer into the directive would put a
     // stale answer to a withdrawn question in front of the worker. Guarding
     // on the status rather than on `reply_body` being present keeps that
     // true even if a future terminal state starts carrying a partial body.
+    // Skip the prior-reply block when an approved original answer below is
+    // the same text, so the worker sees the answer once.
     if let Ok(Some(run)) = super::answer_agent_runs::latest_answer_agent_run_for_comment_on(conn, &comment.id)
         && run.status == ANSWER_AGENT_RUN_STATUS_REPLIED
         && let Some(reply) = run.reply_body.as_deref()
+        && !approved_answers.iter().any(|entry| entry.body == reply)
     {
         out.push_str("\nPrior answer-agent reply on this thread (bucket-2 bridge context):\n> ");
         out.push_str(reply);
         out.push('\n');
     }
-    if let Ok(entries) = super::comment_thread_entries::list_comment_thread_entries_on(conn, &comment.id) {
-        for entry in &entries {
-            // Approval assigns the revision id only after this directive is
-            // composed in the same transaction, so an approved proposal with
-            // no revision yet is the one being approved now; earlier approvals
-            // are conversation history.
-            if let Some(edit) = &entry.proposed_edit
-                && edit.state == boss_protocol::ProposedEditState::Approved
-                && edit.revision_id.is_none()
-            {
-                out.push_str(&format!(
-                    "\nApproved proposed edit: {}\nOriginating comment: {} (answer {})\n{}\n",
-                    edit.proposal.title, comment.id, entry.id, edit.proposal.instruction
-                ));
-                for replacement in &edit.proposal.replacements {
-                    out.push_str(&format!(
-                        "\n{}\nOld text:\n{}\nNew text:\n{}\n",
-                        replacement.path, replacement.old_text, replacement.new_text
-                    ));
-                }
-            }
+    for entry in &approved_answers {
+        let Some(edit) = entry.proposed_edit.as_ref() else {
+            continue;
+        };
+        out.push_str(&format!(
+            "\nApproved proposed edit: {}\nOriginating comment: {} (answer {})\n{}\n",
+            edit.proposal.title, comment.id, entry.id, edit.proposal.instruction
+        ));
+        out.push_str("\nOriginal answer:\n");
+        out.push_str(&entry.body);
+        out.push('\n');
+        for replacement in &edit.proposal.replacements {
+            out.push_str(&format!(
+                "\n{}\nOld text:\n{}\nNew text:\n{}\n",
+                replacement.path, replacement.old_text, replacement.new_text
+            ));
         }
-        for entry in entries
-            .iter()
-            .filter(|e| e.entry_kind == THREAD_ENTRY_KIND_OPERATOR_FOLLOWUP)
-        {
-            out.push_str("\nOperator follow-up on this thread:\n> ");
-            out.push_str(&entry.body);
-            out.push('\n');
-        }
+    }
+    for entry in entries
+        .iter()
+        .filter(|e| e.entry_kind == THREAD_ENTRY_KIND_OPERATOR_FOLLOWUP)
+    {
+        out.push_str("\nOperator follow-up on this thread:\n> ");
+        out.push_str(&entry.body);
+        out.push('\n');
     }
     out.push('\n');
 }
@@ -392,7 +416,7 @@ pub(crate) mod tests {
     use crate::{FakePrStateChecker, PrOpenState, WorkDb};
     use boss_protocol::{
         CommentAnchor, CreateCommentInput, CreateProductInput, CreateProjectInput, SetProjectDesignDocInput,
-        THREAD_ENTRY_KIND_ANSWER, THREAD_ENTRY_KIND_OPERATOR_FOLLOWUP, TaskKind, WorkItemPatch,
+        THREAD_ENTRY_KIND_ANSWER, THREAD_ENTRY_KIND_OPERATOR_FOLLOWUP, TaskKind, WorkComment, WorkItemPatch,
     };
     use std::path::PathBuf;
 
@@ -405,6 +429,16 @@ pub(crate) mod tests {
 
     pub(crate) fn open_checker() -> FakePrStateChecker {
         FakePrStateChecker::always(PrOpenState::Open)
+    }
+
+    fn claim_revisable_comments(db: &WorkDb, candidates: &[WorkComment], task_id: &str) -> ClaimOutcome {
+        let mut conn = db.connect().unwrap();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        let outcome = claim_revisable_comments_in_tx(&tx, candidates, task_id).unwrap();
+        tx.commit().unwrap();
+        outcome
     }
 
     /// Stand up a product + project, point the project's design-doc
@@ -794,7 +828,7 @@ pub(crate) mod tests {
         let c1 = make_comment(&db, &artifact_id, "alpha");
         db.set_comment_intent(&c1.id, "revision", 0.9).unwrap();
 
-        // Exercise `claim_revisable_comments` directly with a candidate
+        // Exercise `claim_revisable_comments_in_tx` directly with a candidate
         // list captured while the comment was still `active` (as
         // `revise_doc` would read it), then simulate the loser of a
         // concurrent `CommentsReviseDoc` race: the comment is claimed
@@ -811,7 +845,7 @@ pub(crate) mod tests {
             .unwrap();
         }
 
-        let outcome = db.claim_revisable_comments(&[candidate], "task_loser").unwrap();
+        let outcome = claim_revisable_comments(&db, &[candidate], "task_loser");
         assert!(matches!(
             outcome,
             ClaimOutcome::AlreadyInFlight(task_id) if task_id == winner_task_id
@@ -825,7 +859,7 @@ pub(crate) mod tests {
         let c1 = make_comment(&db, &artifact_id, "alpha");
         db.set_comment_intent(&c1.id, "revision", 0.9).unwrap();
 
-        // Exercise `claim_revisable_comments` directly with a candidate
+        // Exercise `claim_revisable_comments_in_tx` directly with a candidate
         // list captured (as `revise_doc` would) while the comment was
         // still `active`, but the row has since gone non-active out of
         // band, carrying a `revise_task_id` from a prior, already
@@ -842,7 +876,7 @@ pub(crate) mod tests {
             .unwrap();
         }
 
-        let outcome = db.claim_revisable_comments(&[candidate], "task_new").unwrap();
+        let outcome = claim_revisable_comments(&db, &[candidate], "task_new");
         assert!(matches!(outcome, ClaimOutcome::NoneLeft));
     }
 

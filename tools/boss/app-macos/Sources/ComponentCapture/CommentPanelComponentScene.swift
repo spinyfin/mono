@@ -19,6 +19,8 @@ enum CommentPanelComponentScene {
     """
 
     static let supportedStates = [
+        "proposal-before", "proposal-before-multiple", "proposal", "proposal-multiple", "proposal-approved",
+        "proposal-dismissed", "proposal-superseded", "proposal-error", "proposal-editing",
         "in-revision",
         "anchor-lost-in-revision",
         "failed-retry",
@@ -33,6 +35,14 @@ enum CommentPanelComponentScene {
         summary: "Markdown document viewer with expanded comment panel",
         defaultSize: defaultSize,
         states: supportedStates,
+        prepareCapture: { root, context in
+            if context.state == "proposal-editing",
+               !BossDisclosureCapture.pressButton("Edit then approve", in: root)
+            {
+                throw NSError(domain: "CommentPanelCapture", code: 1,
+                              userInfo: [NSLocalizedDescriptionKey: "Could not open the proposal instruction editor"])
+            }
+        },
         makeView: { context in
             let state = context.state ?? "in-revision"
             return AnyView(makeView(state: state, size: context.size))
@@ -118,6 +128,7 @@ enum CommentPanelComponentScene {
     }
 
     private static func fixtureComments(for state: String, artifactId: String) -> [CommentWithThread] {
+        if state.hasPrefix("proposal") { return proposalComments(for: state, artifactId: artifactId) }
         switch state {
         case "empty":
             return []
@@ -255,6 +266,47 @@ enum CommentPanelComponentScene {
                     answerAgentFailed: false
                 ),
             ]
+        }
+    }
+
+    static func proposalComments(for state: String, artifactId: String) -> [CommentWithThread] {
+        let approved = state == "proposal-approved"
+        let proposalState: String
+        switch state {
+        case "proposal-approved": proposalState = "approved"
+        case "proposal-dismissed": proposalState = "dismissed"
+        case "proposal-superseded": proposalState = "superseded"
+        default: proposalState = "proposed"
+        }
+        return (0..<(state.hasSuffix("multiple") ? 2 : 1)).map { index in
+            CommentWithThread(
+                comment: WorkComment(
+                    id: "cmt_proposal_\(index)", artifactId: artifactId,
+                    anchor: CommentAnchor(exact: "Gate cutover per product behind an explicit merge mechanism setting."),
+                    artifactKind: "pr_doc", author: "user:reviewer",
+                    body: "Should this setting also cover the rollout checklist?", createdAt: "1798500000",
+                    status: approved ? "in_revision" : "answered",
+                    intent: approved ? "revision" : "question",
+                    reviseTaskId: approved ? "rev_proposal" : nil,
+                    reviseError: state == "proposal-error" ? "The PR state could not be checked. Try approving again." : nil
+                ),
+                threadEntries: [WireCommentThreadEntry(
+                    id: "answer_proposal_\(index)", commentId: "cmt_proposal_\(index)", entryKind: "answer", author: "engine",
+                    body: "Yes. Update item 2 and the rollout checklist so both require the same product setting.",
+                    reviseTaskId: nil, answerAgentRunId: nil,
+                    proposedEdit: state.hasPrefix("proposal-before") ? nil : AnswerProposedEdit(
+                        proposal: ProposedEditInput(
+                            version: 1, title: "Align cutover and rollout guidance",
+                            instruction: "Update item 2 and the rollout checklist to require the product merge setting before cutover.",
+                            replacements: []
+                        ),
+                        state: proposalState, revisionID: approved ? "rev_proposal" : nil,
+                        revisionStatus: approved ? "in_progress" : nil
+                    ),
+                    createdAt: "1798500001"
+                )],
+                answerAgentRunning: false, answerAgentFailed: false
+            )
         }
     }
 
