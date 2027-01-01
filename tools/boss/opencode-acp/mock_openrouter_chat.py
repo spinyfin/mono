@@ -6,34 +6,7 @@ from pathlib import Path
 import threading
 
 DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash-1214"
-DEFAULT_PROVIDER_POLICY = {
-    "zdr": True,
-    "data_collection": "deny",
-    "only": [
-        "morph/fp8",
-        "doubleword/fp8",
-        "parasail/fp8",
-        "deepinfra/fp8",
-        "cohere/fp8",
-    ],
-    "quantizations": ["fp8"],
-    "allow_fallbacks": True,
-}
 ERGO_MODEL = "amazon/ergo-1.0"
-ERGO_PROVIDER_POLICY = {
-    "zdr": True,
-    "data_collection": "deny",
-    "only": [
-        "reka",
-        "amazon-bedrock/global",
-        "inference-net/mxfp4",
-        "doubleword/mxfp4",
-        "wafer/mxfp4",
-        "morph/fp4",
-    ],
-    "quantizations": ["fp4", "mxfp4", "unknown"],
-    "allow_fallbacks": True,
-}
 DEFAULT_SECRET = "FAKE_OPENROUTER_SECRET"
 
 
@@ -226,16 +199,12 @@ class MockOpenRouter(ThreadingHTTPServer):
         self,
         *,
         model=DEFAULT_MODEL,
-        provider_policy=None,
         expected_secret=DEFAULT_SECRET,
         scenario="contract",
         state_file=None,
     ):
         super().__init__(("127.0.0.1", 0), Handler)
         self.model = model
-        self.provider_policy = (
-            DEFAULT_PROVIDER_POLICY if provider_policy is None else provider_policy
-        )
         self.expected_secret = expected_secret
         self.scenario = scenario
         self.state_file = Path(state_file) if state_file else None
@@ -333,15 +302,27 @@ class Handler(BaseHTTPRequestHandler):
         if "plugins" in body and body["plugins"] is not None:
             errors.append("unexpected plugins override")
         provider = body.get("provider")
-        if self.server.model == ERGO_MODEL and isinstance(provider, dict):
-            # Ergo also carries the preference order, which varies with host
-            # health but always ranks exactly the allowed endpoints.
-            provider = dict(provider)
-            order = provider.pop("order", None)
-            if not isinstance(order, list) or sorted(order) != sorted(self.server.provider_policy["only"]):
-                errors.append(f"unexpected provider order: {order!r}")
-        if provider != self.server.provider_policy:
-            errors.append(f"unexpected provider policy: {body.get('provider')!r}")
+        errors.extend(self._provider_invariants(provider))
+        return errors
+
+    def _provider_invariants(self, provider):
+        """Check the privacy and fallback invariants. Host lists live in the driver."""
+        errors = []
+        if not isinstance(provider, dict):
+            return [f"unexpected provider policy: {provider!r}"]
+        if provider.get("zdr") is not True:
+            errors.append(f"provider.zdr must be true: {provider.get('zdr')!r}")
+        if provider.get("data_collection") != "deny":
+            errors.append(f"provider.data_collection must be deny: {provider.get('data_collection')!r}")
+        only = provider.get("only")
+        if not isinstance(only, list) or not only or not all(isinstance(tag, str) and tag for tag in only):
+            errors.append(f"provider.only must be a non-empty list of tags: {only!r}")
+        elif "order" in provider:
+            order = provider.get("order")
+            if not isinstance(order, list) or sorted(order) != sorted(only):
+                errors.append(f"provider.order must rank exactly provider.only: {order!r}")
+        if provider.get("allow_fallbacks") is not True:
+            errors.append(f"provider.allow_fallbacks must be true: {provider.get('allow_fallbacks')!r}")
         return errors
 
     def do_POST(self):
@@ -639,13 +620,9 @@ if __name__ == "__main__":
     )
     parser.add_argument("--state-file", required=True)
     options = parser.parse_args()
-    if options.model == "ergo":
-        model, policy = ERGO_MODEL, ERGO_PROVIDER_POLICY
-    else:
-        model, policy = DEFAULT_MODEL, DEFAULT_PROVIDER_POLICY
+    model = ERGO_MODEL if options.model == "ergo" else DEFAULT_MODEL
     with MockOpenRouter(
         model=model,
-        provider_policy=policy,
         scenario=options.scenario,
         state_file=options.state_file,
     ) as server:
