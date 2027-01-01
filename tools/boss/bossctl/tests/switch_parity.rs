@@ -1,6 +1,7 @@
-//! Verify switched `bossctl` commands produce identical output with
-//! `client_operator_api` on and off against one fixture, and never fall back
-//! to `state.db` or the legacy socket on `UNIMPLEMENTED` or a missing API socket.
+//! Verify API-backed `bossctl` commands succeed through the engine API, never
+//! fall back to `state.db` or the legacy socket on `UNIMPLEMENTED` or a missing
+//! API socket, and print the flag and re-enable command (exiting 1) if an older
+//! engine reports an operation disabled by a flag.
 
 use std::path::{Path, PathBuf};
 
@@ -191,7 +192,7 @@ async fn run_bossctl(frontend_socket: &Path, state_root: &Path, task_id: &str, j
 }
 
 #[tokio::test]
-async fn project_plan_output_matches_with_switch_on_and_off() {
+async fn project_plan_output_goes_through_the_api() {
     let dir = tempfile::tempdir().unwrap();
     let fx = seed_fixture(dir.path());
     let engine = Engine::start(dir.path(), fx.db).await;
@@ -202,39 +203,18 @@ async fn project_plan_output_matches_with_switch_on_and_off() {
         (fx.without_plan.as_str(), false),
         (fx.without_plan.as_str(), true),
     ] {
-        engine.set_switch(true);
-        let reads_before_on = engine.reads();
-        let on = run_bossctl(&engine.frontend, dir.path(), task_id, json).await;
-        assert!(
-            on.status.success(),
-            "on stderr: {}",
-            String::from_utf8_lossy(&on.stderr)
-        );
-        assert_eq!(engine.reads(), reads_before_on + 1);
-
-        engine.set_switch(false);
-        let reads_before_off = engine.reads();
-        let off = run_bossctl(&engine.frontend, dir.path(), task_id, json).await;
-        assert!(
-            off.status.success(),
-            "off stderr: {}",
-            String::from_utf8_lossy(&off.stderr)
-        );
-        assert_eq!(engine.reads(), reads_before_off, "the kill switch must refuse the call");
-
-        assert_eq!(on.status.code(), off.status.code());
-        assert_eq!(
-            String::from_utf8_lossy(&on.stdout),
-            String::from_utf8_lossy(&off.stdout),
-            "stdout mismatch for task_id={task_id} json={json}"
-        );
+        let reads_before = engine.reads();
+        let out = run_bossctl(&engine.frontend, dir.path(), task_id, json).await;
+        assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(engine.reads(), reads_before + 1);
+        assert!(!out.stdout.is_empty());
     }
 
     engine.stop().await;
 }
 
 #[tokio::test]
-async fn project_plan_unresolvable_id_matches_with_switch_on_and_off() {
+async fn project_plan_unresolvable_id_fails_through_the_api() {
     let dir = tempfile::tempdir().unwrap();
     let fx = seed_fixture(dir.path());
     let engine = Engine::start(dir.path(), fx.db).await;
@@ -244,31 +224,18 @@ async fn project_plan_unresolvable_id_matches_with_switch_on_and_off() {
         ("", "invalid design_task_id"),
     ] {
         for json in [false, true] {
-            engine.set_switch(true);
-            let on = run_bossctl(&engine.frontend, dir.path(), id, json).await;
+            let out = run_bossctl(&engine.frontend, dir.path(), id, json).await;
             assert!(
-                !on.status.success(),
-                "on stderr: {}",
-                String::from_utf8_lossy(&on.stderr)
+                !out.status.success(),
+                "stderr: {}",
+                String::from_utf8_lossy(&out.stderr)
             );
-            assert!(on.stdout.is_empty());
+            assert!(out.stdout.is_empty());
             assert!(
-                String::from_utf8_lossy(&on.stderr).contains(expected),
-                "on stderr: {}",
-                String::from_utf8_lossy(&on.stderr)
+                String::from_utf8_lossy(&out.stderr).contains(expected),
+                "stderr: {}",
+                String::from_utf8_lossy(&out.stderr)
             );
-
-            engine.set_switch(false);
-            let off = run_bossctl(&engine.frontend, dir.path(), id, json).await;
-            assert!(
-                !off.status.success(),
-                "off stderr: {}",
-                String::from_utf8_lossy(&off.stderr)
-            );
-            assert!(off.stdout.is_empty());
-
-            assert_eq!(on.status.code(), off.status.code());
-            assert_eq!(on.stderr, off.stderr, "stderr mismatch for id={id:?} json={json}");
         }
     }
 
@@ -276,7 +243,7 @@ async fn project_plan_unresolvable_id_matches_with_switch_on_and_off() {
 }
 
 #[tokio::test]
-async fn executions_proposals_attachments_and_transcript_match_with_switch_on_and_off() {
+async fn executions_proposals_attachments_and_transcript_go_through_the_api() {
     let dir = tempfile::tempdir().unwrap();
     let fx = seed_fixture(dir.path());
     let engine = Engine::start(dir.path(), fx.db).await;
@@ -339,36 +306,14 @@ async fn executions_proposals_attachments_and_transcript_match_with_switch_on_an
         let mut full = vec!["--socket-path", socket];
         full.extend(case.iter().map(String::as_str));
 
-        engine.set_switch(true);
-        let reads_before_on = engine.reads();
-        let on = bossctl(&full, &[]).await;
+        let reads_before = engine.reads();
+        let out = bossctl(&full, &[]).await;
         assert!(
-            on.status.success(),
-            "{case:?} on stderr: {}",
-            String::from_utf8_lossy(&on.stderr)
+            out.status.success(),
+            "{case:?} stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
         );
-        assert_eq!(engine.reads(), reads_before_on + 1, "{case:?} must hit gRPC handler");
-
-        engine.set_switch(false);
-        let reads_before_off = engine.reads();
-        let off = bossctl(&full, &[]).await;
-        assert!(
-            off.status.success(),
-            "{case:?} off stderr: {}",
-            String::from_utf8_lossy(&off.stderr)
-        );
-        assert_eq!(
-            engine.reads(),
-            reads_before_off,
-            "{case:?} must bypass gRPC handler when switch off"
-        );
-
-        assert_eq!(on.status.code(), off.status.code(), "{case:?}");
-        assert_eq!(
-            String::from_utf8_lossy(&on.stdout),
-            String::from_utf8_lossy(&off.stdout),
-            "stdout mismatch for {case:?}"
-        );
+        assert_eq!(engine.reads(), reads_before + 1, "{case:?} must hit gRPC handler");
     }
 
     let transcript_cases: Vec<Vec<&str>> = vec![
@@ -416,47 +361,19 @@ async fn executions_proposals_attachments_and_transcript_match_with_switch_on_an
         let mut full = vec!["--socket-path", socket];
         full.extend(case.iter().copied());
 
-        engine.set_switch(true);
-        let reads_before_on = engine.reads();
-        let legacy_before_on = engine.legacy_transcripts();
-        let on = bossctl(&full, &[]).await;
+        let reads_before = engine.reads();
+        let legacy_before = engine.legacy_transcripts();
+        let out = bossctl(&full, &[]).await;
         assert!(
-            on.status.success(),
-            "{case:?} on stderr: {}",
-            String::from_utf8_lossy(&on.stderr)
+            out.status.success(),
+            "{case:?} stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
         );
-        assert_eq!(engine.reads(), reads_before_on + 1, "{case:?} must hit gRPC handler");
+        assert_eq!(engine.reads(), reads_before + 1, "{case:?} must hit gRPC handler");
         assert_eq!(
             engine.legacy_transcripts(),
-            legacy_before_on,
+            legacy_before,
             "{case:?} must not use legacy TailRunTranscript"
-        );
-
-        engine.set_switch(false);
-        let reads_before_off = engine.reads();
-        let legacy_before_off = engine.legacy_transcripts();
-        let off = bossctl(&full, &[]).await;
-        assert!(
-            off.status.success(),
-            "{case:?} off stderr: {}",
-            String::from_utf8_lossy(&off.stderr)
-        );
-        assert_eq!(
-            engine.reads(),
-            reads_before_off,
-            "{case:?} must bypass gRPC handler when switch off"
-        );
-        assert_eq!(
-            engine.legacy_transcripts(),
-            legacy_before_off + 1,
-            "{case:?} must use legacy TailRunTranscript when switch off"
-        );
-
-        assert_eq!(on.status.code(), off.status.code(), "{case:?}");
-        assert_eq!(
-            String::from_utf8_lossy(&on.stdout),
-            String::from_utf8_lossy(&off.stdout),
-            "stdout mismatch for {case:?}"
         );
     }
 
@@ -551,16 +468,13 @@ async fn socket_and_state_overrides_select_one_engine_or_are_refused() {
     ]
     .concat();
     let database_conflict = [["--socket-path", socket].as_slice(), &command].concat();
-    for on in [true, false] {
-        engine.set_switch(on);
-        for (args, env) in [
-            (&flags_conflict, None),
-            (&database_conflict, Some(("BOSS_DB_PATH", other_db.as_path()))),
-        ] {
-            let output = bossctl(args, env.as_slice()).await;
-            assert!(!output.status.success() && output.stdout.is_empty());
-            assert!(stderr(&output).contains("conflicting targets"), "{}", stderr(&output));
-        }
+    for (args, env) in [
+        (&flags_conflict, None),
+        (&database_conflict, Some(("BOSS_DB_PATH", other_db.as_path()))),
+    ] {
+        let output = bossctl(args, env.as_slice()).await;
+        assert!(!output.status.success() && output.stdout.is_empty());
+        assert!(stderr(&output).contains("conflicting targets"), "{}", stderr(&output));
     }
     assert_eq!(engine.reads(), 2, "a refused command must not reach the engine");
 
@@ -628,25 +542,19 @@ async fn run_read(dir: &Path, command: &[&str], json: bool) -> std::process::Out
     bossctl(&args, &[]).await
 }
 
-/// Require the same stdout, stderr and exit code with the switch on and off,
-/// for both output forms, and that only the switch-on run reaches the engine.
-async fn assert_parity(engine: &Engine, dir: &Path, command: &[&str], succeeds: bool) {
+/// Require the command to run against the engine API for both output forms.
+async fn assert_api_read(engine: &Engine, dir: &Path, command: &[&str], succeeds: bool) {
     for json in [false, true] {
-        engine.set_switch(true);
-        let before_on = engine.reads();
-        let on = run_read(dir, command, json).await;
-        assert!(engine.reads() > before_on, "{command:?} did not reach the engine");
-
-        engine.set_switch(false);
-        let before_off = engine.reads();
-        let off = run_read(dir, command, json).await;
-        assert_eq!(engine.reads(), before_off, "the kill switch must refuse {command:?}");
-
+        let before = engine.reads();
+        let output = run_read(dir, command, json).await;
+        assert!(engine.reads() > before, "{command:?} did not reach the engine");
         let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
-        assert_eq!(on.status.success(), succeeds, "{command:?}: {}", text(&on.stderr));
-        assert_eq!(on.status.code(), off.status.code(), "{command:?} json={json}");
-        assert_eq!(text(&on.stdout), text(&off.stdout), "stdout of {command:?} json={json}");
-        assert_eq!(text(&on.stderr), text(&off.stderr), "stderr of {command:?} json={json}");
+        assert_eq!(
+            output.status.success(),
+            succeeds,
+            "{command:?} json={json}: {}",
+            text(&output.stderr)
+        );
     }
 }
 
@@ -702,32 +610,32 @@ async fn comments_list_keeps_its_recorded_output() {
 }
 
 #[tokio::test]
-async fn review_show_is_the_same_with_the_switch_on_and_off() {
+async fn review_show_goes_through_the_api() {
     let dir = tempfile::tempdir().unwrap();
     let (engine, fixture) = review_engine(dir.path()).await;
     let task = fixture.task_id.as_str();
-    assert_parity(&engine, dir.path(), &["review", "show", task], true).await;
+    assert_api_read(&engine, dir.path(), &["review", "show", task], true).await;
     for unknown in ["task_missing", "typo"] {
-        assert_parity(&engine, dir.path(), &["review", "show", unknown], false).await;
+        assert_api_read(&engine, dir.path(), &["review", "show", unknown], false).await;
     }
     engine.stop().await;
 }
 
 #[tokio::test]
-async fn review_batches_is_the_same_with_the_switch_on_and_off() {
+async fn review_batches_goes_through_the_api() {
     let dir = tempfile::tempdir().unwrap();
     let (engine, fixture) = review_engine(dir.path()).await;
     let task = fixture.task_id.as_str();
-    assert_parity(&engine, dir.path(), &["review", "batches", task], true).await;
-    assert_parity(&engine, dir.path(), &["review", "batches", task, "--reports"], true).await;
+    assert_api_read(&engine, dir.path(), &["review", "batches", task], true).await;
+    assert_api_read(&engine, dir.path(), &["review", "batches", task, "--reports"], true).await;
     for unknown in ["task_missing", "typo"] {
-        assert_parity(&engine, dir.path(), &["review", "batches", unknown], false).await;
+        assert_api_read(&engine, dir.path(), &["review", "batches", unknown], false).await;
     }
     engine.stop().await;
 }
 
 #[tokio::test]
-async fn review_report_is_the_same_with_the_switch_on_and_off() {
+async fn review_report_goes_through_the_api() {
     let dir = tempfile::tempdir().unwrap();
     let (engine, fixture) = review_engine(dir.path()).await;
     for (id, succeeds) in [
@@ -737,22 +645,22 @@ async fn review_report_is_the_same_with_the_switch_on_and_off() {
         (fixture.blocked_proposal_id.as_str(), false),
         ("typo", false),
     ] {
-        assert_parity(&engine, dir.path(), &["review", "report", id], succeeds).await;
+        assert_api_read(&engine, dir.path(), &["review", "report", id], succeeds).await;
     }
     engine.stop().await;
 }
 
 #[tokio::test]
-async fn review_live_batches_is_the_same_with_the_switch_on_and_off() {
+async fn review_live_batches_goes_through_the_api() {
     let dir = tempfile::tempdir().unwrap();
     let (engine, _fixture) = review_engine(dir.path()).await;
-    assert_parity(&engine, dir.path(), &["review", "live-batches"], true).await;
-    assert_parity(&engine, dir.path(), &["review", "live-batches", "--reports"], true).await;
+    assert_api_read(&engine, dir.path(), &["review", "live-batches"], true).await;
+    assert_api_read(&engine, dir.path(), &["review", "live-batches", "--reports"], true).await;
     engine.stop().await;
 }
 
 #[tokio::test]
-async fn review_stats_is_the_same_with_the_switch_on_and_off() {
+async fn review_stats_goes_through_the_api() {
     let dir = tempfile::tempdir().unwrap();
     let (engine, _fixture) = review_engine(dir.path()).await;
     for args in [
@@ -762,13 +670,13 @@ async fn review_stats_is_the_same_with_the_switch_on_and_off() {
         &["--since", "1700000750", "--until", "1700000900"],
     ] {
         let command = [&["review", "stats"][..], args].concat();
-        assert_parity(&engine, dir.path(), &command, true).await;
+        assert_api_read(&engine, dir.path(), &command, true).await;
     }
     engine.stop().await;
 }
 
 #[tokio::test]
-async fn comments_list_is_the_same_with_the_switch_on_and_off() {
+async fn comments_list_goes_through_the_api() {
     let dir = tempfile::tempdir().unwrap();
     let (engine, fixture) = review_engine(dir.path()).await;
     for args in [
@@ -782,13 +690,13 @@ async fn comments_list_is_the_same_with_the_switch_on_and_off() {
         &["--awaiting-answer", "--older-than", "1h"],
     ] {
         let command = [&["comments", "list"][..], args].concat();
-        assert_parity(&engine, dir.path(), &command, true).await;
+        assert_api_read(&engine, dir.path(), &command, true).await;
     }
     engine.stop().await;
 }
 
 #[tokio::test]
-async fn comments_show_is_the_same_with_the_switch_on_and_off() {
+async fn comments_show_goes_through_the_api() {
     let dir = tempfile::tempdir().unwrap();
     let (engine, fixture) = review_engine(dir.path()).await;
     for (id, succeeds) in [
@@ -796,13 +704,13 @@ async fn comments_show_is_the_same_with_the_switch_on_and_off() {
         (fixture.resolved_comment_id.as_str(), true),
         ("typo", false),
     ] {
-        assert_parity(&engine, dir.path(), &["comments", "show", id], succeeds).await;
+        assert_api_read(&engine, dir.path(), &["comments", "show", id], succeeds).await;
     }
     engine.stop().await;
 }
 
 #[tokio::test]
-async fn comments_runs_is_the_same_with_the_switch_on_and_off() {
+async fn comments_runs_goes_through_the_api() {
     let dir = tempfile::tempdir().unwrap();
     let (engine, fixture) = review_engine(dir.path()).await;
     for (id, succeeds) in [
@@ -810,7 +718,7 @@ async fn comments_runs_is_the_same_with_the_switch_on_and_off() {
         (fixture.resolved_comment_id.as_str(), true),
         ("typo", false),
     ] {
-        assert_parity(&engine, dir.path(), &["comments", "runs", id], succeeds).await;
+        assert_api_read(&engine, dir.path(), &["comments", "runs", id], succeeds).await;
     }
     engine.stop().await;
 }
@@ -1010,26 +918,8 @@ async fn run_cli(frontend: &Path, args: &[&str], json: bool) -> std::process::Ou
     bossctl(&all, &[]).await
 }
 
-fn normalized_json(output: &std::process::Output, drop: &[&str]) -> String {
-    let mut value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    if let Some(object) = value.as_object_mut() {
-        for key in drop {
-            object.remove(*key);
-        }
-    }
-    value.to_string()
-}
-
-fn normalized_host_text(output: &std::process::Output) -> String {
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter(|line| !line.starts_with("Host load — latest sample"))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 #[tokio::test]
-async fn stored_metrics_and_usage_reads_match_with_switch_on_and_off() {
+async fn stored_metrics_and_usage_reads_go_through_the_api() {
     let dir = tempfile::tempdir().unwrap();
     let db = WorkDb::open(dir.path().join("state.db")).unwrap();
     seed_stored_metrics(&db);
@@ -1046,36 +936,23 @@ async fn stored_metrics_and_usage_reads_match_with_switch_on_and_off() {
     ];
     for command in commands {
         for json in [false, true] {
-            let mut outputs = Vec::new();
-            for on in [true, false] {
-                engine.set_switch(on);
-                let before = engine.reads();
-                let mut args = command.to_vec();
-                args.extend(["--state-root", dir.path().to_str().unwrap()]);
-                let output = run_cli(&engine.frontend, &args, json).await;
-                assert!(
-                    output.status.success(),
-                    "{command:?} json={json} on={on}: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-                assert_eq!(engine.reads(), before + usize::from(on), "{command:?}");
-                let normalized = match *command {
-                    ["metrics", "github"] if json => normalized_json(&output, &["since_epoch_ms"]),
-                    ["metrics", "github"] => String::from_utf8_lossy(&output.stdout).into_owned(),
-                    ["metrics", "host"] if json => normalized_json(&output, &["window", "current_age_ms"]),
-                    ["metrics", "host"] => normalized_host_text(&output),
-                    _ => String::from_utf8_lossy(&output.stdout).into_owned(),
-                };
-                outputs.push(normalized);
-            }
-            assert_eq!(outputs[0], outputs[1], "{command:?} json={json}");
+            let before = engine.reads();
+            let mut args = command.to_vec();
+            args.extend(["--state-root", dir.path().to_str().unwrap()]);
+            let output = run_cli(&engine.frontend, &args, json).await;
+            assert!(
+                output.status.success(),
+                "{command:?} json={json}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(engine.reads(), before + 1, "{command:?}");
         }
     }
     engine.stop().await;
 }
 
 #[tokio::test]
-async fn live_metrics_and_reset_match_with_switch_on_and_off() {
+async fn live_metrics_and_reset_go_through_the_api() {
     let dir = tempfile::tempdir().unwrap();
     let db = WorkDb::open(dir.path().join("state.db")).unwrap();
     seed_stored_metrics(&db);
@@ -1088,27 +965,21 @@ async fn live_metrics_and_reset_match_with_switch_on_and_off() {
         &["metrics", "reset", "--all"][..],
     ] {
         for json in [false, true] {
-            let mut outputs = Vec::new();
-            for on in [true, false] {
-                seed_stored_metrics(&db);
-                seed_live_metrics(&engine);
-                engine.set_switch(on);
-                let output = run_cli(&engine.frontend, command, json).await;
-                assert!(
-                    output.status.success(),
-                    "{command:?} json={json} on={on}: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-                outputs.push(String::from_utf8_lossy(&output.stdout).into_owned());
-            }
-            assert_eq!(outputs[0], outputs[1], "{command:?} json={json}");
+            seed_stored_metrics(&db);
+            seed_live_metrics(&engine);
+            let output = run_cli(&engine.frontend, command, json).await;
+            assert!(
+                output.status.success(),
+                "{command:?} json={json}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
         }
     }
     engine.stop().await;
 }
 
 #[tokio::test]
-async fn live_metrics_show_ignores_boss_db_path_with_switch_on_and_off() {
+async fn live_metrics_show_ignores_boss_db_path() {
     let dir = tempfile::tempdir().unwrap();
     let other_dir = tempfile::tempdir().unwrap();
     let db = WorkDb::open(dir.path().join("state.db")).unwrap();
@@ -1116,36 +987,26 @@ async fn live_metrics_show_ignores_boss_db_path_with_switch_on_and_off() {
     let _other = WorkDb::open(other_db.clone()).unwrap();
     let engine = Engine::start(dir.path(), db.clone()).await;
 
-    let mut outputs = Vec::new();
-    for on in [true, false] {
-        seed_live_metrics(&engine);
-        engine.set_switch(on);
-        let output = bossctl(
-            &[
-                "--socket-path",
-                engine.frontend.to_str().unwrap(),
-                "--json",
-                "metrics",
-                "show",
-                "--live",
-                "demo.counter",
-            ],
-            &[("BOSS_DB_PATH", other_db.as_path())],
-        )
-        .await;
-        assert!(
-            output.status.success(),
-            "on={on}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        outputs.push(String::from_utf8_lossy(&output.stdout).into_owned());
-    }
-    assert_eq!(outputs[0], outputs[1]);
+    seed_live_metrics(&engine);
+    let output = bossctl(
+        &[
+            "--socket-path",
+            engine.frontend.to_str().unwrap(),
+            "--json",
+            "metrics",
+            "show",
+            "--live",
+            "demo.counter",
+        ],
+        &[("BOSS_DB_PATH", other_db.as_path())],
+    )
+    .await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     engine.stop().await;
 }
 
 #[tokio::test]
-async fn prune_and_sweeps_match_with_either_switch_off() {
+async fn prune_and_sweeps_go_through_the_api() {
     let dir = tempfile::tempdir().unwrap();
     let db = WorkDb::open(dir.path().join("state.db")).unwrap();
     seed_old_execution(&db, "prune");
@@ -1161,8 +1022,6 @@ async fn prune_and_sweeps_match_with_either_switch_off() {
     ];
     for command in commands {
         for json in [false, true] {
-            engine.set_switch(true);
-            engine.set_retention_switch(true);
             let before = engine.retention_calls.lock().unwrap().len();
             let mut args = command.to_vec();
             args.extend(["--state-root", dir.path().to_str().unwrap()]);
@@ -1187,28 +1046,6 @@ async fn prune_and_sweeps_match_with_either_switch_off() {
                         "{command:?}: {field} must count the seeded data: {report}"
                     );
                 }
-            }
-
-            for off_switch in ["client_operator_api", "operator_retention_pass"] {
-                engine.set_switch(true);
-                engine.set_retention_switch(true);
-                match off_switch {
-                    "client_operator_api" => engine.set_switch(false),
-                    _ => engine.set_retention_switch(false),
-                }
-                let before = engine.retention_calls.lock().unwrap().len();
-                let off = run_cli(&engine.frontend, &args, json).await;
-                assert!(
-                    off.status.success(),
-                    "{command:?} json={json} off={off_switch}: {}",
-                    String::from_utf8_lossy(&off.stderr)
-                );
-                assert_eq!(engine.retention_calls.lock().unwrap().len(), before);
-                assert_eq!(
-                    String::from_utf8_lossy(&on.stdout),
-                    String::from_utf8_lossy(&off.stdout),
-                    "{command:?} json={json} off={off_switch}"
-                );
             }
         }
     }
@@ -1252,7 +1089,7 @@ async fn metrics_and_retention_commands_never_fall_back_when_the_api_is_missing(
 }
 
 #[tokio::test]
-async fn large_transcript_over_4mib_and_over_frame_limit_matches_with_switch_on_and_off() {
+async fn large_transcript_over_4mib_and_over_frame_limit_goes_through_the_api() {
     let dir = tempfile::tempdir().unwrap();
     let fx = seed_fixture(dir.path());
     let engine = Engine::start(dir.path(), fx.db).await;
@@ -1264,42 +1101,107 @@ async fn large_transcript_over_4mib_and_over_frame_limit_matches_with_switch_on_
     ] {
         let args = ["--socket-path", socket, "agents", "transcript", run_id, "--lines", "0"];
 
-        engine.set_switch(true);
-        let reads_before_on = engine.reads();
-        let legacy_before_on = engine.legacy_transcripts();
-        let on = bossctl(&args, &[]).await;
+        let reads_before = engine.reads();
+        let legacy_before = engine.legacy_transcripts();
+        let out = bossctl(&args, &[]).await;
         assert!(
-            on.status.success(),
-            "{run_id} on stderr: {}",
-            String::from_utf8_lossy(&on.stderr)
+            out.status.success(),
+            "{run_id} stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
         );
-        let grpc_calls = engine.reads() - reads_before_on;
+        let grpc_calls = engine.reads() - reads_before;
         assert!(
             grpc_calls >= min_grpc_calls,
             "{run_id} expected at least {min_grpc_calls} gRPC calls, got {grpc_calls}"
         );
-        assert_eq!(engine.legacy_transcripts(), legacy_before_on);
+        assert_eq!(engine.legacy_transcripts(), legacy_before);
         assert!(
-            on.stdout.len() > min_bytes,
+            out.stdout.len() > min_bytes,
             "{run_id} expected > {min_bytes} bytes, got {}",
-            on.stdout.len()
+            out.stdout.len()
         );
-
-        engine.set_switch(false);
-        let reads_before_off = engine.reads();
-        let legacy_before_off = engine.legacy_transcripts();
-        let off = bossctl(&args, &[]).await;
-        assert!(
-            off.status.success(),
-            "{run_id} off stderr: {}",
-            String::from_utf8_lossy(&off.stderr)
-        );
-        assert_eq!(engine.reads(), reads_before_off);
-        assert_eq!(engine.legacy_transcripts(), legacy_before_off + 1);
-
-        assert_eq!(on.stdout.len(), off.stdout.len(), "{run_id} length mismatch");
-        assert_eq!(on.stdout, off.stdout, "{run_id} content mismatch");
     }
 
     engine.stop().await;
+}
+
+#[tokio::test]
+async fn disabled_flag_from_older_engine_exits_1_and_names_flag_and_reenable_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let frontend = dir.path().join("engine.sock");
+    let grpc = dir.path().join("engine.grpc.sock");
+    let frontend_task = bind_dummy_frontend(&frontend).await;
+
+    let cases: &[(&[&str], &str)] = &[
+        (&["review", "show", "task_1"], "client_operator_api"),
+        (&["comments", "list"], "client_operator_api"),
+        (&["work", "executions", "task_1"], "client_operator_api"),
+        (&["work", "proposals", "list"], "client_operator_api"),
+        (&["work", "project-plan", "task_1"], "client_operator_api"),
+        (&["attachments", "list"], "client_operator_api"),
+        (&["hosts", "list"], "client_operator_api"),
+        (
+            &["hosts", "add", "h1", "--ssh-target", "user@h1"],
+            "operator_host_provisioning",
+        ),
+        (&["metrics", "list"], "client_operator_api"),
+        (&["executions", "prune", "--dry-run"], "operator_retention_pass"),
+    ];
+
+    for (command, flag) in cases {
+        let listener = tokio::net::UnixListener::bind(&grpc).unwrap();
+        let flag_name = (*flag).to_owned();
+        macro_rules! stub_service {
+            ($name:ident, $svc:literal) => {{
+                #[derive(Clone)]
+                struct $name(String);
+                impl tonic::server::NamedService for $name {
+                    const NAME: &'static str = $svc;
+                }
+                impl tower::Service<tonic::codegen::http::Request<tonic::body::BoxBody>> for $name {
+                    type Response = tonic::codegen::http::Response<tonic::body::BoxBody>;
+                    type Error = std::convert::Infallible;
+                    type Future = std::pin::Pin<
+                        Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>,
+                    >;
+                    fn poll_ready(
+                        &mut self,
+                        _cx: &mut std::task::Context<'_>,
+                    ) -> std::task::Poll<Result<(), Self::Error>> {
+                        std::task::Poll::Ready(Ok(()))
+                    }
+                    fn call(&mut self, _req: tonic::codegen::http::Request<tonic::body::BoxBody>) -> Self::Future {
+                        let status = boss_client_grpc::disabled_by_flag_status(&self.0);
+                        Box::pin(async move { Ok(status.into_http()) })
+                    }
+                }
+                $name(flag_name.clone())
+            }};
+        }
+        let server = tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(stub_service!(MergeReviewStub, "boss.client.v1.MergeReviewService"))
+                .add_service(stub_service!(AttentionStub, "boss.client.v1.AttentionService"))
+                .add_service(stub_service!(RunsStub, "boss.client.v1.RunsService"))
+                .add_service(stub_service!(WorkCatalogStub, "boss.client.v1.WorkCatalogService"))
+                .add_service(stub_service!(BoardStub, "boss.client.v1.BoardService"))
+                .add_service(stub_service!(SettingsStub, "boss.client.v1.SettingsService"))
+                .serve_with_incoming(UnixListenerStream::new(listener)),
+        );
+        let mut args = vec!["--socket-path", frontend.to_str().unwrap()];
+        args.extend_from_slice(command);
+        let out = bossctl(&args, &[]).await;
+        server.abort();
+        let _ = std::fs::remove_file(&grpc);
+        assert_eq!(out.status.code(), Some(1), "{command:?}");
+        assert!(out.stdout.is_empty(), "{command:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(flag), "{command:?}: {stderr}");
+        assert!(
+            stderr.contains(&format!("bossctl flags set {flag} on")),
+            "{command:?}: {stderr}"
+        );
+    }
+
+    frontend_task.abort();
 }

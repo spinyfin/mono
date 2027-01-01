@@ -5,7 +5,6 @@ use std::fmt::Display;
 use std::sync::Arc;
 
 use boss_client_grpc::{AuthMode, LocalAccess, MethodPolicy};
-use boss_feature_flags::CLIENT_OPERATOR_API_FLAG;
 use boss_protocol::CoordinatorAccess;
 use boss_work_db::WorkDb;
 use tonic::{Response, Status};
@@ -22,7 +21,7 @@ pub(crate) const fn read_policy(path: &'static str) -> MethodPolicy {
             access: CoordinatorAccess::Allow,
             is_read: true,
         },
-        kill_switch: Some(CLIENT_OPERATOR_API_FLAG),
+        kill_switch: None,
     }
 }
 

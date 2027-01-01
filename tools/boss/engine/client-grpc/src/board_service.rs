@@ -23,9 +23,8 @@ use crate::owner_questions;
 use crate::review_guide::{chunks_from_response, refuse_unary_oversize};
 use crate::stream_gate::{RemoteStreamGate, gated_replay};
 use boss_feature_flags::{
-    CLIENT_ANSWER_OWNER_QUESTIONS_FLAG, CLIENT_MERGE_WHEN_READY_FLAG, CLIENT_OPERATOR_API_FLAG,
-    CLIENT_OWNER_QUESTIONS_FLAG, CLIENT_REVIEW_GUIDE_FLAG, CLIENT_WORK_ITEM_DOCUMENT_FLAG,
-    CLIENT_WORK_ITEM_SCREENSHOTS_FLAG,
+    CLIENT_ANSWER_OWNER_QUESTIONS_FLAG, CLIENT_MERGE_WHEN_READY_FLAG, CLIENT_OWNER_QUESTIONS_FLAG,
+    CLIENT_REVIEW_GUIDE_FLAG, CLIENT_WORK_ITEM_DOCUMENT_FLAG, CLIENT_WORK_ITEM_SCREENSHOTS_FLAG,
 };
 use boss_protocol::CoordinatorAccess;
 use boss_protocol_client::Validate;
@@ -61,7 +60,7 @@ pub(crate) const POLICIES: &[MethodPolicy] = &[
             access: CoordinatorAccess::Allow,
             is_read: true,
         },
-        kill_switch: Some(CLIENT_OPERATOR_API_FLAG),
+        kill_switch: None,
     },
 ];
 

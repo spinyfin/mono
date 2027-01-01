@@ -973,9 +973,8 @@ fn every_id_shaped_arg_is_marked_or_allowlisted() {
     );
 }
 
-/// Each handler module that serves WORK_ITEM_ID surfaces must call the
-/// shared WorkDb choke point (`resolve_work_item_ref` /
-/// `resolve_work_item_ref_strict` / `resolve_diagnose_id`).
+/// Each handler module that serves WORK_ITEM_ID surfaces must route through
+/// the shared WorkDb choke point (directly or via the engine's client API).
 #[test]
 fn every_work_item_id_surface_routes_through_shared_resolver() {
     use clap::CommandFactory;
@@ -987,15 +986,7 @@ fn every_work_item_id_surface_routes_through_shared_resolver() {
     assert!(!marked.is_empty(), "expected WORK_ITEM_ID surfaces on bossctl");
 
     const HANDLER_MODULES: &[(&str, &str, &[&str])] = &[
-        (
-            "lib.rs",
-            include_str!("lib.rs"),
-            &[
-                "resolve_work_item_ref_strict",
-                "resolve_work_item_ref",
-                "resolve_diagnose_id",
-            ],
-        ),
+        ("lib.rs", include_str!("lib.rs"), &["ListAttachments"]),
         (
             "agents.rs",
             include_str!("agents.rs"),
@@ -1004,7 +995,7 @@ fn every_work_item_id_surface_routes_through_shared_resolver() {
         (
             "review.rs",
             include_str!("review.rs"),
-            &["resolve_work_item_ref_strict", "resolve_work_item_ref"],
+            &["fetch_summary", "fetch_batches"],
         ),
     ];
     for (name, src, symbols) in HANDLER_MODULES {

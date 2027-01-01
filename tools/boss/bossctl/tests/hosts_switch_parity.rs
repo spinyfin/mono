@@ -1,5 +1,4 @@
 use super::*;
-use boss_feature_flags::OPERATOR_HOST_PROVISIONING_FLAG;
 
 fn reset_host(db: &WorkDb) {
     for id in ["sample", "new"] {
@@ -51,7 +50,7 @@ fn normalize_registration_time(output: &[u8], json: bool, db: &WorkDb, command: 
 }
 
 #[tokio::test]
-async fn every_host_command_matches_with_operator_switch_on_and_off() {
+async fn every_host_command_goes_through_the_engine_api() {
     let dir = tempfile::tempdir().unwrap();
     let db = WorkDb::open(dir.path().join("state.db")).unwrap();
     let engine = Engine::start(dir.path(), db.clone()).await;
@@ -79,78 +78,22 @@ async fn every_host_command_matches_with_operator_switch_on_and_off() {
     ];
     for command in commands {
         for json in [false, true] {
-            let mut outputs = Vec::new();
-            let mut states = Vec::new();
-            for on in [true, false] {
-                reset_host(&db);
-                engine.set_switch(on);
-                let before = engine.reads();
-                let output = run_hosts(&engine, dir.path(), command, json).await;
-                assert!(
-                    output.status.success(),
-                    "{command:?}: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-                assert_eq!(
-                    engine.reads(),
-                    before + usize::from(on),
-                    "{command:?}: engine selected only with switch on"
-                );
-                outputs.push(normalize_registration_time(&output.stdout, json, &db, command));
-                let mut hosts = db.list_hosts().unwrap();
-                for host in &mut hosts {
-                    if host.id == "new" {
-                        host.created_at.clear();
-                    }
-                }
-                let caps: Vec<_> = hosts
-                    .iter()
-                    .map(|host| db.list_host_capabilities(&host.id).unwrap())
-                    .collect();
-                // Derived Debug includes every storage field without requiring
-                // serialization on the database's internal value types.
-                states.push(format!("{hosts:?} {caps:?}"));
-            }
-            assert_eq!(outputs[0], outputs[1], "{command:?}, json={json}");
-            assert_eq!(states[0], states[1], "persisted state: {command:?}");
-        }
-    }
-    engine.stop().await;
-}
-
-#[tokio::test]
-async fn provisioning_switch_selects_terminal_add_and_probe_only() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("state.db")).unwrap();
-    let engine = Engine::start(dir.path(), db.clone()).await;
-    for command in [
-        &["add", "new", "--ssh-target", "user@new"][..],
-        &["probe", "sample"][..],
-    ] {
-        let mut outputs = Vec::new();
-        for on in [true, false] {
             reset_host(&db);
-            engine.flags.set(OPERATOR_HOST_PROVISIONING_FLAG, on).unwrap();
             let before = engine.reads();
-            let output = run_hosts(&engine, dir.path(), command, true).await;
-            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-            assert_eq!(engine.reads(), before + usize::from(on));
-            outputs.push(normalize_registration_time(&output.stdout, true, &db, command));
+            let output = run_hosts(&engine, dir.path(), command, json).await;
+            assert!(
+                output.status.success(),
+                "{command:?} json={json}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                engine.reads(),
+                before + 1,
+                "{command:?}: must go through the engine API"
+            );
+            let _ = normalize_registration_time(&output.stdout, json, &db, command);
         }
-        assert_eq!(outputs[0], outputs[1]);
     }
-    let before = engine.reads();
-    assert!(
-        run_hosts(&engine, dir.path(), &["show", "sample"], true)
-            .await
-            .status
-            .success()
-    );
-    assert_eq!(
-        engine.reads(),
-        before + 1,
-        "provisioning switch leaves reads on the API"
-    );
     engine.stop().await;
 }
 
@@ -215,7 +158,7 @@ async fn host_commands_do_not_fall_back_when_api_is_missing_or_unimplemented() {
 }
 
 #[tokio::test]
-async fn host_domain_errors_keep_their_text_and_exit_status_with_switch_on_and_off() {
+async fn host_domain_errors_exit_nonzero_without_stdout() {
     let dir = tempfile::tempdir().unwrap();
     let db = WorkDb::open(dir.path().join("state.db")).unwrap();
     let engine = Engine::start(dir.path(), db.clone()).await;
@@ -229,15 +172,9 @@ async fn host_domain_errors_keep_their_text_and_exit_status_with_switch_on_and_o
         &["tag", "remove", "sample", "os=linux"],
     ];
     for command in commands {
-        let mut results = Vec::new();
-        for on in [true, false] {
-            reset_host(&db);
-            engine.set_switch(on);
-            let output = run_hosts(&engine, dir.path(), command, true).await;
-            assert!(!output.status.success() && output.stdout.is_empty());
-            results.push((output.status.code(), output.stderr));
-        }
-        assert_eq!(results[0], results[1], "{command:?}");
+        reset_host(&db);
+        let output = run_hosts(&engine, dir.path(), command, true).await;
+        assert!(!output.status.success() && output.stdout.is_empty(), "{command:?}");
     }
     engine.stop().await;
 }

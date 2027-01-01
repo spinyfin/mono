@@ -2,19 +2,15 @@
 //!
 //! `bossctl {codex,grok,agy}-homes sweep` — never scans any interactive
 //! provider home. A running engine already sweeps on a schedule; these verbs
-//! run a pass on demand through the running engine's client API (falling back
-//! to `state.db` only when its `client_operator_api` or
-//! `operator_retention_pass` switch is off).
+//! run a pass on demand through the running engine's client API.
 
 use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::Subcommand;
 
-use boss_engine::driver_home_retention::RetentionPolicy;
 use boss_engine::home_retention_sweep::{self, HomeRetentionSweepOutcome};
 
-use crate::open_state_db;
 use crate::retention_api;
 
 #[derive(Subcommand, Debug)]
@@ -68,37 +64,18 @@ pub async fn homes_sweep(
         max_total_bytes,
         keep_per_work_item: 0,
     };
-    if let Some(report) =
-        retention_api::run_retention_pass(socket_path, state_root.as_deref(), target, policy, dry_run).await?
-    {
-        let outcome = HomeRetentionSweepOutcome {
-            scanned: report.scanned,
-            deleted: report.deleted,
-            deleted_bytes: report.deleted_bytes,
-            skipped_live: report.skipped_live,
-            kept_in_policy: report.kept_in_policy,
-            errors: report.errors,
-            already_absent: report.already_absent,
-            kept_for_transcripts: report.kept_for_transcripts,
-            kept_for_transcripts_bytes: report.kept_for_transcripts_bytes,
-        };
-        print_home_sweep(
-            spec.display_label,
-            json,
-            dry_run,
-            older_than_days,
-            max_total_bytes,
-            &outcome,
-        );
-        return Ok(());
-    }
-
-    let db = open_state_db(state_root)?;
-    let policy = RetentionPolicy::new(
-        std::time::Duration::from_secs(older_than_days.saturating_mul(24 * 60 * 60)),
-        max_total_bytes,
-    );
-    let outcome = home_retention_sweep::run_harness_pass_with_policy(&db, spec, &policy, dry_run).await;
+    let report = retention_api::run_retention_pass(socket_path, state_root.as_deref(), target, policy, dry_run).await?;
+    let outcome = HomeRetentionSweepOutcome {
+        scanned: report.scanned,
+        deleted: report.deleted,
+        deleted_bytes: report.deleted_bytes,
+        skipped_live: report.skipped_live,
+        kept_in_policy: report.kept_in_policy,
+        errors: report.errors,
+        already_absent: report.already_absent,
+        kept_for_transcripts: report.kept_for_transcripts,
+        kept_for_transcripts_bytes: report.kept_for_transcripts_bytes,
+    };
     print_home_sweep(
         spec.display_label,
         json,

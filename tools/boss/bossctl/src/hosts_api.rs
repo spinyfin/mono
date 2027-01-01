@@ -1,7 +1,7 @@
-//! Typed host client. Only an explicit disabled-by-flag response selects fallback.
+//! Typed host client over the engine's `SettingsService` API.
 
-use crate::api_client::{ApiCallOutcome, ApiClient, PermissionHint, request};
-use anyhow::{Context, Result, bail};
+use crate::api_client::{ApiClient, PermissionHint, request};
+use anyhow::{Context, Result};
 use boss_protocol::{HostSnapshot, WrapperPushOutcome};
 use boss_protocol_client_convert::{host_from_proto, wrapper_push_from_proto};
 use boss_protocol_client_operator::v1::{self as proto, settings_service_client::SettingsServiceClient};
@@ -52,46 +52,34 @@ pub(crate) async fn call(
     socket: &Option<String>,
     state_root: Option<&Path>,
     command: HostCommand,
-) -> Result<Option<HostReply>> {
+) -> Result<HostReply> {
     let api = ApiClient::connect_for_state(socket, state_root, PermissionHint::CoordinatorAllowed).await?;
     call_with_client(&api, command, HOST_PROVISIONING_TIMEOUT).await
 }
 
-async fn call_with_client(
-    api: &ApiClient,
-    command: HostCommand,
-    provisioning_timeout: Duration,
-) -> Result<Option<HostReply>> {
+async fn call_with_client(api: &ApiClient, command: HostCommand, provisioning_timeout: Duration) -> Result<HostReply> {
     let client = SettingsServiceClient::new(api.channel());
     let provisioning = matches!(command, HostCommand::Add(_) | HostCommand::Probe(_));
     macro_rules! rpc {
         ($name:literal, $method:ident, $body:expr, $convert:expr) => {{
             let body = $body;
             let method_path = concat!("/boss.client.v1.SettingsService/", $name);
-            let outcome = if provisioning {
-                api.call_domain_outcome_with_timeout(method_path, provisioning_timeout, || {
+            let response = if provisioning {
+                api.call_domain_with_timeout(method_path, provisioning_timeout, || {
                     let mut client = client.clone();
                     let body = body.clone();
                     async move { client.$method(request(body)).await }
                 })
                 .await?
             } else {
-                api.call_domain_outcome(method_path, || {
+                api.call_domain(method_path, || {
                     let mut client = client.clone();
                     let body = body.clone();
                     async move { client.$method(request(body)).await }
                 })
                 .await?
             };
-            match outcome {
-                ApiCallOutcome::Ok(response) => ($convert)(response.into_inner()).map(Some),
-                ApiCallOutcome::DisabledByFlag { flag, message } => {
-                    if flag != "client_operator_api" && !(provisioning && flag == "operator_host_provisioning") {
-                        bail!("{message}");
-                    }
-                    Ok(None)
-                }
-            }
+            ($convert)(response.into_inner())
         }};
     }
     match command {
@@ -350,13 +338,11 @@ mod tests {
                 HOST_PROVISIONING_TIMEOUT,
             )
             .await
-            .unwrap()
             .unwrap();
             assert_eq!(add_reply.hosts[0].id, "remote", "{label}");
 
             let probe_reply = call_with_client(&api, HostCommand::Probe("remote".into()), HOST_PROVISIONING_TIMEOUT)
                 .await
-                .unwrap()
                 .unwrap();
             assert_eq!(probe_reply.hosts[0].id, "remote", "{label}");
 

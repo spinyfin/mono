@@ -20,7 +20,6 @@ pub mod review_fixture;
 pub trait RuntimeExtension: Send + Sync {
     fn live_metrics(&self) -> Vec<MetricLiveEntry>;
     fn reset_live_metrics(&self, name: Option<&str>) -> (u64, u64);
-    fn retention_pass_enabled(&self) -> bool;
     async fn run_retention_pass(
         &self,
         target: RetentionPassTarget,
@@ -96,12 +95,6 @@ impl OperatorRuntime for TestRuntime {
         self.db.clone()
     }
 
-    fn host_provisioning_enabled(&self) -> bool {
-        self.flags
-            .as_ref()
-            .is_some_and(|flags| flags.is_enabled(boss_feature_flags::OPERATOR_HOST_PROVISIONING_FLAG))
-    }
-
     async fn provision_host(&self, _id: &str, _ssh_target: &str) -> boss_protocol::WrapperPushOutcome {
         boss_protocol::WrapperPushOutcome::Skipped {
             reason: "HOME unset; cannot determine control-socket dir".into(),
@@ -139,12 +132,6 @@ impl OperatorRuntime for TestRuntime {
         self.extension
             .as_ref()
             .map_or((0, 0), |extension| extension.reset_live_metrics(name))
-    }
-
-    fn retention_pass_enabled(&self) -> bool {
-        self.extension
-            .as_ref()
-            .is_none_or(|extension| extension.retention_pass_enabled())
     }
 
     async fn run_retention_pass(

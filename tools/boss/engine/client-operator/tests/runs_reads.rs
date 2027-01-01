@@ -6,11 +6,11 @@ use std::sync::Arc;
 use boss_client_auth::{ClientApiConfig, ClientAuthStore, RedeemInviteInput, RedeemInviteResult};
 use boss_client_grpc::auth_interceptor::LocalPeerClass;
 use boss_client_grpc::{
-    BoardChange, BoardRuntime, ClientServer, ClientServerStart, DISABLED_FLAG_TRAILER, EngineHealth, EngineStatus,
-    LocalOperationAdmission, NavigatorProductSnapshot, RunningServer, board_service,
+    BoardChange, BoardRuntime, ClientServer, ClientServerStart, EngineHealth, EngineStatus, LocalOperationAdmission,
+    NavigatorProductSnapshot, RunningServer, board_service,
 };
 use boss_client_operator::{OperatorRuntime, OperatorServices};
-use boss_feature_flags::{CLIENT_OPERATOR_API_FLAG, FeatureFlagsStore};
+use boss_feature_flags::FeatureFlagsStore;
 use boss_protocol::{
     CoordinatorAccess, CreateProjectInput, FrontendEvent, FrontendRequest, ProposalKind, ProposalState,
 };
@@ -42,10 +42,6 @@ struct TestOperatorRuntime {
 impl OperatorRuntime for TestOperatorRuntime {
     fn host_db(&self) -> WorkDb {
         self.db.clone()
-    }
-
-    fn host_provisioning_enabled(&self) -> bool {
-        false
     }
 
     async fn provision_host(&self, _id: &str, _ssh_target: &str) -> boss_protocol::WrapperPushOutcome {
@@ -186,7 +182,6 @@ struct Fixture {
     _dir: tempfile::TempDir,
     db: WorkDb,
     store: ClientAuthStore,
-    flags: Arc<FeatureFlagsStore>,
     server: RunningServer,
 }
 
@@ -249,7 +244,6 @@ impl Fixture {
                 _dir: dir,
                 db,
                 store,
-                flags,
                 server,
             },
             TestClients {
@@ -553,48 +547,6 @@ async fn runs_and_attachments_round_trip_and_respect_kill_switch_and_callers() {
             .unwrap_err()
             .code(),
         Code::PermissionDenied
-    );
-
-    // Turning off client_operator_api returns FAILED_PRECONDITION with x-boss-disabled-flag.
-    fx.flags.set(CLIENT_OPERATOR_API_FLAG, false).unwrap();
-    let disabled_runs = clients
-        .runs
-        .list_executions(req(
-            ListExecutionsRequest {
-                work_item_id: task_id.clone(),
-                offset: 0,
-                reconciliation_offset: 0,
-            },
-            None,
-        ))
-        .await
-        .unwrap_err();
-    assert_eq!(disabled_runs.code(), Code::FailedPrecondition);
-    assert_eq!(
-        disabled_runs
-            .metadata()
-            .get(DISABLED_FLAG_TRAILER)
-            .and_then(|v| v.to_str().ok()),
-        Some(CLIENT_OPERATOR_API_FLAG)
-    );
-    let disabled_board = clients
-        .board
-        .list_attachments(req(
-            ListAttachmentsRequest {
-                work_item_id: None,
-                offset: 0,
-            },
-            None,
-        ))
-        .await
-        .unwrap_err();
-    assert_eq!(disabled_board.code(), Code::FailedPrecondition);
-    assert_eq!(
-        disabled_board
-            .metadata()
-            .get(DISABLED_FLAG_TRAILER)
-            .and_then(|v| v.to_str().ok()),
-        Some(CLIENT_OPERATOR_API_FLAG)
     );
 
     fx.server.shutdown().await;

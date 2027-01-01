@@ -86,45 +86,6 @@ async fn every_retention_target_forwards_policy_and_dry_run() {
 }
 
 #[tokio::test]
-async fn retention_pass_switch_refuses_before_calling_the_runtime() {
-    let (fixture, mut clients) = Fixture::start(LocalPeerClass::Operator, None).await;
-    fixture
-        .flags
-        .set(boss_feature_flags::OPERATOR_RETENTION_PASS_FLAG, false)
-        .unwrap();
-    let status = clients
-        .hosts
-        .run_retention_pass(req(request(RetentionTarget::Executions, true), None))
-        .await
-        .unwrap_err();
-    assert_eq!(status.code(), Code::FailedPrecondition);
-    assert_eq!(
-        status.metadata().get(DISABLED_FLAG_TRAILER).unwrap(),
-        boss_feature_flags::OPERATOR_RETENTION_PASS_FLAG
-    );
-    assert!(fixture.retention_calls.lock().unwrap().is_empty());
-
-    // The general operator API switch still gates the operation too.
-    fixture
-        .flags
-        .set(boss_feature_flags::OPERATOR_RETENTION_PASS_FLAG, true)
-        .unwrap();
-    fixture.flags.set(CLIENT_OPERATOR_API_FLAG, false).unwrap();
-    let status = clients
-        .hosts
-        .run_retention_pass(req(request(RetentionTarget::Executions, true), None))
-        .await
-        .unwrap_err();
-    assert_eq!(status.code(), Code::FailedPrecondition);
-    assert_eq!(
-        status.metadata().get(DISABLED_FLAG_TRAILER).unwrap(),
-        CLIENT_OPERATOR_API_FLAG
-    );
-    assert!(fixture.retention_calls.lock().unwrap().is_empty());
-    fixture.server.shutdown().await;
-}
-
-#[tokio::test]
 async fn background_coordinator_may_not_run_a_retention_pass() {
     let (fixture, mut clients) = Fixture::start(LocalPeerClass::Coordinator, Some(std::process::id() as i32)).await;
     let status = clients

@@ -2,7 +2,6 @@
 
 use crate::OperatorRuntime;
 use boss_client_grpc::{AuthMode, LocalAccess, MethodPolicy};
-use boss_feature_flags::CLIENT_OPERATOR_API_FLAG;
 use boss_protocol::CoordinatorAccess;
 use boss_protocol_client_convert::{host_sample_to_proto, metric_entry_to_proto};
 use boss_protocol_client_operator::v1::{self as proto};
@@ -19,7 +18,7 @@ pub const POLICIES: &[MethodPolicy] = &[
             access: CoordinatorAccess::Allow,
             is_read: true,
         },
-        kill_switch: Some(CLIENT_OPERATOR_API_FLAG),
+        kill_switch: None,
     },
     MethodPolicy {
         path: "/boss.client.v1.SettingsService/ResetMetrics",
@@ -29,7 +28,7 @@ pub const POLICIES: &[MethodPolicy] = &[
             access: CoordinatorAccess::Allow,
             is_read: false,
         },
-        kill_switch: Some(CLIENT_OPERATOR_API_FLAG),
+        kill_switch: None,
     },
     MethodPolicy {
         path: "/boss.client.v1.SettingsService/GetGithubApiUsage",
@@ -39,7 +38,7 @@ pub const POLICIES: &[MethodPolicy] = &[
             access: CoordinatorAccess::Allow,
             is_read: true,
         },
-        kill_switch: Some(CLIENT_OPERATOR_API_FLAG),
+        kill_switch: None,
     },
     MethodPolicy {
         path: "/boss.client.v1.SettingsService/GetHostLoad",
@@ -49,7 +48,7 @@ pub const POLICIES: &[MethodPolicy] = &[
             access: CoordinatorAccess::Allow,
             is_read: true,
         },
-        kill_switch: Some(CLIENT_OPERATOR_API_FLAG),
+        kill_switch: None,
     },
 ];
 
