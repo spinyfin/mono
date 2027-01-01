@@ -22,12 +22,6 @@ enum MergeRequestDiagnostics {
 }
 
 extension ChatViewModel {
-    static let mergeReconciliationFlagName = "merge_request_state_reconciliation"
-
-    var mergeReconciliationEnabled: Bool {
-        featureFlags.first(where: { $0.name == Self.mergeReconciliationFlagName })?.enabled ?? true
-    }
-
     func failOutstandingMergeRequests(message: String) {
         MergeClickLedger.shared.connectionLost(message: message)
         navigator.pendingReadyMerge = nil
@@ -116,8 +110,7 @@ extension ChatViewModel {
             mergeRequestBaselines.removeValue(forKey: task.id)
             return
         }
-        guard mergeReconciliationEnabled,
-              let prURL = baseline.prURL, task.prURL == prURL else { return }
+        guard let prURL = baseline.prURL, task.prURL == prURL else { return }
         let intentID = task.mergeIntent?.id
         let freshIntent = intentID.map { !$0.isEmpty && $0 != baseline.intentID } ?? false
         // Merged cards may no longer carry a standing intent at all.

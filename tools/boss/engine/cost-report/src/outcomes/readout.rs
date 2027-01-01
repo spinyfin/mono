@@ -155,11 +155,11 @@ pub(super) fn run_qualifies(
 /// completed while its execution is still capturing tokens, so, as for the
 /// headline verdict, a family counts only once every contributing execution
 /// has settled, unless the legacy live verdict is on.
-fn measurable<'a>(cohort: &[&'a FamilyOutcomeRecord], legacy_live_verdict: bool) -> Vec<&'a FamilyOutcomeRecord> {
+fn measurable<'a>(cohort: &[&'a FamilyOutcomeRecord]) -> Vec<&'a FamilyOutcomeRecord> {
     cohort
         .iter()
         .copied()
-        .filter(|family| family.merged && (legacy_live_verdict || family.runs.iter().all(run_is_settled)))
+        .filter(|family| family.merged && family.runs.iter().all(run_is_settled))
         .collect()
 }
 
@@ -286,8 +286,8 @@ fn build(
     options: &ExperimentOutcomesOptions<'_>,
 ) -> ExperimentReadout {
     let legacy_rules = options.legacy_verdict_rules;
-    let treatment_measurable = measurable(treatment, options.legacy_live_verdict);
-    let control_measurable = measurable(control, options.legacy_live_verdict);
+    let treatment_measurable = measurable(treatment);
+    let control_measurable = measurable(control);
     let arms = |without_cache_writes| {
         (
             ArmSamples::new(treatment, &treatment_measurable, legacy_rules, without_cache_writes),

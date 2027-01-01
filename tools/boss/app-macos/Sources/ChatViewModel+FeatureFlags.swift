@@ -71,11 +71,9 @@ extension ChatViewModel {
         featureFlags.first(where: { $0.name == "editorial_controls" })?.enabled ?? false
     }
 
-    /// Default-on emergency switch for Driver Traffic Off / A little / Normal / A lot.
+    /// Whether this engine reports Driver Traffic Off / A little / Normal / A lot.
     /// An older engine that omits `levels` keeps the percentage steppers.
     var isDriverTrafficLevelsEnabled: Bool {
-        let flagOn = featureFlags.first { $0.name == "driver_traffic_levels" }?.enabled ?? true
-        guard flagOn else { return false }
         if !driverTrafficLevelsKnown { return true }
         return driverTrafficLevels.levels != nil
     }
@@ -90,27 +88,20 @@ extension ChatViewModel {
         featureFlags.first { $0.name == "openrouter_weekly_budget" }?.enabled ?? true
     }
 
-    /// Default-on emergency switch, observed by every open diff surface.
+    /// Whether this build links the standalone native diff viewer.
     /// SwiftPM does not link the standalone viewer and always uses the legacy view.
     var isNativeDiffViewerEnabled: Bool {
         #if canImport(DiffViewer)
-        featureFlags.first(where: { $0.name == "native_diff_viewer" })?.enabled ?? true
+        true
         #else
         false
         #endif
     }
 
-    /// Default-on emergency switch for full-file contents fetches. Off keeps
-    /// hunk-only colour and the existing message for files without a patch.
-    var isPrFileContentsEnabled: Bool {
-        featureFlags.first(where: { $0.name == "pr_file_contents_rpc" })?.enabled ?? true
-    }
-
-    /// Default-on overlay of moved lines in the native viewer. Off restores
-    /// added and removed colours without reopening the diff.
+    /// Whether this build shows moved lines in the native viewer.
     var isNativeDiffMovesEnabled: Bool {
         #if canImport(DiffViewer)
-        featureFlags.first(where: { $0.name == "native_diff_moves" })?.enabled ?? true
+        true
         #else
         false
         #endif

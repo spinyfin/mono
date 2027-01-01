@@ -1,12 +1,12 @@
 //! The Claude quota probe run against stub `claude` scripts: prompt, slow,
 //! unresponsive and half-finished answers, answers followed by a CLI or a
-//! descendant that will not finish, repeated cycles through the cache, and
-//! the kill switch. Never starts a vendor CLI or reads a real credential.
+//! descendant that will not finish, and repeated cycles through the cache.
+//! Never starts a vendor CLI or reads a real credential.
 use super::*;
 use crate::admission_transport_tests::{FixtureDir, assert_gone, wait_for_pid_file};
 use crate::cache::QuotaCache;
 use boss_protocol::DriverQuotaEntry;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 /// Long enough that a stub which answers is never cut off on a loaded host.
@@ -28,12 +28,6 @@ fn phased(program: PathBuf, answer_deadline: Duration) -> ClaudeQuotaProbe {
         },
         ..ClaudeQuotaProbe::default()
     }
-}
-
-fn plain(program: PathBuf) -> ClaudeQuotaProbe {
-    let mut probe = phased(program, ROOMY);
-    probe.policy.phased = Arc::new(|| false);
-    probe
 }
 
 /// What the cache does around a probe: the probe's own deadline when it names
@@ -114,8 +108,7 @@ async fn an_answer_that_stops_partway_times_out_as_incomplete() {
 }
 
 /// The CLI answers at once and then neither it nor its descendant finishes —
-/// the shape of a slow shutdown. The answer is the reading; the plain run
-/// discards that same answer when its deadline passes.
+/// the shape of a slow shutdown. The answer is the reading.
 #[tokio::test]
 async fn an_answer_followed_by_a_cli_that_will_not_exit_is_still_a_reading() {
     let dir = FixtureDir::new();
@@ -128,7 +121,7 @@ async fn an_answer_followed_by_a_cli_that_will_not_exit_is_still_a_reading() {
     let program = dir.script(&body);
 
     let started = Instant::now();
-    let outcome = phased(program.clone(), ROOMY).probe().await;
+    let outcome = phased(program, ROOMY).probe().await;
     assert_eq!(used_percent(&outcome), 31.0);
     assert!(
         started.elapsed() < Duration::from_secs(8),
@@ -136,9 +129,6 @@ async fn an_answer_followed_by_a_cli_that_will_not_exit_is_still_a_reading() {
         started.elapsed()
     );
     assert_gone(&pid).await;
-
-    let discarded = under_cache_deadline(&plain(program), SHORT).await;
-    assert!(discarded.is_none(), "the plain run waits for the exit: {discarded:?}");
 }
 
 /// The CLI exits cleanly but a descendant inherited its output pipes and
@@ -191,33 +181,30 @@ async fn genuine_failures_keep_their_kind_in_both_switch_positions() {
     );
     let signed_out_report =
         dir.script(r#"printf '%s\n' '{"is_error":false,"result":"You are not logged in. Run /login."}'"#);
-    let builds: [fn(PathBuf) -> ClaudeQuotaProbe; 2] = [|program| phased(program, ROOMY), plain];
-    for build in builds {
-        let outcome = build(signed_out.clone()).probe().await;
-        assert_eq!(failure(&outcome).0, DriverQuotaFailureKind::NotAuthenticated);
+    let outcome = phased(signed_out.clone(), ROOMY).probe().await;
+    assert_eq!(failure(&outcome).0, DriverQuotaFailureKind::NotAuthenticated);
 
-        let outcome = build(broken.clone()).probe().await;
-        assert_eq!(
-            failure(&outcome),
-            (
-                DriverQuotaFailureKind::ProbeFailed,
-                "`claude -p /usage` exited non-zero: boom"
-            ),
-        );
+    let outcome = phased(broken.clone(), ROOMY).probe().await;
+    assert_eq!(
+        failure(&outcome),
+        (
+            DriverQuotaFailureKind::ProbeFailed,
+            "`claude -p /usage` exited non-zero: boom"
+        ),
+    );
 
-        let outcome = build(error_envelope.clone()).probe().await;
-        assert_eq!(failure(&outcome).0, DriverQuotaFailureKind::ProbeFailed);
+    let outcome = phased(error_envelope.clone(), ROOMY).probe().await;
+    assert_eq!(failure(&outcome).0, DriverQuotaFailureKind::ProbeFailed);
 
-        // The CLI's answer when its own usage request fails: no figures.
-        let outcome = build(no_windows.clone()).probe().await;
-        assert_eq!(failure(&outcome).0, DriverQuotaFailureKind::Unparseable);
+    // The CLI's answer when its own usage request fails: no figures.
+    let outcome = phased(no_windows.clone(), ROOMY).probe().await;
+    assert_eq!(failure(&outcome).0, DriverQuotaFailureKind::Unparseable);
 
-        let outcome = build(signed_out_report.clone()).probe().await;
-        assert_eq!(failure(&outcome).0, DriverQuotaFailureKind::NotAuthenticated);
+    let outcome = phased(signed_out_report.clone(), ROOMY).probe().await;
+    assert_eq!(failure(&outcome).0, DriverQuotaFailureKind::NotAuthenticated);
 
-        let outcome = build(dir.0.join("missing")).probe().await;
-        assert_eq!(failure(&outcome).0, DriverQuotaFailureKind::NotInstalled);
-    }
+    let outcome = phased(dir.0.join("missing"), ROOMY).probe().await;
+    assert_eq!(failure(&outcome).0, DriverQuotaFailureKind::NotInstalled);
 }
 
 /// An error envelope followed by a CLI that will not exit is the CLI's
@@ -260,12 +247,9 @@ async fn the_users_hooks_and_mcp_servers_are_kept_out_of_the_cold_start() {
     let program = dir.script(&body);
 
     let started = Instant::now();
-    let outcome = phased(program.clone(), ROOMY).probe().await;
+    let outcome = phased(program, ROOMY).probe().await;
     assert_eq!(used_percent(&outcome), 31.0);
     assert!(started.elapsed() < Duration::from_secs(8), "{:?}", started.elapsed());
-
-    let stalled = under_cache_deadline(&plain(program), SHORT).await;
-    assert!(stalled.is_none(), "the plain run pays for the hook: {stalled:?}");
 }
 
 #[tokio::test]
@@ -279,33 +263,6 @@ async fn dropping_the_probe_mid_run_stops_the_whole_process_group() {
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
     assert_gone(&pid).await;
-}
-
-/// The kill switch is read on every probe: turning it off restores the plain
-/// run and the cache's own deadline, and turning it back on restores the
-/// phased run, with no new probe object.
-#[tokio::test]
-async fn the_switch_changes_the_run_between_probes_without_a_restart() {
-    let dir = FixtureDir::new();
-    let program = dir.script(&format!("printf '%s\\n' '{}'\nsleep 8", envelope(31)));
-    let enabled = Arc::new(AtomicBool::new(true));
-    let mut probe = phased(program, ROOMY);
-    probe.policy.phased = Arc::new({
-        let enabled = enabled.clone();
-        move || enabled.load(Ordering::SeqCst)
-    });
-
-    assert_eq!(probe.timeout(), Some(ROOMY + CLEANUP_BACKSTOP));
-    let outcome = under_cache_deadline(&probe, SHORT).await.expect("phased run answers");
-    assert_eq!(used_percent(&outcome), 31.0);
-
-    enabled.store(false, Ordering::SeqCst);
-    assert_eq!(probe.timeout(), None, "the plain run uses the cache's deadline");
-    assert!(under_cache_deadline(&probe, SHORT).await.is_none());
-
-    enabled.store(true, Ordering::SeqCst);
-    let outcome = under_cache_deadline(&probe, SHORT).await.expect("phased run answers");
-    assert_eq!(used_percent(&outcome), 31.0);
 }
 
 /// Credit observations a provider would return, with a different amount of

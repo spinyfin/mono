@@ -2,25 +2,10 @@ use super::*;
 use crate::app::tests::{make_session_sink, test_server_state};
 
 #[tokio::test]
-async fn cli_kill_switch_changes_reach_the_registered_app_without_reconnect() {
-    assert_cli_switch_reaches_app(boss_feature_flags::MERGE_REQUEST_STATE_RECONCILIATION_FLAG).await;
-}
-
-#[tokio::test]
 async fn cli_compositor_switches_reach_mounted_views_without_reconnect() {
     assert_cli_switch_reaches_app(boss_feature_flags::MACOS_EXPLICIT_SHADOW_PATHS_FLAG).await;
     assert_cli_switch_reaches_app(boss_feature_flags::MACOS_STATIC_PROGRESS_FLAG).await;
     assert_cli_switch_reaches_app(boss_feature_flags::MACOS_SUSPEND_HIDDEN_ANIMATIONS_FLAG).await;
-}
-
-#[tokio::test]
-async fn cli_native_diff_switch_changes_reach_open_surfaces_without_reconnect() {
-    assert_cli_switch_reaches_app(boss_feature_flags::NATIVE_DIFF_VIEWER_FLAG).await;
-}
-
-#[tokio::test]
-async fn cli_merge_click_history_switch_reaches_the_registered_app_without_reconnect() {
-    assert_cli_switch_reaches_app(boss_feature_flags::MERGE_CLICK_HISTORY_FLAG).await;
 }
 
 #[tokio::test]

@@ -84,8 +84,8 @@ final class PRFileContentsProvider: @unchecked Sendable {
         lock.withLock { $0.paused }
     }
 
-    func binding(_ snapshot: PRDiffSnapshot, enabled: Bool, owner: UUID = prFileContentsDefaultOwner) -> PRDiffSnapshotContents {
-        PRDiffSnapshotContents(snapshot: snapshot, enabled: enabled, owner: owner, provider: self)
+    func binding(_ snapshot: PRDiffSnapshot, owner: UUID = prFileContentsDefaultOwner) -> PRDiffSnapshotContents {
+        PRDiffSnapshotContents(snapshot: snapshot, owner: owner, provider: self)
     }
 
     func prefer(_ files: [DiffFileID], in snapshot: PRDiffSnapshot, owner: UUID = prFileContentsDefaultOwner) {
@@ -569,10 +569,9 @@ final class PRFileContentsProvider: @unchecked Sendable {
 
     /// Rate limits, pauses, timeouts, admission rejections and transport
     /// failures are retried while the file is still wanted. Auth, missing
-    /// snapshots and the kill switch are not.
+    /// snapshots and timeouts are not.
     static func isRetryable(_ message: String) -> Bool {
         let text = message.lowercased()
-        if text.contains("pr_file_contents_rpc") { return false }
         if isNotRetained(message) { return false }
         if text.contains("authorization") { return false }
         if text.contains("not found") { return false }
@@ -592,7 +591,6 @@ final class PRFileContentsProvider: @unchecked Sendable {
 /// One snapshot's view of the shared provider. Dropped when the document changes.
 struct PRDiffSnapshotContents: DiffContentProvider {
     let snapshot: PRDiffSnapshot
-    let enabled: Bool
     let owner: UUID
     let provider: PRFileContentsProvider
 
@@ -605,8 +603,7 @@ struct PRDiffSnapshotContents: DiffContentProvider {
     }
 
     func contents(for file: DiffFileID, needing _: DiffSides) async throws -> DiffFileContents {
-        guard enabled else { throw PRFileContentsFailure.skipped }
-        return try await provider.contents(for: file, in: snapshot, owner: owner)
+        try await provider.contents(for: file, in: snapshot, owner: owner)
     }
 }
 #endif

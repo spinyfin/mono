@@ -54,7 +54,6 @@ final class PRFileContentsProviderTests: XCTestCase {
         XCTAssertTrue(PRFileContentsProvider.isRetryable("not connected"))
         XCTAssertTrue(PRFileContentsProvider.isRetryable("engine busy, retry: read admission queue full"))
         XCTAssertTrue(PRFileContentsProvider.isRetryable("engine busy, retry: read admission deadline expired"))
-        XCTAssertFalse(PRFileContentsProvider.isRetryable("PR file contents fetching is disabled (pr_file_contents_rpc is off)"))
         XCTAssertFalse(PRFileContentsProvider.isRetryable("File is not in a retained PR snapshot; reload the diff with get_pr_diff"))
         XCTAssertFalse(PRFileContentsProvider.isRetryable("GitHub authorization failed while fetching PR diff: nope"))
         XCTAssertFalse(PRFileContentsProvider.isRetryable("GitHub pull request not found: missing"))
@@ -311,16 +310,10 @@ final class PRFileContentsProviderTests: XCTestCase {
         XCTAssertFalse(provider.fail("unrelated", requestID: "other"))
     }
 
-    func testKillSwitchAndCancellationSkipTheEngine() async throws {
+    func testCancellationSkipsTheEngine() async throws {
         let (provider, sent) = makeProvider(reply: false)
         let snapshot = snapshot([modified()])
         let id = PRDiffDocumentAdapter.fileID(modified())
-        do {
-            _ = try await provider.binding(snapshot, enabled: false).contents(for: id, needing: .old)
-            XCTFail("disabled flag must skip")
-        } catch PRFileContentsFailure.skipped {}
-        XCTAssertTrue(sent.value.isEmpty)
-
         let task = Task { try await provider.contents(for: id, in: snapshot) }
         try await waitUntil { !sent.value.isEmpty }
         task.cancel()
@@ -402,13 +395,13 @@ final class PRFileContentsProviderTests: XCTestCase {
             "request_id": failID,
             "payload": [
                 "type": "work_error",
-                "message": "PR file contents fetching is disabled (pr_file_contents_rpc is off)",
+                "message": "GitHub authorization failed while fetching PR diff: nope",
             ],
         ])
         model.engine.consumeLineForTesting(String(decoding: failBytes, as: UTF8.self))
         do {
             _ = try await failTask.value
-            XCTFail("kill-switch contents must throw")
+            XCTFail("an authorization error must throw")
         } catch PRFileContentsFailure.exhausted {
         } catch PRFileContentsFailure.skipped {}
         XCTAssertNil(model.workErrorMessage)

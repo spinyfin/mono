@@ -15,18 +15,6 @@ const MAX_RECEIPT_ITEMS: usize = 200;
 
 pub(super) async fn handle_get_merge_click_history(ctx: Dispatch, req: rpc::GetMergeClickHistory) {
     let rpc::GetMergeClickHistory { filter } = req;
-    if !ctx
-        .server_state
-        .feature_flags
-        .is_enabled(boss_feature_flags::MERGE_CLICK_HISTORY_FLAG)
-    {
-        send_work_error(
-            &ctx.sink,
-            &ctx.request_id,
-            "Merge click history is switched off (feature flag merge_click_history).",
-        );
-        return;
-    }
     let item_id = match filter
         .work_item_id
         .as_deref()

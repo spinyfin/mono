@@ -424,13 +424,6 @@ fn a_family_with_a_live_execution_adds_no_tokens_or_cost() {
         assert_eq!(estimate.verdict, Verdict::NotEnoughData, "{id}");
         assert_eq!(estimate.difference, None, "{id}");
     }
-
-    let legacy = ExperimentOutcomesOptions {
-        legacy_live_verdict: true,
-        ..options()
-    };
-    let (readout, _) = read(&families, &legacy);
-    assert_eq!(metric(&readout, "tokens_per_merged_family").treatment_n, GATE as u64);
 }
 
 #[test]

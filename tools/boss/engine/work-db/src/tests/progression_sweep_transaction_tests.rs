@@ -43,9 +43,7 @@ fn hold_writer_lock(db: &WorkDb) -> crate::db_diagnostics::OwnedConnection {
 }
 
 /// While another connection holds the writer lock, the read half of a pass
-/// completes: it reads the candidates without taking the lock. By contrast,
-/// the single-transaction fallback (`IMMEDIATE` around the whole pass)
-/// cannot begin until the lock is released.
+/// completes: it reads the candidates without taking the lock.
 #[test]
 fn the_candidate_read_does_not_take_the_writer_lock() {
     let (_dir, db) = open_db();
@@ -57,12 +55,6 @@ fn the_candidate_read_does_not_take_the_writer_lock() {
 
     let read = db.read_progression_pass(None).unwrap();
     assert_eq!(read.candidates, vec![item.clone()]);
-
-    let blocked = db.mint_cleared_progression_executions_in_one_transaction(None);
-    assert!(
-        format!("{:#}", blocked.unwrap_err()).contains("locked"),
-        "the single-transaction pass needs the writer lock before it reads"
-    );
 
     holder.execute_batch("ROLLBACK").unwrap();
     let mint = db.mint_read_progression_pass(&read).unwrap();
@@ -174,17 +166,4 @@ fn a_pass_with_nothing_to_mint_takes_no_writer_lock() {
     let mint = db.mint_cleared_progression_executions(None).unwrap();
     assert!(mint.minted.is_empty() && mint.asked.is_empty() && mint.retracted.is_empty());
     holder.execute_batch("ROLLBACK").unwrap();
-}
-
-/// The single-transaction fallback mints candidates and avoids double-minting.
-#[test]
-fn the_single_transaction_pass_still_mints() {
-    let (_dir, db) = open_db();
-    let product = create_test_product(&db).id;
-    let item = stuck(&db, &product, "Stuck on a conflict", 30);
-    let mint = db.mint_cleared_progression_executions_in_one_transaction(None).unwrap();
-    assert_eq!(mint.minted.len(), 1);
-    assert_eq!(progression_runs(&db, &item).len(), 1);
-    let again = db.mint_cleared_progression_executions_in_one_transaction(None).unwrap();
-    assert!(again.minted.is_empty());
 }

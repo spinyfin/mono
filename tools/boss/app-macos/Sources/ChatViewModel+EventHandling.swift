@@ -639,9 +639,6 @@ extension ChatViewModel {
             }
         case .featureFlagsList(let flags, let experiments):
             featureFlags = flags
-            MergeClickLedger.shared.setRecordingEnabled(
-                flags.first(where: { $0.name == MergeClickLedger.flagName })?.enabled ?? true
-            )
             featureFlagExperiments = experiments
             reconcilePendingMergeRequests()
         case .featureFlagCleanup(let preview, let requestId):

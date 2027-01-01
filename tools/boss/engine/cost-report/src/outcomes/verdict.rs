@@ -321,7 +321,7 @@ fn sample(
             }
             HeadlineMetric::StagePerRun(_) => run_scope.unwrap().matching_runs(family),
         };
-        if !options.legacy_live_verdict {
+        {
             let eligible = match metric {
                 HeadlineMetric::StagePerRun(_) => contributing.iter().any(settled),
                 _ => family.merged && contributing.iter().all(settled),
@@ -354,7 +354,7 @@ fn sample(
                         .any(|run| !crate::is_never_launched(run) && crate::is_credit_billed(run));
                 let settled_runs: Vec<_> = contributing
                     .into_iter()
-                    .filter(|run| (options.legacy_live_verdict || settled(run)) && !crate::is_never_launched(run))
+                    .filter(|run| settled(run) && !crate::is_never_launched(run))
                     .collect();
                 if !credit_billed {
                     let (mut tokens, mut runs) = (0i64, 0u64);
@@ -457,32 +457,26 @@ pub(super) fn build(
             })
             .count() as u64
     };
-    let settled_context;
-    let context = if options.legacy_live_verdict {
-        context
-    } else {
-        let treatment_families = settled_enrolled(TREATMENT);
-        let control_families = settled_enrolled(CONTROL);
-        let ratio = super::health::sample_ratio(
+    let treatment_families = settled_enrolled(TREATMENT);
+    let control_families = settled_enrolled(CONTROL);
+    let ratio = super::health::sample_ratio(
+        treatment_families,
+        control_families,
+        super::health::expected_treatment_share(options),
+    );
+    let settled_context = VerdictContext {
+        legacy_rules: context.legacy_rules,
+        ratio_warning: ratio.warning,
+        sample_ratio: Some(SampleRatioCheck {
             treatment_families,
             control_families,
-            super::health::expected_treatment_share(options),
-        );
-        settled_context = VerdictContext {
-            legacy_rules: context.legacy_rules,
-            ratio_warning: ratio.warning,
-            sample_ratio: Some(SampleRatioCheck {
-                treatment_families,
-                control_families,
-                two_sided_p_value: ratio.two_sided_p_value,
-                warning_p_value: super::health::SAMPLE_RATIO_WARNING_P_VALUE,
-            }),
-            guardrail: context.guardrail.clone(),
-            review_batches: context.review_batches,
-        };
-        &settled_context
+            two_sided_p_value: ratio.two_sided_p_value,
+            warning_p_value: super::health::SAMPLE_RATIO_WARNING_P_VALUE,
+        }),
+        guardrail: context.guardrail.clone(),
+        review_batches: context.review_batches,
     };
-    summarize(&treatment, &control, metric, context)
+    summarize(&treatment, &control, metric, &settled_context)
 }
 
 fn trim_trailing_zeros(mut s: String) -> String {

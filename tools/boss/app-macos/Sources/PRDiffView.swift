@@ -9,46 +9,20 @@ import DiffViewer
 struct PRDiffView: View {
     let model: ChatViewModel
     @StateObject private var reader: PRDiffReader
-    @State private var nativeViewerEnabled: Bool
-    @State private var nativeMovesEnabled: Bool
     @State private var nativeProtoHighlightingEnabled: Bool
-    #if canImport(DiffViewer)
-    @State private var contentsEnabled: Bool
-    #endif
+
+    private var nativeViewerEnabled: Bool { model.isNativeDiffViewerEnabled }
+    private var nativeMovesEnabled: Bool { model.isNativeDiffMovesEnabled }
 
     init(model: ChatViewModel, url: String) {
         self.model = model
         _reader = StateObject(wrappedValue: model.prDiffs.reader(for: url))
-        _nativeViewerEnabled = State(initialValue: model.isNativeDiffViewerEnabled)
-        _nativeMovesEnabled = State(initialValue: model.isNativeDiffMovesEnabled)
         _nativeProtoHighlightingEnabled = State(initialValue: model.isNativeDiffProtoHighlightingEnabled)
-        #if canImport(DiffViewer)
-        _contentsEnabled = State(initialValue: model.isPrFileContentsEnabled)
-        #endif
     }
 
     var body: some View {
         diffContent
             .onAppear { load(refresh: false) }
-            .onReceive(model.$featureFlags.map { flags in
-                #if canImport(DiffViewer)
-                flags.first(where: { $0.name == "native_diff_viewer" })?.enabled ?? true
-                #else
-                false
-                #endif
-            }.removeDuplicates()) { nativeViewerEnabled = $0 }
-            #if canImport(DiffViewer)
-            .onReceive(model.$featureFlags.map { flags in
-                flags.first(where: { $0.name == "pr_file_contents_rpc" })?.enabled ?? true
-            }.removeDuplicates()) { contentsEnabled = $0 }
-            #endif
-            .onReceive(model.$featureFlags.map { flags in
-                #if canImport(DiffViewer)
-                flags.first(where: { $0.name == "native_diff_moves" })?.enabled ?? true
-                #else
-                false
-                #endif
-            }.removeDuplicates()) { nativeMovesEnabled = $0 }
             .onReceive(model.$featureFlags.map { flags in
                 flags.first(where: { $0.name == "native_diff_proto_highlighting" })?.enabled ?? true
             }.removeDuplicates()) { nativeProtoHighlightingEnabled = $0 }
@@ -57,7 +31,7 @@ struct PRDiffView: View {
     private var diffContent: PRDiffContent {
         #if canImport(DiffViewer)
         PRDiffContent(url: reader.url, state: reader.state, nativeViewerEnabled: nativeViewerEnabled,
-                      contentsEnabled: contentsEnabled, contents: model.prDiffs.contents,
+                      contents: model.prDiffs.contents,
                       nativeMovesEnabled: nativeMovesEnabled,
                       nativeProtoHighlightingEnabled: nativeProtoHighlightingEnabled,
                       refresh: { load(refresh: true) })
@@ -80,7 +54,6 @@ struct PRDiffContent: View {
     let url: String
     let state: PRDiffReader.State
     var nativeViewerEnabled = false
-    var contentsEnabled = true
     #if canImport(DiffViewer)
     var contents: PRFileContentsProvider? = nil
     var contentsOverride: (any DiffContentProvider)? = nil
@@ -286,7 +259,7 @@ struct PRDiffContent: View {
                              highlightsProto: nativeProtoHighlightingEnabled,
                              scrollTarget: $scrollTarget,
                              contents: contentsOverride
-                                ?? contents?.binding(snapshot, enabled: contentsEnabled, owner: surfaceID),
+                                ?? contents?.binding(snapshot, owner: surfaceID),
                              onVisibleFileChange: { id in
                 if let path = PRDiffDocumentAdapter.path(for: id, in: snapshot.files) {
                     selectedPath = path

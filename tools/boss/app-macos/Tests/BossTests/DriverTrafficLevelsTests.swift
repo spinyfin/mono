@@ -75,31 +75,9 @@ final class DriverTrafficLevelsTests: XCTestCase {
     }
 
     @MainActor
-    func testFlagOffAndMissingLevelsKeepSteppers() {
-        let model = ChatViewModel(socketPath: "/tmp/boss-driver-levels-flag-\(UUID().uuidString).sock")
+    func testMissingLevelsKeepSteppers() {
+        let model = ChatViewModel(socketPath: "/tmp/boss-driver-levels-missing-\(UUID().uuidString).sock")
         XCTAssertTrue(model.isDriverTrafficLevelsEnabled)
-        model.featureFlags = [
-            FeatureFlag(
-                name: "driver_traffic_levels",
-                description: "",
-                category: "dispatch",
-                defaultEnabled: true,
-                enabled: false,
-                capabilityPresent: true
-            ),
-        ]
-        XCTAssertFalse(model.isDriverTrafficLevelsEnabled)
-
-        model.featureFlags = [
-            FeatureFlag(
-                name: "driver_traffic_levels",
-                description: "",
-                category: "dispatch",
-                defaultEnabled: true,
-                enabled: true,
-                capabilityPresent: true
-            ),
-        ]
         model.applyEventForTest(.driverTrafficSplitResult(split: .engineDefault, routing: .empty, levels: .empty))
         XCTAssertFalse(model.isDriverTrafficLevelsEnabled)
     }

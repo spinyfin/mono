@@ -413,7 +413,7 @@ impl<T: CubeJsonTransport, S: ExecutionStore> Supervisor<T, S> {
         });
         if let Some(reason) = observation
             .as_ref()
-            .and_then(|config| driver_hooks::refusal(&spawn.driver_id, driver.as_ref(), config, &flags_environment))
+            .and_then(|config| driver_hooks::refusal(&spawn.driver_id, driver.as_ref(), config))
         {
             record.phase = Phase::Terminal;
             record.reclaimed = true;

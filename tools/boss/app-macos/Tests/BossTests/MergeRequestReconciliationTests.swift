@@ -97,18 +97,6 @@ final class MergeRequestReconciliationTests: XCTestCase {
         XCTAssertEqual(row.value?.task.mergeIntent?.status, "needs_review")
     }
 
-    func testKillSwitchRestoresReplyOnlySettlementAndCanBeEnabledAfterSnapshot() {
-        let (model, task, row) = fixture(enabled: false)
-        model.mergeWhenReady(for: task)
-        model.mergeWhenReady(for: task)
-        model.applyEventForTest(.workItemUpdated(item: .chore(outcome(task)), revision: nil))
-        model.presentationUpdates.flush()
-        XCTAssertTrue(model.mergingWhenReadyIDs.contains(task.id))
-        XCTAssertNotNil(row.value?.mergeErrorMessage)
-        model.applyEventForTest(.featureFlagsList(flags: [flag(enabled: true)], experiments: []))
-        assertSettled(model, task, row)
-    }
-
     func testMergedCardSettlesPendingRequestAfterIntentLeavesProjection() {
         let (model, task, _) = fixture()
         model.mergeWhenReady(for: task)
@@ -131,14 +119,6 @@ final class MergeRequestReconciliationTests: XCTestCase {
         model.applyEventForTest(.workItemUpdated(item: .chore(outcome(task)), revision: nil))
         XCTAssertNotNil(model.mergeErrorNoticesByTaskID[task.id])
         XCTAssertNil(model.mergeRequestBaselines[task.id])
-    }
-
-    func testAbsentFlagUsesDefaultOn() {
-        let (model, task, row) = fixture()
-        model.featureFlags = []
-        model.mergeWhenReady(for: task)
-        model.applyEventForTest(.workItemUpdated(item: .chore(outcome(task)), revision: nil))
-        assertSettled(model, task, row)
     }
 
     func testIntentIdentityDecodesAndOldEnginePayloadRemainsCompatible() {
@@ -165,19 +145,13 @@ final class MergeRequestReconciliationTests: XCTestCase {
         return accepted
     }
 
-    private func flag(enabled: Bool) -> FeatureFlag {
-        FeatureFlag(name: ChatViewModel.mergeReconciliationFlagName, description: "", category: "merge",
-                    defaultEnabled: true, enabled: enabled, capabilityPresent: nil)
-    }
-
-    private func fixture(enabled: Bool = true, id: String = "merge-card") -> (ChatViewModel, WorkTask, WorkCardRenderState) {
+    private func fixture(id: String = "merge-card") -> (ChatViewModel, WorkTask, WorkCardRenderState) {
         let model = ChatViewModel(socketPath: "/tmp/boss-merge-reconcile-\(UUID().uuidString).sock")
         var task = WorkTask(id: id, productID: "product", projectID: nil, kind: "chore",
             name: "Merge reviewed changes", description: "", status: "in_review", priority: "medium",
             ordinal: nil, prURL: "https://github.com/example/repo/pull/1", deletedAt: nil, createdAt: "", updatedAt: "")
         task.reviewSection = .ready
         model.choresByProductID = [task.productID: [task]]
-        model.featureFlags = [flag(enabled: enabled)]
         model.engine.simulateConnectedForTesting = true
         return (model, task, WorkCardRenderState(model: model, id: task.id, column: .review, style: .classic))
     }

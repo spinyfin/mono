@@ -210,13 +210,7 @@ async fn recover_credential_holds(work_db: &WorkDb, quota: &Arc<boss_engine_driv
 }
 
 impl ServerState {
-    fn driver_traffic_levels_status_if_enabled(&self) -> DriverTrafficLevelsStatus {
-        if !self
-            .feature_flags
-            .is_enabled(boss_feature_flags::DRIVER_TRAFFIC_LEVELS_FLAG)
-        {
-            return DriverTrafficLevelsStatus::default();
-        }
+    fn driver_traffic_levels_status(&self) -> DriverTrafficLevelsStatus {
         self.work_db.driver_traffic_levels_status().unwrap_or_default()
     }
 
@@ -229,7 +223,7 @@ impl ServerState {
     }
 
     pub(super) fn traffic_split_event(&self) -> FrontendEvent {
-        let levels = self.driver_traffic_levels_status_if_enabled();
+        let levels = self.driver_traffic_levels_status();
         match self.work_db.driver_availability() {
             Ok(availability) => traffic_split_event(&availability, levels),
             Err(error) => {
@@ -375,7 +369,7 @@ impl ServerState {
         self: &Arc<Self>,
         force_health_broadcast: bool,
     ) -> FrontendEvent {
-        let levels = self.driver_traffic_levels_status_if_enabled();
+        let levels = self.driver_traffic_levels_status();
         let availability = match self.work_db.driver_availability() {
             Ok(availability) => availability,
             Err(error) => {

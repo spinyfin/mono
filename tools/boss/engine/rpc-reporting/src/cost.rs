@@ -263,7 +263,6 @@ pub async fn handle_get_experiment_outcomes(
     let quota_calibration = services.quota_calibration();
     let kiro = services.kiro_allowance();
     let options = boss_cost_report::outcomes::ExperimentOutcomesOptions {
-        legacy_live_verdict: !services.feature_flags().is_enabled("experiment_completed_run_verdict"),
         legacy_verdict_rules: !tolerant_verdict_guards,
         event_records: Some(&event_records),
         guardrail: focus.and_then(|s| s.guardrail),
@@ -291,16 +290,14 @@ pub async fn handle_get_experiment_outcomes(
             .iter()
             .find(|entry| entry.spec.key == key)
             .map(|entry| entry.spec.description.to_owned());
-        if flags.is_enabled("experiment_readout_intervals") {
-            boss_cost_report::outcomes::attach_readout(&mut outcomes, &records, &options);
-            let first_launch = work_db.experiment_first_launch_epoch_s(key)?;
-            outcomes.timing = Some(boss_cost_report::outcomes::experiment_timing(
-                first_launch,
-                flags.experiment_switch_time(key),
-                since_epoch_s,
-                until_epoch_s,
-            ));
-        }
+        boss_cost_report::outcomes::attach_readout(&mut outcomes, &records, &options);
+        let first_launch = work_db.experiment_first_launch_epoch_s(key)?;
+        outcomes.timing = Some(boss_cost_report::outcomes::experiment_timing(
+            first_launch,
+            flags.experiment_switch_time(key),
+            since_epoch_s,
+            until_epoch_s,
+        ));
     }
     if let Some(key) = experiment.as_deref() {
         let duration_query = boss_usage_report::UsageRowsQuery::builder()
@@ -1313,6 +1310,15 @@ mod tests {
                 .unwrap();
             state
                 .work_db
+                .connect()
+                .unwrap()
+                .execute(
+                    "UPDATE work_executions SET status = 'completed' WHERE id = ?1",
+                    [&execution],
+                )
+                .unwrap();
+            state
+                .work_db
                 .record_run_experiment_matches(&run.id, &[key.to_owned()], Some(no_pr))
                 .unwrap();
             let (_, payload) =
@@ -1328,13 +1334,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn experiment_readout_intervals_flag_gates_readout_and_timing() {
+    async fn experiment_readout_includes_readout_and_timing() {
         use boss_feature_flags::test_support::{self, experiment};
         const LOCAL_EXP: &str = "local_readout_exp";
         let (state, _dir) = test_services_with_flag_registries(
             vec![
                 test_support::token_experiments(),
-                test_support::flag("experiment_readout_intervals", true),
                 test_support::experiment_switch(LOCAL_EXP),
                 test_support::experiment_split("local_readout_exp_ab_split"),
             ],
@@ -1381,34 +1386,13 @@ mod tests {
         let FrontendEvent::ExperimentOutcomesReport { report } = payload else {
             panic!("expected ExperimentOutcomesReport, got {payload:?}");
         };
-        let readout = report
-            .outcomes
-            .readout
-            .as_ref()
-            .expect("readout should be attached when experiment_readout_intervals is enabled");
+        let readout = report.outcomes.readout.as_ref().expect("readout should be attached");
         assert_eq!((readout.treatment_families, readout.control_families), (1, 1));
         assert!(!readout.metrics.is_empty());
-        let timing = report
-            .outcomes
-            .timing
-            .as_ref()
-            .expect("timing should be attached when experiment_readout_intervals is enabled");
+        let timing = report.outcomes.timing.as_ref().expect("timing should be attached");
         assert!(timing.running);
         assert_eq!(timing.first_launch_epoch_s, Some(1_234));
         assert!(timing.switched_on_epoch_s.is_some());
-        assert!(report.outcomes.experiment_description.is_some());
-
-        state
-            .feature_flags()
-            .set("experiment_readout_intervals", false)
-            .unwrap();
-        let (_, payload) = ask_experiment(&state, Some(LOCAL_EXP), "req-readout-off").await;
-        let FrontendEvent::ExperimentOutcomesReport { report } = payload else {
-            panic!("expected ExperimentOutcomesReport, got {payload:?}");
-        };
-        assert!(report.outcomes.readout.is_none());
-        assert!(report.outcomes.whole_family_readout.is_none());
-        assert!(report.outcomes.timing.is_none());
         assert!(report.outcomes.experiment_description.is_some());
     }
 
