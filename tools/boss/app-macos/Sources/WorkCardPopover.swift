@@ -257,7 +257,7 @@ struct WorkCardPopoverView: View {
     @ViewBuilder
     private var descriptionSummary: some View {
         VStack(alignment: .leading, spacing: 6) {
-            EngineText(descriptionSummaryText)
+            EngineText(MarkdownTaskItems.plainTextPreview(of: descriptionSummaryText))
                 .font(.body)
                 .lineLimit(6)
                 .truncationMode(.tail)

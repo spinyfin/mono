@@ -1186,6 +1186,7 @@ R::SetCiBudget { .. } => ordered_replayable(WorkerAccess::Coordinator, Progressi
 R::SetCodexSolPercentage { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny)
     .with_coordinator(CoordinatorAccess::InteractiveConditional),
 R::SetCoordinatorHandoff { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::SetDescriptionChecklistItem { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::SetDispatchConcurrency { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::SetDispatchPaused { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::SetDriverPacingOverride { .. } => {

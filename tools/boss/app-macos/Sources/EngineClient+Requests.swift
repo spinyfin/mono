@@ -917,6 +917,24 @@ extension EngineClient {
         sendLine(payload)
     }
 
+    /// Tick or untick the checklist item on `line` of `seenDescription`, the
+    /// description as it was on screen. The engine edits that one character,
+    /// or refuses if the item can no longer be told apart.
+    @discardableResult
+    func sendSetDescriptionChecklistItem(
+        id: String, line: Int, checked: Bool, seenDescription: String
+    ) -> String? {
+        sendLine(
+            [
+                "type": "set_description_checklist_item",
+                "id": id,
+                "line": line,
+                "checked": checked,
+                "seen_description": seenDescription,
+            ],
+            returnRetainedRequestId: true)
+    }
+
     /// Returns the envelope request id so a caller can correlate a
     /// `work_error` reply back to this patch (the engine echoes the id on
     /// its reply envelope). `nil` means the line was not sent at all.

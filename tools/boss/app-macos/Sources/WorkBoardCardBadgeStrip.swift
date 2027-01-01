@@ -19,6 +19,7 @@ struct WorkBoardCardBadgeStripSlice: Equatable {
     let showsReasoningChip: Bool
     let showsDeferredBadge: Bool
     let showsHumanDrivenBadge: Bool
+    let checklistProgress: MarkdownTaskProgress?
     let showsProjectBadge: Bool
     let projectName: String?
     let blockedBadgeText: String?
@@ -52,6 +53,7 @@ struct WorkBoardCardBadgeStripSlice: Equatable {
         self.showsReasoningChip = snapshot.showsReasoningChip
         self.showsDeferredBadge = snapshot.showsDeferredBadge
         self.showsHumanDrivenBadge = snapshot.showsHumanDrivenBadge
+        self.checklistProgress = snapshot.checklistProgress
         self.showsProjectBadge = snapshot.showsProjectBadge
         self.projectName = snapshot.projectName
         self.blockedBadgeText = snapshot.blockedBadgeText
@@ -152,6 +154,9 @@ struct WorkBoardCardBadgeStrip: View, @MainActor Equatable {
                 deferred: slice.showsDeferredBadge,
                 humanDriven: slice.showsHumanDrivenBadge
             )
+            if let progress = slice.checklistProgress {
+                ChecklistProgressBadge(progress: progress)
+            }
             if slice.showsProjectBadge, let projectName = slice.projectName {
                 Text(projectName).font(.caption2).padding(.horizontal, 6).padding(.vertical, 3)
                     .background(Color.secondary.opacity(0.22), in: RoundedRectangle(cornerRadius: 4))

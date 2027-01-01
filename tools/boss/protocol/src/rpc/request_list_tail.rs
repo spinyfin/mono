@@ -1474,6 +1474,22 @@ SetCoordinatorHandoff {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mutation: Option<crate::types::CoordinatorHandoffMutation>,
 },
+#[rpc(reply = WorkItemUpdated, contract = ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny), background = false)]
+/// Tick or untick one task-list item (`- [ ]`) in a task's description.
+/// The engine changes only the character between that item's brackets. It
+/// is not an edit of the brief: a running worker is not told to re-read.
+/// If the description no longer matches `seen_description` and the item
+/// cannot be identified with certainty, replies with
+/// [`FrontendEvent::WorkError`] and changes nothing.
+SetDescriptionChecklistItem {
+    id: String,
+    /// 1-based line of the item's brackets within `seen_description`.
+    line: u32,
+    /// The state wanted, not a toggle, so a repeat is harmless.
+    checked: bool,
+    /// The whole description the caller was showing.
+    seen_description: String,
+},
 #[rpc(reply = DispatchConcurrencyResult, contract = ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny), background = false)]
 /// Set the interactive-pool concurrency cap that `drain_ready_queue`
 /// enforces separately from the underlying 32-slot interactive pool

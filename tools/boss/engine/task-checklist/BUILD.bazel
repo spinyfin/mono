@@ -1,0 +1,27 @@
+load("@mono_crates_rs//boss-task-checklist:data.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+rust_library(
+    name = "task-checklist",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "boss_task_checklist",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//tools/boss/engine/work-db:__pkg__"],
+    deps = all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)
+
+rust_test(
+    name = "task-checklist_test",
+    size = "small",
+    crate = ":task-checklist",
+    edition = "2024",
+    deps = all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)

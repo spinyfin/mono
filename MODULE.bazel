@@ -570,6 +570,7 @@ swift_deps.configure_package(
         "//third_party/patches:swiftpkg_textual-0.3.1-selection-host.patch",
         "//third_party/patches:swiftpkg_textual-0.3.1-idle-text-layout.patch",
         "//third_party/patches:swiftpkg_textual-0.3.1-balanced-text-join.patch",
+        "//third_party/patches:swiftpkg_textual-0.3.1-list-item-content.patch",
     ],
 )
 use_repo(

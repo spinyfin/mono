@@ -408,6 +408,7 @@ extension ChatViewModel {
             if liveWorkerStates.finishCheck(requestID: requestId, error: message) { return }
             if liveWorkerStates.finishPRCheck(requestID: requestId, error: message) { return }
             if settleMergeRequestError(message: message, requestID: requestId) { return }
+            if settleChecklistWorkError(message: message, requestId: requestId) { return }
             if let requestId, reviewGuideOpenRequests.remove(requestId) != nil {
                 appendSystemMessage("Review guide open: \(message)")
                 return

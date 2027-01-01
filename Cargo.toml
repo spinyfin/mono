@@ -197,6 +197,7 @@ members = [
   "tools/boss/engine/test-process",
   "tools/boss/engine/callback-registry",
   "tools/boss/engine/callback-loops",
+  "tools/boss/engine/task-checklist",
   "tools/boss/engine/task-scope",
   "tools/boss/engine/timer-wheel",
   "tools/boss/engine/transcript-tail",

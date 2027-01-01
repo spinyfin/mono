@@ -307,6 +307,7 @@ extension ChatViewModel {
         openLoadedMarkdown(
             title: task.name, markdown: task.description,
             artifact: .workItem(id: task.id))
+        asyncMarkdownViewerVM.descriptionContentID = asyncMarkdownViewerVM.renderContentID
     }
 
     func openLoadedMarkdown(title: String, markdown: String, artifact: CommentArtifactRef? = nil) {

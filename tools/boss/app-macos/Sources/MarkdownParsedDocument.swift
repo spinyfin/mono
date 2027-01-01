@@ -67,7 +67,7 @@ struct PreparedMarkdownDocument: Sendable {
                 return .plain(text)
             }
             let parsed = MarkdownParsedDocument.partition(
-                document: document,
+                document: MarkdownTaskItems.annotate(document, source: source, lineStarts: lineStarts),
                 ranges: sections.map(\.range),
                 lineStarts: lineStarts
             )
@@ -190,7 +190,9 @@ enum MarkdownParsedDocument {
                 in: source,
                 collapsibleHeadings: collapsed
             ).map(\.range)
-            return partition(document: document, ranges: ranges, lineStarts: lineStarts)
+            return partition(
+                document: MarkdownTaskItems.annotate(document, source: source, lineStarts: lineStarts),
+                ranges: ranges, lineStarts: lineStarts)
         } catch {
             // Preserve malformed source rather than hiding unresolved text.
             return chunks.map { AttributedString($0.renderedText) }

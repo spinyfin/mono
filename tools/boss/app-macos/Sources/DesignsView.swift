@@ -609,6 +609,9 @@ struct MarkdownViewerView: View {
     /// Forwarded to `MarkdownDocumentChrome.collapsedByDefaultHeadings`.
     /// Empty for every caller except a revision task's description.
     var collapsedByDefaultHeadings: Set<String> = []
+    /// Forwarded to `MarkdownDocumentChrome.onToggleTask`. Only a task
+    /// description can be ticked; every other document leaves this `nil`.
+    var onToggleTask: MarkdownTaskToggleHandler? = nil
 
     var body: some View {
         MarkdownDocumentChrome(
@@ -618,7 +621,8 @@ struct MarkdownViewerView: View {
             artifact: artifact,
             projectShortID: projectShortID,
             clickStartTime: clickStartTime,
-            collapsedByDefaultHeadings: collapsedByDefaultHeadings
+            collapsedByDefaultHeadings: collapsedByDefaultHeadings,
+            onToggleTask: onToggleTask
         )
     }
 }
@@ -702,6 +706,11 @@ final class AsyncMarkdownViewerViewModel: ObservableObject {
     /// `MarkdownViewerView` so SwiftUI recreates the view on each content
     /// load, ensuring `.onAppear` fires even when the window is reused.
     var renderContentID: UUID? = nil
+    /// `renderContentID` of the content that is a work item's description. The
+    /// window reads that description from the work tree, so a tick made here or
+    /// anywhere else shows without reopening. Any other content gets a new
+    /// `renderContentID` and so no longer matches.
+    var descriptionContentID: UUID? = nil
     /// Wall-clock time `openProjectDesignDoc` first dispatched the
     /// rawContentURL path for this click. Read by
     /// `MarkdownDocumentChrome` to emit a single
@@ -772,6 +781,7 @@ struct AsyncMarkdownViewerView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .navigationTitle(title ?? "Boss")
             case .loaded(let title, let markdown, let artifact):
+                let task = descriptionTask(artifact)
                 VStack(spacing: 0) {
                     if let rootTaskId = vm.reviewGuideRootTaskId {
                         ReviewGuideViewerHeader(
@@ -798,14 +808,20 @@ struct AsyncMarkdownViewerView: View {
                         .padding(.vertical, 8)
                         .background(Color.orange.opacity(0.12))
                     }
+                    if let task {
+                        ChecklistStatusBar(
+                            task: task, source: task.description, model: chatModel,
+                            insets: EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
+                    }
                     MarkdownViewerView(
                         title: title,
-                        source: markdown,
+                        source: task?.description ?? markdown,
                         initialFragment: chatModel.pendingAsyncViewerRef == nil ? nil : vm.initialFragment,
                         projectShortID: vm.pendingRenderProjectShortID ?? "",
                         clickStartTime: vm.clickStartTime,
                         artifact: artifact,
-                        collapsedByDefaultHeadings: vm.collapsedByDefaultHeadings
+                        collapsedByDefaultHeadings: vm.collapsedByDefaultHeadings,
+                        onToggleTask: task.flatMap { chatModel.checklistToggle(for: $0) }
                     )
                     .modifier(RepositoryMarkdownNavigation(ref: chatModel.pendingAsyncViewerRef))
                 }
@@ -856,5 +872,13 @@ struct AsyncMarkdownViewerView: View {
         .onDisappear { chatModel.isReviewGuideViewerWindowOpen = false }
         .onChange(of: chatModel.reviewGuideViewerCloseRequest) { dismiss() }
         .mergeRevisionConfirmationAlert(model: chatModel, surface: .reviewGuideViewer)
+    }
+
+    /// The task whose description this window is showing, if that is what it is
+    /// showing and the work tree holds it.
+    private func descriptionTask(_ artifact: CommentArtifactRef?) -> WorkTask? {
+        guard let shown = vm.descriptionContentID, shown == vm.renderContentID,
+              let artifact, artifact.kind == WireArtifactKind.workItem else { return nil }
+        return chatModel.task(withID: artifact.id)
     }
 }

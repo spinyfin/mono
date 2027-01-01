@@ -232,6 +232,7 @@ struct WorkNavigatorBrief: View {
                                productID: document.productID, model: model)
                     .accessibilityIdentifier("navigator-revision-origin")
             }
+            ChecklistStatusBar(task: document, source: document.description, model: model)
             WorkItemBriefEditor(
                 documentID: document.id,
                 title: documentTitle,
@@ -246,6 +247,7 @@ struct WorkNavigatorBrief: View {
                 preparedDocument: prepared,
                 isLoadingPreview: isLoading,
                 onEditorVisibilityChange: { editorShown = $0 },
+                onToggleTask: context.isReadOnly ? nil : model.checklistToggle(for: document),
                 onEdit: { model.beginNavigatorBriefEdit(document) },
                 onCancel: { model.cancelNavigatorBriefEdit(document) },
                 onSave: { _ = model.saveNavigatorBrief(document) },
