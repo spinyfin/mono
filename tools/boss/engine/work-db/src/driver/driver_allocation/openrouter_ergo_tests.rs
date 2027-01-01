@@ -97,7 +97,7 @@ fn ergo_matches_bedrock_for_every_execution_kind_and_task_kind() {
     ] {
         for exec_kind in ExecutionKind::ALL {
             for tier in [false, true] {
-                let eligible = eligible_drivers_for_in(&registry, &candidates, &task_kind, &exec_kind, None, tier);
+                let eligible = eligible_drivers_for_in(&registry, &candidates, &task_kind, exec_kind, None, tier);
                 assert_eq!(
                     eligible.contains(&DRIVER_SLUG_OPENROUTER_ERGO),
                     eligible.contains(&DRIVER_SLUG_BEDROCK),
@@ -217,11 +217,11 @@ fn availability_reports_per_model_spend_qualification_and_host_throttling() {
     let product = create_test_product(&db);
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
 
-    // One qualifying small chore and one non-qualifying revision whose root is medium.
+    // One qualifying small chore and one non-qualifying medium revision.
     let small = make_task(&db, &product.id, "small", "small", "standard");
     let _ = create_ready_chore_execution(&db, &small);
     let root = make_task(&db, &product.id, "medium root", "medium", "standard");
-    let rev = make_task(&db, &product.id, "small rev", "small", "standard");
+    let rev = make_task(&db, &product.id, "medium rev", "medium", "standard");
     set_task(&db, &rev, "kind", Some("revision"));
     set_task(&db, &rev, "parent_task_id", Some(&root));
     db.create_execution(

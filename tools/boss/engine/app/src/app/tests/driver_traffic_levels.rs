@@ -48,6 +48,7 @@ fn example_split() -> DriverTrafficSplit {
         claude: 0,
         kiro: 0,
         openrouter: 0,
+        openrouter_ergo: 0,
     }
 }
 

@@ -146,6 +146,7 @@ fn realistic_inputs(now: i64, finished_runs: usize, sample_days: i64, sample_int
             kiro: 10,
             bedrock: 5,
             openrouter: 5,
+            openrouter_ergo: 0,
         })
         .bedrock_traffic_allocation(true)
         .openrouter_traffic_allocation(true)

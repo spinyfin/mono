@@ -1072,9 +1072,14 @@ fn availability_names_the_all_drivers_unavailable_case() {
     let availability = db.driver_availability().unwrap();
     assert!(availability.all_unavailable);
     assert_eq!(availability.effective, None);
+    // `openrouter-ergo` is a share of the `openrouter` driver, so its hold is
+    // reported once, under `openrouter`.
     assert_eq!(
         availability.blocked.len(),
-        boss_protocol::DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER.len()
+        boss_protocol::DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER
+            .iter()
+            .filter(|driver| **driver != boss_protocol::DRIVER_SLUG_OPENROUTER_ERGO)
+            .count()
     );
     assert!(
         availability

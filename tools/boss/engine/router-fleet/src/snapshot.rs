@@ -31,16 +31,21 @@ pub fn load_fleet_snapshot(db: &WorkDb, now_epoch_s: i64) -> Result<FleetSnapsho
     ))
 }
 
+/// The traffic shares that are drivers of their own. `openrouter-ergo` is a
+/// share of the `openrouter` driver, so it gets no entry.
+pub(crate) fn fleet_drivers() -> impl Iterator<Item = &'static &'static str> {
+    DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER
+        .iter()
+        .filter(|slug| **slug != DRIVER_SLUG_OPENROUTER_ERGO)
+}
+
 pub(crate) fn map_fleet_snapshot(inputs: RouterFleetInputs, now_epoch_s: i64) -> FleetSnapshot {
     let finished_indices = build_finished_indices(&inputs.finished);
     let live_by_driver = group_live_by_driver(&inputs.live);
     let samples_by_driver = group_samples_by_driver(&inputs.quota_samples);
 
     let mut drivers = BTreeMap::new();
-    for slug in &DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
-        if *slug == DRIVER_SLUG_OPENROUTER_ERGO {
-            continue;
-        }
+    for slug in fleet_drivers() {
         drivers.insert(
             (*slug).to_owned(),
             DriverState {

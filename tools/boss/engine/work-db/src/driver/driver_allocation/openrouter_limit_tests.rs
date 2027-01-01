@@ -231,7 +231,8 @@ fn openrouter_throttle_and_host_refusals_hold_only_the_model_that_failed() {
             boss_protocol::DRIVER_SLUG_OPENROUTER_ERGO,
         ];
         let filtered =
-            crate::driver_exhaustion::available_drivers_with_model(&db.connect().unwrap(), &shares, None, None).unwrap();
+            crate::driver_exhaustion::available_drivers_with_model(&db.connect().unwrap(), &shares, None, None)
+                .unwrap();
         assert_eq!(filtered.available, [boss_protocol::DRIVER_SLUG_OPENROUTER], "{class}");
 
         let deepseek = pinned(&db, &product.id, "deepseek after ergo hold");

@@ -133,14 +133,6 @@ pub(crate) fn ergo_at_limit(conn: &Connection, execution: Option<&str>) -> Resul
     Ok(ergo >= max_workers_for_key(conn, ERGO_METADATA_KEY, DEFAULT_ERGO_MAX_WORKERS)?)
 }
 
-pub(crate) fn at_limit_for_model(conn: &Connection, model: Option<&str>, execution: Option<&str>) -> Result<bool> {
-    if is_ergo_model(model) {
-        ergo_at_limit(conn, execution)
-    } else {
-        at_limit(conn, execution)
-    }
-}
-
 fn set_max_workers(db: &WorkDb, key: &str, label: &str, default: u32, max: u32) -> Result<u32> {
     anyhow::ensure!(
         allowed().contains(&max),

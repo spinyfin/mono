@@ -456,8 +456,7 @@ fn render_with_audit(view: &TrafficSplitView, json: bool, audited: bool) -> Resu
                 lines.last_mut().unwrap().push_str(&format!(" — {DRIVER_LABEL_AGY_3P}"));
             }
             if driver == DRIVER_SLUG_OPENROUTER {
-                let mut note =
-                    " — DeepSeek V4.1 Flash (small coding tasks and small revisions only)".to_owned();
+                let mut note = " — DeepSeek V4.1 Flash (small coding tasks and small revisions only)".to_owned();
                 if let Some(qual) = view.routing.openrouter_deepseek_qualification {
                     note.push_str(&format!(
                         "; {} of {} launches in the last {} days qualified",
@@ -1136,6 +1135,7 @@ mod tests {
                     kiro: None,
                     bedrock: None,
                     openrouter: None,
+                    openrouter_ergo: None,
                     level: None,
                 }
             }
@@ -1173,6 +1173,7 @@ mod tests {
                     kiro,
                     bedrock,
                     openrouter,
+                    openrouter_ergo,
                     level: _,
                 },
         } = cli.command
@@ -1190,6 +1191,7 @@ mod tests {
                 .maybe_kiro(kiro)
                 .maybe_bedrock(bedrock)
                 .maybe_openrouter(openrouter)
+                .maybe_openrouter_ergo(openrouter_ergo)
                 .build()
                 .into_target_split()
                 .unwrap(),
@@ -1218,6 +1220,7 @@ mod tests {
                     kiro,
                     bedrock,
                     openrouter,
+                    openrouter_ergo,
                     level: _,
                 },
         } = cli.command
@@ -1235,6 +1238,7 @@ mod tests {
                 .maybe_kiro(kiro)
                 .maybe_bedrock(bedrock)
                 .maybe_openrouter(openrouter)
+                .maybe_openrouter_ergo(openrouter_ergo)
                 .build()
                 .into_target_split()
                 .unwrap(),
@@ -1254,6 +1258,7 @@ mod tests {
                     kiro,
                     bedrock,
                     openrouter,
+                    openrouter_ergo,
                     level: _,
                 },
         } = cli.command
@@ -1271,6 +1276,7 @@ mod tests {
                 .maybe_kiro(kiro)
                 .maybe_bedrock(bedrock)
                 .maybe_openrouter(openrouter)
+                .maybe_openrouter_ergo(openrouter_ergo)
                 .build()
                 .into_target_split()
                 .unwrap(),

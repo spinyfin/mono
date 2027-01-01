@@ -409,7 +409,7 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: rpc::SetFeatureF
             }
             if name == boss_feature_flags::OPENROUTER_RESPONSE_HOST_CHECK_FLAG {
                 boss_engine_driver::opencode::openrouter::set_host_check_enabled(enabled);
-                if let Err(err) = server_state.work_db.set_metadata(name, &enabled.to_string()) {
+                if let Err(err) = server_state.work_db.set_metadata(&name, &enabled.to_string()) {
                     send_work_error(&sink, &request_id, err);
                     return;
                 }
@@ -904,7 +904,7 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: rpc::UnsetFeat
             }
             if name == boss_feature_flags::OPENROUTER_RESPONSE_HOST_CHECK_FLAG {
                 boss_engine_driver::opencode::openrouter::set_host_check_enabled(enabled);
-                if let Err(err) = server_state.work_db.set_metadata(name, &enabled.to_string()) {
+                if let Err(err) = server_state.work_db.set_metadata(&name, &enabled.to_string()) {
                     send_work_error(&sink, &request_id, err);
                     return;
                 }

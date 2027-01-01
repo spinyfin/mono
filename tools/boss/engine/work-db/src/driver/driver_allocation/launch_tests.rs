@@ -72,7 +72,8 @@ fn zero_share_reallocates_queued_work_and_records_the_exclusion() {
             "agy-3p excluded: 0% share",
             "kiro excluded: 0% share",
             "bedrock excluded: 0% share",
-            "openrouter excluded: 0% share"
+            "openrouter excluded: 0% share",
+            "openrouter-ergo excluded: 0% share"
         ])
     );
     assert!(snapshot.get("launch_enabled").is_none());
@@ -134,7 +135,8 @@ fn insertion_records_zero_share_exclusions() {
             "agy-3p excluded: 0% share",
             "kiro excluded: 0% share",
             "bedrock excluded: 0% share",
-            "openrouter excluded: 0% share"
+            "openrouter excluded: 0% share",
+            "openrouter-ergo excluded: 0% share"
         ])
     );
 }
