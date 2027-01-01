@@ -153,16 +153,16 @@ fn cli_mac_app_and_coordinator_attribution_are_distinct_and_never_invent_message
     );
 
     let bossctl_chore = db
-        .create_chore_with_attribution(
+        .create_chore_with_creation_provenance(
             CreateChoreInput::builder()
                 .product_id(&product.id)
                 .name("Bossctl chore")
                 .created_via(CREATED_VIA_BOSSCTL)
                 .build(),
-            WriteAttribution {
-                actor: LAST_STATUS_ACTOR_HUMAN,
-                provenance: None,
-            },
+            LAST_STATUS_ACTOR_HUMAN,
+            Some("rpc:create_chore peer=socket_client human_evidence=tty"),
+            Some(&cli_ctx),
+            crate::insert_helpers::RowTrigger::fixture(),
         )
         .unwrap();
     assert_eq!(
@@ -1980,6 +1980,10 @@ fn the_same_command_is_worded_from_who_ran_it_including_unidentified_and_old_ite
                 None,
                 crate::insert_helpers::RowTrigger::fixture(),
             )
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute("DELETE FROM task_status_audit WHERE work_item_id = ?1", [&item.id])
             .unwrap();
         legacy_items.push((item.id, expected));
     }
