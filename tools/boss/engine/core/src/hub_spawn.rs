@@ -1454,7 +1454,6 @@ mod tests {
 
         let workspace = tempfile::tempdir().unwrap();
         let (db, execution, item) = chore_fixture(workspace.path());
-        let flags = crate::feature_flags::FeatureFlagsStore::new(workspace.path().join("feature-flags.toml"));
 
         let spawn = compose_remote_spawn(
             ComposeRemoteSpawn::builder()
@@ -1468,7 +1467,6 @@ mod tests {
                 .lease_id("lease-1")
                 .workspace_id("ws-1")
                 .opts(opts(Some(true)))
-                .replica_feature_flags(&flags)
                 .build(),
         )
         .await

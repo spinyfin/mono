@@ -2835,9 +2835,9 @@ pub const CHECKLEFT_SHOW_PROGRESS_ENV: &str = "CHECKLEFT_SHOW_PROGRESS";
 /// The value worker spawns set under [`CHECKLEFT_SHOW_PROGRESS_ENV`].
 pub const CHECKLEFT_SHOW_PROGRESS_VALUE: &str = "false";
 
-/// Cube's fetch-coalescing override. The engine sets `1` on the cube commands
-/// it runs and unsets the variable in worker environments, so an ambient value
-/// never turns coalescing off.
+/// Cube's fetch-coalescing override. The engine sets `1` for local cube
+/// commands and unsets it for local worker spawns. SSH and spoke paths do
+/// neither, so an ambient value there can still turn coalescing off.
 pub const CUBE_FETCH_COALESCING_ENV: &str = "CUBE_FETCH_COALESCING";
 
 /// Source of the deterministic pre-push checkleft gate (PreToolUse hook).
