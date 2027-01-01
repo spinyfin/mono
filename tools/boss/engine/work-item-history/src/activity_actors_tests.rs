@@ -1,6 +1,6 @@
 use boss_engine_storage_values::work_item_history::{
-    ActivityActorFacts, ActivityCoordinatorCreation, ActivityFeedSnapshot, ActivityPrRun, ActivityReviewRun,
-    ActivityRunRecord, HistoryAuditRow, START_EXECUTION_RUN_BASIS, UNATTRIBUTED_WRITE,
+    ActivityActorFacts, ActivityCoordinatorCreation, ActivityCoordinatorStart, ActivityFeedSnapshot, ActivityPrRun,
+    ActivityReviewRun, ActivityRunRecord, HistoryAuditRow, START_EXECUTION_RUN_BASIS, UNATTRIBUTED_WRITE,
 };
 use boss_protocol::{
     ActivityActor, ActivityActorRun, ActivityEvent, ActivityFeed, ActivityImportance, ActivityProduct,
@@ -35,6 +35,7 @@ fn run_id(persona: &str, created_at: i64, run_id: &str) -> ActivityRunRecord {
         persona: persona.to_owned(),
         agent_type: Some("claude".to_owned()),
         created_at,
+        started_at: created_at,
         source: ActivityActorRun {
             work_item_id: "item".into(),
             execution_id: format!("exec-{persona}"),
@@ -91,6 +92,52 @@ fn a_start_shows_only_the_run_that_write_started() {
     let facts = started_facts(&[("Phlox", AT)]);
     let moved = row("status", "active", "human", "test");
     assert!(actors(Kind::WorkItemStarted, moved, &facts).is_empty());
+}
+
+#[test]
+fn a_replacement_for_a_deferred_launch_matches_the_original_started_row() {
+    let mut replacement = run_id("Phlox", AT + 600, "retry");
+    replacement.started_at = AT;
+    let facts = ActivityActorFacts {
+        started_runs: vec![replacement],
+        coordinator_started: vec![ActivityCoordinatorStart {
+            run_id: "retry".into(),
+            background: false,
+        }],
+        ..Default::default()
+    };
+    let shown = actors(
+        Kind::WorkItemStarted,
+        row("status", "active", "engine", START_EXECUTION_RUN_BASIS),
+        &facts,
+    );
+    assert_eq!(names(&shown), ["Picard", "Phlox"]);
+    assert_eq!(shown[0].role, "started it as the coordinator");
+    assert_eq!(shown[1].run.as_ref().map(|run| run.run_id.as_str()), Some("retry"));
+}
+
+#[test]
+fn only_the_replacement_inherits_the_deferred_start_time() {
+    let mut replacement = run_id("Phlox", AT + 600, "retry");
+    replacement.started_at = AT;
+    // A later automatic run of the same execution keeps its own time, so the
+    // Started row cannot become ambiguous or credit it to the coordinator.
+    let later_automatic = run_id("Kira", AT + 1_200, "later-automatic");
+    let facts = ActivityActorFacts {
+        started_runs: vec![replacement, later_automatic],
+        coordinator_started: vec![ActivityCoordinatorStart {
+            run_id: "retry".into(),
+            background: false,
+        }],
+        ..Default::default()
+    };
+    let shown = actors(
+        Kind::WorkItemStarted,
+        row("status", "active", "engine", START_EXECUTION_RUN_BASIS),
+        &facts,
+    );
+    assert_eq!(names(&shown), ["Picard", "Phlox"]);
+    assert_eq!(shown[1].run.as_ref().map(|run| run.run_id.as_str()), Some("retry"));
 }
 
 #[test]

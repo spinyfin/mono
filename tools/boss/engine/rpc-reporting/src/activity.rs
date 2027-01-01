@@ -238,6 +238,31 @@ mod tests {
         }
     }
 
+    /// Move a just-started run and its Started audit row a minute into the past,
+    /// so a replacement started now is unambiguously later.
+    fn backdate_started_attempt(state: &Arc<TestServices>, work_item_id: &str, run_id: &str) {
+        let conn = state.work_db.connect().unwrap();
+        let now: i64 = conn
+            .query_row("SELECT CAST(strftime('%s', 'now') AS INTEGER)", [], |row| row.get(0))
+            .unwrap();
+        let started_at = now - 60;
+        conn.execute(
+            "UPDATE work_runs SET created_at = ?2 WHERE id = ?1",
+            rusqlite::params![run_id, started_at.to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE task_status_audit SET changed_at = ?2
+             WHERE work_item_id = ?1 AND property = 'status' AND basis = ?3",
+            rusqlite::params![
+                work_item_id,
+                started_at.to_string(),
+                boss_engine_storage_values::work_item_history::START_EXECUTION_RUN_BASIS
+            ],
+        )
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn started_work_ignores_a_run_cancelled_before_launch() {
         let (state, _dir) = test_services();
@@ -253,6 +278,7 @@ mod tests {
                 .id
         };
         let cancelled = start();
+        backdate_started_attempt(&state, &chore.id, &cancelled);
         let wait = boss_work_db::DriverAllocationWait::builder()
             .drivers(vec!["claude".to_owned()])
             .until_epoch_s(2_000_000_000)
@@ -378,10 +404,13 @@ mod tests {
             state
                 .work_db
                 .start_execution_run(&execution.id, "worker-1", "repo-1", "lease-1", "ws-1", "/tmp/ws")
-                .unwrap();
+                .unwrap()
+                .1
+                .id
         };
-        start();
+        let first = start();
         if defer_first {
+            backdate_started_attempt(&state, &chore.id, &first);
             let wait = boss_work_db::DriverAllocationWait::builder()
                 .drivers(vec!["claude".to_owned()])
                 .until_epoch_s(2_000_000_000)

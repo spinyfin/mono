@@ -98,8 +98,13 @@ pub struct WorkItemHistorySnapshot {
 pub struct ActivityRunRecord {
     pub persona: String,
     pub agent_type: Option<String>,
-    /// Epoch seconds.
+    /// Epoch seconds when the run was created.
     pub created_at: i64,
+    /// Epoch seconds of the Started entry this run belongs to. Usually this
+    /// is `created_at`; a run that replaced a launch deferred before reaching
+    /// a worker carries the first cancelled attempt's `created_at`, so the
+    /// Started row written for that attempt can still find its worker.
+    pub started_at: i64,
     pub source: boss_protocol::ActivityActorRun,
 }
 
@@ -140,7 +145,8 @@ pub struct ActivityCoordinatorStart {
 /// What the database records about who was behind a page of Activity rows.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ActivityActorFacts {
-    /// Runs of the items that a page shows as started.
+    /// Runs of the items that a page shows as started. A replacement for a
+    /// deferred pre-launch attempt carries that attempt's `started_at`.
     pub started_runs: Vec<ActivityRunRecord>,
     /// Oldest run first.
     pub pr_runs: Vec<ActivityPrRun>,

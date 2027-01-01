@@ -114,9 +114,11 @@ fn agent(run: &ActivityRunRecord, role: &str) -> ActivityActor {
     }
 }
 
-/// The one run started by the write behind `row`. Two candidates means it
-/// cannot be told which, so neither is shown. A coordinator that asked for
-/// that run is shown ahead of the agent doing it.
+/// The one run started by the write behind `row`. A replacement for a launch
+/// deferred before it reached a worker carries the first cancelled attempt's
+/// `started_at`, so it still matches the original Started row. Two candidates
+/// means it cannot be told which, so neither is shown. A coordinator that
+/// asked for that run is shown ahead of the agent doing it.
 fn started(kind: Kind, row: &HistoryAuditRow, facts: &ActivityActorFacts) -> Vec<ActivityActor> {
     if row.basis != START_EXECUTION_RUN_BASIS {
         return Vec::new();
@@ -126,7 +128,7 @@ fn started(kind: Kind, row: &HistoryAuditRow, facts: &ActivityActorFacts) -> Vec
     };
     let mut matches = facts.started_runs.iter().filter(|started| {
         started.source.work_item_id == row.work_item_id
-            && (0..=START_SKEW_SECS).contains(&(changed_at - started.created_at))
+            && (0..=START_SKEW_SECS).contains(&(changed_at - started.started_at))
     });
     match (matches.next(), matches.next()) {
         (Some(only), None) => {
