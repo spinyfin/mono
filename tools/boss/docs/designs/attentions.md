@@ -154,12 +154,9 @@ The engine creates attentions; agents and the CLI are producers, never the sourc
 
 **Followups — primary: engine-owned structured output (evolved post-#1076).** As originally shipped, the primary path was a `FOLLOWUPS:` sentinel followed by a JSON array near the end of the transcript — parsed from assistant-authored text only (so the prompt's own instructions can't be mis-parsed), using the last sentinel, fenced or unfenced. A later hardening pass (#1386-era follow-on work) promoted an **engine-owned structured-output artifact** — a schema-validated `FollowupEntry` JSON file written outside the repo, like other worker structured outputs — to primary, demoting the transcript sentinel to fallback. Entries carry `{ proposed_name, proposed_description, proposed_effort?, proposed_work_kind?, rationale }`. `design_postmortem` executions are excluded from this generic path; they have their own mandatory postmortem-followups channel.
 
-**Backstops — flag-gated extraction (#1386).** Two independent feature flags, both **default off**, category `attentions`:
+**Backstops — flag-gated extraction (#1386).** `attentions_followups_backstop` is **default off**, category `attentions`: when a completing worker emitted no structured followups, the last ~8,000 chars of assistant transcript text go to a cheap supervisor model (Haiku, direct Anthropic API call; requires `BOSS_BACKSTOP_API_KEY` or `ANTHROPIC_API_KEY`, silently no-ops without one) to extract candidates. Docs without a sibling `.attentions.json` manifest do not synthesize questions from prose.
 
-- `attentions_questions_backstop`: when a design-doc PR ships no manifest, a **pure markdown parse** (no model call — cheaper than the design anticipated) of the doc's "Risks / open questions" section synthesizes `prompt`-type attentions, capped at 20, coarse-anchored to the fixed slug `risks-open-questions`.
-- `attentions_followups_backstop`: when a completing worker emitted no structured followups, the last ~8,000 chars of assistant transcript text go to a cheap supervisor model (Haiku, direct Anthropic API call; requires `BOSS_BACKSTOP_API_KEY` or `ANTHROPIC_API_KEY`, silently no-ops without one) to extract candidates.
-
-Both backstops flag rows `confidence_source = "extracted"` and run only when the corresponding primary path produced nothing.
+The followups backstop flags rows `confidence_source = "extracted"` and runs only when the corresponding primary path produced nothing.
 
 > Justification, restated: structured emission is robust (exact type/choices/anchor), cheap, and idempotent, and rides infrastructure we already have (sentinels, sibling manifests, structured outputs, transcript-tail detectors). Extraction is flexible (works on anything) but lower-trust, so it is strictly a graceful-degradation backstop. Both paths write the same rows, so the UI never has to know which path produced an attention beyond the `confidence_source` flag.
 

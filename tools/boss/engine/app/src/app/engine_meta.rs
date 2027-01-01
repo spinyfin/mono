@@ -424,20 +424,8 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: rpc::SetFeatureF
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
-            if name == "review_skip_settlement"
-                && let Err(err) = server_state.work_db.set_review_skip_settlement(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
             if name == boss_feature_flags::DRIVER_CLI_ADMISSION_FLAG
                 && let Err(err) = server_state.work_db.set_driver_cli_admission_enabled(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
-            if name == boss_feature_flags::REVIEW_DRIVER_RECOVERY_FLAG
-                && let Err(err) = server_state.work_db.set_review_driver_recovery(enabled)
             {
                 send_work_error(&sink, &request_id, &err);
                 return;
@@ -476,9 +464,6 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: rpc::SetFeatureF
             }
             if name == boss_feature_flags::MERGE_MUTATION_RATE_LIMIT_GUARD_FLAG {
                 boss_engine_merge_poller::set_merge_mutation_rate_limit_guard_enabled(enabled);
-            }
-            if name == boss_feature_flags::MERGE_TRANSIENT_RETRY_FLAG {
-                boss_engine_runtime::merge_when_ready::set_merge_transient_retry_enabled(enabled);
             }
             if name == boss_feature_flags::MERGE_POLLER_SWEEP_FLAG {
                 boss_engine_merge_poller::set_sweep_enabled(enabled);
@@ -605,12 +590,6 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: rpc::SetFeatureF
                 && let Err(err) = server_state
                     .work_db
                     .set_merge_review_standing_request_readmission(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
-            if name == boss_feature_flags::MERGE_REQUEST_CURRENT_HEAD_REVIEW_FLAG
-                && let Err(err) = server_state.work_db.set_merge_request_current_head_review(enabled)
             {
                 send_work_error(&sink, &request_id, &err);
                 return;
@@ -870,24 +849,13 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: rpc::UnsetFeat
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
-            if name == "review_skip_settlement"
-                && let Err(err) = server_state.work_db.set_review_skip_settlement(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
             if name == boss_feature_flags::DRIVER_CLI_ADMISSION_FLAG
                 && let Err(err) = server_state.work_db.set_driver_cli_admission_enabled(enabled)
             {
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
-            if name == boss_feature_flags::REVIEW_DRIVER_RECOVERY_FLAG
-                && let Err(err) = server_state.work_db.set_review_driver_recovery(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
+
             if name == boss_feature_flags::AGY_CREDIT_AWARE_FLAG
                 && let Err(err) = server_state.work_db.set_agy_credit_aware(enabled)
             {
@@ -922,9 +890,6 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: rpc::UnsetFeat
             }
             if name == boss_feature_flags::MERGE_MUTATION_RATE_LIMIT_GUARD_FLAG {
                 boss_engine_merge_poller::set_merge_mutation_rate_limit_guard_enabled(enabled);
-            }
-            if name == boss_feature_flags::MERGE_TRANSIENT_RETRY_FLAG {
-                boss_engine_runtime::merge_when_ready::set_merge_transient_retry_enabled(enabled);
             }
             if name == boss_feature_flags::MERGE_POLLER_SWEEP_FLAG {
                 boss_engine_merge_poller::set_sweep_enabled(enabled);
@@ -1051,12 +1016,6 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: rpc::UnsetFeat
                 && let Err(err) = server_state
                     .work_db
                     .set_merge_review_standing_request_readmission(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
-            if name == boss_feature_flags::MERGE_REQUEST_CURRENT_HEAD_REVIEW_FLAG
-                && let Err(err) = server_state.work_db.set_merge_request_current_head_review(enabled)
             {
                 send_work_error(&sink, &request_id, &err);
                 return;

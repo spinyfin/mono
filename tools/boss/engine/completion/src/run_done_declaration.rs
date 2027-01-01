@@ -773,12 +773,7 @@ impl WorkerCompletionHandler {
         // review-cycle bound goes straight to `in_review` and takes no hold.
         let holds_revision_for_review = execution.kind == ExecutionKind::RevisionImplementation
             && matches!(target, WorkerPrCompletionTarget::PendingReview)
-            && !review_skipped_before_hold(
-                &self.work_db,
-                &self.feature_flags,
-                &execution.work_item_id,
-                self.max_review_cycles,
-            );
+            && !review_skipped_before_hold(&self.work_db, &execution.work_item_id, self.max_review_cycles);
         let waits_for_ci = matches!(
             target,
             WorkerPrCompletionTarget::PendingReview | WorkerPrCompletionTarget::InReview
@@ -1695,60 +1690,13 @@ async fn run_declared_delivery_post_effects(
     .await;
 }
 
-/// Release the `PendingReview` hold [`WorkerCompletionHandler::finalize_declared_delivery`]
-/// took, using `cycle_root_id` as the verdict source — this arm's decision
-/// not to enqueue a reviewer rests on a `pr_review_verdicts` row (the cycle
-/// bound or a no-op skip both require `review_cycle > 0`, i.e. at least one
-/// prior review ran and recorded a verdict), and for a revision that verdict
-/// lives on the review-cycle root, not the task row itself (see
-/// [`crate::work::WorkDb::advance_pending_review_task_to_in_review_with_verdict_source`]).
-/// Logs at `warn!` instead of silently discarding the result: a release that
-/// fails to match leaves the task stranded in `active` with no live
-/// execution and nothing left to un-stick it.
-fn release_pending_review_hold_with_verdict(work_db: &crate::work::WorkDb, work_item_id: &str, cycle_root_id: &str) {
-    match work_db.release_review_hold(work_item_id, Some(cycle_root_id)) {
-        Ok(true) => {}
-        // A revision's hold is its own, not the cycle root's, so no verdict
-        // under the root is required to release it: the decision not to
-        // review what it pushed is already made, and the Stop boundary sends
-        // the same skip straight to `in_review`.
-        Ok(false) if work_item_id != cycle_root_id => {
-            tracing::info!(
-                work_item_id,
-                cycle_root_id,
-                "run_done post-effects: no verdict under the cycle root to release this revision's hold \
-                 with; the review of its push was skipped, so releasing it without one",
-            );
-            release_pending_review_hold_unconditional(work_db, work_item_id);
-        }
-        Ok(false) => tracing::warn!(
-            work_item_id,
-            cycle_root_id,
-            "run_done post-effects: PendingReview hold did not release (no matching verdict under \
-             cycle_root_id, or a live non-review execution is blocking) — task remains stranded in \
-             `active`",
-        ),
-        Err(err) => tracing::warn!(
-            work_item_id,
-            cycle_root_id,
-            ?err,
-            "run_done post-effects: failed to release PendingReview hold",
-        ),
-    }
-}
-
-/// `true` when `merge_request_current_head_review` is enabled and an active
-/// merge request on `cycle_root_id` authorises a pre-merge AI review of
-/// `head_sha` despite the review cycle cap.
+/// `true` when an active merge request on `cycle_root_id` authorises a
+/// pre-merge AI review of `head_sha` despite the review cycle cap.
 pub(super) fn merge_request_authorizes_review(
     work_db: &crate::work::WorkDb,
-    feature_flags: &boss_feature_flags::FeatureFlagsStore,
     cycle_root_id: &str,
     head_sha: Option<&str>,
 ) -> bool {
-    if !feature_flags.is_enabled(boss_feature_flags::MERGE_REQUEST_CURRENT_HEAD_REVIEW_FLAG) {
-        return false;
-    }
     match work_db.merge_request_authorizes_head_review(cycle_root_id, head_sha) {
         Ok(authorizes) => authorizes,
         Err(err) => {
@@ -1768,17 +1716,12 @@ pub(super) fn merge_request_authorizes_review(
 /// merge request overrides the cycle cap, in which case this returns `false`);
 /// such a revision goes straight to `in_review` and takes no hold, so it needs
 /// no recorded head.
-pub(super) fn review_skipped_before_hold(
-    work_db: &crate::work::WorkDb,
-    feature_flags: &boss_feature_flags::FeatureFlagsStore,
-    work_item_id: &str,
-    max_cycles: usize,
-) -> bool {
+pub(super) fn review_skipped_before_hold(work_db: &crate::work::WorkDb, work_item_id: &str, max_cycles: usize) -> bool {
     if reviewer_suppressed_by_park(work_db, work_item_id) {
         return true;
     }
     let cycle_root_id = work_db.review_cycle_root_id(work_item_id);
-    if merge_request_authorizes_review(work_db, feature_flags, &cycle_root_id, None) {
+    if merge_request_authorizes_review(work_db, &cycle_root_id, None) {
         return false;
     }
     matches!(work_db.get_task_review_cycle_state(&cycle_root_id), Ok((cycle, _)) if (cycle as usize) >= max_cycles)
@@ -1879,7 +1822,7 @@ pub(super) async fn maybe_enqueue_declared_delivery_reviewer(
         .post_head
         .as_deref()
         .or(execution.pr_head_after.as_deref());
-    let skip_baseline = if merge_request_authorizes_review(work_db, feature_flags, &cycle_root_id, post_head_hint) {
+    let skip_baseline = if merge_request_authorizes_review(work_db, &cycle_root_id, post_head_hint) {
         last_reviewed_sha
     } else {
         super::single_review_pass::delivery_baseline(
@@ -1911,20 +1854,15 @@ pub(super) async fn maybe_enqueue_declared_delivery_reviewer(
     let skip_head_sha = noop_skip.head_sha.as_deref().or(execution.pr_head_after.as_deref());
 
     if let Some(skip_reason) = noop_skip.reason {
-        let settle = feature_flags.is_enabled("review_skip_settlement");
-        let baseline = if settle {
-            super::review_skip::clean_skip_baseline(
-                branch_verifier,
-                repo_remote_url,
-                pr_url,
-                skip_reason,
-                skip_baseline.as_deref(),
-                skip_head_sha,
-            )
-            .await
-        } else {
-            None
-        };
+        let baseline = super::review_skip::clean_skip_baseline(
+            branch_verifier,
+            repo_remote_url,
+            pr_url,
+            skip_reason,
+            skip_baseline.as_deref(),
+            skip_head_sha,
+        )
+        .await;
         tracing::info!(
             work_item_id,
             skip_reason,
@@ -1932,7 +1870,6 @@ pub(super) async fn maybe_enqueue_declared_delivery_reviewer(
         );
         if let Err(err) = super::review_skip::record_skip(
             work_db,
-            settle,
             &execution.id,
             &cycle_root_id,
             skip_head_sha,
@@ -1946,11 +1883,7 @@ pub(super) async fn maybe_enqueue_declared_delivery_reviewer(
                 "run_done post-effects: failed to record skipped_noop verdict on chain root",
             );
         }
-        if settle {
-            release_pending_review_hold_unconditional(work_db, work_item_id);
-        } else {
-            release_pending_review_hold_with_verdict(work_db, work_item_id, &cycle_root_id);
-        }
+        release_pending_review_hold_unconditional(work_db, work_item_id);
         if feature_flags.is_enabled(boss_feature_flags::MERGE_INTENT_REVIEW_FIX_SETTLEMENT_FLAG)
             && let Some(head) = skip_head_sha
             && let Err(err) = work_db.approve_merge_intent_after_trivial_review_fix_skip(
@@ -1972,8 +1905,7 @@ pub(super) async fn maybe_enqueue_declared_delivery_reviewer(
         return;
     }
 
-    let merge_request_authorizes =
-        merge_request_authorizes_review(work_db, feature_flags, &cycle_root_id, skip_head_sha);
+    let merge_request_authorizes = merge_request_authorizes_review(work_db, &cycle_root_id, skip_head_sha);
 
     if !merge_request_authorizes
         && super::single_review_pass::exempts_execution(work_db, feature_flags, execution, &cycle_root_id)
@@ -1982,10 +1914,8 @@ pub(super) async fn maybe_enqueue_declared_delivery_reviewer(
             work_item_id,
             "run_done post-effects: single_review_pass: not reviewing the review-fix revision",
         );
-        let settle = feature_flags.is_enabled("review_skip_settlement");
         if let Err(err) = super::review_skip::record_skip(
             work_db,
-            settle,
             &execution.id,
             &cycle_root_id,
             skip_head_sha,
@@ -1999,11 +1929,7 @@ pub(super) async fn maybe_enqueue_declared_delivery_reviewer(
                 "run_done post-effects: failed to record single_review_pass skip on chain root",
             );
         }
-        if settle {
-            release_pending_review_hold_unconditional(work_db, work_item_id);
-        } else {
-            release_pending_review_hold_with_verdict(work_db, work_item_id, &cycle_root_id);
-        }
+        release_pending_review_hold_unconditional(work_db, work_item_id);
         return;
     }
 
@@ -2015,7 +1941,6 @@ pub(super) async fn maybe_enqueue_declared_delivery_reviewer(
         );
         if let Err(err) = super::review_skip::record_skip(
             work_db,
-            feature_flags.is_enabled("review_skip_settlement"),
             &execution.id,
             &cycle_root_id,
             skip_head_sha,
@@ -2043,11 +1968,7 @@ pub(super) async fn maybe_enqueue_declared_delivery_reviewer(
             status: None,
             resolved_at: None,
         });
-        if feature_flags.is_enabled("review_skip_settlement") {
-            release_pending_review_hold_unconditional(work_db, work_item_id);
-        } else {
-            release_pending_review_hold_with_verdict(work_db, work_item_id, &cycle_root_id);
-        }
+        release_pending_review_hold_unconditional(work_db, work_item_id);
         return;
     }
 
@@ -2179,23 +2100,6 @@ async fn run_declared_delivery_doc_link_detection(
             .attentions_detection
             .reconcile_design_doc_questions(work_db, &task.id, project_id, pr_url, false)
             .await
-        {
-            for attention in created {
-                publisher
-                    .publish_frontend_event_on_product(
-                        &task.product_id,
-                        FrontendEvent::AttentionCreated {
-                            attention,
-                            group: group.clone(),
-                        },
-                    )
-                    .await;
-            }
-        } else if feature_flags.is_enabled("attentions_questions_backstop")
-            && let Some((group, created)) = collaborators
-                .attentions_detection
-                .extract_doc_questions_backstop(work_db, &task.id, project_id, pr_url, false)
-                .await
         {
             for attention in created {
                 publisher

@@ -261,9 +261,7 @@ fn verdict_apply_does_not_replace_a_head_the_poller_recorded_since() {
 
 #[test]
 fn stale_head_verdict_under_active_merge_request_records_live_head_and_queues_readmission() {
-    for (has_merge_request, flag_enabled, expect_head_recorded) in
-        [(false, true, false), (true, false, false), (true, true, true)]
-    {
+    for (has_merge_request, expect_head_recorded) in [(false, false), (true, true)] {
         let (_dir, db) = open_db();
         let product = create_test_product(&db);
         let root = create_test_chore_manual(&db, product.id, "Merge request stale-head target").id;
@@ -275,7 +273,6 @@ fn stale_head_verdict_under_active_merge_request_records_live_head_and_queues_re
                 params![root, HEAD_A],
             )
             .unwrap();
-        db.set_merge_request_current_head_review(flag_enabled).unwrap();
         if has_merge_request {
             db.record_merge_intent(&root, PR_URL, Some(HEAD_A)).unwrap();
         }
@@ -310,7 +307,7 @@ fn stale_head_verdict_under_active_merge_request_records_live_head_and_queues_re
         .unwrap();
         finish_review_runs(&db, &root);
 
-        let case = format!("has_merge_request={has_merge_request} flag_enabled={flag_enabled}");
+        let case = format!("has_merge_request={has_merge_request}");
         let outcome: String = raw(&db)
             .query_row(
                 "SELECT gate_outcome FROM pr_review_verdicts WHERE proposal_id = ?1",
@@ -353,7 +350,7 @@ fn stale_head_verdict_under_active_merge_request_records_live_head_and_queues_re
                 "{case}"
             );
             // Even once the merge poller observes HEAD_B, `skipped_cycle_cap` suppresses readmission
-            // when no merge request is active or when the feature flag is off.
+            // when no merge request is active.
             db.set_pr_status_observation(&root, "mergeable", None, Some(HEAD_B), "2026-12-21T18:00:00Z")
                 .unwrap();
             assert!(
@@ -575,8 +572,6 @@ fn retry_after_materialization_does_not_write_superseding_head_into_pr_head_sha(
             params![root, HEAD_A],
         )
         .unwrap();
-    db.set_merge_request_current_head_review(false).unwrap();
-
     // Stage a findings verdict on HEAD_A and pre-materialise its revision to simulate an earlier
     // apply pass that created the revision and failed before committing the verdict bookkeeping.
     let (_, proposal) = stage_findings_verdict(&db, &root, HEAD_A);

@@ -27,8 +27,7 @@ use boss_protocol::{
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::driver_exhaustion::{
-    DriverAllocationWait, DriverExhaustion, available_drivers_for_review_pool, effective_exhaustion,
-    record_hard_driver_refusal_in,
+    DriverAllocationWait, available_drivers_for_review_pool, record_hard_driver_refusal_in,
 };
 use crate::review_batch_solo::{
     SOLO_PRE_MERGE_BATCH_RESERVATION_UNITS, can_admit_review_batch_for_units_in_tx, reservation_capacity,
@@ -144,12 +143,7 @@ fn batch_reservation_units(batch: &ReviewBatch) -> i64 {
     }
 }
 
-fn combine_driver_refusals(
-    conn: &Connection,
-    credentials: &BTreeMap<String, crate::driver_credentials::DriverCredentialFailure>,
-    entries: &BTreeMap<String, DriverExhaustion>,
-    waits: &[DriverAllocationWait],
-) -> Result<Option<ParkPlan>> {
+fn combine_driver_refusals(conn: &Connection, waits: &[DriverAllocationWait]) -> Result<Option<ParkPlan>> {
     if waits.is_empty() {
         return Ok(None);
     }
@@ -165,27 +159,8 @@ fn combine_driver_refusals(
             quota_until = quota_until.min(wait.until_epoch_s);
         }
         for driver in &wait.drivers {
-            let reason = if super::review_driver_recovery::enabled(conn)? {
-                any_admission |= wait.admission.is_some();
-                super::review_driver_recovery::hold_reason(conn, driver, wait)?.to_owned()
-            } else {
-                match &wait.admission {
-                    _ if credentials.contains_key(crate::driver_credentials::credential_owner(driver)) => {
-                        format!(
-                            "credentials unavailable: {}",
-                            credentials[crate::driver_credentials::credential_owner(driver)].reason
-                        )
-                    }
-                    Some(hold) if hold.drivers.contains(driver) => {
-                        any_admission = true;
-                        format!("CLI admission refused: {}", hold.refusal)
-                    }
-                    _ => entries
-                        .get(driver)
-                        .map(|entry| entry.effective_refusal_message().to_owned())
-                        .unwrap_or_default(),
-                }
-            };
+            any_admission |= wait.admission.is_some();
+            let reason = super::review_driver_recovery::hold_reason(conn, driver, wait)?.to_owned();
             driver_reasons.entry(driver.clone()).or_insert(reason);
         }
     }
@@ -282,8 +257,7 @@ pub(crate) fn park_batch_for_waits_in_tx(
     waits: &[DriverAllocationWait],
     pending: &mut PendingEvents,
 ) -> Result<Option<ParkPlan>> {
-    let entries = effective_exhaustion(tx)?;
-    let Some(mut plan) = combine_driver_refusals(tx, &crate::driver_credentials::active(tx)?, &entries, waits)? else {
+    let Some(mut plan) = combine_driver_refusals(tx, waits)? else {
         return Ok(None);
     };
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
@@ -398,14 +372,7 @@ fn reconcile_unparked_batch_in_tx(
                 }
                 Err(err) => match err.downcast::<DriverAllocationWait>() {
                     Ok(wait) => {
-                        if super::review_driver_recovery::enabled(tx)?
-                            && let Some(plan) = combine_driver_refusals(
-                                tx,
-                                &crate::driver_credentials::active(tx)?,
-                                &effective_exhaustion(tx)?,
-                                std::slice::from_ref(&wait),
-                            )?
-                        {
+                        if let Some(plan) = combine_driver_refusals(tx, std::slice::from_ref(&wait))? {
                             stamp_parked_member_in_tx(tx, exec_id, &plan, pending)?;
                         }
                         blocked_exec_ids.push(exec_id.to_owned());

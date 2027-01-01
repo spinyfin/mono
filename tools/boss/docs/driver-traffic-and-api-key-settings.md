@@ -149,7 +149,7 @@ review pairs.
   deadline and keep their member identity, attempt and target. Running reviews
   keep their driver. Post-merge reviews always use `claude` at `large` effort;
   a long provider hold can move an unstarted post-merge reviewer onto another
-  eligible driver when `review_driver_recovery` is on.
+  eligible driver.
 - **Independence from the authored PR.** Engine dispatch uses the configured
   pair as-is. The pair is independent of the reviewed row's authoring driver
   and model: there is no author-exclusion and no per-author substitution. A PR

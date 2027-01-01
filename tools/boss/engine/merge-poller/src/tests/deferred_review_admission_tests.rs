@@ -1101,18 +1101,13 @@ async fn standing_merge_request_recovers_current_head_after_cycle_cap_skip_and_s
         )
         .unwrap();
 
-    // Without the feature flag, `skipped_cycle_cap` suppresses readmission even after `stale_head`.
-    db.set_merge_request_current_head_review(false).unwrap();
-    assert_eq!(sweep(&db, &publisher, "1e665f9d").await.review_admission_recovered, 0);
-
     // Without an active merge request, the cycle cap continues limiting automatic review churn.
-    db.set_merge_request_current_head_review(true).unwrap();
     let intent = db.active_merge_intent(&root, PR_URL).unwrap().unwrap();
     db.withdraw_merge_request(&root).unwrap();
     assert!(db.active_merge_intent(&root, PR_URL).unwrap().is_none(), "{intent:?}");
     assert_eq!(sweep(&db, &publisher, "1e665f9d").await.review_admission_recovered, 0);
 
-    // With an active merge request and default-on flag, the sweep admits a review on 1e665f9d.
+    // With an active merge request, the sweep admits a review on 1e665f9d.
     db.record_merge_intent(&root, PR_URL, Some("1e665f9d")).unwrap();
     let outcome = sweep(&db, &publisher, "1e665f9d").await;
     assert_eq!(outcome.review_admission_recovered, 1, "{outcome:?}");

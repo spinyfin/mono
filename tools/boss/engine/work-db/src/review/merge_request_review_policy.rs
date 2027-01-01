@@ -8,24 +8,16 @@
 
 use crate::*;
 
-pub(crate) const KEY: &str = "merge_request_current_head_review";
-
-/// SQL boolean mirroring the `merge_request_current_head_review` runtime kill switch.
-/// Missing metadata keeps the default-on behaviour enabled.
-pub(crate) const ENABLED_SQL: &str =
-    "COALESCE((SELECT value != 'false' FROM metadata WHERE key = 'merge_request_current_head_review'), 1)";
-
-pub(crate) fn enabled(conn: &Connection) -> Result<bool> {
-    Ok(conn.query_row(&format!("SELECT {ENABLED_SQL}"), [], |row| row.get(0))?)
-}
+/// An active merge request always authorises a current-head pre-merge review.
+pub(crate) const ENABLED_SQL: &str = "1";
 
 /// SQL boolean over a cycle-root id expression (`cycle_root_expr`) and an
-/// optional head SHA expression (`head_expr`): true when `merge_request_current_head_review`
-/// is enabled and `cycle_root_expr` has an active standing merge request whose
-/// next step requires pre-merge AI review of that head (not parked, not already
-/// handed off to a live queue submission, not an owner-override
-/// `waiting_for_checks` press on its unchanged approved head, and not parked on
-/// an owner confirmation decision for that head).
+/// optional head SHA expression (`head_expr`): true when `cycle_root_expr` has
+/// an active standing merge request whose next step requires pre-merge AI
+/// review of that head (not parked, not already handed off to a live queue
+/// submission, not an owner-override `waiting_for_checks` press on its
+/// unchanged approved head, and not parked on an owner confirmation decision
+/// for that head).
 ///
 /// Uses `CROSS JOIN` from `tasks` (primary key) into `merge_intents_active_idx`
 /// so plans stay O(1) index seeks with or without `sqlite_stat1`.
@@ -96,22 +88,6 @@ pub(crate) fn authorizes_head_review_in_tx(
 
 #[work_db_boundary::instrument]
 impl WorkDb {
-    /// Mirror the runtime `merge_request_current_head_review` flag at boot and on changes.
-    pub fn set_merge_request_current_head_review(&self, enabled: bool) -> Result<()> {
-        self.connect()?.execute(
-            "INSERT INTO metadata(key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![KEY, if enabled { "true" } else { "false" }],
-        )?;
-        Ok(())
-    }
-
-    /// Whether `merge_request_current_head_review` is enabled in `metadata`.
-    pub fn merge_request_current_head_review_enabled(&self) -> Result<bool> {
-        let conn = self.connect()?;
-        enabled(&conn)
-    }
-
     /// Whether an active merge request on `cycle_root_id` authorises a pre-merge
     /// AI review of `head_sha` despite the review cycle cap.
     pub fn merge_request_authorizes_head_review(&self, cycle_root_id: &str, head_sha: Option<&str>) -> Result<bool> {
@@ -126,9 +102,6 @@ pub(crate) fn post_cap_hold_exhausted_in_tx(
     pr_url: &str,
     max_review_cycles: usize,
 ) -> Result<bool> {
-    if !enabled(conn)? {
-        return Ok(false);
-    }
     let review_cycle: i64 = conn
         .query_row(
             "SELECT review_cycle FROM tasks WHERE id = ?1",

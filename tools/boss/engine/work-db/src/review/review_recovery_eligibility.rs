@@ -118,11 +118,11 @@ pub(crate) fn item_and_guide_roots_for_execution_sql(execution_expr: &str) -> St
 ///   head with no batch or verdict, including a merge-flow push after an older
 ///   review completed successfully. This standing-request disjunct is gated by
 ///   the `merge_review_standing_request_readmission` kill switch; or
-/// - an active merge request authorises a current-head review under
-///   `merge_request_current_head_review` for an observed head that previously
-///   recorded `skipped_cycle_cap` (this authorised-and-capped arm admits even
-///   when `merge_review_standing_request_readmission` is off; turning both
-///   flags off leaves only the two batch-state arms below); or
+/// - an active merge request authorises a current-head review for an observed
+///   head that previously recorded `skipped_cycle_cap` (this authorised-and-capped
+///   arm admits even when `merge_review_standing_request_readmission` is off;
+///   turning that flag off leaves only this arm and the two batch-state arms
+///   below); or
 /// - it `failed` without a consolidated verdict and is under
 ///   [`MAX_AUTOMATIC_PRE_MERGE_BATCH_GENERATIONS`] and its root carries no dispatch-failure stamp (the Rust twin is
 ///   [`failed_batch_is_remintable_in`]), so `enqueue` will

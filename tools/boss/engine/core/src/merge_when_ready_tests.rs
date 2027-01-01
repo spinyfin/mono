@@ -37,33 +37,13 @@ fn gh_output_with_no_answer_is_told_apart_from_a_refusal() {
 }
 
 #[tokio::test]
-async fn failing_probe_uses_typed_refusals_when_kill_switch_is_off() {
-    with_merge_transient_retry_enabled(false, async {
-        let spawn = error_from_probe_spawn("could not spawn gh");
-        assert_eq!(
-            spawn.downcast_ref::<MergeFailure>(),
-            Some(&MergeFailure::ProbeUnavailable)
-        );
-        let stderr = error_from_unsuccessful_probe("API rate limit already exceeded".into()).await;
-        assert_eq!(
-            stderr.downcast_ref::<MergeFailure>(),
-            Some(&MergeFailure::ProbeAccessDenied)
-        );
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn failing_probe_is_unanswered_when_kill_switch_is_on() {
-    with_merge_transient_retry_enabled(true, async {
-        assert!(error_from_probe_spawn("could not spawn gh").is::<MergeNotAnswered>());
-        assert!(
-            error_from_unsuccessful_probe("API rate limit already exceeded".into())
-                .await
-                .is::<MergeNotAnswered>()
-        );
-    })
-    .await;
+async fn failing_probe_is_unanswered() {
+    assert!(error_from_probe_spawn("could not spawn gh").is::<MergeNotAnswered>());
+    assert!(
+        error_from_unsuccessful_probe("API rate limit already exceeded".into())
+            .await
+            .is::<MergeNotAnswered>()
+    );
 }
 
 struct ResumeExecutor {

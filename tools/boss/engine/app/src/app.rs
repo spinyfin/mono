@@ -1469,8 +1469,6 @@ impl ServerState {
                 .is_enabled(boss_feature_flags::RECONCILE_FINAL_COST_CAPTURE_FLAG)
                 .to_string(),
         )?;
-        work_db
-            .set_review_driver_recovery(feature_flags.is_enabled(boss_feature_flags::REVIEW_DRIVER_RECOVERY_FLAG))?;
         work_db.set_metadata(
             boss_feature_flags::REVIEW_BATCH_HEAD_FRESHNESS_FLAG,
             &feature_flags
@@ -1510,9 +1508,6 @@ impl ServerState {
             .set_left_out_work_outcomes(feature_flags.is_enabled(boss_feature_flags::LEFT_OUT_WORK_OUTCOMES_FLAG))?;
         boss_engine_merge_poller::set_merge_mutation_rate_limit_guard_enabled(
             feature_flags.is_enabled(boss_feature_flags::MERGE_MUTATION_RATE_LIMIT_GUARD_FLAG),
-        );
-        merge_when_ready::set_merge_transient_retry_enabled(
-            feature_flags.is_enabled(boss_feature_flags::MERGE_TRANSIENT_RETRY_FLAG),
         );
         boss_engine_merge_poller::set_sweep_enabled(
             feature_flags.is_enabled(boss_feature_flags::MERGE_POLLER_SWEEP_FLAG),
@@ -1663,12 +1658,8 @@ impl ServerState {
         }
         work_db.set_review_guide_doc_only_files(feature_flags.is_enabled("review_guide_doc_only_files"))?;
         work_db.set_doc_link_doc_only_prs(feature_flags.is_enabled(boss_feature_flags::DOC_LINK_DOC_ONLY_PRS_FLAG))?;
-        work_db.set_review_skip_settlement(feature_flags.is_enabled("review_skip_settlement"))?;
         work_db.set_merge_review_standing_request_readmission(
             feature_flags.is_enabled(boss_feature_flags::MERGE_REVIEW_STANDING_REQUEST_READMISSION_FLAG),
-        )?;
-        work_db.set_merge_request_current_head_review(
-            feature_flags.is_enabled(boss_feature_flags::MERGE_REQUEST_CURRENT_HEAD_REVIEW_FLAG),
         )?;
         work_db.set_merge_request_end_withdraws_submission(
             feature_flags.is_enabled(boss_feature_flags::MERGE_REQUEST_END_WITHDRAWS_SUBMISSION_FLAG),

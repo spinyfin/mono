@@ -1,48 +1,13 @@
 //! GitHub's deadlines supplement the standing request's bounded retry policy.
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use super::MergeNotAnswered;
 use crate::work::WorkDb;
 use anyhow::Result;
 use boss_engine_gh_invocation::gh_output;
 use boss_gh_telemetry::{callers, scope as gh_scope};
 
-static MERGE_TRANSIENT_RETRY_ENABLED: AtomicBool = AtomicBool::new(true);
-
-#[cfg(test)]
-tokio::task_local! {
-    static TEST_MERGE_TRANSIENT_RETRY_OVERRIDE: bool;
-}
-
-/// Turn bounded retries for temporary GitHub merge failures on or off.
-pub fn set_merge_transient_retry_enabled(enabled: bool) {
-    let was = MERGE_TRANSIENT_RETRY_ENABLED.swap(enabled, Ordering::Relaxed);
-    if was != enabled {
-        tracing::info!(enabled, "merge transient retry toggled");
-    }
-}
-
-/// Whether temporary GitHub merge failures schedule bounded retries and
-/// consult GitHub's `rate_limit` endpoint for reset deadlines.
-pub fn merge_transient_retry_enabled() -> bool {
-    #[cfg(test)]
-    if let Ok(override_val) = TEST_MERGE_TRANSIENT_RETRY_OVERRIDE.try_with(|v| *v) {
-        return override_val;
-    }
-    MERGE_TRANSIENT_RETRY_ENABLED.load(Ordering::Relaxed)
-}
-
-#[cfg(test)]
-pub(crate) async fn with_merge_transient_retry_enabled<F: std::future::Future>(enabled: bool, f: F) -> F::Output {
-    TEST_MERGE_TRANSIENT_RETRY_OVERRIDE.scope(enabled, f).await
-}
-
 /// Schedule through the existing poller. Each attempt uses the normal executor
 /// and gh_output budget accounting; there is no unmetered retry loop.
 pub fn schedule_merge_retry(db: &WorkDb, intent_id: &str, error: &MergeNotAnswered, now: i64) -> Result<bool> {
-    if !merge_transient_retry_enabled() {
-        return Ok(false);
-    }
     db.schedule_github_merge_retry(intent_id, now, merge_retry_not_before(error, now), error.retry_reason())
 }
 
@@ -80,8 +45,7 @@ impl MergeNotAnswered {
 /// current window reset and fold it into the diagnostic so [`server_deadline`]
 /// can honour it. Porcelain `gh` stderr does not include those headers.
 pub(super) async fn annotate_rate_limit_deadline(message: String) -> String {
-    if !merge_transient_retry_enabled()
-        || is_secondary_limit(&message)
+    if is_secondary_limit(&message)
         || !boss_github::availability::is_rate_limit_failure(&message)
         || message.to_ascii_lowercase().contains("x-ratelimit-reset:")
     {
@@ -201,17 +165,5 @@ mod tests {
             MergeNotAnswered::new("HTTP 502: Bad Gateway").card_message(),
             "GitHub is temporarily unavailable; try merging again shortly."
         );
-    }
-
-    #[tokio::test]
-    async fn kill_switch_off_skips_rate_limit_lookup_and_retry_scheduling() {
-        let db = WorkDb::open_in_memory().unwrap();
-        let message = "GraphQL: API rate limit already exceeded for user ID 401512.".to_string();
-        let error = MergeNotAnswered::new(message.clone());
-        with_merge_transient_retry_enabled(false, async {
-            assert_eq!(annotate_rate_limit_deadline(message.clone()).await, message);
-            assert!(!schedule_merge_retry(&db, "intent-1", &error, 1000).unwrap());
-        })
-        .await;
     }
 }

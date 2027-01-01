@@ -828,7 +828,6 @@ impl WorkerCompletionHandler {
             && execution.kind == ExecutionKind::RevisionImplementation
             && !super::run_done_declaration::review_skipped_before_hold(
                 &self.work_db,
-                &self.feature_flags,
                 &execution.work_item_id,
                 self.max_review_cycles,
             )
@@ -929,7 +928,6 @@ impl WorkerCompletionHandler {
                     let post_head_hint = pure_rebase_gate.post_head.as_deref().or(pr_head_after.as_deref());
                     let skip_baseline = if super::run_done_declaration::merge_request_authorizes_review(
                         &self.work_db,
-                        &self.feature_flags,
                         &cycle_root_id,
                         post_head_hint,
                     ) {
@@ -976,26 +974,20 @@ impl WorkerCompletionHandler {
                     let skip_head_sha = noop_skip.head_sha.as_deref().or(pr_head_after.as_deref());
                     let merge_request_authorizes = super::run_done_declaration::merge_request_authorizes_review(
                         &self.work_db,
-                        &self.feature_flags,
                         &cycle_root_id,
                         skip_head_sha,
                     );
 
                     if let Some(skip_reason) = noop_skip.reason {
-                        let settle = self.feature_flags.is_enabled("review_skip_settlement");
-                        let baseline = if settle {
-                            super::review_skip::clean_skip_baseline(
-                                self.branch_verifier.as_ref(),
-                                &producing.repo_remote_url,
-                                &pr_url,
-                                skip_reason,
-                                skip_baseline.as_deref(),
-                                skip_head_sha,
-                            )
-                            .await
-                        } else {
-                            None
-                        };
+                        let baseline = super::review_skip::clean_skip_baseline(
+                            self.branch_verifier.as_ref(),
+                            &producing.repo_remote_url,
+                            &pr_url,
+                            skip_reason,
+                            skip_baseline.as_deref(),
+                            skip_head_sha,
+                        )
+                        .await;
                         if let Err(outcome) = on_heap(|| {
                             self.enforce_completion_authority(
                                 &execution,
@@ -1019,7 +1011,6 @@ impl WorkerCompletionHandler {
                         );
                         if let Err(err) = super::review_skip::record_skip(
                             &self.work_db,
-                            settle,
                             execution_id,
                             &cycle_root_id,
                             skip_head_sha,
@@ -1055,7 +1046,6 @@ impl WorkerCompletionHandler {
                         );
                         if let Err(err) = super::review_skip::record_skip(
                             &self.work_db,
-                            self.feature_flags.is_enabled("review_skip_settlement"),
                             execution_id,
                             &cycle_root_id,
                             skip_head_sha,
@@ -1085,7 +1075,6 @@ impl WorkerCompletionHandler {
                             );
                             if let Err(err) = super::review_skip::record_skip(
                                 &self.work_db,
-                                self.feature_flags.is_enabled("review_skip_settlement"),
                                 execution_id,
                                 &cycle_root_id,
                                 skip_head_sha,
@@ -1765,18 +1754,6 @@ impl WorkerCompletionHandler {
                     .await;
                 if let Some((ref group, ref created)) = questions_result {
                     self.publish_attentions_created(group, created).await;
-                } else if self.feature_flags.is_enabled("attentions_questions_backstop") {
-                    // Primary found no manifest; fall back to the extraction
-                    // backstop which reads the doc's "Risks / open questions"
-                    // section (flagged `confidence_source = extracted`).
-                    if let Some((group, created)) = self
-                        .collaborators
-                        .attentions_detection
-                        .extract_doc_questions_backstop(&self.work_db, &task.id, project_id, &pr_url, merged)
-                        .await
-                    {
-                        self.publish_attentions_created(&group, &created).await;
-                    }
                 }
             }
         }

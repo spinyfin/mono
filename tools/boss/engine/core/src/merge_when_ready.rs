@@ -28,11 +28,7 @@ pub use command_error::{
 mod retry;
 #[path = "merge_waiting.rs"]
 mod waiting;
-#[cfg(test)]
-pub(crate) use retry::with_merge_transient_retry_enabled;
-pub use retry::{
-    merge_retry_not_before, merge_transient_retry_enabled, schedule_merge_retry, set_merge_transient_retry_enabled,
-};
+pub use retry::{merge_retry_not_before, schedule_merge_retry};
 pub use waiting::resume_waiting_merge;
 
 /// Outcome of a successful merge-when-ready call, whichever mechanism
@@ -890,15 +886,11 @@ struct MergeProbe {
 }
 
 fn error_from_probe_spawn(err: impl std::fmt::Display) -> anyhow::Error {
-    if merge_transient_retry_enabled() {
-        MergeNotAnswered::new(format!("Could not read PR before merge: {err}")).into()
-    } else {
-        MergeFailure::ProbeUnavailable.into()
-    }
+    MergeNotAnswered::new(format!("Could not read PR before merge: {err}")).into()
 }
 
 async fn error_from_unsuccessful_probe(diagnostic: String) -> anyhow::Error {
-    if merge_transient_retry_enabled() && is_transient_gh_failure(&diagnostic) {
+    if is_transient_gh_failure(&diagnostic) {
         return MergeNotAnswered::new(retry::annotate_rate_limit_deadline(diagnostic).await).into();
     }
     let failure = MergeFailure::classify(&diagnostic);

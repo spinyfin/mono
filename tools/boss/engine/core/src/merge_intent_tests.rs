@@ -1952,7 +1952,7 @@ async fn review_findings_on_a_fix_end_the_request_and_the_card_keeps_saying_why(
 async fn skipped_ai_review_defers_to_the_semantic_review_decision() {
     let f = fixture(APPROVED);
     let id = &f.candidate.work_item_id;
-    let requested = f.request_accepted(APPROVED);
+    f.request_accepted(APPROVED);
     f.attempt_ended();
     let attempt =
         f.db.insert_conflict_resolution(
@@ -1981,9 +1981,9 @@ async fn skipped_ai_review_defers_to_the_semantic_review_decision() {
         verdict: boss_engine_merge_intent_review::Decision::NeedsReview("src/feature.rs: changes enrollment".into()),
         calls: std::sync::atomic::AtomicUsize::new(0),
     };
-    // Default ON (`merge_request_current_head_review`): an active merge request
-    // authorises a current-head AI review despite `skipped_cycle_cap`, so
-    // settlement waits for that review instead of proceeding unreviewed.
+    // An active merge request authorises a current-head AI review despite
+    // `skipped_cycle_cap`, so settlement waits for that review instead of
+    // proceeding unreviewed.
     assert!(
         f.db.list_tasks_awaiting_pre_merge_review_admission()
             .unwrap()
@@ -2001,39 +2001,6 @@ async fn skipped_ai_review_defers_to_the_semantic_review_decision() {
     settle(&f.db, &f.candidate, &f.github, &review).await.unwrap();
     assert_eq!(review.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     assert!(f.github.merges().is_empty());
-
-    // Kill switch OFF restores the previous semantic-review fallback when the
-    // review-cycle cap skipped the head.
-    f.db.set_merge_request_current_head_review(false).unwrap();
-    settle(&f.db, &f.candidate, &f.github, &review).await.unwrap();
-    assert_eq!(review.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-    assert!(f.github.merges().is_empty());
-    let shown = f.on_card().unwrap();
-    assert_eq!(shown.id, requested.id);
-    assert_eq!(shown.status, MERGE_INTENT_ACTIVE);
-    assert_eq!(
-        shown.reason.as_deref(),
-        Some(MERGE_INTENT_REASON_AWAITING_OWNER_DECISION)
-    );
-    assert_eq!(shown.decided_head_sha.as_deref(), Some(FIXED));
-    assert_eq!(
-        shown.detail.as_deref(),
-        Some("Review before merging: src/feature.rs: changes enrollment")
-    );
-    assert_eq!(f.open_decision_chores().len(), 1);
-    let (class, detail): (Option<String>, String) =
-        f.db.connect()
-            .unwrap()
-            .query_row(
-                "SELECT error_class, detail FROM merge_intent_review_attempts WHERE intent_id = ?1",
-                [&requested.id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap();
-    assert_eq!(class.as_deref(), Some("awaiting_decision"));
-    assert_eq!(detail, "src/feature.rs: changes enrollment");
-    settle(&f.db, &f.candidate, &f.github, &review).await.unwrap();
-    assert_eq!(review.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

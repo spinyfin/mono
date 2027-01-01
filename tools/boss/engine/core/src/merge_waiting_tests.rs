@@ -1259,40 +1259,6 @@ async fn due_retry_clears_stale_retry_detail_while_ci_is_pending() {
 }
 
 #[tokio::test]
-async fn waiting_resume_does_not_schedule_retry_when_kill_switch_is_off() {
-    let (_dir, db, candidate, mut executor) = fixture();
-    let intent = db
-        .active_merge_intent(&candidate.work_item_id, &candidate.pr_url)
-        .unwrap()
-        .unwrap();
-    executor.failure = Some("rate_limit");
-    let observed = probe(&candidate, OpenPrStatus::clean());
-    super::super::with_merge_transient_retry_enabled(
-        false,
-        resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &observed, &executor),
-    )
-    .await;
-    assert!(
-        db.merge_retry_due(&intent.id, boss_engine_utils::epoch_time::now_epoch_secs())
-            .unwrap(),
-        "no retry row should be scheduled when kill switch is off"
-    );
-    let current = db
-        .active_merge_intent(&candidate.work_item_id, &candidate.pr_url)
-        .unwrap()
-        .unwrap();
-    assert!(
-        !current
-            .detail
-            .as_deref()
-            .unwrap_or_default()
-            .contains("Boss will retry automatically"),
-        "detail should not be rewritten with a retry schedule when kill switch is off: {:?}",
-        current.detail
-    );
-}
-
-#[tokio::test]
 async fn failed_attempt_is_observed_even_when_failure_handling_cannot_commit() {
     let (_dir, db, candidate, mut executor) = fixture();
     let bus = std::sync::Arc::new(boss_event_bus::EventBus::new());
