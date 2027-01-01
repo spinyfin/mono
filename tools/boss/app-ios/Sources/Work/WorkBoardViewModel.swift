@@ -6,9 +6,10 @@ import Observation
 
 /// State and actions for the In Progress, Review and Merging tabs.
 ///
-/// Follows one product's `BoardService.WatchNavigator` stream across `working`
-/// and `ready`, and adds `needsAttention` only after Handshake advertises
-/// `owner-questions/1` (resubscribing whenever that capability changes).
+/// Follows one product's `BoardService.WatchNavigator` stream across `working`,
+/// `ready`, and `needsAttention`. Owner-question content and question-only
+/// cards stay gated on Handshake advertising `owner-questions/1`; human-driven
+/// tasks in `needsAttention` are shown independently of that capability.
 @MainActor
 @Observable
 final class WorkBoardViewModel {
@@ -17,7 +18,6 @@ final class WorkBoardViewModel {
     private var mergeCapability = false
     private(set) var ownerQuestionsCapability = false
     private var answerOwnerQuestionsCapability = false
-    private var subscribedWithOwnerQuestions = false
     private(set) var products: [Boss_Client_V1_ProductSummary] = []
 
     @ObservationIgnored private let transport: any BoardTransport
@@ -46,13 +46,13 @@ final class WorkBoardViewModel {
 
     /// Tasks needing the owner's attention: open questions first (oldest
     /// question first, then id), then ready human-driven tasks, ordered by
-    /// engine `sort_key`. Always empty when `owner-questions/1` is disabled or
-    /// absent.
+    /// engine `sort_key`. Owner-question cards are included only when
+    /// `owner-questions/1` is advertised; human-driven tasks are always shown.
     var needsAttentionCards: [Boss_Client_V1_NavigatorCard] {
-        guard ownerQuestionsCapability else { return [] }
-        return sortedCards(
+        sortedCards(
             (store?.projection.cards ?? []).filter {
-                Self.hasOpenOwnerQuestion($0) || Self.isHumanTaskNeedsAttention($0)
+                (ownerQuestionsCapability && Self.hasOpenOwnerQuestion($0))
+                    || Self.isHumanTaskNeedsAttention($0)
             }
         )
     }
@@ -63,8 +63,8 @@ final class WorkBoardViewModel {
         sortedCards(
             (store?.projection.cards ?? []).filter {
                 Self.tab(for: $0, ownerQuestionsEnabled: ownerQuestionsCapability) == .ready
-                    && !(ownerQuestionsCapability
-                        && (Self.hasOpenOwnerQuestion($0) || Self.isHumanTaskNeedsAttention($0)))
+                    && !((ownerQuestionsCapability && Self.hasOpenOwnerQuestion($0))
+                        || Self.isHumanTaskNeedsAttention($0))
             }
         )
     }
@@ -107,7 +107,7 @@ final class WorkBoardViewModel {
         for card: Boss_Client_V1_NavigatorCard,
         ownerQuestionsEnabled: Bool = true
     ) -> ShellTab? {
-        if ownerQuestionsEnabled && (hasOpenOwnerQuestion(card) || isHumanTaskNeedsAttention(card)) {
+        if (ownerQuestionsEnabled && hasOpenOwnerQuestion(card)) || isHumanTaskNeedsAttention(card) {
             return .ready
         }
         if card.hasMerge {
@@ -346,9 +346,8 @@ final class WorkBoardViewModel {
             .joined(separator: "|")
     }
 
-    /// Re-checks server capabilities and resubscribes if `owner-questions/1`
-    /// changed. Returns `true` when a resubscription replaced the stream.
-    /// Leaves last known capabilities unchanged when the handshake fails.
+    /// Re-checks server capabilities. Leaves last known capabilities unchanged
+    /// when the handshake fails.
     @discardableResult
     func refreshCapabilities() async -> Bool {
         let merge = await transport.capabilityState(BoardCapabilities.mergeWhenReady)
@@ -369,10 +368,6 @@ final class WorkBoardViewModel {
         answerOwnerQuestionsCapability = answerOwnerQuestions
         let changed = ownerQuestions != ownerQuestionsCapability
         ownerQuestionsCapability = ownerQuestions
-        if isActive, let productID = selectedProductID, ownerQuestions != subscribedWithOwnerQuestions {
-            subscribe(to: productID)
-            return true
-        }
         return changed && store == nil
     }
 
@@ -408,10 +403,7 @@ final class WorkBoardViewModel {
     }
 
     private func subscribe(to productID: String) {
-        let sections: [Boss_Client_V1_NavigatorSection] = ownerQuestionsCapability
-            ? [.working, .ready, .needsAttention]
-            : [.working, .ready]
-        subscribedWithOwnerQuestions = ownerQuestionsCapability
+        let sections: [Boss_Client_V1_NavigatorSection] = [.working, .ready, .needsAttention]
         let next = transport.navigator(productID: productID, sections: sections)
         store = next
         run(next)
@@ -433,6 +425,5 @@ final class WorkBoardViewModel {
         mergeCapability = false
         ownerQuestionsCapability = false
         answerOwnerQuestionsCapability = false
-        subscribedWithOwnerQuestions = false
     }
 }

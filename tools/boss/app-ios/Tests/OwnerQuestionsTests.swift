@@ -259,7 +259,7 @@ final class OwnerQuestionsTests: XCTestCase {
         XCTAssertTrue(board.workingCards.isEmpty)
     }
 
-    func testNewPhoneWithOldEngineNeverRequestsNeedsAttentionAndResubscribesWhenCapabilityChanges() async throws {
+    func testNeedsAttentionIsAlwaysRequestedWhileQuestionCardsFollowCapability() async throws {
         let askedCard = navCard(
             id: "root-q",
             section: .needsAttention,
@@ -283,22 +283,58 @@ final class OwnerQuestionsTests: XCTestCase {
         defer { board.stop() }
 
         try await waitUntil { board.status == .live }
-        XCTAssertEqual(transport.recordedSections, [[.working, .ready]])
+        XCTAssertEqual(transport.recordedSections, [[.working, .ready, .needsAttention]])
         XCTAssertTrue(board.needsAttentionCards.isEmpty)
+        XCTAssertTrue(board.liveOwnerQuestions(rootID: "root-q").isEmpty)
         XCTAssertEqual(board.readyCards.map(\.rootID), ["ready-1"])
 
-        // Capability arrives: resubscribe requesting NeedsAttention.
+        // Capability arrives: question card and content appear without hiding NeedsAttention.
         transport.setCapabilities([BoardCapabilities.ownerQuestions])
         try await waitUntil { board.needsAttentionCards.map(\.rootID) == ["root-q"] }
         XCTAssertEqual(transport.recordedSections.last, [.working, .ready, .needsAttention])
 
-        // Capability turns off: cached question data disappears immediately and resubscribes without NeedsAttention.
+        // Capability turns off: question card and cached question data disappear immediately.
         transport.setCapabilities([])
         try await waitUntil { !board.hasOwnerQuestions }
         XCTAssertTrue(board.needsAttentionCards.isEmpty)
         XCTAssertTrue(board.liveOwnerQuestions(rootID: "root-q").isEmpty)
         XCTAssertEqual(board.ownerQuestionsSignature(rootID: "root-q"), "")
-        try await waitUntil { transport.recordedSections.last == [.working, .ready] }
+    }
+
+    func testHumanTasksStayInNeedsAttentionWhenOwnerQuestionsCapabilityIsOff() async throws {
+        let humanCard: Boss_Client_V1_NavigatorCard = {
+            var card = navCard(id: "human-1", section: .needsAttention, sortKey: "1|100|human-1")
+            card.humanDriven = true
+            return card
+        }()
+        let askedCard = navCard(
+            id: "root-q",
+            section: .needsAttention,
+            sortKey: "0|100|root-q",
+            questions: [questionSummary(id: "q-1")]
+        )
+        let readyCard = navCard(id: "ready-1", section: .ready, sortKey: "0-a")
+        let transport = DynamicQuestionTransport(
+            initialCapabilities: [],
+            frames: { sections, deliver in
+                let cards = sections.contains(.needsAttention) ? [humanCard, askedCard, readyCard] : [readyCard]
+                for frame in snapshotFrame(cards: cards) {
+                    guard await deliver(frame) else { return }
+                }
+                try await Task.sleep(for: .seconds(60))
+            }
+        )
+        let board = WorkBoardViewModel(selectionStore: MemoryProductSelectionStore(), transport: transport)
+        board.syncProducts([Boss_Client_V1_ProductSummary.with { $0.productID = "prod-a"; $0.name = "Alpha" }])
+        board.activate()
+        defer { board.stop() }
+
+        try await waitUntil { board.status == .live }
+        XCTAssertEqual(transport.recordedSections, [[.working, .ready, .needsAttention]])
+        XCTAssertEqual(board.needsAttentionCards.map(\.rootID), ["human-1"])
+        XCTAssertTrue(board.liveOwnerQuestions(rootID: "root-q").isEmpty)
+        XCTAssertEqual(board.readyCards.map(\.rootID), ["ready-1"])
+        XCTAssertTrue(board.workingCards.isEmpty)
     }
 
     func testNeedsAttentionAppearsLiveUpdatesSignatureOnRewordAndDisappearsWhenResolved() async throws {

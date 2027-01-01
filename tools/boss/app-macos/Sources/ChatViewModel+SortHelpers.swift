@@ -54,7 +54,9 @@ func boardTaskSort(_ lhs: WorkTask, _ rhs: WorkTask) -> Bool {
 /// Ordering for Needs Attention (Review ▸ Needs Attention and
 /// Navigator ▸ Needs attention): open questions first in their existing order
 /// (`askedAt` ascending; missing or unparseable timestamps last, ties by id),
-/// then actionable human-driven tasks (oldest `createdAt` first, ties by id).
+/// then actionable human-driven tasks (descending priority matching engine
+/// `navigator_projection::priority_rank`, then oldest `createdAt` first, ties
+/// by id).
 func needsAttentionDateSort(lhsAsked: Date?, lhsID: String, rhsAsked: Date?, rhsID: String) -> Bool {
     switch (lhsAsked, rhsAsked) {
     case let (l?, r?) where l != r: return l < r
@@ -66,6 +68,15 @@ func needsAttentionDateSort(lhsAsked: Date?, lhsID: String, rhsAsked: Date?, rhs
 
 private func needsAttentionRank(for task: WorkTask) -> Int {
     (task.humanDriven && task.operatorQuestion == nil) ? 1 : 0
+}
+
+private func humanTaskPriorityRank(_ priority: String) -> Int {
+    switch priority {
+    case "critical": return 3
+    case "high": return 2
+    case "low": return 0
+    default: return 1
+    }
 }
 
 func needsAttentionSort(_ lhs: WorkTask, _ rhs: WorkTask) -> Bool {
@@ -80,6 +91,9 @@ func needsAttentionSort(_ lhs: WorkTask, _ rhs: WorkTask) -> Bool {
             rhsID: rhs.id
         )
     }
+    let lhsPriority = humanTaskPriorityRank(lhs.priority)
+    let rhsPriority = humanTaskPriorityRank(rhs.priority)
+    if lhsPriority != rhsPriority { return lhsPriority > rhsPriority }
     return needsAttentionDateSort(
         lhsAsked: AutomationTime.parse(lhs.createdAt),
         lhsID: lhs.id,
