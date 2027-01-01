@@ -780,7 +780,6 @@ mod tests {
         let socket = dir.path().join("engine.sock");
         let mut discovery = Discovery::from_env(socket.to_str()).unwrap();
         discovery.pid_file_path = dir.path().join("engine.pid").to_string_lossy().into_owned();
-        discovery.feature_flags_path = dir.path().join("feature-flags.toml");
         discovery.control_token_path = dir.path().join("engine.token");
         discovery.worker_environment = false;
         discovery.autostart = true;
