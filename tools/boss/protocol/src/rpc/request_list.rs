@@ -1269,11 +1269,11 @@ GetReviewGuideSummary {
 /// Read-only; replies with [`FrontendEvent::ReviewYieldReport`].
 GetReviewYieldReport(crate::ReviewYieldRequest),
 
-// GetRun/ListRuns require own-execution scoping at the connection gate.
 #[rpc(reply = RouterState, contract = bulk_read(WorkerAccess::Allow, ProgressionAccess::Deny), background = true)]
 /// Read-only routing diagnostics from stored engine state.
 GetRouterState,
 
+// GetRun/ListRuns require own-execution scoping at the connection gate.
 #[rpc(reply = RunResult, contract = bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow), background = true)]
 GetRun { id: String },
 
